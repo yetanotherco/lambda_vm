@@ -100,6 +100,13 @@ pub enum CallTable {
     Fp254 = 16,
     /// The same in BN254's quadratic extension (ECALL -22).
     Fp2Bn254 = 17,
+    /// The JUMPDEST bitmap of an EVM code: one row a 64 code bytes (ECALL
+    /// -23).
+    Jumpdest = 18,
+    /// What each code byte does to the JUMPDEST walk, a constant table.
+    JumpdestStep = 19,
+    /// `x10`'s bytes reversed: one row a call (ECALL -24).
+    Bswap64 = 20,
 }
 
 /// What a landed kind's tables may be, as the verifier holds it: at most
@@ -121,7 +128,7 @@ const ARITHMETIC_CAPS: CallCaps = CallCaps {
 
 impl CallTable {
     /// Every kind, in increasing order of id.
-    pub const ALL: [CallTable; 17] = [
+    pub const ALL: [CallTable; 20] = [
         CallTable::Sha256,
         CallTable::Sha256Round,
         CallTable::Sha256Schedule,
@@ -139,6 +146,9 @@ impl CallTable {
         CallTable::Fp2Bls381,
         CallTable::Fp254,
         CallTable::Fp2Bn254,
+        CallTable::Jumpdest,
+        CallTable::JumpdestStep,
+        CallTable::Bswap64,
     ];
 
     /// The id a statement names this kind with.
@@ -171,6 +181,9 @@ impl CallTable {
             CallTable::Fp2Bls381 => crate::tables::fp381::name(executor::fp381::Field::Fp2),
             CallTable::Fp254 => crate::tables::fp381::name(executor::fp381::Field::Fp254),
             CallTable::Fp2Bn254 => crate::tables::fp381::name(executor::fp381::Field::Fp2Bn254),
+            CallTable::Jumpdest => crate::tables::jumpdest::NAME,
+            CallTable::JumpdestStep => crate::tables::jumpdest_step::NAME,
+            CallTable::Bswap64 => crate::tables::bswap64::NAME,
         }
     }
 
@@ -201,9 +214,11 @@ impl CallTable {
                 max_tables: 1,
                 max_vars: crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
             }),
-            CallTable::Arith256 | CallTable::Arith256Wide | CallTable::Arith256Div => {
-                Some(ARITHMETIC_CAPS)
-            }
+            // BSWAP64 too: one row a call, at most one call a CPU row.
+            CallTable::Arith256
+            | CallTable::Arith256Wide
+            | CallTable::Arith256Div
+            | CallTable::Bswap64 => Some(ARITHMETIC_CAPS),
             // bn254 G1 multiplication: a block of 200 M gas makes at most
             // 33,334 calls (6,000 gas each) and 505 steps a call, 16.8 M
             // steps; the producer cuts the steps at 2^17 rows
@@ -232,6 +247,18 @@ impl CallTable {
                     max_vars: FIELD_CALL_MAX_VARS,
                 })
             }
+            // JUMPDEST: 2^24 rows (128 tables of 2^17), 1.07 GB of analysed
+            // code; a 60 M gas block of cold calls to distinct 24 KiB codes is
+            // about 567 MB. The step table: one a range that makes calls,
+            // never more than the core tables ([`KIND_RELATIONS`]).
+            CallTable::Jumpdest => Some(CallCaps {
+                max_tables: JUMPDEST_MAX_TABLES,
+                max_vars: JUMPDEST_MAX_VARS,
+            }),
+            CallTable::JumpdestStep => Some(CallCaps {
+                max_tables: JUMPDEST_MAX_TABLES,
+                max_vars: crate::tables::jumpdest_step::NUM_ROWS.trailing_zeros() as usize,
+            }),
         }
     }
 
@@ -270,6 +297,19 @@ pub(crate) const FIELD_CALL_MAX_ROWS: usize = 1 << FIELD_CALL_MAX_VARS;
 /// Each field kind can serve 33,554,432 rows per block.
 pub const FIELD_CALL_MAX_TABLES: usize = 128;
 
+/// A JUMPDEST table holds at most `2^17` rows (one a 64 code bytes); the
+/// producer cuts the rows there.
+pub const JUMPDEST_MAX_VARS: usize = 17;
+pub(crate) const JUMPDEST_ROWS: usize = 1 << JUMPDEST_MAX_VARS;
+/// JUMPDEST tables a block may state: 2^24 rows.
+pub const JUMPDEST_MAX_TABLES: usize = 128;
+
+// The executor stops a run at the call that would pass what these tables hold
+// (`executor::jumpdest::JumpdestBudget`): its cap is this, one machine's. A
+// cluster's ranges each pad their own last table, so a run within `R - 1`
+// tables of the cap is refused at assembly by name.
+const _: () = assert!((JUMPDEST_MAX_TABLES * JUMPDEST_ROWS) as u64 == executor::jumpdest::MAX_ROWS);
+
 /// A bn254 call table holds at most `2^16` rows (one a call).
 pub const BN254_CALL_MAX_VARS: usize = 16;
 pub(crate) const BN254_CALL_ROWS: usize = 1 << BN254_CALL_MAX_VARS;
@@ -303,6 +343,11 @@ pub enum KindRelation {
     /// the call table its rows chain from (every step row is a call's, while
     /// a call may make no step, so the rule goes this way only).
     Needs { table: CallTable, needs: CallTable },
+    /// `table` holds at least one table and at most as many as `of` when `of`
+    /// holds any, none otherwise: a constant table the calls of `of` look up,
+    /// one a range of a cluster that makes such calls (every range that makes
+    /// one holds a table of `of`).
+    SomeWhenAny { table: CallTable, of: CallTable },
 }
 
 /// The rules between kinds' counts, the verifier's constants: SHA256_K, the
@@ -318,6 +363,10 @@ pub const KIND_RELATIONS: &[KindRelation] = &[
     KindRelation::Needs {
         table: CallTable::Bn254Steps,
         needs: CallTable::Bn254,
+    },
+    KindRelation::SomeWhenAny {
+        table: CallTable::JumpdestStep,
+        of: CallTable::Jumpdest,
     },
 ];
 
@@ -357,6 +406,17 @@ pub(crate) fn check_kind_relations(
                     )));
                 }
             }
+            KindRelation::SomeWhenAny { table, of } => {
+                let (n, calls) = (count(table), count(of));
+                if (calls == 0) != (n == 0) || n > calls {
+                    return Err(Error::InvalidTableCounts(format!(
+                        "{} holds {n} tables when {} holds {calls}: one to as many when it \
+                         holds any, none otherwise",
+                        table.name(),
+                        of.name()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -386,6 +446,9 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
                 crate::tables::fp381::Layout::of(field).num_interactions()
             })
         }
+        CallTable::Jumpdest => crate::tables::jumpdest::NUM_INTERACTIONS,
+        CallTable::JumpdestStep => crate::tables::jumpdest_step::bus_interactions().len(),
+        CallTable::Bswap64 => crate::tables::bswap64::NUM_INTERACTIONS,
     }
 }
 
@@ -632,6 +695,21 @@ pub(crate) fn call_table_air(
         CallTable::Bn254 => {
             return Ok(Box::new(
                 crate::table_airs::create_bn254_air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Jumpdest => {
+            return Ok(Box::new(
+                crate::table_airs::create_jumpdest_air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::JumpdestStep => {
+            return Ok(Box::new(
+                crate::tables::jumpdest_step::air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Bswap64 => {
+            return Ok(Box::new(
+                crate::table_airs::create_bswap64_air(opts).with_name(&indexed),
             ));
         }
         _ => {}

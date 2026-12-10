@@ -446,6 +446,28 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         }
         regs.write(13, operation, ts + 1);
     }
+    if op.ecall_bswap64() {
+        // A byte swap (`collect_bswap64`): x10 updated in place at T.
+        regs.write(10, regs.value(10).swap_bytes(), ts);
+    }
+    if op.ecall_jumpdest() {
+        // A JUMPDEST analysis (`word_walk::jumpdest_call`): x10..x12 read back
+        // at T, the code's whole words read at T, the bitmap's written at
+        // T + 1. No run holds a call the executor refuses.
+        use executor::jumpdest::{bitmap_words, operands_ok, source_words};
+        let (bitmap, code, len) = (regs.value(10), regs.value(11), regs.value(12));
+        for (reg, value) in [(10u8, bitmap), (11, code), (12, len)] {
+            regs.write(reg, value, ts);
+        }
+        if operands_ok(bitmap, code, len).is_ok() {
+            for i in 0..source_words(len) {
+                memory.access(code + 8 * i, 8, Some(ts));
+            }
+            for i in 0..bitmap_words(len) {
+                memory.access(bitmap + 8 * i, 8, Some(ts + 1));
+            }
+        }
+    }
 }
 
 /// What the pass reads each cycle with: the decode table and its pc index.

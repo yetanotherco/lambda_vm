@@ -24,6 +24,39 @@ fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result
     verify_range_compression(elf, statement, file, PROFILE)
 }
 
+/// Each join result owns its leaf points thread: two results' sets never
+/// mix (each takes its own over its own placeholders, the levels' sets after
+/// them kept), and a result dropped before its file (its attempt failed)
+/// joins its thread there.
+///
+/// Mutation: the drop leaves the thread running (the dropped result's thread
+/// has not finished when the drop returns).
+#[test]
+fn a_join_result_owns_its_leaf_points_thread() {
+    use crate::tables::types::FEE;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let beside = |value: FEE, done: std::sync::Arc<AtomicBool>| JoinPoints {
+        sets: vec![Vec::new(); 2],
+        beside: Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            done.store(true, SeqCst);
+            Ok(vec![vec![vec![value]]; 2])
+        })),
+    };
+    let (one, zero) = (FEE::one(), FEE::zero());
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    drop(beside(one, dropped.clone()));
+    assert!(dropped.load(SeqCst), "a dropped result joins its thread");
+    let a = beside(one, Default::default());
+    let mut b = beside(zero, Default::default());
+    b.sets.push(vec![vec![one]]);
+    assert_eq!(
+        b.joined().unwrap(),
+        vec![vec![vec![zero]], vec![vec![zero]], vec![vec![one]]]
+    );
+    assert_eq!(a.joined().unwrap(), vec![vec![vec![one]]; 2]);
+}
+
 #[test]
 fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
     const PIECES: usize = 65;
@@ -49,8 +82,7 @@ fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
         .into_iter()
         .enumerate()
         .map(|(i, word)| Ok((i, vec![word])));
-    let fallback =
-        fill_range_leaf(&level.program, &marks, true, Clock::reference(), pieces).unwrap();
+    let fallback = fill_range_leaf(&level.program, &marks, Clock::reference(), pieces).unwrap();
     assert!(matches!(fallback, LeafArena::Whole(_)));
     let proof = fallback.prove(&level, Clock::default()).unwrap();
     assert_eq!(
@@ -182,6 +214,63 @@ fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
         assert!(
             error.contains("the range wrap does not verify"),
             "leaf {leaf}: {error}"
+        );
+    }
+}
+
+/// ★ Each range leaf the verifier derives in pieces
+/// (`levels::level_in_pieces`, as `check_range_compression` does) is its
+/// whole build (`build_leaf`): the same shape field by field, the same
+/// identity, and at the shipped 0x83 fixture's points the same columns
+/// digest; and a leaf's point set given to the other leaf is refused or
+/// digests differently.
+#[test]
+fn the_range_leaves_in_pieces_are_their_whole_builds() {
+    let elf = include_bytes!("testdata/range-levels-v83.elf");
+    let bytes = include_bytes!("testdata/range-levels-v83.wproof");
+    let (plan, bounds, points) = super::range_file_leaves(elf, bytes, RANGE_FIXTURE_PROFILE);
+    assert_eq!(points.len(), 2, "two leaves");
+    let in_pieces = |leaf: usize, at: &[Vec<crate::tables::types::FEE>]| {
+        let name = format!("range leaf {leaf}");
+        super::super::levels::level_in_pieces(
+            &plan,
+            super::super::levels::PiecesLevel {
+                of: super::super::whir_block::PartsOf::Leaf(leaf),
+                name: &name,
+                at: (LevelStop::DEFAULT, 1),
+                last: LastLevel::pinned(),
+                bound: bounds.leaves[leaf],
+            },
+            at,
+            true,
+            &mut super::super::verify_stamps::Lap::start(),
+        )
+        .map(|((build, tables, values), expanded)| {
+            let digest =
+                super::super::wlfm::digest_of_values(&build.artifacts, &tables, &expanded, &values)
+                    .expect("the leaf's digest");
+            (build, digest)
+        })
+    };
+    for (leaf, at) in points.iter().enumerate() {
+        let whole = build_leaf(&plan, leaf, true).expect("the whole leaf");
+        let expanded = expand_group_points(&whole.build.artifacts, at).expect("the leaf's points");
+        let want = derive_digest_words(&whole.build.artifacts, &expanded).expect("whole digest");
+        let (build, digest) = in_pieces(leaf, at).expect("the leaf in pieces");
+        assert_eq!(
+            format!("{:?}", whole.build.artifacts.without_columns()),
+            format!("{:?}", build.artifacts),
+            "leaf {leaf}: the shape"
+        );
+        assert_eq!(
+            whole.build.artifacts.program_id, build.artifacts.program_id,
+            "leaf {leaf}: the identity"
+        );
+        assert_eq!(digest, want, "leaf {leaf}: the columns digest");
+        let other = in_pieces(leaf, &points[1 - leaf]);
+        assert!(
+            other.as_ref().map_or(true, |(_, d)| *d != want),
+            "leaf {leaf}: the other leaf's points digest differently or are refused"
         );
     }
 }
@@ -590,9 +679,15 @@ fn the_range_reader_refuses_a_bad_map_before_any_derivation() {
     );
     let moved = with_map(&file, groups, moved_map(&f.map).as_bytes());
     assert!(
-        check_range_shipment(&f.elf, f.base.statement(), &f.map, &moved, PROFILE)
-            .unwrap_err()
-            .contains("disagrees with the coordinator's map")
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            &moved,
+            PROFILE
+        )
+        .unwrap_err()
+        .contains("disagrees with the coordinator's map")
     );
     assert_eq!(derived(), before, "nothing derived");
 }
@@ -658,7 +753,14 @@ fn junk_points_are_refused_before_any_derivation_and_a_junk_body_after() {
         let file = headers(f.map.as_bytes(), junk);
         let error = verify_file(&f.elf, f.base.statement(), &file).unwrap_err();
         assert_eq!(
-            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap_err(),
+            check_range_shipment(
+                f.elf.as_slice().into(),
+                f.base.statement(),
+                &f.map,
+                &file,
+                PROFILE
+            )
+            .unwrap_err(),
             error
         );
         assert_eq!(derived(), before, "a program was derived for: {error}");
@@ -1008,7 +1110,14 @@ fn a_file_is_refused_under_any_other_map() {
     let groups = f.base.groups.len();
     let file = join_file();
     verify_file(&f.elf, f.base.statement(), &file).unwrap();
-    check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap();
+    check_range_shipment(
+        f.elf.as_slice().into(),
+        f.base.statement(),
+        &f.map,
+        &file,
+        PROFILE,
+    )
+    .unwrap();
     assert!(
         levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
             .unwrap_err()
@@ -1024,9 +1133,15 @@ fn a_file_is_refused_under_any_other_map() {
     println!("MOVED MAP: refused: {error}");
     let before = DERIVATIONS.with(std::cell::Cell::get);
     assert!(
-        check_range_shipment(&f.elf, f.base.statement(), &f.map, &altered, PROFILE)
-            .unwrap_err()
-            .contains("disagrees with the coordinator's map")
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            &altered,
+            PROFILE
+        )
+        .unwrap_err()
+        .contains("disagrees with the coordinator's map")
     );
     assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
 }
@@ -1050,8 +1165,15 @@ fn the_coordinators_check_refuses_what_the_public_verifier_refuses() {
     let flipped = join_file_with_a_flipped_proof_byte();
     let refused = verify_file(&f.elf, f.base.statement(), &flipped)
         .expect_err("the public verifier refuses the flipped file");
-    let check =
-        |file: &[u8]| check_range_shipment(&f.elf, f.base.statement(), &f.map, file, PROFILE);
+    let check = |file: &[u8]| {
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            file,
+            PROFILE,
+        )
+    };
     check(&join_file()).expect("the honest file is checked");
     assert_eq!(
         check(&flipped).expect_err("no file the public verifier refuses is checked"),
@@ -1095,8 +1217,14 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     // Its shape is another, and so is the join's over it: refused at leaf
     // 0's points against the derived leaf's tables, at the final body's
     // shape, or by the final proof over the derived leaf's digest.
-    let err = check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
-        .expect_err("no publishable file");
+    let err = check_range_shipment(
+        f.elf.as_slice().into(),
+        f.base.statement(),
+        &f.map,
+        &file,
+        PROFILE,
+    )
+    .expect_err("no publishable file");
     println!("WEAKENED WORKER LEAF: refused: {err}");
 }
 
@@ -1191,6 +1319,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         "check_range_shipment",
         "prove_cluster_block_compression",
         "prove_cluster_block_compression_unchecked",
+        "prove_cluster_attempt",
         "prove_range_compression_reference",
         "prove_range_compression_reference_unchecked",
     ] {
@@ -1216,12 +1345,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ("check_shipment", "check_range_shipment("),
         ("check_range_shipment", "check_range_compression("),
         ("prove_cluster_block_compression", "check_before_return("),
+        (
+            "prove_cluster_block_compression_unchecked",
+            "prove_cluster_attempt(",
+        ),
         ("prove_range_compression_reference", "check_before_return("),
         ("check_before_return", "check_shipment("),
-        (
-            "check_range_compression",
-            "derive_digest_words(artifacts, &expanded)",
-        ),
+        ("check_range_compression", "levels::level_in_pieces("),
+        ("check_range_compression", "digest_of_values("),
         (
             "check_range_compression",
             "tight_public_words(&plan, &digests)",
@@ -1234,14 +1365,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     }
     let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
     let tight = body("check_range_compression");
-    assert!(at(tight, "build_leaf(&plan, leaf, true)") < at(tight, "join_level("));
+    assert!(at(tight, "levels::level_in_pieces(") < at(tight, "join_level("));
     // Data flow in the tight reader, whitespace aside: every derived digest
     // (each leaf's, then each digested level's) goes into `digests`, the
     // final proof's public words are built from them and decoded into it,
     // and the final proof's verdict and its claim are both acted on.
     let flat = tight.split_whitespace().collect::<Vec<_>>().join(" ");
     for anchor in [
-        "digests.extend(derive_digest_words(artifacts, &expanded)?);",
+        "digests.extend(digest_of_values( &build.artifacts, &tables, &expanded, &values, )?);",
         "digests.extend(derive_digest_words(&artifacts, &expanded)?);",
         "let (words, state) = tight_public_words(&plan, &digests);",
         "let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;",
@@ -1255,7 +1386,8 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "check_range_compression: `{anchor}`"
         );
     }
-    assert_eq!(flat.matches("derive_digest_words(").count(), 2);
+    assert_eq!(flat.matches("derive_digest_words(").count(), 1);
+    assert_eq!(flat.matches("digest_of_values(").count(), 1);
     assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
     assert_eq!(
         src.matches("verify_wlfm(").count(),
@@ -1266,6 +1398,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [
         "prove_cluster_block_compression_unchecked",
+        "prove_cluster_attempt",
         "prove_range_compression_reference_unchecked",
     ] {
         assert!(
@@ -1273,6 +1406,25 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "{function} returns an unchecked file"
         );
     }
+}
+
+#[test]
+fn resident_retries_only_a_disconnected_transport_and_only_once() {
+    let mut calls = 0;
+    let refused = retry_disconnected(true, || {
+        calls += 1;
+        Err::<(), _>(crate::Error::Prover("input digest disagrees".into()))
+    });
+    assert!(refused.is_err());
+    assert_eq!(calls, 1);
+
+    let mut calls = 0;
+    let disconnected = retry_disconnected(true, || {
+        calls += 1;
+        Err::<(), _>(crate::Error::ClusterTransport("peer closed".into()))
+    });
+    assert!(disconnected.is_err());
+    assert_eq!(calls, 2);
 }
 
 /// Every word a verifying process might carry: each `LAMBDA_VM_CLUSTER*`
@@ -1383,7 +1535,6 @@ fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
     std::fs::write(dir.join("file"), join_file()).unwrap();
     let words = verifying_process_words();
     for word in [
-        "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND",
         "LAMBDA_VM_INROW_SIDES_PINNED",
         "LAMBDA_VM_DETERMINISTIC_GRIND",
     ] {
@@ -1683,8 +1834,14 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
             error.contains("the range wrap does not verify"),
             "{fault:?}: {error}"
         );
-        let shipped = check_range_shipment(&f.elf, base.statement(), &f.map, &file, PROFILE)
-            .expect_err("no publishable file");
+        let shipped = check_range_shipment(
+            f.elf.as_slice().into(),
+            base.statement(),
+            &f.map,
+            &file,
+            PROFILE,
+        )
+        .expect_err("no publishable file");
         assert_eq!(shipped, error, "{fault:?}");
     }
 }
@@ -1933,6 +2090,48 @@ fn bn254_calls_in_two_ranges_verify() {
         base.statement().call_tables,
         &[[CallTable::Bn254Steps.id(), 2], [CallTable::Bn254.id(), 2]][..],
         "a step table and a call table a range"
+    );
+    assert_eq!(
+        base_verdicts(&elf, &base, &format, &[VerifierChecks::ALL]),
+        [Ok(())]
+    );
+}
+
+/// ★ JUMPDEST calls in two ranges: test_jumpdest in windows of 4 cycles cut
+/// after 4 windows (its first two calls in the first range, the other two
+/// in the second) states a JUMPDEST table and a step table a range (each
+/// range's lanes look up its own step table), and its base verifies: the
+/// calls', the chains', the lookups' and the words' buses balance over the
+/// whole block, across the cut.
+#[test]
+fn jumpdest_calls_in_two_ranges_verify() {
+    use crate::call_tables::CallTable;
+    let elf = crate::test_utils::asm_elf_bytes("test_jumpdest");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &options(),
+        &[4],
+        Clock::default(),
+    );
+    LABEL_FAULT.with(|f| f.set(labels));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    assert_eq!(
+        map.expect("two ranges, two leaves").partition.num_leaves(),
+        2
+    );
+    assert_eq!(
+        base.statement().call_tables,
+        &[
+            [CallTable::Jumpdest.id(), 2],
+            [CallTable::JumpdestStep.id(), 2]
+        ][..],
+        "a JUMPDEST table and a step table a range"
     );
     assert_eq!(
         base_verdicts(&elf, &base, &format, &[VerifierChecks::ALL]),
@@ -2488,8 +2687,10 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
 }
 
 fn a_join_with_either_format_pin_changed_is_refused() {
+    use crate::block_whir::{B3Rounds, block_format_tag};
+
     let f = fixture();
-    let new = crate::block_whir::BlockFormat::DEFAULT;
+    let default = BlockFormat::DEFAULT;
     let proof = join_proof();
     let verdict = |format: &BlockFormat| {
         derive_join(&f.elf, format, f.base.statement(), &f.map, PROFILE, true).and_then(
@@ -2498,12 +2699,26 @@ fn a_join_with_either_format_pin_changed_is_refused() {
             },
         )
     };
-    verdict(&new).expect("the join verifies under the range format");
-    {
-        let format = BlockFormat {
-            b3_rounds: crate::block_whir::B3Rounds::WHIR3,
-            ..new
-        };
+    verdict(&default).expect("the join verifies under the range format");
+    let default_tag = block_format_tag(&default);
+    for format in [
+        BlockFormat {
+            b3_rounds: B3Rounds::Whir {
+                shrink: 2,
+                caps_by_q: true,
+            },
+            ..default
+        },
+        BlockFormat {
+            group_polys: 3,
+            ..default
+        },
+    ] {
+        assert_ne!(
+            block_format_tag(&format),
+            default_tag,
+            "mutation kept the default format tag"
+        );
         assert!(verdict(&format).is_err(), "accepted under {format:?}");
     }
 }
@@ -2796,7 +3011,13 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
     // The coordinator's join over the leaves, then its check of the file.
     let ship = |leaves: Vec<ProvedLeaf>| {
         range_file_of(&f.plan, &f.map, leaves, PROFILE).and_then(|file| {
-            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
+            check_range_shipment(
+                f.elf.as_slice().into(),
+                f.base.statement(),
+                &f.map,
+                &file,
+                PROFILE,
+            )
         })
     };
     ship(vec![a.clone(), (honest, b.1.clone())]).unwrap();
@@ -3542,11 +3763,7 @@ mod tcp {
     #[test]
     #[ignore = "two prover processes and the one-process fallback"]
     fn a_sha256_count_one_over_with_its_call_tables_fails_at_the_join() {
-        sha256_count_refused(
-            9,
-            "sha256-count-unstated",
-            "the program does not execute: DivByZero",
-        );
+        sha256_count_refused(9, "sha256-count-unstated", "DivByZero");
     }
 
     /// ★ Three machines, SHA-256 calls in both workers' ranges and none in
@@ -3584,55 +3801,24 @@ mod tcp {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// The rough weights, fitted for the stack this test process runs on
-    /// (`translated`: the opposite, to be refused).
-    fn staged_weights(other_stack: bool) -> crate::block_whir::cluster::cut::Staged {
-        use crate::block_whir::cluster::cut::{Stack, Staged};
-        let mut weights = Staged::fitted();
-        weights.id = "test-weights".into();
-        weights.stack = Stack::current();
-        if other_stack {
-            weights.stack.coordinator_translated = !weights.stack.coordinator_translated;
-        }
-        weights
-    }
-
-    /// ★ `windows staged`: both processes place the two-stage model's cut
-    /// from the same weights file, and the file is the one-process
-    /// reference's at that cut, byte for byte; with weights fitted on
-    /// another stack both take the even cut instead.
+    /// Both machines place the staged cut from the same weights file.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
-    fn staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack() {
-        use crate::block_whir::cluster::cut::{CutRule, Stack, even_fallbacks, rule_cuts};
-        assert_eq!(
-            std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").as_deref(),
-            Ok("1")
-        );
+    fn staged_cut_tcp_matches_one_process_reference() {
+        use crate::block_whir::cluster::cut::{CutRule, Staged, Stop, rule_cuts};
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
         let window = 1 << options().window_log2.unwrap();
-        for other_stack in [false, true] {
-            let weights = staged_weights(other_stack);
-            let rule = CutRule::Staged(std::sync::Arc::new(weights.clone()));
-            let before = even_fallbacks();
-            let cuts = rule_cuts(&program, &[], window, 1, &rule, Stack::current()).unwrap();
-            assert_eq!(even_fallbacks(), before + usize::from(other_stack));
-            eprintln!("STAGED CUT other_stack={other_stack}: {cuts:?}");
-            STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(weights));
-            let actual = proof(STAGED, None);
-            STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
-            let actual = actual.unwrap();
-            if other_stack {
-                assert!(
-                    even_fallbacks() > before + 1,
-                    "the coordinator fell back too"
-                );
-            }
-            let expected =
-                prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
-            assert_eq!(actual.file, expected.file);
-        }
+        let mut weights = Staged::fitted();
+        weights.id = "test-weights".into();
+        let rule = CutRule::Staged(std::sync::Arc::new(weights.clone()));
+        let cuts = rule_cuts(&program, &[], window, 1, &rule, &Stop::UNBOUNDED).unwrap();
+        STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(weights));
+        let actual = proof(STAGED, None);
+        STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
+        let expected =
+            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
+        assert_eq!(actual.unwrap().file, expected.file);
     }
 
     /// The cut the count pass places on the test program, one worker.
@@ -3646,7 +3832,7 @@ mod tcp {
             window,
             1,
             &crate::block_whir::cluster::cut::CutRule::Sum,
-            crate::block_whir::cluster::cut::Stack::default(),
+            &crate::block_whir::cluster::cut::Stop::UNBOUNDED,
         )
         .unwrap()
     }
@@ -3714,7 +3900,7 @@ mod tcp {
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
     fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
-        use crate::block_whir::cluster::cut::{CutRule, Stack, rule_cuts};
+        use crate::block_whir::cluster::cut::{CutRule, Stop, rule_cuts};
         for word in [
             "LAMBDA_VM_DETERMINISTIC_GRIND",
             "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -3730,16 +3916,20 @@ mod tcp {
             for staged in [false, true] {
                 let case = format!("{workers} workers, staged {staged}");
                 let rule = if staged {
-                    CutRule::Staged(std::sync::Arc::new(staged_weights(false)))
+                    CutRule::Staged(std::sync::Arc::new(
+                        crate::block_whir::cluster::cut::Staged::fitted(),
+                    ))
                 } else {
                     CutRule::Sum
                 };
                 let cuts =
-                    rule_cuts(&program, &[], 1 << 8, workers, &rule, Stack::current()).unwrap();
+                    rule_cuts(&program, &[], 1 << 8, workers, &rule, &Stop::UNBOUNDED).unwrap();
                 assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
                 let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
                 if staged {
-                    STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(staged_weights(false)));
+                    STAGED_WEIGHTS.with(|w| {
+                        *w.borrow_mut() = Some(crate::block_whir::cluster::cut::Staged::fitted())
+                    });
                 }
                 let actual = proof_of("test_commit_split", &wide, &words, None, false);
                 STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
@@ -3756,20 +3946,10 @@ mod tcp {
         }
     }
 
-    /// ★ `LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1` with Assign at the last
-    /// range's description (`LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1`), both
-    /// set by the caller, and the worker's final commits held back
-    /// (`slow-final-commits`): the worker reads Assign before its final
-    /// commits end, and the file is the reference's.
+    /// The worker reads Assign while its final commits are still running.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn chain_at_assign_reads_assign_beside_the_final_commits() {
-        for word in [
-            "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN",
-            "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
-        ] {
-            assert!(knob(word), "run with {word}=1");
-        }
         let actual = proof(&[2], Some("slow-final-commits")).unwrap();
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected =
@@ -3789,59 +3969,6 @@ mod tcp {
             at("assign-received") < at("final-commits-done"),
             "Assign read after the final commits: {log}"
         );
-    }
-
-    /// ★ `LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1` (set by the caller, for both
-    /// processes): the worker's leaf plan takes the prepared roots from Bind
-    /// instead of committing the stacks itself, and the file is the
-    /// reference's. Then the coordinator seals a prepared root one bit off its
-    /// stack's: the worker no longer recomputes the root, and no accepted
-    /// cluster file comes out of that attempt.
-    #[test]
-    #[ignore = "two prover processes and the serial range reference"]
-    fn roots_from_bind_tcp_matches_one_process_reference_and_refuses_a_wrong_root() {
-        use crate::block_whir::cluster_tcp::{WRONG_PREPARED_ROOT, local_fallbacks};
-        use std::sync::atomic::Ordering;
-        assert!(
-            knob("LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND"),
-            "run with the word on"
-        );
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
-        let actual = proof(&[2], None).unwrap();
-        assert_eq!(actual.file, expected.file);
-        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
-        assert!(log.contains(" leaf-plan-roots-from-bind "), "{log}");
-
-        let fallbacks = local_fallbacks();
-        let errors = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
-        WRONG_PREPARED_ROOT.store(true, Ordering::Relaxed);
-        // A fault name the worker does not know: a worker that refuses may
-        // exit with its error.
-        let result = std::panic::catch_unwind(|| proof_with(&[2], Some("coordinator-root"), true));
-        WRONG_PREPARED_ROOT.store(false, Ordering::Relaxed);
-        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        let errors = FALLBACK_ERRORS.with(|all| all.borrow()[errors..].to_vec());
-        eprintln!(
-            "WRONG ROOT: result {:?} · fallbacks {errors:?}",
-            result.as_ref().err()
-        );
-        // The coordinator's own leaf proves its prepared group's openings
-        // against the root it sealed: its execution fails (the leaf
-        // program's assert, a division by zero), the attempt falls back, and
-        // the accepted file is the local reference's.
-        let file = result.expect("the local fallback is accepted");
-        assert_eq!(
-            local_fallbacks(),
-            fallbacks + 1,
-            "accepted without a fallback"
-        );
-        assert!(
-            errors.len() == 1 && errors[0].contains("DivByZero"),
-            "{errors:?}"
-        );
-        assert_eq!(file.file, expected.file);
     }
 
     /// `windows auto`, the worker's count pass held back (`slow-pass`): the
@@ -3894,126 +4021,6 @@ mod tcp {
         assert_eq!(actual.file, expected.file);
     }
 
-    /// [`ALONE`](crate::block_whir::cluster_tcp::ALONE) on at threshold
-    /// `below` for `run` on this thread; each decision it made.
-    fn with_alone<T>(
-        below: usize,
-        run: impl FnOnce() -> T,
-    ) -> (T, Vec<crate::block_whir::cluster::cut::Decided>) {
-        use crate::block_whir::cluster_tcp::{ALONE_DECIDED, ALONE_TEST};
-        ALONE_DECIDED.with(|all| all.borrow_mut().clear());
-        ALONE_TEST.with(|test| test.set(Some(below)));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
-        ALONE_TEST.with(|test| test.set(None));
-        let decided = ALONE_DECIDED.with(|all| std::mem::take(&mut *all.borrow_mut()));
-        match result {
-            Ok(result) => (result, decided),
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
-    }
-
-    /// The worker's stage marks named `stage` in its log of the last run.
-    fn worker_marks(stage: &str) -> usize {
-        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
-        log.lines()
-            .filter(|line| {
-                let words: Vec<_> = line.split_whitespace().collect();
-                words.starts_with(&["CLUSTER", "STAGE"]) && words.get(4) == Some(&stage)
-            })
-            .count()
-    }
-
-    /// ★ `LAMBDA_VM_CLUSTER_ALONE`, `windows auto`, a block under the
-    /// threshold: the coordinator proves it alone, as one range, and the file
-    /// is the one-process reference's with no cut; the worker gets StandDown
-    /// in place of Start, stands down once and exits 0. Not a fallback.
-    #[test]
-    #[ignore = "two prover processes and the one-process reference"]
-    fn alone_proves_a_small_block_alone_and_the_worker_stands_down() {
-        use crate::block_whir::cluster::cut::Decided;
-        use crate::block_whir::cluster_tcp::{alone_runs, local_fallbacks};
-        let (fallbacks, alone) = (local_fallbacks(), alone_runs());
-        let (actual, decided) = with_alone(29, || proof(AUTO, None).unwrap());
-        assert!(
-            matches!(decided[..], [Decided::Alone { windows }] if (2..=29).contains(&windows)),
-            "{decided:?}"
-        );
-        assert_eq!((local_fallbacks(), alone_runs()), (fallbacks, alone + 1));
-        assert_eq!(worker_marks("stood-down"), 1);
-        assert_eq!(worker_marks("execute-start"), 0);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &[], PROFILE).unwrap();
-        assert_eq!(actual.file, expected.file);
-    }
-
-    /// `LAMBDA_VM_CLUSTER_ALONE`, a block over the threshold: two machines
-    /// at the rule's cut, as without the word, decided as soon as the pass has
-    /// seen more windows than the threshold.
-    #[test]
-    #[ignore = "two prover processes and the serial range reference"]
-    fn alone_splits_a_block_over_its_threshold_at_the_rules_cut() {
-        use crate::block_whir::cluster::cut::Decided;
-        use crate::block_whir::cluster_tcp::alone_runs;
-        let alone = alone_runs();
-        let cuts = rule_cut();
-        let (actual, decided) = with_alone(1, || proof(AUTO, None).unwrap());
-        assert!(
-            matches!(decided[..], [Decided::Split { windows: 2 }]),
-            "{decided:?}"
-        );
-        assert_eq!(alone_runs(), alone);
-        assert_eq!(worker_marks("stood-down"), 0);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
-        assert_eq!(actual.file, expected.file);
-    }
-
-    /// `LAMBDA_VM_CLUSTER_ALONE` and a fixed cut list: never a decision,
-    /// never alone, whatever the threshold.
-    #[test]
-    #[ignore = "two prover processes and the serial range reference"]
-    fn alone_never_stands_down_a_fixed_cut_list() {
-        use crate::block_whir::cluster_tcp::alone_runs;
-        let alone = alone_runs();
-        let (actual, decided) = with_alone(1000, || proof(&[2], None).unwrap());
-        assert!(decided.is_empty(), "{decided:?}");
-        assert_eq!(alone_runs(), alone);
-        assert_eq!(worker_marks("stood-down"), 0);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
-        assert_eq!(actual.file, expected.file);
-    }
-
-    /// `LAMBDA_VM_CLUSTER_ALONE` where the count pass refuses
-    /// (`LV_CUT_PASS_REFUSES=1`): "split" at once, at the even cut, even under
-    /// a threshold the block is below.
-    #[test]
-    #[ignore = "two prover processes and the serial range reference"]
-    fn alone_with_a_refused_pass_splits_at_once() {
-        use crate::block_whir::cluster::cut::Decided;
-        use crate::block_whir::cluster_tcp::alone_runs;
-        assert!(
-            knob("LV_CUT_PASS_REFUSES"),
-            "run with LV_CUT_PASS_REFUSES=1"
-        );
-        let alone = alone_runs();
-        let cuts = rule_cut();
-        let (actual, decided) = with_alone(1000, || proof(AUTO, None).unwrap());
-        assert!(
-            matches!(decided[..], [Decided::Split { .. }]),
-            "{decided:?}"
-        );
-        assert_eq!(alone_runs(), alone);
-        assert_eq!(worker_marks("stood-down"), 0);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &cuts, PROFILE).unwrap();
-        assert_eq!(actual.file, expected.file);
-    }
-
     /// `windows auto`, a worker whose range ends one window short of the
     /// cut: the coordinator's assembly refuses its receipt, and the fallback
     /// proves the reference at the rule's cut.
@@ -4038,8 +4045,7 @@ mod tcp {
         assert_eq!(file.file, expected.file);
     }
 
-    /// ★ `LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1` (set by the caller, for both
-    /// processes): the worker sends its counts from its build at its finish,
+    /// The worker sends its counts from its build at its finish,
     /// once, and not again after its range; the file is the reference's. A
     /// count that moves after they went out (`late-count`) fails the worker's
     /// attempt by name, and the coordinator falls back to its local proof,
@@ -4048,11 +4054,6 @@ mod tcp {
     #[ignore = "two prover processes and the serial range reference"]
     fn counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count() {
         use crate::block_whir::cluster_tcp::local_fallbacks;
-        assert_eq!(
-            std::env::var("LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH").as_deref(),
-            Ok("1"),
-            "run with the word on"
-        );
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected =
             prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
@@ -4080,55 +4081,6 @@ mod tcp {
             "{log}"
         );
         assert_eq!(file.file, expected.file);
-    }
-
-    /// ★ A worker whose leaf chain waits for Bind's roots (the chain at
-    /// Assign, the roots from Bind) and whose counts move after they went
-    /// out at its finish, with Assign in before its final commits end: the
-    /// worker fails at once with its own error, sent to the coordinator,
-    /// and the attempt falls back; it does not wait out its commit deadline
-    /// for roots no Bind will bring.
-    #[test]
-    #[ignore = "two prover processes and the one-process fallback"]
-    fn a_late_count_beside_a_chain_waiting_for_binds_roots_fails_at_once() {
-        use crate::block_whir::cluster_tcp::local_fallbacks;
-        for word in [
-            "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH",
-            "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN",
-            "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND",
-            "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
-        ] {
-            assert_eq!(std::env::var(word).as_deref(), Ok("1"), "run with {word}=1");
-        }
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected =
-            prove_range_compression_reference(&elf, &[], &options(), &[2], PROFILE).unwrap();
-        let fallbacks = local_fallbacks();
-        let before = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
-        let start = std::time::Instant::now();
-        let file = proof_with(&[2], Some("late-count-slow-final-commits"), true).unwrap();
-        let seconds = start.elapsed().as_secs_f64();
-        assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
-        // The worker's own error reached the coordinator, which fell back on
-        // it (not on a connection the worker's watchdog closed).
-        FALLBACK_ERRORS.with(|errors| {
-            let errors = errors.borrow();
-            assert_eq!(errors.len(), before + 1, "{errors:?}");
-            assert!(
-                errors[before].contains("peer refused attempt")
-                    && errors[before]
-                        .contains("range counts changed after they were sent at the finish"),
-                "{errors:?}"
-            );
-        });
-        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
-        assert!(
-            log.contains("range counts changed after they were sent at the finish"),
-            "{log}"
-        );
-        assert!(!log.contains("still blocked"), "{log}");
-        assert_eq!(file.file, expected.file);
-        println!("LATE COUNT BESIDE THE CHAIN: attempt and fallback in {seconds:.1}s");
     }
 
     /// ★ A sealed plan whose derived prepared roots disagree with its groups'
@@ -4213,34 +4165,6 @@ mod tcp {
             math_cuda::pinned::set_pool_gib_for_tests(SIX_PROCESS_POOL_GIB) <= SIX_PROCESS_POOL_GIB
         );
         identity(TWO_EMPTY_MIDDLE_CUTS, 4);
-    }
-
-    /// ★ Assign carries the plan and the statement only (no commitment root,
-    /// no challenge, no count): its encoded bytes are the same whether it
-    /// leaves once every range is described, before any worker's counts are
-    /// joined (the coordinator's tail words on), or once every reader is done
-    /// (off). Four leaves; both files the reference's.
-    #[test]
-    #[ignore = "four prover processes and the serial range reference"]
-    fn assign_is_the_same_before_and_after_the_workers_counts() {
-        use crate::block_whir::cluster_tcp::{ASSIGN_DIGESTS, TAIL_ALL};
-        let mut runs = Vec::new();
-        for all in [false, true] {
-            ASSIGN_DIGESTS.with(|digests| digests.borrow_mut().clear());
-            TAIL_ALL.with(|tail| tail.set(Some(all)));
-            let result = std::panic::catch_unwind(|| identity_with(&[2, 4, 6], 4, None));
-            TAIL_ALL.with(|tail| tail.set(None));
-            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let digests = ASSIGN_DIGESTS.with(|digests| digests.borrow().clone());
-            assert_eq!(digests.len(), 1, "one Assign an attempt: {digests:?}");
-            assert_eq!(
-                digests[0].1, all,
-                "Assign leaves before the counts are joined only with the words on"
-            );
-            println!("ASSIGN DIGEST words={all} {}", digest(&digests[0].0));
-            runs.push(digests[0].0);
-        }
-        assert_eq!(runs[0], runs[1], "the same Assign bytes");
     }
 
     /// ★ A worker commits every group and sends every receipt, and its end
@@ -4419,10 +4343,7 @@ mod tcp {
         std::env::var(name).as_deref() == Ok("1")
     }
 
-    /// The early-frame cases run in the tier's pass with the opt-in knobs set.
-    fn assert_early_join() {
-        use crate::block_whir::cluster_tcp::EARLY_JOIN_ENV;
-        assert!(knob(EARLY_JOIN_ENV), "run with {EARLY_JOIN_ENV}=1");
+    fn assert_deterministic_cluster() {
         for var in [
             "LAMBDA_VM_DETERMINISTIC_GRIND",
             "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -4482,14 +4403,6 @@ mod tcp {
         }
     }
 
-    #[test]
-    #[ignore = "GPU tier (default knobs): early artifacts nobody asked for"]
-    fn early_artifacts_are_refused_when_early_join_is_off() {
-        use crate::block_whir::cluster_tcp::EARLY_JOIN_ENV;
-        assert!(!knob(EARLY_JOIN_ENV), "run with {EARLY_JOIN_ENV} unset");
-        falls_back(Some("early-unasked"), "unexpected early leaf artifacts");
-    }
-
     /// Worker 0 states one table above the shape cap, then more tables than
     /// the cap (both self-consistent): each attempt is refused for the cap,
     /// no join is built from the worker's shapes, and the fallback ships the
@@ -4511,31 +4424,23 @@ mod tcp {
     }
 
     #[test]
-    #[ignore = "GPU tier (default knobs): a worker leaf above the shape cap"]
-    fn a_worker_leaf_above_the_shape_cap_never_reaches_the_join() {
-        use crate::block_whir::cluster_tcp::EARLY_JOIN_ENV;
-        assert!(!knob(EARLY_JOIN_ENV), "run with {EARLY_JOIN_ENV} unset");
-        refused_above_the_shape_cap();
-    }
-
-    #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts above the shape cap"]
+    #[ignore = "GPU tier: early artifacts above the shape cap"]
     fn early_artifacts_above_the_shape_cap_never_reach_the_join() {
-        assert_early_join();
+        assert_deterministic_cluster();
         refused_above_the_shape_cap();
     }
 
     #[test]
     #[ignore = "GPU tier: admission refusal before early artifacts"]
     fn an_invalid_leaf_program_sends_no_artifacts() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(Some("invalid-leaf-program"), "not admissible");
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts sent twice"]
+    #[ignore = "GPU tier: early artifacts sent twice"]
     fn early_join_refuses_duplicate_artifacts() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(
             Some("early-duplicate"),
             "unexpected, duplicate or stale worker leaf",
@@ -4543,9 +4448,9 @@ mod tcp {
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): the leaf proof before its artifacts"]
+    #[ignore = "GPU tier: the leaf proof before its artifacts"]
     fn early_join_refuses_a_proof_before_its_artifacts() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(
             Some("early-proof-first"),
             "leaf proof arrived before its artifacts",
@@ -4553,9 +4458,9 @@ mod tcp {
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts bound to another plan"]
+    #[ignore = "GPU tier: early artifacts bound to another plan"]
     fn early_join_refuses_artifacts_for_another_plan() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(
             Some("early-other-plan"),
             "unexpected, duplicate or stale worker leaf",
@@ -4566,13 +4471,9 @@ mod tcp {
     /// it: the join refuses it (its execution, or the piece's check against
     /// the leaf's proof), and the attempt falls back.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): a leaf piece that is not its proof's"]
+    #[ignore = "GPU tier: a leaf piece that is not its proof's"]
     fn a_leaf_piece_that_disagrees_with_its_proof_falls_back() {
-        assert_early_join();
-        assert!(
-            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
-            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
-        );
+        assert_deterministic_cluster();
         falls_back(Some("leaf-piece-altered"), "");
     }
 
@@ -4581,51 +4482,23 @@ mod tcp {
     /// checked against them before its points are read, and the attempt
     /// falls back on that check.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): a leaf proof that is not its pieces'"]
+    #[ignore = "GPU tier: a leaf proof that is not its pieces'"]
     fn a_leaf_proof_that_disagrees_with_its_pieces_falls_back() {
-        assert_early_join();
-        assert!(
-            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
-            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
-        );
+        assert_deterministic_cluster();
         falls_back(Some("leaf-proof-altered"), "disagrees with its proof");
     }
 
     /// Holds the join's lander to reading each leaf's proof after the fill
     /// when every piece of that leaf landed on its own, for one test.
-    struct DeferProofs;
-
-    impl DeferProofs {
-        fn set() -> Self {
-            use crate::lfm::cluster_levels::DEFER_JOIN_PROOFS;
-            DEFER_JOIN_PROOFS.store(true, std::sync::atomic::Ordering::SeqCst);
-            Self
-        }
-    }
-
-    impl Drop for DeferProofs {
-        fn drop(&mut self) {
-            use crate::lfm::cluster_levels::DEFER_JOIN_PROOFS;
-            DEFER_JOIN_PROOFS.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
     /// A worker's leaf proof read after the join's execution is filled (the
     /// lander defers it, as if it landed after the leaf's last piece), with
     /// `fault`: the attempt fails on the leaf check's own error, the join's
     /// finished proof is dropped, no range file is checked or returned (only
-    /// the checked local proof's, the reference's). With the leaf checks
-    /// beside the join's prove (`LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN`)
-    /// or after it, alike.
+    /// the checked local proof's, the reference's).
     fn a_late_bad_leaf_falls_back(fault: &str) {
         use crate::lfm::cluster_levels::{DEFERRED_JOIN_PROOFS, DROPPED_JOIN_PROOFS};
         use std::sync::atomic::Ordering::SeqCst;
-        assert_early_join();
-        assert!(
-            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
-            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
-        );
-        let _defer = DeferProofs::set();
+        assert_deterministic_cluster();
         let deferred = DEFERRED_JOIN_PROOFS.load(SeqCst);
         let dropped = DROPPED_JOIN_PROOFS.load(SeqCst);
         falls_back(Some(fault), "disagrees with its proof");
@@ -4644,11 +4517,10 @@ mod tcp {
     /// moved; and its control, the honest proof read late: the file is the
     /// reference's, byte for byte.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): a leaf proof read after the join's fill"]
+    #[ignore = "GPU tier: a leaf proof read after the join's fill"]
     fn a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point() {
         use crate::lfm::cluster_levels::DEFERRED_JOIN_PROOFS;
         a_late_bad_leaf_falls_back("leaf-proof-altered");
-        let _defer = DeferProofs::set();
         let deferred = DEFERRED_JOIN_PROOFS.load(std::sync::atomic::Ordering::SeqCst);
         identity_with(&[2], 2, None);
         assert!(
@@ -4661,19 +4533,13 @@ mod tcp {
     /// read late (as [`a_late_bad_leaf_falls_back`]): the join's own
     /// execution of the piece refuses it during the fill, before any prove,
     /// so no join proof exists to drop and the check after the fill is never
-    /// reached; with the leaf checks beside the join's prove or after it,
-    /// alike. The checked local proof replaces the attempt.
+    /// reached. The checked local proof replaces the attempt.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): a leaf piece refused by the join's fill"]
+    #[ignore = "GPU tier: a leaf piece refused by the join's fill"]
     fn a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill() {
         use crate::lfm::cluster_levels::DROPPED_JOIN_PROOFS;
         use std::sync::atomic::Ordering::SeqCst;
-        assert_early_join();
-        assert!(
-            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
-            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
-        );
-        let _defer = DeferProofs::set();
+        assert_deterministic_cluster();
         let dropped = DROPPED_JOIN_PROOFS.load(SeqCst);
         falls_back(Some("leaf-piece-altered"), "piece 1: ");
         assert_eq!(
@@ -4684,16 +4550,16 @@ mod tcp {
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts and no proof"]
+    #[ignore = "GPU tier: early artifacts and no proof"]
     fn a_worker_that_sends_artifacts_and_no_proof_falls_back_to_a_checked_reference() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(Some("early-artifacts-only"), "missing worker 0 leaf");
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts, then the worker exits"]
+    #[ignore = "GPU tier: early artifacts, then the worker exits"]
     fn a_worker_that_exits_after_its_artifacts_falls_back_to_a_checked_reference() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(Some("early-artifacts-exit"), "worker 0 leaf");
     }
 
@@ -4701,26 +4567,26 @@ mod tcp {
     /// roots, the id they hash to), then the honest proof: the join of those
     /// artifacts does not run over that proof, and the attempt falls back.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): early artifacts of another program"]
+    #[ignore = "GPU tier: early artifacts of another program"]
     fn early_artifacts_of_another_program_never_ship() {
-        assert_early_join();
+        assert_deterministic_cluster();
         falls_back(Some("early-other-program"), "");
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): the early join build panics"]
+    #[ignore = "GPU tier: the early join build panics"]
     fn a_panicking_early_join_build_falls_back_to_a_checked_reference() {
         use crate::block_whir::cluster_tcp::JOIN_BUILD_PANICS;
-        assert_early_join();
+        assert_deterministic_cluster();
         let _fault = JoinBuildFault::set(JOIN_BUILD_PANICS);
         falls_back(None, "join build thread panicked");
     }
 
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): the early join build fails"]
+    #[ignore = "GPU tier: the early join build fails"]
     fn a_failing_early_join_build_falls_back_to_a_checked_reference() {
         use crate::block_whir::cluster_tcp::JOIN_BUILD_FAILS;
-        assert_early_join();
+        assert_deterministic_cluster();
         let _fault = JoinBuildFault::set(JOIN_BUILD_FAILS);
         falls_back(None, "the early join build fails");
     }
@@ -4733,11 +4599,41 @@ mod tcp {
     /// Mutation: drop both the catch in the join thread and the hand join on
     /// the error path, and this test's process panics.
     #[test]
-    #[ignore = "GPU tier (opt-in knobs): a join build panic beside a dead worker"]
+    #[ignore = "GPU tier: a join build panic beside a dead worker"]
     fn a_panicking_join_build_beside_a_dead_worker_is_an_error_not_a_crash() {
         use crate::block_whir::cluster_tcp::JOIN_BUILD_PANICS;
-        assert_early_join();
+        assert_deterministic_cluster();
         let _fault = JoinBuildFault::set(JOIN_BUILD_PANICS);
         falls_back(Some("early-artifacts-exit"), "worker 0 leaf");
     }
+}
+
+/// The wrap's claims run on one four-thread pool for the process, the same
+/// pool across calls and after a call that panics.
+#[cfg(feature = "parallel")]
+#[test]
+fn the_claims_lane_is_one_pool_for_the_process() {
+    let lane = || {
+        super::beside_the_prove(|| {
+            let threads: std::collections::HashSet<_> =
+                rayon::broadcast(|_| std::thread::current().id())
+                    .into_iter()
+                    .collect();
+            Ok((
+                rayon::current_num_threads(),
+                std::thread::current().name().map(str::to_owned),
+                threads,
+            ))
+        })
+        .expect("the lane runs the work")
+    };
+    let first = lane();
+    assert_eq!(first.0, super::CLAIMS_LANE_THREADS);
+    assert_eq!(first.1.as_deref(), Some("range-claims-lane"));
+    assert_eq!(first.2.len(), super::CLAIMS_LANE_THREADS);
+    let panicked = std::panic::catch_unwind(|| {
+        super::beside_the_prove(|| -> Result<(), String> { panic!("the claims panic") })
+    });
+    assert!(panicked.is_err());
+    assert_eq!(lane(), first, "the same threads");
 }

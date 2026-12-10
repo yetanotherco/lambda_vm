@@ -987,55 +987,112 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
     }
 }
 
+// The bus kernels' block: 32 rows (groups) × `blockDim.x / 32` chunks of the
+// terms. Thread `(r, c) = (threadIdx.x % 32, threadIdx.x / 32)` sums the terms
+// `k ≡ c (mod chunks)` of row `base + r`, so a warp reads 32 consecutive rows of
+// one column and a row's terms are spread over `chunks` warps instead of one
+// thread walking them all (a KECCAK_RND table's local bus has well over a
+// thousand). The block adds a row's chunks in shared memory. Field addition is
+// exact, so the sums are the one-thread-a-row sums.
+#define BUS_ROWS 32u
+
+// Warp 0's lanes' sums `u[0..4]` added into the block's four partials at
+// `d_partials[(bc·gridDim.x + block)·3]`. `shared` holds `32·12` u64.
+__device__ __forceinline__ void bus_block_partials(const Fe3 u[4], uint64_t *shared,
+                                                   uint64_t *__restrict__ d_partials) {
+    const uint32_t r = threadIdx.x % BUS_ROWS;
+    if (threadIdx.x < BUS_ROWS) {
+        for (uint32_t bc = 0; bc < 4; bc++) {
+            shared[r * 12 + bc * 3 + 0] = u[bc].a;
+            shared[r * 12 + bc * 3 + 1] = u[bc].b;
+            shared[r * 12 + bc * 3 + 2] = u[bc].c;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (uint32_t bc = 0; bc < 4; bc++) {
+            Fe3 sum = ext3::zero();
+            for (uint32_t row = 0; row < BUS_ROWS; row++) {
+                sum = ext3::add(sum, load_ext(shared + row * 12 + bc * 3));
+            }
+            uint64_t at = ((uint64_t)bc * gridDim.x + blockIdx.x) * 3;
+            d_partials[at + 0] = sum.a;
+            d_partials[at + 1] = sum.b;
+            d_partials[at + 2] = sum.c;
+        }
+    }
+}
+
 // `U(b, c) = Σ_x eq_rho[x]·L(b, c, x)` for `(b, c) ∈ {0,1}²`, `L = a₀ + Σ a_k·f_k`
-// from each term's four base rows. One thread per group; the block's four sums
-// go to `d_partials[(bc·gridDim.x + block)·3]`, `bc = 2b + c`.
+// from each term's four base rows, over the bus block (`BUS_ROWS`). With
+// `d_l0`, each row's `L0 = a₀ + Σ a_k·f_k` is kept at `(x + bc·q)·3` too. The
+// block's four sums go to `d_partials[(bc·gridDim.x + block)·3]`, `bc = 2b + c`.
+// `shared` holds `blockDim.x·12` u64.
+__device__ __forceinline__ void bus_u_rows(
+    const uint64_t *const *__restrict__ d_factors, uint64_t q,
+    const uint32_t *__restrict__ d_term_slots, const uint64_t *__restrict__ d_term_coeffs,
+    uint64_t num_terms, const uint64_t *__restrict__ d_constant,
+    const uint64_t *__restrict__ d_eq_rho, uint64_t *__restrict__ d_partials, uint64_t stride,
+    uint64_t *__restrict__ d_l0) {
+    extern __shared__ uint64_t shared[];
+    const uint32_t r = threadIdx.x % BUS_ROWS;
+    const uint32_t c = threadIdx.x / BUS_ROWS;
+    const uint32_t chunks = blockDim.x / BUS_ROWS;
+    const Fe3 a0 = load_ext(d_constant);
+    Fe3 u[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
+    // `base` is the block's, so every thread takes every turn of the loop.
+    for (uint64_t base = (uint64_t)blockIdx.x * BUS_ROWS; base < q;
+         base += (uint64_t)gridDim.x * BUS_ROWS) {
+        const uint64_t x = base + r;
+        Fe3 l[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
+        if (x < q) {
+#pragma unroll 4
+            for (uint64_t k = c; k < num_terms; k += chunks) {
+                const uint64_t *column = d_factors[d_term_slots[k]];
+                Fe3 coeff = load_ext(d_term_coeffs + k * 3);
+                for (uint32_t bc = 0; bc < 4; bc++) {
+                    l[bc] = ext3::add(l[bc], ext3::mul_base(coeff, column[(x + bc * q) * stride]));
+                }
+            }
+        }
+        uint64_t *mine = shared + (uint64_t)threadIdx.x * 12;
+        for (uint32_t bc = 0; bc < 4; bc++) {
+            mine[bc * 3 + 0] = l[bc].a;
+            mine[bc * 3 + 1] = l[bc].b;
+            mine[bc * 3 + 2] = l[bc].c;
+        }
+        __syncthreads();
+        if (c == 0 && x < q) {
+            Fe3 row[4] = {a0, a0, a0, a0};
+            for (uint32_t cc = 0; cc < chunks; cc++) {
+                const uint64_t *theirs = shared + (uint64_t)(cc * BUS_ROWS + r) * 12;
+                for (uint32_t bc = 0; bc < 4; bc++) {
+                    row[bc] = ext3::add(row[bc], load_ext(theirs + bc * 3));
+                }
+            }
+            Fe3 w = load_ext(d_eq_rho + x * 3);
+            for (uint32_t bc = 0; bc < 4; bc++) {
+                u[bc] = ext3::add(u[bc], ext3::mul(w, row[bc]));
+                if (d_l0 != nullptr) {
+                    uint64_t *at = d_l0 + (x + bc * q) * 3;
+                    at[0] = row[bc].a;
+                    at[1] = row[bc].b;
+                    at[2] = row[bc].c;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    bus_block_partials(u, shared, d_partials);
+}
+
 extern "C" __global__ __launch_bounds__(256) void zc_bus_u(
     const uint64_t *const *__restrict__ d_factors, uint64_t q,
     const uint32_t *__restrict__ d_term_slots, const uint64_t *__restrict__ d_term_coeffs,
     uint64_t num_terms, const uint64_t *__restrict__ d_constant,
     const uint64_t *__restrict__ d_eq_rho, uint64_t *__restrict__ d_partials, uint64_t stride) {
-    Fe3 u[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
-    Fe3 a0 = load_ext(d_constant);
-    for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < q;
-         x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 l[4] = {a0, a0, a0, a0};
-        for (uint64_t k = 0; k < num_terms; k++) {
-            const uint64_t *column = d_factors[d_term_slots[k]];
-            Fe3 coeff = load_ext(d_term_coeffs + k * 3);
-            for (uint32_t bc = 0; bc < 4; bc++) {
-                l[bc] = ext3::add(l[bc], ext3::mul_base(coeff, column[(x + bc * q) * stride]));
-            }
-        }
-        Fe3 w = load_ext(d_eq_rho + x * 3);
-        for (uint32_t bc = 0; bc < 4; bc++) {
-            u[bc] = ext3::add(u[bc], ext3::mul(w, l[bc]));
-        }
-    }
-    extern __shared__ uint64_t shared[];
-    for (uint32_t bc = 0; bc < 4; bc++) {
-        shared[threadIdx.x * 3 + 0] = u[bc].a;
-        shared[threadIdx.x * 3 + 1] = u[bc].b;
-        shared[threadIdx.x * 3 + 2] = u[bc].c;
-        __syncthreads();
-        for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
-            if (threadIdx.x < width) {
-                Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                    load_ext(shared + (threadIdx.x + width) * 3));
-                shared[threadIdx.x * 3 + 0] = sum.a;
-                shared[threadIdx.x * 3 + 1] = sum.b;
-                shared[threadIdx.x * 3 + 2] = sum.c;
-            }
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
-            uint64_t at = ((uint64_t)bc * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = shared[0];
-            d_partials[at + 1] = shared[1];
-            d_partials[at + 2] = shared[2];
-        }
-        __syncthreads();
-    }
+    bus_u_rows(d_factors, q, d_term_slots, d_term_coeffs, num_terms, d_constant, d_eq_rho,
+               d_partials, stride, nullptr);
 }
 
 // Both folds at once, base to ext3: `out_k[x] = Σ_{a,b} w[2a+b]·f_k(a, b, x)` over
@@ -1063,25 +1120,43 @@ extern "C" __global__ void zc_fold2(const uint64_t *const *__restrict__ d_factor
     }
 }
 
-// `L[x] = a₀ + Σ a_k·F_k[x]` over the folded (ext3) factors. One thread per row.
-extern "C" __global__ void zc_bus_column(const uint64_t *const *__restrict__ d_factors,
-                                         uint64_t rows, const uint32_t *__restrict__ d_term_slots,
-                                         const uint64_t *__restrict__ d_term_coeffs,
-                                         uint64_t num_terms,
-                                         const uint64_t *__restrict__ d_constant,
-                                         uint64_t *__restrict__ out) {
-    Fe3 a0 = load_ext(d_constant);
-    for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < rows;
-         x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 acc = a0;
-        for (uint64_t k = 0; k < num_terms; k++) {
-            acc = ext3::add(acc, ext3::mul(load_ext(d_term_coeffs + k * 3),
-                                           load_ext(d_factors[d_term_slots[k]] + x * 3)));
+// `L[x] = a₀ + Σ a_k·F_k[x]` over the folded (ext3) factors, over the bus block
+// (`BUS_ROWS`). `shared` holds `blockDim.x·3` u64.
+extern "C" __global__ __launch_bounds__(256) void zc_bus_column(
+    const uint64_t *const *__restrict__ d_factors, uint64_t rows,
+    const uint32_t *__restrict__ d_term_slots, const uint64_t *__restrict__ d_term_coeffs,
+    uint64_t num_terms, const uint64_t *__restrict__ d_constant, uint64_t *__restrict__ out) {
+    extern __shared__ uint64_t shared[];
+    const uint32_t r = threadIdx.x % BUS_ROWS;
+    const uint32_t c = threadIdx.x / BUS_ROWS;
+    const uint32_t chunks = blockDim.x / BUS_ROWS;
+    const Fe3 a0 = load_ext(d_constant);
+    for (uint64_t base = (uint64_t)blockIdx.x * BUS_ROWS; base < rows;
+         base += (uint64_t)gridDim.x * BUS_ROWS) {
+        const uint64_t x = base + r;
+        Fe3 acc = ext3::zero();
+        if (x < rows) {
+#pragma unroll 4
+            for (uint64_t k = c; k < num_terms; k += chunks) {
+                acc = ext3::add(acc, ext3::mul(load_ext(d_term_coeffs + k * 3),
+                                               load_ext(d_factors[d_term_slots[k]] + x * 3)));
+            }
         }
-        uint64_t *at = out + x * 3;
-        at[0] = acc.a;
-        at[1] = acc.b;
-        at[2] = acc.c;
+        shared[threadIdx.x * 3 + 0] = acc.a;
+        shared[threadIdx.x * 3 + 1] = acc.b;
+        shared[threadIdx.x * 3 + 2] = acc.c;
+        __syncthreads();
+        if (c == 0 && x < rows) {
+            Fe3 row = a0;
+            for (uint32_t cc = 0; cc < chunks; cc++) {
+                row = ext3::add(row, load_ext(shared + (uint64_t)(cc * BUS_ROWS + r) * 3));
+            }
+            uint64_t *at = out + x * 3;
+            at[0] = row.a;
+            at[1] = row.b;
+            at[2] = row.c;
+        }
+        __syncthreads();
     }
 }
 
@@ -1094,51 +1169,8 @@ extern "C" __global__ __launch_bounds__(256) void zc_bus_u_store(
     uint64_t num_terms, const uint64_t *__restrict__ d_constant,
     const uint64_t *__restrict__ d_eq_rho, uint64_t *__restrict__ d_partials, uint64_t stride,
     uint64_t *__restrict__ d_l0) {
-    Fe3 u[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
-    Fe3 a0 = load_ext(d_constant);
-    for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < q;
-         x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 l[4] = {a0, a0, a0, a0};
-        for (uint64_t k = 0; k < num_terms; k++) {
-            const uint64_t *column = d_factors[d_term_slots[k]];
-            Fe3 coeff = load_ext(d_term_coeffs + k * 3);
-            for (uint32_t bc = 0; bc < 4; bc++) {
-                l[bc] = ext3::add(l[bc], ext3::mul_base(coeff, column[(x + bc * q) * stride]));
-            }
-        }
-        Fe3 w = load_ext(d_eq_rho + x * 3);
-        for (uint32_t bc = 0; bc < 4; bc++) {
-            u[bc] = ext3::add(u[bc], ext3::mul(w, l[bc]));
-            uint64_t *at = d_l0 + (x + bc * q) * 3;
-            at[0] = l[bc].a;
-            at[1] = l[bc].b;
-            at[2] = l[bc].c;
-        }
-    }
-    extern __shared__ uint64_t shared[];
-    for (uint32_t bc = 0; bc < 4; bc++) {
-        shared[threadIdx.x * 3 + 0] = u[bc].a;
-        shared[threadIdx.x * 3 + 1] = u[bc].b;
-        shared[threadIdx.x * 3 + 2] = u[bc].c;
-        __syncthreads();
-        for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
-            if (threadIdx.x < width) {
-                Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                    load_ext(shared + (threadIdx.x + width) * 3));
-                shared[threadIdx.x * 3 + 0] = sum.a;
-                shared[threadIdx.x * 3 + 1] = sum.b;
-                shared[threadIdx.x * 3 + 2] = sum.c;
-            }
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
-            uint64_t at = ((uint64_t)bc * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = shared[0];
-            d_partials[at + 1] = shared[1];
-            d_partials[at + 2] = shared[2];
-        }
-        __syncthreads();
-    }
+    bus_u_rows(d_factors, q, d_term_slots, d_term_coeffs, num_terms, d_constant, d_eq_rho,
+               d_partials, stride, d_l0);
 }
 
 // `eq(a_{>j+1}, ·)` from `eq(a_{>j}, ·)` in place: `t[x] += t[x + half]`.

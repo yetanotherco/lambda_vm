@@ -1060,8 +1060,7 @@ stream_cases!(the_sliding_stream_hands_keccak_rnd_on_first;
 /// ★ With the page tables handed on next ([`WindowedTraceBuilder::pages_first`])
 /// after KECCAK_RND's and BITWISE last, the sliding stream hands on the
 /// monolithic finish's tables word for word, each once, in the order
-/// KECCAK_RND's, the page tables' (exactly the positions the layout expects:
-/// `block_whir::page_positions` of the run's AIR set), the rest in AIR order,
+/// KECCAK_RND's, the prepared tables, the remaining pages, the rest in AIR order,
 /// BITWISE, under a header that says so; in waves the order stays AIR order.
 #[test]
 fn with_pages_first_the_sliding_stream_hands_the_pages_on_next() {
@@ -1105,6 +1104,11 @@ fn with_pages_first_the_sliding_stream_hands_the_pages_on_next() {
                     let pages = crate::block_whir::page_positions(&airs).expect("the pages");
                     assert!(!pages.is_empty(), "{what}: no page table");
                     pages_seen += pages.len();
+                    #[cfg(feature = "parallel")]
+                    {
+                        first.extend(header.dense_page_tables.iter().map(|&i| pages[i]));
+                        first.push(1); // DECODE
+                    }
                     first.extend(pages);
                     first
                 } else {

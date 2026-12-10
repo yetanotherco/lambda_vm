@@ -12,9 +12,23 @@
 use ethrex_crypto::Crypto as Provider;
 use gp2_crypto::bls_encoding::{pack, unpack};
 use gp2_crypto::{Address, B256, Crypto, MODEXP_MAX_LEN};
-use lambda_vm_ethrex_crypto::LambdaVmEcsmCrypto;
+use lambda_vm_ethrex_crypto::pairing_advice::{Advice, Operation};
+use lambda_vm_ethrex_crypto::{
+    LambdaVmEcsmCrypto, bls12_381_pairing_check_with_witness, bn254_pairing_check_with_witness,
+    verify_kzg_proof_with_witness,
+};
 
-pub struct LambdaCrypto;
+pub struct LambdaCrypto<'a> {
+    advice: Advice<'a>,
+}
+
+impl<'a> LambdaCrypto<'a> {
+    pub fn new(records: &'a [u8]) -> Self {
+        Self {
+            advice: Advice::new(records),
+        }
+    }
+}
 
 const P: LambdaVmEcsmCrypto = LambdaVmEcsmCrypto;
 
@@ -43,7 +57,7 @@ fn g2(padded: &[u8; 256]) -> Option<([u8; 48], [u8; 48], [u8; 48], [u8; 48])> {
     Some((a, b, c, d))
 }
 
-impl Crypto for LambdaCrypto {
+impl Crypto for LambdaCrypto<'_> {
     fn keccak256(&self, data: &[u8]) -> B256 {
         B256(P.keccak256(data))
     }
@@ -53,6 +67,30 @@ impl Crypto for LambdaCrypto {
             [one] => self.keccak256(one),
             _ => self.keccak256(&concat(parts)),
         }
+    }
+
+    /// A witness entry's hash, by the VM's call straight into the entry's key (GP2's index
+    /// passes the key's place): no digest returned by value and copied there, and no short-input
+    /// cache, which an entry hashed once never hits.
+    fn keccak256_entry<'o>(
+        &self,
+        data: &[u8],
+        out: &'o mut core::mem::MaybeUninit<B256>,
+    ) -> &'o mut B256 {
+        use lambda_vm_syscalls::syscalls;
+        let out = out.write(B256([0; 32]));
+        if !data.is_empty() && syscalls::keccak256_fits(data, &out.0) {
+            syscalls::keccak256(data, &mut out.0);
+        } else {
+            *out = self.keccak256(data);
+        }
+        out
+    }
+
+    /// A code of the dictionary in the program image (`code_dict`), by its Keccak hash: the
+    /// witness index's fallback for a code the witness does not carry.
+    fn known_code(hash: &B256) -> Option<&'static [u8]> {
+        crate::code_dict::code_of(&hash.0)
     }
 
     fn sha256(&self, data: &[u8]) -> B256 {
@@ -113,6 +151,7 @@ impl Crypto for LambdaCrypto {
     }
 
     fn bn254_pairing_check(&self, pairs: &[u8]) -> Option<bool> {
+        let witness = self.advice.next(Operation::Bn254);
         if !pairs.len().is_multiple_of(gp2_crypto::BN254_PAIR_LEN) {
             return None;
         }
@@ -120,7 +159,7 @@ impl Crypto for LambdaCrypto {
             .chunks_exact(gp2_crypto::BN254_PAIR_LEN)
             .map(|pair| pair.split_at(64))
             .collect();
-        P.bn254_pairing_check(&pairs).ok()
+        bn254_pairing_check_with_witness(&pairs, witness.as_ref()).ok()
     }
 
     fn blake2f(&self, rounds: u32, h: &mut [u64; 8], m: &[u64; 16], t: &[u64; 2], last: bool) {
@@ -134,7 +173,8 @@ impl Crypto for LambdaCrypto {
         y: &[u8; 32],
         proof: &[u8; 48],
     ) -> bool {
-        P.verify_kzg_proof(z, y, commitment, proof).is_ok()
+        let witness = self.advice.next(Operation::Kzg);
+        verify_kzg_proof_with_witness(commitment, z, y, proof, witness.as_ref()).is_ok()
     }
 
     fn bls12_g1_add(&self, p1: &[u8; 128], p2: &[u8; 128]) -> Option<[u8; 128]> {
@@ -188,6 +228,7 @@ impl Crypto for LambdaCrypto {
     }
 
     fn bls12_pairing_check(&self, pairs: &[u8]) -> Option<bool> {
+        let witness = self.advice.next(Operation::Bls);
         if pairs.is_empty() || !pairs.len().is_multiple_of(gp2_crypto::BLS12_PAIR_LEN) {
             return None;
         }
@@ -200,7 +241,7 @@ impl Crypto for LambdaCrypto {
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
-        P.bls12_381_pairing_check(&pairs).ok()
+        bls12_381_pairing_check_with_witness(&pairs, witness.as_ref()).ok()
     }
 
     fn bls12_map_fp_to_g1(&self, fp: &[u8; 64]) -> Option<[u8; 128]> {
@@ -248,4 +289,34 @@ pub fn evm_arith_signed_div(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
 #[unsafe(no_mangle)]
 pub fn evm_arith_signed_rem(a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
     P.smod256_le(a, b)
+}
+
+// The JUMPDEST bitmap of GP2's code preparation (evm feature `lambda-jumpdest`):
+// one JUMPDEST-analysis call (ECALL -23), or `false` for the software walk when
+// the call does not take the buffers (`syscalls::jumpdest::jump_dests_uninit`).
+
+/// # Safety
+/// `bitmap` points to `size.div_ceil(64)` writable words and `bytecode` to
+/// `size` rounded up to eight initialized readable bytes. The pointers must
+/// be non-null and aligned, and their ranges must be disjoint. The bitmap
+/// words may be uninitialized.
+#[cfg(feature = "jumpdest")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guest_lambda_jump_dest(
+    bitmap: *mut u64,
+    bytecode: *const u8,
+    size: usize,
+) -> bool {
+    // SAFETY: the caller guarantees valid, disjoint buffers. MaybeUninit<u64>
+    // has the same size and alignment as u64 and permits uninitialized words.
+    let (code, words) = unsafe {
+        (
+            core::slice::from_raw_parts(bytecode, size.next_multiple_of(8)),
+            core::slice::from_raw_parts_mut(
+                bitmap.cast::<core::mem::MaybeUninit<u64>>(),
+                size.div_ceil(64),
+            ),
+        )
+    };
+    lambda_vm_syscalls::jumpdest::jump_dests_uninit(code, size, words)
 }

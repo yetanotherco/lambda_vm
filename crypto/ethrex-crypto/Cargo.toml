@@ -14,6 +14,13 @@ license = "MIT OR Apache-2.0"
 # changes don't require an ethrex PR — the guest just constructs and injects
 # `LambdaVmEcsmCrypto`.
 
+[features]
+pairing-witness-host = ["dep:ark-bn254", "dep:num-bigint"]
+
+[target.'cfg(not(target_arch = "riscv64"))'.dependencies]
+ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"], optional = true }
+num-bigint = { version = "0.4", optional = true }
+
 [dependencies]
 # Defines the `Crypto` trait, `CryptoError`, and `keccak::keccak_hash`. Same rev
 # + `default-features = false` as the guest's ethrex-crypto, so this line adds

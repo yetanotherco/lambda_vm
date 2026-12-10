@@ -31,6 +31,7 @@ pub mod bitwise;
 pub mod bn254;
 pub mod bn254_steps;
 pub mod branch;
+pub mod bswap64;
 pub mod bytewise;
 #[cfg(test)]
 mod call_tables_tests;
@@ -49,6 +50,8 @@ mod ecrec_w_tests;
 pub mod eq;
 pub mod fp381;
 pub mod halt;
+pub mod jumpdest;
+pub mod jumpdest_step;
 pub mod keccak;
 pub mod keccak_rc;
 pub mod keccak_rnd;

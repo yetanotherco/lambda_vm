@@ -394,7 +394,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     };
     for (entry, calls) in [
         (
-            "verify_blake3_block_compression",
+            "verify_blake3_block_compression_using",
             &[
                 "let format = crate::block_whir::BlockFormat::DEFAULT;",
                 "let last = compression.last();",
@@ -422,17 +422,33 @@ fn the_default_entries_and_the_cli_name_one_format() {
         "the file holds the profile's last level in the tight encoding"
     );
     let cli = include_str!("../../../bin/cli/src/main.rs");
-    let prove = body(cli, "cmd_prove_block_levels");
+    // Both prove commands (one block, a series) prove and write through
+    // one step, which holds the calls.
+    for entry in ["cmd_prove_block_levels", "cmd_prove_block_series"] {
+        assert!(
+            body(cli, entry).contains("prove_block_to("),
+            "{entry} must prove through prove_block_to"
+        );
+    }
+    let prove = body(cli, "prove_block_to");
     for call in [
-        "prove_blake3_block_compression(&elf, &input, level, stream_wrap)",
+        "prove_blake3_block_compression(elf, input, level, stream_wrap)",
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
     ] {
         assert!(prove.contains(call), "prove must contain `{call}`");
     }
+    let parse = body(cli, "parse_block_proof");
+    for call in [
+        "BlockLevelsFile::from_published(bytes, expected)?",
+        "BlockLevelsFile::from_range_published(bytes, expected)?",
+    ] {
+        assert!(parse.contains(call), "parse must contain `{call}`");
+    }
     let verify = body(cli, "cmd_verify_block_levels");
     for call in [
-        "BlockLevelsFile::from_published(&bytes, expected)?",
+        "parse_block_proof(&bytes, expected)?",
+        "key.verify_ethrex(&elf, &file, level, range, chain_config_hash)",
         "file.verify_range_compression_ethrex(&elf, level, chain_config_hash)",
         "file.verify_compression_ethrex(&elf, level, chain_config_hash)",
     ] {
@@ -679,6 +695,10 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
 #[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
 fn the_default_block_entry_in_its_own_process() {
     use super::last_level::{encode_wrap, put_group_point_sets, take_group_point_sets};
+    use super::verifier_key::VerifierKey;
+    use super::verify_stamps::record_with_census;
+    use super::whir_block::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
+    use crate::tables::decode::{KEEP_DECODE_FOR_TEST, kept_decodes_for_test};
     use crate::tables::types::{FE, FEE};
     assert_eq!(
         std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
@@ -701,6 +721,7 @@ fn the_default_block_entry_in_its_own_process() {
         file.statement.public_output, run.base_proof.public_output,
         "the file claims the block's output"
     );
+    super::verifier_key::check_default_proof(&elf, &file, level, &run.base_proof.public_output);
     println!(
         "DEFAULT BLOCK ACCEPTED: {} bytes · {} groups · {} tables · last level {} bytes",
         bytes.len(),
@@ -736,6 +757,35 @@ fn the_default_block_entry_in_its_own_process() {
     other
         .verify_compression(&other_elf, level)
         .expect("the default verifier accepts the second block");
+
+    // Exercise both resident caches with a key that has no prepared stacks.
+    KEEP_DECODE_FOR_TEST.with(|c| c.set(true));
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    let empty_key = VerifierKey::new(&elf);
+    for kept in [0, 1] {
+        let (verdict, _, census) =
+            record_with_census(|| empty_key.verify(&elf, &file, level, false));
+        assert_eq!(
+            verdict.expect("the empty key falls back"),
+            run.base_proof.public_output.as_slice()
+        );
+        assert!(
+            census.contains(&format!(
+                "plan prepared stacks: 1 ({kept} kept by the process, 0 from the verifier key)"
+            )),
+            "{census:?}"
+        );
+        assert_eq!(kept_decodes_for_test(), 1);
+        assert_eq!(kept_roots_for_test(), 1);
+    }
+    let refused = file
+        .verify_compression(&other_elf, level)
+        .expect_err("the other ELF cannot use the cached program and roots");
+    assert!(refused.contains("its prepared columns are"), "{refused}");
+    assert_eq!(kept_decodes_for_test(), 2);
+    assert_eq!(kept_roots_for_test(), 1);
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    KEEP_DECODE_FOR_TEST.with(|c| c.set(false));
 
     // The last level's parts: its header, level 1's group points (profile 1
     // carries one set), the tight final proof.
@@ -3214,8 +3264,9 @@ fn base_verdict(
 /// ★ Box tier, at the test posture: the word chips at the default format,
 /// through the default entry, each in a process of its own
 /// ([`child`]):
-/// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES) and
-///   `test_ecrec` (ECREC_W and ECDAS) proved by
+/// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES),
+///   `test_ecrec` (ECREC_W and ECDAS) and `test_jumpdest` (JUMPDEST and its
+///   step table, the leaf's closed-form route) proved by
 ///   [`super::levels::prove_blake3_block_compression`] and their CLI files
 ///   accepted; level 1's program, as the default verifier derives it,
 ///   executes over each honest base; one value of the chip's table in the base
@@ -3263,6 +3314,7 @@ fn the_word_chips_in_their_own_process() {
             for (guest, chip) in [
                 ("test_keccak256", crate::tables::keccak_w::NAME),
                 ("test_ecrec", crate::tables::ecrec_w::NAME),
+                ("test_jumpdest", crate::tables::jumpdest_step::NAME),
             ] {
                 let elf = crate::test_utils::asm_elf_bytes(guest);
                 let level = ProofCompression::DEFAULT;

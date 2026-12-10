@@ -10,12 +10,12 @@
 mod translated;
 
 use super::{
-    execution::{ExecutorError, InstructionCache, ReturnValues, load_program, step},
+    execution::{CallBudget, ExecutorError, InstructionCache, ReturnValues, load_program, step},
     flat_memory::{FlatLayout, FlatMemory},
     history::{
         HISTORY_MAX_CYCLES, HistExtra, History, HistoryFinal, Keeper, LeanWords, NO_ACCESS, RegUse,
-        RegisterCells, WORD_BYTES, WindowHistory, WordHistory, WordHistoryFinal, cycle_timestamp,
-        step_registers,
+        RegisterCells, StampWords, WORD_BYTES, WindowHistory, WordHistory, WordHistoryFinal,
+        cycle_timestamp, step_registers,
     },
     instruction::{
         decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth},
@@ -358,8 +358,45 @@ pub struct FastExecutor {
     uses: Box<[Option<RegUse>]>,
     /// ECALLs counted by syscall number ([`FastExecutor::enable_ecall_counts`]).
     ecall_counts: Option<Box<EcallCounts>>,
-    /// The run's bn254 calls and steps against a block's caps.
-    pub(super) bn254_budget: crate::bn254::Bn254Budget,
+    /// The run's capped calls (bn254, JUMPDEST) against a block's caps.
+    pub(super) budget: CallBudget,
+}
+
+/// A run's state at a window boundary under the word history: everything a
+/// lean run resumed from it needs. No prover path ships it (the coordinator
+/// switches from the checkpoint pass to the lean stream in place); the tests
+/// and `aot_time check-stamps` compare runs by it.
+#[derive(Clone)]
+pub struct Checkpoint {
+    pub pc: u64,
+    pub cycles: u64,
+    pub regs: [u64; 32],
+    pub cells: RegisterCells,
+    pub memory: MemorySnapshot,
+    /// Every stamped page's base address and its word timestamps.
+    pub shadow: Vec<(u64, Box<[u32]>)>,
+    pub public_output: Vec<u8>,
+    /// The block-wide call caps used so far (BN254, JUMPDEST).
+    pub budget: CallBudget,
+}
+
+impl Checkpoint {
+    /// The same state as `other`: every field, memory compared by content.
+    pub fn same(&self, other: &Self) -> bool {
+        self.pc == other.pc
+            && self.cycles == other.cycles
+            && self.regs == other.regs
+            && self.cells == other.cells
+            && self.public_output == other.public_output
+            && self.memory.same_bytes(&other.memory)
+            && self.shadow == other.shadow
+            && self.budget == other.budget
+    }
+
+    /// Bytes the shadow copy holds.
+    pub fn shadow_bytes(&self) -> usize {
+        self.shadow.iter().map(|(_, p)| p.len() * 4 + 8).sum()
+    }
 }
 
 /// ECALLs a state-only run took, by syscall number: entry `k` counts the
@@ -372,6 +409,11 @@ pub struct EcallCounts {
 }
 
 impl EcallCounts {
+    // Counted by the translated run alone (Linux x86-64).
+    #[cfg_attr(
+        not(all(target_os = "linux", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     fn add(&mut self, number: u64) {
         let k = u64::MAX - number;
         if k < 32 {
@@ -435,17 +477,20 @@ impl FastExecutor {
             word_history: None,
             uses: Box::new([]),
             ecall_counts: None,
-            bn254_budget: crate::bn254::Bn254Budget::default(),
+            budget: CallBudget::default(),
         })
     }
 
     /// The run's bn254 caps from now on, instead of a block's
     /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
     pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
-        let (calls, steps) = self.bn254_budget.taken();
-        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
-        budget.restore(calls, steps);
-        self.bn254_budget = budget;
+        self.budget.set_bn254_caps(max_calls, max_steps);
+    }
+
+    /// The run's JUMPDEST row cap from now on, instead of a block's
+    /// ([`crate::jumpdest::JumpdestBudget`]).
+    pub fn set_jumpdest_cap(&mut self, max_rows: u64) {
+        self.budget.set_jumpdest_cap(max_rows);
     }
 
     /// Counts every ECALL a state-only run takes from now on, by syscall
@@ -570,7 +615,9 @@ impl FastExecutor {
         match &mut self.word_history {
             Some(history) if self.cycles == 0 => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                if let Some(native) = &mut self.native {
+                if let Some(native) = &mut self.native
+                    && !native.stamps_only
+                {
                     native.compile(self.ops_base, &self.ops, true);
                 }
                 history.lean = true;
@@ -611,6 +658,82 @@ impl FastExecutor {
         };
         history.cycles = cycles;
         Ok(Some((cycles, history)))
+    }
+
+    /// The checkpoint pass: at most `limit` cycles under the word history
+    /// keeping only the machine state, each word's last-access timestamp and
+    /// the register cells, writing no record. The state it leaves is the
+    /// state the lean stream leaves after the same cycles, so a run may take
+    /// its first windows here and the rest with
+    /// [`FastExecutor::resume_word_lean`]. On Linux x86-64 a translated run
+    /// ([`FastExecutor::with_translated_stamps`]) runs it natively where its
+    /// image builds. Returns the cycles run (0 once halted).
+    pub fn advance_stamps(&mut self, limit: usize) -> Result<usize, ExecutorError> {
+        if self.pc == 0 {
+            return Ok(0);
+        }
+        if self.word_history.is_none() {
+            return Err(ExecutorError::History("the word history is off".into()));
+        }
+        let first = self.cycles;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(mut native) = self.native.take() {
+            let result = native.run_stamps(self, limit);
+            self.native = Some(native);
+            return result;
+        }
+        self.interpret_word_stamps(limit)?;
+        Ok((self.cycles - first) as usize)
+    }
+
+    /// [`FastExecutor::advance_stamps`] on the interpreter.
+    #[inline(never)]
+    fn interpret_word_stamps(&mut self, limit: usize) -> Result<(), ExecutorError> {
+        let Some(history) = self.word_history.as_deref_mut() else {
+            return Err(ExecutorError::History("the word history is off".into()));
+        };
+        let mut count = CycleCount(0);
+        let mut keeper = StampWords(history);
+        let (pc, cycle, result) = run_kept(
+            &mut keeper,
+            &self.ops,
+            &self.uses,
+            self.ops_base,
+            &mut self.regs,
+            &mut self.memory,
+            &self.instructions,
+            &mut count,
+            (self.pc, self.cycles),
+            limit,
+            &mut self.budget,
+        );
+        self.pc = pc;
+        self.cycles = cycle;
+        result
+    }
+
+    /// The state now, as a [`Checkpoint`], under the word history: the
+    /// comparison of the checkpoint pass with the lean stream.
+    pub fn checkpoint(&mut self) -> Option<Checkpoint> {
+        let memory = self.snapshot();
+        let history = self.word_history.as_ref()?;
+        let mut shadow: Vec<(u64, Box<[u32]>)> = history
+            .shadow
+            .pages()
+            .into_iter()
+            .map(|(base, cells)| (base, cells.into()))
+            .collect();
+        shadow.sort_unstable_by_key(|(base, _)| *base);
+        Some(Checkpoint {
+            pc: self.pc,
+            cycles: self.cycles,
+            regs: self.regs,
+            cells: history.cells,
+            memory,
+            shadow,
+            public_output: self.memory.public_output_bytes().to_vec(),
+            budget: self.budget,
+        })
     }
 
     /// The log buffer cleared, with room for a `window` of logs.
@@ -704,7 +827,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -728,7 +851,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -764,7 +887,7 @@ impl FastExecutor {
             &mut count,
             (self.pc, self.cycles),
             limit,
-            &mut self.bn254_budget,
+            &mut self.budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -869,7 +992,7 @@ impl FastExecutor {
         let memory = &mut self.memory;
         let instructions = &self.instructions;
         let logs = &mut self.logs;
-        let bn254 = &mut self.bn254_budget;
+        let budget = &mut self.budget;
         let before = RecordSink::cycles(logs);
         let mut pc = self.pc;
         let result = loop {
@@ -889,7 +1012,7 @@ impl FastExecutor {
                     pc = log.next_pc;
                     logs.record(log);
                 }
-                None => match reference_cycle(pc, regs, memory, instructions, bn254) {
+                None => match reference_cycle(pc, regs, memory, instructions, budget) {
                     Ok(log) => {
                         pc = log.next_pc;
                         logs.record(log);
@@ -960,7 +1083,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
     logs: &mut S,
     (mut pc, mut cycle): (u64, u64),
     limit: usize,
-    bn254: &mut crate::bn254::Bn254Budget,
+    budget: &mut CallBudget,
 ) -> (u64, u64, Result<(), ExecutorError>) {
     let result = loop {
         if pc == 0 || RecordSink::cycles(logs) >= limit {
@@ -1015,7 +1138,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
         };
         let log = match fast_cycle(op, pc, regs, memory) {
             Some(log) => log,
-            None => match reference_cycle(pc, regs, memory, instructions, bn254) {
+            None => match reference_cycle(pc, regs, memory, instructions, budget) {
                 Ok(log) => log,
                 Err(e) => break Err(e),
             },
@@ -1080,11 +1203,11 @@ fn reference_cycle<M: GuestMemory>(
     regs: &mut [u64; 32],
     memory: &mut M,
     instructions: &InstructionCache,
-    bn254: &mut crate::bn254::Bn254Budget,
+    budget: &mut CallBudget,
 ) -> Result<Log, ExecutorError> {
     let mut registers = Registers::from_array(regs);
     let mut next = pc;
-    let log = step(&mut next, &mut registers, memory, instructions, bn254)?;
+    let log = step(&mut next, &mut registers, memory, instructions, budget)?;
     *regs = registers.to_array();
     Ok(log)
 }
@@ -1460,7 +1583,7 @@ impl Replay {
                 &mut at.regs,
                 &mut memory,
                 &self.instructions,
-                &mut crate::bn254::Bn254Budget::unlimited(),
+                &mut CallBudget::unlimited(),
             )?,
         };
         if memory.fault.get() {

@@ -38,6 +38,7 @@ use stark::multilinear_table::{
 };
 use stark::table::Table;
 use stark::trace::TraceTable;
+use std::borrow::Cow;
 use std::time::Instant;
 
 use crate::multilinear_prove::{
@@ -3225,11 +3226,40 @@ pub(crate) fn absorb_block(
     config: &multilinear::whir_chain::ChainConfig,
     groups: &[Vec<u32>],
 ) {
+    absorb_block_with_digest(
+        t,
+        tag,
+        &statement::elf_digest(elf_bytes),
+        public_output,
+        table_counts,
+        more_counts,
+        num_private_input_pages,
+        runtime_page_ranges,
+        table_num_vars,
+        config,
+        groups,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn absorb_block_with_digest(
+    t: &mut impl IsTranscript<E>,
+    tag: &[u8],
+    elf_digest: &[u8; 32],
+    public_output: &[u8],
+    table_counts: &TableCounts,
+    more_counts: &[u64],
+    num_private_input_pages: usize,
+    runtime_page_ranges: &[RuntimePageRange],
+    table_num_vars: &[u8],
+    config: &multilinear::whir_chain::ChainConfig,
+    groups: &[Vec<u32>],
+) {
     absorb_tagged(
         t,
         tag,
         "block",
-        &statement::elf_digest(elf_bytes),
+        elf_digest,
         public_output,
         table_counts,
         more_counts,
@@ -3585,29 +3615,63 @@ pub(crate) fn group_stacks(
     prepared: Vec<PreparedColumns>,
     groups: &[Vec<u32>],
 ) -> Result<Vec<GroupStack>, Error> {
-    let mut by_table: Vec<Option<Vec<Vec<FieldElement<F>>>>> = Vec::new();
-    for (table, columns) in prepared {
+    group_prepared(prepared, groups)?
+        .into_iter()
+        .map(|group| group.into_stack(|_, columns| columns))
+        .collect()
+}
+
+/// The prepared entries of one group in commitment order. Each entry records
+/// its position in proof order and its AIR index.
+pub(crate) struct PreparedGroup<T> {
+    pub(crate) group: usize,
+    pub(crate) tables: Vec<(usize, usize, T)>,
+}
+
+impl<T> PreparedGroup<T> {
+    pub(crate) fn into_stack(
+        self,
+        columns_of: impl Fn(usize, T) -> Vec<Vec<FieldElement<F>>>,
+    ) -> Result<GroupStack, Error> {
+        let mut stack = GroupStack {
+            group: self.group,
+            tables: Vec::with_capacity(self.tables.len()),
+            columns: Vec::new(),
+            packed: None,
+        };
+        for (position, air, input) in self.tables {
+            let columns = columns_of(air, input);
+            stack.tables.push((position, air, columns.len()));
+            for column in columns {
+                stack.columns.push(prepared_column(self.group, column)?);
+            }
+        }
+        Ok(stack)
+    }
+}
+
+pub(crate) fn group_prepared<T>(
+    prepared: Vec<(usize, T)>,
+    groups: &[Vec<u32>],
+) -> Result<Vec<PreparedGroup<T>>, Error> {
+    let mut by_table = Vec::new();
+    for (table, input) in prepared {
         if by_table.len() <= table {
             by_table.resize_with(table + 1, || None);
         }
-        by_table[table] = Some(columns);
+        by_table[table] = Some(input);
     }
     let mut stacks = Vec::new();
     let mut position = 0usize;
     for (g, group) in groups.iter().enumerate() {
-        let mut stack = GroupStack {
+        let mut stack = PreparedGroup {
             group: g,
             tables: Vec::new(),
-            columns: Vec::new(),
-            packed: None,
         };
         for &table in group {
             let table = table as usize;
-            if let Some(columns) = by_table.get_mut(table).and_then(Option::take) {
-                stack.tables.push((position, table, columns.len()));
-                for column in columns {
-                    stack.columns.push(prepared_column(g, column)?);
-                }
+            if let Some(input) = by_table.get_mut(table).and_then(Option::take) {
+                stack.tables.push((position, table, input));
             }
             position += 1;
         }
@@ -3653,11 +3717,50 @@ pub(crate) fn decode_table_index(
     }
 }
 
+/// Inputs to one prepared table's fixed columns. DECODE takes the stack's ELF;
+/// a page takes its full config, which is borrowed until a root is kept.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum TableInput<'a> {
+    Decode {
+        prefix: usize,
+    },
+    Page {
+        config: Cow<'a, crate::tables::page::PageConfig>,
+        prefix: usize,
+    },
+}
+
+impl TableInput<'_> {
+    pub(crate) fn shape(&self, decode_num_vars: usize) -> (usize, usize) {
+        match self {
+            Self::Decode { prefix } => (*prefix, decode_num_vars),
+            Self::Page { prefix, .. } => (*prefix, crate::tables::page_w::NUM_VARS),
+        }
+    }
+
+    pub(crate) fn columns(&self, air: AirRef<'_>) -> Vec<Vec<FieldElement<F>>> {
+        match self {
+            Self::Decode { .. } => air.precomputed_columns(),
+            Self::Page { config, .. } => crate::tables::page_w::preprocessed_columns(config),
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> TableInput<'static> {
+        match self {
+            Self::Decode { prefix } => TableInput::Decode { prefix },
+            Self::Page { config, prefix } => TableInput::Page {
+                config: Cow::Owned(config.into_owned()),
+                prefix,
+            },
+        }
+    }
+}
+
 /// The tables a block opens out of band, in [`VmAirs::air_refs`] order, with
-/// the columns each opening settles:
+/// the inputs to the columns each opening settles:
 /// - DECODE: its ELF-derived columns, all of them;
 /// - every genesis page the genesis rule stacks
-///   ([`crate::genesis::genesis_stack_plan`]): both its columns.
+///   ([`crate::genesis::genesis_stack_plan`]): its offset and four initial word columns.
 ///
 /// These are the columns an in-guest verifier cannot evaluate: five columns of
 /// 2^20, and a dense page whose sparse form is millions of rows. So the block
@@ -3665,11 +3768,11 @@ pub(crate) fn decode_table_index(
 /// function of the ELF and the page configs alone. The rule reads no private
 /// page's bytes, so the prover's and the verifier's views of the configs give
 /// the same set.
-pub(crate) fn prepared_tables(
+pub(crate) fn prepared_table_list<'a>(
     airs: &VmAirs,
-    page_configs: &[crate::tables::page::PageConfig],
+    page_configs: &'a [crate::tables::page::PageConfig],
     format: &BlockFormat,
-) -> Result<Vec<PreparedColumns>, Error> {
+) -> Result<Vec<(usize, TableInput<'a>)>, Error> {
     if !format.prepared {
         return Ok(Vec::new());
     }
@@ -3686,9 +3789,12 @@ pub(crate) fn prepared_tables(
     }
     let first_page = first_page_index(airs)?;
     let decode = decode_table_index(&refs)?;
-    let mut tables = vec![(decode, refs[decode].precomputed_columns())];
-    // The page tables are PAGE_W's: a word a row, its preprocessed columns
-    // `OFFSET` and the initial word's halves.
+    let mut tables = vec![(
+        decode,
+        TableInput::Decode {
+            prefix: refs[decode].num_precomputed_columns(),
+        },
+    )];
     let num_vars = crate::tables::page_w::NUM_VARS;
     // The rule reads the pages, never the tables: the page count it is
     // charged at and each page's candidacy are the same at any page run.
@@ -3714,11 +3820,53 @@ pub(crate) fn prepared_tables(
                     route.page_base
                 ))
             })?;
-        let columns = crate::tables::page_w::preprocessed_columns(&page_configs[page]);
-        tables.push((first_page + table, columns));
+        tables.push((
+            first_page + table,
+            TableInput::Page {
+                config: Cow::Borrowed(&page_configs[page]),
+                prefix: crate::tables::page_w::NUM_PREPROCESSED_COLS,
+            },
+        ));
     }
     tables.sort_by_key(|&(table, _)| table);
     Ok(tables)
+}
+
+/// Materialize the listed prepared tables' columns for the prover and the
+/// host base verifier.
+pub(crate) fn prepared_tables(
+    airs: &VmAirs,
+    page_configs: &[crate::tables::page::PageConfig],
+    format: &BlockFormat,
+) -> Result<Vec<PreparedColumns>, Error> {
+    let tables = prepared_table_list(airs, page_configs, format)?;
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let refs = airs.air_refs();
+    Ok(tables
+        .into_iter()
+        .map(|(air, input)| (air, input.columns(refs[air])))
+        .collect())
+}
+
+/// Whether the partition has a single prepared stack with exactly the canonical table order.
+/// `canonical` contains the dense page indices in base order, then DECODE's index.
+#[allow(dead_code)] // Used by the packing tests and reserved for keyed verification.
+pub(crate) fn canonical_prepared(groups: &[Vec<u32>], canonical: &[u32]) -> bool {
+    let tables: std::collections::HashSet<_> = canonical.iter().copied().collect();
+    let mut stacks = groups.iter().filter_map(|group| {
+        let mut prepared = group
+            .iter()
+            .copied()
+            .filter(|id| tables.contains(id))
+            .peekable();
+        prepared.peek().is_some().then_some(prepared)
+    });
+    stacks
+        .next()
+        .is_some_and(|stack| stack.eq(canonical.iter().copied()))
+        && stacks.next().is_none()
 }
 
 /// Where the page tables start in [`VmAirs::air_refs`] order (its length when
@@ -4327,7 +4475,7 @@ pub(crate) fn prove_block_whir_with(
     deviations: &Deviations,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4390,7 +4538,7 @@ pub(crate) fn prove_block_whir_local_with(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4416,7 +4564,7 @@ pub fn prove_block_whir_local_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_local_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4434,7 +4582,7 @@ pub fn prove_block_whir_local_observed_groups(
 /// equal. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_local_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4449,7 +4597,7 @@ pub(crate) fn prove_block_whir_local_observed_early(
         ));
     }
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4488,7 +4636,7 @@ pub fn prove_block_whir_observed_groups(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_observed_early(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4504,7 +4652,7 @@ pub fn prove_block_whir_observed_groups(
 /// it. The proof is the same.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_block_whir_observed_early(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4514,7 +4662,7 @@ pub(crate) fn prove_block_whir_observed_early(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4584,7 +4732,7 @@ pub(crate) fn prove_block_whir_observed_with(
     on_statement: StatementObserver<'_>,
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     prove_block_whir_inner(
-        elf_bytes,
+        elf_bytes.into(),
         private_inputs,
         proof_options,
         format,
@@ -4595,6 +4743,11 @@ pub(crate) fn prove_block_whir_observed_with(
         &|_| {},
     )
     .and_then(todays)
+}
+
+/// The process's one-time pool lock duration, or zero before locking.
+pub fn pinned_pool_lock_seconds() -> f64 {
+    multilinear::pinned::stats().map_or(0.0, |pool| pool.lock_seconds)
 }
 
 /// Arm the page-locked pool before the block's build and commits.
@@ -4632,7 +4785,7 @@ fn inproc_workers() -> Result<Option<multilinear_block::InprocWorkers>, Error> {
 
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_inner(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4663,9 +4816,16 @@ fn prove_block_whir_inner(
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
     // counts this one's uploads alone.
+    struct CardRowsGuard;
+    impl Drop for CardRowsGuard {
+        fn drop(&mut self) {
+            multilinear::gpu::card_rows_end();
+        }
+    }
     multilinear::gpu::card_rows_begin();
+    let card_rows = CardRowsGuard;
     let proved = prove_block_whir_body(
-        elf_bytes,
+        program,
         private_inputs,
         proof_options,
         format,
@@ -4682,7 +4842,7 @@ fn prove_block_whir_inner(
     if let Some(peak) = multilinear::gpu::card_reserved_peak() {
         eprintln!("BLOCK CARD LEDGER PEAK: {peak} B promised at most in this process");
     }
-    multilinear::gpu::card_rows_end();
+    drop(card_rows);
     // The base is proved: the pool's free bytes are no longer room for its
     // allocations, and later readings (the recursion's) count them again.
     multilinear::pinned::retire_netting();
@@ -4716,7 +4876,7 @@ fn prove_block_whir_inner(
         return proved;
     }
     let (proof, stamps) = proved?;
-    verify_cluster_base(&proof, elf_bytes, proof_options, format)?;
+    verify_cluster_base(&proof, program.elf, proof_options, format)?;
     Ok((proof, stamps))
 }
 
@@ -4782,7 +4942,7 @@ pub(crate) fn block_page_tables(
 /// [`prove_block_whir_inner`] once the pool is locked.
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_body(
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     private_inputs: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
@@ -4795,7 +4955,7 @@ fn prove_block_whir_body(
 ) -> Result<(BlockWhirProof, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
-    let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    let parsed = program.parse()?;
 
     let Some(window_log2) = options.window_log2 else {
         return Err(Error::Prover(
@@ -4803,8 +4963,8 @@ fn prove_block_whir_body(
         ));
     };
     let proof = prove_streamed(
-        &program,
-        elf_bytes,
+        parsed.as_ref(),
+        program.elf,
         private_inputs,
         1usize << window_log2,
         proof_options,
@@ -5676,12 +5836,36 @@ fn past_budget(
     cap: multilinear::whir_chain::StackVars,
     max_polys: usize,
 ) -> Result<bool, Error> {
-    let mut shapes = open.to_vec();
-    shapes.push(next);
-    Ok(stark::multilinear_table::global_layout(&shapes, cap)
+    over_group_budget(&[open, &[next]].concat(), cap, max_polys)
+}
+
+fn over_group_budget(
+    shapes: &[(usize, usize)],
+    cap: multilinear::whir_chain::StackVars,
+    max_polys: usize,
+) -> Result<bool, Error> {
+    Ok(stark::multilinear_table::global_layout(shapes, cap)
         .map_err(|e| Error::Prover(format!("{e:?}")))?
         .num_polys()
         > max_polys)
+}
+
+/// The full prepared run must fit before its first table is placed.
+fn close_for_prepared(
+    open: &[(usize, usize)],
+    prepared: &[(usize, usize)],
+    cap: multilinear::whir_chain::StackVars,
+    max_polys: usize,
+) -> Result<bool, Error> {
+    if !over_group_budget(&[open, prepared].concat(), cap, max_polys)? {
+        return Ok(false);
+    }
+    if over_group_budget(prepared, cap, max_polys)? {
+        return Err(Error::Prover(
+            "the prepared tables exceed one group's polynomial budget".into(),
+        ));
+    }
+    Ok(true)
 }
 
 /// The rest's positions of KECCAK_RND's tables, the order the finish hands them
@@ -5847,6 +6031,14 @@ struct Packer<'a, 'p> {
 struct RangePack<'a, 'p> {
     job: &'p cluster::range::Job<'p>,
     globals: Vec<(Key, (usize, usize), HandoutTable<'a>)>,
+    prepared: Option<PreparedRun>,
+}
+
+/// The AIR index at which to reserve room, and the main shapes of the full run.
+#[derive(Clone)]
+struct PreparedRun {
+    first: usize,
+    shapes: Vec<(usize, usize)>,
 }
 
 /// The packer's local lookups ([`BlockFormat::local_lookups`]): the open
@@ -5925,6 +6117,24 @@ struct OwnGroups<'a, 'p> {
 }
 
 impl<'a> Packer<'a, '_> {
+    fn reserve_prepared(&mut self, prepared: PreparedRun) -> Result<(), Error> {
+        if let Some(range) = &mut self.range {
+            range.prepared = Some(prepared);
+        } else if close_for_prepared(
+            &self.open_shapes,
+            &prepared.shapes,
+            self.cap,
+            self.max_polys,
+        )? {
+            if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
+                self.close_own()?;
+            }
+            self.open_shapes.clear();
+            self.close()?;
+        }
+        Ok(())
+    }
+
     /// A group closes, and goes to the card, when the next table would take
     /// it past its polynomial budget. Under [`Self::own`] a KECCAK_RND chunk
     /// joins its own open group, which closes by the same rule, and is closed
@@ -6219,7 +6429,14 @@ impl<'a> Packer<'a, '_> {
         }
         if let Some(range) = self.range.take() {
             self.open_shapes.clear();
+            let mut prepared = range.prepared;
             for (key, shape, table) in range.globals {
+                if prepared
+                    .as_ref()
+                    .is_some_and(|run| key == Key::Air(run.first))
+                {
+                    self.reserve_prepared(prepared.take().expect("the prepared run begins"))?;
+                }
                 self.place(key, shape, table, None)?;
             }
             if !self.open_keys.is_empty() {
@@ -6326,6 +6543,17 @@ impl PackPlan {
             .num_polys())
     }
 
+    fn reserve_prepared(&mut self, prepared: &[(usize, usize)]) -> Result<(), Error> {
+        if close_for_prepared(&self.open_shapes, prepared, self.cap, self.max_polys)? {
+            if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
+                self.close_own()?;
+            }
+            self.open_shapes.clear();
+            self.close_main()?;
+        }
+        Ok(())
+    }
+
     /// [`Packer::place`]'s decisions for a table of `key` and `shape`
     /// (`sends_local`: it has local sends).
     fn place(&mut self, key: Key, shape: (usize, usize), sends_local: bool) -> Result<(), Error> {
@@ -6424,6 +6652,7 @@ pub(crate) fn estimate_groups(
     opts: &ProofOptions,
     tables: &mut Vec<crate::tables::trace_builder::estimate::TableShape>,
     streamed: Vec<(StreamTable, usize)>,
+    page_configs: &[crate::tables::page::PageConfig],
 ) -> Result<usize, Error> {
     use crate::tables::{local_bytes, trace_builder::estimate::TableShape};
     use stark::traits::AIR;
@@ -6459,16 +6688,28 @@ pub(crate) fn estimate_groups(
         placed[i] = true;
     }
     let is_keccak_rnd = |i: usize| tables[i].name.starts_with("KECCAK_RND[");
-    let is_page = |i: usize| tables[i].name.starts_with("PAGE");
-    let rest = 0..shapes.len();
-    for i in rest
-        .clone()
-        .filter(|&i| is_keccak_rnd(i))
-        .chain(rest.clone().filter(|&i| is_page(i)))
-        .chain(rest.filter(|&i| !is_keccak_rnd(i) && !is_page(i)))
-        .filter(|&i| !placed[i] && tables[i].name != "BITWISE")
-        .chain(indices.get("BITWISE").copied())
-    {
+    let pages: Vec<_> = (0..shapes.len())
+        .filter(|&i| tables[i].name.starts_with("PAGE"))
+        .collect();
+    let mut first: Vec<_> = (0..shapes.len()).filter(|&i| is_keccak_rnd(i)).collect();
+    let page_tables = block_page_tables(page_configs, format)?;
+    let dense = crate::genesis::dense_page_tables(page_configs, &page_tables);
+    let (Some(&decode), Some(&bitwise)) = (indices.get("DECODE"), indices.get("BITWISE")) else {
+        return Err(Error::Prover(
+            "estimate is missing DECODE or BITWISE".into(),
+        ));
+    };
+    let prepared = crate::tables::trace_builder::prepared_handout(
+        &mut first, &pages, &dense, decode, true, true,
+    );
+    let prepared = &first[prepared];
+    let prepared_shapes: Vec<_> = prepared.iter().map(|&i| shapes[i]).collect();
+    let order =
+        crate::tables::trace_builder::hand_on_order_first(shapes.len(), &first, Some(bitwise));
+    for i in order.into_iter().filter(|&i| !placed[i]) {
+        if i == prepared[0] {
+            plan.reserve_prepared(&prepared_shapes)?;
+        }
         plan.place(
             Key::Air(i),
             shapes[i],
@@ -6585,6 +6826,7 @@ struct EarlyRest {
     names: Vec<String>,
     widths: Vec<usize>,
     locals: Vec<bool>,
+    prepared_run: PreparedRun,
     table_counts: TableCounts,
     runtime_page_ranges: Vec<RuntimePageRange>,
     public_output: Vec<u8>,
@@ -6724,6 +6966,10 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
                 return Err(format!("table {p} placed twice"));
             }
             if k < replayed {
+                if p == rest.prepared_run.first {
+                    plan.reserve_prepared(&rest.prepared_run.shapes)
+                        .map_err(e)?;
+                }
                 plan.place(Key::Air(p), shape, rest.locals[p]).map_err(e)?;
             }
         }
@@ -6973,9 +7219,8 @@ struct StreamLaid<'a, 'p> {
     ahead_most: usize,
 }
 
-/// A table of the rest laid out, sent to the packer: its position in AIR order
-/// among the rest, the seconds laying it out, and the table.
-type RestDone<'a> = (usize, f64, Result<Placed<'a>, Error>);
+/// A table of the rest laid out, its hand-off position, and any prepared run starting here.
+type RestDone<'a> = (usize, Option<PreparedRun>, Result<Placed<'a>, Error>);
 
 /// Each chunk laid out and packed on this thread as it arrives; hands back
 /// the run once it is built.
@@ -7230,9 +7475,9 @@ fn stream_pipelined<'a, 'p, R>(
             let mut placed = Vec::new();
             let mut waiting = std::collections::BTreeMap::new();
             let mut next = 0usize;
-            for (k, _, laid) in rrx {
-                waiting.insert(k, laid);
-                while let Some(laid) = waiting.remove(&next) {
+            for (k, prepared, laid) in rrx {
+                waiting.insert(k, (prepared, laid));
+                while let Some((prepared, laid)) = waiting.remove(&next) {
                     let (i, shape, table, counts) = laid?;
                     placed.push((i, shape));
                     if let Some(ahead) = &packer.close_ahead
@@ -7246,6 +7491,9 @@ fn stream_pipelined<'a, 'p, R>(
                         eprintln!(
                             "BLOCK PACKER: BITWISE's shape {shape:?} is not the {told:?} it was told"
                         );
+                    }
+                    if let Some(prepared) = prepared {
+                        packer.reserve_prepared(prepared)?;
                     }
                     packer.place(Key::Air(i), shape, table, counts)?;
                     packer.close_ahead_of_bitwise(next)?;
@@ -7363,6 +7611,7 @@ struct RestLaid<'a> {
 fn lay_out_rest<'a>(
     mut traces: Box<Traces>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     format: &BlockFormat,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
@@ -7408,6 +7657,9 @@ fn lay_out_rest<'a>(
         rest_cpu_heights(&traces, cpu_rows)?,
         &public_output,
     )?;
+    if let Some(decoded) = kept {
+        inputs = inputs.with_kept_columns(decoded.clone());
+    }
     inputs.cpu_start = cpu_start.unwrap_or(0);
     let mut built = Ok(());
     let airs = run_airs.get_or_init(|| {
@@ -7534,17 +7786,10 @@ fn lay_out_rest<'a>(
             // out.
             let mut k = 0usize;
             for wave in waves(built, budget, rows_of) {
-                let laid: Vec<(f64, Result<Placed<'a>, Error>)> = wave
-                    .into_par_iter()
-                    .map(|table| {
-                        let t = Instant::now();
-                        let laid = lay_out(table);
-                        (t.elapsed().as_secs_f64(), laid)
-                    })
-                    .collect();
-                for (secs, laid) in laid {
+                let laid: Vec<_> = wave.into_par_iter().map(&lay_out).collect();
+                for laid in laid {
                     // A packer that stopped has its own error to report.
-                    let _ = sink.send((k, secs, laid));
+                    let _ = sink.send((k, None, laid));
                     k += 1;
                 }
             }
@@ -7557,10 +7802,9 @@ fn lay_out_rest<'a>(
                     let sink = sink.clone();
                     let lay_out = &lay_out;
                     scope.spawn_fifo(move |_| {
-                        let t = Instant::now();
                         let laid = lay_out(table);
                         // A packer that stopped has its own error to report.
-                        let _ = sink.send((k, t.elapsed().as_secs_f64(), laid));
+                        let _ = sink.send((k, None, laid));
                     });
                 }
             });
@@ -7666,6 +7910,7 @@ fn same_air(laid: AirRef<'_>, run: AirRef<'_>) -> Result<(), Error> {
 fn lay_out_rest_streamed<'a>(
     stream: Box<RestStream>,
     program: &Elf,
+    kept: Option<&std::sync::Arc<crate::tables::decode::Decoded>>,
     opts: &ProofOptions,
     run_airs: &'a std::sync::OnceLock<VmAirs>,
     early: Option<EarlyAirs<'a>>,
@@ -7734,6 +7979,9 @@ fn lay_out_rest_streamed<'a>(
             header.cpu_heights.clone(),
             &header.public_output_bytes,
         )?;
+        if let Some(decoded) = kept {
+            inputs = inputs.with_kept_columns(decoded.clone());
+        }
         inputs.cpu_start = cpu_start.unwrap_or(0);
         let inputs_secs = t.elapsed().as_secs_f64();
         let mut parts = None;
@@ -7773,7 +8021,8 @@ fn lay_out_rest_streamed<'a>(
     let mut lay_one = |air: AirRef<'a>,
                        position: usize,
                        mut trace: TraceTable<F, E>,
-                       marks: &mut Vec<(&'static str, f64)>| {
+                       marks: &mut Vec<(&'static str, f64)>,
+                       prepared: Option<PreparedRun>| {
         if k == 0 {
             marks.push(("rest first received", at()));
         }
@@ -7830,7 +8079,7 @@ fn lay_out_rest_streamed<'a>(
             ledger.rest_laid.fetch_add(table.bytes(), Relaxed);
         }
         // A packer that stopped has its own error to report.
-        let _ = sink.send((k, secs, laid));
+        let _ = sink.send((k, prepared, laid));
         k += 1;
     };
     let mut tables = tables.into_iter();
@@ -7879,7 +8128,7 @@ fn lay_out_rest_streamed<'a>(
                     if !build.is_finished() {
                         ready += 1;
                     }
-                    lay_one(air, position, trace, &mut marks);
+                    lay_one(air, position, trace, &mut marks, None);
                 }
                 let airs = build
                     .join()
@@ -7910,9 +8159,31 @@ fn lay_out_rest_streamed<'a>(
         Vec::new()
     };
     let keccak_rnd_due = first.len();
-    if header.pages_first {
-        first.extend(page_positions(airs)?);
-    }
+    let pages = page_positions(airs)?;
+    let decode = decode_table_index(&refs)?;
+    let prepared = crate::tables::trace_builder::prepared_handout(
+        &mut first,
+        &pages,
+        &header.dense_page_tables,
+        decode,
+        header.pages_first,
+        header.bitwise_last,
+    );
+    let prepared = &first[prepared];
+    let mut prepared_run = Some(PreparedRun {
+        first: prepared[0],
+        shapes: prepared
+            .iter()
+            .map(|&i| {
+                let log_rows = if i == decode {
+                    header.decode_rows.trailing_zeros() as usize
+                } else {
+                    crate::tables::page_w::NUM_VARS
+                };
+                (refs[i].trace_layout().0, log_rows)
+            })
+            .collect(),
+    });
     let mut order = RestOrder::with_first(
         refs.iter().map(|air| air.trace_layout().0).collect(),
         &first,
@@ -7935,7 +8206,6 @@ fn lay_out_rest_streamed<'a>(
         );
     }
     if header.pages_first {
-        let pages = &first[keccak_rnd_due..];
         eprintln!(
             "BLOCK REST ORDER: the page tables next · {} table(s) at {}..{}",
             pages.len(),
@@ -7959,6 +8229,7 @@ fn lay_out_rest_streamed<'a>(
                         && local_bytes::sends_local(air.bus_interactions())
                 })
                 .collect(),
+            prepared_run: prepared_run.clone().expect("the prepared run is still due"),
             table_counts: header.table_counts.clone(),
             runtime_page_ranges: runtime_page_ranges.clone(),
             public_output: header.public_output_bytes.clone(),
@@ -8006,7 +8277,8 @@ fn lay_out_rest_streamed<'a>(
         {
             let _ = ahead.last.set((sent, bitwise_shape));
         }
-        lay_one(refs[position], position, trace, &mut marks);
+        let prepared = prepared_run.take_if(|run| run.first == position);
+        lay_one(refs[position], position, trace, &mut marks, prepared);
         sent += 1;
     }
     order.finish()?;
@@ -8117,6 +8389,7 @@ impl Laid {
 
 /// Local witness path of the range-levels reference. Its only whole-block
 /// verification is the file check in the reference entry point.
+#[cfg(test)]
 pub(crate) fn prove_range_reference(
     elf: &[u8],
     input: &[u8],
@@ -8133,20 +8406,42 @@ pub(crate) fn prove_range_reference(
     ),
     Error,
 > {
+    prove_range_reference_program(elf.into(), input, opts, format, options, cuts, clock)
+        .map(|(proof, roots, owners, _)| (proof, roots, owners))
+}
+
+pub(crate) fn prove_range_reference_program(
+    program: BlockProgram<'_>,
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    cuts: &[usize],
+    clock: cluster::stages::Clock,
+) -> Result<
+    (
+        BlockWhirProof,
+        Vec<PreparedRoots>,
+        crate::lfm::cluster_levels::LeafOwners,
+        u64,
+    ),
+    Error,
+> {
     let window =
         cluster::tcp::validate_options(options).map_err(|e| Error::Prover(e.to_string()))?;
     check_memory_format(format)?;
-    let program = Elf::load(elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
+    let parsed = program.parse()?;
     lock_block_pool();
     clock.mark("input-checked");
     let roots = std::sync::OnceLock::new();
     let mut owners = Default::default();
+    let mut stamps = BlockStamps::default();
     let proof = {
         cluster::range::prove_local(
             cuts,
             None,
-            &program,
-            elf,
+            parsed.as_ref(),
+            program.elf,
             input,
             window,
             opts,
@@ -8156,7 +8451,7 @@ pub(crate) fn prove_range_reference(
                 let _ = roots.set(prepared.to_vec());
             },
             &|_| {},
-            &mut BlockStamps::default(),
+            &mut stamps,
             Some(&mut owners),
             clock,
         )
@@ -8164,7 +8459,7 @@ pub(crate) fn prove_range_reference(
     let roots = roots
         .into_inner()
         .ok_or_else(|| Error::Prover("missing reference prepared roots".into()))?;
-    Ok((proof, roots, owners))
+    Ok((proof, roots, owners, stamps.executor.cycles))
 }
 
 /// The block's proof with the build streamed into phase A: a builder thread
@@ -8292,6 +8587,19 @@ fn prove_streamed_on_host<'a>(
     let settings = cluster::tcp::witness_settings();
     let bitwise_slot = replicated.then(crate::tables::trace_builder::BitwiseSlot::default);
     let bitwise_slot = bitwise_slot.as_ref();
+    // A pair's machines keep DECODE's columns for the program and BITWISE's for
+    // the process ([`BlockAirInputs::with_kept_columns`]).
+    let kept = replicated
+        .then(|| {
+            crate::tables::decode::decoded_for_verifier(
+                elf_bytes,
+                program,
+                &block_format_tag(format),
+            )
+        })
+        .transpose()
+        .map_err(|e| Error::ElfLoad(format!("an executable word does not decode: {e}")))?;
+    let kept = kept.as_ref();
     let stream_airs = &airs.stream;
     let stream_form = stream_airs.form;
     let gpack_start = gpack::counts();
@@ -8913,23 +9221,40 @@ fn prove_streamed_on_host<'a>(
                 let t = Instant::now();
                 let failed =
                     |e: executor::vm::execution::ExecutorError| Error::Execution(format!("{e}"));
+                // A range with windows before its own runs them by the
+                // checkpoint pass ([`Engine::advance_stamps`]): the machine
+                // state and each word's last-access timestamp, no records
+                // (nothing of those windows is sent to a walker).
+                let mut pass = lean_stream && range.is_some_and(|range| range.id > 0);
                 // The interpreter ([`exec_mode`]), and on the fast one the
                 // sampled re-execution by the reference
-                // (`LAMBDA_VM_EXEC_SHADOW`).
-                let mut executor =
-                    Engine::new(kind, program, private_inputs.to_vec()).map_err(failed)?;
+                // (`LAMBDA_VM_EXEC_SHADOW`). The history keeps a timestamp
+                // an aligned word: what the word walk reads.
+                // The pass is translated wherever it can be; the lean stream
+                // as `LAMBDA_VM_EXEC_AOT` says, as in [`Engine::new`].
+                let translate_lean = executor::vm::engine::lean_stream_translated();
+                let start_engine = |pass: bool| -> Result<Engine, Error> {
+                    let inputs = private_inputs.to_vec();
+                    let mut executor = if pass {
+                        Engine::with_checkpoint_pass(kind, program, inputs, translate_lean)
+                    } else {
+                        Engine::new(kind, program, inputs)
+                    }
+                    .map_err(failed)?;
+                    if history {
+                        executor.enable_word_history().map_err(failed)?;
+                        if lean_stream {
+                            executor.enable_lean_stream().map_err(failed)?;
+                        }
+                    }
+                    Ok(executor)
+                };
+                let mut executor = start_engine(pass)?;
+                let mut pass_logged = false;
                 let mut shadow = shadow_every
                     .map(|every| ShadowCheck::new(program, every))
                     .transpose()
                     .map_err(failed)?;
-                // The history keeps a timestamp an aligned word: what the
-                // word walk reads.
-                if history {
-                    executor.enable_word_history().map_err(failed)?;
-                    if lean_stream {
-                        executor.enable_lean_stream().map_err(failed)?;
-                    }
-                }
                 own.setup = t.elapsed().as_secs_f64();
                 eprintln!(
                     "BLOCK EXECUTOR ENGINE: {} · shadow check {} · log buffers fresh · history {}",
@@ -8976,12 +9301,15 @@ fn prove_streamed_on_host<'a>(
                     range.clock.mark("execute-start");
                 }
                 loop {
+                    // The range's first window, read once a window: every
+                    // decision below compares this window with it.
+                    let mut first = usize::MAX;
                     if let Some(range) = range {
                         range.check_cancelled()?;
                         if own.windows >= range.end_at(own.windows)? {
                             break;
                         }
-                        let first = range.first_at(own.windows)?;
+                        first = range.first_at(own.windows)?;
                         if first != usize::MAX && first > 0 && own.windows == first {
                             range.clock.mark("execute-prefix-done");
                         }
@@ -9016,8 +9344,53 @@ fn prove_streamed_on_host<'a>(
                         && history_check > 0
                         && own.windows.is_multiple_of(history_check))
                     .then(|| executor.snapshot());
+                    let by_pass = pass && range.is_some() && own.windows < first;
                     // `ran`: the window executed.
-                    let (logs, ran) = if lean_stream {
+                    let (logs, ran) = if by_pass {
+                        let ran = executor.advance_stamps(window).map_err(failed)?;
+                        if !pass_logged {
+                            pass_logged = true;
+                            let (lean, pass) = executor.translated_images();
+                            let engine = |bytes: usize| match bytes {
+                                0 => "the interpreter".to_string(),
+                                n => format!("translated ({n} native code bytes)"),
+                            };
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the windows before the range · pass {} · lean stream {}",
+                                engine(pass),
+                                engine(lean)
+                            );
+                        }
+                        if executor.pc() == 0 {
+                            // The block halts before the range: a range
+                            // before the last ends here, as on the lean
+                            // stream; the last owns the halting window and
+                            // needs its records, so it runs the block again
+                            // from cycle 0 on the lean stream alone.
+                            if !terminal {
+                                break;
+                            }
+                            eprintln!(
+                                "BLOCK EXECUTOR CHECKPOINT PASS: the block halts before the range; the lean stream again from cycle 0"
+                            );
+                            pass = false;
+                            executor = start_engine(false)?;
+                            own.windows = 0;
+                            own.cycles = 0;
+                            cycles = 0;
+                            continue;
+                        }
+                        let history = executor::vm::history::WindowHistory {
+                            words: true,
+                            lean: true,
+                            cycles: ran,
+                            ..Default::default()
+                        };
+                        (
+                            (ran > 0).then(|| (Vec::new(), Some(history))),
+                            Instant::now(),
+                        )
+                    } else if lean_stream {
                         // No logs: the window's walker re-runs it.
                         let window = executor.resume_word_lean(window).map_err(failed)?;
                         (
@@ -9086,17 +9459,19 @@ fn prove_streamed_on_host<'a>(
                     }
                     if let Some(range) = range {
                         let halts = executor.pc() == 0;
-                        let owns = own.windows >= range.first_at(own.windows)?;
+                        let owns = own.windows >= first;
                         own.windows += 1;
                         if halts && !terminal {
                             break;
                         }
-                        if !owns && !halts {
+                        // A pass window has no records: never sent (it
+                        // never halts here, see above, and never owns).
+                        if by_pass || (!owns && !halts) {
                             continue;
                         }
                         own.windows -= 1;
                         #[cfg(test)]
-                        if range.worker.is_some() && own.windows == range.first_at(own.windows)? {
+                        if range.worker.is_some() && own.windows == first {
                             cluster::tcp::fault_pause("range-build");
                             cluster::range::tamper_boundary(&mut logs, &mut window_history);
                         }
@@ -9754,6 +10129,7 @@ fn prove_streamed_on_host<'a>(
                     range: range.map(|job| RangePack {
                         job,
                         globals: Vec::new(),
+                        prepared: None,
                     }),
                     ledger,
                     open_bytes: 0,
@@ -9788,6 +10164,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Whole(traces) => lay_out_rest(
                             traces,
                             program,
+                            kept,
                             opts,
                             format,
                             run_airs,
@@ -9805,6 +10182,7 @@ fn prove_streamed_on_host<'a>(
                         RestIn::Stream(stream) => lay_out_rest_streamed(
                             stream,
                             program,
+                            kept,
                             opts,
                             run_airs,
                             airs_beside.then_some(EarlyAirs {
@@ -9869,7 +10247,7 @@ fn prove_streamed_on_host<'a>(
                     page_configs,
                     refs,
                     prepared,
-                    tables: rest_tables,
+                    tables: mut rest_tables,
                     marks: rest_marks,
                     slowest,
                     busy: rest_busy,
@@ -9899,9 +10277,42 @@ fn prove_streamed_on_host<'a>(
                         return Err(Error::Prover(format!("table {i} built twice")));
                     }
                 }
+                let mut prepared_run = None;
+                if !rest_tables.is_empty() {
+                    let page_tables = block_page_tables(&page_configs, format)?;
+                    let dense = crate::genesis::dense_page_tables(&page_configs, &page_tables);
+                    let pages = page_positions(airs)?;
+                    let mut first = Vec::new();
+                    let prepared = crate::tables::trace_builder::prepared_handout(
+                        &mut first,
+                        &pages,
+                        &dense,
+                        decode_table_index(&refs)?,
+                        false,
+                        false,
+                    );
+                    let prepared = &first[prepared];
+                    rest_tables.sort_by_key(|&(i, ..)| {
+                        first
+                            .iter()
+                            .position(|&p| p == i)
+                            .unwrap_or(first.len() + i)
+                    });
+                    prepared_run = Some(PreparedRun {
+                        first: prepared[0],
+                        shapes: rest_tables
+                            .iter()
+                            .filter(|(i, ..)| prepared.contains(i))
+                            .map(|&(_, shape, ..)| shape)
+                            .collect(),
+                    });
+                }
                 for (i, shape, table, counts) in rest_tables {
                     if shapes[i].replace(shape).is_some() {
                         return Err(Error::Prover(format!("table {i} built twice")));
+                    }
+                    if let Some(prepared) = prepared_run.take_if(|run| run.first == i) {
+                        packer.reserve_prepared(prepared)?;
                     }
                     packer.place(Key::Air(i), shape, table, counts)?;
                 }
@@ -10044,7 +10455,6 @@ fn prove_streamed_on_host<'a>(
             let block = match pass {
                 cluster::Pass::Range(range)
                     if range.commits_streamed()
-                        && cluster::range::owner_groups()
                         && range
                             .worker
                             .is_none_or(|worker| worker.owner_card().is_some()) =>

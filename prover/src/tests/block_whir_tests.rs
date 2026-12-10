@@ -545,6 +545,93 @@ fn a_packed_table_with_a_wrong_preprocessed_column_is_refused() {
     );
 }
 
+/// A pair's prover keeps DECODE's fixed columns for its program and
+/// BITWISE's for the process (`BlockAirInputs::with_kept_columns`): the same
+/// columns as made at every call, and the layout still checks every table
+/// against them, refusing one changed word of the last fixed column in the
+/// last row.
+///
+/// Mutation: the check left out for a kept AIR (the honest and the changed
+/// table both lay out).
+#[test]
+fn kept_fixed_columns_are_the_same_and_still_checked() {
+    use executor::elf::Elf;
+    use executor::vm::execution::Executor;
+
+    let elf = asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let logs = Executor::new(&program, Vec::new())
+        .expect("the executor starts")
+        .run()
+        .expect("the program runs")
+        .logs;
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
+    let opts = ProofOptions::default_test_options();
+    let decoded = crate::tables::decode::decoded_for_verifier(&elf, &program, b"kept columns")
+        .expect("the program decodes");
+    let inputs = crate::BlockAirInputs::new(
+        &opts,
+        &program,
+        crate::cpu_heights_from_traces(&traces),
+        &traces.public_output_bytes,
+    )
+    .expect("the block's inputs")
+    .with_kept_columns(decoded);
+    let kept = crate::block_airs(
+        &program,
+        &opts,
+        &traces.table_counts(),
+        &inputs,
+        crate::tables::keccak_rnd::KeccakRndForm::Full,
+        crate::tables::ecdas::EcdasForm::Bytes,
+    );
+    let airs = crate::test_utils::word_trace_airs(&program, &opts, &traces);
+    let refs = airs.air_refs();
+    let pairs = airs.air_trace_pairs(&mut traces);
+    let tables: Vec<_> = pairs
+        .into_iter()
+        .zip(refs.iter().copied())
+        .map(|((_, trace, _), air)| (air, trace))
+        .filter(|(air, _)| matches!(air.name(), "BITWISE" | "DECODE"))
+        .collect();
+    assert_eq!(tables.len(), 2, "BITWISE and DECODE");
+    for (plain, trace) in tables {
+        let air = match plain.name() {
+            "BITWISE" => kept.bitwise.as_ref(),
+            _ => kept.decode.as_ref(),
+        };
+        let fixed = air.precomputed_columns();
+        assert!(!fixed.is_empty(), "{}: fixed columns", air.name());
+        assert!(
+            fixed == plain.precomputed_columns(),
+            "{}: the same columns",
+            air.name()
+        );
+        let shape = (
+            trace.main_table.width,
+            trace.main_table.height.trailing_zeros() as usize,
+        );
+        let mut honest = trace.clone();
+        assert!(honest.pack_main_narrow(), "{}: packs", air.name());
+        block_whir::table_of_narrow(air, &mut honest, shape).expect("the honest table lays out");
+        let (row, col) = (trace.main_table.height - 1, fixed.len() - 1);
+        let mut wrong = trace.clone();
+        let word = *wrong.main_table.get(row, col);
+        wrong
+            .main_table
+            .set(row, col, word + FieldElement::<crate::test_utils::F>::one());
+        assert!(wrong.pack_main_narrow());
+        let refused = block_whir::table_of_narrow(air, &mut wrong, shape)
+            .err()
+            .expect("a changed fixed word is refused");
+        assert!(
+            format!("{refused:?}").contains(&format!("preprocessed column {col}")),
+            "{refused:?}"
+        );
+    }
+}
+
 /// A narrow table whose width map is wrong widens to other words than were
 /// committed, and the prover refuses at the opening: the recomputed codeword
 /// does not hash to the kept tree top.
@@ -2199,12 +2286,9 @@ fn bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies() {
     );
 }
 
-/// ★ The page tables handed on right after KECCAK_RND's
-/// ([`Deviations::pages_first`], the block's default; `Some(false)` rolls it
-/// back): every page table is packed before DECODE, the first other table of
-/// the rest in AIR order, and in the rollback every one after it. The
-/// partition moves, the tables and their counts do not, and both proofs
-/// verify under the unchanged verifier. The default is the knob on.
+/// ★ Pages-first moves the remaining pages after the prepared run and before
+/// KECCAK_RC. With the knob off they keep their AIR order. Both settings
+/// carry the same canonical prepared run and prove the same set of tables.
 #[test]
 fn pages_first_moves_the_partition_and_verifies() {
     let elf = asm_elf_bytes("test_keccak256");
@@ -2244,21 +2328,38 @@ fn pages_first_moves_the_partition_and_verifies() {
         .iter()
         .position(|n| n == "DECODE")
         .expect("a DECODE table") as u32;
+    let keccak_rc = names
+        .iter()
+        .position(|n| n == "KECCAK_RC")
+        .expect("a KECCAK_RC table") as u32;
+    let dense = crate::genesis::dense_page_tables(&frame.page_configs, &frame.page_tables);
+    let canonical: Vec<_> = dense.iter().map(|&i| pages[i]).chain([decode]).collect();
+    let other_pages: Vec<_> = pages.iter().filter(|p| !canonical.contains(p)).collect();
     assert!(!pages.is_empty(), "no page table");
+    assert!(!other_pages.is_empty(), "no unprepared page table");
     let flat = |p: &BlockWhirProof| p.groups.iter().flatten().copied().collect::<Vec<u32>>();
     let at = |order: &[u32], t: u32| order.iter().position(|&x| x == t).expect("in a group");
-    let before_decode = |p: &BlockWhirProof| {
+    let pages_before_keccak_rc = |p: &BlockWhirProof| {
+        assert!(block_whir::canonical_prepared(&p.groups, &canonical));
         let order = flat(p);
-        let d = at(&order, decode);
-        pages.iter().filter(|&&t| at(&order, t) < d).count()
+        let rc = at(&order, keccak_rc);
+        other_pages.iter().filter(|&&&t| at(&order, t) < rc).count()
     };
     assert_eq!(
-        before_decode(&default),
-        pages.len(),
+        pages_before_keccak_rc(&default),
+        other_pages.len(),
         "the default: the pages next"
     );
-    assert_eq!(before_decode(&first), pages.len(), "the pages next");
-    assert_eq!(before_decode(&rollback), 0, "the rollback: AIR order");
+    assert_eq!(
+        pages_before_keccak_rc(&first),
+        other_pages.len(),
+        "the pages next"
+    );
+    assert_eq!(
+        pages_before_keccak_rc(&rollback),
+        0,
+        "the rollback: AIR order"
+    );
     assert_eq!(default.groups, first.groups, "the default's partition");
     assert_ne!(
         rollback.groups, default.groups,

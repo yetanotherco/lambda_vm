@@ -105,7 +105,7 @@ To get sample programs to work with, compile the bundled assembly tests:
 make compile-programs-asm
 ```
 
-This emits ELF files under `executor/program_artifacts/asm/`. They are enough for `execute`. `prove` and `verify` below use the ethrex guest, built by `make compile-programs-rust`. With those in place, you can run the three core commands:
+This emits ELF files under `executor/program_artifacts/asm/`. They are enough for `execute`. `prove` and `verify` below use the ethrex guest `ethrex_gp2` (ethrex's guest-program-v2), built by `make compile-programs-rust`, on a mainnet block whose input `make ethrex-gp2-real-block-input` writes. With those in place, you can run the three core commands:
 
 #### Execute
 
@@ -120,21 +120,26 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 Generate a block proof of the execution: a BLAKE3 WHIR base and two BLAKE3 recursion levels. The input is the guest's private input.
 
 ```sh
-make compile-programs-rust
-cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex.elf \
-    --input executor/tests/ethrex_empty_block.bin -o /tmp/proof.bin
+make compile-programs-rust ethrex-gp2-real-block-input
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.elf \
+    --input executor/tests/ethrex_gp2_mainnet_25368371.bin -o /tmp/proof.bin
 ```
+
+`make executor/program_artifacts/rust/ethrex_gp2.vkey` generates the trusted verifier key beside the GP2 ELF.
+Regenerate it whenever the ELF, the verifier format or the prover build changes, and pass it to `cli verify --verifier-key`.
+The key finds a stack's roots by the stack's inputs without rebuilding its columns, so a build that changes how DECODE or ELF-page columns are built must bump the inputs digest's domain word (`stack_inputs_digest`); a pinned unit test fails until it does.
+
+The legacy guest `executor/program_artifacts/rust/ethrex.elf` (rkyv input, e.g. `executor/tests/ethrex_empty_block.bin`) is still built and proves the same 192-byte statement.
 
 #### Verify
 
 Verify a proof against the trusted ELF. `verify` accepts only the ethrex guest's output, under the chain configuration hash of its network or the one given with `--chain-config-hash`. The command exits `0` on success and `1` on failure:
 
 ```sh
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex.elf \
-    --chain-config-hash <HEX>
+cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex_gp2.elf
 ```
 
-The fixture's block is on a test chain, so the hash comes from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
+The block is on mainnet, so its configuration hash is built in. A block of another chain, such as the legacy guest's test-chain fixtures, needs `--chain-config-hash <HEX>` from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
 
 For block proofs, `cli prove --compression 1|2|3|4` selects a
 compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without

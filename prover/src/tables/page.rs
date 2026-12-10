@@ -13,7 +13,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 1 << 18;
 pub use executor::vm::registers::STACK_TOP;
 
 /// Configuration for one memory page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageConfig {
     /// Base address of this page (must be page-aligned).
     pub page_base: u64,

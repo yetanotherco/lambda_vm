@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
-use multilinear::mle::PointWeights;
+use multilinear::mle::{PointWeights, SparseFold};
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
@@ -183,6 +183,7 @@ pub(crate) struct CountAt {
 
 /// What a checked piece leaves the join.
 #[derive(Debug, Default)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 pub(crate) struct PieceOut {
     pub(crate) first_addr: u64,
     pub(crate) end_addr: u64,
@@ -704,6 +705,8 @@ impl Joiner {
 
     /// Adds one piece's output, the piece checked from `start`.
     pub(crate) fn add(&mut self, out: PieceOut, start: &PieceStart) -> Result<(), Refusal> {
+        #[cfg(test)]
+        super::pieces_oracle_tests::record_piece(&out);
         let PieceOut {
             first_addr,
             end_addr,
@@ -932,9 +935,15 @@ impl Joiner {
 /// constants; the final merge deduplicates constants across parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartCount {
+    /// Total instructions emitted by this part when counted alone.
+    pub(crate) instrs: usize,
     pub(crate) allocs: u64,
     pub(crate) rows: [usize; NUM_CHIPS],
     pub(crate) consts: Vec<[u64; 4]>,
+    /// Each constant's address less the part's first address, as the count
+    /// emitted it (parallel to `consts`): where [`const_seats`] places the
+    /// constants the part makes first.
+    pub(crate) const_at: Vec<u64>,
     pub(crate) one_output_selects: usize,
     pub(crate) cap_tables: u64,
     pub(crate) arena_words: u32,
@@ -952,8 +961,9 @@ pub(crate) struct ChunkCounter {
     first_addr: u64,
     end_addr: u64,
     count: PartCount,
-    /// Each select's two outputs' reads so far, by output.
-    select_reads: HashMap<u64, u64>,
+    /// Reads plus one by address offset from `first_addr`, or zero for an address
+    /// that is not a select output.
+    select_reads: Vec<u64>,
     selects: Vec<(u64, u64)>,
     largest: usize,
 }
@@ -971,7 +981,7 @@ impl ChunkCounter {
                 front_reads: vec![0; front_end as usize],
                 ..PartCount::default()
             },
-            select_reads: HashMap::new(),
+            select_reads: Vec::new(),
             selects: Vec::new(),
             largest: 0,
         }
@@ -984,14 +994,22 @@ impl ChunkCounter {
     /// One sealed chunk counted.
     pub(crate) fn absorb(&mut self, piece: SealedPiece) {
         let first = piece.first_addr;
+        self.count.instrs += piece.instrs.len();
         self.largest = self.largest.max(piece.instrs.len());
+        let need = piece.end_addr.saturating_sub(self.first_addr) as usize;
+        if self.select_reads.len() < need {
+            self.select_reads.resize(need, 0);
+        }
         for instr in &piece.instrs {
             let (c, n) = chip_rows_of(instr);
             self.count.rows[c] += n;
             match instr {
-                Instr::Const { value, .. } => self.count.consts.push(core::array::from_fn(|i| {
-                    GoldilocksField::canonical(value[i].value())
-                })),
+                Instr::Const { out, value, .. } => {
+                    self.count.consts.push(core::array::from_fn(|i| {
+                        GoldilocksField::canonical(value[i].value())
+                    }));
+                    self.count.const_at.push(out.0 - self.first_addr);
+                }
                 Instr::Select { out_l, out_r, .. } => {
                     for out in [out_l.0, out_r.0] {
                         let reads = out
@@ -999,7 +1017,11 @@ impl ChunkCounter {
                             .and_then(|k| piece.reads.get(k as usize))
                             .copied()
                             .unwrap_or(0);
-                        self.select_reads.insert(out, reads);
+                        if let Some(k) = out.checked_sub(self.first_addr)
+                            && let Some(slot) = self.select_reads.get_mut(k as usize)
+                        {
+                            *slot = reads + 1;
+                        }
                     }
                     self.selects.push((out_l.0, out_r.0));
                 }
@@ -1010,8 +1032,11 @@ impl ChunkCounter {
         for &(a, n) in &piece.outside {
             if a < self.front_end {
                 self.count.front_reads[a as usize] += n;
-            } else if let Some(reads) = self.select_reads.get_mut(&a) {
-                *reads += n;
+            } else if let Some(k) = a.checked_sub(self.first_addr)
+                && let Some(slot) = self.select_reads.get_mut(k as usize)
+                && *slot != 0
+            {
+                *slot += n;
             }
         }
         self.end_addr = self.end_addr.max(piece.end_addr);
@@ -1020,7 +1045,11 @@ impl ChunkCounter {
     /// The part's count, its arena words and its bus fractions given; and
     /// the most instructions one chunk held.
     pub(crate) fn finish(self, arena_words: u32, outputs: usize) -> (PartCount, usize) {
-        let unread = |a: u64| self.select_reads.get(&a).is_none_or(|&n| n == 0);
+        let unread = |a: u64| {
+            a.checked_sub(self.first_addr)
+                .and_then(|k| self.select_reads.get(k as usize))
+                .is_none_or(|&n| n <= 1)
+        };
         let one_output_selects = self
             .selects
             .iter()
@@ -1161,6 +1190,1024 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
     Ok(plan)
 }
 
+// ======================= a part folded as it is emitted =======================
+
+/// The chips' names as the validator reports them, in [`chip`] order.
+const CHIP_NAMES: [&str; NUM_CHIPS] = [
+    "LFM_CONST",
+    "LFM_BALU",
+    "LFM_XALU",
+    "LFM_SELECT",
+    "LFM_BITDEC",
+    "LFM_LANES",
+    "LFM_HINT",
+    "LFM_PUBLIC",
+    "B3L_HEAD",
+    "LEAN_MUX",
+    "LEAN_CAP",
+    "LEAN_CAP_READ",
+];
+
+/// A written cell's multiplicity slot: its writer's chip, the column and the
+/// part's row in that chip, packed; [`SLOT_HELD`] for a select's or a mux's
+/// outputs, whose rows are placed at the part's end.
+const SLOT_HELD: u64 = u64::MAX;
+
+fn pack_slot(chip: usize, col: usize, row: usize) -> u64 {
+    ((chip as u64 + 1) << 56) | ((col as u64) << 40) | row as u64
+}
+
+fn unpack_slot(slot: u64) -> (usize, usize, usize) {
+    (
+        ((slot >> 56) - 1) as usize,
+        ((slot >> 40) & 0xFFFF) as usize,
+        (slot & 0xFF_FFFF_FFFF) as usize,
+    )
+}
+
+/// Each written cell of `instr` (a row of its own chip at the part's row
+/// `row`) with the column its multiplicity sits in: [`backfill`]'s outputs,
+/// in its order, laid out as [`emit_rows`] lays them. Selects and muxes are
+/// held to the part's end and have none here.
+fn mult_slots(instr: &Instr, row: usize, mut slot: impl FnMut(Addr, usize, usize)) {
+    use super::layout as l;
+    match instr {
+        Instr::Const { out, .. } => slot(*out, l::const_::MULT, row),
+        Instr::BaseAlu { out, .. } => slot(*out, l::balu::MULT, row),
+        Instr::ExtAlu { out, .. } => slot(*out, l::xalu::MULT, row),
+        Instr::Hint { out, .. } => slot(*out, l::hint::MULT, row),
+        Instr::Pack { out, .. } => slot(*out, l::lanes::WORD_MULT, row),
+        Instr::Unpack { outs, .. } => {
+            for (i, out) in outs.iter().enumerate() {
+                slot(*out, l::lanes::LANE_MULT0 + i, row);
+            }
+        }
+        Instr::CapRead { out, .. } => slot(*out, l::cap_read::MULT, row),
+        Instr::CapTable(t) => slot(t.handle, l::cap::H_MULT, row),
+        Instr::BitDec { bits, halves, .. } => {
+            for (i, (addr, _)) in bits.iter().enumerate() {
+                slot(*addr, l::bitdec::bit_mult(i), row);
+            }
+            if let Some([h0, h1]) = halves {
+                slot(h0.0, l::bitdec::HALF0_MULT, row);
+                slot(h1.0, l::bitdec::HALF1_MULT, row);
+            }
+        }
+        Instr::B3l(k) => {
+            for j in 0..l::b3l::DIGEST_WORDS {
+                slot(k.outs[j], l::b3l::ocnt(j), row);
+            }
+            if let Some(rev) = &k.rev {
+                for j in 0..l::b3l::DIGEST_WORDS {
+                    slot(rev.outs[j], l::b3l::rcnt(j), row);
+                }
+            }
+        }
+        Instr::Select { .. } | Instr::Mux { .. } | Instr::Public { .. } => {}
+    }
+}
+
+/// ★ One part of a level program checked and folded as it is emitted, a
+/// chunk of instructions at a time, holding no more of it than a chunk:
+/// [`consume`]'s checks and fold, the same verdict and the same output,
+/// streamed.
+///
+/// - As each chunk arrives: every write inside the part's addresses and
+///   written once (a bitset); every read below the part's end, and below
+///   every write of its instruction when the cell is already written (a read
+///   of a cell not yet written is held: it is today's "read of an unwritten
+///   cell" if the cell is never written, else the operand-order check);
+///   each read of the part's cells counted, each read below the part listed;
+///   the chunk's rows by today's encoder ([`emit_rows`]), held to today's
+///   shape and row checks ([`validator::check_group_shapes`],
+///   [`validator::check_rows`], from the chunk's first rows) and folded
+///   ([`fold_chip`]) with every multiplicity zero; each written cell's
+///   multiplicity slot recorded. Selects and muxes are held.
+/// - At the part's end, with the builder's read counts: the held selects
+///   through today's select pass and encoder; the held reads; the builder's
+///   counts of unwritten cells; the reads below the part against the
+///   builder's; each written cell's count against the recount (check 4);
+///   the declared cells; each multiplicity against the bound (check 9); and
+///   each count folded at its slot, which is the multiplicity columns' fold.
+pub(crate) struct PartFolder<Fr: std::ops::Deref<Target = LevelFrame>> {
+    frame: Fr,
+    start: PieceStart,
+    first: u64,
+    end: u64,
+    every: usize,
+    written: Vec<u64>,
+    slots: Vec<u64>,
+    recount: Vec<u32>,
+    /// Reads of the part's cells not yet written when read: the address,
+    /// the instruction's index and its first write.
+    held_reads: Vec<(u64, usize, Option<u64>)>,
+    outside: HashMap<u64, u64>,
+    /// Selects and muxes, in program order.
+    held: Vec<Instr>,
+    rank: [usize; NUM_CHIPS],
+    cap_tables: u64,
+    /// The part's constants: their addresses and rows.
+    consts: Vec<(u64, usize)>,
+    /// The constants the part makes, in order: `(value, address)`.
+    made: Vec<([u64; 4], u64)>,
+    sums: HashMap<usize, Vec<FEE>>,
+    max_hint: HashMap<u32, u32>,
+    reads_total: u64,
+    index: usize,
+    error: Option<Refusal>,
+    writes: Vec<Addr>,
+    reads: Vec<Addr>,
+    /// The chunks' row builders, kept for their buffers.
+    rows: Option<super::compiler::GroupBuilders>,
+}
+
+/// The instructions a [`PartFolder`] takes at once: a chunk whose rows stay
+/// in a core's cache (on one RTX 5090 host's 12 cores, level 1 of 25481021
+/// folds in 0.36 s at 2^12 and 0.60 s at 2^16).
+pub(crate) const FOLD_CHUNK: usize = 1 << 12;
+
+impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
+    /// A folder of the part at addresses `[first, end)` whose rows start at
+    /// `start`, under `frame`, taking `every` instructions at a time.
+    pub(crate) fn new(frame: Fr, start: PieceStart, first: u64, end: u64, every: usize) -> Self {
+        let len = end.saturating_sub(first) as usize;
+        Self {
+            frame,
+            start,
+            first,
+            end,
+            every: every.max(1),
+            written: vec![0u64; len.div_ceil(64)],
+            slots: vec![0u64; len],
+            recount: vec![0u32; len],
+            held_reads: Vec::new(),
+            outside: HashMap::new(),
+            held: Vec::new(),
+            rank: [0; NUM_CHIPS],
+            cap_tables: 0,
+            consts: Vec::new(),
+            made: Vec::new(),
+            sums: HashMap::new(),
+            max_hint: HashMap::new(),
+            reads_total: 0,
+            index: 0,
+            error: None,
+            writes: Vec::new(),
+            reads: Vec::new(),
+            rows: None,
+        }
+    }
+
+    pub(crate) fn every(&self) -> usize {
+        self.every
+    }
+
+    /// The constants the part made, in order: `(value, address)`
+    /// ([`check_made`]).
+    pub(crate) fn made(&self) -> &[([u64; 4], u64)] {
+        &self.made
+    }
+
+    /// Whether the part publishes a word (a row of the public chip).
+    pub(crate) fn publishes(&self) -> bool {
+        self.rank[chip::PUBLIC] > 0
+    }
+
+    fn is_written(&self, k: usize) -> bool {
+        self.written[k / 64] >> (k % 64) & 1 == 1
+    }
+
+    /// The next chunk of the part's instructions, in program order. A
+    /// refusal is kept and returned by [`Self::finish`]; nothing after it is
+    /// read.
+    pub(crate) fn absorb(&mut self, instrs: &[Instr]) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Err(refusal) = self.absorb_checked(instrs) {
+            self.error = Some(refusal);
+        }
+    }
+
+    fn absorb_checked(&mut self, instrs: &[Instr]) -> Result<(), Refusal> {
+        let (first, end) = (self.first, self.end);
+        let rank_before = self.rank;
+        let caps_before = self.cap_tables;
+        let mut cap_instrs = 0u64;
+        for instr in instrs {
+            let idx = self.index;
+            self.index += 1;
+            // Check 1: every write inside the part, once.
+            self.writes.clear();
+            instr.writes_into(&mut self.writes);
+            let mut min_write: Option<u64> = None;
+            for &Addr(w) in &self.writes {
+                if !(first..end).contains(&w) {
+                    return piece_err(format!(
+                        "a write of address {w} outside the piece's addresses {first}..{end}"
+                    ));
+                }
+                let k = (w - first) as usize;
+                if self.is_written(k) {
+                    return Err(LfmViolation::DoubleWrite { addr: w }.into());
+                }
+                self.written[k / 64] |= 1 << (k % 64);
+                min_write = Some(min_write.map_or(w, |m| m.min(w)));
+            }
+            // Checks 2 and 3, and the recount.
+            self.reads.clear();
+            instr.reads_into(&mut self.reads);
+            for &Addr(r) in &self.reads {
+                self.reads_total += 1;
+                if r >= end {
+                    return piece_err(format!(
+                        "a read of address {r}, at or past the piece's end {end}"
+                    ));
+                }
+                if r >= first {
+                    let k = (r - first) as usize;
+                    self.recount[k] = self.recount[k].checked_add(1).ok_or_else(|| {
+                        Refusal::Piece(format!("address {r}'s reads overflow a count"))
+                    })?;
+                    if !self.is_written(k) {
+                        self.held_reads.push((r, idx, min_write));
+                        continue;
+                    }
+                } else {
+                    *self.outside.entry(r).or_insert(0) += 1;
+                }
+                if let Some(w) = min_write
+                    && r >= w
+                {
+                    return Err(LfmViolation::CyclicRead {
+                        instr: idx,
+                        addr: r,
+                    }
+                    .into());
+                }
+            }
+            // The rows' bookkeeping: each written cell's slot. An instruction
+            // that writes takes a row of its own (an empty cap table would
+            // give its handle the next table's row).
+            let (c, n) = chip_rows_of(instr);
+            if n == 0 && !self.writes.is_empty() {
+                return piece_err(format!(
+                    "instruction {idx} writes and takes no row of chip {c}"
+                ));
+            }
+            match instr {
+                Instr::Select { .. } | Instr::Mux { .. } => {
+                    for &Addr(w) in &self.writes {
+                        self.slots[(w - first) as usize] = SLOT_HELD;
+                    }
+                    self.held.push(instr.clone());
+                    continue;
+                }
+                Instr::Const { out, value, .. } => {
+                    self.consts.push((out.0, self.start.rows[c] + self.rank[c]));
+                    self.made.push((
+                        core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
+                        out.0,
+                    ));
+                }
+                Instr::Hint { arena, index, .. } => {
+                    let m = self.max_hint.entry(*arena).or_insert(*index);
+                    *m = (*m).max(*index);
+                }
+                Instr::CapTable(_) => cap_instrs += 1,
+                _ => {}
+            }
+            let row = self.rank[c];
+            let slots = &mut self.slots;
+            mult_slots(instr, row, |a, col, row| {
+                if let Some(k) = a.0.checked_sub(first) {
+                    slots[k as usize] = pack_slot(c, col, row);
+                }
+            });
+            self.rank[c] += n;
+        }
+        // The chunk's rows: today's encoder, shape and row checks, then the
+        // fold (multiplicities zero: they are folded at the part's end).
+        let b3l_first = self.start.rows[chip::B3L] + rank_before[chip::B3L];
+        let mut rows = self
+            .rows
+            .take()
+            .unwrap_or_else(|| super::compiler::GroupBuilders::new(b3l_first));
+        super::compiler::emit_rows_into(&mut rows, instrs);
+        #[allow(unused_mut)]
+        let mut groups = rows.take_groups().into_array_owned();
+        #[cfg(test)]
+        for f in row_faults::both().into_iter().flatten() {
+            if f.first_addr == first
+                && f.chip != chip::SELECT
+                && f.chip != chip::MUX
+                && let Some(local) = f.row.checked_sub(rank_before[f.chip])
+                && let Some(cell) = groups[f.chip]
+                    .data
+                    .get_mut(local * groups[f.chip].width + f.col)
+            {
+                *cell = FE::from(f.value);
+            }
+        }
+        let groups = LfmColumnGroups::from_array(groups);
+        validator::check_group_shapes(&groups, instrs)?;
+        validator::check_rows(
+            &groups,
+            RowStarts {
+                b3l: b3l_first,
+                cap_row: self.start.rows[chip::CAP] + rank_before[chip::CAP],
+                cap_tag: self.start.cap_tables + caps_before,
+            },
+            self.frame.lean_tables,
+        )?;
+        // Check 9 on the matrix: every multiplicity cell of every chip is
+        // zero as emitted (the counts are folded at their slots at the
+        // part's end, and bounded there).
+        validator::check_mult_ranges_under(&groups, 0)?;
+        // The cap tables, counted from the matrix: index-0 rows, one a table
+        // instruction.
+        let tables = (0..groups.cap.real_rows)
+            .filter(|&row| {
+                GoldilocksField::canonical(groups.cap.at(row, super::layout::cap::INDEX).value())
+                    == 0
+            })
+            .count() as u64;
+        if tables != cap_instrs {
+            return piece_err(format!(
+                "a chunk's cap rows open {tables} tables for {cap_instrs} table instructions"
+            ));
+        }
+        self.cap_tables += tables;
+        for (c, group) in groups.as_array().into_iter().enumerate() {
+            if c == chip::SELECT || c == chip::MUX {
+                continue;
+            }
+            if group.real_rows != self.rank[c] - rank_before[c] {
+                return piece_err(format!(
+                    "chip {c}'s rows in a chunk: {} encoded, {} counted",
+                    group.real_rows,
+                    self.rank[c] - rank_before[c]
+                ));
+            }
+            fold_chip(
+                &self.frame,
+                c,
+                self.start.rows[c] + rank_before[c],
+                group,
+                &mut self.sums,
+            )?;
+        }
+        rows.restore(groups, self.start.rows[chip::B3L] + self.rank[chip::B3L]);
+        self.rows = Some(rows);
+        Ok(())
+    }
+
+    /// The part's end: [`consume`]'s checks that need the builder's counts,
+    /// and its output. `reads` are the builder's counts of the part's cells,
+    /// by address from the part's first; `outside` its counts of the cells
+    /// below the part; `declared` the cells later parts read; `later` the
+    /// reads of the part's cells counted elsewhere (the front's).
+    pub(crate) fn finish(
+        mut self,
+        reads: &[u64],
+        outside: &[(u64, u64)],
+        declared: &[u64],
+        later: &[(u64, u64)],
+    ) -> Result<PieceOut, Refusal> {
+        if let Some(refusal) = self.error.take() {
+            return Err(refusal);
+        }
+        let (first, end) = (self.first, self.end);
+        let len = end
+            .checked_sub(first)
+            .ok_or_else(|| Refusal::Piece("a piece ends before it starts".into()))?
+            as usize;
+        if reads.len() != len {
+            return piece_err(format!(
+                "a piece of {len} addresses carries {} read counts",
+                reads.len()
+            ));
+        }
+        if outside.windows(2).any(|w| w[0].0 >= w[1].0)
+            || outside.last().is_some_and(|&(a, _)| a >= first)
+        {
+            return piece_err("a piece's outside reads are not distinct addresses below it");
+        }
+        let mut counts = reads.to_vec();
+        for &(a, n) in later {
+            if !(first..end).contains(&a) {
+                return piece_err(format!("a later read of address {a} outside the piece"));
+            }
+            let k = (a - first) as usize;
+            counts[k] = counts[k]
+                .checked_add(n)
+                .ok_or_else(|| Refusal::Piece(format!("address {a}'s reads overflow a count")))?;
+            self.recount[k] = u32::try_from(n)
+                .ok()
+                .and_then(|n| self.recount[k].checked_add(n))
+                .ok_or_else(|| Refusal::Piece(format!("address {a}'s reads overflow a count")))?;
+        }
+        // The select pass over the held selects and muxes, by the builder's
+        // counts; an output it drops is unwritten.
+        let mut before = Vec::with_capacity(self.held.len());
+        let mut ends = Vec::with_capacity(self.held.len());
+        for instr in &self.held {
+            instr.writes_into(&mut before);
+            ends.push(before.len());
+        }
+        if self.frame.lean_selects {
+            one_output_selects(&mut self.held, |a| {
+                a.0.checked_sub(first)
+                    .and_then(|k| counts.get(k as usize))
+                    .is_none_or(|&n| n == 0)
+            });
+        }
+        let mut after = Vec::new();
+        let mut start = 0;
+        for (instr, end) in self.held.iter().zip(ends) {
+            after.clear();
+            instr.writes_into(&mut after);
+            for &Addr(w) in &before[start..end] {
+                if !after.contains(&Addr(w)) {
+                    let k = (w - first) as usize;
+                    self.written[k / 64] &= !(1 << (k % 64));
+                    // A dropped output read by the instructions: today's
+                    // check 2 (its count from the builder is zero).
+                    if self.recount[k] > 0 {
+                        return Err(LfmViolation::ReadOfUnwritten { addr: w }.into());
+                    }
+                }
+            }
+            start = end;
+        }
+        // The held reads: check 2 on the written set, then check 3.
+        for &(r, idx, min_write) in &self.held_reads {
+            if !self.is_written((r - first) as usize) {
+                return Err(LfmViolation::ReadOfUnwritten { addr: r }.into());
+            }
+            if let Some(w) = min_write
+                && r >= w
+            {
+                return Err(LfmViolation::CyclicRead {
+                    instr: idx,
+                    addr: r,
+                }
+                .into());
+            }
+        }
+        // The builder's counts of reads of unwritten addresses: none.
+        for (k, &n) in counts.iter().enumerate() {
+            if n != 0 && !self.is_written(k) {
+                return Err(LfmViolation::ReadOfUnwritten {
+                    addr: first + k as u64,
+                }
+                .into());
+            }
+        }
+        // The builder's reads from outside, against the recount's.
+        if outside.len() != self.outside.len()
+            || outside.iter().any(|(a, n)| self.outside.get(a) != Some(n))
+        {
+            return piece_err(
+                "the builder's reads of cells below the piece are not the recount's".to_string(),
+            );
+        }
+        // Check 4: each written cell's multiplicity (the builder's count) is
+        // its recount.
+        for (k, (&count, &recount)) in counts.iter().zip(&self.recount).enumerate() {
+            if self.is_written(k) && count != u64::from(recount) {
+                return Err(LfmViolation::MultMismatch {
+                    addr: first + k as u64,
+                    expected: u64::from(recount),
+                    found: count,
+                }
+                .into());
+            }
+        }
+        // The held rows: backfilled, encoded, checked and folded as today.
+        {
+            let mut take = |a: Addr| {
+                a.0.checked_sub(first)
+                    .and_then(|k| counts.get(k as usize))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            for instr in &mut self.held {
+                backfill(instr, &mut take);
+            }
+        }
+        // The declared cells, where their counts sit (none a select's).
+        let mut declared_at = HashMap::new();
+        for &w in declared {
+            let Some(k) = w.checked_sub(first).filter(|&k| k < len as u64) else {
+                return piece_err(format!("declared cell {w} is not written by its piece"));
+            };
+            let k = k as usize;
+            match self.slots[k] {
+                SLOT_HELD => {
+                    return piece_err(format!(
+                        "declared cell {w} is written by a select, whose one-output form \
+                         no piece decides alone"
+                    ));
+                }
+                _ if !self.is_written(k) => {
+                    return piece_err(format!("declared cell {w} is not written by its piece"));
+                }
+                slot => {
+                    let (c, col, row) = unpack_slot(slot);
+                    declared_at.insert(
+                        w,
+                        (
+                            CountAt {
+                                chip: c,
+                                row: self.start.rows[c] + row,
+                                col,
+                            },
+                            counts[k],
+                        ),
+                    );
+                }
+            }
+        }
+        let rows = emit_rows(&self.held, 0);
+        #[allow(unused_mut)]
+        let mut held_groups = rows.into_array().map(|b| b.unpadded());
+        #[cfg(test)]
+        if let Some(f) = row_faults::get()
+            && f.first_addr == first
+            && (f.chip == chip::SELECT || f.chip == chip::MUX)
+            && let Some(cell) = held_groups[f.chip]
+                .data
+                .get_mut(f.row * held_groups[f.chip].width + f.col)
+        {
+            *cell = FE::from(f.value);
+        }
+        let held_groups = LfmColumnGroups::from_array(held_groups);
+        validator::check_group_shapes(&held_groups, &self.held)?;
+        validator::check_rows(&held_groups, RowStarts::WHOLE, self.frame.lean_tables)?;
+        validator::check_mult_ranges_under(&held_groups, self.frame.mult_bound)?;
+        let mut mults_total = 0u64;
+        for (_, group, cols) in validator::mult_columns(&held_groups) {
+            for row in 0..group.real_rows {
+                for &col in &cols {
+                    mults_total += GoldilocksField::canonical(group.at(row, col).value());
+                }
+            }
+        }
+        for c in [chip::SELECT, chip::MUX] {
+            let group = held_groups.as_array()[c];
+            fold_chip(&self.frame, c, self.start.rows[c], group, &mut self.sums)?;
+            self.rank[c] = group.real_rows;
+        }
+        // Check 9 on every other multiplicity, then their fold at their
+        // slots: the multiplicity columns' share of the sums.
+        let bound = self.frame.mult_bound;
+        struct WeightedFold<'a> {
+            weights: &'a Weights,
+            fold: SparseFold<GoldilocksExtension>,
+            sum: Vec<FEE>,
+        }
+        struct TableFold<'a> {
+            table: usize,
+            from: usize,
+            real: usize,
+            weighted: Option<WeightedFold<'a>>,
+        }
+        let flush = |run: TableFold<'_>, sums: &mut HashMap<usize, Vec<FEE>>| {
+            if let Some(WeightedFold {
+                weights,
+                mut fold,
+                mut sum,
+            }) = run.weighted
+            {
+                weights.sparse_flush(&mut fold, &mut sum);
+                sums.insert(run.table, sum);
+            }
+        };
+        let mut located: [Option<TableFold<'_>>; NUM_CHIPS] = Default::default();
+        for (k, (&slot, &count)) in self.slots.iter().zip(&counts).enumerate() {
+            if slot == 0 || slot == SLOT_HELD || !self.is_written(k) {
+                continue;
+            }
+            let (c, col, row) = unpack_slot(slot);
+            let mult = count;
+            if mult > bound {
+                return Err(LfmViolation::MultOutOfRange {
+                    chip: CHIP_NAMES[c],
+                    row,
+                    col,
+                    mult,
+                    bound,
+                }
+                .into());
+            }
+            mults_total += mult;
+            if mult == 0 {
+                continue;
+            }
+            let global = self.start.rows[c] + row;
+            let located = &mut located[c];
+            if !located
+                .as_ref()
+                .is_some_and(|run| (run.from..run.from + run.real).contains(&global))
+            {
+                if let Some(run) = located.take() {
+                    flush(run, &mut self.sums);
+                }
+                let (t, from, real) = self.frame.by_chip[c]
+                    .iter()
+                    .find_map(|&t| match self.frame.tables[t].source {
+                        TableSource::Chip { from, real, .. }
+                            if (from..from + real).contains(&global) =>
+                        {
+                            Some((t, from, real))
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        Refusal::Piece(format!("chip {c}'s row {global} sits past its tables"))
+                    })?;
+                let weighted = self.frame.weights[t].as_ref().map(|weights| {
+                    let width = self.frame.tables[t].width;
+                    let sum = self
+                        .sums
+                        .remove(&t)
+                        .unwrap_or_else(|| vec![FEE::zero(); width]);
+                    WeightedFold {
+                        weights,
+                        fold: weights.sparse(width),
+                        sum,
+                    }
+                });
+                *located = Some(TableFold {
+                    table: t,
+                    from,
+                    real,
+                    weighted,
+                });
+            }
+            let run = located.as_mut().expect("the chip's table fold");
+            if let Some(WeightedFold { weights, fold, sum }) = &mut run.weighted {
+                weights
+                    .sparse_add(fold, global - run.from, col, &FE::from(mult), sum)
+                    .map_err(|e| Refusal::Piece(format!("table {}'s fold: {e:?}", run.table)))?;
+            }
+        }
+        for run in located.into_iter().flatten() {
+            flush(run, &mut self.sums);
+        }
+        let consts = self
+            .consts
+            .iter()
+            .map(|&(a, row)| (a, (row, counts[(a - first) as usize])))
+            .collect();
+        let unwritten: Vec<u64> = (0..len)
+            .filter(|&k| !self.is_written(k))
+            .map(|k| first + k as u64)
+            .collect();
+        let mut sums: Vec<(usize, Vec<FEE>)> = self.sums.into_iter().collect();
+        sums.sort_by_key(|(t, _)| *t);
+        let mut outside_scheduled: Vec<u64> = self.outside.keys().copied().collect();
+        outside_scheduled.sort_unstable();
+        let cap_tables = self.cap_tables;
+        Ok(PieceOut {
+            first_addr: first,
+            end_addr: end,
+            rows: self.rank,
+            cap_tables,
+            sums,
+            outside: outside.to_vec(),
+            outside_scheduled,
+            consts,
+            declared: declared_at,
+            unwritten,
+            max_hint: self.max_hint,
+            reads_total: self.reads_total,
+            mults_total,
+        })
+    }
+}
+
+/// [`consume`]'s verdict and output by a [`PartFolder`]: the piece's
+/// instructions taken a chunk at a time. Tests only: the folder's oracle.
+#[cfg(test)]
+pub(crate) fn consume_streamed(
+    piece: SealedPiece,
+    start: &PieceStart,
+    frame: &LevelFrame,
+    declared: &[u64],
+    later: &[(u64, u64)],
+) -> Result<PieceOut, Refusal> {
+    let mut folder = PartFolder::new(frame, *start, piece.first_addr, piece.end_addr, FOLD_CHUNK);
+    for chunk in piece.instrs.chunks(folder.every()) {
+        folder.absorb(chunk);
+    }
+    folder.finish(&piece.reads, &piece.outside, declared, later)
+}
+
+/// A part's constants, as its [`PartFolder`] saw them made, against the
+/// constants [`const_seats`] placed in it ([`check_seats`]'s rule).
+pub(crate) fn check_made(
+    first: u64,
+    made: &[([u64; 4], u64)],
+    seats: &[([u64; 4], u64)],
+) -> Result<(), Refusal> {
+    if made.len() == seats.len() && made.iter().zip(seats).all(|(m, s)| m == s) {
+        return Ok(());
+    }
+    match made.iter().zip(seats).position(|(m, s)| m != s) {
+        Some(i) => piece_err(format!(
+            "the piece at {first} makes a constant at {} the count did not place there",
+            made[i].1
+        )),
+        None if made.len() > seats.len() => piece_err(format!(
+            "the piece at {first} makes a constant at {} the count did not place there",
+            made[seats.len()].1
+        )),
+        None => piece_err(format!(
+            "the piece at {first} makes fewer constants than the count placed in it"
+        )),
+    }
+}
+
+/// Each part's own constants: `(value, address in the whole program)`.
+pub(crate) type ConstSeats = Vec<([u64; 4], u64)>;
+
+/// ★ Where each part's own constants sit in the whole program, for a part
+/// emitted on its own builder ([`super::builder::LfmBuilder::resume_at`]):
+/// for the front, each group and the tail, the constants it makes first, in
+/// the order it makes them. A constant belongs to the earliest part that
+/// makes it, as in [`plan_pieces`]; the front's are made again on every
+/// part's builder, so the front lists none. Its address is the part's first
+/// address plus its offset in the count, less the constants before it that
+/// an earlier part made (the whole program does not allocate those again).
+pub(crate) fn const_seats(
+    counts: &ClosedCounts,
+    plan: &PiecesPlan,
+) -> Result<Vec<ConstSeats>, String> {
+    let parts: Vec<&PartCount> = std::iter::once(&counts.front)
+        .chain(&counts.groups)
+        .chain(std::iter::once(&counts.tail))
+        .collect();
+    if plan.first_addrs.len() != parts.len() {
+        return Err(format!(
+            "{} first addresses for {} parts",
+            plan.first_addrs.len(),
+            parts.len()
+        ));
+    }
+    let mut seen: HashSet<[u64; 4]> = HashSet::new();
+    let mut seats = Vec::with_capacity(parts.len());
+    for (k, p) in parts.iter().enumerate() {
+        if p.const_at.len() != p.consts.len() {
+            return Err(format!(
+                "part {k} counts {} constants and {} offsets",
+                p.consts.len(),
+                p.const_at.len()
+            ));
+        }
+        let mut own = Vec::new();
+        if k > 0 {
+            let mut reused = 0u64;
+            for (&value, &at) in p.consts.iter().zip(&p.const_at) {
+                if seen.insert(value) {
+                    let local = at
+                        .checked_sub(reused)
+                        .ok_or("a constant before the constants an earlier part made")?;
+                    own.push((
+                        value,
+                        plan.first_addrs[k]
+                            .checked_add(local)
+                            .ok_or("a constant's address overflows")?,
+                    ));
+                } else {
+                    reused += 1;
+                }
+            }
+        }
+        seats.push(own);
+    }
+    Ok(seats)
+}
+
+/// ★ A part emitted on its own builder holds exactly the constants
+/// [`const_seats`] gives it, at their addresses and in order. With every
+/// earlier part's held to its own, the builder of each part started from
+/// the whole program's constants (by induction from the front's, which each
+/// builder makes itself), so each part's emission is the whole program's.
+pub(crate) fn check_seats(piece: &SealedPiece, seats: &[([u64; 4], u64)]) -> Result<(), Refusal> {
+    let made = piece.instrs.iter().filter_map(|instr| match instr {
+        Instr::Const { out, value, .. } => Some((
+            core::array::from_fn::<u64, 4, _>(|i| GoldilocksField::canonical(value[i].value())),
+            out.0,
+        )),
+        _ => None,
+    });
+    let mut want = seats.iter();
+    for got in made {
+        if want.next() != Some(&got) {
+            return piece_err(format!(
+                "the piece at {} makes a constant at {} the count did not place there",
+                piece.first_addr, got.1
+            ));
+        }
+    }
+    if want.next().is_some() {
+        return piece_err(format!(
+            "the piece at {} makes fewer constants than the count placed in it",
+            piece.first_addr
+        ));
+    }
+    Ok(())
+}
+
+/// Tests only: [`mult_slots`] against today's encoder.
+#[cfg(test)]
+mod slot_tests {
+    use super::super::instr::{
+        B3lBlock, B3lCv, B3lOperands, B3lReversed, BaseOp, CapTableOperands, ExtOp,
+    };
+    use super::super::layout;
+    use super::*;
+
+    /// ★ For every instruction kind that writes and takes its own rows, each
+    /// output's multiplicity sits where [`mult_slots`] puts it: the column
+    /// the encoder moves when that output's multiplicity goes from 0 to 1
+    /// ([`count_column`], read off [`emit_rows`]), a multiplicity column of
+    /// the chip ([`validator::mult_columns`]), on the instruction's first
+    /// row; and no two outputs share a cell.
+    #[test]
+    fn every_output_sits_in_its_encoder_column() {
+        let a = |n: u64| Addr(n);
+        let instrs = vec![
+            Instr::Const {
+                out: a(100),
+                value: [FE::one(); 4],
+                mult: 0,
+            },
+            Instr::BaseAlu {
+                op: BaseOp::MulAdd,
+                out: a(101),
+                a: a(1),
+                b: a(2),
+                c: a(3),
+                mult: 0,
+            },
+            Instr::ExtAlu {
+                op: ExtOp::Mul,
+                out: a(102),
+                a: a(1),
+                b: a(2),
+                c: a(0),
+                mult: 0,
+            },
+            Instr::Hint {
+                arena: 0,
+                index: 3,
+                out: a(103),
+                mult: 0,
+            },
+            Instr::Pack {
+                lanes: [a(1), a(2), a(3), a(4)],
+                out: a(104),
+                mult: 0,
+            },
+            Instr::Unpack {
+                input: a(5),
+                outs: [a(105), a(106), a(107), a(108)],
+                mults: [0; 4],
+            },
+            Instr::CapRead {
+                handle: a(6),
+                index: a(7),
+                out: a(109),
+                mult: 0,
+            },
+            Instr::CapTable(Box::new(CapTableOperands {
+                tag: 0,
+                nodes: vec![a(1), a(2), a(3)],
+                handle: a(110),
+                handle_mult: 0,
+            })),
+            Instr::BitDec {
+                input: a(8),
+                bits: (0..5).map(|i| (a(111 + i), 0)).collect(),
+                halves: Some([(a(116), 0), (a(117), 0)]),
+            },
+            Instr::B3l(Box::new(B3lOperands {
+                cv: B3lCv::Iv,
+                block: B3lBlock::Lanes([a(1), a(2), a(3), a(4)]),
+                block_len: 64,
+                flags: 0,
+                outs: [a(118), a(119)],
+                mults: [0; layout::b3l::DIGEST_WORDS],
+                rev: Some(B3lReversed {
+                    outs: [a(120), a(121)],
+                    mults: [0; layout::b3l::DIGEST_WORDS],
+                }),
+            })),
+        ];
+        let mut checked = 0usize;
+        for instr in &instrs {
+            let (c, n) = chip_rows_of(instr);
+            assert!(n > 0, "{instr:?} takes rows");
+            let groups = LfmColumnGroups::from_array(
+                emit_rows(std::slice::from_ref(instr), 0)
+                    .into_array()
+                    .map(|b| b.unpadded()),
+            );
+            let chip_cols = validator::mult_columns(&groups)
+                .into_iter()
+                .find(|(name, _, _)| *name == CHIP_NAMES[c])
+                .map(|(_, _, cols)| cols)
+                .unwrap_or_default();
+            let mut writes = Vec::new();
+            instr.writes_into(&mut writes);
+            let mut slots = Vec::new();
+            mult_slots(instr, 0, |addr, col, row| slots.push((addr, col, row)));
+            assert_eq!(
+                slots.iter().map(|s| s.0).collect::<Vec<_>>(),
+                writes,
+                "{instr:?}: a slot for each output, in order"
+            );
+            let mut cells = std::collections::HashSet::new();
+            for &(addr, col, row) in &slots {
+                assert_eq!(row, 0, "{instr:?}: the multiplicity on the first row");
+                let want = count_column(instr, addr).expect("the encoder's column");
+                assert_eq!(col, want, "{instr:?}: output {addr:?}'s column");
+                assert!(
+                    chip_cols.contains(&col),
+                    "{instr:?}: column {col} is a multiplicity column"
+                );
+                assert!(
+                    cells.insert((row, col)),
+                    "{instr:?}: two outputs share a cell"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 22, "every output of every kind");
+    }
+}
+
+/// A sealed piece's constants as it made them: `(value, address)`, in the
+/// order it made them ([`check_seats`]'s list).
+pub(crate) fn made_of(piece: &SealedPiece) -> Vec<([u64; 4], u64)> {
+    piece
+        .instrs
+        .iter()
+        .filter_map(|instr| match instr {
+            Instr::Const { out, value, .. } => Some((
+                core::array::from_fn(|i| GoldilocksField::canonical(value[i].value())),
+                out.0,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The constants the parts made, as they were emitted and checked, by
+/// address: the part that made each one and its value.
+#[derive(Debug, Default)]
+pub(crate) struct MadeConsts(HashMap<u64, (usize, [u64; 4])>);
+
+impl MadeConsts {
+    /// Part `k`'s constants as it made them; refused when another part made
+    /// a constant at one of their addresses.
+    pub(crate) fn add(&mut self, k: usize, made: &[([u64; 4], u64)]) -> Result<(), Refusal> {
+        for &(value, addr) in made {
+            if let Some((j, _)) = self.0.insert(addr, (k, value)) {
+                return piece_err(format!(
+                    "parts {j} and {k} both make a constant at address {addr}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// ★ Each seed in this slice belongs to part `owner` and must match
+    /// the constant it made at that address. Every consumer takes exactly
+    /// the slices of its predecessors, so each slice is checked once.
+    pub(crate) fn check_seeds(
+        &self,
+        owner: usize,
+        seeds: &[([u64; 4], u64)],
+    ) -> Result<(), Refusal> {
+        for &(value, addr) in seeds {
+            match self.0.get(&addr) {
+                Some(&(part, made)) if part == owner && made == value => {}
+                held => {
+                    return piece_err(format!(
+                        "seed at address {addr} did not match the constant made there by part \
+                         {owner} (made there: {held:?})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Tests only: one cell of one piece's rows changed after they are made,
 /// before they are checked, on this thread ([`consume`]).
 #[cfg(test)]
@@ -1178,10 +2225,30 @@ pub(crate) mod row_faults {
 
     std::thread_local! {
         static FAULT: std::cell::Cell<Option<RowFault>> = const { std::cell::Cell::new(None) };
+        /// A second cell changed beside the first, for the folder's rows
+        /// only ([`with_two`]).
+        static SECOND: std::cell::Cell<Option<RowFault>> = const { std::cell::Cell::new(None) };
     }
 
     pub(crate) fn get() -> Option<RowFault> {
         FAULT.with(std::cell::Cell::get)
+    }
+
+    /// The folder's faults: the first, then the second.
+    pub(crate) fn both() -> [Option<RowFault>; 2] {
+        [get(), SECOND.with(std::cell::Cell::get)]
+    }
+
+    /// Runs `f` with two cells changed in the folder's rows.
+    pub(crate) fn with_two<R>(first: RowFault, second: RowFault, f: impl FnOnce() -> R) -> R {
+        struct Restore(Option<RowFault>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SECOND.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(SECOND.with(|c| c.replace(Some(second))));
+        with(first, f)
     }
 
     /// Runs `f` with `fault` set on this thread.

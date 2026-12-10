@@ -38,8 +38,16 @@
 //! partition and its carrier are the plan's. The proof is read only to fill a
 //! leaf's arena — the witness.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, Weak};
+
+use math::field::traits::IsPrimeField;
+use multilinear::mle::Mle;
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
+use multilinear::whir_chain::ChainConfig;
 #[cfg(test)]
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
@@ -48,14 +56,16 @@ use stark::multilinear_table::TableLayout;
 
 use crate::block_whir::cluster::stages::Clock;
 use crate::block_whir::{
-    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, block_frame, block_statement_bytes,
-    first_page_index, group_stacks, prepared_tables,
+    BlockFormat, BlockFrame, BlockStatement, BlockWhirProof, PreparedGroup, TableInput,
+    block_frame_laps, block_statement_bytes, block_statement_calls_with_digest, first_page_index,
+    group_prepared, prepared_table_list,
 };
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
 use super::block_node::BlockLayout;
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
+use super::verifier_key::KeyMode;
 use super::whir_chain::{ChainShape, ChipRows, LeafQuery};
 use super::whir_epoch::{
     BITWISE_NAME, DECODE_NAME, GroupChainWires, KECCAK_RC_NAME, PreprocessedPlan,
@@ -325,6 +335,9 @@ pub struct WhirBlockPlan {
     /// The prepared tables, in the proof's table order (the order their roots
     /// are absorbed and their openings carried).
     prepared: Vec<PlannedPrepared>,
+    /// Fresh entries and hits to apply only after proof acceptance.
+    pending_roots: KeptRootEntries,
+    recent_roots: Vec<Weak<KeptRoots>>,
     /// Each group's in-guest cost, in permutations.
     costs: Vec<usize>,
     /// Each group's cost by part: its tables' argue, its opening (with the
@@ -510,7 +523,7 @@ impl WhirBlockPlan {
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
         Self::derive_blake3_with_share_from(
-            elf_bytes,
+            elf_bytes.into(),
             proof_options,
             format,
             statement,
@@ -525,7 +538,7 @@ impl WhirBlockPlan {
     /// `prepared_roots` ([`PreparedRootsFrom`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_blake3_with_share_from(
-        elf_bytes: &[u8],
+        program: crate::block_whir::BlockProgram<'_>,
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
@@ -541,7 +554,7 @@ impl WhirBlockPlan {
             ));
         }
         Self::derive_under(
-            elf_bytes,
+            program,
             proof_options,
             format,
             statement,
@@ -560,7 +573,7 @@ impl WhirBlockPlan {
     /// programs are emitted the same either way.
     #[allow(clippy::too_many_arguments)]
     fn derive_under(
-        elf_bytes: &[u8],
+        program: crate::block_whir::BlockProgram<'_>,
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
@@ -581,7 +594,7 @@ impl WhirBlockPlan {
         for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
             check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
         }
-        let frame = block_frame(statement, elf_bytes, proof_options, format)
+        let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
@@ -604,11 +617,11 @@ impl WhirBlockPlan {
             None
         };
         lap(1);
-        let elf_digest = crate::statement::elf_digest(elf_bytes);
-        let tag = crate::block_whir::block_format_tag(format);
-        let statement_bytes = block_statement_bytes(statement, &tag, &elf_digest, &frame.config);
+        let elf_digest = frame.decoded.elf_digest();
+        let tag = &frame.tag;
+        let statement_bytes = block_statement_bytes(statement, tag, elf_digest, &frame.config);
         let statement_calls =
-            crate::block_whir::block_statement_calls(statement, &tag, elf_bytes, &frame.config)?;
+            block_statement_calls_with_digest(statement, tag, elf_digest, &frame.config)?;
         let groups: Vec<Vec<usize>> = statement
             .groups
             .iter()
@@ -624,23 +637,17 @@ impl WhirBlockPlan {
                     .to_string(),
             );
         }
-        let columns = prepared_tables(&frame.airs, &frame.page_configs, format)
+        let prepared_tables = prepared_table_list(&frame.airs, &frame.page_configs, format)
             .map_err(|e| format!("prepared tables: {e:?}"))?;
         let config = &frame.config;
-        let stacks = group_stacks(columns, statement.groups)
+        let stacks = group_prepared(prepared_tables, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
-        // Roots that come later are asked for only now, after the frame, the
-        // local plan and the stacks' layout.
-        let later;
-        let prepared_roots = match prepared_roots {
-            PreparedRootsFrom::Commit => None,
-            PreparedRootsFrom::Given(roots) => Some(roots),
-            PreparedRootsFrom::Later(take) => {
-                later = take()?;
-                Some(later.as_slice())
-            }
+        let (given, mut key) = match prepared_roots {
+            PreparedRootsFrom::Commit => (None, KeyMode::Host),
+            PreparedRootsFrom::Verifier(key) => (None, key),
+            PreparedRootsFrom::Given(roots) => (Some(roots), KeyMode::Host),
         };
-        if let Some(roots) = prepared_roots
+        if let Some(roots) = given
             && roots
                 .iter()
                 .map(|(g, _)| *g)
@@ -649,18 +656,31 @@ impl WhirBlockPlan {
             return Err("the supplied prepared roots are for other groups".to_string());
         }
         let mut prepared = Vec::with_capacity(stacks.len());
+        let mut pending_roots = KeptRootEntries::default();
+        let mut recent_roots = Vec::new();
+        // A report only (`verify --time`): the stacks whose roots the process
+        // kept ([`KeptRoots`]).
+        let mut kept = 0usize;
+        let mut from_key = 0usize;
+        let mut by_inputs = 0usize;
+        let decode_num_vars = frame.decoded.num_vars();
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
             let start = groups[..group].iter().map(Vec::len).sum::<usize>();
-            let tables: Vec<(usize, usize, usize)> = stack
+            let shapes: Vec<_> = stack
                 .tables
                 .iter()
-                .map(|&(position, air, n)| (position - start, air, n))
+                .map(|(_, _, table)| table.shape(decode_num_vars))
                 .collect();
-            let vars: Vec<usize> = stack.shapes().iter().map(|&(_, v)| v).collect();
-            let layout =
-                stark::multilinear_table::global_layout(&stack.shapes(), config.format.stack)
-                    .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+            let tables: Vec<_> = stack
+                .tables
+                .iter()
+                .zip(&shapes)
+                .map(|(&(position, air, _), &(n, _))| (position - start, air, n))
+                .collect();
+            let vars: Vec<_> = shapes.iter().map(|&(_, v)| v).collect();
+            let layout = stark::multilinear_table::global_layout(&shapes, config.format.stack)
+                .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             if round_form {
                 check_round_form_height(
                     format_args!("prepared group {group}'s stack"),
@@ -669,10 +689,28 @@ impl WhirBlockPlan {
             }
             let domain = Domain::<GoldilocksField>::new(layout.n_stack() + config.log_blowup)
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
-            let roots = match prepared_roots {
+            let roots = match given {
                 Some(roots) => roots[index].1.clone(),
-                None => commit_prepared(stack, config)
-                    .map_err(|e| format!("prepared group {group}: {e:?}"))?,
+                None => {
+                    let (roots, pending) = commit_prepared(stack, &shapes, &frame, &mut key)
+                        .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+                    match pending {
+                        Some(PendingRoot::Hit(hit)) => {
+                            kept += 1;
+                            recent_roots.push(hit);
+                        }
+                        Some(PendingRoot::Fresh(entry)) => {
+                            pending_roots.insert(&entry, KEPT_BYTES);
+                        }
+                        Some(PendingRoot::Key) => from_key += 1,
+                        Some(PendingRoot::KeyInputs) => {
+                            from_key += 1;
+                            by_inputs += 1;
+                        }
+                        None => {}
+                    }
+                    roots
+                }
             };
             let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len();
             if roots.len() != trees {
@@ -691,6 +729,15 @@ impl WhirBlockPlan {
                 domain,
             });
         }
+        super::verify_stamps::census(|| {
+            format!(
+                "plan prepared stacks: {} ({kept} kept by the process, {from_key} from the verifier key)",
+                prepared.len()
+            )
+        });
+        super::verify_stamps::census(|| {
+            format!("plan prepared stacks found by their inputs: {by_inputs}")
+        });
         lap(2);
 
         // Each group's cost in socket rows: its tables' legs, its opening, its
@@ -698,18 +745,24 @@ impl WhirBlockPlan {
         let refs = frame.airs.air_refs();
         let mut costs = Vec::with_capacity(groups.len());
         let mut cost_parts = Vec::with_capacity(groups.len());
-        // Each local group's class split, memoised by its definition.
-        let mut class_memo: Vec<(ClassKey, std::sync::Arc<GroupClasses>)> = Vec::new();
-        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
-            Vec::with_capacity(groups.len());
-        for (g, list) in groups.iter().enumerate() {
+        // Each group's shapes and, for a group that argues local lookups (any
+        // of its tables has an interaction on a local bus: the host's
+        // `group_is_local`, read off the AIRs), its class key; then each
+        // distinct key's class split once. Each group's work is its own, so
+        // it runs on the plan's threads (tests: on this thread, which holds a
+        // test's faults); the splits are the same on any number of threads.
+        let starts: Vec<usize> = groups
+            .iter()
+            .scan(0usize, |at, list| {
+                let start = *at;
+                *at += list.len();
+                Some(start)
+            })
+            .collect();
+        let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
+            let list = &groups[g];
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
-            let shapes = owned.table_shapes();
-            let entry = SpongeEntry::fresh_for(wrap_hash);
-            // A group argues local lookups when any of its tables has an
-            // interaction on a local bus: the host's `group_is_local`, read
-            // off the AIRs (a statement's interactions are its AIR's).
-            let local_group = match &local {
+            let key = match &local {
                 Some(local)
                     if list.iter().any(|&t| {
                         refs[t]
@@ -718,32 +771,56 @@ impl WhirBlockPlan {
                             .any(|i| local.buses.contains(&i.bus_id))
                     }) =>
                 {
-                    Some(local)
-                }
-                _ => None,
-            };
-            let classes = match local_group {
-                Some(local) => {
-                    let start = groups[..g].iter().map(Vec::len).sum::<usize>();
-                    let key = class_key(
+                    Some(class_key(
                         list,
                         &refs,
                         &owned,
-                        &local.digests[start..start + list.len()],
-                    );
-                    let classes = match class_memo.iter().find(|(k, _)| *k == key) {
-                        Some((_, classes)) => classes.clone(),
-                        None => {
-                            let classes =
-                                std::sync::Arc::new(owned.classes(&local.buses, planning)?);
-                            class_memo.push((key, classes.clone()));
-                            classes
-                        }
-                    };
-                    Some(classes)
+                        &local.digests[starts[g]..starts[g] + list.len()],
+                    ))
                 }
-                None => None,
+                _ => None,
             };
+            Ok((owned, key))
+        };
+        let built: Vec<(Shapes<'_>, Option<ClassKey>)> =
+            on_plan_threads(groups.len(), build_group)?;
+        // Each distinct key, at the first group that has it.
+        let mut firsts: Vec<usize> = Vec::new();
+        let first_of: Vec<Option<usize>> = built
+            .iter()
+            .enumerate()
+            .map(|(g, (_, key))| {
+                key.as_ref().map(|key| {
+                    match firsts
+                        .iter()
+                        .position(|&f| built[f].1.as_ref() == Some(key))
+                    {
+                        Some(k) => k,
+                        None => {
+                            firsts.push(g);
+                            firsts.len() - 1
+                        }
+                    }
+                })
+            })
+            .collect();
+        let splits: Vec<std::sync::Arc<GroupClasses>> = match &local {
+            Some(local) => on_plan_threads(firsts.len(), |k| {
+                built[firsts[k]]
+                    .0
+                    .classes(&local.buses, planning)
+                    .map(std::sync::Arc::new)
+            })?,
+            None => Vec::new(),
+        };
+        let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
+            Vec::with_capacity(groups.len());
+        for (g, list) in groups.iter().enumerate() {
+            let owned = &built[g].0;
+            let shapes = owned.table_shapes();
+            let entry = SpongeEntry::fresh_for(wrap_hash);
+            let local_group = first_of[g].and(local.as_ref());
+            let classes = first_of[g].map(|k| splits[k].clone());
             group_classes.push(classes.clone());
             let (tables, local_perms): (usize, Option<usize>) = match local_group {
                 None => (
@@ -835,6 +912,8 @@ impl WhirBlockPlan {
             public_output: statement.public_output.to_vec(),
             groups,
             prepared,
+            pending_roots,
+            recent_roots,
             costs,
             cost_parts,
             loads: Vec::new(),
@@ -892,6 +971,20 @@ impl WhirBlockPlan {
 
     pub fn partition(&self) -> &BlockPartition {
         &self.partition
+    }
+
+    /// Refresh hits and admit fresh roots after the verifier accepts the proof.
+    pub(super) fn keep_verified_roots(&mut self) {
+        let hits = std::mem::take(&mut self.recent_roots);
+        let pending = std::mem::take(&mut self.pending_roots);
+        with_kept_roots(|cache| {
+            for entry in hits.into_iter().filter_map(|hit| hit.upgrade()) {
+                cache.refresh(&entry);
+            }
+            for entry in pending.lru {
+                cache.keep(&entry);
+            }
+        });
     }
 
     /// Each group's in-guest cost, in socket rows.
@@ -1056,22 +1149,31 @@ impl WhirBlockPlan {
     /// group a later part reads besides its constants), and after the tail.
     /// The builder is not finished. Refused unless the plan is one leaf over
     /// every group.
+    #[cfg(test)]
     pub(crate) fn emit_closed_block_parts(
         &self,
         b: &mut LfmBuilder,
+        part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.emit_parts(PartsOf::Closed, b, part)
+    }
+
+    /// [`Self::emit_closed_block_parts`] for the program `of` names: the
+    /// closed block program, or range leaf `k`'s
+    /// ([`Self::leaf_program`], the same stream).
+    #[cfg(test)]
+    pub(crate) fn emit_parts(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
         mut part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         let mut at = 0u32;
         let front = emit_leaf_front(b, self, &mut at)?;
         part(b, ClosedPart::Front)?;
         let mut outputs: Vec<(Ext, Ext)> = Vec::new();
-        for &g in self.partition.leaf(0) {
+        for &g in groups {
             let group = emit_leaf_group(b, self, &front, g, LeafChecks::ALL, &mut at)?;
             part(b, ClosedPart::Group { outputs: &group })?;
             outputs.extend(group);
@@ -1081,13 +1183,127 @@ impl WhirBlockPlan {
             self,
             &front,
             &outputs,
-            true,
-            true,
+            carrier,
+            closed,
             LeafChecks::ALL,
             at,
             None,
         );
         part(b, ClosedPart::Tail)
+    }
+
+    /// The program `of`'s front alone, sealed: the piece the one builder of
+    /// [`Self::emit_parts`] seals first, and the arena words it hints.
+    pub(crate) fn emit_front_alone(
+        &self,
+        of: PartsOf,
+    ) -> Result<(super::pieces::SealedPiece, u32), String> {
+        self.parts_of(of)?;
+        let mut b = self.leaf_builder();
+        let mut at = 0u32;
+        emit_leaf_front(&mut b, self, &mut at)?;
+        Ok((b.seal(), at))
+    }
+
+    /// ★ One later part of the program `of` (a group, or the tail over the
+    /// groups' bus fractions) emitted on a builder of its own, as
+    /// [`Self::emit_parts`] emits it on its one builder: the front made and
+    /// set aside, the builder moved to the part's first address `first`, its
+    /// cap tables before `cap_tables` and the constants each earlier part
+    /// made `consts` ([`super::pieces::const_seats`],
+    /// [`super::builder::LfmBuilder::resume_at`]), its hints from `at`. The
+    /// emitters carry nothing from one part to the next but those (the count
+    /// pass's own rule, [`Self::count_parts`]). With `folder`, the part is
+    /// folded as it is emitted ([`super::builder::LfmBuilder::fold_from_here`])
+    /// and its sealed piece holds no instruction. The builder's own opening
+    /// part must be `reference`, the one the join checks
+    /// ([`Self::emit_front_alone`]): the same addresses, instructions and
+    /// reads. Returns the sealed part, the folder, a group's bus fractions,
+    /// and the addresses and arena lengths at its end.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_part_alone(
+        &self,
+        of: PartsOf,
+        part: PartAlone<'_>,
+        reference: &super::pieces::SealedPiece,
+        first: u64,
+        cap_tables: u64,
+        consts: &[([u64; 4], u64)],
+        mut at: u32,
+        folder: Option<super::builder::BuilderFolder>,
+    ) -> Result<PartAloneOut, String> {
+        let (_, carrier, closed) = self.parts_of(of)?;
+        let mut b = self.leaf_builder();
+        let mut front_at = 0u32;
+        let front = emit_leaf_front(&mut b, self, &mut front_at)?;
+        let copy = b.seal();
+        if (copy.first_addr, copy.end_addr) != (reference.first_addr, reference.end_addr)
+            || copy.instrs != reference.instrs
+            || copy.reads != reference.reads
+            || copy.outside != reference.outside
+        {
+            return Err(
+                "not admissible (level 1 in pieces): a part's opening part is not the one the \
+                 join checks"
+                    .into(),
+            );
+        }
+        drop(copy);
+        b.resume_at(first, cap_tables, consts)?;
+        let folding = folder.is_some();
+        if let Some(folder) = folder {
+            b.fold_from_here(folder)?;
+        }
+        let outputs = match part {
+            PartAlone::Group(g) => {
+                emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?
+            }
+            PartAlone::Tail(outputs) => {
+                emit_leaf_tail(
+                    &mut b,
+                    self,
+                    &front,
+                    outputs,
+                    carrier,
+                    closed,
+                    LeafChecks::ALL,
+                    at,
+                    None,
+                );
+                Vec::new()
+            }
+        };
+        let (folder, piece) = if folding {
+            let (folder, piece) = b.finish_folding().ok_or("the part's folder")?;
+            (Some(folder), piece)
+        } else {
+            (None, b.seal())
+        };
+        Ok(PartAloneOut {
+            piece,
+            folder,
+            outputs,
+            num_addrs: b.next_addr(),
+            arena_lens: b.arena_schema().lens.clone(),
+        })
+    }
+
+    /// The groups of the program `of` names, in emission order, and its
+    /// tail's flags: whether it carries the COMMIT-bus target and whether it
+    /// closes the bus. The closed block program is one leaf over every group,
+    /// the carrier, closed; range leaf `k` is the plan's leaf `k`, the
+    /// carrier when it is [`CARRIER`], open.
+    pub(crate) fn parts_of(&self, of: PartsOf) -> Result<(&[usize], bool, bool), String> {
+        let leaves = self.partition.num_leaves();
+        match of {
+            PartsOf::Closed if leaves == 1 => Ok((self.partition.leaf(0), true, true)),
+            PartsOf::Closed => Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {leaves} \
+                 leaves"
+            )),
+            PartsOf::Leaf(k) if k < leaves => Ok((self.partition.leaf(k), k == CARRIER, false)),
+            PartsOf::Leaf(k) => Err(format!("no leaf {k} of {leaves}")),
+        }
     }
 
     /// ★ The count pass: each part of [`Self::closed_block_program`] counted
@@ -1102,11 +1318,21 @@ impl WhirBlockPlan {
     /// constants an earlier part made are taken out
     /// ([`super::pieces::plan_pieces`]); each piece is held to it as it is
     /// folded.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts(
         &self,
         workers: usize,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        self.count_closed_block_parts_chunked(workers, Some(COUNT_CHUNK))
+        self.count_parts(PartsOf::Closed, workers)
+    }
+
+    /// [`Self::count_closed_block_parts`] for the program `of` names.
+    pub(crate) fn count_parts(
+        &self,
+        of: PartsOf,
+        workers: usize,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(of, workers, Some(COUNT_CHUNK))
     }
 
     /// [`Self::count_closed_block_parts`] with each group and the tail
@@ -1114,8 +1340,20 @@ impl WhirBlockPlan {
     /// time ([`super::pieces::ChunkCounter`]), or held whole and counted at
     /// the end (`None`): the same counts either way. The verifier always
     /// passes a chunk; the held count is kept as the tests' oracle.
+    #[cfg(test)]
     pub(crate) fn count_closed_block_parts_chunked(
         &self,
+        workers: usize,
+        chunk: Option<usize>,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        self.count_parts_chunked(PartsOf::Closed, workers, chunk)
+    }
+
+    /// [`Self::count_closed_block_parts_chunked`] for the program `of`
+    /// names.
+    pub(crate) fn count_parts_chunked(
+        &self,
+        of: PartsOf,
         workers: usize,
         chunk: Option<usize>,
     ) -> Result<super::pieces::ClosedCounts, String> {
@@ -1123,12 +1361,7 @@ impl WhirBlockPlan {
         // Each group's report is timed only while the caller's recorder is
         // armed (`verify --time`) or a test asks.
         let report = cfg!(test) || super::verify_stamps::armed();
-        if self.partition.num_leaves() != 1 {
-            return Err(format!(
-                "a closed block program covers every group in one leaf; the plan has {} leaves",
-                self.partition.num_leaves()
-            ));
-        }
+        let (groups, carrier, closed) = self.parts_of(of)?;
         // The front alone: its own reads of its cells, and its selects.
         let front_only = || -> Result<(LfmBuilder, LeafFront, u32), String> {
             let mut b = self.leaf_builder();
@@ -1138,11 +1371,13 @@ impl WhirBlockPlan {
         };
         let (b, _, front_at) = front_only()?;
         let front_end = b.next_addr();
+        let front_instrs = b.instrs();
         let front = PartCount {
+            instrs: front_instrs.len(),
             allocs: front_end,
             rows: {
                 let mut rows = [0usize; super::compiler::NUM_CHIPS];
-                for instr in b.instrs() {
+                for instr in front_instrs {
                     let (c, n) = super::compiler::chip_rows_of(instr);
                     rows[c] += n;
                 }
@@ -1166,7 +1401,6 @@ impl WhirBlockPlan {
             ..PartCount::default()
         };
         drop(b);
-        let groups = self.partition.leaf(0);
         let count_group = |g: usize| -> Result<GroupCount, String> {
             let t = report.then(std::time::Instant::now);
             let (mut b, front, mut at) = front_only()?;
@@ -1200,6 +1434,9 @@ impl WhirBlockPlan {
         let counted: Vec<Result<GroupCount, String>> = if workers <= 1 {
             groups.iter().map(|&g| count_group(g)).collect()
         } else {
+            // Schedule by the plan's estimated cost, keeping each group's original index.
+            let mut order: Vec<usize> = (0..groups.len()).collect();
+            order.sort_by_key(|&k| std::cmp::Reverse(self.costs[groups[k]]));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
@@ -1207,11 +1444,11 @@ impl WhirBlockPlan {
                         scope.spawn(|| {
                             let mut out = Vec::new();
                             loop {
-                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&g) = groups.get(k) else {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&k) = order.get(i) else {
                                     return out;
                                 };
-                                out.push((k, count_group(g)));
+                                out.push((k, count_group(groups[k])));
                             }
                         })
                     })
@@ -1260,8 +1497,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -1277,8 +1514,8 @@ impl WhirBlockPlan {
                     self,
                     &leaf_front,
                     &stand_ins,
-                    true,
-                    true,
+                    carrier,
+                    closed,
                     LeafChecks::ALL,
                     at,
                     None,
@@ -1666,6 +1903,17 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish(b)
+}
+
+/// [`finish_program`] compiled and NOT admitted: for a verifier that admits
+/// it itself, beside its columns ([`super::levels`]). Its compile seconds are
+/// noted for the stamps.
+pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
+    let source = b.finish();
+    let t = std::time::Instant::now();
+    let program = compile(source);
+    super::verify_stamps::note_finish(t.elapsed().as_secs_f64(), 0.0);
+    program
 }
 
 /// Whether `words`, a top proof's published words, claim the block: the plan's
@@ -2148,6 +2396,8 @@ enum Route {
     Timestamp,
     /// A LOCAL_BYTES table's four columns, by their closed form.
     LocalBytes,
+    /// A JUMPDEST_STEP table's four columns, by their closed form.
+    JumpdestStep,
 }
 
 impl Route {
@@ -2161,6 +2411,7 @@ impl Route {
             Route::Prepared { settled, .. } => *settled,
             Route::Timestamp => crate::tables::cpu::NUM_PRECOMPUTED_COLS,
             Route::LocalBytes => crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
+            Route::JumpdestStep => crate::tables::jumpdest_step::NUM_PRECOMPUTED_COLS,
         }
     }
 
@@ -2240,6 +2491,14 @@ fn page_table_columns(
 
 /// The SHA-256 constant table's name in a block: its kind's only table.
 const SHA256_K_NAME: &str = "SHA256_K[0]";
+
+/// Whether `name` is a JUMPDEST_STEP table's: `JUMPDEST_STEP[i]`.
+fn is_jumpdest_step(name: &str) -> bool {
+    name.strip_prefix(crate::tables::jumpdest_step::NAME)
+        .and_then(|rest| rest.strip_prefix('['))
+        .and_then(|rest| rest.strip_suffix(']'))
+        .is_some_and(|index| index.parse::<usize>().is_ok())
+}
 
 /// Table `table`'s route ([`route_for`]), held to the AIR
 /// ([`check_route_columns`]): the route checks exactly as many preprocessed
@@ -2358,6 +2617,10 @@ fn route_for(
         // SHA-256's round constants: one table a block at most (its cap), so
         // its only name is the first.
         SHA256_K_NAME => Ok(Route::ConstMle(columns)),
+        // The JUMPDEST walk's step table: one a range that makes calls, each
+        // `JUMPDEST_STEP[i]`, every one the same four verifier columns, by
+        // their closed form (`2^14` rows is past the folded route's cap).
+        name if is_jumpdest_step(name) => Ok(Route::JumpdestStep),
         DECODE_NAME => Err("DECODE is not prepared".to_string()),
         other => Err(format!(
             "table {table} ({other}) carries {} preprocessed columns and no route covers them",
@@ -2400,6 +2663,10 @@ fn preprocessed_plan<'a>(
         Route::Timestamp => PreprocessedPlan {
             settled: 0,
             route: PreprocessedRoute::Timestamp { num_vars },
+        },
+        Route::JumpdestStep => PreprocessedPlan {
+            settled: 0,
+            route: PreprocessedRoute::JumpdestStep,
         },
         Route::LocalBytes => PreprocessedPlan {
             settled: 0,
@@ -2930,7 +3197,9 @@ pub(crate) fn held_part_count(
     arena_words: u32,
     outputs: usize,
 ) -> super::pieces::PartCount {
+    let instrs = &b.instrs()[from..];
     let mut count = super::pieces::PartCount {
+        instrs: instrs.len(),
         allocs: b.next_addr() - from_addr,
         arena_words,
         outputs,
@@ -2938,16 +3207,17 @@ pub(crate) fn held_part_count(
     };
     let reads = b.read_counts();
     let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
-    for instr in &b.instrs()[from..] {
+    for instr in instrs {
         let (c, n) = super::compiler::chip_rows_of(instr);
         count.rows[c] += n;
         match instr {
-            super::instr::Instr::Const { value, .. } => {
+            super::instr::Instr::Const { out, value, .. } => {
                 count.consts.push(core::array::from_fn(|i| {
                     <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
                         value[i].value(),
                     )
-                }))
+                }));
+                count.const_at.push(out.0 - from_addr);
             }
             super::instr::Instr::Select { out_l, out_r, .. }
                 if unread(*out_l) != unread(*out_r) =>
@@ -2968,9 +3238,37 @@ pub(crate) fn held_part_count(
 
 /// The instructions a count-pass builder holds at most before it counts and
 /// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
-const COUNT_CHUNK: usize = 1 << 16;
+const COUNT_CHUNK: usize = 1 << 13;
+
+/// The program a pass over a plan's parts covers
+/// ([`WhirBlockPlan::parts_of`]): the closed block program, one leaf over
+/// every group with the bus closed, or range leaf `k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartsOf {
+    Closed,
+    Leaf(usize),
+}
+
+/// A later part of a program emitted alone ([`WhirBlockPlan::emit_part_alone`]).
+#[derive(Clone, Copy)]
+pub(crate) enum PartAlone<'a> {
+    Group(usize),
+    Tail(&'a [(Ext, Ext)]),
+}
+
+/// What [`WhirBlockPlan::emit_part_alone`] returns: the sealed part (no
+/// instruction when folded), its folder, a group's bus fractions, and the
+/// addresses and arena lengths at its end.
+pub(crate) struct PartAloneOut {
+    pub(crate) piece: super::pieces::SealedPiece,
+    pub(crate) folder: Option<super::builder::BuilderFolder>,
+    pub(crate) outputs: Vec<(Ext, Ext)>,
+    pub(crate) num_addrs: u64,
+    pub(crate) arena_lens: Vec<u32>,
+}
 
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
+#[cfg(test)]
 pub(crate) enum ClosedPart<'a> {
     /// The front: every group's roots and answers, the statement, `z, α, β`.
     Front,
@@ -3087,6 +3385,21 @@ fn emit_leaf_group(
             "group {g}: BITWISE at 2^{} rows — its table is 2^{}",
             shape.num_vars,
             crate::tables::bitwise::NUM_VARS
+        ));
+    }
+    if let Some(shape) = routes
+        .iter()
+        .zip(&shapes)
+        .find(|(route, shape)| {
+            matches!(route, Route::JumpdestStep)
+                && shape.num_vars != super::preprocessed::JUMPDEST_STEP_VARS
+        })
+        .map(|(_, shape)| shape)
+    {
+        return Err(format!(
+            "group {g}: JUMPDEST_STEP at 2^{} rows — its table is 2^{}",
+            shape.num_vars,
+            super::preprocessed::JUMPDEST_STEP_VARS
         ));
     }
     if let Some(shape) = routes
@@ -3722,16 +4035,13 @@ pub(crate) fn push_chains(
 }
 
 /// Where a plan's prepared roots come from.
-#[derive(Clone, Copy)]
 pub(crate) enum PreparedRootsFrom<'a> {
     /// Committed by the derivation itself, on the host ([`commit_prepared`]).
     Commit,
+    /// Use or capture roots through the verifier's key path.
+    Verifier(KeyMode<'a>),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
-    /// Asked for once the prepared stacks are laid out, after the frame and
-    /// the local lookups' plan: a cluster worker's leaf plan, whose roots come
-    /// with Bind.
-    Later(&'a (dyn Fn() -> Result<Vec<(usize, Vec<Commitment>)>, String> + Sync)),
 }
 
 impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> {
@@ -3740,14 +4050,422 @@ impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> 
     }
 }
 
-/// A prepared stack's roots, committed under the base's hash.
-fn commit_prepared(
-    stack: crate::block_whir::GroupStack,
-    config: &multilinear::whir_chain::ChainConfig,
-) -> Result<Vec<Commitment>, crate::Error> {
-    // The verifier derives these roots on the host. The prover supplies its own.
-    Ok(crate::block_whir::commit_group_on_host(stack, config)?.roots)
+/// `work(0..n)`, in order: on the plan's threads (rayon, with the `parallel`
+/// feature), or on this thread without it and under the tests, which hold a
+/// test's thread-local faults.
+fn on_plan_threads<T: Send>(
+    n: usize,
+    work: impl Fn(usize) -> Result<T, String> + Sync + Send,
+) -> Result<Vec<T>, String> {
+    #[cfg(any(test, not(feature = "parallel")))]
+    {
+        (0..n).map(work).collect()
+    }
+    #[cfg(all(not(test), feature = "parallel"))]
+    {
+        use rayon::prelude::*;
+        (0..n).into_par_iter().map(work).collect()
+    }
 }
+
+/// Where the roots came from, and cache changes pending acceptance.
+enum PendingRoot {
+    Hit(Weak<KeptRoots>),
+    Fresh(Arc<KeptRoots>),
+    Key,
+    /// A key's entry found by the stack's inputs, no column built.
+    KeyInputs,
+}
+
+/// Use a trusted key entry, reuse a fully matching cache entry, or commit
+/// on the host. Only host-derived roots enter the process cache.
+fn commit_prepared(
+    stack: PreparedGroup<TableInput<'_>>,
+    shapes: &[(usize, usize)],
+    frame: &BlockFrame,
+    key: &mut KeyMode<'_>,
+) -> Result<(Vec<Commitment>, Option<PendingRoot>), crate::Error> {
+    let inputs = StackInputs {
+        tag: Cow::Borrowed(&frame.tag),
+        config: frame.config,
+        tables: stack
+            .tables
+            .iter()
+            .map(|(_, _, table)| table.clone())
+            .collect(),
+    };
+    let elf = frame.decoded.elf();
+    let bytes = inputs.bytes(elf);
+    let cacheable = keep_roots() && bytes <= KEPT_BYTES;
+    let resident = || {
+        if !cacheable {
+            return None;
+        }
+        let entry = with_kept_roots(|cache| cache.find(elf, &inputs))?;
+        Some((
+            entry.roots.clone(),
+            Some(PendingRoot::Hit(Arc::downgrade(&entry))),
+        ))
+    };
+    if matches!(key, KeyMode::Host)
+        && let Some(hit) = resident()
+    {
+        return Ok(hit);
+    }
+    // A trusted key's entry found by the stack's inputs: its columns are
+    // never built ([`stack_inputs_digest`]). A miss takes the column digest.
+    // A key with no index (version 1, or a capture) skips the hash.
+    if let KeyMode::Read(key) = &*key
+        && key.has_inputs()
+    {
+        let pages = inputs.tables.iter().map(|table| match table {
+            TableInput::Decode { .. } => None,
+            TableInput::Page { config, .. } => Some(config.as_ref()),
+        });
+        let digest = stack_inputs_digest(
+            frame.decoded.elf_digest(),
+            &inputs.tag,
+            &inputs.config,
+            shapes,
+            pages,
+        );
+        if let Some(roots) = key.roots_by_inputs(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
+        }
+    }
+
+    let airs = frame.airs.air_refs();
+    let stack = stack.into_stack(|air, input| input.columns(airs[air]))?;
+    if stack.shapes() != shapes {
+        return Err(crate::Error::Prover(
+            "prepared column shapes differ from their inputs".into(),
+        ));
+    }
+
+    // Key-file reads and captures need the legacy column digest. Reads give
+    // the trusted file priority over resident roots.
+    let digest = (!matches!(key, KeyMode::Host))
+        .then(|| stack_digest(&inputs.config, shapes, &stack.columns));
+    if let (KeyMode::Read(key), Some(digest)) = (&*key, digest) {
+        if let Some(roots) = key.roots(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::Key)));
+        }
+        if let Some(hit) = resident() {
+            return Ok(hit);
+        }
+    }
+    let roots = crate::block_whir::commit_group_on_host(stack, &inputs.config)?.roots;
+    let pending = cacheable.then(|| {
+        PendingRoot::Fresh(Arc::new(KeptRoots {
+            elf: elf.clone(),
+            inputs: inputs.into_owned(),
+            roots: roots.clone(),
+            bytes,
+        }))
+    });
+    if let (KeyMode::Capture(entries), Some(digest)) = (key, digest) {
+        entries.insert(*digest.as_bytes(), roots.clone());
+    }
+    Ok((roots, pending))
+}
+
+/// Hash the config and shapes structurally, then batch the canonical field
+/// encodings. The Rust Hash encoding can differ by platform or toolchain.
+/// Bind the native integer representation so another platform's encoding
+/// can only miss the key lookup.
+pub(super) fn stack_digest(
+    config: &ChainConfig,
+    shapes: &[(usize, usize)],
+    columns: &[Mle<GoldilocksField>],
+) -> blake3::Hash {
+    let mut hash = Blake3Hasher(blake3::Hasher::new());
+    hash.write(&[size_of::<usize>() as u8]);
+    hash.write(&1u16.to_ne_bytes());
+    config.hash(&mut hash);
+    shapes.hash(&mut hash);
+    columns.len().hash(&mut hash);
+    let mut buffer = [0u8; 8192];
+    for column in columns {
+        column.num_vars().hash(&mut hash);
+        column.len().hash(&mut hash);
+        for values in column.evals().chunks(buffer.len() / size_of::<u64>()) {
+            let bytes = &mut buffer[..std::mem::size_of_val(values)];
+            for (out, value) in bytes.chunks_exact_mut(size_of::<u64>()).zip(values) {
+                out.copy_from_slice(&GoldilocksField::canonical(value.value()).to_le_bytes());
+            }
+            hash.write(bytes);
+        }
+    }
+    hash.0.finalize()
+}
+
+struct Blake3Hasher(blake3::Hasher);
+
+impl Hasher for Blake3Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
+    }
+}
+
+/// The digest of what a prepared stack's columns are a function of: the
+/// ELF (its transcript digest), the format tag, the commitment config, the
+/// stack's shapes and, table by table in stack order, DECODE (its columns
+/// read the ELF alone) or a page's whole config. A trusted key maps it to the
+/// stack's column digest ([`stack_digest`]), so a verifier finds its roots
+/// without building the columns. Two stacks with one inputs digest have the
+/// same columns *under the column builders that wrote the key*; a stack
+/// whose inputs differ in any byte only misses.
+///
+/// Every value is encoded as explicit little-endian bytes, never through
+/// `std::hash::Hash` (whose stream is not stable across toolchains); the
+/// config goes in by its derived `Debug` text, which names every field, as
+/// [`super::verifier_key`]'s format digest already does for the block format.
+pub(super) fn stack_inputs_digest<'p>(
+    elf_digest: &[u8; 32],
+    tag: &[u8],
+    config: &ChainConfig,
+    shapes: &[(usize, usize)],
+    pages: impl IntoIterator<Item = Option<&'p crate::tables::page::PageConfig>>,
+) -> blake3::Hash {
+    // ★ BUMP RULE. A key hit skips building the columns, so a key written by
+    // an older build keeps returning that build's roots. Bump this word
+    // whenever the prepared columns computed from given inputs change: the
+    // DECODE builder (`Elf::load`'s executable segments,
+    // `decode::instructions_from_elf`, `decode::preprocessed_columns`), the
+    // page builder (`page_w::preprocessed_columns`) or the stack layout
+    // (`group_stacks`). Old index entries then miss and the verifier falls
+    // back to the column digest. `the_prepared_columns_of_a_fixture_elf_are_pinned`
+    // (verifier_key.rs) reds on any such change.
+    const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v1\0";
+    let mut hash = blake3::Hasher::new();
+    let len = |hash: &mut blake3::Hasher, n: usize| {
+        hash.update(&(n as u64).to_le_bytes());
+    };
+    hash.update(DOMAIN);
+    hash.update(elf_digest);
+    len(&mut hash, tag.len());
+    hash.update(tag);
+    let config = format!("{config:?}");
+    len(&mut hash, config.len());
+    hash.update(config.as_bytes());
+    len(&mut hash, shapes.len());
+    for &(vars, width) in shapes {
+        len(&mut hash, vars);
+        len(&mut hash, width);
+    }
+    let mut tables = 0usize;
+    for page in pages {
+        tables += 1;
+        match page {
+            None => {
+                hash.update(&[0]);
+            }
+            Some(page) => {
+                // Exhaustive: a field added to the config must be encoded here.
+                let crate::tables::page::PageConfig {
+                    page_base,
+                    init_values,
+                    is_private_input,
+                } = page;
+                hash.update(&[1]);
+                hash.update(&page_base.to_le_bytes());
+                hash.update(&[u8::from(*is_private_input)]);
+                match init_values {
+                    None => {
+                        hash.update(&[0]);
+                    }
+                    Some(bytes) => {
+                        hash.update(&[1]);
+                        len(&mut hash, bytes.len());
+                        hash.update(bytes);
+                    }
+                }
+            }
+        }
+    }
+    len(&mut hash, tables);
+    hash.finalize()
+}
+
+/// Everything besides the ELF that determines the host commitment. The
+/// order and prefixes of these tables determine the layout of the columns.
+#[derive(PartialEq, Eq)]
+struct StackInputs<'a> {
+    tag: Cow<'a, [u8]>,
+    config: ChainConfig,
+    tables: Vec<TableInput<'a>>,
+}
+
+impl StackInputs<'_> {
+    fn bytes(&self, elf: &[u8]) -> usize {
+        let pages: usize = self
+            .tables
+            .iter()
+            .map(|table| match table {
+                TableInput::Decode { .. } => 0,
+                TableInput::Page { config, .. } => config.init_values.as_ref().map_or(0, Vec::len),
+            })
+            .sum();
+        elf.len() + pages
+    }
+
+    fn into_owned(self) -> StackInputs<'static> {
+        StackInputs {
+            tag: Cow::Owned(self.tag.into_owned()),
+            config: self.config,
+            tables: self
+                .tables
+                .into_iter()
+                .map(TableInput::into_owned)
+                .collect(),
+        }
+    }
+}
+
+/// One prepared stack's host-committed roots and full inputs. The key compares
+/// the format tag and the full ChainConfig used by the commitment. DECODE
+/// reads only the ELF, and each prepared page reads only its PageConfig.
+struct KeptRoots {
+    elf: Arc<[u8]>,
+    inputs: StackInputs<'static>,
+    roots: Vec<Commitment>,
+    bytes: usize,
+}
+
+impl KeptRoots {
+    fn matches(&self, elf: &[u8], inputs: &StackInputs<'_>) -> bool {
+        self.inputs == *inputs && self.elf.as_ref() == elf
+    }
+}
+
+/// The stack count and total ELF and page bytes allowed in either the
+/// process cache or one verifier plan's pending entries. Charge each entry
+/// for the full ELF even when several stacks share it.
+const KEPT_STACKS: usize = 32;
+const KEPT_BYTES: usize = 1 << 30;
+
+#[derive(Default)]
+struct KeptRootEntries {
+    lru: VecDeque<Arc<KeptRoots>>,
+    bytes: usize,
+}
+
+impl KeptRootEntries {
+    /// Return evicted entries so the caller can free them outside the lock.
+    fn insert(&mut self, entry: &Arc<KeptRoots>, byte_limit: usize) -> Vec<Arc<KeptRoots>> {
+        // Concurrent misses can offer the same stack for admission.
+        if entry.bytes > byte_limit
+            || self
+                .lru
+                .iter()
+                .any(|kept| kept.matches(&entry.elf, &entry.inputs))
+        {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        while self.lru.len() >= KEPT_STACKS || self.bytes > byte_limit - entry.bytes {
+            let oldest = self.lru.pop_front().expect("an entry to evict");
+            self.bytes -= oldest.bytes;
+            evicted.push(oldest);
+        }
+        self.bytes += entry.bytes;
+        self.lru.push_back(entry.clone());
+        evicted
+    }
+}
+
+struct KeptRootsCache {
+    entries: Mutex<KeptRootEntries>,
+    byte_limit: usize,
+}
+
+impl KeptRootsCache {
+    fn new(byte_limit: usize) -> Self {
+        Self {
+            entries: Mutex::new(KeptRootEntries::default()),
+            byte_limit,
+        }
+    }
+
+    fn find(&self, elf: &[u8], inputs: &StackInputs<'_>) -> Option<Arc<KeptRoots>> {
+        // Pin the bounded set of candidates and compare the bytes outside the lock.
+        let candidates = self.entries.lock().ok()?.lru.clone();
+        candidates
+            .into_iter()
+            .rev()
+            .find(|entry| entry.matches(elf, inputs))
+    }
+
+    fn refresh(&self, entry: &Arc<KeptRoots>) {
+        if let Ok(mut kept) = self.entries.lock()
+            && let Some(at) = kept
+                .lru
+                .iter()
+                .position(|current| Arc::ptr_eq(current, entry))
+        {
+            let current = kept.lru.remove(at).expect("the entry's LRU position");
+            kept.lru.push_back(current);
+        }
+    }
+
+    fn keep(&self, entry: &Arc<KeptRoots>) {
+        if entry.bytes > self.byte_limit {
+            return;
+        }
+        let evicted = self
+            .entries
+            .lock()
+            .ok()
+            .map(|mut kept| kept.insert(entry, self.byte_limit));
+        drop(evicted);
+    }
+}
+
+#[cfg(not(test))]
+static KEPT_ROOTS: std::sync::LazyLock<KeptRootsCache> =
+    std::sync::LazyLock::new(|| KeptRootsCache::new(KEPT_BYTES));
+
+fn with_kept_roots<T>(f: impl FnOnce(&KeptRootsCache) -> T) -> T {
+    #[cfg(test)]
+    {
+        KEPT_ROOTS.with(f)
+    }
+    #[cfg(not(test))]
+    {
+        f(&KEPT_ROOTS)
+    }
+}
+
+fn keep_roots() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_ROOTS_FOR_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEPT_ROOTS: KeptRootsCache = KeptRootsCache::new(KEPT_BYTES);
+    /// Tests opt in to a cache private to this thread.
+    pub(crate) static KEEP_ROOTS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn kept_roots_for_test() -> usize {
+    with_kept_roots(|cache| cache.entries.lock().expect("the kept roots").lru.len())
+}
+
+#[cfg(test)]
+pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 
 #[cfg(test)]
 #[path = "whir_block_words_tests.rs"]

@@ -148,27 +148,111 @@ pub(super) fn floor_windows(window: usize) -> usize {
     (FLOOR_CYCLES / window).max(1)
 }
 
+/// The most cycles a count runs: the block's clock limit, past which no block
+/// proves (`HISTORY_MAX_CYCLES + 1`, the CPU rows a block may have).
+const MAX_COUNT_CYCLES: u64 = executor::vm::history::HISTORY_MAX_CYCLES + 1;
+
+/// When a count gives up, read before each window: past its attempt's
+/// deadline, once its attempt is cancelled, or once it has run
+/// [`MAX_COUNT_CYCLES`] without the guest halting. Each ends the count with
+/// the attempt's error; the count is not restarted.
+#[derive(Clone, Copy)]
+pub(crate) struct Stop<'a> {
+    deadline: Option<Instant>,
+    cancelled: &'a dyn Fn() -> bool,
+    max_cycles: u64,
+}
+
+fn never() -> bool {
+    false
+}
+
+impl<'a> Stop<'a> {
+    /// No deadline and no cancellation: the clock limit alone (a count with
+    /// no attempt around it, the local reference's).
+    pub(crate) const UNBOUNDED: Stop<'static> = Stop {
+        deadline: None,
+        cancelled: &never,
+        max_cycles: MAX_COUNT_CYCLES,
+    };
+
+    /// The attempt's deadline and its cancellation.
+    pub(crate) fn new(deadline: Instant, cancelled: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            deadline: Some(deadline),
+            cancelled,
+            max_cycles: MAX_COUNT_CYCLES,
+        }
+    }
+
+    /// A test's clock limit in place of the block's.
+    #[cfg(test)]
+    pub(crate) fn with_max_cycles(self, max_cycles: u64) -> Self {
+        Self { max_cycles, ..self }
+    }
+
+    /// The cycles the next window may run, at most `window` with `seen`
+    /// cycles run so far, or why the count ends here.
+    fn window(&self, window: usize, seen: u64) -> Result<usize, Error> {
+        let stopped = |why: &str| Err(Error::Prover(format!("the cut's count stopped: {why}")));
+        if (self.cancelled)() {
+            return stopped("its attempt was cancelled");
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return stopped("its attempt's deadline passed");
+        }
+        match self.max_cycles.saturating_sub(seen) {
+            0 => stopped(&format!("the guest ran {seen} cycles without halting")),
+            left => Ok(usize::try_from(left).map_or(window, |left| window.min(left))),
+        }
+    }
+}
+
+/// Why [`count`] gave no counts.
+#[derive(Debug)]
+pub(super) enum CountEnd {
+    /// The translated pass could not be built, or its run failed: the plain
+    /// interpreter counts the windows ([`even_cuts`]).
+    Refused(Error),
+    /// The attempt's own end ([`Stop`]): no recount.
+    Stopped(Error),
+}
+
 /// The count pass: the block's state-only run, a window at a time.
 /// `on_window(seen)` is called after each window with the windows counted
-/// so far.
+/// so far. `stop` is read before each window.
 pub(super) fn count(
     program: &Elf,
     input: &[u8],
     window: usize,
+    stop: &Stop<'_>,
     mut on_window: impl FnMut(&Counts),
-) -> Result<Counts, Error> {
+) -> Result<Counts, CountEnd> {
     let failed = |e: executor::vm::execution::ExecutorError| {
-        Error::Prover(format!("the cut's count pass: {e}"))
+        CountEnd::Refused(Error::Prover(format!("the cut's count pass: {e}")))
     };
     let mut vm = new_pass(program, input).map_err(failed)?;
+    // Whether the pass runs native code: an image refused (over the
+    // translator's caps, or its mapping denied) leaves the interpreter.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    eprintln!(
+        "BLOCK CLUSTER CUT PASS ENGINE: {} native code bytes (0: the interpreter)",
+        vm.translated_code_bytes()
+    );
     vm.enable_ecall_counts();
     let mut counts = Counts::default();
     let mut before = EcallCounts::default();
+    let mut seen = 0;
     loop {
-        let cycles = advance(&mut vm, window).map_err(failed)?;
+        let limit = stop.window(window, seen).map_err(CountEnd::Stopped)?;
+        let cycles = advance(&mut vm, limit).map_err(failed)?;
         if cycles == 0 {
             break;
         }
+        seen += cycles as u64;
         let now = vm.ecall_counts().cloned().unwrap_or_default();
         let mut window_calls = EcallCounts {
             other: now.other - before.other,
@@ -392,40 +476,6 @@ impl Form {
     }
 }
 
-/// The stack words that change a term of [`Staged`]: a weights set is used
-/// only on the stack it was fitted for ([`Staged::stack`]). Each is the
-/// coordinator's word, forwarded to the workers in Start, so every machine
-/// reads the same ones.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Stack {
-    /// The coordinator runs its prefix on the translated executor
-    /// (`LAMBDA_VM_EXEC_AOT`): the prefix's cost a window.
-    pub coordinator_translated: bool,
-    /// The coordinator commits its prepared groups on its card
-    /// (`LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD`): its tail.
-    pub prepared_on_card: bool,
-}
-
-impl Stack {
-    /// The words as this thread sees them: on a worker, a thread with the
-    /// coordinator's forwarded settings.
-    pub(crate) fn current() -> Self {
-        let on = |name: &str| super::tcp::setting(name).as_deref() == Some("1");
-        Self {
-            coordinator_translated: on(executor::vm::engine::AOT_KNOB),
-            prepared_on_card: on(super::tcp::PREPARED_ON_OWN_CARD),
-        }
-    }
-
-    fn words(&self) -> String {
-        format!(
-            "translated={} prepared-on-card={}",
-            u8::from(self.coordinator_translated),
-            u8::from(self.prepared_on_card)
-        )
-    }
-}
-
 /// A weights file's `key value` lines ([`Staged::from_text`]), each key
 /// taken once.
 struct Terms(std::collections::BTreeMap<String, String>);
@@ -497,8 +547,6 @@ impl Terms {
 pub(crate) struct Staged {
     /// The weights' name, printed on the cut's line by every machine.
     pub id: String,
-    /// The stack they were fitted on.
-    pub stack: Stack,
     pub worker_before: Form,
     pub coordinator_before: Form,
     /// The coordinator's prefix, a window.
@@ -526,10 +574,6 @@ impl Staged {
     pub(crate) fn fitted() -> Self {
         Self {
             id: "fit-25368371-25475471-25481021-aot1-card1".into(),
-            stack: Stack {
-                coordinator_translated: true,
-                prepared_on_card: true,
-            },
             worker_before: Form {
                 fixed: 638_703,
                 window: 36_991,
@@ -573,8 +617,7 @@ impl Staged {
 
     /// The weights from their file (`cluster_cut_fit.py`'s weights output):
     /// a `key value` line a term, `#` comments, every term in integer
-    /// microseconds. Keys: `id`, `stack.coordinator_translated` and
-    /// `stack.prepared_on_card` (0 or 1), `prefix`, `counts_flight`,
+    /// microseconds. Keys: `id`, `prefix`, `counts_flight`,
     /// `globals`, `coordinator_tail`, `worker_tail`, `leaf_flight`, and for
     /// each form (`worker_before`, `coordinator_before`, `worker_after`,
     /// `coordinator_after`) `<form>.fixed` and `<form>.window`, with
@@ -588,11 +631,14 @@ impl Staged {
         let coordinator_before = terms.form("coordinator_before")?;
         let worker_after = terms.form("worker_after")?;
         let coordinator_after = terms.form("coordinator_after")?;
+        // Older files include two stack flags. Accept them without selecting a
+        // different cut model.
+        for key in ["stack.coordinator_translated", "stack.prepared_on_card"] {
+            if terms.0.contains_key(key) {
+                terms.flag(key)?;
+            }
+        }
         let weights = Self {
-            stack: Stack {
-                coordinator_translated: terms.flag("stack.coordinator_translated")?,
-                prepared_on_card: terms.flag("stack.prepared_on_card")?,
-            },
             worker_before,
             coordinator_before,
             prefix: terms.int("prefix", None)?,
@@ -619,12 +665,7 @@ impl Staged {
     /// The weights as [`Self::from_text`] reads them.
     #[cfg(test)]
     pub(crate) fn to_text(&self) -> String {
-        let mut out = format!(
-            "id {}\nstack.coordinator_translated {}\nstack.prepared_on_card {}\n",
-            self.id,
-            u8::from(self.stack.coordinator_translated),
-            u8::from(self.stack.prepared_on_card)
-        );
+        let mut out = format!("id {}\n", self.id);
         for (name, f) in [
             ("worker_before", &self.worker_before),
             ("coordinator_before", &self.coordinator_before),
@@ -679,18 +720,10 @@ impl CutRule {
         }
     }
 
-    /// How this rule places on `stack`: under its weights, or (staged
-    /// weights fitted on another stack) the even cut, with why.
-    fn placement(&self, stack: Stack) -> Placement<'_> {
+    fn placement(&self) -> Placement<'_> {
         match self {
             Self::Sum => Placement::Sum(&Weights::FITTED),
-            Self::Staged(m) if m.stack == stack => Placement::Staged(m),
-            Self::Staged(m) => Placement::Even(format!(
-                "the cut weights {} were fitted on {}, this stack is {}",
-                m.id,
-                m.stack.words(),
-                stack.words()
-            )),
+            Self::Staged(model) => Placement::Staged(model),
         }
     }
 }
@@ -698,7 +731,6 @@ impl CutRule {
 enum Placement<'a> {
     Sum(&'a Weights),
     Staged(&'a Staged),
-    Even(String),
 }
 
 /// One range's sums of a form, `sums[b] - sums[a]` over windows `a..b`.
@@ -897,55 +929,46 @@ impl LowerStaged {
     }
 }
 
-/// The cuts `rule` places for `workers` workers over the block counted, on
-/// `stack`, and the log line.
+/// The modelled cuts over the counted windows and their log line.
 fn placed_cuts(
     counts: &Counts,
     workers: usize,
     window: usize,
     rule: &CutRule,
-    stack: Stack,
     seconds: f64,
 ) -> Vec<usize> {
-    let placed = match rule.placement(stack) {
+    let placed = match rule.placement() {
         Placement::Sum(w) => place(counts, workers, window, w),
         Placement::Staged(m) => place_staged(counts, workers, window, m),
-        Placement::Even(why) => {
-            let cuts = even(counts.windows(), workers);
-            EVEN_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!(
-                "BLOCK CLUSTER CUT: {why}; the even cut {cuts:?} of {} windows · pass {seconds:.3}s · weights {}",
-                counts.windows(),
-                rule.id()
-            );
-            return cuts;
-        }
     };
     eprintln!("{}", describe(counts, &placed, seconds, rule.id()));
     placed.cuts
 }
 
 /// The cuts the rule places for `workers` workers over the block: the pass,
-/// `rule` on `stack` ([`CutRule::placement`]), and the log line.
+/// the selected model, and the log line. `stop` ends the pass and its
+/// fallback ([`Stop`]).
 pub(crate) fn rule_cuts(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
     rule: &CutRule,
-    stack: Stack,
+    stop: &Stop<'_>,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    match count(program, input, window, |_| {}) {
+    match count(program, input, window, stop, |_| {}) {
         Ok(counts) => Ok(placed_cuts(
             &counts,
             workers,
             window,
             rule,
-            stack,
             t.elapsed().as_secs_f64(),
         )),
-        Err(refused) => even_cuts(program, input, window, workers, &refused),
+        Err(CountEnd::Refused(refused)) => {
+            even_cuts(program, input, window, workers, &refused, stop)
+        }
+        Err(CountEnd::Stopped(error)) => Err(error),
     }
 }
 
@@ -953,17 +976,18 @@ pub(crate) fn rule_cuts(
 /// of its run): the block's windows counted by the plain interpreter, and the
 /// cuts that give each machine as many windows ([`even`]). Every machine that
 /// refuses alike takes the same cuts, and the attempt goes on; one log line
-/// says so. An error of the interpreter too (the guest's own) is the
-/// attempt's.
+/// says so. An error of the interpreter too (the guest's own), or its `stop`,
+/// is the attempt's.
 fn even_cuts(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
     refused: &Error,
+    stop: &Stop<'_>,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    let windows = count_windows(program, input, window)?;
+    let windows = count_windows(program, input, window, stop)?;
     let cuts = even(windows, workers);
     EVEN_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     eprintln!(
@@ -981,14 +1005,24 @@ pub(crate) fn even_fallbacks() -> usize {
     EVEN_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The block's windows of `window` cycles, by the plain interpreter.
-fn count_windows(program: &Elf, input: &[u8], window: usize) -> Result<usize, Error> {
+/// The block's windows of `window` cycles, by the plain interpreter, `stop`
+/// read before each window.
+fn count_windows(
+    program: &Elf,
+    input: &[u8],
+    window: usize,
+    stop: &Stop<'_>,
+) -> Result<usize, Error> {
     let failed = |e: executor::vm::execution::ExecutorError| {
         Error::Prover(format!("the cut's window count: {e}"))
     };
     let mut vm = FastExecutor::new(program, input.to_vec()).map_err(failed)?;
     let mut windows = 0;
-    while vm.resume_with_limit(window).map_err(failed)?.is_some() {
+    while vm.pc() != 0 {
+        let limit = stop.window(window, vm.cycles())?;
+        if vm.resume_with_limit(limit).map_err(failed)?.is_none() {
+            break;
+        }
         windows += 1;
     }
     Ok(windows)
@@ -1057,110 +1091,10 @@ impl Lower {
     }
 }
 
-/// Default maximum window count for coordinator-only proving ([`ALONE`](super::tcp::ALONE)). It
-/// estimates the crossover with split proving. `LAMBDA_VM_CLUSTER_ALONE_BELOW` overrides it.
-pub(crate) const ALONE_BELOW: usize = 29;
-
-/// What the coordinator does with a block under
-/// [`ALONE`](super::tcp::ALONE), decided from its count pass
-/// ([`place_late`]): two machines take a block of more than `below` windows
-/// (as soon as the pass has seen that many, whatever follows), one machine a
-/// block of at most `below` (once the pass ends). A pass that refuses
-/// decides "split" at once. One decision, read by the coordinator's own
-/// thread and by each worker's start-up ([`AloneRule::wait`]).
-pub(in crate::block_whir) struct AloneRule {
-    below: usize,
-    state: std::sync::Mutex<(usize, Option<Decided>)>,
-    changed: std::sync::Condvar,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Decided {
-    /// Two machines; `windows` seen when it was decided.
-    Split { windows: usize },
-    /// One machine; the block's `windows`.
-    Alone { windows: usize },
-    /// The attempt failed before a decision.
-    Failed,
-}
-
-impl AloneRule {
-    pub fn new(below: usize) -> Self {
-        Self {
-            below,
-            state: std::sync::Mutex::new((0, None)),
-            changed: std::sync::Condvar::new(),
-        }
-    }
-
-    pub fn below(&self) -> usize {
-        self.below
-    }
-
-    fn decide(&self, decided: Decided) {
-        let mut state = self.state.lock().unwrap();
-        state.1.get_or_insert(decided);
-        self.changed.notify_all();
-    }
-
-    /// The pass has counted `windows` windows so far.
-    fn seen(&self, windows: usize) {
-        self.state.lock().unwrap().0 = windows;
-        if windows > self.below {
-            self.decide(Decided::Split { windows });
-        }
-    }
-
-    /// The pass counted the whole block, `windows` windows.
-    fn ended(&self, windows: usize) {
-        self.decide(if windows <= self.below {
-            Decided::Alone { windows }
-        } else {
-            Decided::Split { windows }
-        });
-    }
-
-    /// The pass refused, or ended without a count: two machines, at once.
-    pub fn refused(&self) {
-        let windows = self.state.lock().unwrap().0;
-        self.decide(Decided::Split { windows });
-    }
-
-    /// The attempt failed before the pass decided.
-    pub fn failed(&self) {
-        self.decide(Decided::Failed);
-    }
-
-    /// The decision, once made; [`Decided::Failed`] past `deadline`.
-    pub fn wait(&self, deadline: Instant) -> Decided {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if let Some(decided) = state.1 {
-                return decided;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Decided::Failed;
-            }
-            state = self.changed.wait_timeout(state, left).unwrap().0;
-        }
-    }
-}
-
-/// Decides "split" when dropped, unless already decided: the coordinator's
-/// count pass holds one, so a pass that panics never leaves the start-up
-/// waiting.
-pub(in crate::block_whir) struct RefuseOnDrop<'a>(pub &'a AloneRule);
-
-impl Drop for RefuseOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.refused();
-    }
-}
-
 /// [`rule_cuts`] for a range that runs before its cut is known
 /// ([`super::range::LateCut`]): the bound as the pass goes, then the cut that
 /// range waits for (`side`), after `before` has seen it. Returns every cut.
+/// `stop` ends the pass and its fallback ([`Stop`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn place_late(
     program: &Elf,
@@ -1170,8 +1104,7 @@ pub(super) fn place_late(
     side: LateSide,
     late: &super::range::LateCut,
     rule: &CutRule,
-    stack: Stack,
-    alone: Option<&AloneRule>,
+    stop: &Stop<'_>,
     before: impl FnOnce(usize),
 ) -> Result<Vec<usize>, Error> {
     // A pass that starts late, so its range reaches the cut first.
@@ -1180,45 +1113,28 @@ pub(super) fn place_late(
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     let t = Instant::now();
-    let placement = rule.placement(stack);
+    let placement = rule.placement();
     let mut lower = Lower::new();
     let mut staged = LowerStaged::new();
-    let counts = count(program, input, window, |counts| {
-        if let Some(alone) = alone {
-            alone.seen(counts.windows());
-        }
+    let counts = count(program, input, window, stop, |counts| {
         let bound = match &placement {
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),
-            // The even cut is at least the floor once the block is long
-            // enough for one.
-            Placement::Even(_) => {
-                let floor = floor_windows(window);
-                if counts.windows() > 2 * floor {
-                    floor
-                } else {
-                    0
-                }
-            }
         };
         late.set_lower(bound);
     });
-    if let Some(alone) = alone {
-        match &counts {
-            Ok(counts) => alone.ended(counts.windows()),
-            Err(_) => alone.refused(),
-        }
-    }
     let placed = match counts {
         Ok(counts) => Ok(placed_cuts(
             &counts,
             workers,
             window,
             rule,
-            stack,
             t.elapsed().as_secs_f64(),
         )),
-        Err(refused) => even_cuts(program, input, window, workers, &refused),
+        Err(CountEnd::Refused(refused)) => {
+            even_cuts(program, input, window, workers, &refused, stop)
+        }
+        Err(CountEnd::Stopped(error)) => Err(error),
     };
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut cuts = match placed {
@@ -1262,6 +1178,19 @@ pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64, weights: 
         placed.cuts,
         placed.times.iter().map(|&t| t / 1000).collect::<Vec<_>>(),
     )
+}
+
+/// `addi a0,a0,1; jal zero,-4`: a guest that never halts (a test's).
+#[cfg(test)]
+pub(super) fn endless() -> Elf {
+    Elf {
+        entry_point: 4,
+        data: vec![executor::elf::Segment {
+            base_addr: 4,
+            values: vec![0x0015_0513, 0xffdf_f06f],
+            is_executable: true,
+        }],
+    }
 }
 
 #[cfg(test)]
@@ -1525,7 +1454,6 @@ mod tests {
         let coordinator_after = form(60_000);
         Staged {
             id: "random".into(),
-            stack: Stack::default(),
             prefix: next() % (coordinator_before.window + 1),
             worker_before,
             coordinator_before,
@@ -1597,7 +1525,6 @@ mod tests {
         };
         let legs = Staged {
             id: "t".into(),
-            stack: Stack::default(),
             worker_before: form(0, 30_000),
             coordinator_before: form(0, 30_000),
             prefix: 3_000,
@@ -1656,7 +1583,6 @@ mod tests {
         };
         let m = Staged {
             id: "t".into(),
-            stack: Stack::default(),
             worker_before: fixed(0),
             coordinator_before: fixed(0),
             prefix: 0,
@@ -1676,25 +1602,12 @@ mod tests {
         assert_eq!(place_staged(&counts, 1, window, &m).cuts, vec![5]);
     }
 
-    /// Weights fitted on another stack are not used: the even cut instead;
-    /// the weights' file reads back, refuses a prefix dearer than a traced
-    /// window, an unknown, repeated or missing term.
     #[test]
-    fn staged_weights_are_used_only_on_their_stack_and_read_from_their_file() {
+    fn staged_weights_round_trip_and_refuse_invalid_terms() {
         let m = Staged::fitted();
         let rule = CutRule::Staged(std::sync::Arc::new(m.clone()));
-        assert!(matches!(rule.placement(m.stack), Placement::Staged(_)));
-        let other = Stack {
-            coordinator_translated: !m.stack.coordinator_translated,
-            ..m.stack
-        };
-        assert!(matches!(rule.placement(other), Placement::Even(_)));
-        let other = Stack {
-            prepared_on_card: !m.stack.prepared_on_card,
-            ..m.stack
-        };
-        assert!(matches!(rule.placement(other), Placement::Even(_)));
-        assert!(matches!(CutRule::Sum.placement(other), Placement::Sum(_)));
+        assert!(matches!(rule.placement(), Placement::Staged(_)));
+        assert!(matches!(CutRule::Sum.placement(), Placement::Sum(_)));
         let text = m.to_text();
         assert_eq!(Staged::from_text(&text).unwrap(), m);
         assert_eq!(
@@ -1709,13 +1622,7 @@ mod tests {
         refused(text.replace("globals", "global"));
         refused(format!("{text}globals 1\n"));
         refused(text.replace(&format!("leaf_flight {}\n", m.leaf_flight), ""));
-        refused(text.replace(
-            &format!(
-                "stack.prepared_on_card {}",
-                u8::from(m.stack.prepared_on_card)
-            ),
-            "stack.prepared_on_card 2",
-        ));
+        refused(format!("{text}stack.prepared_on_card 2\n"));
         // The fit script's own output for these weights (its id renamed to
         // name the blocks) reads back to them.
         let from_script = "id fit-25368371-25475471-25481021-aot1-card1\nstack.coordinator_translated 1\nstack.prepared_on_card 1\nworker_before.fixed 638703\nworker_before.window 36991\nworker_before.keccak 0\nworker_before.keccak256 0\nworker_before.ecrec 0\nworker_before.ecsm 0\nworker_before.memcpy 0\ncoordinator_before.fixed 711780\ncoordinator_before.window 23326\ncoordinator_before.keccak 0\ncoordinator_before.keccak256 0\ncoordinator_before.ecrec 0\ncoordinator_before.ecsm 0\ncoordinator_before.memcpy 0\nworker_after.fixed 522906\nworker_after.window 65126\nworker_after.keccak 0\nworker_after.keccak256 0\nworker_after.ecrec 0\nworker_after.ecsm 0\nworker_after.memcpy 0\ncoordinator_after.fixed 850745\ncoordinator_after.window 48122\ncoordinator_after.keccak 0\ncoordinator_after.keccak256 0\ncoordinator_after.ecrec 0\ncoordinator_after.ecsm 0\ncoordinator_after.memcpy 0\nprefix 3625\ncounts_flight 385810\nglobals 140714\ncoordinator_tail 382258\nworker_tail 217840\nleaf_flight 474778\n";
@@ -1735,6 +1642,51 @@ mod tests {
         assert_eq!(Staged::from_text(&called.to_text()).unwrap(), called);
     }
 
+    /// A count of a guest that never halts ends with the attempt's error at
+    /// the clock limit, at its attempt's cancellation and at its deadline, in
+    /// the translated pass and in the interpreter's window count alike (off
+    /// Linux x86-64 the pass refuses and the interpreter counts); the pass's
+    /// end is not counted again.
+    ///
+    /// Mutation: the clock limit, the cancellation or the deadline dropped
+    /// from `Stop::window` (the count runs on to the block's clock limit, and
+    /// the message names another end).
+    #[test]
+    fn a_count_of_a_guest_that_never_halts_stops_at_its_limit_cancellation_and_deadline() {
+        let program = endless();
+        let limited = Stop::UNBOUNDED.with_max_cycles(1 << 14);
+        let error = count_windows(&program, &[], 1 << 10, &limited).unwrap_err();
+        assert!(
+            error.to_string().contains("16384 cycles without halting"),
+            "{error}"
+        );
+        let error = rule_cuts(&program, &[], 1 << 10, 1, &CutRule::Sum, &limited).unwrap_err();
+        assert!(error.to_string().contains("without halting"), "{error}");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert!(matches!(
+            count(&program, &[], 1 << 10, &limited, |_| {}),
+            Err(CountEnd::Stopped(_))
+        ));
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        let far = Instant::now() + std::time::Duration::from_secs(600);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let stop = Stop::new(far, &stopped);
+            let error = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop).unwrap_err();
+            assert!(error.to_string().contains("was cancelled"), "{error}");
+        });
+        let soon = Instant::now() + std::time::Duration::from_millis(100);
+        let stop = Stop::new(soon, &never);
+        let error = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop).unwrap_err();
+        assert!(error.to_string().contains("deadline passed"), "{error}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
     /// The pass over a test program, twice: the same counts both times, its
     /// cycles the run's, its ECALLs seen.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1742,8 +1694,8 @@ mod tests {
     fn the_count_pass_is_deterministic_and_counts_every_cycle() {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = Elf::load(&elf).expect("the test program");
-        let a = count(&program, &[], 4, |_| {}).expect("the pass");
-        let b = count(&program, &[], 4, |_| {}).expect("the pass");
+        let a = count(&program, &[], 4, &Stop::UNBOUNDED, |_| {}).expect("the pass");
+        let b = count(&program, &[], 4, &Stop::UNBOUNDED, |_| {}).expect("the pass");
         assert_eq!(a, b);
         assert!(a.windows() > 1);
         assert!(a.cycles[..a.windows() - 1].iter().all(|&c| c == 4));
@@ -1766,7 +1718,8 @@ mod tests {
             let program = Elf::load(&std::fs::read(elf).unwrap()).unwrap();
             let input = std::fs::read(input).unwrap();
             let t = Instant::now();
-            let counts = count(&program, &input, window, |_| {}).expect("the pass");
+            let counts =
+                count(&program, &input, window, &Stop::UNBOUNDED, |_| {}).expect("the pass");
             let seconds = t.elapsed().as_secs_f64();
             for i in 0..counts.windows() {
                 let c = &counts.calls[i];

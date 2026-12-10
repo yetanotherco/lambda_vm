@@ -163,6 +163,9 @@ def main():
     parser.add_argument("--block", type=int, action="append", help="select a block, repeatable")
     parser.add_argument("--runs", type=int, default=3, help="clean timed production runs per block")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--input", type=Path,
+                        help="this guest input instead of the pinned fixture (one --block), e.g. the "
+                             "ethrex_gp2 guest's input from `make ethrex-gp2-real-block-input`")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -183,6 +186,8 @@ def main():
     blocks = args.block or list(fixtures)
     if missing := set(blocks) - set(fixtures):
         parser.error(f"unknown block(s) {sorted(missing)}")
+    if args.input is not None and len(blocks) != 1:
+        parser.error("--input names one block's input: pass exactly one --block")
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("LAMBDA_VM_", "LFM_", "RTA_", "BLOCK_WHIR_"))}
     elf = args.elf.resolve(strict=True)
@@ -192,9 +197,13 @@ def main():
     failed = []
     for block in blocks:
         try:
-            digest, size = fixtures[block]
-            path = fixture_path(args.inputs, block, digest, size, args.offline)
-            print(f"INPUT {block} sha256={digest} fixture_bytes={size}")
+            if args.input is not None:
+                path = args.input.resolve(strict=True)
+                print(f"INPUT {block} sha256={sha256(path)} input_bytes={path.stat().st_size} {path}")
+            else:
+                digest, size = fixtures[block]
+                path = fixture_path(args.inputs, block, digest, size, args.offline)
+                print(f"INPUT {block} sha256={digest} fixture_bytes={size}")
             if args.test_bin:
                 output, _ = logged_run(
                     [args.test_bin.resolve(strict=True), "--ignored", "--exact", TEST, "--nocapture"],

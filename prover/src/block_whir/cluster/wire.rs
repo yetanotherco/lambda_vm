@@ -27,7 +27,7 @@ pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
 /// version before reading payloads, including on the initial handshake. Authentication includes
 /// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 8;
+const VERSION: u16 = 13;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -38,7 +38,7 @@ pub(super) enum Kind {
     Authenticate,
     Welcome,
     Start,
-    Input,
+    InputChunk,
     Assign,
     Witness,
     Committed,
@@ -56,9 +56,11 @@ pub(super) enum Kind {
     LeafArtifacts,
     CompactRangeCounts,
     LeafPiece,
-    /// The coordinator sends this instead of Start to end the worker's attempt and prove alone.
-    /// An unsupported kind is rejected before payload decoding.
-    StandDown,
+    InputRequest,
+    InputsReady,
+    BeginCommit,
+    /// Start a job on a session that has already authenticated its fixed ELF.
+    Job,
 }
 
 impl Kind {
@@ -69,7 +71,7 @@ impl Kind {
             Authenticate,
             Welcome,
             Start,
-            Input,
+            InputChunk,
             Assign,
             Witness,
             Committed,
@@ -87,7 +89,10 @@ impl Kind {
             LeafArtifacts,
             CompactRangeCounts,
             LeafPiece,
-            StandDown,
+            InputRequest,
+            InputsReady,
+            BeginCommit,
+            Job,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -97,16 +102,22 @@ impl Kind {
     pub(super) fn limit(self) -> usize {
         match self {
             Self::Challenge | Self::Authenticate | Self::Welcome => 64,
-            Self::Start | Self::Error => 4096,
+            Self::Start | Self::Job => 16 << 10,
+            Self::InputRequest => 8,
+            Self::InputChunk => INPUT_CHUNK,
+            Self::Error => 4096,
             Self::Witness => 32,
             Self::Committed => 256 << 10,
-            Self::Input => INPUT_CHUNK + 32,
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
-            Self::CommittedAll | Self::OpenedAll | Self::Finish | Self::StandDown => 0,
+            Self::CommittedAll
+            | Self::OpenedAll
+            | Self::Finish
+            | Self::InputsReady
+            | Self::BeginCommit => 0,
         }
     }
 }
@@ -228,7 +239,30 @@ impl Reader<'_> {
         deadline: Instant,
         expected: Option<Attempt>,
         kinds: &[Kind],
+        socket_time: Option<&mut Duration>,
+    ) -> io::Result<(Attempt, Kind, AlignedVec)> {
+        self.receive_frame(deadline, expected, kinds, socket_time, None)
+    }
+
+    /// An idle session waits indefinitely for the first byte. A partial frame
+    /// must finish within the startup deadline.
+    pub fn wait_for_job(&mut self, startup: Duration) -> io::Result<(Attempt, AlignedVec)> {
+        self.stream.set_read_timeout(None)?;
+        let mut first = [0];
+        (&*self.stream).read_exact(&mut first)?;
+        let deadline = Instant::now() + startup;
+        let (attempt, _, bytes) =
+            self.receive_frame(deadline, None, &[Kind::Job], None, Some(first[0]))?;
+        Ok((attempt, bytes))
+    }
+
+    fn receive_frame(
+        &mut self,
+        deadline: Instant,
+        expected: Option<Attempt>,
+        kinds: &[Kind],
         mut socket_time: Option<&mut Duration>,
+        mut first: Option<u8>,
     ) -> io::Result<(Attempt, Kind, AlignedVec)> {
         let stream = self.stream;
         let mut read = |bytes: &mut [u8]| {
@@ -244,7 +278,12 @@ impl Reader<'_> {
         let mut auth = self.auth.map(|state| state.lock().unwrap());
         loop {
             let mut head = [0; HEADER];
-            read(&mut head)?;
+            if let Some(first) = first.take() {
+                head[0] = first;
+                read(&mut head[1..])?;
+            } else {
+                read(&mut head)?;
+            }
             let version = u16::from_be_bytes(head[..2].try_into().unwrap());
             if version != VERSION {
                 return Err(invalid(format!(
@@ -271,6 +310,16 @@ impl Reader<'_> {
             };
             if !(stale || kinds.contains(&kind) || kind == Kind::Error && mac.is_some()) {
                 return Err(invalid(format!("unexpected {kind:?} frame")));
+            }
+            if auth.is_none() {
+                let expected_len = match kind {
+                    Kind::Challenge | Kind::Welcome => 32,
+                    Kind::Authenticate => 64,
+                    _ => return Err(invalid("invalid handshake kind")),
+                };
+                if len != expected_len {
+                    return Err(invalid(format!("invalid {kind:?} handshake length")));
+                }
             }
             let mut bytes = AlignedVec::new();
             if stale {
@@ -468,6 +517,44 @@ pub(super) struct Connection {
 }
 
 impl Connection {
+    pub fn session_keepalive(&self) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let set = |level, name, value: libc::c_int| {
+            // SAFETY: the stream owns the fd and value is a live C int.
+            let result = unsafe {
+                libc::setsockopt(
+                    self.stream.as_raw_fd(),
+                    level,
+                    name,
+                    (&raw const value).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
+
+        // Two seconds idle, then three probes one second apart. A dead peer
+        // is detected in about five seconds, on the same scale as the default
+        // startup window. Replacement admission is independent of these timers.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+        {
+            #[cfg(target_os = "macos")]
+            let idle = libc::TCP_KEEPALIVE;
+            #[cfg(not(target_os = "macos"))]
+            let idle = libc::TCP_KEEPIDLE;
+            set(libc::IPPROTO_TCP, idle, 2)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 1)?;
+            set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3)?;
+        }
+        Ok(())
+    }
+
     pub fn reader(&self) -> Reader<'_> {
         Reader {
             stream: &self.stream,
@@ -529,33 +616,6 @@ impl Connection {
         result
     }
 
-    /// Writes `payloads` as consecutive frames of `kind` under one hold of
-    /// the outgoing state, so no other frame can be written between them;
-    /// `held` is called once the state is held, before the first frame.
-    pub fn write_frames_held(
-        &self,
-        deadline: Instant,
-        kind: Kind,
-        attempt: Attempt,
-        payloads: impl Iterator<Item = io::Result<AlignedVec>>,
-        held: impl FnOnce(),
-    ) -> io::Result<()> {
-        let mut state = self.outgoing.lock().unwrap();
-        held();
-        for payload in payloads {
-            let payload = payload?;
-            let head = header(kind, attempt, payload.len())?;
-            let sequence = state.sequence.to_be_bytes();
-            let mut mac = state.mac(&head, sequence);
-            mac.inner.update(&payload);
-            let tag = mac.finish();
-            write_parts(&self.stream, deadline, &[&head, &sequence, &payload, &tag])
-                .inspect_err(|_| self.close())?;
-            state.advance()?;
-        }
-        Ok(())
-    }
-
     pub fn send<T>(
         &self,
         deadline: Instant,
@@ -607,7 +667,7 @@ impl Drop for Connection {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::time::Duration;
@@ -623,7 +683,7 @@ mod tests {
         Instant::now() + Duration::from_secs(2)
     }
 
-    fn authenticated_pair() -> (Connection, Connection) {
+    pub(in crate::block_whir::cluster) fn authenticated_pair() -> (Connection, Connection) {
         let (sender, receiver) = pair();
         let token = [1; 32];
         let context = [2; 32];
@@ -632,6 +692,19 @@ mod tests {
             let receiver = authenticate(receiver, deadline(), &token, &context, false).unwrap();
             (sender.join().unwrap().unwrap(), receiver)
         })
+    }
+
+    #[test]
+    fn a_wrong_handshake_length_is_rejected_at_the_header() {
+        let (coordinator, worker) = pair();
+        (&coordinator)
+            .write_all(&header(Kind::Challenge, [0; 16], 33).unwrap())
+            .unwrap();
+        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
+            .err()
+            .expect("wrong challenge length");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("handshake length"), "{error}");
     }
 
     fn captured_frame(
@@ -648,29 +721,14 @@ mod tests {
         [&head[..], &sequence, payload, &mac.finish()].concat()
     }
 
-    /// `StandDown` reads back on a worker that takes it; a kind past the
-    /// last one this binary knows (what `StandDown` is to a binary without
-    /// it) is refused by name, not skipped.
     #[test]
-    fn cluster_wire_takes_stand_down_and_refuses_an_unknown_kind_by_name() {
+    fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let (sender, receiver) = authenticated_pair();
-        sender
-            .write_frame(deadline(), Kind::StandDown, attempt, &[])
-            .unwrap();
-        let (got, kind, bytes) = receiver
-            .reader()
-            .receive(deadline(), None, &[Kind::Start, Kind::StandDown])
-            .unwrap();
-        assert_eq!((got, kind, bytes.len()), (attempt, Kind::StandDown, 0));
-        // A StandDown payload is refused: the kind carries no bytes.
-        assert!(header(Kind::StandDown, attempt, 1).is_err());
-
-        let unknown = Kind::StandDown as u16 + 1;
+        let unknown = Kind::Job as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();
-        let mut head = header(Kind::StandDown, attempt, 0).unwrap();
+        let mut head = header(Kind::Finish, attempt, 0).unwrap();
         head[2..4].copy_from_slice(&unknown.to_be_bytes());
         (&sender.stream).write_all(&head).unwrap();
         sender.stream.shutdown(Shutdown::Write).unwrap();
@@ -681,26 +739,60 @@ mod tests {
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
     }
 
-    /// A peer of the previous frame version is refused by its number at its
-    /// first frame: the coordinator's challenge, before any authentication.
+    #[test]
+    fn session_jobs_keep_frame_sequences_across_finish_and_idle() {
+        let (coordinator, worker) = authenticated_pair();
+        for n in 1..=2 {
+            let attempt = [n; 16];
+            coordinator
+                .write_frame(deadline(), Kind::Job, attempt, &[n])
+                .unwrap();
+            let (got, bytes) = worker
+                .reader()
+                .wait_for_job(Duration::from_secs(1))
+                .unwrap();
+            assert_eq!((got, bytes.as_slice()), (attempt, &[n][..]));
+            coordinator
+                .write_frame(deadline(), Kind::Finish, attempt, &[])
+                .unwrap();
+            worker
+                .reader()
+                .receive(deadline(), Some(attempt), &[Kind::Finish])
+                .unwrap();
+            worker
+                .write_frame(deadline(), Kind::Finish, attempt, &[])
+                .unwrap();
+            coordinator
+                .reader()
+                .receive(deadline(), Some(attempt), &[Kind::Finish])
+                .unwrap();
+        }
+        assert_eq!(coordinator.outgoing.lock().unwrap().sequence, 4);
+        assert_eq!(worker.outgoing.lock().unwrap().sequence, 2);
+    }
+
+    /// Both roles refuse the previous frame version before reading a payload.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 8);
-        let (coordinator, worker) = pair();
-        let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
-        head[..2].copy_from_slice(&7u16.to_be_bytes());
-        (&coordinator).write_all(&head).unwrap();
-        (&coordinator).write_all(&[0; 32]).unwrap();
-        coordinator.shutdown(Shutdown::Write).unwrap();
-        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
-            .err()
-            .expect("a version-7 challenge");
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported frame version 7; this build speaks 8"),
-            "{error}"
-        );
+        assert_eq!(VERSION, 13);
+        for (as_coordinator, kind, len) in
+            [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
+        {
+            let (remote, local) = pair();
+            let mut head = header(kind, [0; 16], len).unwrap();
+            head[..2].copy_from_slice(&12u16.to_be_bytes());
+            (&remote).write_all(&head).unwrap();
+            remote.shutdown(Shutdown::Write).unwrap();
+            let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
+                .err()
+                .expect("a version-12 handshake frame");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported frame version 12; this build speaks 13"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

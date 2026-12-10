@@ -206,6 +206,28 @@ fn fit(work: u64, rows: usize, words: u64, cap_threads: u64) -> Option<(u32, u32
     Some((grid, block))
 }
 
+/// Rows a bus kernel's block owns (`BUS_ROWS` in `kernels/sumcheck.cu`).
+const BUS_ROWS: u64 = 32;
+
+/// The bus kernels' launch over `rows` rows of a bus of `num_terms` terms,
+/// `words` u64 of shared memory a thread: a block is 32 rows times a chunk of
+/// the terms each 32 threads, so a bus of many terms (a KECCAK_RND table's
+/// local lookups, well over a thousand) is spread over eight warps a row block
+/// instead of one thread walking every term of its row.
+fn bus_launch(rows: u64, num_terms: u64, words: u32) -> LaunchConfig {
+    let chunks = (num_terms / 16).clamp(1, 8) as u32;
+    let block = BUS_ROWS as u32 * chunks;
+    LaunchConfig {
+        grid_dim: (
+            rows.div_ceil(BUS_ROWS).clamp(1, MAX_GRID as u64) as u32,
+            1,
+            1,
+        ),
+        block_dim: (block, 1, 1),
+        shared_mem_bytes: block * words * 8,
+    }
+}
+
 /// The slot file's u64s: the grid pass's first launch (base slots) or the
 /// first later round's (ext3), whichever is wider.
 fn slot_words(rows: usize, num_slots: usize, grid_rows: usize, gruen_rows: usize) -> usize {
@@ -215,6 +237,26 @@ fn slot_words(rows: usize, num_slots: usize, grid_rows: usize, gruen_rows: usize
         fit(work, rows, per, u64::MAX).map_or(0, |(g, b)| g as u64 * b as u64 * rows as u64 * per)
     };
     words(q, grid_rows, s).max(words((q / 2).max(1), gruen_rows, 3 * s)) as usize
+}
+
+/// Where a queued grid pass's sums sit ([`FusedZerocheck::grid_queue`]): `T`'s
+/// rows from row 0, then `U`'s four, then — with the second bus — `U'`'s four.
+#[derive(Clone, Copy, Debug)]
+pub struct GridQueued {
+    t_rows: usize,
+    /// The corner check's word is read back.
+    violation: bool,
+    second: bool,
+}
+
+/// A grid pass's sums, three u64 each ([`FusedZerocheck::grid_read`]): `T` at
+/// each point, `U(b, c)` at `2b + c`, `U'` the same with a second bus, and the
+/// first row whose corner is not zero when the corners were checked.
+pub struct GridSums {
+    pub t: Vec<u64>,
+    pub u: Vec<u64>,
+    pub second: Option<Vec<u64>>,
+    pub violation: Option<u64>,
 }
 
 impl<'f> FusedZerocheck<'f> {
@@ -373,7 +415,8 @@ impl<'f> FusedZerocheck<'f> {
         // SAFETY: a thread writes a slot before it reads it.
         let slots = unsafe { alloc_or_trim::<u64>(&stream, words) }?;
         let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_ROWS * MAX_GRID as usize * 3) }?;
-        let sums = alloc_zeros_or_trim::<u64>(&stream, MAX_ROWS * 3)?;
+        // A round's rows, or a queued grid pass's `T`, `U` and `U'` ([`GridQueued`]).
+        let sums = alloc_zeros_or_trim::<u64>(&stream, (MAX_ROWS + 8) * 3)?;
         let points = alloc_zeros_or_trim::<u64>(&stream, MAX_ROWS)?;
         let node_ints = alloc_zeros_or_trim::<u32>(&stream, MAX_ROWS)?;
         let scratch = alloc_zeros_or_trim::<u64>(&stream, 12)?;
@@ -434,13 +477,8 @@ impl<'f> FusedZerocheck<'f> {
         )
     }
 
-    /// Sums `rows × grid` partials into `rows` ext3 values and reads them back.
-    fn reduce(&mut self, rows: usize, grid: u32) -> Result<Vec<u64>> {
-        self.reduce_enqueue(rows, grid)?;
-        self.collect(rows)
-    }
-
-    /// [`reduce`](Self::reduce)'s launch, not waited for.
+    /// Sums `rows × grid` partials into `rows` ext3 values, not waited for
+    /// ([`collect`](Self::collect) reads them).
     fn reduce_enqueue(&mut self, rows: usize, grid: u32) -> Result<()> {
         self.reduce_enqueue_at(rows, grid, 0)
     }
@@ -487,24 +525,70 @@ impl<'f> FusedZerocheck<'f> {
         keep_corners: bool,
         low_points: Option<&[(u32, u32)]>,
     ) -> Result<(Vec<u64>, Vec<u64>, Option<u64>)> {
+        let queued = self.grid_queue(points, keep_corners, low_points, false)?;
+        let sums = self.grid_read(queued)?;
+        Ok((sums.t, sums.u, sums.violation))
+    }
+
+    /// [`grid`](Self::grid)'s launches queued on the session's stream and not
+    /// waited for — with `second`, the second bus's `U'` too
+    /// ([`second_grid`](Self::second_grid)) — so the batched argue can queue
+    /// every table's grid pass, each on its own stream, before it reads any
+    /// back ([`grid_read`](Self::grid_read)).
+    pub fn grid_queue(
+        &mut self,
+        points: &[(u32, u32)],
+        keep_corners: bool,
+        low_points: Option<&[(u32, u32)]>,
+        second: bool,
+    ) -> Result<GridQueued> {
         assert!(points.len() <= MAX_ROWS, "grid points per launch");
-        let (t, violation) = if points.is_empty() {
-            (Vec::new(), None)
+        let (t_rows, violation) = if points.is_empty() {
+            (0, false)
         } else {
-            self.grid_constraints(points, keep_corners, low_points)?
+            self.queue_grid_constraints(points, keep_corners, low_points)?
         };
+        self.queue_bus_u(t_rows)?;
+        let second = second && self.second.is_some();
+        if second {
+            self.queue_second_u(t_rows + 4)?;
+        }
+        Ok(GridQueued {
+            t_rows,
+            violation,
+            second,
+        })
+    }
+
+    /// The sums a [`grid_queue`](Self::grid_queue) left, read back once the
+    /// stream is idle.
+    pub fn grid_read(&self, queued: GridQueued) -> Result<GridSums> {
+        let u_at = queued.t_rows * 3;
+        let rows = queued.t_rows + 4 + if queued.second { 4 } else { 0 };
+        let mut sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
+        let violation = if queued.violation {
+            Some(crate::readback::clone_dtoh(&self.stream, &self.violation)?)
+        } else {
+            None
+        };
+        self.stream.synchronize()?;
+        let second = queued.second.then(|| sums.split_off(u_at + 12));
+        let u = sums.split_off(u_at);
+        Ok(GridSums {
+            t: sums,
+            u,
+            second,
+            violation: violation.and_then(|v| (v[0] != u64::MAX).then_some(v[0])),
+        })
+    }
+
+    /// `U(b, c)`'s launch and its reduction into the sums from row `at` on.
+    fn queue_bus_u(&mut self, at: usize) -> Result<()> {
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let (grid, block) = (
-            q.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32,
-            BLOCK_DIM,
-        );
+        let config = bus_launch(q, self.num_terms, 12);
+        let grid = config.grid_dim.0;
         let factors = self.source.ptrs;
-        let config = LaunchConfig {
-            grid_dim: (grid, 1, 1),
-            block_dim: (block, 1, 1),
-            shared_mem_bytes: block * 3 * 8,
-        };
         unsafe {
             match self.rows_l.as_mut() {
                 // Each row's bus value kept as well: `L`'s source ([`bus_rows`]).
@@ -539,22 +623,29 @@ impl<'f> FusedZerocheck<'f> {
                 }
             }
         }
-        let u = self.reduce(4, grid)?;
-        Ok((t, u, violation))
+        self.reduce_enqueue_at(4, grid, at)
     }
 
     /// The second bus's `U'(b, c)` at `2b + c` (three u64 each) over the
     /// lifted factors, at its own weight: `None` without a second bus.
     pub fn second_grid(&mut self) -> Result<Option<Vec<u64>>> {
-        let Some(second) = self.second.as_ref() else {
+        if self.second.is_none() {
             return Ok(None);
+        }
+        self.queue_second_u(0)?;
+        self.collect(4).map(Some)
+    }
+
+    /// `U'(b, c)`'s launch and its reduction into the sums from row `at` on;
+    /// nothing without a second bus.
+    fn queue_second_u(&mut self, at: usize) -> Result<()> {
+        let Some(second) = self.second.as_ref() else {
+            return Ok(());
         };
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let (grid, block) = (
-            q.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32,
-            BLOCK_DIM,
-        );
+        let config = bus_launch(q, second.num_terms, 12);
+        let grid = config.grid_dim.0;
         unsafe {
             self.stream
                 .launch_builder(&be.zc_bus_u)
@@ -567,13 +658,9 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&second.eq_rho)
                 .arg(&mut self.partials)
                 .arg(&self.source.stride)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (block, 1, 1),
-                    shared_mem_bytes: block * 3 * 8,
-                })?;
+                .launch(config)?;
         }
-        self.reduce(4, grid).map(Some)
+        self.reduce_enqueue_at(4, grid, at)
     }
 
     /// Uploads the two root subsets for the grid, sharing the full program's
@@ -614,6 +701,25 @@ impl<'f> FusedZerocheck<'f> {
         keep_corners: bool,
         low_points: Option<&[(u32, u32)]>,
     ) -> Result<(Vec<u64>, Option<u64>)> {
+        let (rows, checked) = self.queue_grid_constraints(points, keep_corners, low_points)?;
+        let t = self.collect(rows)?;
+        if !checked {
+            return Ok((t, None));
+        }
+        let violation = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
+        self.stream.synchronize()?;
+        Ok((t, (violation[0] != u64::MAX).then_some(violation[0])))
+    }
+
+    /// [`grid_constraints`](Self::grid_constraints)' launches, not waited
+    /// for: `T`'s rows from row 0 on, and whether the corner check's word is
+    /// to be read.
+    fn queue_grid_constraints(
+        &mut self,
+        points: &[(u32, u32)],
+        keep_corners: bool,
+        low_points: Option<&[(u32, u32)]>,
+    ) -> Result<(usize, bool)> {
         if let Some(low_points) = low_points {
             assert!(!keep_corners && points.len() + low_points.len() <= MAX_ROWS);
             assert!(
@@ -624,14 +730,11 @@ impl<'f> FusedZerocheck<'f> {
             );
             self.enqueue_grid_constraints(points, false, Some(1), 0)?;
             self.enqueue_grid_constraints(low_points, false, Some(0), points.len())?;
-            return Ok((self.collect(points.len() + low_points.len())?, None));
+            return Ok((points.len() + low_points.len(), false));
         }
         self.stream.memcpy_htod(&[u64::MAX], &mut self.violation)?;
         self.enqueue_grid_constraints(points, keep_corners, None, 0)?;
-        let t = self.collect(points.len())?;
-        let violation = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
-        self.stream.synchronize()?;
-        Ok((t, (violation[0] != u64::MAX).then_some(violation[0])))
+        Ok((points.len(), true))
     }
 
     fn enqueue_grid_constraints(
@@ -736,7 +839,6 @@ impl<'f> FusedZerocheck<'f> {
         };
         let be = backend()?;
         let rows = self.len as u64;
-        let grid = rows.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
         let q = self.rows / 4;
         let at = (self.width + 1) * q * 3;
         let mut l = self.folded.slice_mut(at..at + q * 3);
@@ -750,11 +852,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&second.num_terms)
                 .arg(&second.constant)
                 .arg(&mut l)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(bus_launch(rows, second.num_terms, 3))?;
         }
         Ok(())
     }
@@ -802,7 +900,6 @@ impl<'f> FusedZerocheck<'f> {
     fn bus_column(&mut self) -> Result<()> {
         let be = backend()?;
         let rows = self.len as u64;
-        let grid = rows.div_ceil(BLOCK_DIM as u64).clamp(1, MAX_GRID as u64) as u32;
         let q = self.rows / 4;
         let mut l = self
             .folded
@@ -817,11 +914,7 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&self.num_terms)
                 .arg(&self.constant)
                 .arg(&mut l)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, 1, 1),
-                    block_dim: (BLOCK_DIM, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .launch(bus_launch(rows, self.num_terms, 3))?;
         }
         Ok(())
     }

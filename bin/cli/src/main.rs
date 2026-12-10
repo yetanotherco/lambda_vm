@@ -3,7 +3,7 @@
 prover::require_production_build!();
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,6 +12,8 @@ use std::time::Instant;
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
+use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
+use prover::lfm::verifier_key::VerifierKey;
 
 use clap::{Parser, Subcommand, ValueHint};
 use executor::ethrex_output::ChainConfigHash;
@@ -23,127 +25,8 @@ fn compression_parser() -> impl TypedValueParser<Value = ProofCompression> {
     .try_map(|word| word.parse::<ProofCompression>())
 }
 
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-// jemalloc, never purging.
-//
-// This sets jemalloc's decay timers (`dirty_decay_ms`, `muzzy_decay_ms`) to
-// -1, so freed pages stay resident instead of going back to the OS. The
-// prover allocates and frees multi-hundred-MiB host buffers continuously, and
-// handing those pages back costs minor faults on the worker threads each time.
-// The price is a higher peak RSS.
-//
-// `_RJEM_MALLOC_CONF` in the environment still overrides this, which is how a
-// measurement arm puts the default policy back. It has to be that spelling:
-// `tikv-jemalloc-sys` builds with `--with-jemalloc-prefix=_rjem_` under default
-// features, and jemalloc then reads one env name chosen at configure time
-// (`jemalloc.c`, `obtain_malloc_conf` source 3), so plain `MALLOC_CONF` is read
-// by nothing here and would set an arm to the default policy without saying it
-// did not. The file source is prefixed too: `/etc/_rjem_malloc.conf`.
-//
-// jemalloc reads this symbol as a `const char *` before `main` is entered, so
-// the value has to be in the initializer, and the name is the prefixed one
-// `tikv-jemalloc-sys` declares (`#[cfg_attr(prefixed, link_name =
-// "_rjem_malloc_conf")]`, its `src/lib.rs`). None of that is compiler-checked.
-// `prover/tests/jemalloc_conf.rs` reads both options back out of jemalloc, but
-// it carries its own copy of this block and reads its own process: it pins the
-// pattern. This binary's own unit tests read this export back
-// (`the_binary_runs_its_never_purge_posture`): deleting the lines below turns
-// that test red.
-//
-// On Linux the posture also asks for transparent huge pages: `thp:always` has
-// jemalloc madvise its extents `MADV_HUGEPAGE`, and `metadata_thp:always` its
-// own metadata, so a box whose THP mode is `madvise` faults the prover's big
-// host buffers 2 MiB at a time instead of 4 KiB. The proof bytes are the same
-// either way: only where the pages come from moves. Other systems have no THP
-// and keep the two decay words.
-//
-// The words are `prover::alloc_purge::NEVER_PURGE_CONF`, one constant with the
-// prover's lib-test harness, which exports the same symbol.
-#[allow(non_upper_case_globals)]
-#[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*(prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char) });
-
-/// This binary's jemalloc, as the prover asks it (`prover::alloc_purge`): its
-/// statistics, and a purge of every arena's dirty pages. Installed at the top
-/// of `main`, so the block's purge points (`LAMBDA_VM_ALLOC_PURGE`, `auto` by
-/// default) run here as they do in the prover's own tests. It also reads back
-/// the never-purge posture it runs for the `BLOCK POSTURE SET` line and its
-/// test.
-mod allocator {
-    use prover::alloc_purge::{AllocStats, AllocatorHooks};
-
-    pub const HOOKS: AllocatorHooks = AllocatorHooks { stats, purge_all };
-
-    /// jemalloc's statistics, the epoch turned first (they are cached until
-    /// it turns).
-    fn stats() -> Option<AllocStats> {
-        use tikv_jemalloc_ctl::{epoch, stats};
-        epoch::advance().ok()?;
-        Some(AllocStats {
-            allocated: stats::allocated::read().ok()?,
-            active: stats::active::read().ok()?,
-            resident: stats::resident::read().ok()?,
-            mapped: stats::mapped::read().ok()?,
-            retained: stats::retained::read().ok()?,
-        })
-    }
-
-    /// `arena.<MALLCTL_ARENAS_ALL>.purge` (4096, jemalloc's "every arena"
-    /// index): a control that neither reads nor writes, so every pointer is
-    /// null.
-    fn purge_all() -> bool {
-        // SAFETY: the name is NUL-terminated, and a control that takes no
-        // value is called with null old and new pointers and zero lengths, as
-        // jemalloc's `NEITHER_READ_NOR_WRITE` requires.
-        let rc = unsafe {
-            tikv_jemalloc_sys::mallctl(
-                c"arena.4096.purge".as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            eprintln!("ALLOC PURGE: arena.4096.purge returned {rc}");
-        }
-        rc == 0
-    }
-
-    /// The running `opt.dirty_decay_ms` and `opt.muzzy_decay_ms`: `-1` is the
-    /// never-purge posture this binary compiles in.
-    pub fn decay_ms() -> Option<(isize, isize)> {
-        // SAFETY: both names are NUL-terminated `ssize_t` options.
-        unsafe {
-            Some((
-                tikv_jemalloc_ctl::raw::read(b"opt.dirty_decay_ms\0").ok()?,
-                tikv_jemalloc_ctl::raw::read(b"opt.muzzy_decay_ms\0").ok()?,
-            ))
-        }
-    }
-
-    /// The running `opt.thp` and `opt.metadata_thp` (`always` is the posture
-    /// this binary compiles in on Linux); `None` where jemalloc has no such
-    /// option.
-    pub fn thp() -> Option<(String, String)> {
-        let read = |name: &[u8]| -> Option<String> {
-            // SAFETY: the name is NUL-terminated and the option is a
-            // `const char *` jemalloc keeps for the process's life.
-            let ptr: *const std::ffi::c_char =
-                unsafe { tikv_jemalloc_ctl::raw::read(name) }.ok()?;
-            (!ptr.is_null()).then(|| {
-                // SAFETY: a non-null option string is NUL-terminated.
-                unsafe { std::ffi::CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        };
-        Some((read(b"opt.thp\0")?, read(b"opt.metadata_thp\0")?))
-    }
-}
+mod proof_process;
+use proof_process::{allocator, posture_lines};
 
 use executor::vm::instruction::decoding::Instruction;
 use executor::vm::instruction::execution::{Accelerator, SyscallNumbers};
@@ -291,7 +174,8 @@ enum Commands {
     /// The prover checks RAM by aligned 8-byte words. This supports halt, the
     /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
     /// SHA-256 compression, MULMOD and MODEXP, BLS12-381 and BN254 base and
-    /// extension field calls, and the bn254 G1 scalar multiplication. An
+    /// extension field calls, the bn254 G1 scalar multiplication and the
+    /// JUMPDEST analysis of an EVM code. An
     /// unsupported syscall stops the proof with
     /// an error naming it. Run `verify` on the written proof. Proving on a GPU
     /// needs a `--features cuda` build.
@@ -311,8 +195,54 @@ enum Commands {
         input: Option<PathBuf>,
 
         /// Output path for the proof
-        #[arg(short, long, value_hint = ValueHint::FilePath)]
-        output: PathBuf,
+        #[arg(
+            short,
+            long,
+            value_hint = ValueHint::FilePath,
+            required_unless_present = "inputs",
+            conflicts_with = "inputs"
+        )]
+        output: Option<PathBuf>,
+
+        /// Prove several blocks in this one process, one after another: a file
+        /// listing one private input path a line, or `-` to read paths from stdin
+        /// as they arrive (blank lines and lines
+        /// starting with `#` are skipped; an input may repeat). Each proof is
+        /// written to `--output-dir` as `<position>-<input file stem>.proof`,
+        /// a new file published whole (a block whose file already exists, as
+        /// in a series restarted in the same directory, is reported failed),
+        /// and each block prints a `BLOCK SERIES` line with the levels
+        /// driver's clock, the block's wall (input read to proof written) and
+        /// the memory after it (resident set, peak, free memory, compaction
+        /// stalls and huge page fallbacks during the block; Linux). The pinned pool is
+        /// locked once, by the first block. A failed block is reported and
+        /// the next one proved; the exit fails if any block failed. With stdin,
+        /// each line is flushed and the levels clock excludes the pool lock.
+        /// With `--topology`, one resident coordinator proves every block with
+        /// the topology's resident workers (`worker --guest`); its levels
+        /// clock runs from the start of the block's proving to its proof in
+        /// memory, every pair attempt, retry and local fallback included, and
+        /// leaves out the pool lock. The published file is not checked here
+        /// (verify it with `verify --statement`).
+        #[arg(
+            long,
+            value_hint = ValueHint::FilePath,
+            conflicts_with = "input",
+            requires = "output_dir"
+        )]
+        inputs: Option<PathBuf>,
+
+        /// The directory `--inputs` writes its proofs to
+        // Also `conflicts_with = "output"`: clap drops the `requires` when a
+        // present `--output` conflicts with `--inputs`, which would let
+        // `--output-dir` be ignored silently.
+        #[arg(
+            long,
+            value_hint = ValueHint::DirPath,
+            requires = "inputs",
+            conflicts_with = "output"
+        )]
+        output_dir: Option<PathBuf>,
 
         /// Recursion pipeline (levels)
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
@@ -323,13 +253,12 @@ enum Commands {
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
-        /// Print the proving time from the levels
-        /// driver's clock, from its start (after the allocator's purge and the
-        /// card's settle) to the last level's end. It includes the process's
-        /// first lock of the pinned-memory pool, which the base takes at its
-        /// entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED`
-        /// line gives them), and leaves out reading the files and writing the
-        /// proof, so it is not the process's wall time.
+        /// Print the levels driver's proving time: its raw clock, from its
+        /// start (after the allocator's purge and the card's settle) to the
+        /// last level's proof in memory. It includes the process's one-time
+        /// lock of the pinned-memory pool, which the base takes at its entry
+        /// (the `BLOCK PINNED POOL LOCKED` line gives its seconds), and leaves
+        /// out reading the files, encoding and writing the proof.
         #[arg(long, conflicts_with = "topology")]
         time: bool,
 
@@ -349,7 +278,8 @@ enum Commands {
 
     /// Serve a TCP topology's `prove --topology` coordinator as one worker
     ///
-    /// Proves the attempts the coordinator assigns this worker. Under CUDA the
+    /// The coordinator streams the ELF and input unless the worker has a
+    /// verified copy in its configured input directory. Under CUDA the
     /// process re-executes itself with the worker's cards from the topology.
     Worker {
         /// Path to the topology file
@@ -362,6 +292,20 @@ enum Commands {
         /// How many of the coordinator's runs to serve
         #[arg(long, alias = "attempts", default_value = "1")]
         runs: NonZeroUsize,
+
+        /// Serve a resident coordinator (`prove --inputs --topology`) block
+        /// after block for this guest ELF, until the process is stopped
+        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with = "runs")]
+        guest: Option<PathBuf>,
+
+        /// Look up inputs as DIR/<lowercase BLAKE3 digest in hex>.
+        ///
+        /// Set this to a directory you control and populate only with files
+        /// you intend to share with the authenticated coordinator. The
+        /// coordinator supplies lengths and digests and learns which files
+        /// match. With this option omitted, all input bytes are streamed.
+        #[arg(long, value_name = "DIR", value_hint = ValueHint::DirPath)]
+        input_dir: Option<PathBuf>,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -401,12 +345,36 @@ enum Commands {
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
+        /// Trusted key file, recommended for one-shot verification.
+        ///
+        /// Trust it like the verifier binary and the guest ELF. A wrong root
+        /// can let a proof for another program pass. Never take roots from a
+        /// proof file. Reuse relies on BLAKE3 collision resistance for the
+        /// full prepared stack digest.
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        verifier_key: Option<PathBuf>,
+
         /// Print the verifier's time: the verification alone, after the
-        /// file and the ELF are read. It also prints one
+        /// proof, ELF and optional key are read. It also prints one
         /// `VERIFY STEP:` line a step of the verifier's derivation, with its
         /// seconds and the process's resident set and peak after it
         #[arg(long, conflicts_with = "statement")]
         time: bool,
+    },
+
+    /// Build a trusted verifier key from the guest ELF
+    VerifierKey {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// Verify a published proof and include its prepared roots (repeatable)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        proof: Vec<PathBuf>,
+
+        /// Where to write the verifier key
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        output: PathBuf,
     },
 
     /// Prove a program's WHIR base and verify it on the host
@@ -511,6 +479,7 @@ fn main() -> ExitCode {
         cli.command,
         Commands::Prove { .. }
             | Commands::Verify { .. }
+            | Commands::VerifierKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
     ) {
@@ -560,7 +529,7 @@ fn main() -> ExitCode {
         Commands::Prove {
             elf,
             input,
-            output,
+            output: Some(output),
             compression,
             topology: Some(topology),
             runs,
@@ -575,8 +544,39 @@ fn main() -> ExitCode {
         )),
         Commands::Prove {
             elf,
+            inputs: Some(inputs),
+            output_dir: Some(output_dir),
+            compression,
+            topology: Some(topology),
+            ..
+        } => report_block_levels(cmd_prove_cluster_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            &topology,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
+            inputs: Some(inputs),
+            output_dir: Some(output_dir),
+            time,
+            digest,
+            compression,
+            topology: None,
+            ..
+        } => report_block_levels(cmd_prove_block_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            time,
+            digest,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
             input,
-            output,
+            output: Some(output),
             time,
             digest,
             compression,
@@ -590,24 +590,56 @@ fn main() -> ExitCode {
             digest,
             compression,
         )),
-        Commands::Worker { topology, id, runs } => {
-            report_runner(cluster_runner::worker(&topology, id, runs))
+        // Clap requires `--output` unless `--inputs` is given, `--inputs`
+        // requires `--output-dir` and conflicts with `--topology`.
+        Commands::Prove { .. } => {
+            eprintln!("prove: give --output, or --inputs with --output-dir");
+            ExitCode::FAILURE
         }
+        Commands::Worker {
+            topology,
+            id,
+            guest: Some(guest),
+            input_dir,
+            ..
+        } => report_runner(cluster_runner::resident_worker(
+            &topology,
+            id,
+            &guest,
+            input_dir.as_deref(),
+        )),
+        Commands::Worker {
+            topology,
+            id,
+            runs,
+            input_dir,
+            guest: None,
+        } => report_runner(cluster_runner::worker_with_inputs(
+            &topology,
+            id,
+            runs,
+            input_dir.as_deref(),
+        )),
         Commands::Verify {
             proof,
             elf,
             statement: Some(statement),
+            verifier_key,
             ..
-        } => report_runner(
-            cluster_runner::verify(&elf, statement.as_os_str(), &proof)
-                .map(|line| println!("{line}")),
-        ),
+        } => match read_verifier_key(verifier_key.as_deref()) {
+            Ok(key) => report_runner(
+                cluster_runner::verify_with_key(&elf, statement.as_os_str(), &proof, key.as_ref())
+                    .map(|line| println!("{line}")),
+            ),
+            Err(why) => report_block_levels(Err(why)),
+        },
         Commands::Verify {
             proof,
             elf,
             chain_config_hash,
             time,
             compression,
+            verifier_key,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_block_levels(
@@ -616,43 +648,15 @@ fn main() -> ExitCode {
             time,
             chain_config_hash,
             compression,
+            verifier_key.as_deref(),
         )),
+        Commands::VerifierKey { elf, proof, output } => {
+            report_block_levels(cmd_verifier_key(&elf, &proof, &output))
+        }
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),
     }
-}
-
-/// The block's production posture ([`prover::setup::POSTURE`]), installed as
-/// the library's defaults for every knob the environment leaves unset
-/// ([`prover::setup::install`]), for `verify` too. Nothing is written to the
-/// environment. The base hash is not posture: it is the build's
-/// (`hash_pin::BLOCK_BASE`). Returns the lines that say what it set and what
-/// it left.
-fn posture_lines() -> Vec<String> {
-    let plan = prover::setup::install();
-    let decay = match allocator::decay_ms() {
-        Some((-1, -1)) => "never purge (dirty -1, muzzy -1)".to_string(),
-        Some((d, m)) => format!("dirty_decay_ms {d}, muzzy_decay_ms {m} (_RJEM_MALLOC_CONF)"),
-        None => "unread".to_string(),
-    };
-    let decay = match allocator::thp() {
-        Some((thp, meta)) => format!("{decay} · thp {thp}, metadata_thp {meta}"),
-        None => decay,
-    };
-    let words = |w: Vec<String>| {
-        if w.is_empty() {
-            "none".to_string()
-        } else {
-            w.join(" ")
-        }
-    };
-    let lines = vec![format!(
-        "BLOCK POSTURE SET: {} · from the environment: {} · jemalloc: {decay}",
-        words(plan.set.iter().map(|(n, v)| format!("{n}={v}")).collect()),
-        words(plan.env.clone()),
-    )];
-    lines
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -688,9 +692,6 @@ fn cmd_prove_block_levels(
     digest: bool,
     compression: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::prove_blake3_block_compression;
-    use prover::lfm::levels_file::BlockLevelsFile;
-
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -698,11 +699,431 @@ fn cmd_prove_block_levels(
     #[cfg(feature = "jemalloc-stats")]
     let tracker = heap_tracker::HeapTracker::start();
 
-    let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
+    prove_block_to(
+        &elf,
+        &input,
+        ProofOutput::Replace(output),
+        (time, false),
+        digest,
+        level,
+        stream_wrap,
+    )?;
+    #[cfg(feature = "jemalloc-stats")]
+    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
+    Ok(())
+}
+
+/// A series block: its input and output paths, or its line and why that
+/// line names no input, which the series reports FAILED and goes on.
+type SeriesBlock = Result<(PathBuf, PathBuf), (String, String)>;
+
+/// A series block whose line names no input: its FAILED line.
+fn print_unnamed_block(index: usize, total: &str, (line, why): (String, String)) {
+    println!("BLOCK SERIES {index}/{total}: {line} · FAILED after 0.000s: {why}");
+}
+
+/// Prove a list or a stream in one process, keeping the pool locked between
+/// blocks. Stdin has no total until EOF, so it uses `?` in the block lines.
+fn cmd_prove_block_series(
+    elf: &Path,
+    inputs: &Path,
+    output_dir: &Path,
+    time: bool,
+    digest: bool,
+    compression: Option<ProofCompression>,
+) -> Result<(), String> {
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let series = Instant::now();
+    let mut count = 0;
+    let mut failed = 0;
+    for (index, block) in blocks.enumerate() {
+        let index = index + 1;
+        count = index;
+        let (input, output) = match block? {
+            Ok(paths) => paths,
+            Err(unnamed) => {
+                print_unnamed_block(index, &total, unnamed);
+                failed += 1;
+                flush_series_line(stdin)?;
+                continue;
+            }
+        };
+        let before = ProcMemory::read();
+        let wall = Instant::now();
+        let lock_before = if stdin {
+            prover::block_whir::pinned_pool_lock_seconds()
+        } else {
+            0.0
+        };
+        let proved = std::fs::read(&input)
+            .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
+            .and_then(|bytes| {
+                prove_block_to(
+                    &elf,
+                    &bytes,
+                    ProofOutput::New(&output),
+                    (time, stdin),
+                    digest,
+                    level,
+                    stream_wrap,
+                )
+            });
+        let wall = wall.elapsed().as_secs_f64();
+        let lock = if stdin {
+            prover::block_whir::pinned_pool_lock_seconds() - lock_before
+        } else {
+            0.0
+        };
+        let memory = ProcMemory::read().line(&before);
+        let pool = if stdin && lock > 0.0 {
+            format!(" · pool lock {lock:.3}s")
+        } else {
+            String::new()
+        };
+        match proved {
+            Ok((levels, cycles)) => {
+                // A stdin series is resident: its one-time pool lock is left out.
+                let levels = (levels - lock).max(0.0);
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · proof {}",
+                    input.display(),
+                    output.display()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · FAILED after {wall:.3}s{pool} · {memory}: {e}",
+                    input.display()
+                );
+                failed += 1;
+            }
+        }
+        flush_series_line(stdin)?;
+    }
+    println!(
+        "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
+        count - failed,
+        series.elapsed().as_secs_f64()
+    );
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} block(s) failed"))
+    }
+}
+
+/// A stdin series flushes each block's line as it is printed.
+fn flush_series_line(stdin: bool) -> Result<(), String> {
+    if stdin {
+        io::stdout()
+            .flush()
+            .map_err(|e| format!("Failed to flush the block result: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Each block of a series, or the read error that ends it.
+type SeriesBlocks<'a> = Box<dyn Iterator<Item = Result<SeriesBlock, String>> + 'a>;
+
+/// The blocks of `--inputs`: whether they come from stdin, their total (`?`
+/// for stdin) and each block's input and output paths.
+fn series_blocks<'a>(
+    inputs: &Path,
+    output_dir: &'a Path,
+) -> Result<(bool, String, SeriesBlocks<'a>), String> {
+    if inputs == Path::new("-") {
+        Ok((
+            true,
+            "?".into(),
+            series_lines(io::stdin().lock(), output_dir),
+        ))
+    } else {
+        let list = std::fs::read_to_string(inputs)
+            .map_err(|e| format!("Failed to read the input list {inputs:?}: {e}"))?;
+        let blocks = series_outputs(&list, output_dir)?;
+        let total = blocks.len().to_string();
+        Ok((
+            false,
+            total,
+            Box::new(blocks.into_iter().map(|b| Ok(Ok(b)))),
+        ))
+    }
+}
+
+/// A stream's blocks, one an input line as it arrives (blank and `#` lines
+/// skipped). A line that names no file, or is not UTF-8, is its position's
+/// FAILED block and the series goes on; only a failed read ends it.
+fn series_lines<'a>(stream: impl BufRead + 'a, output_dir: &'a Path) -> SeriesBlocks<'a> {
+    let blocks = stream
+        .split(b'\n')
+        .filter_map(|line| match line {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                let utf8 = std::str::from_utf8(&bytes).is_ok();
+                is_series_input(&text).then_some(Ok((text, utf8)))
+            }
+            Err(e) => Some(Err(format!("Failed to read an input path from stdin: {e}"))),
+        })
+        .enumerate()
+        .map(move |(index, line)| {
+            line.map(|(text, utf8)| {
+                let text = text.trim();
+                if utf8 {
+                    series_output(text, output_dir, index + 1)
+                } else {
+                    Err((text.to_owned(), "the input path is not UTF-8".into()))
+                }
+            })
+        });
+    Box::new(blocks)
+}
+
+/// The block's cycles in millions estimated from its GP2 input's size (a fit
+/// over 180 mainnet blocks of 3–117 M cycles; R² 0.78), never below 1.
+fn estimated_mcycles(input_bytes: u64) -> f64 {
+    (-5.48 + 9.168 * input_bytes as f64 / 1e6).max(1.0)
+}
+
+// Below 14 million estimated cycles, the coordinator proves on its own card.
+const PAIR_ALONE_BELOW_MCYCLES: f64 = 14.0;
+
+/// Prove the input series with one resident coordinator and workers.
+fn cmd_prove_cluster_series(
+    elf: &Path,
+    inputs: &Path,
+    output_dir: &Path,
+    topology: &Path,
+    compression: Option<ProofCompression>,
+) -> Result<(), String> {
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
+    // Read once, within the cluster's limit: the pair and the local blocks
+    // prove the same bytes ([`cluster_runner::ResidentCoordinator::elf`]).
+    let elf =
+        cluster_runner::read_guest_elf(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
+    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
+    let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
+        .map_err(|e| format!("cluster: {e}"))?;
+    let series = Instant::now();
+    let mut count = 0;
+    let mut failed = 0;
+    for (index, block) in blocks.enumerate() {
+        let index = index + 1;
+        count = index;
+        let (input, output) = match block? {
+            Ok(paths) => paths,
+            Err(unnamed) => {
+                print_unnamed_block(index, &total, unnamed);
+                failed += 1;
+                flush_series_line(stdin)?;
+                continue;
+            }
+        };
+        let before = ProcMemory::read();
+        let wall = Instant::now();
+        let lock_before = prover::block_whir::pinned_pool_lock_seconds();
+        let size = std::fs::metadata(&input).map_or(0, |m| m.len());
+        let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
+        let mode = if pair { "pair" } else { "alone" };
+        let proved = if pair {
+            coordinator
+                .prove_file_unchecked_to(&input, &output)
+                .map_err(|e| e.to_string())
+        } else {
+            std::fs::read(&input)
+                .map_err(|e| format!("Failed to read private input file {input:?}: {e}"))
+                .and_then(|bytes| {
+                    prove_block_to(
+                        coordinator.elf(),
+                        &bytes,
+                        ProofOutput::New(&output),
+                        (false, true),
+                        false,
+                        level,
+                        stream_wrap,
+                    )
+                })
+        };
+        let wall = wall.elapsed().as_secs_f64();
+        let lock = prover::block_whir::pinned_pool_lock_seconds() - lock_before;
+        let memory = ProcMemory::read().line(&before);
+        let pool = if lock > 0.0 {
+            format!(" · pool lock {lock:.3}s")
+        } else {
+            String::new()
+        };
+        match proved {
+            Ok((levels, cycles)) => {
+                // One resident coordinator: a one-time pool lock is left out.
+                let levels = (levels - lock).max(0.0);
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · levels {levels:.3}s · wall {wall:.3}s{pool} · {memory} · cycles {cycles} · {mode} · input {size} B · proof {}",
+                    input.display(),
+                    output.display()
+                );
+            }
+            Err(e) => {
+                println!(
+                    "BLOCK SERIES {index}/{total}: {} · FAILED after {wall:.3}s{pool} · {memory}: {e}",
+                    input.display()
+                );
+                failed += 1;
+            }
+        }
+        flush_series_line(stdin)?;
+        coordinator.purge();
+    }
+    println!(
+        "BLOCK SERIES DONE: {} of {count} proved in {:.3}s",
+        count - failed,
+        series.elapsed().as_secs_f64()
+    );
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} block(s) failed"))
+    }
+}
+
+fn is_series_input(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && !line.starts_with('#')
+}
+
+fn series_output(line: &str, output_dir: &Path, index: usize) -> SeriesBlock {
+    let input = PathBuf::from(line);
+    let stem = input
+        .file_stem()
+        .ok_or_else(|| (line.to_owned(), format!("the input {line:?} names no file")))?
+        .to_string_lossy();
+    let output = output_dir.join(format!("{index:03}-{stem}.proof"));
+    Ok((input, output))
+}
+
+/// Read a file list before proving, so an invalid path fails the whole list.
+fn series_outputs(list: &str, output_dir: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let blocks = list
+        .lines()
+        .filter(|line| is_series_input(line))
+        .enumerate()
+        .map(|(index, line)| series_output(line.trim(), output_dir, index + 1))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|(_, why)| why)?;
+    if blocks.is_empty() {
+        return Err("the input list names no input".into());
+    }
+    Ok(blocks)
+}
+
+/// The process's and the machine's memory, read from `/proc` (Linux; every
+/// field `None` elsewhere): resident set and its peak, free memory, and the
+/// compaction stalls and transparent huge page fallbacks counted so far.
+struct ProcMemory {
+    rss_kib: Option<u64>,
+    hwm_kib: Option<u64>,
+    free_kib: Option<u64>,
+    compact_stall: Option<u64>,
+    thp_fault_fallback: Option<u64>,
+}
+
+impl ProcMemory {
+    fn read() -> Self {
+        let field = |text: &Option<String>, key: &str| {
+            text.as_deref()?
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+        };
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
+        let vmstat = std::fs::read_to_string("/proc/vmstat").ok();
+        Self {
+            rss_kib: field(&status, "VmRSS:"),
+            hwm_kib: field(&status, "VmHWM:"),
+            free_kib: field(&meminfo, "MemFree:"),
+            compact_stall: field(&vmstat, "compact_stall "),
+            thp_fault_fallback: field(&vmstat, "thp_fault_fallback "),
+        }
+    }
+
+    /// `rss … · peak … · memfree … · compact_stall +n · thp_fault_fallback +n`,
+    /// the counters as their change since `before`.
+    fn line(&self, before: &Self) -> String {
+        let gib = |kib: Option<u64>| {
+            kib.map_or_else(
+                || "n/a".to_string(),
+                |k| format!("{:.2} GiB", k as f64 / f64::from(1u32 << 20)),
+            )
+        };
+        let delta = |now: Option<u64>, then: Option<u64>| match (now, then) {
+            (Some(now), Some(then)) => format!("+{}", now.saturating_sub(then)),
+            _ => "n/a".to_string(),
+        };
+        format!(
+            "rss {} · peak {} · memfree {} · compact_stall {} · thp_fault_fallback {}",
+            gib(self.rss_kib),
+            gib(self.hwm_kib),
+            gib(self.free_kib),
+            delta(self.compact_stall, before.compact_stall),
+            delta(self.thp_fault_fallback, before.thp_fault_fallback),
+        )
+    }
+}
+
+/// Where [`prove_block_to`] writes its file.
+#[derive(Clone, Copy)]
+enum ProofOutput<'a> {
+    /// One-shot `--output`: written over, as a rerun expects.
+    Replace(&'a Path),
+    /// A series position, which restarts at 1: refused before the proof if
+    /// the path exists, then published only while it is still absent, from a
+    /// synced temporary file ([`cluster_runner::publish_new`]). An earlier
+    /// proof is never truncated, and an interruption leaves no partial file.
+    New(&'a Path),
+}
+
+/// Prove one block and write its published file to `output`, with `prove`'s
+/// lines. Returns the levels driver's raw clock and the guest cycle count.
+fn prove_block_to(
+    elf: &[u8],
+    input: &[u8],
+    output: ProofOutput<'_>,
+    timing: (bool, bool),
+    digest: bool,
+    level: ProofCompression,
+    stream_wrap: bool,
+) -> Result<(f64, u64), String> {
+    use prover::lfm::levels::prove_blake3_block_compression;
+    use prover::lfm::levels_file::BlockLevelsFile;
+
+    if let ProofOutput::New(output) = output {
+        cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
+    }
+    let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
+    let end = run.proving_seconds();
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
-    std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+    let output = match output {
+        ProofOutput::Replace(output) => {
+            std::fs::write(output, &bytes)
+                .map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+            output
+        }
+        ProofOutput::New(output) => {
+            cluster_runner::publish_new(output, &bytes)
+                .map_err(|e| format!("Failed to publish {output:?}: {e}"))?;
+            output
+        }
+    };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
     if digest {
@@ -712,6 +1133,7 @@ fn cmd_prove_block_levels(
             file.last_level.len()
         );
     }
+    let (time, series_timing) = timing;
     if time {
         let base = &run.base_stamps;
         eprintln!(
@@ -732,29 +1154,15 @@ fn cmd_prove_block_levels(
             eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
         }
         eprintln!("BLOCK SECURITY: {}", prover::security_posture::name());
-        let end = run
-            .times
-            .levels
-            .last()
-            .map_or(run.times.base, |level| level.end);
+    }
+    if time && !series_timing {
+        println!("Cycles: {}", run.base_stamps.executor.cycles);
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
-    #[cfg(feature = "jemalloc-stats")]
-    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
-    Ok(())
+    Ok((end, run.base_stamps.executor.cycles))
 }
 
-fn cmd_verify_block_levels(
-    proof: &Path,
-    elf: &Path,
-    time: bool,
-    chain_config_hash: Option<ChainConfigHash>,
-    expected: Option<ProofCompression>,
-) -> Result<(), String> {
-    use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
-    use prover::lfm::verify_stamps;
-
-    let read = Instant::now();
+fn read_block_proof(proof: &Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     File::open(proof)
         .and_then(|file| {
@@ -767,18 +1175,96 @@ fn cmd_verify_block_levels(
             "the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"
         ));
     }
+    Ok(bytes)
+}
+
+fn parse_block_proof(
+    bytes: &[u8],
+    expected: Option<ProofCompression>,
+) -> Result<(bool, ProofCompression, BlockLevelsFile), String> {
+    let range = BlockLevelsFile::is_range_published(bytes);
+    let (level, file) = if range {
+        BlockLevelsFile::from_range_published(bytes, expected)?
+    } else {
+        BlockLevelsFile::from_published(bytes, expected)?
+    };
+    Ok((range, level, file))
+}
+
+fn cmd_verifier_key(elf: &Path, proofs: &[PathBuf], output: &Path) -> Result<(), String> {
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let mut key = VerifierKey::from_elf(&elf)?;
+    let elf_stacks = key.stack_count();
+    let mut accepted = 0;
+    for proof in proofs {
+        let mut verify = || {
+            let bytes = read_block_proof(proof)?;
+            let (range, level, file) = parse_block_proof(&bytes, None)?;
+            key.add_proof(&elf, &file, level, range)
+        };
+        match verify() {
+            Ok(()) => accepted += 1,
+            Err(why) => eprintln!("{}: REFUSED: {why}", proof.display()),
+        }
+    }
+    if !proofs.is_empty() && accepted == 0 {
+        return Err("no proof accepted".into());
+    }
+    let dir = output
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| format!("Failed to create temporary verifier key: {e}"))?;
+    temp.write_all(&key.to_bytes())
+        .map_err(|e| format!("Failed to write verifier key: {e}"))?;
+    temp.persist(output)
+        .map_err(|e| format!("Failed to publish verifier key {}: {e}", output.display()))?;
+    println!(
+        "Built {} verifier key entries from {elf_stacks} ELF stack variant(s) and {accepted} accepted proof(s)",
+        key.stack_count(),
+    );
+    if accepted != proofs.len() {
+        return Err(format!(
+            "wrote the verifier key with {accepted} of {} supplied proofs accepted",
+            proofs.len()
+        ));
+    }
+    Ok(())
+}
+
+fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String> {
+    path.map(|path| {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read verifier key {}: {e}", path.display()))?;
+        VerifierKey::from_bytes(&bytes)
+            .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
+    })
+    .transpose()
+}
+
+fn cmd_verify_block_levels(
+    proof: &Path,
+    elf: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+    expected: Option<ProofCompression>,
+    verifier_key: Option<&Path>,
+) -> Result<(), String> {
+    use prover::lfm::verify_stamps;
+
+    let read = Instant::now();
+    let bytes = read_block_proof(proof)?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let key = read_verifier_key(verifier_key)?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let range = BlockLevelsFile::is_range_published(&bytes);
-    let (level, file) = if range {
-        BlockLevelsFile::from_range_published(&bytes, expected)?
-    } else {
-        BlockLevelsFile::from_published(&bytes, expected)?
-    };
+    let (range, level, file) = parse_block_proof(&bytes, expected)?;
     // The public output's chain configuration is checked before the proof.
     let verify = || {
-        if range {
+        if let Some(key) = &key {
+            key.verify_ethrex(&elf, &file, level, range, chain_config_hash)
+        } else if range {
             file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
         } else {
             file.verify_compression_ethrex(&elf, level, chain_config_hash)
@@ -804,7 +1290,7 @@ fn cmd_verify_block_levels(
     Ok(())
 }
 
-/// `verify --time`'s step lines: the file and ELF read (before the
+/// `verify --time`'s step lines: the input files read (before the
 /// verification time starts), then each step the verifier stamped, in order,
 /// with the process's resident set and peak after it, then their sum.
 fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifyStamp]) {
@@ -814,7 +1300,7 @@ fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifySta
             |b| format!("{:.2} GiB", b as f64 / f64::from(1u32 << 30)),
         )
     };
-    println!("VERIFY STEP: read file and ELF {read:.3}s (before the verification time)");
+    println!("VERIFY STEP: read input files {read:.3}s (before the verification time)");
     for s in stamps {
         // A part of a step reported when the step returned carries no
         // memory reading: the step's last part carries the step's.
@@ -1075,6 +1561,11 @@ struct AccelCounts {
     arith256_div: u64,
     /// bn254 G1 scalar multiplications.
     bn254: u64,
+    /// JUMPDEST analyses, their code bytes and their JUMPDEST rows (a row a
+    /// 64 bytes of a code).
+    jumpdest: u64,
+    jumpdest_bytes: u64,
+    jumpdest_rows: u64,
     /// Bytes copied and DMA table rows those copies consume. ECREC costs the
     /// same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
@@ -1105,6 +1596,12 @@ impl AccelCounts {
             Accelerator::Arith256Wide => self.arith256_wide += 1,
             Accelerator::Arith256Div => self.arith256_div += 1,
             Accelerator::Bn254 => self.bn254 += 1,
+            // `dst_val` is the code's length and `rows` its bitmap words.
+            Accelerator::Jumpdest => {
+                self.jumpdest += 1;
+                self.jumpdest_bytes += dst_val;
+                self.jumpdest_rows += rows;
+            }
             Accelerator::Fp381 => self.fp381 += 1,
             Accelerator::Fp2Bls381 => self.fp2_381 += 1,
             Accelerator::Fp254 => self.fp254 += 1,
@@ -1328,6 +1825,9 @@ fn cmd_execute(
             println!("Arith256Wide calls: {}", counts.arith256_wide);
             println!("Arith256Div calls: {}", counts.arith256_div);
             println!("Bn254 calls: {}", counts.bn254);
+            println!("Jumpdest calls: {}", counts.jumpdest);
+            println!("Jumpdest bytes: {}", counts.jumpdest_bytes);
+            println!("Jumpdest rows: {}", counts.jumpdest_rows);
         }
     }
 
@@ -1338,6 +1838,63 @@ fn cmd_execute(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// A stream's line that names no file, or is not UTF-8, is its
+    /// position's FAILED block and the series goes on at the next position;
+    /// blank and `#` lines take none; only a failed read ends the series.
+    ///
+    /// Mutation: a bad line read as a read error (the series ends there).
+    #[test]
+    fn a_bad_series_line_fails_its_block_and_the_series_goes_on() {
+        let dir = Path::new("out");
+        let stream: &[u8] = b"a/b.in\n/\n\n# note\n\xff.in\r\nc.in\n";
+        let blocks: Vec<_> = series_lines(stream, dir).collect();
+        assert_eq!(blocks.len(), 4, "{blocks:?}");
+        let named = |input: &str, output: &str| Ok(Ok((PathBuf::from(input), dir.join(output))));
+        assert_eq!(blocks[0], named("a/b.in", "001-b.proof"));
+        assert!(
+            matches!(&blocks[1], Ok(Err((line, why))) if line == "/" && why.contains("names no file")),
+            "{blocks:?}"
+        );
+        assert!(
+            matches!(&blocks[2], Ok(Err((_, why))) if why.contains("not UTF-8")),
+            "{blocks:?}"
+        );
+        assert_eq!(blocks[3], named("c.in", "004-c.proof"));
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("the pipe is gone"))
+            }
+        }
+        let mut broken = series_lines(io::BufReader::new(Broken), dir);
+        assert!(matches!(broken.next(), Some(Err(e)) if e.contains("the pipe is gone")));
+    }
+
+    /// A series never replaces a proof: a position whose file exists (a
+    /// series restarted in the same directory) fails before it proves, and
+    /// the earlier file is left as it was.
+    ///
+    /// Mutation: the series written like a one-shot `--output` (the proof is
+    /// attempted, and its error is another).
+    #[test]
+    fn a_series_block_refuses_an_existing_proof_before_proving() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("001-block.proof");
+        std::fs::write(&output, b"an earlier proof").unwrap();
+        let error = prove_block_to(
+            b"",
+            b"",
+            ProofOutput::New(&output),
+            (false, true),
+            false,
+            ProofCompression::DEFAULT,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(std::fs::read(&output).unwrap(), b"an earlier proof");
+    }
 
     /// `verify` checks the chain configuration on both compression paths: the
     /// CLI calls the version-5 and range entries only in their `_ethrex`
@@ -1477,6 +2034,97 @@ mod tests {
         }
     }
 
+    /// `prove --inputs` needs `--output-dir` and refuses `--output` and
+    /// `--input`; it takes `--topology` (a resident coordinator); plain
+    /// `prove` still needs `--output`. `worker --guest` serves resident.
+    #[test]
+    fn the_series_prove_takes_a_list_and_a_directory() {
+        let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
+        let series = [
+            "cli",
+            "prove",
+            "g.elf",
+            "--inputs",
+            "l.txt",
+            "--output-dir",
+            "d",
+        ];
+        assert!(ok(&series));
+        assert!(ok(&[&series[..], &["--time", "--digest"]].concat()));
+        assert!(!ok(&["cli", "prove", "g.elf", "--inputs", "l.txt"]));
+        assert!(!ok(&[
+            "cli",
+            "prove",
+            "g.elf",
+            "--output-dir",
+            "d",
+            "-o",
+            "p"
+        ]));
+        assert!(!ok(&["cli", "prove", "g.elf"]));
+        for extra in [&["-o", "p"][..], &["--input", "i"]] {
+            assert!(!ok(&[&series[..], extra].concat()), "{extra:?}");
+        }
+        assert!(ok(&[&series[..], &["--topology", "t"]].concat()));
+        assert!(ok(&["cli", "worker", "t", "0", "--guest", "g.elf"]));
+        assert!(!ok(&[
+            "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
+        ]));
+        assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
+        match Cli::try_parse_from(series).map(|c| c.command) {
+            Ok(Commands::Prove {
+                inputs: Some(inputs),
+                output_dir: Some(dir),
+                output: None,
+                ..
+            }) => {
+                assert_eq!(inputs, Path::new("l.txt"));
+                assert_eq!(dir, Path::new("d"));
+            }
+            _ => panic!("prove --inputs parses"),
+        }
+    }
+
+    /// The input list: one path a line, blanks and `#` lines skipped, each
+    /// proof named by its position and its input's stem, so an input may
+    /// repeat; an empty list is refused.
+    #[test]
+    fn the_series_list_names_one_proof_per_input() {
+        let dir = Path::new("out");
+        let list = "# blocks\n/a/b1.bin\n\n  /c/b2.bin  \n/a/b1.bin\n";
+        let got = series_outputs(list, dir).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (PathBuf::from("/a/b1.bin"), dir.join("001-b1.proof")),
+                (PathBuf::from("/c/b2.bin"), dir.join("002-b2.proof")),
+                (PathBuf::from("/a/b1.bin"), dir.join("003-b1.proof")),
+            ]
+        );
+        assert!(series_outputs("# none\n\n", dir).is_err());
+    }
+
+    /// A block's memory line: the counters as changes, unread fields `n/a`.
+    #[test]
+    fn the_series_memory_line_reports_changes() {
+        let at = |stall, rss| ProcMemory {
+            rss_kib: rss,
+            hwm_kib: Some(2 << 20),
+            free_kib: None,
+            compact_stall: stall,
+            thp_fault_fallback: Some(7),
+        };
+        assert_eq!(
+            at(Some(15), Some(1 << 20)).line(&at(Some(10), None)),
+            "rss 1.00 GiB · peak 2.00 GiB · memfree n/a · compact_stall +5 · thp_fault_fallback +0"
+        );
+        assert!(
+            at(None, None)
+                .line(&at(Some(1), None))
+                .contains("compact_stall n/a")
+        );
+    }
+
     /// `prove-base` proves the default block's base: it takes no format flag.
     #[test]
     fn the_base_only_command_takes_no_format_flag() {
@@ -1581,6 +2229,7 @@ mod tests {
         ),
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
         (SyscallNumbers::Bn254, Some(Accelerator::Bn254)),
+        (SyscallNumbers::Jumpdest, Some(Accelerator::Jumpdest)),
         (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
         (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
         (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
@@ -1591,6 +2240,7 @@ mod tests {
         (SyscallNumbers::Panic, None),
         (SyscallNumbers::Commit, None),
         (SyscallNumbers::Halt, None),
+        (SyscallNumbers::Bswap64, None),
     ];
 
     // `accelerator_of` must match the prover's `CpuOperation::from_log`: count an
@@ -1649,6 +2299,7 @@ mod tests {
                     + counts.arith256_wide
                     + counts.arith256_div
                     + counts.bn254
+                    + counts.jumpdest
                     + counts.fp381
                     + counts.fp2_381
                     + counts.fp254
@@ -1669,6 +2320,7 @@ mod tests {
                 Accelerator::Arith256Wide => counts.arith256_wide,
                 Accelerator::Arith256Div => counts.arith256_div,
                 Accelerator::Bn254 => counts.bn254,
+                Accelerator::Jumpdest => counts.jumpdest,
             };
             assert_eq!(
                 expected, 1,

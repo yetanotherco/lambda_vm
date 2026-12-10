@@ -47,6 +47,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// The production shape of a chain — first6 then uniform4, caps on every tree
 /// — without the grind, whose nonce is not reproducible across two searches.
 fn config() -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -58,6 +60,7 @@ fn config() -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(22)
 }
 
 /// Columns of mixed heights, each claimed at its own point, spilling over

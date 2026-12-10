@@ -882,6 +882,163 @@ pub struct FusedStepper<'f, E: IsField> {
     times: FusedTimes,
 }
 
+/// A table's fused zerocheck with its grid pass queued and not read back
+/// ([`FusedStepper::queue`]); [`Self::finish`] reads it and makes the stepper.
+#[cfg(feature = "cuda")]
+#[doc(hidden)]
+pub struct QueuedStepper<'f, E: IsField> {
+    session: math_cuda::argue_fused::FusedZerocheck<'f>,
+    queued: math_cuda::argue_fused::GridQueued,
+    tick: std::time::Instant,
+    /// The session's reservation, for a decline's report.
+    asked: u64,
+    num_vars: usize,
+    check_corners: bool,
+    keep: bool,
+    grid_split: bool,
+    points: Vec<(u32, u32)>,
+    second_rho: Option<Vec<FieldElement<E>>>,
+    r: Vec<FieldElement<E>>,
+    rho: Vec<FieldElement<E>>,
+    d: usize,
+    big: FieldElement<E>,
+    walked: Vec<u32>,
+    there: usize,
+    crossover: usize,
+    steps: usize,
+    claim: FieldElement<E>,
+    started: std::time::Instant,
+    roots: usize,
+    terms: usize,
+    slots: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl<'f, E> QueuedStepper<'f, E>
+where
+    E: IsField + 'static,
+    FieldElement<E>: Send + Sync,
+{
+    /// Reads the grid pass back (waiting for it) and makes the stepper: a
+    /// read that fails declines, and the corner check can reject the proof,
+    /// as [`FusedStepper::new`].
+    pub(crate) fn finish(
+        self,
+    ) -> Result<Result<FusedStepper<'f, E>, crate::Error>, ZerocheckDecline> {
+        use crate::gpu::ext3_from_raw;
+        let Self {
+            session,
+            queued,
+            tick,
+            asked,
+            num_vars,
+            check_corners,
+            keep,
+            grid_split,
+            points,
+            second_rho,
+            r,
+            rho,
+            d,
+            big,
+            walked,
+            there,
+            crossover,
+            steps,
+            claim,
+            started,
+            roots,
+            terms,
+            slots,
+        } = self;
+        let sums = session
+            .grid_read(queued)
+            .map_err(|error| ZerocheckDecline::new(format!("fused grid: {error:?}"), asked))?;
+        let (t_sums, u_sums, violation) = (sums.t, sums.u, sums.violation);
+        if check_corners {
+            if let Some(row) = violation
+                && !faults().corners_inert
+            {
+                eprintln!(
+                    "[argue] FUSED XCHECK: the trace breaks its constraints at row {row} (2^{num_vars} rows)"
+                );
+                return Ok(Err(crate::Error::ConstraintViolated { row: row as usize }));
+            }
+            CORNER_CHECKS.fetch_add(1, Ordering::Relaxed);
+        }
+        let from = |limbs: &[u64]| ext3_from_raw::<E>(limbs);
+        let side = d + 1;
+        let t = if grid_split {
+            let mut grid = std::array::from_fn(|_| std::array::from_fn(|_| FieldElement::zero()));
+            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
+                grid[a as usize][b as usize] = from(limbs);
+            }
+            let low = std::array::from_fn(|i| {
+                let at = (points.len() + i) * 3;
+                from(&t_sums[at..at + 3])
+            });
+            add_low_grid(&mut grid, &low);
+            grid.into_iter().map(Vec::from).collect()
+        } else {
+            let mut grid = vec![vec![FieldElement::<E>::zero(); side]; side];
+            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
+                if a >= 2 || b >= 2 || keep {
+                    grid[a as usize][b as usize] = from(limbs);
+                }
+            }
+            grid
+        };
+        let u: [[FieldElement<E>; 2]; 2] = core::array::from_fn(|b| {
+            core::array::from_fn(|c| from(&u_sums[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
+        });
+        let second = match second_rho {
+            None => None,
+            Some(rho2) => {
+                let u2 = sums
+                    .second
+                    .ok_or_else(|| ZerocheckDecline::new("unsupported fused zerocheck", asked))?;
+                Some(SecondState {
+                    rho: rho2,
+                    u: core::array::from_fn(|b| {
+                        core::array::from_fn(|c| from(&u2[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
+                    }),
+                    e_rho: FieldElement::one(),
+                })
+            }
+        };
+        let times = FusedTimes {
+            grid: tick.elapsed().as_secs_f64(),
+            grid_split,
+            roots,
+            terms,
+            slots,
+            ..FusedTimes::default()
+        };
+        Ok(Ok(FusedStepper {
+            session,
+            r,
+            rho,
+            d,
+            big,
+            walked,
+            there,
+            crossover,
+            steps,
+            t,
+            u,
+            claim,
+            e_r: FieldElement::one(),
+            e_rho: FieldElement::one(),
+            second,
+            bound: Vec::with_capacity(there),
+            pending: None,
+            queued: None,
+            started,
+            times,
+        }))
+    }
+}
+
 /// [`FusedStepper`]'s second bus.
 #[cfg(feature = "cuda")]
 struct SecondState<E: IsField> {
@@ -909,8 +1066,29 @@ where
     where
         B: IsField + math::field::traits::IsSubFieldOf<E> + 'static,
     {
+        match Self::queue(source, input, lambdas, claim, degree, check_corners)? {
+            Ok(queued) => queued.finish(),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// [`new`](Self::new) up to its grid pass, which it queues on the table's
+    /// stream and does not wait for: the batched argue queues every table's
+    /// before it finishes any ([`QueuedStepper::finish`]), so the tables'
+    /// grid passes run side by side on the card instead of one after another.
+    pub(crate) fn queue<B>(
+        source: FusedSource<'f>,
+        input: &FusedInput<'_, B, E>,
+        lambdas: &[FieldElement<E>],
+        claim: &FieldElement<E>,
+        degree: usize,
+        check_corners: bool,
+    ) -> Result<Result<QueuedStepper<'f, E>, crate::Error>, ZerocheckDecline>
+    where
+        B: IsField + math::field::traits::IsSubFieldOf<E> + 'static,
+    {
         use crate::fused::BusColumn;
-        use crate::gpu::{ext3_from_raw, ext3_raw};
+        use crate::gpu::ext3_raw;
         use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
         use std::time::Instant;
 
@@ -1110,8 +1288,6 @@ where
         // on whole blocks than with today's second launch, unlike the GKR
         // rounds'.
 
-        let from = |limbs: &[u64]| ext3_from_raw::<E>(limbs);
-        let side = d + 1;
         let grid_split = d == 3
             && !check_corners
             && !keep
@@ -1122,73 +1298,27 @@ where
                     .unwrap_or(false)
             });
 
-        // ── rounds 0 and 1: one base-field pass ──
+        // ── rounds 0 and 1: one base-field pass, queued ──
         let tick = Instant::now();
-        let (t_sums, u_sums, violation) = session
-            .grid(&points, keep, grid_split.then_some(&LOW_GRID_POINTS))
+        let queued = session
+            .grid_queue(
+                &points,
+                keep,
+                grid_split.then_some(&LOW_GRID_POINTS),
+                second.is_some(),
+            )
             .map_err(|error| ZerocheckDecline::new(format!("fused grid: {error:?}"), asked))?;
-        if check_corners {
-            if let Some(row) = violation
-                && !faults().corners_inert
-            {
-                eprintln!(
-                    "[argue] FUSED XCHECK: the trace breaks its constraints at row {row} (2^{num_vars} rows)"
-                );
-                return Ok(Err(crate::Error::ConstraintViolated { row: row as usize }));
-            }
-            CORNER_CHECKS.fetch_add(1, Ordering::Relaxed);
-        }
-        let t = if grid_split {
-            let mut grid = std::array::from_fn(|_| std::array::from_fn(|_| FieldElement::zero()));
-            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
-                grid[a as usize][b as usize] = from(limbs);
-            }
-            let low = std::array::from_fn(|i| {
-                let at = (points.len() + i) * 3;
-                from(&t_sums[at..at + 3])
-            });
-            add_low_grid(&mut grid, &low);
-            grid.into_iter().map(Vec::from).collect()
-        } else {
-            let mut grid = vec![vec![FieldElement::<E>::zero(); side]; side];
-            for (&(a, b), limbs) in points.iter().zip(t_sums.chunks_exact(3)) {
-                if a >= 2 || b >= 2 || keep {
-                    grid[a as usize][b as usize] = from(limbs);
-                }
-            }
-            grid
-        };
-        let u: [[FieldElement<E>; 2]; 2] = core::array::from_fn(|b| {
-            core::array::from_fn(|c| from(&u_sums[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
-        });
-        let second = match second {
-            None => None,
-            Some((_, rho2)) => {
-                let u2 = session
-                    .second_grid()
-                    .map_err(|error| {
-                        ZerocheckDecline::new(format!("second fused grid: {error:?}"), asked)
-                    })?
-                    .ok_or_else(unsupported)?;
-                Some(SecondState {
-                    rho: rho2,
-                    u: core::array::from_fn(|b| {
-                        core::array::from_fn(|c| from(&u2[(2 * b + c) * 3..(2 * b + c) * 3 + 3]))
-                    }),
-                    e_rho: FieldElement::one(),
-                })
-            }
-        };
-        let times = FusedTimes {
-            grid: tick.elapsed().as_secs_f64(),
-            grid_split,
-            roots: constraints.roots().len(),
-            terms: slots.len(),
-            slots: lowered.num_slots,
-            ..FusedTimes::default()
-        };
-        Ok(Ok(Self {
+        Ok(Ok(QueuedStepper {
             session,
+            queued,
+            tick,
+            asked,
+            num_vars,
+            check_corners,
+            keep,
+            grid_split,
+            points,
+            second_rho: second.map(|(_, rho2)| rho2),
             r: input.r.to_vec(),
             rho: rho.to_vec(),
             d,
@@ -1197,17 +1327,11 @@ where
             there,
             crossover,
             steps,
-            t,
-            u,
             claim: claim.clone(),
-            e_r: FieldElement::one(),
-            e_rho: FieldElement::one(),
-            second,
-            bound: Vec::with_capacity(there),
-            pending: None,
-            queued: None,
             started,
-            times,
+            roots: constraints.roots().len(),
+            terms: slots.len(),
+            slots: lowered.num_slots,
         }))
     }
 

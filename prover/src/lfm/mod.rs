@@ -53,6 +53,8 @@ pub mod per_table_aggregator;
 #[cfg(feature = "parallel")]
 pub(crate) mod pieces;
 #[cfg(all(test, feature = "parallel"))]
+mod pieces_oracle_tests;
+#[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
@@ -66,6 +68,9 @@ pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
 pub mod validator;
+/// Trusted prepared roots for the published verifier.
+#[cfg(feature = "parallel")]
+pub mod verifier_key;
 /// The levels verifier's seconds by step (`verify --time`).
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;

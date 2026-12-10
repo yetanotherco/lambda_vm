@@ -2,11 +2,10 @@
 
 use super::stages::Clock;
 use super::*;
-use crate::tables::types::VmTable;
 use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(in crate::block_whir) struct Job<'a> {
     pub id: usize,
@@ -14,7 +13,7 @@ pub(in crate::block_whir) struct Job<'a> {
     pub end: usize,
     pub worker: Option<&'a tcp::Worker<'a>>,
     pub clock: Clock,
-    coordinator_failure: Option<&'a std::sync::OnceLock<String>>,
+    coordinator_failure: Option<&'a std::sync::OnceLock<Error>>,
     /// The coordinator commits its own streamed groups.
     coordinator_commits: bool,
     /// Labels by owner ([`Self::with_owner_labels`]), or `None`: a streamed
@@ -43,7 +42,12 @@ pub(in crate::block_whir) struct LateCut {
     placed: std::sync::OnceLock<Vec<usize>>,
     changed: std::sync::Condvar,
     deadline: Instant,
+    /// Set by [`Self::cancel`].
+    cancelled: AtomicBool,
 }
+
+/// How often [`LateCut::follow`] looks for its own cancellation.
+const FOLLOW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 impl LateCut {
     pub fn new(deadline: Instant) -> Self {
@@ -52,7 +56,25 @@ impl LateCut {
             placed: std::sync::OnceLock::new(),
             changed: std::sync::Condvar::new(),
             deadline,
+            cancelled: AtomicBool::new(false),
         }
+    }
+
+    /// The attempt's deadline for this cut.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// No one waits for this cut any more (its range failed or unwound): the
+    /// count pass placing it stops at its next window ([`Self::cancelled`],
+    /// read by its [`super::cut::Stop`]), and so does a [`Self::follow`] of
+    /// another cut.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
     }
 
     /// The cut, `cut`, and every cut the pass placed, `cuts`, which are
@@ -116,7 +138,7 @@ impl LateCut {
     /// this cut as they come, `before` seeing the cut before this cut is
     /// set: a count pass started ahead of its range writes `source`, the
     /// range reads this one. Returns once the cut is set, or at this cut's
-    /// deadline with a failure.
+    /// deadline or its cancellation with a failure.
     pub fn follow(&self, source: &LateCut, before: impl FnOnce(usize)) {
         // Lock order: `source` then `self`; nothing takes them the other way.
         let mut state = source.state.lock().unwrap();
@@ -139,9 +161,42 @@ impl LateCut {
                 self.set(Err("the count pass placed no cut in time".into()));
                 return;
             }
-            state = source.changed.wait_timeout(state, left).unwrap().0;
+            if self.cancelled() {
+                drop(state);
+                self.set(Err("the range's count pass was cancelled".into()));
+                return;
+            }
+            state = source
+                .changed
+                .wait_timeout(state, left.min(FOLLOW_POLL))
+                .unwrap()
+                .0;
         }
     }
+}
+
+/// Runs a range's `build` and, if it fails or unwinds, cancels `late`
+/// ([`LateCut::cancel`]): the count pass placing that cut stops at its next
+/// window, so the scope that joins the pass is not held to the pass's end or
+/// its deadline.
+pub(in crate::block_whir) fn cancel_on_failure<T>(
+    late: Option<&LateCut>,
+    build: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    struct Guard<'a>(Option<&'a LateCut>);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            if let Some(late) = self.0 {
+                late.cancel();
+            }
+        }
+    }
+    let mut guard = Guard(late);
+    let built = build();
+    if built.is_ok() {
+        guard.0 = None;
+    }
+    built
 }
 
 /// Sets a [`LateCut`] that is still unset when dropped: a count pass that
@@ -243,7 +298,7 @@ impl<'a> Job<'a> {
 
     /// The coordinator commits its streamed groups under owner labels: no
     /// base to wait for; `failure` cancels its build.
-    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<String>) -> Self {
+    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<Error>) -> Self {
         self.coordinator_commits = true;
         self.coordinator_failure = Some(failure);
         self
@@ -255,9 +310,9 @@ impl<'a> Job<'a> {
     }
 
     /// A worker's range sends its counts from its build, at its finish
-    /// ([`EarlyCounts`]), in the compact frame when `compact`.
-    pub(super) fn with_counts_at_finish(mut self, on: bool, compact: bool) -> Self {
-        self.counts_at_finish = (on && self.worker.is_some()).then(|| EarlyCounts::new(compact));
+    /// ([`EarlyCounts`]).
+    pub(super) fn with_counts_at_finish(mut self) -> Self {
+        self.counts_at_finish = self.worker.is_some().then(EarlyCounts::new);
         self
     }
 
@@ -286,7 +341,7 @@ impl<'a> Job<'a> {
     /// written before their digest is taken: at the last of the three global
     /// tables, or else once the rest is laid out, for a range that ran a
     /// cycle and whose BITWISE histogram is in. Otherwise they go after the
-    /// build, as without the word.
+    /// build.
     pub(in crate::block_whir) fn send_counts_at_finish(&self) -> Result<(), Error> {
         let (Some(early), Some(worker)) = (self.counts_at_finish(), self.worker) else {
             return Ok(());
@@ -299,7 +354,9 @@ impl<'a> Job<'a> {
         if state.sent.is_some() || state.seen & BITWISE_SEEN == 0 {
             return Ok(());
         }
-        worker.send_counts(&state.counts, early.compact, " at its finish")?;
+        #[cfg(test)]
+        tcp::fault_counts(&mut state.counts);
+        worker.send_counts(&state.counts, " at its finish")?;
         self.clock.mark("range-counts-early-sent");
         state.sent = Some(tcp::counts_digest(&state.counts)?);
         Ok(())
@@ -846,12 +903,11 @@ const KECCAK_RC_SEEN: u8 = 4;
 const SHA256_K_SEEN: u8 = 8;
 const ALL_SEEN: u8 = BITWISE_SEEN | DECODE_SEEN | KECCAK_RC_SEEN;
 
-/// Send [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH) once BITWISE, DECODE, KECCAK_RC and any
+/// Send the range counts once BITWISE, DECODE, KECCAK_RC and any
 /// expected SHA256_K counts are ready, while streamed commits drain. Keep their digest so
 /// [`counts_unchanged`] can reject a final description that disagrees with the counts used for the
 /// global tables.
 pub(in crate::block_whir) struct EarlyCounts {
-    compact: bool,
     state: Mutex<EarlyState>,
 }
 
@@ -868,9 +924,8 @@ struct EarlyState {
 }
 
 impl EarlyCounts {
-    pub fn new(compact: bool) -> Self {
+    pub fn new() -> Self {
         Self {
-            compact,
             state: Mutex::new(EarlyState {
                 want: ALL_SEEN,
                 ..EarlyState::default()
@@ -1174,22 +1229,33 @@ pub(super) fn add_global_counts<'a>(
                         .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS)
                         .ok_or_else(|| invalid("invalid DECODE count"))?;
                 }
-                // The fixed columns are the same ones the existing finish built.
-                let mut out = TraceTable::new_main(
-                    crate::tables::types::zeroed_fe_vec(rows * decode::cols::NUM_COLUMNS),
-                    decode::cols::NUM_COLUMNS,
-                    1,
-                );
-                for (row, count) in sums.into_iter().enumerate() {
-                    for col in 0..decode::cols::NUM_COLUMNS {
+                // The fixed columns are the same ones the existing finish
+                // built. The rows are written on the pool's threads: the
+                // coordinator adds these counts on its way to Bind.
+                let cols = decode::cols::NUM_COLUMNS;
+                let mut data = crate::tables::types::zeroed_fe_vec(rows * cols);
+                let old: &TraceTable<F, E> = trace;
+                let fill = |(row, (cells, &count)): (usize, (&mut [_], &u64))| {
+                    for (col, cell) in cells.iter_mut().enumerate() {
                         let value = if col == decode::cols::MU {
                             count
                         } else {
-                            multiplicity(trace, row, col)
+                            multiplicity(old, row, col)
                         };
-                        out.main_table.set_u64(row, col, value);
+                        *cell = crate::tables::types::FE::from(value);
                     }
+                };
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    data.par_chunks_mut(cols)
+                        .zip(sums.par_iter())
+                        .enumerate()
+                        .for_each(fill);
                 }
+                #[cfg(not(feature = "parallel"))]
+                data.chunks_mut(cols).zip(&sums).enumerate().for_each(fill);
+                let mut out = TraceTable::new_main(data, cols, 1);
                 if trace.narrow_main().is_some() {
                     out.pack_main_narrow();
                 }
@@ -1644,8 +1710,21 @@ pub(super) fn assemble(
     Ok((laid, plan))
 }
 
-pub(in crate::block_whir) fn owner_groups() -> bool {
-    math::env_word::switch_or("LAMBDA_VM_CLUSTER_OWNER_GROUPS", true)
+/// A group's witness tables made into committed tables on the pool's threads,
+/// in the group's order.
+pub(in crate::block_whir) fn materialize_all<'a>(
+    witness: Vec<WitnessTable<'a>>,
+) -> Result<Vec<CommittedTable<'a, F, E>>, Error> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        witness
+            .into_par_iter()
+            .map(WitnessTable::materialize)
+            .collect()
+    }
+    #[cfg(not(feature = "parallel"))]
+    witness.into_iter().map(WitnessTable::materialize).collect()
 }
 
 pub(in crate::block_whir) fn commit_many<'a>(
@@ -1661,11 +1740,11 @@ pub(in crate::block_whir) fn commit_many<'a>(
     let groups = groups
         .map_while(|group| {
             let group = group.and_then(|(index, group)| {
-                let tables = group
-                    .witness
-                    .into_iter()
-                    .map(WitnessTable::materialize)
-                    .collect::<Result<_, _>>()?;
+                // A group comes with its tables made (the coordinator's global
+                // groups, [`materialize_all`] beside its finish commits) or as
+                // witness tables, made here.
+                let mut tables = group.tables;
+                tables.extend(materialize_all(group.witness)?);
                 Ok((index, tables))
             });
             match group {
@@ -1724,11 +1803,15 @@ pub(in crate::block_whir) fn commit<'a>(
     options: &BlockOptions,
     format: &BlockFormat,
 ) -> Result<Committed<'a>, Error> {
-    let tables = group
-        .witness
-        .into_iter()
-        .map(WitnessTable::materialize)
-        .collect::<Result<_, _>>()?;
+    // As [`commit_many`]: the tables already made, then the witness tables.
+    let mut tables = group.tables;
+    tables.extend(
+        group
+            .witness
+            .into_iter()
+            .map(WitnessTable::materialize)
+            .collect::<Result<Vec<_>, _>>()?,
+    );
     let local = format.local_lookups().then(|| {
         multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), false, false)
     });
@@ -1878,6 +1961,7 @@ pub(in crate::block_whir) fn prove_local(
         format,
         by_owner,
     )?;
+    stamps.executor.cycles = metas[cuts.len()].end as u64;
     let verify_base = !by_owner;
     let labels = match cluster_map {
         Some(map) => {
@@ -1905,7 +1989,13 @@ pub(in crate::block_whir) fn prove_local(
         .map(|&(_, n)| n as u8)
         .collect::<Vec<_>>();
     let statement = laid.statement(&heights);
-    let frame = block_frame(statement, elf, opts, format)?;
+    let frame = block_frame_laps(
+        statement,
+        BlockProgram::loaded(elf, program),
+        opts,
+        format,
+        None,
+    )?;
     crate::block_whir::checked_base(&format.zf.base)?;
     {
         let mut parts = Vec::with_capacity(laid.groups.len());
@@ -3029,7 +3119,7 @@ mod tests {
         };
         let order = ["BITWISE", "DECODE", "KECCAK_RC", sha256_k::NAME];
         let fired = |expect: Option<&[[u64; 2]]>| -> Vec<bool> {
-            let early = EarlyCounts::new(false);
+            let early = EarlyCounts::new();
             if let Some(calls) = expect {
                 early.expect_calls(calls);
             }
@@ -3042,12 +3132,50 @@ mod tests {
         );
         let sha = [[CallTable::Sha256.id(), 1], [CallTable::Sha256K.id(), 1]];
         assert_eq!(fired(Some(&sha)), [false, false, false, true]);
-        let early = EarlyCounts::new(false);
+        let early = EarlyCounts::new();
         early.expect_calls(&sha);
         for name in order {
             early.note(global(name));
         }
         assert_eq!(early.state.lock().unwrap().counts.sha256, 2);
+    }
+
+    /// DECODE after the other ranges' counts are added: its multiplicity
+    /// column is the range's own count plus every added one, and every other
+    /// column as the range's finish built it, row by row (the rows are
+    /// written on the pool's threads).
+    ///
+    /// Mutation: the rows' counts taken one row off.
+    #[cfg(feature = "test-security")]
+    #[test]
+    fn added_decode_counts_keep_every_row_in_place() {
+        use crate::tables::decode::cols::{MU, NUM_COLUMNS};
+        let f = fixture();
+        let cuts = [1, 2];
+        let (_, counts, _) = f.receipts(&cuts);
+        assert!(counts.iter().any(|c| !c.decode.is_empty()), "counts to add");
+        let job = Job::new(&cuts, cuts.len(), None);
+        let airs = f.airs(std::slice::from_ref(&job));
+        let mut built = f.build(&job, &airs[0]);
+        let rows = |built: &mut Built<'_>| {
+            built
+                .groups
+                .iter_mut()
+                .flat_map(|group| group.witness.iter_mut())
+                .find(|table| table.name() == "DECODE")
+                .expect("the terminal range builds DECODE")
+                .rows_for_test()
+        };
+        let (before, width) = rows(&mut built);
+        assert_eq!(width, NUM_COLUMNS);
+        let mut expected = before;
+        for &(row, count) in counts.iter().flat_map(|c| &c.decode) {
+            expected[row * width + MU] += count;
+        }
+        for counts in &counts {
+            built.add_counts(counts, None).unwrap();
+        }
+        assert_eq!(rows(&mut built).0, expected);
     }
 
     #[test]

@@ -128,8 +128,11 @@ pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
 fn check_writes_and_reads(program: &LfmProgram) -> Result<(), LfmViolation> {
     let n = program.num_addrs as usize;
     let mut written = vec![false; n];
+    let mut writes = Vec::new();
     for instr in &program.instrs {
-        for Addr(w) in instr.writes() {
+        writes.clear();
+        instr.writes_into(&mut writes);
+        for &Addr(w) in &writes {
             let slot = written
                 .get_mut(w as usize)
                 .ok_or(LfmViolation::AddressOutOfRange { addr: w })?;
@@ -139,9 +142,14 @@ fn check_writes_and_reads(program: &LfmProgram) -> Result<(), LfmViolation> {
             *slot = true;
         }
     }
+    let mut reads = Vec::new();
     for (idx, instr) in program.instrs.iter().enumerate() {
-        let min_write = instr.writes().iter().map(|a| a.0).min();
-        for Addr(r) in instr.reads() {
+        writes.clear();
+        instr.writes_into(&mut writes);
+        let min_write = writes.iter().map(|a| a.0).min();
+        reads.clear();
+        instr.reads_into(&mut reads);
+        for &Addr(r) in &reads {
             if !*written
                 .get(r as usize)
                 .ok_or(LfmViolation::AddressOutOfRange { addr: r })?

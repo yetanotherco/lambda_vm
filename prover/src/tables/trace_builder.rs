@@ -958,12 +958,12 @@ use compact_bytewise::CompactBytewise;
 use compact_eq::CompactEq;
 #[cfg(feature = "parallel")]
 pub(crate) use finish::BitwiseWitness;
-#[cfg(feature = "parallel")]
-pub(crate) use finish::hand_on_order_first;
 pub(crate) use finish::{
     BitwiseSlot, Emitted, RegenFamily, RegenJob, RestHeader, RestRegen, RowsNote, UnitRows,
     rows_misses,
 };
+#[cfg(feature = "parallel")]
+pub(crate) use finish::{hand_on_order_first, prepared_handout};
 pub use finish_early::FinishEarly;
 pub use host_hoist::HostHoist;
 pub use walk_cuts::WalkCuts;
@@ -1270,6 +1270,28 @@ impl HistoryOverlay {
             .find(|&&(base, len, _)| address.wrapping_sub(base) < len)
             .map(|&(base, _, at)| at + address.wrapping_sub(base) as usize)
     }
+
+    /// The index of the cell of `address` when [`Self::find`] finds the
+    /// `count` bytes from it at consecutive indices: the first range holding
+    /// `address` holds them all and no earlier range holds any of them.
+    /// `None` sends the caller byte by byte.
+    #[inline]
+    fn find_run(&self, address: u64, count: usize) -> Option<usize> {
+        let count = count as u64;
+        let k = self
+            .ranges
+            .iter()
+            .position(|&(base, len, _)| address.wrapping_sub(base) < len)?;
+        let (base, len, at) = self.ranges[k];
+        let off = address.wrapping_sub(base);
+        // k is the first range containing address, so earlier ranges miss its first byte.
+        // checked_add rejects wrapping queries, so earlier ranges only need a linear overlap check.
+        let end = address.checked_add(count)?;
+        let before_clear = self.ranges[..k]
+            .iter()
+            .all(|&(b, l, _)| b.saturating_add(l) <= address || end <= b);
+        (len - off >= count && before_clear).then_some(at + off as usize)
+    }
 }
 
 /// No page: page bases are multiples of the page size, so never odd.
@@ -1431,7 +1453,14 @@ impl MemoryState {
     fn read_bytes(&mut self, base_address: u64, count: usize) -> ([u32; 8], [u64; 8]) {
         let mut values = [0u32; 8];
         let mut timestamps = [0u64; 8];
-        if self.overlay.is_some() {
+        if let Some(overlay) = &self.overlay {
+            if let Some(at) = overlay.find_run(base_address, count) {
+                for i in 0..count {
+                    values[i] = u32::from(overlay.values[at + i]);
+                    timestamps[i] = overlay.timestamps[at + i];
+                }
+                return (values, timestamps);
+            }
             for i in 0..count {
                 let (val, ts) = self.read_byte(base_address.wrapping_add(i as u64));
                 values[i] = val as u32;
@@ -1467,7 +1496,14 @@ impl MemoryState {
 
     /// Write multiple bytes from a value.
     fn write_bytes(&mut self, base_address: u64, value: u64, count: usize, timestamp: u64) {
-        if self.overlay.is_some() {
+        if let Some(overlay) = &mut self.overlay {
+            if let Some(at) = overlay.find_run(base_address, count) {
+                for i in 0..count {
+                    overlay.values[at + i] = (value >> (i * 8)) as u8;
+                    overlay.timestamps[at + i] = timestamp;
+                }
+                return;
+            }
             for i in 0..count {
                 let byte = ((value >> (i * 8)) & 0xFF) as u8;
                 self.write_byte(base_address.wrapping_add(i as u64), byte, timestamp);
@@ -1485,6 +1521,93 @@ impl MemoryState {
         for i in 0..count {
             let byte = ((value >> (i * 8)) & 0xFF) as u8;
             self.write_byte(base_address.wrapping_add(i as u64), byte, timestamp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod overlay_run_tests {
+    use super::*;
+
+    #[test]
+    fn bulk_access_matches_byte_access() {
+        for (label, ranges, address, count, run, missing) in [
+            ("within a range", &[(20, 8)][..], 21, 4, Some(1), false),
+            ("earlier overlap", &[(24, 8), (20, 8)], 20, 8, None, false),
+            ("past first range", &[(10, 2), (12, 2)], 10, 4, None, false),
+            (
+                "wrapping earlier range",
+                &[(u64::MAX - 2, 8), (6, 8)],
+                6,
+                8,
+                Some(8),
+                false,
+            ),
+            (
+                "wrapping query with earlier overlap",
+                &[(u64::MAX - 2, 8), (u64::MAX - 3, 8)],
+                u64::MAX - 3,
+                8,
+                None,
+                false,
+            ),
+            (
+                "top of address space",
+                &[(u64::MAX - 7, 8)],
+                u64::MAX - 7,
+                8,
+                None,
+                false,
+            ),
+            ("missing bytes", &[(10, 2), (13, 1)], 10, 4, None, true),
+        ] {
+            let state = || {
+                let mut state = MemoryState::new();
+                let mut overlay = HistoryOverlay::new(Arc::new(Default::default()));
+                for &(base, len) in ranges {
+                    let start = overlay.values.len();
+                    overlay.ranges.push((base, len, start));
+                    for i in start..start + len as usize {
+                        overlay.values.push(i as u8);
+                        overlay.timestamps.push(i as u64 + 1);
+                    }
+                }
+                state.overlay = Some(Box::new(overlay));
+                state
+            };
+            let (mut bulk, single) = (state(), state());
+            assert_eq!(
+                bulk.overlay.as_ref().unwrap().find_run(address, count),
+                run,
+                "{label}"
+            );
+            let mut values = [0; 8];
+            let mut timestamps = [0; 8];
+            for i in 0..count {
+                let (value, timestamp) = single.read_byte(address.wrapping_add(i as u64));
+                values[i] = u32::from(value);
+                timestamps[i] = timestamp;
+            }
+            assert_eq!(
+                bulk.read_bytes(address, count),
+                (values, timestamps),
+                "{label}"
+            );
+            assert_eq!(bulk.is_missing(), missing, "{label}: read");
+            assert_eq!(single.is_missing(), missing, "{label}: byte read");
+
+            let (mut bulk, mut single) = (state(), state());
+            let value = 0xFEDC_BA98_7654_3210u64;
+            bulk.write_bytes(address, value, count, 100);
+            for (i, byte) in value.to_le_bytes().into_iter().take(count).enumerate() {
+                single.write_byte(address.wrapping_add(i as u64), byte, 100);
+            }
+            assert_eq!(bulk.is_missing(), missing, "{label}: write");
+            assert_eq!(single.is_missing(), missing, "{label}: byte write");
+            let bulk = bulk.overlay.unwrap();
+            let single = single.overlay.unwrap();
+            assert_eq!(bulk.values, single.values, "{label}");
+            assert_eq!(bulk.timestamps, single.timestamps, "{label}");
         }
     }
 }
@@ -2649,6 +2772,34 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             }
         }
 
+        // A JUMPDEST analysis: x10..x12 read back at T, the code's words read
+        // at T and the bitmap's written at T + 1 (MEMW_W rows), and one
+        // JUMPDEST record (the finish makes its rows).
+        if op.ecall_jumpdest() {
+            let [bitmap, code, len] = [10u8, 11, 12].map(|reg| register_state.read(reg).0);
+            memw.extend_ops(collect_jumpdest_register_ops(op.timestamp, register_state));
+            word_walk::jumpdest_call(
+                op.timestamp,
+                bitmap,
+                code,
+                len,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+        }
+
+        // A byte swap: x10 updated at T (its old value consumed, the swap
+        // left) and one BSWAP64 record.
+        if op.ecall_bswap64() {
+            memw.push_op(collect_bswap64(op.timestamp, register_state, |call| {
+                if REST {
+                    word_rows.arithmetic.bswap.push(call);
+                }
+            }));
+        }
+
         // --- ALU chip dispatch (no state tracking) ---
         // Word (`*W`) instructions are delegated to CPU32 (which itself drives
         // the ALU chips); the main CPU does not send the ALU bus for them, so we
@@ -2803,6 +2954,37 @@ pub(crate) fn swap_ecrec_chains(w: &mut ::ecsm::EcrecWitness) {
 /// at the call's timestamp `t`, read back unchanged.
 fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [MemwOperation; 2] {
     [10u8, 11].map(|reg| {
+        let (val, old_ts) = register_state.read(reg);
+        let value = pack_register_value(val);
+        register_state.write(reg, val, t);
+        MemwOperation::new(true, 2 * reg as u64, value, t, 2, true)
+            .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
+    })
+}
+
+/// The byte swap's update of x10 at the call's timestamp `t`: the old value
+/// consumed and its bytes reversed left, one register message
+/// (`tables::bswap64`); `record` takes the call's row.
+fn collect_bswap64(
+    t: u64,
+    register_state: &mut RegisterState,
+    record: impl FnOnce(super::bswap64::Bswap64Operation),
+) -> MemwOperation {
+    let (old, old_ts) = register_state.read(10);
+    let new = old.swap_bytes();
+    register_state.write(10, new, t);
+    record(super::bswap64::Bswap64Operation {
+        timestamp: t,
+        value: old,
+    });
+    MemwOperation::new(true, 2 * 10, pack_register_value(new), t, 2, true)
+        .with_old(pack_register_value(old), [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
+}
+
+/// The JUMPDEST call's register reads: x10 (the bitmap), x11 (the code) and
+/// x12 (the length) at the call's timestamp `t`, read back unchanged.
+fn collect_jumpdest_register_ops(t: u64, register_state: &mut RegisterState) -> [MemwOperation; 3] {
+    [10u8, 11, 12].map(|reg| {
         let (val, old_ts) = register_state.read(reg);
         let value = pack_register_value(val);
         register_state.write(reg, val, t);
@@ -3051,6 +3233,45 @@ pub(crate) type CallTableTraces = Vec<(
     crate::call_tables::CallTable,
     Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 )>;
+
+/// The JUMPDEST analyses' tables as a block states them: their rows (one a
+/// 64 code bytes, the calls end to end) in tables of
+/// [`crate::call_tables::JUMPDEST_ROWS`] rows, then the one step table their
+/// lanes look up; none for no call.
+pub(crate) fn jumpdest_call_tables(
+    ops: &[super::jumpdest::JumpdestOperation],
+    pack: bool,
+    form: TraceForm,
+) -> Result<CallTableTraces, Error> {
+    use crate::call_tables::{CallTable, JUMPDEST_ROWS};
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let starts = super::jumpdest::row_starts(ops);
+    let total = *starts.last().expect("a start a call and one more");
+    let cuts: Vec<(usize, usize)> = (0..total)
+        .step_by(JUMPDEST_ROWS)
+        .map(|start| (start, (start + JUMPDEST_ROWS).min(total)))
+        .collect();
+    let make = |&(start, end): &(usize, usize)| {
+        let rows = (end - start).next_power_of_two().max(4);
+        super::jumpdest::try_generate_as(ops, &starts, (start, end), rows, form)
+            .map(|table| packed_if(pack, table))
+            .map_err(Error::Prover)
+    };
+    #[cfg(feature = "parallel")]
+    let tables = {
+        use rayon::prelude::*;
+        cuts.par_iter().map(make).collect::<Result<Vec<_>, _>>()?
+    };
+    #[cfg(not(feature = "parallel"))]
+    let tables = cuts.iter().map(make).collect::<Result<Vec<_>, _>>()?;
+    let step = super::jumpdest_step::generate(&super::jumpdest::step_counts(ops));
+    Ok(vec![
+        (CallTable::Jumpdest, tables),
+        (CallTable::JumpdestStep, vec![packed_if(pack, step)]),
+    ])
+}
 
 /// The field calls' tables as a block states them: each field's
 /// calls in call order, in tables of at most `2^FIELD_CALL_MAX_VARS` rows,

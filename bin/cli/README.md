@@ -139,7 +139,8 @@ stdout carries the public output and the requested numbers; the run's progress l
 
 The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
 ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
-extension field calls, and the bn254 G1 scalar multiplication. The executor refuses any
+extension field calls, the bn254 G1 scalar multiplication and the JUMPDEST analysis of an
+EVM code. The executor refuses any
 other syscall number as unknown.
 
 The block commands and the cluster runner install the production settings in
@@ -147,6 +148,17 @@ The block commands and the cluster runner install the production settings in
 written to the environment. These include table parallelism, WHIR retention, the Merkle
 tree cache cap, execution scheduling, and the grind search. The `BLOCK POSTURE` lines
 on stderr show the resulting settings. The binary uses jemalloc's never-purge posture.
+
+#### Proving across machines
+
+Run `cli worker TOPOLOGY ID` on each worker and `cli prove PROGRAM.elf --topology TOPOLOGY`
+on the coordinator with the usual input and output options. To reuse local files,
+run the worker with `--input-dir DIR` and name each file with its lowercase BLAKE3
+digest in hex. Use a directory you control. The authenticated coordinator supplies
+lengths and digests and learns which files match. The coordinator streams each
+file the worker needs, and the worker checks its length and digest before proving.
+Use the same executable build on every machine and run on a private network or
+tunnel to keep inputs confidential.
 
 #### Running on a smaller machine
 
@@ -166,11 +178,13 @@ name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 ### Verify
 
 ```sh
-cli verify <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
+cli verify <block.proof> <guest.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
 ```
 
-The ELF is the trusted ethrex guest built from this tree
-(`executor/program_artifacts/rust/ethrex.elf`). Its public output is 192 bytes:
+The ELF is the trusted ethrex guest built from this tree:
+`executor/program_artifacts/rust/ethrex_gp2.elf` (ethrex's guest-program-v2, the
+default), or the legacy `executor/program_artifacts/rust/ethrex.elf`. Both commit
+the same public output, 192 bytes:
 ethrex's five 32-byte fields (initial state root, final state root, last block
 hash, chain ID, transaction count) and the Keccak-256 of the chain
 configuration the block was executed under. Any other output, such as the
@@ -239,16 +253,18 @@ make compile-programs-asm
 # Execute a simple program
 cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
-# Prove an ethrex block with its input and report the proving time
-make compile-programs-rust
-cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex.elf \
-    --input executor/tests/ethrex_empty_block.bin -o /tmp/block.proof --time
+# Prove a mainnet block with the ethrex_gp2 guest and report the proving time
+make compile-programs-rust ethrex-gp2-real-block-input
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.elf \
+    --input executor/tests/ethrex_gp2_mainnet_25368371.bin -o /tmp/block.proof --time
 
-# Verify it. The fixture's block is on a test chain, not a public network, so
-# pass the configuration hash computed from its genesis file (see Verify).
-cargo run -p cli --release -- verify /tmp/block.proof executor/program_artifacts/rust/ethrex.elf \
-    --chain-config-hash <HEX>
+# Verify it. Mainnet's configuration hash is built in.
+cargo run -p cli --release -- verify /tmp/block.proof executor/program_artifacts/rust/ethrex_gp2.elf
 ```
+
+The legacy guest (`ethrex.elf`, rkyv input such as `executor/tests/ethrex_empty_block.bin`)
+proves and verifies the same way; that fixture's block is on a test chain, so its
+verify needs `--chain-config-hash <HEX>` (see Verify).
 
 The former `prove-block`, `verify-block`, and `prove-block-base` spellings
 are deprecated aliases.

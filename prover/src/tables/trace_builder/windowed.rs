@@ -3701,6 +3701,7 @@ struct WordTails {
     arithmetic: super::arith_calls::ArithmeticRows,
     field_calls: [Vec<crate::tables::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
     bn254: Vec<crate::tables::bn254::Bn254Operation>,
+    jumpdest: Vec<crate::tables::jumpdest::JumpdestOperation>,
 }
 
 impl WordTails {
@@ -3719,6 +3720,7 @@ impl WordTails {
             arithmetic,
             field_calls,
             mut bn254,
+            mut jumpdest,
         } = rows;
         self.load8.push(load8);
         self.store8.push(store8);
@@ -3734,6 +3736,7 @@ impl WordTails {
             calls.append(&mut incoming);
         }
         self.bn254.append(&mut bn254);
+        self.jumpdest.append(&mut jumpdest);
     }
 
     /// The rows not handed out, one list a family: the finish's.
@@ -3786,6 +3789,7 @@ impl WordTails {
             arithmetic: self.arithmetic,
             field_calls: self.field_calls,
             bn254: self.bn254,
+            jumpdest: self.jumpdest,
         }
     }
 
@@ -3806,6 +3810,12 @@ impl WordTails {
                 .map(super::vec_heap_bytes)
                 .sum::<usize>()
             + super::vec_heap_bytes(&self.bn254)
+            + self
+                .jumpdest
+                .iter()
+                .map(|op| op.bytes.capacity())
+                .sum::<usize>()
+            + super::vec_heap_bytes(&self.jumpdest)
     }
 
     /// The bytes its largest single allocation takes: a window's list of one
@@ -3822,6 +3832,7 @@ impl WordTails {
             super::vec_heap_bytes(&self.copy),
             super::vec_heap_bytes(&self.sha256),
             super::vec_heap_bytes(&self.bn254),
+            super::vec_heap_bytes(&self.jumpdest),
         ]
         .into_iter()
         .chain(self.field_calls.iter().map(super::vec_heap_bytes))
@@ -4649,10 +4660,11 @@ fn tail_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let keccak = &kept.rest.keccak_ops;
-        while (e.keccak_rnd + 1) * rows <= keccak.len() * 24 {
+        let len = keccak.len();
+        while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let t = Instant::now();
-            let (first, end) = super::keccak_rnd_op_range(index, rows, keccak.len());
+            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
             let ops = keccak.range(first, end).into_owned();
             stamps.note(
                 StreamTable::KeccakRnd,

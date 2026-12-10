@@ -106,3 +106,11 @@ the tests check each upstream file's SHA-256 after decompressing):
 - `ecdsa_secp256r1_sha256_p1363_test.json.gz`: `github.com/C2SP/wycheproof`, commit
   `878e5366008753df2064d40c49f8e2f50f9c6af7`, `testvectors_v1/ecdsa_secp256r1_sha256_p1363_test.json`
   (262 tests, sha256 `c60de693…c986`).
+
+`pairing-witness/` contains raw mainnet precompile calldata used in the pairing
+residue tests. The BN254 and KZG calls come from the archived block traces. The
+BLS call is from the GP2 replay of 26358276 (transaction 182, trace address
+`[0,197]`). SHA-256 prefixes over the uncompressed calldata are
+`9c392d553f684a44` (26427147 BN254), `53e19286d5744c81` (26427147 KZG),
+`c437b3e14f8aef5a` (26358276 BLS) and `56416586f4d9d5b9`
+(26428022 BN254, 145 terms returning zero).

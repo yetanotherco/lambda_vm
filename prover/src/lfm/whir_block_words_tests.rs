@@ -436,6 +436,82 @@ fn mix_statement_split(
     alone: Option<&str>,
     calls: &[(crate::call_tables::CallTable, usize)],
 ) -> OwnedBlockStatement {
+    let ranges = if runtime_pages > 0 {
+        vec![crate::RuntimePageRange {
+            base: RUNTIME_PAGE_BASE,
+            count: runtime_pages as u64,
+        }]
+    } else {
+        Vec::new()
+    };
+    mix_statement_with_groups(
+        elf_bytes,
+        opts,
+        format,
+        mix,
+        ranges,
+        private_pages,
+        calls,
+        |airs, shapes| {
+            let config = format.chain_config(shapes);
+            let sizes = stark::multilinear_block::block_groups(
+                shapes,
+                config.format.stack,
+                format.group_polys,
+            )
+            .expect("groups");
+            let mut at = 0u32;
+            let mut groups: Vec<Vec<u32>> = sizes
+                .iter()
+                .map(|&size| {
+                    let g = (at..at + size as u32).collect();
+                    at += size as u32;
+                    g
+                })
+                .collect();
+            if let Some(alone) = alone {
+                let refs = airs.air_refs();
+                let of_family = |i: u32| {
+                    let name = refs[i as usize].name();
+                    name.split('[').next().unwrap_or(name) == alone
+                };
+                let mut split = Vec::with_capacity(groups.len());
+                for group in groups {
+                    let mut run: Vec<u32> = Vec::new();
+                    for i in group {
+                        if of_family(i) {
+                            if !run.is_empty() {
+                                split.push(std::mem::take(&mut run));
+                            }
+                            split.push(vec![i]);
+                        } else {
+                            run.push(i);
+                        }
+                    }
+                    if !run.is_empty() {
+                        split.push(run);
+                    }
+                }
+                groups = split;
+            }
+            groups
+        },
+    )
+}
+
+/// Build the fixture's AIRs and heights before choosing groups. The callback groups
+/// the non-LOCAL_BYTES tables, then this helper appends any required local receivers.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::lfm) fn mix_statement_with_groups(
+    elf_bytes: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    mix: Mix<'_>,
+    ranges: Vec<crate::RuntimePageRange>,
+    private_pages: usize,
+    calls: &[(crate::call_tables::CallTable, usize)],
+    group_tables: impl FnOnce(&crate::VmAirs, &[(usize, usize)]) -> Vec<Vec<u32>>,
+) -> OwnedBlockStatement {
     use crate::tables::word_cpu::WORD_TABLES;
     let elf = executor::elf::Elf::load(elf_bytes).expect("load the ELF");
     let count = |family: &str| -> usize {
@@ -470,14 +546,6 @@ fn mix_statement_split(
         ecrec: count("ECREC") + count(crate::tables::ecrec_w::NAME),
     };
     let words: [usize; 7] = WORD_TABLES.map(count);
-    let ranges = if runtime_pages > 0 {
-        vec![crate::RuntimePageRange {
-            base: RUNTIME_PAGE_BASE,
-            count: runtime_pages as u64,
-        }]
-    } else {
-        Vec::new()
-    };
     let page_configs = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
         &elf,
         &ranges,
@@ -551,44 +619,7 @@ fn mix_statement_split(
         .zip(&rows)
         .map(|(air, &r)| (air.trace_layout().0, r.trailing_zeros() as usize))
         .collect();
-    let config = format.chain_config(&shapes);
-    let sizes =
-        stark::multilinear_block::block_groups(&shapes, config.format.stack, format.group_polys)
-            .expect("groups");
-    let mut at = 0u32;
-    let mut groups: Vec<Vec<u32>> = sizes
-        .iter()
-        .map(|&size| {
-            let g = (at..at + size as u32).collect();
-            at += size as u32;
-            g
-        })
-        .collect();
-    if let Some(alone) = alone {
-        let refs = airs.air_refs();
-        let of_family = |i: u32| {
-            let name = refs[i as usize].name();
-            name.split('[').next().unwrap_or(name) == alone
-        };
-        let mut split = Vec::with_capacity(groups.len());
-        for group in groups {
-            let mut run: Vec<u32> = Vec::new();
-            for i in group {
-                if of_family(i) {
-                    if !run.is_empty() {
-                        split.push(std::mem::take(&mut run));
-                    }
-                    split.push(vec![i]);
-                } else {
-                    run.push(i);
-                }
-            }
-            if !run.is_empty() {
-                split.push(run);
-            }
-        }
-        groups = split;
-    }
+    let mut groups = group_tables(&airs, &shapes);
     // Under local lookups, one LOCAL_BYTES table of 2^16 rows after every
     // other table, closing each group that holds a local sender, in group
     // order (the frame's `check_local_groups`). Under any other format the
@@ -2123,6 +2154,260 @@ pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockS
     (elf, mix_statement(elf, &opts, &format, &mix, 2, 1))
 }
 
+/// A resident verifier derives the same roots as a fresh host commitment,
+/// across several table mixes and with real ELF pages in the opening.
+#[test]
+fn kept_prepared_roots_are_taken_only_for_the_same_stack() {
+    use super::{KEEP_ROOTS_FOR_TEST, KEPT_STACKS_FOR_TEST, kept_roots_for_test};
+    use crate::block_whir::{
+        DENSE_PAGES_FORCED, commit_groups_on_host, group_stacks, prepared_tables,
+    };
+    use crate::tables::page_w::OFFSET_COLUMNS_BUILT;
+
+    let format = BlockFormat::DEFAULT;
+    let (elf, _) = default_level_1_fixture_statement();
+    DENSE_PAGES_FORCED.with(|c| c.set(true));
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    assert_eq!(kept_roots_for_test(), 0);
+    for build in [
+        default_level_1_fixture_plan,
+        small_words_default_plan,
+        several_groups_default_plan,
+    ] {
+        let kept_before = kept_roots_for_test();
+        let mut first = build();
+        assert_eq!(
+            kept_roots_for_test(),
+            kept_before,
+            "derived roots stay pending"
+        );
+        let columns = prepared_tables(&first.frame.airs, &first.frame.page_configs, &format)
+            .expect("the prepared columns");
+        assert!(
+            columns
+                .iter()
+                .any(|(table, _)| first.frame.airs.air_refs()[*table].name() != "DECODE"),
+            "the fixture has dense prepared pages"
+        );
+        let groups: Vec<Vec<u32>> = first
+            .groups
+            .iter()
+            .map(|group| group.iter().map(|&table| table as u32).collect())
+            .collect();
+        let stacks = group_stacks(columns, &groups).expect("the prepared stacks");
+        let fresh = commit_groups_on_host(stacks, &first.frame.config).expect("fresh roots");
+        assert!(!fresh.is_empty() && fresh.len() <= KEPT_STACKS_FOR_TEST);
+        let roots = |plan: &WhirBlockPlan| -> Vec<_> {
+            plan.prepared
+                .iter()
+                .map(|p| (p.group, p.roots.clone()))
+                .collect()
+        };
+        let fresh: Vec<_> = fresh.into_iter().map(|p| (p.group, p.roots)).collect();
+        assert_eq!(roots(&first), fresh);
+        first.keep_verified_roots();
+        assert!(kept_roots_for_test() >= fresh.len());
+        let offsets = OFFSET_COLUMNS_BUILT.with(std::cell::Cell::get);
+        let warm = build();
+        assert_eq!(
+            OFFSET_COLUMNS_BUILT.with(std::cell::Cell::get),
+            offsets,
+            "a hit builds no prepared page columns"
+        );
+        assert_eq!(roots(&warm), fresh);
+        assert_eq!(
+            warm.recent_roots.len(),
+            fresh.len(),
+            "all roots were reused"
+        );
+        assert!(warm.pending_roots.lru.is_empty());
+        assert!(super::with_kept_roots(|cache| cache
+            .entries
+            .lock()
+            .unwrap()
+            .lru
+            .iter()
+            .all(|entry| entry.elf.as_ref() == elf)));
+    }
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    DENSE_PAGES_FORCED.with(|c| c.set(false));
+}
+
+#[test]
+fn kept_prepared_roots_miss_on_each_changed_input() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    use super::{KeptRoots, KeptRootsCache, StackInputs};
+    use crate::block_whir::TableInput;
+
+    let cache = KeptRootsCache::new(super::KEPT_BYTES);
+    let elf: Arc<[u8]> = Arc::from(&b"program"[..]);
+    let config = BlockFormat::DEFAULT.chain_config(&[]);
+    let prefix = crate::tables::page_w::NUM_PREPROCESSED_COLS;
+    let page = PageConfig::with_data(BASE, vec![0, 3, 5]);
+    let page_input = |config| TableInput::Page {
+        config: Cow::Owned(config),
+        prefix,
+    };
+    let tables = vec![
+        TableInput::Decode {
+            prefix: crate::tables::decode::NUM_PRECOMPUTED_COLS,
+        },
+        page_input(page.clone()),
+        page_input(PageConfig::with_data(
+            BASE + crate::tables::page::DEFAULT_PAGE_SIZE as u64,
+            vec![6, 7],
+        )),
+    ];
+    let tag = crate::block_whir::block_format_tag(&BlockFormat::DEFAULT);
+    let exact = StackInputs {
+        tag: Cow::Borrowed(&tag),
+        config,
+        tables: tables.clone(),
+    };
+    let entry = Arc::new(KeptRoots {
+        elf: elf.clone(),
+        bytes: exact.bytes(&elf),
+        inputs: exact.into_owned(),
+        roots: vec![[7; 32]],
+    });
+    assert_eq!(entry.bytes, elf.len() + 5, "the ELF and both pages' bytes");
+    cache.keep(&entry);
+    let fresh_input = || StackInputs {
+        tag: Cow::Borrowed(&tag),
+        config,
+        tables: tables.clone(),
+    };
+    let elf_copy = elf.to_vec();
+    assert!(Arc::ptr_eq(
+        &cache
+            .find(&elf_copy, &fresh_input())
+            .expect("equal bytes in another copy"),
+        &entry,
+    ));
+    let misses = |name, change: fn(&mut StackInputs<'_>)| {
+        let mut input = fresh_input();
+        change(&mut input);
+        assert!(
+            cache.find(&elf, &input).is_none(),
+            "changed {name} must miss"
+        );
+    };
+    misses("one page byte", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().init_values.as_mut().unwrap()[0] ^= 1;
+    });
+    misses("one page base", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().page_base -= crate::tables::page::DEFAULT_PAGE_SIZE as u64;
+    });
+    misses("page set", |input| {
+        input.tables.pop();
+    });
+    misses("group's table order", |input| input.tables.swap(1, 2));
+    misses("format tag", |input| input.tag.to_mut()[0] ^= 1);
+    misses("chain config", |input| input.config.num_queries += 1);
+    misses("prefix", |input| {
+        let TableInput::Decode { prefix } = &mut input.tables[0] else {
+            unreachable!()
+        };
+        *prefix -= 1;
+    });
+    misses("private page flag", |input| {
+        let TableInput::Page { config, .. } = &mut input.tables[1] else {
+            unreachable!()
+        };
+        config.to_mut().is_private_input = true;
+    });
+    assert!(
+        cache.find(b"prograM", &fresh_input()).is_none(),
+        "changed ELF byte must miss"
+    );
+}
+
+#[test]
+fn kept_prepared_roots_ignore_an_invalid_proof() {
+    use super::super::last_level::{
+        LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION, ProofCompression, TIGHT_WIRE_CODE,
+        put_group_point_sets,
+    };
+    use super::{KEEP_ROOTS_FOR_TEST, kept_roots_for_test};
+
+    let (elf, statement) = default_level_1_fixture_statement();
+    let compression = ProofCompression::DEFAULT;
+    let mut file = LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[
+        LAST_FILE_VERSION_COMPRESSION,
+        compression.code(),
+        TIGHT_WIRE_CODE,
+    ]);
+    put_group_point_sets(&mut file, &[Vec::new()]).expect("an empty point set");
+
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(true));
+    let refused = super::super::levels::verify_blake3_block_compression(
+        elf,
+        statement.view(),
+        &file,
+        compression,
+    )
+    .expect_err("the verifier refuses the empty point set after deriving the plan");
+    KEEP_ROOTS_FOR_TEST.with(|c| c.set(false));
+    assert!(refused.contains("point"), "{refused}");
+    assert_eq!(kept_roots_for_test(), 0, "refusal leaves the cache empty");
+}
+
+fn kept_entry(value: u8, len: usize) -> std::sync::Arc<super::KeptRoots> {
+    let inputs = super::StackInputs {
+        tag: std::borrow::Cow::Borrowed(b"tag"),
+        config: BlockFormat::DEFAULT.chain_config(&[]),
+        tables: vec![crate::block_whir::TableInput::Decode { prefix: 5 }],
+    };
+    let elf = std::sync::Arc::from(vec![value; len]);
+    std::sync::Arc::new(super::KeptRoots {
+        bytes: inputs.bytes(&elf),
+        inputs,
+        elf,
+        roots: vec![[value; 32]],
+    })
+}
+
+#[test]
+fn kept_prepared_roots_refresh_a_hot_entry_during_churn() {
+    let cache = super::KeptRootsCache::new(2);
+    let hot = kept_entry(1, 1);
+    let first_cold = kept_entry(2, 1);
+    cache.keep(&hot);
+    cache.keep(&first_cold);
+    let find = |entry: &super::KeptRoots| cache.find(&entry.elf, &entry.inputs);
+    for value in 3..10 {
+        let hit = find(&hot).expect("the hot entry survived");
+        cache.refresh(&hit);
+        cache.keep(&kept_entry(value, 1));
+    }
+    assert!(find(&hot).is_some());
+    assert!(find(&first_cold).is_none());
+}
+
+#[test]
+fn kept_prepared_roots_skip_an_oversized_stack_before_eviction() {
+    let cache = super::KeptRootsCache::new(1);
+    let resident = kept_entry(1, 1);
+    let oversized = kept_entry(2, 2);
+    cache.keep(&resident);
+    cache.keep(&oversized);
+    // A second cold miss can offer an already admitted stack.
+    cache.keep(&kept_entry(1, 1));
+    let kept = cache.entries.lock().expect("the kept roots");
+    assert_eq!(kept.bytes, resident.bytes);
+    assert_eq!(kept.lru.len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&kept.lru[0], &resident));
+}
+
 /// `verify --time`'s census of level 1: the emitter marks its front and
 /// each group, in order, inside the program, and the census reports every
 /// part.
@@ -2683,6 +2968,45 @@ fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned(
         both, honest,
         "the pin tells the calls alone from both kinds"
     );
+}
+
+/// ★ The default block's level-1 program over a statement that holds the
+/// JUMPDEST tables (ids 18 and 19: the call table at four rows, its step
+/// table at its fixed `2^14`): the default verifier's plan routes the step
+/// table's four verifier columns (`Route::JumpdestStep`, their closed form)
+/// and the program emits,
+/// apart from the call-free one; the same statement with the step table
+/// stated at `2^13` rows is refused by name, not emitted.
+#[test]
+fn the_default_blocks_level_1_program_with_the_jumpdest_tables_emits() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [(CallTable::Jumpdest, 1), (CallTable::JumpdestStep, 1)];
+    let program = |step_vars: usize| {
+        let four: &[(usize, usize)] = &[(1 << 2, 1)];
+        let step: &[(usize, usize)] = &[(1 << step_vars, 1)];
+        let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+        mix.push((CallTable::Jumpdest.name(), four));
+        mix.push((CallTable::JumpdestStep.name(), step));
+        let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, None, &calls);
+        assert_eq!(owned.call_tables, vec![[18, 1], [19, 1]]);
+        let plan = super::super::levels::verifier_level_plan(
+            elf,
+            &format,
+            owned.view(),
+            super::super::merkle_cap::CapMux::Packed,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        plan.closed_block_program()
+            .map(|p| super::super::whir_chain_tests::program_digest(&p))
+    };
+    let honest = program(14).expect("the level-1 program emits");
+    let (_, _, without, _) = level_1_digest_with_calls(&[]);
+    assert_ne!(without, honest, "the program sees the JUMPDEST tables");
+    let why = program(13).expect_err("a short step table is refused");
+    assert!(why.contains("JUMPDEST_STEP"), "{why}");
 }
 
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE

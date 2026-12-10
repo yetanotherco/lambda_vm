@@ -135,12 +135,14 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut routed = RoutedBlocks::new(max);
     let mut lt_walk = blocks::BlockVec::new(max.lt);
     let mut word_rows = [0; word_walk::WORD_ROW_LISTS];
-    let mut arithmetic = [0; 3];
+    let mut arithmetic = [0; 4];
     let mut fields = [0; Field::ALL.len()];
     // The bn254 multiplications and their steps.
     let mut bn254 = [0usize; 2];
     let (mut register_rows, mut cpu32_rows, mut shift_rows) = (0, 0, 0);
     let (mut keccak, mut ecrec, mut ecdas, mut sha256) = (0, 0, 0, 0);
+    // The JUMPDEST analyses' rows.
+    let mut jumpdest = 0usize;
 
     // Execution and counting are independent once a batch of execution logs
     // exists. Bound the queue so even large guests keep only a few batches.
@@ -204,6 +206,12 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             ecrec += walk.ecrec_ops.len();
             ecdas += walk.ecdas_ops.len();
             sha256 += walk.word_rows.sha256.len();
+            jumpdest += walk
+                .word_rows
+                .jumpdest
+                .iter()
+                .map(super::super::jumpdest::JumpdestOperation::rows)
+                .sum::<usize>();
             for (total, n) in word_rows.iter_mut().zip(walk.word_access_counts) {
                 *total += n;
             }
@@ -214,6 +222,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
                 arith.modular.len(),
                 arith.wide.len(),
                 arith.divide.len(),
+                arith.bswap.len(),
             ]) {
                 *total += n;
             }
@@ -370,6 +379,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         CallTable::Arith256,
         CallTable::Arith256Wide,
         CallTable::Arith256Div,
+        CallTable::Bswap64,
     ]
     .into_iter()
     .zip(arithmetic)
@@ -391,6 +401,18 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         1,
         crate::call_tables::BN254_CALL_ROWS,
     );
+    call_table(
+        CallTable::Jumpdest,
+        jumpdest,
+        1,
+        crate::call_tables::JUMPDEST_ROWS,
+    );
+    call_table(
+        CallTable::JumpdestStep,
+        usize::from(jumpdest > 0),
+        super::super::jumpdest_step::NUM_ROWS,
+        1,
+    );
     call_counts.sort_unstable_by_key(|&(kind, _)| kind);
 
     let proof_options = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -406,7 +428,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             init: register::register_init_from_entry_point(program.entry_point),
             fini: register::halted_fini(committed_bytes),
         },
-        instructions: None,
+        decoded: None,
+        kept_bitwise: false,
     };
     let mut airs = crate::block_airs(
         program,
@@ -435,7 +458,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         });
     }
     let groups =
-        crate::block_whir::estimate_groups(&format, &proof_options, &mut tables, streamed)?;
+        crate::block_whir::estimate_groups(&format, &proof_options, &mut tables, streamed, &pages)?;
     Ok(EstimateLayout {
         cycles,
         tables,

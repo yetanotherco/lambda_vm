@@ -1141,7 +1141,7 @@ fn the_early_statement_is_the_final_one() {
         // argues local lookups proves a proof of its own kind.
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1153,7 +1153,7 @@ fn the_early_statement_is_the_final_one() {
             .map(|_| ())
         } else {
             crate::block_whir::prove_block_whir_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1359,7 +1359,9 @@ fn driven_under_levels_split(setting: math_cuda::device::TwoCardSplit) -> u64 {
     );
     let _restore = Restore;
     // With the test query counts, a production stack can fit the whole
-    // level in one group. Use a smaller cap for the smoke test's two drivers.
+    // level in one group, and one group is never split (`plan_cards`: fewer
+    // than two groups free of a pin). Use a smaller cap for the smoke test's
+    // two drivers: 2^22, at which each level here is five or six groups.
     #[cfg(feature = "test-security")]
     let _stack = super::wlfm::test_format::use_small_card_stack();
     let guest = if cfg!(feature = "test-security") {
@@ -4288,19 +4290,25 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     let links = [
         (
             "verify_blake3_block_compression",
-            "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
+            "verify_blake3_block_compression_using(elf, statement, file, compression, KeyMode::Host)",
         ),
         (
-            "verify_blake3_block_compression",
+            "verify_blake3_block_compression_using",
+            "verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?",
+        ),
+        (
+            "verify_blake3_block_compression_using",
             "verify_levels_with_points(",
         ),
-        ("verifier_level_plan", "verifier_level_plan_with("),
+        ("verifier_level_plan_using", "verifier_level_plan_with("),
         ("verifier_level_plan_with", "level_plan_with("),
-        ("verifier_level_plan_with", "None, Some(cap_mux), false"),
         // A verifier's plan measures no chip rows, whatever the prover's
         // lean-plan knob says: nothing on its path reads them.
-        ("verifier_level_plan_with", "Some(cap_mux), false, )"),
-        ("level_plan_with", "derive_blake3_with_share("),
+        (
+            "verifier_level_plan_with",
+            "PreparedRootsFrom::Verifier(key), Some(cap_mux), false, )",
+        ),
+        ("level_plan_with", "derive_blake3_with_share_from("),
         ("level_plan_with", "measure, cap_mux, )"),
         ("child_of_build", "cap_mux: plan.cap_mux()"),
     ];
@@ -4331,9 +4339,10 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     );
     for function in [
         "verify_blake3_block_compression",
+        "verify_blake3_block_compression_using",
         "verify_levels_with_points",
         "level1_with_points",
-        "verifier_level_plan",
+        "verifier_level_plan_using",
         "verifier_level_plan_with",
         "level_plan_with",
         "build_level_bound",

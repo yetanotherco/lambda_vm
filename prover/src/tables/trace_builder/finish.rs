@@ -7,11 +7,11 @@ use super::super::{arith256, arith256_div, arith256_wide};
 use super::arith_calls::ArithmeticRows;
 use super::*;
 use crate::call_tables::{
-    ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_ROWS, CallTable, FIELD_CALL_MAX_ROWS,
+    ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_ROWS, CallTable, FIELD_CALL_MAX_ROWS, JUMPDEST_ROWS,
 };
 use crate::tables::fp381::{self, Fp381Operation};
 use crate::tables::trace_hash::with_seed;
-use crate::tables::{bn254, bn254_steps};
+use crate::tables::{bn254, bn254_steps, jumpdest, jumpdest_step};
 use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
@@ -43,6 +43,11 @@ pub(crate) struct RestHeader {
     /// without them), in their AIR order ([`StreamSkip::pages_first`]): the
     /// order the layout admits.
     pub(crate) pages_first: bool,
+    /// Dense tables' offsets among the page tables, and DECODE's padded height.
+    #[cfg(feature = "parallel")]
+    pub(crate) dense_page_tables: Vec<usize>,
+    #[cfg(feature = "parallel")]
+    pub(crate) decode_rows: usize,
     /// The word memory format's tables, family by family (none under any other
     /// format), counted apart from [`crate::TableCounts`], which a proof
     /// archives as it always has.
@@ -218,6 +223,8 @@ struct P4Lists<'s> {
     field_calls: [&'s [Fp381Operation]; Field::ALL.len()],
     /// The bn254 multiplications ([`super::WordRows::bn254`]).
     bn254: &'s [bn254::Bn254Operation],
+    /// The JUMPDEST analyses ([`super::WordRows::jumpdest`]).
+    jumpdest: &'s [jumpdest::JumpdestOperation],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
     /// The byte checks SHIFT's and KECCAK_RND's padding rows send
@@ -305,6 +312,7 @@ fn count_bitwise(
         arithmetic,
         field_calls,
         bn254,
+        jumpdest,
         max_rows,
         num_padding_rows,
         padding_byte_checks,
@@ -526,6 +534,15 @@ fn count_bitwise(
             }
         }));
     }
+    // The byte swaps' lookups: four byte pairs a call.
+    starts.push((super::super::bswap64::NAME, collectors.len()));
+    for slice in arithmetic.bswap.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&super::super::bswap64::bitwise_ops(op));
+            }
+        }));
+    }
     // The field calls' tables' lookups (up to ~380 a call): a collector a
     // block of calls, kind by kind.
     starts.push(("FIELD_CALLS", collectors.len()));
@@ -556,6 +573,12 @@ fn count_bitwise(
                 }
             }
         }));
+    }
+    // The JUMPDEST rows' lookups (five `IS_HALF` a row: the bytes left and
+    // the four address limbs), a collector a block of calls.
+    starts.push((jumpdest::NAME, collectors.len()));
+    for slice in jumpdest.chunks(1024) {
+        collectors.push(Box::new(move |h| h.add_ops(&jumpdest::bitwise_ops(slice))));
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks
@@ -828,6 +851,7 @@ struct P4Shared {
     arithmetic: std::sync::Arc<ArithmeticRows>,
     field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
     bn254: std::sync::Arc<Vec<bn254::Bn254Operation>>,
+    jumpdest: std::sync::Arc<Vec<jumpdest::JumpdestOperation>>,
 }
 
 impl P4Shared {
@@ -856,6 +880,7 @@ impl P4Shared {
             arithmetic: &self.arithmetic,
             field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
             bn254: &self.bn254,
+            jumpdest: &self.jumpdest,
             max_rows,
             num_padding_rows,
             padding_byte_checks,
@@ -1011,6 +1036,7 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
+        let rnd_len = keccak_ops.len();
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
             &mut ecdas_ops,
@@ -1168,14 +1194,10 @@ impl<'a> FinishPlan<'a> {
                 arithmetic: &word_rows.arithmetic,
                 field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                 bn254: &word_rows.bn254,
+                jumpdest: &word_rows.jumpdest,
                 max_rows,
                 num_padding_rows,
-                padding_byte_checks: padding_byte_checks(
-                    shift_ops.len(),
-                    keccak_ops.len(),
-                    max_rows,
-                    skip,
-                ),
+                padding_byte_checks: padding_byte_checks(shift_ops.len(), rnd_len, max_rows, skip),
                 mode: P4Mode::of(skip),
             };
             let page = page.as_deref().map(|p| p as _);
@@ -1234,12 +1256,18 @@ impl<'a> FinishPlan<'a> {
         ));
         // The page tables the plan builds: refused here if the rule refuses
         // the pages.
-        super::super::page_w::page_tables(&page_configs, skip.page_run_log2)
+        let page_tables = super::super::page_w::page_tables(&page_configs, skip.page_run_log2)
             .map_err(Error::Prover)?;
+        #[cfg(feature = "parallel")]
+        let dense_page_tables = crate::genesis::dense_page_tables(&page_configs, &page_tables);
+        #[cfg(not(feature = "parallel"))]
+        drop(page_tables);
+        #[cfg(feature = "parallel")]
+        let decode_rows = decode_trace.num_rows();
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
-        let keccak_rnd = match (keccak_ops.len(), skip.keccak_rnd_rows) {
+        let keccak_rnd = match (rnd_len, skip.keccak_rnd_rows) {
             (n, 0) => usize::from(n > 0),
             (0, _) => 0,
             (n, rows) => {
@@ -1339,6 +1367,10 @@ impl<'a> FinishPlan<'a> {
                 CallTable::Arith256Div,
                 rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
             ),
+            (
+                CallTable::Bswap64,
+                rows.bswap.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
         ]);
         // Then the field calls', each kind cut at its rows.
         tables.extend(Field::ALL.map(|field| {
@@ -1365,6 +1397,16 @@ impl<'a> FinishPlan<'a> {
                 word_rows.bn254.len().div_ceil(BN254_CALL_ROWS),
             ),
         ]);
+        // And the JUMPDEST analyses': their rows cut at theirs, one step
+        // table when there is a call.
+        let jumpdest_rows = jumpdest::row_starts(&word_rows.jumpdest)
+            .last()
+            .copied()
+            .unwrap_or(0);
+        tables.extend([
+            (CallTable::Jumpdest, jumpdest_rows.div_ceil(JUMPDEST_ROWS)),
+            (CallTable::JumpdestStep, usize::from(jumpdest_rows > 0)),
+        ]);
         tables.sort_by_key(|&(kind, _)| kind);
         let call_counts = crate::call_tables::stated_pairs(&tables);
         crate::call_tables::call_tables_of(&call_counts)?;
@@ -1387,7 +1429,7 @@ impl<'a> FinishPlan<'a> {
             (
                 "KECCAK_RND",
                 skip.keccak_rnd_rows,
-                keccak_ops.len() * 24,
+                rnd_len * 24,
                 table_counts.keccak_rnd,
             ),
             (
@@ -1460,6 +1502,10 @@ impl<'a> FinishPlan<'a> {
                 bitwise_from_tables: false,
                 keccak_rnd_first: false,
                 pages_first: false,
+                #[cfg(feature = "parallel")]
+                dense_page_tables,
+                #[cfg(feature = "parallel")]
+                decode_rows,
                 word_counts,
                 call_counts,
                 page_run_log2: skip.page_run_log2,
@@ -1585,6 +1631,7 @@ impl<'a> FinishPlan<'a> {
                     arithmetic: &word_rows.arithmetic,
                     field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                     bn254: &word_rows.bn254,
+                    jumpdest: &word_rows.jumpdest,
                     max_rows,
                     num_padding_rows,
                     padding_byte_checks: padding_byte_checks(
@@ -2029,6 +2076,7 @@ impl<'a> FinishPlan<'a> {
             word_counts,
             call_counts,
             page_run_log2: _,
+            ..
         } = header;
         // The call tables: the SHA-256 calls' four kinds, each cut at its
         // rows, then the arithmetic calls' three, then the field calls' two.
@@ -2062,6 +2110,15 @@ impl<'a> FinishPlan<'a> {
                     arith256_div::try_generate_arith256_div_trace_as,
                 )?,
             ),
+            (
+                CallTable::Bswap64,
+                arithmetic_tables(
+                    &rows.bswap,
+                    pack,
+                    form,
+                    super::super::bswap64::try_generate_bswap64_trace_as,
+                )?,
+            ),
         ] {
             if !traces.is_empty() {
                 call_tables.push((kind, traces));
@@ -2077,6 +2134,12 @@ impl<'a> FinishPlan<'a> {
         call_tables.extend(super::bn254_call_tables(
             &word_rows.bn254,
             skip.bn254_steps_cut(),
+            pack,
+            form,
+        )?);
+        // The JUMPDEST analyses', their step table from their lanes.
+        call_tables.extend(super::jumpdest_call_tables(
+            &word_rows.jumpdest,
             pack,
             form,
         )?);
@@ -2342,7 +2405,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 40 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2397,6 +2460,12 @@ const FAMILIES: [(&str, usize); 37 + Field::ALL.len()] = [
     (
         fp381::name(Field::Fp2Bn254),
         fp381::Layout::of(Field::Fp2Bn254).num_columns(),
+    ),
+    (jumpdest::NAME, jumpdest::cols::NUM_COLUMNS),
+    (jumpdest_step::NAME, jumpdest_step::WIDTH),
+    (
+        super::super::bswap64::NAME,
+        super::super::bswap64::cols::NUM_COLUMNS,
     ),
 ];
 
@@ -2777,7 +2846,8 @@ impl<'a> FinishPlan<'a> {
         if keccak_w_split() {
             build_stamps::mark("p5 KECCAK_W split by rows");
         }
-        let byte_checks = padding_byte_checks(shift_ops.len(), keccak_ops.len(), max_rows, &skip);
+        let rnd_len = keccak_ops.len();
+        let byte_checks = padding_byte_checks(shift_ops.len(), rnd_len, max_rows, &skip);
         let p4_mode = P4Mode::of(&skip);
         // BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables as each
         // is built, the other sources counted beside the rest's builds.
@@ -2814,6 +2884,7 @@ impl<'a> FinishPlan<'a> {
             arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
             field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
             bn254: Arc::new(std::mem::take(&mut word_rows.bn254)),
+            jumpdest: Arc::new(std::mem::take(&mut word_rows.jumpdest)),
         };
 
         // BITWISE, DECODE, KECCAK_RC, REGISTER, HALT. Counted beside the rest's
@@ -2915,7 +2986,7 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
-        let num_keccak = shared.keccak_ops.len();
+        let num_keccak = rnd_len;
         units.push(Unit::Build {
             family: family("KECCAK_RC"),
             rows: keccak_rc::NUM_ROWS,
@@ -3204,6 +3275,7 @@ impl<'a> FinishPlan<'a> {
                 arithmetic: _,
                 field_calls: _,
                 bn254: _,
+                jumpdest: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3420,6 +3492,54 @@ impl<'a> FinishPlan<'a> {
                 },
             )?);
         }
+        // Then the JUMPDEST analyses' rows, each job one cut, and their one
+        // step table from every lane's lookup.
+        let ops = &shared.jumpdest;
+        let starts = Arc::new(jumpdest::row_starts(ops));
+        units.extend(chunked_units(
+            family(jumpdest::NAME),
+            starts.last().copied().unwrap_or(0),
+            JUMPDEST_ROWS,
+            0,
+            false,
+            true,
+            |start, end| {
+                let (ops, starts) = (Arc::clone(ops), Arc::clone(&starts));
+                Box::new(move || {
+                    jumpdest::try_generate_as(
+                        &ops,
+                        &starts,
+                        (start, end),
+                        rows_of(end - start),
+                        form,
+                    )
+                    .map(|table| packed_if(pack, table))
+                    .map_err(Error::Prover)
+                })
+            },
+        )?);
+        if !ops.is_empty() {
+            let ops = Arc::clone(ops);
+            units.push(Unit::Build {
+                family: family(jumpdest_step::NAME),
+                rows: jumpdest_step::NUM_ROWS,
+                job: Box::new(move || {
+                    Ok(packed_if(
+                        pack,
+                        jumpdest_step::generate(&jumpdest::step_counts(&ops)),
+                    ))
+                }),
+            });
+        }
+        // Then the byte swaps' (kind 20, after JUMPDEST_STEP: the units are in
+        // kind order, as the AIRs are).
+        units.extend(arithmetic_units(
+            CallTable::Bswap64,
+            &shared.arithmetic,
+            |rows| &rows.bswap,
+            (pack, form),
+            super::super::bswap64::try_generate_bswap64_trace_as,
+        )?);
 
         // The units are the tables the header counted, or the build is refused.
         check_units(
@@ -3992,6 +4112,8 @@ impl<'a> FinishPlan<'a> {
         let last = (slide && self.header.bitwise_last).then_some(0);
         let keccak_rnd_first = slide && self.header.keccak_rnd_first;
         let pages_first = slide && self.header.pages_first;
+        #[cfg(feature = "parallel")]
+        let dense_page_tables = self.header.dense_page_tables.clone();
         let late_first = slide && self.skip.late_first;
         let ecdas_form = self.skip.ecdas_form;
         let (units, regen, side) = match self.units_keeping(keep, bitwise_slot) {
@@ -4008,9 +4130,21 @@ impl<'a> FinishPlan<'a> {
                 if keccak_rnd_first {
                     first.extend(positions_of(units, family("KECCAK_RND")));
                 }
-                if pages_first {
-                    first.extend(positions_of(units, family("PAGE")));
+                #[cfg(feature = "parallel")]
+                if slide {
+                    let pages = positions_of(units, family("PAGE"));
+                    let decode = positions_of(units, family("DECODE"))[0];
+                    prepared_handout(
+                        &mut first,
+                        &pages,
+                        &dense_page_tables,
+                        decode,
+                        pages_first,
+                        last.is_some(),
+                    );
                 }
+                #[cfg(not(feature = "parallel"))]
+                let _ = pages_first;
                 first
             }
             _ => Vec::new(),
@@ -4643,6 +4777,30 @@ pub(crate) fn hand_on_order_first(
     order.extend((0..total).filter(|&p| early.get(p) == Some(&false) && Some(p) != last));
     order.extend(last);
     order
+}
+
+/// Append the prepared run to the hand-off priority, followed by the remaining pages
+/// when pages-first is on. With it off, keep BITWISE in front of DECODE unless it goes last.
+#[cfg(feature = "parallel")]
+pub(crate) fn prepared_handout(
+    first: &mut Vec<usize>,
+    pages: &[usize],
+    dense: &[usize],
+    decode: usize,
+    pages_first: bool,
+    bitwise_last: bool,
+) -> std::ops::Range<usize> {
+    if !pages_first && !bitwise_last {
+        first.push(0); // BITWISE precedes DECODE in AIR order.
+    }
+    let start = first.len();
+    first.extend(dense.iter().map(|&i| pages[i]));
+    first.push(decode);
+    let prepared = start..first.len();
+    if pages_first {
+        first.extend(pages.iter().copied());
+    }
+    prepared
 }
 
 /// The positions of `units` of `family` ([`FAMILIES`]), ascending.

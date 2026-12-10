@@ -515,9 +515,13 @@ fn wlfm_config_first(
         }
         WlfmRate::Two | WlfmRate::Four | WlfmRate::Eight => {}
     }
+    // The card test's cap: under the test posture's round-form counts each
+    // level of its block stacks under 2^26 cells (one group at that cap, so
+    // nothing for a second driver); at 2^22 level 1 is 5 groups and level 2
+    // is 6.
     #[cfg(all(test, feature = "cuda", feature = "test-security"))]
     if test_format::small_card_stack() {
-        zf.whir_stack = multilinear::whir_chain::StackVars::new(26)
+        zf.whir_stack = multilinear::whir_chain::StackVars::new(22)
             .expect("the card test's stack cap is in range");
     }
     if let Some(bits) = grind {

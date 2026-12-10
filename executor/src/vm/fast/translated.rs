@@ -5,6 +5,7 @@
 use super::super::history::{WordAccess, WordCell};
 use super::*;
 use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 
 // The host assembler encodes fixed sequences at build time. The startup
 // emitter supplies guest-specific operands, branches and exit fixups.
@@ -85,6 +86,25 @@ struct Image {
 
 // SAFETY: the RX mapping and its resolved entry table are immutable.
 unsafe impl Send for Image {}
+// SAFETY: as above: nothing in an Image is written after it is built, and
+// its native code keeps its state in registers and the caller's frame.
+unsafe impl Sync for Image {}
+
+/// An image kept for the process, with the program and form it was built
+/// from: a hit compares the ops themselves, never a digest of them.
+struct Cached {
+    base: u64,
+    lean: bool,
+    records: bool,
+    ops: Box<[Op]>,
+    image: Arc<Image>,
+}
+
+/// The images built so far in this process: a resident prover translates
+/// its guest once, not once a block.
+static IMAGES: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+/// The images [`IMAGES`] keeps; the least recently used goes first.
+const CACHED_IMAGES: usize = 8;
 
 impl Drop for Image {
     fn drop(&mut self) {
@@ -95,13 +115,28 @@ impl Drop for Image {
 
 const NO_ENTRY: usize = usize::MAX;
 const MAX_BLOCK: usize = 64;
+// The decoded ops an image translates (the block guest's text is about
+// 1.2 M instructions) and the maximum emitted code, including the dispatcher,
+// fault stubs and trampoline. Code offsets always fit in a rel32 displacement.
+const MAX_IMAGE_OPS: usize = 1 << 22;
+const MAX_CODE: usize = 1 << 30;
+const NO_STAMP: i32 = i32::MIN;
 const STACK_BYTES: u64 = 0u64.wrapping_sub(FlatLayout::GUEST.high_base);
 const FLAT_BYTES: u64 = STACK_BYTES + FlatLayout::GUEST.low_end;
 const _: () = assert!(STACK_BYTES == 1 << 28);
 
 struct Assembler {
     lean: bool,
+    // Under the lean ABI: write each access's record (the lean stream), or
+    // only stamp the shadow (the checkpoint pass).
+    records: bool,
+    // The checkpoint pass's register stamps, deferred: each register's last
+    // stamp (offset from r11) since the last flush, written at the next
+    // point the block may leave (a guard, a jump, its end).
+    pending: [i32; 32],
     bytes: Vec<u8>,
+    code_limit: usize,
+    exhausted: bool,
     // rel32 locations for guest block transfers and the indirect dispatcher.
     jumps: Vec<(usize, usize)>,
     indirect: Vec<usize>,
@@ -111,7 +146,22 @@ struct Assembler {
 
 impl Assembler {
     fn put(&mut self, bytes: &[u8]) {
+        if self.exhausted || bytes.len() > self.code_limit - self.bytes.len() {
+            self.exhausted = true;
+            return;
+        }
         self.bytes.extend_from_slice(bytes);
+    }
+
+    fn add_fault(&mut self, at: usize, pc: u32, refund: u8) {
+        // Reserve the stub's add and exit while the body is emitted.
+        const FAULT_STUB_BYTES: usize = 4 + 6;
+        if self.exhausted || FAULT_STUB_BYTES > self.code_limit - self.bytes.len() {
+            self.exhausted = true;
+            return;
+        }
+        self.code_limit -= FAULT_STUB_BYTES;
+        self.faults.push((at, pc, refund));
     }
 
     fn u32(&mut self, value: u32) {
@@ -126,7 +176,10 @@ impl Assembler {
     }
 
     fn patch(&mut self, at: usize, to: usize) {
-        // The decoded-op cap below bounds all code offsets below i32::MAX.
+        // The partial instruction's displacement may not have been emitted.
+        if self.exhausted {
+            return;
+        }
         let delta = i32::try_from(to as i64 - (at + 4) as i64).expect("bounded code");
         self.bytes[at..at + 4].copy_from_slice(&delta.to_le_bytes());
     }
@@ -221,6 +274,16 @@ impl Assembler {
         if !self.lean {
             return;
         }
+        if !self.records {
+            // Later slots override earlier ones, as the interpreter writes
+            // rs1 at T, rs2 at T + 1, rd at T + 2.
+            for (slot, reg) in [op.rs1, op.rs2, op.rd].into_iter().enumerate() {
+                if reg != 0 {
+                    self.pending[usize::from(reg & 31)] = slot as i32 - 4 * i32::from(refund);
+                }
+            }
+            return;
+        }
         for (slot, reg) in [op.rs1, op.rs2, op.rd].into_iter().enumerate() {
             if reg == 0 {
                 continue;
@@ -237,12 +300,31 @@ impl Assembler {
         }
     }
 
+    // The deferred register stamps written (the checkpoint pass).
+    fn flush(&mut self) {
+        for reg in 1..32u8 {
+            let delta = std::mem::replace(&mut self.pending[usize::from(reg)], NO_STAMP);
+            if delta == NO_STAMP {
+                continue;
+            }
+            self.timestamp(10, delta);
+            self.put(&[0x45, 0x89]); // mov [r9 + stamps + reg*4], r10d
+            let offset = 28 + reg * 4;
+            if offset <= 127 {
+                self.put(&[0x51, offset]);
+            } else {
+                self.put(&[0x91]);
+                self.u32(u32::from(offset));
+            }
+        }
+    }
+
     fn record_word(&mut self, pc: u32, refund: u8, width: u8) {
         // A table entry only exists after the ordinary keeper has registered
         // this page. Derive its index from the already range-checked offset.
         template!(self, shadow_page);
         let absent = self.rel32(&[0x0f, 0x84]);
-        self.faults.push((absent, pc, refund));
+        self.add_fault(absent, pc, refund);
         template!(self, shadow_cell);
         if width > 1 {
             // A crossing within a 4 KiB chunk shares the first word's
@@ -252,7 +334,7 @@ impl Assembler {
             let single = self.rel32(&[0x0f, 0x86]);
             template!(self, check_next_word);
             let full = self.rel32(&[0x0f, 0x83]);
-            self.faults.push((full, pc, refund));
+            self.add_fault(full, pc, refund);
             template!(self, capture_next_word);
             self.timestamp(1, -4 * i32::from(refund));
             template!(self, stamp_next_word);
@@ -273,14 +355,35 @@ impl Assembler {
         self.put(&[0x49, 0x83, 0xc4, 24]); // add r12, sizeof(WordAccess)
     }
 
+    // The checkpoint pass's access: the word's shadow cell (and the next
+    // word's, for an access crossing into it) set to the cycle's timestamp,
+    // nothing recorded. Every exit comes before the first effect.
+    fn stamp_word(&mut self, pc: u32, refund: u8, width: u8) {
+        template!(self, shadow_page);
+        let absent = self.rel32(&[0x0f, 0x84]);
+        self.add_fault(absent, pc, refund);
+        template!(self, shadow_cell);
+        if width > 1 {
+            self.put(&[0x89, 0xc1, 0x83, 0xe1, 7, 0x83, 0xf9, 8 - width]);
+            let single = self.rel32(&[0x0f, 0x86]); // jbe: inside one word
+            self.timestamp(1, -4 * i32::from(refund));
+            self.put(&[0x41, 0x89, 0x4a, 4]); // mov [r10 + 4], ecx
+            self.patch(single, self.bytes.len());
+        }
+        self.timestamp(1, -4 * i32::from(refund));
+        self.put(&[0x41, 0x89, 0x0a]); // mov [r10], ecx
+    }
+
     fn memory(&mut self, op: Op, pc: u32, refund: u8) {
         use Kind::*;
+        // The guards below may leave the block: the stamps so far first.
+        self.flush();
         self.read_rax(op.rs1);
         // Unsigned addition deliberately wraps the guest stack to offset zero.
         self.immediate(0, op.imm + STACK_BYTES as i32, true);
         self.put(&[0x4c, 0x39, 0xc0]); // cmp rax, r8
         let range = self.rel32(&[0x0f, 0x87]); // ja
-        self.faults.push((range, pc, refund));
+        self.add_fault(range, pc, refund);
         let width = match op.kind {
             Lb | Lbu | Sb => 1,
             Lh | Lhu | Sh => 2,
@@ -295,10 +398,12 @@ impl Assembler {
             self.put(&[0x41, 0x81, 0xfa]);
             self.u32(4096 - u32::from(width));
             let crosses_chunk = self.rel32(&[0x0f, 0x87]);
-            self.faults.push((crosses_chunk, pc, refund));
+            self.add_fault(crosses_chunk, pc, refund);
         }
-        if self.lean {
+        if self.lean && self.records {
             self.record_word(pc, refund, width);
+        } else if self.lean {
+            self.stamp_word(pc, refund, width);
         }
         self.stamp_regs(op, refund);
         if matches!(op.kind, Sb | Sh | Sw | Sd) {
@@ -450,11 +555,72 @@ fn target(index: usize, imm: i32, len: usize) -> Option<usize> {
 }
 
 impl Image {
-    fn build(base: u64, ops: &[Op], lean: bool) -> Option<Self> {
+    /// [`Image::build`], kept for the process: a later run of the same ops
+    /// in the same form takes the same image. A refused build is not kept.
+    fn cached(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<Arc<Self>> {
+        Self::cached_in(&IMAGES, base, ops, lean, records)
+    }
+
+    fn cached_in(
+        images: &Mutex<Vec<Cached>>,
+        base: u64,
+        ops: &[Op],
+        lean: bool,
+        records: bool,
+    ) -> Option<Arc<Self>> {
+        let same =
+            |c: &Cached| c.base == base && c.lean == lean && c.records == records && *c.ops == *ops;
+        // A hit moves to the back: the front is the least recently used.
+        let take = |images: &mut Vec<Cached>| {
+            let at = images.iter().position(same)?;
+            let hit = images.remove(at);
+            let image = hit.image.clone();
+            images.push(hit);
+            Some(image)
+        };
+        let lock = || images.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = take(&mut lock()) {
+            return Some(image);
+        }
+        // Built outside the lock: another program or form (the count pass's
+        // beside the coordinator's pass) builds at the same time.
+        let image = Arc::new(Self::build(base, ops, lean, records)?);
+        let mut images = lock();
+        // The same image built meanwhile by another thread: keep one.
+        if let Some(kept) = take(&mut images) {
+            return Some(kept);
+        }
+        if images.len() >= CACHED_IMAGES {
+            images.remove(0);
+        }
+        images.push(Cached {
+            base,
+            lean,
+            records,
+            ops: ops.into(),
+            image: image.clone(),
+        });
+        Some(image)
+    }
+
+    fn build(base: u64, ops: &[Op], lean: bool, records: bool) -> Option<Self> {
+        Self::build_within(base, ops, lean, records, MAX_CODE)
+    }
+
+    /// [`Image::build`] under a budget of `code_limit` emitted bytes (a
+    /// test's tighter one; [`MAX_CODE`] otherwise): an image that needs more
+    /// is refused.
+    fn build_within(
+        base: u64,
+        ops: &[Op],
+        lean: bool,
+        records: bool,
+        code_limit: usize,
+    ) -> Option<Self> {
         let n = ops.len();
         if !base.is_multiple_of(4)
             || n == 0
-            || n > (1 << 20)
+            || n > MAX_IMAGE_OPS
             || base.checked_add(n as u64 * 4)? > u32::MAX as u64
         {
             return None;
@@ -487,7 +653,11 @@ impl Image {
         }
         let mut asm = Assembler {
             lean,
+            records,
+            pending: [NO_STAMP; 32],
             bytes: Vec::new(),
+            code_limit,
+            exhausted: false,
             jumps: Vec::new(),
             indirect: Vec::new(),
             faults: Vec::new(),
@@ -495,6 +665,9 @@ impl Image {
         let mut entries = vec![NO_ENTRY; n];
         let mut i = 0;
         while i < n {
+            if asm.exhausted {
+                return None;
+            }
             let start = i;
             i += 1;
             while !leaders[i] && i - start < MAX_BLOCK {
@@ -531,6 +704,9 @@ impl Image {
                 ) {
                     asm.stamp_regs(op, (i - j) as u8);
                 }
+                if branch(op.kind).is_some() || op.kind == Kind::Jal {
+                    asm.flush();
+                }
                 if let Some(cc) = branch(op.kind) {
                     asm.read_rax(op.rs1);
                     asm.put(&[0x48, 0x3b]);
@@ -559,6 +735,7 @@ impl Image {
                             }
                         }
                         Kind::Jalr => {
+                            asm.flush();
                             asm.read_rax(op.rs1);
                             if op.imm != 0 {
                                 asm.immediate(0, op.imm, true);
@@ -569,8 +746,9 @@ impl Image {
                             // guard does: it refuses the jump.
                             asm.put(&[0x48, 0x85, 0xc0]); // test rax, rax
                             let zero = asm.rel32(&[0x0f, 0x84]); // jz
-                            asm.faults.push((zero, pc(j), (i - j) as u8));
+                            asm.add_fault(zero, pc(j), (i - j) as u8);
                             asm.stamp_regs(op, (i - j) as u8);
+                            asm.flush();
                             asm.write_link(op.rd, pc(j + 1));
                             let at = asm.rel32(&[0xe9]);
                             asm.indirect.push(at);
@@ -590,8 +768,13 @@ impl Image {
                     }
                 }
             }
+            // The block falls through into the next one's budget check.
+            asm.flush();
         }
         asm.exit(pc(n));
+        if asm.exhausted {
+            return None;
+        }
         // Indirect jumps validate the byte address before indexing a table
         // whose nonzero entries are all generated block starts.
         let dispatch = asm.bytes.len();
@@ -610,6 +793,7 @@ impl Image {
         for (at, dest) in std::mem::take(&mut asm.jumps) {
             asm.patch(at, entries[dest]);
         }
+        asm.code_limit = code_limit;
         for (at, pc, refund) in std::mem::take(&mut asm.faults) {
             asm.patch(at, asm.bytes.len());
             asm.put(&[0x48, 0x83, 0xc2, refund]); // add rdx,refund
@@ -622,6 +806,9 @@ impl Image {
         let trampoline = asm.bytes.len();
         if lean {
             template!(asm, lean_entry);
+        }
+        if asm.exhausted {
+            return None;
         }
         let len = asm.bytes.len();
         // SAFETY: allocate a private RW mapping, copy exactly len bytes and
@@ -662,7 +849,14 @@ impl Image {
 
 #[derive(Default)]
 pub(super) struct NativeBlocks {
-    image: Option<Image>,
+    image: Option<Arc<Image>>,
+    /// The checkpoint pass's image ([`FastExecutor::advance_stamps`]), built
+    /// at its first call.
+    stamp_image: Option<Arc<Image>>,
+    stamp_tried: bool,
+    /// Translate only the checkpoint pass: the lean stream stays on the
+    /// interpreter ([`FastExecutor::with_translated_stamps`]).
+    pub(super) stamps_only: bool,
     pub(super) marks: Vec<u8>,
     shadow_pages: Vec<usize>,
     known_pages: usize,
@@ -680,6 +874,17 @@ impl FastExecutor {
         Ok(vm)
     }
 
+    /// [`FastExecutor::with_translation`] translating only the checkpoint
+    /// pass ([`FastExecutor::advance_stamps`]): the lean stream's windows
+    /// stay on the interpreter.
+    pub fn with_translated_stamps(elf: &Elf, input: Vec<u8>) -> Result<Self, ExecutorError> {
+        let mut vm = Self::with_translation(elf, input)?;
+        if let Some(n) = &mut vm.native {
+            n.stamps_only = true;
+        }
+        Ok(vm)
+    }
+
     /// Start a state-only translated run on the same architectural state
     /// and interpreter fallback as a recording run.
     pub fn new_translated_plain(elf: &Elf, input: Vec<u8>) -> Result<Self, ExecutorError> {
@@ -690,12 +895,20 @@ impl FastExecutor {
         Ok(vm)
     }
 
-    /// Size of the executable image, zero while interpreting.
+    /// Size of the executable images, both forms together, zero while
+    /// interpreting ([`FastExecutor::translated_images`]).
     pub fn translated_code_bytes(&self) -> usize {
+        let (run, pass) = self.translated_images();
+        run + pass
+    }
+
+    /// Sizes of the state or lean stream's image and of the checkpoint
+    /// pass's image (built at its first window), zero where there is none.
+    pub fn translated_images(&self) -> (usize, usize) {
+        let len = |image: &Option<Arc<Image>>| image.as_ref().map_or(0, |i| i.len);
         self.native
             .as_ref()
-            .and_then(|n| n.image.as_ref())
-            .map_or(0, |i| i.len)
+            .map_or((0, 0), |n| (len(&n.image), len(&n.stamp_image)))
     }
 
     /// Run at most this many instructions, stopping at halt or the block clock limit.
@@ -716,8 +929,115 @@ impl FastExecutor {
 }
 
 impl NativeBlocks {
+    /// [`FastExecutor::advance_stamps`] on the translated image (built at
+    /// the first call; the interpreter where it cannot be built).
+    pub(super) fn run_stamps(
+        &mut self,
+        vm: &mut FastExecutor,
+        limit: usize,
+    ) -> Result<usize, ExecutorError> {
+        let off = || ExecutorError::History("the word history is off".into());
+        if !self.stamp_tried {
+            self.stamp_tried = true;
+            self.stamp_image = Image::cached(vm.ops_base, &vm.ops, true, false);
+            if self.stamp_image.is_some() {
+                self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
+                if self.shadow_pages.is_empty() {
+                    self.shadow_pages = vec![0; (FLAT_BYTES >> 16) as usize];
+                    self.known_pages = 0;
+                }
+            }
+        }
+        let first = vm.cycles;
+        let Some(image) = &self.stamp_image else {
+            vm.interpret_word_stamps(limit)?;
+            return Ok((vm.cycles - first) as usize);
+        };
+        // Pages the interpreter stamped since the last native run.
+        vm.word_history
+            .as_mut()
+            .ok_or_else(off)?
+            .shadow
+            .export_new_pages(&mut self.known_pages, &mut self.shadow_pages);
+        let mut left = (limit as u64).min((HISTORY_MAX_CYCLES + 1).saturating_sub(first));
+        while left != 0 && vm.pc != 0 {
+            let index = vm.pc.wrapping_sub(vm.ops_base).rotate_right(2);
+            if let Some(&address) = image.entries.get(index as usize)
+                && address != 0
+            {
+                // SAFETY: the trampoline of this sealed image.
+                let run: Entry = unsafe { std::mem::transmute(image.trampoline) };
+                let budget = left.min(1 << 20);
+                let h = vm.word_history.as_mut().ok_or_else(off)?;
+                let mut frame = LeanFrame {
+                    dirty: self.marks.as_mut_ptr(),
+                    cursor: std::ptr::null_mut(),
+                    entries: image.entries.as_ptr(),
+                    end_ts: cycle_timestamp(vm.cycles + budget) as u32,
+                    stamps: h.cells.regs.map(|(_, t)| t as u32),
+                    pages: self.shadow_pages.as_ptr(),
+                    next: std::ptr::null_mut(),
+                    next_end: std::ptr::null_mut(),
+                    next_index: 0,
+                };
+                // SAFETY: as the lean run's call: a sealed entry of this
+                // image, every emitted access inside the checked flat range
+                // and one dirty chunk, shadow cells only through registered
+                // pages; the stamp image writes no record.
+                let exit = unsafe {
+                    run(
+                        vm.regs.as_mut_ptr(),
+                        vm.memory.translated_base(),
+                        budget,
+                        address as *const usize,
+                        FLAT_BYTES - 8,
+                        (&raw mut frame).cast(),
+                    )
+                };
+                if exit.left < budget {
+                    for ((cell, &stamp), &value) in
+                        h.cells.regs.iter_mut().zip(&frame.stamps).zip(&vm.regs)
+                    {
+                        if cell.1 != u64::from(stamp) {
+                            *cell = (value, u64::from(stamp));
+                        }
+                    }
+                    h.cells.pc = (
+                        exit.pc,
+                        cycle_timestamp(vm.cycles + budget - exit.left - 1) + 1,
+                    );
+                }
+                vm.pc = exit.pc;
+                let ran = budget - exit.left;
+                vm.cycles += ran;
+                left -= ran;
+                if vm.pc == 0 || left == 0 {
+                    break;
+                }
+                if exit.left == 0 {
+                    continue;
+                }
+            }
+            vm.interpret_word_stamps(1)?;
+            vm.word_history
+                .as_mut()
+                .ok_or_else(off)?
+                .shadow
+                .export_new_pages(&mut self.known_pages, &mut self.shadow_pages);
+            left -= 1;
+        }
+        let done = (vm.cycles - first) as usize;
+        if done < limit && vm.pc != 0 {
+            return Err(ExecutorError::History(format!(
+                "cycle {} is past the {HISTORY_MAX_CYCLES} a history's timestamps hold",
+                vm.cycles
+            )));
+        }
+        Ok(done)
+    }
+
     pub(super) fn compile(&mut self, base: u64, ops: &[Op], lean: bool) {
-        self.image = Image::build(base, ops, lean);
+        self.image = Image::cached(base, ops, lean, true);
         if self.image.is_some() {
             self.marks.resize((FLAT_BYTES >> 12) as usize, 0);
             if lean {
@@ -862,7 +1182,7 @@ impl NativeBlocks {
                     &mut vm.regs,
                     &mut vm.memory,
                     &vm.instructions,
-                    &mut vm.bn254_budget,
+                    &mut vm.budget,
                 )?,
             };
             vm.pc = log.next_pc;
@@ -923,5 +1243,193 @@ mod tests {
         assert_eq!(lean.cycles(), HISTORY_MAX_CYCLES + 1);
         assert_eq!(lean.pc(), plain.pc());
         assert_eq!(lean.registers().to_array(), plain.registers().to_array());
+    }
+
+    /// A program of `n` decoded ops at 0x400: `x10` counted up by `n - 7`
+    /// straight-line `addi`s, run three times through a JALR back to the
+    /// top, then the halt.
+    fn long_program(n: usize) -> Elf {
+        let addi = |rd: u32, rs1: u32, imm: u32| (imm & 0xfff) << 20 | rs1 << 15 | rd << 7 | 0x13;
+        let mut code = vec![addi(12, 0, 3), addi(13, 0, 0x408)];
+        code.resize(n - 5, addi(10, 10, 1));
+        code.extend([
+            addi(11, 11, 1),
+            0x00c5_d463, // bge x11, x12, +8: out after the third round
+            0x0006_8067, // jalr x0, 0(x13): back to the first addi of x10
+            addi(17, 0, 93),
+            0x73, // ecall: halt
+        ]);
+        assert_eq!(code.len(), n);
+        Elf {
+            entry_point: 0x400,
+            data: vec![Segment {
+                base_addr: 0x400,
+                values: code,
+                is_executable: true,
+            }],
+        }
+    }
+
+    /// `limit` cycles of the translated run and of the interpreter: the same
+    /// pc, registers and cycles.
+    fn same_as_the_interpreter(elf: &Elf, translated: &mut FastExecutor, limit: usize) {
+        let mut control = FastExecutor::new(elf, vec![]).unwrap();
+        let ran = translated.advance_state(limit).unwrap();
+        assert_eq!(control.advance_state(limit).unwrap(), ran);
+        assert_eq!(translated.cycles(), control.cycles());
+        assert_eq!(translated.pc(), control.pc());
+        assert_eq!(
+            translated.registers().to_array(),
+            control.registers().to_array()
+        );
+    }
+
+    /// The block guest's text is over 2^20 decoded ops: a program just over
+    /// that is translated (native code, not the interpreter a cycle at a
+    /// time) and runs to its halt as the interpreter does; one just over the
+    /// 2^22 cap is refused an image and still runs, interpreted.
+    #[test]
+    fn a_program_over_a_million_ops_is_translated_and_one_over_the_cap_is_not() {
+        let n = (1 << 20) + 4096;
+        let elf = long_program(n);
+        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        assert!(
+            translated.translated_code_bytes() > 0,
+            "no image for {n} ops"
+        );
+        same_as_the_interpreter(&elf, &mut translated, 5000);
+        let mut whole = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        same_as_the_interpreter(&elf, &mut whole, usize::MAX >> 1);
+        assert_eq!(whole.pc(), 0, "halted");
+        assert_eq!(whole.registers().to_array()[10], 3 * (n as u64 - 7));
+
+        let elf = long_program((1 << 22) + 1);
+        let mut over = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        assert_eq!(over.translated_code_bytes(), 0, "an image over the cap");
+        same_as_the_interpreter(&elf, &mut over, 5000);
+    }
+
+    /// A short loop at 0x1000 adding `step` to `x10` five times, then the
+    /// halt: programs of one base and length whose ops differ by `step`.
+    fn stepping_program(step: u32) -> Elf {
+        Elf {
+            entry_point: 0x1000,
+            data: vec![Segment {
+                base_addr: 0x1000,
+                values: vec![
+                    0x0050_0593,              // addi x11, x0, 5
+                    step << 20 | 0x0005_0513, // addi x10, x10, step
+                    0xfff5_8593,              // addi x11, x11, -1
+                    0xfe05_9ce3,              // bne x11, x0, -8
+                    0x05d0_0893,              // addi x17, x0, 93
+                    0x73,                     // ecall: halt
+                ],
+                is_executable: true,
+            }],
+        }
+    }
+
+    /// The code budget latches once exhausted (c7cf6e2a9): an image that
+    /// needs `need` bytes is refused under every tighter budget, wherever the
+    /// budget runs out (an instruction, a fault stub's reservation, the
+    /// dispatcher, a stub, the trampoline), with no panic and no image, and is
+    /// built at `need` with the same code. Swept over every budget, in the
+    /// plain, lean and checkpoint-pass forms, of a program with loads, stores,
+    /// a branch, an indirect jump and an ECALL.
+    ///
+    /// Mutation: `put` emits past the budget (an image is built under it), or
+    /// `patch` writes once exhausted (a displacement past the emitted code:
+    /// a panic).
+    #[test]
+    fn an_image_over_its_code_budget_is_refused_under_every_tighter_budget() {
+        let addi = |rd: u32, rs1: u32, imm: u32| (imm & 0xfff) << 20 | rs1 << 15 | rd << 7 | 0x13;
+        let elf = Elf {
+            entry_point: 0x400,
+            data: vec![Segment {
+                base_addr: 0x400,
+                values: vec![
+                    addi(10, 10, 1),
+                    0x00a1_3023, // sd x10, 0(x2)
+                    0x0001_3583, // ld x11, 0(x2)
+                    0x0081_2603, // lw x12, 8(x2)
+                    0x00a1_01a3, // sb x10, 3(x2)
+                    0x00c5_d463, // bge x11, x12, +8
+                    0x0006_8067, // jalr x0, 0(x13)
+                    addi(17, 0, 93),
+                    0x73, // ecall: halt
+                ],
+                is_executable: true,
+            }],
+        };
+        let vm = FastExecutor::new(&elf, vec![]).unwrap();
+        let (base, ops) = (vm.ops_base, vm.ops.clone());
+        let code = |image: &Image| {
+            // SAFETY: the image's sealed mapping of `len` readable bytes.
+            unsafe { std::slice::from_raw_parts(image.code.as_ptr(), image.len) }.to_vec()
+        };
+        for (lean, records) in [(false, true), (true, true), (true, false)] {
+            let full = Image::build(base, &ops, lean, records).expect("the image");
+            let need = full.len;
+            for limit in 0..need {
+                assert!(
+                    Image::build_within(base, &ops, lean, records, limit).is_none(),
+                    "built under {limit} of {need} bytes (lean {lean}, records {records})"
+                );
+            }
+            let exact = Image::build_within(base, &ops, lean, records, need).expect("at its size");
+            assert_eq!(code(&exact), code(&full));
+        }
+    }
+
+    /// The image cache tells programs apart by their ops: two programs of
+    /// one base and length take two images, each runs as its interpreter
+    /// run does; the same program in the same form again takes the image
+    /// already built, another form builds its own.
+    #[test]
+    fn the_image_cache_compares_the_ops() {
+        let ops = |elf: &Elf| {
+            let vm = FastExecutor::new(elf, vec![]).unwrap();
+            (vm.ops_base, vm.ops.clone())
+        };
+        let (one, two) = (stepping_program(1), stepping_program(2));
+        let ((base, a), (base_b, b)) = (ops(&one), ops(&two));
+        assert_eq!((base, a.len()), (base_b, b.len()));
+        assert_ne!(a, b);
+        let cache = Mutex::new(Vec::new());
+        let first = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        let other = Image::cached_in(&cache, base, &b, false, true).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other), "another program's image");
+        let again = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "the same program built twice");
+        let lean = Image::cached_in(&cache, base, &a, true, true).unwrap();
+        assert!(!Arc::ptr_eq(&first, &lean), "another form's image");
+        let stamps = Image::cached_in(&cache, base, &a, true, false).unwrap();
+        assert!(!Arc::ptr_eq(&lean, &stamps), "the pass's image");
+        assert_eq!(cache.lock().unwrap().len(), 4);
+        // A hit is the most recently used: the next insert past the cap
+        // drops the least recently used entry, not the hit.
+        let a_hit = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &a_hit));
+        for step in 3..3 + CACHED_IMAGES as u32 - 3 {
+            let (base, ops) = ops(&stepping_program(step));
+            Image::cached_in(&cache, base, &ops, false, true).unwrap();
+        }
+        assert_eq!(cache.lock().unwrap().len(), CACHED_IMAGES);
+        let other_again = Image::cached_in(&cache, base, &b, false, true).unwrap();
+        assert!(
+            !Arc::ptr_eq(&other, &other_again),
+            "the least recently used kept"
+        );
+        let first_again = Image::cached_in(&cache, base, &a, false, true).unwrap();
+        assert!(Arc::ptr_eq(&first, &first_again), "a recent hit evicted");
+
+        // Through the process's cache: each program its own run.
+        for (elf, step) in [(&one, 1), (&two, 2), (&one, 1)] {
+            let mut vm = FastExecutor::new_translated_plain(elf, vec![]).unwrap();
+            assert!(vm.translated_code_bytes() > 0);
+            same_as_the_interpreter(elf, &mut vm, 1000);
+            assert_eq!(vm.pc(), 0, "halted");
+            assert_eq!(vm.registers().to_array()[10], 5 * step);
+        }
     }
 }

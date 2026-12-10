@@ -1,14 +1,14 @@
-//! One TCP connection per worker per attempt.
+//! TCP range attempts over one-shot connections or resident worker sessions.
 //! Deploy the same executable and proof settings to every host on a private
 //! network. Topology tokens authenticate peers and frames. The link carries
-//! private input in plaintext.
+//! proof frames and any streamed inputs in plaintext.
 
 use super::stages::Clock;
 use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, Owned, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
     last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -28,211 +28,34 @@ use std::{
     num::NonZeroUsize,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
 
+#[cfg(unix)]
+use std::{fs::OpenOptions, os::unix::fs::OpenOptionsExt};
+
 type WireResult<T> = io::Result<T>;
 type Receipt = Committed<E>;
 type Parts = GroupParts<F, E>;
-/// A group a worker sent its receipt for: its commitment, its prepared
-/// stack's, the card it opens on and the receipt as sent.
-type SentGroup<'a> = (
-    super::Committed<'a>,
-    Option<GroupPrepared>,
-    usize,
-    CommitReply,
-);
+/// A committed group, the worker's card for its opening, and its sent receipt.
+type SentGroup<'a> = (super::Committed<'a>, usize, CommitReply);
 
-const ELF_LIMIT: usize = 64 << 20;
-const INPUT_LIMIT: usize = 128 << 20;
+pub(crate) const ELF_LIMIT: usize = 64 << 20;
+pub(crate) const INPUT_LIMIT: usize = 128 << 20;
+#[cfg(feature = "parallel")]
+const LEAF_LANE_THREADS: usize = 4;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
+const SESSION_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(250);
+const ACCEPT_POLL: Duration = Duration::from_millis(10);
+const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
+// A session startup and the final acknowledgement can cross a relay.
+const SESSION_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const WATCHDOG_GRACE: Duration = Duration::from_secs(1);
-const STREAM_LEAF: &str = "LAMBDA_VM_CLUSTER_STREAM_LEAF";
-const STREAM_JOIN: &str = "LAMBDA_VM_CLUSTER_STREAM_JOIN";
-const VALIDATE_BESIDE: &str = "LAMBDA_VM_CLUSTER_VALIDATE_BESIDE";
-const LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_ASSIGN";
-const LEAF_AT_BIND: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_BIND";
-pub const EARLY_JOIN_ENV: &str = "LAMBDA_VM_CLUSTER_EARLY_JOIN";
-const COMPACT_COUNTS: &str = "LAMBDA_VM_CLUSTER_COMPACT_COUNTS";
-/// Opt-in (`=1`, coordinator): the ELF and the private input go out on a
-/// thread of their own beside the coordinator's execution, instead of before
-/// it. No other frame is written to a worker until its input is out.
-const INPUT_BESIDE: &str = "LAMBDA_VM_CLUSTER_INPUT_BESIDE";
-/// Opt-in (`=1`, coordinator): the workers already hold the ELF and the input
-/// (a measurement mode: input distribution off the clock). Nothing is sent but
-/// their lengths and digests ([`Start`]); each worker reads the two files
-/// named by [`WORKER_ELF`] and [`WORKER_INPUT`] and refuses any other bytes.
-const INPUT_ON_WORKER: &str = "LAMBDA_VM_CLUSTER_INPUT_ON_WORKER";
-const WORKER_ELF: &str = "LAMBDA_VM_CLUSTER_WORKER_ELF";
-const WORKER_INPUT: &str = "LAMBDA_VM_CLUSTER_WORKER_INPUT";
-/// Opt-in (`=1`): a worker sends its leaf proof in the deduplicated encoding
-/// ([`LeafProofBytes::Dedup`]) instead of archived.
-const LEAF_DEDUP: &str = "LAMBDA_VM_CLUSTER_LEAF_DEDUP";
-/// Opt-in (`=1`, forwarded to workers): the leaves' and the join's chip
-/// prefixes packed in their prebuild ([`cluster_levels`]).
-pub(crate) const PREFIXES_PREBUILT: &str = "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT";
-/// Opt-in (`=1`, forwarded to workers): a leaf chain started at Assign hands
-/// its compiled program and arena marks to the streamed fill as soon as they
-/// exist, and the fill runs on a lane of its own while the prebuild finishes;
-/// otherwise the fill waits for the prebuild. The same program and prebuild,
-/// so the same proof bytes.
-const LEAF_FILL_EARLY: &str = "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY";
-/// Opt-in (`=1`, forwarded to workers; needs the early, streamed join): a
-/// worker sends the join's leg arena over its leaf in pieces as its leaf's
-/// prove opens each group, then its proof before letting the level go. The
-/// coordinator executes the join's leg over each piece as it arrives, proves
-/// the join once every piece is in, and checks each piece against the leaf's
-/// proof before it reads the leaf's points. The same join, the same file.
-const LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_LEAF_PIECES";
-/// Opt-in (`=1`, coordinator; with [`LEAF_PIECES`]): the coordinator's own
-/// leaf reaches the join in pieces as it is proved, as a worker's does; the
-/// join proves only once that leaf's prove has returned and let the card go.
-/// The same join, the same file.
-const OWN_LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES";
-/// Opt-in (`=1`, coordinator; with [`LEAF_PIECES`]): the leaf proofs the
-/// join reads after its execution is filled (each checked against the pieces
-/// it landed, and its claims replayed) are read on a thread of their own
-/// beside the join's prove, instead of after it. Every check still ends
-/// before a leaf's points are read. The same join, the same file.
-const LEAF_CHECKS_BESIDE_JOIN: &str = "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN";
-/// Opt-in (`=1`): deliver the worker proof to the socket and the local
-/// proof to the streamed join before releasing their leaf levels.
-const LEAF_PROOF_FIRST: &str = "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST";
-/// Opt-in (`=1`, with leaf pieces): read the proof after the fill when all
-/// of the leaf's pieces landed on their own.
-const JOIN_PROOFS_AFTER_FILL: &str = "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL";
-/// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
-/// program, prebuild) starts once Assign is out and its prepared roots exist,
-/// as a worker's does at Assign, instead of at Bind. Needs
-/// `LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE=1`.
-const OWN_LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_AT_ASSIGN";
-/// Opt-in (`=1`, coordinator; range levels): the coordinator's commit chain
-/// starts once its own range is built. Its groups are labelled by owner, so
-/// its finish groups need no other range's data: they commit while the
-/// readers still wait for the workers' ranges and counts; the global groups
-/// follow once every range's counts are in. Otherwise the chain starts once
-/// every reader is done.
-const FINISH_COMMITS_AT_BUILD: &str = "LAMBDA_VM_CLUSTER_FINISH_COMMITS_AT_BUILD";
-/// Opt-in (`=1`, coordinator; range levels): the plan is assembled and
-/// Assign sent once every range is described (`RangeReady`), before the
-/// workers' counts arrive; the counts enter the global groups afterwards.
-/// Neither the plan nor the statement reads a count. Otherwise Assign waits
-/// for every range's counts.
-const ASSIGN_AT_RANGE_READY: &str = "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY";
-/// Opt-in (`=1`, coordinator; range levels): the prepared roots and the
-/// receipts' preparation (each table's layout and fixed columns, the local
-/// digests, each group's descriptor) start once Assign is out, from the
-/// plan, while the coordinator's commits run on their thread; the commits
-/// are joined only when the preparation is done. Otherwise the preparation
-/// starts once the commits are done.
-const RECEIPT_PREP_BESIDE: &str = "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE";
-/// Opt-in (`=1`, coordinator; range levels, with [`ASSIGN_AT_RANGE_READY`]):
-/// the workers' counts are added and the global groups handed to the commit
-/// chain on a thread of their own as the last counts arrive, beside the
-/// plan's assembly and Assign, instead of after them.
-const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS";
-/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker sends
-/// its range counts from its build as soon as its finish has laid out its
-/// global tables ([`range::EarlyCounts`]), while its streamed commits still
-/// drain, instead of after its range is built; the coordinator takes the
-/// counts frame before or after the stream's close and the range's
-/// description. At the build's end the worker checks that its counts are
-/// still the ones it sent, and fails the attempt if not. The same counts,
-/// the same file.
-pub(super) const COUNTS_AT_FINISH: &str = "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH";
-/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker reads
-/// Assign, checks it against its range and starts its leaf's chain on a
-/// thread of its own as soon as Assign arrives, beside its final commits and
-/// receipts, instead of after them. The same checks and the same leaf.
-pub(super) const CHAIN_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN";
-/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker's leaf
-/// plan derived from Assign takes the prepared roots from Bind, once its
-/// frame, local lookups' plan and prepared stacks' layout are made, instead of
-/// committing the prepared stacks itself on its host. The worker then no
-/// longer recomputes the roots it compared with Bind's. What still checks
-/// them, and what each check is:
-/// 1. The worker's Bind check that the sealed groups' prepared roots are the
-///    sealed plan's derived roots (`invalid sealed plan`): both lists come from
-///    the same Bind frame, so it is the seal's internal consistency only, not
-///    a check of any root against the ELF
-///    (`a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused`).
-/// 2. The coordinator's own leaf proves its prepared groups' openings against
-///    the roots it sealed (every prepared group is the coordinator's): a wrong
-///    sealed root fails that leaf, and the attempt, before publication, unless
-///    the coordinator's prepared tree is itself wrong.
-/// 3. The file check derives the roots itself on the host
-///    (`cluster_levels::derive_join`, roots `None`): the one check that binds
-///    them, and the one acceptance rests on.
-///
-/// A change for the whole-cluster review.
-pub(super) const ROOTS_FROM_BIND: &str = "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND";
-/// Opt-in (`=1`, the coordinator's; range levels under `windows auto` or
-/// `windows staged`): a block of at most [`super::cut::ALONE_BELOW`] windows
-/// ([`ALONE_BELOW`] overrides the count) is proved by the coordinator alone,
-/// as one range, from the moment its count pass decides; each worker gets a
-/// `StandDown` frame in place of `Start` and ends its attempt. A larger
-/// block, a refused pass, or a fixed cut list splits as without the word. The
-/// one-range file is the one a single process proves.
-pub const ALONE: &str = "LAMBDA_VM_CLUSTER_ALONE";
-/// [`ALONE`]'s threshold in windows, in place of the compiled one, for
-/// experiments.
-pub const ALONE_BELOW: &str = "LAMBDA_VM_CLUSTER_ALONE_BELOW";
-/// Opt-in (`=1`, coordinator; range levels): Assign is encoded and sent on
-/// a thread of its own once the plan is assembled, while the coordinator
-/// goes on to the prepared roots and the receipts' preparation, which need
-/// the plan only; the thread is joined before the coordinator's commits are.
-/// The same Assign bytes.
-const ASSIGN_SENT_BESIDE: &str = "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE";
-/// Opt-in (`=1`, coordinator; range levels): the coordinator commits its
-/// prepared groups (the ELF's DECODE columns and dense data pages) on its own
-/// card, the one its range's commits use (the thread's inherited card), as
-/// the one-card prover does, instead of on the host (the verifier's way). The
-/// same commitments and roots.
-pub(super) const PREPARED_ON_OWN_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD";
-
-/// The coordinator's scheduling words for the steps between its range build
-/// and the seal. Each is a schedule only: the same commitments, plan,
-/// statement and proof bytes in any combination.
-#[derive(Clone, Copy, Default)]
-struct TailWords {
-    finish_commits_at_build: bool,
-    assign_at_range_ready: bool,
-    receipt_prep_beside: bool,
-    global_commits_at_counts: bool,
-    assign_sent_beside: bool,
-}
-
-impl TailWords {
-    /// The words as set, under range levels with the early commits (`on`);
-    /// otherwise every one off.
-    fn read(on: bool) -> Self {
-        #[cfg(test)]
-        if let Some(all) = TAIL_ALL.with(std::cell::Cell::get) {
-            let all = on && all;
-            return Self {
-                finish_commits_at_build: all,
-                assign_at_range_ready: all,
-                receipt_prep_beside: all,
-                global_commits_at_counts: all,
-                assign_sent_beside: all,
-            };
-        }
-        let word = |name| on && setting(name).as_deref() == Some("1");
-        let assign_at_range_ready = word(ASSIGN_AT_RANGE_READY);
-        Self {
-            finish_commits_at_build: word(FINISH_COMMITS_AT_BUILD),
-            assign_at_range_ready,
-            receipt_prep_beside: word(RECEIPT_PREP_BESIDE),
-            global_commits_at_counts: assign_at_range_ready && word(GLOBAL_COMMITS_AT_COUNTS),
-            assign_sent_beside: word(ASSIGN_SENT_BESIDE),
-        }
-    }
-}
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cli prove --topology` runner proves the join, publishes the file and checks it;
@@ -272,8 +95,9 @@ struct Endpoint {
 /// for each later one, from the end of the attempt before: long enough for
 /// the coordinator to prove the join and check its file in between (after a
 /// refusal, also a local proof and its check; raise the limit for large
-/// blocks). Once a later attempt connects, its Start and inputs get the
-/// startup limit again.
+/// blocks). Each connection uses the startup limit through Start, then
+/// the commit duration as a separate budget for input negotiation and transfer.
+/// The coordinator starts the commit phase after every worker verifies its inputs.
 /// Workers allow at most one second per handshake within startup. The final
 /// acknowledgement is best effort, with at most one second to collect it.
 /// The optional `fallback local` line retries failures during cluster
@@ -281,8 +105,9 @@ struct Endpoint {
 /// `windows` gives one exclusive end window per worker (or `auto` /
 /// `staged`). The coordinator owns the open-ended final range and the halting
 /// window. The line is required.
-/// Range builds hold their own witnesses through the commitment.
-/// Use a private network or a tunnel if the input needs confidentiality.
+/// A worker with `--input-dir` looks up the ELF and input by BLAKE3 digest in
+/// that directory. The coordinator streams any files the worker needs.
+/// Use a private network or tunnel to keep the traffic confidential.
 ///
 /// The `cli prove --topology` runner publishes each file before checking it, so a
 /// published file may not have been checked yet. Consumers must compare the
@@ -491,7 +316,7 @@ impl Topology {
     /// `windows auto` the count pass's ([`super::cut`]).
     pub(crate) fn resolved_cuts(
         &self,
-        elf: &[u8],
+        program: BlockProgram<'_>,
         input: &[u8],
         options: &BlockOptions,
     ) -> Result<Vec<usize>, String> {
@@ -500,14 +325,14 @@ impl Topology {
             return Ok(cuts.to_vec());
         }
         let window = validate_options(options).map_err(|e| e.to_string())?;
-        let program = Elf::load(elf).map_err(|e| e.to_string())?;
+        let parsed = program.parse().map_err(|e| e.to_string())?;
         super::cut::rule_cuts(
-            &program,
+            parsed.as_ref(),
             input,
             window,
             self.workers(),
             &self.cut_rule,
-            super::cut::Stack::current(),
+            &super::cut::Stop::UNBOUNDED,
         )
         .map_err(|e| e.to_string())
     }
@@ -544,6 +369,91 @@ impl Topology {
         digest.update(self.endpoints[id].address.to_string());
         digest.update(self.worker_cards(id)?);
         Ok(digest.finalize().into())
+    }
+
+    fn session_context(
+        &self,
+        id: usize,
+        profile: &Digest32,
+        guest: &Digest32,
+    ) -> WireResult<Digest32> {
+        let mut digest = Blake3Std::new();
+        digest.update(b"lambda-vm cluster TCP session");
+        digest.update(self.context(id, profile)?);
+        digest.update(guest);
+        Ok(digest.finalize().into())
+    }
+}
+
+/// The fixed program and idle connections owned by a resident coordinator.
+pub(crate) struct Session {
+    guest: SessionGuest,
+    peers: Mutex<Vec<Connection>>,
+}
+
+impl Session {
+    pub(crate) fn new(elf: Vec<u8>) -> Result<Self, Error> {
+        let guest = SessionGuest::new(elf)?;
+        lock_block_pool();
+        Ok(Self {
+            guest,
+            peers: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn close_peers(&self) {
+        self.peers.lock().unwrap().clear();
+    }
+
+    /// The fixed guest's ELF bytes.
+    pub(crate) fn elf(&self) -> &[u8] {
+        &self.guest.elf
+    }
+}
+
+struct SessionGuest {
+    elf: Vec<u8>,
+    program: Elf,
+    digest: Digest32,
+}
+
+impl SessionGuest {
+    fn new(elf: Vec<u8>) -> Result<Self, Error> {
+        if elf.is_empty() || elf.len() > ELF_LIMIT {
+            return Err(fail("ELF exceeds cluster limits"));
+        }
+        let program = Elf::load(&elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
+        let digest = hash(&elf);
+        Ok(Self {
+            elf,
+            program,
+            digest,
+        })
+    }
+}
+
+/// The guest bytes and any parsed program come from the same source.
+#[derive(Clone, Copy)]
+pub(crate) enum ClusterGuest<'a> {
+    OneShot(&'a [u8]),
+    Session(&'a Session),
+}
+
+impl<'a> ClusterGuest<'a> {
+    pub(crate) fn program(self) -> BlockProgram<'a> {
+        match self {
+            Self::OneShot(elf) => elf.into(),
+            Self::Session(session) => {
+                BlockProgram::loaded(&session.guest.elf, &session.guest.program)
+            }
+        }
+    }
+
+    pub(crate) fn session(self) -> Option<&'a Session> {
+        match self {
+            Self::OneShot(_) => None,
+            Self::Session(session) => Some(session),
+        }
     }
 }
 
@@ -601,26 +511,7 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     "LAMBDA_VM_EXEC_SHADOW",
     "LAMBDA_VM_FINISH_BITWISE_DIRECT",
     "LAMBDA_VM_FINISH_KECCAK_W_SPLIT",
-    LEAF_AT_BIND,
-    EARLY_JOIN_ENV,
-    COMPACT_COUNTS,
-    LEAF_DEDUP,
-    PREFIXES_PREBUILT,
-    LEAF_FILL_EARLY,
-    LEAF_PIECES,
-    // The coordinator's words the staged cut's weights were fitted on
-    // (`cut::Stack`): read by every machine to refuse weights of another
-    // stack; neither changes a worker's own build.
-    executor::vm::engine::AOT_KNOB,
-    PREPARED_ON_OWN_CARD,
-    COUNTS_AT_FINISH,
-    CHAIN_AT_ASSIGN,
-    ROOTS_FROM_BIND,
-    // Optional suffix. Disabled words leave the original Start payload intact.
-    LEAF_PROOF_FIRST,
-    JOIN_PROOFS_AFTER_FILL,
 ];
-const REQUIRED_BUILD_SETTINGS: usize = BUILD_SETTINGS.len() - 2;
 
 thread_local! {
     static SETTINGS: RefCell<Option<Arc<[Option<String>]>>> = const { RefCell::new(None) };
@@ -660,16 +551,7 @@ pub(crate) fn with_settings<T>(
     settings: Option<Arc<[Option<String>]>>,
     run: impl FnOnce() -> T,
 ) -> T {
-    let Some(settings) = settings else {
-        return run();
-    };
-    struct Reset(Option<Arc<[Option<String>]>>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            SETTINGS.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let _reset = Reset(SETTINGS.with(|slot| slot.replace(Some(settings))));
+    let _guard = SettingsGuard::install(settings);
     run()
 }
 
@@ -685,54 +567,12 @@ pub(crate) fn count_local_fallback() -> u64 {
     LOCAL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Test only: the coordinator seals a prepared root one bit off its stack's.
-#[cfg(test)]
-pub(crate) static WRONG_PREPARED_ROOT: AtomicBool = AtomicBool::new(false);
-
 /// Test only: the coordinator seals a plan whose derived prepared roots
 /// disagree with its groups' (one bit of the first), every digest and
 /// challenge taken over that plan: what a worker's own consistency check of
 /// a sealed plan refuses.
 #[cfg(test)]
 pub(crate) static WRONG_DERIVED_ROOT: AtomicBool = AtomicBool::new(false);
-
-static ALONE_RUNS: AtomicU64 = AtomicU64::new(0);
-
-/// How many blocks this process has proved alone under [`ALONE`].
-pub fn alone_runs() -> u64 {
-    ALONE_RUNS.load(Ordering::Relaxed)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Test only: [`ALONE`] on at this threshold for the proves on this
-    /// thread, in place of the words.
-    pub(crate) static ALONE_TEST: std::cell::Cell<Option<usize>> =
-        const { std::cell::Cell::new(None) };
-    /// Test only: each decision of [`ALONE`] on this thread.
-    pub(crate) static ALONE_DECIDED: RefCell<Vec<super::cut::Decided>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-/// [`ALONE`]'s rule for a prove with the cut list `cuts` (empty under
-/// `windows auto` / `staged`), or `None`.
-fn alone_rule(cuts: &[usize]) -> Result<Option<super::cut::AloneRule>, String> {
-    #[cfg(test)]
-    if let Some(below) = ALONE_TEST.with(std::cell::Cell::get) {
-        return Ok(cuts.is_empty().then(|| super::cut::AloneRule::new(below)));
-    }
-    if !cuts.is_empty() || setting(ALONE).as_deref() != Some("1") {
-        return Ok(None);
-    }
-    let below = match setting(ALONE_BELOW) {
-        None => super::cut::ALONE_BELOW,
-        Some(value) => value
-            .trim()
-            .parse()
-            .map_err(|_| format!("{ALONE_BELOW}={value:?}: expected a window count"))?,
-    };
-    Ok(Some(super::cut::AloneRule::new(below)))
-}
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Start {
@@ -744,9 +584,31 @@ struct Start {
     input_len: usize,
     elf_hash: Digest32,
     input_hash: Digest32,
-    /// Whether the ELF and the input follow as [`Kind::Input`] frames; if
-    /// not, the worker reads them from its own files ([`INPUT_ON_WORKER`]).
-    input_shipped: bool,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JobStart {
+    cuts: Vec<usize>,
+    trace_seed: [u8; 16],
+    options: BlockOptions,
+    settings: Vec<Option<String>>,
+    input_len: usize,
+    input_hash: Digest32,
+}
+
+impl JobStart {
+    fn into_start(self, guest: &SessionGuest) -> Start {
+        Start {
+            cuts: self.cuts,
+            trace_seed: self.trace_seed,
+            options: self.options,
+            settings: self.settings,
+            elf_len: guest.elf.len(),
+            input_len: self.input_len,
+            elf_hash: guest.digest,
+            input_hash: self.input_hash,
+        }
+    }
 }
 
 // These are local ceilings for the streamed production posture. In
@@ -819,87 +681,9 @@ struct CommitReply {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct RangeAssignment {
     plan: Plan,
-    leaf_statement: Option<OwnedBlockStatement>,
+    leaf_statement: OwnedBlockStatement,
 }
 
-struct AssignedLeaf {
-    statement: OwnedBlockStatement,
-    plan: WhirBlockPlan,
-    leaf: usize,
-    prebuild: MarkedLeaf,
-}
-
-/// What a leaf chain started at Assign ends with: the whole prebuilt leaf, or
-/// (with [`LEAF_FILL_EARLY`]) only the prebuild, its program already handed
-/// to the fill as an [`EarlyLeaf`].
-enum LeafChain {
-    Marked(Box<AssignedLeaf>),
-    Compiled(Box<cluster_levels::LeafPrebuilt>),
-}
-
-/// A leaf chain's compiled program, handed to the fill before the prebuild.
-struct EarlyLeaf {
-    statement: OwnedBlockStatement,
-    plan: WhirBlockPlan,
-    leaf: usize,
-    compiled: CompiledLeaf,
-}
-
-/// A leaf chain started at Assign: its thread, and the program it hands over
-/// early when [`LEAF_FILL_EARLY`] is on.
-struct Assigned<'scope> {
-    chain: std::thread::ScopedJoinHandle<'scope, Result<LeafChain, Error>>,
-    early: Option<mpsc::Receiver<EarlyLeaf>>,
-}
-
-/// The fill's source in [`range_leaf_inputs`].
-enum Fill<'scope> {
-    Derive,
-    Marked(Box<MarkedLeaf>),
-    Compiled(
-        CompiledLeaf,
-        std::thread::ScopedJoinHandle<'scope, Result<LeafChain, Error>>,
-    ),
-}
-
-/// A leaf chain from Assign: the leaf's plan, then its program and prebuild.
-/// With `early`, the compiled program goes out on it before the prebuild.
-fn assigned_leaf_chain(
-    statement: OwnedBlockStatement,
-    early: Option<mpsc::Sender<EarlyLeaf>>,
-    clock: Clock,
-    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error>,
-) -> Result<LeafChain, Error> {
-    clock.mark("leaf-assign-start");
-    let (plan, leaf) = plan_leaf()?;
-    let validate = setting(VALIDATE_BESIDE).as_deref() != Some("0");
-    let Some(early) = early else {
-        let prebuild =
-            cluster_levels::prebuild_range_leaf(&plan, leaf, validate, clock).map_err(fail)?;
-        return Ok(LeafChain::Marked(Box::new(AssignedLeaf {
-            statement,
-            plan,
-            leaf,
-            prebuild,
-        })));
-    };
-    let compiled =
-        cluster_levels::compile_range_leaf(&plan, leaf, validate, clock).map_err(fail)?;
-    early
-        .send(EarlyLeaf {
-            statement,
-            plan,
-            leaf,
-            compiled: compiled.clone(),
-        })
-        .map_err(|_| fail("the leaf fill stopped before its program arrived"))?;
-    compiled
-        .prebuild(validate, clock)
-        .map(|pre| LeafChain::Compiled(Box::new(pre)))
-        .map_err(fail)
-}
-
-/// Spawns a leaf chain from Assign on the host lane, panics caught.
 /// `leaf-plan-done`, with the plan's derivation split by part when it was
 /// derived on this thread (`whir_block::take_plan_split`): its frame, its
 /// local lookups' plan, its prepared tables (their stacks committed here
@@ -917,80 +701,12 @@ fn mark_plan_done(clock: Clock) {
     }
 }
 
-fn spawn_leaf_chain<'scope>(
-    scope: &'scope std::thread::Scope<'scope, '_>,
-    settings: Option<Arc<[Option<String>]>>,
-    statement: OwnedBlockStatement,
-    clock: Clock,
-    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send + 'scope,
-) -> Assigned<'scope> {
-    let fill_early = with_settings(settings.clone(), || {
-        setting(LEAF_FILL_EARLY).as_deref() == Some("1")
-    });
-    let (early_tx, early) = if fill_early {
-        let (tx, rx) = mpsc::channel();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
-    let chain = scope.spawn(move || {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            build_beside_openings(settings, || {
-                assigned_leaf_chain(statement, early_tx, clock, plan_leaf)
-            })
-        }))
-        .unwrap_or_else(|_| Err(fail("leaf prebuild panicked")))
-    });
-    Assigned { chain, early }
-}
-
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Bind {
-    leaf_statement: Option<OwnedBlockStatement>,
+    leaf_statement: OwnedBlockStatement,
     plan: SealedPlan<E>,
     digest: Digest32,
     challenges: replica::Challenges<E>,
-}
-
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct GroupReply {
-    group: usize,
-    descriptor: Digest32,
-    plan: Digest32,
-    parts: Parts,
-}
-
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct LeafReply {
-    plan: Digest32,
-    artifacts: LeafArtifacts,
-    proof: LeafProofBytes,
-}
-
-/// A leaf proof on the wire: archived as is, or in the last-level file's
-/// deduplicated encoding ([`LEAF_DEDUP`]: repeated Merkle siblings sent
-/// once), decoded and refused on receipt like any other frame.
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-enum LeafProofBytes {
-    Archived(WlfmProof),
-    Dedup(Vec<u8>),
-}
-
-impl LeafProofBytes {
-    fn of(proof: WlfmProof) -> Self {
-        if setting(LEAF_DEDUP).as_deref() == Some("1") {
-            Self::Dedup(crate::lfm::wire::encode_dedup(&proof))
-        } else {
-            Self::Archived(proof)
-        }
-    }
-
-    fn into_proof(self) -> WireResult<WlfmProof> {
-        match self {
-            Self::Archived(proof) => Ok(proof),
-            Self::Dedup(bytes) => crate::lfm::wire::decode_dedup(&bytes).map_err(wire::invalid),
-        }
-    }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -1002,7 +718,7 @@ struct LeafArtifactsReply {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafProofReply {
     plan: Digest32,
-    proof: LeafProofBytes,
+    proof: WlfmProof,
 }
 
 /// A piece of the join's leg arena over a worker's leaf ([`LEAF_PIECES`]):
@@ -1051,6 +767,56 @@ fn fail(error: impl std::fmt::Display) -> Error {
     Error::Prover(format!("cluster TCP: {error}"))
 }
 
+fn peer_io(error: io::Error) -> Error {
+    use io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionRefused, ConnectionReset, NotConnected,
+        UnexpectedEof,
+    };
+    let socket_error = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<IoContext>())
+        .map_or(&error, |context| &context.error);
+    if socket_error.raw_os_error() == Some(libc::ETIMEDOUT)
+        || matches!(
+            socket_error.kind(),
+            BrokenPipe
+                | ConnectionAborted
+                | ConnectionRefused
+                | ConnectionReset
+                | NotConnected
+                | UnexpectedEof
+        )
+    {
+        Error::ClusterTransport(format!("cluster TCP: {error}"))
+    } else {
+        fail(error)
+    }
+}
+
+#[derive(Debug)]
+struct IoContext {
+    context: String,
+    error: io::Error,
+}
+
+impl std::fmt::Display for IoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.error)
+    }
+}
+
+impl std::error::Error for IoContext {}
+
+fn io_context(error: io::Error, context: impl std::fmt::Display) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        IoContext {
+            context: context.to_string(),
+            error,
+        },
+    )
+}
+
 fn hash(bytes: &[u8]) -> Digest32 {
     Blake3Std::digest(bytes).into()
 }
@@ -1061,80 +827,24 @@ fn descriptor(plan: &Plan, index: usize) -> WireResult<Digest32> {
     Ok(hash(&bytes))
 }
 
-fn read_input(
-    reader: &mut Reader<'_>,
-    deadline: Instant,
-    attempt: Attempt,
-    len: usize,
-) -> WireResult<Vec<u8>> {
-    let mut input = Vec::with_capacity(len);
-    while input.len() < len {
-        let (_, _, bytes) = reader.receive(deadline, Some(attempt), &[Kind::Input])?;
-        let chunk: Vec<u8> = wire::decode(&bytes)?;
-        if chunk.len() != (len - input.len()).min(wire::INPUT_CHUNK) {
-            return Err(wire::invalid("invalid input chunk length"));
-        }
-        input.extend(chunk);
-    }
-    Ok(input)
-}
-
-/// The ELF's and the input's [`Kind::Input`] frames to every worker, each
-/// worker's on a thread of its own holding that connection's outgoing state
-/// for all of them ([`Connection::write_frames_held`]). Returns once every
-/// thread holds its connection, so any later frame to a worker follows its
-/// input. The threads are joined by the caller's scope.
-fn ship_inputs_beside<'scope, 'env>(
-    scope: &'scope std::thread::Scope<'scope, 'env>,
-    coordinator: &'env Coordinator<'env>,
-    elf: &'env [u8],
-    input: &'env [u8],
-) -> Vec<std::thread::ScopedJoinHandle<'scope, Result<(), Error>>> {
-    let deadline = Instant::now() + coordinator.topology.startup;
-    let (attempt, clock) = (coordinator.attempt, coordinator.clock);
-    let handles: Vec<_> = coordinator
-        .peers
-        .iter()
-        .enumerate()
-        .map(|(id, socket)| {
-            let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
-            let handle = scope.spawn(move || {
-                let frames = elf
-                    .chunks(wire::INPUT_CHUNK)
-                    .chain(input.chunks(wire::INPUT_CHUNK))
-                    .map(|chunk| {
-                        rkyv::to_bytes::<rkyv::rancor::Error>(&chunk.to_vec())
-                            .map_err(|e| io::Error::other(e.to_string()))
-                    });
-                socket
-                    .write_frames_held(deadline, Kind::Input, attempt, frames, || {
-                        let _ = held_tx.send(());
-                    })
-                    .map_err(|why| fail(format!("worker {id} input: {why}")))?;
-                clock.mark(format_args!("input-sent-W{id}"));
-                Ok(())
-            });
-            // The thread holds the connection (or failed) before this returns.
-            let _ = held_rx.recv();
-            handle
-        })
-        .collect();
-    handles
-}
-
-fn send_input(
-    socket: &Connection,
-    deadline: Instant,
-    attempt: Attempt,
-    input: &[u8],
-) -> WireResult<()> {
-    for chunk in input.chunks(wire::INPUT_CHUNK) {
-        socket.send(deadline, attempt, Kind::Input, &chunk.to_vec())?;
-    }
-    Ok(())
-}
-
 struct CloseOnDrop<'a>(&'a [Connection]);
+
+impl CloseOnDrop<'_> {
+    fn scope<'env, T, E>(
+        peers: &'env [Connection],
+        run: impl for<'scope> FnOnce(&'scope std::thread::Scope<'scope, 'env>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        std::thread::scope(|scope| {
+            // Close sockets before the scope joins readers waiting on peers.
+            let mut close = CloseOnDrop(peers);
+            let result = run(scope);
+            if result.is_ok() {
+                close.0 = &[];
+            }
+            result
+        })
+    }
+}
 
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
@@ -1145,33 +855,40 @@ impl Drop for CloseOnDrop<'_> {
 }
 
 fn connect(address: SocketAddr, deadline: Instant) -> WireResult<TcpStream> {
+    let mut left = wire::remaining(deadline)?;
     loop {
-        match TcpStream::connect_timeout(&address, wire::remaining(deadline)?) {
+        match TcpStream::connect_timeout(&address, left) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                std::thread::sleep(wire::remaining(deadline)?.min(Duration::from_millis(20)));
+                let Ok(wait) = wire::remaining(deadline) else {
+                    return Err(e);
+                };
+                std::thread::sleep(wait.min(Duration::from_millis(20)));
+                let Ok(remaining) = wire::remaining(deadline) else {
+                    return Err(e);
+                };
+                left = remaining;
             }
             Err(e) => return Err(e),
         }
     }
 }
 
-/// Connects every worker and sends [`Start`]; then the ELF and the input,
-/// unless `inline` is false (they go out beside the execution,
-/// [`ship_inputs_beside`], or not at all, [`INPUT_ON_WORKER`]).
+/// Connects every worker, sends Start, and supplies any requested files.
 #[allow(clippy::too_many_arguments)]
 fn start_peers(
     topology: &Topology,
     attempt: Attempt,
-    elf: &[u8],
+    guest: ClusterGuest<'_>,
     input: &[u8],
     profile: Digest32,
     start: &Start,
-    inline: bool,
     clock: Clock,
     on_checked: &mut dyn FnMut(Clock),
-    alone: Option<&super::cut::AloneRule>,
+    send_inputs: bool,
 ) -> WireResult<Vec<Connection>> {
+    let elf = guest.program().elf;
+    let session = guest.session();
     if elf.is_empty() || elf.len() > ELF_LIMIT || input.len() > INPUT_LIMIT {
         return Err(wire::invalid("ELF or private input exceeds cluster limits"));
     }
@@ -1188,48 +905,81 @@ fn start_peers(
     clock.mark("input-checked");
     on_checked(clock);
     let deadline = Instant::now() + topology.startup;
+    let idle = session.map_or_else(Vec::new, |session| {
+        std::mem::take(&mut *session.peers.lock().unwrap())
+    });
+    let idle = idle
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::repeat_with(|| None));
+    let job = session.map(|_| JobStart {
+        cuts: start.cuts.clone(),
+        trace_seed: start.trace_seed,
+        options: start.options.clone(),
+        settings: start.settings.clone(),
+        input_len: start.input_len,
+        input_hash: start.input_hash,
+    });
+    let job = job.as_ref();
     std::thread::scope(|scope| {
         let workers: Vec<_> = topology
             .endpoints
             .iter()
             .enumerate()
-            .map(|(id, endpoint)| {
+            .zip(idle)
+            .map(|((id, endpoint), idle)| {
                 scope.spawn(move || {
                     let run = || {
-                        clock.mark(format_args!("wait-worker-connect-W{id}"));
-                        let socket = wire::authenticate(
-                            connect(endpoint.address, deadline)?,
-                            deadline,
-                            endpoint.token.as_ref().unwrap(),
-                            &topology.context(id, &profile)?,
-                            true,
-                        )?;
-                        clock.mark(format_args!("worker-connected-W{id}"));
-                        // [`ALONE`]: Start waits for the decision; a block
-                        // proved alone sends the worker StandDown instead.
-                        match alone.map(|rule| rule.wait(deadline)) {
-                            Some(super::cut::Decided::Alone { .. }) => {
-                                socket.write_frame(deadline, Kind::StandDown, attempt, &[])?;
-                                clock.mark(format_args!("stand-down-sent-W{id}"));
-                                return Ok(socket);
+                        let socket = match idle {
+                            Some(socket) => socket,
+                            None => {
+                                clock.mark(format_args!("wait-worker-connect-W{id}"));
+                                let context = match session {
+                                    Some(session) => topology.session_context(
+                                        id,
+                                        &profile,
+                                        &session.guest.digest,
+                                    )?,
+                                    None => topology.context(id, &profile)?,
+                                };
+                                let socket = wire::authenticate(
+                                    connect(endpoint.address, deadline)?,
+                                    deadline,
+                                    endpoint.token.as_ref().unwrap(),
+                                    &context,
+                                    true,
+                                )?;
+                                if session.is_some() {
+                                    socket.session_keepalive()?;
+                                }
+                                clock.mark(format_args!("worker-connected-W{id}"));
+                                socket
                             }
-                            Some(super::cut::Decided::Failed) => {
-                                return Err(wire::invalid("no decision to split or not"));
-                            }
-                            Some(super::cut::Decided::Split { .. }) | None => {}
+                        };
+                        match job {
+                            Some(job) => socket.send(deadline, attempt, Kind::Job, job)?,
+                            None => socket.send(deadline, attempt, Kind::Start, start)?,
                         }
-                        socket.send(deadline, attempt, Kind::Start, start)?;
                         clock.mark(format_args!("start-sent-W{id}"));
-                        if inline {
-                            send_input(&socket, deadline, attempt, elf)?;
-                            send_input(&socket, deadline, attempt, input)?;
-                            clock.mark(format_args!("input-sent-W{id}"));
+                        if !send_inputs {
+                            return Ok(socket);
+                        }
+                        let request = send_requested_inputs(
+                            &socket,
+                            Instant::now() + topology.commit,
+                            attempt,
+                            session.is_none().then_some(elf),
+                            input,
+                        )?;
+                        if request.elf || request.input {
+                            clock.mark_with(
+                                format_args!("input-sent-W{id}"),
+                                format_args!(" elf={} input={}", request.elf, request.input),
+                            );
                         }
                         Ok(socket)
                     };
-                    run().map_err(|why: io::Error| {
-                        wire::invalid(format!("worker {id} startup: {why}"))
-                    })
+                    run().map_err(|error| io_context(error, format_args!("worker {id} startup")))
                 })
             })
             .collect();
@@ -1248,21 +998,25 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     commit_deadline: Instant,
     clock: Clock,
     compression: ProofCompression,
+    finished: AtomicBool,
+    resident: bool,
 }
 
 impl<'a> Coordinator<'a> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         topology: &'a Topology,
-        elf: &[u8],
+        guest: ClusterGuest<'_>,
         input: &[u8],
         opts: &ProofOptions,
         format: &BlockFormat,
         options: &BlockOptions,
         compression: ProofCompression,
         on_checked: &mut dyn FnMut(Clock),
-        alone: Option<&super::cut::AloneRule>,
+        defer_inputs: bool,
     ) -> Result<Self, Error> {
+        let elf = guest.program().elf;
+        let session = guest.session();
         let attempt = wire::random().map_err(fail)?;
         let clock = Clock::new(Instant::now(), attempt, None);
         clock.mark("attempt-start");
@@ -1284,54 +1038,51 @@ impl<'a> Coordinator<'a> {
             .position(|&name| name == "LAMBDA_VM_BLOCK_WALKERS")
             .unwrap();
         settings[walkers] = Some(block_walkers()?.to_string());
-        for value in &mut settings[REQUIRED_BUILD_SETTINGS..] {
-            if value.as_deref() != Some("1") {
-                *value = None;
-            }
-        }
-        while settings.len() > REQUIRED_BUILD_SETTINGS && settings.last() == Some(&None) {
-            settings.pop();
-        }
+        let cuts = topology.cuts.clone();
         range::validate_cuts(
-            &topology.cuts,
+            &cuts,
             validate_options(options).map_err(fail)?,
             options.max_rows.cpu,
         )?;
         let start = Start {
-            cuts: topology.cuts.clone(),
+            cuts,
             trace_seed,
             options: options.clone(),
             settings,
             elf_len: elf.len(),
             input_len: input.len(),
-            elf_hash: hash(elf),
+            elf_hash: session.map_or_else(|| hash(elf), |session| session.guest.digest),
             input_hash: hash(input),
-            input_shipped: setting(INPUT_ON_WORKER).as_deref() != Some("1"),
         };
-        // Beside the execution when the range path joins the shipping
-        // threads ([`prove_range_levels`]).
-        let inline = start.input_shipped && !input_beside();
         let peers = start_peers(
             topology,
             attempt,
-            elf,
+            guest,
             input,
             profile(opts, format),
             &start,
-            inline,
             clock,
             on_checked,
-            alone,
+            !defer_inputs,
         )
-        .map_err(fail)?;
+        .map_err(peer_io)?;
+        // Deferred inputs: each range reader sends its worker's inputs and
+        // BeginCommit while the coordinator's own range runs.
+        let commit_deadline = if defer_inputs {
+            Instant::now() + topology.commit
+        } else {
+            begin_commit(&peers, attempt, topology.commit).map_err(peer_io)?
+        };
         Ok(Self {
             topology,
             attempt,
             start,
             peers,
-            commit_deadline: Instant::now() + topology.commit,
+            commit_deadline,
             clock,
             compression,
+            finished: AtomicBool::new(false),
+            resident: session.is_some(),
         })
     }
 
@@ -1346,6 +1097,15 @@ impl<'a> Coordinator<'a> {
     pub(in crate::block_whir) fn settings(&self) -> Arc<[Option<String>]> {
         self.start.settings.clone().into()
     }
+}
+
+fn begin_commit(peers: &[Connection], attempt: Attempt, budget: Duration) -> WireResult<Instant> {
+    let deadline = Instant::now() + budget;
+    for peer in peers {
+        peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
+            .inspect_err(|_| drop(CloseOnDrop(peers)))?;
+    }
+    Ok(deadline)
 }
 
 struct Phase<'a> {
@@ -1460,7 +1220,7 @@ impl Phase<'_> {
                             })?,
                         Event::Done => remaining -= 1,
                         Event::Failed(e) => {
-                            return Err(wire::invalid(format!("worker {id} {}: {e}", self.name)));
+                            return Err(io_context(e, format_args!("worker {id} {}", self.name)));
                         }
                     }
                 }
@@ -1486,115 +1246,53 @@ type RangeLevels = (
     OwnedBlockStatement,
     Option<LeafMap>,
     WlfmProof,
-    cluster_levels::LeafPoints,
+    cluster_levels::JoinPoints,
     Option<cluster_levels::JoinLevel>,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
 type OpenedLevels = (
     WlfmProof,
-    cluster_levels::LeafPoints,
+    cluster_levels::JoinPoints,
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
-/// The coordinator's own commitments, for [`prove_as`]: in hand, or still
-/// committing on their thread, joined once the receipts' preparation is
-/// done, just before its own slots are filled ([`RECEIPT_PREP_BESIDE`]).
-enum OwnCommits<'a, 'f> {
-    Ready(Owned<'a>),
-    Pending(Box<dyn FnOnce() -> Result<Owned<'a>, Error> + 'f>),
+/// The block's frame and its prepared groups' stacks (the ELF's DECODE
+/// columns and dense data pages, grouped as the plan groups them).
+fn prepared_stacks(
+    laid: &Laid,
+    statement: BlockStatement<'_>,
+    program: BlockProgram<'_>,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    clock: Clock,
+) -> Result<(BlockFrame, Vec<GroupStack>), Error> {
+    let mut laps = Vec::new();
+    let frame = block_frame_laps(statement, program, opts, format, Some(&mut laps))?;
+    clock.mark_with(
+        "prepared-frame-done",
+        laps.iter()
+            .map(|(name, secs)| format!(" {name}={secs:.4}"))
+            .collect::<String>(),
+    );
+    let stacks = group_stacks(
+        prepared_tables(&frame.airs, &frame.page_configs, format)?,
+        &laid.groups,
+    )?;
+    clock.mark("prepared-stacks-done");
+    Ok((frame, stacks))
 }
 
-struct PreparedFrame {
-    frame: BlockFrame,
-    groups: Vec<GroupPrepared>,
-    roots: Vec<PreparedRoots>,
-}
-
-impl PreparedFrame {
-    fn derive(
-        laid: &Laid,
-        statement: BlockStatement<'_>,
-        elf: &[u8],
-        opts: &ProofOptions,
-        format: &BlockFormat,
-        clock: Clock,
-        on_card: bool,
-    ) -> Result<Self, Error> {
-        let (frame, stacks) = Self::stacks(laid, statement, elf, opts, format, clock)?;
-        let (groups, roots) = Self::commit(stacks, &frame.config, clock, on_card)?;
-        Ok(Self {
-            frame,
-            groups,
-            roots,
-        })
-    }
-
-    /// The block's frame and its prepared groups' stacks (the ELF's DECODE
-    /// columns and dense data pages, grouped as the plan groups them).
-    fn stacks(
-        laid: &Laid,
-        statement: BlockStatement<'_>,
-        elf: &[u8],
-        opts: &ProofOptions,
-        format: &BlockFormat,
-        clock: Clock,
-    ) -> Result<(BlockFrame, Vec<GroupStack>), Error> {
-        let mut laps = Vec::new();
-        let frame = block_frame_laps(statement, elf, opts, format, Some(&mut laps))?;
-        clock.mark_with(
-            "prepared-frame-done",
-            laps.iter()
-                .map(|(name, secs)| format!(" {name}={secs:.4}"))
-                .collect::<String>(),
-        );
-        let stacks = group_stacks(
-            prepared_tables(&frame.airs, &frame.page_configs, format)?,
-            &laid.groups,
-        )?;
-        clock.mark("prepared-stacks-done");
-        Ok((frame, stacks))
-    }
-
-    /// The prepared groups committed, on the host (the verifier's way) or,
-    /// `on_card` ([`PREPARED_ON_OWN_CARD`]), on this thread's card: the same
-    /// roots.
-    fn commit(
-        stacks: Vec<GroupStack>,
-        config: &ChainConfig,
-        clock: Clock,
-        on_card: bool,
-    ) -> Result<(Vec<GroupPrepared>, Vec<PreparedRoots>), Error> {
-        let groups = if on_card {
-            commit_groups(stacks, config)?
-        } else {
-            commit_groups_on_host(stacks, config)?
-        };
-        // A coordinator that seals a prepared root one bit off its stack's
-        // tree, the same in the plan it seals and in its own receipts.
-        #[cfg(test)]
-        let groups = {
-            let mut groups = groups;
-            if WRONG_PREPARED_ROOT.load(Ordering::Relaxed)
-                && let Some(root) = groups.first_mut().and_then(|g| g.roots.first_mut())
-            {
-                root[0] ^= 1;
-            }
-            groups
-        };
-        let roots = prepared_roots(&groups);
-        clock.mark("prepared-roots-done");
-        Ok((groups, roots))
-    }
-}
-
-/// How [`prove_as`] prepares the receipts when it derives the prepared
-/// commitments itself: whether they are committed on the card (else the
-/// host), and whether the receipts' preparation runs beside that commit.
-#[derive(Clone, Copy, Default)]
-struct ReceiptPrep {
-    on_card: bool,
-    beside: bool,
+/// Commit the prepared groups on the coordinator's card.
+fn commit_prepared(
+    stacks: Vec<GroupStack>,
+    config: &ChainConfig,
+    clock: Clock,
+) -> Result<(Vec<GroupPrepared>, Vec<PreparedRoots>), Error> {
+    let groups = commit_groups(stacks, config)?;
+    let roots = prepared_roots(&groups);
+    clock.mark("prepared-roots-done");
+    Ok((groups, roots))
 }
 
 type OpenedGroup<'a> = dyn Fn(usize, Parts) + Sync + 'a;
@@ -1689,18 +1387,15 @@ fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prove_as(
+fn prove_as<'a>(
     coordinator: &Coordinator<'_>,
     plan: Plan,
     laid: Laid,
-    elf: &[u8],
+    program: BlockProgram<'_>,
     opts: &ProofOptions,
     format: &BlockFormat,
     stamps: &mut BlockStamps,
-    own_commits: OwnCommits<'_, '_>,
-    prepared_frame: Option<PreparedFrame>,
-    own_leaf: Option<Assigned<'_>>,
-    receipt_prep: ReceiptPrep,
+    own_commits: impl FnOnce() -> Result<Owned<'a>, Error>,
 ) -> Result<RangeLevels, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
@@ -1714,20 +1409,7 @@ fn prove_as(
     let attempt = *attempt;
     let table_num_vars: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
     let statement = laid.statement(&table_num_vars);
-    // The frame, and the prepared commitments: given, or derived here (their
-    // commit beside the receipts' preparation under `receipt_prep.beside`).
-    let (frame, given, stacks) = match prepared_frame {
-        Some(PreparedFrame {
-            frame,
-            groups,
-            roots,
-        }) => (frame, Some((groups, roots)), None),
-        None => {
-            let (frame, stacks) =
-                PreparedFrame::stacks(&laid, statement, elf, opts, format, clock)?;
-            (frame, None, Some(stacks))
-        }
-    };
+    let (frame, stacks) = prepared_stacks(&laid, statement, program, opts, format, clock)?;
     let airs = frame.airs.air_refs();
     // Each table's layout and fixed columns, one table a task, the local
     // digests and each group's descriptor: from the frame and the plan.
@@ -1762,28 +1444,18 @@ fn prove_as(
         clock.mark("descriptors-done");
         Ok::<_, Error>((layouts, fixed, digests, descriptors))
     };
-    let commit_prepared =
-        |stacks| PreparedFrame::commit(stacks, &frame.config, clock, receipt_prep.on_card);
-    let ready = match (given, stacks) {
-        (Some(given), _) => (given, prelude()?),
-        (None, Some(stacks)) if receipt_prep.beside => std::thread::scope(|scope| {
-            // On the card this thread uses (the coordinator's).
+    let ((prepared, prepared_roots), (layouts, fixed, digests, descriptors)) =
+        std::thread::scope(|scope| {
+            let config = &frame.config;
             let committed = scope.spawn(multilinear::gpu::inherit_card(move || {
-                commit_prepared(stacks)
+                commit_prepared(stacks, config, clock)
             }));
             let prelude = prelude();
             let committed = committed
                 .join()
                 .map_err(|_| fail("prepared commit thread panicked"))?;
             Ok::<_, Error>((committed?, prelude?))
-        })?,
-        (None, Some(stacks)) => {
-            let committed = commit_prepared(stacks)?;
-            (committed, prelude()?)
-        }
-        (None, None) => unreachable!("a frame comes with its prepared commitments or stacks"),
-    };
-    let ((prepared, prepared_roots), (layouts, fixed, digests, descriptors)) = ready;
+        })?;
     let mut settled = Vec::with_capacity(prepared.len());
     for p in &prepared {
         settled.push(multilinear_block::BlockPreparedCheck {
@@ -1860,14 +1532,8 @@ fn prove_as(
             .copied()
             .ok_or_else(|| wire::invalid("group disagrees with authenticated assignment"))
     };
-    let local_owned = match own_commits {
-        OwnCommits::Ready(owned) => owned,
-        OwnCommits::Pending(join) => {
-            let owned = join()?;
-            clock.mark("own-commits-joined");
-            owned
-        }
-    };
+    let local_owned = own_commits()?;
+    clock.mark("own-commits-joined");
     for (group, committed) in &local_owned {
         let (_, roots, answers, prepared, _) = &shapes[*group];
         let receipt =
@@ -1933,7 +1599,7 @@ fn prove_as(
                 admit(id, kind, bytes)
             },
         )
-        .map_err(fail)?;
+        .map_err(peer_io)?;
     #[cfg(test)]
     if let Some(bytes) = HELD_ASSIGN.with(|held| held.borrow_mut().take()) {
         for (id, peer) in peers.iter().enumerate() {
@@ -1986,7 +1652,7 @@ fn prove_as(
         SEAL_DIGEST.with(|sealed| sealed.set(Some(digest)));
         (
             Bind {
-                leaf_statement: Some(statement.to_owned()),
+                leaf_statement: statement.to_owned(),
                 plan: sealed,
                 digest,
                 challenges,
@@ -1999,147 +1665,85 @@ fn prove_as(
     stamps.prepared = (settled.len(), 0.0);
     let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&bind).map_err(fail)?;
     clock.mark("bind-encode-done");
-    let local_post = post.clone();
-    let open_local = |local_post, leaf_groups: Option<&LeafGroups>| {
+    let open_local = |tx: LeafGroups| {
         clock.mark("base-openings-start");
-        let reply = |group, parts| GroupReply {
-            group,
-            descriptor: descriptors[group],
-            plan: bind.digest,
-            parts,
-        };
-        let mut replies = Vec::new();
-        if range::owner_groups() {
-            let owned = local_owned;
-            let borrowed: Vec<_> = prepared
+        let owned = local_owned;
+        let borrowed: Vec<_> = prepared
+            .iter()
+            .map(|p| multilinear::stacking::borrow(&p.columns))
+            .collect();
+        let mut at = 0;
+        let mut openings = Vec::new();
+        for (slot, (group, _)) in owned.iter().enumerate() {
+            if let Some((p, columns)) = prepared
                 .iter()
-                .map(|p| multilinear::stacking::borrow(&p.columns))
-                .collect();
-            let mut at = 0;
-            let mut openings = Vec::new();
-            for (slot, (group, _)) in owned.iter().enumerate() {
-                if let Some((p, columns)) = prepared
-                    .iter()
-                    .zip(&borrowed)
-                    .find(|(p, _)| p.group == *group)
-                {
-                    let start = shapes[*group].0.start;
-                    openings.push(multilinear_block::BlockPrepared {
-                        card: 0,
-                        group: slot,
-                        tables: p
-                            .tables
-                            .iter()
-                            .map(|&(index, len)| (at + index - start, len))
-                            .collect(),
-                        commitment: (&p.commitment).into(),
-                        columns,
-                        packed: None,
-                    });
-                }
-                at += frame.sizes[*group];
-            }
-            let deliver = |group, parts| {
-                if let Some(tx) = leaf_groups {
-                    tx.send((group, parts));
-                }
-            };
-            let groups = open_owner(
-                owned,
-                &frame.config,
-                &local_post,
-                bind.challenges,
-                &openings,
-                clock,
-                None,
-                leaf_groups.map(|_| &deliver as &OpenedGroup<'_>),
-            )?;
-            if leaf_groups.is_none() {
-                replies.extend(groups.into_iter().map(|(group, parts)| reply(group, parts)));
-                clock.mark("base-openings-end");
-            } else {
-                clock.mark("base-openings-end");
-                // The results were already delivered by the callbacks.
-                // The unused return values still have their own allocations.
-                let start = Instant::now();
-                drop(groups);
-                clock.mark_with(
-                    "opened-parts-dropped",
-                    format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
-                );
-            }
-            return Ok(replies);
-        }
-        for (group, committed) in local_owned {
-            let opened = Instant::now();
-            let start = shapes[group].0.start;
-            let prepared = prepared.iter().find(|p| p.group == group);
-            let borrowed =
-                prepared.map_or_else(Vec::new, |p| multilinear::stacking::borrow(&p.columns));
-            let opening: Vec<_> = prepared
-                .iter()
-                .map(|p| multilinear_block::BlockPrepared {
+                .zip(&borrowed)
+                .find(|(p, _)| p.group == *group)
+            {
+                let start = shapes[*group].0.start;
+                openings.push(multilinear_block::BlockPrepared {
                     card: 0,
-                    group: 0,
-                    tables: settled
-                        .iter()
-                        .find(|check| check.group == group)
-                        .unwrap()
+                    group: slot,
+                    tables: p
                         .tables
                         .iter()
-                        .map(|&(index, len)| (index - start, len))
+                        .map(|&(index, len)| (at + index - start, len))
                         .collect(),
                     commitment: (&p.commitment).into(),
-                    columns: &borrowed,
+                    columns,
                     packed: None,
-                })
-                .collect();
-            let (parts, _) = committed
-                .open_replica_group(group, &frame.config, &local_post, bind.challenges, &opening)
-                .map_err(|e| fail(format_args!("coordinator group {group}: {e:?}")))?;
-            clock.opened(group, opened);
-            if let Some(tx) = leaf_groups {
-                tx.send((group, parts));
-            } else {
-                replies.push(reply(group, parts));
+                });
             }
+            at += frame.sizes[*group];
         }
+        let deliver = |group, parts| tx.send((group, parts));
+        let groups = open_owner(
+            owned,
+            &frame.config,
+            &post,
+            bind.challenges,
+            &openings,
+            clock,
+            None,
+            Some(&deliver),
+        )?;
         clock.mark("base-openings-end");
-        Ok::<_, Error>(replies)
+        let start = Instant::now();
+        drop(groups);
+        clock.mark_with(
+            "opened-parts-dropped",
+            format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
+        );
+        Ok(())
     };
     let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
-    let early_deadline = if setting("LAMBDA_VM_CLUSTER_EARLY_BIND").as_deref() != Some("0") {
-        let deadline = Instant::now() + topology.open;
-        std::thread::scope(|scope| {
-            let sealed = &sealed;
-            let writers: Vec<_> = peers
-                .iter()
-                .enumerate()
-                .map(|(id, peer)| {
-                    scope.spawn(move || {
-                        peer.write_frame(deadline, Kind::Bind, attempt, sealed)
-                            .map_err(fail)?;
-                        clock.mark(format_args!("bind-sent-W{id}"));
-                        Ok::<_, Error>(())
-                    })
+    let deadline = Instant::now() + topology.open;
+    std::thread::scope(|scope| {
+        let sealed = &sealed;
+        let writers: Vec<_> = peers
+            .iter()
+            .enumerate()
+            .map(|(id, peer)| {
+                scope.spawn(move || {
+                    peer.write_frame(deadline, Kind::Bind, attempt, sealed)
+                        .map_err(peer_io)?;
+                    clock.mark(format_args!("bind-sent-W{id}"));
+                    Ok::<_, Error>(())
                 })
-                .collect();
-            for writer in writers {
-                writer.join().map_err(|_| fail("Bind writer panicked"))??;
-            }
-            Ok::<_, Error>(())
-        })?;
-        Some(deadline)
-    } else {
-        None
-    };
+            })
+            .collect();
+        for writer in writers {
+            writer.join().map_err(|_| fail("Bind writer panicked"))??;
+        }
+        Ok::<_, Error>(())
+    })?;
     let derive_plan = || {
-        let plan = cluster_levels::cluster_plan(
-            elf,
+        let plan = cluster_levels::cluster_plan_from(
+            program,
             opts,
             format,
             statement,
-            Some(&prepared_roots),
+            Some(prepared_roots.as_slice()).into(),
             map.as_ref(),
         )
         .map_err(fail)?;
@@ -2152,10 +1756,8 @@ fn prove_as(
         derive_plan,
         &owners,
         &bind,
-        &sealed,
-        early_deadline,
-        |tx| open_local(local_post, Some(&tx)).map(drop),
-        own_leaf,
+        deadline,
+        open_local,
         &mut join_level,
     )?;
     Ok((
@@ -2169,9 +1771,15 @@ fn prove_as(
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
-    let finish_deadline = Instant::now() + coordinator.topology.startup.min(FINISH_TIMEOUT);
+    let limit = if coordinator.resident {
+        SESSION_CONTROL_TIMEOUT
+    } else {
+        FINISH_TIMEOUT
+    };
+    let finish_deadline = Instant::now() + coordinator.topology.startup.min(limit);
     let attempt = coordinator.attempt;
     let clock = coordinator.clock;
+    coordinator.finished.store(true, Ordering::Relaxed);
     std::thread::scope(|scope| {
         for (id, peer) in coordinator.peers.iter().enumerate() {
             scope.spawn(move || {
@@ -2184,6 +1792,7 @@ fn finish_peers(coordinator: &Coordinator<'_>) {
                 match result {
                     Ok(_) => clock.mark(format_args!("finish-received-W{id}")),
                     Err(error) => {
+                        coordinator.finished.store(false, Ordering::Relaxed);
                         clock.mark(format_args!("finish-failed-W{id}"));
                         eprintln!("CLUSTER TCP: worker {id} missing Finish acknowledgement, continuing to proof verification: {error}");
                     }
@@ -2211,26 +1820,20 @@ impl Drop for LeafGroups {
     }
 }
 
+/// A range's leaf (the coordinator's own or a worker's), from Bind: its plan
+/// derived with the sealed plan's prepared roots (`derive`), then its program,
+/// prebuild and fill on the host lane, beside the base openings (`open`),
+/// whose pieces the fill takes as they land.
 fn range_leaf_inputs(
     derive: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send,
     open: impl FnOnce(LeafGroups) -> Result<(), Error>,
     bind: &Bind,
-    at_bind: bool,
-    assigned: Option<Assigned<'_>>,
     clock: Clock,
 ) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
-    let stream = setting(STREAM_LEAF).as_deref() != Some("0");
-    let validate_beside = setting(VALIDATE_BESIDE).as_deref() != Some("0");
     let (tx, rx) = mpsc::channel();
     let tx = LeafGroups { tx, clock };
-    let build = move |assigned: Option<(WhirBlockPlan, usize, Fill<'_>)>| {
-        let (plan, leaf, fill) = match assigned {
-            Some(early) => early,
-            None => {
-                let (plan, leaf) = derive()?;
-                (plan, leaf, Fill::Derive)
-            }
-        };
+    let build = move || {
+        let (plan, leaf) = derive()?;
         let (roots, answers) = bind.plan.front();
         let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
             .pop()
@@ -2285,186 +1888,53 @@ fn range_leaf_inputs(
             }
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
-        let (pre, arena) = match fill {
-            Fill::Marked(prebuild) => prebuild.fill(stream, clock, pieces).map_err(fail)?,
-            Fill::Derive => cluster_levels::prepare_range_leaf(
-                &plan,
-                leaf,
-                stream,
-                validate_beside,
-                clock,
-                pieces,
-            )
-            .map_err(fail)?,
-            Fill::Compiled(compiled, chain) => {
-                let arena = compiled.fill(stream, clock, pieces).map_err(fail)?;
-                let LeafChain::Compiled(pre) =
-                    chain.join().map_err(|_| fail("leaf prebuild panicked"))??
-                else {
-                    return Err(fail("the leaf chain ended without its prebuild"));
-                };
-                clock.mark("leaf-prebuild-joined");
-                (compiled.join(*pre).map_err(fail)?, arena)
-            }
-        };
+        let (pre, arena) =
+            cluster_levels::prepare_range_leaf(&plan, leaf, clock, pieces).map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };
-    // The chain's plan is checked against Bind before its fill starts: after
-    // the prebuild, or (early) as soon as the program is handed over.
-    let take_assigned = move || -> Result<Option<(WhirBlockPlan, usize, Fill<'_>)>, Error> {
-        let Some(Assigned { chain, early }) = assigned else {
-            return Ok(None);
-        };
-        let (statement, plan, leaf, fill) = match early {
-            Some(early) => match early.recv() {
-                Ok(EarlyLeaf {
-                    statement,
-                    plan,
-                    leaf,
-                    compiled,
-                }) => (statement, plan, leaf, Fill::Compiled(compiled, chain)),
-                Err(_) => {
-                    chain.join().map_err(|_| fail("leaf prebuild panicked"))??;
-                    return Err(fail("the leaf chain ended without its program"));
-                }
-            },
-            None => match chain
-                .join()
-                .map_err(|_| fail("worker leaf prebuild panicked"))??
-            {
-                LeafChain::Marked(early) => {
-                    let AssignedLeaf {
-                        statement,
-                        plan,
-                        leaf,
-                        prebuild,
-                    } = *early;
-                    (statement, plan, leaf, Fill::Marked(Box::new(prebuild)))
-                }
-                LeafChain::Compiled(_) => {
-                    return Err(fail("the leaf chain handed over no program"));
-                }
-            },
-        };
-        let sealed = bind
-            .leaf_statement
-            .as_ref()
-            .ok_or_else(|| fail("missing leaf statement"))?;
-        let early_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&statement).map_err(fail)?;
-        let sealed_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(sealed).map_err(fail)?;
-        if early_bytes.as_slice() != sealed_bytes.as_slice()
-            || !plan
-                .prepared()
-                .iter()
-                .map(|p| (p.group, p.roots.as_slice()))
-                .eq(bind
-                    .plan
-                    .groups
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, g)| !g.prepared_roots.is_empty())
-                    .map(|(g, reply)| (g, reply.prepared_roots.as_slice())))
-        {
-            return Err(fail("Assign leaf front disagrees with Bind"));
-        }
-        clock.mark("leaf-assign-checked");
-        Ok(Some((plan, leaf, fill)))
-    };
-    if stream || at_bind {
-        let settings = witness_settings();
-        std::thread::scope(|scope| {
-            let host = scope.spawn(|| {
-                // Assign builds on the host lane. Without an early program the
-                // chain is joined before the fill takes the lane; with one,
-                // the fill runs on its own lane beside the prebuild.
-                let assigned = take_assigned()?;
-                let lane = match &assigned {
-                    Some((_, _, Fill::Compiled(..))) => Lane::Stream,
-                    _ => Lane::Host,
-                };
-                on_lane(lane, settings, || build(assigned))
-            });
-            let opened = open(tx);
-            let result = host.join().map_err(|_| fail("leaf preparation panicked"));
-            opened?;
-            result?
-        })
-    } else {
-        open(tx)?;
-        build(take_assigned()?)
-    }
+    let settings = witness_settings();
+    std::thread::scope(|scope| {
+        let host = scope.spawn(|| build_beside_openings(settings, build));
+        let opened = open(tx);
+        let result = host.join().map_err(|_| fail("leaf preparation panicked"));
+        opened?;
+        result?
+    })
 }
 
+/// A range leaf's build on the host lane, beside the base openings: its
+/// plan, emit, compile, prebuild, validation and streamed fill.
 fn build_beside_openings<T: Send>(
     settings: Option<Arc<[Option<String>]>>,
     build: impl FnOnce() -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
-    on_lane(Lane::Host, settings, build)
-}
-
-/// The host lanes a leaf runs on beside the base openings.
-#[derive(Clone, Copy)]
-enum Lane {
-    /// The leaf chain: plan, emit, compile, prebuild, validation, and the
-    /// streamed fill unless [`Lane::Stream`] takes it.
-    Host,
-    /// The streamed fill of a program handed over early ([`LEAF_FILL_EARLY`]).
-    Stream,
-}
-
-fn on_lane<T: Send>(
-    lane: Lane,
-    settings: Option<Arc<[Option<String>]>>,
-    build: impl FnOnce() -> Result<T, Error> + Send,
-) -> Result<T, Error> {
     let build = || with_settings(settings, build);
-    // Reserve a single host lane for the early chain, including its Rayon work.
-    // The base openings continue to use the prover's pool. The lane is one
-    // pool for the whole process: a pool built per call with
-    // `use_current_thread` leaks its registry (rayon-core 1.13), once per leaf
-    // per attempt. Two callers at once take turns on the lane.
+    // The leaf uses a dedicated four-thread pool. The base openings continue
+    // to use the prover's pool. The lane is one pool for the whole process: a
+    // pool built per call with `use_current_thread` leaks its registry
+    // (rayon-core 1.13), once per leaf per attempt. Two callers at once take
+    // turns on the lane.
     #[cfg(feature = "parallel")]
     {
-        type Pool = OnceLock<Result<rayon::ThreadPool, String>>;
-        static HOST_LANE: Pool = OnceLock::new();
-        static STREAM_LANE: Pool = OnceLock::new();
-        let (pool, name) = match lane {
-            Lane::Host => (&HOST_LANE, "cluster-host-lane"),
-            Lane::Stream => (&STREAM_LANE, "cluster-stream-lane"),
-        };
-        pool.get_or_init(|| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(leaf_lane_threads())
-                .thread_name(move |_| name.into())
-                .start_handler(move |_| {
-                    if matches!(lane, Lane::Host) {
+        static HOST_LANE: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+        HOST_LANE
+            .get_or_init(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(LEAF_LANE_THREADS)
+                    .thread_name(|_| "cluster-host-lane".into())
+                    .start_handler(|_| {
                         HOST_LANE_THREADS.fetch_add(1, Ordering::Relaxed);
-                    }
-                })
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| fail(format!("host lane pool: {e}")))?
-        .install(build)
+                    })
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| fail(format!("host lane pool: {e}")))?
+            .install(build)
     }
     #[cfg(not(feature = "parallel"))]
-    {
-        let _ = lane;
-        build()
-    }
-}
-
-/// `LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS=n` (1 to 16, read once a process):
-/// the host lane the leaf chain runs on (its plan, emit, compile, prebuild,
-/// validation and streamed execution) is `n` threads wide instead of one, so
-/// the chain's own Rayon work spreads beside the base openings.
-#[cfg(feature = "parallel")]
-fn leaf_lane_threads() -> usize {
-    math::env_word::number::<usize>("LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS")
-        .filter(|n| (1..=16).contains(n))
-        .unwrap_or(1)
+    build()
 }
 
 /// Threads the host lane's pool has started in this process.
@@ -2583,12 +2053,9 @@ fn build_join_from_artifacts(
     workers: usize,
     format: cluster_levels::JoinFormat,
     clock: Clock,
-    proofs: Option<mpsc::Receiver<cluster_levels::JoinInput>>,
-    pieces: bool,
-    local_free: Option<mpsc::Receiver<()>>,
-    checks_beside: bool,
-    defer_proofs: bool,
-) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
+    proofs: mpsc::Receiver<cluster_levels::JoinInput>,
+    local_free: mpsc::Receiver<()>,
+) -> Result<BuiltJoin, Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
     for artifact in artifacts.iter().take(owners.len()) {
@@ -2625,7 +2092,6 @@ fn build_join_from_artifacts(
     // build does not commit a prepared stack while the leaves use the card.
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
-    let streamed = proofs.is_some();
     let mut level = cluster_levels::build_early_join(
         &children,
         &layout,
@@ -2633,23 +2099,15 @@ fn build_join_from_artifacts(
         format,
         Some(bounds.join),
         clock,
-        setting(VALIDATE_BESIDE).as_deref() != Some("0"),
-        proofs.map(|proofs| (proofs, pieces, defer_proofs)),
+        proofs,
     )
     .map_err(fail)?;
-    // In pieces, the join is proved here once its execution is filled: the
-    // last leaf's proof is read afterwards, for its points and its check.
-    if pieces && streamed {
-        // The coordinator's own leaf in pieces: its prove holds the card
-        // until it returns.
-        if let Some(free) = local_free {
-            free.recv()
-                .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
-            clock.mark("join-local-card-free");
-        }
-        level.prove_filled(clock, checks_beside).map_err(fail)?;
-    }
-    Ok((children, level))
+    local_free
+        .recv()
+        .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
+    clock.mark("join-local-card-free");
+    level.prove_filled(clock).map_err(fail)?;
+    Ok(level)
 }
 
 /// Test hook: the early join build panics or returns an error once every leaf's
@@ -2668,10 +2126,8 @@ fn open_levels(
     derive_plan: impl FnOnce() -> Result<crate::lfm::whir_block::WhirBlockPlan, Error> + Send,
     owners: &[usize],
     bind: &Bind,
-    sealed: &[u8],
-    early_deadline: Option<Instant>,
+    deadline: Instant,
     open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
-    own_leaf: Option<Assigned<'_>>,
     retained: &mut Option<cluster_levels::JoinLevel>,
 ) -> Result<OpenedLevels, Error> {
     let clock = coordinator.clock;
@@ -2680,17 +2136,9 @@ fn open_levels(
         .iter()
         .position(|&id| id == local)
         .ok_or_else(|| fail("the terminal machine has no leaf"))?;
-    let mut proofs: Vec<Option<WlfmProof>> = coordinator.peers.iter().map(|_| None).collect();
-    let mut legacy_artifacts: Vec<Option<LeafArtifacts>> =
-        coordinator.peers.iter().map(|_| None).collect();
     let mut received_artifacts = vec![None; coordinator.peers.len()];
     let last = LastLevel::pinned();
     let join_format = cluster_levels::JoinFormat::compression(coordinator.compression);
-    enum Local {
-        Closed(WlfmProof),
-        Leaf(Box<(WlfmChild, WlfmProof)>),
-        Streamed,
-    }
     let phase = Phase {
         name: "leaf",
         reply: Kind::Leaf,
@@ -2699,33 +2147,20 @@ fn open_levels(
         peers: &coordinator.peers,
         attempt: coordinator.attempt,
     };
-    let at_bind = early_deadline.is_some() && setting(LEAF_AT_BIND).as_deref() == Some("1");
     let closed = owners.len() == 1;
-    let early_join = !closed && setting(EARLY_JOIN_ENV).as_deref() == Some("1");
-    let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
-    let leaf_pieces = stream_join && setting(LEAF_PIECES).as_deref() == Some("1");
-    let own_pieces = leaf_pieces && setting(OWN_LEAF_PIECES).as_deref() == Some("1");
-    let proof_first = setting(LEAF_PROOF_FIRST).as_deref() == Some("1");
-    let defer_proofs = setting(JOIN_PROOFS_AFTER_FILL).as_deref() == Some("1");
-    let checks_beside = leaf_pieces && setting(LEAF_CHECKS_BESIDE_JOIN).as_deref() == Some("1");
-    let (free_tx, free_rx) = mpsc::channel::<()>();
-    let (free_tx, free_rx) = if leaf_pieces && (own_pieces || proof_first) {
-        (Some(free_tx), Some(free_rx))
-    } else {
-        (None, None)
-    };
+    let (free_tx, free_rx) = mpsc::channel();
     let mut piece_bytes = vec![0usize; coordinator.peers.len()];
     let mut streamed_proofs = vec![None; coordinator.peers.len()];
-    let (plan, local, built_join) = std::thread::scope(|scope| {
+    let (plan, closed_proof, built_join) = std::thread::scope(|scope| {
         let (artifacts_tx, artifacts_rx) = mpsc::channel();
-        let artifacts_tx = early_join.then_some(artifacts_tx);
+        let artifacts_tx = (!closed).then_some(artifacts_tx);
         let local_artifacts = artifacts_tx.clone();
         let (proof_tx, proof_rx) = mpsc::channel();
-        let proof_tx = stream_join.then_some(proof_tx);
+        let proof_tx = (!closed).then_some(proof_tx);
         let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
-        let join = early_join.then(|| {
+        let join = (!closed).then(|| {
             scope.spawn(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     build_join_from_artifacts(
@@ -2735,11 +2170,8 @@ fn open_levels(
                         local,
                         join_format,
                         clock,
-                        stream_join.then_some(proof_rx),
-                        leaf_pieces,
+                        proof_rx,
                         free_rx,
-                        checks_beside,
-                        defer_proofs,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
@@ -2747,49 +2179,23 @@ fn open_levels(
         });
         let local_proof = scope.spawn(move || {
             let (plan, _, pre, arena) = with_settings(Some(coordinator.settings()), || {
-                range_leaf_inputs(
-                    || Ok((derive_plan()?, local_leaf)),
-                    open_local,
-                    bind,
-                    at_bind,
-                    own_leaf,
-                    clock,
-                )
+                range_leaf_inputs(|| Ok((derive_plan()?, local_leaf)), open_local, bind, clock)
             })?;
             let proof = if closed {
                 cluster_levels::prove_closed_leaf(&plan, pre, last, clock, |level| {
                     arena.prove(level, clock)
                 })
-                .map(Local::Closed)
+                .map(Some)
                 .map_err(fail)
             } else {
-                // The coordinator's own leaf lands whole, from its proof, or
-                // ([`OWN_LEAF_PIECES`]) in pieces as it is proved; either way
-                // the join proves only once this leaf's prove has let the card
-                // go.
-                let own_sink = local_proofs.clone().filter(|_| own_pieces).map(|tx| {
-                    move |out: cluster_levels::LeafOut| {
-                        if let cluster_levels::LeafOut::Piece(index, words) = out {
-                            let bytes = std::mem::size_of_val(words.as_slice());
-                            clock.mark_with(
-                                format_args!("leaf-piece-handoff-local-{index}"),
-                                format_args!(" leaf={local_leaf} bytes={bytes}"),
-                            );
-                            let _ =
-                                tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
-                        }
-                    }
-                });
-                let mut deliver = |_: &WlfmChild, proof| {
-                    if let Some(tx) = &local_proofs {
-                        clock.mark("leaf-received-local");
-                        clock.mark_with(
-                            "leaf-proof-handoff-local",
-                            format_args!(" leaf={local_leaf}"),
-                        );
-                        let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
-                    }
-                    Ok(())
+                let tx = local_proofs.expect("the join's proof sender");
+                let own_sink = |index, words: Vec<_>| {
+                    let bytes = std::mem::size_of_val(words.as_slice());
+                    clock.mark_with(
+                        format_args!("leaf-piece-handoff-local-{index}"),
+                        format_args!(" leaf={local_leaf} bytes={bytes}"),
+                    );
+                    let _ = tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
                     &plan,
@@ -2816,42 +2222,26 @@ fn open_levels(
                         }
                         Ok(())
                     },
-                    own_sink
-                        .as_ref()
-                        .map(|sink| sink as cluster_levels::LeafSink<'_>),
-                    (proof_first && local_proofs.is_some())
-                        .then_some(&mut deliver as cluster_levels::LeafProofSink<'_>),
+                    &own_sink,
                 );
-                if let Some(free) = free_tx {
-                    let _ = free.send(());
-                }
-                let (child, proof) = proved.map_err(fail)?;
-                if local_proofs.is_some() {
-                    if let Some(proof) = proof {
-                        deliver(&child, proof).map_err(fail)?;
-                    }
-                    Ok::<_, Error>(Local::Streamed)
-                } else {
-                    Ok(Local::Leaf(Box::new((
-                        child,
-                        proof.expect("local leaf proof"),
-                    ))))
-                }
+                let _ = free_tx.send(());
+                let (_, proof) = proved.map_err(fail)?;
+                clock.mark("leaf-received-local");
+                clock.mark_with(
+                    "leaf-proof-handoff-local",
+                    format_args!(" leaf={local_leaf}"),
+                );
+                let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
+                Ok(None)
             }?;
             clock.mark("wait-leaf-relay");
             Ok::<_, Error>((plan, proof))
         });
         let relayed = phase
             .run_until(
-                early_deadline.unwrap_or_else(|| Instant::now() + phase.duration),
+                deadline,
                 clock,
-                |id, socket, deadline| {
-                    if early_deadline.is_none() {
-                        socket.write_frame(deadline, Kind::Bind, coordinator.attempt, sealed)?;
-                        clock.mark(format_args!("bind-sent-W{id}"));
-                    }
-                    Ok(())
-                },
+                |_, _, _| Ok(()),
                 |id, frame, kind, bytes| {
                     let start = Instant::now();
                     let handoff = |details: std::fmt::Arguments<'_>| {
@@ -2867,7 +2257,6 @@ fn open_levels(
                     if kind == Kind::LeafPiece {
                         let tx = proof_tx
                             .as_ref()
-                            .filter(|_| leaf_pieces)
                             .ok_or_else(|| wire::invalid("unexpected leaf piece"))?;
                         let Some(artifact_bytes) = received_artifacts[id] else {
                             return Err(wire::invalid("leaf piece arrived before its artifacts"));
@@ -2920,50 +2309,40 @@ fn open_levels(
                             .map_err(|_| wire::invalid("join artifact receiver stopped"))?;
                         return Ok(());
                     }
-                    if early_join {
-                        let Some(artifact_bytes) = received_artifacts[id] else {
-                            return Err(wire::invalid("leaf proof arrived before its artifacts"));
-                        };
-                        if artifact_bytes + bytes.len() > Kind::Leaf.limit() {
-                            return Err(wire::invalid("leaf exceeds its combined byte limit"));
-                        }
-                        let reply: LeafProofReply = wire::decode(bytes)?;
-                        let (plan, proof) = (reply.plan, reply.proof.into_proof()?);
-                        if let Some(tx) = &proof_tx {
-                            take_leaf_reply(
-                                &mut streamed_proofs,
-                                owners,
-                                &bind.digest,
-                                id,
-                                plan,
-                                (),
-                            )?;
-                            let leaf = owners
-                                .iter()
-                                .position(|&owner| owner == id)
-                                .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
-                            clock.mark(format_args!("leaf-received-W{id}"));
-                            handoff(format_args!(" target=lander leaf={leaf}"));
-                            let _ = tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
-                            return Ok(());
-                        }
-                        take_leaf_reply(&mut proofs, owners, &bind.digest, id, plan, proof)?;
-                    } else {
-                        let reply: LeafReply = wire::decode(bytes)?;
-                        let proof = reply.proof.into_proof()?;
-                        take_leaf_reply(&mut proofs, owners, &bind.digest, id, reply.plan, proof)?;
-                        legacy_artifacts[id] = Some(reply.artifacts);
+                    let tx = proof_tx
+                        .as_ref()
+                        .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
+                    let Some(artifact_bytes) = received_artifacts[id] else {
+                        return Err(wire::invalid("leaf proof arrived before its artifacts"));
+                    };
+                    if artifact_bytes + bytes.len() > Kind::Leaf.limit() {
+                        return Err(wire::invalid("leaf exceeds its combined byte limit"));
                     }
+                    let reply: LeafProofReply = wire::decode(bytes)?;
+                    let proof = reply.proof;
+                    take_leaf_reply(
+                        &mut streamed_proofs,
+                        owners,
+                        &bind.digest,
+                        id,
+                        reply.plan,
+                        (),
+                    )?;
+                    let leaf = owners
+                        .iter()
+                        .position(|&owner| owner == id)
+                        .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                     clock.mark(format_args!("leaf-received-W{id}"));
-                    handoff(format_args!(" target=relay"));
+                    handoff(format_args!(" target=lander leaf={leaf}"));
+                    let _ = tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
                     Ok(())
                 },
             )
-            .map_err(fail);
+            .map_err(peer_io);
         drop(artifacts_tx);
         drop(proof_tx);
         let relayed = relayed.and_then(|()| {
-            if stream_join {
+            if !closed {
                 leaves_in_order(owners, local_leaf, (), &mut streamed_proofs, |_, ()| Ok(()))?;
             }
             Ok(())
@@ -2996,72 +2375,21 @@ fn open_levels(
             .transpose()?;
         Ok::<_, Error>((plan, local, join))
     })?;
-    let with_plan = |result: Result<(WlfmProof, cluster_levels::LeafPoints), String>, plan| {
-        result
-            .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
-            .map_err(fail)
-    };
-    let local = match local {
-        Local::Closed(proof) => return Ok((proof, Vec::new(), None)),
-        Local::Streamed => {
-            let (_, join) = built_join.ok_or_else(|| fail("missing early join"))?;
-            return with_plan(join.prove_streamed(clock, retained), plan);
-        }
-        Local::Leaf(local) => local,
-    };
-    let (local_child, local_proof) = *local;
-    let proofs = leaves_in_order(owners, local_leaf, local_proof, &mut proofs, |_, proof| {
-        Ok(proof)
-    })?;
-    if let Some((children, level)) = built_join {
-        return with_plan(level.prove_whole(&children, proofs, clock, retained), plan);
+    if let Some(proof) = closed_proof {
+        return Ok((proof, cluster_levels::JoinPoints::ready(Vec::new()), None));
     }
-    let rounds = level_rounds(&plan);
-    let layout = plan.child_layout();
-    let groups = leaf_group_counts(&plan, owners.len());
-    let bounds = cluster_levels::cluster_bounds(&plan).map_err(fail)?;
-    let children = leaves_in_order(
-        owners,
-        local_leaf,
-        local_child,
-        &mut legacy_artifacts,
-        |leaf, artifacts| {
-            worker_child(
-                artifacts,
-                groups[leaf],
-                &layout,
-                rounds,
-                bounds.leaves[leaf],
-            )
-        },
-    )?;
-    clock.mark("leaf-artifacts-ready");
-    #[cfg(test)]
-    WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
-    let leaves = children.into_iter().zip(proofs).collect();
-    let result = cluster_levels::prove_join_staged(
-        &layout,
-        rounds,
-        leaves,
-        join_format,
-        Some(bounds.join),
-        clock,
-        retained,
-    );
-    with_plan(result, plan)
+    built_join
+        .ok_or_else(|| fail("missing early join"))?
+        .prove_streamed(clock, retained)
+        .map(|(proof, points)| (proof, points, Some(Box::new(plan))))
+        .map_err(fail)
 }
 
-/// The frame kinds a worker's range counts may arrive in: the compact kind
-/// only when this coordinator's own knob is on.
-fn count_kinds(compact: bool) -> &'static [Kind] {
-    if compact {
-        &[Kind::RangeCounts, Kind::CompactRangeCounts]
-    } else {
-        &[Kind::RangeCounts]
-    }
-}
+// An empty range uses the regular frame. Nonempty counts use the compact
+// frame when their values fit its encoding.
+const COUNT_KINDS: &[Kind] = &[Kind::RangeCounts, Kind::CompactRangeCounts];
 
-/// A worker's range counts from a frame of `kind` (one [`count_kinds`]
+/// A worker's range counts from a frame of `kind` (one [`COUNT_KINDS`]
 /// admitted), for a range that ends at `end`: an empty range sends no counts,
 /// any other range sends BITWISE counts.
 fn range_counts(kind: Kind, bytes: &AlignedVec, end: usize) -> Result<range::Counts, Error> {
@@ -3084,14 +2412,9 @@ fn range_counts(kind: Kind, bytes: &AlignedVec, end: usize) -> Result<range::Cou
     Ok(counts)
 }
 
-/// A worker's range counts as a frame: the compact kind when `compact` and
-/// the counts admit it ([`range::Counts::compact`]), else the dense one.
-pub(super) fn counts_frame(
-    counts: &range::Counts,
-    compact: bool,
-) -> Result<(Kind, AlignedVec), Error> {
-    let compact = compact.then(|| counts.compact()).flatten();
-    let (kind, bytes) = if let Some(compact) = compact {
+/// Uses the compact frame whenever the counts fit its encoding.
+fn counts_frame(counts: &range::Counts) -> Result<(Kind, AlignedVec), Error> {
+    let (kind, bytes) = if let Some(compact) = counts.compact() {
         (
             Kind::CompactRangeCounts,
             rkyv::to_bytes::<rkyv::rancor::Error>(&compact),
@@ -3202,75 +2525,12 @@ pub(in crate::block_whir) struct Worker<'a> {
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
-    /// Bind's prepared roots, for a leaf plan that waits for them
-    /// ([`ROOTS_FROM_BIND`]).
-    bind_roots: BindRoots,
-}
-
-/// The prepared roots Bind carries, set once Bind is checked, or the reason
-/// none will come; read by a leaf plan that waits for them
-/// ([`ROOTS_FROM_BIND`]).
-#[derive(Default)]
-struct BindRoots {
-    state: Mutex<Option<Result<Vec<PreparedRoots>, String>>>,
-    changed: std::sync::Condvar,
-}
-
-impl BindRoots {
-    fn set(&self, roots: Result<Vec<PreparedRoots>, String>) {
-        self.state.lock().unwrap().get_or_insert(roots);
-        self.changed.notify_all();
-    }
-
-    /// The roots once set; gives up at `deadline`, or as soon as the
-    /// worker is `cancelled` (its attempt failed or its coordinator left).
-    fn wait(
-        &self,
-        deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> Result<Vec<PreparedRoots>, String> {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if let Some(roots) = state.as_ref() {
-                return roots.clone();
-            }
-            if cancelled.load(Ordering::Relaxed) {
-                return Err("the attempt was cancelled before Bind's prepared roots came".into());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("Bind's prepared roots did not come in time".into());
-            }
-            state = self
-                .changed
-                .wait_timeout(state, left.min(Duration::from_millis(50)))
-                .unwrap()
-                .0;
-        }
-    }
-}
-
-/// Fails a wait on Bind's roots ([`BindRoots`]) when the worker's assigned
-/// work ends without a checked Bind (an error before or in the openings: a
-/// leaf chain spawned at Assign waits on these roots).
-struct BindRootsOnDrop<'a>(&'a BindRoots);
-
-impl Drop for BindRootsOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0
-            .set(Err("the openings ended before a checked Bind".into()));
-    }
 }
 
 impl Worker<'_> {
     /// Sends this range's counts (`when` names the point, for the log).
-    pub(super) fn send_counts(
-        &self,
-        counts: &range::Counts,
-        compact: bool,
-        when: &str,
-    ) -> Result<(), Error> {
-        let (kind, bytes) = counts_frame(counts, compact)?;
+    pub(super) fn send_counts(&self, counts: &range::Counts, when: &str) -> Result<(), Error> {
+        let (kind, bytes) = counts_frame(counts)?;
         self.socket
             .write_frame(self.commit_deadline, kind, self.attempt, &bytes)
             .map_err(fail)?;
@@ -3322,7 +2582,7 @@ impl Worker<'_> {
 
     fn leaf_plan(
         &self,
-        (elf, opts, format): (&[u8], &ProofOptions, &BlockFormat),
+        (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
         owners: &[usize],
         statement: BlockStatement<'_>,
         roots: crate::lfm::whir_block::PreparedRootsFrom<'_>,
@@ -3336,7 +2596,7 @@ impl Worker<'_> {
             .as_ref()
             .ok_or_else(|| fail("single active leaf must be terminal"))?;
         let plan =
-            cluster_levels::cluster_plan_from(elf, opts, format, statement, roots, Some(map))
+            cluster_levels::cluster_plan_from(program, opts, format, statement, roots, Some(map))
                 .map_err(fail)?;
         mark_plan_done(self.clock);
         Ok((plan, leaf))
@@ -3417,21 +2677,11 @@ impl Worker<'_> {
     fn open_sent(
         &self,
         plan: &Plan,
+        leaf_statement: &OwnedBlockStatement,
         private: Vec<SentGroup<'_>>,
-        groups: &[Vec<u32>],
         config: &multilinear::whir_chain::ChainConfig,
-        level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
-        assigned_leaf: Option<Assigned<'_>>,
+        (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
     ) -> Result<(), Error> {
-        let mut at = 0;
-        let starts: Vec<_> = groups
-            .iter()
-            .map(|tables| {
-                let start = at;
-                at += tables.len();
-                start
-            })
-            .collect();
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
@@ -3447,8 +2697,7 @@ impl Worker<'_> {
         let _ = self.watchdog.send(("open", deadline));
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
         let mut post = multilinear::whir_hash::whir_sponge();
-        if bind.leaf_statement.is_some() != level_inputs.is_some()
-            || bind.plan.statement != plan.statement
+        if bind.plan.statement != plan.statement
             || bind.plan.groups.len() != plan.owners.len()
             || bind.plan.digest() != bind.digest
             || !bind
@@ -3460,42 +2709,33 @@ impl Worker<'_> {
             || bind.plan.replay(&mut post) != bind.challenges
             || private
                 .iter()
-                .any(|(_, _, _, reply)| !bind.plan.groups[reply.group].matches(&reply.receipt))
+                .any(|(_, _, reply)| !bind.plan.groups[reply.group].matches(&reply.receipt))
         {
             return Err(fail("invalid sealed plan"));
         }
+        // The leaf is derived from the statement Assign carried and was
+        // checked against: Bind's must be the same one.
+        let same = |a: &OwnedBlockStatement, b: &OwnedBlockStatement| {
+            let bytes = |s| rkyv::to_bytes::<rkyv::rancor::Error>(s).map_err(fail);
+            Ok::<_, Error>(bytes(a)?.as_slice() == bytes(b)?.as_slice())
+        };
+        if !same(leaf_statement, &bind.leaf_statement)? {
+            return Err(fail("Bind's leaf statement disagrees with Assign's"));
+        }
         self.clock.mark("seal-checked");
-        self.bind_roots.set(Ok(bind
-            .plan
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(_, group)| !group.prepared_roots.is_empty())
-            .map(|(index, group)| (index, group.prepared_roots.clone()))
-            .collect()));
         #[cfg(test)]
         fault_pause("bind");
-        let has_leaf = level_inputs.is_some() && !private.is_empty();
-        let open_groups = |leaf_groups: Option<LeafGroups>| {
+        let has_leaf = !private.is_empty();
+        let open_groups = |leaf_groups: LeafGroups| {
             self.clock.mark("base-openings-start");
-            if has_leaf
-                && range::owner_groups()
-                && let Some(card) = self.owner_card()
-            {
+            if let Some(card) = self.owner_card() {
                 let owned = private
                     .into_iter()
-                    .map(|(group, prepared, _, reply)| {
-                        debug_assert!(prepared.is_none());
-                        (reply.group, group)
-                    })
+                    .map(|(group, _, reply)| (reply.group, group))
                     .collect();
                 let post = post.clone();
                 let challenges = bind.challenges;
-                let deliver = |group, parts| {
-                    if let Some(tx) = &leaf_groups {
-                        tx.send((group, worker_group_parts(parts)));
-                    }
-                };
+                let deliver = |group, parts| leaf_groups.send((group, worker_group_parts(parts)));
                 let groups = multilinear::gpu::on_indexed_card(card, false, move || {
                     open_owner(
                         owned,
@@ -3519,15 +2759,8 @@ impl Worker<'_> {
             }
             let mut delivered = None;
             let mut delivered_groups = 0;
-            for (
-                committed,
-                prepared,
-                card,
-                CommitReply {
-                    group, descriptor, ..
-                },
-            ) in private
-            {
+            for (committed, card, reply) in private {
+                let group = reply.group;
                 let opened = Instant::now();
                 if self.cancelled.load(Ordering::Relaxed) {
                     return Err(fail("coordinator disconnected"));
@@ -3535,62 +2768,16 @@ impl Worker<'_> {
                 wire::remaining(deadline).map_err(fail)?;
                 let post = post.clone();
                 let challenges = bind.challenges;
-                let start = starts[group];
                 let (parts, _) = multilinear::gpu::on_indexed_card(card, false, move || {
-                    let borrowed = prepared
-                        .as_ref()
-                        .map_or_else(Vec::new, |p| multilinear::stacking::borrow(&p.columns));
-                    let prepared_opening: Vec<_> = prepared
-                        .iter()
-                        .map(|p| multilinear_block::BlockPrepared {
-                            card,
-                            group: 0,
-                            tables: p
-                                .tables
-                                .iter()
-                                .map(|&(index, len)| (index - start, len))
-                                .collect(),
-                            commitment: (&p.commitment).into(),
-                            columns: &borrowed,
-                            packed: None,
-                        })
-                        .collect();
-                    committed.open_replica_group(
-                        group,
-                        config,
-                        &post,
-                        challenges,
-                        &prepared_opening,
-                    )
-                    // Everything in this closure, including its prepared stack,
-                    // drops before the writer can block on the result.
+                    committed.open_replica_group(group, config, &post, challenges, &[])
                 })
                 .map_err(|e| fail(format_args!("group {group}: {e:?}")))?;
                 self.clock.opened(group, opened);
-                let parts = worker_group_parts(parts);
-                if level_inputs.is_some() {
-                    if let Some(tx) = &leaf_groups {
-                        tx.send((group, parts));
-                        if let Some(stamp) = self.clock.sample() {
-                            delivered = Some(stamp);
-                            delivered_groups += 1;
-                        }
-                    }
-                    continue;
+                leaf_groups.send((group, worker_group_parts(parts)));
+                if let Some(stamp) = self.clock.sample() {
+                    delivered = Some(stamp);
+                    delivered_groups += 1;
                 }
-                self.socket
-                    .send(
-                        deadline,
-                        self.attempt,
-                        Kind::Result,
-                        &GroupReply {
-                            group,
-                            descriptor,
-                            plan: bind.digest,
-                            parts,
-                        },
-                    )
-                    .map_err(fail)?;
             }
             if let Some(last) = delivered {
                 self.clock.mark_with(
@@ -3604,13 +2791,16 @@ impl Worker<'_> {
             self.clock.mark("base-openings-end");
             Ok::<_, Error>(())
         };
+        // The leaf's plan from Bind, with the sealed plan's prepared roots
+        // rather than this worker's own commit of the prepared tables (0.8 s
+        // on one host thread). They were checked above against the plan's
+        // derived list, which the challenges replay absorbs. Wrong roots
+        // cannot make a wrong proof pass: no verifier takes them from a proof;
+        // it commits the prepared tables itself or reads its trusted key
+        // (`PreparedRootsFrom::Verifier`), so a leaf over other roots fails
+        // its check.
         let derive_plan = || {
-            let (elf, opts, format) = level_inputs.ok_or_else(|| fail("missing leaf inputs"))?;
-            let statement = bind
-                .leaf_statement
-                .as_ref()
-                .ok_or_else(|| fail("missing leaf statement"))?
-                .view();
+            let statement = leaf_statement.view();
             let roots: Vec<_> = bind
                 .plan
                 .groups
@@ -3620,29 +2810,16 @@ impl Worker<'_> {
                 .map(|(index, group)| (index, group.prepared_roots.clone()))
                 .collect();
             self.leaf_plan(
-                (elf, opts, format),
+                (program, opts, format),
                 &plan.owners,
                 statement,
                 crate::lfm::whir_block::PreparedRootsFrom::Given(&roots),
             )
         };
         if has_leaf {
-            let (plan, leaf, pre, arena) = range_leaf_inputs(
-                derive_plan,
-                |tx| open_groups(Some(tx)),
-                &bind,
-                setting(LEAF_AT_BIND).as_deref() == Some("1"),
-                assigned_leaf,
-                self.clock,
-            )?;
-            let early_join = setting(EARLY_JOIN_ENV).as_deref() == Some("1");
-            // Test faults on the early frame (worker 0 only): it is sent unasked,
-            // twice, after the proof, for another plan or program, alone, or just
-            // before the worker exits. Each must end in a refusal.
-            #[cfg(test)]
-            let send_early = early_join || fault_is("early-unasked");
-            #[cfg(not(test))]
-            let send_early = early_join;
+            let (plan, leaf, pre, arena) =
+                range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
+            // Test faults exercise the order and validation of artifact and proof frames.
             let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts, stage: &str| {
                 self.socket
                     .send_sized_marked(
@@ -3658,141 +2835,43 @@ impl Worker<'_> {
             let skip_proof = fault_is("early-artifacts-only");
             #[cfg(not(test))]
             let skip_proof = false;
-            // In pieces ([`LEAF_PIECES`]): the leg's pieces go out on a thread of
-            // their own as the prove opens its groups, followed by the proof.
-            // With proof-first, wait for the proof write before releasing the level.
-            let pieces = early_join && setting(LEAF_PIECES).as_deref() == Some("1");
+            // Pieces stream as groups open. Join their writer before sending
+            // the complete proof, after the leaf level and its card are released.
             let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
-            let send_proof = |child: &WlfmChild, proof| -> Result<(), Error> {
-                self.clock.mark("leaf-send-start");
-                if early_join {
-                    self.socket.send_sized_marked(
-                        deadline,
-                        self.attempt,
-                        Kind::Leaf,
-                        &LeafProofReply {
-                            plan: bind.digest,
-                            proof: LeafProofBytes::of(proof),
-                        },
-                        Some((self.clock, &"leaf-proof")),
-                    )
-                } else {
-                    self.socket.send_sized_marked(
-                        deadline,
-                        self.attempt,
-                        Kind::Leaf,
-                        &LeafReply {
-                            plan: bind.digest,
-                            artifacts: faulted_shapes(
-                                LeafArtifacts::from_build(&child.artifacts),
-                                level_rounds(&plan),
-                                child.artifacts.bound,
+            let plan_digest = bind.digest;
+            let (_child, proof, (pieces, piece_bytes)) = std::thread::scope(|scope| {
+                let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
+                let sender = scope.spawn(move || -> Result<_, Error> {
+                    let (mut pieces, mut piece_bytes) = (0usize, 0usize);
+                    for (index, words) in out_rx {
+                        #[allow(unused_mut)]
+                        let mut reply = LeafPieceReply::new(plan_digest, index, &words);
+                        #[cfg(test)]
+                        if fault_is("leaf-piece-altered") && index == 1 {
+                            reply.words[0][0] ^= 1;
+                        }
+                        piece_bytes += socket
+                            .send_sized_marked(
+                                deadline,
+                                attempt,
+                                Kind::LeafPiece,
+                                &reply,
+                                Some((clock, &format_args!("leaf-piece-{index}"))),
                             )
-                            .map_err(fail)?,
-                            proof: LeafProofBytes::of(proof),
-                        },
-                        Some((self.clock, &"leaf-proof")),
-                    )
-                }
-                .map_err(fail)?;
-                self.clock.mark("leaf-sent");
-                Ok(())
-            };
-            let proof_first = setting(LEAF_PROOF_FIRST).as_deref() == Some("1");
-            let (child, proof, proof_sent) = std::thread::scope(|scope| {
-                let (out_tx, out_rx) = mpsc::channel::<cluster_levels::LeafOut>();
-                let (sent_tx, sent_rx) = mpsc::channel();
-                let sender = pieces.then(|| {
-                    let plan = bind.digest;
-                    // The forwarded settings (the leaf's encoding) live on this
-                    // thread; the sender runs under them.
-                    let settings = witness_settings();
-                    scope.spawn(move || -> Result<bool, Error> {
-                        let _settings = SettingsGuard::install(settings);
-                        let mut sent = false;
-                        // The bytes the pieces carry, against the whole proof
-                        // sent after them (one log line).
-                        let (mut pieces, mut piece_bytes) = (0usize, 0usize);
-                        for out in out_rx {
-                            match out {
-                                cluster_levels::LeafOut::Piece(index, words) => {
-                                    #[allow(unused_mut)]
-                                    let mut reply = LeafPieceReply::new(plan, index, &words);
-                                    #[cfg(test)]
-                                    if fault_is("leaf-piece-altered") && index == 1 {
-                                        reply.words[0][0] ^= 1;
-                                    }
-                                    piece_bytes += socket
-                                        .send_sized_marked(
-                                            deadline,
-                                            attempt,
-                                            Kind::LeafPiece,
-                                            &reply,
-                                            Some((clock, &format_args!("leaf-piece-{index}"))),
-                                        )
-                                        .map_err(fail)?;
-                                    pieces += 1;
-                                    if index == 0 {
-                                        clock.mark("leaf-front-sent");
-                                    }
-                                }
-                                cluster_levels::LeafOut::Proof(proof) => {
-                                    // A proof that is not the one its pieces
-                                    // came from: one answer moved.
-                                    #[cfg(any(test, feature = "test-faults"))]
-                                    let proof = if fault_is("leaf-proof-altered") {
-                                        let mut proof = *proof;
-                                        proof.commit_ood[0] += crate::tables::types::FEE::one();
-                                        Box::new(proof)
-                                    } else {
-                                        proof
-                                    };
-                                    clock.mark("leaf-send-start");
-                                    let proof_bytes = socket
-                                        .send_sized_marked(
-                                            deadline,
-                                            attempt,
-                                            Kind::Leaf,
-                                            &LeafProofReply {
-                                                plan,
-                                                proof: LeafProofBytes::of(*proof),
-                                            },
-                                            Some((clock, &"leaf-proof")),
-                                        )
-                                        .map_err(fail)?;
-                                    clock.mark("leaf-sent");
-                                    sent = true;
-                                    let _ = sent_tx.send(());
-                                    eprintln!(
-                                        "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
-                                    );
-                                }
-                            }
+                            .map_err(fail)?;
+                        pieces += 1;
+                        if index == 0 {
+                            clock.mark("leaf-front-sent");
                         }
-                        Ok(sent)
-                    })
+                    }
+                    Ok((pieces, piece_bytes))
                 });
-                let sink = |out: cluster_levels::LeafOut| {
-                    let _ = out_tx.send(out);
-                };
-                let mut whole_proof_sent = false;
-                let mut deliver = |child: &WlfmChild, proof| {
-                    if skip_proof {
-                        return Ok(());
+                let sink = |index, words: Vec<_>| {
+                    #[cfg(test)]
+                    if fault_is("early-proof-first") {
+                        return;
                     }
-                    if pieces {
-                        out_tx
-                            .send(cluster_levels::LeafOut::Proof(Box::new(proof)))
-                            .map_err(|_| "leaf piece sender stopped")?;
-                        if proof_first {
-                            sent_rx.recv().map_err(|_| "the leaf proof was not sent")?;
-                        }
-                        Ok(())
-                    } else {
-                        send_proof(child, proof).map_err(|e| e.to_string())?;
-                        whole_proof_sent = true;
-                        Ok(())
-                    }
+                    let _ = out_tx.send((index, words));
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
                     &plan,
@@ -3805,86 +2884,98 @@ impl Worker<'_> {
                         if fault_is("early-proof-first") {
                             return Ok(());
                         }
-                        if send_early {
-                            #[allow(unused_mut)]
-                            let mut bound = bind.digest;
-                            #[cfg(test)]
-                            if fault_is("early-other-plan") {
-                                bound[0] ^= 1;
-                            }
-                            let artifacts = faulted_shapes(
-                                LeafArtifacts::from_build(&child.artifacts),
+                        #[allow(unused_mut)]
+                        let mut bound = bind.digest;
+                        #[cfg(test)]
+                        if fault_is("early-other-plan") {
+                            bound[0] ^= 1;
+                        }
+                        let artifacts = faulted_shapes(
+                            LeafArtifacts::from_build(&child.artifacts),
+                            level_rounds(&plan),
+                            child.artifacts.bound,
+                        )?;
+                        #[cfg(all(test, feature = "test-security"))]
+                        let artifacts = if fault_is("early-other-program") {
+                            // A leaf bound by evaluation has no prepared root:
+                            // another program is another shape (its first
+                            // chip table halved or doubled), self-consistent.
+                            artifacts.self_consistent(
                                 level_rounds(&plan),
                                 child.artifacts.bound,
-                            )?;
-                            #[cfg(all(test, feature = "test-security"))]
-                            let artifacts = if fault_is("early-other-program") {
-                                // A leaf bound by evaluation has no prepared root:
-                                // another program is another shape (its first
-                                // chip table halved or doubled), self-consistent.
-                                artifacts.self_consistent(
-                                    level_rounds(&plan),
-                                    child.artifacts.bound,
-                                    |_, _, chunks, _| {
-                                        let rows = &mut chunks[0][0];
-                                        *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
-                                    },
-                                )?
-                            } else {
-                                artifacts
-                            };
-                            send_artifacts(bound, artifacts, "leaf-artifacts")
-                                .map_err(|e| e.to_string())?;
-                            self.clock.mark("leaf-artifacts-sent");
-                            #[cfg(test)]
-                            if fault_is("early-duplicate") {
-                                send_artifacts(
-                                    bound,
-                                    LeafArtifacts::from_build(&child.artifacts),
-                                    "leaf-artifacts-duplicate",
-                                )
-                                .map_err(|e| e.to_string())?;
-                            }
-                            #[cfg(test)]
-                            if fault_is("early-artifacts-exit") {
-                                eprintln!("CLUSTER TEST: worker exits after its early artifacts");
-                                std::process::exit(0);
-                            }
+                                |_, _, chunks, _| {
+                                    let rows = &mut chunks[0][0];
+                                    *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
+                                },
+                            )?
+                        } else {
+                            artifacts
+                        };
+                        send_artifacts(bound, artifacts, "leaf-artifacts")
+                            .map_err(|e| e.to_string())?;
+                        self.clock.mark("leaf-artifacts-sent");
+                        #[cfg(test)]
+                        if fault_is("early-duplicate") {
+                            send_artifacts(
+                                bound,
+                                LeafArtifacts::from_build(&child.artifacts),
+                                "leaf-artifacts-duplicate",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        #[cfg(test)]
+                        if fault_is("early-artifacts-exit") {
+                            eprintln!("CLUSTER TEST: worker exits after its early artifacts");
+                            std::process::exit(0);
                         }
                         Ok(())
                     },
-                    pieces.then_some(&sink as cluster_levels::LeafSink<'_>),
-                    (pieces || proof_first)
-                        .then_some(&mut deliver as cluster_levels::LeafProofSink<'_>),
+                    &sink,
                 )
                 .map_err(fail);
                 drop(out_tx);
-                let sent = match sender {
-                    Some(sender) => sender
-                        .join()
-                        .map_err(|_| fail("leaf piece sender panicked"))??,
-                    None => false,
-                };
+                let stats = sender
+                    .join()
+                    .map_err(|_| fail("leaf piece sender panicked"))??;
                 let (child, proof) = proved?;
-                Ok::<_, Error>((child, proof, whole_proof_sent || sent))
+                Ok::<_, Error>((child, proof, stats))
             })?;
-            if !skip_proof
-                && !proof_sent
-                && let Some(proof) = proof
-            {
-                send_proof(&child, proof)?;
+            if !skip_proof {
+                #[cfg(any(test, feature = "test-faults"))]
+                let proof = {
+                    let mut proof = proof;
+                    if fault_is("leaf-proof-altered") {
+                        proof.commit_ood[0] += crate::tables::types::FEE::one();
+                    }
+                    proof
+                };
+                clock.mark("leaf-send-start");
+                let proof_bytes = socket
+                    .send_sized_marked(
+                        deadline,
+                        attempt,
+                        Kind::Leaf,
+                        &LeafProofReply {
+                            plan: plan_digest,
+                            proof,
+                        },
+                        Some((clock, &"leaf-proof")),
+                    )
+                    .map_err(fail)?;
+                clock.mark("leaf-sent");
+                eprintln!(
+                    "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
+                );
             }
             #[cfg(test)]
             if fault_is("early-proof-first") {
                 send_artifacts(
                     bind.digest,
-                    LeafArtifacts::from_build(&child.artifacts),
+                    LeafArtifacts::from_build(&_child.artifacts),
                     "leaf-artifacts",
                 )
                 .map_err(fail)?;
             }
-        } else {
-            open_groups(None)?;
         }
         self.socket
             .write_frame_marked(
@@ -3906,14 +2997,6 @@ impl Worker<'_> {
             .map_err(fail)?
             .map_err(fail)?;
         self.clock.mark("finish-received");
-        #[cfg(test)]
-        if fault_is("no-finish") {
-            return Ok(());
-        }
-        self.socket
-            .write_frame(finish_deadline, Kind::Finish, self.attempt, &[])
-            .map_err(fail)?;
-        self.clock.mark("finish-sent");
         Ok(())
     }
 }
@@ -3976,12 +3059,6 @@ thread_local! {
     pub(crate) static HOLD_ASSIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only: the held Assign, sent after the commit phase.
     static HELD_ASSIGN: RefCell<Option<AlignedVec>> = const { RefCell::new(None) };
-    /// Test only: on the coordinator's thread, every tail word on (`true`)
-    /// or off (`false`) whatever the environment says ([`TailWords`]).
-    pub(crate) static TAIL_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// Test only: on the coordinator's thread, each encoded Assign's digest
-    /// and whether it left before the workers' counts were joined.
-    pub(crate) static ASSIGN_DIGESTS: RefCell<Vec<(Digest32, bool)>> = const { RefCell::new(Vec::new()) };
     /// Test only: the workers the held Assign went to, after the commit phase.
     pub(crate) static HELD_ASSIGN_SENT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -3990,6 +3067,33 @@ thread_local! {
 #[cfg(any(test, feature = "test-faults"))]
 pub(crate) fn fault_is(name: &str) -> bool {
     std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() == Ok(name)
+}
+
+/// Apply count-frame faults to both the early counts and the final description.
+#[cfg(test)]
+pub(super) fn fault_counts(counts: &mut range::Counts) {
+    match std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() {
+        Ok("bitwise-increment") => counts.bitwise[0] += 1,
+        Ok("bitwise-multiple-rows") => {
+            let middle = counts.bitwise.len() / 2;
+            counts.bitwise[middle] += 3;
+            *counts.bitwise.last_mut().unwrap() += 2;
+        }
+        Ok("bitwise-short") => {
+            counts.bitwise.pop();
+        }
+        Ok("bitwise-field-limit") => {
+            counts.bitwise[0] = math::field::goldilocks::GOLDILOCKS_PRIME;
+        }
+        Ok("decode-increment") => counts.decode[0].1 += 1,
+        Ok("decode-unordered") => counts.decode.swap(0, 1),
+        Ok("decode-out-of-range") => counts.decode = vec![(usize::MAX, 1)],
+        Ok("keccak-increment") => counts.keccak += 1,
+        // A SHA-256 count without its call tables, and the reverse.
+        Ok("sha256-count-unstated") => counts.sha256 += 1,
+        Ok("sha256-count-dropped") => counts.sha256 = 0,
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -4054,74 +3158,321 @@ pub fn serve_attempts(
     format: &BlockFormat,
     attempts: NonZeroUsize,
 ) -> Result<(), Error> {
-    let endpoint = topology
-        .endpoints
-        .get(id)
-        .ok_or_else(|| fail("unknown worker index"))?;
-    let token = endpoint
-        .token
-        .as_ref()
-        .ok_or_else(|| fail("missing worker token"))?;
-    let cards = topology.worker_cards(id).map_err(fail)?;
-    if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards.as_str()) {
-        return Err(fail(format!(
-            "worker {id} requires LAMBDA_VM_CARDS={cards}"
-        )));
-    }
-    check_memory_format(format)?;
-    lock_block_pool();
-    let listener = TcpListener::bind(endpoint.address).map_err(fail)?;
-    let context = topology.context(id, &profile(opts, format)).map_err(fail)?;
-    listener.set_nonblocking(true).map_err(fail)?;
+    serve_attempts_with_inputs(topology, id, opts, format, attempts, None)
+}
+
+pub(crate) fn serve_attempts_with_inputs(
+    topology: &Topology,
+    id: usize,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    attempts: NonZeroUsize,
+    input_dir: Option<&Path>,
+) -> Result<(), Error> {
+    let mut worker = WorkerListener::bind(topology, id, opts, format, None)?;
     for attempt in 0..attempts.get() {
         let (socket, deadline) = if attempt == 0 {
             // The first attempt connects and starts within startup.
             let deadline = Instant::now() + topology.startup;
-            (accept(&listener, token, &context, id, deadline)?, deadline)
+            (worker.accept(deadline)?, deadline)
         } else {
             // A later one comes after the coordinator's join proof and file
             // check: it gets that wait to connect, then startup to start.
             let wait = Instant::now() + topology.next_attempt;
-            let socket = accept(&listener, token, &context, id, wait)?;
+            let socket = worker.accept(wait)?;
             (socket, Instant::now() + topology.startup)
         };
-        serve_attempt(topology, id, opts, format, &socket, deadline)?;
+        serve_attempt(
+            topology,
+            id,
+            opts,
+            format,
+            &socket,
+            Incoming::OneShot(deadline),
+            input_dir,
+        )?;
     }
     Ok(())
 }
 
-fn accept(
-    listener: &TcpListener,
-    token: &Digest32,
-    context: &Digest32,
+pub(crate) fn serve_resident(
+    topology: &Topology,
     id: usize,
-    deadline: Instant,
-) -> Result<Connection, Error> {
-    loop {
-        let left = wire::remaining(deadline).map_err(fail)?;
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let handshake = stream.set_nonblocking(false).and_then(|()| {
-                    wire::authenticate(
-                        stream,
-                        deadline.min(Instant::now() + HANDSHAKE_TIMEOUT),
-                        token,
-                        context,
-                        false,
-                    )
-                });
-                match handshake {
-                    Ok(socket) => return Ok(socket),
-                    Err(error) => eprintln!("CLUSTER TCP: worker {id} rejected handshake: {error}"),
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    elf: Vec<u8>,
+    input_dir: Option<&Path>,
+) -> Result<(), Error> {
+    let guest = SessionGuest::new(elf)?;
+    let mut worker = WorkerListener::bind(topology, id, opts, format, Some(&guest))?;
+    let sessions = ResidentSessions::default();
+    std::thread::scope(|scope| {
+        let (_stop, stop) = mpsc::channel();
+        let sessions = &sessions;
+        scope.spawn(move || {
+            if let Err(error) = worker.listen(topology.startup, sessions, &stop, accept_stream) {
+                sessions.fail(error);
+            }
+        });
+        let mut current = None;
+        loop {
+            let socket = sessions.idle(current.take())?;
+            let job = socket.reader().wait_for_job(topology.startup);
+            // A replacement may have closed the socket while this read was
+            // completing. It can only do that before the job is claimed.
+            if !sessions.claim() {
+                continue;
+            }
+            let job = match job {
+                Ok(job) => job,
+                Err(error) => {
+                    eprintln!("CLUSTER TCP: worker {id} closed session: {error}");
+                    socket.close();
+                    continue;
                 }
+            };
+            let result = serve_attempt(
+                topology,
+                id,
+                opts,
+                format,
+                &socket,
+                Incoming::Session(&guest, job),
+                input_dir,
+            );
+            if result.is_err() {
+                socket.close();
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(left.min(Duration::from_millis(10)));
+            crate::alloc_purge::purge_resident_job();
+            match result {
+                Ok(()) => current = Some(socket),
+                Err(error) => eprintln!("CLUSTER TCP: worker {id} closed session: {error}"),
             }
-            Err(e) => return Err(fail(e)),
+        }
+    })
+}
+
+#[derive(Default)]
+struct ResidentSessions {
+    state: Mutex<SessionState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct SessionState {
+    idle: Option<Arc<Connection>>,
+    pending: Option<Arc<Connection>>,
+    failure: Option<Error>,
+}
+
+impl ResidentSessions {
+    fn offer(&self, socket: Connection) {
+        let mut state = self.state.lock().unwrap();
+        // The newest authenticated coordinator may replace a socket awaiting
+        // a job. An active proof owns its socket until it finishes.
+        if let Some(idle) = state.idle.take() {
+            idle.close();
+        }
+        state.pending = Some(Arc::new(socket));
+        self.ready.notify_one();
+    }
+
+    fn idle(&self, mut current: Option<Arc<Connection>>) -> Result<Arc<Connection>, Error> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(error) = state.failure.take() {
+                return Err(error);
+            }
+            if let Some(socket) = state.pending.take().or_else(|| current.take()) {
+                state.idle = Some(socket.clone());
+                return Ok(socket);
+            }
+            state = self.ready.wait(state).unwrap();
         }
     }
+
+    fn claim(&self) -> bool {
+        self.state.lock().unwrap().idle.take().is_some()
+    }
+
+    fn fail(&self, error: Error) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(idle) = state.idle.take() {
+            idle.close();
+        }
+        state.failure = Some(error);
+        self.ready.notify_one();
+    }
+}
+
+struct WorkerListener<'a> {
+    listener: TcpListener,
+    token: &'a Digest32,
+    context: Digest32,
+    id: usize,
+    last_rejection: Option<Instant>,
+}
+
+fn accept_stream(listener: &TcpListener) -> WireResult<TcpStream> {
+    listener.accept().map(|(stream, _)| stream)
+}
+
+fn transient_accept(error: &io::Error) -> bool {
+    use io::ErrorKind::{ConnectionAborted, ConnectionReset, Interrupted, WouldBlock};
+    if matches!(
+        error.kind(),
+        Interrupted | WouldBlock | ConnectionAborted | ConnectionReset
+    ) {
+        return true;
+    }
+    // Resource pressure and errors on a pending peer can be returned by
+    // accept itself. Leave the listening socket up in those cases.
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::ENETUNREACH
+                | libc::ENOPROTOOPT
+                | libc::EHOSTUNREACH
+                | libc::EOPNOTSUPP
+        )
+    )
+}
+
+impl<'a> WorkerListener<'a> {
+    fn bind(
+        topology: &'a Topology,
+        id: usize,
+        opts: &ProofOptions,
+        format: &BlockFormat,
+        guest: Option<&SessionGuest>,
+    ) -> Result<Self, Error> {
+        let endpoint = topology
+            .endpoints
+            .get(id)
+            .ok_or_else(|| fail("unknown worker index"))?;
+        let token = endpoint
+            .token
+            .as_ref()
+            .ok_or_else(|| fail("missing worker token"))?;
+        let cards = topology.worker_cards(id).map_err(fail)?;
+        if cfg!(feature = "cuda")
+            && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards.as_str())
+        {
+            return Err(fail(format!(
+                "worker {id} requires LAMBDA_VM_CARDS={cards}"
+            )));
+        }
+        check_memory_format(format)?;
+        lock_block_pool();
+        let profile = profile(opts, format);
+        let context = match guest {
+            Some(guest) => topology.session_context(id, &profile, &guest.digest),
+            None => topology.context(id, &profile),
+        }
+        .map_err(fail)?;
+        let listener = TcpListener::bind(endpoint.address).map_err(fail)?;
+        listener.set_nonblocking(true).map_err(fail)?;
+        Ok(Self {
+            listener,
+            token,
+            context,
+            id,
+            last_rejection: None,
+        })
+    }
+
+    fn authenticate(
+        &mut self,
+        stream: TcpStream,
+        deadline: Instant,
+        resident: bool,
+    ) -> Option<Connection> {
+        let result = (|| {
+            stream.set_nonblocking(false)?;
+            let socket = wire::authenticate(stream, deadline, self.token, &self.context, false)?;
+            if resident {
+                socket.session_keepalive()?;
+            }
+            Ok::<_, io::Error>(socket)
+        })();
+        match result {
+            Ok(socket) => Some(socket),
+            Err(error) => {
+                let now = Instant::now();
+                if self
+                    .last_rejection
+                    .is_none_or(|last| now - last >= HANDSHAKE_LOG_INTERVAL)
+                {
+                    self.last_rejection = Some(now);
+                    eprintln!(
+                        "CLUSTER TCP: worker {} rejected handshake: {error}",
+                        self.id
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    fn accept(&mut self, deadline: Instant) -> Result<Connection, Error> {
+        loop {
+            let left = wire::remaining(deadline).map_err(fail)?;
+            match accept_stream(&self.listener) {
+                Ok(stream) => {
+                    let bound = deadline.min(Instant::now() + HANDSHAKE_TIMEOUT);
+                    if let Some(socket) = self.authenticate(stream, bound, false) {
+                        return Ok(socket);
+                    }
+                }
+                Err(error) if transient_accept(&error) => std::thread::sleep(left.min(ACCEPT_POLL)),
+                Err(error) => return Err(fail(error)),
+            }
+        }
+    }
+
+    /// Only this thread accepts and authenticates. An unauthenticated peer
+    /// cannot keep a job off the driver's idle connection or hold admission
+    /// beyond one short, absolute handshake deadline.
+    fn listen(
+        &mut self,
+        startup: Duration,
+        sessions: &ResidentSessions,
+        stop: &mpsc::Receiver<()>,
+        mut accept: impl FnMut(&TcpListener) -> WireResult<TcpStream>,
+    ) -> Result<(), Error> {
+        while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            match accept(&self.listener) {
+                Ok(stream) => {
+                    let deadline = Instant::now() + startup.min(SESSION_HANDSHAKE_TIMEOUT);
+                    if let Some(socket) = self.authenticate(stream, deadline, true) {
+                        eprintln!("CLUSTER TCP: worker {} authenticated session", self.id);
+                        sessions.offer(socket);
+                    }
+                }
+                Err(error) if transient_accept(&error) => {
+                    if !matches!(
+                        stop.recv_timeout(ACCEPT_POLL),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                Err(error) => return Err(fail(error)),
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Incoming<'a> {
+    OneShot(Instant),
+    Session(&'a SessionGuest, (Attempt, AlignedVec)),
 }
 
 fn serve_attempt(
@@ -4130,51 +3481,75 @@ fn serve_attempt(
     opts: &ProofOptions,
     format: &BlockFormat,
     socket: &Connection,
-    deadline: Instant,
+    incoming: Incoming<'_>,
+    input_dir: Option<&Path>,
 ) -> Result<(), Error> {
     let mut reader = socket.reader();
-    let (attempt, kind, bytes) = reader
-        .receive(deadline, None, &[Kind::Start, Kind::StandDown])
-        .map_err(fail)?;
+    let (attempt, bytes, guest) = match incoming {
+        Incoming::OneShot(deadline) => {
+            let (attempt, _, bytes) = reader
+                .receive(deadline, None, &[Kind::Start])
+                .map_err(fail)?;
+            (attempt, bytes, None)
+        }
+        Incoming::Session(guest, (attempt, bytes)) => (attempt, bytes, Some(guest)),
+    };
     let clock = Clock::new(Instant::now(), attempt, Some(id));
     clock.mark("attempt-start");
-    // [`ALONE`]: the coordinator proves this block alone; the attempt ends.
-    if kind == Kind::StandDown {
-        clock.mark("stood-down");
-        eprintln!("CLUSTER TCP: worker {id} stood down: the coordinator proves the block alone");
-        return Ok(());
+    let input_deadline = Instant::now() + topology.commit;
+    let report_refusal = |error: &Error| report_error(socket, attempt, error);
+    let start: Start = match guest {
+        Some(guest) => wire::decode::<JobStart>(&bytes).map(|job| job.into_start(guest)),
+        None => wire::decode(&bytes),
     }
-    let (start, window, elf, inputs) = receive_start(&mut reader, deadline, attempt, &bytes, clock)
-        .inspect_err(|error| report_error(socket, attempt, error))?;
+    .map_err(fail)
+    .inspect_err(report_refusal)?;
+    let window = validate_start(&start, topology, format).inspect_err(report_refusal)?;
+    let (elf, inputs) = receive_inputs(
+        socket,
+        &mut reader,
+        input_deadline,
+        attempt,
+        (&start, guest.is_some()),
+        input_dir,
+        clock,
+    )
+    .inspect_err(report_refusal)?;
+    // A later peer can use its full startup and input budgets before the
+    // coordinator releases this worker into the commit phase.
+    let commit_deadline = wait_to_commit(
+        &mut reader,
+        input_deadline + 2 * topology.startup,
+        attempt,
+        topology.commit,
+    )
+    .inspect_err(report_refusal)?;
     let settings: Arc<[_]> = start.settings.into();
     let options = &start.options;
-    if format.zf.base != BaseFormat::B3_WHIR {
-        return Err(fail("range-owned levels require a BLAKE3 range topology"));
-    }
-    if start.cuts != topology.cuts {
-        return Err(fail("Start range list disagrees with topology"));
-    }
+    let legacy;
+    let (elf, program) = match guest {
+        Some(guest) => (guest.elf.as_slice(), &guest.program),
+        None => {
+            let elf = elf.as_deref().ok_or_else(|| fail("missing worker ELF"))?;
+            legacy = Elf::load(elf)
+                .map_err(|e| Error::ElfLoad(e.to_string()))
+                .inspect_err(report_refusal)?;
+            clock.mark("elf-loaded");
+            (elf, &legacy)
+        }
+    };
     clock.mark("input-checked");
-    // A range worker executes from Start, so its build takes the commit
-    // deadline from here.
-    let commit_deadline = Instant::now() + topology.commit;
     let cancelled = AtomicBool::new(false);
-    // `windows auto` / `windows staged`: the count pass starts now, with the
-    // input just received and checked ([`EarlyPass`]), under the
-    // coordinator's forwarded stack words.
+    // Automatic cuts start once the job's private input has been checked.
     let auto = start.cuts.is_empty();
     let early_late = range::LateCut::new(commit_deadline);
-    let early_stack = with_settings(Some(settings.clone()), super::cut::Stack::current);
-    // Loaded once, for the count pass and the range.
-    let program = Elf::load(&elf)
-        .map_err(|e| Error::ElfLoad(format!("{e}")))
-        .inspect_err(|error| report_error(socket, attempt, error))?;
-    clock.mark("elf-loaded");
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
-            let (program, inputs, early_late) = (&program, &inputs, &early_late);
+            let (inputs, early_late, cancelled) = (&inputs, &early_late, &cancelled);
             EarlyPass::spawn(scope, early_late, clock, move |late| {
                 let (workers, rule) = (topology.workers(), topology.cut_rule());
+                let stopped = || late.cancelled() || cancelled.load(Ordering::Relaxed);
+                let stop = super::cut::Stop::new(late.deadline(), &stopped);
                 if id == 0 {
                     super::cut::place_late(
                         program,
@@ -4184,16 +3559,15 @@ fn serve_attempt(
                         super::cut::LateSide::End,
                         late,
                         rule,
-                        early_stack,
-                        None,
+                        &stop,
                         |_| {},
                     )
                 } else {
-                    super::cut::rule_cuts(program, inputs, window, workers, rule, early_stack)
+                    super::cut::rule_cuts(program, inputs, window, workers, rule, &stop)
                 }
             })
         });
-        let _close = CloseOnDrop(std::slice::from_ref(socket));
+        let mut close = CloseOnDrop(std::slice::from_ref(socket));
         let (watchdog, deadlines) = mpsc::channel();
         scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
         let (atx, assign) = mpsc::sync_channel(1);
@@ -4255,7 +3629,6 @@ fn serve_attempt(
                 cancelled,
                 watchdog,
                 clock,
-                bind_roots: BindRoots::default(),
             };
             let trace_seed = start.trace_seed;
             #[cfg(test)]
@@ -4269,8 +3642,8 @@ fn serve_attempt(
                 &start.cuts,
                 assign,
                 topology,
-                &program,
-                &elf,
+                program,
+                elf,
                 &inputs,
                 window,
                 trace_seed,
@@ -4283,6 +3656,8 @@ fn serve_attempt(
         let result = with_settings(Some(settings), run);
         if let Err(error) = &result {
             report_error(socket, attempt, error);
+        } else if !cancelled.load(Ordering::Relaxed) {
+            close.0 = &[];
         }
         result
     });
@@ -4290,24 +3665,52 @@ fn serve_attempt(
     if cancelled.load(Ordering::Relaxed) {
         return Err(fail("worker attempt cancelled"));
     }
+    #[cfg(test)]
+    if fault_is("no-finish") {
+        return Ok(());
+    }
+    // Acknowledge only after the range, its scoped threads and allocations are gone.
+    let limit = if guest.is_some() {
+        SESSION_CONTROL_TIMEOUT
+    } else {
+        FINISH_TIMEOUT
+    };
+    let deadline = Instant::now() + topology.startup.min(limit);
+    socket
+        .write_frame(deadline, Kind::Finish, attempt, &[])
+        .map_err(fail)?;
+    clock.mark("finish-sent");
     Ok(())
 }
 
 /// The count pass of `windows auto` / `windows staged` started ahead of its
 /// range, as soon as the input is checked (the coordinator's `input-checked`,
-/// a worker's right after `input-received`) rather than beside the range's
+/// a worker's `input-checked`) rather than beside the range's
 /// build: its lower bounds and its cut land in `late`, which the range's own
 /// [`range::LateCut`] follows ([`Self::follow`]); the cuts it returns are the
 /// attempt's. Prover-side scheduling only: the same pass places the same
 /// cuts.
+///
+/// A pass whose cuts no one reads (dropped unjoined, its attempt ended or
+/// unwound first) is cancelled ([`range::LateCut::cancel`]) and stops at its
+/// next window: the scope joining it is not held to the pass's end.
 pub(in crate::block_whir) struct EarlyPass<'scope> {
     late: &'scope range::LateCut,
-    cuts: std::thread::ScopedJoinHandle<'scope, Result<Vec<usize>, Error>>,
+    cuts: Option<std::thread::ScopedJoinHandle<'scope, Result<Vec<usize>, Error>>>,
+}
+
+impl Drop for EarlyPass<'_> {
+    fn drop(&mut self) {
+        if self.cuts.is_some() {
+            self.late.cancel();
+        }
+    }
 }
 
 impl<'scope> EarlyPass<'scope> {
     /// Runs `pass` on its own thread of `scope` against `late`, marking
-    /// `count-pass-start` and, once it places the cuts, `cut-placed`.
+    /// `count-pass-start` and, once it places the cuts, `cut-placed`. The
+    /// pass stops at `late`'s cancellation.
     fn spawn(
         scope: &'scope std::thread::Scope<'scope, '_>,
         late: &'scope range::LateCut,
@@ -4324,187 +3727,124 @@ impl<'scope> EarlyPass<'scope> {
             }
             placed
         });
-        Self { late, cuts }
+        Self {
+            late,
+            cuts: Some(cuts),
+        }
+    }
+
+    /// The cut this pass places, which [`range::LateCut::cancel`] stops.
+    fn source(&self) -> &'scope range::LateCut {
+        self.late
     }
 
     /// The range's `late` takes this pass's bounds and cut as they come,
-    /// `before` seeing the cut first; then the pass's cuts.
+    /// `before` seeing the cut first; then the pass's cuts. A follow that
+    /// ends without the cut (the range's deadline, or its cancellation)
+    /// stops the pass before joining it.
     fn follow(
         self,
         late: &range::LateCut,
         before: impl FnOnce(usize),
     ) -> Result<Vec<usize>, Error> {
         late.follow(self.late, before);
+        // A pass that set its cut has ended: this stops only one still counting.
+        self.late.cancel();
         self.cuts()
     }
 
     /// The pass's cuts, once it ends.
-    fn cuts(self) -> Result<Vec<usize>, Error> {
-        self.cuts
-            .join()
-            .map_err(|_| fail("the count pass panicked"))?
+    fn cuts(mut self) -> Result<Vec<usize>, Error> {
+        let cuts = self.cuts.take().expect("a pass joined once");
+        cuts.join().map_err(|_| fail("the count pass panicked"))?
     }
 }
 
-/// What [`prove_range_levels`] proved: the cluster's levels, or under
-/// [`ALONE`] the block proved by the coordinator alone (`alone`'s result).
-/// Returned once a prove, so its size does not matter.
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum RangeRun<A> {
-    Levels(RangeLevels, Clock),
-    Alone(A),
-}
-
-/// The coordinator's range-levels attempt. Under [`ALONE`] a block its count
-/// pass finds small is proved by `alone` instead, on this thread, from the
-/// decision on (given the attempt's clock), while the workers' connections
-/// go on beside it and end in `StandDown`.
+/// Proves the coordinator's range alongside its workers' ranges.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prove_range_levels<A>(
+pub(crate) fn prove_range_levels(
     topology: &Topology,
-    elf: &[u8],
+    guest: ClusterGuest<'_>,
     input: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
     compression: ProofCompression,
-    alone: impl FnOnce(Clock) -> Result<A, String>,
-) -> Result<RangeRun<A>, String> {
-    let cuts = topology.range_cuts();
+) -> Result<(RangeLevels, Clock, u64), Error> {
+    let elf = guest.program().elf;
+    let session = guest.session();
+    let cuts: &[usize] = topology.range_cuts();
     if topology.workers() >= cluster_levels::MAX_CLUSTER_LEAVES {
-        return Err("range topology exceeds the leaf cap".into());
+        return Err(fail("range topology exceeds the leaf cap"));
     }
-    let window = validate_options(options).map_err(|e| e.to_string())?;
-    check_memory_format(format).map_err(|e| e.to_string())?;
-    let program = Elf::load(elf).map_err(|e| e.to_string())?;
-    let rule = alone_rule(cuts)?;
-    lock_block_pool();
+    let window = validate_options(options).map_err(fail)?;
+    check_memory_format(format)?;
+    let legacy;
+    let program = match session {
+        Some(session) => &session.guest.program,
+        None => {
+            legacy = Elf::load(elf).map_err(|e| Error::ElfLoad(e.to_string()))?;
+            lock_block_pool();
+            &legacy
+        }
+    };
     // `windows auto` / `windows staged`: the count pass starts at
     // `input-checked`, while the workers connect ([`EarlyPass`]).
     let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit);
-    let cut_stack = super::cut::Stack::current();
-    let workers = topology.workers();
     std::thread::scope(|outer| {
-        let (program, early_late, rule) = (&program, &early_late, rule.as_ref());
-        let spawn_pass = move |clock: Clock| {
-            EarlyPass::spawn(outer, early_late, clock, move |late| {
-                // A pass that ends without deciding (a panic) splits.
-                let _split = rule.map(super::cut::RefuseOnDrop);
-                super::cut::place_late(
-                    program,
-                    input,
-                    window,
-                    workers,
-                    super::cut::LateSide::Start,
-                    late,
-                    topology.cut_rule(),
-                    cut_stack,
-                    rule,
-                    |_| {},
-                )
-            })
-        };
-        let start = move |on_checked: &mut dyn FnMut(Clock)| {
-            Coordinator::start(
-                topology,
-                elf,
-                input,
-                opts,
-                format,
-                options,
-                compression,
-                on_checked,
-                rule,
-            )
-        };
-        let (coordinator, early) = match rule {
-            None => {
-                let mut early = None;
-                let coordinator = start(&mut |clock| {
-                    if cuts.is_empty() {
-                        early = Some(spawn_pass(clock));
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-                (coordinator, early)
-            }
-            // [`ALONE`]: the start-up on its own thread, the decision here.
-            Some(rule) => {
-                let (pass_tx, pass_rx) = mpsc::channel();
-                let starting = outer.spawn(move || {
-                    let started = start(&mut |clock| {
-                        let _ = pass_tx.send((spawn_pass(clock), clock));
-                    });
-                    if started.is_err() {
-                        rule.failed();
-                    }
-                    started
-                });
-                let decided = rule.wait(Instant::now() + topology.startup);
-                #[cfg(test)]
-                ALONE_DECIDED.with(|all| all.borrow_mut().push(decided));
-                let fields =
-                    |windows: usize| format!(" windows={windows} threshold={}", rule.below());
-                match decided {
-                    super::cut::Decided::Alone { windows } => {
-                        let (_, clock) = pass_rx
-                            .recv()
-                            .map_err(|_| "the count pass never started".to_string())?;
-                        clock.mark_with("alone-decided", fields(windows));
-                        ALONE_RUNS.fetch_add(1, Ordering::Relaxed);
-                        return alone(clock).map(RangeRun::Alone);
-                    }
-                    super::cut::Decided::Failed => {
-                        return Err(match starting.join() {
-                            Ok(Err(error)) => error.to_string(),
-                            Ok(Ok(_)) => "no decision to split or not".into(),
-                            Err(_) => "the coordinator's start-up panicked".into(),
-                        });
-                    }
-                    super::cut::Decided::Split { windows } => {
-                        let (pass, clock) = pass_rx
-                            .recv()
-                            .map_err(|_| "the count pass never started".to_string())?;
-                        clock.mark_with("split-decided", fields(windows));
-                        let coordinator = starting
-                            .join()
-                            .map_err(|_| "the coordinator's start-up panicked".to_string())?
-                            .map_err(|e| e.to_string())?;
-                        (coordinator, Some(pass))
-                    }
+        let early_late = &early_late;
+        let mut early = None;
+        let coordinator = Coordinator::start(
+            topology,
+            guest,
+            input,
+            opts,
+            format,
+            options,
+            compression,
+            &mut |clock| {
+                if cuts.is_empty() {
+                    early = Some(EarlyPass::spawn(outer, early_late, clock, move |late| {
+                        let stopped = || late.cancelled();
+                        super::cut::place_late(
+                            program,
+                            input,
+                            window,
+                            topology.workers(),
+                            super::cut::LateSide::Start,
+                            late,
+                            topology.cut_rule(),
+                            &super::cut::Stop::new(late.deadline(), &stopped),
+                            |_| {},
+                        )
+                    }));
                 }
-            }
-        };
-        let _close = CloseOnDrop(&coordinator.peers);
-        let beside = coordinator.start.input_shipped && input_beside();
-        let result = std::thread::scope(|scope| {
-            let shipping = if beside {
-                ship_inputs_beside(scope, &coordinator, elf, input)
-            } else {
-                Vec::new()
-            };
-            let result = prove_ranges_as(
-                &coordinator,
-                cuts,
-                program,
-                elf,
-                input,
-                window,
-                opts,
-                format,
-                options,
-                &mut BlockStamps::default(),
-                early,
-            );
-            for thread in shipping {
-                thread
-                    .join()
-                    .map_err(|_| fail("input shipping panicked"))??;
-            }
-            result
-        })
-        .map_err(|e| e.to_string())?;
-        Ok(RangeRun::Levels(result, coordinator.clock))
+            },
+            true,
+        )?;
+        let mut close = CloseOnDrop(&coordinator.peers);
+        let (result, cycles) = prove_ranges_as(
+            &coordinator,
+            cuts,
+            program,
+            elf,
+            input,
+            window,
+            opts,
+            format,
+            options,
+            &mut BlockStamps::default(),
+            early,
+        )?;
+        let clock = coordinator.clock;
+        if let Some(session) = session
+            && coordinator.finished.load(Ordering::Relaxed)
+        {
+            close.0 = &[];
+            drop(close);
+            *session.peers.lock().unwrap() = coordinator.peers;
+        }
+        Ok((result, clock, cycles))
     })
 }
 
@@ -4521,7 +3861,7 @@ fn prove_ranges_as(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<RangeLevels, Error> {
+) -> Result<(RangeLevels, u64), Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
     prove_ranges_with(
         coordinator,
@@ -4594,7 +3934,6 @@ fn commit_own_chain<'a>(
     config: &ChainConfig,
     options: &BlockOptions,
     format: &BlockFormat,
-    early_commits: bool,
     clock: Clock,
 ) -> Result<Owned<'a>, Error> {
     clock.mark("final-commits-start");
@@ -4611,27 +3950,23 @@ fn commit_own_chain<'a>(
         .map(|(group, label)| (label, group));
     let jobs = chain.finish.into_iter().chain(global_jobs).map(Ok);
     let mut local = chain.streamed;
-    if range::owner_groups() || early_commits {
-        local.extend(range::commit_many(jobs, config, options, format)?);
-    } else {
-        for job in jobs {
-            let (index, group) = job?;
-            local.push((index, range::commit(group, index, config, options, format)?));
-        }
-    }
+    local.extend(range::commit_many(jobs, config, options, format)?);
     clock.mark("final-commits-done");
     Ok(local)
 }
 
 /// Every worker's range counts (`(end, counts)` a worker, in range order)
 /// added into the coordinator's global groups, which then go to its commit
-/// chain. An empty range has no counts.
+/// chain with their tables made: here, on the pool's threads, beside the
+/// chain's finish commits rather than one after another on the chain. An
+/// empty range has no counts.
 fn add_counts_and_hand<'a>(
     mut globals: Vec<CommitAssignment<'a>>,
     counts: Vec<(usize, range::Counts)>,
     chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
     sha256_k: (AirRef<'a>, usize),
     sha256_calls: &[bool],
+    clock: Clock,
 ) -> Result<(), Error> {
     for (id, (end, counts)) in counts.into_iter().enumerate() {
         let states = sha256_calls
@@ -4643,6 +3978,20 @@ fn add_counts_and_hand<'a>(
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
+    clock.mark("range-counts-added");
+    let make = |group: &mut CommitAssignment<'a>| {
+        let made = range::materialize_all(std::mem::take(&mut group.witness))?;
+        group.tables.extend(made);
+        Ok::<_, Error>(())
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        globals.par_iter_mut().try_for_each(make)?;
+    }
+    #[cfg(not(feature = "parallel"))]
+    globals.iter_mut().try_for_each(make)?;
+    clock.mark("global-tables-made");
     chain.send(globals).map_err(fail)
 }
 
@@ -4676,7 +4025,7 @@ type RangeReader<'scope> =
 /// the attempt's first failure if any.
 fn join_readers(
     readers: Vec<RangeReader<'_>>,
-    failure: &OnceLock<String>,
+    failure: &OnceLock<Error>,
     clock: Clock,
 ) -> Result<Vec<(usize, range::Counts)>, Error> {
     let remote = readers
@@ -4684,17 +4033,10 @@ fn join_readers(
         .map(|reader| reader.join().map_err(|_| fail("range reader panicked"))?)
         .collect::<Result<Vec<_>, Error>>();
     if let Some(cause) = failure.get() {
-        return Err(Error::Prover(cause.clone()));
+        return Err(cause.clone());
     }
     clock.mark("range-readers-done");
     remote
-}
-
-/// The coordinator's commit chain: running on its thread, or waiting to run
-/// on the coordinator's own after Assign (the early commits off).
-enum Chain<'scope, 'a> {
-    Running(std::thread::ScopedJoinHandle<'scope, Result<Owned<'a>, Error>>),
-    Waiting(OwnChain<'a>, mpsc::Receiver<Vec<CommitAssignment<'a>>>),
 }
 
 /// The coordinator's commitments under their labels, each moved to its
@@ -4717,8 +4059,7 @@ fn to_places<'a>(local: Owned<'a>, labels: &[usize], places: &[usize]) -> Result
 /// [`prove_ranges_as`]: the coordinator's range
 /// build beside its readers of the workers' ranges, then its commit chain,
 /// the plan and Assign, every range's counts into its global groups, and
-/// the seal and openings ([`prove_as`]). [`TailWords`] set when each step
-/// after the build starts; every order commits, plans and seals the same.
+/// the seal and openings ([`prove_as`]).
 #[allow(clippy::too_many_arguments)]
 fn prove_ranges_with(
     coordinator: &Coordinator<'_>,
@@ -4732,9 +4073,10 @@ fn prove_ranges_with(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<RangeLevels, Error> {
+) -> Result<(RangeLevels, u64), Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
+    let guest = BlockProgram::loaded(elf, program);
     set_up_card();
     let id = coordinator.workers();
     // `windows auto`: the coordinator's range starts at the cut, which the
@@ -4745,12 +4087,13 @@ fn prove_ranges_with(
     // the others: the peers are closed and the build stops at
     // its next window or streamed group.
     let failure = OnceLock::new();
+    // The count pass started at `input-checked`, stopped by a failure too.
+    let source = early.as_ref().map(EarlyPass::source);
     let cancel = |error: &Error| {
-        let cause = match error {
-            Error::Prover(cause) => cause.clone(),
-            other => other.to_string(),
-        };
-        if failure.set(cause).is_ok() {
+        if failure.set(error.clone()).is_ok() {
+            if let Some(source) = source {
+                source.cancel();
+            }
             drop(CloseOnDrop(&coordinator.peers));
         }
     };
@@ -4758,9 +4101,7 @@ fn prove_ranges_with(
     // failure is the attempt's.
     let stop = |error: Error| {
         cancel(&error);
-        failure
-            .get()
-            .map_or(error, |cause| Error::Prover(cause.clone()))
+        failure.get().cloned().unwrap_or(error)
     };
     // Range levels label each group by owner: the coordinator commits its
     // streamed groups as they close, with no base to wait for.
@@ -4781,48 +4122,12 @@ fn prove_ranges_with(
         options,
     );
     let attempt = coordinator.attempt;
-    let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
-    let counts_at_finish = setting(COUNTS_AT_FINISH).as_deref() == Some("1");
-    let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
-    let tail = TailWords::read(early_commits);
-    // The stack words the cut's weights must match, read on this thread.
-    let cut_stack = super::cut::Stack::current();
     // The commit-time config is shape-independent, just as it is for the
     // streamed groups. Global witnesses wait for every range's counts.
     let config = format.chain_config(&[]);
-    let prepared_beside =
-        setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
-    let receipt_prep = ReceiptPrep {
-        on_card: setting(PREPARED_ON_OWN_CARD).as_deref() == Some("1"),
-        beside: tail.receipt_prep_beside,
-    };
-    let derive = |laid: &Laid| {
-        let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        PreparedFrame::derive(
-            laid,
-            laid.statement(&heights),
-            elf,
-            opts,
-            format,
-            clock,
-            receipt_prep.on_card,
-        )
-    };
-    let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
-    let commit_chain = |chain, globals| {
-        commit_own_chain(
-            chain,
-            globals,
-            &config,
-            options,
-            format,
-            early_commits,
-            clock,
-        )
-    };
-    std::thread::scope(|scope| {
+    CloseOnDrop::scope(&coordinator.peers, |scope| {
         let pass = auto.then(|| {
-            let (job, airs) = (&job, &airs);
+            let (job, airs, failure) = (&job, &airs, &failure);
             scope.spawn(move || {
                 let late = job.late().expect("a late start");
                 let set_start = |cut| airs.stream.set_cpu_start(cut * window);
@@ -4831,6 +4136,7 @@ fn prove_ranges_with(
                 if let Some(early) = early {
                     return early.follow(late, set_start);
                 }
+                let stopped = || late.cancelled() || failure.get().is_some();
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -4839,8 +4145,7 @@ fn prove_ranges_with(
                     super::cut::LateSide::Start,
                     late,
                     coordinator.topology.cut_rule(),
-                    cut_stack,
-                    None,
+                    &super::cut::Stop::new(late.deadline(), &stopped),
                     set_start,
                 );
                 if placed.is_ok() {
@@ -4860,20 +4165,36 @@ fn prove_ranges_with(
                 let meta_tx = meta_tx.clone();
                 scope.spawn(move || {
                     let read = || {
+                        // The worker's inputs and BeginCommit, beside the
+                        // coordinator's own range.
+                        let request = send_requested_inputs(
+                            peer,
+                            Instant::now() + coordinator.topology.commit,
+                            attempt,
+                            (!coordinator.resident).then_some(elf),
+                            input,
+                        )
+                        .map_err(peer_io)?;
+                        clock.mark_with(
+                            format_args!("input-sent-W{id}"),
+                            format_args!(" elf={} input={}", request.elf, request.input),
+                        );
+                        peer.write_frame(deadline, Kind::BeginCommit, attempt, &[])
+                            .map_err(peer_io)?;
                         let mut reader = peer.reader();
-                        // [`COUNTS_AT_FINISH`]: the counts frame may come
+                        // The counts frame may come
                         // before the stream's close or the range's
                         // description; it is kept until the description
                         // gives the range's end.
                         let mut early = None;
                         let mut next = |reader: &mut Reader<'_>, want: Kind| loop {
                             let mut kinds = vec![want];
-                            if counts_at_finish && early.is_none() {
-                                kinds.extend_from_slice(count_kinds);
+                            if early.is_none() {
+                                kinds.extend_from_slice(COUNT_KINDS);
                             }
                             let (_, kind, bytes) = reader
                                 .receive(deadline, Some(attempt), &kinds)
-                                .map_err(fail)?;
+                                .map_err(peer_io)?;
                             if kind == want {
                                 return Ok::<_, Error>(bytes);
                             }
@@ -4896,8 +4217,8 @@ fn prove_ranges_with(
                             Some(early) => early,
                             None => {
                                 let (_, kind, bytes) = reader
-                                    .receive(deadline, Some(attempt), count_kinds)
-                                    .map_err(fail)?;
+                                    .receive(deadline, Some(attempt), COUNT_KINDS)
+                                    .map_err(peer_io)?;
                                 clock.mark(format_args!("range-counts-received-W{id}"));
                                 (kind, bytes)
                             }
@@ -4910,10 +4231,12 @@ fn prove_ranges_with(
             })
             .collect();
         drop(meta_tx);
-        let terminal = with_settings(Some(coordinator.settings()), || {
-            range::build(
-                &job, &airs, program, elf, input, window, opts, format, options,
-            )
+        let terminal = range::cancel_on_failure(job.late(), || {
+            with_settings(Some(coordinator.settings()), || {
+                range::build(
+                    &job, &airs, program, elf, input, window, opts, format, options,
+                )
+            })
         });
         let mut terminal = terminal.map_err(stop)?;
         let placed = pass
@@ -4931,58 +4254,31 @@ fn prove_ranges_with(
             own_meta.tables.len(),
         );
         let (global_tx, global_rx) = mpsc::sync_channel(1);
-        let mut global_rx = Some(global_rx);
-        // [`FINISH_COMMITS_AT_BUILD`]: labelled by owner, the coordinator's
-        // groups need no other range to start their commit chain.
-        let early = tail
-            .finish_commits_at_build
-            .then(|| {
-                let labels = (0..terminal.groups.len())
-                    .map(|k| job.owner_label(k))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let (chain, globals) = own_chain(&mut terminal, &labels, streamed)?;
-                let globals_rx = global_rx.take().expect("one commit chain");
-                clock.mark("own-commits-spawned");
-                let commits = scope.spawn(multilinear::gpu::inherit_card(move || {
-                    commit_chain(chain, globals_rx)
-                }));
-                Ok::<_, Error>((labels, Chain::Running(commits), globals))
-            })
-            .transpose()
+        // The coordinator's labelled finish groups can start committing
+        // before the other ranges' descriptions and counts have arrived.
+        let labels = (0..terminal.groups.len())
+            .map(|k| job.owner_label(k))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(stop)?;
-        // [`ASSIGN_AT_RANGE_READY`]: the plan once every range is described,
-        // the counts after; otherwise both once every reader is done.
-        let mut readers = Some(readers);
-        let (mut metas, mut counts) = if tail.assign_at_range_ready {
-            clock.mark("wait-range-metas");
-            let metas = range_metas(&meta_rx, id, deadline);
-            if let Some(cause) = failure.get() {
-                return Err(Error::Prover(cause.clone()));
-            }
-            let metas = metas
-                .ok_or_else(|| fail("missing range receipt"))
-                .map_err(stop)?;
-            clock.mark("range-metas-done");
-            (metas, None)
-        } else {
-            clock.mark("wait-range-readers");
-            let readers = readers.take().expect("the readers");
-            let counts = join_readers(readers, &failure, clock)?;
-            let metas =
-                range_metas(&meta_rx, id, deadline).ok_or_else(|| fail("missing range receipt"))?;
-            (metas, Some(counts))
-        };
-        // Until Assign is out the readers may still run: an error stops them.
-        let early_error = |error: Error| {
-            if tail.assign_at_range_ready {
-                stop(error)
-            } else {
-                error
-            }
-        };
+        let (chain, globals) = own_chain(&mut terminal, &labels, streamed).map_err(stop)?;
+        clock.mark("own-commits-spawned");
+        let config = &config;
+        let commits = scope.spawn(multilinear::gpu::inherit_card(move || {
+            commit_own_chain(chain, global_rx, config, options, format, clock)
+        }));
+        clock.mark("wait-range-metas");
+        let metas = range_metas(&meta_rx, id, deadline);
+        if let Some(cause) = failure.get() {
+            return Err(cause.clone());
+        }
+        let mut metas = metas
+            .ok_or_else(|| fail("missing range receipt"))
+            .map_err(stop)?;
+        clock.mark("range-metas-done");
         // Which earlier ranges state SHA-256 call tables: each one's
         // SHA-256 count must agree ([`range::sha256_count_agrees`]).
         let sha256_calls: Vec<bool> = metas.iter().map(range::states_sha256_calls).collect();
+        let cycles = own_meta.end as u64;
         metas.push(own_meta);
         if let Some((own, earlier)) = metas.split_last_mut() {
             range::with_block_sha256_k(own, earlier);
@@ -4991,9 +4287,9 @@ fn prove_ranges_with(
             metas.iter().map(|m| m.groups.len()).sum(),
             format.max_groups,
         )
-        .map_err(early_error)?;
+        .map_err(stop)?;
         if metas.iter().any(|m| m.streamed > m.groups.len()) {
-            return Err(early_error(fail(
+            return Err(stop(fail(
                 "streamed group count exceeds the range's groups",
             )));
         }
@@ -5002,59 +4298,20 @@ fn prove_ranges_with(
             .enumerate()
             .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
             .collect();
-        // Each of the coordinator's groups is committed under its label by
-        // owner: its leaf and its index in the range.
-        let (labels, chain, globals) = match early {
-            Some((labels, chain, globals)) => {
-                if labels.len() != indices.len() {
-                    return Err(early_error(fail(
-                        "coordinator groups disagree with range metadata",
-                    )));
-                }
-                (labels, chain, globals)
-            }
-            None => {
-                let labels = (0..indices.len())
-                    .map(|k| job.owner_label(k))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(early_error)?;
-                let (chain, globals) =
-                    own_chain(&mut terminal, &labels, streamed).map_err(early_error)?;
-                let globals_rx = global_rx.take().expect("one commit chain");
-                let chain = if early_commits {
-                    clock.mark("own-commits-spawned");
-                    Chain::Running(scope.spawn(multilinear::gpu::inherit_card(move || {
-                        commit_chain(chain, globals_rx)
-                    })))
-                } else {
-                    Chain::Waiting(chain, globals_rx)
-                };
-                (labels, chain, globals)
-            }
-        };
+        if labels.len() != indices.len() {
+            return Err(stop(fail(
+                "coordinator groups disagree with range metadata",
+            )));
+        }
         #[cfg(test)]
         OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
-        let own_leaf = Some(job.owner_leaf().map_err(early_error)?);
-        let places = indices.clone();
-        let mut globals = Some((globals, global_tx));
-        if let Some(counts) = counts.take() {
-            let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)?;
-        }
-        // [`GLOBAL_COMMITS_AT_COUNTS`]: the counts on a thread of their own,
-        // beside the plan.
+        let own_leaf = job.owner_leaf().map_err(stop)?;
+        // Hand global groups to the commit chain as counts arrive, beside Assign.
         let failure = &failure;
-        let counts_thread = (tail.global_commits_at_counts && readers.is_some()).then(|| {
-            let readers = readers.take().expect("the readers");
-            let (globals, global_tx) = globals.take().expect("the global groups");
-            let sha256_calls = sha256_calls.clone();
-            scope.spawn(move || {
-                let counts = join_readers(readers, failure, clock).inspect_err(cancel)?;
-                add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)
-                    .inspect_err(cancel)?;
-                clock.mark("range-counts-added");
-                Ok::<_, Error>(())
-            })
+        let counts_thread = scope.spawn(move || {
+            let counts = join_readers(readers, failure, clock).inspect_err(cancel)?;
+            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls, clock)
+                .inspect_err(cancel)
         });
         let assembled = (|| {
             let (laid, plan) = range::assemble(
@@ -5077,22 +4334,18 @@ fn prove_ranges_with(
             {
                 return Err(fail("coordinator range order disagrees with assignment"));
             }
-            if let Some(own_leaf) = own_leaf {
-                // The plan's map numbers the coordinator as its labels did.
-                let (_, leaves) = LeafMap::from_owners(&plan.owners, id + 1).map_err(fail)?;
-                if leaves.iter().position(|&owner| owner == id) != Some(own_leaf) {
-                    return Err(fail(
-                        "the plan's leaf disagrees with the coordinator's labels",
-                    ));
-                }
+            // The plan's map numbers the coordinator as its labels did.
+            let (_, leaves) = LeafMap::from_owners(&plan.owners, id + 1).map_err(fail)?;
+            if leaves.iter().position(|&owner| owner == id) != Some(own_leaf) {
+                return Err(fail(
+                    "the plan's leaf disagrees with the coordinator's labels",
+                ));
             }
-            let leaf_statement = (setting(LEAF_AT_ASSIGN).as_deref() != Some("0")).then(|| {
-                let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-                laid.statement(&heights).to_owned()
-            });
+            let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+            let leaf_statement = laid.statement(&heights).to_owned();
             Ok::<_, Error>((laid, plan, leaf_statement))
         })();
-        let (laid, plan, leaf_statement) = assembled.map_err(early_error)?;
+        let (laid, plan, leaf_statement) = assembled.map_err(stop)?;
         clock.mark("plan-assembled");
         #[cfg(test)]
         let hold = HOLD_ASSIGN.with(std::cell::Cell::get);
@@ -5124,184 +4377,42 @@ fn prove_ranges_with(
             }
             for (id, peer) in coordinator.peers.iter().enumerate() {
                 peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
-                    .map_err(fail)?;
+                    .map_err(peer_io)?;
                 clock.mark(format_args!("assign-sent-W{id}"));
             }
             Ok::<_, Error>((assignment.plan, digest, None))
         };
-        // What the coordinator keeps of an Assign once it is out: its digest
-        // and (a test's hold) its frame, on this thread.
-        let assign_left = move |digest: Digest32, held: Option<AlignedVec>| {
-            #[cfg(test)]
-            {
-                ASSIGN_DIGESTS.with(|digests| {
-                    digests
-                        .borrow_mut()
-                        .push((digest, tail.assign_at_range_ready))
-                });
-                if let Some(bytes) = held {
-                    HELD_ASSIGN.with(|kept| *kept.borrow_mut() = Some(bytes));
-                }
-            }
-            #[cfg(not(test))]
-            let _ = (digest, held);
-        };
-        // [`ASSIGN_SENT_BESIDE`]: Assign on its own thread, a copy of the
-        // plan; otherwise here, before anything else.
-        let (plan, assign_thread) = if tail.assign_sent_beside {
-            let copy = plan.clone();
-            (plan, Some(scope.spawn(move || send_assign(copy))))
-        } else {
-            let (plan, digest, held) = send_assign(plan).map_err(early_error)?;
-            assign_left(digest, held);
-            (plan, None)
-        };
-        // [`ASSIGN_AT_RANGE_READY`] alone: the counts once Assign is out.
-        if let Some(readers) = readers.take() {
-            let counts = join_readers(readers, failure, clock)?;
-            let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)?;
-            clock.mark("range-counts-added");
+        let (plan, _, held) = send_assign(plan).map_err(stop)?;
+        #[cfg(test)]
+        if let Some(bytes) = held {
+            HELD_ASSIGN.with(|kept| *kept.borrow_mut() = Some(bytes));
         }
-        drop(globals);
-        let own_leaf_chain = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame>| {
-            let prepared = prepared.filter(|_| own_at_assign)?;
-            coordinator_leaf_chain(
-                scope,
-                coordinator,
-                laid,
-                &plan.owners,
-                &prepared.roots,
-                (elf, opts, format),
-            )
-        };
-        let commits = match chain {
-            Chain::Running(commits) => commits,
-            Chain::Waiting(chain, globals_rx) => {
-                // The early commits off: the chain on this thread, after
-                // Assign, the prepared roots beside it.
-                let (local, prepared, own) = std::thread::scope(|inner| {
-                    let prepared = prepared_beside.then(|| inner.spawn(|| derive(&laid)));
-                    let local = commit_chain(chain, globals_rx);
-                    let prepared = prepared
-                        .map(|thread| {
-                            thread
-                                .join()
-                                .map_err(|_| fail("prepared roots thread panicked"))?
-                        })
-                        .transpose()?;
-                    let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
-                    Ok::<_, Error>((local?, prepared, own))
-                })?;
-                let local = to_places(local, &labels, &places)?;
-                stamps.phase_a = start.elapsed().as_secs_f64();
-                return prove_as(
-                    coordinator,
-                    plan,
-                    laid,
-                    elf,
-                    opts,
-                    format,
-                    stamps,
-                    OwnCommits::Ready(local),
-                    prepared,
-                    own,
-                    receipt_prep,
-                );
-            }
-        };
-        // The coordinator's commitments at their places: the counts first
-        // (their thread hands the chain its global groups), then the chain.
+        #[cfg(not(test))]
+        let _ = held;
+        // Prepare roots and receipts while the coordinator's commits run.
         let join_commits = move || {
-            if let Some(thread) = assign_thread {
-                let (_, digest, held) = thread
-                    .join()
-                    .map_err(|_| fail("Assign thread panicked"))??;
-                assign_left(digest, held);
-            }
-            if let Some(thread) = counts_thread {
-                thread
-                    .join()
-                    .map_err(|_| fail("range counts thread panicked"))??;
-            }
+            counts_thread
+                .join()
+                .map_err(|_| fail("range counts thread panicked"))??;
             let local = commits
                 .join()
                 .map_err(|_| fail("coordinator commits panicked"))??;
-            to_places(local, &labels, &places)
-        };
-        // [`RECEIPT_PREP_BESIDE`]: the prepared roots and the receipts'
-        // preparation now, in `prove_as`, the commits joined after them;
-        // otherwise the commits first.
-        let (own_commits, prepared, own) = if tail.receipt_prep_beside {
-            let prepared = own_at_assign.then(|| derive(&laid)).transpose()?;
-            let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
-            (OwnCommits::Pending(Box::new(join_commits)), prepared, own)
-        } else {
-            let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
-            let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
-            let local = join_commits()?;
-            clock.mark("own-commits-joined");
-            (OwnCommits::Ready(local), prepared, own)
+            to_places(local, &labels, &indices)
         };
         stamps.phase_a = start.elapsed().as_secs_f64();
         prove_as(
             coordinator,
             plan,
             laid,
-            elf,
+            guest,
             opts,
             format,
             stamps,
-            own_commits,
-            prepared,
-            own,
-            receipt_prep,
+            join_commits,
         )
+        .map(|proof| (proof, cycles))
+        .map_err(stop)
     })
-}
-
-/// The coordinator's own leaf chain from Assign ([`OWN_LEAF_AT_ASSIGN`]):
-/// its plan from the statement and the prepared roots it has derived, then
-/// its program and prebuild, as a worker's from Assign. `None` (the chain
-/// then starts at Bind) for one leaf or a map it cannot place itself in.
-fn coordinator_leaf_chain<'scope>(
-    scope: &'scope std::thread::Scope<'scope, '_>,
-    coordinator: &Coordinator<'_>,
-    laid: &Laid,
-    owners: &[usize],
-    roots: &[PreparedRoots],
-    (elf, opts, format): (&'scope [u8], &'scope ProofOptions, &'scope BlockFormat),
-) -> Option<Assigned<'scope>> {
-    let local = coordinator.peers.len();
-    let (map, leaves) = LeafMap::from_owners(owners, local + 1).ok()?;
-    if leaves.len() < 2 {
-        return None;
-    }
-    let leaf = leaves.iter().position(|&id| id == local)?;
-    let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-    let statement = laid.statement(&heights).to_owned();
-    let view = statement.clone();
-    let roots = roots.to_vec();
-    let clock = coordinator.clock;
-    Some(spawn_leaf_chain(
-        scope,
-        Some(coordinator.settings()),
-        statement,
-        clock,
-        move || {
-            let plan = cluster_levels::cluster_plan(
-                elf,
-                opts,
-                format,
-                view.view(),
-                Some(&roots),
-                map.as_ref(),
-            )
-            .map_err(fail)?;
-            mark_plan_done(clock);
-            Ok((plan, leaf))
-        },
-    ))
 }
 
 fn group_count(bytes: &[u8], max: usize) -> WireResult<usize> {
@@ -5347,9 +4458,6 @@ fn serve_range(
     // `windows auto`: the first range starts at once and takes its end from
     // the count pass running beside it; a later range needs its start first.
     // Range levels label each group by owner.
-    // The coordinator's stack words, forwarded, read on this thread (the
-    // settings are installed here, not on the pass's thread).
-    let cut_stack = super::cut::Stack::current();
     let placed;
     let (job, late) = match (cuts.is_empty(), worker.id) {
         (false, _) => (
@@ -5371,13 +4479,14 @@ fn serve_range(
             placed = match early.take() {
                 Some(early) => early.cuts()?,
                 None => {
+                    let stopped = || worker.cancelled.load(Ordering::Relaxed);
                     let placed = super::cut::rule_cuts(
                         program,
                         input,
                         window,
                         topology.workers(),
                         topology.cut_rule(),
-                        cut_stack,
+                        &super::cut::Stop::new(worker.commit_deadline, &stopped),
                     )?;
                     clock.mark("cut-placed");
                     placed
@@ -5389,11 +4498,7 @@ fn serve_range(
             )
         }
     };
-    // Read on this thread, where the forwarded settings are installed.
-    let job = job.with_clock(clock).with_counts_at_finish(
-        setting(COUNTS_AT_FINISH).as_deref() == Some("1"),
-        setting(COMPACT_COUNTS).as_deref() == Some("1"),
-    );
+    let job = job.with_clock(clock).with_counts_at_finish();
     let airs = range::airs(&job, window, trace_seed, opts, format, options);
     let build = || {
         range::build(
@@ -5406,11 +4511,12 @@ fn serve_range(
             let job = &job;
             let pass = scope.spawn(move || {
                 let late = job.late().expect("a late end");
-                // Started right after `input-received` ([`serve_attempt`]),
+                // Started at `input-checked` ([`serve_attempt`]),
                 // or here, beside the range.
                 if let Some(early) = early {
                     return early.follow(late, |_| {});
                 }
+                let stopped = || late.cancelled() || worker.cancelled.load(Ordering::Relaxed);
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -5419,8 +4525,7 @@ fn serve_range(
                     super::cut::LateSide::End,
                     late,
                     topology.cut_rule(),
-                    cut_stack,
-                    None,
+                    &super::cut::Stop::new(late.deadline(), &stopped),
                     |_| {},
                 );
                 if placed.is_ok() {
@@ -5428,7 +4533,7 @@ fn serve_range(
                 }
                 placed
             });
-            let built = build();
+            let built = range::cancel_on_failure(job.late(), build);
             let placed = pass.join().map_err(|_| fail("the count pass panicked"))?;
             built.and_then(|built| placed.map(|_| built))
         })?
@@ -5446,30 +4551,13 @@ fn serve_range(
         Ok("stream-count-mismatch") => meta.streamed += 1,
         Ok("no-streamed") => meta.streamed = 0,
         Ok("stream-count-cap") => meta.streamed = BLOCK_MAX_GROUPS,
-        Ok("bitwise-increment") => counts.bitwise[0] += 1,
-        Ok("bitwise-multiple-rows") => {
-            let middle = counts.bitwise.len() / 2;
-            counts.bitwise[middle] += 3;
-            *counts.bitwise.last_mut().unwrap() += 2;
-        }
-        Ok("bitwise-short") => {
-            counts.bitwise.pop();
-        }
-        Ok("bitwise-field-limit") => {
-            counts.bitwise[0] = math::field::goldilocks::GOLDILOCKS_PRIME;
-        }
-        Ok("decode-increment") => counts.decode[0].1 += 1,
-        Ok("decode-unordered") => counts.decode.swap(0, 1),
-        Ok("decode-out-of-range") => counts.decode = vec![(usize::MAX, 1)],
-        Ok("keccak-increment") => counts.keccak += 1,
-        // A SHA-256 count without its call tables, and the reverse.
-        Ok("sha256-count-unstated") => counts.sha256 += 1,
-        Ok("sha256-count-dropped") => counts.sha256 = 0,
         // A count that moves after the counts went out at the finish.
-        Ok("late-count") | Ok("late-count-slow-final-commits") => counts.bitwise[0] += 1,
+        Ok("late-count") => counts.bitwise[0] += 1,
         _ => {}
     }
-    // [`COUNTS_AT_FINISH`]: sent from the build, not sent again; checked
+    #[cfg(test)]
+    fault_counts(&mut counts);
+    // Counts sent from the build are checked
     // beside the final commits, the check joined before the receipts go out.
     let sent_at_finish = job.counts_sent_at_finish();
     worker
@@ -5483,8 +4571,7 @@ fn serve_range(
         .map_err(fail)?;
     clock.mark("range-ready-sent");
     if sent_at_finish.is_none() {
-        let compact = setting(COMPACT_COUNTS).as_deref() == Some("1");
-        worker.send_counts(&counts, compact, "")?;
+        worker.send_counts(&counts, "")?;
         clock.mark("range-counts-sent");
     }
     std::thread::scope(|scope| {
@@ -5505,13 +4592,13 @@ fn serve_range(
             meta,
             assign,
             topology,
-            (elf, opts, format, options),
+            (BlockProgram::loaded(elf, program), opts, format, options),
             check,
         )
     })
 }
 
-/// The check of the counts sent at the finish ([`COUNTS_AT_FINISH`]), run
+/// Checks the counts sent at the finish
 /// beside the final commits; joined before any receipt goes out.
 type CountsCheck<'scope> = std::thread::ScopedJoinHandle<'scope, Result<(), Error>>;
 
@@ -5542,7 +4629,7 @@ fn owner_receipts<'a>(
 ) -> Result<Vec<SentGroup<'a>>, Error> {
     // Final commits that take a while, so Assign lands before they end.
     #[cfg(test)]
-    if fault_is("slow-final-commits") || fault_is("late-count-slow-final-commits") {
+    if fault_is("slow-final-commits") {
         std::thread::sleep(Duration::from_millis(500));
     }
     let label = |k: usize| job.owner_label(k);
@@ -5567,9 +4654,7 @@ fn owner_receipts<'a>(
             }
             Ok((label(k)?, group))
         });
-    if range::owner_groups()
-        && let Some(card) = worker.owner_card()
-    {
+    if let Some(card) = worker.owner_card() {
         owned.extend(multilinear::gpu::on_indexed_card(card, false, || {
             range::commit_many(finish, &config, options, format)
         })?);
@@ -5618,7 +4703,7 @@ fn owner_receipts<'a>(
         if k < meta.streamed {
             streamed_bytes += size;
         }
-        sent.push((committed, None, worker.range_card(k), reply));
+        sent.push((committed, worker.range_card(k), reply));
     }
     worker.receipts_sent()?;
     eprintln!(
@@ -5631,8 +4716,8 @@ fn owner_receipts<'a>(
 }
 
 /// A range worker's part from its counts on: under range levels every
-/// receipt first ([`owner_receipts`]); then Assign, the leaf chain beside the
-/// openings, and the openings.
+/// receipt first ([`owner_receipts`]); then Assign, and at Bind the openings
+/// with the leaf beside them.
 #[allow(clippy::too_many_arguments)]
 fn serve_assigned(
     worker: &Worker<'_>,
@@ -5641,15 +4726,17 @@ fn serve_assigned(
     meta: range::Metadata,
     assign: mpsc::Receiver<WireResult<AlignedVec>>,
     topology: &Topology,
-    (elf, opts, format, options): (&[u8], &ProofOptions, &BlockFormat, &BlockOptions),
+    (program, opts, format, options): (
+        BlockProgram<'_>,
+        &ProofOptions,
+        &BlockFormat,
+        &BlockOptions,
+    ),
     counts_check: Option<CountsCheck<'_>>,
 ) -> Result<(), Error> {
     let clock = worker.clock;
-    let mut counts_check = counts_check;
     // Read here, where the forwarded settings are installed.
     let settings = witness_settings();
-    let chain_at_assign = setting(CHAIN_AT_ASSIGN).as_deref() == Some("1");
-    let roots_from_bind = setting(ROOTS_FROM_BIND).as_deref() == Some("1");
     // Set when this thread fails while Assign is still awaited beside it.
     let abandon = AtomicBool::new(false);
     let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
@@ -5707,128 +4794,105 @@ fn serve_assigned(
             .map(|table| table.shape)
             .collect::<Vec<_>>();
         let config = format.chain_config(&shapes);
-        if let Some(statement) = &leaf_statement
-            && block_statement_calls(statement.view(), &block_format_tag(format), elf, &config)
-                .map_err(fail)?
-                != plan.statement
+        if block_statement_calls(
+            leaf_statement.view(),
+            &block_format_tag(format),
+            program.elf,
+            &config,
+        )
+        .map_err(fail)?
+            != plan.statement
         {
             return Err(fail("leaf statement disagrees with Assign"));
         }
-        let groups = plan
-            .groups
-            .iter()
-            .map(|group| vec![0; group.len()])
-            .collect::<Vec<_>>();
-        Ok::<_, Error>((plan, leaf_statement, indices, config, groups))
+        Ok::<_, Error>((plan, leaf_statement, indices, config))
     };
     std::thread::scope(|scope| {
-        // Whatever ends this scope's work before a checked Bind (any error
-        // after Assign, before or in the openings) fails a leaf chain's wait
-        // on Bind's roots, so the scope's threads end and the error goes
-        // out. A leaf chain only runs in this scope: this one guard covers
-        // every wait on the roots.
-        let _bind_roots = BindRootsOnDrop(&worker.bind_roots);
-        // The leaf's chain, from Assign's leaf statement, for a worker that
-        // owns a group.
-        let start_chain =
-            |leaf_statement: Option<OwnedBlockStatement>, owners: Vec<usize>, owns: bool| {
-                #[cfg(test)]
-                let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
-                leaf_statement.filter(|_| owns).map(|statement| {
-                    let view = statement.clone();
-                    spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
-                        use crate::lfm::whir_block::PreparedRootsFrom;
-                        // [`ROOTS_FROM_BIND`]: the plan waits for Bind's
-                        // roots where it needs them.
-                        let from_bind = || {
-                            let roots = worker
-                                .bind_roots
-                                .wait(worker.commit_deadline + worker.open, worker.cancelled);
-                            clock.mark("leaf-plan-roots-from-bind");
-                            roots
-                        };
-                        let roots = if roots_from_bind {
-                            PreparedRootsFrom::Later(&from_bind)
-                        } else {
-                            PreparedRootsFrom::Commit
-                        };
-                        worker.leaf_plan((elf, opts, format), &owners, view.view(), roots)
-                    })
-                })
-            };
-        let (sent, (plan, indices, config, groups, assigned_leaf)) = if chain_at_assign {
-            // [`CHAIN_AT_ASSIGN`]: Assign read and the leaf's chain started
-            // as Assign arrives, beside the final commits and receipts.
-            let early_settings = settings.clone();
-            let take_assign = &take_assign;
-            let early = scope.spawn(move || {
-                with_settings(early_settings, || {
-                    let (plan, leaf_statement, indices, config, groups) = take_assign(&assign)?;
-                    let leaf =
-                        start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
-                    Ok::<_, Error>((plan, indices, config, groups, leaf))
-                })
-            });
-            let sent = owner_receipts(
-                worker,
-                job,
-                &mut built,
-                &meta,
-                format,
-                options,
-                counts_check.take(),
-            )
-            .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
-            let taken = early
-                .join()
-                .map_err(|_| fail("the Assign reader panicked"))??;
-            (sent, taken)
-        } else {
-            let sent = owner_receipts(
-                worker,
-                job,
-                &mut built,
-                &meta,
-                format,
-                options,
-                counts_check.take(),
-            )?;
-            join_counts_check(counts_check.take(), clock)?;
-            let (plan, leaf_statement, indices, config, groups) = take_assign(&assign)?;
-            let leaf = start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
-            (sent, (plan, indices, config, groups, leaf))
-        };
+        // Read Assign beside the final commits and receipts. The leaf starts
+        // at Bind ([`Worker::open_sent`]).
+        let take_assign = &take_assign;
+        let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
+        let sent = owner_receipts(
+            worker,
+            job,
+            &mut built,
+            &meta,
+            format,
+            options,
+            counts_check,
+        )
+        .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+        let (plan, leaf_statement, indices, config) = early
+            .join()
+            .map_err(|_| fail("the Assign reader panicked"))??;
         // Each receipt was sent under its group's index in the range: its
         // place in the block is the plan's.
         let private = sent
             .into_iter()
-            .map(|(committed, prepared, card, mut reply)| {
+            .map(|(committed, card, mut reply)| {
                 reply.group = *indices
                     .get(reply.group)
                     .ok_or_else(|| fail("a receipt past the range's groups"))?;
-                Ok((committed, prepared, card, reply))
+                Ok((committed, card, reply))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         worker.open_sent(
             &plan,
+            &leaf_statement,
             private,
-            &groups,
             &config,
-            Some((elf, opts, format)),
-            assigned_leaf,
+            (program, opts, format),
         )
     })
 }
 
-fn receive_start(
-    reader: &mut Reader<'_>,
+/// Each worker asks once for the files it could not verify locally. The
+/// coordinator sends the requested files in ELF-then-input order.
+#[derive(Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct InputRequest {
+    elf: bool,
+    input: bool,
+}
+
+fn send_requested_inputs(
+    socket: &Connection,
     deadline: Instant,
     attempt: Attempt,
-    bytes: &AlignedVec,
-    clock: Clock,
-) -> Result<(Start, usize, Vec<u8>, Vec<u8>), Error> {
-    let start: Start = wire::decode(bytes).map_err(fail)?;
-    if !(REQUIRED_BUILD_SETTINGS..=BUILD_SETTINGS.len()).contains(&start.settings.len()) {
+    elf: Option<&[u8]>,
+    input: &[u8],
+) -> WireResult<InputRequest> {
+    let mut reader = socket.reader();
+    let (_, _, bytes) = reader.receive(deadline, Some(attempt), &[Kind::InputRequest])?;
+    let request: InputRequest = wire::decode(&bytes)?;
+    if request.elf && elf.is_none() {
+        return Err(wire::invalid("worker requested the fixed session ELF"));
+    }
+    for (requested, bytes) in [
+        (request.elf, elf.unwrap_or_default()),
+        (request.input, input),
+    ] {
+        if requested {
+            for chunk in bytes.chunks(wire::INPUT_CHUNK) {
+                socket.write_frame(deadline, Kind::InputChunk, attempt, chunk)?;
+            }
+        }
+    }
+    reader.receive(deadline, Some(attempt), &[Kind::InputsReady])?;
+    Ok(request)
+}
+
+fn validate_start(
+    start: &Start,
+    topology: &Topology,
+    format: &BlockFormat,
+) -> Result<usize, Error> {
+    if format.zf.base != BaseFormat::B3_WHIR {
+        return Err(fail("range-owned levels require a BLAKE3 range topology"));
+    }
+    if start.cuts != topology.cuts {
+        return Err(fail("Start range list disagrees with topology"));
+    }
+    if start.settings.len() != BUILD_SETTINGS.len() {
         return Err(fail("invalid build settings"));
     }
     let options = &start.options;
@@ -5837,40 +4901,112 @@ fn receive_start(
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
     }
-    clock.mark("wait-input");
-    let (elf, inputs) = if start.input_shipped {
-        let elf = read_input(reader, deadline, attempt, start.elf_len).map_err(fail)?;
-        let inputs = read_input(reader, deadline, attempt, start.input_len).map_err(fail)?;
-        (elf, inputs)
-    } else {
-        // Input on the worker: its own files, held to the coordinator's
-        // lengths and digests below.
-        let read = |word: &str, limit: usize| -> Result<Vec<u8>, Error> {
-            let path = std::env::var_os(word)
-                .ok_or_else(|| fail(format!("the coordinator sends no input: set {word}")))?;
-            let bytes = std::fs::read(&path).map_err(|e| fail(format!("{word}: {e}")))?;
-            if bytes.len() != limit {
-                return Err(fail(format!(
-                    "{word}: {} bytes, the coordinator's are {limit}",
-                    bytes.len()
-                )));
-            }
-            Ok(bytes)
-        };
-        (
-            read(WORKER_ELF, start.elf_len)?,
-            read(WORKER_INPUT, start.input_len)?,
-        )
-    };
-    clock.mark("input-received");
-    if hash(&elf) != start.elf_hash || hash(&inputs) != start.input_hash {
-        return Err(fail("input digests disagree"));
-    }
-    Ok((start, window, elf, inputs))
+    Ok(window)
 }
 
-fn input_beside() -> bool {
-    setting(INPUT_BESIDE).as_deref() == Some("1")
+fn receive_inputs(
+    socket: &Connection,
+    reader: &mut Reader<'_>,
+    deadline: Instant,
+    attempt: Attempt,
+    (start, fixed_elf): (&Start, bool),
+    input_dir: Option<&Path>,
+    clock: Clock,
+) -> Result<(Option<Vec<u8>>, Vec<u8>), Error> {
+    clock.mark("wait-input");
+    let elf = if fixed_elf {
+        None
+    } else {
+        read_local_input(input_dir, start.elf_len, start.elf_hash)
+    };
+    let input = read_local_input(input_dir, start.input_len, start.input_hash);
+    let request = InputRequest {
+        elf: !fixed_elf && elf.is_none(),
+        input: start.input_len != 0 && input.is_none(),
+    };
+    socket
+        .send(deadline, attempt, Kind::InputRequest, &request)
+        .map_err(fail)?;
+
+    let mut receive = |local, len, digest| match local {
+        Some(bytes) => Ok(bytes),
+        None => receive_input(reader, deadline, attempt, len, digest),
+    };
+    let elf = if fixed_elf {
+        None
+    } else {
+        Some(receive(elf, start.elf_len, start.elf_hash)?)
+    };
+    let input = receive(input, start.input_len, start.input_hash)?;
+    clock.mark("input-received");
+    socket
+        .write_frame(deadline, Kind::InputsReady, attempt, &[])
+        .map_err(fail)?;
+    Ok((elf, input))
+}
+
+fn wait_to_commit(
+    reader: &mut Reader<'_>,
+    deadline: Instant,
+    attempt: Attempt,
+    budget: Duration,
+) -> Result<Instant, Error> {
+    reader
+        .receive(deadline, Some(attempt), &[Kind::BeginCommit])
+        .map_err(fail)?;
+    Ok(Instant::now() + budget)
+}
+
+#[cfg(unix)]
+fn digest_filename(digest: Digest32) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn read_local_input(dir: Option<&Path>, len: usize, digest: Digest32) -> Option<Vec<u8>> {
+    if len == 0 {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir?.join(digest_filename(digest)))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() != len as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(len);
+    file.take(len as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == len && hash(&bytes) == digest).then_some(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_local_input(_: Option<&Path>, _: usize, _: Digest32) -> Option<Vec<u8>> {
+    None
+}
+
+fn receive_input(
+    reader: &mut Reader<'_>,
+    deadline: Instant,
+    attempt: Attempt,
+    len: usize,
+    digest: Digest32,
+) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::with_capacity(len);
+    while bytes.len() < len {
+        let (_, _, chunk) = reader
+            .receive(deadline, Some(attempt), &[Kind::InputChunk])
+            .map_err(fail)?;
+        if chunk.len() != (len - bytes.len()).min(wire::INPUT_CHUNK) {
+            return Err(fail("invalid input chunk length"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if hash(&bytes) != digest {
+        return Err(fail("input digests disagree"));
+    }
+    Ok(bytes)
 }
 
 fn report_error(socket: &Connection, attempt: Attempt, error: &Error) {
@@ -5881,6 +5017,541 @@ fn report_error(socket: &Connection, attempt: Attempt, error: &Error) {
         Kind::Error,
         &reason,
     );
+}
+
+#[cfg(all(test, unix))]
+mod input_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink, path::PathBuf, process::Command};
+
+    struct InputDir(PathBuf);
+
+    impl InputDir {
+        fn new() -> Self {
+            let suffix = digest_filename(wire::random().unwrap());
+            let path = std::env::temp_dir().join(format!("cluster-inputs-{suffix}"));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn put(&self, bytes: &[u8]) {
+            fs::write(self.0.join(digest_filename(hash(bytes))), bytes).unwrap();
+        }
+    }
+
+    impl Drop for InputDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn start_for(elf: &[u8], input: &[u8]) -> Start {
+        Start {
+            cuts: vec![2],
+            trace_seed: [0; 16],
+            options: BlockOptions::production(),
+            settings: vec![None; BUILD_SETTINGS.len()],
+            elf_len: elf.len(),
+            input_len: input.len(),
+            elf_hash: hash(elf),
+            input_hash: hash(input),
+        }
+    }
+
+    /// A worker takes only its own topology's cuts: a fixed list must match
+    /// it, and an automatic topology (no list: each machine's count pass
+    /// places the cut) refuses any list the coordinator sends.
+    ///
+    /// Mutation: the check skipped for an automatic topology.
+    #[test]
+    fn a_worker_refuses_a_start_whose_cuts_are_not_its_topologys() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let topology = |windows: &str| {
+            Topology::parse(&format!(
+                "coordinator 127.0.0.1:1\nworker 127.0.0.1:2 0 {:064x}\nwindows {windows}",
+                1
+            ))
+            .unwrap()
+        };
+        let (fixed, auto) = (topology("2"), topology("auto"));
+        let mut start = start_for(b"ELF", b"private input");
+        assert!(validate_start(&start, &fixed, &format).is_ok());
+        let refused = validate_start(&start, &auto, &format).unwrap_err();
+        assert!(
+            refused.to_string().contains("disagrees with topology"),
+            "{refused}"
+        );
+        start.cuts.clear();
+        assert!(validate_start(&start, &auto, &format).is_ok());
+        assert!(validate_start(&start, &fixed, &format).is_err());
+    }
+
+    #[test]
+    #[ignore = "cluster tier: authenticated input negotiation"]
+    fn cluster_workers_request_only_files_without_a_local_digest_hit() {
+        let dir = InputDir::new();
+        let elf: &[u8] = b"ELF";
+        let input: &[u8] = b"private input";
+        dir.put(elf);
+        dir.put(input);
+        let uncached_elf: &[u8] = b"another ELF";
+        fs::write(dir.0.join("program.elf"), uncached_elf).unwrap();
+        let large_input = vec![3; wire::INPUT_CHUNK + 5];
+        for (input_dir, elf, input, want_elf, want_input) in [
+            (Some(dir.0.as_path()), elf, input, false, false),
+            (Some(dir.0.as_path()), uncached_elf, input, true, false),
+            (Some(dir.0.as_path()), elf, &large_input, false, true),
+            (None, elf, input, true, true),
+        ] {
+            let (coordinator, worker) = wire::tests::authenticated_pair();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let attempt = [17; 16];
+            std::thread::scope(|scope| {
+                let loaded = scope.spawn(|| {
+                    let mut reader = worker.reader();
+                    let (_, _, bytes) = reader
+                        .receive(deadline, Some(attempt), &[Kind::Start])
+                        .unwrap();
+                    let start = wire::decode(&bytes).unwrap();
+                    receive_inputs(
+                        &worker,
+                        &mut reader,
+                        deadline,
+                        attempt,
+                        (&start, false),
+                        input_dir,
+                        Clock::default(),
+                    )
+                    .unwrap()
+                });
+                coordinator
+                    .send(deadline, attempt, Kind::Start, &start_for(elf, input))
+                    .unwrap();
+                let request =
+                    send_requested_inputs(&coordinator, deadline, attempt, Some(elf), input)
+                        .unwrap();
+                assert_eq!(
+                    request,
+                    InputRequest {
+                        elf: want_elf,
+                        input: want_input,
+                    }
+                );
+                let (read_elf, read_input) = loaded.join().unwrap();
+                assert_eq!(read_elf.as_deref(), Some(elf));
+                assert_eq!(read_input, input);
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "cluster tier: local input file admission"]
+    fn cluster_input_lookup_checks_the_opened_file() {
+        let dir = InputDir::new();
+        let bytes = b"ELF";
+        let digest = hash(bytes);
+        let path = dir.0.join(digest_filename(digest));
+        let lookup = |len| read_local_input(Some(&dir.0), len, digest);
+        assert_eq!(lookup(bytes.len()), None);
+        dir.put(bytes);
+        assert_eq!(lookup(bytes.len()).as_deref(), Some(bytes.as_slice()));
+        assert_eq!(lookup(bytes.len() + 1), None);
+        fs::write(&path, b"elf").unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_file(&path).unwrap();
+
+        let other = InputDir::new();
+        let target = other.0.join("program.elf");
+        fs::write(&target, bytes).unwrap();
+        symlink(target, &path).unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_file(&path).unwrap();
+
+        fs::create_dir(&path).unwrap();
+        assert_eq!(lookup(bytes.len()), None);
+        fs::remove_dir(&path).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(lookup(bytes.len()), None);
+    }
+
+    #[test]
+    #[ignore = "cluster tier: Start is refused before any input request"]
+    fn cluster_worker_reports_start_refusals_before_input() {
+        let topology = Topology::parse(
+            "coordinator 127.0.0.1:1
+worker 127.0.0.1:2 0 -
+windows 2",
+        )
+        .unwrap();
+        let dir = InputDir::new();
+        let elf = b"ELF";
+        dir.put(elf);
+        let mut non_blake3 = BlockFormat::DEFAULT;
+        non_blake3.zf.base.hash = stark::config::CommitmentHash::Keccak256;
+        for (format, cuts, reason) in [
+            (&non_blake3, vec![2], "require a BLAKE3 range topology"),
+            (&BlockFormat::DEFAULT, vec![3], "Start range list disagrees"),
+        ] {
+            let (coordinator, worker) = wire::tests::authenticated_pair();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let attempt = [19; 16];
+            let mut start = start_for(elf, &[]);
+            start.cuts = cuts;
+            let opts = crate::lfm::proof::block_base_options_under(&BlockFormat::DEFAULT.zf);
+            std::thread::scope(|scope| {
+                let served = scope.spawn(|| {
+                    serve_attempt(
+                        &topology,
+                        0,
+                        &opts,
+                        format,
+                        &worker,
+                        Incoming::OneShot(deadline),
+                        Some(&dir.0),
+                    )
+                });
+                coordinator
+                    .send(deadline, attempt, Kind::Start, &start)
+                    .unwrap();
+                // The first reply must be Error. An InputRequest would be accepted here.
+                let error = coordinator
+                    .reader()
+                    .receive(deadline, Some(attempt), &[Kind::InputRequest])
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("peer refused attempt:"),
+                    "{error}"
+                );
+                assert!(error.to_string().contains(reason), "{error}");
+                let error = served.join().unwrap().unwrap_err();
+                assert!(error.to_string().contains(reason), "{error}");
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "cluster tier: commit starts after all workers verify their inputs"]
+    fn a_local_hit_waits_for_the_other_workers_before_starting_commit() {
+        let listeners = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [first, second] = listeners.each_ref().map(|l| l.local_addr().unwrap());
+        let topology = Topology::parse(&format!(
+            "coordinator 127.0.0.1:1\nworker {first} 0 {:064x}\nworker {second} 0 {:064x}\n\
+             windows 2,3\ndeadlines-ms 6000 1000 1000",
+            1, 2,
+        ))
+        .unwrap();
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let dir = InputDir::new();
+        let elf = b"ELF";
+        dir.put(elf);
+        let (first_ready, ready) = mpsc::channel();
+        let (released, started) = mpsc::channel();
+        let (allow_second, wait) = mpsc::channel();
+        let load = |id: usize, input_dir: Option<&Path>, on_ready: &dyn Fn()| {
+            let deadline = Instant::now() + topology.startup;
+            let listener = &listeners[id];
+            listener.set_nonblocking(true).unwrap();
+            let token = topology.endpoints[id].token.as_ref().unwrap();
+            let context = topology.context(id, &profile(&opts, &format)).unwrap();
+            let mut listener = WorkerListener {
+                listener: listener.try_clone().unwrap(),
+                token,
+                context,
+                id,
+                last_rejection: None,
+            };
+            let worker = listener.accept(deadline).unwrap();
+            let mut reader = worker.reader();
+            let (attempt, _, bytes) = reader.receive(deadline, None, &[Kind::Start]).unwrap();
+            let start = wire::decode(&bytes).unwrap();
+            let (received, _) = receive_inputs(
+                &worker,
+                &mut reader,
+                Instant::now() + topology.commit,
+                attempt,
+                (&start, false),
+                input_dir,
+                Clock::default(),
+            )
+            .unwrap();
+            assert_eq!(received.as_deref(), Some(elf.as_slice()));
+            on_ready();
+            wait_to_commit(&mut reader, deadline, attempt, topology.commit).unwrap()
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = load(0, Some(&dir.0), &|| first_ready.send(()).unwrap());
+                released.send(deadline).unwrap();
+            });
+            scope.spawn(move || {
+                wait.recv_timeout(Duration::from_secs(6)).unwrap();
+                load(1, None, &|| {});
+            });
+            let coordinator = scope.spawn(|| {
+                Coordinator::start(
+                    &topology,
+                    ClusterGuest::OneShot(elf),
+                    &[],
+                    &opts,
+                    &format,
+                    &BlockOptions::production(),
+                    ProofCompression::DEFAULT,
+                    &mut |_| {},
+                    false,
+                )
+                .map(|coordinator| coordinator.commit_deadline)
+            });
+            ready.recv_timeout(Duration::from_secs(6)).unwrap();
+            assert_eq!(
+                started.recv_timeout(topology.commit),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            allow_second.send(()).unwrap();
+            let worker_deadline = started.recv_timeout(topology.startup).unwrap();
+            assert!(worker_deadline >= coordinator.join().unwrap().unwrap());
+        });
+    }
+    #[test]
+    #[ignore = "cluster tier: range readers close before the commit deadline"]
+    fn coordinator_error_closes_peers_before_joining_range_readers() {
+        let (coordinator, worker) = wire::tests::authenticated_pair();
+        let peers = [coordinator];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let attempt = [21; 16];
+        let (reported, outcome) = mpsc::channel();
+        let result: WireResult<()> = CloseOnDrop::scope(&peers, |scope| {
+            scope.spawn(|| {
+                let error = peers[0]
+                    .reader()
+                    .receive(deadline, Some(attempt), &[Kind::RangeCounts])
+                    .unwrap_err();
+                reported.send(error.kind()).unwrap();
+            });
+            Err(wire::invalid("coordinator preparation failed"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("preparation failed")
+        );
+        assert_eq!(outcome.recv().unwrap(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            worker
+                .reader()
+                .receive(deadline, Some(attempt), &[Kind::Bind])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}
+
+#[cfg(test)]
+mod resident_transport_tests {
+    use super::*;
+
+    const TOKEN: Digest32 = [23; 32];
+    const CONTEXT: Digest32 = [37; 32];
+    const STARTUP: Duration = Duration::from_secs(5);
+
+    fn listener() -> (SocketAddr, WorkerListener<'static>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (
+            address,
+            WorkerListener {
+                listener,
+                token: &TOKEN,
+                context: CONTEXT,
+                id: 0,
+                last_rejection: None,
+            },
+        )
+    }
+
+    fn coordinator(address: SocketAddr) -> Connection {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        wire::authenticate(
+            connect(address, deadline).unwrap(),
+            deadline,
+            &TOKEN,
+            &CONTEXT,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn offered(sessions: &ResidentSessions) -> Arc<Connection> {
+        let state = sessions.state.lock().unwrap();
+        let (state, _) = sessions
+            .ready
+            .wait_timeout_while(state, Duration::from_secs(2), |state| {
+                state.pending.is_none() && state.failure.is_none()
+            })
+            .unwrap();
+        assert!(
+            state.pending.is_some(),
+            "authenticated session was not offered"
+        );
+        drop(state);
+        sessions.idle(None).unwrap()
+    }
+
+    #[test]
+    fn a_silent_connection_cannot_stall_resident_authentication_past_its_bound() {
+        let (address, mut listener) = listener();
+        let silent = TcpStream::connect(address).unwrap();
+        let sessions = ResidentSessions::default();
+        std::thread::scope(|scope| {
+            let (_stop, stop) = mpsc::channel();
+            let sessions = &sessions;
+            scope.spawn(move || {
+                listener
+                    .listen(STARTUP, sessions, &stop, accept_stream)
+                    .unwrap()
+            });
+
+            let started = Instant::now();
+            let client = coordinator(address);
+            let worker = offered(sessions);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            client
+                .write_frame(deadline, Kind::Job, [1; 16], &[1])
+                .unwrap();
+            assert_eq!(worker.reader().wait_for_job(STARTUP).unwrap().0, [1; 16]);
+            assert!(started.elapsed() < SESSION_HANDSHAKE_TIMEOUT + Duration::from_millis(750));
+            drop(silent);
+        });
+    }
+
+    #[test]
+    fn econnaborted_does_not_stop_the_resident_listener() {
+        let (address, mut listener) = listener();
+        let sessions = ResidentSessions::default();
+        std::thread::scope(|scope| {
+            let (_stop, stop) = mpsc::channel();
+            let sessions = &sessions;
+            scope.spawn(move || {
+                let mut aborted = false;
+                listener
+                    .listen(STARTUP, sessions, &stop, |listener| {
+                        if aborted {
+                            accept_stream(listener)
+                        } else {
+                            aborted = true;
+                            Err(io::Error::from_raw_os_error(libc::ECONNABORTED))
+                        }
+                    })
+                    .unwrap();
+            });
+            let _client = coordinator(address);
+            let _worker = offered(sessions);
+            assert!(sessions.claim());
+        });
+    }
+
+    #[test]
+    fn an_authenticated_replacement_wakes_a_stalled_idle_session() {
+        let (address, mut listener) = listener();
+        let sessions = ResidentSessions::default();
+        std::thread::scope(|scope| {
+            let (_stop, stop) = mpsc::channel();
+            let sessions = &sessions;
+            scope.spawn(move || {
+                listener
+                    .listen(STARTUP, sessions, &stop, accept_stream)
+                    .unwrap()
+            });
+
+            let _stalled_client = coordinator(address);
+            let idle = offered(sessions);
+            let (closed, observed) = mpsc::channel();
+            scope.spawn(move || {
+                let read = idle.reader().wait_for_job(STARTUP);
+                let _ = closed.send(read.is_err());
+            });
+
+            let replacement = coordinator(address);
+            assert!(observed.recv_timeout(Duration::from_secs(1)).unwrap());
+            assert!(
+                !sessions.claim(),
+                "the superseded socket cannot claim a job"
+            );
+            let worker = offered(sessions);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            replacement
+                .write_frame(deadline, Kind::Job, [2; 16], &[2])
+                .unwrap();
+            let (attempt, _) = worker.reader().wait_for_job(STARTUP).unwrap();
+            assert_eq!(attempt, [2; 16]);
+            assert!(sessions.claim());
+        });
+    }
+
+    /// A count pass whose range ends first stops at its next window, however
+    /// long its guest would run: dropped unjoined (the range failed before it
+    /// read the cuts), dropped while its range unwinds from a panic, and
+    /// followed by a range whose build failed ([`range::cancel_on_failure`]).
+    /// The scope joining the pass ends at once, so a resident worker is free
+    /// for its next job, and a panic leaves the process.
+    ///
+    /// Mutation: `EarlyPass`'s drop or the build's guard no longer cancels
+    /// (the pass runs on to the block's clock limit, and ends there instead).
+    #[test]
+    fn a_count_pass_stops_when_its_range_fails_panics_or_leaves_it() {
+        use super::super::cut::{CutRule, Stop, endless, rule_cuts};
+        let program = endless();
+        let far = Instant::now() + Duration::from_secs(600);
+        let ended = Mutex::new(Vec::new());
+        let pass = |late: &range::LateCut| {
+            let stopped = || late.cancelled();
+            let stop = Stop::new(late.deadline(), &stopped);
+            let placed = rule_cuts(&program, &[], 1 << 12, 1, &CutRule::Sum, &stop);
+            if let Err(error) = &placed {
+                ended.lock().unwrap().push(error.to_string());
+            }
+            placed
+        };
+        let start = Instant::now();
+        for panics in [false, true] {
+            let late = range::LateCut::new(far);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::thread::scope(|scope| {
+                    let early = EarlyPass::spawn(scope, &late, Clock::default(), pass);
+                    assert!(!panics, "the range panicked");
+                    drop(early);
+                })
+            }));
+            assert_eq!(unwound.is_err(), panics);
+        }
+        let (source, own) = (range::LateCut::new(far), range::LateCut::new(far));
+        std::thread::scope(|scope| {
+            let early = EarlyPass::spawn(scope, &source, Clock::default(), pass);
+            let follower = scope.spawn(|| early.follow(&own, |_| {}));
+            let built = range::cancel_on_failure(Some(&own), || {
+                std::thread::sleep(Duration::from_millis(100));
+                Err::<(), _>(fail("the range failed"))
+            });
+            assert!(built.is_err());
+            assert!(follower.join().unwrap().is_err());
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let ended = ended.into_inner().unwrap();
+        assert_eq!(ended.len(), 3, "{ended:?}");
+        assert!(
+            ended.iter().all(|e| e.contains("was cancelled")),
+            "{ended:?}"
+        );
+    }
 }
 
 #[cfg(all(test, feature = "cuda", feature = "test-security"))]
@@ -5946,7 +5617,6 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
-                input_shipped: true,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket
@@ -5971,7 +5641,7 @@ mod repeat_tests {
     }
 
     #[test]
-    #[ignore = "GPU tier: replay an earlier input on a repeated worker"]
+    #[ignore = "GPU tier: an earlier attempt frame on a repeated worker"]
     fn repeated_worker_discards_an_earlier_attempt_frame() {
         let topology = topology("windows 2");
         let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -5983,7 +5653,7 @@ mod repeat_tests {
         let program = Elf::load(&elf).unwrap();
         let inputs = [1];
         let prove = |coordinator: &Coordinator<'_>| {
-            let proof = prove_ranges_as(
+            let (proof, _) = prove_ranges_as(
                 coordinator,
                 &[2],
                 &program,
@@ -6004,14 +5674,14 @@ mod repeat_tests {
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
             let first = Coordinator::start(
                 &topology,
-                &elf,
+                ClusterGuest::OneShot(&elf),
                 &inputs,
                 &opts,
                 &format,
                 &options,
                 ProofCompression::DEFAULT,
                 &mut |_| {},
-                None,
+                true,
             )
             .unwrap();
             prove(&first);
@@ -6029,11 +5699,10 @@ mod repeat_tests {
             let stream = connect(topology.endpoints[0].address, deadline).unwrap();
             let socket = authenticate_worker(stream, deadline, &topology, &opts, &format).unwrap();
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
-            // Authenticate the old Input on the new connection to exercise the
-            // attempt ID check even when the frame MAC and sequence are valid.
-            send_input(&socket, deadline, earlier, &inputs).unwrap();
-            send_input(&socket, deadline, attempt, &elf).unwrap();
-            send_input(&socket, deadline, attempt, &inputs).unwrap();
+            // The worker discards the earlier Assign while it waits for its
+            // inputs, which the range reader sends with BeginCommit (the
+            // deferred start every coordinator uses).
+            socket.send(deadline, earlier, Kind::Assign, &0u8).unwrap();
             prove(&Coordinator {
                 topology: &topology,
                 attempt,
@@ -6042,6 +5711,8 @@ mod repeat_tests {
                 commit_deadline: Instant::now() + topology.commit,
                 clock: Clock::default(),
                 compression: ProofCompression::DEFAULT,
+                finished: AtomicBool::new(false),
+                resident: false,
             });
             worker.join().unwrap().unwrap();
         });
@@ -6052,19 +5723,38 @@ mod repeat_tests {
 mod tests {
     use super::*;
 
-    /// The coordinator's side of the compact counts: the compact kind is
-    /// admitted only with its own knob on; a compact frame decodes to the
+    #[test]
+    fn peer_io_retries_only_kernel_timeouts() {
+        let kernel_timeout = || io::Error::from_raw_os_error(libc::ETIMEDOUT);
+        assert!(matches!(
+            peer_io(kernel_timeout()),
+            Error::ClusterTransport(_)
+        ));
+        assert!(matches!(
+            peer_io(io_context(kernel_timeout(), "worker 0 startup")),
+            Error::ClusterTransport(message) if message.starts_with("cluster TCP: worker 0 startup: ")
+        ));
+
+        let deadline = wire::remaining(Instant::now()).unwrap_err();
+        assert!(matches!(
+            peer_io(io_context(deadline, "worker 0 startup")),
+            Error::Prover(_)
+        ));
+        let would_block = io::Error::from_raw_os_error(libc::EAGAIN);
+        assert!(matches!(
+            peer_io(io_context(would_block, "worker 0 startup")),
+            Error::Prover(_)
+        ));
+    }
+
+    /// The coordinator decodes a compact frame to the
     /// dense counts it encodes; an empty range must send empty dense counts,
     /// which no compact frame decodes to; any other range must send BITWISE
     /// counts.
     #[test]
     fn cluster_compact_counts_on_the_coordinator() {
         use crate::tables::bitwise::BitwiseHistogram;
-        assert_eq!(count_kinds(false), [Kind::RangeCounts]);
-        assert_eq!(
-            count_kinds(true),
-            [Kind::RangeCounts, Kind::CompactRangeCounts]
-        );
+        assert_eq!(COUNT_KINDS, [Kind::RangeCounts, Kind::CompactRangeCounts]);
         let refused = |kind, bytes: &AlignedVec, end| {
             let error = range_counts(kind, bytes, end).err().expect("refused");
             assert!(
@@ -6130,9 +5820,8 @@ mod tests {
         }
     }
 
-    /// The early leaf build's host lane is one pool for the process: one
-    /// thread started over many leaves, from callers on several threads,
-    /// also after a build panicked; each build sees one Rayon thread.
+    /// The leaf build reuses one four-thread host pool across callers
+    /// and after a build panics.
     ///
     /// Mutation: a pool built per call (as before, without
     /// `use_current_thread`) starts a thread per call and the count grows.
@@ -6143,14 +5832,18 @@ mod tests {
             build_beside_openings(None, || Ok(rayon::current_num_threads()))
                 .expect("the lane runs the build")
         };
-        assert_eq!(lane(), 1);
+        let widths = build_beside_openings(None, || {
+            Ok(rayon::broadcast(|_| rayon::current_num_threads()))
+        })
+        .expect("each lane thread runs");
+        assert_eq!(widths, [LEAF_LANE_THREADS; LEAF_LANE_THREADS]);
         let started = HOST_LANE_THREADS.load(Ordering::Relaxed);
-        assert_eq!(started, 1);
+        assert_eq!(started, LEAF_LANE_THREADS as u64);
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
                     for _ in 0..64 {
-                        assert_eq!(lane(), 1);
+                        assert_eq!(lane(), LEAF_LANE_THREADS);
                     }
                 });
             }
@@ -6159,7 +5852,7 @@ mod tests {
             build_beside_openings(None, || -> Result<(), Error> { panic!("a build panics") })
         });
         assert!(panicked.is_err());
-        assert_eq!(lane(), 1);
+        assert_eq!(lane(), LEAF_LANE_THREADS);
         assert_eq!(HOST_LANE_THREADS.load(Ordering::Relaxed), started);
     }
 
@@ -6219,10 +5912,12 @@ mod tests {
     fn cluster_host_rejects_invalid_start_before_execution() {
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let elf_path = crate::test_utils::asm_elf_path("test_commit_split");
+        let elf_len = elf_path.metadata().unwrap().len() as usize;
         for (window, elf_len, want) in [
             (63, 1, "window_log2 exceeds worker limits"),
             (BLOCK_WINDOW_LOG2, ELF_LIMIT + 1, "exceeds cluster limits"),
-            (BLOCK_WINDOW_LOG2, 1, "input digests disagree"),
+            (BLOCK_WINDOW_LOG2, elf_len, "input digests disagree"),
         ] {
             let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
             let coordinator = reserve();
@@ -6260,16 +5955,21 @@ mod tests {
                     input_len: 0,
                     elf_hash: [0; 32],
                     input_hash: hash(&[]),
-                    input_shipped: true,
                 };
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
-                if want == "input digests disagree" {
-                    send_input(&socket, deadline, attempt, &[1]).unwrap();
-                }
-                let error = socket
-                    .reader()
-                    .receive(deadline, Some(attempt), &[Kind::Finish])
-                    .unwrap_err();
+                let error = if want == "input digests disagree" {
+                    let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+                    send_requested_inputs(&socket, deadline, attempt, Some(&elf), &[]).unwrap_err()
+                } else {
+                    socket
+                        .reader()
+                        .receive(deadline, Some(attempt), &[Kind::InputRequest])
+                        .unwrap_err()
+                };
+                assert!(
+                    error.to_string().contains("peer refused attempt:"),
+                    "{error}"
+                );
                 assert!(error.to_string().contains(want), "{error}");
                 let error = worker.join().unwrap().unwrap_err();
                 assert!(error.to_string().contains(want), "{error}");

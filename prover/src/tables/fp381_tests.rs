@@ -573,7 +573,7 @@ fn every_honest_row_holds() {
         let interactions = bus_interactions(field);
         let t = generate_fp381_trace(field, &ops);
         for (r, o) in ops.iter().enumerate() {
-            assert_eq!(row_problem(o), None);
+            assert_eq!(check_row(o, &mut [[0; MAX_CARRIES]; 2]), Ok(()));
             let row: Vec<FE> = (0..layout.num_columns())
                 .map(|c| *t.get_main(r, c))
                 .collect();
@@ -871,6 +871,120 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
         let err = try_generate_fp381_trace_as(field, &[roomy(other)], 4, TraceForm::Wide)
             .expect_err("a call of the other field");
         assert!(err.contains("call 0"), "{err}");
+    }
+}
+
+/// ★ A field-call table filled as row ranges at once is the table filled in
+/// one pass, column for column and (packed) byte for byte, on every field:
+/// ranges of one row, of unequal rows, past the ops (zero rows), of no rows,
+/// and one range. The mutant: parts that skip their first row differ.
+#[test]
+fn a_table_filled_by_row_ranges_is_the_table_filled_in_one_pass() {
+    fn cells(t: &crate::tables::gpack::Trace) -> (Vec<Vec<u64>>, Option<Vec<u8>>) {
+        let main = &t.main_table;
+        let columns = match t.narrow_main() {
+            Some(n) => (0..n.cols()).map(|c| n.column(c)).collect(),
+            None => (0..main.width)
+                .map(|c| (0..main.height).map(|r| *main.get(r, c).value()).collect())
+                .collect(),
+        };
+        (columns, t.narrow_main().map(|n| n.data().to_vec()))
+    }
+    for field in Field::ALL {
+        let ops = honest_ops(field, 2, 7);
+        let n = ops.len();
+        let rows = n.next_power_of_two() * 2;
+        let splits: [Vec<usize>; 4] = [
+            vec![0, 1, rows],
+            vec![0, 17, n / 2, n / 2, n - 1, rows],
+            vec![0, n, n + 3, rows],
+            crate::tables::gpack::row_bounds_at(rows, 8, crate::tables::gpack::SPLIT_MAX_PARTS),
+        ];
+        for form in [TraceForm::Wide, TraceForm::Narrow] {
+            let whole = cells(&generate_rows(field, &ops, rows, form));
+            for bounds in &splits {
+                let split = try_generate_fp381_trace_split_as(
+                    field,
+                    &ops,
+                    rows,
+                    form,
+                    bounds,
+                    widths(field),
+                )
+                .expect("honest ops");
+                assert_eq!(cells(&split), whole, "{field:?} {form:?} {bounds:?}");
+            }
+            let layout = Layout::of(field);
+            let skipped = crate::tables::gpack::generate_main_rows!(
+                form,
+                widths(field),
+                rows,
+                layout.num_columns(),
+                &splits[3],
+                |table, range| fill_range(table, layout, &ops, range.start + 1..range.end)
+            );
+            assert_ne!(cells(&skipped).0, whole.0, "{field:?} {form:?}: the mutant");
+        }
+    }
+}
+
+#[test]
+#[cfg(not(feature = "debug-checks"))]
+fn split_fill_packs_with_cold_widths_and_retries_on_overflow() {
+    use crate::tables::gpack::thread_counts;
+
+    for field in Field::ALL {
+        let hint = WidthHint::new();
+        let cols = Layout::of(field).num_columns();
+        let mut op = roomy(field);
+        op.timestamp = 1;
+        let mut ops = vec![op; 4];
+        let bounds = [0, 2, 4];
+        let narrow = |ops: &[Fp381Operation]| {
+            try_generate_fp381_trace_split_as(field, ops, 4, TraceForm::Narrow, &bounds, &hint)
+                .expect("honest ops")
+        };
+        let check = |ops: &[Fp381Operation], trace: &crate::tables::gpack::Trace| {
+            let mut wide = generate_rows(field, ops, 4, TraceForm::Wide);
+            assert!(wide.pack_main_narrow());
+            let want = wide.narrow_main().unwrap();
+            let got = trace.narrow_main().unwrap();
+            assert_eq!(got.widths(), want.widths(), "{field:?}");
+            assert_eq!(got.data(), want.data(), "{field:?}");
+        };
+
+        assert!(!hint.known(cols));
+        let before = thread_counts();
+        let cold = narrow(&ops);
+        assert_eq!(thread_counts()[3], before[3] + 1, "{field:?}");
+        assert!(hint.known(cols));
+        check(&ops, &cold);
+
+        // A later part needs two bytes in a timestamp column learned at one byte.
+        ops[3].timestamp = 256;
+        let before = thread_counts();
+        let retried = narrow(&ops);
+        assert_eq!(thread_counts()[2], before[2] + 1, "{field:?}");
+        check(&ops, &retried);
+    }
+}
+
+#[test]
+fn split_fill_reports_the_lowest_broken_row() {
+    let field = Field::Fp2;
+    let mut ops = vec![roomy(field); 8];
+    ops[1].call.answer.d[1][0] ^= 1;
+    ops[1].timestamp = 444;
+    ops[5] = roomy(Field::Fp);
+    ops[5].timestamp = 12;
+    for form in [TraceForm::Wide, TraceForm::Narrow] {
+        let err =
+            try_generate_fp381_trace_split_as(field, &ops, 8, form, &[0, 4, 8], widths(field))
+                .expect_err("two broken calls");
+        assert_eq!(
+            err,
+            "FP2_381 call 1 (timestamp 444): component 1: the selected field identity does not hold"
+        );
     }
 }
 

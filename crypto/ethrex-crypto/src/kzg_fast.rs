@@ -52,7 +52,7 @@ pub(crate) type Fp = [u64; 6];
 /// `c0 + c1·u`.
 pub(crate) type Fp2 = [Fp; 2];
 /// Six coefficients over `w`.
-type Fp12 = [Fp2; 6];
+pub(crate) type Fp12 = [Fp2; 6];
 
 const MUL: u64 = 0;
 const ADD: u64 = 1;
@@ -228,29 +228,71 @@ impl Work {
     }
 }
 
-/// Run the variable-G2 Miller loop and KZG's computed final exponentiation.
-/// `line` returns the three coefficients in powers 0, 2 and 3 of w.
+pub(crate) fn decode_root(bytes: &[u8; crate::pairing_advice::PAYLOAD_LEN]) -> Option<Fp12> {
+    let mut root = [K.zero; 6];
+    for (field, bytes) in root
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(bytes.chunks_exact(48))
+    {
+        *field = crate::pairing_advice::decode_field(bytes, &P)?;
+    }
+    (root != [K.zero; 6]).then_some(root)
+}
+
+/// Run the variable-G2 check. Restore each running point from its affine input
+/// before retrying a failed witness.
 pub(crate) fn multi_pairing<T>(
     pairs: &mut [T],
+    root: Option<&Fp12>,
     mut line: impl FnMut(&mut T, bool) -> [Fp2; 3],
+    reset: impl Fn(&mut T),
 ) -> Option<bool> {
     let mut work = Work::new();
     if !work.fits() {
         return None;
     }
-    work.fp12[0][0] = K.one;
+    if let Some(root) = root {
+        work.fp12[9] = *root;
+        let f = multi_miller(&mut work, pairs, &mut line, true);
+        if accepts_root(&mut work, f) {
+            return Some(true);
+        }
+        for pair in &mut *pairs {
+            reset(pair);
+        }
+    }
+    let f = multi_miller(&mut work, pairs, line, false);
+    Some(finish_miller(&mut work, f, 0))
+}
+
+/// `line` returns the three coefficients in powers 0, 2 and 3 of w.
+/// Return which of the first two Fp12 slots holds the unconjugated product.
+fn multi_miller<T>(
+    work: &mut Work,
+    pairs: &mut [T],
+    mut line: impl FnMut(&mut T, bool) -> [Fp2; 3],
+    seeded: bool,
+) -> usize {
+    work.fp12[0] = if seeded {
+        work.fp12[9]
+    } else {
+        [K.one, K.zero, K.zero, K.zero, K.zero, K.zero]
+    };
     let slots = work.fp12.as_mut_ptr();
     let buf = |i: usize| slots.wrapping_add(i).cast::<Fp2>();
+    let root = buf(9);
     let (mut f, mut dst) = (buf(0), buf(1));
     let s = work.fp2.as_mut_ptr();
     let t = s.wrapping_add(4);
     for i in (0..63).rev() {
-        if i != 62 {
+        if seeded || i != 62 {
             sqr12(dst, f, t);
             core::mem::swap(&mut f, &mut dst);
         }
+        let bit = (X_ABS >> i) & 1;
         for pair in &mut *pairs {
-            for add in 0..=((X_ABS >> i) & 1) {
+            for add in 0..=bit {
                 let coeffs = line(pair, add != 0);
                 // Keep the scratch accesses on the same raw pointer throughout.
                 unsafe { s.cast::<[Fp2; 3]>().write(coeffs) };
@@ -267,10 +309,57 @@ pub(crate) fn multi_pairing<T>(
                 core::mem::swap(&mut f, &mut dst);
             }
         }
+        if seeded && bit != 0 {
+            mul12(dst, f, root, t);
+            core::mem::swap(&mut f, &mut dst);
+        }
     }
+    usize::from(f == buf(1))
+}
+
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub(crate) fn raw_multi_pairing<T>(
+    pairs: &mut [T],
+    line: impl FnMut(&mut T, bool) -> [Fp2; 3],
+    root: Option<&Fp12>,
+) -> Fp12 {
+    let mut work = Work::new();
+    if let Some(root) = root {
+        work.fp12[9] = *root;
+    }
+    let f = multi_miller(&mut work, pairs, line, root.is_some());
+    work.fp12[f]
+}
+
+fn accepts_root(work: &mut Work, f: usize) -> bool {
+    let slots = work.fp12.as_mut_ptr();
+    let buf = |i: usize| slots.wrapping_add(i).cast::<Fp2>();
+    // F·c^(|x|+p), before the negative-seed conjugation.
+    frob12(buf(2), buf(9));
+    let dst = 1 - f;
+    mul12(buf(dst), buf(f), buf(2), work.fp2.as_mut_ptr());
+    is_nonzero_sextic(&work.fp12[dst])
+}
+
+fn is_nonzero_sextic(f: &Fp12) -> bool {
+    let [a, b, c, d, e, g] = *f;
+    b == K.zero && d == K.zero && g == K.zero && (a != K.zero || c != K.zero || e != K.zero)
+}
+
+fn finish_miller(work: &mut Work, f: usize, scratch_offset: usize) -> bool {
+    let slots = work.fp12.as_mut_ptr();
+    let buf = |i: usize| slots.wrapping_add(i).cast::<Fp2>();
+    let f = buf(f);
     conj12(f);
     let ws = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
-    Some(is_one12(final_exponentiation(f, ws, s)))
+    is_one12(final_exponentiation(
+        f,
+        ws,
+        work.fp2.as_mut_ptr().wrapping_add(scratch_offset),
+    ))
 }
 
 /// Whether the `len` bytes at `address` stay inside one `2^32` window of the
@@ -846,7 +935,8 @@ fn exp_x(d: *mut Fp2, m: *const Fp2, bufs: [*mut Fp2; 2], t: *mut Fp2) {
 /// The Miller loop's product for the pairs (`p1`, −G2) and (`pi`, [τ]G2):
 /// `p1` Jacobian and not infinity, `pi` affine. Returns the buffer (one of
 /// `bufs`) that holds it. `e` is ten free `Fp2` slots (zeroed), `t` two more,
-/// `ft` three free `Fp` slots.
+/// `ft` three free `Fp` slots. When seeded, `bufs[0]` already holds a
+/// copy of the root.
 fn miller(
     p1: *const Fp,
     pi: *const Fp,
@@ -854,6 +944,7 @@ fn miller(
     e: *mut Fp2,
     t: *mut Fp2,
     ft: *mut Fp,
+    root: Option<*const Fp2>,
 ) -> *mut Fp2 {
     let (x, y, z) = (p1, p1.wrapping_add(1), p1.wrapping_add(2));
     let e = |i: usize| e.wrapping_add(i);
@@ -871,7 +962,7 @@ fn miller(
 
     let mut cur = bufs[0];
     let mut next = bufs[1];
-    let mut started = false;
+    let mut started = root.is_some();
     let mut k = 0;
     let both = |cur: &mut *mut Fp2, next: &mut *mut Fp2, started: &mut bool, k: usize| {
         let line = &K.lines[k];
@@ -907,10 +998,12 @@ fn miller(
         if (X_ABS >> i) & 1 == 1 {
             both(&mut cur, &mut next, &mut started, k);
             k += 1;
+            if let Some(root) = root {
+                mul12(next, cur, root, t);
+                core::mem::swap(&mut cur, &mut next);
+            }
         }
     }
-    // The parameter is negative.
-    conj12(cur);
     cur
 }
 
@@ -921,16 +1014,16 @@ fn final_exponentiation(f: *mut Fp2, w: [*mut Fp2; 7], s: *mut Fp2) -> *const Fp
     let [m, a, b, c, e, b0, b1] = w;
     let bufs = [b0, b1];
     let t2 = s.wrapping_add(26);
+    // Zero stays zero and has no inverse.
+    if unsafe { *f.cast::<Fp12>() == [K.zero; 6] } {
+        return f;
+    }
     // m = f^((p^6 − 1)(p² + 1)).
     inv12(a, f, s);
     conj12(f);
     mul12(b, f, a, t2);
     frob12_2(a, b);
     mul12(m, a, b, t2);
-    // Zero is outside the cyclotomic subgroup and its exponent stays zero.
-    if unsafe { *m.cast::<Fp12>() == [K.zero; 6] } {
-        return m;
-    }
     // a = m^(x − 1), then a = m^((x − 1)²).
     exp_x(e, m, bufs, t2);
     copy12(c, m);
@@ -970,12 +1063,13 @@ pub(crate) fn verify_kzg_proof(
     z: &[u8; 32],
     y: &[u8; 32],
     proof: &[u8; 48],
+    root: Option<&Fp12>,
 ) -> Option<Result<(), CryptoError>> {
     let mut work = Work::new();
     if !work.fits() {
         return None;
     }
-    Some(verify_in(&mut work, commitment, z, y, proof))
+    Some(verify_in(&mut work, commitment, z, y, proof, root))
 }
 
 fn verify_in(
@@ -984,10 +1078,42 @@ fn verify_in(
     z: &[u8; 32],
     y: &[u8; 32],
     proof: &[u8; 48],
+    root: Option<&Fp12>,
 ) -> Result<(), CryptoError> {
+    let verified = match prepare_kzg(work, commitment, z, y, proof)? {
+        Some(verified) => verified,
+        None => {
+            if let Some(root) = root {
+                work.fp12[9] = *root;
+                let f = kzg_miller(work, true);
+                if accepts_root(work, f) {
+                    return Ok(());
+                }
+                // Restore the zero imaginary parts of the base values in the
+                // line scratch. The input points stayed read-only.
+                work.fp2[..10].fill(K.zero);
+            }
+            let f = kzg_miller(work, false);
+            finish_miller(work, f, 12)
+        }
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err(CryptoError::VerificationFailed)
+    }
+}
+
+/// Validate the inputs and prepare the two G1 evaluation points.
+/// `Some` gives the result when at least one point is infinity.
+fn prepare_kzg(
+    work: &mut Work,
+    commitment: &[u8; 48],
+    z: &[u8; 32],
+    y: &[u8; 32],
+    proof: &[u8; 48],
+) -> Result<Option<bool>, CryptoError> {
     let fp = work.fp.as_mut_ptr();
-    let fp2 = work.fp2.as_mut_ptr();
-    let fp12 = work.fp12.as_mut_ptr();
     let slot = |i: usize| fp.wrapping_add(i);
     // Base-field slots: the two points, the accumulator, scratch, the table.
     let (c, pi, acc, t, tab) = (slot(0), slot(2), slot(4), slot(7), slot(13));
@@ -1030,21 +1156,55 @@ fn verify_in(
         jadd(acc, c, t);
     }
     let p1_is_infinity = is_zero(acc.wrapping_add(2));
-    let verified = if proof == Decoded::Infinity {
-        p1_is_infinity
+    Ok(if proof == Decoded::Infinity {
+        Some(p1_is_infinity)
     } else if p1_is_infinity {
-        false
+        Some(false)
     } else {
-        let buf = |i: usize| fp12.wrapping_add(i) as *mut Fp2;
-        let f = miller(acc, pi, [buf(0), buf(1)], fp2, fp2.wrapping_add(10), t);
-        let w = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
-        is_one12(final_exponentiation(f, w, fp2.wrapping_add(12)))
-    };
-    if verified {
-        Ok(())
-    } else {
-        Err(CryptoError::VerificationFailed)
+        None
+    })
+}
+
+fn kzg_miller(work: &mut Work, seeded: bool) -> usize {
+    if seeded {
+        work.fp12[0] = work.fp12[9];
     }
+    let fp = work.fp.as_mut_ptr();
+    let fp2 = work.fp2.as_mut_ptr();
+    let fp12 = work.fp12.as_mut_ptr();
+    let buf = |i: usize| fp12.wrapping_add(i).cast::<Fp2>();
+    let f = miller(
+        fp.wrapping_add(4),
+        fp.wrapping_add(2),
+        [buf(0), buf(1)],
+        fp2,
+        fp2.wrapping_add(10),
+        fp.wrapping_add(7),
+        seeded.then(|| buf(9).cast_const()),
+    );
+    usize::from(f == buf(1))
+}
+
+#[cfg(all(
+    not(target_arch = "riscv64"),
+    any(test, feature = "pairing-witness-host")
+))]
+pub(crate) fn raw_kzg_pairing(
+    commitment: &[u8; 48],
+    z: &[u8; 32],
+    y: &[u8; 32],
+    proof: &[u8; 48],
+    root: Option<&Fp12>,
+) -> Result<Option<Fp12>, CryptoError> {
+    let mut work = Work::new();
+    if prepare_kzg(&mut work, commitment, z, y, proof)?.is_some() {
+        return Ok(None);
+    }
+    if let Some(root) = root {
+        work.fp12[9] = *root;
+    }
+    let f = kzg_miller(&mut work, root.is_some());
+    Ok(Some(work.fp12[f]))
 }
 
 /// Canonical G1 endomorphism coefficient, shared with the EIP-2537 check.

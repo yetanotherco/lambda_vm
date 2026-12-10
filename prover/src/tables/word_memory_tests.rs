@@ -1845,6 +1845,10 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             super::bn254::tests::step_constraints as Eval,
             super::bn254_steps::cols::NUM_COLUMNS,
         )),
+        "JUMPDEST" => Some((
+            super::jumpdest::tests::census_constraints as Eval,
+            super::jumpdest::cols::NUM_COLUMNS,
+        )),
         _ => Field::ALL
             .into_iter()
             .find(|&field| fp381::name(field) == family)
@@ -2490,7 +2494,7 @@ pub(super) fn census_table_with(
                 }
                 _ => check_sender(name, interactions, bi, eval)?,
             }
-            check_read_bytes(name, interactions, bi)?;
+            check_read_bytes(name, interactions, bi, eval)?;
         }
         if let Some(chain) = &chain
             && tight(Tightened::ChainBinds)
@@ -2848,6 +2852,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static ARITH256_DIV: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static BN254: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static BN254_STEPS: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static JUMPDEST: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BSWAP64: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static FIELDS: [OnceLock<Vec<Vec<FE>>>; Field::ALL.len()] =
         [const { OnceLock::new() }; Field::ALL.len()];
     match name.split('[').next().unwrap_or(name) {
@@ -2859,6 +2865,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "ARITH256_DIV" => ARITH256_DIV.get_or_init(super::arith256_div::tests::census_rows),
         "BN254" => BN254.get_or_init(super::bn254::tests::census_rows),
         "ECDAS_BN254" => BN254_STEPS.get_or_init(super::bn254::tests::step_census_rows),
+        "JUMPDEST" => JUMPDEST.get_or_init(super::jumpdest::tests::census_rows),
+        "BSWAP64" => BSWAP64.get_or_init(super::bswap64::tests::census_rows),
         family => Field::ALL
             .into_iter()
             .find(|&field| super::fp381::name(field) == family)
@@ -3035,12 +3043,16 @@ fn check_fixed_half(
             "{name}: no honest row writes the fixed half {h} to read its constraint on"
         ));
     }
+    // A lookup that bounds the column: BITWISE's byte pairs and halfwords,
+    // or the JUMPDEST step table, whose four places are the verifier's small
+    // values (rule c-step).
     let checked_on = |col: usize, row: &[FE]| {
         let alone = BTreeMap::from([(Some(col), 1i128)]);
         interactions.iter().any(|bi| {
             bi.is_sender
                 && (bi.bus_id == u64::from(BusId::AreBytes)
-                    || bi.bus_id == u64::from(BusId::IsHalfword))
+                    || bi.bus_id == u64::from(BusId::IsHalfword)
+                    || bi.bus_id == u64::from(BusId::JumpDestStep))
                 && bi
                     .values
                     .iter()
@@ -3491,18 +3503,53 @@ fn check_read_bytes(
     name: &str,
     interactions: &[BusInteraction],
     message: &BusInteraction,
+    eval: Option<(Eval, usize)>,
 ) -> Result<(), String> {
     let mu = multiplicity_form(&message.multiplicity);
     for half in &message.values[4..] {
         let f = form(half)?;
         let bytes = f.len() == 4 && f.values().any(|&c| c == 1 << 8);
-        if bytes && !is_checked_half(half, interactions, &mu) {
+        if bytes
+            && !is_checked_half(half, interactions, &mu)
+            && !is_stepped_half(name, &f, interactions, &mu, eval)
+        {
             return Err(format!(
                 "{name}: a message's word {f:?} not each byte in a checked pair"
             ));
         }
     }
     Ok(())
+}
+
+/// A word's half whose four bytes (`b0 + 2^8·b1 + 2^16·b2 + 2^24·b3`) are each
+/// the byte of a JUMPDEST_STEP lookup `(state, byte, next, hit)` sent at a
+/// multiplicity that covers the message's ([`covers`]): the step bus's one
+/// receiver holds the bytes 0..256 alone at that place, in columns the
+/// verifier fixes (rule c-step, [`word_format_census_stating`]).
+fn is_stepped_half(
+    name: &str,
+    f: &BTreeMap<Option<usize>, i128>,
+    interactions: &[BusInteraction],
+    mu: &BTreeMap<Option<usize>, i128>,
+    eval: Option<(Eval, usize)>,
+) -> bool {
+    let mut coefficients: Vec<i128> = f.values().copied().collect();
+    coefficients.sort();
+    if f.contains_key(&None) || coefficients != [1, 1 << 8, 1 << 16, 1 << 24] {
+        return false;
+    }
+    let stepped: BTreeSet<usize> = interactions
+        .iter()
+        .filter(|bi| {
+            bi.is_sender
+                && bi.bus_id == u64::from(BusId::JumpDestStep)
+                && bi.values.len() == 4
+                && covers(name, &multiplicity_form(&bi.multiplicity), mu, eval)
+        })
+        .filter_map(|bi| form(&bi.values[1]).ok())
+        .filter_map(|g| single(&g))
+        .collect();
+    columns(f).iter().all(|c| stepped.contains(c))
 }
 
 /// Every table count 0.
@@ -3762,6 +3809,43 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
             chains.push((name.to_string(), chain.bus));
         }
     }
+    // c-step: the JUMPDEST lanes' bus is received by JUMPDEST_STEP alone, on
+    // its four leading columns, which are preprocessed (the verifier's: the
+    // bytes 0..256 alone at the byte's place), so a byte a lane looks up is a
+    // byte ([`is_stepped_half`]); and JUMPDEST alone sends on it, so no other
+    // table's column is taken as checked by a send of its own.
+    for air in &set {
+        for bi in air.bus_interactions() {
+            if bi.bus_id != u64::from(BusId::JumpDestStep) {
+                continue;
+            }
+            if bi.is_sender {
+                if !air.name().starts_with("JUMPDEST[") {
+                    return Err(format!(
+                        "{}: sends on the JUMPDEST step bus, which JUMPDEST alone sends on",
+                        air.name()
+                    ));
+                }
+                continue;
+            }
+            let leading = bi
+                .values
+                .iter()
+                .enumerate()
+                .all(|(k, v)| form(v).ok().and_then(|f| single(&f)) == Some(k));
+            if !air.name().starts_with("JUMPDEST_STEP[")
+                || bi.values.len() != super::jumpdest_step::NUM_PRECOMPUTED_COLS
+                || !leading
+                || air.num_precomputed_columns() < super::jumpdest_step::NUM_PRECOMPUTED_COLS
+            {
+                return Err(format!(
+                    "{}: receives on the JUMPDEST step bus off the fixed step table's \
+                     preprocessed columns",
+                    air.name()
+                ));
+            }
+        }
+    }
     // c16: a chain's bus is its table's family's alone.
     for (owner, bus) in &chains {
         let family = owner.split('[').next().unwrap_or(owner);
@@ -3856,6 +3940,9 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Fp2Bls381, 1),
             (CallTable::Fp254, 1),
             (CallTable::Fp2Bn254, 1),
+            (CallTable::Jumpdest, 1),
+            (CallTable::JumpdestStep, 1),
+            (CallTable::Bswap64, 1),
         ],
         "the census states each landed kind's table"
     );
@@ -4044,6 +4131,13 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     ("FP2_254", "Column(8)", "MU, a bit column"),
     ("FP2_381", "Column(8)", "MU, a bit column"),
     ("FP381", "Column(8)", "MU, a bit column"),
+    // All five of JUMPDEST's: the bytes left (RLO) and the code's and the
+    // bitmap's low address limbs, each at the row's A.
+    (
+        "JUMPDEST",
+        "Column(0)",
+        "A, a bit column (IS_BIT, constraint 0, `jumpdest::constraint::FLAG_BITS`)",
+    ),
     ("KECCAK_W", "Column(402)", "μ, a bit column"),
     ("KECCAK_W", "Column(404)", "LAST, a bit column"),
     (
@@ -5527,8 +5621,10 @@ fn the_census_holds_a_carry_to_the_last_word() {
 /// kind, under both register formats: the CPU's syscall send has as
 /// receivers HALT, COPY_W (memcpy, memset, commit), KECCAK_W (keccak256),
 /// ECREC_W and the call tables that take a call (SHA256, the three
-/// arithmetic tables, BN254 and the four field tables, each its own number),
-/// and no other (BN254's step table takes none);
+/// arithmetic tables, BN254, the four field tables and JUMPDEST, each its own
+/// number), and no other (BN254's and JUMPDEST's step tables take none); no
+/// receive takes JUMPDEST's number but JUMPDEST's, every flag at 0, each
+/// alone at 1 or all at 1;
 /// no table sends a RAM byte message (every `Memw` send is a register's), and
 /// every `Memw` receive is a register's. So a word set cannot keep a
 /// byte-message chip beside or in place of a word chip.
@@ -5538,9 +5634,9 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
     };
     use executor::vm::instruction::execution::{
-        DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
-        FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
-        KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
+        BSWAP64_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+        ECREC_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER,
+        FP381_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
     };
     let format = block_whir::BlockFormat::pinned().with_page_run(0);
     let mut counts = chip_free_counts();
@@ -5575,7 +5671,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
                     let at = |k: usize| v.get(k).copied().unwrap_or(0) & 0xFFFF_FFFF;
                     at(2) | at(3) << 32
                 };
-                let mut numbers = BTreeSet::from([number(&|_| FE::zero())]);
+                let mut numbers = BTreeSet::from([number(&|_| FE::zero()), number(&|_| FE::one())]);
                 for c in 0..width {
                     numbers.insert(number(&|k| if k == c { FE::one() } else { FE::zero() }));
                 }
@@ -5604,6 +5700,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             "ARITH256_DIV",
             "ARITH256_WIDE",
             "BN254",
+            "BSWAP64",
             "COPY_W",
             "ECREC_W",
             "FP254",
@@ -5611,6 +5708,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             "FP2_381",
             "FP381",
             "HALT",
+            "JUMPDEST",
             "KECCAK_W",
             "SHA256"
         ],
@@ -5637,8 +5735,16 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ("FP254", FP254_SYSCALL_NUMBER),
         ("FP2_254", FP2_254_SYSCALL_NUMBER),
         ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
+        ("JUMPDEST", executor::jumpdest::JUMPDEST_SYSCALL_NUMBER),
+        ("BSWAP64", BSWAP64_SYSCALL_NUMBER),
     ] {
         assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
+    }
+    for (family, numbers) in &receivers {
+        assert!(
+            family == "JUMPDEST" || !numbers.contains(&executor::jumpdest::JUMPDEST_SYSCALL_NUMBER),
+            "{family} takes JUMPDEST's number"
+        );
     }
     assert!(takes("HALT").contains(&93));
     assert!(ram_byte_senders.is_empty(), "{ram_byte_senders:?}");

@@ -61,7 +61,7 @@ pub enum B3lBlock {
 
 /// [`Instr::B3l`] uses standard seven-round BLAKE3 at counter zero. It writes two digest words and
 /// optionally two byte-reversed words. Program constants fix the frame's length and flags.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct B3lOperands {
     pub cv: B3lCv,
     pub block: B3lBlock,
@@ -75,7 +75,7 @@ pub struct B3lOperands {
 }
 
 /// The reversed-digest outputs of a [`B3lOperands`] row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct B3lReversed {
     pub outs: [Addr; layout::b3l::DIGEST_WORDS],
     pub mults: [u64; layout::b3l::DIGEST_WORDS],
@@ -98,7 +98,7 @@ impl B3lOperands {
 }
 
 /// One authenticated Merkle cap as a lookup table ([`Instr::CapTable`]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CapTableOperands {
     /// The table's tag: its ordinal among the program's cap tables (`0, 1,
     /// …` in program order), unique to it, and the value its handle holds.
@@ -121,7 +121,7 @@ pub struct CapTableOperands {
 /// - `BitDec.bits` lists, low-to-high from bit 0, exactly the bit cells the
 ///   program consumes; bits beyond `bits.len()` exist as constrained witness
 ///   columns but get no memory cell.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Instr {
     Const {
         out: Addr,
