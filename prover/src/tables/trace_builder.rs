@@ -6097,7 +6097,7 @@ fn page_configs_of<I: ImageSource>(
     // shared helpers (single source of truth with the continuation path).
     let num_private_input_pages = page::private_input_page_count(private_input);
 
-    page_bases
+    let configs = page_bases
         .into_iter()
         .map(|page_base| {
             if page::is_private_input_page(page_base, num_private_input_pages) {
@@ -6109,7 +6109,8 @@ fn page_configs_of<I: ImageSource>(
                 PageConfig::zero_init(page_base)
             }
         })
-        .collect()
+        .collect();
+    crate::closedr::prover_pages(configs)
 }
 
 /// [`page_configs_of`] from the image's whole pages
@@ -6125,7 +6126,7 @@ fn page_configs_hoisted<I: ImageSource>(
     let mut init_page_data = image.init_page_data();
     let num_private_input_pages = page::private_input_page_count(private_input);
     // Page bases ascending, as `page_configs_of`'s set of them iterates.
-    memory_state
+    let configs = memory_state
         .cells
         .page_bases()
         .map(|page_base| {
@@ -6138,7 +6139,8 @@ fn page_configs_hoisted<I: ImageSource>(
                 PageConfig::zero_init(page_base)
             }
         })
-        .collect()
+        .collect();
+    crate::closedr::prover_pages(configs)
 }
 
 // =============================================================================

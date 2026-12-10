@@ -2771,7 +2771,7 @@ pub(crate) fn block_cpu_heights(
     counts: &TableCounts,
     table_num_vars: &[u8],
 ) -> Result<Vec<usize>, Error> {
-    let start = crate::cpu_proof_start(true, counts);
+    let start = crate::cpu_proof_start(!crate::closedr::drops_halt(), counts);
     let stated = start
         .checked_add(counts.cpu)
         .and_then(|end| table_num_vars.get(start..end))
@@ -2831,7 +2831,7 @@ pub fn validate_block_counts(counts: &TableCounts) -> Result<(), Error> {
 pub(crate) fn chunked_table_ranges(
     counts: &TableCounts,
 ) -> [(&'static str, std::ops::Range<usize>, usize); 4] {
-    let copy = FIXED_TABLE_COUNT;
+    let copy = FIXED_TABLE_COUNT - usize::from(crate::closedr::drops_halt());
     let keccak = copy + counts.copy;
     let keccak_rnd = keccak + counts.keccak;
     let ecdas = keccak_rnd + counts.keccak_rnd;
@@ -3274,7 +3274,8 @@ fn absorb_block_with_digest(
         for &index in group {
             t.append_bytes(&u64::from(index).to_le_bytes());
         }
-    }
+    }    // PoC closed ranges: the range header, when one is set.
+    crate::closedr::absorb(t);
 }
 
 /// A partition of `tables` tables into non-empty groups: every index below

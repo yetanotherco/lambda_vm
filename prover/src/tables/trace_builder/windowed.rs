@@ -1408,6 +1408,64 @@ impl<'a> WindowedTraceBuilder<'a> {
         parts
     }
 
+    /// PoC closed ranges (`crate::closedr`): range 1's builder. Its memory is
+    /// the cut image, every byte at timestamp 0 (each page's private INIT
+    /// token); its registers the cut file, every one at timestamp 1
+    /// (REGISTER's INIT token). Its clock starts at 0.
+    pub(crate) fn new_from_cut(
+        elf: &Elf,
+        private_input: &'a [u8],
+        max_rows: &crate::tables::MaxRowsConfig,
+        image: PagedMem<u8>,
+        register_init: Vec<u32>,
+    ) -> Result<Self, Error> {
+        let mut builder = Self::new(elf, private_input, max_rows)?;
+        let lean = builder.memory_state.lean;
+        builder.memory_state = MemoryState::from_pages(&image);
+        builder.memory_state.lean = lean;
+        builder.register_state = RegisterState::from_init(&register_init);
+        builder.image = image;
+        builder.register_init = register_init;
+        Ok(builder)
+    }
+
+    /// PoC closed ranges: range 0's finish at the cut (`logs` its last
+    /// window): no HALT, its pages built from the genesis image, and the cut
+    /// state handed out: the memory image at the cut and the register file.
+    pub(crate) fn finish_at_cut(self, logs: &[Log]) -> Result<(Traces, PagedMem<u8>, Vec<u32>), Error> {
+        let Finishing {
+            ops,
+            image,
+            memory_state,
+            register_init,
+            decode_trace,
+            decode,
+            register_state,
+            max_rows,
+            private_input,
+            skip,
+            pre,
+        } = self.finishing(logs, None)?;
+        let exit =
+            register::fini_from_final_state(&register_state.to_final_state_map(), &register_init);
+        let cut = memory_state.cells.map(0u8, |(value, _)| value);
+        let traces = build_traces(
+            ops,
+            Some(&image),
+            &memory_state,
+            &register_init,
+            decode_trace,
+            &decode,
+            register_state,
+            &max_rows,
+            private_input,
+            false,
+            &skip,
+            Some(pre),
+        )?;
+        Ok((traces, cut, exit))
+    }
+
     pub(crate) fn range_start(&mut self, cycle: usize) {
         self.range_start = Some(cycle);
     }

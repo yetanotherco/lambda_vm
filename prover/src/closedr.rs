@@ -1,0 +1,295 @@
+//! PoC only (branch `zf/poc-closedr-sound`, piece 3; never merged): closed
+//! ranges on the block prover.
+//!
+//! A block is cut at a window boundary into two ranges. Each range is a
+//! STANDARD block proof of its own sub-run: its own transcript, its own
+//! lookup tables (BITWISE, DECODE, ...), its own REGISTER, its own bus
+//! balance. What differs from today's block proof is fixed by a
+//! [`RangeHeader`], public and set by the caller on both sides (the prover
+//! and the verifier read the same process-wide header, [`set`]):
+//!
+//! - REGISTER's INIT and FINI are the header's entry and exit files (today:
+//!   the ELF entry file and the halted file);
+//! - range 0 ends at the cut without HALT (`halts = false`): no HALT table,
+//!   its final PC token at `4·N + 1` as today (the cut is at a CPU table
+//!   boundary, so no padding row);
+//! - range 1 restarts its clock at 0: nothing timestamped crosses the cut.
+//!   Its memory starts from the cut image: every page of range 0 (the EDGE
+//!   pages) is a private-init PAGE_W (INIT committed, `IS_HALF`-checked);
+//!   its other pages are zero runtime pages, disjoint from range 0's;
+//! - the commit index starts at the header's `commit_start` (x254 at entry).
+//!
+//! The header is absorbed after the block statement (`absorb_block`), so
+//! every challenge of a range depends on it.
+//!
+//! A process-wide header is a PoC shortcut: a test sets it, proves a range,
+//! verifies it, and clears it. Tests that use it hold [`SERIAL`].
+
+use std::sync::Mutex;
+
+use crypto::fiat_shamir::is_transcript::IsTranscript;
+
+use crate::table_airs::E;
+use crate::tables::page::PageConfig;
+use crate::tables::register;
+
+/// A range's public header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeHeader {
+    /// 0 or 1.
+    pub id: u8,
+    /// REGISTER INIT, in `register_word_address_list` order.
+    pub entry: Vec<u32>,
+    /// REGISTER FINI, in the same order.
+    pub exit: Vec<u32>,
+    /// The range ends on the program's halt (it holds HALT).
+    pub halts: bool,
+    /// x254 at entry: the index of the range's first committed byte.
+    pub commit_start: u32,
+    /// Range 1: the pages it takes from range 0 (the EDGE pages), sorted,
+    /// each once; its PAGE_W for each is private-init. Empty for range 0.
+    pub edge_pages: Vec<u64>,
+}
+
+static HEADER: Mutex<Option<RangeHeader>> = Mutex::new(None);
+
+/// Held by every test that sets a header.
+pub static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Sets (or clears) the process's range header.
+pub fn set(header: Option<RangeHeader>) {
+    *HEADER.lock().unwrap_or_else(|e| e.into_inner()) = header;
+}
+
+/// The process's range header, if any.
+pub fn get() -> Option<RangeHeader> {
+    HEADER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Binds the header (when set) into `t`, after the block statement.
+pub(crate) fn absorb(t: &mut impl IsTranscript<E>) {
+    let Some(h) = get() else {
+        return;
+    };
+    let words = |t: &mut dyn FnMut(&[u8]), v: &[u32]| {
+        t(&(v.len() as u64).to_le_bytes());
+        for w in v {
+            t(&w.to_le_bytes());
+        }
+    };
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"LAMBDAVM_CLOSEDR_RANGE_V1");
+    bytes.push(h.id);
+    {
+        let mut push = |b: &[u8]| bytes.extend_from_slice(b);
+        words(&mut push, &h.entry);
+        words(&mut push, &h.exit);
+        push(&[u8::from(h.halts)]);
+        push(&h.commit_start.to_le_bytes());
+        push(&(h.edge_pages.len() as u64).to_le_bytes());
+        for p in &h.edge_pages {
+            push(&p.to_le_bytes());
+        }
+    }
+    // Pad to a field element boundary (8 bytes) so what follows is aligned.
+    while bytes.len() % 8 != 0 {
+        bytes.push(0);
+    }
+    t.append_bytes(&bytes);
+}
+
+/// The prover's page configs under the header: an EDGE page becomes
+/// private-init (its INIT committed, the cut image's bytes).
+pub(crate) fn prover_pages(configs: Vec<PageConfig>) -> Vec<PageConfig> {
+    let Some(h) = get() else {
+        return configs;
+    };
+    if h.edge_pages.is_empty() {
+        return configs;
+    }
+    configs
+        .into_iter()
+        .map(|c| {
+            if h.edge_pages.binary_search(&c.page_base).is_ok() {
+                PageConfig::with_private_input(c.page_base, c.init_values.unwrap_or_default())
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The verifier's page configs of range 1: its EDGE pages private-init,
+/// its runtime pages zero, sorted by base; refused when a runtime page is an
+/// EDGE page (a page range 0 holds is never genesis in range 1).
+pub(crate) fn verifier_pages(
+    edge_pages: &[u64],
+    runtime_page_ranges: &[crate::RuntimePageRange],
+) -> Result<Vec<PageConfig>, crate::Error> {
+    let page_size = crate::tables::page::DEFAULT_PAGE_SIZE as u64;
+    let mut configs: Vec<PageConfig> = edge_pages
+        .iter()
+        .map(|&page_base| PageConfig {
+            page_base,
+            init_values: None,
+            is_private_input: true,
+        })
+        .collect();
+    for r in runtime_page_ranges {
+        for i in 0..r.count {
+            let base = r
+                .base
+                .checked_add(i.checked_mul(page_size).ok_or_else(overflow)?)
+                .ok_or_else(overflow)?;
+            if base % page_size != 0 {
+                return Err(crate::Error::MalformedPageLayout(
+                    "closedr: a runtime page is not aligned".into(),
+                ));
+            }
+            configs.push(PageConfig::zero_init(base));
+        }
+    }
+    configs.sort_by_key(|c| c.page_base);
+    if let Some(w) = configs.windows(2).find(|w| w[0].page_base == w[1].page_base) {
+        return Err(crate::Error::MalformedPageLayout(format!(
+            "closedr: page 0x{:x} twice in range 1 (an EDGE page stated as a runtime page)",
+            w[0].page_base
+        )));
+    }
+    Ok(configs)
+}
+
+fn overflow() -> crate::Error {
+    crate::Error::MalformedPageLayout("closedr: runtime page range overflows".into())
+}
+
+/// The register files and HALT under the header, checked: a halting range's
+/// exit file is the halted file at its last commit index. `None` without a
+/// header.
+pub(crate) fn register_files(
+    public_output_len: usize,
+) -> Option<Result<(Vec<u32>, Vec<u32>, bool), crate::Error>> {
+    let h = get()?;
+    Some((|| {
+        let words = register::NUM_REGISTER_ADDRESSES;
+        if h.entry.len() != words || h.exit.len() != words {
+            return Err(crate::Error::InvalidTableCounts(
+                "closedr: a register file of the wrong length".into(),
+            ));
+        }
+        if h.entry[register::X254_INDEX] != h.commit_start {
+            return Err(crate::Error::InvalidTableCounts(
+                "closedr: the entry file's x254 is not the commit start".into(),
+            ));
+        }
+        if h.halts {
+            let last = u64::from(h.commit_start) + public_output_len as u64;
+            let last = u32::try_from(last).map_err(|_| {
+                crate::Error::InvalidTableCounts("closedr: commit index past u32".into())
+            })?;
+            if h.exit != register::halted_fini(last) {
+                return Err(crate::Error::InvalidTableCounts(
+                    "closedr: a halting range's exit is not the halted file".into(),
+                ));
+            }
+        }
+        Ok((h.entry.clone(), h.exit.clone(), h.halts))
+    })())
+}
+
+/// Whether the header (if any) drops HALT.
+pub(crate) fn drops_halt() -> bool {
+    get().is_some_and(|h| !h.halts)
+}
+
+/// The commit index the range's output starts at (0 without a header).
+pub(crate) fn commit_start() -> u64 {
+    get().map_or(0, |h| u64::from(h.commit_start))
+}
+
+/// The EDGE pages, when the header is range 1's.
+pub(crate) fn edge_pages() -> Option<Vec<u64>> {
+    get().filter(|h| h.id == 1).map(|h| h.edge_pages)
+}
+
+/// Why [`verify_pair`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairRefusal {
+    /// A header check (the string names it).
+    Header(&'static str),
+    /// Range `r`'s proof refused (or errored).
+    Range(u8, String),
+}
+
+/// The verifier of a block cut in two closed ranges: the headers checked
+/// against each other and against the statement, then each range's proof
+/// under its own header.
+///
+/// - range 0 starts at the program's entry file, at commit index 0, and
+///   does not halt; range 1 halts;
+/// - range 1's entry file is range 0's exit file (registers, the cut PC in
+///   x255, the commit index in x254), and its commit start is range 0's
+///   output length;
+/// - range 1's EDGE pages are exactly range 0's pages, each once, sorted,
+///   as the verifier derives them from range 0's statement; range 1's other
+///   pages are zero runtime pages and none is an EDGE page (refused in its
+///   frame, [`verifier_pages`]).
+pub fn verify_pair(
+    proofs: [&crate::block_whir::BlockWhirProof; 2],
+    headers: [&RangeHeader; 2],
+    elf_bytes: &[u8],
+    opts: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<(), PairRefusal> {
+    let [h0, h1] = headers;
+    let program = executor::elf::Elf::load(elf_bytes)
+        .map_err(|_| PairRefusal::Header("the ELF does not load"))?;
+    if h0.id != 0 || h1.id != 1 {
+        return Err(PairRefusal::Header("range ids"));
+    }
+    if h0.halts || !h1.halts {
+        return Err(PairRefusal::Header("only the last range halts"));
+    }
+    if h0.commit_start != 0 || !h0.edge_pages.is_empty() {
+        return Err(PairRefusal::Header("range 0 starts the block"));
+    }
+    if h0.entry != register::register_init_from_entry_point(program.entry_point) {
+        return Err(PairRefusal::Header("range 0's entry is not the program's"));
+    }
+    if h1.entry != h0.exit {
+        return Err(PairRefusal::Header("range 1's entry is not range 0's exit"));
+    }
+    if u64::from(h1.commit_start) != proofs[0].public_output.len() as u64 {
+        return Err(PairRefusal::Header("range 1's commit start is not range 0's output"));
+    }
+    let range0_pages: Vec<u64> = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
+        &program,
+        &proofs[0].runtime_page_ranges,
+        proofs[0].num_private_input_pages,
+        usize::MAX,
+    )
+    .map_err(|_| PairRefusal::Header("range 0's page list"))?
+    .iter()
+    .map(|c| c.page_base)
+    .collect();
+    if h1.edge_pages != range0_pages {
+        return Err(PairRefusal::Header("range 1's EDGE pages are not range 0's pages"));
+    }
+    for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
+        set(Some(header.clone()));
+        let verdict = crate::block_whir::verify_block_whir_traced(
+            proof,
+            elf_bytes,
+            opts,
+            format,
+            stark::multilinear_table::batched::VerifierChecks::ALL,
+        );
+        set(None);
+        match verdict {
+            Ok(Ok(())) => {}
+            Ok(Err(refusal)) => return Err(PairRefusal::Range(r as u8, format!("{refusal:?}"))),
+            Err(e) => return Err(PairRefusal::Range(r as u8, format!("{e:?}"))),
+        }
+    }
+    Ok(())
+}

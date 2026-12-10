@@ -29,6 +29,7 @@ pub mod base_only;
 #[cfg(feature = "parallel")]
 pub mod block_whir;
 pub mod call_tables;
+pub mod closedr;
 // The `cli worker` / `cli prove --topology` / `cli verify --statement` roles.
 #[cfg(feature = "parallel")]
 pub mod cluster_runner;
@@ -495,6 +496,8 @@ pub(crate) struct BlockAirInputs {
     cpu_heights: Vec<usize>,
     cpu_start: usize,
     register: RegisterFiles,
+    /// HALT in the AIR set (PoC closed ranges: a range ending at a cut has none).
+    include_halt: bool,
     /// The program's instructions and DECODE, when decoded up front
     /// ([`BlockAirInputs::decoded`], the verifier's frame); else
     /// [`block_airs`] decodes them from the ELF.
@@ -524,10 +527,18 @@ impl BlockAirInputs {
         let committed = u32::try_from(public_output.len()).map_err(|_| {
             Error::InvalidTableCounts("the public output exceeds u32 range".to_string())
         })?;
+        let (register, include_halt) = match closedr::register_files(public_output.len()) {
+            Some(files) => {
+                let (init, fini, halts) = files?;
+                (RegisterFiles::new(init, fini), halts)
+            }
+            None => (RegisterFiles::halted(program.entry_point, committed), true),
+        };
         Ok(Self {
             cpu_heights,
             cpu_start: 0,
-            register: RegisterFiles::halted(program.entry_point, committed),
+            register,
+            include_halt,
             decoded: None,
             kept_bitwise: false,
         })
@@ -585,7 +596,7 @@ pub(crate) fn block_airs(
         false,
         table_counts,
         &inputs.cpu_heights,
-        true,
+        inputs.include_halt,
         inputs.register.preprocessed(),
         inputs.cpu_start,
     );

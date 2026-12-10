@@ -426,6 +426,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             init: register::register_init_from_entry_point(program.entry_point),
             fini: register::halted_fini(committed_bytes),
         },
+        include_halt: true,
         decoded: None,
         kept_bitwise: false,
     };

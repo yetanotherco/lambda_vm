@@ -119,7 +119,7 @@ pub(crate) fn block_frame_laps(
 
     validate_block_counts(statement.table_counts)?;
     let max_pages = crate::tables::page::max_private_input_pages();
-    if statement.num_private_input_pages > max_pages {
+    if statement.num_private_input_pages > max_pages && crate::closedr::edge_pages().is_none() {
         return Err(Error::InvalidTableCounts(format!(
             "num_private_input_pages ({}) exceeds max ({max_pages})",
             statement.num_private_input_pages,
@@ -141,7 +141,7 @@ pub(crate) fn block_frame_laps(
     let Some(other_tables) = statement
         .table_counts
         .total()
-        .and_then(|t| t.checked_add(FIXED_TABLE_COUNT))
+        .and_then(|t| t.checked_add(FIXED_TABLE_COUNT - usize::from(crate::closedr::drops_halt())))
         .and_then(|t| words.iter().try_fold(t, |t, &n| t.checked_add(n)))
         .and_then(|t| calls.iter().try_fold(t, |t, &(_, n)| t.checked_add(n)))
     else {
@@ -156,12 +156,26 @@ pub(crate) fn block_frame_laps(
              {num_tables} heights"
         )));
     };
-    let page_configs = Traces::page_configs_from_elf_and_runtime(
-        program,
-        statement.runtime_page_ranges,
-        statement.num_private_input_pages,
-        max_block_pages(page_room, format),
-    )?;
+    // PoC closed ranges: range 1's pages are its EDGE pages (private-init)
+    // and its runtime pages, from the verifier's header.
+    let page_configs = match crate::closedr::edge_pages() {
+        Some(edge) => {
+            let configs = crate::closedr::verifier_pages(&edge, statement.runtime_page_ranges)?;
+            let private = configs.iter().filter(|c| c.is_private_input).count();
+            if private != statement.num_private_input_pages || configs.len() > max_block_pages(page_room, format) {
+                return Err(Error::InvalidTableCounts(
+                    "closedr: range 1's private pages are not its EDGE pages".into(),
+                ));
+            }
+            configs
+        }
+        None => Traces::page_configs_from_elf_and_runtime(
+            program,
+            statement.runtime_page_ranges,
+            statement.num_private_input_pages,
+            max_block_pages(page_room, format),
+        )?,
+    };
     // At most the runtime pages a block holds, before any page table (and so
     // any page's fixed column) is built from them.
     check_runtime_pages(statement.runtime_page_ranges)?;
@@ -592,7 +606,12 @@ pub(crate) fn verify_block_whir_traced(
         );
         let z: FieldElement<E> = probe.sample_field_element();
         let alpha: FieldElement<E> = probe.sample_field_element();
-        let Some(owed) = crate::compute_commit_bus_offset(&proof.public_output, 0, &z, &alpha)
+        let Some(owed) = crate::compute_commit_bus_offset(
+            &proof.public_output,
+            crate::closedr::commit_start(),
+            &z,
+            &alpha,
+        )
         else {
             return Ok(Err(BlockRefusal::Owed));
         };
