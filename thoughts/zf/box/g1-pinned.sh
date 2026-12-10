@@ -6,7 +6,7 @@
 set -euo pipefail
 EXPECT_HEAD=$1; ROUNDS=${2:-2}; ARMS=${ARMS:-"control pinned wrap3 held both"}
 W=/root/zf/pinned; S=$W/src; R=$W/g1/$EXPECT_HEAD
-[ "$(git -C $S rev-parse HEAD)" = "$EXPECT_HEAD" ] || { echo "HEAD mismatch: $(git -C $S rev-parse HEAD)"; exit 3; }
+[ "$(cat $S/HEAD_SHA)" = "$EXPECT_HEAD" ] || { echo "HEAD mismatch: $(cat $S/HEAD_SHA)"; exit 3; }
 m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | sort -n | tail -1)
 apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)
 if [ "$m" -ge 500 ] || [ "$apps" -ne 0 ]; then echo "BUSY: gpu mem $m apps $apps"; exit 9; fi
