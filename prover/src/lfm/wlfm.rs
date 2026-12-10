@@ -4391,6 +4391,28 @@ fn prove_traces_under(
         prepared
     };
     let phase_b = t_b.elapsed().as_secs_f64();
+    // PoC (G2): each group's phase-B seconds, to split a level's cost.
+    for (g, st) in group_stamps.iter().enumerate() {
+        eprintln!(
+            "G2 GROUP prep {:?} groups {} g {g}: tables {} polys {} cells {} argue {:.3} encode {:.3} open {:.3} revive {:.3} b {:.3}..{:.3}",
+            artifacts.prep,
+            artifacts.sizes.len(),
+            st.tables,
+            st.polys,
+            st.cells,
+            st.argue,
+            st.encode,
+            st.open,
+            st.prepared_revive,
+            st.start_b,
+            st.end_b,
+        );
+    }
+    eprintln!(
+        "G2 PROVE prep {:?} groups {} phase_a {phase_a:.3} phase_b {phase_b:.3}",
+        artifacts.prep,
+        artifacts.sizes.len()
+    );
     LAST_WLFM_STAMPS.with(|c| {
         *c.borrow_mut() = Some(WlfmStamps {
             prep: prep_secs,
@@ -4775,6 +4797,38 @@ pub(crate) fn verify_wlfm_with(
     .map(|_| ())
 }
 
+/// PoC probes of the closing check: which claimed prefix value a verify
+/// changes ([`poc_closing_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosingTamper {
+    None,
+    /// The first table's first prefix value, changed before the closing
+    /// absorb: absorbed and checked changed (a prefix column the program
+    /// does not have).
+    BeforeAbsorb,
+    /// The same value changed after the absorb: the transcript holds the
+    /// settled value, the opening is checked against another.
+    AfterAbsorb,
+}
+
+thread_local! {
+    static CLOSING_TAMPER: std::cell::Cell<ClosingTamper> =
+        const { std::cell::Cell::new(ClosingTamper::None) };
+}
+
+/// PoC probe: `proof` verified natively against `artifacts` with the closing
+/// check's claims changed per `tamper`; `Ok` is acceptance.
+pub fn poc_closing_probe(
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+    tamper: ClosingTamper,
+) -> Result<(), String> {
+    CLOSING_TAMPER.with(|c| c.set(tamper));
+    let out = verify_wlfm(artifacts, proof, &proof.public_words);
+    CLOSING_TAMPER.with(|c| c.set(ClosingTamper::None));
+    out
+}
+
 /// The closing opening's claims ([`WlfmPrep::Closing`]): per table with
 /// instruction columns, in table order, its point and its first `count`
 /// committed columns' values, from each table's `(point, column values)`.
@@ -4843,8 +4897,21 @@ fn verify_closing(
             .and_then(Option::as_ref)
             .map(|r| (r.point.as_slice(), r.column_values.as_slice()))
     })?;
+    // PoC probes ([`poc_closing_probe`]): one prefix value changed before
+    // the absorb (absorbed and checked), or after it (checked only).
+    let tamper = CLOSING_TAMPER.with(std::cell::Cell::get);
+    let mut tampered: Vec<FieldElement<E>>;
+    let mut tables = tables;
+    if tamper == ClosingTamper::BeforeAbsorb {
+        tampered = tables[0].values.to_vec();
+        tampered[0] = &tampered[0] + FieldElement::<E>::one();
+        tables[0].values = &tampered;
+    }
     let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
-    let (points, values) = closing_columns(&tables);
+    let (points, mut values) = closing_columns(&tables);
+    if tamper == ClosingTamper::AfterAbsorb {
+        values[0] = &values[0] + FieldElement::<E>::one();
+    }
     multilinear::stacked_eval::verify::<F, E, WlfmTranscript>(
         opening,
         &stack.layout,

@@ -299,7 +299,35 @@ pub fn pinned_poc_report(
             }
         );
     }
-    let ok = p1.is_err() && p2.is_err() && p3.is_err();
+    // G2 probes: each closing level's own proof verified natively, honest
+    // (must accept), then with one prefix value changed before or after the
+    // closing absorb (must refuse).
+    let mut closing_ok = true;
+    for (k, (level, proof)) in run.levels.iter().zip(&run.proofs).enumerate() {
+        let a = &level.build.artifacts;
+        if a.prep != WlfmPrep::Closing {
+            continue;
+        }
+        use super::wlfm::{ClosingTamper as T, poc_closing_probe};
+        let t = std::time::Instant::now();
+        let honest = poc_closing_probe(a, proof, T::None);
+        let secs = t.elapsed().as_secs_f64();
+        let before = poc_closing_probe(a, proof, T::BeforeAbsorb);
+        let after = poc_closing_probe(a, proof, T::AfterAbsorb);
+        let show = |p: &Result<(), String>| match p {
+            Ok(()) => "ACCEPTED".to_string(),
+            Err(e) => format!("refused: {}", e.chars().take(120).collect::<String>()),
+        };
+        println!(
+            "POC PINNED probe closing level {}: honest {} ({secs:.3} s) | value changed before absorb {} | after absorb {}",
+            k + 1,
+            show(&honest),
+            show(&before),
+            show(&after)
+        );
+        closing_ok &= honest.is_ok() && before.is_err() && after.is_err();
+    }
+    let ok = p1.is_err() && p2.is_err() && p3.is_err() && closing_ok;
     println!("POC PINNED probes {}", if ok { "PASS" } else { "FAIL" });
     Ok(bytes)
 }
