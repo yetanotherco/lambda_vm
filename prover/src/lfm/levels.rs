@@ -3717,6 +3717,28 @@ pub(crate) fn level1_shape_of_rows(
     )
 }
 
+/// Route-2 pricing: the parent of `child` (level `index`'s build) as the
+/// chain derives it: the levels' leg program over the child's shape, its
+/// rows and its shape-only build.
+#[cfg(test)]
+pub(crate) fn parent_of_shape(
+    plan: &WhirBlockPlan,
+    child: &WlfmBuild,
+    index: usize,
+) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
+    let child = child_of_build(plan, child, index);
+    let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
+    let rows = super::wlfm::ProgramRows::of(&program);
+    let build = build_level_shape(
+        &rows,
+        child.artifacts.rounds,
+        (LevelStop::DEFAULT, index + 1),
+        DEFAULT_BLOCK_LAST,
+        child.artifacts.bound,
+    )?;
+    Ok((rows, build))
+}
+
 /// The heights of level 1's points, in the order the ungrouped verifier takes them.
 #[cfg(test)]
 pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>, String> {

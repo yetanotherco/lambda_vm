@@ -2611,13 +2611,16 @@ mod tests {
         b3l: [usize; 5],
     }
 
-    fn l1_layout(
+    fn l1_build(
         plan: &WhirBlockPlan,
         rows: &crate::lfm::wlfm::ProgramRows,
         cuts: [Option<u32>; crate::lfm::compiler::NUM_CHIPS],
-    ) -> L1Layout {
+    ) -> crate::lfm::wlfm::WlfmBuild {
         let _cuts = crate::lfm::wlfm::test_format::set_chip_cuts(cuts);
-        let build = crate::lfm::levels::level1_shape_of_rows(plan, rows).expect("level-1 shape");
+        crate::lfm::levels::level1_shape_of_rows(plan, rows).expect("level-1 shape")
+    }
+
+    fn layout_of(build: &crate::lfm::wlfm::WlfmBuild) -> L1Layout {
         let a = &build.artifacts;
         let shapes = a.shapes(&a.airs());
         let padded: usize = a.table_num_vars.iter().map(|&v| 1usize << v).sum();
@@ -2647,6 +2650,14 @@ mod tests {
                 a.b3l.cap_reads.iter().sum(),
             ],
         }
+    }
+
+    fn l1_layout(
+        plan: &WhirBlockPlan,
+        rows: &crate::lfm::wlfm::ProgramRows,
+        cuts: [Option<u32>; crate::lfm::compiler::NUM_CHIPS],
+    ) -> L1Layout {
+        layout_of(&l1_build(plan, rows, cuts))
     }
 
     /// Piece 8b′ (D-ROUTE2-PIECE8-astra, "Repricing after 8b"): price the normal profile on the
@@ -2868,6 +2879,57 @@ mod tests {
                 best_sel.0,
                 (best_sel.2 as f64 - lb.padded as f64) / 1e6
             );
+            // Piece 8b′.1: the actual parent emitter (the levels' leg program over each level-1
+            // shape), level 2 (the block chain's last W-LFM level), in place of the 6 ms a table allowance. Level-2 seconds
+            // per padded row from Run C (canonical arm): L2 prove / L2 padded rows.
+            let (l2_s, l2_meas) = match b.name.as_str() {
+                "25475471" => (0.321, 2.101568),
+                "25481021" => (0.555, 4.146496),
+                _ => (0.458, 3.611968),
+            };
+            let s2 = l2_s / l2_meas;
+            let mb = |x: usize| x as f64 / 1e6;
+            let parent = |b1: &crate::lfm::wlfm::WlfmBuild| {
+                let (r2, b2) =
+                    crate::lfm::levels::parent_of_shape(&b.plan, b1, 1).expect("level 2");
+                (r2, layout_of(&b2))
+            };
+            let (r2b, l2b) = parent(&l1_build(&b.plan, &base, [None; NUM_CHIPS]));
+            println!(
+                "R2P8B1 {} base L2: real {:?} | tables {} padded {:.3} M (Run C {l2_meas:.3} M, {:+.2} %) groups {} widest {:?}",
+                b.name,
+                r2b.real,
+                l2b.tables,
+                mb(l2b.padded),
+                100.0 * (mb(l2b.padded) - l2_meas) / l2_meas,
+                l2b.groups,
+                l2b.widest,
+            );
+            for (tag, k) in [
+                ("stock", [None; NUM_CHIPS]),
+                ("keyed", keyed),
+                ("keyed+SELECT18", ks),
+            ] {
+                let b1 = l1_build(&b.plan, &cand, k);
+                let l1 = layout_of(&b1);
+                let (r2, l2) = parent(&b1);
+                let d1 = (l1.padded as f64 - lb.padded as f64) / 1e6 * spm;
+                let d2 = (l2.padded as f64 - l2b.padded as f64) / 1e6 * s2;
+                let total = o3 + d1 + d2;
+                println!(
+                    "R2P8B1 GATE {} {tag}: L1 Δ{:+.3} M {d1:+.3} s | L2 real Δ {:?} padded Δ{:+.3} M tables {:+} groups {:+} widest {:?} {d2:+.3} s | total {total:+.3} s vs gate {gate:+.2} -> {}",
+                    b.name,
+                    mb(l1.padded) - mb(lb.padded),
+                    core::array::from_fn::<i64, NUM_CHIPS, _>(
+                        |i| r2.real[i] as i64 - r2b.real[i] as i64
+                    ),
+                    mb(l2.padded) - mb(l2b.padded),
+                    l2.tables as i64 - l2b.tables as i64,
+                    l2.groups as i64 - l2b.groups as i64,
+                    l2.widest,
+                    if total <= gate { "PASS" } else { "FAIL" }
+                );
+            }
             let m = |x: usize| x as f64 / 1e6;
             println!(
                 "R2P8BP {} tuple {} variable positions {nvar} routed words a family {routed}",
@@ -2887,8 +2949,8 @@ mod tests {
             println!(
                 "R2P8BP {} RECONCILE base padded {:.3} M vs O3 measured S {meas_s:.2} / C {meas_c:.2} M ({:+.2} % vs S)",
                 b.name,
-                m(lb.padded),
-                100.0 * (m(lb.padded) - meas_s) / meas_s
+                mb(lb.padded),
+                100.0 * (mb(lb.padded) - meas_s) / meas_s
             );
             for (tag, l) in [
                 ("base", &lb),
@@ -2899,8 +2961,8 @@ mod tests {
                     "R2P8BP {} {tag}: tables {} padded {:.3} M cells {:.1} M groups(roots) {} widest {:?} b3l [rows, tables, mux, cap, cap_read] {:?}",
                     b.name,
                     l.tables,
-                    m(l.padded),
-                    m(l.cells),
+                    mb(l.padded),
+                    mb(l.cells),
                     l.groups,
                     l.widest,
                     l.b3l
@@ -2918,12 +2980,12 @@ mod tests {
                 println!(
                     "R2P8BP GATE {} {tag} cuts {cuts:?}: Δpadded {:+.3} M (model {:+.3} M, ratio {:.2}) Δtables {:+} Δgroups {:+} Δcells {:+.1} M | total O3+rows+6ms/table {:+.3} s (10 ms {:+.3}) vs gate {gate:+.2} -> {}",
                     b.name,
-                    m(l.padded) - m(lb.padded),
-                    m(model_extra),
+                    mb(l.padded) - mb(lb.padded),
+                    mb(model_extra),
                     (l.padded as f64 - lb.padded as f64) / model_extra as f64,
                     l.tables as i64 - lb.tables as i64,
                     l.groups as i64 - lb.groups as i64,
-                    m(l.cells) - m(lb.cells),
+                    mb(l.cells) - mb(lb.cells),
                     price(l, 0.006),
                     price(l, 0.010),
                     if price(l, 0.006) <= gate {
