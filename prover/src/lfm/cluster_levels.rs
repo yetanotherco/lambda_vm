@@ -2814,6 +2814,7 @@ fn prove_one_range<'elf>(
         false,
         compression.last(),
         wrap_stream_setting()?,
+        None,
     )?;
     let proved_at = Instant::now();
     clock.mark("file-encode-start");

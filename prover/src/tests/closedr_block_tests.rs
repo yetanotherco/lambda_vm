@@ -2401,3 +2401,158 @@ fn closedr_pair_files_join() {
     );
     assert_eq!(verdict, Ok(()));
 }
+
+fn token_from_env() -> [u8; 32] {
+    let hex = std::env::var("CLOSEDR_TOKEN").expect("CLOSEDR_TOKEN (64 hex digits)");
+    assert_eq!(hex.len(), 64, "CLOSEDR_TOKEN is 64 hex digits");
+    let mut token = [0u8; 32];
+    for (i, byte) in token.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex");
+    }
+    token
+}
+
+/// ★ Piece 6, the resident pair's worker: listens on `CLOSEDR_LISTEN`
+/// (token `CLOSEDR_TOKEN`, guest `CLOSEDR_ELF`) and proves range 1 of
+/// `CLOSEDR_RUNS` jobs on one coordinator link
+/// (`cluster::closedr_pair::serve`).
+#[test]
+fn closedr_pair_worker() {
+    let (Some(listen), Some(elf)) = (
+        std::env::var("CLOSEDR_LISTEN").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+    ) else {
+        eprintln!("CLOSEDR PAIR worker: CLOSEDR_LISTEN / CLOSEDR_ELF unset, skipped");
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let runs: usize = std::env::var("CLOSEDR_RUNS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let _guard = lock();
+    crate::block_whir::cluster::closedr_pair::serve(
+        listen.parse().expect("an address"),
+        &token_from_env(),
+        &elf,
+        runs,
+    )
+    .unwrap_or_else(|e| panic!("the worker: {e}"));
+}
+
+/// ★ Piece 6, the resident pair's coordinator: one link to the worker at
+/// `CLOSEDR_WORKER`, then each `input:cut` of `CLOSEDR_SERIES` (spaces
+/// between) proved by the pair (range 0 here, range 1 on the worker, the
+/// join streamed from both leaves, the wrap), the file written under
+/// `CLOSEDR_OUT` and verified (`verify_pair_file`, outside the wall) for
+/// `CLOSEDR_ELF` and the run's output. Prints the wall and the phases.
+#[test]
+fn closedr_pair_coordinator() {
+    use crate::lfm::last_level::ProofCompression;
+    let (Some(worker), Some(elf), Some(series)) = (
+        std::env::var("CLOSEDR_WORKER").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var("CLOSEDR_SERIES").ok(),
+    ) else {
+        eprintln!(
+            "CLOSEDR PAIR coordinator: CLOSEDR_WORKER / CLOSEDR_ELF / CLOSEDR_SERIES unset, skipped"
+        );
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let _guard = lock();
+    let program = Elf::load(&elf).expect("the ELF loads");
+    // Each block executed once first (outside every wall): its output for the
+    // verify and its cycles for an `auto` cut (`CLOSEDR_CUT_FRAC` of the
+    // cycles, default 0.5, in whole CPU tables of 2^21 rows).
+    let frac: f64 = std::env::var("CLOSEDR_CUT_FRAC")
+        .ok()
+        .and_then(|f| f.parse().ok())
+        .unwrap_or(0.5);
+    let blocks: Vec<(String, Vec<u8>, usize, Vec<u8>)> = series
+        .split_whitespace()
+        .map(|item| {
+            let (path, cut) = item.rsplit_once(':').expect("input:cut");
+            let input = std::fs::read(path).expect("the input");
+            let result = executor::vm::execution::Executor::new(&program, input.clone())
+                .expect("the executor")
+                .run()
+                .expect("the run");
+            let cycles = result.logs.len();
+            let output = result.return_values.memory_values;
+            let cut = match cut {
+                "auto" => ((cycles as f64 * frac / (1u64 << 21) as f64).round() as usize) << 21,
+                cut => cut.parse().expect("a cycle count"),
+            };
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            eprintln!(
+                "CLOSEDR PAIR block {name}: {cycles} cycles, cut {cut} ({} CPU tables, {:.1} %)",
+                cut >> 21,
+                100.0 * cut as f64 / cycles as f64
+            );
+            (name, input, cut, output)
+        })
+        .collect();
+    let pair = crate::block_whir::cluster::closedr_pair::PairCoordinator::connect(
+        worker.parse().expect("an address"),
+        &token_from_env(),
+        &elf,
+    )
+    .unwrap_or_else(|e| panic!("the link: {e}"));
+    let mut failures = 0;
+    for (k, (name, input, cut, output)) in blocks.iter().enumerate() {
+        let cut = *cut;
+        let run = pair.prove(input, cut);
+        let run = match run {
+            Ok(run) => run,
+            Err(e) => {
+                eprintln!("CLOSEDR PAIR SERIES {k}: {name} FAILED: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let w = &run.worker;
+        let tail = run.proof_in_unix_ms as i64 - w.proof_sent_unix_ms as i64;
+        let marks = run
+            .marks
+            .iter()
+            .map(|(m, t)| format!("{m} {t:.2}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        eprintln!(
+            "CLOSEDR PAIR SERIES {k}: {name} cut {cut} · wall {:.3}s · file {} B · link tail (worker proof sent -> in, two clocks) {tail} ms · coordinator [{marks}] · worker [input in {:.2} · base end {:.2} · L1 exec {:.2}->{:.2} prove {:.2} · leaf end {:.2} · artifacts sent {:.2} · proof sent {:.2} · {} pieces {} B · proof {} B · job at unix {} ms]",
+            run.wall,
+            run.file.len(),
+            w.input_in,
+            w.base_end,
+            w.leaf_exec_from,
+            w.leaf_executed,
+            w.leaf_prove,
+            w.leaf_end,
+            w.artifacts_sent,
+            w.proof_sent,
+            w.pieces,
+            w.piece_bytes,
+            w.proof_bytes,
+            w.job_unix_ms,
+        );
+        if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+            let dir = std::path::Path::new(&out).join(format!("{k:02}-{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("pair.file"), &run.file).unwrap();
+        }
+        let t = std::time::Instant::now();
+        let verdict = cj::verify_pair_file(&elf, output, &run.file, ProofCompression::Four);
+        eprintln!(
+            "CLOSEDR PAIR SERIES {k}: {name} verify {verdict:?} in {:.2}s",
+            t.elapsed().as_secs_f64()
+        );
+        if verdict.is_err() {
+            failures += 1;
+        }
+    }
+    assert_eq!(failures, 0, "every block proved and verified");
+}

@@ -2360,6 +2360,28 @@ impl LevelPieces {
             crate::tables::types::GoldilocksExtension,
         >,
     ) {
+        self.send_to(
+            child,
+            public,
+            &|index, words| {
+                let _ = tx.send((index, words));
+            },
+            opened,
+        );
+    }
+
+    /// [`Self::send`], each piece handed to `emit`.
+    pub(super) fn send_to(
+        &self,
+        child: &WlfmChild,
+        public: &[(u32, LfmWord)],
+        emit: &(dyn Fn(usize, Vec<LfmWord>) + Sync),
+        opened: stark::multilinear_block::GroupOpened<
+            '_,
+            crate::tables::types::GoldilocksField,
+            crate::tables::types::GoldilocksExtension,
+        >,
+    ) {
         let send = || -> Result<(), String> {
             if !self.front_sent.swap(true, Ordering::Relaxed) {
                 let front = super::wlfm_leg::wlfm_leg_front(
@@ -2368,7 +2390,7 @@ impl LevelPieces {
                     opened.roots,
                     opened.commit_ood,
                 )?;
-                let _ = tx.send((0, front));
+                emit(0, front);
             }
             let argue = opened.argue.ok_or("a streamed level argues batched")?;
             let words = super::wlfm_leg::wlfm_leg_group(
@@ -2378,7 +2400,7 @@ impl LevelPieces {
                 opened.opening,
                 opened.prepared,
             )?;
-            let _ = tx.send((opened.group + 1, words));
+            emit(opened.group + 1, words);
             Ok(())
         };
         if let Err(error) = send() {
@@ -2386,6 +2408,19 @@ impl LevelPieces {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get_or_insert(error);
+        }
+    }
+
+    /// [`Self::finish`] without taking the pieces.
+    pub(super) fn check(&self, parent_index: usize) -> Result<(), String> {
+        match self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            Some(error) => Err(format!("level {parent_index}'s streamed arena: {error}")),
+            None => Ok(()),
         }
     }
 
@@ -4603,6 +4638,27 @@ pub(super) fn prove_block_levels_with(
     )
 }
 
+/// PoC closed ranges (piece 6, the resident pair): what a range's run hands
+/// out of its leaf (level 1) as it proves, passed down the driver's call
+/// chain (no process state). `built` takes the plan, the base proof and level 1's build once
+/// it exists, before its prove, and returns the join's child over it; `sink`
+/// takes the join's leg arena over the leaf in pieces as the prove opens its
+/// groups (the front at 0, group `g` at `g + 1`); `proved` takes the leaf's
+/// proof as soon as its prove returns (the card is free from there).
+pub(crate) struct LeafHooks<'a> {
+    #[allow(clippy::type_complexity)]
+    pub(crate) built: &'a (
+            dyn Fn(
+        &WhirBlockPlan,
+        &crate::block_whir::BlockWhirProof,
+        &WlfmBuild,
+    ) -> Result<WlfmChild, String>
+                + Sync
+        ),
+    pub(crate) sink: &'a (dyn Fn(usize, Vec<LfmWord>) + Sync),
+    pub(crate) proved: &'a (dyn Fn(&WlfmProof) + Sync),
+}
+
 /// The levels driver under an explicitly selected final format.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_format(
@@ -4632,6 +4688,7 @@ pub(super) fn prove_block_levels_format(
         greedy_lean_tail,
         last,
         stream_wrap,
+        None,
     )
 }
 
@@ -4650,6 +4707,7 @@ pub(super) fn prove_block_levels_program(
     greedy_lean_tail: bool,
     last: LastLevel,
     stream_wrap: bool,
+    leaf_hooks: Option<&LeafHooks<'_>>,
 ) -> Result<LevelsRun, String> {
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
@@ -4674,6 +4732,9 @@ pub(super) fn prove_block_levels_program(
     // PoC closed ranges: a range's run ends at its leaf (level 1, the EDGE
     // words published, bound to its range), the join's child.
     let range = crate::closedr::prover_range().map(|r| r.id);
+    if leaf_hooks.is_some() && range.is_none() {
+        return Err("a leaf's hooks are a closed range's".into());
+    }
     let level1_bound = |plan: &WhirBlockPlan| match range {
         Some(r) => crate::closedr::leaf_bound(plan.id(), r),
         None => *plan.id(),
@@ -5446,6 +5507,12 @@ pub(super) fn prove_block_levels_program(
         program,
         build: first,
     }];
+    // A closed range's leaf handed out before its prove (piece 6).
+    let hooked = match leaf_hooks {
+        Some(hooks) => Some((hooks, (hooks.built)(&plan, &base_proof, &levels[0].build)?)),
+        None => None,
+    };
+    let hook_pieces = LevelPieces::default();
 
     // Level 1: fill and prove; then each level over the one below, its
     // program and columns prepared while the one below proves, its stacks
@@ -5567,7 +5634,9 @@ pub(super) fn prove_block_levels_program(
         let public = filled.public_words().to_vec();
         let pieces = LevelPieces::default();
         let observe = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
-            if streaming {
+            if let Some((hooks, child)) = &hooked {
+                hook_pieces.send_to(child, &public, hooks.sink, opened);
+            } else if streaming {
                 pieces.send(&child, &public, &piece_tx, opened);
             }
         };
@@ -5588,6 +5657,9 @@ pub(super) fn prove_block_levels_program(
         let level1_proved = now();
         drop(piece_tx);
         let proved = proved?;
+        if let Some((hooks, _)) = &hooked {
+            (hooks.proved)(&proved);
+        }
         // The points the file carries: level 1's proof replayed against its
         // shape, then its claims against the prover's own level-1 columns at
         // their points, on a thread of its own beside level 2. The columns
@@ -5629,6 +5701,7 @@ pub(super) fn prove_block_levels_program(
         });
         stamp_uploads(1, uploads, values);
         pieces.finish(2)?;
+        hook_pieces.check(1)?;
         // Level 1's card is let go here, then level 2's stacks committed at
         // once ([`commit_next_early`]), beside the end of its execution and
         // its fill; or both after its execution, as without the knob.

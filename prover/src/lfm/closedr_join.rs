@@ -43,7 +43,30 @@ pub(crate) fn leaf_bound(plan: &WhirBlockPlan, r: u8) -> Commitment {
 
 /// The join's bound statement: `Keccak256(tag ‖ id₀ ‖ id₁)`.
 pub(crate) fn join_bound(plans: [&WhirBlockPlan; 2]) -> Commitment {
-    keccak(&[CLOSEDR_JOIN_BOUND_TAG, plans[0].id(), plans[1].id()])
+    join_bound_of([plans[0].id(), plans[1].id()])
+}
+
+/// [`join_bound`] from the two ranges' ids.
+pub(crate) fn join_bound_of(ids: [&[u8; 32]; 2]) -> Commitment {
+    keccak(&[CLOSEDR_JOIN_BOUND_TAG, ids[0], ids[1]])
+}
+
+/// What the pair's join and file take of a range: its id and its output
+/// (piece 6: the coordinator holds the worker's range by these, not by its
+/// plan; the file verifier derives both from the statements).
+#[derive(Clone, Debug)]
+pub(crate) struct RangeIdent {
+    pub(crate) id: [u8; 32],
+    pub(crate) output: Vec<u8>,
+}
+
+impl RangeIdent {
+    pub(crate) fn of(plan: &WhirBlockPlan) -> Self {
+        Self {
+            id: *plan.id(),
+            output: plan.public_output().to_vec(),
+        }
+    }
 }
 
 /// What a range's leaf publishes: the top's words, then its EDGE words.
@@ -315,16 +338,27 @@ pub(crate) fn pair_tight_words(
     plans: [&WhirBlockPlan; 2],
     digests: &[crate::lfm::LfmWord],
 ) -> (Vec<crate::lfm::LfmWord>, std::ops::Range<usize>) {
+    pair_tight_words_of(
+        [&RangeIdent::of(plans[0]), &RangeIdent::of(plans[1])],
+        digests,
+    )
+}
+
+/// [`pair_tight_words`] from the two ranges' ids and outputs.
+pub(crate) fn pair_tight_words_of(
+    ranges: [&RangeIdent; 2],
+    digests: &[crate::lfm::LfmWord],
+) -> (Vec<crate::lfm::LfmWord>, std::ops::Range<usize>) {
     use crate::lfm::whir_block::{id_words, out_halves};
     use crate::lfm::word::base_word;
     let mut words = Vec::new();
-    for plan in plans {
-        words.extend(id_words(plan.id()));
+    for range in ranges {
+        words.extend(id_words(&range.id));
     }
     let state = words.len()..words.len() + 4;
     words.resize(state.end, base_word(crate::tables::types::FE::zero()));
-    for plan in plans {
-        words.extend(out_halves(plan.public_output()).into_iter().map(base_word));
+    for range in ranges {
+        words.extend(out_halves(&range.output).into_iter().map(base_word));
     }
     words.extend_from_slice(digests);
     (words, state)
@@ -333,13 +367,13 @@ pub(crate) fn pair_tight_words(
 /// The wrap's proof in the tight wire under the pair's words, round-tripped
 /// as `encode_wrap` does.
 fn encode_pair_wrap(
-    plans: [&WhirBlockPlan; 2],
+    ranges: [&RangeIdent; 2],
     artifacts: &WlfmArtifacts,
     proof: &WlfmProof,
     digests: &[crate::lfm::LfmWord],
 ) -> Result<Vec<u8>, String> {
     let shape = TightShape::of(artifacts)?;
-    let (words, state) = pair_tight_words(plans, digests);
+    let (words, state) = pair_tight_words_of(ranges, digests);
     let wire = crate::lfm::wire::encode_tight(proof, &shape, &words, state.clone())?;
     let decoded = decode_tight(&wire, &shape, words, state)?;
     if crate::lfm::wire::encode(&decoded) != crate::lfm::wire::encode(proof) {
@@ -386,6 +420,28 @@ pub(crate) fn prove_pair_wrap(
     joined: (Level, WlfmProof, JoinPoints, Option<levels::StreamedNext>),
     clock: Clock,
 ) -> Result<Vec<u8>, String> {
+    prove_pair_wrap_of(
+        [&RangeIdent::of(plans[0]), &RangeIdent::of(plans[1])],
+        layouts,
+        statements,
+        cut,
+        compression,
+        joined,
+        clock,
+    )
+}
+
+/// [`prove_pair_wrap`] from the two ranges' ids and outputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_pair_wrap_of(
+    ranges: [&RangeIdent; 2],
+    layouts: &[RangeLayout; 2],
+    statements: [&crate::block_whir::OwnedBlockStatement; 2],
+    cut: &[u32],
+    compression: ProofCompression,
+    joined: (Level, WlfmProof, JoinPoints, Option<levels::StreamedNext>),
+    clock: Clock,
+) -> Result<Vec<u8>, String> {
     let head = pair_file_head(compression, statements, cut)?;
     let (level, proof, points, streamed) = joined;
     prove_wrap(
@@ -397,7 +453,7 @@ pub(crate) fn prove_pair_wrap(
         (level, proof, points, streamed),
         clock,
         || head,
-        |artifacts, proof, digests| encode_pair_wrap(plans, artifacts, proof, digests),
+        |artifacts, proof, digests| encode_pair_wrap(ranges, artifacts, proof, digests),
     )
     .map(|(file, _)| file)
 }
@@ -465,6 +521,26 @@ pub(crate) fn build_streamed_range_join(
     clock: Clock,
     inputs: mpsc::Receiver<JoinInput>,
 ) -> Result<BuiltJoin, String> {
+    build_streamed_range_join_of(
+        (level_rounds(plans[0]), [plans[0].id(), plans[1].id()]),
+        children,
+        layouts,
+        format,
+        clock,
+        inputs,
+    )
+}
+
+/// [`build_streamed_range_join`] from range 0's level rounds and the two
+/// ranges' ids.
+pub(crate) fn build_streamed_range_join_of(
+    (rounds, ids): (Option<u8>, [&[u8; 32]; 2]),
+    children: &[WlfmChild; 2],
+    layouts: &[RangeLayout; 2],
+    format: JoinFormat,
+    clock: Clock,
+    inputs: mpsc::Receiver<JoinInput>,
+) -> Result<BuiltJoin, String> {
     check_leaf_stop(
         format.stop,
         children.iter().map(|c| c.artifacts.sizes.len()).sum(),
@@ -476,9 +552,9 @@ pub(crate) fn build_streamed_range_join(
     build_early_join_program(
         children,
         program,
-        level_rounds(plans[0]),
+        rounds,
         format,
-        Some(join_bound(plans)),
+        Some(join_bound_of(ids)),
         clock,
         inputs,
     )
@@ -677,13 +753,24 @@ pub(crate) fn prove_range_leaf_levels(
     elf: &[u8],
     input: &[u8],
 ) -> Result<(levels::LevelsRun, WlfmChild, RangeLayout), String> {
+    prove_range_leaf_levels_hooked(elf, input, None)
+}
+
+/// [`prove_range_leaf_levels`], the leaf handed out as it proves under
+/// `hooks` (piece 6: the resident pair streams it to the join).
+pub(crate) fn prove_range_leaf_levels_hooked(
+    elf: &[u8],
+    input: &[u8],
+    hooks: Option<&levels::LeafHooks<'_>>,
+) -> Result<(levels::LevelsRun, WlfmChild, RangeLayout), String> {
     if crate::closedr::prover_range().is_none() {
         return Err("a range's leaf needs the prover range".into());
     }
     let format = crate::block_whir::BlockFormat::DEFAULT;
     crate::zf_format::ZfFormat::install(format.zf)?;
-    let run = levels::prove_block_levels_format(
-        elf,
+    crate::base_only::refuse_recursion()?;
+    let run = levels::prove_block_levels_program(
+        elf.into(),
         input,
         &crate::lfm::proof::block_base_options_under(&format.zf),
         &format,
@@ -694,6 +781,7 @@ pub(crate) fn prove_range_leaf_levels(
         false,
         ProofCompression::Four.last(),
         false,
+        hooks,
     )?;
     if run.proofs.len() != 1 || run.levels.len() != 1 {
         return Err(format!(
