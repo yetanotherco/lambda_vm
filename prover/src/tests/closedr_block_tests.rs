@@ -1317,3 +1317,103 @@ fn closedr_small_streamed_pair_default() {
     };
     assert!(run.verify_pair(&later, [&later.headers[0], &later.headers[1]]).is_err());
 }
+
+/// ★ Piece 5 C1: one part of a real block through today's levels driver to
+/// compression 4 (`prove_blake3_block_compression`, DEFAULT format: the base,
+/// level 1's leaves, the levels and the wrap), as `cli prove` runs it:
+/// `CLOSEDR_LEVELS_PART` = `whole`, `0` or `1`, the cut at `CLOSEDR_CUT`.
+/// Prints the wall, the base's end and each level's clock, and the file's
+/// bytes. Skipped without `CLOSEDR_LEVELS_PART`.
+#[test]
+fn closedr_prod_levels() {
+    use crate::lfm::last_level::ProofCompression;
+    let (Some(part), Some(elf), Some(input)) = (
+        std::env::var("CLOSEDR_LEVELS_PART").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!("CLOSEDR levels: CLOSEDR_LEVELS_PART / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped");
+        return;
+    };
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let repeat: usize = std::env::var("CLOSEDR_REPEAT")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let range = match part.as_str() {
+        "whole" => None,
+        "0" | "1" => Some(closedr::ProverRange {
+            id: part.parse().unwrap(),
+            cut: std::env::var("CLOSEDR_CUT")
+                .expect("CLOSEDR_CUT")
+                .parse()
+                .expect("a cycle count"),
+        }),
+        other => panic!("CLOSEDR_LEVELS_PART {other}"),
+    };
+    // The levels driver's guard for a test process.
+    // SAFETY: set before any thread of this test reads the environment.
+    unsafe { std::env::set_var(crate::lfm::levels::DEFAULT_BLOCK_CHILD_ENV, "1") };
+    let stream_wrap = crate::lfm::last_level::wrap_stream_setting().expect("the wrap stream");
+    let compression = ProofCompression::Four;
+    let _guard = lock();
+    for run in 0..repeat {
+        closedr::set(None);
+        closedr::set_prover_range(range);
+        let t = std::time::Instant::now();
+        let proved = crate::lfm::levels::prove_blake3_block_compression(
+            &elf,
+            &input,
+            compression,
+            stream_wrap,
+        );
+        let wall = t.elapsed().as_secs_f64();
+        let header = closedr::get();
+        closedr::set_prover_range(None);
+        closedr::set(None);
+        let levels = proved.unwrap_or_else(|e| panic!("part {part} run {run}: {e}"));
+        let file = crate::lfm::levels_file::BlockLevelsFile::of_compression(&levels, compression)
+            .expect("the file");
+        let bytes = file.to_published_bytes(compression).expect("the bytes");
+        let clocks: Vec<String> = levels
+            .times
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(k, l)| {
+                format!(
+                    "L{} exec {:.2}->{:.2} fill {:.2} prove {:.2} end {:.2}",
+                    k + 1,
+                    l.execute_from,
+                    l.executed,
+                    l.fill,
+                    l.prove,
+                    l.end
+                )
+            })
+            .collect();
+        eprintln!(
+            "CLOSEDR LEVELS part {part} run {run}: wall {wall:.2}s · proving {:.2}s · base end {:.2}s · {} · file {} bytes · edge pages {} · output {} bytes",
+            levels.proving_seconds(),
+            levels.times.base,
+            clocks.join(" · "),
+            bytes.len(),
+            header.as_ref().map_or(0, |h| h.edge_pages.len()),
+            file.statement.public_output.len()
+        );
+        if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+            let out = std::path::PathBuf::from(out);
+            std::fs::create_dir_all(&out).unwrap();
+            let name = range.map_or("whole".to_string(), |r| format!("range{}", r.id));
+            std::fs::write(out.join(format!("{name}.levels")), &bytes).unwrap();
+            if let Some(h) = &header {
+                std::fs::write(
+                    out.join(format!("{name}.header")),
+                    rkyv::to_bytes::<rkyv::rancor::Error>(h).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+}

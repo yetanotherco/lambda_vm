@@ -117,7 +117,9 @@ pub fn with_header<R>(header: Option<&RangeHeader>, f: impl FnOnce() -> R) -> R 
 /// Runs `f` inside the current verification's context, or, outside one, as
 /// an ordinary block's verification (no header).
 pub fn within_verifier<R>(f: impl FnOnce() -> R) -> R {
-    if VERIFYING.with(|v| v.borrow().is_some()) {
+    // PoC piece 5: a closed-range PROVER (its levels plan derives the frame
+    // too) reads its process header.
+    if VERIFYING.with(|v| v.borrow().is_some()) || prover_range().is_some() {
         f()
     } else {
         with_header(None, f)

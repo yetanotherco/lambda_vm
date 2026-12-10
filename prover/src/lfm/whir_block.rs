@@ -362,6 +362,11 @@ pub struct WhirBlockPlan {
     /// format's local buses and every table's digest, or `None` for a format
     /// without them. The leaf's format is the deriver's, never the proof's.
     local: Option<PlanLocal>,
+    /// PoC closed ranges: the first EDGE group (its commit-time point under
+    /// the shared EDGE label), from the frame under the range's header.
+    closedr_edge_from: Option<usize>,
+    /// PoC closed ranges: the COMMIT index the range's output starts at.
+    commit_start: u64,
 }
 
 /// Whether the test fault `local_faults::Fault::$name` is on: never outside
@@ -596,6 +601,16 @@ impl WhirBlockPlan {
         }
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
+        let closedr_edge_from = crate::closedr::within_verifier(|| {
+            crate::closedr::edge_from(
+                statement.groups,
+                frame.shapes.len(),
+                crate::closedr::edge_count(),
+                frame.airs.local_bytes.len(),
+            )
+        })
+        .map_err(|e| format!("closedr: {e}"))?;
+        let commit_start = crate::closedr::within_verifier(crate::closedr::commit_start);
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
         let planning = batched_cap(&frame.config)?;
@@ -915,6 +930,8 @@ impl WhirBlockPlan {
             leaf_query: format.leaf_query,
             id,
             local,
+            closedr_edge_from,
+            commit_start,
         };
         // Under local lookups, the static receiver check over every group, by
         // the routes the leaves check the fixed columns with.
@@ -1748,7 +1765,8 @@ impl WhirBlockPlan {
     /// index among that leaf's groups, otherwise its index. The leaves absorb
     /// it as a program constant.
     pub(crate) fn commit_label(&self, g: usize) -> usize {
-        self.commit_labels.as_ref().map_or(g, |labels| labels[g])
+        let label = self.commit_labels.as_ref().map_or(g, |labels| labels[g]);
+        stark::multilinear_block::ood_label(label, self.closedr_edge_from)
     }
 
     /// Test only: the plan with each group's label replaced, for the
@@ -3711,7 +3729,7 @@ fn emit_leaf_tail(
     }
     let mut sum = sum.unwrap_or_else(|| b.ext_const(&FEE::zero()));
     if carrier && checks.target {
-        let target = emit_expected(b, &plan.public_output, 0, z, alpha);
+        let target = emit_expected(b, &plan.public_output, plan.commit_start, z, alpha);
         sum = b.esub(sum, target);
     }
     // A closed leaf holds every table's share: the bus is closed here, as the
