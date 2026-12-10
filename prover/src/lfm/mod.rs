@@ -69,6 +69,7 @@ pub mod program_budget;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
+pub(crate) mod route2_counts;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;

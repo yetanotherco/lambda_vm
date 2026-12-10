@@ -2612,6 +2612,9 @@ enum E1Mode {
     /// Rows baseline: every slot live, the production rounds straight on the transcript (no counter,
     /// no MUX).
     Straight,
+    /// Derived and published, and `m` asserted equal to this verifier-derived count in the program
+    /// (`route2_counts::emit_count_is`: the verifier-constant form of review M-R2.1).
+    Checked(u64),
 }
 
 /// Arena: `[claim0, m, slot_0 (3 evaluations), …, slot_{CAP−1}, free bits (CAP)]`.
@@ -2712,6 +2715,10 @@ fn e1_program(mode: E1Mode, cap: usize) -> LfmProgram {
     let active = match mode {
         E1Mode::Straight => Vec::new(),
         E1Mode::Derived | E1Mode::Unpublished => e1_active_bits(&mut b, m, cap, E1_BITS),
+        E1Mode::Checked(want) => {
+            super::route2_counts::emit_count_is(&mut b, m, want);
+            e1_active_bits(&mut b, m, cap, E1_BITS)
+        }
         E1Mode::FreeBits => (0..cap)
             .map(|j| {
                 let x = b.hint_felt(arena, (2 + E1_DEG * E1_CAP + j) as u32);
@@ -3098,11 +3105,23 @@ fn e2_arena(
     a
 }
 
+/// How the E2 program binds its counts (review M-R2.1).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum E2Counts {
+    /// The verifier-constant form: the program the verifier derives from the statement (the tree
+    /// heights) asserts each stated `m` equal to the pinned planner's count
+    /// (`route2_counts::ladder_counts`, `route2_counts::emit_count_is`).
+    Checked,
+    /// The public-vector form alone: `m` is published and only the verifier's
+    /// `route2_counts::check_counts` compares it.
+    Published,
+}
+
 /// The bounded ladder over the fixture's schedule (relations and halves are program constants of
 /// this tuple position; the rounds are counted). Publics: m_0, m_1, the odd exit's point (padded,
 /// `1 + CAP`), p, q; the even exit's point (`2 + CAP`), p, q; the combined point (`3 + CAP`), p, q;
 /// c₁ and c₂ of the mixed step; r_next; the state (two words).
-fn e2_program() -> LfmProgram {
+fn e2_program(counts: E2Counts) -> LfmProgram {
     use super::whir_batch::{emit_combine_chunks, emit_line, emit_relation};
     use super::whir_poly::{emit_challenge_powers, emit_eq_eval};
     use multilinear::gkr_lockstep::{Relation, ladder_steps};
@@ -3122,6 +3141,12 @@ fn e2_program() -> LfmProgram {
         b.hint_word(arena, at - 1)
     };
     let ms: Vec<Felt> = (0..steps.len()).map(|_| next(&mut b).0).map(Felt).collect();
+    if counts == E2Counts::Checked {
+        let want = super::route2_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
+        for (&m, &w) in ms.iter().zip(&want) {
+            super::route2_counts::emit_count_is(&mut b, m, w);
+        }
+    }
     let outputs: Vec<(Ext, Ext)> = (0..E2_HEIGHTS.len())
         .map(|_| (next(&mut b).as_ext(), next(&mut b).as_ext()))
         .collect();
@@ -3290,11 +3315,16 @@ fn route2_piece8e_mixed_ladder_and_combine() {
         let ms = [steps[0].parent as u64, steps[1].parent as u64];
         assert_eq!(ms, [0, 2]);
         assert_eq!((host.odd.point.len(), host.even.point.len()), (3, 4));
-        let program = e2_program();
+        // The verifier's derivation from the statement (the heights) through the pinned planner.
+        let derived = super::route2_counts::ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
+        assert_eq!(derived, ms.to_vec());
+        let program = e2_program(E2Counts::Checked);
         validate(&program).expect("admissible");
         let w = run_program(&program, &[e2_arena(&proof, &outputs, ms)]);
         let (pms, [odd, even, comb], (c1, c2), r_next, state) = e2_split(&w);
         assert_eq!(pms, ms.to_vec(), "the counts published");
+        super::route2_counts::check_counts("E2 bin", &pms, &derived)
+            .expect("the verifier accepts the statement's counts");
         for (name, l1, h) in [
             ("odd exit", &odd, &host.odd),
             ("even exit", &even, &host.even),
@@ -3323,17 +3353,21 @@ fn route2_piece8e_mixed_ladder_and_combine() {
             execute(&program, &[e2_arena(&bad, &outputs, ms)]).is_err(),
             "the residual check refuses it"
         );
-        // A stated count not the statement's: m_1 = 1 drops the last round. It either fails the
-        // residual check or publishes m_1 = 1 ≠ 2 for the outer comparison.
-        match execute(&program, &[e2_arena(&proof, &outputs, [0, 1])]) {
+        // A stated count not the statement's: m_1 = 1 drops the last round. The verifier-derived
+        // program asserts the derived count: no execution.
+        let wrong = execute(&program, &[e2_arena(&proof, &outputs, [0, 1])]);
+        assert!(wrong.is_err(), "the checked program refuses m_1 = 1");
+        // The published form: it either fails the residual check or publishes m_1 = 1, which the
+        // verifier's comparison refuses.
+        let published = e2_program(E2Counts::Published);
+        match execute(&published, &[e2_arena(&proof, &outputs, [0, 1])]) {
             Err(e) => println!("R2P8E E2 m_1 = 1 refused in execution: {e:?}"),
             Ok(x) => {
                 let w: Vec<LfmWord> = x.public_words.iter().map(|(_, w)| *w).collect();
-                assert_ne!(
-                    e2_split(&w).0,
-                    ms.to_vec(),
-                    "the outer comparison refuses it"
-                );
+                let refused =
+                    super::route2_counts::check_counts("E2 bin", &e2_split(&w).0, &derived)
+                        .expect_err("the verifier refuses the stated counts");
+                println!("R2P8E E2 m_1 = 1: {refused}");
             }
         }
         // Past capacity: m_1 = 4 does not execute.
@@ -3342,6 +3376,62 @@ fn route2_piece8e_mixed_ladder_and_combine() {
         println!(
             "R2P8E E2 rows {rows:?} total {}",
             rows.iter().sum::<usize>()
+        );
+    });
+}
+
+/// ★ Review M-R2.1: a bounded routine's count is compared at the verifier, against the value the
+/// verifier derives from the statement through the pinned planner — not by a test assertion. The
+/// statement is E2's bin (tree heights `[3, 4, 4]`, double ladder): its step 1 runs
+/// `ladder_counts(..)[1] = 2` rounds. The counted routine run for that step at `m = 1`
+/// EXECUTES (nothing inside it knows the statement) and publishes 1:
+/// - public-vector form: `check_counts` against the derivation refuses it, naming the position;
+/// - verifier-constant form: the program the verifier derives asserts `m` equal to the derived
+///   count, so `m = 1` has no execution, while `m = 2` runs host-equal.
+#[test]
+fn route2_counts_are_compared_at_the_verifier() {
+    use super::route2_counts::{check_counts, ladder_counts};
+    use multilinear::whir_chain::GkrLadder;
+    under_lean(|_| {
+        let derived = ladder_counts(&E2_HEIGHTS, GkrLadder::Double);
+        assert_eq!(derived, vec![0, 2], "the statement's schedule");
+        let want = derived[1];
+        let claim0 = ext_from(0x8E00);
+        let slots = e1_slots(0x8E10);
+        let no_bits = [0u64; E1_CAP];
+        let arena = |m: u64| e1_arena(&claim0, m, &slots, &no_bits);
+
+        // Public-vector form: m − 1 executes and is published; the verifier refuses it.
+        let published = e1_program(E1Mode::Derived, E1_CAP);
+        let (pm, _) = e1_run(&published, arena(want - 1), true);
+        assert_eq!(pm, Some(want - 1), "the routine executes m − 1 and says so");
+        let stated = [derived[0], pm.expect("published")];
+        let refused = check_counts("E2 bin", &stated, &derived).expect_err("the verifier refuses");
+        assert!(
+            refused.contains("count 1 is 1, the statement's schedule says 2"),
+            "{refused}"
+        );
+        check_counts("E2 bin", &[derived[0], want], &derived).expect("the statement's count");
+        // Shape: a missing or an extra step is refused too.
+        assert!(check_counts("E2 bin", &[0], &derived).is_err());
+        assert!(check_counts("E2 bin", &[0, 2, 4], &derived).is_err());
+        println!("R2 M-R2.1 public form: m = {} refused: {refused}", want - 1);
+
+        // Verifier-constant form: the derived count is a constant of the derived program.
+        let checked = e1_program(E1Mode::Checked(want), E1_CAP);
+        validate(&checked).expect("admissible");
+        assert!(
+            execute(&checked, &[arena(want - 1)]).is_err(),
+            "m − 1 has no execution"
+        );
+        assert!(execute(&checked, &[arena(want + 1)]).is_err(), "nor m + 1");
+        let (pm, out) = e1_run(&checked, arena(want), true);
+        assert_eq!(pm, Some(want));
+        let live: Vec<usize> = (0..want as usize).collect();
+        assert_eq!(out, e1_host(&claim0, &slots, &live), "m = 2 is the host's");
+        println!(
+            "R2 M-R2.1 constant form: m = {} has no execution, m = {want} host-equal",
+            want - 1
         );
     });
 }

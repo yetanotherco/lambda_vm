@@ -1,0 +1,267 @@
+//! Route 2 (review M-R2.1): the counts a bounded level-1 routine executes, derived by the
+//! verifier, and the one comparison against what a program states.
+//!
+//! A bounded routine runs a fixed number of slots and derives its live prefix from a count `m`
+//! (range-checked, its active bits derived from it). The program fixes how `m` is used, not its
+//! value. The value must be the admitted statement's, derived by the verifier through the pinned
+//! planner (the host's `argue_plan_packed` at the format's cap and pack, then
+//! `gkr_lockstep::ladder_steps` over each bin's tree heights), never read from a proof. Two forms,
+//! both here:
+//! - verifier constant ([`emit_count_is`]): the program the verifier derives asserts the count
+//!   cell equal to the derived value, so a program stating `m − 1` has no execution;
+//! - public vector ([`check_counts`]): the program publishes its counts and the verifier compares
+//!   them, position by position, against the derivation ([`ladder_counts`], [`counted_bins`]).
+
+use multilinear::gkr_lockstep::{LadderStep, ladder_steps};
+use multilinear::whir_chain::GkrLadder;
+
+use super::builder::{Felt, LfmBuilder};
+use crate::tables::types::FE;
+
+/// One bin's ladder counts, the host's own schedule from its tree heights alone: each step's
+/// round count (its parent layer), in step order. The step count is the vector's length.
+pub(crate) fn ladder_counts(input_vars: &[usize], form: GkrLadder) -> Vec<u64> {
+    ladder_steps(input_vars, form)
+        .iter()
+        .map(|s| s.parent as u64)
+        .collect()
+}
+
+/// The verifier's comparison of the counts a program stated against the statement's: same length,
+/// equal at every position. The refusal names the first position that differs.
+pub(crate) fn check_counts(what: &str, stated: &[u64], expected: &[u64]) -> Result<(), String> {
+    if stated.len() != expected.len() {
+        return Err(format!(
+            "{what}: {} counts stated, the statement's schedule has {}",
+            stated.len(),
+            expected.len()
+        ));
+    }
+    match stated.iter().zip(expected).position(|(s, e)| s != e) {
+        Some(i) => Err(format!(
+            "{what}: count {i} is {}, the statement's schedule says {}",
+            stated[i], expected[i]
+        )),
+        None => Ok(()),
+    }
+}
+
+/// In-program form: the count cell `m` equals the verifier-derived `expected`, a constant of the
+/// program the verifier derives from the admitted statement.
+pub(crate) fn emit_count_is(b: &mut LfmBuilder, m: Felt, expected: u64) {
+    let want = b.felt_const(FE::from(expected));
+    b.assert_eq(m, want);
+}
+
+/// One bin of an admitted block's argue: where it is (group in statement order, its class, its
+/// stream), the heights of its trees in member and chunk order, and the host's ladder schedule
+/// over them.
+#[derive(Clone, Debug)]
+pub(crate) struct CountedBin {
+    pub group: usize,
+    pub class: char,
+    /// The group's local stream (`true`) or its global one.
+    pub local: bool,
+    pub bin: usize,
+    pub input_vars: Vec<usize>,
+    pub steps: Vec<LadderStep>,
+}
+
+/// ★ Every bin of an admitted block, as the host verifier plans it: the frame must pass route-2
+/// admission ([`crate::block_whir::slot_plan::route2_admit`]); then per group, per stream (local
+/// before global, as the verifier argues them), the packed plan at the format's cap and pack, and
+/// each bin's ladder at the format's ladder. Refuses a frame admission refuses and a format whose
+/// argue is not batched.
+pub(crate) fn counted_bins(
+    frame: &crate::block_whir::BlockFrame,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<Vec<CountedBin>, String> {
+    use stark::multilinear_table::batched::ClassTables;
+    use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+    crate::block_whir::slot_plan::route2_admit(frame, format)?;
+    let multilinear::whir_chain::ArgueFormat::Batched {
+        bin_log_cells,
+        pack,
+        ladder,
+    } = frame.config.format.argue
+    else {
+        return Err("route 2's counts take the batched argue".into());
+    };
+    let buses: &[u64] = if frame.local_base.is_some() {
+        &crate::tables::local_bytes::LOCAL_BUSES
+    } else {
+        &[]
+    };
+    let refs = frame.airs.air_refs();
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for (g, &size) in frame.sizes.iter().enumerate() {
+        let members = &frame.order[at..at + size];
+        at += size;
+        let class = classes[g].ok_or_else(|| format!("group {g}: no class"))?;
+        let layouts = members
+            .iter()
+            .map(|&air| {
+                let (w, v) = frame.shapes[air];
+                crate::multilinear_prove::layout_of(refs[air], w, v)
+                    .map_err(|e| format!("group {g}: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let statements: Vec<_> = layouts.iter().map(|l| l.statement()).collect();
+        let streams: Vec<(bool, ClassTables<'_>)> =
+            if stark::multilinear_block::group_is_local(&statements, buses) {
+                vec![
+                    (true, ClassTables::split(&statements, buses, true)),
+                    (false, ClassTables::split(&statements, buses, false)),
+                ]
+            } else {
+                vec![(false, ClassTables::all(&statements))]
+            };
+        for (local, split) in &streams {
+            let cs = split
+                .statements(&statements)
+                .map_err(|e| format!("group {g}: {e:?}"))?;
+            let shapes: Vec<ArgueShape> = cs.iter().map(ArgueShape::of).collect();
+            let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+            for (k, bin) in plan.bins.iter().enumerate() {
+                let input_vars: Vec<usize> = bin
+                    .iter()
+                    .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
+                    .collect();
+                let steps = ladder_steps(&input_vars, ladder);
+                out.push(CountedBin {
+                    group: g,
+                    class,
+                    local: *local,
+                    bin: k,
+                    input_vars,
+                    steps,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The count vector of the bins of `classes`, in [`counted_bins`]' order: per bin, its step
+/// count, then each step's round count. What a bounded program over those bins states.
+pub(crate) fn count_vector(bins: &[CountedBin], classes: &str) -> Vec<u64> {
+    bins.iter()
+        .filter(|b| classes.contains(b.class))
+        .flat_map(|b| {
+            std::iter::once(b.steps.len() as u64).chain(b.steps.iter().map(|s| s.parent as u64))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verifier's comparison: equal vectors pass; a changed count, a missing and an extra one
+    /// are refused, the refusal naming the position.
+    #[test]
+    fn check_counts_names_the_first_difference() {
+        assert_eq!(check_counts("t", &[0, 2, 4], &[0, 2, 4]), Ok(()));
+        let e = check_counts("t", &[0, 1, 4], &[0, 2, 4]).unwrap_err();
+        assert!(
+            e.contains("count 1 is 1, the statement's schedule says 2"),
+            "{e}"
+        );
+        assert!(check_counts("t", &[0, 2], &[0, 2, 4]).is_err());
+        assert!(check_counts("t", &[0, 2, 4, 6], &[0, 2, 4]).is_err());
+        assert_eq!(
+            ladder_counts(&[3, 4, 4], GkrLadder::Double),
+            vec![0, 2],
+            "E2's bin"
+        );
+        assert_eq!(ladder_counts(&[5], GkrLadder::Single), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// ★ On the three run-5 statements (canonical): [`counted_bins`] is the host planner's own
+    /// schedule — its bins and ladder rounds equal piece 8a's (48+39 / 98+78 / 106+43 bins,
+    /// 11,640 / 23,388 / 20,090 rounds); the raw commit-order statement is refused (admission);
+    /// the F classes' count vector with one count lowered is refused by [`check_counts`].
+    #[test]
+    #[ignore = "needs CENSUS_ELF and CENSUS_FILES (the run-5 proofs)"]
+    fn route2_counted_bins_are_the_host_planners() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let frame_of = |st: &crate::block_whir::OwnedBlockStatement| {
+            crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame")
+        };
+        let want: std::collections::BTreeMap<&str, (usize, usize, usize)> = [
+            ("25475471", (48, 39, 11_640)),
+            ("25481021", (98, 78, 23_388)),
+            ("26427147", (106, 43, 20_090)),
+        ]
+        .into_iter()
+        .collect();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let raw = frame_of(&st);
+            let refused = counted_bins(&raw, &format).expect_err("raw commit order");
+            let sp = crate::block_whir::slot_plan::canonical_order(
+                &crate::block_whir::slot_plan::frame_labels(&raw),
+            );
+            st.groups = crate::block_whir::slot_plan::stated_groups(
+                &st.groups,
+                &sp,
+                raw.local_base.unwrap_or(usize::MAX),
+            );
+            let frame = frame_of(&st);
+            let bins = counted_bins(&frame, &format).expect("admitted");
+            let global = bins.iter().filter(|b| !b.local).count();
+            let local = bins.len() - global;
+            let rounds: usize = bins
+                .iter()
+                .flat_map(|b| b.steps.iter().map(|s| s.parent))
+                .sum();
+            let block = want
+                .keys()
+                .find(|k| path.contains(*k))
+                .copied()
+                .unwrap_or("?");
+            let f = count_vector(&bins, "F");
+            let f_bins = bins.iter().filter(|b| b.class == 'F').count();
+            let f_steps: usize = bins
+                .iter()
+                .filter(|b| b.class == 'F')
+                .map(|b| b.steps.len())
+                .sum();
+            let f_rounds: u64 = bins
+                .iter()
+                .filter(|b| b.class == 'F')
+                .flat_map(|b| b.steps.iter().map(|s| s.parent as u64))
+                .sum();
+            println!(
+                "R2 COUNTS {block}: bins {global}+{local} rounds {rounds} · F: {f_bins} bins {f_steps} steps {f_rounds} rounds, vector of {} counts · raw refused: {refused}",
+                f.len()
+            );
+            if let Some(&(g, l, r)) = want.get(block) {
+                assert_eq!((global, local, rounds), (g, l, r), "{block}: piece 8a's");
+            }
+            check_counts("F", &f, &count_vector(&bins, "F")).expect("its own derivation");
+            // One count lowered: the last step of the first F bin with a round.
+            let mut lowered = f.clone();
+            let at = lowered
+                .iter()
+                .rposition(|&c| c > 0)
+                .expect("an F step with a round");
+            lowered[at] -= 1;
+            let e = check_counts("F", &lowered, &f).expect_err("m − 1 refused");
+            println!("R2 COUNTS {block}: m − 1 at position {at}: {e}");
+        }
+    }
+}
