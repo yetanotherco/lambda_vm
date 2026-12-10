@@ -24,7 +24,14 @@ pub(crate) const FULL: [(&str, usize, usize, usize); 2] =
     [("KECCAK_RND", 5, 16, 1480), ("CPU", 6, 21, 42)];
 
 /// Once-a-block tables: in the page group.
-pub(crate) const FIXED: [&str; 6] = ["DECODE", "BITWISE", "REGISTER", "HALT", "KECCAK_RC", "SHA256_K"];
+pub(crate) const FIXED: [&str; 6] = [
+    "DECODE",
+    "BITWISE",
+    "REGISTER",
+    "HALT",
+    "KECCAK_RC",
+    "SHA256_K",
+];
 pub(crate) const PAGES: [&str; 3] = ["PAGE_W", "PAGE_Z", "PAGE_P"];
 
 /// The tail slot list: (kind, slots a tail group, nominal log height = the corpus's largest).
@@ -176,7 +183,10 @@ pub(crate) fn split(tables: &[Tab]) -> (BTreeMap<&'static str, usize>, Vec<Tab>,
     let mut full = BTreeMap::new();
     let mut used = BTreeMap::new();
     for &(kind, n, hn, _) in &FULL {
-        let top = tabs.iter().filter(|t| t.kind == kind && t.vars == hn).count();
+        let top = tabs
+            .iter()
+            .filter(|t| t.kind == kind && t.vars == hn)
+            .count();
         full.insert(kind, top / n);
         used.insert(kind, (top / n) * n);
     }
@@ -221,29 +231,48 @@ enum Order {
     Width,
 }
 
-fn pack_tail_one(rest: &[Tab], slots: &BTreeMap<&str, usize>, order: Order) -> Option<Vec<Vec<Tab>>> {
+fn pack_tail_one(
+    rest: &[Tab],
+    slots: &BTreeMap<&str, usize>,
+    order: Order,
+) -> Option<Vec<Vec<Tab>>> {
     let mut sorted: Vec<Tab> = rest.to_vec();
     match order {
         Order::Height => sorted.sort_by(|a, b| {
-            (std::cmp::Reverse(a.vars), std::cmp::Reverse(a.cells()), &a.kind).cmp(&(
-                std::cmp::Reverse(b.vars),
-                std::cmp::Reverse(b.cells()),
-                &b.kind,
-            ))
+            (
+                std::cmp::Reverse(a.vars),
+                std::cmp::Reverse(a.cells()),
+                &a.kind,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.vars),
+                    std::cmp::Reverse(b.cells()),
+                    &b.kind,
+                ))
         }),
         Order::Cells => sorted.sort_by(|a, b| {
-            (std::cmp::Reverse(a.cells()), std::cmp::Reverse(a.vars), &a.kind).cmp(&(
-                std::cmp::Reverse(b.cells()),
-                std::cmp::Reverse(b.vars),
-                &b.kind,
-            ))
+            (
+                std::cmp::Reverse(a.cells()),
+                std::cmp::Reverse(a.vars),
+                &a.kind,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.cells()),
+                    std::cmp::Reverse(b.vars),
+                    &b.kind,
+                ))
         }),
         Order::Width => sorted.sort_by(|a, b| {
-            (std::cmp::Reverse(a.width), std::cmp::Reverse(a.vars), &a.kind).cmp(&(
-                std::cmp::Reverse(b.width),
-                std::cmp::Reverse(b.vars),
-                &b.kind,
-            ))
+            (
+                std::cmp::Reverse(a.width),
+                std::cmp::Reverse(a.vars),
+                &a.kind,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.width),
+                    std::cmp::Reverse(b.vars),
+                    &b.kind,
+                ))
         }),
     }
     let mut groups: Vec<(Vec<Tab>, BTreeMap<String, usize>)> = Vec::new();
@@ -282,7 +311,10 @@ fn pack_tail(rest: &[Tab], slots: &BTreeMap<&str, usize>) -> Option<Vec<Vec<Tab>
         let g = pack_tail_one(rest, slots, order)?;
         let score = (
             g.len(),
-            g.iter().map(|grp| grp.iter().map(Tab::cells).sum::<u128>()).min().unwrap_or(0),
+            g.iter()
+                .map(|grp| grp.iter().map(Tab::cells).sum::<u128>())
+                .min()
+                .unwrap_or(0),
         );
         if best.as_ref().is_none_or(|b| score < b.0) {
             best = Some((score, g));
@@ -314,7 +346,11 @@ pub(crate) struct SlotPlan {
 pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
     let (full, rest, full_groups) = split(tables);
     let page: Vec<Tab> = {
-        let mut p: Vec<Tab> = rest.iter().filter(|t| is_page_or_fixed(&t.kind)).cloned().collect();
+        let mut p: Vec<Tab> = rest
+            .iter()
+            .filter(|t| is_page_or_fixed(&t.kind))
+            .cloned()
+            .collect();
         p.sort_by_key(|t| std::cmp::Reverse(t.vars));
         p
     };
@@ -324,7 +360,11 @@ pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
             return Err(format!("page slot {kind}: {n} tables over {max} slots"));
         }
     }
-    let free: Vec<Tab> = rest.iter().filter(|t| !is_page_or_fixed(&t.kind)).cloned().collect();
+    let free: Vec<Tab> = rest
+        .iter()
+        .filter(|t| !is_page_or_fixed(&t.kind))
+        .cloned()
+        .collect();
     let slots: BTreeMap<&str, usize> = TAIL_SLOTS.iter().map(|s| (s.0, s.1)).collect();
     let mut tail = pack_tail(&free, &slots).ok_or("a free table without a slot")?;
     // Largest first (stable), each group canonical.
@@ -344,10 +384,16 @@ pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
         + ((lastp as u128) << CAP)
         + ((page_polys as u128) << CAP);
     let committed_free = fc
-        + tail.iter().map(|grp| layout(&tail_stack(grp), None).2).sum::<u128>()
+        + tail
+            .iter()
+            .map(|grp| layout(&tail_stack(grp), None).2)
+            .sum::<u128>()
         + layout(&page_stack, None).2;
     let nsl = tail_slots_per_group();
-    let closers = tail.iter().filter(|grp| grp.iter().any(|t| t.kind == "KECCAK_RND")).count();
+    let closers = tail
+        .iter()
+        .filter(|grp| grp.iter().any(|t| t.kind == "KECCAK_RND"))
+        .count();
     let absent = tail.len() * nsl - tail.iter().map(Vec::len).sum::<usize>() - closers
         + page_slots_total()
         - page.len();
@@ -457,7 +503,9 @@ mod tests {
     pub(crate) fn load() -> Vec<(String, usize, Census)> {
         match (std::env::var("CENSUS_ELF"), std::env::var("CENSUS_FILES")) {
             (Ok(elf), Ok(files)) => read_files(&elf, &files),
-            _ => read_log(&std::env::var("CENSUS_LOG").expect("CENSUS_LOG or CENSUS_ELF+CENSUS_FILES")),
+            _ => read_log(
+                &std::env::var("CENSUS_LOG").expect("CENSUS_LOG or CENSUS_ELF+CENSUS_FILES"),
+            ),
         }
     }
 
@@ -507,7 +555,8 @@ mod tests {
                 .full_groups
                 .iter()
                 .map(|grp| {
-                    let mut s: Vec<(usize, usize)> = grp.iter().map(|t| (t.width, t.vars)).collect();
+                    let mut s: Vec<(usize, usize)> =
+                        grp.iter().map(|t| (t.width, t.vars)).collect();
                     if grp[0].kind == "KECCAK_RND" {
                         s.push((LOCAL_BYTES.1, LOCAL_BYTES.2));
                     }
@@ -532,7 +581,13 @@ mod tests {
                     .iter()
                     .map(|x| x.as_u64().unwrap() as usize)
                     .collect();
-                let got = [plan.tuple.0, plan.tuple.1, plan.tuple.2, plan.tuple.3, plan.tuple.4];
+                let got = [
+                    plan.tuple.0,
+                    plan.tuple.1,
+                    plan.tuple.2,
+                    plan.tuple.3,
+                    plan.tuple.4,
+                ];
                 let ab = v["blocks"][block.as_str()]["absent"].as_u64().unwrap() as usize;
                 let ex = v["blocks"][block.as_str()]["ex"].as_f64().unwrap();
                 if want != got || ab != plan.absent || (ex - delta).abs() > 0.005 {
@@ -578,7 +633,11 @@ mod tests {
     }
 
     /// Argue rows (instructions: ops + sponge rows) and perms of one batched argue over `list`.
-    fn argue_rows(frame: &Frame, shapes: &[(usize, usize)], list: &[usize]) -> Option<(usize, usize)> {
+    fn argue_rows(
+        frame: &Frame,
+        shapes: &[(usize, usize)],
+        list: &[usize],
+    ) -> Option<(usize, usize)> {
         let refs = frame.airs.air_refs();
         let planning = batched_cap(&frame.config).ok()?;
         let owned = Shapes::build(&refs, shapes, list).ok()?;
@@ -615,7 +674,13 @@ mod tests {
     fn padded(c: ChipRows) -> Vec<u32> {
         c.to_array()
             .iter()
-            .map(|&r| if r == 0 { 0 } else { r.next_power_of_two().trailing_zeros() })
+            .map(|&r| {
+                if r == 0 {
+                    0
+                } else {
+                    r.next_power_of_two().trailing_zeros()
+                }
+            })
             .collect()
     }
 
@@ -647,7 +712,8 @@ mod tests {
             push(&plan.page, &mut groups);
         }
         out.table_num_vars.truncate(base);
-        out.table_num_vars.extend(std::iter::repeat_n(LOCAL_BYTES.2 as u8, j));
+        out.table_num_vars
+            .extend(std::iter::repeat_n(LOCAL_BYTES.2 as u8, j));
         out.groups = groups;
         out
     }
@@ -665,7 +731,10 @@ mod tests {
             .ok()
             .map(|s| s.split(',').map(str::to_string).collect());
         let mut statements = Vec::new();
-        for path in std::env::var("CENSUS_FILES").expect("CENSUS_FILES").split(':') {
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
             let block = block_of(path);
             if statements.iter().any(|(b, _)| *b == block) {
                 continue;
@@ -681,7 +750,8 @@ mod tests {
         // width, against that block's tallest tail table.
         let mut kind_nom: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         for (_, st) in &statements {
-            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
             let tabs = census_of(&frame);
             let r = tabs
                 .iter()
@@ -717,13 +787,15 @@ mod tests {
             if only.as_ref().is_some_and(|o| !o.contains(block)) {
                 continue;
             }
-            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
             let tabs = census_of(&frame);
             let plan = slot_pack(&tabs).expect("fits");
             let base = frame.local_base.expect("local lookups");
             let st2 = slot_statement(st, &plan, base);
             let t0 = std::time::Instant::now();
-            let today = WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive today");
+            let today =
+                WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive today");
             let t1 = t0.elapsed().as_secs_f64();
             let slot = WhirBlockPlan::derive(&elf, &opts, &format, st2.view(), None)
                 .unwrap_or_else(|e| panic!("{block}: derive slot: {e}"));
@@ -792,6 +864,167 @@ mod tests {
                 padded(c_slot)
             );
         }
-        println!("R2P2 distinct padded slot chip shapes: {}", shapes_seen.len());
+        println!(
+            "R2P2 distinct padded slot chip shapes: {}",
+            shapes_seen.len()
+        );
+    }
+
+    // ======================= piece 3: kinds and pages census =======================
+
+    #[derive(Default)]
+    struct KindCensus {
+        heights: std::collections::BTreeSet<usize>,
+        widths: std::collections::BTreeSet<usize>,
+        exemptions: std::collections::BTreeSet<usize>,
+        shifted: std::collections::BTreeSet<bool>,
+        interactions: std::collections::BTreeSet<usize>,
+        degree: std::collections::BTreeSet<usize>,
+        /// height -> chunk counts seen
+        chunks: BTreeMap<usize, std::collections::BTreeSet<usize>>,
+        preprocessed: std::collections::BTreeSet<usize>,
+        tables: usize,
+    }
+
+    #[test]
+    #[ignore = "route-2 piece 3: needs CENSUS_ELF + CENSUS_FILES"]
+    fn route2_piece3_kinds_pages() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use stark::multilinear_table::{ArgueShape, chunking};
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let mut kinds: BTreeMap<String, KindCensus> = BTreeMap::new();
+        let mut dense_variants: BTreeMap<Vec<u64>, Vec<String>> = BTreeMap::new();
+        let mut elf_page_variants: BTreeMap<Vec<u64>, usize> = BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pack_seen = None;
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let block = block_of(path);
+            if !seen.insert(block.clone()) {
+                continue;
+            }
+            let bytes = std::fs::read(path).expect("proof");
+            let file = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1;
+            let frame = crate::block_whir::block_frame(file.statement.view(), &elf, &opts, &format)
+                .expect("frame");
+            let pack = match frame.config.format.argue {
+                multilinear::whir_chain::ArgueFormat::Batched { pack, .. } => pack,
+                _ => panic!("batched"),
+            };
+            pack_seen = Some(format!("{pack:?}"));
+            let refs = frame.airs.air_refs();
+            for (air, r) in refs.iter().enumerate() {
+                let (width, vars) = frame.shapes[air];
+                let kind = kind_of(r.name());
+                let layout = crate::multilinear_prove::layout_of(*r, width, vars).expect("layout");
+                let statement = layout.statement();
+                let shape = ArgueShape::of(&statement);
+                let k = kinds.entry(kind.clone()).or_default();
+                k.tables += 1;
+                k.heights.insert(vars);
+                k.widths.insert(width);
+                for sel in layout.shape().public_selectors() {
+                    k.exemptions.insert(sel.end_exemptions);
+                }
+                k.shifted.insert(shape.shifted);
+                k.interactions.insert(shape.interactions);
+                k.degree.insert(shape.degree);
+                k.chunks
+                    .entry(vars)
+                    .or_default()
+                    .insert(chunking(&shape, pack).count);
+                if let Some(nom) = nominal_of(&kind)
+                    && nom != vars
+                {
+                    let at_nom = ArgueShape {
+                        num_vars: nom,
+                        input_vars: shape.input_vars - vars + nom,
+                        ..shape
+                    };
+                    k.chunks
+                        .entry(nom)
+                        .or_default()
+                        .insert(chunking(&at_nom, pack).count);
+                }
+                k.preprocessed
+                    .insert(crate::multilinear_prove::declared_preprocessed_count(*r));
+            }
+            let g = crate::genesis::genesis_stack_plan(
+                &frame.page_configs,
+                crate::tables::page_w::NUM_VARS,
+            );
+            let dense: Vec<u64> = g
+                .routes
+                .iter()
+                .filter(|r| r.dense)
+                .map(|r| r.page_base)
+                .collect();
+            let elf_pages: Vec<u64> = frame
+                .page_configs
+                .iter()
+                .filter(|c| c.init_values.is_some() && !c.is_private_input)
+                .map(|c| c.page_base)
+                .collect();
+            let (mut np, mut nz, mut npriv) = (0, 0, 0);
+            for t in &frame.page_tables {
+                match t.kind {
+                    crate::tables::page_w::PageTableKind::Page => np += 1,
+                    crate::tables::page_w::PageTableKind::Zero => nz += 1,
+                    _ => npriv += 1,
+                }
+            }
+            println!(
+                "R2P3 PAGES {block} configs {} with-init {} private {} | page tables: Page {np} Zero {nz} other {npriv} | dense (prepared) {} | candidates {}",
+                frame.page_configs.len(),
+                elf_pages.len(),
+                frame
+                    .page_configs
+                    .iter()
+                    .filter(|c| c.is_private_input)
+                    .count(),
+                dense.len(),
+                g.routes.iter().filter(|r| r.candidate).count(),
+            );
+            dense_variants.entry(dense).or_default().push(block.clone());
+            *elf_page_variants.entry(elf_pages).or_default() += 1;
+        }
+        println!("R2P3 pack {pack_seen:?}");
+        println!(
+            "R2P3 | kind | tables | heights | widths | exemptions | shifted | interactions | degree | chunks by height | preprocessed |"
+        );
+        for (k, c) in &kinds {
+            println!(
+                "R2P3 | {k} | {} | {:?} | {:?} | {:?} | {:?} | {:?} | {:?} | {:?} | {:?} |",
+                c.tables,
+                c.heights,
+                c.widths,
+                c.exemptions,
+                c.shifted,
+                c.interactions,
+                c.degree,
+                c.chunks,
+                c.preprocessed
+            );
+        }
+        println!(
+            "R2P3 prepared (dense page set) variants over the corpus: {} ; ELF-with-init page-set variants: {}",
+            dense_variants.len(),
+            elf_page_variants.len()
+        );
+        for (d, blocks) in &dense_variants {
+            println!(
+                "R2P3 DENSE {} pages {:x?} blocks {}",
+                d.len(),
+                &d[..d.len().min(6)],
+                blocks.len()
+            );
+        }
     }
 }
