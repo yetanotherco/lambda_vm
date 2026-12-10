@@ -383,7 +383,7 @@ pub(crate) fn prove_pair_wrap(
     statements: [&crate::block_whir::OwnedBlockStatement; 2],
     cut: &[u32],
     compression: ProofCompression,
-    joined: (Level, WlfmProof, LeafPoints, Option<levels::StreamedNext>),
+    joined: (Level, WlfmProof, JoinPoints, Option<levels::StreamedNext>),
     clock: Clock,
 ) -> Result<Vec<u8>, String> {
     let head = pair_file_head(compression, statements, cut)?;
@@ -394,7 +394,7 @@ pub(crate) fn prove_pair_wrap(
             cap_mux: Some(CapMux::Packed),
         },
         compression,
-        (level, proof, JoinPoints::ready(points), streamed),
+        (level, proof, points, streamed),
         clock,
         || head,
         |artifacts, proof, digests| encode_pair_wrap(plans, artifacts, proof, digests),
@@ -420,4 +420,79 @@ pub(crate) fn execute_range_join(
     crate::lfm::executor::execute(&program, &arenas)
         .map(|e| e.public_words)
         .map_err(|e| format!("{e:?}"))
+}
+
+// ------------------- J3c: the join streamed from the leaves -------------------
+
+/// Range `r`'s leaf proved over its base proof, its leg pieces handed to
+/// `sink` as its prove opens its groups (the join's lander takes them), its
+/// child to `built` once its build exists, before the prove.
+pub(crate) fn prove_range_leaf_in_pieces(
+    plan: &WhirBlockPlan,
+    r: u8,
+    base: &crate::block_whir::BlockWhirProof,
+    clock: Clock,
+    built: impl FnOnce(&WlfmChild) -> Result<(), String>,
+    sink: LeafSink<'_>,
+) -> Result<(WlfmChild, WlfmProof, RangeLayout), String> {
+    let layout = RangeLayout::of(plan);
+    let (program, _) = range_leaf_program(plan, clock, LeafChecks::ALL)?;
+    let pre = LeafPrebuild::new(
+        program,
+        level_rounds(plan),
+        LastLevel::pinned(),
+        Some(leaf_bound(plan, r)),
+        clock,
+    )?;
+    let arena = LeafArena::Whole(block_leaf_arena(plan, base, 0)?);
+    let (child, proof) = pre.prove(usize::from(r), clock, |level| {
+        let child = range_child(&layout, &level.build);
+        built(&child)?;
+        let proof = arena.prove_in_pieces(level, &child, clock, sink)?;
+        Ok((child, proof))
+    })?;
+    Ok((child, proof, layout))
+}
+
+/// The join built from both leaves' children before their proofs, its
+/// execution streaming over their pieces from `inputs` (`BuiltJoin`: then
+/// `prove_filled`, `prove_streamed`).
+pub(crate) fn build_streamed_range_join(
+    plans: [&WhirBlockPlan; 2],
+    children: &[WlfmChild; 2],
+    layouts: &[RangeLayout; 2],
+    format: JoinFormat,
+    clock: Clock,
+    inputs: mpsc::Receiver<JoinInput>,
+) -> Result<BuiltJoin, String> {
+    check_leaf_stop(
+        format.stop,
+        children.iter().map(|c| c.artifacts.sizes.len()).sum(),
+    )?;
+    clock.mark("join-compile-start");
+    let program =
+        crate::lfm::compiler::compile(join_builder(children, layouts, EdgeChecks::ALL)?.finish());
+    clock.mark("join-compile-end");
+    build_early_join_program(
+        children,
+        program,
+        level_rounds(plans[0]),
+        format,
+        Some(join_bound(plans)),
+        clock,
+        inputs,
+    )
+}
+
+/// The join level a streamed join retained ([`BuiltJoin::prove_streamed`]):
+/// its level and its streamed wrap, for [`prove_pair_wrap`].
+pub(crate) fn take_retained(
+    retained: &mut Option<JoinLevel>,
+) -> Result<(Level, Option<levels::StreamedNext>), String> {
+    let retained = retained.as_mut().ok_or("missing range join level")?;
+    let level = retained
+        .level
+        .take()
+        .ok_or("missing range join artifacts")?;
+    Ok((*level, retained.streamed_wrap.take().map(|next| *next)))
 }

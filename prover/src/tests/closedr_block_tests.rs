@@ -1645,6 +1645,7 @@ fn closedr_real_join() {
         .ok()
         .and_then(|r| r.parse().ok())
         .unwrap_or(1);
+    let streamed = std::env::var_os("CLOSEDR_JOIN_STREAMED").is_some();
     let _guard = lock();
     let (format, opts, options) =
         crate::lfm::levels::default_block_base().expect("the default base");
@@ -1652,6 +1653,7 @@ fn closedr_real_join() {
     let mut plans = Vec::new();
     let mut statements = Vec::new();
     let mut cut_file = Vec::new();
+    let mut bases = Vec::new();
     for id in 0..2u8 {
         let t = std::time::Instant::now();
         let (proof, header) = prove_range_streamed(&elf, &input, &opts, &format, &options, id, cut);
@@ -1685,6 +1687,7 @@ fn closedr_real_join() {
         }
         leaves.push(leaf.unwrap());
         plans.push(plan);
+        bases.push(proof);
     }
     assert_eq!(
         edge_words(&leaves[0]),
@@ -1694,6 +1697,27 @@ fn closedr_real_join() {
     let format = crate::lfm::cluster_levels::JoinFormat::compression(ProofCompression::Four);
     let children = [leaves[0].0.clone(), leaves[1].0.clone()];
     let layouts = [leaves[0].2.clone(), leaves[1].2.clone()];
+    if streamed {
+        let plans = [&plans[0], &plans[1]];
+        for run in 0..repeat {
+            let clock = crate::block_whir::cluster::stages::Clock::reference();
+            let (file, times) = streamed_pair_run(
+                plans,
+                [&bases[0], &bases[1]],
+                [&statements[0], &statements[1]],
+                &cut_file,
+                format,
+                clock,
+            );
+            let [leaf0, leaf1, joined, wrapped] = times;
+            eprintln!(
+                "CLOSEDR JOIN real streamed run {run}: leaf 0 {leaf0:.2}s, leaf 1 {leaf1:.2}s, leaf 1 end -> join proved {joined:.2}s, -> file {wrapped:.2}s, join + wrap {:.2}s, file {} bytes",
+                joined + wrapped,
+                file.len()
+            );
+        }
+        return;
+    }
     for run in 0..repeat {
         let clock = crate::block_whir::cluster::stages::Clock::reference();
         let t = std::time::Instant::now();
@@ -1719,7 +1743,12 @@ fn closedr_real_join() {
             [&statements[0], &statements[1]],
             &cut_file,
             ProofCompression::Four,
-            (level, proof, points, streamed),
+            (
+                level,
+                proof,
+                crate::lfm::cluster_levels::JoinPoints::ready(points),
+                streamed,
+            ),
             clock,
         )
         .expect("the wrap proves");
@@ -1734,4 +1763,103 @@ fn closedr_real_join() {
             std::fs::write(std::path::Path::new(&out).join("pair.file"), &file).unwrap();
         }
     }
+}
+
+/// J3c: both leaves proved one after the other, each streaming its leg
+/// pieces to the join's lander; the join built from their children before
+/// their proofs and executed over the pieces as they land, proved once the
+/// second leaf's prove ends (the card free), then the wrap and the file.
+/// Returns the file and the seconds: leaf 0, leaf 1, leaf 1's end to the
+/// join proved, the join proved to the file.
+fn streamed_pair_run(
+    plans: [&WhirBlockPlan; 2],
+    bases: [&BlockWhirProof; 2],
+    statements: [&crate::block_whir::OwnedBlockStatement; 2],
+    cut: &[u32],
+    format: crate::lfm::cluster_levels::JoinFormat,
+    clock: crate::block_whir::cluster::stages::Clock,
+) -> (Vec<u8>, [f64; 4]) {
+    use crate::lfm::cluster_levels::JoinInput;
+    use crate::lfm::last_level::ProofCompression;
+    use std::sync::mpsc;
+    let (child_tx, child_rx) = mpsc::channel();
+    let (input_tx, input_rx) = mpsc::channel::<JoinInput>();
+    let (free_tx, free_rx) = mpsc::channel::<()>();
+    let mut layouts = Vec::new();
+    let (built, ends) = std::thread::scope(|scope| {
+        let join = scope.spawn(move || {
+            let mut children: [Option<crate::lfm::wlfm_leg::WlfmChild>; 2] = [None, None];
+            for _ in 0..2 {
+                let (r, child): (usize, _) = child_rx.recv().map_err(|_| "a leaf's child")?;
+                children[r] = Some(child);
+            }
+            let children = children.map(|c| c.expect("both children"));
+            let layouts = [RangeLayout::of(plans[0]), RangeLayout::of(plans[1])];
+            let mut built =
+                cj::build_streamed_range_join(plans, &children, &layouts, format, clock, input_rx)?;
+            free_rx.recv().map_err(|_| "the leaves' card")?;
+            built.prove_filled(clock)?;
+            Ok::<_, String>((built, std::time::Instant::now()))
+        });
+        let mut ends = Vec::new();
+        for r in 0..2u8 {
+            let t = std::time::Instant::now();
+            let tx = input_tx.clone();
+            let sink = move |index: usize, words: Vec<crate::lfm::LfmWord>| {
+                let _ = tx.send(JoinInput::Piece(usize::from(r), index, words));
+            };
+            let child_tx = child_tx.clone();
+            let (_, proof, layout) = cj::prove_range_leaf_in_pieces(
+                plans[usize::from(r)],
+                r,
+                bases[usize::from(r)],
+                clock,
+                |child| {
+                    child_tx
+                        .send((usize::from(r), child.clone()))
+                        .map_err(|_| "the join stopped".to_string())
+                },
+                &sink,
+            )
+            .unwrap_or_else(|e| panic!("range {r}'s streamed leaf: {e}"));
+            let _ = input_tx.send(JoinInput::Proof(usize::from(r), proof));
+            layouts.push(layout);
+            ends.push((t.elapsed().as_secs_f64(), std::time::Instant::now()));
+        }
+        let _ = free_tx.send(());
+        drop(input_tx);
+        let built = join
+            .join()
+            .expect("the join thread")
+            .unwrap_or_else(|e| panic!("the streamed join: {e}"));
+        (built, ends)
+    });
+    let (built, joined_at) = built;
+    let leaf1_end = ends[1].1;
+    let mut retained = None;
+    let (proof, points) = built
+        .prove_streamed(clock, &mut retained)
+        .expect("the streamed join's proof");
+    let (level, streamed) = cj::take_retained(&mut retained).expect("the join level");
+    let layouts = [layouts[0].clone(), layouts[1].clone()];
+    let file = cj::prove_pair_wrap(
+        plans,
+        &layouts,
+        statements,
+        cut,
+        ProofCompression::Four,
+        (level, proof, points, streamed),
+        clock,
+    )
+    .expect("the wrap proves");
+    let done = std::time::Instant::now();
+    (
+        file,
+        [
+            ends[0].0,
+            ends[1].0,
+            joined_at.duration_since(leaf1_end).as_secs_f64(),
+            done.duration_since(joined_at).as_secs_f64(),
+        ],
+    )
 }

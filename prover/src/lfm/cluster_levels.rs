@@ -2232,13 +2232,27 @@ pub(crate) fn build_early_join(
         format.stop,
         children.iter().map(|c| c.artifacts.sizes.len()).sum(),
     )?;
-    let bound = join_bound(children, bound)?;
     clock.mark("join-compile-start");
     let builder = join_builder(children, layout, |b, legs, layout| {
         bind_and_publish(b, legs, layout, true)
     })?;
     let program = super::compiler::compile(builder.finish());
     clock.mark("join-compile-end");
+    build_early_join_program(children, program, rounds, format, bound, clock, inputs)
+}
+
+/// [`build_early_join`] of a compiled join `program` over `children`: built
+/// on the card while its execution streams over the leaves' pieces.
+pub(crate) fn build_early_join_program(
+    children: &[WlfmChild],
+    program: LfmProgram,
+    rounds: Option<u8>,
+    format: JoinFormat,
+    bound: Option<Commitment>,
+    clock: Clock,
+    inputs: mpsc::Receiver<JoinInput>,
+) -> Result<BuiltJoin, String> {
+    let bound = join_bound(children, bound)?;
     clock.mark("join-build-start");
     let (build, (filled, claims, rest)) = prepare_admitted(
         &program,
