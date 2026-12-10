@@ -35,6 +35,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_ALLOC_PURGE", "jemalloc purge points: `auto` (default), `off`, or a comma list of points that always purge"),
     ("LAMBDA_VM_ALLOC_PURGE_ROOM", "`auto` (default) lets a no-disk block with room skip `auto`'s purges; `off` purges whenever memory is short"),
     ("LAMBDA_VM_ALLOC_WATERMARK", "the allocator's watermark purge: `auto` (default) fires past the memory target's share, `off` never"),
+    ("LAMBDA_VM_ARGUE_BIN_ORDER", "measurement only: argue bins in table order, `canon` first-fit or `next` next-fit"),
     ("LAMBDA_VM_ARGUE_FUSED_MUTATE", "test only: a mutation of the fused argue's reference, to show its test is load-bearing"),
     ("LAMBDA_VM_ARGUE_FUSED_XCHECK", "diagnostics: recompute the fused zerocheck rounds on the host and compare"),
     ("LAMBDA_VM_ARGUE_GKR_GRUEN_TAIL", "the cube a Gruen GKR layer hands to the host"),

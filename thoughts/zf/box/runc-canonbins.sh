@@ -3,7 +3,7 @@
 #   A = default (first-fit-decreasing by cells), C = LAMBDA_VM_ARGUE_BIN_ORDER=canon (table order, first-fit),
 #   N = LAMBDA_VM_ARGUE_BIN_ORDER=next (table order, next-fit). Same 2^26 cap in all arms.
 # n21, one card. Usage: bash runc-canonbins.sh <EXPECT_HEAD>   (from /root/zf/runc-canonbins/wt)
-set -euo pipefail
+set -uo pipefail
 EXPECT_HEAD=$1
 export CUDA_HOME=/usr/local/cuda PATH=/root/.cargo/bin:/usr/local/cuda/bin:$PATH
 OUT=/root/zf/runc-canonbins/run; mkdir -p $OUT
@@ -37,8 +37,8 @@ for rep in 1 2; do
       wait_idle
       L=$OUT/$b.$arm.$rep
       ev=$(envof $arm)
-      rc=0; LAMBDA_VM_ARGUE_BIN_ORDER=$ev $OUT/cli prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || rc=$?
-      vrc=0; LAMBDA_VM_ARGUE_BIN_ORDER=$ev $OUT/cli verify $L.proof $E --time > $L.verify.log 2>&1 || vrc=$?
+      rc=0; env ${ev:+LAMBDA_VM_ARGUE_BIN_ORDER=$ev} $OUT/cli prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || rc=$?
+      vrc=0; env ${ev:+LAMBDA_VM_ARGUE_BIN_ORDER=$ev} $OUT/cli verify $L.proof $E --time > $L.verify.log 2>&1 || vrc=$?
       raw=$(sed -nE 's/^Proving time: ([0-9.]+)s.*/\1/p' $L.log | tail -1)
       ph=$(grep -h '^BLOCK PHASES:' $L.log | tail -1 | sed -E 's/.* A ([0-9.]+) · B ([0-9.]+).*/A=\1 B=\2/')
       l1=$(grep -h '^BLOCK LEVEL 1:' $L.log | sed -E 's/.*prove ([0-9.]+) · end ([0-9.]+)/L1prove=\1 L1end=\2/')
@@ -55,7 +55,7 @@ for b in 25475471 25481021 26427147; do
   for arm in $ARMS; do
     wait_idle
     L=$OUT/$b.$arm.diag
-    LAMBDA_VM_ARGUE_BIN_ORDER=$(envof $arm) LAMBDA_VM_BASE_SPLIT=1 $OUT/cli prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || say "DIAG $b $arm rc=$?"
+    ev=$(envof $arm); env ${ev:+LAMBDA_VM_ARGUE_BIN_ORDER=$ev} LAMBDA_VM_BASE_SPLIT=1 $OUT/cli prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || say "DIAG $b $arm rc=$?"
     bins=$(grep -ahoE 'handed back [0-9]+ trees in [0-9]+ bins' $L.log | awk '{t+=$3; n+=$6; g++} END {print "groups="g" trees="t" bins="n}')
     say "DIAG $b $arm $bins host_trees=$(host $L.log)"
   done
