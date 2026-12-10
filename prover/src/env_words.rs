@@ -200,6 +200,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_WORD_CHUNKS", "the word tables' chunks"),
     ("LAMBDA_VM_WORD_STREAM", "switch: stream the word tables (default on, `0` builds them at the finish)"),
     ("LAMBDA_VM_WRAP_STREAM", "switch: stream the last level's wrap"),
+    ("LAMBDA_VM_ZC_ALLPTS", "A/B: the zerocheck round kernel walking every node in one pass (`g`, `s`, `shadow`; unset today's)"),
     ("LAMBDA_VM_ZC_BUS_FROM_ROWS", "switch: the zerocheck's bus sum made from rows (default on)"),
     ("LAMBDA_VM_ZC_GRID_SPLIT", "the zerocheck grid's split (default on, `0` off)"),
     ("LAMBDA_VM_ZF_CAP", "test only: proof format: the Merkle cap of every univariate STARK tree"),
