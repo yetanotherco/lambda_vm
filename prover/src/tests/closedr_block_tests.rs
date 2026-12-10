@@ -1650,6 +1650,8 @@ fn closedr_real_join() {
         crate::lfm::levels::default_block_base().expect("the default base");
     let mut leaves = Vec::new();
     let mut plans = Vec::new();
+    let mut statements = Vec::new();
+    let mut cut_file = Vec::new();
     for id in 0..2u8 {
         let t = std::time::Instant::now();
         let (proof, header) = prove_range_streamed(&elf, &input, &opts, &format, &options, id, cut);
@@ -1657,6 +1659,10 @@ fn closedr_real_join() {
         let t = std::time::Instant::now();
         let plan = range_plan(&elf, &opts, &format, &proof, &header);
         let planned = t.elapsed().as_secs_f64();
+        statements.push(proof.statement().to_owned());
+        if id == 0 {
+            cut_file = header.exit.clone();
+        }
         // Twice: the first is cold.
         let mut leaf = None;
         for k in 0..2 {
@@ -1696,7 +1702,7 @@ fn closedr_real_join() {
                 .expect("the join builds");
         let built = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let (proof, _) = cj::prove_range_join(
+        let (proof, points, streamed) = cj::prove_range_join(
             &level,
             &children,
             [leaves[0].1.clone(), leaves[1].1.clone()],
@@ -1704,10 +1710,28 @@ fn closedr_real_join() {
             clock,
         )
         .expect("the join proves");
+        let proved = t.elapsed().as_secs_f64();
+        let words = proof.public_words.len();
+        let t = std::time::Instant::now();
+        let file = cj::prove_pair_wrap(
+            [&plans[0], &plans[1]],
+            &layouts,
+            [&statements[0], &statements[1]],
+            &cut_file,
+            ProofCompression::Four,
+            (level, proof, points, streamed),
+            clock,
+        )
+        .expect("the wrap proves");
+        let wrapped = t.elapsed().as_secs_f64();
         eprintln!(
-            "CLOSEDR JOIN real join run {run}: build {built:.2}s, prove {:.2}s, {} words",
-            t.elapsed().as_secs_f64(),
-            proof.public_words.len()
+            "CLOSEDR JOIN real join run {run}: build {built:.2}s, prove {proved:.2}s ({words} words), wrap + file {wrapped:.2}s, join + wrap {:.2}s, file {} bytes",
+            proved + wrapped,
+            file.len()
         );
+        if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(std::path::Path::new(&out).join("pair.file"), &file).unwrap();
+        }
     }
 }

@@ -1071,10 +1071,29 @@ fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec
 /// The whole block's words and the digests already verified by the parent.
 /// The next leg republishes them in order and appends this child's digest.
 fn range_wrap_child(plan: &WhirBlockPlan, artifacts: &WlfmArtifacts, digests: usize) -> WlfmChild {
+    wrap_child(
+        WrapTop {
+            words: plan.top_layout().total(),
+            cap_mux: plan.cap_mux(),
+        },
+        artifacts,
+        digests,
+    )
+}
+
+/// What the levels above a join carry: the join's words before the digests,
+/// and the cap check of the leg over it.
+#[derive(Clone, Copy)]
+pub(crate) struct WrapTop {
+    pub(crate) words: usize,
+    pub(crate) cap_mux: Option<CapMux>,
+}
+
+fn wrap_child(top: WrapTop, artifacts: &WlfmArtifacts, digests: usize) -> WlfmChild {
     WlfmChild {
         artifacts: artifacts.without_columns(),
-        num_public_words: plan.top_layout().total() + DIGEST_PUBLIC_WORDS * digests,
-        cap_mux: plan.cap_mux(),
+        num_public_words: top.words + DIGEST_PUBLIC_WORDS * digests,
+        cap_mux: top.cap_mux,
     }
 }
 
@@ -1083,23 +1102,47 @@ fn prove_range_wrap(
     plan: &WhirBlockPlan,
     map: &LeafMap,
     compression: ProofCompression,
-    mut level: Level,
-    mut proof: WlfmProof,
-    mut points: JoinPoints,
-    mut streamed: Option<levels::StreamedNext>,
+    level: Level,
+    proof: WlfmProof,
+    points: JoinPoints,
+    streamed: Option<levels::StreamedNext>,
     clock: Clock,
 ) -> Result<(Vec<u8>, Instant), String> {
+    prove_wrap(
+        WrapTop {
+            words: plan.top_layout().total(),
+            cap_mux: plan.cap_mux(),
+        },
+        compression,
+        (level, proof, points, streamed),
+        clock,
+        || range_compression_header(compression, map),
+        |artifacts, proof, digests| encode_wrap(plan, artifacts, proof, digests),
+    )
+}
+
+/// The levels above a join to the wrap, then the file: `head`, the point
+/// sets, `body` of the wrap's proof and the carried digests.
+pub(crate) fn prove_wrap(
+    top: WrapTop,
+    compression: ProofCompression,
+    joined: (Level, WlfmProof, JoinPoints, Option<levels::StreamedNext>),
+    clock: Clock,
+    head: impl FnOnce() -> Vec<u8>,
+    body: impl FnOnce(&WlfmArtifacts, &WlfmProof, &[super::LfmWord]) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, Instant), String> {
+    let (mut level, mut proof, mut points, mut streamed) = joined;
     let format = JoinFormat::compression(compression);
     for index in 2..=levels::MAX_LEVELS {
-        let top = plan.top_layout().total();
-        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.sets.len() {
+        let top_words = top.words;
+        if proof.public_words.len() != top_words + DIGEST_PUBLIC_WORDS * points.sets.len() {
             return Err(format!(
                 "range level {index} has the wrong carried digest count"
             ));
         }
         let artifacts = &level.build.artifacts;
         if artifacts.prep != WlfmPrep::Digested {
-            let digests: Vec<_> = proof.public_words[top..]
+            let digests: Vec<_> = proof.public_words[top_words..]
                 .iter()
                 .map(|(_, word)| *word)
                 .collect();
@@ -1108,11 +1151,11 @@ fn prove_range_wrap(
             // The proof is in memory: proving ends here, before the encoding.
             let proved_at = Instant::now();
             clock.mark("file-encode-start");
-            let mut file = range_compression_header(compression, map);
+            let mut file = head();
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
-            let body = encode_wrap(plan, artifacts, &proof, &digests)?;
+            let body = body(artifacts, &proof, &digests)?;
             let peak = peak_rss_kib(clock);
             let polys: Vec<_> = proof
                 .proof
@@ -1154,7 +1197,7 @@ fn prove_range_wrap(
             )?;
             Ok::<_, String>((grouped, digest))
         };
-        let child = range_wrap_child(plan, artifacts, points.sets.len());
+        let child = wrap_child(top, artifacts, points.sets.len());
         let (derived, proved) = std::thread::scope(|scope| {
             let derived = scope.spawn(|| beside_the_prove(derive));
             let proved = (|| {

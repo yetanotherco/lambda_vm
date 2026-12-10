@@ -24,7 +24,7 @@ pub(crate) fn check_published_len(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
+pub(crate) fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     let put_bytes = |bytes: &[u8], out: &mut Out| {
         (bytes.len() as u64).put(out);
         out.extend_from_slice(bytes);
@@ -48,7 +48,7 @@ fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     Ok(())
 }
 
-fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
+pub(crate) fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
     let n = r.length(BLOCK_MAX_TABLES.min(r.left()))?;
     let table_num_vars = r.take(n)?.to_vec();
     // Each nonempty runtime range uses at least one page, and every

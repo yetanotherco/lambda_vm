@@ -299,9 +299,107 @@ pub(crate) fn prove_range_join(
     proofs: [WlfmProof; 2],
     format: JoinFormat,
     clock: Clock,
-) -> Result<(WlfmProof, LeafPoints), String> {
-    let (proof, points, _) = prove_built_join(level, children, proofs.into(), clock, format)?;
-    Ok((proof, points))
+) -> Result<(WlfmProof, LeafPoints, Option<levels::StreamedNext>), String> {
+    let (proof, points, streamed) =
+        prove_built_join(level, children, proofs.into(), clock, format)?;
+    Ok((proof, points, streamed))
+}
+
+/// The pair file's version byte (PoC; after `LAST_FILE_MAGIC`).
+pub const CLOSEDR_PAIR_FILE_VERSION: u8 = 0x90;
+
+/// The pair's words in the wrap's statement: `[id₀, id₁, state₀, state₁,
+/// output₀, output₁]` then the carried digests, and where the two states sit
+/// (one run the wire carries; the rest the verifier derives).
+pub(crate) fn pair_tight_words(
+    plans: [&WhirBlockPlan; 2],
+    digests: &[crate::lfm::LfmWord],
+) -> (Vec<crate::lfm::LfmWord>, std::ops::Range<usize>) {
+    use crate::lfm::whir_block::{id_words, out_halves};
+    use crate::lfm::word::base_word;
+    let mut words = Vec::new();
+    for plan in plans {
+        words.extend(id_words(plan.id()));
+    }
+    let state = words.len()..words.len() + 4;
+    words.resize(state.end, base_word(crate::tables::types::FE::zero()));
+    for plan in plans {
+        words.extend(out_halves(plan.public_output()).into_iter().map(base_word));
+    }
+    words.extend_from_slice(digests);
+    (words, state)
+}
+
+/// The wrap's proof in the tight wire under the pair's words, round-tripped
+/// as `encode_wrap` does.
+fn encode_pair_wrap(
+    plans: [&WhirBlockPlan; 2],
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+    digests: &[crate::lfm::LfmWord],
+) -> Result<Vec<u8>, String> {
+    let shape = TightShape::of(artifacts)?;
+    let (words, state) = pair_tight_words(plans, digests);
+    let wire = crate::lfm::wire::encode_tight(proof, &shape, &words, state.clone())?;
+    let decoded = decode_tight(&wire, &shape, words, state)?;
+    if crate::lfm::wire::encode(&decoded) != crate::lfm::wire::encode(proof) {
+        return Err("the pair's tight proof did not round trip byte-for-byte".into());
+    }
+    Ok(wire)
+}
+
+/// The pair file's head: the magic, the version, the compression and wire
+/// codes, both ranges' statements and the cut register file (range 0's exit,
+/// range 1's entry).
+pub(crate) fn pair_file_head(
+    compression: ProofCompression,
+    statements: [&crate::block_whir::OwnedBlockStatement; 2],
+    cut: &[u32],
+) -> Result<Vec<u8>, String> {
+    use crate::lfm::wire::{Out, Wire};
+    let mut out = Out::new(false);
+    out.extend_from_slice(&LAST_FILE_MAGIC);
+    out.extend_from_slice(&[
+        CLOSEDR_PAIR_FILE_VERSION,
+        compression.code(),
+        TIGHT_WIRE_CODE,
+    ]);
+    for statement in statements {
+        crate::lfm::levels_file::put_statement(statement, &mut out)?;
+    }
+    (cut.len() as u64).put(&mut out);
+    for &word in cut {
+        u64::from(word).put(&mut out);
+    }
+    Ok(out.into_bytes())
+}
+
+/// The levels above the pair's join to the wrap at `compression`, and the
+/// pair file ([`pair_file_head`], the point sets, the wrap's tight proof).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_pair_wrap(
+    plans: [&WhirBlockPlan; 2],
+    layouts: &[RangeLayout; 2],
+    statements: [&crate::block_whir::OwnedBlockStatement; 2],
+    cut: &[u32],
+    compression: ProofCompression,
+    joined: (Level, WlfmProof, LeafPoints, Option<levels::StreamedNext>),
+    clock: Clock,
+) -> Result<Vec<u8>, String> {
+    let head = pair_file_head(compression, statements, cut)?;
+    let (level, proof, points, streamed) = joined;
+    prove_wrap(
+        WrapTop {
+            words: join_block_words(layouts),
+            cap_mux: Some(CapMux::Packed),
+        },
+        compression,
+        (level, proof, JoinPoints::ready(points), streamed),
+        clock,
+        || head,
+        |artifacts, proof, digests| encode_pair_wrap(plans, artifacts, proof, digests),
+    )
+    .map(|(file, _)| file)
 }
 
 /// The join program executed (not proved) over two proved range leaves under

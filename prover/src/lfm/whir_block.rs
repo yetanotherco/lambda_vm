@@ -1092,6 +1092,11 @@ impl WhirBlockPlan {
     }
 
     /// The block's identity: a digest of the statement run.
+    /// The block's (or range's) output, as its statement holds it.
+    pub(crate) fn public_output(&self) -> &[u8] {
+        &self.public_output
+    }
+
     pub fn id(&self) -> &[u8; 32] {
         &self.id
     }
