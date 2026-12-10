@@ -393,21 +393,41 @@ fn plane<F: IsField>(
     )
 }
 
+/// When a ladder step draws its second line challenge `c₂`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum C2Draw {
+    /// Today's rule: only when a tree of the step descends two layers.
+    WhenDouble,
+    /// Route 2's rule (D-ROUTE2-PARITY, option b): on every step, right after
+    /// `c₁`; the step uses it only when a tree descends two layers (a step of
+    /// one-layer trees continues at `(c₁, ρ)`, as under today's rule). Every
+    /// step's exit is then one sponge position whatever the tallest tree's
+    /// parity.
+    EveryStep,
+}
+
 /// The step's point challenges, drawn once its halves are absorbed: `c₁`,
-/// then `c₂` when a tree of the step descends two layers. Both sides draw
-/// them here.
+/// then `c₂` by `draw`; `c₂` is returned only when a tree of the step
+/// descends two layers. Both sides draw them here.
 fn draw_point_challenges<F, T>(
     step: &LadderStep,
     transcript: &mut T,
+    draw: C2Draw,
 ) -> (FieldElement<F>, Option<FieldElement<F>>)
 where
     F: IsField,
     T: IsTranscript<F>,
 {
     let c1: FieldElement<F> = transcript.sample_field_element();
-    let c2 = step
-        .draws_second_challenge()
-        .then(|| transcript.sample_field_element());
+    let c2 = match draw {
+        C2Draw::WhenDouble => step
+            .draws_second_challenge()
+            .then(|| transcript.sample_field_element()),
+        C2Draw::EveryStep => {
+            let c2: FieldElement<F> = transcript.sample_field_element();
+            step.draws_second_challenge().then_some(c2)
+        }
+    };
     (c1, c2)
 }
 
@@ -1486,6 +1506,21 @@ where
     T: IsTranscript<F>,
     FieldElement<F>: Send + Sync,
 {
+    prove_drawn(trees, form, transcript, C2Draw::WhenDouble)
+}
+
+/// [`prove`] under the line-challenge rule `draw`.
+pub fn prove_drawn<F, T>(
+    trees: &[&[FractionLayer<F>]],
+    form: GkrLadder,
+    transcript: &mut T,
+    draw: C2Draw,
+) -> Result<(LockstepProof<F>, Vec<GkrClaim<F>>), Error>
+where
+    F: IsField + 'static,
+    T: IsTranscript<F>,
+    FieldElement<F>: Send + Sync,
+{
     for tree in trees {
         for (i, layer) in tree.iter().enumerate() {
             if layer.num_vars() != i {
@@ -1501,7 +1536,7 @@ where
     }
     let hosts: Vec<HostLayers<'_, F>> = trees.iter().map(|t| HostLayers(t)).collect();
     let trees: Vec<&dyn LadderTree<F>> = hosts.iter().map(|t| t as &dyn LadderTree<F>).collect();
-    prove_trees(&trees, form, transcript)
+    prove_trees_drawn(&trees, form, transcript, draw)
 }
 
 /// A tree's own message extended to the step's degree: `own` is its round
@@ -1531,6 +1566,21 @@ pub fn prove_trees<F, T>(
     trees: &[&dyn LadderTree<F>],
     form: GkrLadder,
     transcript: &mut T,
+) -> Result<(LockstepProof<F>, Vec<GkrClaim<F>>), Error>
+where
+    F: IsField + 'static,
+    FieldElement<F>: Send + Sync,
+    T: IsTranscript<F>,
+{
+    prove_trees_drawn(trees, form, transcript, C2Draw::WhenDouble)
+}
+
+/// [`prove_trees`] under the line-challenge rule `draw`.
+pub fn prove_trees_drawn<F, T>(
+    trees: &[&dyn LadderTree<F>],
+    form: GkrLadder,
+    transcript: &mut T,
+    draw: C2Draw,
 ) -> Result<(LockstepProof<F>, Vec<GkrClaim<F>>), Error>
 where
     F: IsField + 'static,
@@ -1687,7 +1737,7 @@ where
             }
         }
         drop(stepping);
-        let (c1, c2) = draw_point_challenges(step, transcript);
+        let (c1, c2) = draw_point_challenges(step, transcript, draw);
         point = descend(
             step,
             &halves,
@@ -1922,7 +1972,31 @@ where
     F: IsField + 'static,
     T: IsTranscript<F>,
 {
-    verify_checked(proof, outputs, input_vars, form, transcript, true)
+    verify_checked(
+        proof,
+        outputs,
+        input_vars,
+        form,
+        transcript,
+        true,
+        C2Draw::WhenDouble,
+    )
+}
+
+/// [`verify`] under the line-challenge rule `draw`.
+pub fn verify_drawn<F, T>(
+    proof: &LockstepProof<F>,
+    outputs: &[(FieldElement<F>, FieldElement<F>)],
+    input_vars: &[usize],
+    form: GkrLadder,
+    transcript: &mut T,
+    draw: C2Draw,
+) -> Result<Vec<GkrClaim<F>>, Error>
+where
+    F: IsField + 'static,
+    T: IsTranscript<F>,
+{
+    verify_checked(proof, outputs, input_vars, form, transcript, true, draw)
 }
 
 /// [`verify`], with the step residual's check switchable — `false` only in
@@ -1943,7 +2017,15 @@ where
     F: IsField + 'static,
     T: IsTranscript<F>,
 {
-    verify_checked(proof, outputs, input_vars, form, transcript, check_residual)
+    verify_checked(
+        proof,
+        outputs,
+        input_vars,
+        form,
+        transcript,
+        check_residual,
+        C2Draw::WhenDouble,
+    )
 }
 
 fn verify_checked<F, T>(
@@ -1953,6 +2035,7 @@ fn verify_checked<F, T>(
     form: GkrLadder,
     transcript: &mut T,
     check_residual: bool,
+    draw: C2Draw,
 ) -> Result<Vec<GkrClaim<F>>, Error>
 where
     F: IsField + 'static,
@@ -2027,7 +2110,7 @@ where
         for v in &values {
             transcript.append_field_element(v);
         }
-        let (c1, c2) = draw_point_challenges(step, transcript);
+        let (c1, c2) = draw_point_challenges(step, transcript, draw);
         point = descend(
             step,
             &layer.halves,

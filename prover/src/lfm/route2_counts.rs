@@ -32,6 +32,20 @@ pub(crate) fn ladder_counts(input_vars: &[usize], form: GkrLadder) -> Vec<u64> {
         .collect()
 }
 
+/// A bin's relation descriptor over `cap` step slots: for slot `k` and tree `i` (the bin's
+/// trees in order), the layers it descends there, `min(2, max(0, h_i − 2k))` (double ladder).
+/// It fixes each step's active trees, degree, halves and leaf points; the step count alone does
+/// not (heights 23 and 24 both run twelve steps).
+pub(crate) fn relation_vector(input_vars: &[usize], cap: usize) -> Vec<u64> {
+    (0..cap)
+        .flat_map(|k| {
+            input_vars
+                .iter()
+                .map(move |&h| h.saturating_sub(2 * k).min(2) as u64)
+        })
+        .collect()
+}
+
 /// The verifier's comparison of the counts a program stated against the statement's: same length,
 /// equal at every position. The refusal names the first position that differs.
 pub(crate) fn check_counts(what: &str, stated: &[u64], expected: &[u64]) -> Result<(), String> {

@@ -3713,3 +3713,480 @@ fn route2_piece8e_challenge_hand_off() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Route-2 parity slice (D-ROUTE2-PARITY-astra, option b): every live ladder step draws c₂.
+// ---------------------------------------------------------------------------
+
+/// Step slots of the parity fixture: its two live steps and one dead carry.
+const PB_CAP: usize = 3;
+/// ξ's coordinates drawn after s′ (a short ξ).
+const PB_XI: usize = 2;
+
+/// How the parity program draws its line challenges and runs its steps.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PbMode {
+    /// Option (b), the steps after the first as counted slots (one dead carry), E3's state MUX.
+    Counted,
+    /// Option (b), every step straight (no slot, no MUX): the row baseline of the draw rule.
+    StraightEvery,
+    /// Today's rule (c₂ only with a two-layer tree), every step straight.
+    StraightToday,
+}
+
+fn pb_trees(heights: &[usize]) -> HostTrees {
+    use multilinear::gkr::FractionLayer;
+    use multilinear::mle::Mle;
+    heights
+        .iter()
+        .enumerate()
+        .map(|(t, &k)| {
+            let n = 1usize << k;
+            let p: Vec<FEE> = (0..n)
+                .map(|i| ext_from(0xB000 + 97 * t as u64 + 3 * i as u64))
+                .collect();
+            let q: Vec<FEE> = (0..n)
+                .map(|i| ext_from(0xB0F0 + 89 * t as u64 + 5 * i as u64 + 1))
+                .collect();
+            let mut layers =
+                vec![FractionLayer::new(Mle::new(p).unwrap(), Mle::new(q).unwrap()).unwrap()];
+            while layers.last().unwrap().num_vars() > 0 {
+                let next = layers.last().unwrap().fold().unwrap();
+                layers.push(next);
+            }
+            layers.reverse();
+            layers
+        })
+        .collect()
+}
+
+/// What the native verifier leaves under `draw`: each tree's input claim, table 1's (trees 1, 2 as
+/// two chunks) combined claim at s′, ξ, λ and the state.
+struct PbHost {
+    inputs: Vec<multilinear::gkr::GkrClaim<GoldilocksExtension>>,
+    combined: multilinear::gkr::GkrClaim<GoldilocksExtension>,
+    s: FEE,
+    xi: Vec<FEE>,
+    lambda: FEE,
+    state: [u8; 32],
+}
+
+fn pb_host(
+    proof: &multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>,
+    outputs: &[(FEE, FEE)],
+    heights: &[usize],
+    draw: multilinear::gkr_lockstep::C2Draw,
+) -> Result<PbHost, multilinear::Error> {
+    use multilinear::whir_chain::GkrLadder;
+    let mut host = e2_prefix();
+    e2_absorb_outputs(&mut host, outputs);
+    let inputs = multilinear::gkr_lockstep::verify_drawn(
+        proof,
+        outputs,
+        heights,
+        GkrLadder::Double,
+        &mut host,
+        draw,
+    )?;
+    let s: FEE = host.sample_field_element();
+    let combined = stark::multilinear_table::batched::combine_chunk_claims(&inputs[1..3], &[s])
+        .expect("combine");
+    let xi: Vec<FEE> = (0..PB_XI).map(|_| host.sample_field_element()).collect();
+    for v in [&inputs[0].p, &inputs[0].q, &combined.p, &combined.q] {
+        host.append_field_element(v);
+    }
+    let lambda = host.sample_field_element();
+    Ok(PbHost {
+        inputs,
+        combined,
+        s,
+        xi,
+        lambda,
+        state: host.state(),
+    })
+}
+
+/// The fixture's slots: live slot `k` is the schedule's step, a dead one the nominal step at parent
+/// `2k` with every tree two layers.
+fn pb_slots(heights: &[usize], mode: PbMode) -> Vec<multilinear::gkr_lockstep::LadderStep> {
+    use multilinear::gkr_lockstep::{LadderStep, Relation, ladder_steps};
+    use multilinear::whir_chain::GkrLadder;
+    let mut steps = ladder_steps(heights, GkrLadder::Double);
+    if mode == PbMode::Counted {
+        for k in steps.len()..PB_CAP {
+            steps.push(LadderStep {
+                parent: 2 * k,
+                degree: Relation::Double.degree(),
+                relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+            });
+        }
+    }
+    steps
+}
+
+/// Arena: outputs (`2` a tree), then per slot its rounds (`parent × degree`) and halves (`4`
+/// each); a dead slot's words are zero.
+fn pb_arena(
+    proof: &multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>,
+    outputs: &[(FEE, FEE)],
+    slots: &[multilinear::gkr_lockstep::LadderStep],
+) -> Vec<LfmWord> {
+    let mut a = Vec::new();
+    for (p, q) in outputs {
+        a.push(ext_word(p));
+        a.push(ext_word(q));
+    }
+    for (k, step) in slots.iter().enumerate() {
+        match proof.layers.get(k) {
+            Some(layer) => {
+                for r in &layer.sumcheck.rounds {
+                    a.extend(r.evaluations.iter().map(ext_word));
+                }
+                for h in &layer.halves {
+                    for v in [&h.p_lo, &h.p_hi, &h.q_lo, &h.q_hi] {
+                        a.push(ext_word(v));
+                    }
+                }
+            }
+            None => a.extend(
+                std::iter::repeat_n(FEE::zero(), step.parent * step.degree + 4 * step.halves())
+                    .map(|v| ext_word(&v)),
+            ),
+        }
+    }
+    a
+}
+
+/// The parity fixture's program over `heights` (tree 0 = table 0, trees 1, 2 = table 1's two
+/// chunks) in `mode`. After the ladder: s′, table 1's chunks combined, ξ, table 0's and table 1's
+/// pairs absorbed, λ. Publics: each tree's input point, p, q (tree order); the combined point, p̃,
+/// q̃; s′; ξ; λ; the state. Returns the program and the exit cursor and buffer presence just before
+/// s′ (an emit-time property).
+fn pb_program(heights: &[usize], mode: PbMode) -> (LfmProgram, (usize, bool)) {
+    use super::route2_counts::{emit_active_bits, mux_squeezed_state};
+    use super::whir_batch::{emit_combine_chunks, emit_line, emit_relation};
+    use super::whir_poly::{emit_challenge_powers, emit_eq_eval};
+    use multilinear::gkr_lockstep::Relation;
+    let slots = pb_slots(heights, mode);
+    let live = multilinear::gkr_lockstep::ladder_steps(
+        heights,
+        multilinear::whir_chain::GkrLadder::Double,
+    )
+    .len();
+    let every = mode != PbMode::StraightToday;
+    let mut b = builder();
+    let len = 2 * heights.len()
+        + slots
+            .iter()
+            .map(|s| s.parent * s.degree + 4 * s.halves())
+            .sum::<usize>();
+    let arena = b.declare_arena(len as u32);
+    let mut at = 0u32;
+    let mut next = |b: &mut LfmBuilder| {
+        at += 1;
+        b.hint_word(arena, at - 1).as_ext()
+    };
+    let outputs: Vec<(Ext, Ext)> = (0..heights.len())
+        .map(|_| (next(&mut b), next(&mut b)))
+        .collect();
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(b"ladder");
+    for &(p, q) in &outputs {
+        t.absorb_ext(&mut b, p);
+        t.absorb_ext(&mut b, q);
+    }
+    let zero = b.ext_const(&FEE::zero());
+    // The count is the statement's step count, a verifier constant; its bits gate the slots.
+    let count = b.felt_const(FE::from(live as u64));
+    let active = (mode == PbMode::Counted).then(|| emit_active_bits(&mut b, count, PB_CAP, 2));
+    let mut running = outputs.clone();
+    let mut leaves: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; heights.len()];
+    let mut padded: Vec<Ext> = vec![zero; 2 * PB_CAP];
+    let mut state = None;
+    for (k, step) in slots.iter().enumerate() {
+        let evals: Vec<Vec<Ext>> = (0..step.parent)
+            .map(|_| (0..step.degree).map(|_| next(&mut b)).collect())
+            .collect();
+        let halves: Vec<[Ext; 4]> = (0..step.halves())
+            .map(|_| std::array::from_fn(|_| next(&mut b)))
+            .collect();
+        let gate = active.as_ref().filter(|_| k >= 1).map(|a| a[k]);
+        let mut tk = match (gate, &state) {
+            (Some(_), Some(s)) => WhirTranscript::from_squeezed_state(Clone::clone(s)),
+            _ => t.clone(),
+        };
+        let mu = tk.sample_ext(&mut b);
+        let mut rounds = Vec::with_capacity(step.parent);
+        for e in &evals {
+            for v in e {
+                tk.absorb_ext(&mut b, *v);
+            }
+            rounds.push(tk.sample_ext(&mut b));
+        }
+        for h in &halves {
+            for v in h {
+                tk.absorb_ext(&mut b, *v);
+            }
+        }
+        let c1 = tk.sample_ext(&mut b);
+        let c2 = if every || step.draws_second_challenge() {
+            Some(tk.sample_ext(&mut b))
+        } else {
+            None
+        };
+        let weights = emit_challenge_powers(&mut b, mu, 2 * step.relations.len());
+        let mut claimed: Option<Ext> = None;
+        for (j, &(a, _)) in step.relations.iter().enumerate() {
+            let (p, q) = running[a];
+            let with_p = match claimed {
+                None => p,
+                Some(acc) => b.emul_add(weights[2 * j], p, acc),
+            };
+            claimed = Some(b.emul_add(weights[2 * j + 1], q, with_p));
+        }
+        let residual = super::whir_poly::emit_sumcheck_rounds(
+            &mut b,
+            claimed.expect("a tree"),
+            &evals,
+            &rounds,
+        );
+        let eq_at = emit_eq_eval(&mut b, &padded[..step.parent], &rounds);
+        let relation = emit_relation(&mut b, &weights, &step.relations, &halves);
+        let expected = b.emul(eq_at, relation);
+        match gate {
+            Some(a) => {
+                let diff = b.esub(expected, residual);
+                let gated = b.emul_base(diff, a.as_felt());
+                b.assert_eq_ext(gated, zero);
+            }
+            None => b.assert_eq_ext(expected, residual),
+        }
+        let fresh_point: Vec<Ext> = std::iter::once(c1)
+            .chain(c2)
+            .chain(rounds.iter().copied())
+            .collect();
+        let mut h = 0;
+        for &(a, relation) in &step.relations {
+            let (p, q) = match relation {
+                Relation::Single => {
+                    let [pl, ph, ql, qh] = halves[h];
+                    (emit_line(&mut b, pl, ph, c1), emit_line(&mut b, ql, qh, c1))
+                }
+                Relation::Double => {
+                    let c2 = c2.expect("c₂");
+                    let [p0l, p0h, q0l, q0h] = halves[h];
+                    let [p1l, p1h, q1l, q1h] = halves[h + 1];
+                    let p0 = emit_line(&mut b, p0l, p0h, c1);
+                    let p1 = emit_line(&mut b, p1l, p1h, c1);
+                    let q0 = emit_line(&mut b, q0l, q0h, c1);
+                    let q1 = emit_line(&mut b, q1l, q1h, c1);
+                    (emit_line(&mut b, p0, p1, c2), emit_line(&mut b, q0, q1, c2))
+                }
+            };
+            h += relation.halves();
+            running[a] = match gate {
+                Some(g) => (
+                    b.select(g, running[a].0.as_cell(), p.as_cell()).0.as_ext(),
+                    b.select(g, running[a].1.as_cell(), q.as_cell()).0.as_ext(),
+                ),
+                None => (p, q),
+            };
+            if k < live && heights[a] == step.parent + relation.layers() {
+                let reached: Vec<Ext> = match relation {
+                    Relation::Single => std::iter::once(c1).chain(rounds.iter().copied()).collect(),
+                    Relation::Double => [c1, c2.expect("c₂")]
+                        .into_iter()
+                        .chain(rounds.iter().copied())
+                        .collect(),
+                };
+                leaves[a] = Some((reached, running[a].0, running[a].1));
+            }
+        }
+        // The continuing point, zero-padded: (c₁, c₂, ρ) when a tree went two layers, else (c₁, ρ).
+        let cont: Vec<Ext> = if step.draws_second_challenge() {
+            fresh_point
+        } else {
+            std::iter::once(c1).chain(rounds.iter().copied()).collect()
+        };
+        match gate {
+            Some(g) => {
+                let fresh = tk.squeezed_state().expect("a slot ends just after a draw");
+                let old = state.take().expect("the carried state");
+                state = Some(mux_squeezed_state(&mut b, g, &old, &fresh));
+                for (x, f) in padded.iter_mut().zip(cont) {
+                    *x = b.select(g, x.as_cell(), f.as_cell()).0.as_ext();
+                }
+            }
+            None => {
+                for (x, f) in padded.iter_mut().zip(cont) {
+                    *x = f;
+                }
+                if mode == PbMode::Counted {
+                    state = Some(tk.squeezed_state().expect("step 0 ends just after a draw"));
+                }
+                t = tk;
+            }
+        }
+    }
+    if let Some(s) = state {
+        t = WhirTranscript::from_squeezed_state(s);
+    }
+    let exit = t
+        .squeezed_state()
+        .map_or((0, false), |s| (s.out_pos, s.buf.is_some()));
+    let leaves: Vec<(Vec<Ext>, Ext, Ext)> = leaves
+        .into_iter()
+        .map(|l| l.expect("every tree reaches its input layer"))
+        .collect();
+    let s = t.sample_ext(&mut b);
+    let combined = emit_combine_chunks(&mut b, &leaves[1..3], &[s]);
+    let xi: Vec<Ext> = (0..PB_XI).map(|_| t.sample_ext(&mut b)).collect();
+    for v in [leaves[0].1, leaves[0].2, combined.1, combined.2] {
+        t.absorb_ext(&mut b, v);
+    }
+    let lambda = t.sample_ext(&mut b);
+    let fin = t.state_digest(&mut b);
+    for (pt, p, q) in leaves.iter().chain(std::iter::once(&combined)) {
+        for x in pt {
+            b.public(x.as_cell());
+        }
+        b.public(p.as_cell());
+        b.public(q.as_cell());
+    }
+    b.public(s.as_cell());
+    for x in &xi {
+        b.public(x.as_cell());
+    }
+    b.public(lambda.as_cell());
+    publish_digest(&mut b, fin);
+    (compile(b.finish()), exit)
+}
+
+/// The host's publics in [`pb_program`]'s order.
+fn pb_want(host: &PbHost) -> Vec<FEE> {
+    let mut w = Vec::new();
+    for c in host.inputs.iter().chain(std::iter::once(&host.combined)) {
+        w.extend(c.point.iter().copied());
+        w.push(c.p);
+        w.push(c.q);
+    }
+    w.push(host.s);
+    w.extend(host.xi.iter().copied());
+    w.push(host.lambda);
+    w
+}
+
+fn pb_run(program: &LfmProgram, arena: Vec<LfmWord>) -> (Vec<FEE>, [u8; 32]) {
+    let w = run_program(program, &[arena]);
+    let n = w.len() - 2;
+    (
+        w[..n]
+            .iter()
+            .map(|x| word_as_ext(x).expect("an ext public"))
+            .collect(),
+        digest_bytes(&w[n..]),
+    )
+}
+
+/// ★ Route-2 parity gate (D-ROUTE2-PARITY-astra, option b): every live ladder step draws c₂ after
+/// its halves. Two two-step schedules, `[3,3,3]` (closing step all one-layer: odd tallest tree) and
+/// `[4,3,3]` (closing step mixed), trees 1 and 2 one table's two chunks. The counted program (step
+/// 0 straight, slots 1..3 with one dead carry, E3's state MUX) matches the native verifier under
+/// the same rule: every input point and p/q, the combined point and p̃/q̃, s′, ξ, λ and the state.
+/// Both exit at byte 32 with the buffer present before s′. Refused: the even schedule's relation
+/// descriptor for the odd statement (the count vector alone cannot tell them apart), and today's
+/// rule (the unused c₂ skipped) disagrees on the first undrawn challenge. Rows: the odd tail's
+/// increment of the rule, straight against straight, against `46 + 7 × (1 + T mod 2)`; the even
+/// tail's is zero.
+#[test]
+fn route2_parity_every_step_draws_c2() {
+    use super::route2_counts::{check_counts, ladder_counts, relation_vector};
+    use multilinear::gkr_lockstep::C2Draw;
+    use multilinear::whir_chain::GkrLadder;
+    under_lean(|_| {
+        let odd = [3usize, 3, 3];
+        let even = [4usize, 3, 3];
+        let prove = |heights: &[usize], draw: C2Draw| {
+            let trees = pb_trees(heights);
+            let outputs = e2_outputs(&trees);
+            let mut prover = e2_prefix();
+            e2_absorb_outputs(&mut prover, &outputs);
+            let refs: Vec<&[multilinear::gkr::FractionLayer<GoldilocksExtension>]> =
+                trees.iter().map(|t| t.as_slice()).collect();
+            let (proof, _) =
+                multilinear::gkr_lockstep::prove_drawn(&refs, GkrLadder::Double, &mut prover, draw)
+                    .expect("prove");
+            (proof, outputs)
+        };
+        let t_draws = 1 + PB_XI;
+        let mut increments = Vec::new();
+        for (name, heights) in [("odd [3,3,3]", &odd[..]), ("even [4,3,3]", &even[..])] {
+            let (proof, outputs) = prove(heights, C2Draw::EveryStep);
+            let host = pb_host(&proof, &outputs, heights, C2Draw::EveryStep).expect("host (b)");
+            let want = pb_want(&host);
+            let slots = pb_slots(heights, PbMode::Counted);
+            let (program, exit) = pb_program(heights, PbMode::Counted);
+            validate(&program).expect("admissible");
+            let (got, state) = pb_run(&program, pb_arena(&proof, &outputs, &slots));
+            assert_eq!(got, want, "{name}: points, p/q, combined, s′, ξ, λ");
+            assert_eq!(state, host.state, "{name}: the state");
+            assert_eq!(
+                exit,
+                (super::keccak_host::SQUEEZE_LEN, true),
+                "{name}: byte 32, buffer present before s′"
+            );
+            // The straight program under (b) is the same verifier: same outputs.
+            let straight = pb_slots(heights, PbMode::StraightEvery);
+            let (p_every, _) = pb_program(heights, PbMode::StraightEvery);
+            let (got_s, _) = pb_run(&p_every, pb_arena(&proof, &outputs, &straight));
+            assert_eq!(got_s, want, "{name}: straight (b) is the same verifier");
+            // Today's rule over a (b) proof: an odd tail disagrees from the first undrawn challenge.
+            let (p_today, _) = pb_program(heights, PbMode::StraightToday);
+            let today = execute(&p_today, &[pb_arena(&proof, &outputs, &straight)]);
+            let skipped = heights.iter().max().copied().unwrap_or(0) % 2 == 1;
+            if skipped {
+                match today {
+                    Err(e) => {
+                        println!("R2 PARITY {name}: today's rule on a (b) proof refused: {e:?}")
+                    }
+                    Ok(x) => {
+                        let w: Vec<LfmWord> = x.public_words.iter().map(|(_, w)| *w).collect();
+                        let s_at = want.len() - 2 - PB_XI;
+                        let s_today = word_as_ext(&w[s_at]).expect("s′");
+                        assert_ne!(s_today, host.s, "{name}: skipping c₂ moves s′");
+                        println!("R2 PARITY {name}: today's rule draws another s′");
+                    }
+                }
+            }
+            let inc = p_every.instrs.len() as i64 - p_today.instrs.len() as i64;
+            increments.push(inc);
+            println!(
+                "R2 PARITY {name}: counted host-equal, exit {exit:?}; rule increment {inc} instrs (straight); counted program {} instrs",
+                program.instrs.len()
+            );
+        }
+        // The rows of the rule: the odd tail's increment, the even tail's zero.
+        let model = 46 + 7 * (1 + (t_draws % 2)) as i64;
+        println!(
+            "R2 PARITY increments odd {} even {} (model odd {model}, even 0)",
+            increments[0], increments[1]
+        );
+        assert_eq!(increments[1], 0, "the even tail draws c₂ under both rules");
+        // The statement binding: both schedules have two steps (the count vector cannot tell
+        // them apart); the relation descriptor can, and the even one is refused for the odd
+        // statement.
+        assert_eq!(
+            ladder_counts(&odd, GkrLadder::Double),
+            ladder_counts(&even, GkrLadder::Double)
+        );
+        let refused = check_counts(
+            "relations",
+            &relation_vector(&even, PB_CAP),
+            &relation_vector(&odd, PB_CAP),
+        )
+        .expect_err("the even descriptor for the odd statement");
+        println!("R2 PARITY descriptor swap refused: {refused}");
+        // Increment model check last, so a mismatch reports every number above.
+        assert_eq!(increments[0], model, "the odd tail's increment");
+    });
+}
