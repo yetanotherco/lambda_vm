@@ -20,9 +20,7 @@
 #![allow(dead_code)]
 
 pub use crypto::hash::blake3::chain::FLAGS_ONE_BLOCK;
-pub use crypto::hash::blake3::{
-    BLAKE3_IV, BLAKE3_SIX_ROUNDS, BLAKE3_STANDARD_ROUNDS, blake3_compress_rounds,
-};
+pub use crypto::hash::blake3::{BLAKE3_IV, BLAKE3_STANDARD_ROUNDS, blake3_compress_rounds};
 
 /// A Merkle parent: one compression over the 64 bytes of two child digests, with
 /// the digest read back out little-endian. The host `hash_new_parent` for a
@@ -41,15 +39,9 @@ pub fn merkle_parent(left: &[u8; 32], right: &[u8; 32], rounds: usize) -> [u8; 3
     digest
 }
 
-/// The round count the kernels are compiled for, as the Rust side of the
-/// feature. Mirrors `math-cuda`'s `blake3-6round`, which build.rs turns into
-/// `-DBLAKE3_ROUNDS=6`.
+/// The round count the kernels are compiled for: standard BLAKE3.
 pub const fn expected_device_rounds() -> usize {
-    if cfg!(feature = "blake3-6round") {
-        BLAKE3_SIX_ROUNDS
-    } else {
-        BLAKE3_STANDARD_ROUNDS
-    }
+    BLAKE3_STANDARD_ROUNDS
 }
 
 /// The compression function is shared now, but [`merkle_parent`]'s framing is
@@ -120,26 +112,11 @@ mod tests {
     /// GPU tree and a CPU tree over the same leaves are the same tree. Without
     /// it, the device could be faithful to `blake3::hash(a ‖ b)` and still
     /// disagree with the backend the proof is verified against.
-    ///
-    /// It runs at [`expected_device_rounds`], and so it doubles as the LOCKSTEP
-    /// alarm for the two crates' `blake3-6round` features: they are separate
-    /// features and nothing forces them equal, and a mismatch means a GPU tree
-    /// committing under a different hash than the CPU one. If this fails with
-    /// the round counts differing, set both features or neither — `make lint`
-    /// has a combined pass that compiles them together for the same reason.
     #[test]
     fn the_reference_parent_is_the_host_commitment_backend() {
-        use crypto::hash::blake3::BLAKE3_ROUNDS;
         use crypto::merkle_tree::backends::types::BatchBlake3Backend;
         use crypto::merkle_tree::traits::IsMerkleTreeBackend;
         use math::field::goldilocks::GoldilocksField;
-
-        assert_eq!(
-            BLAKE3_ROUNDS,
-            expected_device_rounds(),
-            "crypto's blake3-6round and math-cuda's are out of lockstep: the GPU \
-             kernels would commit under a different hash than the CPU backend"
-        );
 
         let left: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         let right: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(23));
@@ -148,41 +125,6 @@ mod tests {
             <BatchBlake3Backend<GoldilocksField> as IsMerkleTreeBackend>::hash_new_parent(
                 &left, &right
             ),
-        );
-    }
-
-    /// NEGATIVE CONTROL: at 6 rounds neither must match, or the two checks above
-    /// would pass with `rounds` ignored.
-    #[test]
-    fn six_rounds_is_not_the_blake3_crate() {
-        let msg: [u8; 36] = core::array::from_fn(|i| i as u8);
-        let mut block = [0u8; 64];
-        block[..36].copy_from_slice(&msg);
-        let words: [u32; 16] = core::array::from_fn(|i| {
-            u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
-        });
-        let out = blake3_compress_rounds(
-            &BLAKE3_IV,
-            &words,
-            0,
-            36,
-            FLAGS_ONE_BLOCK,
-            BLAKE3_SIX_ROUNDS,
-        );
-        let mut ours = [0u8; 32];
-        for i in 0..8 {
-            ours[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
-        }
-        assert_ne!(ours, *blake3::hash(&msg).as_bytes());
-
-        let left = [1u8; 32];
-        let right = [2u8; 32];
-        let mut pmsg = Vec::with_capacity(64);
-        pmsg.extend_from_slice(&left);
-        pmsg.extend_from_slice(&right);
-        assert_ne!(
-            merkle_parent(&left, &right, BLAKE3_SIX_ROUNDS),
-            *blake3::hash(&pmsg).as_bytes()
         );
     }
 }

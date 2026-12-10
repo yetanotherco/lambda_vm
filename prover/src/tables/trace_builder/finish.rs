@@ -534,6 +534,15 @@ fn count_bitwise(
             }
         }));
     }
+    // The byte swaps' lookups: four byte pairs a call.
+    starts.push((super::super::bswap64::NAME, collectors.len()));
+    for slice in arithmetic.bswap.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&super::super::bswap64::bitwise_ops(op));
+            }
+        }));
+    }
     // The field calls' tables' lookups (up to ~380 a call): a collector a
     // block of calls, kind by kind.
     starts.push(("FIELD_CALLS", collectors.len()));
@@ -1027,6 +1036,7 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
+        let rnd_len = keccak_ops.len();
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
             &mut ecdas_ops,
@@ -1187,12 +1197,7 @@ impl<'a> FinishPlan<'a> {
                 jumpdest: &word_rows.jumpdest,
                 max_rows,
                 num_padding_rows,
-                padding_byte_checks: padding_byte_checks(
-                    shift_ops.len(),
-                    keccak_ops.len(),
-                    max_rows,
-                    skip,
-                ),
+                padding_byte_checks: padding_byte_checks(shift_ops.len(), rnd_len, max_rows, skip),
                 mode: P4Mode::of(skip),
             };
             let page = page.as_deref().map(|p| p as _);
@@ -1262,7 +1267,7 @@ impl<'a> FinishPlan<'a> {
 
         // Every table the plan builds, counted without building one.
         let tails = skip.tails;
-        let keccak_rnd = match (keccak_ops.len(), skip.keccak_rnd_rows) {
+        let keccak_rnd = match (rnd_len, skip.keccak_rnd_rows) {
             (n, 0) => usize::from(n > 0),
             (0, _) => 0,
             (n, rows) => {
@@ -1362,6 +1367,10 @@ impl<'a> FinishPlan<'a> {
                 CallTable::Arith256Div,
                 rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
             ),
+            (
+                CallTable::Bswap64,
+                rows.bswap.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
         ]);
         // Then the field calls', each kind cut at its rows.
         tables.extend(Field::ALL.map(|field| {
@@ -1420,7 +1429,7 @@ impl<'a> FinishPlan<'a> {
             (
                 "KECCAK_RND",
                 skip.keccak_rnd_rows,
-                keccak_ops.len() * 24,
+                rnd_len * 24,
                 table_counts.keccak_rnd,
             ),
             (
@@ -2101,6 +2110,15 @@ impl<'a> FinishPlan<'a> {
                     arith256_div::try_generate_arith256_div_trace_as,
                 )?,
             ),
+            (
+                CallTable::Bswap64,
+                arithmetic_tables(
+                    &rows.bswap,
+                    pack,
+                    form,
+                    super::super::bswap64::try_generate_bswap64_trace_as,
+                )?,
+            ),
         ] {
             if !traces.is_empty() {
                 call_tables.push((kind, traces));
@@ -2387,7 +2405,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 39 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 40 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2445,6 +2463,10 @@ const FAMILIES: [(&str, usize); 39 + Field::ALL.len()] = [
     ),
     (jumpdest::NAME, jumpdest::cols::NUM_COLUMNS),
     (jumpdest_step::NAME, jumpdest_step::WIDTH),
+    (
+        super::super::bswap64::NAME,
+        super::super::bswap64::cols::NUM_COLUMNS,
+    ),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -2824,7 +2846,8 @@ impl<'a> FinishPlan<'a> {
         if keccak_w_split() {
             build_stamps::mark("p5 KECCAK_W split by rows");
         }
-        let byte_checks = padding_byte_checks(shift_ops.len(), keccak_ops.len(), max_rows, &skip);
+        let rnd_len = keccak_ops.len();
+        let byte_checks = padding_byte_checks(shift_ops.len(), rnd_len, max_rows, &skip);
         let p4_mode = P4Mode::of(&skip);
         // BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables as each
         // is built, the other sources counted beside the rest's builds.
@@ -2963,7 +2986,7 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
-        let num_keccak = shared.keccak_ops.len();
+        let num_keccak = rnd_len;
         units.push(Unit::Build {
             family: family("KECCAK_RC"),
             rows: keccak_rc::NUM_ROWS,
@@ -3508,6 +3531,15 @@ impl<'a> FinishPlan<'a> {
                 }),
             });
         }
+        // Then the byte swaps' (kind 20, after JUMPDEST_STEP: the units are in
+        // kind order, as the AIRs are).
+        units.extend(arithmetic_units(
+            CallTable::Bswap64,
+            &shared.arithmetic,
+            |rows| &rows.bswap,
+            (pack, form),
+            super::super::bswap64::try_generate_bswap64_trace_as,
+        )?);
 
         // The units are the tables the header counted, or the build is refused.
         check_units(

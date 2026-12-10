@@ -1,17 +1,11 @@
 // The WHIR base proof's BLAKE3 kernels: coset leaves over a base
 // or ext3 codeword, the base leaves in the coset leaf order, and the
-// proof-of-work nonce search — all at 7 ROUNDS, standard BLAKE3, whatever
-// round count `blake3.cu`'s own cubin is built at.
+// proof-of-work nonce search — all at 7 ROUNDS, standard BLAKE3.
 //
-// THE ROUND COUNT IS FIXED HERE, NOT BY A FEATURE. `blake3.cu` takes its round
-// count from math-cuda's `blake3-6round` feature (6 in a default build), because
-// its kernels commit the STARK pipeline's trees, whose host hash is the
-// build's `Blake3Chain`. The WHIR arm's host hash is `Blake3Std`, 7 rounds in
-// every build, so this file defines `BLAKE3_ROUNDS` before including
-// `blake3.cu` and build.rs passes it no define: the compression, the device
-// `Blake3Chain`, the felt serialization and the parent compressors
-// (`blake3_merkle_level` / `blake3_merkle_tail`) are `blake3.cu`'s own source,
-// instantiated a second time at 7. `b3w_rounds_probe` exports the count so the
+// This file instantiates `blake3.cu`'s own source a second time (the
+// compression, the device `Blake3Chain`, the felt serialization and the parent
+// compressors `blake3_merkle_level` / `blake3_merkle_tail`), so the WHIR arm
+// matches the host's `Blake3Std`. `b3w_rounds_probe` exports the count so the
 // host asserts it when the module loads (`crate::blake3_whir`).
 //
 // THE BYTES are the host's `FieldElementVectorBackend<_, Blake3Std, 32>`: a

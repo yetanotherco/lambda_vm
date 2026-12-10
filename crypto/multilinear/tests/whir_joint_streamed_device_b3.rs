@@ -131,7 +131,11 @@ fn configs() -> Vec<(String, ChainConfig)> {
         uniform.format.folds = WhirFolds::Uniform;
         out.push((format!("{round0:?}, uniform4, blowup 2^2"), uniform));
     }
-    out
+    // Each config's round form re-derived after its edit, so the count
+    // matches the rule at its own blowup and schedule.
+    out.into_iter()
+        .map(|(name, cfg)| (name, cfg.with_test_round_form(27)))
+        .collect()
 }
 
 /// Streamed into its leaves one codeword at a time, every tree shape — a run

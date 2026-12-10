@@ -1,8 +1,7 @@
 //! The WHIR base proof's BLAKE3 kernels: the
 //! [`crate::DeviceHash::Blake3`] arm of the WHIR leaf, tree and grind
 //! dispatches, at **7 rounds** — standard BLAKE3, the host's
-//! `crypto::hash::blake3::Blake3Std` — whatever round count the STARK
-//! pipeline's `blake3.cubin` is built at (math-cuda's `blake3-6round`).
+//! `crypto::hash::blake3::Blake3Std`.
 //!
 //! The kernels are `kernels/blake3_whir.cu`, which instantiates `blake3.cu` a
 //! second time at 7 rounds, loaded on first use from that cubin, never by
@@ -11,7 +10,7 @@
 //!
 //! Only the WHIR paths reach here (`crate::whir`, `crate::whir_coset`,
 //! `crate::grinding`): the STARK pipeline's `DeviceHash::Blake3` dispatches
-//! keep `crate::blake3`'s handles at the build's round count.
+//! keep `crate::blake3`'s handles.
 
 use std::sync::Arc;
 

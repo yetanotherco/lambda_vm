@@ -12,10 +12,11 @@
 //!
 //! Four arms: the path before the kernels (lean rounds 0, folds level by
 //! level), six lean rounds with the fused fold (`LAMBDA_VM_WHIR_LEAN_ROUNDS=6`,
-//! the way back), three lean rounds and the fused fold with every successor
-//! folded (`gpu::encode_successor_in_effect` off, the way back), and the
-//! defaults (auto lean rounds, the fused fold, the first successor encoded
-//! from the bound message instead of folded). Needs a GPU. Each new path is
+//! the way back), three lean rounds and the fused fold with the successor's
+//! knob off (`gpu::encode_successor_in_effect`), and the defaults (auto lean
+//! rounds, the fused fold). In every arm each successor is encoded from the
+//! bound message: the WHIR round form never folds one, whatever the knob
+//! says. Needs a GPU. Each new path is
 //! asserted TAKEN in its arms and NOT in the others (the call counters), so a
 //! card that declined could not turn this into a comparison of today's path
 //! with itself. One `#[test]`: the arms switch process-wide overrides, and
@@ -66,6 +67,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// First6 then uniform4, caps on every tree, no grind: a ground proof's nonce
 /// is not reproducible across two searches, and the grind is not what moved.
 fn config() -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -77,6 +80,7 @@ fn config() -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 /// Columns of mixed heights in a `2^16` stack — above the device commit and
@@ -139,11 +143,12 @@ enum Arm {
     Materialised,
     /// Six lean rounds and the fused fold (`LAMBDA_VM_WHIR_LEAN_ROUNDS=6`).
     Six,
-    /// Three lean rounds and the fused fold, every successor folded
-    /// (`gpu::encode_successor_in_effect` off).
+    /// Three lean rounds and the fused fold, the successor's knob off
+    /// (`gpu::encode_successor_in_effect`), which the round form's encode
+    /// does not read.
     Folded,
     /// Nothing forced: auto lean rounds, the fused fold, and each chain's
-    /// first successor encoded from its bound message.
+    /// successors encoded from its bound message.
     Defaults,
     /// Three lean rounds with their form forced
     /// (`LAMBDA_VM_WHIR_LEAN_TILES`): tile form a thread or a block a tile, or
@@ -254,17 +259,15 @@ fn prove_arm(
         "{}: no fold ran on the device",
         multilinear::whir_hash::WHIR_HASH_NAME
     );
-    // Each chain's first successor, and only in its arm: one a chain, and the
-    // chain's later folds still fold.
+    // Under the round form every round that commits a successor encodes it
+    // from the bound message in every arm, whatever the knob says: one a
+    // round but the last, three a chain at this stack, whose schedule is
+    // [6, 4, 4, 2] (First(6), then folds of 4). The last round still folds.
+    assert_eq!(config().schedule(16), [6, 4, 4, 2]);
+    let successors = config().rounds(16) as u64 - 1;
     assert_eq!(
         gpu::encoded_successors() - encoded_before,
-        if matches!(arm, Arm::Defaults | Arm::Tiles(_) | Arm::Auto)
-            && gpu::encode_successor_in_effect()
-        {
-            opens
-        } else {
-            0
-        },
+        opens * successors,
         "{} {arm:?}: successors encoded",
         multilinear::whir_hash::WHIR_HASH_NAME
     );

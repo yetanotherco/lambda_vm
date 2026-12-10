@@ -105,6 +105,8 @@ pub enum CallTable {
     Jumpdest = 18,
     /// What each code byte does to the JUMPDEST walk, a constant table.
     JumpdestStep = 19,
+    /// `x10`'s bytes reversed: one row a call (ECALL -24).
+    Bswap64 = 20,
 }
 
 /// What a landed kind's tables may be, as the verifier holds it: at most
@@ -126,7 +128,7 @@ const ARITHMETIC_CAPS: CallCaps = CallCaps {
 
 impl CallTable {
     /// Every kind, in increasing order of id.
-    pub const ALL: [CallTable; 19] = [
+    pub const ALL: [CallTable; 20] = [
         CallTable::Sha256,
         CallTable::Sha256Round,
         CallTable::Sha256Schedule,
@@ -146,6 +148,7 @@ impl CallTable {
         CallTable::Fp2Bn254,
         CallTable::Jumpdest,
         CallTable::JumpdestStep,
+        CallTable::Bswap64,
     ];
 
     /// The id a statement names this kind with.
@@ -180,6 +183,7 @@ impl CallTable {
             CallTable::Fp2Bn254 => crate::tables::fp381::name(executor::fp381::Field::Fp2Bn254),
             CallTable::Jumpdest => crate::tables::jumpdest::NAME,
             CallTable::JumpdestStep => crate::tables::jumpdest_step::NAME,
+            CallTable::Bswap64 => crate::tables::bswap64::NAME,
         }
     }
 
@@ -210,9 +214,11 @@ impl CallTable {
                 max_tables: 1,
                 max_vars: crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
             }),
-            CallTable::Arith256 | CallTable::Arith256Wide | CallTable::Arith256Div => {
-                Some(ARITHMETIC_CAPS)
-            }
+            // BSWAP64 too: one row a call, at most one call a CPU row.
+            CallTable::Arith256
+            | CallTable::Arith256Wide
+            | CallTable::Arith256Div
+            | CallTable::Bswap64 => Some(ARITHMETIC_CAPS),
             // bn254 G1 multiplication: a block of 200 M gas makes at most
             // 33,334 calls (6,000 gas each) and 505 steps a call, 16.8 M
             // steps; the producer cuts the steps at 2^17 rows
@@ -442,6 +448,7 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         }
         CallTable::Jumpdest => crate::tables::jumpdest::NUM_INTERACTIONS,
         CallTable::JumpdestStep => crate::tables::jumpdest_step::bus_interactions().len(),
+        CallTable::Bswap64 => crate::tables::bswap64::NUM_INTERACTIONS,
     }
 }
 
@@ -698,6 +705,11 @@ pub(crate) fn call_table_air(
         CallTable::JumpdestStep => {
             return Ok(Box::new(
                 crate::tables::jumpdest_step::air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Bswap64 => {
+            return Ok(Box::new(
+                crate::table_airs::create_bswap64_air(opts).with_name(&indexed),
             ));
         }
         _ => {}

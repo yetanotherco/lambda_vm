@@ -114,6 +114,9 @@ pub mod ood_window_ir_tests;
 pub mod bn254_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+pub mod bswap64_block_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
 pub mod jumpdest_block_tests;
 #[cfg(test)]
 pub mod page_layout_tests;

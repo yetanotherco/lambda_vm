@@ -1272,77 +1272,91 @@ fn generate_halves_rows_of<R: EcdasRow + Sync>(
     let (_, hi_zero) = split_carry(0);
     // The fill can run twice (a packed write that misses its widths is
     // written again); the first problem is kept.
-    let problem = std::cell::RefCell::new(None::<String>);
+    let problem = std::sync::Mutex::new(None::<String>);
     let note = |row_idx: usize, timestamp: u64, what: String| {
-        let mut p = problem.borrow_mut();
+        let mut p = problem.lock().unwrap_or_else(|e| e.into_inner());
         if p.is_none() {
             *p = Some(format!(
                 "ECDAS step {row_idx} (timestamp {timestamp}) {what}"
             ));
         }
     };
-    let table = generate_main!(form, &WIDTHS_HALVES, num_rows, h::NUM_COLUMNS, |table| {
-        let table = &mut OutOfLineCells(table);
-        for (row_idx, row) in rows.iter().enumerate() {
-            let s = row.step_bytes();
-            if check && s.op == DEFERRED_ECREC_OP {
-                note(
-                    row_idx,
-                    s.timestamp,
-                    "is a deferred ECREC call's row, which reached the ECDAS table".into(),
-                );
-            }
-            debug_assert!(
-                check || s.op != DEFERRED_ECREC_OP,
-                "a deferred ECREC call's row reached the ECDAS table"
-            );
-            table.set_dword_wl(row_idx, h::TIMESTAMP_0, s.timestamp);
-            table.set_bytes(row_idx, h::XG, s.x_g);
-            table.set_bytes(row_idx, h::YG, s.y_g);
-            table.set_bytes(row_idx, h::XA, s.x_a);
-            table.set_bytes(row_idx, h::YA, s.y_a);
-            table.set_byte(row_idx, h::ROUND, s.round);
-            table.set_byte(row_idx, h::OP, s.op);
-            table.set_bytes(row_idx, h::XR, s.x_r);
-            table.set_bytes(row_idx, h::YR, s.y_r);
-            table.set_bytes(row_idx, h::LAMBDA, s.lambda);
-            table.set_bytes(row_idx, h::Q0, s.q[0]);
-            table.set_bytes(row_idx, h::Q1, s.q[1]);
-            table.set_bytes(row_idx, h::Q2, s.q[2]);
-            let carries = if check {
-                let (carries, broken) = s.halves_carries_checked();
-                if let Some(what) = broken {
-                    note(row_idx, s.timestamp, format!("under the limb form: {what}"));
-                }
-                carries
-            } else {
-                s.halves_carries()
-            };
-            for (carries, &(lo, hi, _)) in carries.iter().zip(&h::RELATIONS) {
-                for (k, &c) in carries.iter().enumerate() {
-                    let (l, high) = split_carry(c);
-                    debug_assert!(
-                        check || (0..1 << 8).contains(&high),
-                        "carry {c} out of range"
+    // The rows filled in parts at once: a row reads its own step alone.
+    let bounds = super::gpack::row_bounds_at(num_rows, 1 << 14, super::gpack::SPLIT_MAX_PARTS);
+    let table = super::gpack::generate_main_rows!(
+        form,
+        &WIDTHS_HALVES,
+        num_rows,
+        h::NUM_COLUMNS,
+        &bounds,
+        |table, range| {
+            let table = &mut OutOfLineCells(table);
+            let start = range.start.min(n);
+            for (offset, row) in rows[start..range.end.min(n)].iter().enumerate() {
+                let row_idx = start + offset;
+                let s = row.step_bytes();
+                if check && s.op == DEFERRED_ECREC_OP {
+                    note(
+                        row_idx,
+                        s.timestamp,
+                        "is a deferred ECREC call's row, which reached the ECDAS table".into(),
                     );
-                    table.set_u64(row_idx, lo + k, l);
-                    table.set_fe(row_idx, hi + k, fe_from_i64(high));
+                }
+                debug_assert!(
+                    check || s.op != DEFERRED_ECREC_OP,
+                    "a deferred ECREC call's row reached the ECDAS table"
+                );
+                table.set_dword_wl(row_idx, h::TIMESTAMP_0, s.timestamp);
+                table.set_bytes(row_idx, h::XG, s.x_g);
+                table.set_bytes(row_idx, h::YG, s.y_g);
+                table.set_bytes(row_idx, h::XA, s.x_a);
+                table.set_bytes(row_idx, h::YA, s.y_a);
+                table.set_byte(row_idx, h::ROUND, s.round);
+                table.set_byte(row_idx, h::OP, s.op);
+                table.set_bytes(row_idx, h::XR, s.x_r);
+                table.set_bytes(row_idx, h::YR, s.y_r);
+                table.set_bytes(row_idx, h::LAMBDA, s.lambda);
+                table.set_bytes(row_idx, h::Q0, s.q[0]);
+                table.set_bytes(row_idx, h::Q1, s.q[1]);
+                table.set_bytes(row_idx, h::Q2, s.q[2]);
+                let carries = if check {
+                    let (carries, broken) = s.halves_carries_checked();
+                    if let Some(what) = broken {
+                        note(row_idx, s.timestamp, format!("under the limb form: {what}"));
+                    }
+                    carries
+                } else {
+                    s.halves_carries()
+                };
+                for (carries, &(lo, hi, _)) in carries.iter().zip(&h::RELATIONS) {
+                    for (k, &c) in carries.iter().enumerate() {
+                        let (l, high) = split_carry(c);
+                        debug_assert!(
+                            check || (0..1 << 8).contains(&high),
+                            "carry {c} out of range"
+                        );
+                        table.set_u64(row_idx, lo + k, l);
+                        table.set_fe(row_idx, hi + k, fe_from_i64(high));
+                    }
+                }
+                table.set_byte(row_idx, h::NEXT_OP, s.next_op);
+                table.set_fe(row_idx, h::MU, FE::one());
+            }
+            // Padding rows: q = 0, op = 1, μ = 0, every carry zero.
+            for row_idx in range.start.max(n)..range.end {
+                table.set_byte(row_idx, h::OP, 1);
+                for &(_, hi, _) in &h::RELATIONS {
+                    for k in 0..HALVES_CARRIES {
+                        table.set_fe(row_idx, hi + k, fe_from_i64(hi_zero));
+                    }
                 }
             }
-            table.set_byte(row_idx, h::NEXT_OP, s.next_op);
-            table.set_fe(row_idx, h::MU, FE::one());
         }
-        // Padding rows: q = 0, op = 1, μ = 0, every carry zero.
-        for row_idx in n..num_rows {
-            table.set_byte(row_idx, h::OP, 1);
-            for &(_, hi, _) in &h::RELATIONS {
-                for k in 0..HALVES_CARRIES {
-                    table.set_fe(row_idx, hi + k, fe_from_i64(hi_zero));
-                }
-            }
-        }
-    });
-    (table, problem.into_inner())
+    );
+    (
+        table,
+        problem.into_inner().unwrap_or_else(|e| e.into_inner()),
+    )
 }
 
 /// The bytes the limb form checks, in the order they are paired: `ROUND`, λ,

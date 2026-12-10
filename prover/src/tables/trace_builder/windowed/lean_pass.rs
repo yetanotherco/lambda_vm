@@ -446,6 +446,10 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         }
         regs.write(13, operation, ts + 1);
     }
+    if op.ecall_bswap64() {
+        // A byte swap (`collect_bswap64`): x10 updated in place at T.
+        regs.write(10, regs.value(10).swap_bytes(), ts);
+    }
     if op.ecall_jumpdest() {
         // A JUMPDEST analysis (`word_walk::jumpdest_call`): x10..x12 read back
         // at T, the code's whole words read at T, the bitmap's written at

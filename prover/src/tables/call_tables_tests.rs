@@ -88,13 +88,13 @@ const SHA256_KINDS: [CallTable; 4] = [
     CallTable::Sha256K,
 ];
 
-/// ★ The kinds are the format's constants: ids 1 to 19 in `ALL`'s order (no
+/// ★ The kinds are the format's constants: ids 1 to 20 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
 /// other id is a kind and the list's word reads as its name. Only the
-/// SHA-256, arithmetic, bn254, field and JUMPDEST kinds have caps, AIRs and
+/// SHA-256, arithmetic, bn254, field, JUMPDEST and BSWAP64 kinds have caps, AIRs and
 /// interactions; each field kind at most 128 tables of `2^18` rows, the bn254
 /// steps 256 of `2^18` and its calls 64 of `2^16`, JUMPDEST 128 of `2^17` and
-/// its step table 128 of `2^14`.
+/// its step table 128 of `2^14`, BSWAP64 the arithmetic kinds' caps.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -117,6 +117,7 @@ fn the_kinds_are_the_formats_constants() {
         "FP2_254",
         "JUMPDEST",
         "JUMPDEST_STEP",
+        "BSWAP64",
     ];
     assert_eq!(CallTable::ALL.len(), names.len());
     for (k, (kind, name)) in CallTable::ALL.into_iter().zip(names).enumerate() {
@@ -139,6 +140,7 @@ fn the_kinds_are_the_formats_constants() {
             CallTable::Fp2Bn254 => 284,
             CallTable::Jumpdest => 84,
             CallTable::JumpdestStep => 1,
+            CallTable::Bswap64 => 6,
             _ => 0,
         };
         assert_eq!(kind.landed(), interactions > 0, "{name}");
@@ -199,7 +201,8 @@ fn the_kinds_are_the_formats_constants() {
             })
         ]
     );
-    for id in [0u64, 20, 255, u64::MAX] {
+    assert_eq!(CallTable::Bswap64.caps(), CallTable::Arith256.caps());
+    for id in [0u64, 21, 255, u64::MAX] {
         assert_eq!(CallTable::from_id(id), None, "{id}");
     }
     assert_eq!(CALL_TABLES_WORD.to_le_bytes(), *b"CALLTABS");
@@ -262,7 +265,7 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
 /// ★ An id no kind has is refused by name (with the landed rule taken out
 /// too, so no other rule is what refuses it).
 fn an_unknown_kind_is_refused_by_name() {
-    for id in [0u64, 20, 21, u64::MAX] {
+    for id in [0u64, 21, 22, u64::MAX] {
         for result in [
             call_tables_of(&[[id, 1]]),
             unchecked(|| call_tables_of(&[[id, 1]])),
@@ -582,8 +585,8 @@ fn every_string_the_reader_takes_re_encodes_to_itself() {
             "the call-table list opens with 0x5344524f574d454d, not CALLTABS",
         ),
         (
-            vec![CALL_TABLES_WORD, 20],
-            "the statement states 20 call-table kinds, this build knows 19",
+            vec![CALL_TABLES_WORD, 21],
+            "the statement states 21 call-table kinds, this build knows 20",
         ),
     ] {
         assert_eq!(refusal(parse_statement_words(&words)), why, "{words:?}");
@@ -644,16 +647,16 @@ fn the_frame_refuses_a_bad_list_by_name() {
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     let one = with_kinds(&chip_free, &[CallTable::Arith256]);
     let mut unknown = one.clone();
-    unknown.call_tables = vec![[20, 1]];
+    unknown.call_tables = vec![[21, 1]];
     assert_eq!(
         refusal(unchecked(|| frame_of(&unknown, &format))),
-        "call table kind 20 is none this build knows"
+        "call table kind 21 is none this build knows"
     );
     let mut many = one.clone();
-    many.call_tables = (1..=20).map(|id| [id, 1]).collect();
+    many.call_tables = (1..=21).map(|id| [id, 1]).collect();
     assert_eq!(
         refusal(frame_of(&many, &format)),
-        "the statement states 20 call-table kinds, this build knows 19"
+        "the statement states 21 call-table kinds, this build knows 20"
     );
     let mut over = one.clone();
     let caps = CallTable::Arith256.caps().expect("ARITH256 caps");
