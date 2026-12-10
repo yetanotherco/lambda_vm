@@ -8,7 +8,7 @@ export PATH=/root/.cargo/bin:/usr/local/cuda/bin:$PATH CUDA_HOME=/usr/local/cuda
 say() { echo "PTX $(date -u +%H:%M:%S) $*" | tee -a $LOG; }
 idle() { local u a; u=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1 | tr -d ' '); a=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | grep -c . || true); [ "$u" -lt 500 ] && [ "$a" -eq 0 ]; }
 idle || { echo "VERDICT: REFUSED card busy"; exit 9; }
-SRC=/root/zf/ptx/src
+SRC=${SRC:-/root/zf/ptx/src}
 [ "$(cat $SRC/HEAD_SHA)" = "$EXPECT_HEAD" ] || { echo "VERDICT: REFUSED head"; exit 4; }
 cd $SRC
 # 1. registers/spills of the production kernels, both arms
