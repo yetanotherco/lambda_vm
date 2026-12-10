@@ -3719,16 +3719,20 @@ pub(crate) fn level1_shape_of_rows(
 
 /// Route-2 pricing: the parent of `child` (level `index`'s build) as the
 /// chain derives it: the levels' leg program over the child's shape, its
-/// rows and its shape-only build.
+/// rows and its shape-only build, its LFM chips cut per `cuts` (`None`: the
+/// format's cut).
 #[cfg(test)]
 pub(crate) fn parent_of_shape(
     plan: &WhirBlockPlan,
     child: &WlfmBuild,
     index: usize,
+    cuts: [Option<u32>; super::compiler::NUM_CHIPS],
 ) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
     let child = child_of_build(plan, child, index);
     let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
     let rows = super::wlfm::ProgramRows::of(&program);
+    // The parent's own keyed cuts lay out its tables only, after its program is compiled.
+    let _cuts = super::wlfm::test_format::set_chip_cuts(cuts);
     let build = build_level_shape(
         &rows,
         child.artifacts.rounds,

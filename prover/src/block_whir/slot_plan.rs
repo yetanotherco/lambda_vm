@@ -2889,11 +2889,12 @@ mod tests {
             };
             let s2 = l2_s / l2_meas;
             let mb = |x: usize| x as f64 / 1e6;
-            let parent = |b1: &crate::lfm::wlfm::WlfmBuild| {
+            let parent_cut = |b1: &crate::lfm::wlfm::WlfmBuild, cuts: [Option<u32>; NUM_CHIPS]| {
                 let (r2, b2) =
-                    crate::lfm::levels::parent_of_shape(&b.plan, b1, 1).expect("level 2");
+                    crate::lfm::levels::parent_of_shape(&b.plan, b1, 1, cuts).expect("level 2");
                 (r2, layout_of(&b2))
             };
+            let parent = |b1: &crate::lfm::wlfm::WlfmBuild| parent_cut(b1, [None; NUM_CHIPS]);
             let (r2b, l2b) = parent(&l1_build(&b.plan, &base, [None; NUM_CHIPS]));
             println!(
                 "R2P8B1 {} base L2: real {:?} | tables {} padded {:.3} M (Run C {l2_meas:.3} M, {:+.2} %) groups {} widest {:?}",
@@ -2927,6 +2928,71 @@ mod tests {
                     l2.tables as i64 - l2b.tables as i64,
                     l2.groups as i64 - l2b.groups as i64,
                     l2.widest,
+                    if total <= gate { "PASS" } else { "FAIL" }
+                );
+            }
+            // P1: SELECT keyed at level 1 (cut 18) and keyed cuts at level 2: each level-2 LFM family
+            // independently at the cut in 16..=22 that minimises its padded rows · s₂ + 6 ms an added
+            // table (level 2's own parent is not priced here), against the format's cut.
+            let base_b1 = l1_build(&b.plan, &base, [None; NUM_CHIPS]);
+            for (who, b1) in [("cand", l1_build(&b.plan, &cand, ks)), ("O3", base_b1)] {
+                let l1 = layout_of(&b1);
+                let (r2, _) = parent(&b1);
+                let fam = |real: usize, cut: u32| {
+                    let ch = crate::lfm::wlfm::chip_chunk_rows(
+                        real,
+                        crate::lfm::layout::padded_rows(real),
+                        cut,
+                    );
+                    (ch.iter().sum::<usize>(), ch.len())
+                };
+                let mut l2cuts = [None; NUM_CHIPS];
+                for c in [
+                    chip::BALU,
+                    chip::XALU,
+                    chip::SELECT,
+                    chip::BITDEC,
+                    chip::LANES,
+                    chip::HINT,
+                ] {
+                    let real = r2.real[c];
+                    if real == 0 {
+                        continue;
+                    }
+                    let (p0, t0) = fam(real, crate::lfm::wlfm::WLFM_CHUNK_LOG);
+                    let mut best = (0.0f64, None);
+                    for cut in 16..crate::lfm::wlfm::WLFM_CHUNK_LOG {
+                        let (p, t) = fam(real, cut);
+                        let cost =
+                            (p as f64 - p0 as f64) / 1e6 * s2 + 0.006 * (t as f64 - t0 as f64);
+                        if cost < best.0 - 1e-9 {
+                            best = (cost, Some(cut));
+                        }
+                    }
+                    l2cuts[c] = best.1;
+                }
+                let (r2k, l2) = parent_cut(&b1, l2cuts);
+                assert_eq!(r2k.real, r2.real, "a parent cut moves only the layout");
+                let d1 = (l1.padded as f64 - lb.padded as f64) / 1e6 * spm;
+                let d2 = (l2.padded as f64 - l2b.padded as f64) / 1e6 * s2;
+                let dt2 = 0.006 * (l2.tables as f64 - l2b.tables as f64).max(0.0);
+                let total = o3 + d1 + d2 + dt2;
+                println!(
+                    "R2P8P1 GATE {} {who} keyed+SELECT18+L2keyed: L2 cuts {:?} | L1 Δ{:+.3} M {d1:+.3} s | L2 padded Δ{:+.3} M tables {:+} groups {:+} {d2:+.3} s + {dt2:.3} s (6 ms a table) | chips {:?} | total {total:+.3} s vs gate {gate:+.2} -> {}",
+                    b.name,
+                    l2cuts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(c, k)| k.map(|k| (names[c], k)))
+                        .collect::<Vec<_>>(),
+                    mb(l1.padded) - mb(lb.padded),
+                    mb(l2.padded) - mb(l2b.padded),
+                    l2.tables as i64 - l2b.tables as i64,
+                    l2.groups as i64 - l2b.groups as i64,
+                    l2.by_chip
+                        .iter()
+                        .map(|(c, ch)| format!("{}:{ch:?}", names.get(*c).unwrap_or(&"RANGE")))
+                        .collect::<Vec<_>>(),
                     if total <= gate { "PASS" } else { "FAIL" }
                 );
             }
