@@ -1110,18 +1110,39 @@ fn prove_block_to(
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
-    if prover::lfm::levels::pinned_poc() {
-        // G0 PoC (measure only): the pinned chain's file and verifier.
-        let bytes = prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?;
-        let output = match output {
-            ProofOutput::Replace(output) | ProofOutput::New(output) => output,
-        };
-        std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
-        eprintln!("POC PINNED proof written to {output:?} ({} bytes)", bytes.len());
-        return Ok((end, run.base_stamps.executor.cycles));
+    // G0 (measure only): per level its prove, its build (prepare, commit of
+    // the prepared stacks, cells, place), its rows and binding, both modes.
+    for (k, level) in run.levels.iter().enumerate() {
+        let a = &level.build.artifacts;
+        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
+        let clock = run.times.levels.get(k);
+        let build = run.times.builds.get(k);
+        println!(
+            "G0 LEVEL {}: prep {:?} rows {rows} tables {} prove {:.3} end {:.3} | build prepare {:.3} commit {:.3} cells {} place {:?}",
+            k + 1,
+            a.prep,
+            a.table_num_vars.len(),
+            clock.map_or(0.0, |c| c.prove),
+            clock.map_or(0.0, |c| c.end),
+            build.map_or(0.0, |b| b.prepare),
+            build.map_or(0.0, |b| b.commit),
+            build.map_or(0, |b| b.cells),
+            build.map(|b| b.place),
+        );
     }
-    let file = BlockLevelsFile::of_compression(&run, level)?;
-    let bytes = file.to_published_bytes(level)?;
+    let pinned = prover::lfm::levels::pinned_poc();
+    let (bytes, file) = if pinned {
+        // G0 PoC (measure only): the pinned chain's file and verifier.
+        (prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?, None)
+    } else {
+        let file = BlockLevelsFile::of_compression(&run, level)?;
+        (file.to_published_bytes(level)?, Some(file))
+    };
+    println!(
+        "G0 RESULT: mode {} proving {end:.3} file_bytes {}",
+        if pinned { "pinned" } else { "control" },
+        bytes.len()
+    );
     let output = match output {
         ProofOutput::Replace(output) => {
             std::fs::write(output, &bytes)
@@ -1135,13 +1156,15 @@ fn prove_block_to(
         }
     };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
-    println!("Output: {}", hex(&file.statement.public_output));
-    if digest {
-        println!(
-            "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
-            &blake3::hash(&file.last_level).to_hex()[..32],
-            file.last_level.len()
-        );
+    if let Some(file) = &file {
+        println!("Output: {}", hex(&file.statement.public_output));
+        if digest {
+            println!(
+                "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
+                &blake3::hash(&file.last_level).to_hex()[..32],
+                file.last_level.len()
+            );
+        }
     }
     let (time, series_timing) = timing;
     if time {
