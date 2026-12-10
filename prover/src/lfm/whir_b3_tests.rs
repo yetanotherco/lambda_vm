@@ -2090,3 +2090,186 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
 // ---------------------------------------------------------------------------
 
 mod round_form;
+
+// ---------------------------------------------------------------------------
+// Route-2 piece 8c′: one routed word (D-ROUTE2-PIECE8-astra, "Repricing after 8b").
+// ---------------------------------------------------------------------------
+
+/// The routed payloads: eight extension values, installed once (hinted words, the nodes of one cap
+/// table), each read back through one `CAP_READ` at its index and consumed twice from that one read:
+/// absorbed at the hash site (`absorb_ext`) and folded into a Horner accumulator under a challenge.
+const ROUTED: usize = 8;
+
+fn routed_values() -> Vec<FEE> {
+    (0..ROUTED as u64)
+        .map(|i| ext_from(0x8C00 + 17 * i))
+        .collect()
+}
+
+/// The host: `lead`, r0, the eight values in `order`, the accumulator Σ under r0 (Horner), r1, state.
+fn routed_host(values: &[FEE]) -> (FEE, FEE, [u8; 32]) {
+    let mut host = HostTranscript::new(&[]);
+    host.append_bytes(b"route");
+    let r0 = host.sample_field_element();
+    let mut acc = FEE::zero();
+    for v in values {
+        host.append_field_element(v);
+        acc = &acc * &r0 + v;
+    }
+    host.append_field_element(&acc);
+    let r1 = host.sample_field_element();
+    (r0, r1, host.state())
+}
+
+/// The program: `order[k]` is the index the k-th read takes; a constant index (`cap_read_at`) or one
+/// from its bits (`cap_read`). With `routed = false`, the same transcript and arithmetic straight from
+/// the hinted words (today's path), for the row count.
+fn routed_program(order: &[usize], routed: bool, from_bits: bool) -> LfmProgram {
+    let mut b = builder();
+    let arena = b.declare_arena(ROUTED as u32);
+    let words: Vec<_> = (0..ROUTED as u32).map(|i| b.hint_word(arena, i)).collect();
+    // The transcript's compressions are lean rows, so the cap tables have their lean tables.
+    let handle = routed.then(|| b.cap_table(&words));
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(b"route");
+    let r0 = t.sample_ext(&mut b);
+    let mut acc = b.ext_const(&FEE::zero());
+    for &k in order {
+        let x = match handle {
+            Some(h) if from_bits => {
+                let i = b.felt_const(FE::from(k as u64));
+                let bits = b.bit_dec(i, ROUTED.trailing_zeros() as usize);
+                b.cap_read(h, &bits).as_ext()
+            }
+            Some(h) => {
+                let i = b.felt_const(FE::from(k as u64));
+                b.cap_read_at(h, i).as_ext()
+            }
+            None => words[k].as_ext(),
+        };
+        t.absorb_ext(&mut b, x);
+        acc = b.emul_add(acc, r0, x);
+    }
+    t.absorb_ext(&mut b, acc);
+    let r1 = t.sample_ext(&mut b);
+    let state = t.state_digest(&mut b);
+    b.public(r0.as_cell());
+    b.public(r1.as_cell());
+    publish_digest(&mut b, state);
+    compile(b.finish())
+}
+
+fn routed_rows(program: &LfmProgram) -> [usize; super::compiler::NUM_CHIPS] {
+    let mut rows = [0usize; super::compiler::NUM_CHIPS];
+    for instr in &program.instrs {
+        let (c, n) = super::compiler::chip_rows_of(instr);
+        rows[c] += n;
+    }
+    rows
+}
+
+/// ★ 8c′: a routed word read once through `CAP_READ` feeds both the hash and the arithmetic, and the
+/// machine's challenges and outgoing state are the host's. Refused: a nonzero fourth lane (the ext
+/// receive), a changed lane value (moves the challenge), a changed index (moves the challenge; past the
+/// table, no execution), and a changed multiplicity (the admission validator). Prints the rows the
+/// routing adds by chip, against the same transcript read straight from the hinted words.
+#[test]
+fn route2_piece8c_one_routed_word() {
+    under_lean(|_| {
+        let values = routed_values();
+        let arena: Vec<LfmWord> = values.iter().map(ext_word).collect();
+        let order: Vec<usize> = (0..ROUTED).collect();
+        let (h0, h1, hstate) = routed_host(&values);
+        for from_bits in [false, true] {
+            let program = routed_program(&order, true, from_bits);
+            validate(&program).expect("admissible");
+            let words = run_program(&program, std::slice::from_ref(&arena));
+            assert_eq!(word_as_ext(&words[0]), Some(h0), "r0");
+            assert_eq!(
+                word_as_ext(&words[1]),
+                Some(h1),
+                "r1 after the routed absorbs"
+            );
+            assert_eq!(digest_bytes(&words[2..4]), hstate, "the outgoing state");
+
+            // A nonzero fourth lane on one routed word: the ext receive refuses it.
+            let mut lane3 = arena.clone();
+            lane3[3][3] = FE::one();
+            let refusal = execute(&program, &[lane3]).expect_err("a fourth lane must not execute");
+            println!("R2P8C lane 3 refused: {refusal:?}");
+            // A changed coordinate: executes, and the challenge is no longer the host's.
+            let mut lane0 = arena.clone();
+            lane0[3][1] += FE::one();
+            let moved = run_program(&program, &[lane0]);
+            assert_ne!(word_as_ext(&moved[1]), Some(h1), "a changed lane moves r1");
+
+            // A changed index (slot 3 reads node 5): the challenge moves.
+            let mut swapped = order.clone();
+            swapped[3] = 5;
+            let p = routed_program(&swapped, true, from_bits);
+            let w = run_program(&p, std::slice::from_ref(&arena));
+            assert_ne!(word_as_ext(&w[1]), Some(h1), "a changed index moves r1");
+
+            // A changed multiplicity on the read: the validator refuses it.
+            let mut forged = routed_program(&order, true, from_bits);
+            let read = forged
+                .instrs
+                .iter_mut()
+                .find_map(|i| match i {
+                    Instr::CapRead { mult, .. } => Some(mult),
+                    _ => None,
+                })
+                .expect("a cap read");
+            *read += 1;
+            assert!(validate(&forged).is_err(), "a changed read multiplicity");
+            let mut forged = routed_program(&order, true, from_bits);
+            let node = forged
+                .instrs
+                .iter_mut()
+                .find_map(|i| match i {
+                    Instr::CapTable(t) => Some(&mut t.handle_mult),
+                    _ => None,
+                })
+                .expect("a cap table");
+            *node += 1;
+            assert!(validate(&forged).is_err(), "a changed handle multiplicity");
+        }
+        // An index past the table has no execution.
+        let mut past = super::builder::LfmBuilder::new()
+            .with_wrap_hash(WrapHash::Blake3)
+            .with_b3_lean(true);
+        let a = past.declare_arena(2);
+        let nodes = [past.hint_word(a, 0), past.hint_word(a, 1)];
+        let h = past.cap_table(&nodes);
+        let i = past.felt_const(FE::from(2u64));
+        let out = past.cap_read_at(h, i);
+        let mut t = WhirTranscript::for_builder(&mut past);
+        t.absorb_ext(&mut past, out.as_ext());
+        let r = t.sample_ext(&mut past);
+        past.public(r.as_cell());
+        let past = compile(past.finish());
+        assert!(
+            execute(&past, &[arena[..2].to_vec()]).is_err(),
+            "a read past the table"
+        );
+
+        // Rows: routed (constant index, index from bits) vs the hinted words read directly.
+        let names = [
+            "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+            "CAP", "CAP_READ",
+        ];
+        let direct = routed_rows(&routed_program(&order, false, false));
+        for (tag, from_bits) in [("const index", false), ("index from bits", true)] {
+            let routed = routed_rows(&routed_program(&order, true, from_bits));
+            let delta: Vec<(&str, i64)> = names
+                .iter()
+                .zip(routed.iter().zip(&direct))
+                .map(|(n, (r, d))| (*n, *r as i64 - *d as i64))
+                .filter(|(_, d)| *d != 0)
+                .collect();
+            println!(
+                "R2P8C rows {tag}: routed {routed:?} direct {direct:?} | added for {ROUTED} payloads {delta:?}"
+            );
+        }
+    });
+}

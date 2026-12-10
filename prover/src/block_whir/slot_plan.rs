@@ -2807,6 +2807,7 @@ mod tests {
             };
             let mut cand = b.totals;
             let mut routed = 0usize;
+            let (mut routed_p, mut routed_d) = (0usize, 0usize);
             let mut nvar = 0usize;
             for (g, &c) in b.classes.iter().enumerate() {
                 if !variable(c) {
@@ -2819,10 +2820,26 @@ mod tests {
                 }
                 let (p, d) = cap_counts[&c];
                 routed += p + 5 * d;
+                routed_p += p;
+                routed_d += d;
             }
+            // 8c′'s measured routing (`route2_piece8c_one_routed_word`): a payload adds one CAP node and
+            // one CAP_READ, no HINT (the proof's arena word is the install) and no unpack; its index is a
+            // counter, one BALU a read (MODEL: the fixture's index was a constant or bits). A draw keeps
+            // the note's five-word hand-off on HINT, CAP and CAP_READ (not exercised by 8c′).
+            let mut cand_c = cand;
             for c in [chip::HINT, chip::CAP, chip::CAP_READ] {
                 cand[c] += routed;
             }
+            cand_c[chip::HINT] += 5 * routed_d;
+            for c in [chip::CAP, chip::CAP_READ, chip::BALU] {
+                cand_c[c] += routed_p + 5 * routed_d;
+            }
+            let cand_c = ProgramRows {
+                real: cand_c,
+                width,
+                greedy_lean_tail: false,
+            };
             let cand = ProgramRows {
                 real: cand,
                 width,
@@ -2939,7 +2956,11 @@ mod tests {
             // independently at the cut in 16..=22 that minimises its padded rows · s₂ + 6 ms an added
             // table (level 2's own parent is not priced here), against the format's cut.
             let base_b1 = l1_build(&b.plan, &base, [None; NUM_CHIPS]);
-            for (who, b1) in [("cand", l1_build(&b.plan, &cand, ks)), ("O3", base_b1)] {
+            for (who, b1) in [
+                ("cand", l1_build(&b.plan, &cand, ks)),
+                ("cand-8c-rows", l1_build(&b.plan, &cand_c, ks)),
+                ("O3", base_b1),
+            ] {
                 let l1 = layout_of(&b1);
                 let (r2, _) = parent(&b1);
                 let fam = |real: usize, cut: u32| {
