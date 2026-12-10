@@ -252,6 +252,19 @@ pub fn pinned_poc() -> bool {
     *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1"))
 }
 
+/// PoC only (G1, never merged): `ZF_POC_WRAP_AT3=<polys>` lets level 3 or
+/// later take the wrap at up to this many polynomials (capped by the group's
+/// own), so a chain that does not fit the stop's polynomials at level 3 ends
+/// there instead of adding a fourth level. Levels 2's rule is unchanged.
+pub fn poc_wrap_at3() -> Option<usize> {
+    static ON: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("ZF_POC_WRAP_AT3")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    })
+}
+
 /// Tests only: [`prepare_as_level_bound`] with no statement (the unbound
 /// chain).
 #[cfg(test)]
@@ -307,7 +320,20 @@ pub(crate) fn prepare_as_level_bound(
                     "a wrap needs evaluated binding and a host-evaluated last level".into(),
                 );
             }
-            let fits = index >= 2 && fits_wrap(a, last.rate, polys)?;
+            let fits_stop = index >= 2 && fits_wrap(a, last.rate, polys)?;
+            let fits = fits_stop
+                || index >= 3
+                    && match poc_wrap_at3() {
+                        Some(p) => {
+                            let at3 = fits_wrap(a, last.rate, p)?;
+                            eprintln!(
+                                "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
+                                if at3 { "yes (last)" } else { "no" }
+                            );
+                            at3
+                        }
+                        None => false,
+                    };
             if !fits && index >= MAX_LEVELS {
                 return Err(format!(
                     "no wrap of at most {polys} polynomials in {MAX_LEVELS} levels"
