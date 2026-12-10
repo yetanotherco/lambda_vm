@@ -6003,6 +6003,9 @@ struct SlotBuf<'a> {
     run_airs: &'a std::sync::OnceLock<VmAirs>,
     stream: slot_plan::SlotStream,
     items: Vec<Option<SlotItem<'a>>>,
+    /// Held tables not yet given to the machine, in arrival order: a rest
+    /// table can arrive before the run's AIRs (and so its kind) are set.
+    pending: Vec<usize>,
 }
 
 struct SlotItem<'a> {
@@ -6253,22 +6256,10 @@ impl<'a> Packer<'a, '_> {
                 bytes,
             };
             let slot = self.slot.as_mut().expect("slot packing");
-            let kind = match key {
-                Key::Streamed(table, _) => stream_base(table).to_string(),
-                Key::Air(i) => {
-                    let airs = slot.run_airs.get().ok_or_else(|| {
-                        Error::Prover("slot packing: the run's AIRs are not set".into())
-                    })?;
-                    slot_plan::kind_of(airs.air_refs()[i].name())
-                }
-                Key::Local(_) => "LOCAL_BYTES".to_string(),
-            };
             let id = slot.items.len();
             slot.items.push(Some(item));
-            let closed = slot.stream.place(id, &kind, shape);
-            for group in closed {
-                self.send_slot_ids(&group)?;
-            }
+            slot.pending.push(id);
+            self.drain_slots(false)?;
             return Ok(());
         }
         self.open_shapes.push(shape);
@@ -6518,6 +6509,38 @@ impl<'a> Packer<'a, '_> {
         self.send(tables, witness, keys, bytes, places)
     }
 
+    /// Route 2: the pending held tables given to the slot machine in arrival
+    /// order, once each one's kind is known (a rest table's needs the run's
+    /// AIRs); the groups that close are sent. `finish`: every kind must be known.
+    fn drain_slots(&mut self, finish: bool) -> Result<(), Error> {
+        loop {
+            let slot = self.slot.as_mut().expect("slot packing");
+            let Some(&id) = slot.pending.first() else {
+                return Ok(());
+            };
+            let item = slot.items[id].as_ref().expect("a pending table is held");
+            let (key, shape) = (item.key, item.shape);
+            let kind = match key {
+                Key::Streamed(table, _) => stream_base(table).to_string(),
+                Key::Air(i) => match slot.run_airs.get() {
+                    Some(airs) => slot_plan::kind_of(airs.air_refs()[i].name()),
+                    None if finish => {
+                        return Err(Error::Prover(
+                            "slot packing: the run's AIRs are not set at the finish".into(),
+                        ));
+                    }
+                    None => return Ok(()),
+                },
+                Key::Local(_) => "LOCAL_BYTES".to_string(),
+            };
+            slot.pending.remove(0);
+            let closed = slot.stream.place(id, &kind, shape);
+            for group in closed {
+                self.send_slot_ids(&group)?;
+            }
+        }
+    }
+
     /// Route 2: the slot groups of `ids` (the slot machine's handles), taken
     /// out of the held tables and sent.
     fn send_slot_ids(&mut self, ids: &[usize]) -> Result<(), Error> {
@@ -6532,9 +6555,11 @@ impl<'a> Packer<'a, '_> {
     /// Route 2: the finish's groups (leftover CPU, the open tail groups, the
     /// page group), sent.
     fn flush_slots(&mut self) -> Result<(), Error> {
-        let Some(slot) = self.slot.as_mut() else {
+        if self.slot.is_none() {
             return Ok(());
-        };
+        }
+        self.drain_slots(true)?;
+        let slot = self.slot.as_mut().expect("slot packing");
         let at = self.start.elapsed().as_secs_f64();
         let closed = slot.stream.finish();
         let sizes: Vec<usize> = closed.iter().map(Vec::len).collect();
@@ -10373,6 +10398,7 @@ fn prove_streamed_on_host<'a>(
                         run_airs,
                         stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
                         items: Vec::new(),
+                        pending: Vec::new(),
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the
