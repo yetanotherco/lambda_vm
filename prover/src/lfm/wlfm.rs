@@ -4484,13 +4484,19 @@ fn prove_closing(
             .and_then(Option::as_ref)
             .ok_or_else(|| format!("group {g} was never opened"))?;
         if points.len() != values.len() {
-            return Err(format!("group {g}: {} points for {} values", points.len(), values.len()));
+            return Err(format!(
+                "group {g}: {} points for {} values",
+                points.len(),
+                values.len()
+            ));
         }
         let mut first = 0usize;
         for &table in group {
             let width = shapes[table].0;
             if width == 0 || first + width > values.len() {
-                return Err(format!("group {g}: table {table}'s {width} columns past the claims"));
+                return Err(format!(
+                    "group {g}: table {table}'s {width} columns past the claims"
+                ));
             }
             per_table[table] = Some((points[first].as_slice(), &values[first..first + width]));
             first += width;
@@ -4898,7 +4904,9 @@ fn closing_claims<'a>(
 
 /// The closing stack's per-column claims: each prefix column at its table's
 /// point, in stack order.
-fn closing_columns(tables: &[DigestedTable<'_>]) -> (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>) {
+fn closing_columns(
+    tables: &[DigestedTable<'_>],
+) -> (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>) {
     let mut points = Vec::new();
     let mut values = Vec::new();
     for table in tables {

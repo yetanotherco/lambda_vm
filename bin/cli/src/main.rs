@@ -1133,7 +1133,10 @@ fn prove_block_to(
     let pinned = prover::lfm::levels::pinned_poc();
     let (bytes, file) = if pinned {
         // G0 PoC (measure only): the pinned chain's file and verifier.
-        (prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?, None)
+        (
+            prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?,
+            None,
+        )
     } else {
         let file = BlockLevelsFile::of_compression(&run, level)?;
         (file.to_published_bytes(level)?, Some(file))

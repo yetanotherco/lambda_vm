@@ -6,8 +6,8 @@
 
 use super::executor::execute;
 use super::wlfm::{
-    ClosingTamper, WlfmLevers, WlfmPrep, WlfmRate, build_wlfm_under, poc_closing_probe,
-    prove_wlfm, test_format, verify_wlfm,
+    ClosingTamper, WlfmLevers, WlfmPrep, WlfmRate, build_wlfm_under, poc_closing_probe, prove_wlfm,
+    test_format, verify_wlfm,
 };
 use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_closing, wlfm_leg_program};
 use crate::tables::types::FE;

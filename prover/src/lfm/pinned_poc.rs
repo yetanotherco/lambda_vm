@@ -142,9 +142,12 @@ pub fn pinned_poc_report(
     let preps: Vec<WlfmPrep> = run.levels.iter().map(|l| l.build.artifacts.prep).collect();
     println!("POC PINNED preps {preps:?} (measure only, per-block key)");
     if run.levels.len() < 2
-        || run.levels[..run.levels.len() - 1]
-            .iter()
-            .any(|l| !matches!(l.build.artifacts.prep, WlfmPrep::Stacked | WlfmPrep::Closing))
+        || run.levels[..run.levels.len() - 1].iter().any(|l| {
+            !matches!(
+                l.build.artifacts.prep,
+                WlfmPrep::Stacked | WlfmPrep::Closing
+            )
+        })
     {
         return Err(format!(
             "POC PINNED: non-last levels are not all stacked: {preps:?}"
@@ -278,7 +281,16 @@ pub fn pinned_poc_report(
         Err("no public output to mutate".to_string())
     } else {
         mutated.public_output[0] ^= 1;
-        verify_pinned(elf, &parsed, &opts, &format, mutated.view(), &body, &key, None)
+        verify_pinned(
+            elf,
+            &parsed,
+            &opts,
+            &format,
+            mutated.view(),
+            &body,
+            &key,
+            None,
+        )
     };
     let p3 = verify_pinned(
         elf,
@@ -290,7 +302,10 @@ pub fn pinned_poc_report(
         &key,
         Some(&entry),
     );
-    for (name, p) in [("statement_mutated_lookup", &p2), ("statement_mutated_forced", &p3)] {
+    for (name, p) in [
+        ("statement_mutated_lookup", &p2),
+        ("statement_mutated_forced", &p3),
+    ] {
         println!(
             "POC PINNED probe {name}: {}",
             match p {

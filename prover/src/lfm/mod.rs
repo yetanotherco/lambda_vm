@@ -56,6 +56,9 @@ pub(crate) mod pieces;
 mod pieces_oracle_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
+/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
+#[cfg(feature = "parallel")]
+pub mod pinned_poc;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
@@ -94,9 +97,6 @@ pub mod whir_transcript_kats;
 /// A compact wire encoding of a W-LFM proof (the compressed file's).
 #[cfg(feature = "parallel")]
 pub mod wire;
-/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
-#[cfg(feature = "parallel")]
-pub mod pinned_poc;
 /// The block tree's LFM programs proved by the block's own WHIR prover.
 #[cfg(feature = "parallel")]
 pub mod wlfm;
@@ -124,12 +124,12 @@ pub use word::{LfmWord, base_word, ext_word};
 // design — so the gate follows them rather than failing to compile there.
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
-#[cfg(all(test, feature = "parallel"))]
-mod closing_tests;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod closing_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;
