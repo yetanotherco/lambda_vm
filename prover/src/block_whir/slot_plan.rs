@@ -475,34 +475,140 @@ pub(crate) fn pack_rest(
     Ok((tail, pages))
 }
 
-/// Open tail groups the streamed packing keeps at once; a table that fits none closes the oldest.
-pub(crate) const SLOT_OPEN_GROUPS: usize = 8;
-/// A tail group closes once less than this many cells are left under its polynomial budget.
-pub(crate) const SLOT_FULL_SLACK: u128 = 1 << 20;
 /// A full CPU group: tables at 2^21, six a group.
 pub(crate) const SLOT_CPU_VARS: usize = 21;
 pub(crate) const SLOT_CPU_GROUP: usize = 6;
+/// A full ECDAS group: tables at 2^17, seven a group (route 2, rule R2).
+pub(crate) const SLOT_ECDAS_VARS: usize = 17;
+pub(crate) const SLOT_ECDAS_GROUP: usize = 7;
 
-/// Route 2, piece 4b: the slot packing streamed. Tables arrive one by one (`id` is the caller's handle);
-/// each decision returns the groups that close now, each in canonical order (height descending, arrival
-/// order among equals). CPU at 2^21 closes a full group every six; page and once-a-block tables wait for
-/// the page group at the finish; every other table goes first-fit into an open tail group with a free slot
-/// of its kind and room under the polynomial budget, a new group when none fits (closing the oldest past
-/// [`SLOT_OPEN_GROUPS`]). The prover's packer and the early statement's replay run the same machine, so
-/// they cut the same groups.
+/// The kinds the walk streams into walk groups (rule R2).
+pub(crate) const WALK_KINDS: [&str; 10] = [
+    "MEMW_R",
+    "MEMW_W",
+    "MEM_LOAD8",
+    "MEM_LOADW",
+    "MEM_LOAD2W",
+    "MEM_STORE8",
+    "MEM_STOREW",
+    "MEM_STORE2W",
+    "LT",
+    "SHIFT",
+];
+
+/// The class lists as replayed (piece 4d, `thoughts/zf/route2/replay.py`, rule R2): the most of a kind one
+/// group of the class held on the corpus and the three named one-machine statements.
+pub(crate) const WALK_LIST: [(&str, usize); 7] = [
+    ("LT", 1),
+    ("MEMW_R", 1),
+    ("MEMW_W", 8),
+    ("MEM_LOAD8", 5),
+    ("MEM_LOADW", 1),
+    ("MEM_STORE8", 3),
+    ("SHIFT", 4),
+];
+pub(crate) const FINISH_LIST: [(&str, usize); 35] = [
+    ("ARITH256", 1),
+    ("ARITH256_DIV", 1),
+    ("BN254", 1),
+    ("BRANCH", 4),
+    ("BYTEWISE", 8),
+    ("COPY_W", 3),
+    ("CPU", 5),
+    ("CPU32", 1),
+    ("DVRM", 1),
+    ("ECDAS", 4),
+    ("ECDAS_BN254", 3),
+    ("ECREC_W", 1),
+    ("EQ", 3),
+    ("FP254", 1),
+    ("FP2_254", 2),
+    ("FP2_381", 2),
+    ("FP381", 2),
+    ("JUMPDEST", 1),
+    ("JUMPDEST_STEP", 1),
+    ("KECCAK_RND", 3),
+    ("KECCAK_W", 2),
+    ("LT", 2),
+    ("MEMW_R", 1),
+    ("MEMW_W", 5),
+    ("MEM_LOAD2W", 1),
+    ("MEM_LOAD8", 5),
+    ("MEM_LOADW", 1),
+    ("MEM_STORE2W", 1),
+    ("MEM_STORE8", 3),
+    ("MEM_STOREW", 1),
+    ("MUL", 1),
+    ("SHA256", 1),
+    ("SHA256_ROUND", 1),
+    ("SHA256_SCHEDULE", 1),
+    ("SHIFT", 3),
+];
+
+/// Each kind's marginal argue rows at its nominal height (piece 2, `R2P2 KIND`): what an absent slot of
+/// the kind costs the masked program (MODEL).
+pub(crate) const SLOT_MARGINAL_ROWS: [(&str, usize); 36] = [
+    ("ARITH256", 4188),
+    ("ARITH256_DIV", 3246),
+    ("BN254", 12806),
+    ("BRANCH", 990),
+    ("BYTEWISE", 979),
+    ("COPY_W", 3670),
+    ("CPU", 2764),
+    ("CPU32", 1440),
+    ("DVRM", 1208),
+    ("ECDAS", 8660),
+    ("ECDAS_BN254", 8094),
+    ("ECREC_W", 53546),
+    ("EQ", 937),
+    ("FP254", 4102),
+    ("FP2_254", 18390),
+    ("FP2_381", 23267),
+    ("FP381", 15146),
+    ("JUMPDEST", 2957),
+    ("JUMPDEST_STEP", 528),
+    ("KECCAK_RND", 23193),
+    ("KECCAK_W", 13929),
+    ("LOCAL_BYTES", 673),
+    ("LT", 1095),
+    ("MEMW_R", 971),
+    ("MEMW_W", 921),
+    ("MEM_LOAD2W", 2487),
+    ("MEM_LOAD8", 901),
+    ("MEM_LOADW", 2229),
+    ("MEM_STORE2W", 1701),
+    ("MEM_STORE8", 1849),
+    ("MEM_STOREW", 1354),
+    ("MUL", 1131),
+    ("SHA256", 2204),
+    ("SHA256_ROUND", 2797),
+    ("SHA256_SCHEDULE", 2109),
+    ("SHIFT", 2651),
+];
+
+/// Route 2, piece 4e: the slot packing streamed by class (rule R2 of D-ROUTE2-TAIL-fable). Tables arrive
+/// one by one (`id` is the caller's handle, `streamed` whether the walk streamed it); each decision returns
+/// the groups that close now, each in canonical order (height descending, arrival among equals).
+/// - CPU at 2^21 during the walk: a full group every six (class C).
+/// - Walk kinds the walk streams: one open walk group, closed depth-first when the next would pass the
+///   polynomial budget (class W, full groups only); what is open when the rest begins goes to the finish.
+/// - ECDAS at 2^17 in the rest: a full group every seven (class E).
+/// - Pages and once-a-block tables: the page group at the finish (class P).
+/// - Everything else, the walk's and CPU's leftovers at the rest's start and ECDAS's at the finish: one open
+///   finish group, closed depth-first (class F); the last carries the polynomial count p.
+/// The prover's packer and the early statement's replay run the same machine, so they cut the same groups.
 #[derive(Clone)]
 pub(crate) struct SlotStream {
     cap: usize,
     maxp: usize,
-    slots: BTreeMap<String, usize>,
     cpu: Vec<Tab>,
-    open: Vec<(Vec<Tab>, BTreeMap<String, usize>)>,
+    ecdas: Vec<Tab>,
+    walk: Vec<Tab>,
+    finish: Vec<Tab>,
+    in_rest: bool,
     page: Vec<Tab>,
-    /// Full CPU groups closed, and each closed tail group's polynomials at the stack cap.
-    pub(crate) cpu_groups: usize,
-    pub(crate) tail_polys: Vec<usize>,
-    /// The most tail groups open at once.
-    pub(crate) peak_open: usize,
+    /// Each closed group's class and kinds, in close order.
+    pub(crate) closed: Vec<(char, BTreeMap<String, usize>, usize)>,
 }
 
 impl SlotStream {
@@ -510,33 +616,69 @@ impl SlotStream {
         Self {
             cap,
             maxp,
-            slots: TAIL_SLOTS.iter().map(|s| (s.0.to_string(), s.1)).collect(),
             cpu: Vec::new(),
-            open: Vec::new(),
+            ecdas: Vec::new(),
+            walk: Vec::new(),
+            finish: Vec::new(),
+            in_rest: false,
             page: Vec::new(),
-            cpu_groups: 0,
-            tail_polys: Vec::new(),
-            peak_open: 0,
+            closed: Vec::new(),
         }
     }
 
-    fn close_tail(&mut self, g: Vec<Tab>) -> Vec<usize> {
-        self.tail_polys
-            .push(layout(&tail_stack(&g), Some(self.cap)).1);
-        Self::canonical(g)
-    }
-
-    fn canonical(mut g: Vec<Tab>) -> Vec<usize> {
+    fn close(&mut self, class: char, g: Vec<Tab>) -> Vec<usize> {
+        let mut kinds = BTreeMap::new();
+        for t in &g {
+            *kinds.entry(t.kind.clone()).or_insert(0) += 1;
+        }
+        let polys = layout(&tail_stack(&g), Some(self.cap)).1;
+        self.closed.push((class, kinds, polys));
+        let mut g = g;
         g.sort_by_key(|t| std::cmp::Reverse(t.vars));
         g.into_iter().map(|t| t.air).collect()
     }
 
-    /// Table `id` of `kind` and `shape` arrives: the groups that close now.
+    /// Depth-first into the open group of `class`: the group closes when `t` would pass the budget.
+    fn depth(&mut self, class: char, t: Tab) -> Vec<Vec<usize>> {
+        let open = if class == 'W' {
+            &mut self.walk
+        } else {
+            &mut self.finish
+        };
+        let mut cand = open.clone();
+        cand.push(t.clone());
+        if !open.is_empty() && layout(&tail_stack(&cand), Some(self.cap)).1 > self.maxp {
+            let full = std::mem::replace(open, vec![t]);
+            return vec![self.close(class, full)];
+        }
+        open.push(t);
+        Vec::new()
+    }
+
+    /// The rest begins: the open walk group's tables and the CPU leftovers go to the finish class.
+    fn begin_rest(&mut self) -> Vec<Vec<usize>> {
+        let mut closed = Vec::new();
+        if self.in_rest {
+            return closed;
+        }
+        self.in_rest = true;
+        let left: Vec<Tab> = std::mem::take(&mut self.walk)
+            .into_iter()
+            .chain(std::mem::take(&mut self.cpu))
+            .collect();
+        for t in left {
+            closed.extend(self.depth('F', t));
+        }
+        closed
+    }
+
+    /// Table `id` of `kind` and `shape` arrives (`streamed`: the walk streamed it): the groups that close now.
     pub(crate) fn place(
         &mut self,
         id: usize,
         kind: &str,
         shape: (usize, usize),
+        streamed: bool,
     ) -> Vec<Vec<usize>> {
         let t = Tab {
             air: id,
@@ -544,78 +686,47 @@ impl SlotStream {
             width: shape.0,
             vars: shape.1,
         };
-        if kind == "CPU" && shape.1 == SLOT_CPU_VARS {
-            self.cpu.push(t);
-            if self.cpu.len() == SLOT_CPU_GROUP {
-                self.cpu_groups += 1;
-                return vec![Self::canonical(std::mem::take(&mut self.cpu))];
-            }
-            return Vec::new();
+        let mut closed = Vec::new();
+        if !streamed {
+            closed.extend(self.begin_rest());
         }
         if is_page_or_fixed(kind) {
             self.page.push(t);
-            return Vec::new();
-        }
-        self.tail(t)
-    }
-
-    fn tail(&mut self, t: Tab) -> Vec<Vec<usize>> {
-        let limit = *self.slots.entry(t.kind.clone()).or_insert(1);
-        for (members, counts) in self.open.iter_mut() {
-            if counts.get(&t.kind).copied().unwrap_or(0) >= limit {
-                continue;
+        } else if !self.in_rest && kind == "CPU" && shape.1 == SLOT_CPU_VARS {
+            self.cpu.push(t);
+            if self.cpu.len() == SLOT_CPU_GROUP {
+                let g = std::mem::take(&mut self.cpu);
+                closed.push(self.close('C', g));
             }
-            let mut cand = members.clone();
-            cand.push(t.clone());
-            if layout(&tail_stack(&cand), Some(self.cap)).1 <= self.maxp {
-                *members = cand;
-                *counts.entry(t.kind.clone()).or_default() += 1;
-                return self.close_full();
+        } else if self.in_rest && kind == "ECDAS" && shape.1 == SLOT_ECDAS_VARS {
+            self.ecdas.push(t);
+            if self.ecdas.len() == SLOT_ECDAS_GROUP {
+                let g = std::mem::take(&mut self.ecdas);
+                closed.push(self.close('E', g));
             }
-        }
-        let mut closed = Vec::new();
-        if self.open.len() >= SLOT_OPEN_GROUPS {
-            let (oldest, _) = self.open.remove(0);
-            closed.push(self.close_tail(oldest));
-        }
-        let mut counts = BTreeMap::new();
-        counts.insert(t.kind.clone(), 1);
-        self.open.push((vec![t], counts));
-        self.peak_open = self.peak_open.max(self.open.len());
-        closed.extend(self.close_full());
-        closed
-    }
-
-    /// Every open tail group with less than [`SLOT_FULL_SLACK`] cells left under the budget, closed.
-    fn close_full(&mut self) -> Vec<Vec<usize>> {
-        let budget = (self.maxp as u128) << self.cap;
-        let mut closed = Vec::new();
-        let mut k = 0;
-        while k < self.open.len() {
-            let used = layout(&tail_stack(&self.open[k].0), Some(self.cap))
-                .2
-                .min(budget);
-            let cells: u128 = self.open[k].0.iter().map(Tab::cells).sum();
-            let full = used >= budget && budget.saturating_sub(cells) < SLOT_FULL_SLACK;
-            if full {
-                let (g, _) = self.open.remove(k);
-                closed.push(self.close_tail(g));
-            } else {
-                k += 1;
-            }
+        } else if streamed && !self.in_rest && WALK_KINDS.contains(&kind) {
+            closed.extend(self.depth('W', t));
+        } else {
+            closed.extend(self.depth('F', t));
         }
         closed
     }
 
-    /// The finish: leftover CPU tables into the tail, every open tail group, then the page group (cut in
-    /// canonical order only where a small stack needs it).
+    /// Tail groups still open (walk and finish).
+    pub(crate) fn open_groups(&self) -> usize {
+        usize::from(!self.walk.is_empty()) + usize::from(!self.finish.is_empty())
+    }
+
+    /// The finish: the walk's leftovers if the rest never began, ECDAS's leftovers, the open finish group,
+    /// then the page group (cut in canonical order only where a small stack needs it).
     pub(crate) fn finish(&mut self) -> Vec<Vec<usize>> {
-        let mut closed = Vec::new();
-        for t in std::mem::take(&mut self.cpu) {
-            closed.extend(self.tail(t));
+        let mut closed = self.begin_rest();
+        for t in std::mem::take(&mut self.ecdas) {
+            closed.extend(self.depth('F', t));
         }
-        for (g, _) in std::mem::take(&mut self.open) {
-            closed.push(self.close_tail(g));
+        let last = std::mem::take(&mut self.finish);
+        if !last.is_empty() {
+            closed.push(self.close('F', last));
         }
         let mut page = std::mem::take(&mut self.page);
         page.sort_by_key(|t| std::cmp::Reverse(t.vars));
@@ -632,12 +743,64 @@ impl SlotStream {
                 groups.push(vec![t]);
             }
         }
-        closed.extend(
-            groups
-                .into_iter()
-                .map(|g| g.into_iter().map(|t| t.air).collect()),
-        );
+        for g in groups {
+            closed.push(self.close('P', g));
+        }
         closed
+    }
+
+    /// The tuple (K is the caller's), each class's polynomials, and the absent slots and their modelled
+    /// rows: a walk group against [`WALK_LIST`], a finish group against [`FINISH_LIST`] (a kind past its
+    /// list counted as overflow).
+    pub(crate) fn report(&self) -> String {
+        let marg = |k: &str| {
+            SLOT_MARGINAL_ROWS
+                .iter()
+                .find(|m| m.0 == k)
+                .map_or(4000, |m| m.1)
+        };
+        let count = |c: char| self.closed.iter().filter(|g| g.0 == c).count();
+        let polys = |c: char| -> Vec<usize> {
+            self.closed
+                .iter()
+                .filter(|g| g.0 == c)
+                .map(|g| g.2)
+                .collect()
+        };
+        let (mut absent, mut rows, mut overflow) = (0usize, 0usize, Vec::new());
+        for (class, kinds, _) in &self.closed {
+            let list: &[(&str, usize)] = match class {
+                'W' => &WALK_LIST,
+                'F' => &FINISH_LIST,
+                _ => continue,
+            };
+            for &(k, n) in list {
+                let have = kinds.get(k).copied().unwrap_or(0);
+                absent += n.saturating_sub(have);
+                rows += n.saturating_sub(have) * marg(k);
+            }
+            for (k, &have) in kinds {
+                let n = list.iter().find(|l| l.0 == k).map_or(0, |l| l.1);
+                if have > n {
+                    overflow.push(format!("{class}:{k}:{have}>{n}"));
+                }
+            }
+            if !kinds.contains_key("KECCAK_RND") {
+                absent += 1;
+                rows += marg("LOCAL_BYTES");
+            }
+        }
+        let classes: String = self.closed.iter().map(|g| g.0).collect();
+        format!(
+            "tuple CPU {} E {} Tw {} Tf {} p {} · W polys {:?} · F polys {:?} · absent slots {absent} · absent rows {rows} · overflow {overflow:?} · classes {classes}",
+            count('C'),
+            count('E'),
+            count('W'),
+            count('F'),
+            polys('F').last().copied().unwrap_or(0),
+            polys('W'),
+            polys('F'),
+        )
     }
 }
 

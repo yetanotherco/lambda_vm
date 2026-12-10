@@ -6008,6 +6008,10 @@ struct SlotBuf<'a> {
     pending: Vec<usize>,
     /// When the last group the machine closed before the finish was sent.
     last_close: f64,
+    /// Every group's class in send order (K: KECCAK_RND's own; the slot machine's C, W, E, F, P).
+    classes: String,
+    /// Slot groups sent so far (the machine's `closed` index of the next).
+    sent: usize,
 }
 
 struct SlotItem<'a> {
@@ -6386,6 +6390,9 @@ impl<'a> Packer<'a, '_> {
 
     /// KECCAK_RND's own open group, closed and sent.
     fn close_own(&mut self) -> Result<(), Error> {
+        if let Some(slot) = self.slot.as_mut() {
+            slot.classes.push('K');
+        }
         let Some(own) = self.own.as_mut() else {
             return Ok(());
         };
@@ -6536,7 +6543,8 @@ impl<'a> Packer<'a, '_> {
                 Key::Local(_) => "LOCAL_BYTES".to_string(),
             };
             slot.pending.remove(0);
-            let closed = slot.stream.place(id, &kind, shape);
+            let streamed = matches!(key, Key::Streamed(..));
+            let closed = slot.stream.place(id, &kind, shape, streamed);
             let any = !closed.is_empty();
             for group in closed {
                 self.send_slot_ids(&group)?;
@@ -6552,6 +6560,9 @@ impl<'a> Packer<'a, '_> {
     /// out of the held tables and sent.
     fn send_slot_ids(&mut self, ids: &[usize]) -> Result<(), Error> {
         let slot = self.slot.as_mut().expect("slot packing");
+        let class = slot.stream.closed.get(slot.sent).map_or('?', |c| c.0);
+        slot.sent += 1;
+        slot.classes.push(class);
         let group: Vec<SlotItem<'a>> = ids
             .iter()
             .map(|&id| slot.items[id].take().expect("a held table sent once"))
@@ -6568,38 +6579,25 @@ impl<'a> Packer<'a, '_> {
         self.drain_slots(true)?;
         let slot = self.slot.as_mut().expect("slot packing");
         let at = self.start.elapsed().as_secs_f64();
+        let open_at_last = slot.stream.open_groups();
         let closed = slot.stream.finish();
         let sizes: Vec<usize> = closed.iter().map(Vec::len).collect();
         for group in &closed {
             self.send_slot_ids(group)?;
         }
-        let (cpu_groups, tail_polys, peak_open, last_close) = self
+        let (report, last_close, classes) = self
             .slot
             .as_ref()
-            .map(|slot| {
-                (
-                    slot.stream.cpu_groups,
-                    slot.stream.tail_polys.clone(),
-                    slot.stream.peak_open,
-                    slot.last_close,
-                )
-            })
+            .map(|slot| (slot.stream.report(), slot.last_close, slot.classes.clone()))
             .unwrap_or_default();
-        let keccak_groups = self
-            .group_keys
-            .iter()
-            .filter(|g| {
-                g.iter()
-                    .any(|k| matches!(k, Key::Streamed(StreamTable::KeccakRnd, _)))
-            })
-            .count();
+        let keccak_groups = classes.chars().filter(|&c| c == 'K').count();
         eprintln!(
-            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} groups at the finish {sizes:?}, sent by {:.3}s, {} groups in all · tuple K {keccak_groups} CPU {cpu_groups} T {} · tail polys {tail_polys:?} · peak open {peak_open} · last streamed close {last_close:.3}s",
+            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {open_at_last} tail groups open at the last arrival, {} groups at the finish {sizes:?}, sent by {:.3}s, {} groups in all · K {keccak_groups} · {report} · last streamed close {last_close:.3}s",
             closed.len(),
             self.start.elapsed().as_secs_f64(),
             self.group_keys.len(),
-            tail_polys.len(),
         );
+        eprintln!("ROUTE2 GROUP CLASSES: {classes}");
         self.slot = None;
         Ok(())
     }
@@ -6824,7 +6822,7 @@ impl PackPlan {
                 .ok_or_else(|| Error::Prover("the slot replay needs each table's kind".into()))?;
             let id = held.len();
             held.push((key, sends_local));
-            for ids in stream.place(id, kind, shape) {
+            for ids in stream.place(id, kind, shape, matches!(key, Key::Streamed(..))) {
                 self.close_slot(&ids)?;
             }
             return Ok(());
@@ -10422,6 +10420,8 @@ fn prove_streamed_on_host<'a>(
                         items: Vec::new(),
                         pending: Vec::new(),
                         last_close: 0.0,
+                        classes: String::new(),
+                        sent: 0,
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the
@@ -11713,6 +11713,19 @@ fn prove_streamed_on_host<'a>(
                     .count(),
             ));
             let spans: Vec<(f64, f64)> = groups.iter().map(|g| (g.start_b, g.end_b)).collect();
+            // Measurement (route-2 gate A): each group's phase-B turn and its argue/encode/open seconds.
+            lines.push(format!(
+                "BLOCK PHASE-B GROUPS (g:start-end:argue/encode/open): {}",
+                groups
+                    .iter()
+                    .enumerate()
+                    .map(|(g, s)| format!(
+                        "{g}:{:.3}-{:.3}:{:.3}/{:.3}/{:.3}",
+                        s.start_b, s.end_b, s.argue, s.encode, s.open
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
             lines.push(regen::order_taken_line(
                 &order,
                 &classes,
