@@ -468,6 +468,7 @@ fn batched_program(
         z,
         &alpha_powers,
         beta,
+        TEST_LADDER_CAP.with(std::cell::Cell::get),
     );
     for (p, q) in &verdict.bus_outputs {
         b.public(p.as_cell());
@@ -1657,5 +1658,70 @@ fn route2_bounded_ladder_refuses_the_diagonal_forgery() {
             !executes,
             "table {t}: the bounded machine executed the diagonal forgery"
         );
+    }
+}
+
+thread_local! {
+    /// The bounded ladder's capacity [`batched_program`] passes ([`emit_batched_argue`]'s `cap`).
+    static TEST_LADDER_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// ★ Route 2 (R3b): the bounded ladder at a capacity (every bin's two-layer steps in `cap` slots,
+/// the caller's `cap` as the plan passes it) is host-equal, and its compressions are the cost
+/// model's (`batched_argue_cost_capped`) exactly, dead slots included — plain and packed, caps 27
+/// and 0, capacity the fixture's most two-layer steps and two past it.
+#[test]
+fn route2_bounded_ladder_compressions_are_the_cost_models() {
+    use super::edsl::WrapHash;
+    use super::whir_batch::batched_argue_cost_capped;
+    for (name, fixture) in [
+        ("plain", Fixture::new as fn() -> Fixture),
+        ("packed", Fixture::packed),
+    ] {
+        for bin_cap in [27u8, 0] {
+            let most = with_run_on(
+                fixture().on(GkrLadder::Double),
+                bin_cap,
+                |_| {},
+                |run| {
+                    schedules(&run)
+                        .iter()
+                        .map(|s| super::route2_counts::two_layer_steps(s))
+                        .max()
+                        .unwrap_or(0)
+                },
+            );
+            for cap in [most, most + 2] {
+                TEST_LADDER_CAP.with(|c| c.set(Some(cap)));
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    with_run_on(
+                        fixture().on(GkrLadder::Double),
+                        bin_cap,
+                        |_| {},
+                        |run| {
+                            let what = format!("capped {name} bin cap {bin_cap} steps cap {cap}");
+                            the_leg_is_the_host(&run, &what);
+                            let with = run.program_under(true, false, WrapHash::Blake3);
+                            let without = run.program_under(false, false, WrapHash::Blake3);
+                            let compressions =
+                                blake3_compressions(&with) - blake3_compressions(&without);
+                            let cost = batched_argue_cost_capped(
+                                run.shapes,
+                                run.plan,
+                                run.ladder,
+                                SpongeEntry::fresh_for(WrapHash::Blake3),
+                                Some(cap),
+                            );
+                            assert_eq!(compressions, cost.perms(), "{what}: compressions");
+                            println!(
+                                "R2 R3b {what}: host-equal, {compressions} compressions emitted and predicted"
+                            );
+                        },
+                    )
+                }));
+                TEST_LADDER_CAP.with(|c| c.set(None));
+                out.unwrap_or_else(|e| std::panic::resume_unwind(e));
+            }
+        }
     }
 }

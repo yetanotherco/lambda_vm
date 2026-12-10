@@ -464,6 +464,7 @@ fn emit_wlfm_leg_digesting(
             z,
             &ladder,
             beta,
+            None,
         );
 
         // The group's opening, against its own root cells, its answers carried

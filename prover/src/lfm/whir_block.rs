@@ -362,6 +362,17 @@ pub struct WhirBlockPlan {
     /// format's local buses and every table's digest, or `None` for a format
     /// without them. The leaf's format is the deriver's, never the proof's.
     local: Option<PlanLocal>,
+    /// Route 2 (prototype): each group's ladder step capacity under the bounded counted-step form
+    /// (`route2_counts::ladder_caps`: F groups), derived from the admitted statement; empty when
+    /// the form is off (today's straight ladders).
+    ladder_caps: Vec<Option<usize>>,
+}
+
+impl WhirBlockPlan {
+    /// Group `g`'s ladder step capacity under route 2's bounded form, `None` for straight.
+    fn ladder_cap(&self, g: usize) -> Option<usize> {
+        self.ladder_caps.get(g).copied().flatten()
+    }
 }
 
 /// Whether the test fault `local_faults::Fault::$name` is on: never outside
@@ -635,6 +646,17 @@ impl WhirBlockPlan {
             // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
             LabelRegime::RangeMap => None,
         };
+        // Route 2 (prototype switch): each F group's ladders in the bounded counted-step form at
+        // the normal profile's capacity; the statement's F bins must fit it.
+        let ladder_caps = match regime {
+            LabelRegime::Block
+                if crate::block_whir::ROUTE2_SLOT_GROUPS
+                    && super::route2_counts::bounded_f_ladders() =>
+            {
+                super::route2_counts::ladder_caps(&frame, format)?
+            }
+            _ => Vec::new(),
+        };
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
         let planning = batched_cap(&frame.config)?;
@@ -863,11 +885,12 @@ impl WhirBlockPlan {
             group_classes.push(classes.clone());
             let (tables, local_perms): (usize, Option<usize>) = match local_group {
                 None => (
-                    super::whir_batch::batched_argue_cost(
+                    super::whir_batch::batched_argue_cost_capped(
                         &shapes,
                         &owned.argue_plan(planning),
                         planning.ladder(),
                         entry,
+                        ladder_caps.get(g).copied().flatten(),
                     )
                     .perms(),
                     None,
@@ -882,6 +905,7 @@ impl WhirBlockPlan {
                         local.digests[start..start + list.len()].len(),
                         &classes.local.plan,
                         planning.ladder(),
+                        ladder_caps.get(g).copied().flatten(),
                     );
                     (
                         super::whir_batch::batched_argue_cost_classed(
@@ -891,6 +915,7 @@ impl WhirBlockPlan {
                             &classes.cost_pairs(),
                             planning.ladder(),
                             entry,
+                            ladder_caps.get(g).copied().flatten(),
                         )
                         .perms(),
                         Some(own),
@@ -965,6 +990,7 @@ impl WhirBlockPlan {
             leaf_query: format.leaf_query,
             id,
             local,
+            ladder_caps,
         };
         // Under local lookups, the static receiver check over every group, by
         // the routes the leaves check the fixed columns with.
@@ -2352,6 +2378,7 @@ fn local_transcript_perms(
     digests: usize,
     plan: &stark::multilinear_table::ArguePlan,
     ladder: multilinear::whir_chain::GkrLadder,
+    cap: Option<usize>,
 ) -> usize {
     let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(
         super::edsl::WrapHash::Blake3,
@@ -2370,7 +2397,7 @@ fn local_transcript_perms(
     }
     schedule.draw_ext();
     schedule.draw_ext();
-    let mut cost = super::whir_batch::local_ladders_cost(plan, ladder, schedule);
+    let mut cost = super::whir_batch::local_ladders_cost(plan, ladder, schedule, cap);
     cost.schedule.state();
     cost.perms()
 }
@@ -3086,6 +3113,7 @@ fn emit_local_argue(
         &store.gkr,
         &classes.local.plan,
         planning.ladder(),
+        plan.ladder_cap(g),
     );
     // The local balance, over every local tree's output (a cut table's chunks
     // each), as the host sums them, in an accumulator of its own (never the
@@ -3552,6 +3580,7 @@ fn emit_leaf_group(
                 z,
                 &ladder,
                 beta,
+                plan.ladder_cap(g),
             )
         }
         // The group's tables in one batched argue, its bins the host's.
@@ -3576,6 +3605,7 @@ fn emit_leaf_group(
                 z,
                 &ladder,
                 beta,
+                plan.ladder_cap(g),
             )
         }
     };

@@ -216,9 +216,23 @@ impl SpongeEntry {
 ///
 /// Emits nothing. Every transition is one of the host's
 /// (`default_transcript.rs`), named after it.
+#[derive(Clone)]
 pub struct SpongeSchedule {
     state: SpongeEntry,
     spent: usize,
+}
+
+impl SpongeSchedule {
+    /// Compressions spent so far.
+    pub(crate) fn spent(&self) -> usize {
+        self.spent
+    }
+
+    /// Charge `n` more compressions spent on a branch whose state is discarded (route 2's dead
+    /// slots, run from a copy of this state).
+    pub(crate) fn charge(&mut self, n: usize) {
+        self.spent += n;
+    }
 }
 
 impl SpongeSchedule {

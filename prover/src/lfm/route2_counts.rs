@@ -215,6 +215,52 @@ pub(crate) fn counted_bins(
     Ok(out)
 }
 
+/// The normal profile's step capacity of an F bin: the most two-layer (`c₂`-drawing) steps any
+/// F bin of the three named run-5 statements runs, the first step included. A key constant
+/// (`route2_counted_bins_are_the_host_planners` checks it against the statements). An F bin over
+/// it is outside the normal profile; the overflow profile is not built.
+pub(crate) const F_STEP_CAP: usize = 13;
+
+/// Prototype switch (`LAMBDA_VM_ROUTE2_BOUNDED_F`, default off): level 1 runs every F group's
+/// ladders in the bounded counted-step form at [`F_STEP_CAP`]. Read once per process; the
+/// verifier's derivation and the prover's take the same value in one process.
+pub(crate) fn bounded_f_ladders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_ROUTE2_BOUNDED_F", false))
+}
+
+/// A bin's two-layer steps: the prefix of its schedule that draws `c₂`.
+pub(crate) fn two_layer_steps(steps: &[LadderStep]) -> usize {
+    steps
+        .iter()
+        .take_while(|s| s.draws_second_challenge())
+        .count()
+}
+
+/// Each group's ladder step capacity under the bounded form: [`F_STEP_CAP`] for an F group, `None`
+/// for every other (straight ladders). Refuses a statement with an F bin over the capacity.
+pub(crate) fn ladder_caps(
+    frame: &crate::block_whir::BlockFrame,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<Vec<Option<usize>>, String> {
+    let bins = counted_bins(frame, format)?;
+    if let Some(over) = bins
+        .iter()
+        .find(|b| b.class == 'F' && two_layer_steps(&b.steps) > F_STEP_CAP)
+    {
+        return Err(format!(
+            "route 2: group {} bin {} runs {} two-layer steps, over the normal profile's F capacity {F_STEP_CAP} (no overflow profile)",
+            over.group,
+            over.bin,
+            two_layer_steps(&over.steps)
+        ));
+    }
+    Ok(crate::block_whir::slot_plan::frame_classes(frame)
+        .into_iter()
+        .map(|c| (c == Some('F')).then_some(F_STEP_CAP))
+        .collect())
+}
+
 /// The count vector of the bins of `classes`, in [`counted_bins`]' order: per bin, its step
 /// count, then each step's round count. What a bounded program over those bins states.
 pub(crate) fn count_vector(bins: &[CountedBin], classes: &str) -> Vec<u64> {
@@ -271,6 +317,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        let mut cap_seen = 0usize;
         for path in std::env::var("CENSUS_FILES")
             .expect("CENSUS_FILES")
             .split(':')
@@ -305,6 +352,18 @@ mod tests {
                 .copied()
                 .unwrap_or("?");
             let f = count_vector(&bins, "F");
+            let most = bins
+                .iter()
+                .filter(|b| b.class == 'F')
+                .map(|b| two_layer_steps(&b.steps))
+                .max()
+                .expect("an F bin");
+            println!("R2 COUNTS {block}: F bins run at most {most} two-layer steps");
+            assert!(
+                most <= F_STEP_CAP,
+                "{block}: F_STEP_CAP {F_STEP_CAP} < {most}"
+            );
+            cap_seen = cap_seen.max(most);
             let first = bins.iter().find(|b| b.class == 'F').expect("an F bin");
             println!(
                 "R2 COUNTS {block}: first F bin: group {} bin {} local {} trees {:?} steps {}",
@@ -343,5 +402,9 @@ mod tests {
             let e = check_counts("F", &lowered, &f).expect_err("m − 1 refused");
             println!("R2 COUNTS {block}: m − 1 at position {at}: {e}");
         }
+        assert_eq!(
+            cap_seen, F_STEP_CAP,
+            "the normal profile's F capacity is the statements' most"
+        );
     }
 }

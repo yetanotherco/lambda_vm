@@ -207,6 +207,7 @@ pub fn emit_batched_argue(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
 ) -> BatchedVerdictWires {
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
@@ -220,7 +221,15 @@ pub fn emit_batched_argue(
     assert_eq!(proof.reduces.len(), n, "a reduction slot per table");
 
     // ── G ──
-    let (claims, outputs) = emit_ladders(b, transcript, proof.bus_outputs, proof.gkr, plan, ladder);
+    let (claims, outputs) = emit_ladders(
+        b,
+        transcript,
+        proof.bus_outputs,
+        proof.gkr,
+        plan,
+        ladder,
+        cap,
+    );
     let pairs: Vec<TablePairWires<'_>> = shapes
         .iter()
         .zip(&claims)
@@ -268,7 +277,9 @@ pub(crate) struct TablePairWires<'a> {
 pub(crate) type ClassClaim = (Vec<Ext>, Ext, Ext);
 
 /// For each bin, absorb its tree outputs, verify the ladder and combine each cut table's chunk
-/// claims at its own `s'`. Return each plan entry's point, claim and output.
+/// claims at its own `s'`. Return each plan entry's point, claim and output. `cap`: route 2's
+/// bounded form, each bin's two-layer steps in `cap` counted slots ([`emit_counted_steps`]);
+/// `None`, today's straight ladder.
 pub(crate) fn emit_ladders(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -276,6 +287,7 @@ pub(crate) fn emit_ladders(
     gkr: &[Vec<LadderStepWires>],
     plan: &ArguePlan,
     ladder: GkrLadder,
+    cap: Option<usize>,
 ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
     let n = plan.shapes.len();
     assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
@@ -320,42 +332,23 @@ pub(crate) fn emit_ladders(
             }
         }
         let mut point: Vec<Ext> = Vec::new();
-        // Route 2 (R3): the bin's two-layer steps after its first as counted slots, past them
-        // `dead` inert slots; the first step and a closing one-layer step stay straight.
-        let counted = bounded_dead_steps().filter(|_| {
-            form == GkrLadder::Double && schedule.len() >= 2 && schedule[0].draws_second_challenge()
-        });
-        let straight_steps: Vec<usize> = match counted {
-            None => (0..schedule.len()).collect(),
-            Some(_) => {
-                let n_d = schedule
-                    .iter()
-                    .take_while(|s| s.draws_second_challenge())
-                    .count();
-                std::iter::once(0).chain(n_d..schedule.len()).collect()
-            }
-        };
-        let mut counted_done = counted.is_none();
-        for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
-            if !straight_steps.contains(&k) {
-                if !counted_done {
-                    counted_done = true;
-                    let n_d = schedule
-                        .iter()
-                        .take_while(|s| s.draws_second_challenge())
-                        .count();
-                    emit_counted_steps(
-                        b,
-                        transcript,
-                        &ladder[..n_d],
-                        &schedule[..n_d],
-                        counted.expect("counted"),
-                        &heights,
-                        &mut running,
-                        &mut leaves,
-                        &mut point,
-                    );
+        // Route 2: the bin's two-layer steps after its first as counted slots, `dead` inert slots
+        // past them; the first step and a closing one-layer step stay straight.
+        // SEAM (closing-step parity): a bin whose tallest tree is odd closes with a one-layer step,
+        // which draws no c₂, so its presence is a program-shape bit here (straight, after the
+        // slots). A tuple-fixed program needs a two-path tail or every step drawing c₂ (pending).
+        let n_d = super::route2_counts::two_layer_steps(&schedule);
+        let counted: Option<usize> = (form == GkrLadder::Double && n_d >= 1)
+            .then(|| match cap {
+                Some(cap) => {
+                    assert!(n_d <= cap, "the plan admits only bins within the capacity");
+                    Some(cap - n_d)
                 }
+                None => bounded_dead_steps(),
+            })
+            .flatten();
+        for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
+            if counted.is_some() && (1..n_d).contains(&k) {
                 continue;
             }
             let i = step.parent;
@@ -436,6 +429,21 @@ pub(crate) fn emit_ladders(
                 }
             }
             point = double_point.unwrap_or(single_point);
+            if k == 0
+                && let Some(dead) = counted
+            {
+                emit_counted_steps(
+                    b,
+                    transcript,
+                    &ladder[..n_d],
+                    &schedule[..n_d],
+                    dead,
+                    &heights,
+                    &mut running,
+                    &mut leaves,
+                    &mut point,
+                );
+            }
         }
         // Each table's claim and output: its one tree's, or its chunks'
         // combined at `s'`, drawn after the bin's ladder (the host's
@@ -918,6 +926,17 @@ pub fn batched_argue_cost(
     ladder: GkrLadder,
     entry: SpongeEntry,
 ) -> TableCost {
+    batched_argue_cost_capped(shapes, plan, ladder, entry, None)
+}
+
+/// [`batched_argue_cost`] with route 2's bounded ladder at `cap` ([`emit_ladders`]).
+pub(crate) fn batched_argue_cost_capped(
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    ladder: GkrLadder,
+    entry: SpongeEntry,
+    cap: Option<usize>,
+) -> TableCost {
     let pairs: Vec<CostPairs<'_>> = shapes
         .iter()
         .map(|shape| CostPairs {
@@ -928,7 +947,7 @@ pub fn batched_argue_cost(
     let mut leg = Cost::default();
     let mut schedule = SpongeSchedule::new(entry);
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder, cap);
     argue_rest_cost(
         &mut leg,
         &mut schedule,
@@ -953,11 +972,12 @@ pub(crate) fn batched_argue_cost_classed(
     pairs: &[CostPairs<'_>],
     ladder: GkrLadder,
     entry: SpongeEntry,
+    cap: Option<usize>,
 ) -> TableCost {
     let mut leg = Cost::default();
     let mut schedule = SpongeSchedule::new(entry);
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, global, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, global, ladder, cap);
     argue_rest_cost(
         &mut leg,
         &mut schedule,
@@ -1009,44 +1029,43 @@ fn ladders_cost(
     degrees: &mut Vec<usize>,
     plan: &ArguePlan,
     ladder: GkrLadder,
+    cap: Option<usize>,
 ) {
-    let one = FEE::one();
-    let zero = FEE::zero();
     for bin in &plan.bins {
         let heights = tree_heights(plan, bin);
         absorb_ext(leg, schedule, 2 * heights.len());
-        for step in ladder_steps(&heights, ladder) {
-            let LadderStep {
-                parent: i,
-                degree,
-                ref relations,
-            } = step;
-            let active = relations.len();
-            draw_ext(leg, schedule, 1);
-            for _ in 0..i {
-                absorb_ext(leg, schedule, degree);
-                draw_ext(leg, schedule, 1);
+        let steps = ladder_steps(&heights, ladder);
+        let n_d = super::route2_counts::two_layer_steps(&steps);
+        // Route 2's bounded form ([`emit_counted_steps`]): the two-layer steps after the first as
+        // `cap` slots, the live ones on the schedule, the dead ones (nominal: every tree two
+        // layers) each on a copy of the carried state, their compressions charged.
+        let counted = cap.filter(|_| ladder == GkrLadder::Double && n_d >= 1);
+        if let Some(cap) = counted {
+            let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+            // The active bits: the counter's decomposition, then a bit-dec a slot.
+            leg.ops(2 * bits + 1 + (cap + 1) * (bits + 3));
+        }
+        for (k, step) in steps.iter().enumerate() {
+            step_cost(leg, schedule, degrees, step);
+            if counted.is_some() && (1..n_d).contains(&k) {
+                leg.ops(slot_mux_rows(step));
             }
-            absorb_ext(leg, schedule, 4 * step.halves());
-            draw_ext(
-                leg,
-                schedule,
-                1 + usize::from(step.draws_second_challenge()),
-            );
-
-            leg.constant(one);
-            leg.ops(challenge_powers_rows(2 * active));
-            leg.ops(2 * active - 1);
-            leg.ops(i * sumcheck_round_rows(degree));
-            if i > 0 {
-                degrees.push(degree);
+            if k + 1 == n_d
+                && let Some(cap) = counted
+            {
+                for slot in n_d..cap {
+                    let nominal = LadderStep {
+                        parent: 2 * slot,
+                        degree: Relation::Double.degree(),
+                        relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+                    };
+                    let mut copy = schedule.clone();
+                    let before = copy.spent();
+                    step_cost(leg, &mut copy, &mut Vec::new(), &nominal);
+                    schedule.charge(copy.spent() - before);
+                    leg.ops(slot_mux_rows(&nominal));
+                }
             }
-            leg.ops(eq_eval_rows_again(i));
-            leg.ops(relation_rows(relations));
-            leg.op();
-            leg.ops(ASSERT_ROWS);
-            leg.constant(zero);
-            leg.ops(descend_rows(relations));
         }
         // A cut table's `ℓ` draws, its eq table over them, the two sums and
         // the padding chunks' weights, and its outputs added as fractions.
@@ -1062,6 +1081,48 @@ fn ladders_cost(
             leg.ops(3 * (chunks.count - 1));
         }
     }
+}
+
+/// Rows a counted slot adds over its step: a MUX a carried sponge cell (8 halves, 2 buffer
+/// words), two a running claim, one a point coordinate; the gated residual (a difference, a
+/// product).
+fn slot_mux_rows(step: &LadderStep) -> usize {
+    10 + 2 * step.relations.len() + (step.parent + 2) + 2
+}
+
+/// One ladder step's rows and sponge operations ([`emit_ladders`]' per-step body).
+fn step_cost(
+    leg: &mut Cost,
+    schedule: &mut SpongeSchedule,
+    degrees: &mut Vec<usize>,
+    step: &LadderStep,
+) {
+    let (i, degree, relations) = (step.parent, step.degree, &step.relations);
+    let active = relations.len();
+    draw_ext(leg, schedule, 1);
+    for _ in 0..i {
+        absorb_ext(leg, schedule, degree);
+        draw_ext(leg, schedule, 1);
+    }
+    absorb_ext(leg, schedule, 4 * step.halves());
+    draw_ext(
+        leg,
+        schedule,
+        1 + usize::from(step.draws_second_challenge()),
+    );
+    leg.constant(FEE::one());
+    leg.ops(challenge_powers_rows(2 * active));
+    leg.ops(2 * active - 1);
+    leg.ops(i * sumcheck_round_rows(degree));
+    if i > 0 {
+        degrees.push(degree);
+    }
+    leg.ops(eq_eval_rows_again(i));
+    leg.ops(relation_rows(relations));
+    leg.op();
+    leg.ops(ASSERT_ROWS);
+    leg.constant(FEE::zero());
+    leg.ops(descend_rows(relations));
 }
 
 /// Phases C and Rd's cost ([`emit_argue_rest`]).
@@ -1498,10 +1559,11 @@ pub(crate) fn local_ladders_cost(
     plan: &ArguePlan,
     ladder: GkrLadder,
     mut schedule: SpongeSchedule,
+    cap: Option<usize>,
 ) -> TableCost {
     let mut leg = Cost::default();
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder, cap);
     finish_cost(leg, schedule, degrees)
 }
 
@@ -1534,6 +1596,7 @@ pub(crate) fn emit_batched_walk_classed(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
 ) -> super::whir_epoch::TableWalk {
     let n = shapes.len();
     assert_eq!(n, plans.len(), "one preprocessed plan per table");
@@ -1546,6 +1609,7 @@ pub(crate) fn emit_batched_walk_classed(
         &store.gkr,
         &global.plan,
         ladder,
+        cap,
     );
     let pairs: Vec<TablePairWires<'_>> = (0..n)
         .map(|t| TablePairWires {
@@ -1619,6 +1683,7 @@ pub(crate) fn emit_batched_walk(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
 ) -> super::whir_epoch::TableWalk {
     assert_eq!(shapes.len(), plans.len(), "one preprocessed plan per table");
     assert_eq!(shapes.len(), slots.len(), "one slot map per table");
@@ -1639,6 +1704,7 @@ pub(crate) fn emit_batched_walk(
         z,
         alpha_powers,
         beta,
+        cap,
     );
     let mut walk = super::whir_epoch::TableWalk {
         outputs: Vec::with_capacity(shapes.len()),
