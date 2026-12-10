@@ -11986,6 +11986,9 @@ pub(crate) fn block_statement_bytes(
             bytes.extend_from_slice(&u64::from(index).to_le_bytes());
         }
     }
+    // PoC closed ranges: the range header, as `absorb_block` appends it, so
+    // the statement's digest (a leaf's id) binds the header.
+    bytes.extend(crate::closedr::header_bytes(crate::closedr::get().as_ref()));
     bytes
 }
 

@@ -138,8 +138,18 @@ impl Drop for Restore {
 
 /// Binds the header (when set) into `t`, after the block statement.
 pub(crate) fn absorb(t: &mut impl IsTranscript<E>) {
-    let Some(h) = get() else {
-        return;
+    let bytes = header_bytes(get().as_ref());
+    if !bytes.is_empty() {
+        t.append_bytes(&bytes);
+    }
+}
+
+/// The bytes [`absorb`] appends for `header` (none for `None`), padded to a
+/// field element boundary. `block_statement_bytes` ends with them, so the
+/// statement's digest (a leaf's id, its level-1 bound) binds the header.
+pub(crate) fn header_bytes(header: Option<&RangeHeader>) -> Vec<u8> {
+    let Some(h) = header else {
+        return Vec::new();
     };
     let words = |t: &mut dyn FnMut(&[u8]), v: &[u32]| {
         t(&(v.len() as u64).to_le_bytes());
@@ -165,7 +175,7 @@ pub(crate) fn absorb(t: &mut impl IsTranscript<E>) {
     while bytes.len() % 8 != 0 {
         bytes.push(0);
     }
-    t.append_bytes(&bytes);
+    bytes
 }
 
 /// The prover's page configs under the header: an EDGE page becomes
@@ -653,8 +663,12 @@ pub(crate) fn edge_from(
         .iter()
         .position(|g| g.iter().any(|&i| is_edge(i)))
         .ok_or("no EDGE group")?;
-    if groups[first..].iter().any(|g| g.iter().any(|&i| !is_edge(i)))
-        || groups[..first].iter().any(|g| g.iter().any(|&i| is_edge(i)))
+    if groups[first..]
+        .iter()
+        .any(|g| g.iter().any(|&i| !is_edge(i)))
+        || groups[..first]
+            .iter()
+            .any(|g| g.iter().any(|&i| is_edge(i)))
     {
         return Err("a group mixes EDGE and other tables, or an EDGE group is not trailing");
     }
@@ -747,6 +761,106 @@ fn edge_claim(
 #[cfg(test)]
 mod join_tests {
     use super::*;
+
+    /// ★ J0: the statement's bytes (whose digest is a leaf's id and its
+    /// level-1 bound) bind the range header. One statement under two headers
+    /// gives two byte runs and two ids; without a header the bytes are
+    /// today's; under a header they are still the concatenation of the calls
+    /// the transcript absorbs.
+    #[test]
+    fn closedr_statement_bytes_bind_the_header() {
+        let zero = crate::TableCounts {
+            cpu: 0,
+            lt: 0,
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
+            mul: 0,
+            dvrm: 0,
+            shift: 0,
+            branch: 0,
+            memw_register: 0,
+            eq: 0,
+            bytewise: 0,
+            store: 0,
+            cpu32: 0,
+            keccak: 0,
+            keccak_rnd: 0,
+            ecsm: 0,
+            ecdas: 0,
+            hint: 0,
+            copy: 0,
+            blake3: 0,
+            is_wh: 0,
+            ecrec: 0,
+        };
+        let groups = vec![vec![0u32, 1], vec![2]];
+        let statement = crate::block_whir::BlockStatement {
+            table_num_vars: &[5, 5, 6],
+            runtime_page_ranges: &[],
+            table_counts: &zero,
+            public_output: b"out",
+            num_private_input_pages: 0,
+            groups: &groups,
+            fused_memory: [0; 2],
+            word_memory: [0; 7],
+            call_tables: &[],
+        };
+        let config = multilinear::whir_chain::ChainConfig::with_security(
+            2,
+            4,
+            20,
+            128,
+            multilinear::whir_chain::GrindBits::default(),
+        );
+        let digest = [7u8; 32];
+        let bytes = |header: Option<&RangeHeader>| {
+            with_header(header, || {
+                crate::block_whir::block_statement_bytes(statement, b"tag", &digest, &config)
+            })
+        };
+        let calls = |header: Option<&RangeHeader>| {
+            with_header(header, || {
+                crate::block_whir::block_statement_calls_with_digest(
+                    statement, b"tag", &digest, &config,
+                )
+                .expect("byte calls")
+                .concat()
+            })
+        };
+        let h0 = RangeHeader {
+            id: 0,
+            entry: vec![1, 2, 3],
+            exit: vec![4, 5, 6],
+            halts: false,
+            commit_start: 0,
+            edge_pages: vec![0x1000, 0x2000],
+        };
+        let mut h1 = h0.clone();
+        h1.exit[2] = 7;
+        let plain = bytes(None);
+        let (b0, b1) = (bytes(Some(&h0)), bytes(Some(&h1)));
+        assert_eq!(plain, calls(None));
+        assert_eq!(b0, calls(Some(&h0)));
+        assert_eq!(b1, calls(Some(&h1)));
+        assert!(b0.starts_with(&plain) && b0.len() > plain.len());
+        assert_ne!(b0, b1);
+        let id = |b: &[u8]| crate::statement::elf_digest(b);
+        assert_ne!(id(&b0), id(&b1));
+        assert_ne!(id(&b0), id(&plain));
+        // Every field of the header moves the bytes.
+        for change in [
+            |h: &mut RangeHeader| h.id = 1,
+            |h: &mut RangeHeader| h.entry[0] ^= 1,
+            |h: &mut RangeHeader| h.halts = true,
+            |h: &mut RangeHeader| h.commit_start = 4,
+            |h: &mut RangeHeader| h.edge_pages.pop().map(drop).unwrap_or(()),
+        ] {
+            let mut h = h0.clone();
+            change(&mut h);
+            assert_ne!(bytes(Some(&h)), b0, "{h:?}");
+        }
+    }
 
     /// ★ The output cap is the whole run's: 1 MiB then one byte is refused,
     /// 1 MiB split anywhere passes.

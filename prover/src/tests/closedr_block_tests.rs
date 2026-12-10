@@ -1308,14 +1308,20 @@ fn closedr_small_streamed_pair_default() {
         headers: [h0, h1],
         stamps: Default::default(),
     };
-    assert_eq!(run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]), Ok(()));
+    assert_eq!(
+        run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]),
+        Ok(())
+    );
     let (q1, g1) = prove(1, 128);
     let later = Pair {
         proofs: [pair.proofs[0].clone(), q1],
         headers: [pair.headers[0].clone(), g1],
         stamps: Default::default(),
     };
-    assert!(run.verify_pair(&later, [&later.headers[0], &later.headers[1]]).is_err());
+    assert!(
+        run.verify_pair(&later, [&later.headers[0], &later.headers[1]])
+            .is_err()
+    );
 }
 
 /// ★ Piece 5 C1: one part of a real block through today's levels driver to
@@ -1332,7 +1338,9 @@ fn closedr_prod_levels() {
         std::env::var_os("CLOSEDR_ELF"),
         std::env::var_os("CLOSEDR_INPUT"),
     ) else {
-        eprintln!("CLOSEDR levels: CLOSEDR_LEVELS_PART / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped");
+        eprintln!(
+            "CLOSEDR levels: CLOSEDR_LEVELS_PART / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped"
+        );
         return;
     };
     let elf = std::fs::read(elf).expect("the ELF");
