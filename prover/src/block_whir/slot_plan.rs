@@ -520,7 +520,7 @@ pub(crate) const FINISH_LIST: [(&str, usize); 35] = [
     ("ECDAS", 4),
     ("ECDAS_BN254", 3),
     ("ECREC_W", 1),
-    ("EQ", 3),
+    ("EQ", 4),
     ("FP254", 1),
     ("FP2_254", 2),
     ("FP2_381", 2),
@@ -802,6 +802,221 @@ impl SlotStream {
             polys('F'),
         )
     }
+}
+
+// ======================= piece 7: slot records, schedule digest, checker =======================
+
+/// Every kind a slot record can name, by its record id (the index).
+pub(crate) const RECORD_KINDS: [&str; 46] = [
+    "ARITH256",
+    "ARITH256_DIV",
+    "BN254",
+    "BRANCH",
+    "BYTEWISE",
+    "COPY_W",
+    "CPU",
+    "CPU32",
+    "DVRM",
+    "ECDAS",
+    "ECDAS_BN254",
+    "ECREC_W",
+    "EQ",
+    "FP254",
+    "FP2_254",
+    "FP2_381",
+    "FP381",
+    "JUMPDEST",
+    "JUMPDEST_STEP",
+    "KECCAK_RND",
+    "KECCAK_W",
+    "LT",
+    "MEMW_R",
+    "MEMW_W",
+    "MEM_LOAD2W",
+    "MEM_LOAD8",
+    "MEM_LOADW",
+    "MEM_STORE2W",
+    "MEM_STORE8",
+    "MEM_STOREW",
+    "MUL",
+    "SHA256",
+    "SHA256_ROUND",
+    "SHA256_SCHEDULE",
+    "SHIFT",
+    "LOCAL_BYTES",
+    "PAGE_W",
+    "PAGE_Z",
+    "PAGE_P",
+    "DECODE",
+    "BITWISE",
+    "REGISTER",
+    "HALT",
+    "KECCAK_RC",
+    "SHA256_K",
+    "BSWAP64",
+];
+
+/// Bytes of one slot record: kind id, presence, log height, class, then the table's first cell in the
+/// group's stack (u32 LE) and, for a page table, its base's page number (u32 LE). A multiple of 4.
+pub(crate) const RECORD_BYTES: usize = 12;
+
+/// A class's slot list (kind, slots), in record order.
+pub(crate) fn class_list(class: char) -> Vec<(&'static str, usize)> {
+    match class {
+        'K' => vec![("KECCAK_RND", 5), ("LOCAL_BYTES", 1)],
+        'C' => vec![("CPU", SLOT_CPU_GROUP)],
+        'E' => vec![("ECDAS", SLOT_ECDAS_GROUP)],
+        'W' => WALK_LIST.to_vec(),
+        'F' => FINISH_LIST
+            .iter()
+            .copied()
+            .chain([("LOCAL_BYTES", 1)])
+            .collect(),
+        'P' => PAGE_SLOTS.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// A group's class from its tables (kind, log height), in priority K, C, E, P, W, F; `None` when no class
+/// admits it.
+pub(crate) fn class_of(tables: &[(String, usize)]) -> Option<char> {
+    let only = |f: &dyn Fn(&(String, usize)) -> bool| tables.iter().all(f);
+    let n = tables.len();
+    if only(&|t| (t.0 == "KECCAK_RND" && t.1 == 16) || t.0 == "LOCAL_BYTES")
+        && tables.last().is_some_and(|t| t.0 == "LOCAL_BYTES")
+    {
+        return Some('K');
+    }
+    if n == SLOT_CPU_GROUP && only(&|t| t.0 == "CPU" && t.1 == SLOT_CPU_VARS) {
+        return Some('C');
+    }
+    if n == SLOT_ECDAS_GROUP && only(&|t| t.0 == "ECDAS" && t.1 == SLOT_ECDAS_VARS) {
+        return Some('E');
+    }
+    if only(&|t| is_page_or_fixed(&t.0)) {
+        return Some('P');
+    }
+    let fits = |class: char| {
+        let list = class_list(class);
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for t in tables {
+            *counts.entry(t.0.as_str()).or_default() += 1;
+        }
+        counts
+            .iter()
+            .all(|(k, &c)| list.iter().find(|l| l.0 == *k).is_some_and(|l| c <= l.1))
+    };
+    if only(&|t| WALK_KINDS.contains(&t.0.as_str())) && fits('W') {
+        return Some('W');
+    }
+    if fits('F') {
+        return Some('F');
+    }
+    None
+}
+
+/// One block's slot schedule: the class sequence, the records, their digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotSchedule {
+    pub classes: String,
+    pub records: Vec<u8>,
+    pub digest: [u8; 32],
+}
+
+/// The schedule of a statement's groups, recomputed by the host from what `block_frame` derived
+/// (its exact partition over the ELF's and the runtime's pages, its stacks). Refuses a group no class
+/// admits, a group not in canonical order (log heights non-increasing, a LOCAL_BYTES closer last), and a
+/// kind past its class list.
+pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<SlotSchedule, String> {
+    let refs = frame.airs.air_refs();
+    let first_page =
+        crate::block_whir::first_page_index(&frame.airs).map_err(|e| format!("{e:?}"))?;
+    let mut classes = String::new();
+    let mut records = Vec::new();
+    let mut at = 0usize;
+    for (g, &size) in frame.sizes.iter().enumerate() {
+        let members = &frame.order[at..at + size];
+        at += size;
+        let tables: Vec<(String, usize)> = members
+            .iter()
+            .map(|&air| (kind_of(refs[air].name()), frame.shapes[air].1))
+            .collect();
+        let class =
+            class_of(&tables).ok_or_else(|| format!("group {g}: no slot class admits it"))?;
+        // Canonical order: heights non-increasing, the closer last.
+        let own: Vec<&(String, usize)> = tables.iter().filter(|t| t.0 != "LOCAL_BYTES").collect();
+        if own.windows(2).any(|w| w[0].1 < w[1].1) {
+            return Err(format!(
+                "group {g}: not in canonical (height-descending) order"
+            ));
+        }
+        if tables
+            .iter()
+            .position(|t| t.0 == "LOCAL_BYTES")
+            .is_some_and(|p| p + 1 != tables.len())
+        {
+            return Err(format!("group {g}: the closer is not last"));
+        }
+        classes.push(class);
+        let layout = &frame.stack_layouts[g];
+        // The first column of each table, in the group's column order.
+        let mut column = 0usize;
+        let mut firsts = Vec::with_capacity(size);
+        for &air in members {
+            let p = layout
+                .placement(column)
+                .ok_or("a table past the stack's columns")?;
+            firsts.push(((p.poly as u64) << p.n_stack) + p.offset as u64);
+            column += frame.shapes[air].0;
+        }
+        let list = class_list(class);
+        let mut used = vec![false; size];
+        for (kind, slots) in list {
+            let kind_id = RECORD_KINDS
+                .iter()
+                .position(|k| *k == kind)
+                .map_or(255u8, |i| i as u8);
+            let mut taken = 0usize;
+            for (i, &air) in members.iter().enumerate() {
+                if taken == slots {
+                    break;
+                }
+                if used[i] || tables[i].0 != kind {
+                    continue;
+                }
+                used[i] = true;
+                taken += 1;
+                let aux = if kind.starts_with("PAGE") && air >= first_page {
+                    frame
+                        .page_tables
+                        .get(air - first_page)
+                        .map_or(0, |t| (t.base >> 12) as u32)
+                } else {
+                    0
+                };
+                let offset = u32::try_from(firsts[i]).map_err(|_| "an offset past 2^32 cells")?;
+                records.extend_from_slice(&[kind_id, 1, tables[i].1 as u8, class as u8]);
+                records.extend_from_slice(&offset.to_le_bytes());
+                records.extend_from_slice(&aux.to_le_bytes());
+            }
+            for _ in taken..slots {
+                records.extend_from_slice(&[kind_id, 0, 0, class as u8]);
+                records.extend_from_slice(&[0u8; 8]);
+            }
+        }
+        if let Some(i) = used.iter().position(|u| !u) {
+            return Err(format!(
+                "group {g}: {} past its class {class} list",
+                tables[i].0
+            ));
+        }
+    }
+    let digest = crate::statement::elf_digest(&records);
+    Ok(SlotSchedule {
+        classes,
+        records,
+        digest,
+    })
 }
 
 /// Today's committed cells: each stated group at its own layout.
@@ -1437,5 +1652,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Piece 7: the slot schedule over slot-packed statements (run 5) and its refusals.
+    #[test]
+    #[ignore = "route-2 piece 7: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_piece7_schedule_and_mutants() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let frame_of = |st: &crate::block_whir::OwnedBlockStatement| {
+            crate::block_whir::block_frame(st.view(), &elf, &opts, &format)
+        };
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame = frame_of(&st).expect("frame");
+            let t = std::time::Instant::now();
+            let sched = super::slot_schedule(&frame);
+            let secs = t.elapsed().as_secs_f64();
+            match &sched {
+                Ok(s) => println!(
+                    "R2P7 {} classes {} records {} B ({} slots) digest {:02x?} in {:.3} ms",
+                    block_of(path),
+                    s.classes,
+                    s.records.len(),
+                    s.records.len() / RECORD_BYTES,
+                    &s.digest[..6],
+                    secs * 1e3
+                ),
+                Err(e) => println!("R2P7 {} REFUSED: {e}", block_of(path)),
+            }
+            let sched = sched.expect("a slot statement schedules");
+            // Same statement twice: same schedule.
+            assert_eq!(
+                super::slot_schedule(&frame_of(&st).unwrap()).unwrap(),
+                sched
+            );
+            // Mutant 1: two tables of different heights in one tail group swapped (canonical order broken).
+            let refs_shapes = frame.shapes.clone();
+            let mut m1 = st.clone();
+            let g = m1
+                .groups
+                .iter()
+                .position(|g| {
+                    g.windows(2)
+                        .any(|w| refs_shapes[w[0] as usize].1 > refs_shapes[w[1] as usize].1)
+                        && !g
+                            .iter()
+                            .any(|&t| t as usize >= frame.local_base.unwrap_or(usize::MAX))
+                })
+                .expect("a group with two heights");
+            let k = m1.groups[g]
+                .windows(2)
+                .position(|w| refs_shapes[w[0] as usize].1 > refs_shapes[w[1] as usize].1)
+                .unwrap();
+            m1.groups[g].swap(k, k + 1);
+            let r1 = frame_of(&m1)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|f| super::slot_schedule(&f));
+            println!("R2P7 mutant out-of-order: {:?}", r1.as_ref().err());
+            assert!(r1.is_err(), "an out-of-order group must be refused");
+            // Mutant 2: a page table omitted from its group and stated twice elsewhere (exact partition).
+            let mut m2 = st.clone();
+            let pg = m2.groups.len() - 1;
+            let dup = m2.groups[pg][0];
+            m2.groups[0].push(dup);
+            let r2 = frame_of(&m2)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|f| super::slot_schedule(&f));
+            println!("R2P7 mutant page twice: {:?}", r2.as_ref().err());
+            assert!(r2.is_err());
+            let mut m3 = st.clone();
+            m3.groups[pg].remove(0);
+            let r3 = frame_of(&m3)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|f| super::slot_schedule(&f));
+            println!("R2P7 mutant page omitted: {:?}", r3.as_ref().err());
+            assert!(r3.is_err());
+            // Mutant 4: the closer moved off the end of its group.
+            let mut m4 = st.clone();
+            if let Some(gk) = m4.groups.iter().position(|g| {
+                g.len() > 2
+                    && g.last()
+                        .is_some_and(|&t| Some(t as usize) >= frame.local_base)
+            }) {
+                let n = m4.groups[gk].len();
+                m4.groups[gk].swap(n - 1, n - 2);
+                let r4 = frame_of(&m4)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|f| super::slot_schedule(&f));
+                println!("R2P7 mutant closer moved: {:?}", r4.as_ref().err());
+                assert!(r4.is_err());
+            }
+            // Mutant 5: a table moved into a full CPU group (past its class list).
+            let mut m5 = st.clone();
+            if let Some(gc) = sched.classes.find('C') {
+                let gf = sched.classes.rfind('F').expect("a finish group");
+                let moved = m5.groups[gf].remove(0);
+                m5.groups[gc].insert(0, moved);
+                let r5 = frame_of(&m5)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|f| super::slot_schedule(&f));
+                println!("R2P7 mutant past the list: {:?}", r5.as_ref().err());
+                assert!(r5.is_err());
+            }
+            // Mutant 6: two slot records' offsets swapped: the digest the host recomputes differs.
+            let mut rec = sched.records.clone();
+            let (a, b) = (4, RECORD_BYTES + 4);
+            for j in 0..4 {
+                rec.swap(a + j, b + j);
+            }
+            if rec != sched.records {
+                assert_ne!(crate::statement::elf_digest(&rec), sched.digest);
+                println!("R2P7 mutant offsets swapped: digest differs");
+            }
+        }
+    }
+
+    #[test]
+    fn a_kind_past_every_class_list_has_no_class() {
+        let t = |k: &str, v: usize| (k.to_string(), v);
+        assert_eq!(class_of(&vec![t("CPU", 21); 6]), Some('C'));
+        assert_eq!(class_of(&vec![t("ECDAS", 17); 7]), Some('E'));
+        assert_eq!(
+            class_of(&[t("KECCAK_RND", 16), t("LOCAL_BYTES", 16)]),
+            Some('K')
+        );
+        assert_eq!(class_of(&[t("MEMW_W", 21), t("SHIFT", 21)]), Some('W'));
+        // 2 LT: past the walk list (1), inside the finish list (2).
+        assert_eq!(class_of(&[t("LT", 19), t("LT", 18)]), Some('F'));
+        // 9 BYTEWISE: past the finish list (8), and no other class takes it.
+        assert_eq!(class_of(&vec![t("BYTEWISE", 18); 9]), None);
+        // A kind no list names.
+        assert_eq!(class_of(&[t("NOT_A_KIND", 10)]), None);
     }
 }
