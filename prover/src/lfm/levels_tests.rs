@@ -1359,7 +1359,9 @@ fn driven_under_levels_split(setting: math_cuda::device::TwoCardSplit) -> u64 {
     );
     let _restore = Restore;
     // With the test query counts, a production stack can fit the whole
-    // level in one group. Use a smaller cap for the smoke test's two drivers.
+    // level in one group, and one group is never split (`plan_cards`: fewer
+    // than two groups free of a pin). Use a smaller cap for the smoke test's
+    // two drivers: 2^22, at which each level here is five or six groups.
     #[cfg(feature = "test-security")]
     let _stack = super::wlfm::test_format::use_small_card_stack();
     let guest = if cfg!(feature = "test-security") {

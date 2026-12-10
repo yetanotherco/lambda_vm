@@ -3,9 +3,9 @@
 //! One WHIR chain per run of a group's stacked polynomials
 //! (`GroupFold::Indexed`) with its round 0 on the card: the polynomials'
 //! openings in lockstep, the index rounds over their bound tables laid slot by
-//! slot, the successor encoded from the combined bound message (or each
-//! codeword folded and the folds combined there) — proves the SAME bytes as
-//! the host alone, codewords, folds, trees and factors all on the host.
+//! slot, every successor encoded from the combined bound message (the WHIR
+//! round form's: never a fold) — proves the SAME bytes as the host alone,
+//! codewords, folds, trees and factors all on the host.
 //!
 //! ```text
 //! cargo test --release -p multilinear --features cuda,test-faults --test whir_group_device -- --test-threads=1
@@ -17,8 +17,9 @@
 //! different forms for their lean rounds (tile and share); and a 2^6 stack,
 //! below every card threshold, where a card build proves on the host. Arms: the
 //! defaults; the share form; the tile form checked against the share form on
-//! every round; no lean rounds; four and six lean rounds; every successor
-//! folded and combined on the card; resident columns; and the host fallback —
+//! every round; no lean rounds; four and six lean rounds; the successor's knob
+//! off (which the round form's encode does not read); resident columns; and
+//! the host fallback —
 //! the card's codewords with the factors declined, which must be COUNTED.
 //! Every path is asserted TAKEN in its arm by its counter, so a card that
 //! declined could not turn a comparison into one of the host with itself. One
@@ -63,6 +64,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// polynomials, at blowup `2^log_blowup`; no grind, whose nonce is not
 /// reproducible across two searches.
 fn config(log_blowup: usize) -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup,
         log_folding: 4,
@@ -75,6 +78,7 @@ fn config(log_blowup: usize) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 /// Columns stacked as `heights` gives them, each claimed at the point of its
@@ -183,8 +187,8 @@ fn cases() -> Vec<Case> {
 enum Arm {
     /// Every codeword, fold, tree and factor on the host: the reference.
     Host,
-    /// Nothing forced: auto lean rounds, the fused fold, and each first
-    /// successor encoded from its bound message.
+    /// Nothing forced: auto lean rounds, the fused fold, and each successor
+    /// encoded from its bound message.
     Defaults,
     /// The lean rounds in share form (`LAMBDA_VM_WHIR_LEAN_TILES=0`).
     ShareForm,
@@ -195,8 +199,10 @@ enum Arm {
     Materialised,
     /// Four, then six lean rounds (`LAMBDA_VM_WHIR_LEAN_ROUNDS`).
     Lean(usize),
-    /// Every successor folded (`gpu::encode_successor_in_effect` off): a grouped
-    /// one is each codeword folded and the folds combined on the card.
+    /// The successor's knob off (`gpu::encode_successor_in_effect`): under the
+    /// round form a successor is encoded whatever it says, so this arm proves
+    /// the knob does not reach a grouped chain, which encodes as at the
+    /// defaults and combines nothing.
     Folded,
     /// The codewords on the card, every opening's factors declined there: the
     /// host's grouped round 0, which must be counted.
@@ -240,6 +246,7 @@ struct Moved {
     host_chains: u64,
     combined: u64,
     encoded: u64,
+    host_encoded: u64,
     opens: u64,
     lean: u64,
     tiles: u64,
@@ -258,6 +265,7 @@ fn counters() -> Moved {
         host_chains: gpu::grouped_host_chains(),
         combined: gpu::grouped_combined_successors(),
         encoded: gpu::encoded_successors(),
+        host_encoded: gpu::round_form_host_encodes(),
         opens: gpu::open_calls(),
         lean: gpu::lean_open_calls(),
         tiles: gpu::lean_tile_opens(),
@@ -276,6 +284,7 @@ fn since(before: Moved) -> Moved {
         host_chains: now.host_chains - before.host_chains,
         combined: now.combined - before.combined,
         encoded: now.encoded - before.encoded,
+        host_encoded: now.host_encoded - before.host_encoded,
         opens: now.opens - before.opens,
         lean: now.lean - before.lean,
         tiles: now.tiles - before.tiles,
@@ -349,6 +358,9 @@ fn prove_arm(
     assert_eq!(grouped, c.grouped, "{tag}: grouped chains");
 
     let card = c.on_card;
+    // A chain commits a successor in every round but its last: three at this
+    // stack, whose schedule is [6, 4, 4, 2] (First(6), then folds of 4).
+    let successors = config(c.log_blowup).rounds(c.layout.n_stack()) as u64 - 1;
     match arm {
         Arm::Host => {
             assert_eq!(moved.card_chains, 0, "{tag}: a grouped round 0 on the card");
@@ -371,16 +383,21 @@ fn prove_arm(
                 c.grouped_polys + (c.chains - c.grouped),
                 "{tag}: every polynomial's factors counted on the host"
             );
+            // Under the round form no successor is folded: a grouped
+            // chain's are encoded on the host, from the message its host
+            // factors bound.
+            assert_eq!(moved.combined, 0, "{tag}: a successor combined");
             assert_eq!(
-                moved.combined, c.grouped,
-                "{tag}: every grouped successor folded and combined on the card"
+                moved.host_encoded,
+                c.grouped * successors,
+                "{tag}: every grouped successor encoded on the host"
             );
             // A run of one falls back as today: its host-built tables go to
-            // the card whole, and its successor is encoded from them there.
+            // the card whole, and its successors are encoded from them there.
             assert_eq!(
                 moved.encoded,
-                c.chains - c.grouped,
-                "{tag}: successors encoded (the runs of one alone)"
+                (c.chains - c.grouped) * successors,
+                "{tag}: successors encoded on the card (the runs of one alone)"
             );
         }
         _ if card => {
@@ -396,12 +413,16 @@ fn prove_arm(
                 c.grouped_polys + (c.chains - c.grouped),
                 "{tag}: one card opening a polynomial"
             );
-            let (encoded, combined) = if arm == Arm::Folded {
-                (0, c.grouped)
-            } else {
-                (c.chains, 0)
-            };
+            // Under the round form every round that commits a successor
+            // encodes it from the bound message, whatever the knob says
+            // (`Arm::Folded`): one a round but the last a chain, and none is
+            // folded and combined.
+            let (encoded, combined) = (c.chains * successors, 0);
             assert_eq!(moved.encoded, encoded, "{tag}: successors encoded");
+            assert_eq!(
+                moved.host_encoded, 0,
+                "{tag}: a successor encoded on the host"
+            );
             assert_eq!(moved.combined, combined, "{tag}: successors combined");
             let lean = if arm == Arm::Materialised {
                 0

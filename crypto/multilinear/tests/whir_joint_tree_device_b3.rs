@@ -361,7 +361,8 @@ fn a_production_shaped_round0_opening_on_the_host_reports_its_seconds_and_peak()
     let cfg = ChainConfig {
         log_blowup: 1,
         ..config(Round0Trees::One)
-    };
+    }
+    .with_test_round_form(27);
     let stack = Stack::new("the production shape", &[27; 3], 27);
     assert_eq!(stack.trees(&cfg), 1, "one joint tree");
     let gib = |b: Option<u64>| b.map_or(f64::NAN, |b| b as f64 / (1u64 << 30) as f64);
@@ -418,7 +419,8 @@ fn a_production_shaped_blake3_joint_run_on_the_card_has_the_hosts_root() {
     let cfg = ChainConfig {
         log_blowup: 1,
         ..config(Round0Trees::One)
-    };
+    }
+    .with_test_round_form(27);
     let columns: Vec<Mle<F>> = (0..3).map(|i| column(27, 97 + 13 * i)).collect();
     let layout = StackedLayout::build(&[27; 3], 27).unwrap();
     assert_eq!(layout.num_polys(), 3, "one run of three");

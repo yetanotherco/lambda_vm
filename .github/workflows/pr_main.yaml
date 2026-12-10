@@ -431,11 +431,14 @@ jobs:
           path: executor/program_artifacts
 
       - name: Run comprehensive prover tests
+        # `all`, not `ignored-only`: the BLAKE3 base test is not #[ignore]d
+        # (the PR shards skip it through ci-slow-tests.txt), and the levels
+        # driver test is; the filter names both.
         run: |
           cargo nextest run \
             --archive-file prover-tests.tar.zst \
             --test-threads=1 \
-            --run-ignored ignored-only \
+            --run-ignored all \
             -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers) | test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
 
       - name: Check production posture and prover doctests on the host
