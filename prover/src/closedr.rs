@@ -283,6 +283,7 @@ pub fn verify_pair(
     if h1.entry != h0.exit {
         return Err(PairRefusal::Header("range 1's entry is not range 0's exit"));
     }
+    check_output_total(proofs[0].public_output.len(), proofs[1].public_output.len())?;
     if u64::from(h1.commit_start) != proofs[0].public_output.len() as u64 {
         return Err(PairRefusal::Header(
             "range 1's commit start is not range 0's output",
@@ -334,6 +335,19 @@ pub fn verify_pair(
             Ok(Err(refusal)) => return Err(PairRefusal::Range(r as u8, format!("{refusal:?}"))),
             Err(e) => return Err(PairRefusal::Range(r as u8, format!("{e:?}"))),
         }
+    }
+    Ok(())
+}
+
+/// The executor's cap on the committed bytes holds for the whole run, not
+/// per range: a prefix that commits the cap and a suffix that commits one more
+/// byte each pass their own check, yet the run has no execution.
+pub(crate) fn check_output_total(len0: usize, len1: usize) -> Result<(), PairRefusal> {
+    let total = (len0 as u64).checked_add(len1 as u64);
+    if total.is_none_or(|t| t > executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE) {
+        return Err(PairRefusal::Header(
+            "the two ranges' output passes the executor's cap",
+        ));
     }
     Ok(())
 }
@@ -408,4 +422,26 @@ fn edge_group_roots(
         ));
     }
     Ok((groups, roots))
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    /// ★ The output cap is the whole run's: 1 MiB then one byte is refused,
+    /// 1 MiB split anywhere passes.
+    #[test]
+    fn closedr_join_output_cap_is_cumulative() {
+        let cap = executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE as usize;
+        assert_eq!(cap, 1 << 20);
+        assert_eq!(
+            check_output_total(cap, 1),
+            Err(PairRefusal::Header(
+                "the two ranges' output passes the executor's cap"
+            ))
+        );
+        assert_eq!(check_output_total(cap - 1, 1), Ok(()));
+        assert_eq!(check_output_total(0, cap), Ok(()));
+        assert!(check_output_total(usize::MAX, usize::MAX).is_err());
+    }
 }
