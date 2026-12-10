@@ -181,6 +181,103 @@ pub fn lower_fused_grid_split<B: IsField + 'static>(
     ])
 }
 
+/// Steps (with `ACC`s) a part of a round split aims at, and the most parts a
+/// program is split into: a 2,000-step program goes in about eight parts, a
+/// 36,000-step one in 64 of about 570.
+pub const SPLIT_PART_STEPS: usize = 256;
+pub const SPLIT_MAX_PARTS: usize = 64;
+
+/// The program split by roots for the small later rounds
+/// (`FusedZerocheck::prepare_round_split`): the roots, in the order of the steps
+/// that make them, cut into parts of about [`SPLIT_PART_STEPS`] steps each
+/// (at most [`SPLIT_MAX_PARTS`]), a part counting the steps its roots need.
+/// Each part is lowered on its own ([`lower_fused_part`]: its live steps
+/// only, its own slots), so a step two parts need is in both. The parts' steps
+/// are returned one after the other, each part's constants re-indexed into
+/// the joined list, with the part bounds `[0, …, steps]` and the largest
+/// part's live set. `None` for a program under two parts, off Goldilocks, or
+/// past [`crate::gpu::MAX_SLOTS`]. The `ACC`s of all parts are those of
+/// [`lower_fused`], so the parts' sums add up to its sum exactly.
+pub fn lower_fused_round_split<B: IsField + 'static>(
+    constraints: &Constraints<B>,
+) -> Option<(LoweredFused, Vec<u32>)> {
+    let steps = constraints.steps();
+    let roots = constraints.roots();
+    let target = SPLIT_PART_STEPS.max((steps.len() + roots.len()).div_ceil(SPLIT_MAX_PARTS));
+    if steps.len() + roots.len() < 2 * target {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..roots.len()).collect();
+    order.sort_by_key(|&i| roots[i]);
+    // `stamp[s] == part`: step `s` is already counted in the part.
+    let mut stamp = vec![u32::MAX; steps.len()];
+    let mut stack = Vec::new();
+    let mut cone = |stamp: &mut [u32], part: u32, root: u32| -> Option<usize> {
+        let mut added = 0;
+        stack.push(root);
+        while let Some(s) = stack.pop() {
+            let at = stamp.get_mut(s as usize)?;
+            if *at == part {
+                continue;
+            }
+            *at = part;
+            added += 1;
+            match steps[s as usize] {
+                Op::Fixed(_) | Op::Var(_) => {}
+                Op::Neg(a) => stack.push(a),
+                Op::Add(a, b) | Op::Sub(a, b) | Op::Mul(a, b) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+            }
+        }
+        Some(added)
+    };
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut current = Vec::new();
+    let mut size = 0;
+    for i in order {
+        let mut added = cone(&mut stamp, groups.len() as u32, roots[i])?;
+        if !current.is_empty() && size + added + 1 > target {
+            groups.push(core::mem::take(&mut current));
+            size = 0;
+            added = cone(&mut stamp, groups.len() as u32, roots[i])?;
+        }
+        size += added + 1;
+        current.push(i);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    if groups.len() < 2 {
+        return None;
+    }
+    let mut joined = LoweredFused {
+        nodes: Vec::new(),
+        base_consts: Vec::new(),
+        ext_consts: Vec::new(),
+        num_slots: 1,
+    };
+    let mut bounds = vec![0u32];
+    for group in &groups {
+        let part = lower_fused_part(constraints, Some(group))?;
+        let base = u64::try_from(joined.base_consts.len()).ok()?;
+        for node in part.nodes.chunks_exact(2) {
+            let word = if node[0] & 0xFFFF_FFFF == u64::from(crate::gpu::op::FIXED) {
+                node[0] + (base << 32)
+            } else {
+                node[0]
+            };
+            joined.nodes.extend_from_slice(&[word, node[1]]);
+        }
+        joined.base_consts.extend_from_slice(&part.base_consts);
+        joined.ext_consts.extend_from_slice(&part.ext_consts);
+        joined.num_slots = joined.num_slots.max(part.num_slots);
+        bounds.push(u32::try_from(joined.nodes.len() / 2).ok()?);
+    }
+    Some((joined, bounds))
+}
+
 fn lower_fused_part<B: IsField + 'static>(
     constraints: &Constraints<B>,
     selected: Option<&[usize]>,
@@ -1298,6 +1395,12 @@ where
                     .unwrap_or(false)
             });
 
+        // The small later rounds walk the program split by roots on more
+        // threads; without room for it they walk it whole, as the large ones.
+        if let Some((split, parts)) = lower_fused_round_split(constraints) {
+            let _ = session.prepare_round_split(split.device_program(&betas), &parts);
+        }
+
         // ── rounds 0 and 1: one base-field pass, queued ──
         let tick = Instant::now();
         let queued = session
@@ -1643,6 +1746,62 @@ mod tests {
             drop(done);
             assert_eq!(wait_for_opening_release(None), Some(true));
         });
+    }
+
+    /// The round split's parts add up to the whole program on any row, every
+    /// root in exactly one part; dropping a part changes the sum (the parts are
+    /// load-bearing) and a program under two parts is not split.
+    #[test]
+    fn round_split_parts_sum_to_the_whole_program() {
+        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
+        type FE = FieldElement<Ext3>;
+        // 300 roots over 16 columns, each `(c_a·c_b + k)·c_c − c_d`, neighbours
+        // sharing their products, some selected by column 15.
+        let width = 16u32;
+        let mut steps: Vec<Op<Ext3>> = (0..width).map(Op::Var).collect();
+        let (mut roots, mut selectors) = (Vec::new(), Vec::new());
+        let mut prev = 0u32;
+        for i in 0..300u32 {
+            let base = steps.len() as u32;
+            steps.push(Op::Mul(i % 13, (i * 7 + 3) % 13));
+            steps.push(Op::Fixed(FE::from(u64::from(i) + 5)));
+            steps.push(Op::Add(base, base + 1));
+            steps.push(Op::Mul(base + 2, (i * 5 + 1) % 14));
+            steps.push(Op::Sub(base + 3, prev));
+            prev = base;
+            roots.push(base + 4);
+            selectors.push((i % 3 == 0).then_some(15));
+        }
+        let constraints = Constraints::<Gl>::from_extension(&steps, &roots, &selectors, 4).unwrap();
+        let whole = lower_fused(&constraints).unwrap();
+        let (split, parts) = lower_fused_round_split(&constraints).unwrap();
+        assert!(parts.len() >= 4, "{} parts", parts.len() - 1);
+        assert_eq!(parts[0], 0);
+        assert_eq!(*parts.last().unwrap() as usize, split.nodes.len() / 2);
+        let accs = |nodes: &[u64]| -> Vec<u32> {
+            let mut out: Vec<u32> = nodes
+                .chunks_exact(2)
+                .filter(|n| n[0] & 0xFFFF_FFFF == u64::from(op::ACC))
+                .map(|n| (n[1] >> 32) as u32)
+                .collect();
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(accs(&split.nodes), accs(&whole.nodes), "every root once");
+        let betas: Vec<FE> = (0..roots.len() as u64).map(|i| FE::from(3 * i + 1)).collect();
+        for row in 0..4u64 {
+            let values: Vec<FB> = (0..u64::from(width)).map(|c| FB::from(c * 31 + row * 977 + 2)).collect();
+            let want = run_lowered_host(&whole, &betas, &values);
+            assert_eq!(run_lowered_host(&split, &betas, &values), want);
+            // Mutant: the last part dropped.
+            let cut = parts[parts.len() - 2] as usize * 2;
+            let dropped = LoweredFused {
+                nodes: split.nodes[..cut].to_vec(),
+                ..split.clone()
+            };
+            assert_ne!(run_lowered_host(&dropped, &betas, &values), want);
+        }
+        assert!(lower_fused_round_split(&two_roots()).is_none());
     }
 
     /// `x·y + 3` and `x − y` as two roots, the second selected by factor 2.

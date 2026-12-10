@@ -1187,18 +1187,29 @@ extern "C" __global__ void zc_halve(uint64_t *__restrict__ table, uint64_t half)
 // A later round, with integer nodes: `gridDim.y` is `num_a + 2` and each block owns
 // one of them. Block row `y < num_a` sums `eq_r[j]·C(j, node[y])`, every factor
 // read at the integer node `k = node[y]` as `lo + k·(hi − lo)` (`lo` itself at
-// `k = 0`); row `num_a + b` sums `eq_rho[j]·L[j + b·half]`. The per-block sums go
-// to `d_partials[(y·gridDim.x + block)·3]`.
+// `k = 0`); row `num_a + b` sums `eq_rho[j]·L[j + b·half]`.
+//
+// The program is `num_parts` parts, part `p` the steps `[d_parts[p], d_parts[p + 1])`
+// (each a set of roots with their own steps, slots numbered from 0; one part is the
+// whole program). `gridDim.z` splits the parts: block layer `z` walks the parts
+// `z, z + gridDim.z, …`, so a small round, whose cube leaves the card idle, gets
+// `gridDim.z` times the threads and each thread a `gridDim.z`-th of the walk. `C`
+// is the sum of its parts' `ACC`s, so the layers' sums add up to today's. Layer
+// `z > 0` of a bus row adds zero. The per-block sums go to
+// `d_partials[((y·gridDim.z + z)·gridDim.x + block)·3]`: row `y`'s
+// `gridDim.z·gridDim.x` partials in a run, for the reduce.
 extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     const uint64_t *const *__restrict__ d_factors, uint64_t half,
-    const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,
-    const uint64_t *__restrict__ d_consts, const uint64_t *__restrict__ d_betas,
-    const uint32_t *__restrict__ d_node_ints, uint32_t num_a,
-    const uint64_t *__restrict__ d_eq_r, const uint64_t *__restrict__ d_eq_rho,
+    const uint64_t *__restrict__ d_nodes, const uint32_t *__restrict__ d_parts,
+    uint32_t num_parts, const uint64_t *__restrict__ d_consts,
+    const uint64_t *__restrict__ d_betas, const uint32_t *__restrict__ d_node_ints,
+    uint32_t num_a, const uint64_t *__restrict__ d_eq_r, const uint64_t *__restrict__ d_eq_rho,
     const uint64_t *__restrict__ d_l, uint64_t *__restrict__ d_slots,
     uint64_t *__restrict__ d_partials) {
-    uint64_t tid = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x;
-    uint64_t num_threads = (uint64_t)gridDim.x * gridDim.y * blockDim.x;
+    uint64_t tid =
+        (((uint64_t)blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x +
+        threadIdx.x;
+    uint64_t num_threads = (uint64_t)gridDim.x * gridDim.y * gridDim.z * blockDim.x;
     uint64_t *slots = d_slots + tid;
     uint64_t start = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t step = (uint64_t)gridDim.x * blockDim.x;
@@ -1208,7 +1219,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
         uint64_t k = d_node_ints[blockIdx.y];
         for (uint64_t j = start; j < half; j += step) {
             Fe3 c = ext3::zero();
-            for (uint64_t i = 0; i < num_nodes; i++) {
+            for (uint32_t part = blockIdx.z; part < num_parts; part += gridDim.z)
+            for (uint64_t i = d_parts[part], end = d_parts[part + 1]; i < end; i++) {
                 Node nd = load_node(d_nodes, i);
                 switch (nd.op) {
                 case OP_VAR: {
@@ -1265,7 +1277,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
             }
             acc = ext3::add(acc, ext3::mul(load_ext(d_eq_r + j * 3), c));
         }
-    } else {
+    } else if (blockIdx.z == 0) {
         uint64_t b = blockIdx.y - num_a;
         for (uint64_t j = start; j < half; j += step) {
             acc = ext3::add(acc, ext3::mul(load_ext(d_eq_rho + j * 3),
@@ -1289,7 +1301,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
+        uint64_t at =
+            (((uint64_t)blockIdx.y * gridDim.z + blockIdx.z) * gridDim.x + blockIdx.x) * 3;
         d_partials[at + 0] = shared[0];
         d_partials[at + 1] = shared[1];
         d_partials[at + 2] = shared[2];

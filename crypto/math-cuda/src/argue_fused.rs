@@ -77,6 +77,44 @@ pub mod bus_rows {
     }
 }
 
+/// Block layers a small round's split launch takes: as many as fill the card
+/// ([`MAX_LAUNCH_THREADS`]) where today's launch of `threads` leaves it idle,
+/// at most one a part. 1 (today's launch, whole program) when the card is
+/// already half full: there the split's duplicated steps would cost more than
+/// the threads give.
+fn split_layers(threads: u64, num_parts: u32) -> u32 {
+    (MAX_LAUNCH_THREADS / threads.max(1))
+        .min(num_parts as u64)
+        .max(1) as u32
+}
+
+/// A/B switch for the split rounds, `LAMBDA_VM_ZC_SPLIT`: on by default, `0`
+/// today's launch, `shadow` today's kept and the split timed beside it.
+pub mod round_split {
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        Off,
+        On,
+        Shadow,
+    }
+
+    pub(super) fn mode() -> Mode {
+        static MODE: OnceLock<Mode> = OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("LAMBDA_VM_ZC_SPLIT").as_deref() {
+            Ok("0") => Mode::Off,
+            Ok("shadow") => Mode::Shadow,
+            _ => Mode::On,
+        })
+    }
+}
+
+fn canonical(v: u64) -> u64 {
+    const P: u64 = 0xFFFF_FFFF_0000_0001;
+    if v >= P { v - P } else { v }
+}
+
 /// Scratch ceiling for the per-thread slot files, as the round kernel's.
 const SLOT_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_THREADS: u64 = 1 << 20;
@@ -120,6 +158,19 @@ struct Second {
     eq_rho: CudaSlice<u64>,
 }
 
+/// The program split by roots for the small later rounds
+/// ([`FusedZerocheck::prepare_round_split`]): the parts' steps one after the
+/// other, part `p` from `parts[p]` to `parts[p + 1]`, their constants, and
+/// the largest part's live set.
+struct RoundSplit {
+    nodes: CudaSlice<u64>,
+    ext_consts: CudaSlice<u64>,
+    parts: CudaSlice<u32>,
+    num_parts: u32,
+    num_slots: usize,
+    _room: DeviceReservation,
+}
+
 struct GridProgram {
     nodes: CudaSlice<u64>,
     num_nodes: u64,
@@ -141,6 +192,9 @@ pub struct FusedZerocheck<'f> {
     base_consts: CudaSlice<u64>,
     ext_consts: CudaSlice<u64>,
     grid_split: Option<([GridProgram; 2], DeviceReservation)>,
+    /// `[0, num_nodes]`: the whole program as one part.
+    whole: CudaSlice<u32>,
+    round_split: Option<RoundSplit>,
     betas: CudaSlice<u64>,
     num_slots: usize,
     term_slots: CudaSlice<u32>,
@@ -419,6 +473,7 @@ impl<'f> FusedZerocheck<'f> {
         let sums = alloc_zeros_or_trim::<u64>(&stream, (MAX_ROWS + 8) * 3)?;
         let points = alloc_zeros_or_trim::<u64>(&stream, MAX_ROWS)?;
         let node_ints = alloc_zeros_or_trim::<u32>(&stream, MAX_ROWS)?;
+        let whole = htod_or_trim(&stream, &[0, (program.nodes.len() / 2) as u32])?;
         let scratch = alloc_zeros_or_trim::<u64>(&stream, 12)?;
         let violation = alloc_zeros_or_trim::<u64>(&stream, 1)?;
         let rows_l = if from_rows {
@@ -444,6 +499,8 @@ impl<'f> FusedZerocheck<'f> {
             num_nodes: (program.nodes.len() / 2) as u64,
             base_consts,
             grid_split: None,
+            whole,
+            round_split: None,
             ext_consts,
             betas,
             num_slots: program.num_slots.max(1),
@@ -689,6 +746,44 @@ impl<'f> FusedZerocheck<'f> {
             })
         };
         self.grid_split = Some(([upload(parts[0])?, upload(parts[1])?], room));
+        Ok(true)
+    }
+
+    /// The program split by roots for the small later rounds: `program`
+    /// is the parts' steps one after the other (each part's slots and
+    /// constants its own, its constants' indices into `program`'s), part `p`
+    /// the steps `parts[p]..parts[p + 1]`, `program.num_slots` the largest
+    /// part's live set. A round whose cube leaves the card idle walks the
+    /// parts on that many more threads ([`round_enqueue`](Self::round_enqueue)).
+    /// `false` (nothing changes) when the card has no room for it.
+    pub fn prepare_round_split(
+        &mut self,
+        program: FusedProgram<'_>,
+        parts: &[u32],
+    ) -> Result<bool> {
+        assert!(parts.len() >= 3, "a split has two parts or more");
+        assert_eq!(parts[0], 0);
+        assert_eq!(*parts.last().unwrap() as usize, program.nodes.len() / 2);
+        let bytes =
+            (program.nodes.len() + program.ext_consts.len().max(3) + parts.len()) as u64 * 8;
+        let Ok(room) = backend()?.try_reserve(bytes) else {
+            return Ok(false);
+        };
+        self.round_split = Some(RoundSplit {
+            nodes: htod_or_trim(&self.stream, program.nodes)?,
+            ext_consts: htod_or_trim(
+                &self.stream,
+                if program.ext_consts.is_empty() {
+                    &[0, 0, 0]
+                } else {
+                    program.ext_consts
+                },
+            )?,
+            parts: htod_or_trim(&self.stream, parts)?,
+            num_parts: (parts.len() - 1) as u32,
+            num_slots: program.num_slots.max(1),
+            _room: room,
+        });
         Ok(true)
     }
 
@@ -961,7 +1056,6 @@ impl<'f> FusedZerocheck<'f> {
         let rows = nodes.len() + 2;
         let extra = if self.second.is_some() { 2 } else { 0 };
         assert!(rows + extra <= MAX_ROWS, "nodes per launch");
-        let be = backend()?;
         let half = (self.len / 2) as u64;
         {
             let mut head = self.node_ints.slice_mut(0..nodes.len().max(1));
@@ -972,20 +1066,96 @@ impl<'f> FusedZerocheck<'f> {
             };
             self.stream.memcpy_htod(&ints, &mut head)?;
         }
-        let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
         let num_a = nodes.len() as u32;
+        let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
+        let layers = match &self.round_split {
+            Some(split) if num_a > 0 => {
+                split_layers(grid as u64 * block as u64 * rows as u64, split.num_parts)
+            }
+            _ => 1,
+        };
+        let blocks = match round_split::mode() {
+            round_split::Mode::Shadow if layers > 1 => {
+                self.shadow_round(half, num_a, rows, (grid, block), layers)?
+            }
+            round_split::Mode::On if layers > 1 => {
+                match self.launch_round(half, num_a, rows, Some(layers))? {
+                    Some(blocks) => blocks,
+                    None => self
+                        .launch_round(half, num_a, rows, None)?
+                        .expect("today's shape"),
+                }
+            }
+            _ => self
+                .launch_round(half, num_a, rows, None)?
+                .expect("today's shape"),
+        };
+        self.reduce_enqueue(rows, blocks)?;
+        if self.second.is_some() {
+            self.second_round_enqueue(half, rows)?;
+        }
+        Ok(rows + extra)
+    }
+
+    /// One round's launch: today's whole program (`layers` `None`), or the
+    /// split one over `layers` block layers. The partials a row it leaves,
+    /// or `None` when the split's shape does not fit.
+    fn launch_round(
+        &mut self,
+        half: u64,
+        num_a: u32,
+        rows: usize,
+        layers: Option<u32>,
+    ) -> Result<Option<u32>> {
+        let be = backend()?;
         let q = self.rows / 4;
         let l = self
             .folded
             .slice(self.width * q * 3..(self.width + 1) * q * 3);
+        let (nodes, parts, num_parts, consts, words, z) = match (layers, &self.round_split) {
+            (Some(z), Some(split)) => (
+                &split.nodes,
+                &split.parts,
+                split.num_parts,
+                &split.ext_consts,
+                3 * split.num_slots as u64,
+                z,
+            ),
+            _ => (
+                &self.nodes,
+                &self.whole,
+                1,
+                &self.ext_consts,
+                3 * self.num_slots as u64,
+                1,
+            ),
+        };
+        let Some((grid, block)) = fit(
+            half,
+            rows * z as usize,
+            words,
+            self.slots.len() as u64 / words.max(1),
+        ) else {
+            return if z == 1 {
+                Err(cudarc::driver::DriverError(
+                    cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,
+                ))
+            } else {
+                Ok(None)
+            };
+        };
+        if z > 1 && rows as u64 * z as u64 * grid as u64 > MAX_ROWS as u64 * MAX_GRID as u64 {
+            return Ok(None);
+        }
         unsafe {
             self.stream
                 .launch_builder(&be.zc_round_gruen)
                 .arg(&self.folded_ptrs)
                 .arg(&half)
-                .arg(&self.nodes)
-                .arg(&self.num_nodes)
-                .arg(&self.ext_consts)
+                .arg(nodes)
+                .arg(parts)
+                .arg(&num_parts)
+                .arg(consts)
                 .arg(&self.betas)
                 .arg(&self.node_ints)
                 .arg(&num_a)
@@ -995,16 +1165,98 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&mut self.slots)
                 .arg(&mut self.partials)
                 .launch(LaunchConfig {
-                    grid_dim: (grid, rows as u32, 1),
+                    grid_dim: (grid, rows as u32, z),
                     block_dim: (block, 1, 1),
                     shared_mem_bytes: block * 3 * 8,
                 })?;
         }
-        self.reduce_enqueue(rows, grid)?;
-        if self.second.is_some() {
-            self.second_round_enqueue(half, rows)?;
+        Ok(Some(grid * z))
+    }
+
+    /// A/B only (`LAMBDA_VM_ZC_SPLIT=shadow`): the round today's way and the
+    /// split way on the same inputs, each timed twice by events, their sums
+    /// compared canonically; one `ZCSPLIT` line on stderr. Today's partials
+    /// are what the round keeps.
+    fn shadow_round(
+        &mut self,
+        half: u64,
+        num_a: u32,
+        rows: usize,
+        today: (u32, u32),
+        layers: u32,
+    ) -> Result<u32> {
+        let be = backend()?;
+        let timed = || Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let reduce = |me: &mut Self, blocks: u32| -> Result<Vec<u64>> {
+            let mut out = me.stream.alloc_zeros::<u64>(rows * 3)?;
+            unsafe {
+                me.stream
+                    .launch_builder(&be.sum_partials_ext3)
+                    .arg(&me.partials)
+                    .arg(&(blocks as u64))
+                    .arg(&mut out)
+                    .launch(LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 256 * 3 * 8,
+                    })?;
+            }
+            let mut host = crate::readback::clone_dtoh(&me.stream, &out)?;
+            me.stream.synchronize()?;
+            host.iter_mut().for_each(|v| *v = canonical(*v));
+            Ok(host)
+        };
+        let mut ms = [f32::MAX; 2];
+        let mut split_blocks = None;
+        let mut split_sums = Vec::new();
+        for _ in 0..2 {
+            let e0 = self.stream.record_event(timed())?;
+            let Some(blocks) = self.launch_round(half, num_a, rows, Some(layers))? else {
+                break;
+            };
+            let e1 = self.stream.record_event(timed())?;
+            ms[1] = ms[1].min(e0.elapsed_ms(&e1)?);
+            split_blocks = Some(blocks);
+            split_sums = reduce(self, blocks)?;
         }
-        Ok(rows + extra)
+        let mut blocks = 0;
+        let mut today_sums = Vec::new();
+        for _ in 0..2 {
+            let e0 = self.stream.record_event(timed())?;
+            blocks = self
+                .launch_round(half, num_a, rows, None)?
+                .expect("today's shape");
+            let e1 = self.stream.record_event(timed())?;
+            ms[0] = ms[0].min(e0.elapsed_ms(&e1)?);
+            today_sums = reduce(self, blocks)?;
+        }
+        let parts = self.round_split.as_ref().map_or(1, |s| s.num_parts);
+        let split_slots = self.round_split.as_ref().map_or(0, |s| s.num_slots);
+        let split_steps = self.round_split.as_ref().map_or(0, |s| s.nodes.len() / 2);
+        eprintln!(
+            "ZCSPLIT half={half} num_a={num_a} steps={} slots={} parts={parts} split_steps={split_steps} \
+             split_slots={split_slots} layers={layers} today={},{} split_blocks={} us_today={:.1} \
+             us_split={:.1} eq={}",
+            self.num_nodes,
+            self.num_slots,
+            today.0,
+            today.1,
+            split_blocks.map_or(-1, i64::from),
+            ms[0] * 1e3,
+            if split_blocks.is_some() {
+                ms[1] * 1e3
+            } else {
+                -1.0
+            },
+            if split_blocks.is_none() {
+                "skip"
+            } else if split_sums == today_sums {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        Ok(blocks)
     }
 
     /// The second bus's `B'(0)` and `B'(1)` into the sums at rows `at` and
@@ -1026,7 +1278,8 @@ impl<'f> FusedZerocheck<'f> {
                 .arg(&self.folded_ptrs)
                 .arg(&half)
                 .arg(&self.nodes)
-                .arg(&self.num_nodes)
+                .arg(&self.whole)
+                .arg(&1u32)
                 .arg(&self.ext_consts)
                 .arg(&self.betas)
                 .arg(&self.node_ints)

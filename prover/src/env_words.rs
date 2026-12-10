@@ -202,6 +202,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_WRAP_STREAM", "switch: stream the last level's wrap"),
     ("LAMBDA_VM_ZC_BUS_FROM_ROWS", "switch: the zerocheck's bus sum made from rows (default on)"),
     ("LAMBDA_VM_ZC_GRID_SPLIT", "the zerocheck grid's split (default on, `0` off)"),
+    ("LAMBDA_VM_ZC_SPLIT", "A/B: the small zerocheck rounds walk the program split by roots (default on, `0` off, `shadow` timed beside today's)"),
     ("LAMBDA_VM_ZF_CAP", "test only: proof format: the Merkle cap of every univariate STARK tree"),
     ("LAMBDA_VM_ZF_FRI", "test only: proof format: the FRI fold schedule (`dp` or `pair`)"),
     ("LAMBDA_VM_ZF_ONE_ROW", "test only: proof format: one-row trace openings"),
