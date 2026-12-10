@@ -1178,8 +1178,8 @@ impl<'f> FusedZerocheck<'f> {
             }
         }
         let mut sums = Vec::new();
-        for (k, partials) in [&self.partials, &extra[0], &extra[1]]
-            .into_iter()
+        for (k, partials) in core::iter::once(&self.partials)
+            .chain(extra.iter())
             .enumerate()
         {
             let mut out = self.stream.alloc_zeros::<u64>(rows * 3)?;

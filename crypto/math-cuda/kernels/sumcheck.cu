@@ -1419,33 +1419,60 @@ __device__ __forceinline__ void zc_round_all_body(
                         for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, v);
                         break;
                     }
-                    case OP_ADD:
+                    case OP_ADD: {
+                        // Every node's operands first: the slots may alias, so
+                        // a store before the next load would serialize them.
+                        Fe3 x[NA], y[NA];
+#pragma unroll
+                        for (int p = 0; p < NA; p++) {
+                            x[p] = all_ld<NA>(slots, num_threads, nd.a, p);
+                            y[p] = all_ld<NA>(slots, num_threads, nd.b, p);
+                        }
+#pragma unroll
+                        for (int p = 0; p < NA; p++) x[p] = ext3::add(x[p], y[p]);
+#pragma unroll
+                        for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, x[p]);
+                        break;
+                    }
+                    case OP_SUB: {
+                        // Every node's operands first: the slots may alias, so
+                        // a store before the next load would serialize them.
+                        Fe3 x[NA], y[NA];
+#pragma unroll
+                        for (int p = 0; p < NA; p++) {
+                            x[p] = all_ld<NA>(slots, num_threads, nd.a, p);
+                            y[p] = all_ld<NA>(slots, num_threads, nd.b, p);
+                        }
+#pragma unroll
+                        for (int p = 0; p < NA; p++) x[p] = ext3::sub(x[p], y[p]);
+#pragma unroll
+                        for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, x[p]);
+                        break;
+                    }
+                    case OP_MUL: {
+                        // Every node's operands first: the slots may alias, so
+                        // a store before the next load would serialize them.
+                        Fe3 x[NA], y[NA];
+#pragma unroll
+                        for (int p = 0; p < NA; p++) {
+                            x[p] = all_ld<NA>(slots, num_threads, nd.a, p);
+                            y[p] = all_ld<NA>(slots, num_threads, nd.b, p);
+                        }
+#pragma unroll
+                        for (int p = 0; p < NA; p++) x[p] = ext3::mul(x[p], y[p]);
+#pragma unroll
+                        for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, x[p]);
+                        break;
+                    }
+                    case OP_NEG: {
+                        Fe3 x[NA];
+#pragma unroll
+                        for (int p = 0; p < NA; p++) x[p] = all_ld<NA>(slots, num_threads, nd.a, p);
 #pragma unroll
                         for (int p = 0; p < NA; p++)
-                            all_st<NA>(slots, num_threads, nd.res, p,
-                                       ext3::add(all_ld<NA>(slots, num_threads, nd.a, p),
-                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
+                            all_st<NA>(slots, num_threads, nd.res, p, ext3::neg(x[p]));
                         break;
-                    case OP_SUB:
-#pragma unroll
-                        for (int p = 0; p < NA; p++)
-                            all_st<NA>(slots, num_threads, nd.res, p,
-                                       ext3::sub(all_ld<NA>(slots, num_threads, nd.a, p),
-                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
-                        break;
-                    case OP_MUL:
-#pragma unroll
-                        for (int p = 0; p < NA; p++)
-                            all_st<NA>(slots, num_threads, nd.res, p,
-                                       ext3::mul(all_ld<NA>(slots, num_threads, nd.a, p),
-                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
-                        break;
-                    case OP_NEG:
-#pragma unroll
-                        for (int p = 0; p < NA; p++)
-                            all_st<NA>(slots, num_threads, nd.res, p,
-                                       ext3::neg(all_ld<NA>(slots, num_threads, nd.a, p)));
-                        break;
+                    }
                     case OP_ACC: {
                         Fe3 beta = load_ext(d_betas + (uint64_t)nd.res * 3);
                         if (nd.b != NO_SELECTOR) {
