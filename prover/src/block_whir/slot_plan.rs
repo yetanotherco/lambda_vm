@@ -549,4 +549,249 @@ mod tests {
         assert_eq!(fits, blocks.len());
         assert_eq!(mismatches, 0);
     }
+
+    // ======================= piece 2: level-1 rows by model =======================
+
+    use crate::lfm::whir_block::{Shapes, WhirBlockPlan, batched_cap};
+    use crate::lfm::whir_chain::ChipRows;
+
+    type Frame = crate::block_whir::BlockFrame;
+
+    /// Plan constants per tail group (MODEL, PLAN-ROUTE2-PROTOTYPE-fable row model): masked ladders 90 k,
+    /// rest and reduce 10 k, records and digests 10 k.
+    const TAIL_GROUP_MASK_ROWS: usize = 110_000;
+    /// Closed-form stacked opening a slot (MODEL, plan): about 350 rows.
+    const CLOSED_FORM_ROWS: usize = 350;
+
+    fn census_of(frame: &Frame) -> Vec<Tab> {
+        let refs = frame.airs.air_refs();
+        frame
+            .order
+            .iter()
+            .map(|&air| Tab {
+                air,
+                kind: kind_of(refs[air].name()),
+                width: frame.shapes[air].0,
+                vars: frame.shapes[air].1,
+            })
+            .collect()
+    }
+
+    /// Argue rows (instructions: ops + sponge rows) and perms of one batched argue over `list`.
+    fn argue_rows(frame: &Frame, shapes: &[(usize, usize)], list: &[usize]) -> Option<(usize, usize)> {
+        let refs = frame.airs.air_refs();
+        let planning = batched_cap(&frame.config).ok()?;
+        let owned = Shapes::build(&refs, shapes, list).ok()?;
+        let ts = owned.table_shapes();
+        let c = crate::lfm::whir_batch::batched_argue_cost(
+            &ts,
+            &owned.argue_plan(planning),
+            planning.ladder(),
+            crate::lfm::whir_transcript::SpongeEntry::fresh_for(crate::lfm::edsl::WrapHash::Blake3),
+        );
+        Some((c.rows(), c.perms()))
+    }
+
+    /// Marginal argue rows of table `t` at `vars` in a group whose tallest table is `r`.
+    fn marginal(frame: &Frame, r: usize, t: usize, vars: usize) -> Option<usize> {
+        let mut shapes = frame.shapes.clone();
+        let base = argue_rows(frame, &shapes, &[r])?.0;
+        if t != r {
+            shapes[t].1 = vars;
+        }
+        Some(argue_rows(frame, &shapes, &[r, t])?.0.saturating_sub(base))
+    }
+
+    fn nominal_of(kind: &str) -> Option<usize> {
+        TAIL_SLOTS.iter().find(|s| s.0 == kind).map(|s| s.2)
+    }
+
+    fn chips_total(plan: &WhirBlockPlan) -> (ChipRows, usize) {
+        let (loads, front) = plan.chip_loads();
+        let tot = loads.iter().fold(front, |a, &l| a.plus(l));
+        (tot, tot.to_array().iter().sum())
+    }
+
+    fn padded(c: ChipRows) -> Vec<u32> {
+        c.to_array()
+            .iter()
+            .map(|&r| if r == 0 { 0 } else { r.next_power_of_two().trailing_zeros() })
+            .collect()
+    }
+
+    /// The slot plan as a statement: groups (full KECCAK, full CPU, tail, page), LOCAL_BYTES re-cut to one
+    /// a sender group, at the end.
+    fn slot_statement(
+        st: &crate::block_whir::OwnedBlockStatement,
+        plan: &SlotPlan,
+        base: usize,
+    ) -> crate::block_whir::OwnedBlockStatement {
+        let mut out = st.clone();
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        let mut j = 0usize;
+        let mut push = |g: &[Tab], groups: &mut Vec<Vec<u32>>| {
+            let mut v: Vec<u32> = g.iter().map(|t| t.air as u32).collect();
+            if g.iter().any(|t| t.kind == "KECCAK_RND") {
+                v.push((base + j) as u32);
+                j += 1;
+            }
+            groups.push(v);
+        };
+        for g in &plan.full_groups {
+            push(g, &mut groups);
+        }
+        for g in &plan.tail {
+            push(g, &mut groups);
+        }
+        if !plan.page.is_empty() {
+            push(&plan.page, &mut groups);
+        }
+        out.table_num_vars.truncate(base);
+        out.table_num_vars.extend(std::iter::repeat_n(LOCAL_BYTES.2 as u8, j));
+        out.groups = groups;
+        out
+    }
+
+    /// Piece 2: level-1 rows of today's groups (control) and of the slot plan's groups (specialised emission),
+    /// plus the mask terms by model; padded chip heights; distinct shapes.
+    #[test]
+    #[ignore = "route-2 piece 2: needs CENSUS_ELF + CENSUS_FILES"]
+    fn route2_piece2_level_rows() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let only: Option<Vec<String>> = std::env::var("R2_BLOCKS")
+            .ok()
+            .map(|s| s.split(',').map(str::to_string).collect());
+        let mut statements = Vec::new();
+        for path in std::env::var("CENSUS_FILES").expect("CENSUS_FILES").split(':') {
+            let block = block_of(path);
+            if statements.iter().any(|(b, _)| *b == block) {
+                continue;
+            }
+            let bytes = std::fs::read(path).expect("proof");
+            let file = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1;
+            statements.push((block, file.statement));
+        }
+        // Pass 1: each kind's marginal argue rows at its nominal height (first block that holds it), and its
+        // width, against that block's tallest tail table.
+        let mut kind_nom: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for (_, st) in &statements {
+            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let tabs = census_of(&frame);
+            let r = tabs
+                .iter()
+                .filter(|t| nominal_of(&t.kind).is_some())
+                .max_by_key(|t| t.vars)
+                .expect("a tail table")
+                .air;
+            for t in &tabs {
+                let nominal = nominal_of(&t.kind).or((t.kind == "LOCAL_BYTES").then_some(16));
+                if let Some(v) = nominal
+                    && !kind_nom.contains_key(&t.kind)
+                    && let Some(m) = marginal(&frame, r, t.air, v)
+                {
+                    kind_nom.insert(t.kind.clone(), (m, t.width));
+                }
+            }
+        }
+        for (k, (m, w)) in &kind_nom {
+            println!("R2P2 KIND {k} width {w} marginal_rows_at_nominal {m}");
+        }
+        let missing: Vec<&str> = TAIL_SLOTS
+            .iter()
+            .map(|s| s.0)
+            .filter(|k| !kind_nom.contains_key(*k))
+            .collect();
+        println!("R2P2 kinds without a marginal: {missing:?}");
+
+        println!(
+            "R2P2 | block | tuple | L1 rows today | L1 rows slot (specialised) | spec % | absent-slot code | nominal uplift | tail consts | stacked closed | stacked naive | total closed % | total naive % | naive stacked alone % | perms today | perms slot |"
+        );
+        let mut shapes_seen = std::collections::BTreeSet::new();
+        for (block, st) in &statements {
+            if only.as_ref().is_some_and(|o| !o.contains(block)) {
+                continue;
+            }
+            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let tabs = census_of(&frame);
+            let plan = slot_pack(&tabs).expect("fits");
+            let base = frame.local_base.expect("local lookups");
+            let st2 = slot_statement(st, &plan, base);
+            let t0 = std::time::Instant::now();
+            let today = WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive today");
+            let t1 = t0.elapsed().as_secs_f64();
+            let slot = WhirBlockPlan::derive(&elf, &opts, &format, st2.view(), None)
+                .unwrap_or_else(|e| panic!("{block}: derive slot: {e}"));
+            let t2 = t0.elapsed().as_secs_f64() - t1;
+            let (c_today, r_today) = chips_total(&today);
+            let (c_slot, r_slot) = chips_total(&slot);
+            shapes_seen.insert(padded(c_slot));
+            // Mask terms (MODEL).
+            let r = tabs
+                .iter()
+                .filter(|t| nominal_of(&t.kind).is_some())
+                .max_by_key(|t| t.vars)
+                .unwrap()
+                .air;
+            let mut absent_code = 0usize;
+            let mut uplift = 0usize;
+            let mut stacked_naive: i64 = 0;
+            let mut stacked_closed: i64 = 0;
+            let mut nslots_total = 0usize;
+            for g in &plan.tail {
+                for &(kind, slots, nom) in &TAIL_SLOTS {
+                    let present: Vec<&Tab> = g.iter().filter(|t| t.kind == kind).collect();
+                    let (m, w) = kind_nom.get(kind).copied().unwrap_or((4_000, 64));
+                    absent_code += (slots - present.len()) * m;
+                    for t in &present {
+                        let at = marginal(&frame, r, t.air, t.vars).unwrap_or(m);
+                        uplift += m.saturating_sub(at);
+                        // today's per-column stacked rows for the present table
+                        let today_cols = (t.width * (CAP - t.vars)) as i64;
+                        stacked_naive -= today_cols;
+                        stacked_closed -= today_cols;
+                    }
+                    stacked_naive += (slots * 3 * w * (CAP - nom)) as i64;
+                    stacked_closed += (slots * CLOSED_FORM_ROWS) as i64;
+                    nslots_total += slots;
+                }
+                // the closer slot
+                let has_kr = g.iter().any(|t| t.kind == "KECCAK_RND");
+                let (m, _) = kind_nom.get("LOCAL_BYTES").copied().unwrap_or((4_000, 7));
+                if !has_kr {
+                    absent_code += m;
+                }
+                stacked_naive += (3 * LOCAL_BYTES.1 * (CAP - 16)) as i64;
+                stacked_closed += CLOSED_FORM_ROWS as i64;
+            }
+            let consts = plan.tail.len() * TAIL_GROUP_MASK_ROWS;
+            let base_masks = (absent_code + uplift + consts) as i64;
+            let tot_closed = r_slot as i64 + base_masks + stacked_closed;
+            let tot_naive = r_slot as i64 + base_masks + stacked_naive;
+            let pct = |x: i64| 100.0 * (x as f64 - r_today as f64) / r_today as f64;
+            println!(
+                "R2P2 | {block} | {:?} | {r_today} | {r_slot} | {:+.2} | {absent_code} | {uplift} | {consts} | {stacked_closed} | {stacked_naive} | {:+.2} | {:+.2} | {:+.2} | {} | {} | derive s {t1:.1} / {t2:.1} | slots {nslots_total}",
+                plan.tuple,
+                pct(r_slot as i64),
+                pct(tot_closed),
+                pct(tot_naive),
+                100.0 * stacked_naive as f64 / r_today as f64,
+                today.costs().iter().sum::<usize>(),
+                slot.costs().iter().sum::<usize>(),
+            );
+            println!(
+                "R2P2 CHIPS {block} today {:?} padded {:?} | slot {:?} padded {:?}",
+                c_today.to_array(),
+                padded(c_today),
+                c_slot.to_array(),
+                padded(c_slot)
+            );
+        }
+        println!("R2P2 distinct padded slot chip shapes: {}", shapes_seen.len());
+    }
 }
