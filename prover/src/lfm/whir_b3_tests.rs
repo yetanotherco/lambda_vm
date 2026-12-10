@@ -3345,3 +3345,251 @@ fn route2_piece8e_mixed_ladder_and_combine() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// Route-2 piece 8e′, slice E3: a challenge hand-off across the counted routine's boundary.
+// ---------------------------------------------------------------------------
+
+/// How the E3 program hands off.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum E3Mode {
+    /// The design: the full replay state (segment, length, buffer, cursor) carried through the
+    /// slots' MUX; the challenge imported as `Σ_j (a_j − a_{j+1})·r_j`, the round at ordinal `m − 1`.
+    Honest,
+    /// MUTANT: the exit carries the digest only (E1's `from_squeezed_halves`, buffer dropped).
+    DigestOnly,
+    /// MUTANT: buffer carried, cursor reset to the buffer's start.
+    CursorReset,
+    /// MUTANT: the imported challenge is a free hinted word.
+    FreeImport,
+    /// MUTANT: the import reads ordinal `m` (one past the last live round).
+    OffByOne,
+}
+
+const E3_K: u64 = 0xE3;
+
+/// Select between two replay states at one cursor: `a ? new : old` on every carried cell.
+fn e3_mux_state(
+    b: &mut LfmBuilder,
+    a: Bit,
+    old: &super::transcript_replay::SqueezedState,
+    new: &super::transcript_replay::SqueezedState,
+) -> super::transcript_replay::SqueezedState {
+    assert_eq!(
+        old.out_pos, new.out_pos,
+        "a state selects only at one cursor"
+    );
+    assert_eq!(
+        old.buf.is_some(),
+        new.buf.is_some(),
+        "both buffered or neither"
+    );
+    let halves = old
+        .halves
+        .iter()
+        .zip(&new.halves)
+        .map(|(o, n)| Felt(b.select(a, o.as_cell(), n.as_cell()).0.addr()))
+        .collect();
+    let buf = old.buf.zip(new.buf).map(|(o, n)| {
+        let cells: Vec<_> = o
+            .cells()
+            .iter()
+            .zip(n.cells())
+            .map(|(x, y)| b.select(a, *x, *y).0)
+            .collect();
+        WrapDigest::from_cells(&cells)
+    });
+    super::transcript_replay::SqueezedState {
+        halves,
+        buf,
+        out_pos: new.out_pos,
+    }
+}
+
+/// E1's fixture prefix, the counted rounds carrying the full state, then the consumer: the imported
+/// challenge `r_last`, the NEXT NATIVE DRAW straight after the routine (no absorb: it reads the
+/// carried buffer at the carried cursor), `out = r_last·K + next`, absorb `out`, draw `r2`. Publics:
+/// m, r_last, next, out, r2, the state at the exit (two words), the final state (two words).
+fn e3_program(mode: E3Mode) -> LfmProgram {
+    let mut b = builder();
+    let arena = b.declare_arena((2 + E1_DEG * E1_CAP + 1) as u32);
+    let claim0 = b.hint_word(arena, 0).as_ext();
+    let m = b.hint_felt(arena, 1);
+    let slots: Vec<[Ext; E1_DEG]> = (0..E1_CAP)
+        .map(|j| std::array::from_fn(|k| b.hint_word(arena, (2 + E1_DEG * j + k) as u32).as_ext()))
+        .collect();
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(b"count");
+    t.absorb_ext(&mut b, claim0);
+    let _c0 = t.sample_ext(&mut b);
+    let active = e1_active_bits(&mut b, m, E1_CAP, E1_BITS);
+    let mut state = t.squeezed_state().expect("post-squeeze entry");
+    let mut claim = claim0;
+    let mut rs = Vec::with_capacity(E1_CAP);
+    for (evals, &a) in slots.iter().zip(&active) {
+        // Each slot resumes at the carried state; a round absorbs first, so its own buffer use
+        // starts fresh, exactly as the host's.
+        let mut tj = WhirTranscript::from_squeezed_state(state.clone());
+        for e in evals {
+            tj.absorb_ext(&mut b, *e);
+        }
+        let r = tj.sample_ext(&mut b);
+        let next = super::whir_poly::emit_sumcheck_round(&mut b, claim, evals, r);
+        let fresh = tj.squeezed_state().expect("a draw ends post-squeeze");
+        state = e3_mux_state(&mut b, a, &state, &fresh);
+        claim = b.select(a, claim.as_cell(), next.as_cell()).0.as_ext();
+        rs.push(r);
+    }
+    let mut exit = state.clone();
+    match mode {
+        E3Mode::DigestOnly => {
+            exit.buf = None;
+            exit.out_pos = super::keccak_host::SQUEEZE_LEN;
+        }
+        E3Mode::CursorReset => exit.out_pos = 0,
+        _ => {}
+    }
+    let mut t = WhirTranscript::from_squeezed_state(exit);
+    // The import: one-hot at ordinal m − 1 from the derived bits (a_cap = 0 is asserted).
+    let zero_f = b.felt_const(FE::zero());
+    let mut r_last = b.ext_const(&FEE::zero());
+    for (j, &r) in rs.iter().enumerate() {
+        let (lo, hi) = match mode {
+            E3Mode::OffByOne => (j + 1, j + 2),
+            _ => (j, j + 1),
+        };
+        let a_lo = if lo < E1_CAP {
+            active[lo].as_felt()
+        } else {
+            zero_f
+        };
+        let a_hi = if hi < E1_CAP {
+            active[hi].as_felt()
+        } else {
+            zero_f
+        };
+        let onehot = b.sub(a_lo, a_hi);
+        let term = b.emul_base(r, onehot);
+        r_last = b.eadd(r_last, term);
+    }
+    if mode == E3Mode::FreeImport {
+        r_last = b.hint_word(arena, (2 + E1_DEG * E1_CAP) as u32).as_ext();
+    }
+    let exit_state = t.state_digest(&mut b);
+    let next = t.sample_ext(&mut b);
+    let k = b.ext_const(&FEE::from(E3_K));
+    let out = b.emul_add(r_last, k, next);
+    t.absorb_ext(&mut b, out);
+    let r2 = t.sample_ext(&mut b);
+    let fin = t.state_digest(&mut b);
+    b.public(m.as_cell());
+    for c in [r_last, next, out, r2] {
+        b.public(c.as_cell());
+    }
+    publish_digest(&mut b, exit_state);
+    publish_digest(&mut b, fin);
+    compile(b.finish())
+}
+
+/// (r_last, next, out, r2, exit state, final state).
+type E3Out = (FEE, FEE, FEE, FEE, [u8; 32], [u8; 32]);
+
+fn e3_host(claim0: &FEE, slots: &[[FEE; E1_DEG]], m: usize) -> E3Out {
+    use multilinear::sumcheck::{RoundProof, verify_rounds};
+    let mut host = HostTranscript::new(&[]);
+    host.append_bytes(b"count");
+    host.append_field_element(claim0);
+    let _c0: FEE = host.sample_field_element();
+    let rounds: Vec<RoundProof<GoldilocksExtension>> = slots[..m]
+        .iter()
+        .map(|s| RoundProof {
+            evaluations: s.to_vec(),
+        })
+        .collect();
+    let claim = verify_rounds(&rounds, *claim0, E1_DEG, &mut host).expect("rounds");
+    let r_last = claim.point.last().copied().unwrap_or(FEE::zero());
+    let exit_state = host.state();
+    let next: FEE = host.sample_field_element();
+    let out = r_last * FEE::from(E3_K) + next;
+    host.append_field_element(&out);
+    let r2 = host.sample_field_element();
+    (r_last, next, out, r2, exit_state, host.state())
+}
+
+fn e3_run(program: &LfmProgram, arena: Vec<LfmWord>) -> (u64, E3Out) {
+    let w = run_program(program, &[arena]);
+    let ext = |x: &LfmWord| word_as_ext(x).expect("an ext public");
+    (
+        w[0][0].canonical(),
+        (
+            ext(&w[1]),
+            ext(&w[2]),
+            ext(&w[3]),
+            ext(&w[4]),
+            digest_bytes(&w[5..7]),
+            digest_bytes(&w[7..9]),
+        ),
+    )
+}
+
+/// ★ 8e′ E3: a challenge derived inside the counted routine (the round at ordinal m − 1, its index
+/// from the statement's m) is consumed by the next routine, which also resumes the transcript with a
+/// draw that reads the carried squeeze buffer at the carried cursor. Gate: the imported challenge,
+/// the next native draw, the consumer's output, the draw after it and both states equal the host's
+/// for every m ≤ cap. Refused / load-bearing: a substituted challenge (free import: accepted by the
+/// mutant, not reachable by the design), the wrong ordinal, a digest-only exit (buffer dropped) and a
+/// reset cursor — the last two leave the exit's state digest unchanged and move the next draw.
+#[test]
+fn route2_piece8e_challenge_hand_off() {
+    under_lean(|_| {
+        let claim0 = ext_from(0xE300);
+        let slots = e1_slots(0xE310);
+        let arena = |m: u64, sub: FEE| {
+            let mut a = e1_arena(&claim0, m, &slots, &[]);
+            a.push(ext_word(&sub));
+            a
+        };
+        let honest = e3_program(E3Mode::Honest);
+        validate(&honest).expect("admissible");
+        for m in 0..=E1_CAP {
+            let want = e3_host(&claim0, &slots, m);
+            let (pm, got) = e3_run(&honest, arena(m as u64, FEE::zero()));
+            assert_eq!(pm, m as u64);
+            assert_eq!(
+                got, want,
+                "m = {m}: import, next draw, output, r2, both states"
+            );
+        }
+        println!("R2P8E E3 host-equal for m = 0..={E1_CAP}: import, next native draw, states");
+
+        let m = 5usize;
+        let want = e3_host(&claim0, &slots, m);
+        // A substituted challenge: the free-import mutant executes it and moves everything after.
+        let sub = ext_from(0x5B5B);
+        let free = e3_program(E3Mode::FreeImport);
+        let (_, got) = e3_run(&free, arena(m as u64, sub));
+        assert_eq!(got.0, sub, "the mutant ACCEPTS a substituted challenge");
+        assert_ne!(got.2, want.2, "and the consumer's output moves");
+        // The design has no input for it: the same substitution in the arena changes nothing.
+        let (_, got) = e3_run(&honest, arena(m as u64, sub));
+        assert_eq!(got, want, "the design ignores a substituted word");
+        // The wrong ordinal.
+        let (_, got) = e3_run(&e3_program(E3Mode::OffByOne), arena(m as u64, FEE::zero()));
+        assert_ne!(got.0, want.0, "ordinal m reads another round");
+        // The digest alone cannot tell the cursor: both mutants publish the honest exit state and
+        // draw another `next`.
+        for mode in [E3Mode::DigestOnly, E3Mode::CursorReset] {
+            let (_, got) = e3_run(&e3_program(mode), arena(m as u64, FEE::zero()));
+            assert_eq!(got.4, want.4, "{mode:?}: the exit digest is the host's");
+            assert_ne!(got.1, want.1, "{mode:?}: the next native draw is not");
+            println!(
+                "R2P8E E3 {mode:?}: exit digest equal, next draw differs (refused at the comparison)"
+            );
+        }
+        let rows = routed_rows(&honest);
+        println!(
+            "R2P8E E3 rows {rows:?} total {}",
+            rows.iter().sum::<usize>()
+        );
+    });
+}

@@ -121,6 +121,19 @@ impl WhirTranscript {
         }
     }
 
+    /// The full post-squeeze replay state ([`TranscriptReplay::squeezed_state`]).
+    pub fn squeezed_state(&self) -> Option<super::transcript_replay::SqueezedState> {
+        self.t.squeezed_state()
+    }
+
+    /// Resume at a post-squeeze state, buffer and cursor included
+    /// ([`TranscriptReplay::from_squeezed_state`]).
+    pub fn from_squeezed_state(state: super::transcript_replay::SqueezedState) -> Self {
+        Self {
+            t: TranscriptReplay::from_squeezed_state(state),
+        }
+    }
+
     /// Whether a runtime absorb here starts on a 4-byte boundary of the
     /// BLAKE3 segment, where its halves go in as they stand: off one, each is
     /// spliced byte by byte ([`append_runtime_halves`]).

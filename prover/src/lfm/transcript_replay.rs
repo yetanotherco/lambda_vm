@@ -82,6 +82,18 @@ struct SqueezeBuf {
     lanes: [Option<[Felt; 4]>; DIGEST_WORDS],
 }
 
+/// The replay state at a squeeze boundary, everything a consumer resuming the transcript needs:
+/// the pending segment (one squeeze's reversed digest as eight `u32` halves; its true length is
+/// [`SQUEEZE_LEN`]), the output buffer (the plain digest's two words, `None` when empty) and the
+/// candidate cursor (`out_pos`, an emit-time constant: a program position, not a cell). The cells
+/// are what a counted routine selects between; two states can be selected only at one cursor.
+#[derive(Clone, Debug)]
+pub struct SqueezedState {
+    pub halves: Vec<Felt>,
+    pub buf: Option<edsl::WrapDigest>,
+    pub out_pos: usize,
+}
+
 /// A clone implements the host's per-table fork. It copies pending constants and cell handles
 /// without re-emitting the shared prefix.
 #[derive(Clone)]
@@ -355,6 +367,39 @@ impl TranscriptReplay {
             segment_len: SQUEEZE_LEN,
             buf: None,
             out_pos: SQUEEZE_LEN,
+        }
+    }
+
+    /// The whole post-squeeze replay state ([`SqueezedState`]): the segment's eight halves, its
+    /// true length (one squeeze, [`SQUEEZE_LEN`]), the output buffer's plain digest and the
+    /// candidate cursor. `None` unless the segment is exactly one squeeze's reversed digest.
+    pub fn squeezed_state(&self) -> Option<SqueezedState> {
+        let halves = self.squeezed_halves()?;
+        Some(SqueezedState {
+            halves,
+            buf: self.buf.as_ref().map(|b| b.words),
+            out_pos: self.out_pos,
+        })
+    }
+
+    /// Resume replay at `state`: the next absorb, draw or state read is the host's at that point,
+    /// a draw reading the carried buffer from the carried cursor.
+    pub fn from_squeezed_state(state: SqueezedState) -> Self {
+        assert_eq!(state.halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        assert!(
+            state.buf.is_some() || state.out_pos == SQUEEZE_LEN,
+            "a cursor inside the buffer needs the buffer"
+        );
+        Self {
+            segment: vec![Append::Bytes {
+                halves: state.halves,
+            }],
+            segment_len: SQUEEZE_LEN,
+            buf: state.buf.map(|words| SqueezeBuf {
+                words,
+                lanes: [None; DIGEST_WORDS],
+            }),
+            out_pos: state.out_pos,
         }
     }
 
