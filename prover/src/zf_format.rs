@@ -1198,6 +1198,7 @@ mod tests {
     /// (`ChainConfig::with_security_folds`): the default shrink at the
     /// production 128-bit target, over chains of at most `max_vars` variables
     /// running at most `union` rounds.
+    #[cfg(not(feature = "test-security"))]
     fn stamped(format: ChainFormat, union: usize, max_vars: usize) -> ChainFormat {
         use multilinear::whir_chain::{DEFAULT_SHRINK, RoundForm, WhirRounds};
         let rounds = WhirRounds::new(DEFAULT_SHRINK, 128, union)
