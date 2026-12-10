@@ -195,7 +195,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert!(wrong.is_empty(), "the default format moved: {wrong:#?}");
     assert_eq!(
         String::from_utf8(crate::block_whir::block_format_tag(&f)).expect("an ASCII tag"),
-        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/B3R7/C8/F9/G4/W3/Cq/L2/LL1",
+        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/B3R7/C8/F9/G4/W3/Cq/L2/LL1/CL1",
         "the default block's statement tag"
     );
     assert!(

@@ -683,7 +683,8 @@ pub const LOCAL_LOOKUPS_TAG: &[u8] = b"/LL1";
 /// group sizes share a tag, then its round form and cap rule (`/W<shrink>/Cq`
 /// under the WHIR round form with caps by Q: [`B3Rounds::tag_word`]); then, under any base, its argue's GKR ladder
 /// (`/L2` for two layers a step, nothing under today's:
-/// [`gkr_ladder_tag_word`]). Every block statement's prover and verifier
+/// [`gkr_ladder_tag_word`]), its local lookups (`/LL1`) and its label regime (`/CL1`,
+/// [`CLASS_LABELS_TAG`]). Every block statement's prover and verifier
 /// (and the recursion's plan) take their tag here.
 pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {
     let mut tag = block_statement_tag(&format.zf.base);
@@ -697,8 +698,16 @@ pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {
     if format.local_lookups() {
         tag.extend_from_slice(LOCAL_LOOKUPS_TAG);
     }
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        tag.extend_from_slice(CLASS_LABELS_TAG);
+    }
     tag
 }
+
+/// The statement tag's word for the commit-label regime: `/CL1` when each group's commit-time
+/// label is its class and rank (route 2, [`crate::block_whir::ROUTE2_SLOT_GROUPS`]), nothing under
+/// positional labels. Verifier artifacts of the two regimes never share a tag.
+pub const CLASS_LABELS_TAG: &[u8] = b"/CL1";
 
 #[cfg(test)]
 thread_local! {
