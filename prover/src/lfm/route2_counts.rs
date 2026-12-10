@@ -236,14 +236,6 @@ pub(crate) fn counted_bins(
 /// it is outside the normal profile; the overflow profile is not built.
 pub(crate) const F_STEP_CAP: usize = 14;
 
-/// Prototype switch (`LAMBDA_VM_ROUTE2_BOUNDED_F`, default off): level 1 runs every F group's
-/// ladders in the bounded counted-step form at [`F_STEP_CAP`]. Read once per process; the
-/// verifier's derivation and the prover's take the same value in one process.
-pub(crate) fn bounded_f_ladders() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_ROUTE2_BOUNDED_F", false))
-}
-
 /// Each group's ladder step capacity under the bounded form: [`F_STEP_CAP`] for an F group, `None`
 /// for every other (straight ladders). Refuses a statement with an F bin over the capacity.
 pub(crate) fn ladder_caps(

@@ -3249,7 +3249,7 @@ mod tests {
                     if total <= gate { "PASS" } else { "FAIL" }
                 );
             }
-            // R3b: today's program (or, under LAMBDA_VM_ROUTE2_BOUNDED_F, the bounded F ladders)
+            // R3b: the program (bounded F ladders, the route-2 default since 8f')
             // under P1's fixed keyed cuts: level 1 BALU at 20, level 2 XALU at 19. S2: those are
             // the production levers (`ChipCuts::route2_level`, no test override); the override
             // path must lay out the same tables.
@@ -3282,9 +3282,8 @@ mod tests {
                     b.name
                 );
                 println!(
-                    "R2R3B KEYED {} bounded_f {}: L1 BALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
+                    "R2R3B KEYED {} bounded F: L1 BALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
                     b.name,
-                    crate::lfm::route2_counts::bounded_f_ladders(),
                     mb(l1.padded),
                     l1.tables,
                     mb(l2.padded),
