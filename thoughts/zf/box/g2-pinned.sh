@@ -30,6 +30,7 @@ for i in $(seq 1 $ROUNDS); do
       pinned) ;;
       nostore) e+=(ZF_POC_CLOSING_STORE=0) ;;
       storeall) e+=(ZF_POC_CLOSING_STORE=all) ;;
+      retired) e+=(LAMBDA_VM_LEVELS_STACKS=retired) ;;
     esac
     env "${e[@]}" timeout 900 $BIN prove $IN/gp2.elf --inputs $R/list --output-dir $out --compression 4 > $R/$mode-$i.log 2>&1 || echo "$mode-$i rc=$?"
     echo "== $mode-$i"; grep -E "BLOCK SERIES [0-9]|G0 RESULT|G0 LEVEL|G2 CLOSING|POC PINNED (verify|probe|file)" $R/$mode-$i.log | cut -c1-330
