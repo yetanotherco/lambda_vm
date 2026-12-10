@@ -23,6 +23,8 @@ pub(crate) struct Run {
     pub format: BlockFormat,
     pub options: BlockOptions,
     pub opts: ProofOptions,
+    /// The block's chunked tables cut at the finish (a real block).
+    pub chunked: bool,
 }
 
 /// The two ranges proved, with their headers.
@@ -47,7 +49,9 @@ pub(crate) struct Faults {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RangeTimes {
     pub build: f64,
+    pub prep: f64,
     pub phase_a: f64,
+    pub phase_b: f64,
     pub prove: f64,
 }
 
@@ -70,6 +74,41 @@ impl Run {
             format: BlockFormat::production().with_page_run(0),
             options: super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9),
             opts: ProofOptions::default_test_options(),
+            chunked: false,
+        }
+    }
+
+    /// A real block: the guest at `elf` on the input at `input`, at the
+    /// block's table heights and windows.
+    pub fn real(elf: &str, input: &str) -> Self {
+        let elf = std::fs::read(elf).expect("the ELF");
+        let private = std::fs::read(input).expect("the input");
+        let program = Elf::load(&elf).expect("the ELF loads");
+        let t = std::time::Instant::now();
+        let logs = executor::vm::execution::Executor::new(&program, private.clone())
+            .expect("the executor")
+            .run()
+            .expect("the run")
+            .logs;
+        eprintln!(
+            "CLOSEDR real: executed {} cycles in {:.2}s",
+            logs.len(),
+            t.elapsed().as_secs_f64()
+        );
+        let format = BlockFormat::production().with_page_run(0);
+        let mut options = BlockOptions::production();
+        options.regen = None;
+        Self {
+            opts: crate::lfm::proof::block_base_options_under(&format.zf),
+            elf,
+            program,
+            private,
+            logs,
+            max_rows: options.max_rows.clone(),
+            window: 1 << block_whir::BLOCK_WINDOW_LOG2,
+            format,
+            options,
+            chunked: true,
         }
     }
 
@@ -83,10 +122,57 @@ impl Run {
     }
 
     fn builder<'a>(&'a self, b: WindowedTraceBuilder<'a>) -> WindowedTraceBuilder<'a> {
-        b.keccak_rnd_form(self.format.keccak_rnd)
+        let b = b
+            .keccak_rnd_form(self.format.keccak_rnd)
             .ecdas_form(self.format.ecdas)
             .page_run_log2(self.format.page_run_log2)
-            .expect("the builder")
+            .expect("the builder");
+        if !self.chunked {
+            return b;
+        }
+        let o = &self.options;
+        b.keccak_rnd_chunks_at_finish(1 << o.keccak_rnd_rows_log2)
+            .and_then(|b| {
+                b.cuts_at_finish(
+                    1 << o.keccak_rows_log2,
+                    1 << o.ecdas_rows_log2,
+                    1 << o.copy_rows_log2,
+                )
+            })
+            .expect("the block's cuts")
+    }
+
+    /// Today's proof of the whole run (no header): its proof, stamps and
+    /// seconds (build, prove).
+    pub fn prove_whole(&self) -> (BlockWhirProof, block_whir::BlockStamps, f64, f64) {
+        let t = std::time::Instant::now();
+        let mut builder = self.builder(
+            WindowedTraceBuilder::new(&self.program, &self.private, &self.max_rows)
+                .expect("the builder"),
+        );
+        let (chunks, last) = self.walk(&mut builder, &self.logs);
+        let mut traces = builder.finish(last).expect("the finish");
+        traces.insert_streamed(chunks).expect("placeholders");
+        let entry = register::register_init_from_entry_point(self.program.entry_point);
+        let exit = register::halted_fini(traces.public_output_bytes.len() as u32);
+        set_register_files(&mut traces, &entry, &exit);
+        let build = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let mut stamps = block_whir::BlockStamps::default();
+        let proof = block_whir::prove_traces(
+            &self.program,
+            &self.elf,
+            &mut traces,
+            &self.opts,
+            &self.format,
+            &self.options,
+            &Deviations::default(),
+            true,
+            &|_, _| {},
+            &mut stamps,
+        )
+        .expect("the whole block proves");
+        (proof, stamps, build, t.elapsed().as_secs_f64())
     }
 
     /// `logs` walked a window at a time, the last window kept for the finish.
@@ -247,12 +333,16 @@ impl Run {
             stamps: [
                 RangeTimes {
                     build: build0,
+                    prep: s0.prep,
                     phase_a: s0.phase_a,
+                    phase_b: s0.phase_b,
                     prove: prove0,
                 },
                 RangeTimes {
                     build: build1,
+                    prep: s1.prep,
                     phase_a: s1.phase_a,
+                    phase_b: s1.phase_b,
                     prove: prove1,
                 },
             ],
@@ -511,4 +601,81 @@ fn closedr_small_lookup_moved() {
     closedr::set(None);
     eprintln!("CLOSEDR lookup moved, range 1 alone: {one:?}");
     assert!(!matches!(one, Ok(Ok(()))));
+}
+
+fn proof_bytes(proof: &BlockWhirProof) -> usize {
+    rkyv::to_bytes::<rkyv::rancor::Error>(proof)
+        .expect("the proof serializes")
+        .len()
+}
+
+/// ★ A real block (`CLOSEDR_ELF`, `CLOSEDR_INPUT`; skipped without them) cut
+/// in two at the middle CPU table boundary: both ranges prove and the pair
+/// verifies; today's whole-block proof on the same path for comparison.
+#[test]
+fn closedr_real_block() {
+    let (Some(elf), Some(input)) = (
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!("CLOSEDR real: CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped");
+        return;
+    };
+    let _guard = lock();
+    let run = Run::real(elf.to_str().unwrap(), input.to_str().unwrap());
+    let cut = run.middle_cut();
+    eprintln!(
+        "CLOSEDR real: {} cycles, cut at {cut} ({} CPU tables of 2^21 before it)",
+        run.logs.len(),
+        cut >> 21
+    );
+    if std::env::var_os("CLOSEDR_SKIP_WHOLE").is_none() {
+        let (whole, s, build, prove) = run.prove_whole();
+        let t = std::time::Instant::now();
+        let ok = block_whir::verify_block_whir_traced(
+            &whole,
+            &run.elf,
+            &run.opts,
+            &run.format,
+            stark::multilinear_table::batched::VerifierChecks::ALL,
+        );
+        eprintln!(
+            "CLOSEDR real WHOLE: build {build:.2}s prove {prove:.2}s (prep {:.2} phase_a {:.2} phase_b {:.2}) \
+             tables {} groups {} bytes {} verify {:?} in {:.2}s",
+            s.prep,
+            s.phase_a,
+            s.phase_b,
+            s.tables,
+            whole.groups.len(),
+            proof_bytes(&whole),
+            ok.as_ref().map(|r| r.is_ok()),
+            t.elapsed().as_secs_f64()
+        );
+        assert!(matches!(ok, Ok(Ok(()))), "today's proof verifies");
+    }
+    let pair = run.prove_pair(cut);
+    for r in 0..2 {
+        let p = &pair.proofs[r];
+        let t = &pair.stamps[r];
+        eprintln!(
+            "CLOSEDR real RANGE {r}: build {:.2}s prove {:.2}s (prep {:.2} phase_a {:.2} phase_b {:.2}) \
+             tables {} groups {} edge pages {} bytes {}",
+            t.build,
+            t.prove,
+            t.prep,
+            t.phase_a,
+            t.phase_b,
+            p.table_num_vars.len(),
+            p.groups.len(),
+            pair.headers[r].edge_pages.len(),
+            proof_bytes(p)
+        );
+    }
+    let t = std::time::Instant::now();
+    let verdict = run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]);
+    eprintln!(
+        "CLOSEDR real PAIR verify: {verdict:?} in {:.2}s",
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(verdict, Ok(()));
 }
