@@ -160,11 +160,19 @@ const LIGHT_WINDOWS: usize = 60;
 /// The windows a light block's cut moves to the coordinator.
 const LIGHT_SHIFT: usize = 3;
 
+/// The fewest windows the light-block shift leaves the worker. Measured on
+/// block 26602566 (15 windows): a shift from 4 to 1 window left the worker
+/// idle 0.33-0.41 s before the coordinator and cost 0.12 s.
+const LIGHT_MIN_WINDOWS: usize = 2;
+
 /// The light-block cut: on two machines and fewer than [`LIGHT_WINDOWS`]
-/// windows, `cut` less [`LIGHT_SHIFT`], never below `lowest`; else `cut`.
+/// windows, `cut` less [`LIGHT_SHIFT`], never below [`LIGHT_MIN_WINDOWS`]
+/// (nor above `cut`) and never below `lowest`; else `cut`.
 fn light_block_cut(cut: usize, n: usize, lowest: usize) -> usize {
     if n < LIGHT_WINDOWS {
-        cut.saturating_sub(LIGHT_SHIFT).max(lowest)
+        cut.saturating_sub(LIGHT_SHIFT)
+            .max(LIGHT_MIN_WINDOWS.min(cut))
+            .max(lowest)
     } else {
         cut
     }
@@ -1131,6 +1139,8 @@ impl Lower {
             // Until the block is known not to be light, its cut may be the
             // light-block cut: the bound less its shift, never below the
             // floor (a block past twice the floor has the floor as `lowest`).
+            // The light cut's two-window minimum only raises the final cut,
+            // so this bound stays at or below it.
             if seen < LIGHT_WINDOWS {
                 let least = if seen > 2 * floor { floor } else { 0 };
                 return self.bound.saturating_sub(LIGHT_SHIFT).max(least);
@@ -1389,6 +1399,53 @@ mod tests {
         assert_eq!(place(&flat(113, window), 1, window, &heavy).cuts, vec![13]);
         // Several workers keep the sum rule's cuts.
         assert_eq!(place(&flat(48, window), 2, window, &w).cuts, vec![16, 32]);
+        // Below twice the floor (n <= 26) the floor is one window; the
+        // shift still leaves the worker at least two.
+        for n in 14..=26 {
+            assert_eq!(
+                place(&flat(n, window), 1, window, &w).cuts,
+                vec![n / 2 - 3],
+                "n {n}"
+            );
+        }
+        // A worker term of about seven windows (a window costs 101): the sum
+        // rule's cut is `(n - 6) / 2`. 15 flat windows (block 26602566's
+        // size) cut at 4,
+        // which the shift alone would take to 1; the minimum keeps 2.
+        let slow = Weights { worker: 700, ..w };
+        for (n, cut) in [
+            (14, 2),
+            (15, 2),
+            (16, 2),
+            (17, 2),
+            (18, 3),
+            (19, 3),
+            (20, 4),
+            (21, 4),
+            (22, 5),
+            (23, 5),
+            (24, 6),
+            (25, 6),
+            (26, 7),
+        ] {
+            assert_eq!(
+                place(&flat(n, window), 1, window, &slow).cuts,
+                vec![cut],
+                "n {n}"
+            );
+        }
+        // A sum-rule cut of one or two windows is kept, never raised.
+        for n in 14..=26 {
+            assert_eq!(
+                place(&flat(n, window), 1, window, &heavy).cuts,
+                vec![1],
+                "n {n}"
+            );
+        }
+        for (cut, light) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 3), (9, 6)] {
+            assert_eq!(light_block_cut(cut, 15, 1), light, "cut {cut}");
+        }
+        assert_eq!(light_block_cut(4, LIGHT_WINDOWS, 1), 4);
     }
 
     /// Several workers keep the sixteen-window floor, in the placement and in
@@ -1514,8 +1571,40 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for case in 0..200 {
-            let n = 1 + (next() % 300) as usize;
+        // Light blocks of 14..=26 windows, flat, across worker terms that put
+        // the sum rule's cut from the floor up to half the block: the light
+        // cut's two-window minimum only raises the final cut.
+        for n in 14..=26 {
+            for worker in [0, 300, 500, 700, 1_000, 1_500, 1_000_000] {
+                let w = Weights {
+                    window: 100,
+                    worker,
+                    coordinator: 0,
+                    prefix: 0,
+                    ..Weights::FITTED
+                };
+                let counts = flat(n, 1 << 20);
+                let cut = place(&counts, 1, 1 << 20, &w).cuts[0];
+                let mut lower = Lower::new();
+                let mut partial = Counts::default();
+                for i in 0..n {
+                    partial.cycles.push(counts.cycles[i]);
+                    partial.calls.push(counts.calls[i].clone());
+                    let bound = lower.advance(&partial, 1 << 20, 1, &w);
+                    assert!(
+                        bound <= cut,
+                        "n {n} worker {worker}: bound {bound} past cut {cut} at {i}"
+                    );
+                }
+            }
+        }
+        for case in 0..400 {
+            // Every other case a light block of 14..=26 windows.
+            let n = if case % 2 == 0 {
+                14 + (next() % 13) as usize
+            } else {
+                1 + (next() % 300) as usize
+            };
             let mut counts = Counts::default();
             for _ in 0..n {
                 let mut calls = EcallCounts::default();
