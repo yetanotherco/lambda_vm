@@ -160,7 +160,11 @@ pub(crate) fn block_frame_laps(
     // and its runtime pages, from the verifier's header.
     let page_configs = match crate::closedr::edge_pages() {
         Some(edge) => {
-            let configs = crate::closedr::verifier_pages(&edge, statement.runtime_page_ranges)?;
+            let configs = crate::closedr::verifier_pages(
+                &edge,
+                statement.runtime_page_ranges,
+                max_block_pages(page_room, format),
+            )?;
             let private = configs.iter().filter(|c| c.is_private_input).count();
             if private != statement.num_private_input_pages
                 || configs.len() > max_block_pages(page_room, format)

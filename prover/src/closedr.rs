@@ -142,12 +142,24 @@ pub(crate) fn prover_pages(configs: Vec<PageConfig>) -> Vec<PageConfig> {
 
 /// The verifier's page configs of range 1: its EDGE pages private-init,
 /// its runtime pages zero, sorted by base; refused when a runtime page is an
-/// EDGE page (a page range 0 holds is never genesis in range 1).
+/// EDGE page (a page range 0 holds is never genesis in range 1). At most
+/// `room` pages: the runtime cap and `room` are checked before any range is
+/// expanded.
 pub(crate) fn verifier_pages(
     edge_pages: &[u64],
     runtime_page_ranges: &[crate::RuntimePageRange],
+    room: usize,
 ) -> Result<Vec<PageConfig>, crate::Error> {
     let page_size = crate::tables::page::DEFAULT_PAGE_SIZE as u64;
+    crate::block_whir::check_runtime_pages(runtime_page_ranges)?;
+    let stated = runtime_page_ranges
+        .iter()
+        .fold(edge_pages.len() as u64, |n, r| n.saturating_add(r.count));
+    if stated > room as u64 {
+        return Err(crate::Error::MalformedPageLayout(format!(
+            "closedr: range 1 states {stated} pages, room for {room}"
+        )));
+    }
     let mut configs: Vec<PageConfig> = edge_pages
         .iter()
         .map(|&page_base| PageConfig {
@@ -289,12 +301,22 @@ pub fn verify_pair(
             "range 1's commit start is not range 0's output",
         ));
     }
+    // Range 0's page list from its untrusted counts: the block's own limits
+    // (runtime pages, private-input pages, one page a table at most) before
+    // anything is expanded.
+    crate::block_whir::check_runtime_pages(&proofs[0].runtime_page_ranges)
+        .map_err(|_| PairRefusal::Header("range 0's runtime pages pass the cap"))?;
+    if proofs[0].num_private_input_pages > crate::tables::page::max_private_input_pages() {
+        return Err(PairRefusal::Header("range 0's private pages pass the cap"));
+    }
+    let range0_room =
+        crate::block_whir::max_block_pages(proofs[0].table_num_vars.len(), format);
     let range0_pages: Vec<u64> =
         crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
             &program,
             &proofs[0].runtime_page_ranges,
             proofs[0].num_private_input_pages,
-            usize::MAX,
+            range0_room,
         )
         .map_err(|_| PairRefusal::Header("range 0's page list"))?
         .iter()
@@ -484,5 +506,25 @@ mod join_tests {
         assert_eq!(check_cpu_rows(u64::MAX, 1), refused);
         assert_eq!(check_cpu_rows(max - (1 << 21), 1 << 21), Ok(()));
         assert_eq!(check_cpu_rows(29_360_128, 33_554_432), Ok(()));
+    }
+
+    /// ★ Range 1's untrusted runtime ranges are bounded before expansion: a
+    /// count of 2^40 pages is refused at once (no allocation of that size),
+    /// as is a count within the runtime cap but past the room.
+    #[test]
+    fn closedr_join_oversized_page_counts_refused_before_expansion() {
+        let huge = [crate::RuntimePageRange {
+            base: 1 << 32,
+            count: 1 << 40,
+        }];
+        let t = std::time::Instant::now();
+        assert!(verifier_pages(&[0], &huge, usize::MAX).is_err());
+        let small = [crate::RuntimePageRange {
+            base: 1 << 32,
+            count: 8,
+        }];
+        assert!(verifier_pages(&[0], &small, 8).is_err());
+        assert_eq!(verifier_pages(&[0], &small, 9).map(|c| c.len()).ok(), Some(9));
+        assert!(t.elapsed().as_secs_f64() < 1.0, "no expansion before the bound");
     }
 }
