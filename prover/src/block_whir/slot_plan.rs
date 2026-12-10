@@ -3244,6 +3244,30 @@ mod tests {
                     if total <= gate { "PASS" } else { "FAIL" }
                 );
             }
+            // R3b: today's program (or, under LAMBDA_VM_ROUTE2_BOUNDED_F, the bounded F ladders)
+            // under P1's fixed keyed cuts: level 1 BALU at 20, level 2 XALU at 19.
+            {
+                let mut c1 = [None; NUM_CHIPS];
+                c1[chip::BALU] = Some(20);
+                let mut c2 = [None; NUM_CHIPS];
+                c2[chip::XALU] = Some(19);
+                let b1 = l1_build(&b.plan, &base, c1);
+                let l1 = layout_of(&b1);
+                let (_, l2) = parent_cut(&b1, c2);
+                println!(
+                    "R2R3B KEYED {} bounded_f {}: L1 BALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
+                    b.name,
+                    crate::lfm::route2_counts::bounded_f_ladders(),
+                    mb(l1.padded),
+                    l1.tables,
+                    mb(l2.padded),
+                    l2.tables,
+                    l1.by_chip
+                        .iter()
+                        .map(|(c, ch)| format!("{}:{ch:?}", names.get(*c).unwrap_or(&"RANGE")))
+                        .collect::<Vec<_>>(),
+                );
+            }
             println!(
                 "R2P8BP {} tuple {} variable positions {nvar} routed words a family {routed}",
                 b.name,
