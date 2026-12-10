@@ -70,6 +70,7 @@ for rep in 1 2; do
       early=$(grep -ah 'BLOCK EARLY STATEMENT' $L.log | sed -E 's/.*lead ([0-9.]+)s · ([^·]*) ·.*/early_lead=\1 \2/' || true)
       [ "$rc" = 0 ] && [ "$vrc" = 0 ] && [ "$ver" -ge 1 ] || fails=$((fails+1))
       say "ROW $b $arm rep$rep rc=$rc vrc=$vrc verified=$ver total=$raw $ph $l1 rows=[$rows] base_bytes=$bb host_trees=$(host $L.log) paths=[$(paths $L.log)] host_rss_kb=$rss gpu_max_mib=$gmax [$pk] [$early] [$slot]"
+      say "PHASEB $b $arm rep$rep classes=$(grep -ah 'ROUTE2 GROUP CLASSES' $L.log | sed -E 's/^ROUTE2 GROUP CLASSES: //' | tail -1) groups=$(grep -ah 'BLOCK PHASE-B GROUPS' $L.log | sed -E 's/^[^)]*\): //' | tail -1)"
     done
   done
 done
