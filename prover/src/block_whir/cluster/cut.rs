@@ -160,28 +160,28 @@ const LIGHT_WINDOWS: usize = 60;
 /// The windows a light block's cut moves to the coordinator.
 const LIGHT_SHIFT: usize = 3;
 
-/// The fewest windows the light-block shift leaves the worker. Measured on
-/// blocks of 16-19 windows: a cut of 2 gained more than a cut of 3, and a cut
-/// of 1 (block 26602566) left the worker idle 0.33-0.41 s before the
-/// coordinator.
+/// The fewest windows the light-block shift leaves the worker, if the
+/// floor is lower (it is not from [`LIGHT_FROM_WINDOWS`] on, where the
+/// one-worker floor holds).
 const LIGHT_MIN_WINDOWS: usize = 2;
 
-/// The smallest sum-rule cut the light-block shift moves. Measured on block
-/// 26602566 (15 windows, sum-rule cut 4): the two leaves already finish
-/// together there, and every window moved to the coordinator delayed its own
-/// leaf by about 0.05 s (cuts 1, 2 and 3 all lost to 4). Blocks with a
-/// sum-rule cut of 5 or 6 are worker-gated and gain.
-const LIGHT_FROM_CUT: usize = 5;
+/// The fewest windows a light block has: below it [`place`] keeps the sum
+/// rule's cut. Measured on the n20 + n24 pair on blocks of 15-23 windows:
+/// the shift lost up to 0.12 s where the two leaves already finish together,
+/// and on block 26602446 (21 windows, cut 7 -> 4) it made the final wrap
+/// proof 0.1 s slower, a cost of the cut that the sum rule does not model.
+/// Twice the one-worker floor plus one: from here `lowest` is the floor.
+const LIGHT_FROM_WINDOWS: usize = 27;
 
-/// The light-block cut: on two machines, fewer than [`LIGHT_WINDOWS`]
-/// windows and a sum-rule cut of at least [`LIGHT_FROM_CUT`], `cut` less
-/// [`LIGHT_SHIFT`], never below [`LIGHT_MIN_WINDOWS`] nor `lowest`; else
+/// The light-block cut: on two machines and from [`LIGHT_FROM_WINDOWS`] up
+/// to (not including) [`LIGHT_WINDOWS`] windows, `cut` less [`LIGHT_SHIFT`],
+/// never below `lowest` nor [`LIGHT_MIN_WINDOWS`] (nor above `cut`); else
 /// `cut`. The result is never below `cut` less the shift, which keeps the
 /// late bound ([`Lower`]) at or below it.
 fn light_block_cut(cut: usize, n: usize, lowest: usize) -> usize {
-    if n < LIGHT_WINDOWS && cut >= LIGHT_FROM_CUT {
+    if (LIGHT_FROM_WINDOWS..LIGHT_WINDOWS).contains(&n) {
         cut.saturating_sub(LIGHT_SHIFT)
-            .max(LIGHT_MIN_WINDOWS)
+            .max(LIGHT_MIN_WINDOWS.min(cut))
             .max(lowest)
     } else {
         cut
@@ -1409,60 +1409,39 @@ mod tests {
         assert_eq!(place(&flat(113, window), 1, window, &heavy).cuts, vec![13]);
         // Several workers keep the sum rule's cuts.
         assert_eq!(place(&flat(48, window), 2, window, &w).cuts, vec![16, 32]);
-        // Below twice the floor (n <= 26) the floor is one window; the
-        // shift leaves the worker at least two.
+        // Below [`LIGHT_FROM_WINDOWS`] the sum rule's cut is kept: flat
+        // windows (half the block), a worker term of about seven windows (a
+        // window costs 101: `(n - 6) / 2`), and a heavy worker (one window).
+        let slow = Weights { worker: 700, ..w };
         for n in 14..=26 {
             assert_eq!(
                 place(&flat(n, window), 1, window, &w).cuts,
-                vec![n / 2 - 3],
+                vec![n / 2],
                 "n {n}"
             );
-        }
-        // A worker term of about seven windows (a window costs 101): the sum
-        // rule's cut is `(n - 6) / 2`. 15 flat windows (block 26602566's
-        // size) cut at 4, below [`LIGHT_FROM_CUT`]: it keeps 4. From a cut
-        // of 5 the shift applies, never below 2.
-        let slow = Weights { worker: 700, ..w };
-        for (n, cut) in [
-            (14, 4),
-            (15, 4),
-            (16, 2),
-            (17, 2),
-            (18, 3),
-            (19, 3),
-            (20, 4),
-            (21, 4),
-            (22, 5),
-            (23, 5),
-            (24, 6),
-            (25, 6),
-            (26, 7),
-        ] {
             assert_eq!(
                 place(&flat(n, window), 1, window, &slow).cuts,
-                vec![cut],
-                "n {n}"
+                vec![(n - 6) / 2],
+                "slow, n {n}"
             );
-        }
-        // A sum-rule cut below five windows is kept.
-        for n in 14..=26 {
             assert_eq!(
                 place(&flat(n, window), 1, window, &heavy).cuts,
                 vec![1],
-                "n {n}"
+                "heavy, n {n}"
             );
         }
-        for (cut, light) in [
-            (1, 1),
-            (2, 2),
-            (3, 3),
-            (4, 4),
-            (5, 2),
-            (6, 3),
-            (7, 4),
-            (9, 6),
-        ] {
-            assert_eq!(light_block_cut(cut, 15, 1), light, "cut {cut}");
+        // The window bounds: 26 keeps the cut, 27 and 59 shift it, 60 keeps
+        // it; the shift never goes below the minimum nor above the cut.
+        for n in [14, 26, LIGHT_WINDOWS] {
+            assert_eq!(light_block_cut(20, n, 1), 20, "n {n}");
+        }
+        for n in [27, 59] {
+            assert_eq!(light_block_cut(20, n, 1), 17, "n {n}");
+            assert_eq!(light_block_cut(20, n, 13), 17, "n {n}");
+            assert_eq!(light_block_cut(14, n, 13), 13, "n {n}");
+        }
+        for (cut, light) in [(1, 1), (2, 2), (3, 2), (4, 2), (5, 2), (6, 3), (9, 6)] {
+            assert_eq!(light_block_cut(cut, 27, 1), light, "cut {cut}");
         }
         assert_eq!(light_block_cut(4, LIGHT_WINDOWS, 1), 4);
     }
