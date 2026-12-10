@@ -9272,7 +9272,8 @@ fn prove_streamed_on_host<'a>(
                 Some((r.id, r.cut / window))
             }
         };
-        stark::multilinear_block::PROVER_EDGE_FROM.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        stark::multilinear_block::PROVER_EDGE_FROM
+            .store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         crate::closedr::EDGE_AIR_FROM.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         let shadow_every = if kind == EngineKind::Fast {
             ShadowCheck::every_from_value(cluster::tcp::setting("LAMBDA_VM_EXEC_SHADOW").as_deref())

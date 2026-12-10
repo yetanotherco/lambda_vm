@@ -408,7 +408,11 @@ pub fn edge_traces(image: &crate::paged_mem::PagedMem<u8>, pages: &[u64]) -> Vec
         .par_iter()
         .map(|&base| {
             crate::tables::page_w::edge::generate_trace(
-                |address| (0..8).fold(0u64, |w, k| w | u64::from(image.get(address + k)) << (8 * k)),
+                |address| {
+                    (0..8).fold(0u64, |w, k| {
+                        w | u64::from(image.get(address + k)) << (8 * k)
+                    })
+                },
                 base,
             )
         })
@@ -489,8 +493,7 @@ pub fn verify_pair(
     if proofs[0].num_private_input_pages > crate::tables::page::max_private_input_pages() {
         return Err(PairRefusal::Header("range 0's private pages pass the cap"));
     }
-    let range0_room =
-        crate::block_whir::max_block_pages(proofs[0].table_num_vars.len(), format);
+    let range0_room = crate::block_whir::max_block_pages(proofs[0].table_num_vars.len(), format);
     let range0_pages: Vec<u64> =
         crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
             &program,
@@ -546,9 +549,7 @@ pub fn verify_pair(
             return Err(PairRefusal::Header("the two ranges' EDGE points differ"));
         }
         if c0.answers != c1.answers {
-            return Err(PairRefusal::Header(
-                "the two ranges' EDGE answers differ",
-            ));
+            return Err(PairRefusal::Header("the two ranges' EDGE answers differ"));
         }
     }
     for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
@@ -717,7 +718,9 @@ fn edge_claim(
                 multilinear::whir_hash::WhirSponge,
             >(label, layout, roots, &frame.config)
             .map_err(|_| PairRefusal::Header("an EDGE group's point"))?;
-            claim.groups.push(group.iter().map(|&i| i - first_table).collect());
+            claim
+                .groups
+                .push(group.iter().map(|&i| i - first_table).collect());
             claim.codes.push((
                 stark::multilinear_block::commit_ood_prefix(label, layout, &frame.config),
                 format!("{layout:?}"),
@@ -784,7 +787,13 @@ mod join_tests {
             count: 8,
         }];
         assert!(verifier_pages(&[0], &small, 8).is_err());
-        assert_eq!(verifier_pages(&[0], &small, 9).map(|c| c.len()).ok(), Some(9));
-        assert!(t.elapsed().as_secs_f64() < 1.0, "no expansion before the bound");
+        assert_eq!(
+            verifier_pages(&[0], &small, 9).map(|c| c.len()).ok(),
+            Some(9)
+        );
+        assert!(
+            t.elapsed().as_secs_f64() < 1.0,
+            "no expansion before the bound"
+        );
     }
 }

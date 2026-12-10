@@ -2988,7 +2988,9 @@ impl<'a> FinishPlan<'a> {
             units.push(Unit::Build {
                 family: family("HALT"),
                 rows: 1,
-                job: Box::new(move || Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))),
+                job: Box::new(move || {
+                    Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))
+                }),
             });
         }
 

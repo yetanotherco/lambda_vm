@@ -753,10 +753,14 @@ fn closedr_small_concurrent_pairs() {
                 })
             }),
         ];
-        jobs.into_iter().map(|j| j.join().expect("no panic")).collect()
+        jobs.into_iter()
+            .map(|j| j.join().expect("no panic"))
+            .collect()
     });
     closedr::set(None);
-    eprintln!("CLOSEDR concurrent: a ok, b ok, a bad refused, a under b refused, whole ok: {verdicts:?}");
+    eprintln!(
+        "CLOSEDR concurrent: a ok, b ok, a bad refused, a under b refused, whole ok: {verdicts:?}"
+    );
     assert_eq!(verdicts, [true; 5]);
 }
 
@@ -1093,12 +1097,19 @@ fn closedr_prod_part() {
     if part == "default" {
         // Today's product base (`cli prove-base`): the DEFAULT format (local
         // lookups, page runs on), its own proof type; timed for reference.
-        let (format, opts, options) = crate::lfm::levels::default_block_base().expect("the default base");
+        let (format, opts, options) =
+            crate::lfm::levels::default_block_base().expect("the default base");
         let _guard = lock();
         for run in 0..repeat {
             let t = std::time::Instant::now();
             let (proof, stamps) = block_whir::prove_block_whir_local_observed_groups(
-                &elf, &input, &opts, &format, &options, &|_, _| {}, &|_| {},
+                &elf,
+                &input,
+                &opts,
+                &format,
+                &options,
+                &|_, _| {},
+                &|_| {},
             )
             .expect("the default base proves");
             let secs = t.elapsed().as_secs_f64();
@@ -1175,8 +1186,13 @@ fn closedr_small_streamed_pair() {
     let prove = |id: u8, cut: usize| {
         closedr::set(None);
         closedr::set_prover_range(Some(closedr::ProverRange { id, cut }));
-        let proved =
-            block_whir::prove_block_whir(&run.elf, &run.private, &run.opts, &run.format, &run.options);
+        let proved = block_whir::prove_block_whir(
+            &run.elf,
+            &run.private,
+            &run.opts,
+            &run.format,
+            &run.options,
+        );
         let header = closedr::get();
         closedr::set_prover_range(None);
         closedr::set(None);
@@ -1198,7 +1214,10 @@ fn closedr_small_streamed_pair() {
         headers: [h0, h1],
         stamps: Default::default(),
     };
-    assert_eq!(run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]), Ok(()));
+    assert_eq!(
+        run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]),
+        Ok(())
+    );
     // Range 1 from a later cut: its entry is not range 0's exit.
     let (q1, g1) = prove(1, 128);
     let later = Pair {
@@ -1206,5 +1225,8 @@ fn closedr_small_streamed_pair() {
         headers: [pair.headers[0].clone(), g1],
         stamps: Default::default(),
     };
-    assert!(run.verify_pair(&later, [&later.headers[0], &later.headers[1]]).is_err());
+    assert!(
+        run.verify_pair(&later, [&later.headers[0], &later.headers[1]])
+            .is_err()
+    );
 }
