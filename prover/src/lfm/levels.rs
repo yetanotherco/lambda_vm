@@ -225,7 +225,7 @@ pub(crate) fn levers_bound(
     _index: usize,
     is_last: bool,
 ) -> WlfmLevers {
-    if bound && !is_last {
+    if bound && !is_last && !pinned_poc() {
         return WlfmLevers {
             prep: WlfmPrep::Digested,
             ..level_levers()
@@ -241,6 +241,15 @@ pub(crate) fn levers_bound(
         },
         _ => levers,
     }
+}
+
+/// PoC only (G0, never merged): `ZF_POC_PINNED=1` puts every non-last level
+/// on prepared stacks ([`WlfmPrep::Stacked`]) even in the bound chain, so the
+/// chain is the unbound one (each parent holds its child's prepared roots as
+/// constants) and the last level is host-evaluated from held columns.
+pub fn pinned_poc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1"))
 }
 
 /// Tests only: [`prepare_as_level_bound`] with no statement (the unbound
@@ -293,7 +302,7 @@ pub(crate) fn prepare_as_level_bound(
     let a = pre.artifacts();
     let is_last = match stop {
         LevelStop::Wrap { polys } => {
-            if bound.is_none() || !last.evaluated {
+            if (bound.is_none() && !pinned_poc()) || !last.evaluated {
                 return Err(
                     "a wrap needs evaluated binding and a host-evaluated last level".into(),
                 );
@@ -5585,7 +5594,13 @@ pub(super) fn prove_block_levels_program(
                 columns => columns,
             };
             let proof = proved.clone();
+            let stacked = shape.prep == WlfmPrep::Stacked;
             scope.spawn(move || {
+                if stacked {
+                    // PoC pinned chain: level 1's columns are bound by its
+                    // prepared stacks in level 2, no digest to replay.
+                    return (Ok(Vec::new()), 0.0, 0.0, 0.0);
+                }
                 let from = t0.elapsed().as_secs_f64();
                 let claims = super::wlfm::wlfm_reduced_claims(&shape, &proof);
                 let replayed = t0.elapsed().as_secs_f64();
@@ -5857,7 +5872,10 @@ pub(super) fn prove_block_levels_program(
     let digest_checked = !carried.faults_the_digest();
     #[cfg(not(test))]
     let digest_checked = true;
-    let level1_points = if digest_checked {
+    let pinned_chain = levels[0].build.artifacts.prep == WlfmPrep::Stacked;
+    let level1_points = if pinned_chain {
+        Vec::new()
+    } else if digest_checked {
         level1_points_checked(
             &levels[0].build.artifacts,
             claims,
@@ -5879,7 +5897,11 @@ pub(super) fn prove_block_levels_program(
     };
     eprintln!("{}", stamp.line());
     times.level1_points = Some(stamp);
-    let mut digested_points = vec![level1_points];
+    let mut digested_points = if pinned_chain {
+        Vec::new()
+    } else {
+        vec![level1_points]
+    };
     for (offset, claims) in deeper_claims.into_iter().enumerate() {
         let index = offset + 2;
         let from = plan.top_layout().total() + (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS;

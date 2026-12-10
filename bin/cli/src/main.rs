@@ -1110,6 +1110,16 @@ fn prove_block_to(
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
+    if prover::lfm::levels::pinned_poc() {
+        // G0 PoC (measure only): the pinned chain's file and verifier.
+        let bytes = prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?;
+        let output = match output {
+            ProofOutput::Replace(output) | ProofOutput::New(output) => output,
+        };
+        std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
+        eprintln!("POC PINNED proof written to {output:?} ({} bytes)", bytes.len());
+        return Ok((end, run.base_stamps.executor.cycles));
+    }
     let file = BlockLevelsFile::of_compression(&run, level)?;
     let bytes = file.to_published_bytes(level)?;
     let output = match output {

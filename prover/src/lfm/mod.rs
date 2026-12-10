@@ -94,6 +94,9 @@ pub mod whir_transcript_kats;
 /// A compact wire encoding of a W-LFM proof (the compressed file's).
 #[cfg(feature = "parallel")]
 pub mod wire;
+/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
+#[cfg(feature = "parallel")]
+pub mod pinned_poc;
 /// The block tree's LFM programs proved by the block's own WHIR prover.
 #[cfg(feature = "parallel")]
 pub mod wlfm;

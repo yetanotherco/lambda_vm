@@ -689,6 +689,7 @@ pub fn encode_as(proof: &WlfmProof, wire: WireFormat) -> Option<Vec<u8>> {
 
 /// Only sizes derived by the block and WHIR verifiers. Neither the writer nor
 /// the reader takes a shape from the proof.
+#[derive(Clone)]
 pub(crate) struct TightShape {
     roots: usize,
     answers: usize,
@@ -794,6 +795,7 @@ impl TightShape {
     }
 }
 
+#[derive(Clone)]
 struct TightArgue {
     trees: usize,
     bins: Vec<Vec<multilinear::gkr_lockstep::LadderStep>>,
