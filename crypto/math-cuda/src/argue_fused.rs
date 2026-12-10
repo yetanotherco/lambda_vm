@@ -79,41 +79,21 @@ pub mod bus_rows {
 
 /// Block layers a small round's split launch takes: as many as fill the card
 /// ([`MAX_LAUNCH_THREADS`]) where today's launch of `threads` leaves it idle,
-/// at most one a part. 1 (today's launch, whole program) when the card is
-/// already half full: there the split's duplicated steps would cost more than
-/// the threads give.
+/// at most one a part; 1 (today's launch, the whole program) unless that is
+/// [`MIN_SPLIT_LAYERS`] or more. Measured on n21 (5090), the median and large
+/// blocks: rounds of 4…2048 cube indices take 0.12–0.35× today's split (16 or
+/// more layers), 4096 0.73× (6–8), 8192 1.16× (4–5: the card is a quarter full
+/// already, and the parts' shared steps are walked twice).
 fn split_layers(threads: u64, num_parts: u32) -> u32 {
-    (MAX_LAUNCH_THREADS / threads.max(1))
-        .min(num_parts as u64)
-        .max(1) as u32
-}
-
-/// A/B switch for the split rounds, `LAMBDA_VM_ZC_SPLIT`: on by default, `0`
-/// today's launch, `shadow` today's kept and the split timed beside it.
-pub mod round_split {
-    use std::sync::OnceLock;
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) enum Mode {
-        Off,
-        On,
-        Shadow,
-    }
-
-    pub(super) fn mode() -> Mode {
-        static MODE: OnceLock<Mode> = OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("LAMBDA_VM_ZC_SPLIT").as_deref() {
-            Ok("0") => Mode::Off,
-            Ok("shadow") => Mode::Shadow,
-            _ => Mode::On,
-        })
+    let layers = (MAX_LAUNCH_THREADS / threads.max(1)).min(num_parts as u64) as u32;
+    if layers >= MIN_SPLIT_LAYERS {
+        layers
+    } else {
+        1
     }
 }
 
-fn canonical(v: u64) -> u64 {
-    const P: u64 = 0xFFFF_FFFF_0000_0001;
-    if v >= P { v - P } else { v }
-}
+const MIN_SPLIT_LAYERS: u32 = 8;
 
 /// Scratch ceiling for the per-thread slot files, as the round kernel's.
 const SLOT_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
@@ -1074,19 +1054,14 @@ impl<'f> FusedZerocheck<'f> {
             }
             _ => 1,
         };
-        let blocks = match round_split::mode() {
-            round_split::Mode::Shadow if layers > 1 => {
-                self.shadow_round(half, num_a, rows, (grid, block), layers)?
-            }
-            round_split::Mode::On if layers > 1 => {
-                match self.launch_round(half, num_a, rows, Some(layers))? {
-                    Some(blocks) => blocks,
-                    None => self
-                        .launch_round(half, num_a, rows, None)?
-                        .expect("today's shape"),
-                }
-            }
-            _ => self
+        let split = if layers > 1 {
+            self.launch_round(half, num_a, rows, Some(layers))?
+        } else {
+            None
+        };
+        let blocks = match split {
+            Some(blocks) => blocks,
+            None => self
                 .launch_round(half, num_a, rows, None)?
                 .expect("today's shape"),
         };
@@ -1171,92 +1146,6 @@ impl<'f> FusedZerocheck<'f> {
                 })?;
         }
         Ok(Some(grid * z))
-    }
-
-    /// A/B only (`LAMBDA_VM_ZC_SPLIT=shadow`): the round today's way and the
-    /// split way on the same inputs, each timed twice by events, their sums
-    /// compared canonically; one `ZCSPLIT` line on stderr. Today's partials
-    /// are what the round keeps.
-    fn shadow_round(
-        &mut self,
-        half: u64,
-        num_a: u32,
-        rows: usize,
-        today: (u32, u32),
-        layers: u32,
-    ) -> Result<u32> {
-        let be = backend()?;
-        let timed = || Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
-        let reduce = |me: &mut Self, blocks: u32| -> Result<Vec<u64>> {
-            let mut out = me.stream.alloc_zeros::<u64>(rows * 3)?;
-            unsafe {
-                me.stream
-                    .launch_builder(&be.sum_partials_ext3)
-                    .arg(&me.partials)
-                    .arg(&(blocks as u64))
-                    .arg(&mut out)
-                    .launch(LaunchConfig {
-                        grid_dim: (rows as u32, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 256 * 3 * 8,
-                    })?;
-            }
-            let mut host = crate::readback::clone_dtoh(&me.stream, &out)?;
-            me.stream.synchronize()?;
-            host.iter_mut().for_each(|v| *v = canonical(*v));
-            Ok(host)
-        };
-        let mut ms = [f32::MAX; 2];
-        let mut split_blocks = None;
-        let mut split_sums = Vec::new();
-        for _ in 0..2 {
-            let e0 = self.stream.record_event(timed())?;
-            let Some(blocks) = self.launch_round(half, num_a, rows, Some(layers))? else {
-                break;
-            };
-            let e1 = self.stream.record_event(timed())?;
-            ms[1] = ms[1].min(e0.elapsed_ms(&e1)?);
-            split_blocks = Some(blocks);
-            split_sums = reduce(self, blocks)?;
-        }
-        let mut blocks = 0;
-        let mut today_sums = Vec::new();
-        for _ in 0..2 {
-            let e0 = self.stream.record_event(timed())?;
-            blocks = self
-                .launch_round(half, num_a, rows, None)?
-                .expect("today's shape");
-            let e1 = self.stream.record_event(timed())?;
-            ms[0] = ms[0].min(e0.elapsed_ms(&e1)?);
-            today_sums = reduce(self, blocks)?;
-        }
-        let parts = self.round_split.as_ref().map_or(1, |s| s.num_parts);
-        let split_slots = self.round_split.as_ref().map_or(0, |s| s.num_slots);
-        let split_steps = self.round_split.as_ref().map_or(0, |s| s.nodes.len() / 2);
-        eprintln!(
-            "ZCSPLIT half={half} num_a={num_a} steps={} slots={} parts={parts} split_steps={split_steps} \
-             split_slots={split_slots} layers={layers} today={},{} split_blocks={} us_today={:.1} \
-             us_split={:.1} eq={}",
-            self.num_nodes,
-            self.num_slots,
-            today.0,
-            today.1,
-            split_blocks.map_or(-1, i64::from),
-            ms[0] * 1e3,
-            if split_blocks.is_some() {
-                ms[1] * 1e3
-            } else {
-                -1.0
-            },
-            if split_blocks.is_none() {
-                "skip"
-            } else if split_sums == today_sums {
-                "1"
-            } else {
-                "0"
-            },
-        );
-        Ok(blocks)
     }
 
     /// The second bus's `B'(0)` and `B'(1)` into the sums at rows `at` and
