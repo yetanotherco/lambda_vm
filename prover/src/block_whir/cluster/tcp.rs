@@ -2520,6 +2520,54 @@ fn leaves_in_order<L, R>(
         .collect()
 }
 
+/// Bind's channel on a worker. While it waits for Bind the worker runs its
+/// local bins and asks between bins whether Bind is in ([`Self::arrived`]);
+/// a Bind that comes then is kept for the wait ([`Self::take`]), which reads
+/// it before the channel.
+struct BindWait {
+    channel: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
+    kept: Mutex<Option<WireResult<AlignedVec>>>,
+}
+
+impl BindWait {
+    fn new(channel: mpsc::Receiver<WireResult<AlignedVec>>) -> Self {
+        Self {
+            channel: Mutex::new(channel),
+            kept: Mutex::new(None),
+        }
+    }
+
+    /// Whether Bind is in (kept from here on) or the channel closed: the
+    /// worker stops its early bins either way, and [`Self::take`] answers.
+    fn arrived(&self) -> bool {
+        let mut kept = self.kept.lock().unwrap();
+        if kept.is_some() {
+            return true;
+        }
+        match self.channel.lock().unwrap().try_recv() {
+            Ok(bind) => {
+                *kept = Some(bind);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => true,
+        }
+    }
+
+    /// Whether a Bind that came during the early bins is kept.
+    fn kept(&self) -> bool {
+        self.kept.lock().unwrap().is_some()
+    }
+
+    /// Bind: the one kept, else the channel's next within `wait`.
+    fn take(&self, wait: Duration) -> Result<WireResult<AlignedVec>, mpsc::RecvTimeoutError> {
+        if let Some(bind) = self.kept.lock().unwrap().take() {
+            return Ok(bind);
+        }
+        self.channel.lock().unwrap().recv_timeout(wait)
+    }
+}
+
 pub(in crate::block_whir) struct Worker<'a> {
     socket: &'a Connection,
     attempt: Attempt,
@@ -2529,10 +2577,7 @@ pub(in crate::block_whir) struct Worker<'a> {
     commit_deadline: Instant,
     open: Duration,
     startup: Duration,
-    bind: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
-    /// Bind, when it arrived while the worker ran its local bins before it
-    /// ([`Worker::advance_local_until_bind`]).
-    bind_early: Mutex<Option<WireResult<AlignedVec>>>,
+    bind: BindWait,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
@@ -2693,23 +2738,13 @@ impl Worker<'_> {
         sent: &mut [SentGroup<'_>],
         config: &multilinear::whir_chain::ChainConfig,
     ) {
+        let yielded = AtomicBool::new(false);
         let stop = || {
-            if self.cancelled.load(Ordering::Relaxed) {
-                return true;
+            let stop = self.cancelled.load(Ordering::Relaxed) || self.bind.arrived();
+            if stop && !yielded.swap(true, Ordering::Relaxed) {
+                self.clock.mark("early-local-yield");
             }
-            let mut early = self.bind_early.lock().unwrap();
-            if early.is_some() {
-                return true;
-            }
-            match self.bind.lock().unwrap().try_recv() {
-                Ok(bytes) => {
-                    self.clock.mark("bind-arrived-early");
-                    *early = Some(bytes);
-                    true
-                }
-                Err(mpsc::TryRecvError::Empty) => false,
-                Err(mpsc::TryRecvError::Disconnected) => true,
-            }
+            stop
         };
         self.clock.mark("early-local-start");
         let (mut groups, mut bins, mut seconds) = (0usize, 0usize, 0.0f64);
@@ -2724,7 +2759,7 @@ impl Worker<'_> {
             bins += ran;
             seconds += secs;
         }
-        let early = self.bind_early.lock().unwrap().is_some();
+        let early = self.bind.kept();
         self.clock.mark_with(
             "early-local-end",
             format_args!(" groups={groups} bins={bins} seconds={seconds:.6} bind_early={early}"),
@@ -2745,17 +2780,11 @@ impl Worker<'_> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
-        let early = self.bind_early.lock().unwrap().take();
-        let bind_bytes = match early {
-            Some(bytes) => bytes,
-            None => self
-                .bind
-                .lock()
-                .unwrap()
-                .recv_timeout(wire::remaining(bind_deadline).map_err(fail)?)
-                .map_err(fail)?,
-        }
-        .map_err(fail)?;
+        let bind_bytes = self
+            .bind
+            .take(wire::remaining(bind_deadline).map_err(fail)?)
+            .map_err(fail)?
+            .map_err(fail)?;
         self.clock.mark("bind-received");
         let deadline = Instant::now() + self.open;
         let _ = self.watchdog.send(("open", deadline));
@@ -3688,8 +3717,7 @@ fn serve_attempt(
                 commit_deadline,
                 open: topology.open,
                 startup: topology.startup,
-                bind: Mutex::new(bind),
-                bind_early: Mutex::new(None),
+                bind: BindWait::new(bind),
                 finished: Mutex::new(finished),
                 cancelled,
                 watchdog,
@@ -5789,6 +5817,46 @@ mod repeat_tests {
 #[cfg(all(test, not(feature = "cuda")))]
 mod tests {
     use super::*;
+
+    /// The worker asks between its early local bins whether Bind is in: a
+    /// Bind that comes then is kept, and the wait for Bind reads it first and
+    /// once; a closed channel stops the bins and fails the wait.
+    #[test]
+    fn a_bind_that_arrives_during_the_early_bins_is_kept_for_the_wait() {
+        let bytes = |word: &[u8]| {
+            let mut bytes = AlignedVec::new();
+            bytes.extend_from_slice(word);
+            bytes
+        };
+        let (tx, rx) = mpsc::channel();
+        let bind = BindWait::new(rx);
+        assert!(!bind.arrived(), "nothing in: the bins go on");
+        assert!(!bind.kept());
+        assert!(matches!(
+            bind.take(Duration::from_millis(5)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        tx.send(Ok(bytes(b"first"))).unwrap();
+        tx.send(Ok(bytes(b"second"))).unwrap();
+        assert!(bind.arrived(), "Bind in: the bins stop");
+        assert!(bind.kept());
+        assert!(bind.arrived(), "a kept Bind stays in");
+        let taken = |bind: &BindWait| {
+            bind.take(Duration::from_millis(5))
+                .expect("a Bind")
+                .expect("its bytes")
+        };
+        assert_eq!(taken(&bind).as_slice(), b"first", "the kept Bind first");
+        assert!(!bind.kept(), "read once");
+        assert_eq!(taken(&bind).as_slice(), b"second", "then the channel");
+        drop(tx);
+        assert!(bind.arrived(), "a closed channel stops the bins");
+        assert!(!bind.kept());
+        assert!(matches!(
+            bind.take(Duration::from_millis(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[test]
     fn peer_io_retries_only_kernel_timeouts() {

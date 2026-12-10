@@ -7,6 +7,14 @@ use crypto::fiat_shamir::is_transcript::IsTranscript;
 
 pub type ReplicaOpening<F, E> = (usize, GroupParts<F, E>, GroupStamps);
 
+#[cfg(test)]
+thread_local! {
+    /// ⛔ A test's fault: the early local bin at this index fails after it
+    /// ran ([`BlockCommitted::advance_group_local`]).
+    pub(crate) static EARLY_FAIL_BIN: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl<'a, F, E> BlockCommitted<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
@@ -62,6 +70,22 @@ where
     where
         T: IsTranscript<E> + Default + Send + 'static,
     {
+        self.advance_group_local::<T>(0, config, stop, false)
+    }
+
+    /// [`Self::advance_local`] for the group at `slot` of a block of one or
+    /// more groups. `host`: a test without a card runs the bins on the host
+    /// when the card declines the store (else they stay phase B's).
+    pub(crate) fn advance_group_local<T>(
+        &mut self,
+        slot: usize,
+        config: &ChainConfig,
+        stop: &(dyn Fn() -> bool + Sync),
+        host: bool,
+    ) -> (usize, f64)
+    where
+        T: IsTranscript<E> + Default + Send + 'static,
+    {
         let ArgueFormat::Batched {
             bin_log_cells,
             pack,
@@ -70,6 +94,10 @@ where
         else {
             return (0, 0.0);
         };
+        let Some(&size) = self.sizes.get(slot) else {
+            return (0, 0.0);
+        };
+        let first_table: usize = self.sizes[..slot].iter().sum();
         let Self {
             tables,
             local,
@@ -79,13 +107,17 @@ where
         let Some(local) = local.as_ref() else {
             return (0, 0.0);
         };
-        let [Some(started)] = local_started.as_mut_slice() else {
+        let Some(Some(started)) = local_started.get_mut(slot) else {
             return (0, 0.0);
         };
         let Some(started) = started.downcast_mut::<LocalStarted<E, T>>() else {
             return (0, 0.0);
         };
         if started.prover.as_ref().is_some_and(|p| p.done()) || stop() {
+            return (0, 0.0);
+        }
+        let tables = &mut tables[first_table..first_table + size];
+        if tables.iter().any(CommittedTable::is_spilled) {
             return (0, 0.0);
         }
         let statements: Vec<TableStatement<'_, F, E>> =
@@ -95,14 +127,19 @@ where
         if !is_local {
             return (0, 0.0);
         }
-        let Some(store) = upload_group(tables) else {
-            return (0, 0.0);
+        let store = upload_group(tables);
+        let at = match &store {
+            Some(store) => {
+                let mut first = 0usize;
+                for table in tables.iter_mut() {
+                    table.set_resident(store.clone(), first);
+                    first += table.num_committed_columns();
+                }
+                Where::Device
+            }
+            None if host => Where::Host,
+            None => return (0, 0.0),
         };
-        let mut first = 0usize;
-        for table in tables.iter_mut() {
-            table.set_resident(store.clone(), first);
-            first += table.num_committed_columns();
-        }
         let tick = Instant::now();
         let mut ran = 0usize;
         let outcome = (|| {
@@ -120,14 +157,27 @@ where
             }
             let prover = started.prover.as_mut().expect("made above");
             while !prover.done() && !stop() {
-                prover.step(tables, &mut started.transcript, Where::Device)?;
+                #[cfg(test)]
+                let bin = prover.bins_run();
+                prover.step(tables, &mut started.transcript, at)?;
+                #[cfg(test)]
+                if EARLY_FAIL_BIN.with(std::cell::Cell::get) == Some(bin) {
+                    // A unit that fails after it ran: the transcript moved
+                    // past what the bin sent, the argue partway.
+                    started.transcript.append_bytes(b"a test's failed unit");
+                    return Err(MlError::DeviceFailed {
+                        stage: "a test's failed early local unit",
+                    });
+                }
                 ran += 1;
             }
             Ok::<_, MlError>(())
         })();
         for table in tables.iter_mut() {
             table.trace().release_device();
-            table.clear_resident();
+            if store.is_some() {
+                table.clear_resident();
+            }
         }
         drop(store);
         let secs = tick.elapsed().as_secs_f64();
@@ -135,7 +185,7 @@ where
             eprintln!(
                 "BLOCK EARLY LOCAL: a bin failed ({error:?}); phase B argues the group whole"
             );
-            local_started[0] = None;
+            local_started[slot] = None;
             return (0, secs);
         }
         (ran, secs)

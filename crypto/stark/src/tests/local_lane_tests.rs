@@ -800,3 +800,111 @@ fn a_lanes_begun_argue_finishes_on_the_second_driver() {
     assert_eq!(bytes(&two), bytes(&one), "two drivers moved a byte");
     verify_local(&airs, &block, &config, &two).expect("two drivers verify");
 }
+
+/// A pair worker's early bins ([`BlockCommitted::advance_local`]): every
+/// group's bins run after phase A on the group's own local transcript,
+/// stopped after `stop` bins (asked before each, so it stops at a bin
+/// boundary), with phase B left to run the rest. Returns the block proved
+/// and the bins each group ran early.
+fn prove_advanced(
+    airs: &Airs,
+    block: &Block,
+    config: &ChainConfig,
+    stop: usize,
+) -> (BlockProved<Fp, Ext>, Vec<usize>) {
+    let mut committed = commit(tables(airs, block), config, Placement::PhaseB).expect("phase A");
+    let early = (0..SIZES.len())
+        .map(|slot| {
+            // Asked once before the upload, then once before each bin.
+            let asked = AtomicUsize::new(0);
+            let stop_after = || asked.fetch_add(1, SeqCst) > stop;
+            let (ran, _) = committed.advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                slot,
+                config,
+                &stop_after,
+                true,
+            );
+            ran
+        })
+        .collect();
+    (
+        prove_committed(committed, config, honest()).expect("phase B"),
+        early,
+    )
+}
+
+/// ★ The bins a pair worker runs while it waits for Bind move no byte:
+/// stopped after each bin index, phase B runs exactly the bins left (the
+/// stop lands on a bin boundary), and the proof is phase B's alone, byte for
+/// byte, and verifies.
+#[test]
+fn local_bins_run_before_the_seal_move_no_byte() {
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    for config in [production(), config(2, GkrPack::Off)] {
+        let reference = prove_placed(&airs, &block, &config, Placement::PhaseB, honest())
+            .expect("phase B alone");
+        let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+        assert_eq!(all[0], 0, "group 0: no local argue");
+        assert!(all[1] > 0 && all[2] > 0, "{all:?}");
+        let most = *all.iter().max().unwrap();
+        for stop in 0..=most {
+            let (proved, early) = prove_advanced(&airs, &block, &config, stop);
+            assert_eq!(
+                bytes(&proved),
+                bytes(&reference),
+                "stop {stop}: the bytes moved"
+            );
+            verify_local(&airs, &block, &config, &proved)
+                .unwrap_or_else(|e| panic!("stop {stop}: {e:?}"));
+            for (g, (&ran, &bins)) in early.iter().zip(&all).enumerate() {
+                assert_eq!(ran, stop.min(bins), "group {g}, stop {stop}");
+                assert_eq!(
+                    proved.3[g].local_b.len(),
+                    bins - ran,
+                    "group {g}, stop {stop}: phase B runs the bins left"
+                );
+            }
+        }
+    }
+}
+
+/// ★ An early bin that fails after it ran (its transcript moved past what it
+/// sent) drops the argue begun: phase B argues the group whole from its
+/// challenges again, and the proof is phase B's alone. Without the drop the
+/// resumed transcript would differ and so would the bytes.
+#[test]
+fn a_failed_early_local_bin_is_argued_again_in_phase_b() {
+    use crate::multilinear_block::replica::EARLY_FAIL_BIN;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference =
+        prove_placed(&airs, &block, &config, Placement::PhaseB, honest()).expect("phase B alone");
+    let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+    for fail in [0, 1] {
+        EARLY_FAIL_BIN.with(|bin| bin.set(Some(fail)));
+        let (proved, early) = prove_advanced(&airs, &block, &config, usize::MAX - 1);
+        EARLY_FAIL_BIN.with(|bin| bin.set(None));
+        assert_eq!(
+            bytes(&proved),
+            bytes(&reference),
+            "fail {fail}: the bytes moved"
+        );
+        verify_local(&airs, &block, &config, &proved)
+            .unwrap_or_else(|e| panic!("fail {fail}: {e:?}"));
+        for (g, &bins) in all.iter().enumerate().skip(1) {
+            if bins > fail {
+                assert_eq!(
+                    early[g], 0,
+                    "group {g}, fail {fail}: the early argue dropped"
+                );
+                assert_eq!(
+                    proved.3[g].local_b.len(),
+                    bins,
+                    "group {g}, fail {fail}: phase B argues the group whole"
+                );
+            }
+        }
+    }
+}
