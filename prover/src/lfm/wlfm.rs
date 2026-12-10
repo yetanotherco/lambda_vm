@@ -4509,13 +4509,35 @@ fn prove_closing(
     let columns = multilinear::stacking::borrow(&stack.columns);
     let config = &artifacts.config;
     let t_revive = std::time::Instant::now();
+    // A retired stack's columns go up once, narrow (its packed bytes when the
+    // commit kept them), for its revive and its opening both.
+    let store = match &stack.hold {
+        PreparedHold::Retired(_) if closing_store() > 0 => match &stack.packed {
+            Some(p) if p.fits(&columns) => multilinear::gpu::upload_packed_store(p),
+            _ => multilinear::gpu::upload_store_columns_narrow(&columns),
+        }
+        .map(|(store, _)| store),
+        PreparedHold::Held(_) if closing_store() > 1 => match &stack.packed {
+            Some(p) if p.fits(&columns) => multilinear::gpu::upload_packed_store(p),
+            _ => multilinear::gpu::upload_store_columns_narrow(&columns),
+        }
+        .map(|(store, _)| store),
+        _ => None,
+    };
+    let stored = store.is_some();
     let revived;
     let commitment = match &stack.hold {
         PreparedHold::Held(c) => c,
         PreparedHold::Retired(r) => {
             revived = r
                 .clone()
-                .revive(&columns, None, config)
+                .revive(
+                    &columns,
+                    store
+                        .as_ref()
+                        .map(|s| (s, multilinear::stacked_eval::ColumnsAt::From(0))),
+                    config,
+                )
                 .map_err(|e| format!("the closing stack's revive: {e:?}"))?;
             &revived
         }
@@ -4525,7 +4547,7 @@ fn prove_closing(
     let proof = multilinear::stacked_eval::prove::<F, E, WlfmTranscript, _>(
         commitment,
         &columns,
-        None,
+        store.as_ref().map(|s| (s, 0)),
         &multilinear::stacked_eval::Claimed::PerColumn(&points),
         &values,
         config,
@@ -4533,7 +4555,7 @@ fn prove_closing(
     )
     .map_err(|e| format!("the closing opening: {e:?}"))?;
     eprintln!(
-        "G2 CLOSING: tables {} columns {} polys {} held {} claims {:.3} revive {:.3} open {:.3} total {:.3}",
+        "G2 CLOSING: tables {} columns {} polys {} held {} store {stored} claims {:.3} revive {:.3} open {:.3} total {:.3}",
         tables.len(),
         columns.len(),
         stack.layout().num_polys(),
@@ -4544,6 +4566,20 @@ fn prove_closing(
         t.elapsed().as_secs_f64(),
     );
     Ok(proof)
+}
+
+/// PoC (G2): whether a retired closing stack goes up once as a narrow store
+/// for its revive and opening (`ZF_POC_CLOSING_STORE=0` keeps the host's
+/// columns, the first G2 run's form).
+/// `ZF_POC_CLOSING_STORE=all` puts a held stack's columns up as a store for
+/// its opening too.
+fn closing_store() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("ZF_POC_CLOSING_STORE").as_deref() {
+        Ok("0") => 0,
+        Ok("all") => 2,
+        _ => 1,
+    })
 }
 
 /// The closing opening as one more observed piece ([`WlfmPrep::Closing`]):
