@@ -140,6 +140,8 @@ pub(crate) fn layout(tabs: &[(usize, usize)], h: Option<usize>) -> (usize, usize
         let bits = (128 - (cells - 1).leading_zeros()) as usize;
         bits.min(CAP).max(tabs.iter().map(|t| t.1).max().unwrap())
     });
+    // A table taller than a given stack height stacks at its own height (the stacking rule).
+    let h = h.max(tabs.iter().map(|t| t.1).max().unwrap());
     let cap: u128 = 1 << h;
     let mut poly: u128 = 0;
     let mut cur: u128 = 0;
@@ -235,6 +237,8 @@ fn pack_tail_one(
     rest: &[Tab],
     slots: &BTreeMap<&str, usize>,
     order: Order,
+    cap: usize,
+    maxp: usize,
 ) -> Option<Vec<Vec<Tab>>> {
     let mut sorted: Vec<Tab> = rest.to_vec();
     match order {
@@ -289,7 +293,7 @@ fn pack_tail_one(
             let mut cand = members.clone();
             cand.push(t.clone());
             cand.sort_by_key(|x| std::cmp::Reverse(x.vars));
-            if layout(&tail_stack(&cand), Some(CAP)).1 <= MAXP {
+            if layout(&tail_stack(&cand), Some(cap)).1 <= maxp {
                 *members = cand;
                 *counts.entry(t.kind.clone()).or_default() += 1;
                 placed = true;
@@ -305,10 +309,15 @@ fn pack_tail_one(
     Some(groups.into_iter().map(|g| g.0).collect())
 }
 
-fn pack_tail(rest: &[Tab], slots: &BTreeMap<&str, usize>) -> Option<Vec<Vec<Tab>>> {
+fn pack_tail(
+    rest: &[Tab],
+    slots: &BTreeMap<&str, usize>,
+    cap: usize,
+    maxp: usize,
+) -> Option<Vec<Vec<Tab>>> {
     let mut best: Option<((usize, u128), Vec<Vec<Tab>>)> = None;
     for order in [Order::Height, Order::Cells, Order::Width] {
-        let g = pack_tail_one(rest, slots, order)?;
+        let g = pack_tail_one(rest, slots, order, cap, maxp)?;
         let score = (
             g.len(),
             g.iter()
@@ -366,7 +375,7 @@ pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
         .cloned()
         .collect();
     let slots: BTreeMap<&str, usize> = TAIL_SLOTS.iter().map(|s| (s.0, s.1)).collect();
-    let mut tail = pack_tail(&free, &slots).ok_or("a free table without a slot")?;
+    let mut tail = pack_tail(&free, &slots, CAP, MAXP).ok_or("a free table without a slot")?;
     // Largest first (stable), each group canonical.
     tail.sort_by_key(|grp| std::cmp::Reverse(grp.iter().map(Tab::cells).sum::<u128>()));
     for grp in tail.iter_mut() {
@@ -409,6 +418,50 @@ pub(crate) fn slot_pack(tables: &[Tab]) -> Result<SlotPlan, String> {
         absent,
         groups,
     })
+}
+
+/// The prover's slot packing of the tables outside the full groups (route 2): tail groups (largest first,
+/// each height-descending) and the page group (height-descending). A kind outside the slot list gets one
+/// slot a tail group (said once).
+pub(crate) fn pack_rest(
+    rest: &[Tab],
+    cap: usize,
+    maxp: usize,
+) -> Result<(Vec<Vec<Tab>>, Vec<Vec<Tab>>), String> {
+    let mut page: Vec<Tab> = rest.iter().filter(|t| is_page_or_fixed(&t.kind)).cloned().collect();
+    page.sort_by_key(|t| std::cmp::Reverse(t.vars));
+    let free: Vec<Tab> = rest.iter().filter(|t| !is_page_or_fixed(&t.kind)).cloned().collect();
+    let mut slots: BTreeMap<&str, usize> = TAIL_SLOTS.iter().map(|s| (s.0, s.1)).collect();
+    for t in &free {
+        if !slots.contains_key(t.kind.as_str()) {
+            eprintln!("ROUTE2 SLOT PACKER: kind {} has no slot; one slot a tail group", t.kind);
+            slots.insert(t.kind.as_str(), 1);
+        }
+    }
+    let mut tail = if free.is_empty() {
+        Vec::new()
+    } else {
+        pack_tail(&free, &slots, cap, maxp).ok_or("a free table without a slot")?
+    };
+    tail.sort_by_key(|grp| std::cmp::Reverse(grp.iter().map(Tab::cells).sum::<u128>()));
+    for grp in tail.iter_mut() {
+        grp.sort_by_key(|t| std::cmp::Reverse(t.vars));
+    }
+    // The page group: one at the B3 stack; cut in canonical order where a test's small stack needs more.
+    let mut pages: Vec<Vec<Tab>> = Vec::new();
+    for t in page {
+        let fits = pages.last().is_some_and(|g| {
+            let mut s: Vec<(usize, usize)> = g.iter().map(|x| (x.width, x.vars)).collect();
+            s.push((t.width, t.vars));
+            layout(&s, Some(cap.max(t.vars))).1 <= maxp
+        });
+        if fits {
+            pages.last_mut().expect("a page group").push(t);
+        } else {
+            pages.push(vec![t]);
+        }
+    }
+    Ok((tail, pages))
 }
 
 /// Today's committed cells: each stated group at its own layout.

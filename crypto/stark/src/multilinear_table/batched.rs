@@ -199,8 +199,9 @@ pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack
     let cap = 1u128 << bin_log_cells.min(127);
     let chunks: Vec<Chunking> = shapes.iter().map(|shape| chunking(shape, pack)).collect();
     let unit = |t: usize| chunks[t].cells(&shapes[t]);
-    let mut order: Vec<usize> = (0..shapes.len()).collect();
-    order.sort_by(|&a, &b| unit(b).cmp(&unit(a)).then(a.cmp(&b)));
+    // Route-2 prototype: canonical first-fit, units in table order (no size sort), under the same cap
+    // (Run C measured it free). The group's table order is its slot order.
+    let order: Vec<usize> = (0..shapes.len()).collect();
     // (tables, cells used, open to more)
     let mut bins: Vec<(Vec<usize>, u128, bool)> = Vec::new();
     for t in order {

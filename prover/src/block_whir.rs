@@ -70,12 +70,16 @@ mod block_statement;
 mod format;
 mod memlog;
 pub mod regen;
-#[cfg(test)]
 pub(crate) mod slot_plan;
 mod verifier;
 pub use block_statement::*;
 pub use format::*;
 pub use verifier::*;
+
+/// Route-2 prototype (branch constant, never an env word): the prover cuts its groups by the slot
+/// plan ([`slot_plan`]): KECCAK_RND's own full groups as today, CPU at 2^21 six a group, every other
+/// table held to the finish and packed into slot tail groups and one page group.
+pub(crate) const ROUTE2_SLOT_GROUPS: bool = true;
 
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -5994,6 +5998,28 @@ impl CommitAssignments<'_, '_> {
     }
 }
 
+/// Route-2 slot packing's held tables ([`ROUTE2_SLOT_GROUPS`]).
+struct SlotBuf<'a> {
+    run_airs: &'a std::sync::OnceLock<VmAirs>,
+    /// CPU tables at the full height, six to a group.
+    cpu: Vec<SlotItem<'a>>,
+    /// Every other table, held to the finish.
+    rest: Vec<SlotItem<'a>>,
+}
+
+struct SlotItem<'a> {
+    key: Key,
+    shape: (usize, usize),
+    table: HandoutTable<'a>,
+    counts: Option<LocalCounts>,
+    place: Option<usize>,
+    bytes: usize,
+}
+
+/// Rows of a CPU table in a full CPU group, and tables a full CPU group.
+const SLOT_CPU_VARS: usize = 21;
+const SLOT_CPU_GROUP: usize = 6;
+
 /// Packs tables, in the order they come, into groups of at most `max_polys`
 /// stacked polynomials, and sends each group to phase A as it closes. With
 /// [`Self::own`], KECCAK_RND's streamed chunks are packed apart, in groups of
@@ -6028,6 +6054,8 @@ struct Packer<'a, 'p> {
     /// Under local lookups: each group with a local sender closes with its
     /// LOCAL_BYTES table, over the group's counts.
     local: Option<LocalPack<'a>>,
+    /// Route 2: the slot packing's held tables ([`ROUTE2_SLOT_GROUPS`]).
+    slot: Option<SlotBuf<'a>>,
 }
 
 struct RangePack<'a, 'p> {
@@ -6120,6 +6148,10 @@ struct OwnGroups<'a, 'p> {
 
 impl<'a> Packer<'a, '_> {
     fn reserve_prepared(&mut self, prepared: PreparedRun) -> Result<(), Error> {
+        if self.slot.is_some() {
+            // The page group holds every prepared table.
+            return Ok(());
+        }
         if let Some(range) = &mut self.range {
             range.prepared = Some(prepared);
         } else if close_for_prepared(
@@ -6204,6 +6236,41 @@ impl<'a> Packer<'a, '_> {
             if matches!(key, Key::Air(_)) && !own.keys.is_empty() {
                 self.close_own()?;
             }
+        }
+        if self.slot.is_some() {
+            let bytes = self.ledger.map_or(0, |ledger| {
+                let bytes = table.bytes();
+                if let Key::Air(_) = key {
+                    ledger
+                        .rest_laid
+                        .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+                }
+                ledger
+                    .open
+                    .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                bytes
+            });
+            let item = SlotItem {
+                key,
+                shape,
+                table,
+                counts,
+                place,
+                bytes,
+            };
+            let full_cpu = matches!(key, Key::Streamed(StreamTable::Cpu, _))
+                && shape.1 == SLOT_CPU_VARS;
+            let slot = self.slot.as_mut().expect("slot packing");
+            if full_cpu {
+                slot.cpu.push(item);
+                if slot.cpu.len() == SLOT_CPU_GROUP {
+                    let group = std::mem::take(&mut slot.cpu);
+                    self.send_slot_group(group)?;
+                }
+            } else {
+                slot.rest.push(item);
+            }
+            return Ok(());
         }
         self.open_shapes.push(shape);
         let polys = stark::multilinear_table::global_layout(&self.open_shapes, self.cap)
@@ -6419,6 +6486,94 @@ impl<'a> Packer<'a, '_> {
         Ok(())
     }
 
+    /// Route 2: one slot group to phase A, its local counts summed into its
+    /// LOCAL_BYTES closer.
+    fn send_slot_group(&mut self, items: Vec<SlotItem<'a>>) -> Result<(), Error> {
+        let mut tables = Vec::new();
+        let mut witness = Vec::new();
+        let mut keys = Vec::new();
+        let mut bytes = 0usize;
+        let mut places = Vec::new();
+        let mut counts: Option<LocalCounts> = None;
+        for item in items {
+            if let Some(c) = item.counts {
+                match &mut counts {
+                    Some(sum) => sum.add(&c).map_err(Error::Prover)?,
+                    None => counts = Some(c),
+                }
+            }
+            item.table.put_into(&mut tables, &mut witness);
+            keys.push(item.key);
+            bytes += item.bytes;
+            places.push(item.place);
+        }
+        self.close_local(
+            counts,
+            &mut tables,
+            &mut witness,
+            &mut keys,
+            &mut bytes,
+            Some(&mut places),
+        )?;
+        let places = self.own.is_some().then_some(places);
+        self.send(tables, witness, keys, bytes, places)
+    }
+
+    /// Route 2: the held tables packed into slot tail groups and the page
+    /// group ([`slot_plan::pack_rest`]), each in canonical order, and sent.
+    fn flush_slots(&mut self) -> Result<(), Error> {
+        let Some(mut slot) = self.slot.take() else {
+            return Ok(());
+        };
+        let at = self.start.elapsed().as_secs_f64();
+        let mut rest = std::mem::take(&mut slot.rest);
+        rest.append(&mut slot.cpu);
+        let airs = slot
+            .run_airs
+            .get()
+            .ok_or_else(|| Error::Prover("slot packing: the run's AIRs are not set".into()))?;
+        let refs = airs.air_refs();
+        let tabs: Vec<slot_plan::Tab> = rest
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let kind = match item.key {
+                    Key::Streamed(table, _) => stream_base(table).to_string(),
+                    Key::Air(a) => slot_plan::kind_of(refs[a].name()),
+                    Key::Local(_) => "LOCAL_BYTES".to_string(),
+                };
+                slot_plan::Tab {
+                    air: i,
+                    kind,
+                    width: item.shape.0,
+                    vars: item.shape.1,
+                }
+            })
+            .collect();
+        drop(refs);
+        let (tail, page) =
+            slot_plan::pack_rest(&tabs, self.cap.get(), self.max_polys).map_err(Error::Prover)?;
+        let mut items: Vec<Option<SlotItem<'a>>> = rest.into_iter().map(Some).collect();
+        let sizes: Vec<usize> = tail.iter().map(Vec::len).collect();
+        for group in tail.iter().chain(page.iter()) {
+            if group.is_empty() {
+                continue;
+            }
+            let group: Vec<SlotItem<'a>> = group
+                .iter()
+                .map(|t| items[t.air].take().expect("a held table packed once"))
+                .collect();
+            self.send_slot_group(group)?;
+        }
+        eprintln!(
+            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} tail groups {sizes:?}, page groups {:?}, sent by {:.3}s",
+            tail.len(),
+            page.iter().map(Vec::len).collect::<Vec<_>>(),
+            self.start.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
     /// Sends the last groups (KECCAK_RND's own first, if any is open); hands
     /// back every group's tables, when each closed and the seconds spent
     /// waiting on phase A.
@@ -6429,6 +6584,7 @@ impl<'a> Packer<'a, '_> {
         if !self.open_keys.is_empty() {
             self.close()?;
         }
+        self.flush_slots()?;
         if let Some(range) = self.range.take() {
             self.open_shapes.clear();
             let mut prepared = range.prepared;
@@ -9157,8 +9313,13 @@ fn prove_streamed_on_host<'a>(
         // can use it, and only where the rest is laid out off the packer's
         // thread (the streamed finish states its rows there).
         // A cluster run publishes the coordinator's statement after replica admission.
-        let early_to = early_statement_to
-            .filter(|_| matches!(pass, cluster::Pass::Local) && options.layout_workers != 0);
+        // Route 2: the early statement replays today's packer, not the slot
+        // packing: off under [`ROUTE2_SLOT_GROUPS`].
+        let early_to = early_statement_to.filter(|_| {
+            !ROUTE2_SLOT_GROUPS
+                && matches!(pass, cluster::Pass::Local)
+                && options.layout_workers != 0
+        });
         let early_on = early_to.is_some();
         let early_fault = early_fault();
         let (early_streamed_tx, early_streamed_rx) = match early_on {
@@ -10154,6 +10315,11 @@ fn prove_streamed_on_host<'a>(
                         own: None,
                         made: 0,
                         places: local_places.clone(),
+                    }),
+                    slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
+                        run_airs,
+                        cpu: Vec::new(),
+                        rest: Vec::new(),
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the

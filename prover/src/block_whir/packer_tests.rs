@@ -163,6 +163,7 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
             own: None,
             close_ahead: None,
             local: None,
+            slot: None,
         };
         for (index, &ops) in heights.iter().enumerate() {
             let ops: Vec<LtOperation> = (0..ops as u64)
