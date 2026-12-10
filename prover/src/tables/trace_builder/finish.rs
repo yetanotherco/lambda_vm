@@ -2983,11 +2983,14 @@ impl<'a> FinishPlan<'a> {
                 ))
             }),
         });
-        units.push(Unit::Build {
-            family: family("HALT"),
-            rows: 1,
-            job: Box::new(move || Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))),
-        });
+        // PoC closed ranges: a range ending at its cut has no HALT table.
+        if !skip.open_end {
+            units.push(Unit::Build {
+                family: family("HALT"),
+                rows: 1,
+                job: Box::new(move || Ok(halt_for_finish(skip, pack, halt_timestamp, halt_next_pc))),
+            });
+        }
 
         // COPY, KECCAK, KECCAK_RND, ECDAS, ECREC. COPY's tables
         // are COPY_W's, from the word rows.
@@ -4018,7 +4021,9 @@ fn check_units(
     ];
     if counts_of(&units_counts) != counts_of(counts)
         || units_words != words
-        || fixed.iter().any(|f| of(f) != 1)
+        || fixed
+            .iter()
+            .any(|f| of(f) != usize::from(*f != "HALT" || !crate::closedr::prover_open_end()))
     {
         return Err(Error::Prover(format!(
             "the streamed finish would build {units_counts:?} and {units_words:?} word tables, \
