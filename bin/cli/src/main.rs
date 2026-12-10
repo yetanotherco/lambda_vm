@@ -1186,6 +1186,18 @@ fn prove_block_to(
                 level.end,
             );
         }
+        for (index, level) in run.levels.iter().enumerate() {
+            eprintln!(
+                "BLOCK LEVEL {} ROWS: {} instrs",
+                index + 1,
+                level.program.instrs.len()
+            );
+        }
+        let bins = format!("{:?}", prover::block_whir::BlockFormat::DEFAULT.argue);
+        let base_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&run.base_proof)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        eprintln!("BLOCK BASE BYTES: {base_bytes} · argue {bins}");
         for (name, rows) in run.call_table_rows() {
             eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
         }
