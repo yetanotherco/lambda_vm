@@ -2315,7 +2315,10 @@ mod tests {
                         g_payload += 2 * iv.len();
                         for s in &steps {
                             g_payload += s.parent * s.degree + 4 * s.halves();
-                            g_draws += 1 + s.parent + 1 + usize::from(s.draws_second_challenge());
+                            g_draws += 1
+                                + s.parent
+                                + 1
+                                + usize::from(s.draws_second_challenge() || ladder.c2_every_step());
                             if s.parent > 0 {
                                 *segs.entry(s.degree).or_default() += s.parent;
                             }
@@ -2462,7 +2465,9 @@ mod tests {
                     c.rounds += s.parent;
                     c.halves += s.halves();
                     c.payloads += s.parent * s.degree + 4 * s.halves();
-                    c.draws += 2 + s.parent + usize::from(s.draws_second_challenge());
+                    c.draws += 2
+                        + s.parent
+                        + usize::from(s.draws_second_challenge() || ladder.c2_every_step());
                 }
             }
             c.draws += plan

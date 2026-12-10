@@ -616,16 +616,20 @@ const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= BLOCK_MAX_TABLE_VARS);
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= multilinear::whir_chain::StackVars::WIDEST);
 
 /// The BLAKE3 base's GKR ladder: two tree layers a step (each step proves a
-/// tree layer against its grandchildren). Any other base argues one layer a
-/// step.
-pub const B3_BASE_GKR_DEFAULT: GkrLadder = GkrLadder::Double;
+/// tree layer against its grandchildren), every step drawing `c₂` (route 2's
+/// rule, [`GkrLadder::DoubleC2`]: one sponge position at every step's exit,
+/// whatever a bin's parity). Any other base argues one layer a step.
+pub const B3_BASE_GKR_DEFAULT: GkrLadder = GkrLadder::DoubleC2;
 
 /// The statement tag's word for a batched argue's GKR ladder: nothing for
-/// today's one-layer steps, `/L2` for two layers a step.
+/// today's one-layer steps, `/L2` for two layers a step drawing `c₂` when
+/// used, `/LC` (equal length) for two layers a step drawing `c₂` on every
+/// step. No two draw rules share a tag.
 pub fn gkr_ladder_tag_word(ladder: GkrLadder) -> &'static str {
     match ladder {
         GkrLadder::Single => "",
         GkrLadder::Double => "/L2",
+        GkrLadder::DoubleC2 => "/LC",
     }
 }
 
@@ -682,8 +686,8 @@ pub const LOCAL_LOOKUPS_TAG: &[u8] = b"/LL1";
 /// (`/G<n>`, the format's [`BlockFormat::group_polys`]), so no two BLAKE3
 /// group sizes share a tag, then its round form and cap rule (`/W<shrink>/Cq`
 /// under the WHIR round form with caps by Q: [`B3Rounds::tag_word`]); then, under any base, its argue's GKR ladder
-/// (`/L2` for two layers a step, nothing under today's:
-/// [`gkr_ladder_tag_word`]), its local lookups (`/LL1`) and its label regime (`/CL1`,
+/// (`/LC` for route 2's two layers a step, `/L2` for the older draw rule, nothing under
+/// today's one layer: [`gkr_ladder_tag_word`]), its local lookups (`/LL1`) and its label regime (`/CL1`,
 /// [`CLASS_LABELS_TAG`]). Every block statement's prover and verifier
 /// (and the recursion's plan) take their tag here.
 pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {

@@ -278,8 +278,8 @@ pub(crate) type ClassClaim = (Vec<Ext>, Ext, Ext);
 
 /// For each bin, absorb its tree outputs, verify the ladder and combine each cut table's chunk
 /// claims at its own `s'`. Return each plan entry's point, claim and output. `cap`: route 2's
-/// bounded form, each bin's two-layer steps in `cap` counted slots ([`emit_counted_steps`]);
-/// `None`, today's straight ladder.
+/// bounded form, each bin's steps in `cap` counted slots ([`emit_counted_steps`], the ladder
+/// [`GkrLadder::DoubleC2`] only); `None`, the straight ladder.
 pub(crate) fn emit_ladders(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -332,23 +332,25 @@ pub(crate) fn emit_ladders(
             }
         }
         let mut point: Vec<Ext> = Vec::new();
-        // Route 2: the bin's two-layer steps after its first as counted slots, `dead` inert slots
-        // past them; the first step and a closing one-layer step stay straight.
-        // SEAM (closing-step parity): a bin whose tallest tree is odd closes with a one-layer step,
-        // which draws no c₂, so its presence is a program-shape bit here (straight, after the
-        // slots). A tuple-fixed program needs a two-path tail or every step drawing c₂ (pending).
-        let n_d = super::route2_counts::two_layer_steps(&schedule);
-        let counted: Option<usize> = (form == GkrLadder::Double && n_d >= 1)
+        // Route 2: the bin's steps after its first as counted slots, `dead` inert slots past them;
+        // the first step stays straight. Every step draws `c₂` (`DoubleC2`), so a closing
+        // one-layer step (odd tallest tree) is a slot like any other: one exit cursor.
+        let m = schedule.len();
+        let counted: Option<usize> = (form.c2_every_step() && m >= 1)
             .then(|| match cap {
                 Some(cap) => {
-                    assert!(n_d <= cap, "the plan admits only bins within the capacity");
-                    Some(cap - n_d)
+                    assert!(m <= cap, "the plan admits only bins within the capacity");
+                    Some(cap - m)
                 }
                 None => bounded_dead_steps(),
             })
             .flatten();
+        assert!(
+            counted.is_none() || form.c2_every_step(),
+            "the bounded form needs every step to draw c₂"
+        );
         for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
-            if counted.is_some() && (1..n_d).contains(&k) {
+            if counted.is_some() && k >= 1 {
                 continue;
             }
             let i = step.parent;
@@ -374,11 +376,13 @@ pub(crate) fn emit_ladders(
             }
             // `c₁`, then `c₂` — its own draw, never `c₁` again — when a tree
             // of the step descends two layers: on the diagonal `c₂ = c₁` the
-            // plane cannot see `p₀₁ + δ, p₁₀ − δ`.
+            // plane cannot see `p₀₁ + δ, p₁₀ − δ`. Under `DoubleC2` every step
+            // draws `c₂` and uses it only then (the native rule).
             let c1 = transcript.sample_ext(b);
-            let c2 = step
-                .draws_second_challenge()
-                .then(|| transcript.sample_ext(b));
+            let used = step.draws_second_challenge();
+            let c2 = (used || form.c2_every_step())
+                .then(|| transcript.sample_ext(b))
+                .filter(|_| used);
 
             let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
             let mut claimed: Option<Ext> = None;
@@ -435,13 +439,13 @@ pub(crate) fn emit_ladders(
                 emit_counted_steps(
                     b,
                     transcript,
-                    &ladder[..n_d],
-                    &schedule[..n_d],
+                    ladder,
+                    &schedule,
                     dead,
                     &heights,
                     &mut running,
                     &mut leaves,
-                    &mut point,
+                    &point,
                 );
             }
         }
@@ -500,14 +504,16 @@ fn bounded_dead_steps() -> Option<usize> {
     }
 }
 
-/// ★ Route 2 (R3): a bin's two-layer steps `1..n_d` as the bounded form. `schedule[..n_d]` are the
-/// bin's steps that draw `c₂` (a prefix: every step but a closing one-layer one); step 0 has run
-/// straight, so the transcript is post-squeeze at its `c₂` and `point` is `c₁ ‖ c₂`. The routine
-/// runs `n_d − 1 + dead` slots; slot `k` is live iff `a_k = [n_d > k]`, the bits derived from the
-/// count `n_d`, a verifier constant (the program the verifier derives from the admitted statement).
-/// Every slot draws `μ`, `2k` rounds, absorbs its halves and draws `c₁, c₂` from the carried state
-/// (one cursor: just after a `c₂`); a live slot is the real step (its relations, degree and halves,
-/// the proof's wires), a dead slot a nominal one (every tree two layers, zero payloads). The step's
+/// ★ Route 2 (R3, parity option b): a bin's steps `1..m` as the bounded form, under
+/// [`GkrLadder::DoubleC2`] (every step draws `c₂`, so every step exits at one sponge position).
+/// `schedule` is the bin's whole ladder (`m` steps: the two-layer ones, then a closing one-layer
+/// or mixed step when the tallest tree is odd); step 0 has run straight, so the transcript is
+/// post-squeeze at its `c₂` and `point` is step 0's point. The routine runs `m − 1 + dead` slots;
+/// slot `k` is live iff `a_k = [m > k]`, the bits derived from the count `m`, a verifier constant
+/// (the program the verifier derives from the admitted statement). Every slot draws `μ`, `2k`
+/// rounds, absorbs its halves and draws `c₁, c₂` from the carried state; a live slot is the real
+/// step (its relations, degree and halves, the proof's wires; a one-layer tree continues at
+/// `(c₁, ρ)`), a dead slot a nominal one (every tree two layers, zero payloads). The step's
 /// residual check is gated by `a_k`; the sponge state (pending halves and buffer), the running
 /// claims and the zero-padded point are carried through one MUX each. A tree's leaf is read at
 /// the live slot that reaches its input layer.
@@ -521,19 +527,19 @@ fn emit_counted_steps(
     heights: &[usize],
     running: &mut [(Ext, Ext)],
     leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
-    point: &mut Vec<Ext>,
+    point: &[Ext],
 ) {
     use super::route2_counts::{emit_active_bits, mux_squeezed_state};
-    let n_d = schedule.len();
-    let cap = n_d + dead;
+    let m = schedule.len();
+    let cap = m + dead;
     let bits = usize::BITS as usize - cap.leading_zeros() as usize;
-    let count = b.felt_const(crate::tables::types::FE::from(n_d as u64));
+    let count = b.felt_const(crate::tables::types::FE::from(m as u64));
     let active = emit_active_bits(b, count, cap, bits);
     let zero = b.ext_const(&FEE::zero());
     let mut state = transcript
         .squeezed_state()
         .expect("the first step ends just after a draw");
-    let mut padded: Vec<Ext> = point.clone();
+    let mut padded: Vec<Ext> = point.to_vec();
     padded.resize(2 * cap, zero);
     let nominal = |k: usize| LadderStep {
         parent: 2 * k,
@@ -541,7 +547,7 @@ fn emit_counted_steps(
         relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
     };
     for (k, &a_k) in active.iter().enumerate().skip(1) {
-        let live = k < n_d;
+        let live = k < m;
         let step = if live {
             schedule[k].clone()
         } else {
@@ -555,8 +561,7 @@ fn emit_counted_steps(
                 vec![[zero; 4]; step.halves()],
             )
         };
-        assert_eq!(step.parent, 2 * k, "a two-layer step over layer 2k");
-        assert!(step.draws_second_challenge(), "a counted slot draws c₂");
+        assert_eq!(step.parent, 2 * k, "a double-ladder step over layer 2k");
         let mut t = WhirTranscript::from_squeezed_state(state.clone());
         let mu = t.sample_ext(b);
         let mut rounds = Vec::with_capacity(step.parent);
@@ -572,6 +577,7 @@ fn emit_counted_steps(
                 t.absorb_ext(b, *v);
             }
         }
+        // Every slot draws `c₁, c₂` (`DoubleC2`), live or dead, whatever its relations.
         let c1 = t.sample_ext(b);
         let c2 = t.sample_ext(b);
         let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
@@ -634,8 +640,6 @@ fn emit_counted_steps(
         }
     }
     *transcript = WhirTranscript::from_squeezed_state(state);
-    padded.truncate(2 * n_d);
-    *point = padded;
 }
 
 /// The ladders' messages a class carries: every tree's output and one
@@ -1035,25 +1039,25 @@ fn ladders_cost(
         let heights = tree_heights(plan, bin);
         absorb_ext(leg, schedule, 2 * heights.len());
         let steps = ladder_steps(&heights, ladder);
-        let n_d = super::route2_counts::two_layer_steps(&steps);
-        // Route 2's bounded form ([`emit_counted_steps`]): the two-layer steps after the first as
-        // `cap` slots, the live ones on the schedule, the dead ones (nominal: every tree two
-        // layers) each on a copy of the carried state, their compressions charged.
-        let counted = cap.filter(|_| ladder == GkrLadder::Double && n_d >= 1);
+        let m = steps.len();
+        // Route 2's bounded form ([`emit_counted_steps`]): the steps after the first as `cap`
+        // slots, the live ones on the schedule, the dead ones (nominal: every tree two layers)
+        // each on a copy of the carried state, their compressions charged.
+        let counted = cap.filter(|_| ladder.c2_every_step() && m >= 1);
         if let Some(cap) = counted {
             let bits = usize::BITS as usize - cap.leading_zeros() as usize;
             // The active bits: the counter's decomposition, then a bit-dec a slot.
             leg.ops(2 * bits + 1 + (cap + 1) * (bits + 3));
         }
         for (k, step) in steps.iter().enumerate() {
-            step_cost(leg, schedule, degrees, step);
-            if counted.is_some() && (1..n_d).contains(&k) {
+            step_cost(leg, schedule, degrees, step, ladder);
+            if counted.is_some() && k >= 1 {
                 leg.ops(slot_mux_rows(step));
             }
-            if k + 1 == n_d
+            if k + 1 == m
                 && let Some(cap) = counted
             {
-                for slot in n_d..cap {
+                for slot in m..cap {
                     let nominal = LadderStep {
                         parent: 2 * slot,
                         degree: Relation::Double.degree(),
@@ -1061,7 +1065,7 @@ fn ladders_cost(
                     };
                     let mut copy = schedule.clone();
                     let before = copy.spent();
-                    step_cost(leg, &mut copy, &mut Vec::new(), &nominal);
+                    step_cost(leg, &mut copy, &mut Vec::new(), &nominal, ladder);
                     schedule.charge(copy.spent() - before);
                     leg.ops(slot_mux_rows(&nominal));
                 }
@@ -1096,6 +1100,7 @@ fn step_cost(
     schedule: &mut SpongeSchedule,
     degrees: &mut Vec<usize>,
     step: &LadderStep,
+    ladder: GkrLadder,
 ) {
     let (i, degree, relations) = (step.parent, step.degree, &step.relations);
     let active = relations.len();
@@ -1108,7 +1113,7 @@ fn step_cost(
     draw_ext(
         leg,
         schedule,
-        1 + usize::from(step.draws_second_challenge()),
+        1 + usize::from(step.draws_second_challenge() || ladder.c2_every_step()),
     );
     leg.constant(FEE::one());
     leg.ops(challenge_powers_rows(2 * active));

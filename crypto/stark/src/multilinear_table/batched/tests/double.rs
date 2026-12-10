@@ -528,6 +528,31 @@ fn a_proof_on_the_other_ladder_is_refused() {
     }
 }
 
+/// ★ Route 2's draw rule (`DoubleC2`, `c₂` on every step) against the older one (`Double`, `c₂`
+/// when a tree descends two layers): on the tamper fixture (CPU `k = 5`, so the ladder closes on an
+/// all one-layer step) each verifier refuses the other's proof — the closing step's `c₂` moves every
+/// later draw — and accepts its own. Without an odd close (`k ≤ 4` everywhere) the two transcripts
+/// agree; the statement tag (`/L2` against `/LC`) and the local label carry the rule there.
+#[test]
+fn a_proof_under_the_other_c2_rule_is_refused() {
+    let airs = airs();
+    let old = double(27);
+    let every = on(&old, GkrLadder::DoubleC2);
+    let committed = commit(tables(&airs, &columns(3, 1), false), &old);
+    let when_used = prove(&committed, &old, ProverFaults::default());
+    let each = prove(&committed, &every, ProverFaults::default());
+    verify(&committed, &when_used, &old).expect("Double's own");
+    verify(&committed, &each, &every).expect("DoubleC2's own");
+    assert!(
+        verify(&committed, &when_used, &every).is_err(),
+        "a Double proof under the DoubleC2 verifier"
+    );
+    assert!(
+        verify(&committed, &each, &old).is_err(),
+        "a DoubleC2 proof under the Double verifier"
+    );
+}
+
 /// Two-layer proofs are deterministic, and differ from the one-layer ones.
 #[test]
 fn the_two_layer_ladder_is_deterministic() {

@@ -819,9 +819,26 @@ where
 }
 
 /// The label of a group's local lookups in its local transcript, absorbed
-/// before its tables' digests.
+/// before its tables' digests, under a ladder that draws `c₂` only when used.
 /// 32 bytes, so what follows starts on a felt boundary.
 pub const LOCAL_LOGUP_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_LOCAL_LOGUP1";
+
+/// [`LOCAL_LOGUP_LABEL`] under [`GkrLadder::DoubleC2`] (every step draws `c₂`):
+/// the local ladders start from the group's commit transcript, before the
+/// block's fork absorbs the statement tag, so the draw rule is versioned
+/// here too. 32 bytes.
+///
+/// [`GkrLadder::DoubleC2`]: multilinear::whir_chain::GkrLadder::DoubleC2
+pub const LOCAL_LOGUP_LABEL_C2: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_LOCAL_LOGUP2";
+
+/// The local-lookup label of a group argued under `config`'s ladder.
+pub fn local_logup_label(config: &ChainConfig) -> &'static [u8; 32] {
+    if config.format.argue.ladder().c2_every_step() {
+        LOCAL_LOGUP_LABEL_C2
+    } else {
+        LOCAL_LOGUP_LABEL
+    }
+}
 
 /// The label that opens a table's digest ([`table_digest`]). 32 bytes.
 pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
@@ -832,7 +849,7 @@ pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
 /// The group's commit-time out-of-domain transcript ([`commit_ood_transcript`]:
 /// the prefix, its roots, `z0` drawn and refused inside the domain),
 /// continued: every commit-time answer of the group in polynomial order, then
-/// [`LOCAL_LOGUP_LABEL`] and every table's digest in the group's order
+/// [`local_logup_label`] and every table's digest in the group's order
 /// ([`table_digest`]), then `z_g` and `α_g`. The transcript is returned for
 /// the group's local ladders, whose final state the group's fork absorbs
 /// before anything else.
@@ -886,7 +903,7 @@ where
         }
     }
     if binding.digests {
-        transcript.append_bytes(LOCAL_LOGUP_LABEL);
+        transcript.append_bytes(local_logup_label(config));
         for digest in digests {
             transcript.append_bytes(digest);
         }

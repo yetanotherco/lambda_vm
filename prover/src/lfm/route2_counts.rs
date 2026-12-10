@@ -229,11 +229,12 @@ pub(crate) fn counted_bins(
     Ok(out)
 }
 
-/// The normal profile's step capacity of an F bin: the most two-layer (`c₂`-drawing) steps any
-/// F bin of the three named run-5 statements runs, the first step included. A key constant
+/// The normal profile's step capacity of an F bin: the most ladder steps (every one draws `c₂`
+/// under [`GkrLadder::DoubleC2`]: the two-layer ones and a closing one-layer step) any F bin of
+/// the three named run-5 statements runs, the first step included. A key constant
 /// (`route2_counted_bins_are_the_host_planners` checks it against the statements). An F bin over
 /// it is outside the normal profile; the overflow profile is not built.
-pub(crate) const F_STEP_CAP: usize = 13;
+pub(crate) const F_STEP_CAP: usize = 14;
 
 /// Prototype switch (`LAMBDA_VM_ROUTE2_BOUNDED_F`, default off): level 1 runs every F group's
 /// ladders in the bounded counted-step form at [`F_STEP_CAP`]. Read once per process; the
@@ -241,14 +242,6 @@ pub(crate) const F_STEP_CAP: usize = 13;
 pub(crate) fn bounded_f_ladders() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_ROUTE2_BOUNDED_F", false))
-}
-
-/// A bin's two-layer steps: the prefix of its schedule that draws `c₂`.
-pub(crate) fn two_layer_steps(steps: &[LadderStep]) -> usize {
-    steps
-        .iter()
-        .take_while(|s| s.draws_second_challenge())
-        .count()
 }
 
 /// Each group's ladder step capacity under the bounded form: [`F_STEP_CAP`] for an F group, `None`
@@ -260,13 +253,13 @@ pub(crate) fn ladder_caps(
     let bins = counted_bins(frame, format)?;
     if let Some(over) = bins
         .iter()
-        .find(|b| b.class == 'F' && two_layer_steps(&b.steps) > F_STEP_CAP)
+        .find(|b| b.class == 'F' && b.steps.len() > F_STEP_CAP)
     {
         return Err(format!(
-            "route 2: group {} bin {} runs {} two-layer steps, over the normal profile's F capacity {F_STEP_CAP} (no overflow profile)",
+            "route 2: group {} bin {} runs {} ladder steps, over the normal profile's F capacity {F_STEP_CAP} (no overflow profile)",
             over.group,
             over.bin,
-            two_layer_steps(&over.steps)
+            over.steps.len()
         ));
     }
     Ok(crate::block_whir::slot_plan::frame_classes(frame)
@@ -392,10 +385,10 @@ mod tests {
             let most = bins
                 .iter()
                 .filter(|b| b.class == 'F')
-                .map(|b| two_layer_steps(&b.steps))
+                .map(|b| b.steps.len())
                 .max()
                 .expect("an F bin");
-            println!("R2 COUNTS {block}: F bins run at most {most} two-layer steps");
+            println!("R2 COUNTS {block}: F bins run at most {most} ladder steps");
             assert!(
                 most <= F_STEP_CAP,
                 "{block}: F_STEP_CAP {F_STEP_CAP} < {most}"

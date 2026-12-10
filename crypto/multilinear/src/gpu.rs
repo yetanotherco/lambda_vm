@@ -2215,7 +2215,7 @@ pub fn with_gkr_tree_layout<R>(ladder: crate::gkr_lockstep::GkrLadder, f: impl F
     #[cfg(feature = "cuda")]
     {
         static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip = ladder == crate::gkr_lockstep::GkrLadder::Double
+        let skip = ladder.layers() == 2
             && *SKIP.get_or_init(|| {
                 crate::logup::knob_on_unless_zero(
                     std::env::var("LAMBDA_VM_GKR_TREE_SKIP_MIDDLE")

@@ -997,7 +997,7 @@ fn the_leg_is_its_closed_form_under_blake3() {
         ("plain", Fixture::new as fn() -> Fixture),
         ("packed", Fixture::packed),
     ] {
-        for ladder in [GkrLadder::Single, GkrLadder::Double] {
+        for ladder in [GkrLadder::Single, GkrLadder::Double, GkrLadder::DoubleC2] {
             for cap in [27u8, 0] {
                 with_run_on(
                     fixture().on(ladder),
@@ -1063,46 +1063,75 @@ fn schedules(run: &RunView<'_>) -> Vec<Vec<multilinear::gkr_lockstep::LadderStep
 /// three tables in one bin and each
 /// alone, and the packed fixture's cut tables — with steps of degree 5 and,
 /// for the odd trees, mixed steps among them.
+/// Under both draw rules (`Double`, `c₂` when used; `DoubleC2`, route 2's, `c₂` on every step),
+/// and over bins that close on a two-layer step (even tallest tree), an all one-layer step (odd)
+/// and a mixed one.
 #[test]
 fn the_two_layer_leg_is_the_host() {
-    for (name, fixture) in [
-        ("plain", Fixture::new as fn() -> Fixture),
-        ("packed", Fixture::packed),
-    ] {
-        for cap in [27u8, 0] {
-            with_run_on(
-                fixture().on(GkrLadder::Double),
-                cap,
-                |_| {},
-                |run| {
-                    let what = format!("two-layer {name} cap {cap}");
-                    let steps: Vec<_> = schedules(&run).into_iter().flatten().collect();
-                    assert!(
-                        steps.iter().any(|s| s.degree == 5),
-                        "{what}: a degree-5 step"
-                    );
-                    // In one bin, a mixed step: a two-layer tree beside an odd
-                    // tree taking one layer to its input, which leaves at
-                    // `(c₁, ρ)`.
-                    use multilinear::gkr_lockstep::Relation;
-                    assert!(
-                        cap == 0
-                            || steps.iter().any(|s| {
-                                s.relations.iter().any(|(_, r)| *r == Relation::Double)
-                                    && s.relations.iter().any(|(_, r)| *r == Relation::Single)
-                            }),
-                        "{what}: a mixed step"
-                    );
-                    assert!(
-                        run.argue.gkr.iter().flat_map(|l| &l.layers).any(|l| l
-                            .sumcheck
-                            .rounds
-                            .iter()
-                            .any(|r| r.evaluations.len() == 5)),
-                        "{what}: a degree-5 round in the proof"
-                    );
-                    the_leg_is_the_host(&run, &what);
-                },
+    use multilinear::gkr_lockstep::Relation;
+    let mut closes = std::collections::HashMap::<(GkrLadder, &str), usize>::new();
+    for ladder in [GkrLadder::Double, GkrLadder::DoubleC2] {
+        for (name, fixture) in [
+            ("plain", Fixture::new as fn() -> Fixture),
+            ("packed", Fixture::packed),
+        ] {
+            for cap in [27u8, 0] {
+                with_run_on(
+                    fixture().on(ladder),
+                    cap,
+                    |_| {},
+                    |run| {
+                        let what = format!("two-layer {ladder:?} {name} cap {cap}");
+                        for s in schedules(&run) {
+                            let last = s.last().expect("a bin with a step");
+                            let doubles = last
+                                .relations
+                                .iter()
+                                .filter(|(_, r)| *r == Relation::Double)
+                                .count();
+                            let kind = match doubles {
+                                0 => "odd",
+                                d if d == last.relations.len() => "even",
+                                _ => "mixed",
+                            };
+                            *closes.entry((ladder, kind)).or_default() += 1;
+                        }
+                        let steps: Vec<_> = schedules(&run).into_iter().flatten().collect();
+                        assert!(
+                            steps.iter().any(|s| s.degree == 5),
+                            "{what}: a degree-5 step"
+                        );
+                        // In one bin, a mixed step: a two-layer tree beside an odd
+                        // tree taking one layer to its input, which leaves at
+                        // `(c₁, ρ)`.
+                        assert!(
+                            cap == 0
+                                || steps.iter().any(|s| {
+                                    s.relations.iter().any(|(_, r)| *r == Relation::Double)
+                                        && s.relations.iter().any(|(_, r)| *r == Relation::Single)
+                                }),
+                            "{what}: a mixed step"
+                        );
+                        assert!(
+                            run.argue.gkr.iter().flat_map(|l| &l.layers).any(|l| l
+                                .sumcheck
+                                .rounds
+                                .iter()
+                                .any(|r| r.evaluations.len() == 5)),
+                            "{what}: a degree-5 round in the proof"
+                        );
+                        the_leg_is_the_host(&run, &what);
+                    },
+                );
+            }
+        }
+    }
+    println!("two-layer closing steps by kind: {closes:?}");
+    for ladder in [GkrLadder::Double, GkrLadder::DoubleC2] {
+        for kind in ["odd", "even", "mixed"] {
+            assert!(
+                closes.get(&(ladder, kind)).copied().unwrap_or(0) > 0,
+                "{ladder:?}: a bin closing {kind}"
             );
         }
     }
@@ -1115,10 +1144,10 @@ fn the_two_layer_leg_is_the_host() {
 /// shape.
 #[test]
 fn the_two_layer_legs_words_are_its_own() {
-    for ladder in [GkrLadder::Single, GkrLadder::Double] {
+    for ladder in [GkrLadder::Single, GkrLadder::Double, GkrLadder::DoubleC2] {
         let other = match ladder {
             GkrLadder::Single => GkrLadder::Double,
-            GkrLadder::Double => GkrLadder::Single,
+            GkrLadder::Double | GkrLadder::DoubleC2 => GkrLadder::Single,
         };
         with_run_on(
             Fixture::new().on(ladder),
@@ -1435,12 +1464,13 @@ fn the_two_layer_leg_refuses_the_diagonal_forgery() {
 /// ★ THE STREAM KAT for the ladders: after the leg, the machine's transcript
 /// draws what the host verifier's draws after `verify_argue`, so every absorb
 /// and every draw before it — each step's `μ`, its rounds' values and
-/// challenges, its halves, `c₁` and, when a tree descends two layers, `c₂` —
-/// is the host's, in the host's order. Both ladders, plain and packed, one
-/// bin and every table alone.
+/// challenges, its halves, `c₁` and, when a tree descends two layers (or on
+/// every step, under `DoubleC2`), `c₂` — is the host's, in the host's order.
+/// Every ladder and draw rule, plain and packed, one bin and every table
+/// alone.
 #[test]
 fn the_leg_draws_the_hosts_stream_on_both_ladders() {
-    for ladder in [GkrLadder::Single, GkrLadder::Double] {
+    for ladder in [GkrLadder::Single, GkrLadder::Double, GkrLadder::DoubleC2] {
         for (name, fixture) in [
             ("plain", Fixture::new as fn() -> Fixture),
             ("packed", Fixture::packed),
@@ -1567,11 +1597,12 @@ fn bounded<R>(dead: usize, f: impl FnOnce() -> R) -> R {
     out.unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
-/// ★ Route 2 (R3): the production emitter with each bin's two-layer steps as the bounded counted
-/// form (slot `k` live iff `[n_d > k]`, the count a verifier constant; dead slots executed and
-/// discarded) computes what the host computes — plain and packed fixtures (cut tables combined
-/// after the ladder), both caps, mixed steps and a closing one-layer step among them — with 0, 1
-/// and 3 dead slots; the bounded program is larger than the straight one.
+/// ★ Route 2 (R3, parity option b): the production emitter with each bin's steps after the first
+/// as the bounded counted form (slot `k` live iff `[m > k]`, the count a verifier constant; dead
+/// slots executed and discarded; every step draws `c₂`, so a closing one-layer or mixed step is a
+/// slot) computes what the host computes — plain and packed fixtures (cut tables combined after
+/// the ladder), both caps, mixed and closing one-layer steps among the slots — with 0, 1 and 3
+/// dead slots; the bounded program is larger than the straight one.
 #[test]
 fn route2_bounded_ladder_steps_are_the_host() {
     for (name, fixture) in [
@@ -1580,7 +1611,7 @@ fn route2_bounded_ladder_steps_are_the_host() {
     ] {
         for cap in [27u8, 0] {
             let straight = with_run_on(
-                fixture().on(GkrLadder::Double),
+                fixture().on(GkrLadder::DoubleC2),
                 cap,
                 |_| {},
                 |run| run.program_with(true, false).instrs.len(),
@@ -1588,34 +1619,42 @@ fn route2_bounded_ladder_steps_are_the_host() {
             for dead in [0usize, 1, 3] {
                 let rows = bounded(dead, || {
                     with_run_on(
-                        fixture().on(GkrLadder::Double),
+                        fixture().on(GkrLadder::DoubleC2),
                         cap,
                         |_| {},
                         |run| {
                             let what = format!("bounded {name} cap {cap} dead {dead}");
                             let counted: usize = schedules(&run)
                                 .iter()
-                                .map(|s| {
-                                    s.iter().take_while(|x| x.draws_second_challenge()).count()
-                                })
-                                .filter(|&n_d| n_d >= 2)
-                                .map(|n_d| n_d - 1)
+                                .map(|s| s.len().saturating_sub(1))
                                 .sum();
                             assert!(counted > 0, "{what}: a bin with counted steps");
-                            // Bins whose counted steps are followed by a closing one-layer step
-                            // (odd tallest tree): the carried state resumes a straight step.
+                            // Bins whose last slot is a closing one-layer or mixed step (odd
+                            // tallest tree): a live slot like the others under (b).
                             let closing = schedules(&run)
                                 .iter()
                                 .filter(|s| {
-                                    let n_d =
-                                        s.iter().take_while(|x| x.draws_second_challenge()).count();
-                                    n_d >= 2 && s.len() > n_d
+                                    s.len() >= 2
+                                        && !s.last().is_some_and(|x| {
+                                            x.relations.iter().all(|(_, r)| {
+                                                *r == multilinear::gkr_lockstep::Relation::Double
+                                            })
+                                        })
                                 })
                                 .count();
                             println!(
                                 "R2 R3 {what}: {counted} counted steps, {closing} closing bins"
                             );
                             the_leg_is_the_host(&run, &what);
+                            // The carried state is the host's: the next draw after the leg.
+                            let published = run
+                                .execute_with(true)
+                                .unwrap_or_else(|e| panic!("{what}: the leg must execute: {e}"));
+                            assert_eq!(
+                                *published.last().expect("the next draw"),
+                                run.host_next,
+                                "{what}: the machine's next draw is the host's"
+                            );
                             run.program_with(true, false).instrs.len()
                         },
                     )
@@ -1646,7 +1685,7 @@ fn route2_bounded_ladder_refuses_the_diagonal_forgery() {
         });
         let (host, executes) = bounded(2, || {
             with_run_on(
-                Fixture::new().on(GkrLadder::Double),
+                Fixture::new().on(GkrLadder::DoubleC2),
                 27,
                 |_| {},
                 |run| (run.host.clone().map(|_| ()), run.execute().is_ok()),
@@ -1680,22 +1719,16 @@ fn route2_bounded_ladder_compressions_are_the_cost_models() {
     ] {
         for bin_cap in [27u8, 0] {
             let most = with_run_on(
-                fixture().on(GkrLadder::Double),
+                fixture().on(GkrLadder::DoubleC2),
                 bin_cap,
                 |_| {},
-                |run| {
-                    schedules(&run)
-                        .iter()
-                        .map(|s| super::route2_counts::two_layer_steps(s))
-                        .max()
-                        .unwrap_or(0)
-                },
+                |run| schedules(&run).iter().map(Vec::len).max().unwrap_or(0),
             );
             for cap in [most, most + 2] {
                 TEST_LADDER_CAP.with(|c| c.set(Some(cap)));
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     with_run_on(
-                        fixture().on(GkrLadder::Double),
+                        fixture().on(GkrLadder::DoubleC2),
                         bin_cap,
                         |_| {},
                         |run| {

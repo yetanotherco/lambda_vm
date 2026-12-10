@@ -3775,19 +3775,11 @@ fn pb_host(
     proof: &multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>,
     outputs: &[(FEE, FEE)],
     heights: &[usize],
-    draw: multilinear::gkr_lockstep::C2Draw,
+    form: multilinear::whir_chain::GkrLadder,
 ) -> Result<PbHost, multilinear::Error> {
-    use multilinear::whir_chain::GkrLadder;
     let mut host = e2_prefix();
     e2_absorb_outputs(&mut host, outputs);
-    let inputs = multilinear::gkr_lockstep::verify_drawn(
-        proof,
-        outputs,
-        heights,
-        GkrLadder::Double,
-        &mut host,
-        draw,
-    )?;
+    let inputs = multilinear::gkr_lockstep::verify(proof, outputs, heights, form, &mut host)?;
     let s: FEE = host.sample_field_element();
     let combined = stark::multilinear_table::batched::combine_chunk_claims(&inputs[1..3], &[s])
         .expect("combine");
@@ -4101,12 +4093,11 @@ fn pb_run(program: &LfmProgram, arena: Vec<LfmWord>) -> (Vec<FEE>, [u8; 32]) {
 #[test]
 fn route2_parity_every_step_draws_c2() {
     use super::route2_counts::{check_counts, ladder_counts, relation_vector};
-    use multilinear::gkr_lockstep::C2Draw;
     use multilinear::whir_chain::GkrLadder;
     under_lean(|_| {
         let odd = [3usize, 3, 3];
         let even = [4usize, 3, 3];
-        let prove = |heights: &[usize], draw: C2Draw| {
+        let prove = |heights: &[usize], form: GkrLadder| {
             let trees = pb_trees(heights);
             let outputs = e2_outputs(&trees);
             let mut prover = e2_prefix();
@@ -4114,15 +4105,14 @@ fn route2_parity_every_step_draws_c2() {
             let refs: Vec<&[multilinear::gkr::FractionLayer<GoldilocksExtension>]> =
                 trees.iter().map(|t| t.as_slice()).collect();
             let (proof, _) =
-                multilinear::gkr_lockstep::prove_drawn(&refs, GkrLadder::Double, &mut prover, draw)
-                    .expect("prove");
+                multilinear::gkr_lockstep::prove(&refs, form, &mut prover).expect("prove");
             (proof, outputs)
         };
         let t_draws = 1 + PB_XI;
         let mut increments = Vec::new();
         for (name, heights) in [("odd [3,3,3]", &odd[..]), ("even [4,3,3]", &even[..])] {
-            let (proof, outputs) = prove(heights, C2Draw::EveryStep);
-            let host = pb_host(&proof, &outputs, heights, C2Draw::EveryStep).expect("host (b)");
+            let (proof, outputs) = prove(heights, GkrLadder::DoubleC2);
+            let host = pb_host(&proof, &outputs, heights, GkrLadder::DoubleC2).expect("host (b)");
             let want = pb_want(&host);
             let slots = pb_slots(heights, PbMode::Counted);
             let (program, exit) = pb_program(heights, PbMode::Counted);

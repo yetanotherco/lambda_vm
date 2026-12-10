@@ -479,7 +479,8 @@ pub enum ArgueFormat {
         /// interactions padded to a power of two.
         pack: GkrPack,
         /// How many tree layers each step of a bin's ladder proves:
-        /// [`GkrLadder::Single`] (one, today's) or [`GkrLadder::Double`].
+        /// [`GkrLadder::Single`] (one, today's), [`GkrLadder::Double`] or
+        /// [`GkrLadder::DoubleC2`].
         ladder: GkrLadder,
     },
 }
@@ -548,8 +549,30 @@ pub enum GkrLadder {
     /// One tree layer a step: today's.
     #[default]
     Single,
-    /// Two tree layers a step.
+    /// Two tree layers a step; a step draws `c₂` only when a tree of it
+    /// descends two layers.
     Double,
+    /// Two tree layers a step, and EVERY step draws `c₂` right after `c₁`
+    /// (route 2's rule, D-ROUTE2-PARITY option b): a step uses `c₂` only
+    /// when a tree descends two layers, so the proof's values are
+    /// [`Double`](Self::Double)'s, but every step exits at one sponge
+    /// position whatever the tallest tree's parity. The BLAKE3 base's.
+    DoubleC2,
+}
+
+impl GkrLadder {
+    /// Tree layers one step proves (at most).
+    pub const fn layers(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::Double | Self::DoubleC2 => 2,
+        }
+    }
+
+    /// Whether every step draws `c₂`, not only the steps that use it.
+    pub const fn c2_every_step(self) -> bool {
+        matches!(self, Self::DoubleC2)
+    }
 }
 
 /// How the batched argue lays a table's interactions into LogUp-GKR trees.

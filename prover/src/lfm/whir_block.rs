@@ -2952,7 +2952,7 @@ struct LocalChallenges {
 /// and the digests, so a prover fixes every committed word and every table
 /// definition before it learns the challenges.
 ///
-/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::LOCAL_LOGUP_LABEL
+/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::local_logup_label
 fn emit_local_challenges(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
@@ -2985,7 +2985,7 @@ fn emit_local_challenges(
         }
     }
     if !local_fault!(NoLocalDigests) {
-        own.absorb_const_bytes(stark::multilinear_block::LOCAL_LOGUP_LABEL);
+        own.absorb_const_bytes(stark::multilinear_block::local_logup_label(config));
         for digest in digests {
             own.absorb_const_bytes(digest);
         }
@@ -3066,7 +3066,7 @@ struct LocalLeaf {
 /// transcript's state for the fork, `(z_g, α_g)` and every table's local
 /// claim. The local argue's words are hinted first in the group's arena.
 ///
-/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::LOCAL_LOGUP_LABEL
+/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::local_logup_label
 #[allow(clippy::too_many_arguments)]
 fn emit_local_argue(
     b: &mut LfmBuilder,
