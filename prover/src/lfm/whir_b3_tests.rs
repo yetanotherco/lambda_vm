@@ -3362,7 +3362,8 @@ enum E3Mode {
     CursorReset,
     /// MUTANT: the imported challenge is a free hinted word.
     FreeImport,
-    /// MUTANT: the import reads ordinal `m` (one past the last live round).
+    /// MUTANT: the import reads ordinal `m` (one past the last live round: the first dead slot),
+    /// weight `a_{j-1} − a_j` with `a_{-1} = 1`.
     OffByOne,
 }
 
@@ -3452,22 +3453,21 @@ fn e3_program(mode: E3Mode) -> LfmProgram {
     let mut t = WhirTranscript::from_squeezed_state(exit);
     // The import: one-hot at ordinal m − 1 from the derived bits (a_cap = 0 is asserted).
     let zero_f = b.felt_const(FE::zero());
+    let one_f = b.felt_const(FE::one());
+    // a_k over k = −1 ..= cap: a_{−1} = 1 (one-past at m = 0 reads slot 0), a_cap = 0.
+    let bit = |k: isize| match usize::try_from(k) {
+        Err(_) => one_f,
+        Ok(k) if k < E1_CAP => active[k].as_felt(),
+        Ok(_) => zero_f,
+    };
     let mut r_last = b.ext_const(&FEE::zero());
     for (j, &r) in rs.iter().enumerate() {
+        let j = j as isize;
         let (lo, hi) = match mode {
-            E3Mode::OffByOne => (j + 1, j + 2),
+            E3Mode::OffByOne => (j - 1, j),
             _ => (j, j + 1),
         };
-        let a_lo = if lo < E1_CAP {
-            active[lo].as_felt()
-        } else {
-            zero_f
-        };
-        let a_hi = if hi < E1_CAP {
-            active[hi].as_felt()
-        } else {
-            zero_f
-        };
+        let (a_lo, a_hi) = (bit(lo), bit(hi));
         let onehot = b.sub(a_lo, a_hi);
         let term = b.emul_base(r, onehot);
         r_last = b.eadd(r_last, term);
@@ -3493,6 +3493,28 @@ fn e3_program(mode: E3Mode) -> LfmProgram {
 
 /// (r_last, next, out, r2, exit state, final state).
 type E3Out = (FEE, FEE, FEE, FEE, [u8; 32], [u8; 32]);
+
+/// The challenge the FIRST DEAD slot (ordinal `m`) draws: the host after `m` live rounds absorbs
+/// slot `m`'s evaluations and samples, exactly what the bounded program computes there before
+/// its MUX discards it.
+fn e3_host_dead_draw(claim0: &FEE, slots: &[[FEE; E1_DEG]], m: usize) -> FEE {
+    use multilinear::sumcheck::{RoundProof, verify_rounds};
+    let mut host = HostTranscript::new(&[]);
+    host.append_bytes(b"count");
+    host.append_field_element(claim0);
+    let _c0: FEE = host.sample_field_element();
+    let rounds: Vec<RoundProof<GoldilocksExtension>> = slots[..m]
+        .iter()
+        .map(|s| RoundProof {
+            evaluations: s.to_vec(),
+        })
+        .collect();
+    let _ = verify_rounds(&rounds, *claim0, E1_DEG, &mut host).expect("rounds");
+    for e in &slots[m] {
+        host.append_field_element(e);
+    }
+    host.sample_field_element()
+}
 
 fn e3_host(claim0: &FEE, slots: &[[FEE; E1_DEG]], m: usize) -> E3Out {
     use multilinear::sumcheck::{RoundProof, verify_rounds};
@@ -3573,9 +3595,17 @@ fn route2_piece8e_challenge_hand_off() {
         // The design has no input for it: the same substitution in the arena changes nothing.
         let (_, got) = e3_run(&honest, arena(m as u64, sub));
         assert_eq!(got, want, "the design ignores a substituted word");
-        // The wrong ordinal.
+        // The wrong ordinal: one past the last live round, i.e. the first dead slot's challenge
+        // (slot m = 5 here, computed but discarded by the MUX); the honest import reads slot 4.
         let (_, got) = e3_run(&e3_program(E3Mode::OffByOne), arena(m as u64, FEE::zero()));
-        assert_ne!(got.0, want.0, "ordinal m reads another round");
+        let dead = e3_host_dead_draw(&claim0, &slots, m);
+        assert_eq!(
+            got.0, dead,
+            "the mutant imports slot {m}'s (dead) challenge"
+        );
+        assert_ne!(got.0, want.0, "ordinal m is not the live round m − 1");
+        assert_ne!(got.2, want.2, "and the consumer's output moves");
+        println!("R2P8E E3 OffByOne imports dead slot {m}'s draw: refused at the comparison");
         // The digest alone cannot tell the cursor: both mutants publish the honest exit state and
         // draw another `next`.
         for mode in [E3Mode::DigestOnly, E3Mode::CursorReset] {

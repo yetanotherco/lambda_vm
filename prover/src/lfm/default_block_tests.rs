@@ -662,8 +662,10 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 ///   coordinate added or dropped, a coordinate at the modulus, the set count
 ///   and the point count above their caps, no set, two sets, the points cut
 ///   short;
-/// - each statement field: an output byte, a height, a count, two tables of a
-///   group swapped, a group cut in two, the private input's page count, a
+/// - each statement field: an output byte, a height, a count, the two groups
+///   swapped and two tables of a group out of height order (route-2
+///   admission, by name), two equal-height tables of a group swapped, a group
+///   cut in two, the private input's page count, a
 ///   page range, a word count, a non-zero fused pair, 1,025 groups, and
 ///   hostile shapes;
 /// - another ELF, and a statement and a last level swapped between two
@@ -1056,8 +1058,9 @@ fn the_default_block_entry_in_its_own_process() {
         ),
     ]);
     // Each statement field. Group 0 holds at least two tables and the block
-    // states a page range, so every row below runs; a test-sized block is
-    // one group at the default format, so two groups cannot be swapped.
+    // states a page range, so every row below runs. Under route-2 admission a
+    // test-sized block is two groups at the default format: its tables, then
+    // the page group (class P, exactly one, last), so the two can be swapped.
     assert!(
         file.statement.groups[0].len() >= 2,
         "group 0 holds two tables"
@@ -1068,10 +1071,31 @@ fn the_default_block_entry_in_its_own_process() {
     );
     assert_eq!(
         file.statement.groups.len(),
-        1,
-        "one group at the default format: the group partition rows stand for a swap"
+        if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            2
+        } else {
+            1
+        },
+        "route 2 states the page group apart: the tables' group, then P"
+    );
+    println!(
+        "DEFAULT BLOCK GROUPS: {:?}",
+        file.statement
+            .groups
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>()
     );
     let tables = file.statement.table_num_vars.len() as u32;
+    // Two adjacent members of group 0 at one height: a swap route-2
+    // admission cannot see (its order is height-descending only).
+    let equal_heights = {
+        let (g, h) = (&file.statement.groups[0], &file.statement.table_num_vars);
+        (0..g.len() - 1)
+            .find(|&i| h[g[i] as usize] == h[g[i + 1] as usize] && g[i] != g[i + 1])
+            .map(|i| (i, i + 1))
+            .expect("group 0 holds two tables at one height")
+    };
     cases.extend([
         // The output moves the block's id, so level 1's identity and the
         // last proof's public words: the last proof refuses it.
@@ -1117,11 +1141,30 @@ fn the_default_block_entry_in_its_own_process() {
             })),
             "MalformedPageLayout",
         ),
-        // A partition moves level 1's program, so its columns (the last
-        // proof) or its group point's shape (here its group's tallest table).
+        // Route-2 admission (both verifier entries): the page group must be
+        // the one P, last, and the classes sorted, so a swap of the two groups
+        // is refused by name before any proof byte is read.
+        (
+            "the two groups swapped",
+            v(&with_statement(&file, |s| s.groups.swap(0, 1))),
+            ROUTE2_NOT_CANONICAL,
+        ),
+        // Two tables of different heights out of height-descending order:
+        // route-2 admission refuses the group's order by name.
         (
             "a group's first two tables swapped",
             v(&with_statement(&file, |s| s.groups[0].swap(0, 1))),
+            ROUTE2_NOT_HEIGHT_ORDER,
+        ),
+        // A partition admission accepts still moves level 1's program, so its
+        // columns (the last proof) or its group point's shape (here its
+        // group's tallest table).
+        (
+            "two equal-height tables of a group swapped",
+            v(&with_statement(&file, |s| {
+                let (a, b) = equal_heights;
+                s.groups[0].swap(a, b)
+            })),
             DOES_NOT_VERIFY,
         ),
         (
@@ -1276,6 +1319,11 @@ fn the_default_block_entry_in_its_own_process() {
                 && (got.contains("the encoding ends at byte")
                     || (got.contains(" elements in ") && got.contains(" bytes"))
                     || (got.contains("a length of ") && got.contains(", past the limit ")))
+        } else if *expected == ROUTE2_NOT_CANONICAL {
+            // The admission's own reason, not a later check's.
+            got.starts_with("REFUSED")
+                && got.contains(ROUTE2_NOT_CANONICAL)
+                && got.contains("are not in canonical order")
         } else if *expected == LAST_LEVEL {
             // A raw byte of the tight body: what it is (a value, a sibling, a
             // length, a reference into the dedup table, a presence bit) falls
@@ -1322,6 +1370,18 @@ const TRUNCATED: &str = "the decoder, at a body cut short";
 /// blocks.
 #[cfg(feature = "test-security")]
 const SECOND_GUEST: &str = "basic_program";
+
+/// Route-2 admission refusing a statement whose group classes are not sorted
+/// `K* C* W* E* F* P` (`slot_plan::slot_schedule`), at the verifier's own
+/// derivation of the statement's frame.
+#[cfg(feature = "test-security")]
+const ROUTE2_NOT_CANONICAL: &str = "route 2 refuses the statement: the classes";
+
+/// Route-2 admission refusing a group whose own tables are not in
+/// height-descending order (`slot_plan::slot_schedule`).
+#[cfg(feature = "test-security")]
+const ROUTE2_NOT_HEIGHT_ORDER: &str =
+    "route 2 refuses the statement: group 0: not in canonical (height-descending) order";
 
 // ======================= one constant moved by the prover ===================
 

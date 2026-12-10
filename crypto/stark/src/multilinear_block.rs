@@ -7196,8 +7196,9 @@ where
                         }
                     }
                     let post = transcript.clone();
-                    let (abort, starts, sizes, roots, answers, local, z, alpha, beta) = (
+                    let (abort, starts, sizes, roots, answers, local, z, alpha, beta, labels) = (
                         &abort, &starts, &sizes, &roots, &answers, &local, &z, &alpha, &beta,
+                        &labels,
                     );
                     let worker_count = remote_workers.as_ref().map_or(0, inproc::Workers::len);
                     scope.spawn(move || {
@@ -7234,8 +7235,11 @@ where
                                 z,
                                 alpha,
                                 beta,
+                                // Fork at the group's position, but check the
+                                // commitment under the label it was committed
+                                // with (a class label under route 2).
                                 group_fork(&post, g),
-                                g,
+                                labels[g],
                                 VerifierChecks::ALL,
                                 local
                                     .as_ref()

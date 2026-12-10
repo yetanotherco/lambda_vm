@@ -137,14 +137,32 @@ fn the_local_lane_retry_knob_defaults_on_and_only_zero_turns_it_off() {
     }
 }
 
-/// The statement tag names local lookups (`/LL1`), and today's does not.
+/// The statement tag names local lookups (`/LL1`), and today's does not;
+/// the label regime's word (`/CL1` under route 2's class labels) follows it
+/// on both, so the two tags differ exactly by `/LL1` before that word.
 #[test]
 fn the_tag_names_local_lookups() {
     let with = block_format_tag(&local());
     let without = block_format_tag(&lean());
+    let regime: &[u8] = if block_whir::ROUTE2_SLOT_GROUPS {
+        block_whir::CLASS_LABELS_TAG
+    } else {
+        b""
+    };
+    let (with, without) = (
+        with.strip_suffix(regime)
+            .expect("the regime word ends the tag"),
+        without
+            .strip_suffix(regime)
+            .expect("the regime word ends the tag"),
+    );
     assert!(with.ends_with(block_whir::LOCAL_LOOKUPS_TAG));
     assert!(!without.ends_with(block_whir::LOCAL_LOOKUPS_TAG));
-    assert_eq!(&with[..without.len()], &without[..]);
+    assert_eq!(
+        with.len(),
+        without.len() + block_whir::LOCAL_LOOKUPS_TAG.len()
+    );
+    assert_eq!(&with[..without.len()], without);
 }
 
 /// A block with KECCAK_RND proves and verifies under local lookups: each
