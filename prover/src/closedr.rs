@@ -22,9 +22,18 @@
 //! The header is absorbed after the block statement (`absorb_block`), so
 //! every challenge of a range depends on it.
 //!
-//! A process-wide header is a PoC shortcut: a test sets it, proves a range,
-//! verifies it, and clears it. Tests that use it hold [`SERIAL`].
+//! The PROVER reads a process-wide header (a PoC shortcut: a test sets it,
+//! proves a range and clears it; tests that use it hold [`SERIAL`]). The
+//! VERIFIER never does: [`verify_pair`] passes each range's header into its
+//! verification ([`crate::block_whir::verify_block_whir_ranged`]), which
+//! installs it as a per-call context on the verifying thread
+//! ([`with_header`]); an ordinary block's verification installs an explicit
+//! header-free one. Every header read made inside a verification reads that
+//! context. (Each such read is on the verifying thread: the frame, its AIRs,
+//! the transcript's absorb and the COMMIT offset are built there, not on a
+//! pool.)
 
+use std::cell::RefCell;
 use std::sync::Mutex;
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
@@ -77,14 +86,52 @@ fn skip_edge_check() -> bool {
 /// Held by every test that sets a header.
 pub static SERIAL: Mutex<()> = Mutex::new(());
 
-/// Sets (or clears) the process's range header.
+thread_local! {
+    /// A verification's context on this thread: `Some(header)` inside one
+    /// (`Some(None)` for an ordinary block), `None` outside any.
+    static VERIFYING: RefCell<Option<Option<RangeHeader>>> = const { RefCell::new(None) };
+}
+
+/// Sets (or clears) the process's range header: the PROVER's (tests only).
 pub fn set(header: Option<RangeHeader>) {
     *HEADER.lock().unwrap_or_else(|e| e.into_inner()) = header;
 }
 
-/// The process's range header, if any.
+/// The range header in effect: inside a verification, its own context
+/// ([`with_header`]); outside one, the prover's process-wide header.
 pub fn get() -> Option<RangeHeader> {
+    if let Some(context) = VERIFYING.with(|v| v.borrow().clone()) {
+        return context;
+    }
     HEADER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Runs `f` as a verification under `header` (`None`: an ordinary block) on
+/// this thread, the previous context restored after (also on a panic).
+pub fn with_header<R>(header: Option<&RangeHeader>, f: impl FnOnce() -> R) -> R {
+    let previous = VERIFYING.with(|v| v.replace(Some(header.cloned())));
+    let _restore = Restore(Some(previous));
+    f()
+}
+
+/// Runs `f` inside the current verification's context, or, outside one, as
+/// an ordinary block's verification (no header).
+pub fn within_verifier<R>(f: impl FnOnce() -> R) -> R {
+    if VERIFYING.with(|v| v.borrow().is_some()) {
+        f()
+    } else {
+        with_header(None, f)
+    }
+}
+
+struct Restore(Option<Option<Option<RangeHeader>>>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            VERIFYING.with(|v| *v.borrow_mut() = previous);
+        }
+    }
 }
 
 /// Binds the header (when set) into `t`, after the block statement.
@@ -345,16 +392,16 @@ pub fn verify_pair(
     let mut edge_roots = Vec::new();
     let mut cpu_rows = Vec::new();
     for (proof, header) in proofs.iter().zip(headers) {
-        set(Some(header.clone()));
-        let frame = crate::block_whir::block_frame(proof.statement(), elf_bytes, opts, format);
-        set(None);
+        let (frame, heights) = with_header(Some(header), || {
+            (
+                crate::block_whir::block_frame(proof.statement(), elf_bytes, opts, format),
+                crate::block_whir::block_cpu_heights(
+                    proof.statement().table_counts,
+                    proof.statement().table_num_vars,
+                ),
+            )
+        });
         let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
-        set(Some(header.clone()));
-        let heights = crate::block_whir::block_cpu_heights(
-            proof.statement().table_counts,
-            proof.statement().table_num_vars,
-        );
-        set(None);
         let heights = heights.map_err(|_| PairRefusal::Header("a range's CPU heights"))?;
         cpu_rows.push(heights.iter().map(|&h| h as u64).sum::<u64>());
         edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
@@ -366,15 +413,14 @@ pub fn verify_pair(
         ));
     }
     for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
-        set(Some(header.clone()));
-        let verdict = crate::block_whir::verify_block_whir_traced(
+        let verdict = crate::block_whir::verify_block_whir_ranged(
             proof,
             elf_bytes,
             opts,
             format,
             stark::multilinear_table::batched::VerifierChecks::ALL,
+            header,
         );
-        set(None);
         match verdict {
             Ok(Ok(())) => {}
             Ok(Err(refusal)) => return Err(PairRefusal::Range(r as u8, format!("{refusal:?}"))),

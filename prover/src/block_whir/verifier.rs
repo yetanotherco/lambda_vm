@@ -100,6 +100,20 @@ pub(crate) fn block_frame_laps(
     program: BlockProgram<'_>,
     proof_options: &ProofOptions,
     format: &BlockFormat,
+    laps: Option<&mut Vec<(&'static str, f64)>>,
+) -> Result<BlockFrame, Error> {
+    // A verification's own context when inside one, else an ordinary
+    // block's (no header): never the process's header.
+    crate::closedr::within_verifier(|| {
+        block_frame_in(statement, program, proof_options, format, laps)
+    })
+}
+
+fn block_frame_in(
+    statement: BlockStatement<'_>,
+    program: BlockProgram<'_>,
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
     mut laps: Option<&mut Vec<(&'static str, f64)>>,
 ) -> Result<BlockFrame, Error> {
     let mut at = Instant::now();
@@ -489,8 +503,38 @@ pub(crate) enum BlockRefusal {
 }
 
 /// [`verify_block_whir_with`], a refusal carrying the check that refused: what
-/// a negative test asserts, so it cannot pass on another error.
+/// a negative test asserts, so it cannot pass on another error. An ordinary
+/// block: verified in an explicit header-free context, whatever header the
+/// process (a closed-range prover) holds.
 pub(crate) fn verify_block_whir_traced(
+    proof: &BlockWhirProof,
+    elf_bytes: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    argue_checks: VerifierChecks,
+) -> Result<Result<(), BlockRefusal>, Error> {
+    crate::closedr::with_header(None, || {
+        verify_block_whir_in(proof, elf_bytes, proof_options, format, argue_checks)
+    })
+}
+
+/// PoC closed ranges: [`verify_block_whir_traced`] of one range under
+/// `header`, passed by the caller and read by this verification only (a
+/// per-call context on this thread, never the process's header).
+pub(crate) fn verify_block_whir_ranged(
+    proof: &BlockWhirProof,
+    elf_bytes: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    argue_checks: VerifierChecks,
+    header: &crate::closedr::RangeHeader,
+) -> Result<Result<(), BlockRefusal>, Error> {
+    crate::closedr::with_header(Some(header), || {
+        verify_block_whir_in(proof, elf_bytes, proof_options, format, argue_checks)
+    })
+}
+
+fn verify_block_whir_in(
     proof: &BlockWhirProof,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,

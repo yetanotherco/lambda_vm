@@ -643,17 +643,77 @@ fn closedr_small_lookup_moved() {
         "{verdict:?}"
     );
     // Range 1 alone refuses too.
-    closedr::set(Some(h1.clone()));
-    let one = block_whir::verify_block_whir_traced(
+    let one = block_whir::verify_block_whir_ranged(
         &pair.proofs[1],
         &run.elf,
         &run.opts,
         &run.format,
         stark::multilinear_table::batched::VerifierChecks::ALL,
+        h1,
     );
-    closedr::set(None);
     eprintln!("CLOSEDR lookup moved, range 1 alone: {one:?}");
     assert!(!matches!(one, Ok(Ok(()))));
+}
+
+/// ★ The header is each verification's own: two pairs with different
+/// headers (cuts at 96 and 128 cycles), a refused header set and a cross
+/// pairing verified at once on four threads, a process header set meanwhile
+/// (as a prover would) — every verdict is the one it gets alone; and an
+/// ordinary block verifies while that process header is set.
+#[test]
+fn closedr_small_concurrent_pairs() {
+    let _guard = lock();
+    let run = Run::asm("closedr_two_ranges");
+    let cut = run.middle_cut();
+    let (whole, ..) = run.prove_whole();
+    let a = run.prove_pair(cut);
+    let b = run.prove_pair(cut + run.max_rows.cpu);
+    assert_ne!(a.headers[1].entry, b.headers[1].entry, "different headers");
+    let (mut bad0, mut bad1) = (a.headers[0].clone(), a.headers[1].clone());
+    bad0.exit[register::PC_LO_INDEX] += 4;
+    bad1.entry[register::PC_LO_INDEX] += 4;
+    // A prover's process header, set while every verification runs.
+    closedr::set(Some(b.headers[1].clone()));
+    let rounds = 6;
+    let verdicts: Vec<bool> = std::thread::scope(|s| {
+        let jobs = [
+            s.spawn(|| {
+                (0..rounds).all(|_| run.verify_pair(&a, [&a.headers[0], &a.headers[1]]) == Ok(()))
+            }),
+            s.spawn(|| {
+                (0..rounds).all(|_| run.verify_pair(&b, [&b.headers[0], &b.headers[1]]) == Ok(()))
+            }),
+            s.spawn(|| {
+                (0..rounds).all(|_| {
+                    matches!(
+                        run.verify_pair(&a, [&bad0, &bad1]),
+                        Err(PairRefusal::Range(0, _))
+                    )
+                })
+            }),
+            s.spawn(|| {
+                (0..rounds).all(|_| run.verify_pair(&a, [&b.headers[0], &b.headers[1]]).is_err())
+            }),
+            s.spawn(|| {
+                (0..rounds).all(|_| {
+                    matches!(
+                        block_whir::verify_block_whir_traced(
+                            &whole,
+                            &run.elf,
+                            &run.opts,
+                            &run.format,
+                            stark::multilinear_table::batched::VerifierChecks::ALL,
+                        ),
+                        Ok(Ok(()))
+                    )
+                })
+            }),
+        ];
+        jobs.into_iter().map(|j| j.join().expect("no panic")).collect()
+    });
+    closedr::set(None);
+    eprintln!("CLOSEDR concurrent: a ok, b ok, a bad refused, a under b refused, whole ok: {verdicts:?}");
+    assert_eq!(verdicts, [true; 5]);
 }
 
 fn proof_bytes(proof: &BlockWhirProof) -> usize {
