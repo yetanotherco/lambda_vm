@@ -140,29 +140,60 @@ struct RemoteLeafEarly {
     artifacts: LeafArtifacts,
 }
 
+/// A leaf piece on the wire: each word's lanes with its trailing zero lanes
+/// dropped (`lens[i]` lanes kept for word `i`, a base word keeps one): the
+/// link from the worker is the pair's tail, and most words are base words.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct RemotePiece {
     index: u32,
-    words: Vec<[u64; 4]>,
+    lens: Vec<u8>,
+    lanes: Vec<u64>,
 }
 
 impl RemotePiece {
+    fn new(index: usize, words: &[LfmWord]) -> Self {
+        let mut lens = Vec::with_capacity(words.len());
+        let mut lanes = Vec::with_capacity(words.len() * 2);
+        for word in words {
+            let raw = word.map(|lane| lane.canonical());
+            let n = raw.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1);
+            lens.push(n as u8);
+            lanes.extend_from_slice(&raw[..n]);
+        }
+        Self {
+            index: index as u32,
+            lens,
+            lanes,
+        }
+    }
+
+    /// The words, refused unless every lane is canonical and the lanes are
+    /// exactly the lengths' sum.
     fn words(&self) -> Result<Vec<LfmWord>, String> {
-        self.words
-            .iter()
-            .map(|lanes| {
-                let word = lanes.map(crate::tables::types::FE::from);
-                if word
-                    .iter()
-                    .zip(lanes)
-                    .all(|(lane, &raw)| lane.canonical() == raw)
-                {
-                    Ok(word)
-                } else {
-                    Err("a leaf piece word is not canonical".to_string())
-                }
-            })
-            .collect()
+        let mut at = 0usize;
+        let mut words = Vec::with_capacity(self.lens.len());
+        for &n in &self.lens {
+            let n = usize::from(n);
+            if n > 4 || at + n > self.lanes.len() {
+                return Err("a leaf piece's lanes disagree with its lengths".into());
+            }
+            let mut raw = [0u64; 4];
+            raw[..n].copy_from_slice(&self.lanes[at..at + n]);
+            at += n;
+            let word = raw.map(crate::tables::types::FE::from);
+            if !word
+                .iter()
+                .zip(&raw)
+                .all(|(lane, &r)| lane.canonical() == r)
+            {
+                return Err("a leaf piece word is not canonical".into());
+            }
+            words.push(word);
+        }
+        if at != self.lanes.len() {
+            return Err("a leaf piece has lanes past its lengths".into());
+        }
+        Ok(words)
     }
 }
 
@@ -301,10 +332,7 @@ fn serve_job(
                         r.map(|_| ())
                     }
                     Out::Piece(index, words) => {
-                        let piece = RemotePiece {
-                            index: index as u32,
-                            words: words.iter().map(|w| w.map(|l| l.canonical())).collect(),
-                        };
+                        let piece = RemotePiece::new(index, &words);
                         pieces += 1;
                         conn.send_sized(deadline, attempt, Kind::LeafPiece, &piece)
                             .map(|n| piece_bytes += n as u64)
@@ -735,20 +763,36 @@ mod tests {
     }
 
     #[test]
-    fn closedr_pair_piece_refuses_a_non_canonical_lane() {
-        let ok = RemotePiece {
-            index: 1,
-            words: vec![[1, 2, 3, 4]],
-        };
-        assert_eq!(
-            ok.words().unwrap()[0][0],
-            crate::tables::types::FE::from(1u64)
-        );
+    fn closedr_pair_piece_round_trips_and_refuses_bad_lanes() {
+        use crate::tables::types::FE;
+        let words: Vec<LfmWord> = vec![
+            [FE::from(5u64), FE::zero(), FE::zero(), FE::zero()],
+            [
+                FE::from(1u64),
+                FE::from(2u64),
+                FE::from(3u64),
+                FE::from(4u64),
+            ],
+            [FE::zero(); 4],
+            [FE::from(9u64), FE::zero(), FE::from(7u64), FE::zero()],
+        ];
+        let piece = RemotePiece::new(3, &words);
+        assert_eq!(piece.lens, vec![1, 4, 0, 3]);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&piece).unwrap();
+        let back: RemotePiece = wire::decode(&bytes).unwrap();
+        assert_eq!(back.words().unwrap(), words);
         let modulus = 0xffff_ffff_0000_0001u64;
-        let bad = RemotePiece {
-            index: 1,
-            words: vec![[modulus + 1, 2, 3, 4]],
-        };
-        assert!(bad.words().is_err());
+        let mut bad = RemotePiece::new(3, &words);
+        bad.lanes[0] = modulus + 5;
+        assert!(bad.words().is_err(), "a non-canonical lane");
+        let mut short = RemotePiece::new(3, &words);
+        short.lanes.pop();
+        assert!(short.words().is_err(), "fewer lanes than the lengths");
+        let mut long = RemotePiece::new(3, &words);
+        long.lanes.push(1);
+        assert!(long.words().is_err(), "lanes past the lengths");
+        let mut wide = RemotePiece::new(3, &words);
+        wide.lens[0] = 5;
+        assert!(wide.words().is_err(), "a word of five lanes");
     }
 }
