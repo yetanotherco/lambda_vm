@@ -1198,7 +1198,26 @@ impl WhirBlockPlan {
     pub(crate) fn closed_range_program(
         &self,
         clock: Clock,
+        validate: bool,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
+        self.closed_range_program_checked(clock, LeafChecks::ALL, validate)
+    }
+
+    /// [`Self::closed_range_program`] under a test's weakened `checks`.
+    #[cfg(test)]
+    pub(crate) fn closed_range_program_with(
+        &self,
+        clock: Clock,
         checks: LeafChecks,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
+        self.closed_range_program_checked(clock, checks, false)
+    }
+
+    fn closed_range_program_checked(
+        &self,
+        clock: Clock,
+        checks: LeafChecks,
+        validate: bool,
     ) -> Result<(LfmProgram, Vec<u32>), String> {
         if self.partition.num_leaves() != 1 {
             return Err(format!(
@@ -1222,6 +1241,12 @@ impl WhirBlockPlan {
         )?;
         let config = &self.frame.config;
         let dw = self.digest_words();
+        // Test only: the EDGE word (by position) a weakened leaf lies on.
+        #[cfg(test)]
+        let lies = |at: usize| checks.edge_lie == Some(at);
+        #[cfg(not(test))]
+        let lies = |_: usize| false;
+        let mut at = 0usize;
         for g in self.edge_groups() {
             let layout = &self.frame.stack_layouts[g];
             let root_at = self.root_start(g);
@@ -1234,40 +1259,36 @@ impl WhirBlockPlan {
                 layout.n_stack(),
                 layout.n_stack() + config.log_blowup,
             );
-            #[cfg(test)]
-            let lie = checks.edge_lie.filter(|_| g == self.edge_groups().start);
-            #[cfg(not(test))]
-            let lie: Option<EdgeWord> = None;
             for (k, &cell) in roots.iter().enumerate() {
-                let cell = match lie {
-                    Some(EdgeWord::Root) if k == 0 => b.digest_const([FE::one(); 4]).as_cell(),
-                    _ => cell,
+                let cell = if lies(at + k) {
+                    b.digest_const([FE::one(); 4]).as_cell()
+                } else {
+                    cell
                 };
                 b.public(cell);
             }
-            let point = match lie {
-                Some(EdgeWord::Point) => {
-                    let one = b.ext_const(&FEE::one());
-                    b.eadd(point[0], one)
-                }
-                _ => point[0],
-            };
+            at += roots.len();
+            let mut point = point[0];
+            if lies(at) {
+                let one = b.ext_const(&FEE::one());
+                point = b.eadd(point, one);
+            }
             b.public(point.as_cell());
+            at += 1;
             let answer_at = self.answer_start(g);
             let answers = &front.front.answers[answer_at..answer_at + layout.num_polys()];
             for (k, &answer) in answers.iter().enumerate() {
-                let answer = match lie {
-                    Some(EdgeWord::Answer) if k == 0 => {
-                        let one = b.ext_const(&FEE::one());
-                        b.eadd(answer, one)
-                    }
-                    _ => answer,
-                };
+                let mut answer = answer;
+                if lies(at + k) {
+                    let one = b.ext_const(&FEE::one());
+                    answer = b.eadd(answer, one);
+                }
                 b.public(answer.as_cell());
             }
+            at += answers.len();
         }
         let program =
-            finish_leaf_program(b, clock, false)?.with_greedy_lean_tail(self.greedy_lean_tail);
+            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
         Ok((program, marks.arena_ends))
     }
 
@@ -3244,11 +3265,11 @@ pub struct LeafChecks {
     pub(crate) target: bool,
     #[cfg(test)]
     pub(crate) opening: bool,
-    /// Test only: a closed range's leaf publishes one EDGE word of this kind
-    /// other than the one it checked (the first EDGE group's first), so a
-    /// test shows the join's assert on that kind is the one refusing.
+    /// Test only: a closed range's leaf publishes its EDGE word at this
+    /// position (among its EDGE words) other than the one it checked, so a
+    /// test shows the join's assert on that word is the one refusing.
     #[cfg(test)]
-    pub(crate) edge_lie: Option<EdgeWord>,
+    pub(crate) edge_lie: Option<usize>,
 }
 
 impl LeafChecks {

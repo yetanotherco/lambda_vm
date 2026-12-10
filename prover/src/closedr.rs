@@ -582,6 +582,109 @@ pub fn verify_pair(
     Ok(())
 }
 
+/// ★ PoC piece 5 J4: the pair's two headers as a verifier builds them from
+/// the ELF, the two ranges' statements and the cut register file (range 0's
+/// exit, range 1's entry), and every check of [`verify_pair`] a statement
+/// allows: the output (range 0's then range 1's, split at range 0's length,
+/// equal to `expected_output`) and its cap; range 0's page list under the
+/// block's page caps, before anything is expanded; each range's frame under
+/// its header (register files, x254, HALT, page roles, CPU heights); the CPU
+/// rows over both; the EDGE groups (tables relative to the first EDGE table,
+/// in order) and their codes and layouts equal. What a header holds is the
+/// verifier's alone: range 0 = id 0, the ELF's entry file, commit 0, no HALT,
+/// exit = the cut; range 1 = id 1, entry = the cut, commit start = range 0's
+/// output length, HALT, exit = the halted file. Every derivation runs on this
+/// thread under its header ([`with_header`]).
+pub fn derive_pair_headers(
+    statements: [crate::block_whir::BlockStatement<'_>; 2],
+    cut: &[u32],
+    elf_bytes: &[u8],
+    expected_output: &[u8],
+    opts: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<[RangeHeader; 2], PairRefusal> {
+    let (out0, out1) = (statements[0].public_output, statements[1].public_output);
+    check_output_total(out0.len(), out1.len())?;
+    if out0.len() + out1.len() != expected_output.len()
+        || expected_output[..out0.len()] != out0[..]
+        || expected_output[out0.len()..] != out1[..]
+    {
+        return Err(PairRefusal::Header(
+            "the pair's output is not the expected block's",
+        ));
+    }
+    let program = executor::elf::Elf::load(elf_bytes)
+        .map_err(|_| PairRefusal::Header("the ELF does not load"))?;
+    let s0 = &statements[0];
+    crate::block_whir::check_runtime_pages(s0.runtime_page_ranges)
+        .map_err(|_| PairRefusal::Header("range 0's runtime pages pass the cap"))?;
+    if s0.num_private_input_pages > crate::tables::page::max_private_input_pages() {
+        return Err(PairRefusal::Header("range 0's private pages pass the cap"));
+    }
+    let room = crate::block_whir::max_block_pages(s0.table_num_vars.len(), format);
+    let edge_pages: Vec<u64> =
+        crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
+            &program,
+            s0.runtime_page_ranges,
+            s0.num_private_input_pages,
+            room,
+        )
+        .map_err(|_| PairRefusal::Header("range 0's page list"))?
+        .iter()
+        .map(|c| c.page_base)
+        .collect();
+    let commit_start = u32::try_from(out0.len())
+        .map_err(|_| PairRefusal::Header("range 0's output passes u32"))?;
+    let total = u32::try_from(out0.len() + out1.len())
+        .map_err(|_| PairRefusal::Header("the output passes u32"))?;
+    let headers = [
+        RangeHeader {
+            id: 0,
+            entry: register::register_init_from_entry_point(program.entry_point),
+            exit: cut.to_vec(),
+            halts: false,
+            commit_start: 0,
+            edge_pages: edge_pages.clone(),
+        },
+        RangeHeader {
+            id: 1,
+            entry: cut.to_vec(),
+            exit: register::halted_fini(total),
+            halts: true,
+            commit_start,
+            edge_pages,
+        },
+    ];
+    let mut structures = Vec::new();
+    let mut cpu_rows = Vec::new();
+    for (statement, header) in statements.iter().zip(&headers) {
+        let (frame, heights) = with_header(Some(header), || {
+            (
+                crate::block_whir::block_frame(*statement, elf_bytes, opts, format),
+                crate::block_whir::block_cpu_heights(
+                    statement.table_counts,
+                    statement.table_num_vars,
+                ),
+            )
+        });
+        let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
+        let heights = heights.map_err(|_| PairRefusal::Header("a range's CPU heights"))?;
+        cpu_rows.push(heights.iter().map(|&h| h as u64).sum::<u64>());
+        structures.push(edge_structure(
+            statement.groups,
+            &frame,
+            header.edge_pages.len(),
+        )?);
+    }
+    check_cpu_rows(cpu_rows[0], cpu_rows[1])?;
+    if structures[0] != structures[1] {
+        return Err(PairRefusal::Header(
+            "the two ranges' EDGE groups or codes differ",
+        ));
+    }
+    Ok(headers)
+}
+
 /// The executor's cap on the committed bytes holds for the whole run, not
 /// per range: a prefix that commits the cap and a suffix that commits one more
 /// byte each pass their own check, yet the run has no execution.
@@ -676,6 +779,17 @@ pub(crate) fn edge_from(
     if covered != edges {
         return Err("the EDGE groups do not hold every EDGE table");
     }
+    // In their order: EDGE table k (EDGE page k's) is the k-th table of the
+    // EDGE groups, so two ranges whose EDGE groups agree hold each page's
+    // table at the same place.
+    if !groups[first..]
+        .iter()
+        .flatten()
+        .map(|&i| u64::from(i))
+        .eq(first_table..end_table)
+    {
+        return Err("the EDGE tables are not in their pages' order");
+    }
     Ok(Some(first))
 }
 
@@ -696,6 +810,41 @@ struct EdgeClaim {
 }
 
 type E4 = math::field::element::FieldElement<E>;
+
+/// The EDGE groups' structure of a statement's `groups` under its `frame`
+/// (`edges` EDGE tables): per EDGE group its tables relative to the first
+/// EDGE table, and its code and layout (the commit-time prefix under the
+/// shared EDGE label, the stack layout).
+type EdgeStructure = (Vec<Vec<u32>>, Vec<(Vec<u8>, String)>);
+
+fn edge_structure(
+    groups: &[Vec<u32>],
+    frame: &crate::block_whir::BlockFrame,
+    edges: usize,
+) -> Result<EdgeStructure, PairRefusal> {
+    let tables = frame.shapes.len();
+    let locals = frame.airs.local_bytes.len();
+    let first = edge_from(groups, tables, edges, locals)
+        .map_err(PairRefusal::Header)?
+        .ok_or(PairRefusal::Header("no EDGE tables"))?;
+    let first_table = (tables - locals - edges) as u32;
+    let mut structure: EdgeStructure = (Vec::new(), Vec::new());
+    for (g, group) in groups.iter().enumerate().skip(first) {
+        let layout = frame
+            .stack_layouts
+            .get(g)
+            .ok_or(PairRefusal::Header("a group without a layout"))?;
+        let label = stark::multilinear_block::ood_label(g, Some(first));
+        structure
+            .0
+            .push(group.iter().map(|&i| i - first_table).collect());
+        structure.1.push((
+            stark::multilinear_block::commit_ood_prefix(label, layout, &frame.config),
+            format!("{layout:?}"),
+        ));
+    }
+    Ok(structure)
+}
 
 /// [`EdgeClaim`] of `proof` under its `frame` (`edges` EDGE tables).
 fn edge_claim(

@@ -118,13 +118,14 @@ impl EdgeChecks {
     }
 }
 
-/// Range `r`'s leaf program (the join's child) and its arena marks.
+/// Range `r`'s leaf program (the join's child) and its arena marks: every
+/// check ([`LeafChecks::ALL`], fixed), compiled for the prover (the
+/// verifier's is admitted, [`verify_pair_file`]).
 pub(crate) fn range_leaf_program(
     plan: &WhirBlockPlan,
     clock: Clock,
-    checks: LeafChecks,
 ) -> Result<(LfmProgram, Vec<u32>), String> {
-    plan.closed_range_program(clock, checks)
+    plan.closed_range_program(clock, false)
 }
 
 /// The join's child for a range leaf built as `build`.
@@ -243,7 +244,8 @@ pub(crate) fn join_block_words(layouts: &[RangeLayout; 2]) -> usize {
 
 /// A range's leaf built and proved over its base proof, bound by evaluation
 /// to [`leaf_bound`]: its child, its proof and its layout. `on_host`: the
-/// host's build (a test without a card).
+/// host's build (a test without a card). Test only: `checks` may weaken it.
+#[cfg(test)]
 pub(crate) fn prove_range_leaf(
     plan: &WhirBlockPlan,
     r: u8,
@@ -253,7 +255,7 @@ pub(crate) fn prove_range_leaf(
     clock: Clock,
 ) -> Result<(WlfmChild, WlfmProof, RangeLayout), String> {
     let layout = RangeLayout::of(plan);
-    let (program, _) = range_leaf_program(plan, clock, checks)?;
+    let (program, _) = plan.closed_range_program_with(clock, checks)?;
     let level = levels::build_level_bound(
         program,
         level_rounds(plan),
@@ -436,7 +438,7 @@ pub(crate) fn prove_range_leaf_in_pieces(
     sink: LeafSink<'_>,
 ) -> Result<(WlfmChild, WlfmProof, RangeLayout), String> {
     let layout = RangeLayout::of(plan);
-    let (program, _) = range_leaf_program(plan, clock, LeafChecks::ALL)?;
+    let (program, _) = range_leaf_program(plan, clock)?;
     let pre = LeafPrebuild::new(
         program,
         level_rounds(plan),
@@ -495,4 +497,171 @@ pub(crate) fn take_retained(
         .take()
         .ok_or("missing range join artifacts")?;
     Ok((*level, retained.streamed_wrap.take().map(|next| *next)))
+}
+
+// ---------------------------- J4: the file verifier ----------------------------
+
+/// What a pair file carries: both ranges' statements, the cut register file,
+/// the point sets and the wrap's tight proof.
+pub(crate) struct PairFile<'a> {
+    pub(crate) statements: [crate::block_whir::OwnedBlockStatement; 2],
+    pub(crate) cut: Vec<u32>,
+    points: crate::lfm::last_level::GroupPointSets,
+    wire: &'a [u8],
+}
+
+/// The register words a cut file holds at most (the block's register file).
+const MAX_CUT_WORDS: usize = crate::tables::register::NUM_REGISTER_ADDRESSES;
+
+/// Reads a pair file under `compression` ([`pair_file_head`]'s layout).
+pub(crate) fn read_pair_file(
+    file: &[u8],
+    compression: ProofCompression,
+) -> Result<PairFile<'_>, String> {
+    use crate::lfm::wire::Wire;
+    let body = compression_file_parts(file, compression, CLOSEDR_PAIR_FILE_VERSION)?;
+    let mut r = Reader::new(body);
+    let s0 = crate::lfm::levels_file::take_statement(&mut r)?;
+    let s1 = crate::lfm::levels_file::take_statement(&mut r)?;
+    let n = r.length(MAX_CUT_WORDS)?;
+    let cut = (0..n)
+        .map(|_| {
+            let w = u64::get(&mut r)?;
+            u32::try_from(w).map_err(|_| "a cut register word past u32".to_string())
+        })
+        .collect::<Result<Vec<u32>, String>>()?;
+    let (points, wire) = take_group_point_sets(r.rest(), 2, 2 + levels::MAX_LEVELS - 2)?;
+    Ok(PairFile {
+        statements: [s0, s1],
+        cut,
+        points,
+        wire,
+    })
+}
+
+/// ★ PoC J4: a pair file verified for `elf_bytes` and `expected_output`
+/// (D-CLOSEDR-JOIN-fable §4; the reviews' J4 checklists). Only the two
+/// statements, the cut register file, the points and the wrap's proof come
+/// from the file. The verifier builds both headers itself and runs every
+/// statement check of `verify_pair` ([`crate::closedr::derive_pair_headers`]:
+/// output split and caps, page caps before expansion, register files, CPU rows
+/// over both, the EDGE groups' tables in order with their codes and layouts);
+/// derives each range's plan and its full-check leaf under its own header on
+/// this thread (the leaf admitted by the validator, EDGE tail included), each
+/// leaf's columns digest at the file's points, the join over both leaves
+/// (every EDGE assert), each level above it, and verifies the wrap against
+/// words that are all its own: both ids, both outputs, every digest in its
+/// slot (the two transcript states from the wire, compared with nothing).
+pub(crate) fn verify_pair_file(
+    elf_bytes: &[u8],
+    expected_output: &[u8],
+    file: &[u8],
+    compression: ProofCompression,
+) -> Result<(), String> {
+    let mut lap = crate::lfm::verify_stamps::Lap::start();
+    let pair = read_pair_file(file, compression)?;
+    lap.stamp("pair decode");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let options = crate::lfm::proof::block_base_options_under(&format.zf);
+    let statements = [pair.statements[0].view(), pair.statements[1].view()];
+    let headers = crate::closedr::derive_pair_headers(
+        statements,
+        &pair.cut,
+        elf_bytes,
+        expected_output,
+        &options,
+        &format,
+    )
+    .map_err(|e| format!("pair headers: {e:?}"))?;
+    lap.stamp("pair headers");
+    levels::refuse_a_panic(|| {
+        let on_host = true;
+        let mut plans = Vec::with_capacity(2);
+        let mut children = Vec::with_capacity(2);
+        let mut layouts = Vec::with_capacity(2);
+        let mut digests = Vec::new();
+        for (r, (statement, header)) in statements.iter().zip(&headers).enumerate() {
+            let points = &pair.points[r];
+            let (plan, build) = crate::closedr::with_header(Some(header), || {
+                let plan = levels::level_plan_measured(
+                    elf_bytes, &options, &format, *statement, None, false,
+                )?;
+                let (program, _) = plan.closed_range_program(Clock::default(), true)?;
+                let level = levels::build_level_bound(
+                    program,
+                    level_rounds(&plan),
+                    on_host,
+                    (LevelStop::DEFAULT, 1),
+                    LastLevel::pinned(),
+                    Some(leaf_bound(&plan, r as u8)),
+                )?;
+                Ok::<_, String>((plan, level.build))
+            })
+            .map_err(|e| format!("range {r}'s leaf: {e}"))?;
+            let expanded = expand_group_points(&build.artifacts, points)?;
+            digests.extend(derive_digest_words(&build.artifacts, &expanded)?);
+            let layout = RangeLayout::of(&plan);
+            children.push(range_child(&layout, &build));
+            layouts.push(layout);
+            plans.push(plan);
+            lap.stamp(&format!("pair leaf {r} digest"));
+        }
+        let children: [WlfmChild; 2] = children.try_into().map_err(|_| "two leaves")?;
+        let layouts: [RangeLayout; 2] = layouts.try_into().map_err(|_| "two layouts")?;
+        let plans = [&plans[0], &plans[1]];
+        let format = JoinFormat::compression(compression);
+        check_leaf_stop(
+            format.stop,
+            children.iter().map(|c| c.artifacts.sizes.len()).sum(),
+        )?;
+        let mut artifacts = levels::build_level_bound(
+            join_program(&children, &layouts, EdgeChecks::ALL)?,
+            level_rounds(plans[0]),
+            on_host,
+            (format.stop, 2),
+            format.last,
+            Some(join_bound(plans)),
+        )?
+        .build
+        .artifacts;
+        lap.stamp("pair derive join");
+        let top = WrapTop {
+            words: join_block_words(&layouts),
+            cap_mux: Some(CapMux::Packed),
+        };
+        let mut remaining = pair.points[2..].iter();
+        for index in 2..=levels::MAX_LEVELS {
+            if artifacts.prep != WlfmPrep::Digested {
+                if remaining.next().is_some() {
+                    return Err("the pair file has extra level points".into());
+                }
+                let (words, state) = pair_tight_words(plans, &digests);
+                let proof = decode_tight(pair.wire, &TightShape::of(&artifacts)?, words, state)?;
+                lap.stamp("pair decode final proof");
+                verify_wlfm(&artifacts, &proof, &proof.public_words)
+                    .map_err(|error| format!("the pair's wrap does not verify: {error}"))?;
+                lap.stamp("pair check final proof");
+                return Ok(());
+            }
+            let points = remaining
+                .next()
+                .ok_or_else(|| format!("the pair file has no points for level {index}"))?;
+            let child = wrap_child(top, &artifacts, digests.len() / DIGEST_PUBLIC_WORDS);
+            let expanded = expand_group_points(&artifacts, points)?;
+            digests.extend(derive_digest_words(&artifacts, &expanded)?);
+            drop(artifacts);
+            artifacts = levels::build_level_bound(
+                levels_leg_program(&child)?,
+                child.artifacts.rounds,
+                on_host,
+                (format.stop, index + 1),
+                format.last,
+                child.artifacts.bound,
+            )?
+            .build
+            .artifacts;
+            lap.stamp(&format!("pair derive level {}", index + 1));
+        }
+        Err("the pair's chain did not reach a wrap".into())
+    })
 }

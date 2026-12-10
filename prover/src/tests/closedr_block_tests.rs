@@ -1563,29 +1563,55 @@ fn closedr_small_join() {
     let words = join(&l0, &l1, EdgeChecks::ALL).expect("the honest join executes");
     eprintln!("CLOSEDR JOIN small honest: the join publishes {words} words");
 
-    // Each kind of EDGE word: a leaf that publishes another one than it
-    // checked is refused by the join, and accepted without that assert.
-    for kind in [EdgeWord::Root, EdgeWord::Point, EdgeWord::Answer] {
+    // Every EDGE word, by position: a leaf that publishes another one than
+    // it checked is refused by the join, and accepted without the assert on
+    // that word's kind.
+    for (at, &kind) in plan1.edge_words().iter().enumerate() {
         let lying = range_leaf(
             &plan1,
             &p1,
             &h1,
             LeafChecks {
-                edge_lie: Some(kind),
+                edge_lie: Some(at),
                 ..LeafChecks::ALL
             },
         );
-        assert_ne!(edge_words(&l0), edge_words(&lying), "{kind:?} lies");
+        let (honest, lie) = (edge_words(&l0), edge_words(&lying));
+        assert!(
+            (0..honest.len()).all(|i| (honest[i] == lie[i]) == (i != at)),
+            "word {at} ({kind:?}) alone lies"
+        );
         let refused = join(&l0, &lying, EdgeChecks::ALL);
         let weakened = join(&l0, &lying, EdgeChecks::without(kind));
         eprintln!(
-            "CLOSEDR JOIN small {kind:?} lie: join {:?}, without the {kind:?} assert {:?}",
+            "CLOSEDR JOIN small word {at} ({kind:?}) lie: join {:?}, without the {kind:?} assert {:?}",
             refused.as_ref().map(|_| ()),
             weakened.as_ref().map(|_| ())
         );
         assert!(refused.is_err(), "the join refuses a {kind:?} lie");
         assert!(weakened.is_ok(), "the {kind:?} assert is the one refusing");
     }
+
+    // Published = opened: range 1's last EDGE answer changed in its base
+    // proof; its leaf (every check) cannot execute.
+    let mut tampered = p1.clone();
+    let last = tampered.commit_ood.len() - 1;
+    tampered.commit_ood[last] += crate::tables::types::FEE::one();
+    let refused = closedr::with_header(Some(&h1), || {
+        cj::prove_range_leaf(
+            &plan1,
+            1,
+            &tampered,
+            LeafChecks::ALL,
+            false,
+            Default::default(),
+        )
+    });
+    eprintln!(
+        "CLOSEDR JOIN small EDGE answer tampered in the base proof: leaf {:?}",
+        refused.as_ref().map(|_| ())
+    );
+    assert!(refused.is_err(), "a leaf opens the answers it publishes");
 
     // Range 1 from a later cut against range 0: other EDGE words.
     let (q1, g1) = prove(1, 128);
@@ -1599,27 +1625,25 @@ fn closedr_small_join() {
             false,
         )
     });
-    match later {
-        Err(e) => eprintln!("CLOSEDR JOIN small later cut: plan refused ({e})"),
-        Ok(plan) if plan.edge_words() != plan0.edge_words() => {
-            eprintln!(
-                "CLOSEDR JOIN small later cut: EDGE layout differs, the join refuses to build"
-            )
-        }
-        Ok(plan) => {
-            let m1 = range_leaf(&plan, &q1, &g1, LeafChecks::ALL);
-            let refused = join(&l0, &m1, EdgeChecks::ALL);
-            let none = join(&l0, &m1, EdgeChecks::NONE);
-            eprintln!(
-                "CLOSEDR JOIN small later cut: EDGE words equal {}, join {:?}, without EDGE asserts {:?}",
-                edge_words(&l0) == edge_words(&m1),
-                refused.as_ref().map(|_| ()),
-                none.as_ref().map(|_| ())
-            );
-            assert!(refused.is_err());
-            assert!(none.is_ok(), "the EDGE asserts are what refuse it");
-        }
-    }
+    // The cut at 128 gives range 1 the same EDGE word layout (one EDGE group)
+    // over other EDGE contents: the EDGE asserts alone refuse it.
+    let plan = later.expect("the later range's plan");
+    assert_eq!(
+        plan.edge_words(),
+        plan0.edge_words(),
+        "the same EDGE layout"
+    );
+    let m1 = range_leaf(&plan, &q1, &g1, LeafChecks::ALL);
+    assert_ne!(edge_words(&l0), edge_words(&m1));
+    let refused = join(&l0, &m1, EdgeChecks::ALL);
+    let none = join(&l0, &m1, EdgeChecks::NONE);
+    eprintln!(
+        "CLOSEDR JOIN small later cut: join {:?}, without EDGE asserts {:?}",
+        refused.as_ref().map(|_| ()),
+        none.as_ref().map(|_| ())
+    );
+    assert!(refused.is_err());
+    assert!(none.is_ok(), "the EDGE asserts are what refuse it");
 }
 
 /// ★ Piece 5 C2, J3a: a real block's two ranges proved one after the other
@@ -1715,6 +1739,10 @@ fn closedr_real_join() {
                 joined + wrapped,
                 file.len()
             );
+            if let Some(out) = std::env::var_os("CLOSEDR_OUT") {
+                std::fs::create_dir_all(&out).unwrap();
+                std::fs::write(std::path::Path::new(&out).join("pair.file"), &file).unwrap();
+            }
         }
         return;
     }
@@ -1862,4 +1890,267 @@ fn streamed_pair_run(
             done.duration_since(joined_at).as_secs_f64(),
         ],
     )
+}
+
+/// The pair file of two proved ranges: leaves, join and wrap at compression
+/// 4 (the join not streamed).
+fn small_pair_file(
+    plans: [&WhirBlockPlan; 2],
+    leaves: [&Leaf; 2],
+    statements: [&crate::block_whir::OwnedBlockStatement; 2],
+    cut: &[u32],
+) -> Vec<u8> {
+    use crate::lfm::last_level::ProofCompression;
+    let format = crate::lfm::cluster_levels::JoinFormat::compression(ProofCompression::Four);
+    let clock = crate::block_whir::cluster::stages::Clock::default();
+    let children = [leaves[0].0.clone(), leaves[1].0.clone()];
+    let layouts = [leaves[0].2.clone(), leaves[1].2.clone()];
+    let level = cj::build_range_join(plans, &children, &layouts, format, clock).expect("the join");
+    let (proof, points, streamed) = cj::prove_range_join(
+        &level,
+        &children,
+        [leaves[0].1.clone(), leaves[1].1.clone()],
+        format,
+        clock,
+    )
+    .expect("the join proves");
+    cj::prove_pair_wrap(
+        plans,
+        &layouts,
+        statements,
+        cut,
+        ProofCompression::Four,
+        (
+            level,
+            proof,
+            crate::lfm::cluster_levels::JoinPoints::ready(points),
+            streamed,
+        ),
+        clock,
+    )
+    .expect("the wrap proves")
+}
+
+/// ★ Piece 5 C2, J4 on the small program: the pair file verifies for the
+/// ELF and the run's output; each probe of D-CLOSEDR-JOIN-fable §4.2 a file
+/// can carry is refused: the output (a changed byte, the split moved by one),
+/// the ELF (truncated), the leaves swapped, the cut register file changed (a
+/// leaf proved under one header refused under another: J0 at the file), range
+/// 1's EDGE tables out of order (review F1), range 0's page counts past the
+/// cap, the wrong compression, a changed proof byte.
+#[test]
+fn closedr_small_file() {
+    use crate::lfm::last_level::ProofCompression;
+    let _guard = lock();
+    let mut run = Run::asm("closedr_two_ranges");
+    let (format, opts, _) = crate::lfm::levels::default_block_base().expect("the default base");
+    run.format = format;
+    run.opts = opts;
+    run.options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 3);
+    run.options.layout_workers = 2;
+    let prove = |id: u8| {
+        prove_range_streamed(
+            &run.elf,
+            &run.private,
+            &run.opts,
+            &run.format,
+            &run.options,
+            id,
+            96,
+        )
+    };
+    let (p0, h0) = prove(0);
+    let (p1, h1) = prove(1);
+    let plan0 = range_plan(&run.elf, &run.opts, &run.format, &p0, &h0);
+    let plan1 = range_plan(&run.elf, &run.opts, &run.format, &p1, &h1);
+    let l0 = range_leaf(&plan0, &p0, &h0, LeafChecks::ALL);
+    let l1 = range_leaf(&plan1, &p1, &h1, LeafChecks::ALL);
+    let statements = [p0.statement().to_owned(), p1.statement().to_owned()];
+    let cut = h0.exit.clone();
+    let file = small_pair_file(
+        [&plan0, &plan1],
+        [&l0, &l1],
+        [&statements[0], &statements[1]],
+        &cut,
+    );
+    let verify = |elf: &[u8], expected: &[u8], file: &[u8], c: ProofCompression| {
+        cj::verify_pair_file(elf, expected, file, c)
+    };
+    let t = std::time::Instant::now();
+    let honest = verify(&run.elf, &run.output, &file, ProofCompression::Four);
+    eprintln!(
+        "CLOSEDR FILE small: {} bytes, verify {:?} in {:.2}s",
+        file.len(),
+        honest,
+        t.elapsed().as_secs_f64()
+    );
+    assert_eq!(honest, Ok(()));
+
+    // The file's head re-written with other statements or another cut.
+    let head_len = cj::pair_file_head(
+        ProofCompression::Four,
+        [&statements[0], &statements[1]],
+        &cut,
+    )
+    .unwrap()
+    .len();
+    let rehead = |s: [&crate::block_whir::OwnedBlockStatement; 2], cut: &[u32]| {
+        let mut out = cj::pair_file_head(ProofCompression::Four, s, cut).unwrap();
+        out.extend_from_slice(&file[head_len..]);
+        out
+    };
+    let mut probes: Vec<(&str, Result<(), String>)> = Vec::new();
+    let mut flipped = run.output.clone();
+    flipped[0] ^= 1;
+    probes.push((
+        "an output byte",
+        verify(&run.elf, &flipped, &file, ProofCompression::Four),
+    ));
+    let (mut a, mut b) = (statements[0].clone(), statements[1].clone());
+    let byte = a.public_output.pop().expect("range 0 commits");
+    b.public_output.insert(0, byte);
+    probes.push((
+        "the output split moved by one",
+        verify(
+            &run.elf,
+            &run.output,
+            &rehead([&a, &b], &cut),
+            ProofCompression::Four,
+        ),
+    ));
+    probes.push((
+        "a truncated ELF",
+        verify(
+            &run.elf[..run.elf.len() / 2],
+            &run.output,
+            &file,
+            ProofCompression::Four,
+        ),
+    ));
+    probes.push((
+        "the leaves swapped",
+        verify(
+            &run.elf,
+            &run.output,
+            &rehead([&statements[1], &statements[0]], &cut),
+            ProofCompression::Four,
+        ),
+    ));
+    let mut other = cut.clone();
+    other[5] ^= 1;
+    probes.push((
+        "a cut register changed (headers other than the leaves')",
+        verify(
+            &run.elf,
+            &run.output,
+            &rehead([&statements[0], &statements[1]], &other),
+            ProofCompression::Four,
+        ),
+    ));
+    let mut swapped = statements[1].clone();
+    let last = swapped.groups.len() - 1;
+    assert!(
+        swapped.groups[last].len() >= 2,
+        "two EDGE tables in one group"
+    );
+    swapped.groups[last].swap(0, 1);
+    probes.push((
+        "range 1's EDGE tables out of order",
+        verify(
+            &run.elf,
+            &run.output,
+            &rehead([&statements[0], &swapped], &cut),
+            ProofCompression::Four,
+        ),
+    ));
+    let mut pages = statements[0].clone();
+    pages.runtime_page_ranges = vec![crate::RuntimePageRange {
+        base: 0x1000_0000,
+        count: 1 << 40,
+    }];
+    let t = std::time::Instant::now();
+    probes.push((
+        "range 0's runtime pages past the cap",
+        verify(
+            &run.elf,
+            &run.output,
+            &rehead([&pages, &statements[1]], &cut),
+            ProofCompression::Four,
+        ),
+    ));
+    let caps = t.elapsed().as_secs_f64();
+    probes.push((
+        "another compression",
+        verify(&run.elf, &run.output, &file, ProofCompression::Three),
+    ));
+    let mut bad = file.clone();
+    let at = bad.len() - 100;
+    bad[at] ^= 1;
+    probes.push((
+        "a proof byte",
+        verify(&run.elf, &run.output, &bad, ProofCompression::Four),
+    ));
+    for (what, verdict) in &probes {
+        eprintln!("CLOSEDR FILE small probe {what}: {verdict:?}");
+    }
+    eprintln!("CLOSEDR FILE small: the page-cap probe refused in {caps:.3}s");
+    for (what, verdict) in probes {
+        assert!(verdict.is_err(), "{what} must be refused");
+    }
+}
+
+/// ★ Piece 5 C2, J4 on a real block: the pair file at `CLOSEDR_PAIR_FILE`
+/// verified for `CLOSEDR_ELF` and the output of its run on `CLOSEDR_INPUT`
+/// (executed here), twice; then as another output (a changed byte) refused.
+/// Prints the verify seconds and the process's peak RSS.
+#[test]
+fn closedr_real_file_verify() {
+    use crate::lfm::last_level::ProofCompression;
+    let (Some(file), Some(elf), Some(input)) = (
+        std::env::var_os("CLOSEDR_PAIR_FILE"),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!(
+            "CLOSEDR FILE real: CLOSEDR_PAIR_FILE / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped"
+        );
+        return;
+    };
+    let file = std::fs::read(file).expect("the file");
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let output = executor::vm::execution::Executor::new(&program, input)
+        .expect("the executor")
+        .run()
+        .expect("the run")
+        .return_values
+        .memory_values;
+    let peak = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM"))
+                    .map(str::to_string)
+            })
+            .unwrap_or_default()
+    };
+    for k in 0..2 {
+        let t = std::time::Instant::now();
+        let verdict = cj::verify_pair_file(&elf, &output, &file, ProofCompression::Four);
+        eprintln!(
+            "CLOSEDR FILE real verify run {k}: {verdict:?} in {:.2}s, {} bytes, {}",
+            t.elapsed().as_secs_f64(),
+            file.len(),
+            peak()
+        );
+        assert_eq!(verdict, Ok(()));
+    }
+    let mut other = output.clone();
+    let last = other.len() - 1;
+    other[last] ^= 1;
+    let verdict = cj::verify_pair_file(&elf, &other, &file, ProofCompression::Four);
+    eprintln!("CLOSEDR FILE real as another output: {verdict:?}");
+    assert!(verdict.is_err());
 }
