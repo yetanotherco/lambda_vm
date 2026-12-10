@@ -11,6 +11,10 @@
 //!   cell equal to the derived value, so a program stating `m − 1` has no execution;
 //! - public vector ([`check_counts`]): the program publishes its counts and the verifier compares
 //!   them, position by position, against the derivation ([`ladder_counts`], [`counted_bins`]).
+//!
+//! Prototype: outside the tests only the bounded ladder's helpers have a caller yet; the
+//! derivation and the comparisons are wired into a verifier entry with the class selection.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use multilinear::gkr_lockstep::{LadderStep, ladder_steps};
 use multilinear::whir_chain::GkrLadder;
@@ -301,6 +305,15 @@ mod tests {
                 .copied()
                 .unwrap_or("?");
             let f = count_vector(&bins, "F");
+            let first = bins.iter().find(|b| b.class == 'F').expect("an F bin");
+            println!(
+                "R2 COUNTS {block}: first F bin: group {} bin {} local {} trees {:?} steps {}",
+                first.group,
+                first.bin,
+                first.local,
+                first.input_vars,
+                first.steps.len()
+            );
             let f_bins = bins.iter().filter(|b| b.class == 'F').count();
             let f_steps: usize = bins
                 .iter()
