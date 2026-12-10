@@ -428,13 +428,24 @@ pub(crate) fn pack_rest(
     cap: usize,
     maxp: usize,
 ) -> Result<(Vec<Vec<Tab>>, Vec<Vec<Tab>>), String> {
-    let mut page: Vec<Tab> = rest.iter().filter(|t| is_page_or_fixed(&t.kind)).cloned().collect();
+    let mut page: Vec<Tab> = rest
+        .iter()
+        .filter(|t| is_page_or_fixed(&t.kind))
+        .cloned()
+        .collect();
     page.sort_by_key(|t| std::cmp::Reverse(t.vars));
-    let free: Vec<Tab> = rest.iter().filter(|t| !is_page_or_fixed(&t.kind)).cloned().collect();
+    let free: Vec<Tab> = rest
+        .iter()
+        .filter(|t| !is_page_or_fixed(&t.kind))
+        .cloned()
+        .collect();
     let mut slots: BTreeMap<&str, usize> = TAIL_SLOTS.iter().map(|s| (s.0, s.1)).collect();
     for t in &free {
         if !slots.contains_key(t.kind.as_str()) {
-            eprintln!("ROUTE2 SLOT PACKER: kind {} has no slot; one slot a tail group", t.kind);
+            eprintln!(
+                "ROUTE2 SLOT PACKER: kind {} has no slot; one slot a tail group",
+                t.kind
+            );
             slots.insert(t.kind.as_str(), 1);
         }
     }

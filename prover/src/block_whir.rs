@@ -6258,8 +6258,8 @@ impl<'a> Packer<'a, '_> {
                 place,
                 bytes,
             };
-            let full_cpu = matches!(key, Key::Streamed(StreamTable::Cpu, _))
-                && shape.1 == SLOT_CPU_VARS;
+            let full_cpu =
+                matches!(key, Key::Streamed(StreamTable::Cpu, _)) && shape.1 == SLOT_CPU_VARS;
             let slot = self.slot.as_mut().expect("slot packing");
             if full_cpu {
                 slot.cpu.push(item);
@@ -11619,6 +11619,19 @@ fn prove_streamed_on_host<'a>(
                     .count(),
             ));
             let spans: Vec<(f64, f64)> = groups.iter().map(|g| (g.start_b, g.end_b)).collect();
+            // Measurement (route-2 gate A): each group's phase-B turn and its argue/encode/open seconds.
+            lines.push(format!(
+                "BLOCK PHASE-B GROUPS (g:start-end:argue/encode/open): {}",
+                groups
+                    .iter()
+                    .enumerate()
+                    .map(|(g, s)| format!(
+                        "{g}:{:.3}-{:.3}:{:.3}/{:.3}/{:.3}",
+                        s.start_b, s.end_b, s.argue, s.encode, s.open
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
             lines.push(regen::order_taken_line(
                 &order,
                 &classes,
