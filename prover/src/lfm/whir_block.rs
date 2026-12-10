@@ -662,6 +662,7 @@ impl WhirBlockPlan {
         // kept ([`KeptRoots`]).
         let mut kept = 0usize;
         let mut from_key = 0usize;
+        let mut by_inputs = 0usize;
         let decode_num_vars = frame.decoded.num_vars();
         for (index, stack) in stacks.into_iter().enumerate() {
             let group = stack.group;
@@ -702,6 +703,10 @@ impl WhirBlockPlan {
                             pending_roots.insert(&entry, KEPT_BYTES);
                         }
                         Some(PendingRoot::Key) => from_key += 1,
+                        Some(PendingRoot::KeyInputs) => {
+                            from_key += 1;
+                            by_inputs += 1;
+                        }
                         None => {}
                     }
                     roots
@@ -729,6 +734,9 @@ impl WhirBlockPlan {
                 "plan prepared stacks: {} ({kept} kept by the process, {from_key} from the verifier key)",
                 prepared.len()
             )
+        });
+        super::verify_stamps::census(|| {
+            format!("plan prepared stacks found by their inputs: {by_inputs}")
         });
         lap(2);
 
@@ -4065,6 +4073,8 @@ enum PendingRoot {
     Hit(Weak<KeptRoots>),
     Fresh(Arc<KeptRoots>),
     Key,
+    /// A key's entry found by the stack's inputs, no column built.
+    KeyInputs,
 }
 
 /// Use a trusted key entry, reuse a fully matching cache entry, or commit
@@ -4101,6 +4111,27 @@ fn commit_prepared(
         && let Some(hit) = resident()
     {
         return Ok(hit);
+    }
+    // A trusted key's entry found by the stack's inputs: its columns are
+    // never built ([`stack_inputs_digest`]). A miss takes the column digest.
+    // A key with no index (version 1, or a capture) skips the hash.
+    if let KeyMode::Read(key) = &*key
+        && key.has_inputs()
+    {
+        let pages = inputs.tables.iter().map(|table| match table {
+            TableInput::Decode { .. } => None,
+            TableInput::Page { config, .. } => Some(config.as_ref()),
+        });
+        let digest = stack_inputs_digest(
+            frame.decoded.elf_digest(),
+            &inputs.tag,
+            &inputs.config,
+            shapes,
+            pages,
+        );
+        if let Some(roots) = key.roots_by_inputs(&digest) {
+            return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
+        }
     }
 
     let airs = frame.airs.air_refs();
@@ -4147,18 +4178,6 @@ pub(super) fn stack_digest(
     shapes: &[(usize, usize)],
     columns: &[Mle<GoldilocksField>],
 ) -> blake3::Hash {
-    struct Blake3Hasher(blake3::Hasher);
-
-    impl Hasher for Blake3Hasher {
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.update(bytes);
-        }
-
-        fn finish(&self) -> u64 {
-            u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
-        }
-    }
-
     let mut hash = Blake3Hasher(blake3::Hasher::new());
     hash.write(&[size_of::<usize>() as u8]);
     hash.write(&1u16.to_ne_bytes());
@@ -4178,6 +4197,98 @@ pub(super) fn stack_digest(
         }
     }
     hash.0.finalize()
+}
+
+struct Blake3Hasher(blake3::Hasher);
+
+impl Hasher for Blake3Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        u64::from_le_bytes(*self.0.finalize().as_bytes().first_chunk::<8>().unwrap())
+    }
+}
+
+/// The digest of what a prepared stack's columns are a function of: the
+/// ELF (its transcript digest), the format tag, the commitment config, the
+/// stack's shapes and, table by table in stack order, DECODE (its columns
+/// read the ELF alone) or a page's whole config. A trusted key maps it to the
+/// stack's column digest ([`stack_digest`]), so a verifier finds its roots
+/// without building the columns. Two stacks with one inputs digest have the
+/// same columns *under the column builders that wrote the key*; a stack
+/// whose inputs differ in any byte only misses.
+///
+/// Every value is encoded as explicit little-endian bytes, never through
+/// `std::hash::Hash` (whose stream is not stable across toolchains); the
+/// config goes in by its derived `Debug` text, which names every field, as
+/// [`super::verifier_key`]'s format digest already does for the block format.
+pub(super) fn stack_inputs_digest<'p>(
+    elf_digest: &[u8; 32],
+    tag: &[u8],
+    config: &ChainConfig,
+    shapes: &[(usize, usize)],
+    pages: impl IntoIterator<Item = Option<&'p crate::tables::page::PageConfig>>,
+) -> blake3::Hash {
+    // ★ BUMP RULE. A key hit skips building the columns, so a key written by
+    // an older build keeps returning that build's roots. Bump this word
+    // whenever the prepared columns computed from given inputs change: the
+    // DECODE builder (`Elf::load`'s executable segments,
+    // `decode::instructions_from_elf`, `decode::preprocessed_columns`), the
+    // page builder (`page_w::preprocessed_columns`) or the stack layout
+    // (`group_stacks`). Old index entries then miss and the verifier falls
+    // back to the column digest. `the_prepared_columns_of_a_fixture_elf_are_pinned`
+    // (verifier_key.rs) reds on any such change.
+    const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v1\0";
+    let mut hash = blake3::Hasher::new();
+    let len = |hash: &mut blake3::Hasher, n: usize| {
+        hash.update(&(n as u64).to_le_bytes());
+    };
+    hash.update(DOMAIN);
+    hash.update(elf_digest);
+    len(&mut hash, tag.len());
+    hash.update(tag);
+    let config = format!("{config:?}");
+    len(&mut hash, config.len());
+    hash.update(config.as_bytes());
+    len(&mut hash, shapes.len());
+    for &(vars, width) in shapes {
+        len(&mut hash, vars);
+        len(&mut hash, width);
+    }
+    let mut tables = 0usize;
+    for page in pages {
+        tables += 1;
+        match page {
+            None => {
+                hash.update(&[0]);
+            }
+            Some(page) => {
+                // Exhaustive: a field added to the config must be encoded here.
+                let crate::tables::page::PageConfig {
+                    page_base,
+                    init_values,
+                    is_private_input,
+                } = page;
+                hash.update(&[1]);
+                hash.update(&page_base.to_le_bytes());
+                hash.update(&[u8::from(*is_private_input)]);
+                match init_values {
+                    None => {
+                        hash.update(&[0]);
+                    }
+                    Some(bytes) => {
+                        hash.update(&[1]);
+                        len(&mut hash, bytes.len());
+                        hash.update(bytes);
+                    }
+                }
+            }
+        }
+    }
+    len(&mut hash, tables);
+    hash.finalize()
 }
 
 /// Everything besides the ELF that determines the host commitment. The
