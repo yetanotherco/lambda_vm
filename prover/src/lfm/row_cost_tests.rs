@@ -76,9 +76,18 @@ const STATE_BUS: u64 = 901;
 const SPINE_BUS: u64 = 902;
 const SCHAIN_BUS: u64 = 903;
 const TAG: i64 = 7;
-const ROM_LOG: usize = 16;
-const N: usize = 1 << ROM_LOG;
-const HALF: usize = N / 2;
+/// The routine length is `2^rom_log()` lines: 2^16 for the forms, 2^21 for
+/// the wide chip (P0'). One process times one length.
+static ROM_LOG_DYN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(16);
+fn rom_log() -> usize {
+    ROM_LOG_DYN.load(std::sync::atomic::Ordering::Relaxed)
+}
+fn n() -> usize {
+    1 << rom_log()
+}
+fn half() -> usize {
+    n() / 2
+}
 const K: usize = 8;
 const AUX_LOG: usize = 8;
 
@@ -112,11 +121,42 @@ enum Form {
     ContOpen,
     SpineFree,
     Spine,
+    /// `FetchFp` plus the multiplicity gate `(1 − is_real)·MULT = 0`.
+    FetchGate,
+    /// P0': a wide chip (bitdec's 200 columns: 134 instruction, 66 witness;
+    /// here XALU's 23 plus filler) and a `2^21`-line routine, plain.
+    WidePlain,
+    /// P0': the same chip under the tagged chain, fetching 134 fields.
+    WideChain,
 }
+
+/// Wide chip filler: instruction fields (fetched) and witness columns.
+const WFILL_I: usize = 134 - INSTR;
+const WFILL_W: usize = 200 - 134 - (xalu::cols::NUM_COLUMNS - INSTR);
 
 impl Form {
     fn framed(self) -> bool {
-        !matches!(self, Form::Plain | Form::Fetch)
+        !matches!(self, Form::Plain | Form::Fetch | Form::WidePlain)
+    }
+    fn wide(self) -> bool {
+        matches!(self, Form::WidePlain | Form::WideChain)
+    }
+    fn chain(self) -> bool {
+        matches!(self, Form::Chain | Form::WideChain)
+    }
+    fn gate(self) -> bool {
+        matches!(
+            self,
+            Form::FetchGate | Form::Chain | Form::Cont | Form::Spine | Form::WideChain
+        )
+    }
+    /// First filler column of a wide chip.
+    fn fill(self) -> usize {
+        if self == Form::WidePlain { PC } else { PC + 2 }
+    }
+    /// Instruction fields fetched (wide: plus the filler fields).
+    fn fetched(self) -> usize {
+        if self.wide() { INSTR + WFILL_I } else { INSTR }
     }
     fn cont(self) -> bool {
         matches!(self, Form::Cont | Form::ContOpen)
@@ -128,13 +168,19 @@ impl Form {
         match self {
             Form::Plain => PC,
             Form::Fetch => PC + 1,
-            Form::FetchFp | Form::Chain | Form::SpineFree | Form::Spine => PC + 2,
+            Form::FetchFp | Form::FetchGate | Form::Chain | Form::SpineFree | Form::Spine => PC + 2,
+            Form::WidePlain => PC + WFILL_I + WFILL_W,
+            Form::WideChain => PC + 2 + WFILL_I + WFILL_W,
             Form::ChainE3 => PC + 5,
             Form::Cont | Form::ContOpen => PC + 6,
         }
     }
     fn rom_mult(self) -> usize {
-        if self.cont() { 4 + INSTR } else { 1 + INSTR }
+        if self.cont() {
+            4 + INSTR
+        } else {
+            1 + self.fetched()
+        }
     }
 }
 
@@ -142,7 +188,7 @@ impl Form {
 
 #[derive(Clone, Copy)]
 enum Cs {
-    Chip { cont: bool, open: bool },
+    Chip { cont: bool, open: bool, gate: bool },
     RomCont,
     Empty,
 }
@@ -157,8 +203,17 @@ impl ConstraintSet<F, E> for Cs {
 
     fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B) {
         match *self {
-            Cs::Chip { cont, open } => {
+            Cs::Chip { cont, open, gate } => {
                 xalu::XaluConstraints.eval(b);
+                if gate {
+                    // A row that runs no op writes nothing.
+                    let one = b.one();
+                    let real = (1..lay::NUM_SELECTORS).fold(b.main(0, lay::SEL_ADD), |acc, i| {
+                        acc + b.main(0, lay::SEL_ADD + i)
+                    });
+                    let e = (one - real) * b.main(0, lay::MULT);
+                    b.emit_base(if cont { 25 } else { 21 }, e);
+                }
                 if cont {
                     let rows = if open {
                         RowDomain::except_last(1)
@@ -283,9 +338,12 @@ fn chip_interactions(form: Form) -> Vec<BusInteraction> {
             ext_token(addr(c::OUT_ADDR), c::OUT0),
         ),
     ];
-    if form != Form::Plain {
+    if !matches!(form, Form::Plain | Form::WidePlain) {
         let mut fetched = vec![direct(PC)];
         fetched.extend((0..INSTR).map(direct));
+        if form.wide() {
+            fetched.extend((form.fill()..form.fill() + WFILL_I).map(direct));
+        }
         if form.cont() {
             fetched.extend([direct(ENTER), direct(CONT), direct(MORE), direct(G)]);
             out.push(BusInteraction::receiver(
@@ -310,7 +368,7 @@ fn chip_interactions(form: Form) -> Vec<BusInteraction> {
                 vec![col_plus(CLK, 1), direct(PC_NEXT), direct(FP_NEXT)],
             ));
         }
-        Form::Chain => {
+        Form::Chain | Form::WideChain => {
             out.push(BusInteraction::receiver(
                 STATE_BUS,
                 is_real(),
@@ -362,20 +420,20 @@ struct Routine {
 const OPS: [usize; 4] = [0, 1, 2, 4];
 
 fn routine() -> Routine {
-    let mut instr = vec![[0u64; INSTR]; N];
-    let mut vals = vec![[FE::zero(); 3]; N + K];
-    for (j, v) in vals[N..].iter_mut().enumerate() {
+    let mut instr = vec![[0u64; INSTR]; n()];
+    let mut vals = vec![[FE::zero(); 3]; n() + K];
+    for (j, v) in vals[n()..].iter_mut().enumerate() {
         for (i, lane) in v.iter_mut().enumerate() {
             *lane = FE::from(mix((j * 3 + i) as u64 + 77) >> 1);
         }
     }
-    let mut reads = vec![0u64; N + K];
-    for h in [0, HALF] {
-        for i in 0..HALF {
+    let mut reads = vec![0u64; n() + K];
+    for h in [0, half()] {
+        for i in 0..half() {
             let l = h + i;
-            let last = i == HALF - 1;
+            let last = i == half() - 1;
             let (a, b, cc) = if i < 4 || last {
-                (N + i % K, N + (i + 1) % K, N + (i + 2) % K)
+                (n() + i % K, n() + (i + 1) % K, n() + (i + 2) % K)
             } else {
                 let m = mix(i as u64);
                 (
@@ -414,6 +472,11 @@ fn routine() -> Routine {
     Routine { instr, vals }
 }
 
+/// A wide chip's filler instruction field `k` on line `l`.
+fn fill_field(l: usize, k: usize) -> u64 {
+    mix(((l as u64) << 8) | k as u64 | (1 << 62)) % (1 << 20)
+}
+
 fn fp(inst: usize) -> u64 {
     ((inst + 1) as u64) << 20
 }
@@ -422,7 +485,9 @@ fn fp(inst: usize) -> u64 {
 type Slot = Option<(usize, usize)>;
 
 fn honest(log: usize) -> Vec<Slot> {
-    (0..1usize << log).map(|r| Some((r % N, r / N))).collect()
+    (0..1usize << log)
+        .map(|r| Some((r % n(), r / n())))
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,6 +500,10 @@ enum Mutant {
     /// Frame 0's last P1 line run under frame 1's base; frame 1's own run of
     /// it replaced by a zero row.
     WrongFp,
+    /// Skip's zero row turned padding with a free multiplicity: it writes
+    /// frame 0's input cell 0 with a forged value v' (+1), the INPUT count of
+    /// the true value drops by 1, and frame 0's P2 assert reads v'.
+    MultForge,
     /// The table starts with P2 of frame 1 (a continuation) and ends with P1
     /// of frame 0 (unfinished, MORE = 1): P2 doubled in 1, never run in 0.
     Chunk,
@@ -442,26 +511,26 @@ enum Mutant {
 
 fn mutate(m: Mutant, log: usize) -> Vec<Slot> {
     let mut seq = honest(log);
-    let s = HALF - 1;
+    let s = half() - 1;
     match m {
         Mutant::Honest => {}
         Mutant::Double => {
-            for r in 0..N {
-                seq[r] = Some((r % HALF, 0));
-                seq[N + r] = Some((HALF + r % HALF, 1));
+            for r in 0..n() {
+                seq[r] = Some((r % half(), 0));
+                seq[n() + r] = Some((half() + r % half(), 1));
             }
         }
-        Mutant::Skip => seq[s] = None,
+        Mutant::Skip | Mutant::MultForge => seq[s] = None,
         Mutant::WrongFp => {
             seq[s] = Some((s, 1));
-            seq[N + s] = None;
+            seq[n() + s] = None;
         }
         Mutant::Chunk => {
             let rows = seq.len();
-            let mut out: Vec<Slot> = (HALF..N).map(|l| Some((l, 1))).collect();
-            out.extend((0..N).map(|l| Some((l, 1))));
-            out.extend(seq[2 * N..].iter().copied());
-            out.extend((0..HALF).map(|l| Some((l, 0))));
+            let mut out: Vec<Slot> = (half()..n()).map(|l| Some((l, 1))).collect();
+            out.extend((0..n()).map(|l| Some((l, 1))));
+            out.extend(seq[2 * n()..].iter().copied());
+            out.extend((0..half()).map(|l| Some((l, 0))));
             assert_eq!(out.len(), rows);
             seq = out;
         }
@@ -472,6 +541,7 @@ fn mutate(m: Mutant, log: usize) -> Vec<Slot> {
 // --------------------------------- tables ---------------------------------
 
 struct Table {
+    name: &'static str,
     air: Air,
     cols: Vec<Vec<FE>>,
     log: usize,
@@ -494,7 +564,7 @@ fn pad_rows(mut rows: Vec<Vec<FE>>, width: usize, log: usize) -> Vec<Vec<FE>> {
 fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
     use xalu::cols as c;
     let rows = seq.len();
-    let inst = rows / N;
+    let inst = rows / n();
     let width = form.width();
     // ChainE3: each real row's (clk, next pc, next fp) along the real rows.
     let mut e3 = vec![(0u64, 0u64, 0u64); rows];
@@ -527,8 +597,17 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
                 row[c::C0..c::C0 + 3].copy_from_slice(&lanes(ins[lay::C_ADDR]));
             }
             row[c::OUT0..c::OUT0 + 3].copy_from_slice(&rt.vals[line]);
-            if form != Form::Plain {
+            if !matches!(form, Form::Plain | Form::WidePlain) {
                 row[PC] = FE::from(line as u64);
+            }
+            if form.wide() {
+                let f0 = form.fill();
+                for k in 0..WFILL_I {
+                    row[f0 + k] = FE::from(fill_field(line, k));
+                }
+                for k in 0..WFILL_W {
+                    row[f0 + WFILL_I + k] = FE::from(mix((r as u64) << 8 | k as u64) >> 1);
+                }
             }
             if form.framed() {
                 row[FP] = FE::from(fp(i));
@@ -542,7 +621,7 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
                 let enter = u64::from(line == 0);
                 row[ENTER] = FE::from(enter);
                 row[CONT] = FE::from(u64::from(line != 0));
-                row[MORE] = FE::from(u64::from(line != N - 1));
+                row[MORE] = FE::from(u64::from(line != n() - 1));
                 row[G] = FE::from(enter * fp(i));
             }
             row
@@ -552,22 +631,24 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
     let chip_cs = Cs::Chip {
         cont: form.cont(),
         open: form == Form::ContOpen,
+        gate: form.gate(),
     };
     let mut tables = vec![Table {
+        name: "P0_XALU",
         air: mk_air("P0_XALU", width, chip_interactions(form), chip_cs),
         cols: chip,
         log,
     }];
 
     // Witness counts read off the rows.
-    let mut uses = vec![0u64; N];
+    let mut uses = vec![0u64; n()];
     let mut input_counts = vec![0u64; inst * K];
     for &(line, i) in seq.iter().flatten() {
         uses[line] += 1;
         let ins = &rt.instr[line];
         let mut read = |off: u64| {
-            if off as usize >= N {
-                input_counts[i * K + off as usize - N] += 1;
+            if off as usize >= n() {
+                input_counts[i * K + off as usize - n()] += 1;
             }
         };
         read(ins[lay::A_ADDR]);
@@ -577,20 +658,25 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
         }
     }
 
-    if form != Form::Plain {
+    if !matches!(form, Form::Plain | Form::WidePlain) {
         let rm = form.rom_mult();
-        let rom_rows: Vec<Vec<FE>> = (0..N)
+        let rom_rows: Vec<Vec<FE>> = (0..n())
             .map(|l| {
                 let mut row = vec![FE::zero(); rm + 1];
                 row[ROM_PC] = FE::from(l as u64);
                 for (k, v) in rt.instr[l].iter().enumerate() {
                     row[1 + k] = FE::from(*v);
                 }
+                if form.wide() {
+                    for k in 0..WFILL_I {
+                        row[1 + INSTR + k] = FE::from(fill_field(l, k));
+                    }
+                }
                 let mut u = uses[l];
                 if form.cont() {
                     row[ROM_ENTER] = FE::from(u64::from(l == 0));
                     row[ROM_CONT] = FE::from(u64::from(l != 0));
-                    row[ROM_MORE] = FE::from(u64::from(l != N - 1));
+                    row[ROM_MORE] = FE::from(u64::from(l != n() - 1));
                     if l == 0 {
                         u = 0;
                     }
@@ -610,9 +696,10 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
         )];
         let cs = if form.cont() { Cs::RomCont } else { Cs::Empty };
         tables.push(Table {
+            name: "P0_ROM",
             air: mk_air("P0_ROM", rm + 1, inter, cs),
             cols: transpose(rom_rows, rm + 1),
-            log: ROM_LOG,
+            log: rom_log(),
         });
     }
 
@@ -623,9 +710,9 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
         for i in 0..inst {
             for j in 0..K {
                 let base = if form.framed() { fp(i) } else { 0 };
-                let v = rt.vals[N + j];
+                let v = rt.vals[n() + j];
                 in_rows.push(vec![
-                    FE::from(base + (N + j) as u64),
+                    FE::from(base + (n() + j) as u64),
                     v[0],
                     v[1],
                     v[2],
@@ -639,6 +726,7 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
             vec![direct(0), direct(1), direct(2), direct(3), konst(0)],
         )];
         tables.push(Table {
+            name: "P0_INPUT",
             air: mk_air("P0_INPUT", 5, inter, Cs::Empty),
             cols: transpose(pad_rows(in_rows, 5, in_log), 5),
             log: in_log,
@@ -654,12 +742,8 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
         transpose(pad_rows(rows, 2, call_log), 2)
     };
     match form {
-        Form::Chain | Form::Spine => {
-            let bus = if form == Form::Chain {
-                STATE_BUS
-            } else {
-                SCHAIN_BUS
-            };
+        Form::Chain | Form::WideChain | Form::Spine => {
+            let bus = if form.chain() { STATE_BUS } else { SCHAIN_BUS };
             let inter = vec![
                 BusInteraction::sender(
                     bus,
@@ -669,10 +753,11 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
                 BusInteraction::receiver(
                     bus,
                     Multiplicity::Column(1),
-                    vec![konst(TAG as u64), konst(N as u64), direct(0)],
+                    vec![konst(TAG as u64), konst(n() as u64), direct(0)],
                 ),
             ];
             tables.push(Table {
+                name: "P0_CALL",
                 air: mk_air("P0_CALL", 2, inter, Cs::Empty),
                 cols: call_cols(),
                 log: call_log,
@@ -688,6 +773,7 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
                 sent,
             )];
             tables.push(Table {
+                name: "P0_CALL",
                 air: mk_air("P0_CALL", 2, inter, Cs::Empty),
                 cols: call_cols(),
                 log: call_log,
@@ -708,6 +794,7 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
             ];
             let b = pad_rows(vec![vec![FE::one()]], 1, AUX_LOG);
             tables.push(Table {
+                name: "P0_BOUND",
                 air: mk_air("P0_BOUND", 1, inter, Cs::Empty),
                 cols: transpose(b, 1),
                 log: AUX_LOG,
@@ -720,7 +807,7 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
         // Spine rows read off the chip rows: per (instance, block of 8), as
         // many rows as the block's most-run line. Short of `rows / 8`, the
         // rest are honest first blocks (then nothing balances).
-        let blocks = N / 8;
+        let blocks = n() / 8;
         let mut counts = vec![[0u64; 8]; inst * blocks];
         for &(line, i) in seq.iter().flatten() {
             counts[i * blocks + line / 8][line % 8] += 1;
@@ -761,10 +848,43 @@ fn build(form: Form, rt: &Routine, seq: &[Slot], log: usize) -> Vec<Table> {
             ));
         }
         tables.push(Table {
+            name: "P0_SPINE",
             air: mk_air("P0_SPINE", 2, inter, Cs::Empty),
             cols: transpose(sp, 2),
             log: log - 3,
         });
+    }
+    tables
+}
+
+/// [`Mutant::MultForge`]'s patch on the tables built over Skip's rows.
+fn forge_mult(form: Form, rt: &Routine, tables: &mut [Table]) {
+    use xalu::cols as c;
+    let (s1, r2, input0) = (half() - 1, n() - 1, n());
+    let mut forged = rt.vals[input0];
+    forged[0] = forged[0] + FE::one();
+    let chip = &mut tables[0].cols;
+    chip[lay::OUT_ADDR][s1] = FE::from(input0 as u64);
+    chip[lay::MULT][s1] = FE::one();
+    if form.framed() {
+        chip[FP][s1] = FE::from(fp(0));
+    }
+    for k in 0..3 {
+        chip[c::OUT0 + k][s1] = forged[k];
+        chip[c::B0 + k][r2] = forged[k];
+        chip[c::OUT0 + k][r2] = chip[c::A0 + k][r2] + forged[k];
+    }
+    let input = tables
+        .iter_mut()
+        .find(|t| t.name == "P0_INPUT")
+        .expect("the input table");
+    input.cols[4][0] = input.cols[4][0] - FE::one();
+}
+
+fn build_mutant(form: Form, rt: &Routine, m: Mutant, log: usize) -> Vec<Table> {
+    let mut tables = build(form, rt, &mutate(m, log), log);
+    if m == Mutant::MultForge {
+        forge_mult(form, rt, &mut tables);
     }
     tables
 }
@@ -892,7 +1012,7 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-const ALL_FORMS: [Form; 9] = [
+const ALL_FORMS: [Form; 10] = [
     Form::Plain,
     Form::Fetch,
     Form::FetchFp,
@@ -902,13 +1022,14 @@ const ALL_FORMS: [Form; 9] = [
     Form::ContOpen,
     Form::SpineFree,
     Form::Spine,
+    Form::FetchGate,
 ];
 
 #[test]
 #[ignore = "P0 probes: honest proofs verify, each cover's mutants; run on a box"]
 fn row_cost_cover_probes() {
     let log = env_usize("ROW_COST_PROBE_LOG", 18);
-    assert!(log > ROM_LOG + 1, "the mutants need three instances");
+    assert!(log > rom_log() + 1, "the mutants need three instances");
     let rt = routine();
     let _card = super::device_permit::hold_labeled("row_cost_probe");
     let mutants = [
@@ -917,18 +1038,23 @@ fn row_cost_cover_probes() {
         Mutant::Skip,
         Mutant::WrongFp,
         Mutant::Chunk,
+        Mutant::MultForge,
     ];
     let mut bad = Vec::new();
     for form in ALL_FORMS {
         for m in mutants {
-            let tables = build(form, &rt, &mutate(m, log), log);
+            let tables = build_mutant(form, &rt, m, log);
             let verdict = judge(&tables);
             eprintln!("PROBE form={form:?} mutant={m:?} -> {verdict}");
             let accepted = verdict == "ACCEPTED";
             if m == Mutant::Honest && !accepted {
                 bad.push(format!("{form:?} honest not accepted"));
             }
-            let sound = matches!(form, Form::Chain | Form::Cont | Form::Spine);
+            let sound = if m == Mutant::MultForge {
+                form.gate()
+            } else {
+                matches!(form, Form::Chain | Form::Cont | Form::Spine)
+            };
             if sound && m != Mutant::Honest && accepted {
                 bad.push(format!("{form:?} accepted {m:?}"));
             }
@@ -953,7 +1079,7 @@ const TIMED: [Form; 7] = [
 fn row_cost_fetch_and_chain() {
     let log = env_usize("ROW_COST_LOG", 22);
     let reps = env_usize("ROW_COST_REPS", 5);
-    assert!(log > ROM_LOG, "the chip must cover the program table");
+    assert!(log > rom_log(), "the chip must cover the program table");
     let rt = routine();
     let seq = honest(log);
     let built: Vec<Vec<Table>> = TIMED.iter().map(|&f| build(f, &rt, &seq, log)).collect();
@@ -997,4 +1123,71 @@ fn row_cost_fetch_and_chain() {
         .map(|(f, t)| format!("{f:?}={t:.3}({:.3}x)", t / m[0]))
         .collect();
     eprintln!("ROWCOST median log={log} {}", line.join(" "));
+}
+
+#[test]
+#[ignore = "P0': the wide chip under the chain, 2^21-line routine; run on a card box"]
+fn row_cost_wide() {
+    let log = env_usize("ROW_COST_LOG", 22);
+    let reps = env_usize("ROW_COST_REPS", 3);
+    ROM_LOG_DYN.store(
+        env_usize("ROW_COST_WIDE_ROM", 21),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    assert!(log > rom_log(), "two instances at least");
+    let rt = routine();
+    let _card = super::device_permit::hold_labeled("row_cost_wide");
+    if env_usize("ROW_COST_WIDE_PROBES", 0) == 1 {
+        for m in [
+            Mutant::Honest,
+            Mutant::Double,
+            Mutant::Skip,
+            Mutant::WrongFp,
+            Mutant::Chunk,
+            Mutant::MultForge,
+        ] {
+            let tables = build_mutant(Form::WideChain, &rt, m, log);
+            eprintln!(
+                "PROBE wide form=WideChain mutant={m:?} -> {}",
+                judge(&tables)
+            );
+        }
+    }
+    let forms = [Form::WidePlain, Form::WideChain];
+    let seq = honest(log);
+    let built: Vec<Vec<Table>> = forms.iter().map(|&f| build(f, &rt, &seq, log)).collect();
+    for (form, tables) in forms.iter().zip(&built) {
+        let widths: Vec<usize> = tables.iter().map(|t| t.cols.len()).collect();
+        eprintln!("ROWCOST shape form={form:?} widths={widths:?}");
+    }
+    let mut totals: Vec<Vec<f64>> = vec![Vec::new(); forms.len()];
+    for rep in 0..=reps {
+        for (k, &form) in forms.iter().enumerate() {
+            let (commit, prove_s, proved) = prove(&built[k]).expect("honest prove");
+            let ver = if rep == 0 {
+                match verify(&built[k], &proved) {
+                    Ok(()) => " verified=ok".to_string(),
+                    Err(e) => format!(" verified=FAILED({})", short(&e)),
+                }
+            } else {
+                String::new()
+            };
+            drop(proved);
+            eprintln!(
+                "ROWCOST rep={rep} form={form:?} commit={commit:.3} prove={prove_s:.3} \
+                 total={:.3}{ver}",
+                commit + prove_s
+            );
+            if rep > 0 {
+                totals[k].push(commit + prove_s);
+            }
+        }
+    }
+    let m: Vec<f64> = totals.into_iter().map(median).collect();
+    eprintln!(
+        "ROWCOST median wide log={log} WidePlain={:.3} WideChain={:.3} ratio={:.3}",
+        m[0],
+        m[1],
+        m[1] / m[0]
+    );
 }
