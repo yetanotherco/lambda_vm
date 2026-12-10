@@ -403,7 +403,6 @@ fn serve_job(
         let run = cj::prove_range_leaf_levels_hooked(elf, &input, Some(&hooks));
         crate::closedr::set_prover_range(None);
         crate::closedr::set(None);
-        drop(hooks);
         run
     });
     let (run, _, _) = proved?;
