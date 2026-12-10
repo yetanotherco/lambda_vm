@@ -2761,6 +2761,10 @@ where
     split_on_host: bool,
     indexed_level: bool,
     inproc: Option<InprocRequest<F>>,
+    /// Route 2's canonical order ([`Self::with_canonical_order`]): group `g`
+    /// (its commit index) sits at `canon[g]` in the statement, the roots
+    /// block and the proof; `None`, the commit order.
+    canon: Option<Vec<usize>>,
 }
 
 /// Which two-card knob lets a block's phase B split ([`BlockCommitted`]): the
@@ -3773,6 +3777,7 @@ where
             split_on_host: false,
             indexed_level: false,
             inproc: None,
+            canon: None,
         };
         Ok((block, indexes))
     }
@@ -3886,6 +3891,16 @@ where
     /// second card is ready ([`phase_b_split`]); groups marked `true` in
     /// `keep_on_card_0` (one per group; a missing one is kept) stay on card 0.
     /// Off unless set here. The proof is the same.
+    /// Route 2: the block's groups go into the roots block, the proof and
+    /// the observer's numbering in the order `canon` gives (group `g`, its
+    /// commit index, at `canon[g]`, a permutation), while phase B keeps its
+    /// state and its order in commit indices. The caller proves group `g` on
+    /// the fork `canon[g]` and states the groups in that order.
+    pub fn with_canonical_order(mut self, canon: Vec<usize>) -> Self {
+        self.canon = Some(canon);
+        self
+    }
+
     pub fn with_two_card_split(mut self, keep_on_card_0: Vec<bool>) -> Self {
         self.two_card_split = Some(keep_on_card_0);
         self.two_card_knob = TwoCardKnob::Split;
@@ -5911,8 +5926,36 @@ where
         split_on_host,
         indexed_level,
         inproc,
+        canon,
     } = committed;
     let n = sizes.len();
+    // Route 2's canonical order: a permutation of the groups, or none.
+    if let Some(canon) = &canon {
+        let mut seen = vec![false; n];
+        if canon.len() != n
+            || !canon
+                .iter()
+                .all(|&c| c < n && !std::mem::replace(&mut seen[c], true))
+        {
+            return Err(MlError::QueryCountMismatch {
+                expected: n,
+                got: canon.len(),
+            });
+        }
+        if inproc.is_some() {
+            return Err(MlError::ClusterProtocol(
+                "a canonical order needs the one-machine phase B",
+            ));
+        }
+    }
+    // The observer numbers each group by its canonical place.
+    let on_group = |mut opened: GroupOpened<'_, F, E>| {
+        if let Some(canon) = &canon {
+            opened.group = canon[opened.group];
+        }
+        on_group(opened)
+    };
+    let on_group = &on_group;
     let mut seen = vec![false; n];
     if order.len() != n
         || !order
@@ -5980,6 +6023,33 @@ where
         root_at += trees;
         answer_at += claims.answers.len();
     }
+    // Route 2: the roots, the answers and the prepared roots in canonical
+    // order, and each group's ranges into them; the roots block absorbs them
+    // so, and the proof carries them so.
+    let (roots, answers, derived) = match &canon {
+        None => (roots, answers, derived),
+        Some(canon) => {
+            let mut by_place: Vec<usize> = vec![0; n];
+            for (g, &c) in canon.iter().enumerate() {
+                by_place[c] = g;
+            }
+            let (mut roots_c, mut answers_c) = (Vec::with_capacity(roots.len()), Vec::new());
+            let (mut ranges_c, mut starts_c) = (vec![0..0; n], vec![0; n]);
+            for &g in &by_place {
+                let at = roots_c.len();
+                roots_c.extend_from_slice(&roots[root_ranges[g].clone()]);
+                ranges_c[g] = at..roots_c.len();
+                starts_c[g] = answers_c.len();
+                answers_c.extend(ood[g].answers.iter().cloned());
+            }
+            root_ranges = ranges_c;
+            answer_starts = starts_c;
+            let mut by_canon: Vec<&BlockPrepared<'_, F>> = prepared.iter().collect();
+            by_canon.sort_by_key(|p| canon[p.group]);
+            let derived_c = by_canon.iter().flat_map(|p| p.commitment.roots()).collect();
+            (roots_c, answers_c, derived_c)
+        }
+    };
     let mut verification_inputs = None;
     let (roots, answers, (z, alpha, beta), remote_workers, remote_results) = match inproc {
         None => {
@@ -7368,6 +7438,20 @@ where
                 got: order.len(),
             },
         )?,
+    };
+    // Route 2: the groups' parts in canonical order.
+    let group_parts = match &canon {
+        None => group_parts,
+        Some(canon) => {
+            let mut placed: Vec<Option<_>> = (0..n).map(|_| None).collect();
+            for (g, parts) in group_parts.into_iter().enumerate() {
+                placed[canon[g]] = Some(parts);
+            }
+            placed
+                .into_iter()
+                .map(|p| p.expect("a permutation"))
+                .collect()
+        }
     };
     let mut proof_tables = Vec::new();
     let mut columns = Vec::with_capacity(n);

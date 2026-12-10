@@ -820,9 +820,9 @@ fn route2_groups_commit_under_class_labels() {
     let elf = elf();
     let proof = prove_local(&elf);
     let frame = block_whir::block_frame(proof.statement(), &elf, &opts(), &local()).expect("frame");
-    let classes: String = slot_plan::frame_group_tables(&frame)
+    let classes: String = slot_plan::frame_classes(&frame)
         .iter()
-        .map(|t| slot_plan::class_of(t).unwrap_or('-'))
+        .map(|c| c.unwrap_or('-'))
         .collect();
     let labels = slot_plan::frame_labels(&frame);
     eprintln!("route2 classes {classes} labels {labels:x?}");
@@ -848,4 +848,123 @@ fn route2_groups_commit_under_class_labels() {
         !verify(&faulted, &elf, &local()),
         "a group under another class's label"
     );
+}
+
+/// Route 2 (D-ROUTE2-ORDER O2): one block, one partition, two commit orders
+/// (the F groups held back to the finish, [`Deviations::hold_class`]) prove
+/// the same statement and the same bytes, and both verify; the stated groups'
+/// classes are sorted. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`.
+#[test]
+#[ignore = "box tier: proves a small block twice, LAMBDA_VM_DETERMINISTIC_GRIND=1"]
+fn route2_two_close_orders_prove_the_same_bytes() {
+    use crate::block_whir::slot_plan;
+    assert!(
+        crypto::grinding::deterministic(),
+        "export LAMBDA_VM_DETERMINISTIC_GRIND=1"
+    );
+    let elf = elf();
+    let prove = |hold: Option<char>| {
+        prove_block_whir_local_with(
+            &elf,
+            &[],
+            &opts(),
+            &local(),
+            &block_options(),
+            &Deviations {
+                hold_class: hold,
+                ..Default::default()
+            },
+        )
+        .expect("prove")
+    };
+    let (a, a_stamps) = prove(None);
+    let (b, b_stamps) = prove(Some('F'));
+    let tables =
+        |s: &block_whir::BlockStamps| s.groups.iter().map(|g| g.tables).collect::<Vec<_>>();
+    eprintln!(
+        "route2 commit orders (tables a group): {:?} / {:?}",
+        tables(&a_stamps),
+        tables(&b_stamps)
+    );
+    assert_ne!(
+        tables(&a_stamps),
+        tables(&b_stamps),
+        "holding F back moved no commit"
+    );
+    let bytes = |proof: &BlockWhirProof| {
+        rkyv::to_bytes::<rkyv::rancor::Error>(proof)
+            .expect("serialize")
+            .to_vec()
+    };
+    assert_eq!(a.groups, b.groups, "the two statements' groups");
+    assert!(
+        bytes(&a) == bytes(&b),
+        "two close orders moved the proof's bytes"
+    );
+    assert!(verify(&a, &elf, &local()), "the canonical proof verifies");
+    let frame = block_whir::block_frame(a.statement(), &elf, &opts(), &local()).expect("frame");
+    let rank = |c: Option<char>| {
+        c.map_or(0, |c| {
+            1 + slot_plan::CLASS_ORDER.iter().position(|&k| k == c).unwrap()
+        })
+    };
+    let classes = slot_plan::frame_classes(&frame);
+    eprintln!(
+        "route2 stated classes {}",
+        classes.iter().map(|c| c.unwrap_or('-')).collect::<String>()
+    );
+    assert!(
+        classes.windows(2).all(|w| rank(w[0]) <= rank(w[1])),
+        "the stated classes are sorted"
+    );
+}
+
+/// Route 2 (O2): the early statement replays the same canonical order (no
+/// mismatch, its groups the proof's), and the group observer numbers each
+/// group by its stated place and hands every root in the proof's order.
+#[test]
+#[ignore = "box tier: proves a small block, run with --ignored --test-threads=1"]
+fn route2_early_statement_and_observer_follow_the_canonical_order() {
+    use std::sync::Mutex;
+    let elf = elf();
+    let mut o = block_options();
+    o.layout_workers = 2;
+    let early: Mutex<Option<(Vec<Vec<u32>>, Vec<block_whir::PreparedRoots>)>> = Mutex::new(None);
+    let fin: Mutex<Option<(Vec<Vec<u32>>, Vec<block_whir::PreparedRoots>)>> = Mutex::new(None);
+    let seen: Mutex<Vec<(usize, Vec<multilinear::whir_commit::Commitment>)>> =
+        Mutex::new(Vec::new());
+    let before = block_whir::early_statement_mismatches();
+    let (proof, _) = block_whir::prove_block_whir_local_observed_early(
+        elf.as_slice().into(),
+        &[],
+        &opts(),
+        &local(),
+        &o,
+        &|st, roots| *fin.lock().unwrap() = Some((st.groups.to_vec(), roots.to_vec())),
+        Some(&|st, roots| *early.lock().unwrap() = Some((st.groups.to_vec(), roots.to_vec()))),
+        &|opened| {
+            seen.lock()
+                .unwrap()
+                .push((opened.group, opened.roots.to_vec()))
+        },
+    )
+    .expect("prove");
+    assert_eq!(
+        block_whir::early_statement_mismatches(),
+        before,
+        "the early statement matched"
+    );
+    let (early_groups, early_roots) = early.lock().unwrap().take().expect("an early statement");
+    let (fin_groups, fin_roots) = fin.lock().unwrap().take().expect("the final statement");
+    assert_eq!(early_groups, proof.groups);
+    assert_eq!(fin_groups, proof.groups);
+    assert_eq!(early_roots, fin_roots);
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort_by_key(|(g, _)| *g);
+    assert_eq!(
+        seen.iter().map(|(g, _)| *g).collect::<Vec<_>>(),
+        (0..proof.groups.len()).collect::<Vec<_>>()
+    );
+    assert!(seen.iter().all(|(_, roots)| *roots == proof.proof.roots));
+    assert!(verify(&proof, &elf, &local()));
 }

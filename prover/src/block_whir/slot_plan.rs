@@ -877,9 +877,10 @@ pub(crate) fn class_list(class: char) -> Vec<(&'static str, usize)> {
     }
 }
 
-/// A group's class from its tables (kind, log height), in priority K, C, E, P, W, F; `None` when no class
-/// admits it.
-pub(crate) fn class_of(tables: &[(String, usize)]) -> Option<char> {
+/// A group's class from its tables (kind, log height) and its stack's polynomial count, in priority K, C,
+/// E, P, W, F; `None` when no class admits it. W only at the walk's pinned [`MAXP`] polynomials: a group of
+/// walk kinds below it is a finish group (the packer closes walk groups full, and both sides must agree).
+pub(crate) fn class_of(tables: &[(String, usize)], polys: usize) -> Option<char> {
     let only = |f: &dyn Fn(&(String, usize)) -> bool| tables.iter().all(f);
     let n = tables.len();
     if only(&|t| (t.0 == "KECCAK_RND" && t.1 == 16) || t.0 == "LOCAL_BYTES")
@@ -906,7 +907,7 @@ pub(crate) fn class_of(tables: &[(String, usize)]) -> Option<char> {
             .iter()
             .all(|(k, &c)| list.iter().find(|l| l.0 == *k).is_some_and(|l| c <= l.1))
     };
-    if only(&|t| WALK_KINDS.contains(&t.0.as_str())) && fits('W') {
+    if polys == MAXP && only(&|t| WALK_KINDS.contains(&t.0.as_str())) && fits('W') {
         return Some('W');
     }
     if fits('F') {
@@ -917,8 +918,9 @@ pub(crate) fn class_of(tables: &[(String, usize)]) -> Option<char> {
 
 /// Route 2's classes in canonical order. A group's commit-time label is
 /// `(1 + its class's position) · 2^24 + its rank among its class's groups`
-/// ([`class_label`]); a group no class admits is labelled by its index, below
-/// `2^24`, so no two groups share a label.
+/// ([`class_label`]); a group no class admits is labelled by its rank among such
+/// groups, below `2^24` (class 0, first), so no two groups share a label and the
+/// labels sort into the canonical order.
 pub(crate) const CLASS_ORDER: [char; 6] = ['K', 'C', 'W', 'E', 'F', 'P'];
 
 /// The bits of a class label that hold the rank.
@@ -930,31 +932,85 @@ pub(crate) fn class_label(class: char, rank: usize) -> Option<usize> {
     (rank < 1 << CLASS_RANK_BITS).then_some(((c + 1) << CLASS_RANK_BITS) | rank)
 }
 
-/// Labels groups one after another: a group of a class by its class and its rank among the earlier
-/// groups of that class, any other group by its index. The packer labels groups as they close; the
-/// verifier labels the statement's groups in its order, so the two agree group for group.
+/// Labels groups one after another: a group by its class and its rank among the earlier groups of
+/// that class (no class: class 0). The packer labels groups as they close; the verifier labels the
+/// statement's groups in canonical order, where each class's groups keep their close order, so the
+/// two agree group for group.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Labeler {
-    ranks: [usize; CLASS_ORDER.len()],
-    next: usize,
+    ranks: [usize; CLASS_ORDER.len() + 1],
 }
 
 impl Labeler {
     /// The next group's label, by its class.
     pub(crate) fn label(&mut self, class: Option<char>) -> usize {
-        let index = self.next;
-        self.next += 1;
-        let Some(c) = class.and_then(|class| CLASS_ORDER.iter().position(|&k| k == class)) else {
-            return index;
-        };
+        let c = class
+            .and_then(|class| CLASS_ORDER.iter().position(|&k| k == class))
+            .map_or(0, |c| c + 1);
         let rank = self.ranks[c];
         self.ranks[c] += 1;
-        class_label(CLASS_ORDER[c], rank).unwrap_or(index)
+        assert!(rank < 1 << CLASS_RANK_BITS, "a class past 2^24 groups");
+        (c << CLASS_RANK_BITS) | rank
     }
 }
 
+/// Route 2's canonical order from each group's label (by commit index): `canon[g]` is group `g`'s place,
+/// the groups sorted by label (class, then close order within the class).
+pub(crate) fn canonical_order(labels: &[usize]) -> Vec<usize> {
+    let mut by_place: Vec<usize> = (0..labels.len()).collect();
+    by_place.sort_by_key(|&g| labels[g]);
+    let mut canon = vec![0; labels.len()];
+    for (place, &g) in by_place.iter().enumerate() {
+        canon[g] = place;
+    }
+    canon
+}
+
+/// Route 2's statement groups: `groups` (by commit index) placed by `canon`, and the LOCAL_BYTES tables
+/// (AIR indices from `base`) renumbered in their stated order, so the `j`-th group with a local sender
+/// ends with table `base + j` as the frame requires. Every LOCAL_BYTES table is the same AIR at the same
+/// height, so a table's number moves nothing it is proved or checked under.
+pub(crate) fn stated_groups(groups: &[Vec<u32>], canon: &[usize], base: usize) -> Vec<Vec<u32>> {
+    let mut placed = vec![Vec::new(); canon.len()];
+    for (g, &place) in canon.iter().enumerate() {
+        placed[place] = groups[g].clone();
+    }
+    let mut j = 0u32;
+    for group in &mut placed {
+        for table in group.iter_mut() {
+            if *table as usize >= base {
+                *table = base as u32 + j;
+                j += 1;
+            }
+        }
+    }
+    placed
+}
+
+/// Each group's label, groups given in order as (kind, width, log height) lists; each group's
+/// polynomial count from its stack under `cap`, as phase A lays it out.
+pub(crate) fn labels_of_groups(
+    groups: &[Vec<(String, usize, usize)>],
+    cap: multilinear::whir_chain::StackVars,
+) -> Result<Vec<usize>, String> {
+    let mut labeler = Labeler::default();
+    groups
+        .iter()
+        .map(|tables| {
+            let shapes: Vec<(usize, usize)> = tables.iter().map(|t| (t.1, t.2)).collect();
+            let polys = stark::multilinear_table::global_layout(&shapes, cap)
+                .map_err(|e| format!("{e:?}"))?
+                .num_polys();
+            let kinds: Vec<(String, usize)> = tables.iter().map(|t| (t.0.clone(), t.2)).collect();
+            Ok(labeler.label(class_of(&kinds, polys)))
+        })
+        .collect()
+}
+
 /// Each statement group's tables (kind, log height), in statement order.
-pub(crate) fn frame_group_tables(frame: &crate::block_whir::BlockFrame) -> Vec<Vec<(String, usize)>> {
+pub(crate) fn frame_group_tables(
+    frame: &crate::block_whir::BlockFrame,
+) -> Vec<Vec<(String, usize)>> {
     let refs = frame.airs.air_refs();
     let mut at = 0usize;
     frame
@@ -971,13 +1027,22 @@ pub(crate) fn frame_group_tables(frame: &crate::block_whir::BlockFrame) -> Vec<V
         .collect()
 }
 
+/// Each statement group's class ([`class_of`] over its tables and its stack's polynomials).
+pub(crate) fn frame_classes(frame: &crate::block_whir::BlockFrame) -> Vec<Option<char>> {
+    frame_group_tables(frame)
+        .iter()
+        .zip(&frame.stack_layouts)
+        .map(|(tables, layout)| class_of(tables, layout.num_polys()))
+        .collect()
+}
+
 /// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
 /// among the earlier groups of that class in statement order.
 pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
     let mut labeler = Labeler::default();
-    frame_group_tables(frame)
-        .iter()
-        .map(|tables| labeler.label(class_of(tables)))
+    frame_classes(frame)
+        .into_iter()
+        .map(|class| labeler.label(class))
         .collect()
 }
 
@@ -1007,8 +1072,8 @@ pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<Slo
             .iter()
             .map(|&air| (kind_of(refs[air].name()), frame.shapes[air].1))
             .collect();
-        let class =
-            class_of(&tables).ok_or_else(|| format!("group {g}: no slot class admits it"))?;
+        let class = class_of(&tables, frame.stack_layouts[g].num_polys())
+            .ok_or_else(|| format!("group {g}: no slot class admits it"))?;
         // Canonical order: heights non-increasing, the closer last.
         let own: Vec<&(String, usize)> = tables.iter().filter(|t| t.0 != "LOCAL_BYTES").collect();
         if own.windows(2).any(|w| w[0].1 < w[1].1) {
@@ -1076,6 +1141,15 @@ pub(crate) fn slot_schedule(frame: &crate::block_whir::BlockFrame) -> Result<Slo
                 tables[i].0
             ));
         }
+    }
+    // Canonical order: the classes sorted (K, C, W, E, F, P), one page group, last.
+    let rank = |c: char| CLASS_ORDER.iter().position(|&k| k == c);
+    let ranks: Vec<Option<usize>> = classes.chars().map(rank).collect();
+    if ranks.windows(2).any(|w| w[0] > w[1]) {
+        return Err(format!("the classes {classes} are not in canonical order"));
+    }
+    if classes.matches('P').count() != 1 || !classes.ends_with('P') {
+        return Err(format!("the classes {classes}: not one page group, last"));
     }
     let digest = crate::statement::elf_digest(&records);
     Ok(SlotSchedule {
@@ -1725,6 +1799,12 @@ mod tests {
     #[ignore = "route-2 piece 7: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
     fn route2_piece7_schedule_and_mutants() {
         use crate::lfm::levels_file::BlockLevelsFile;
+        let sched_classes_of = |frame: &crate::block_whir::BlockFrame| -> Vec<char> {
+            super::frame_classes(frame)
+                .iter()
+                .map(|c| c.unwrap_or('-'))
+                .collect()
+        };
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -1741,6 +1821,18 @@ mod tests {
                 .expect("decode")
                 .1
                 .statement;
+            // Route 2 (O2): the statement re-planned in canonical order, the groups sorted by their
+            // labels (run 5 stated them in commit order).
+            let mut st = st;
+            let frame = frame_of(&st).expect("frame");
+            let before: String = super::frame_classes(&frame)
+                .iter()
+                .map(|c| c.unwrap_or('-'))
+                .collect();
+            let canon = super::canonical_order(&super::frame_labels(&frame));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame.local_base.unwrap_or(usize::MAX));
+            println!("R2P7 {} commit-order classes {before}", block_of(path));
             let frame = frame_of(&st).expect("frame");
             let t = std::time::Instant::now();
             let sched = super::slot_schedule(&frame);
@@ -1762,6 +1854,28 @@ mod tests {
             assert_eq!(
                 super::slot_schedule(&frame_of(&st).unwrap()).unwrap(),
                 sched
+            );
+            // Mutant 0: the first C group and the last F group swapped (no LOCAL_BYTES in either, so
+            // the frame takes it): the classes out of canonical order, refused by the schedule.
+            let mut m0 = st.clone();
+            let canon_classes: Vec<char> = sched_classes_of(&frame_of(&st).expect("frame"));
+            let c = canon_classes
+                .iter()
+                .position(|&k| k == 'C')
+                .expect("a C group");
+            let f = canon_classes
+                .iter()
+                .rposition(|&k| k == 'F')
+                .expect("an F group");
+            m0.groups.swap(c, f);
+            let r0 = frame_of(&m0)
+                .map_err(|e| format!("{e:?}"))
+                .and_then(|f| super::slot_schedule(&f));
+            println!("R2P7 mutant classes out of order: {:?}", r0.as_ref().err());
+            assert!(
+                r0.as_ref()
+                    .is_err_and(|e| e.contains("not in canonical order")),
+                "groups out of class order must be refused by the schedule"
             );
             // Mutant 1: two tables of different heights in one tail group swapped (canonical order broken).
             let refs_shapes = frame.shapes.clone();
@@ -1847,18 +1961,49 @@ mod tests {
     #[test]
     fn a_kind_past_every_class_list_has_no_class() {
         let t = |k: &str, v: usize| (k.to_string(), v);
-        assert_eq!(class_of(&vec![t("CPU", 21); 6]), Some('C'));
-        assert_eq!(class_of(&vec![t("ECDAS", 17); 7]), Some('E'));
+        assert_eq!(class_of(&vec![t("CPU", 21); 6], 4), Some('C'));
+        assert_eq!(class_of(&vec![t("ECDAS", 17); 7], 4), Some('E'));
         assert_eq!(
-            class_of(&[t("KECCAK_RND", 16), t("LOCAL_BYTES", 16)]),
+            class_of(&[t("KECCAK_RND", 16), t("LOCAL_BYTES", 16)], 4),
             Some('K')
         );
-        assert_eq!(class_of(&[t("MEMW_W", 21), t("SHIFT", 21)]), Some('W'));
+        assert_eq!(class_of(&[t("MEMW_W", 21), t("SHIFT", 21)], 4), Some('W'));
+        // Walk kinds below the walk's 4 polynomials: a finish group (the packer's leftovers).
+        assert_eq!(class_of(&[t("MEMW_W", 21), t("SHIFT", 21)], 2), Some('F'));
         // 2 LT: past the walk list (1), inside the finish list (2).
-        assert_eq!(class_of(&[t("LT", 19), t("LT", 18)]), Some('F'));
+        assert_eq!(class_of(&[t("LT", 19), t("LT", 18)], 4), Some('F'));
         // 9 BYTEWISE: past the finish list (8), and no other class takes it.
-        assert_eq!(class_of(&vec![t("BYTEWISE", 18); 9]), None);
+        assert_eq!(class_of(&vec![t("BYTEWISE", 18); 9], 4), None);
         // A kind no list names.
-        assert_eq!(class_of(&[t("NOT_A_KIND", 10)]), None);
+        assert_eq!(class_of(&[t("NOT_A_KIND", 10)], 4), None);
+    }
+
+    /// Labels sort into the canonical order: no class first, then K C W E F P, each class in close
+    /// order; the order of the closes across classes does not move a label.
+    #[test]
+    fn labels_sort_into_the_canonical_order() {
+        let label = |classes: &str| {
+            let mut l = Labeler::default();
+            classes
+                .chars()
+                .map(|c| l.label((c != '-').then_some(c)))
+                .collect::<Vec<_>>()
+        };
+        let a = label("KCKCWCFEFP");
+        let canon = canonical_order(&a);
+        let mut sorted = vec![' '; 10];
+        for (g, c) in "KCKCWCFEFP".chars().enumerate() {
+            sorted[canon[g]] = c;
+        }
+        assert_eq!(sorted.iter().collect::<String>(), "KKCCCWEFFP");
+        // The same groups closed in another order (C held back): each group's label is the same.
+        let b = label("KKWEFFCCCP");
+        let mut by_a: Vec<usize> = a.clone();
+        by_a.sort();
+        let mut by_b = b.clone();
+        by_b.sort();
+        assert_eq!(by_a, by_b);
+        assert_eq!(class_label('K', 1), Some(a[2]));
+        assert_eq!(label("-K-")[2], 1, "no class: rank among such groups");
     }
 }

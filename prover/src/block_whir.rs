@@ -4299,6 +4299,10 @@ pub(crate) struct Deviations {
     /// Route 2: the first group of a class is committed under the next
     /// class's label, as a prover lying about a group's class would.
     pub class_label_fault: bool,
+    /// Route 2: this class's groups are sent to phase A at the finish, after
+    /// every other group, in their close order: another commit order over the
+    /// same partition, which must prove the same bytes.
+    pub hold_class: Option<char>,
     /// Phase B takes the group of the most tables first (`Some(true)`) or
     /// keeps its own order (`Some(false)`), instead of the knob
     /// ([`phase_b_many_first`]).
@@ -6075,6 +6079,55 @@ struct PackLabels<'a> {
     table: multilinear_block::GroupLabels,
     /// A test's fault ([`Deviations::class_label_fault`]), until it fires.
     fault: bool,
+    /// A test's close order ([`Deviations::hold_class`]): this class's
+    /// groups held back to the finish, and the groups held.
+    hold: Option<char>,
+    held: Vec<HeldGroup<'a>>,
+}
+
+/// A group held back by [`PackLabels::hold`]: [`Packer::send`]'s arguments.
+struct HeldGroup<'a> {
+    tables: Vec<CommittedTable<'a, F, E>>,
+    witness: Vec<cluster::WitnessTable<'a>>,
+    keys: Vec<Key>,
+    bytes: usize,
+    places: Option<Vec<Option<usize>>>,
+}
+
+impl PackLabels<'_> {
+    /// A group's class ([`slot_plan::class_of`]): its tables' kinds and log
+    /// heights, and its stack's polynomials under `cap`, as phase A lays it out.
+    fn class_of(
+        &self,
+        keys: &[Key],
+        tables: &[CommittedTable<'_, F, E>],
+        witness: &[cluster::WitnessTable<'_>],
+        cap: multilinear::whir_chain::StackVars,
+    ) -> Option<char> {
+        if !witness.is_empty() || keys.len() != tables.len() {
+            return None;
+        }
+        let kinds = keys
+            .iter()
+            .zip(tables)
+            .map(|(key, table)| {
+                let kind = match *key {
+                    Key::Streamed(t, _) => stream_base(t).to_string(),
+                    Key::Air(i) => slot_plan::kind_of(self.run_airs.get()?.air_refs()[i].name()),
+                    Key::Local(_) => "LOCAL_BYTES".to_string(),
+                };
+                Some((kind, table.num_vars()))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let shapes: Vec<(usize, usize)> = tables
+            .iter()
+            .map(|t| (t.num_committed_columns(), t.num_vars()))
+            .collect();
+        let polys = stark::multilinear_table::global_layout(&shapes, cap)
+            .ok()?
+            .num_polys();
+        slot_plan::class_of(&kinds, polys)
+    }
 }
 
 struct RangePack<'a, 'p> {
@@ -6441,6 +6494,25 @@ impl<'a> Packer<'a, '_> {
         bytes: usize,
         places: Option<Vec<Option<usize>>>,
     ) -> Result<(), Error> {
+        // Route 2: the group's class, from its tables; a test's held class
+        // waits for the finish.
+        let class = self
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.class_of(&keys, &tables, &witness, self.cap));
+        if let Some(labels) = self.labels.as_mut()
+            && class.is_some()
+            && class == labels.hold
+        {
+            labels.held.push(HeldGroup {
+                tables,
+                witness,
+                keys,
+                bytes,
+                places,
+            });
+            return Ok(());
+        }
         // As its groups close the prover knows only how far the block got, not
         // its total: the refusal says so, so the index is not read as a count.
         let reached = self.group_keys.len() + 1;
@@ -6469,24 +6541,6 @@ impl<'a> Packer<'a, '_> {
             }
         }
         if let Some(labels) = self.labels.as_mut() {
-            let class = (witness.is_empty())
-                .then(|| {
-                    keys.iter()
-                        .zip(&tables)
-                        .map(|(key, table)| {
-                            let kind = match *key {
-                                Key::Streamed(t, _) => stream_base(t).to_string(),
-                                Key::Air(i) => {
-                                    slot_plan::kind_of(labels.run_airs.get()?.air_refs()[i].name())
-                                }
-                                Key::Local(_) => "LOCAL_BYTES".to_string(),
-                            };
-                            Some((kind, table.num_vars()))
-                        })
-                        .collect::<Option<Vec<_>>>()
-                })
-                .flatten()
-                .and_then(|tables| slot_plan::class_of(&tables));
             let class = match class {
                 Some(c) if labels.fault => {
                     labels.fault = false;
@@ -6659,6 +6713,19 @@ impl<'a> Packer<'a, '_> {
             self.close()?;
         }
         self.flush_slots()?;
+        // A test's held class goes last, in its close order.
+        if let Some(labels) = self.labels.as_mut() {
+            labels.hold = None;
+            for held in std::mem::take(&mut labels.held) {
+                self.send(
+                    held.tables,
+                    held.witness,
+                    held.keys,
+                    held.bytes,
+                    held.places,
+                )?;
+            }
+        }
         if let Some(range) = self.range.take() {
             self.open_shapes.clear();
             let mut prepared = range.prepared;
@@ -7289,6 +7356,30 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
             locals,
         ));
         let groups = group_indices(keys, &names, n).map_err(e)?;
+        // Route 2: the same canonical order as the final statement's
+        // ([`slot_plan::canonical_order`] over the groups' labels).
+        let groups = if ROUTE2_SLOT_GROUPS {
+            let tables: Vec<Vec<(String, usize, usize)>> = groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|&i| {
+                            let i = i as usize;
+                            let kind = rest
+                                .names
+                                .get(i)
+                                .map_or("LOCAL_BYTES".to_string(), |name| slot_plan::kind_of(name));
+                            (kind, shapes[i].0, shapes[i].1)
+                        })
+                        .collect()
+                })
+                .collect();
+            let labels = slot_plan::labels_of_groups(&tables, commit_config.format.stack)?;
+            slot_plan::stated_groups(&groups, &slot_plan::canonical_order(&labels), n)
+        } else {
+            groups
+        };
         let config = format.chain_config(&shapes);
         if config.log_blowup != commit_config.log_blowup
             || config.log_folding != commit_config.log_folding
@@ -8673,13 +8764,22 @@ struct Laid {
 
 impl Laid {
     fn statement<'a>(&'a self, table_num_vars: &'a [u8]) -> BlockStatement<'a> {
+        self.statement_of(table_num_vars, &self.groups)
+    }
+
+    /// The statement with `groups` stated (route 2's canonical order).
+    fn statement_of<'a>(
+        &'a self,
+        table_num_vars: &'a [u8],
+        groups: &'a [Vec<u32>],
+    ) -> BlockStatement<'a> {
         BlockStatement {
             table_num_vars,
             runtime_page_ranges: &self.runtime_page_ranges,
             table_counts: &self.table_counts,
             public_output: &self.public_output,
             num_private_input_pages: self.num_private_input_pages,
-            groups: &self.groups,
+            groups,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: &self.call_tables,
@@ -10469,6 +10569,8 @@ fn prove_streamed_on_host<'a>(
                         labeler: slot_plan::Labeler::default(),
                         table: pack_labels,
                         fault: deviations.class_label_fault,
+                        hold: deviations.hold_class,
+                        held: Vec::new(),
                     }),
                     slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
                         run_airs,
@@ -10978,28 +11080,28 @@ fn prove_streamed_on_host<'a>(
                 }
                 cluster::Pass::Local => {
                     let mut groups = CommitAssignments::from(&grx);
-                    let block =
-                        BlockCommitted::commit_groups_labeled::<multilinear::whir_hash::WhirSponge>(
-                            (&mut groups).inspect(|group| {
-                                if let Some(ledger) = ledger {
-                                    ledger.sent.fetch_sub(memlog::group_bytes(group), Relaxed);
-                                }
-                            }),
-                            &commit_config,
-                            options.drop_levels,
-                            options.narrow,
-                            options.upload_ahead,
-                            ledger.map(|ledger| ledger.block.clone()),
-                            spill.clone(),
-                            // A measurement, off unless asked: the proof is the same.
-                            cs_probe.clone(),
-                            // Under local lookups: each group's digests and local
-                            // challenges right after its commit, and the lane's local
-                            // argues when it is on.
-                            local(),
-                            (ROUTE2_SLOT_GROUPS && range.is_none())
-                                .then(|| group_labels.clone()),
-                        );
+                    let block = BlockCommitted::commit_groups_labeled::<
+                        multilinear::whir_hash::WhirSponge,
+                    >(
+                        (&mut groups).inspect(|group| {
+                            if let Some(ledger) = ledger {
+                                ledger.sent.fetch_sub(memlog::group_bytes(group), Relaxed);
+                            }
+                        }),
+                        &commit_config,
+                        options.drop_levels,
+                        options.narrow,
+                        options.upload_ahead,
+                        ledger.map(|ledger| ledger.block.clone()),
+                        spill.clone(),
+                        // A measurement, off unless asked: the proof is the same.
+                        cs_probe.clone(),
+                        // Under local lookups: each group's digests and local
+                        // challenges right after its commit, and the lane's local
+                        // argues when it is on.
+                        local(),
+                        (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| group_labels.clone()),
+                    );
                     StreamPhaseA::Local(groups.finish(block))
                 }
             };
@@ -11478,9 +11580,67 @@ fn prove_streamed_on_host<'a>(
             ));
         }
         let table_num_vars: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+        // Route 2's canonical order (D-ROUTE2-ORDER (d)): the groups stated,
+        // absorbed and carried sorted by class (K, C, W, E, F, P), each class in
+        // its close order; phase B's state and order stay in commit indices.
+        // The labels are recomputed here from the laid groups and must be the
+        // ones the packer committed under.
+        let packed_labels = group_labels.all();
+        let mut local_base = 0usize;
+        let canon: Option<Vec<usize>> = if packed_labels.is_empty() {
+            None
+        } else {
+            let refs = run_airs
+                .get()
+                .ok_or_else(|| Error::Prover("the run's AIR set was never built".into()))?
+                .air_refs();
+            let tables: Vec<Vec<(String, usize, usize)>> = laid
+                .groups
+                .iter()
+                .map(|group| {
+                    group
+                        .iter()
+                        .map(|&i| {
+                            let i = i as usize;
+                            let kind = refs.get(i).map_or("LOCAL_BYTES".to_string(), |air| {
+                                slot_plan::kind_of(air.name())
+                            });
+                            (kind, laid.shapes[i].0, laid.shapes[i].1)
+                        })
+                        .collect()
+                })
+                .collect();
+            let labels = slot_plan::labels_of_groups(&tables, commit_config.format.stack)
+                .map_err(Error::Prover)?;
+            let differ = packed_labels.len() != labels.len()
+                || labels
+                    .iter()
+                    .zip(&packed_labels)
+                    .any(|(l, p)| Some(*l) != *p);
+            // A test's lying prover ([`Deviations::class_label_fault`]) goes on
+            // under the labels it committed under, for the verifier to refuse.
+            let labels = match (differ, deviations.class_label_fault) {
+                (false, _) => labels,
+                (true, true) => packed_labels.iter().map(|l| l.unwrap_or(0)).collect(),
+                (true, false) => {
+                    return Err(Error::Prover(format!(
+                        "route 2: the packer's labels {packed_labels:x?} are not the groups' \
+                         {labels:x?}"
+                    )));
+                }
+            };
+            let canon = slot_plan::canonical_order(&labels);
+            eprintln!("ROUTE2 CANONICAL ORDER: commit -> place {canon:?} · labels {labels:x?}");
+            local_base = refs.len();
+            Some(canon)
+        };
+        let stated_groups: Vec<Vec<u32>> = match &canon {
+            None => laid.groups.clone(),
+            Some(canon) => slot_plan::stated_groups(&laid.groups, canon, local_base),
+        };
         let mut transcript = multilinear::whir_hash::whir_sponge();
         let prepared_columns = std::mem::take(&mut laid.prepared);
-        let statement = laid.statement(&table_num_vars);
+        let statement = laid.statement_of(&table_num_vars, &stated_groups);
         let replay =
             block_phase_b_statement(inproc, &mut transcript, statement, &tag, elf_bytes, &config)?;
         let (prepared, tampered, derive) =
@@ -11489,7 +11649,13 @@ fn prove_streamed_on_host<'a>(
         if let Some(ledger) = ledger {
             ledger.line("prepared committed");
         }
-        let final_roots = prepared_roots(&prepared);
+        let mut final_roots = prepared_roots(&prepared);
+        if let Some(canon) = &canon {
+            for (group, _) in &mut final_roots {
+                *group = canon[*group];
+            }
+            final_roots.sort_by_key(|(group, _)| *group);
+        }
         if let Some(outcome) = early_outcome {
             let misses = crate::tables::trace_builder::rows_misses();
             match outcome.sent {
@@ -11538,9 +11704,11 @@ fn prove_streamed_on_host<'a>(
         let routes_before = multilinear::whir_commit::top_path_routes();
         let widens_before = multilinear::narrow::host_widens();
         let identity = |g: usize| g;
-        let fork_of: &dyn Fn(usize) -> usize = match &deviations.fork_of {
-            Some(f) => f,
-            None => &identity,
+        let canonical = |g: usize| canon.as_ref().map_or(g, |canon| canon[g]);
+        let fork_of: &dyn Fn(usize) -> usize = match (&deviations.fork_of, &canon) {
+            (Some(f), _) => f,
+            (None, Some(_)) => &canonical,
+            (None, None) => &identity,
         };
         // Phase B's order (N3): the groups with nothing dropped first, then the
         // rebuilt streamed and rest groups interleaved by their cells, so each
@@ -11669,14 +11837,17 @@ fn prove_streamed_on_host<'a>(
         }
         let (proof, argues, prepared_openings, groups, commit_ood, local_argues) =
             multilinear_block::block_prove_in_order::<_, _, _>(
-                block
-                    .with_phase_b_overlap(phase_b_overlap(options))
-                    .with_overlap_faults(deviations.overlap_faults)
-                    .with_sched_stamps(phase_b_sched)
-                    // Under `LAMBDA_VM_TWO_CARD_SPLIT` the groups may split over
-                    // two cards; a group phase B rebuilds stays on card 0, so
-                    // each class keeps its order on one driver.
-                    .with_two_card_split(classes.iter().map(Option::is_some).collect()),
+                match &canon {
+                    Some(canon) => block.with_canonical_order(canon.clone()),
+                    None => block,
+                }
+                .with_phase_b_overlap(phase_b_overlap(options))
+                .with_overlap_faults(deviations.overlap_faults)
+                .with_sched_stamps(phase_b_sched)
+                // Under `LAMBDA_VM_TWO_CARD_SPLIT` the groups may split over
+                // two cards; a group phase B rebuilds stays on card 0, so
+                // each class keeps its order on one driver.
+                .with_two_card_split(classes.iter().map(Option::is_some).collect()),
                 &config,
                 &mut transcript,
                 &openings,
@@ -11970,7 +12141,7 @@ fn prove_streamed_on_host<'a>(
             table_counts: laid.table_counts,
             public_output: laid.public_output,
             num_private_input_pages: laid.num_private_input_pages,
-            groups: laid.groups,
+            groups: stated_groups,
             prepared: prepared_openings,
             argues,
             commit_ood,

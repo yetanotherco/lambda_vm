@@ -116,6 +116,7 @@ where
                     split_on_host: false,
                     indexed_level: false,
                     inproc: None,
+                    canon: None,
                 },
             ));
         }
