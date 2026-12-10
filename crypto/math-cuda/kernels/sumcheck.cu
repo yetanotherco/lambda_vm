@@ -578,7 +578,7 @@ extern "C" __global__ void eq_expand_level_shares_ext3(uint64_t *__restrict__ ds
 // One level of the fraction tree: `p' = p_lo·q_hi + p_hi·q_lo`, `q' = q_lo·q_hi`
 // over the halves of the layer below. Out of place — the halves are read by
 // threads that write the level above.
-extern "C" __global__ void fraction_fold_ext3(const uint64_t *__restrict__ p,
+extern "C" __global__ __launch_bounds__(1024) void fraction_fold_ext3(const uint64_t *__restrict__ p,
                                               const uint64_t *__restrict__ q, uint64_t half,
                                               uint64_t *__restrict__ p_out,
                                               uint64_t *__restrict__ q_out) {
@@ -653,7 +653,7 @@ extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
 // one nobody has to store. The lower half is always there — the padding is
 // less than half the cube, because the count is rounded *up* to the power of
 // two above it.
-extern "C" __global__ void fraction_fold_padded_ext3(const uint64_t *__restrict__ p,
+extern "C" __global__ __launch_bounds__(1024) void fraction_fold_padded_ext3(const uint64_t *__restrict__ p,
                                                      const uint64_t *__restrict__ q, uint64_t half,
                                                      uint64_t real,
                                                      uint64_t *__restrict__ p_out,
@@ -752,10 +752,19 @@ extern "C" __global__ void eq_dot_base_ext3_many(const uint64_t *__restrict__ co
     Fe3 acc = ext3::zero();
     for (uint64_t h = blockIdx.x; h < his; h += gridDim.x) {
         const uint64_t *row = column + (h << lo_bits);
-        Fe3 s = ext3::zero();
+        Fe3 s;
+#if defined(__CUDA_ARCH__)
+        ext3::Acc192Ext3 sacc = ext3::acc192_from(ext3::zero());
+        for (uint64_t l = threadIdx.x; l < lo_len; l += blockDim.x) {
+            ext3::mac_base(sacc, load_ext(lo + l * 3), row[l]);
+        }
+        s = ext3::reduce192(sacc);
+#else
+        s = ext3::zero();
         for (uint64_t l = threadIdx.x; l < lo_len; l += blockDim.x) {
             s = ext3::add(s, ext3::mul_base(load_ext(lo + l * 3), row[l]));
         }
+#endif
         acc = ext3::add(acc, ext3::mul(s, load_ext(hi + h * 3)));
     }
     extern __shared__ uint64_t shared[];
@@ -799,11 +808,12 @@ extern "C" __global__ void batched_column_ext3(const uint64_t *__restrict__ colu
                                                uint64_t *__restrict__ out) {
     for (uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; row < rows;
          row += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 acc = ext3::zero();
+        ext3::Acc192Ext3 acc192 = ext3::acc192_from(ext3::zero());
         for (uint64_t m = 0; m < num_members; ++m) {
             uint64_t value = columns[members[m] * rows + row];
-            acc = ext3::add(acc, ext3::mul_base(load_ext(weights + m * 3), value));
+            ext3::mac_base(acc192, load_ext(weights + m * 3), value);
         }
+        Fe3 acc = ext3::reduce192(acc192);
         uint64_t *at = out + row * 3;
         at[0] = acc.a;
         at[1] = acc.b;
@@ -834,10 +844,20 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
                                               const uint64_t *__restrict__ d_r) {
     uint64_t total = width * half;
     Fe3 r = load_ext(d_r);
+#if defined(__CUDA_ARCH__)
+    bool half_pow2 = half != 0 && (half & (half - 1)) == 0;
+    unsigned half_shift = half_pow2 ? (unsigned)(__ffsll((long long)half) - 1) : 0u;
+    uint64_t half_mask = half - 1;
+#endif
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < total;
          task += (uint64_t)gridDim.x * blockDim.x) {
+#if defined(__CUDA_ARCH__)
+        uint64_t k = half_pow2 ? (task >> half_shift) : (task / half);
+        uint64_t j = half_pow2 ? (task & half_mask) : (task - k * half);
+#else
         uint64_t k = task / half;
         uint64_t j = task - k * half;
+#endif
         uint64_t *column = d_factors[k];
         Fe3 lo = load_ext(column + j * 3);
         Fe3 hi = load_ext(column + (j + half) * 3);
@@ -869,25 +889,53 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
 #define OP_ACC 6u
 #define NO_SELECTOR 0xFFFFFFFFu
 
+__device__ __forceinline__ uint64_t eval_lin_gl(uint64_t lo, uint64_t hi, uint64_t k) {
+    if (k == 0) return lo;
+    if (k == 1) return hi;
+    if (k == 2) return goldilocks::sub(goldilocks::add(hi, hi), lo);
+    uint64_t d = goldilocks::sub(hi, lo);
+    if (k == 3) return goldilocks::add(hi, goldilocks::add(d, d));
+    if (k <= 0xFFFFFFFFull) return goldilocks::add(lo, goldilocks::mul_u32(d, (uint32_t)k));
+    return goldilocks::add(lo, goldilocks::mul(d, k));
+}
+
+__device__ __forceinline__ Fe3 eval_lin_ext3(const Fe3 &lo, const Fe3 &hi, uint32_t k) {
+    if (k == 0) return lo;
+    if (k == 1) return hi;
+    if (k == 2) return ext3::sub(ext3::add(hi, hi), lo);
+    Fe3 d = ext3::sub(hi, lo);
+    if (k == 3) return ext3::add(hi, ext3::add(d, d));
+    return ext3::add(lo, ext3::mul_base_u32(d, k));
+}
+
 // A factor's value on the grid point `(a, b)` of group `x`, from its four rows
 // — base limbs of the lifted ext3 factor (`stride` 3), whose upper limbs are
 // zero before the first fold (the base-field precondition), or the base column
 // itself (`stride` 1: no lift). Bilinear, exact.
+// `(a, b)` is uniform per block (`blockIdx.y`): skip unused global loads on
+// corners/edges (2x-4x less bandwidth) and avoid 64x64 muls for small a, b <= 3.
 __device__ __forceinline__ uint64_t grid_value(const uint64_t *__restrict__ column, uint64_t x,
                                                uint64_t q, uint64_t a, uint64_t b,
                                                uint64_t stride) {
-    uint64_t f00 = column[x * stride];
-    uint64_t f01 = column[(x + q) * stride];
-    uint64_t f10 = column[(x + 2 * q) * stride];
-    uint64_t f11 = column[(x + 3 * q) * stride];
-    uint64_t da = goldilocks::sub(f10, f00);
-    uint64_t db = goldilocks::sub(f01, f00);
-    uint64_t dab = goldilocks::sub(goldilocks::sub(f11, f10), db);
-    uint64_t v = f00;
-    if (a) v = goldilocks::add(v, goldilocks::mul(da, a));
-    if (b) v = goldilocks::add(v, goldilocks::mul(db, b));
-    if (a && b) v = goldilocks::add(v, goldilocks::mul(dab, goldilocks::mul(a, b)));
-    return v;
+    if (a == 0) {
+        if (b == 0) return column[x * stride];
+        if (b == 1) return column[(x + q) * stride];
+        return eval_lin_gl(column[x * stride], column[(x + q) * stride], b);
+    }
+    if (a == 1) {
+        if (b == 0) return column[(x + 2 * q) * stride];
+        if (b == 1) return column[(x + 3 * q) * stride];
+        return eval_lin_gl(column[(x + 2 * q) * stride], column[(x + 3 * q) * stride], b);
+    }
+    if (b == 0) {
+        return eval_lin_gl(column[x * stride], column[(x + 2 * q) * stride], a);
+    }
+    if (b == 1) {
+        return eval_lin_gl(column[(x + q) * stride], column[(x + 3 * q) * stride], a);
+    }
+    uint64_t f0 = eval_lin_gl(column[x * stride], column[(x + q) * stride], b);
+    uint64_t f1 = eval_lin_gl(column[(x + 2 * q) * stride], column[(x + 3 * q) * stride], b);
+    return eval_lin_gl(f0, f1, a);
 }
 
 // One thread per (group, grid point): `gridDim.y` is the point count and each
@@ -1205,7 +1253,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
 
     Fe3 acc = ext3::zero();
     if (blockIdx.y < num_a) {
-        uint64_t k = d_node_ints[blockIdx.y];
+        uint32_t k = d_node_ints[blockIdx.y];
         for (uint64_t j = start; j < half; j += step) {
             Fe3 c = ext3::zero();
             for (uint64_t i = 0; i < num_nodes; i++) {
@@ -1213,11 +1261,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
                 switch (nd.op) {
                 case OP_VAR: {
                     const uint64_t *column = d_factors[nd.a];
-                    Fe3 lo = load_ext(column + j * 3);
-                    Fe3 v = lo;
-                    if (k) {
+                    Fe3 v;
+                    if (k == 0) {
+                        v = load_ext(column + j * 3);
+                    } else if (k == 1) {
+                        v = load_ext(column + (j + half) * 3);
+                    } else {
+                        Fe3 lo = load_ext(column + j * 3);
                         Fe3 hi = load_ext(column + (j + half) * 3);
-                        v = ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), k));
+                        v = eval_lin_ext3(lo, hi, k);
                     }
                     store_slot(slots, num_threads, nd.res, v);
                     break;
@@ -1248,11 +1300,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
                     Fe3 v = load_slot(slots, num_threads, nd.a);
                     if (nd.b != NO_SELECTOR) {
                         const uint64_t *column = d_factors[nd.b];
-                        Fe3 lo = load_ext(column + j * 3);
-                        Fe3 s = lo;
-                        if (k) {
+                        Fe3 s;
+                        if (k == 0) {
+                            s = load_ext(column + j * 3);
+                        } else if (k == 1) {
+                            s = load_ext(column + (j + half) * 3);
+                        } else {
+                            Fe3 lo = load_ext(column + j * 3);
                             Fe3 hi = load_ext(column + (j + half) * 3);
-                            s = ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), k));
+                            s = eval_lin_ext3(lo, hi, k);
                         }
                         v = ext3::mul(v, s);
                     }
@@ -1348,8 +1404,13 @@ extern "C" __global__ void gkr_eq_levels_ext3(const uint64_t *__restrict__ point
 // `h` at one node, from the four halves' values there.
 __device__ __forceinline__ Fe3 gkr_h(const Fe3 &a, const Fe3 &b, const Fe3 &c, const Fe3 &d,
                                      const Fe3 &lambda) {
+#if defined(__CUDA_ARCH__)
+    // Factored: a*d + b*c + lambda*(c*d) = d*(a + lambda*c) + b*c (3 ext3::muls instead of 4).
+    return ext3::add(ext3::mul(d, ext3::add(a, ext3::mul(lambda, c))), ext3::mul(b, c));
+#else
     Fe3 cd = ext3::mul(c, d);
     return ext3::add(ext3::add(ext3::mul(a, d), ext3::mul(b, c)), ext3::mul(lambda, cd));
+#endif
 }
 
 // An input layer kept without its padding (`crate::gkr::DeviceFractionTree::from_truncated_input`):
@@ -1974,14 +2035,14 @@ __device__ __forceinline__ void gkr_input_cell(
 #pragma unroll
     for (int h = 0; h < 2; h++) {
         uint64_t which = 2 * s + h;
-        Fe3 acc = load_ext(d_constants + which * 3);
+        ext3::Acc192Ext3 acc = ext3::acc192_from(load_ext(d_constants + which * 3));
         for (uint32_t t = d_side_start[which]; t < d_side_start[which + 1]; t++) {
             uint64_t k = r + d_terms[2 * t + 1];
             if (k >= rows) k -= rows;
             uint64_t value = d_columns[d_terms[2 * t] + k];
-            acc = ext3::add(acc, ext3::mul_base(load_ext(d_coeffs + (uint64_t)t * 3), value));
+            ext3::mac_base(acc, load_ext(d_coeffs + (uint64_t)t * 3), value);
         }
-        side[h] = acc;
+        side[h] = ext3::reduce192(acc);
     }
     p_cell = side[0];
     q_cell = side[1];
@@ -2003,14 +2064,24 @@ extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
     uint64_t *__restrict__ p_out, uint64_t *__restrict__ q_out, uint32_t fault, uint32_t single) {
     uint64_t quarter = cube / 4;
     uint64_t stored = stored_slots * rows;
+#if defined(__CUDA_ARCH__)
+    bool rows_pow2 = rows != 0 && (rows & (rows - 1)) == 0;
+    unsigned rows_shift = rows_pow2 ? (unsigned)(__ffsll((long long)rows) - 1) : 0u;
+    uint64_t rows_mask = rows - 1;
+#endif
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < quarter;
          i += (uint64_t)gridDim.x * blockDim.x) {
         Fe3 pc[4], qc[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint64_t cell = i + (uint64_t)k * quarter;
+#if defined(__CUDA_ARCH__)
+            uint64_t s = rows_pow2 ? (cell >> rows_shift) : (cell / rows);
+            uint64_t r = rows_pow2 ? (cell & rows_mask) : (cell - s * rows);
+#else
             uint64_t s = cell / rows;
             uint64_t r = cell - s * rows;
+#endif
             gkr_input_cell(d_columns, rows, d_side_start, d_terms, d_coeffs, d_constants,
                            interactions, s, r, pc[k], qc[k]);
             if (cell < stored) {

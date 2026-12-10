@@ -344,17 +344,15 @@ extern "C" __global__ void whir_lean_colmap(uint16_t *__restrict__ colmap, uint6
     }
 }
 
-// `(w(x), f(x))` from the shares.
-__device__ __forceinline__ void whir_lean_value(const uint16_t *__restrict__ colmap,
-                                                const uint64_t *__restrict__ shares,
-                                                const uint64_t *__restrict__ eqbuf,
-                                                const uint64_t *__restrict__ data, uint64_t x,
-                                                Fe3 &w, uint64_t &f) {
+// `(w(x), f(x))` from the shares; returns false if empty (WHIR_LEAN_NONE).
+__device__ __forceinline__ bool whir_lean_value_opt(const uint16_t *__restrict__ colmap,
+                                                    const uint64_t *__restrict__ shares,
+                                                    const uint64_t *__restrict__ eqbuf,
+                                                    const uint64_t *__restrict__ data, uint64_t x,
+                                                    Fe3 &w, uint64_t &f) {
     uint16_t id = colmap[x];
     if (id == WHIR_LEAN_NONE) {
-        w = ext3::zero();
-        f = 0;
-        return;
+        return false;
     }
     const uint64_t *share = shares + (uint64_t)id * WHIR_LEAN_SHARE_WORDS;
     uint64_t row = x - share[0];
@@ -365,6 +363,19 @@ __device__ __forceinline__ void whir_lean_value(const uint16_t *__restrict__ col
     Fe3 eq = ext3::mul(ext3::make(eqbuf[hi_at], eqbuf[hi_at + 1], eqbuf[hi_at + 2]),
                        ext3::make(eqbuf[lo_at], eqbuf[lo_at + 1], eqbuf[lo_at + 2]));
     w = ext3::mul(ext3::make(share[5], share[6], share[7]), eq);
+    return true;
+}
+
+// `(w(x), f(x))` from the shares.
+__device__ __forceinline__ void whir_lean_value(const uint16_t *__restrict__ colmap,
+                                                const uint64_t *__restrict__ shares,
+                                                const uint64_t *__restrict__ eqbuf,
+                                                const uint64_t *__restrict__ data, uint64_t x,
+                                                Fe3 &w, uint64_t &f) {
+    if (!whir_lean_value_opt(colmap, shares, eqbuf, data, x, w, f)) {
+        w = ext3::zero();
+        f = 0;
+    }
 }
 
 // One rest-position's share of round `s` (1-based) over `n` variables: the
@@ -380,25 +391,48 @@ __device__ void whir_lean_round_at(const uint16_t *__restrict__ colmap,
                                    uint64_t rest, Fe3 *acc) {
     uint32_t below = n - s;  // bits under the round's variable
     uint64_t half = 1ull << below;
-    Fe3 w_lo = ext3::zero(), w_hi = ext3::zero(), f_lo = ext3::zero(), f_hi = ext3::zero();
+    Fe3 w_lo = ext3::zero(), w_hi = ext3::zero();
+    ext3::Acc192Ext3 f_lo_acc = ext3::acc192_from(ext3::zero());
+    ext3::Acc192Ext3 f_hi_acc = ext3::acc192_from(ext3::zero());
     uint64_t prefixes = 1ull << (s - 1);
     for (uint64_t p = 0; p < prefixes; ++p) {
         Fe3 c = ext3::make(eqc[p * 3], eqc[p * 3 + 1], eqc[p * 3 + 2]);
         uint64_t x_lo = (p << (below + 1)) | rest;
         Fe3 w;
         uint64_t f;
-        whir_lean_value(colmap, shares, eqbuf, data, x_lo, w, f);
-        w_lo = ext3::add(w_lo, ext3::mul(c, w));
-        f_lo = ext3::add(f_lo, ext3::mul_base(c, f));
-        whir_lean_value(colmap, shares, eqbuf, data, x_lo | half, w, f);
-        w_hi = ext3::add(w_hi, ext3::mul(c, w));
-        f_hi = ext3::add(f_hi, ext3::mul_base(c, f));
+        if (whir_lean_value_opt(colmap, shares, eqbuf, data, x_lo, w, f)) {
+            w_lo = ext3::add(w_lo, ext3::mul(c, w));
+            ext3::mac_base(f_lo_acc, c, f);
+        }
+        if (whir_lean_value_opt(colmap, shares, eqbuf, data, x_lo | half, w, f)) {
+            w_hi = ext3::add(w_hi, ext3::mul(c, w));
+            ext3::mac_base(f_hi_acc, c, f);
+        }
     }
+    Fe3 f_lo = ext3::reduce192(f_lo_acc);
+    Fe3 f_hi = ext3::reduce192(f_hi_acc);
     Fe3 w_d = ext3::sub(w_hi, w_lo), f_d = ext3::sub(f_hi, f_lo);
     for (uint32_t ti = 0; ti < num_t; ++ti) {
         Fe3 t = ext3::make(d_t[ti * 3], d_t[ti * 3 + 1], d_t[ti * 3 + 2]);
-        Fe3 w_t = ext3::add(w_lo, ext3::mul(t, w_d));
-        Fe3 f_t = ext3::add(f_lo, ext3::mul(t, f_d));
+        Fe3 w_t, f_t;
+        if (t.b == 0 && t.c == 0 && t.a <= 3) {
+            if (t.a == 0) {
+                w_t = w_lo;
+                f_t = f_lo;
+            } else if (t.a == 1) {
+                w_t = w_hi;
+                f_t = f_hi;
+            } else if (t.a == 2) {
+                w_t = ext3::add(w_hi, w_d);
+                f_t = ext3::add(f_hi, f_d);
+            } else {
+                w_t = ext3::add(w_hi, ext3::add(w_d, w_d));
+                f_t = ext3::add(f_hi, ext3::add(f_d, f_d));
+            }
+        } else {
+            w_t = ext3::add(w_lo, ext3::mul(t, w_d));
+            f_t = ext3::add(f_lo, ext3::mul(t, f_d));
+        }
         acc[ti] = ext3::add(acc[ti], ext3::mul(w_t, f_t));
     }
 }
