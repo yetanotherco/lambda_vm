@@ -1205,14 +1205,14 @@ impl<'f> FusedZerocheck<'f> {
             .iter()
             .map(|sum| if *sum == sums[0] { "1" } else { "0" })
             .collect::<String>();
-        let grids = grids.map(|g| g.to_string()).join(",");
+        let grid_list = grids.map(|g| g.to_string()).join(",");
         eprintln!(
             "ZCALL half={half} num_a={num_a} nodes={} slots={} width={} grid={} \
              us_old={:.1} us_g={:.1} us_gx={:.1} us_r={:.1} us_rx={:.1} eq={}",
             self.num_nodes,
             self.num_slots,
             self.width,
-            grids,
+            grid_list,
             ms[0] * 1e3,
             ms[1] * 1e3,
             ms[2] * 1e3,
