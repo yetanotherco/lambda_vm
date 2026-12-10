@@ -612,12 +612,14 @@ fn closedr_small_program_two_ranges() {
         closedr::edge_from(
             &pair.proofs[0].groups,
             pair.proofs[0].table_num_vars.len(),
-            h0.edge_pages.len()
+            h0.edge_pages.len(),
+            0
         ),
         closedr::edge_from(
             &pair.proofs[1].groups,
             pair.proofs[1].table_num_vars.len(),
-            h1.edge_pages.len()
+            h1.edge_pages.len(),
+            0
         ),
     );
     // The pair checked as another block's (one output byte different, or
@@ -1004,8 +1006,7 @@ fn closedr_real_verify() {
     let _guard = lock();
     let dir = std::path::PathBuf::from(dir);
     let elf = std::fs::read(elf).unwrap();
-    let format = BlockFormat::production().with_page_run(0);
-    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let (format, opts, _) = closedr_format();
     let read_proof = |name: &str| -> BlockWhirProof {
         let bytes = std::fs::read(dir.join(format!("{name}.proof"))).unwrap();
         rkyv::from_bytes::<BlockWhirProof, rkyv::rancor::Error>(&bytes).unwrap()
@@ -1087,9 +1088,7 @@ fn closedr_prod_part() {
     std::fs::create_dir_all(&out).expect("the output directory");
     let elf = std::fs::read(elf).expect("the ELF");
     let input = std::fs::read(input).expect("the input");
-    let format = BlockFormat::production().with_page_run(0);
-    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    let options = BlockOptions::production();
+    let (format, opts, options) = closedr_format();
     let repeat: usize = std::env::var("CLOSEDR_REPEAT")
         .ok()
         .and_then(|r| r.parse().ok())
@@ -1143,7 +1142,7 @@ fn closedr_prod_part() {
         closedr::set(None);
         closedr::set_prover_range(range);
         let t = std::time::Instant::now();
-        let proved = block_whir::prove_block_whir(&elf, &input, &opts, &format, &options);
+        let proved = prove_in(&elf, &input, &opts, &format, &options);
         let secs = t.elapsed().as_secs_f64();
         let header = closedr::get();
         closedr::set_prover_range(None);
@@ -1229,4 +1228,92 @@ fn closedr_small_streamed_pair() {
         run.verify_pair(&later, [&later.headers[0], &later.headers[1]])
             .is_err()
     );
+}
+
+/// The closed ranges' format (`CLOSEDR_FORMAT`): `pr0` (default: the
+/// production format with page runs off, no local lookups) or `default`
+/// (today's DEFAULT: local lookups per group, page runs on), with its proof
+/// options and the production block options.
+fn closedr_format() -> (BlockFormat, ProofOptions, BlockOptions) {
+    match std::env::var("CLOSEDR_FORMAT").as_deref() {
+        Ok("default") => crate::lfm::levels::default_block_base().expect("the default base"),
+        _ => {
+            let format = BlockFormat::production().with_page_run(0);
+            let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+            (format, opts, BlockOptions::production())
+        }
+    }
+}
+
+/// The streamed prove under `format`: the local-lookup entry for a format
+/// with local lookups.
+fn prove_in(
+    elf: &[u8],
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<(BlockWhirProof, block_whir::BlockStamps), crate::Error> {
+    if format.local_lookups() {
+        block_whir::prove_block_whir_local_observed_groups(
+            elf,
+            input,
+            opts,
+            format,
+            options,
+            &|_, _| {},
+            &|_| {},
+        )
+    } else {
+        block_whir::prove_block_whir(elf, input, opts, format, options)
+    }
+}
+
+/// ★ Piece 4 under today's DEFAULT format (local lookups per group, page runs
+/// on) on the small program: both ranges proved by the streamed prover, the
+/// pair verifies; range 1 from a later cut refused.
+#[test]
+fn closedr_small_streamed_pair_default() {
+    let _guard = lock();
+    let mut run = Run::asm("closedr_two_ranges");
+    let (format, opts, _) = crate::lfm::levels::default_block_base().expect("the default base");
+    run.format = format;
+    run.opts = opts;
+    run.options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 3);
+    run.options.layout_workers = 2;
+    let prove = |id: u8, cut: usize| {
+        closedr::set(None);
+        closedr::set_prover_range(Some(closedr::ProverRange { id, cut }));
+        let proved = prove_in(&run.elf, &run.private, &run.opts, &run.format, &run.options);
+        let header = closedr::get();
+        closedr::set_prover_range(None);
+        closedr::set(None);
+        let (proof, _) = proved.unwrap_or_else(|e| panic!("range {id} at {cut}: {e:?}"));
+        (proof, header.expect("a header"))
+    };
+    let (p0, h0) = prove(0, 96);
+    let (p1, h1) = prove(1, 96);
+    eprintln!(
+        "CLOSEDR small DEFAULT: range 0 {} tables {} groups ({} local), range 1 {} tables {} groups ({} local), {} EDGE pages",
+        p0.table_num_vars.len(),
+        p0.groups.len(),
+        p0.local.len(),
+        p1.table_num_vars.len(),
+        p1.groups.len(),
+        p1.local.len(),
+        h0.edge_pages.len()
+    );
+    let pair = Pair {
+        proofs: [p0, p1],
+        headers: [h0, h1],
+        stamps: Default::default(),
+    };
+    assert_eq!(run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]), Ok(()));
+    let (q1, g1) = prove(1, 128);
+    let later = Pair {
+        proofs: [pair.proofs[0].clone(), q1],
+        headers: [pair.headers[0].clone(), g1],
+        stamps: Default::default(),
+    };
+    assert!(run.verify_pair(&later, [&later.headers[0], &later.headers[1]]).is_err());
 }

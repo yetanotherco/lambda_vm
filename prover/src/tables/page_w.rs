@@ -801,6 +801,18 @@ pub fn page_table_interactions(
 ) -> Result<Vec<BusInteraction>, String> {
     check_page_table(table)?;
     let pages = table.configs(configs)?;
+    // PoC closed ranges: a block hands its words over the cut only when
+    // every page of it is an EDGE page, and none when none is.
+    let edge = crate::closedr::edge_send(table.base);
+    if pages
+        .iter()
+        .any(|c| crate::closedr::edge_send(c.page_base) != edge)
+    {
+        return Err(format!(
+            "closedr: {} mixes EDGE pages and other pages",
+            table.name()
+        ));
+    }
     match table.kind {
         PageTableKind::Page => bus_interactions(table.base, pages[0].is_private_input),
         PageTableKind::Private => bus_interactions(table.base, true),
@@ -815,7 +827,7 @@ pub fn page_table_interactions(
                     BusValue::constant(u64::from(base_hi)),
                 ]
             };
-            Ok(vec![
+            let mut interactions = vec![
                 BusInteraction::receiver(
                     BusId::MemWord,
                     Multiplicity::One,
@@ -834,7 +846,33 @@ pub fn page_table_interactions(
                         [column(zero_cols::FINI_LO), column(zero_cols::FINI_HI)],
                     ),
                 ),
-            ])
+            ];
+            // PoC closed ranges: range 0's zero block hands its final words
+            // over the cut (range 1 holds no zero EDGE page: its EDGE pages
+            // are private-init).
+            match edge {
+                Some(true) => {
+                    let [a_lo, a_hi] = address();
+                    interactions.push(BusInteraction::sender(
+                        BusId::Edge,
+                        Multiplicity::One,
+                        vec![
+                            a_lo,
+                            a_hi,
+                            column(zero_cols::FINI_LO),
+                            column(zero_cols::FINI_HI),
+                        ],
+                    ));
+                }
+                Some(false) => {
+                    return Err(format!(
+                        "closedr: {} is a zero block of EDGE pages in range 1",
+                        table.name()
+                    ));
+                }
+                None => {}
+            }
+            Ok(interactions)
         }
     }
 }

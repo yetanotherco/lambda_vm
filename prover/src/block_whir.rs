@@ -8233,7 +8233,7 @@ fn lay_out_rest_streamed<'a>(
     // PoC closed ranges (piece 4): the EDGE tables, last in AIR order, laid
     // out after the finish's tables (before BITWISE when it goes last); the
     // packer holds them back for trailing groups of their own.
-    let edge_from = refs.len() - airs.edges.len();
+    let edge_from = refs.len() - airs.local_bytes.len() - airs.edges.len();
     let mut closedr_edges = if airs.edges.is_empty() {
         None
     } else {

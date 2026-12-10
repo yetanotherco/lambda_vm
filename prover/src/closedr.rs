@@ -633,20 +633,26 @@ pub(crate) fn edge_from(
     groups: &[Vec<u32>],
     tables: usize,
     edges: usize,
+    locals: usize,
 ) -> Result<Option<usize>, &'static str> {
     if edges == 0 {
         return Ok(None);
     }
-    let first_table = tables
+    // The EDGE tables are the `edges` tables before the `locals` LOCAL_BYTES
+    // tables, which close the table list.
+    let end_table = tables
+        .checked_sub(locals)
+        .ok_or("fewer tables than LOCAL_BYTES tables")? as u64;
+    let first_table = (end_table as usize)
         .checked_sub(edges)
         .ok_or("fewer tables than EDGE pages")? as u64;
+    let is_edge = |i: u32| (first_table..end_table).contains(&u64::from(i));
     let first = groups
         .iter()
-        .position(|g| g.iter().any(|&i| u64::from(i) >= first_table))
+        .position(|g| g.iter().any(|&i| is_edge(i)))
         .ok_or("no EDGE group")?;
-    if groups[first..]
-        .iter()
-        .any(|g| g.iter().any(|&i| u64::from(i) < first_table))
+    if groups[first..].iter().any(|g| g.iter().any(|&i| !is_edge(i)))
+        || groups[..first].iter().any(|g| g.iter().any(|&i| is_edge(i)))
     {
         return Err("a group mixes EDGE and other tables, or an EDGE group is not trailing");
     }
@@ -682,10 +688,11 @@ fn edge_claim(
     edges: usize,
 ) -> Result<EdgeClaim, PairRefusal> {
     let tables = frame.shapes.len();
-    let first = edge_from(&proof.groups, tables, edges)
+    let locals = frame.airs.local_bytes.len();
+    let first = edge_from(&proof.groups, tables, edges, locals)
         .map_err(PairRefusal::Header)?
         .ok_or(PairRefusal::Header("no EDGE tables"))?;
-    let first_table = (tables - edges) as u32;
+    let first_table = (tables - locals - edges) as u32;
     let mut claim = EdgeClaim {
         groups: Vec::new(),
         codes: Vec::new(),

@@ -878,10 +878,12 @@ impl VmAirs {
         for air in &self.call_tables {
             refs.push(air.as_ref());
         }
-        for air in &self.local_bytes {
+        // PoC closed ranges: the EDGE tables before the LOCAL_BYTES tables,
+        // which come after every other (block index `N + j`).
+        for air in &self.edges {
             refs.push(air.as_ref());
         }
-        for air in &self.edges {
+        for air in &self.local_bytes {
             refs.push(air.as_ref());
         }
 
