@@ -77,6 +77,46 @@ pub mod bus_rows {
     }
 }
 
+/// A/B switch for the round kernel walking every node in one pass
+/// (`zc_round_all_*`): `LAMBDA_VM_ZC_ALLPTS` unset or `0` today's per-node
+/// kernel, `g` / `s` the one-pass kernel with its steps read from global /
+/// staged in shared memory, `shadow` today's kept and both timed beside it.
+pub mod all_points {
+    use std::sync::OnceLock;
+
+    /// `ZC_ALL_RED_WORDS` and `ZC_ALL_CHUNK` (steps) in `kernels/sumcheck.cu`.
+    pub(super) const RED_WORDS: u32 = 96;
+    pub(super) const CHUNK: u32 = 512;
+    /// The node counts a kernel is instantiated for.
+    pub(super) const MAX_NA: usize = 8;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Mode {
+        PerNode,
+        Stage(bool),
+        Shadow,
+    }
+
+    pub(super) fn mode() -> Mode {
+        static MODE: OnceLock<Mode> = OnceLock::new();
+        *MODE.get_or_init(|| match std::env::var("LAMBDA_VM_ZC_ALLPTS").as_deref() {
+            Ok("g") => Mode::Stage(false),
+            Ok("s") => Mode::Stage(true),
+            Ok("shadow") => Mode::Shadow,
+            _ => Mode::PerNode,
+        })
+    }
+
+    pub(super) fn fits(num_a: usize) -> bool {
+        (1..=MAX_NA).contains(&num_a)
+    }
+}
+
+fn canonical(v: u64) -> u64 {
+    const P: u64 = 0xFFFF_FFFF_0000_0001;
+    if v >= P { v - P } else { v }
+}
+
 /// Scratch ceiling for the per-thread slot files, as the round kernel's.
 const SLOT_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_THREADS: u64 = 1 << 20;
@@ -961,7 +1001,6 @@ impl<'f> FusedZerocheck<'f> {
         let rows = nodes.len() + 2;
         let extra = if self.second.is_some() { 2 } else { 0 };
         assert!(rows + extra <= MAX_ROWS, "nodes per launch");
-        let be = backend()?;
         let half = (self.len / 2) as u64;
         {
             let mut head = self.node_ints.slice_mut(0..nodes.len().max(1));
@@ -972,8 +1011,32 @@ impl<'f> FusedZerocheck<'f> {
             };
             self.stream.memcpy_htod(&ints, &mut head)?;
         }
+        let num_a = nodes.len();
+        let mode = all_points::mode();
+        let grid = match mode {
+            all_points::Mode::Stage(stage) if all_points::fits(num_a) => {
+                match self.launch_all(half, num_a, stage, None)? {
+                    Some(grid) => grid,
+                    None => self.launch_per_node(half, num_a, rows)?,
+                }
+            }
+            all_points::Mode::Shadow if all_points::fits(num_a) => {
+                self.shadow(half, num_a, rows)?
+            }
+            _ => self.launch_per_node(half, num_a, rows)?,
+        };
+        self.reduce_enqueue(rows, grid)?;
+        if self.second.is_some() {
+            self.second_round_enqueue(half, rows)?;
+        }
+        Ok(rows + extra)
+    }
+
+    /// Today's round kernel: one block row a walked node, then the bus's two.
+    fn launch_per_node(&mut self, half: u64, num_a: usize, rows: usize) -> Result<u32> {
+        let be = backend()?;
         let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
-        let num_a = nodes.len() as u32;
+        let num_a = num_a as u32;
         let q = self.rows / 4;
         let l = self
             .folded
@@ -1000,11 +1063,134 @@ impl<'f> FusedZerocheck<'f> {
                     shared_mem_bytes: block * 3 * 8,
                 })?;
         }
-        self.reduce_enqueue(rows, grid)?;
-        if self.second.is_some() {
-            self.second_round_enqueue(half, rows)?;
+        Ok(grid)
+    }
+
+    /// The round with every walked node in one pass (`zc_round_all_*`), its
+    /// partials into `out` (the session's when `None`) in today's layout.
+    /// `None` when the slot file affords too few threads.
+    fn launch_all(
+        &mut self,
+        half: u64,
+        num_a: usize,
+        stage: bool,
+        out: Option<&mut CudaSlice<u64>>,
+    ) -> Result<Option<u32>> {
+        let be = backend()?;
+        let words = 3 * self.num_slots.max(1) as u64 * num_a as u64;
+        let Some((grid, block)) = fit(half, 1, words, self.slots.len() as u64 / words) else {
+            return Ok(None);
+        };
+        let q = self.rows / 4;
+        let l = self
+            .folded
+            .slice(self.width * q * 3..(self.width + 1) * q * 3);
+        let function = &be.zc_round_all[(num_a - 1) * 2 + usize::from(stage)];
+        let shared = all_points::RED_WORDS + if stage { 2 * all_points::CHUNK } else { 0 };
+        let partials = match out {
+            Some(out) => out,
+            None => &mut self.partials,
+        };
+        unsafe {
+            self.stream
+                .launch_builder(function)
+                .arg(&self.folded_ptrs)
+                .arg(&half)
+                .arg(&self.nodes)
+                .arg(&self.num_nodes)
+                .arg(&self.ext_consts)
+                .arg(&self.betas)
+                .arg(&self.node_ints)
+                .arg(&self.eq_r)
+                .arg(&self.eq_rho)
+                .arg(&l)
+                .arg(&mut self.slots)
+                .arg(partials)
+                .launch(LaunchConfig {
+                    grid_dim: (grid, 3, 1),
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: shared * 8,
+                })?;
         }
-        Ok(rows + extra)
+        Ok(Some(grid))
+    }
+
+    /// A/B only (`LAMBDA_VM_ZC_ALLPTS=shadow`): today's kernel and both
+    /// one-pass variants on this round's inputs, each timed twice in turn by
+    /// events, their sums compared canonically; one `ZCALL` line a round on
+    /// stderr. Today's partials are what the round keeps.
+    fn shadow(&mut self, half: u64, num_a: usize, rows: usize) -> Result<u32> {
+        let be = backend()?;
+        let timed = || Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let mut extra = [
+            self.stream
+                .alloc_zeros::<u64>(MAX_ROWS * MAX_GRID as usize * 3)?,
+            self.stream
+                .alloc_zeros::<u64>(MAX_ROWS * MAX_GRID as usize * 3)?,
+        ];
+        let mut ms = [f32::MAX; 3];
+        let mut grids = [0u32; 3];
+        for _ in 0..2 {
+            let e0 = self.stream.record_event(timed())?;
+            grids[0] = self.launch_per_node(half, num_a, rows)?;
+            let e1 = self.stream.record_event(timed())?;
+            let g = self.launch_all(half, num_a, false, Some(&mut extra[0]))?;
+            let e2 = self.stream.record_event(timed())?;
+            let s = self.launch_all(half, num_a, true, Some(&mut extra[1]))?;
+            let e3 = self.stream.record_event(timed())?;
+            let (Some(g), Some(s)) = (g, s) else {
+                eprintln!(
+                    "ZCALL skip half={half} num_a={num_a} slots={}",
+                    self.num_slots
+                );
+                return Ok(grids[0]);
+            };
+            grids[1] = g;
+            grids[2] = s;
+            ms[0] = ms[0].min(e0.elapsed_ms(&e1)?);
+            ms[1] = ms[1].min(e1.elapsed_ms(&e2)?);
+            ms[2] = ms[2].min(e2.elapsed_ms(&e3)?);
+        }
+        let mut sums = Vec::new();
+        for (k, partials) in [&self.partials, &extra[0], &extra[1]]
+            .into_iter()
+            .enumerate()
+        {
+            let mut out = self.stream.alloc_zeros::<u64>(rows * 3)?;
+            unsafe {
+                self.stream
+                    .launch_builder(&be.sum_partials_ext3)
+                    .arg(partials)
+                    .arg(&(grids[k] as u64))
+                    .arg(&mut out)
+                    .launch(LaunchConfig {
+                        grid_dim: (rows as u32, 1, 1),
+                        block_dim: (256, 1, 1),
+                        shared_mem_bytes: 256 * 3 * 8,
+                    })?;
+            }
+            sums.push(crate::readback::clone_dtoh(&self.stream, &out)?);
+        }
+        self.stream.synchronize()?;
+        for sum in &mut sums {
+            sum.iter_mut().for_each(|v| *v = canonical(*v));
+        }
+        eprintln!(
+            "ZCALL half={half} num_a={num_a} nodes={} slots={} width={} grid={},{},{} \
+             us_old={:.1} us_g={:.1} us_s={:.1} eq_g={} eq_s={}",
+            self.num_nodes,
+            self.num_slots,
+            self.width,
+            grids[0],
+            grids[1],
+            grids[2],
+            ms[0] * 1e3,
+            ms[1] * 1e3,
+            ms[2] * 1e3,
+            sums[1] == sums[0],
+            sums[2] == sums[0],
+        );
+        Ok(grids[0])
     }
 
     /// The second bus's `B'(0)` and `B'(1)` into the sums at rows `at` and

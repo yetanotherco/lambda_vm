@@ -1296,6 +1296,242 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     }
 }
 
+// ── `zc_round_gruen` with every walked node in one pass ────────────────────────
+//
+// The same sums as `zc_round_gruen`, the program walked once a cube index for
+// all `NA` integer nodes instead of once a node: a step's descriptor is read and
+// dispatched once, a factor's `lo` and `hi` are read once, and the `NA`
+// independent ext3 operations a step gives the thread its own parallelism. Block
+// row 0 is the constraint part, its sum at node `p` going to partial row `p`;
+// rows 1 and 2 are the bus's `B(0)`, `B(1)` at rows `NA`, `NA + 1` — the layout
+// `zc_round_gruen` writes, so the same reduce follows. Slot `s` at node `p`,
+// component `k`, is `d_slots[((s·NA + p)·3 + k)·num_threads + tid]` with
+// `num_threads` row 0's threads. `STAGE`: the steps are copied into shared
+// memory a chunk at a time and read from there.
+#define ZC_ALL_CHUNK 512u
+#define ZC_ALL_RED_WORDS 96u
+
+template <int NA>
+__device__ __forceinline__ Fe3 all_ld(const uint64_t *slots, uint64_t stride, uint32_t s, int p) {
+    const uint64_t *q = slots + ((uint64_t)s * NA + p) * 3 * stride;
+    return ext3::make(q[0], q[stride], q[2 * stride]);
+}
+
+template <int NA>
+__device__ __forceinline__ void all_st(uint64_t *slots, uint64_t stride, uint32_t s, int p,
+                                       const Fe3 &v) {
+    uint64_t *q = slots + ((uint64_t)s * NA + p) * 3 * stride;
+    q[0] = v.a;
+    q[stride] = v.b;
+    q[2 * stride] = v.c;
+}
+
+// The block's sum of `v` in thread 0 (warp shuffles, then one word a warp in
+// `red`, `ZC_ALL_RED_WORDS` u64). Every thread of the block must call it.
+__device__ __forceinline__ Fe3 all_block_sum(Fe3 v, uint64_t *red) {
+    for (int off = 16; off > 0; off >>= 1) {
+        Fe3 o = ext3::make(__shfl_down_sync(0xFFFFFFFFu, v.a, off),
+                           __shfl_down_sync(0xFFFFFFFFu, v.b, off),
+                           __shfl_down_sync(0xFFFFFFFFu, v.c, off));
+        v = ext3::add(v, o);
+    }
+    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __syncthreads();
+    if (lane == 0) {
+        red[warp * 3 + 0] = v.a;
+        red[warp * 3 + 1] = v.b;
+        red[warp * 3 + 2] = v.c;
+    }
+    __syncthreads();
+    Fe3 s = ext3::zero();
+    if (threadIdx.x == 0) {
+        for (uint32_t w = 0; w < blockDim.x / 32; w++) s = ext3::add(s, load_ext(red + w * 3));
+    }
+    return s;
+}
+
+// A factor at the `NA` nodes: `lo + k·(hi − lo)`, `lo` itself at `k = 0`.
+template <int NA>
+__device__ __forceinline__ void all_factor(const uint64_t *column, uint64_t j, uint64_t half,
+                                           const uint64_t (&k)[NA], Fe3 (&out)[NA]) {
+    Fe3 lo = load_ext(column + j * 3);
+    Fe3 hi = load_ext(column + (j + half) * 3);
+    Fe3 d = ext3::sub(hi, lo);
+#pragma unroll
+    for (int p = 0; p < NA; p++) out[p] = k[p] ? ext3::add(lo, ext3::mul_base(d, k[p])) : lo;
+}
+
+template <int NA, bool STAGE>
+__device__ __forceinline__ void zc_round_all_body(
+    const uint64_t *const *__restrict__ d_factors, uint64_t half,
+    const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,
+    const uint64_t *__restrict__ d_consts, const uint64_t *__restrict__ d_betas,
+    const uint32_t *__restrict__ d_node_ints, const uint64_t *__restrict__ d_eq_r,
+    const uint64_t *__restrict__ d_eq_rho, const uint64_t *__restrict__ d_l,
+    uint64_t *__restrict__ d_slots, uint64_t *__restrict__ d_partials) {
+    extern __shared__ uint64_t shm[];
+    uint64_t *red = shm;
+    uint64_t *staged = shm + ZC_ALL_RED_WORDS;
+    const uint64_t num_threads = (uint64_t)gridDim.x * blockDim.x;
+    const uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+
+    if (blockIdx.y == 0) {
+        uint64_t *slots = d_slots + tid;
+        uint64_t k[NA];
+#pragma unroll
+        for (int p = 0; p < NA; p++) k[p] = d_node_ints[p];
+        Fe3 acc[NA];
+#pragma unroll
+        for (int p = 0; p < NA; p++) acc[p] = ext3::zero();
+        // Block-uniform trip count: the staging's barriers need every thread.
+        for (uint64_t base = (uint64_t)blockIdx.x * blockDim.x; base < half; base += num_threads) {
+            uint64_t j = base + threadIdx.x;
+            const bool valid = j < half;
+            if (!valid) j = 0;
+            Fe3 c[NA];
+#pragma unroll
+            for (int p = 0; p < NA; p++) c[p] = ext3::zero();
+            const uint64_t chunk = STAGE ? (uint64_t)ZC_ALL_CHUNK : (num_nodes ? num_nodes : 1);
+            for (uint64_t first = 0; first < num_nodes; first += chunk) {
+                const uint64_t count = num_nodes - first < chunk ? num_nodes - first : chunk;
+                const uint64_t *src = d_nodes + 2 * first;
+                if (STAGE) {
+                    __syncthreads();
+                    for (uint64_t w = threadIdx.x; w < 2 * count; w += blockDim.x) {
+                        staged[w] = src[w];
+                    }
+                    __syncthreads();
+                    src = staged;
+                }
+                for (uint64_t i = 0; i < count; i++) {
+                    Node nd = load_node(src, i);
+                    switch (nd.op) {
+                    case OP_VAR: {
+                        Fe3 v[NA];
+                        all_factor<NA>(d_factors[nd.a], j, half, k, v);
+#pragma unroll
+                        for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, v[p]);
+                        break;
+                    }
+                    case OP_FIXED: {
+                        Fe3 v = load_ext(d_consts + (uint64_t)nd.a * 3);
+#pragma unroll
+                        for (int p = 0; p < NA; p++) all_st<NA>(slots, num_threads, nd.res, p, v);
+                        break;
+                    }
+                    case OP_ADD:
+#pragma unroll
+                        for (int p = 0; p < NA; p++)
+                            all_st<NA>(slots, num_threads, nd.res, p,
+                                       ext3::add(all_ld<NA>(slots, num_threads, nd.a, p),
+                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
+                        break;
+                    case OP_SUB:
+#pragma unroll
+                        for (int p = 0; p < NA; p++)
+                            all_st<NA>(slots, num_threads, nd.res, p,
+                                       ext3::sub(all_ld<NA>(slots, num_threads, nd.a, p),
+                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
+                        break;
+                    case OP_MUL:
+#pragma unroll
+                        for (int p = 0; p < NA; p++)
+                            all_st<NA>(slots, num_threads, nd.res, p,
+                                       ext3::mul(all_ld<NA>(slots, num_threads, nd.a, p),
+                                                 all_ld<NA>(slots, num_threads, nd.b, p)));
+                        break;
+                    case OP_NEG:
+#pragma unroll
+                        for (int p = 0; p < NA; p++)
+                            all_st<NA>(slots, num_threads, nd.res, p,
+                                       ext3::neg(all_ld<NA>(slots, num_threads, nd.a, p)));
+                        break;
+                    case OP_ACC: {
+                        Fe3 beta = load_ext(d_betas + (uint64_t)nd.res * 3);
+                        if (nd.b != NO_SELECTOR) {
+                            Fe3 s[NA];
+                            all_factor<NA>(d_factors[nd.b], j, half, k, s);
+#pragma unroll
+                            for (int p = 0; p < NA; p++)
+                                c[p] = ext3::add(
+                                    c[p], ext3::mul(beta, ext3::mul(all_ld<NA>(slots, num_threads,
+                                                                               nd.a, p),
+                                                                    s[p])));
+                        } else {
+#pragma unroll
+                            for (int p = 0; p < NA; p++)
+                                c[p] = ext3::add(
+                                    c[p], ext3::mul(beta, all_ld<NA>(slots, num_threads, nd.a, p)));
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                }
+            }
+            if (valid) {
+                Fe3 w = load_ext(d_eq_r + j * 3);
+#pragma unroll
+                for (int p = 0; p < NA; p++) acc[p] = ext3::add(acc[p], ext3::mul(w, c[p]));
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < NA; p++) {
+            Fe3 s = all_block_sum(acc[p], red);
+            if (threadIdx.x == 0) {
+                uint64_t at = ((uint64_t)p * gridDim.x + blockIdx.x) * 3;
+                d_partials[at + 0] = s.a;
+                d_partials[at + 1] = s.b;
+                d_partials[at + 2] = s.c;
+            }
+        }
+    } else {
+        const uint64_t b = blockIdx.y - 1;
+        Fe3 acc = ext3::zero();
+        for (uint64_t j = tid; j < half; j += num_threads) {
+            acc = ext3::add(acc, ext3::mul(load_ext(d_eq_rho + j * 3),
+                                           load_ext(d_l + (j + b * half) * 3)));
+        }
+        Fe3 s = all_block_sum(acc, red);
+        if (threadIdx.x == 0) {
+            uint64_t at = (((uint64_t)NA + b) * gridDim.x + blockIdx.x) * 3;
+            d_partials[at + 0] = s.a;
+            d_partials[at + 1] = s.b;
+            d_partials[at + 2] = s.c;
+        }
+    }
+}
+
+#define ZC_ROUND_ALL(NA, STAGE, NAME)                                                          \
+    extern "C" __global__ __launch_bounds__(256, 2) void NAME(                                \
+        const uint64_t *const *__restrict__ d_factors, uint64_t half,                         \
+        const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,                             \
+        const uint64_t *__restrict__ d_consts, const uint64_t *__restrict__ d_betas,          \
+        const uint32_t *__restrict__ d_node_ints, const uint64_t *__restrict__ d_eq_r,        \
+        const uint64_t *__restrict__ d_eq_rho, const uint64_t *__restrict__ d_l,              \
+        uint64_t *__restrict__ d_slots, uint64_t *__restrict__ d_partials) {                  \
+        zc_round_all_body<NA, STAGE>(d_factors, half, d_nodes, num_nodes, d_consts, d_betas,  \
+                                     d_node_ints, d_eq_r, d_eq_rho, d_l, d_slots, d_partials); \
+    }
+
+ZC_ROUND_ALL(1, false, zc_round_all_1g)
+ZC_ROUND_ALL(2, false, zc_round_all_2g)
+ZC_ROUND_ALL(3, false, zc_round_all_3g)
+ZC_ROUND_ALL(4, false, zc_round_all_4g)
+ZC_ROUND_ALL(5, false, zc_round_all_5g)
+ZC_ROUND_ALL(6, false, zc_round_all_6g)
+ZC_ROUND_ALL(7, false, zc_round_all_7g)
+ZC_ROUND_ALL(8, false, zc_round_all_8g)
+ZC_ROUND_ALL(1, true, zc_round_all_1s)
+ZC_ROUND_ALL(2, true, zc_round_all_2s)
+ZC_ROUND_ALL(3, true, zc_round_all_3s)
+ZC_ROUND_ALL(4, true, zc_round_all_4s)
+ZC_ROUND_ALL(5, true, zc_round_all_5s)
+ZC_ROUND_ALL(6, true, zc_round_all_6s)
+ZC_ROUND_ALL(7, true, zc_round_all_7s)
+ZC_ROUND_ALL(8, true, zc_round_all_8s)
+
 // ── a GKR layer's rounds with Gruen's split (`crate::gkr::GruenLayer`) ─────────────
 //
 // The layer relation is `eq(u, x)·h(x)`, `h = p_lo·q_hi + p_hi·q_lo + λ·q_lo·q_hi`, over `m`
