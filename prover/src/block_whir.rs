@@ -5998,13 +5998,11 @@ impl CommitAssignments<'_, '_> {
     }
 }
 
-/// Route-2 slot packing's held tables ([`ROUTE2_SLOT_GROUPS`]).
+/// Route-2 slot packing ([`ROUTE2_SLOT_GROUPS`]): the streamed slot machine and the tables it holds.
 struct SlotBuf<'a> {
     run_airs: &'a std::sync::OnceLock<VmAirs>,
-    /// CPU tables at the full height, six to a group.
-    cpu: Vec<SlotItem<'a>>,
-    /// Every other table, held to the finish.
-    rest: Vec<SlotItem<'a>>,
+    stream: slot_plan::SlotStream,
+    items: Vec<Option<SlotItem<'a>>>,
 }
 
 struct SlotItem<'a> {
@@ -6015,10 +6013,6 @@ struct SlotItem<'a> {
     place: Option<usize>,
     bytes: usize,
 }
-
-/// Rows of a CPU table in a full CPU group, and tables a full CPU group.
-const SLOT_CPU_VARS: usize = 21;
-const SLOT_CPU_GROUP: usize = 6;
 
 /// Packs tables, in the order they come, into groups of at most `max_polys`
 /// stacked polynomials, and sends each group to phase A as it closes. With
@@ -6258,17 +6252,22 @@ impl<'a> Packer<'a, '_> {
                 place,
                 bytes,
             };
-            let full_cpu =
-                matches!(key, Key::Streamed(StreamTable::Cpu, _)) && shape.1 == SLOT_CPU_VARS;
             let slot = self.slot.as_mut().expect("slot packing");
-            if full_cpu {
-                slot.cpu.push(item);
-                if slot.cpu.len() == SLOT_CPU_GROUP {
-                    let group = std::mem::take(&mut slot.cpu);
-                    self.send_slot_group(group)?;
+            let kind = match key {
+                Key::Streamed(table, _) => stream_base(table).to_string(),
+                Key::Air(i) => {
+                    let airs = slot.run_airs.get().ok_or_else(|| {
+                        Error::Prover("slot packing: the run's AIRs are not set".into())
+                    })?;
+                    slot_plan::kind_of(airs.air_refs()[i].name())
                 }
-            } else {
-                slot.rest.push(item);
+                Key::Local(_) => "LOCAL_BYTES".to_string(),
+            };
+            let id = slot.items.len();
+            slot.items.push(Some(item));
+            let closed = slot.stream.place(id, &kind, shape);
+            for group in closed {
+                self.send_slot_ids(&group)?;
             }
             return Ok(());
         }
@@ -6519,58 +6518,50 @@ impl<'a> Packer<'a, '_> {
         self.send(tables, witness, keys, bytes, places)
     }
 
-    /// Route 2: the held tables packed into slot tail groups and the page
-    /// group ([`slot_plan::pack_rest`]), each in canonical order, and sent.
+    /// Route 2: the slot groups of `ids` (the slot machine's handles), taken
+    /// out of the held tables and sent.
+    fn send_slot_ids(&mut self, ids: &[usize]) -> Result<(), Error> {
+        let slot = self.slot.as_mut().expect("slot packing");
+        let group: Vec<SlotItem<'a>> = ids
+            .iter()
+            .map(|&id| slot.items[id].take().expect("a held table sent once"))
+            .collect();
+        self.send_slot_group(group)
+    }
+
+    /// Route 2: the finish's groups (leftover CPU, the open tail groups, the
+    /// page group), sent.
     fn flush_slots(&mut self) -> Result<(), Error> {
-        let Some(mut slot) = self.slot.take() else {
+        let Some(slot) = self.slot.as_mut() else {
             return Ok(());
         };
         let at = self.start.elapsed().as_secs_f64();
-        let mut rest = std::mem::take(&mut slot.rest);
-        rest.append(&mut slot.cpu);
-        let airs = slot
-            .run_airs
-            .get()
-            .ok_or_else(|| Error::Prover("slot packing: the run's AIRs are not set".into()))?;
-        let refs = airs.air_refs();
-        let tabs: Vec<slot_plan::Tab> = rest
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let kind = match item.key {
-                    Key::Streamed(table, _) => stream_base(table).to_string(),
-                    Key::Air(a) => slot_plan::kind_of(refs[a].name()),
-                    Key::Local(_) => "LOCAL_BYTES".to_string(),
-                };
-                slot_plan::Tab {
-                    air: i,
-                    kind,
-                    width: item.shape.0,
-                    vars: item.shape.1,
-                }
-            })
-            .collect();
-        drop(refs);
-        let (tail, page) =
-            slot_plan::pack_rest(&tabs, self.cap.get(), self.max_polys).map_err(Error::Prover)?;
-        let mut items: Vec<Option<SlotItem<'a>>> = rest.into_iter().map(Some).collect();
-        let sizes: Vec<usize> = tail.iter().map(Vec::len).collect();
-        for group in tail.iter().chain(page.iter()) {
-            if group.is_empty() {
-                continue;
-            }
-            let group: Vec<SlotItem<'a>> = group
-                .iter()
-                .map(|t| items[t.air].take().expect("a held table packed once"))
-                .collect();
-            self.send_slot_group(group)?;
+        let closed = slot.stream.finish();
+        let sizes: Vec<usize> = closed.iter().map(Vec::len).collect();
+        for group in &closed {
+            self.send_slot_ids(group)?;
         }
+        let (cpu_groups, tail_polys) = self
+            .slot
+            .as_ref()
+            .map(|slot| (slot.stream.cpu_groups, slot.stream.tail_polys.clone()))
+            .unwrap_or_default();
+        let keccak_groups = self
+            .group_keys
+            .iter()
+            .filter(|g| {
+                g.iter()
+                    .any(|k| matches!(k, Key::Streamed(StreamTable::KeccakRnd, _)))
+            })
+            .count();
         eprintln!(
-            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} tail groups {sizes:?}, page groups {:?}, sent by {:.3}s",
-            tail.len(),
-            page.iter().map(Vec::len).collect::<Vec<_>>(),
-            self.start.elapsed().as_secs_f64()
+            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} groups at the finish {sizes:?}, sent by {:.3}s, {} groups in all · tuple K {keccak_groups} CPU {cpu_groups} T {} · tail polys {tail_polys:?}",
+            closed.len(),
+            self.start.elapsed().as_secs_f64(),
+            self.group_keys.len(),
+            tail_polys.len(),
         );
+        self.slot = None;
         Ok(())
     }
 
@@ -6663,6 +6654,8 @@ struct PackPlan {
     group_keys: Vec<Vec<Key>>,
     /// LOCAL_BYTES tables made: the next one's `j`.
     locals: usize,
+    /// Route 2: the packer's slot machine replayed, and each held table's key and local send.
+    slot: Option<(slot_plan::SlotStream, Vec<(Key, bool)>)>,
 }
 
 /// [`PackPlan`]'s KECCAK_RND own open group.
@@ -6692,7 +6685,29 @@ impl PackPlan {
             own: own.then(OwnPlan::default),
             group_keys: Vec::new(),
             locals: 0,
+            slot: None,
         }
+    }
+
+    /// Route 2: replay the packer's slot machine ([`ROUTE2_SLOT_GROUPS`]).
+    fn with_slot(mut self) -> Self {
+        self.slot = Some((
+            slot_plan::SlotStream::new(self.cap.get(), self.max_polys),
+            Vec::new(),
+        ));
+        self
+    }
+
+    /// A slot group of the machine's handles closed, with its LOCAL_BYTES table when it holds a local
+    /// sender.
+    fn close_slot(&mut self, ids: &[usize]) -> Result<(), Error> {
+        let held = &self.slot.as_ref().expect("slot replay").1;
+        let mut keys: Vec<Key> = ids.iter().map(|&id| held[id].0).collect();
+        if ids.iter().any(|&id| held[id].1) && self.local {
+            keys.push(Key::Local(self.locals));
+            self.locals += 1;
+        }
+        self.closed(keys)
     }
 
     fn polys(&self, shapes: &[(usize, usize)]) -> Result<usize, Error> {
@@ -6702,6 +6717,9 @@ impl PackPlan {
     }
 
     fn reserve_prepared(&mut self, prepared: &[(usize, usize)]) -> Result<(), Error> {
+        if self.slot.is_some() {
+            return Ok(());
+        }
         if close_for_prepared(&self.open_shapes, prepared, self.cap, self.max_polys)? {
             if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
                 self.close_own()?;
@@ -6715,6 +6733,17 @@ impl PackPlan {
     /// [`Packer::place`]'s decisions for a table of `key` and `shape`
     /// (`sends_local`: it has local sends).
     fn place(&mut self, key: Key, shape: (usize, usize), sends_local: bool) -> Result<(), Error> {
+        self.place_kind(key, shape, sends_local, None)
+    }
+
+    /// [`Self::place`] with the table's kind, which the slot replay needs.
+    fn place_kind(
+        &mut self,
+        key: Key,
+        shape: (usize, usize),
+        sends_local: bool,
+        kind: Option<&str>,
+    ) -> Result<(), Error> {
         if sends_local && !self.local {
             return Err(Error::Prover(
                 "a local sender outside the format's local lookups".into(),
@@ -6742,6 +6771,16 @@ impl PackPlan {
             if matches!(key, Key::Air(_)) && !own.keys.is_empty() {
                 self.close_own()?;
             }
+        }
+        if let Some((stream, held)) = self.slot.as_mut() {
+            let kind = kind
+                .ok_or_else(|| Error::Prover("the slot replay needs each table's kind".into()))?;
+            let id = held.len();
+            held.push((key, sends_local));
+            for ids in stream.place(id, kind, shape) {
+                self.close_slot(&ids)?;
+            }
+            return Ok(());
         }
         self.open_shapes.push(shape);
         if self.polys(&self.open_shapes)? > self.max_polys && !self.open_keys.is_empty() {
@@ -6799,6 +6838,11 @@ impl PackPlan {
         }
         if !self.open_keys.is_empty() {
             self.close_main()?;
+        }
+        if let Some((stream, _)) = self.slot.as_mut() {
+            for ids in stream.finish() {
+                self.close_slot(&ids)?;
+            }
         }
         Ok(self.group_keys)
     }
@@ -7101,8 +7145,13 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
                 .get(&stream_name(table, index))
                 .ok_or_else(|| format!("no AIR for {}", stream_name(table, index)))?;
             shapes[at] = Some(shape);
-            plan.place(Key::Streamed(table, index), shape, local)
-                .map_err(e)?;
+            plan.place_kind(
+                Key::Streamed(table, index),
+                shape,
+                local,
+                Some(stream_base(table)),
+            )
+            .map_err(e)?;
         }
         let due: Vec<usize> = rest
             .due
@@ -7128,7 +7177,9 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
                     plan.reserve_prepared(&rest.prepared_run.shapes)
                         .map_err(e)?;
                 }
-                plan.place(Key::Air(p), shape, rest.locals[p]).map_err(e)?;
+                let kind = slot_plan::kind_of(&rest.names[p]);
+                plan.place_kind(Key::Air(p), shape, rest.locals[p], Some(&kind))
+                    .map_err(e)?;
             }
         }
         let keys = plan.finish().map_err(e)?;
@@ -9313,13 +9364,10 @@ fn prove_streamed_on_host<'a>(
         // can use it, and only where the rest is laid out off the packer's
         // thread (the streamed finish states its rows there).
         // A cluster run publishes the coordinator's statement after replica admission.
-        // Route 2: the early statement replays today's packer, not the slot
-        // packing: off under [`ROUTE2_SLOT_GROUPS`].
-        let early_to = early_statement_to.filter(|_| {
-            !ROUTE2_SLOT_GROUPS
-                && matches!(pass, cluster::Pass::Local)
-                && options.layout_workers != 0
-        });
+        // Route 2: the early statement replays the packer's slot machine too
+        // ([`PackPlan::with_slot`]).
+        let early_to = early_statement_to
+            .filter(|_| matches!(pass, cluster::Pass::Local) && options.layout_workers != 0);
         let early_on = early_to.is_some();
         let early_fault = early_fault();
         let (early_streamed_tx, early_streamed_rx) = match early_on {
@@ -9337,13 +9385,18 @@ fn prove_streamed_on_host<'a>(
             false => (None, None),
         };
         let early_plan = early_on.then(|| {
-            PackPlan::new(
+            let plan = PackPlan::new(
                 cap,
                 format.group_polys,
                 format.max_groups,
                 format.local_lookups(),
                 own_groups,
-            )
+            );
+            if ROUTE2_SLOT_GROUPS {
+                plan.with_slot()
+            } else {
+                plan
+            }
         });
         let (block, built, laid, executed, early_outcome) = std::thread::scope(|scope| {
             use std::sync::atomic::Ordering::Relaxed;
@@ -10318,8 +10371,8 @@ fn prove_streamed_on_host<'a>(
                     }),
                     slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
                         run_airs,
-                        cpu: Vec::new(),
-                        rest: Vec::new(),
+                        stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
+                        items: Vec::new(),
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the

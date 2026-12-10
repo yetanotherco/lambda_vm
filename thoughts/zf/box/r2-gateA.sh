@@ -6,7 +6,7 @@
 set -euo pipefail
 SLOT=$1; CTL=$2
 export CUDA_HOME=/usr/local/cuda PATH=/root/.cargo/bin:/usr/local/cuda/bin:$PATH
-R=/root/zf/r2-gateA; OUT=$R/run; mkdir -p $OUT
+R=/root/zf/r2-gateA; OUT=$R/${RUN:-run}; mkdir -p $OUT
 say() { echo "R2GA $(date -u +%FT%TZ) $*" | tee -a $OUT/summary.log; }
 gpu_idle() {
   used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
@@ -51,16 +51,15 @@ for rep in 1 2; do
       raw=$(sed -nE 's/^Proving time: ([0-9.]+)s.*/\1/p' $L.log | tail -1)
       ph=$(grep -h '^BLOCK PHASES:' $L.log | tail -1 | sed -E 's/.* A ([0-9.]+) · B ([0-9.]+).*/A=\1 B=\2/' || true)
       l1=$(grep -h '^BLOCK LEVEL 1:' $L.log | sed -E 's/.*prove ([0-9.]+) · end ([0-9.]+)/L1prove=\1 L1end=\2/' || true)
-      rows=$(grep -h 'ROWS:' $L.log | sed -E 's/BLOCK LEVEL ([0-9]+) ROWS: ([0-9]+) .*padded rows ([0-9]+).*/L\1=\2,\3/' | tr '\n' ' ' || true)
+      rows=$(grep -h '^BLOCK LEVEL [0-9] ROWS:' $L.log | sed -E 's/BLOCK LEVEL ([0-9]+) ROWS: ([0-9]+) .*padded rows ([0-9]+).*/L\1=\2,\3/' | tr '\n' ' ' || true)
       bb=$(grep -h '^BLOCK BASE BYTES' $L.log | sed -E 's/BLOCK BASE BYTES: ([0-9]+) .*/\1/' || true)
       ver=$(grep -hcE 'Verification succeeded' $L.verify.log || true)
       rss=$(grep -h 'Maximum resident set size' $L.log | awk '{print $NF}')
       gmax=$(sort -n $L.gpumem | tail -1)
-      slot=$(grep -ah 'ROUTE2 SLOT PACKER: flush' $L.log | sed -E 's/.*flush at ([0-9.]+)s, ([0-9]+) tail groups.*sent by ([0-9.]+)s/flush=\1 tail=\2 sent=\3/' || true)
-      closed=$(grep -ah '^BLOCK LAYOUT:' $L.log | sed -E 's/.*groups closed at \[([^]]*)\].*waited on phase A ([0-9.]+)s.*/closed=[\1] waited=\2/' | tail -1 || true)
+      slot=$(grep -ah 'ROUTE2 SLOT PACKER: flush' $L.log | sed -E 's/^ROUTE2 SLOT PACKER: //' || true)
+      early=$(grep -ah 'BLOCK EARLY STATEMENT' $L.log | sed -E 's/.*lead ([0-9.]+)s · ([^·]*) ·.*/early_lead=\1 \2/' || true)
       [ "$rc" = 0 ] && [ "$vrc" = 0 ] && [ "$ver" -ge 1 ] || fails=$((fails+1))
-      say "ROW $b $arm rep$rep rc=$rc vrc=$vrc verified=$ver total=$raw $ph $l1 rows=[$rows] base_bytes=$bb host_trees=$(host $L.log) paths=[$(paths $L.log)] host_rss_kb=$rss gpu_max_mib=$gmax $slot"
-      say "TIMELINE $b $arm rep$rep $closed"
+      say "ROW $b $arm rep$rep rc=$rc vrc=$vrc verified=$ver total=$raw $ph $l1 rows=[$rows] base_bytes=$bb host_trees=$(host $L.log) paths=[$(paths $L.log)] host_rss_kb=$rss gpu_max_mib=$gmax [$early] [$slot]"
     done
   done
 done

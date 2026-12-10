@@ -475,6 +475,144 @@ pub(crate) fn pack_rest(
     Ok((tail, pages))
 }
 
+/// Open tail groups the streamed packing keeps at once; a table that fits none closes the oldest.
+pub(crate) const SLOT_OPEN_GROUPS: usize = 2;
+/// A full CPU group: tables at 2^21, six a group.
+pub(crate) const SLOT_CPU_VARS: usize = 21;
+pub(crate) const SLOT_CPU_GROUP: usize = 6;
+
+/// Route 2, piece 4b: the slot packing streamed. Tables arrive one by one (`id` is the caller's handle);
+/// each decision returns the groups that close now, each in canonical order (height descending, arrival
+/// order among equals). CPU at 2^21 closes a full group every six; page and once-a-block tables wait for
+/// the page group at the finish; every other table goes first-fit into an open tail group with a free slot
+/// of its kind and room under the polynomial budget, a new group when none fits (closing the oldest past
+/// [`SLOT_OPEN_GROUPS`]). The prover's packer and the early statement's replay run the same machine, so
+/// they cut the same groups.
+#[derive(Clone)]
+pub(crate) struct SlotStream {
+    cap: usize,
+    maxp: usize,
+    slots: BTreeMap<String, usize>,
+    cpu: Vec<Tab>,
+    open: Vec<(Vec<Tab>, BTreeMap<String, usize>)>,
+    page: Vec<Tab>,
+    /// Full CPU groups closed, and each closed tail group's polynomials at the stack cap.
+    pub(crate) cpu_groups: usize,
+    pub(crate) tail_polys: Vec<usize>,
+}
+
+impl SlotStream {
+    pub(crate) fn new(cap: usize, maxp: usize) -> Self {
+        Self {
+            cap,
+            maxp,
+            slots: TAIL_SLOTS.iter().map(|s| (s.0.to_string(), s.1)).collect(),
+            cpu: Vec::new(),
+            open: Vec::new(),
+            page: Vec::new(),
+            cpu_groups: 0,
+            tail_polys: Vec::new(),
+        }
+    }
+
+    fn close_tail(&mut self, g: Vec<Tab>) -> Vec<usize> {
+        self.tail_polys
+            .push(layout(&tail_stack(&g), Some(self.cap)).1);
+        Self::canonical(g)
+    }
+
+    fn canonical(mut g: Vec<Tab>) -> Vec<usize> {
+        g.sort_by_key(|t| std::cmp::Reverse(t.vars));
+        g.into_iter().map(|t| t.air).collect()
+    }
+
+    /// Table `id` of `kind` and `shape` arrives: the groups that close now.
+    pub(crate) fn place(
+        &mut self,
+        id: usize,
+        kind: &str,
+        shape: (usize, usize),
+    ) -> Vec<Vec<usize>> {
+        let t = Tab {
+            air: id,
+            kind: kind.to_string(),
+            width: shape.0,
+            vars: shape.1,
+        };
+        if kind == "CPU" && shape.1 == SLOT_CPU_VARS {
+            self.cpu.push(t);
+            if self.cpu.len() == SLOT_CPU_GROUP {
+                self.cpu_groups += 1;
+                return vec![Self::canonical(std::mem::take(&mut self.cpu))];
+            }
+            return Vec::new();
+        }
+        if is_page_or_fixed(kind) {
+            self.page.push(t);
+            return Vec::new();
+        }
+        self.tail(t)
+    }
+
+    fn tail(&mut self, t: Tab) -> Vec<Vec<usize>> {
+        let limit = *self.slots.entry(t.kind.clone()).or_insert(1);
+        for (members, counts) in self.open.iter_mut() {
+            if counts.get(&t.kind).copied().unwrap_or(0) >= limit {
+                continue;
+            }
+            let mut cand = members.clone();
+            cand.push(t.clone());
+            if layout(&tail_stack(&cand), Some(self.cap)).1 <= self.maxp {
+                *members = cand;
+                *counts.entry(t.kind.clone()).or_default() += 1;
+                return Vec::new();
+            }
+        }
+        let mut closed = Vec::new();
+        if self.open.len() >= SLOT_OPEN_GROUPS {
+            let (oldest, _) = self.open.remove(0);
+            closed.push(self.close_tail(oldest));
+        }
+        let mut counts = BTreeMap::new();
+        counts.insert(t.kind.clone(), 1);
+        self.open.push((vec![t], counts));
+        closed
+    }
+
+    /// The finish: leftover CPU tables into the tail, every open tail group, then the page group (cut in
+    /// canonical order only where a small stack needs it).
+    pub(crate) fn finish(&mut self) -> Vec<Vec<usize>> {
+        let mut closed = Vec::new();
+        for t in std::mem::take(&mut self.cpu) {
+            closed.extend(self.tail(t));
+        }
+        for (g, _) in std::mem::take(&mut self.open) {
+            closed.push(self.close_tail(g));
+        }
+        let mut page = std::mem::take(&mut self.page);
+        page.sort_by_key(|t| std::cmp::Reverse(t.vars));
+        let mut groups: Vec<Vec<Tab>> = Vec::new();
+        for t in page {
+            let fits = groups.last().is_some_and(|g| {
+                let mut s: Vec<(usize, usize)> = g.iter().map(|x| (x.width, x.vars)).collect();
+                s.push((t.width, t.vars));
+                layout(&s, Some(self.cap)).1 <= self.maxp
+            });
+            if fits {
+                groups.last_mut().expect("a page group").push(t);
+            } else {
+                groups.push(vec![t]);
+            }
+        }
+        closed.extend(
+            groups
+                .into_iter()
+                .map(|g| g.into_iter().map(|t| t.air).collect()),
+        );
+        closed
+    }
+}
+
 /// Today's committed cells: each stated group at its own layout.
 pub(crate) fn today_committed(groups: &[Vec<(usize, usize)>]) -> u128 {
     groups.iter().map(|g| layout(g, None).2).sum()
