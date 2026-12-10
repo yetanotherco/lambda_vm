@@ -2527,9 +2527,13 @@ type EarlyGroups<'a> = Vec<(super::Committed<'a>, usize)>;
 /// Work on a thread of its own that owns `G` until [`Self::join`]: a pair
 /// worker's early local bins ([`Worker::advance_local_early`]) while the
 /// attempt's own thread waits for Assign and Bind exactly as it would
-/// without them. The work asks `stop` before every unit (a bin), so it ends
-/// at the first unit boundary after [`Self::join`] asks (the wait is at most
-/// the unit on the card), and hands `G` back. Dropped unjoined (any error
+/// without them. The work asks `stop` before it starts each unit (a bin):
+/// after [`Self::join`] asks, the work in flight finishes and no new unit
+/// starts, then `G` comes back. The wait is not bounded by one bin: the stop
+/// can land during a whole-group upload, a prover's construction or a bin
+/// that falls back to the host, and the join waits for that work and its
+/// cleanup (a few tens of ms on the card is a measurement, not a bound).
+/// Dropped unjoined (any error
 /// path), it asks the same and waits for the thread, dropping `G` with it:
 /// no thread outlives the attempt's path that started it.
 struct EarlyBins<'scope, G> {
@@ -2558,8 +2562,10 @@ impl<'scope, G: Send + 'scope> EarlyBins<'scope, G> {
     /// Stops the work at its next unit boundary and takes `G` back, with the
     /// time this waited for that boundary.
     fn join(mut self) -> Result<(G, Duration), Error> {
-        self.stop.store(true, Ordering::Release);
+        // Sampled before the stop is published, so the time covers all of
+        // the work the stop waits for.
         let start = Instant::now();
+        self.stop.store(true, Ordering::Release);
         let thread = self.thread.take().expect("joined once");
         let groups = thread
             .join()
