@@ -56,9 +56,23 @@ pub struct RangeHeader {
 static HEADER: Mutex<Option<RangeHeader>> = Mutex::new(None);
 
 /// Test mutant: [`verify_pair`] skips the EDGE root check (to show the
-/// check is what refuses a changed hand-over).
+/// check is what refuses a changed hand-over). Compiled into tests only: no
+/// other build has a switch that turns the check off.
+#[cfg(test)]
 pub static SKIP_EDGE_ROOTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the EDGE check is skipped: never outside tests.
+fn skip_edge_check() -> bool {
+    #[cfg(test)]
+    {
+        SKIP_EDGE_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
 
 /// Held by every test that sets a header.
 pub static SERIAL: Mutex<()> = Mutex::new(());
@@ -300,8 +314,7 @@ pub fn verify_pair(
         let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
         edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
     }
-    if edge_roots[0] != edge_roots[1] && !SKIP_EDGE_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if edge_roots[0] != edge_roots[1] && !skip_edge_check() {
         return Err(PairRefusal::Header(
             "the two ranges' EDGE commitments differ",
         ));
