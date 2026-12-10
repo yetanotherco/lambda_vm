@@ -1257,4 +1257,22 @@ mod tests {
             );
         }
     }
+
+    /// Piece 4d input: each statement's tables in group order (today's packer places tables as they
+    /// arrive, so this is the arrival order but for KECCAK_RND's own groups and the closers).
+    #[test]
+    #[ignore = "route-2 piece 4d: needs CENSUS_ELF + CENSUS_FILES"]
+    fn route2_dump_group_order() {
+        let elf = std::env::var("CENSUS_ELF").expect("CENSUS_ELF");
+        let files = std::env::var("CENSUS_FILES").expect("CENSUS_FILES");
+        for (block, groups, census) in read_files(&elf, &files) {
+            println!("R2D FILE {block} groups {groups}");
+            for (g, t) in census {
+                println!(
+                    "R2D T {block} {g} {} {} {} {}",
+                    t.air, t.kind, t.width, t.vars
+                );
+            }
+        }
+    }
 }

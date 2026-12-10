@@ -13,6 +13,9 @@ gpu_idle() {
   apps=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)
   [ "$used" -lt 500 ] && [ "$apps" -eq 0 ]
 }
+# The whole script, builds included, runs under the n21 timing lock.
+exec 8>/root/zf/n21-timing.lock
+flock -w 1800 8 || { echo "VERDICT: R2GA LOCK TIMEOUT"; exit 9; }
 gpu_idle || { echo "VERDICT: R2GA GPU BUSY"; exit 9; }
 REPO=/root/zf/runc-canonbins/wt
 git -C $REPO fetch -q origin zf/route2-proto zf/route2-proto-control
@@ -31,8 +34,6 @@ build S $SLOT
 build C $CTL
 IN=/root/zf/bench/gp2in; E=/root/zf/poca/ethrex_gp2.elf
 sha256sum $OUT/cli-S $OUT/cli-C $E | sed 's/^/SHA /' | tee -a $OUT/summary.log
-exec 8>/root/zf/n21-timing.lock
-flock -w 1800 8 || { echo "VERDICT: R2GA LOCK TIMEOUT"; exit 9; }
 wait_idle() { for i in $(seq 1 40); do gpu_idle && return 0; sleep 15; done; say "GPU busy"; echo "VERDICT: R2GA GPU BUSY"; exit 9; }
 host() { grep -acE 'BATCHED ARGUE TREE ON THE HOST' $1 || true; }
 paths() { grep -ah 'BLOCK HOST PATHS' $1 | tail -1 | tr -s ' ' || true; }
@@ -44,9 +45,17 @@ for rep in 1 2; do
       wait_idle
       L=$OUT/$b.$arm.$rep
       # card memory sampled every 100 ms during the prove
-      nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 100 > $L.gpumem 2>/dev/null & SMI=$!
-      rc=0; /usr/bin/time -v $OUT/cli-$arm prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || rc=$?
-      kill $SMI 2>/dev/null || true; wait $SMI 2>/dev/null || true
+      for try in 1 2; do
+        wait_idle
+        nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 100 > $L.gpumem 2>/dev/null & SMI=$!
+        # foreign provers or compute apps seen during this prove (ours is one app)
+        ( while sleep 0.5; do echo "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l) $(pgrep -fc 'cli.* prove ' || true)"; done ) > $L.others 2>/dev/null & SMP=$!
+        rc=0; /usr/bin/time -v $OUT/cli-$arm prove $E --input $IN/$b.ssz -o $L.proof --time > $L.log 2>&1 || rc=$?
+        kill $SMI $SMP 2>/dev/null || true; wait $SMI $SMP 2>/dev/null || true
+        apps=$(awk 'BEGIN{m=0}{if($1>m)m=$1}END{print m}' $L.others); provers=$(awk 'BEGIN{m=0}{if($2>m)m=$2}END{print m}' $L.others)
+        if [ "$apps" -le 1 ] && [ "$provers" -le 2 ]; then break; fi
+        say "CONTAMINATED $b $arm rep$rep try$try apps=$apps provers=$provers (rerun once)"
+      done
       vrc=0; $OUT/cli-$arm verify $L.proof $E --time > $L.verify.log 2>&1 || vrc=$?
       raw=$(sed -nE 's/^Proving time: ([0-9.]+)s.*/\1/p' $L.log | tail -1)
       ph=$(grep -h '^BLOCK PHASES:' $L.log | tail -1 | sed -E 's/.* A ([0-9.]+) · B ([0-9.]+).*/A=\1 B=\2/' || true)
