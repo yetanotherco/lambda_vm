@@ -70,9 +70,9 @@ mod block_statement;
 mod format;
 mod memlog;
 pub mod regen;
-mod verifier;
 #[cfg(test)]
 pub(crate) mod slot_plan;
+mod verifier;
 pub use block_statement::*;
 pub use format::*;
 pub use verifier::*;
