@@ -1432,7 +1432,11 @@ impl<'a> WindowedTraceBuilder<'a> {
     /// PoC closed ranges: range 0's finish at the cut (`logs` its last
     /// window): no HALT, its pages built from the genesis image, and the cut
     /// state handed out: the memory image at the cut and the register file.
-    pub(crate) fn finish_at_cut(self, logs: &[Log]) -> Result<(Traces, PagedMem<u8>, Vec<u32>), Error> {
+    pub(crate) fn finish_at_cut(
+        mut self,
+        logs: &[Log],
+    ) -> Result<(Traces, PagedMem<u8>, Vec<u32>), Error> {
+        self.emitted.open_end = true;
         let Finishing {
             ops,
             image,
@@ -1808,7 +1812,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                     rest,
                     segments,
                     &mut register_state,
-                    !emitted.range_prefix,
+                    !emitted.range_prefix && !emitted.open_end,
                 )?;
                 super::build_stamps::mark("p0 assemble");
                 let decode_trace = decode_trace
@@ -1911,7 +1915,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                     rest,
                     segments,
                     &mut register_state,
-                    !emitted.range_prefix,
+                    !emitted.range_prefix && !emitted.open_end,
                 )?;
                 super::build_stamps::mark("p0 assemble");
                 let skip = StreamSkip {

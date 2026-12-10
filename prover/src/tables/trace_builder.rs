@@ -6303,6 +6303,8 @@ struct CollectedOps {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamSkip {
     pub(crate) range_prefix: bool,
+    /// PoC closed ranges: the run ends at a cut, not on HALT (no HALT ops).
+    pub(crate) open_end: bool,
     pub(crate) trace_seed: super::trace_hash::Seed,
     pub cpu: usize,
     pub memw_register: usize,
