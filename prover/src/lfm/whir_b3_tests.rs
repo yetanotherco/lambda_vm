@@ -2589,3 +2589,374 @@ fn route2_piece8d_two_layouts_one_outer_key() {
         println!("R2P8D padded write refused: {refusal:?}");
     });
 }
+
+// ---------------------------------------------------------------------------
+// Route-2 piece 8e′, slice E1: one counted routine (D-ROUTE2-PIECE8-astra, P0-COVERS).
+// ---------------------------------------------------------------------------
+
+/// The counted routine's capacity in rounds (the profile's slots) and the bits of its counter.
+const E1_CAP: usize = 6;
+const E1_BITS: usize = 3;
+/// A degree-3 round sends three evaluations (`g(0)` is recovered).
+const E1_DEG: usize = 3;
+
+/// How the program obtains its per-slot active bits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum E1Mode {
+    /// Derived from the counter `m` (the design): `a_j = [m > j]`, `m` range-checked and published.
+    Derived,
+    /// MUTANT: the active bits are free hinted cells (booleans), not tied to `m`.
+    FreeBits,
+    /// MUTANT: bits derived from `m`, but `m` is not published (the end counter is the prover's).
+    Unpublished,
+    /// Rows baseline: every slot live, the production rounds straight on the transcript (no counter,
+    /// no MUX).
+    Straight,
+}
+
+/// Arena: `[claim0, m, slot_0 (3 evaluations), …, slot_{CAP−1}, free bits (CAP)]`.
+fn e1_arena(claim0: &FEE, m: u64, slots: &[[FEE; E1_DEG]], bits: &[u64]) -> Vec<LfmWord> {
+    let mut a = vec![ext_word(claim0), super::word::base_word(FE::from(m))];
+    for s in slots {
+        a.extend(s.iter().map(ext_word));
+    }
+    a.extend(bits.iter().map(|&x| super::word::base_word(FE::from(x))));
+    a
+}
+
+fn e1_slots(seed: u64) -> Vec<[FEE; E1_DEG]> {
+    (0..E1_CAP as u64)
+        .map(|j| std::array::from_fn(|k| ext_from(seed + 31 * j + k as u64)))
+        .collect()
+}
+
+/// `active[j] = [m > j]` for `j < cap`, and `[m > cap]` asserted zero, over a counter range-checked
+/// to `bits` bits: `x_j = m + 2^bits − 1 − j < 2^(bits+1)`, whose bit `bits` is `[m ≥ j + 1]`.
+fn e1_active_bits(b: &mut LfmBuilder, m: Felt, cap: usize, bits: usize) -> Vec<Bit> {
+    // Range: m = Σ bit_i 2^i over its low `bits` bits.
+    let low = b.bit_dec(m, bits);
+    let mut acc = b.felt_const(FE::zero());
+    for (i, bit) in low.iter().enumerate() {
+        let w = b.felt_const(FE::from(1u64 << i));
+        acc = b.mul_add(bit.as_felt(), w, acc);
+    }
+    b.assert_eq(acc, m);
+    let mut active = Vec::with_capacity(cap);
+    for j in 0..=cap {
+        let shift = b.felt_const(FE::from((1u64 << bits) - 1 - j as u64));
+        let x = b.add(m, shift);
+        let a = b.bit_dec(x, bits + 1)[bits];
+        if j < cap {
+            active.push(a);
+        } else {
+            let zero = b.felt_const(FE::zero());
+            b.assert_eq(a.as_felt(), zero);
+        }
+    }
+    active
+}
+
+/// The counted routine: `slots.len()` degree-3 round slots, slot `j` live iff `active[j]`. A live
+/// slot is the production round (absorb its evaluations, draw `r`, `emit_sumcheck_round`); its
+/// outgoing sponge halves and claim replace the carried ones through one MUX each. A dead slot
+/// leaves the carried state as it was. The entry must be post-squeeze and the exit is post-squeeze
+/// with the output buffer dropped: the caller's next transcript operation must absorb (the
+/// ladder's halves do). Returns the transcript, the claim and the point padded with zeros.
+fn emit_counted_rounds(
+    b: &mut LfmBuilder,
+    t: WhirTranscript,
+    claim: Ext,
+    slots: &[[Ext; E1_DEG]],
+    active: &[Bit],
+) -> (WhirTranscript, Ext, Vec<Ext>) {
+    assert_eq!(slots.len(), active.len());
+    let mut halves = t
+        .squeezed_halves()
+        .expect("a counted routine starts post-squeeze");
+    let mut claim = claim;
+    let zero = b.ext_const(&FEE::zero());
+    let mut point = Vec::with_capacity(slots.len());
+    for (evals, &a) in slots.iter().zip(active) {
+        let mut tj = WhirTranscript::from_squeezed_halves(halves.clone());
+        for e in evals {
+            tj.absorb_ext(b, *e);
+        }
+        let r = tj.sample_ext(b);
+        let next = super::whir_poly::emit_sumcheck_round(b, claim, evals, r);
+        let fresh = tj.squeezed_halves().expect("a draw ends post-squeeze");
+        for (h, f) in halves.iter_mut().zip(fresh) {
+            *h = Felt(b.select(a, h.as_cell(), f.as_cell()).0.addr());
+        }
+        claim = b.select(a, claim.as_cell(), next.as_cell()).0.as_ext();
+        point.push(b.select(a, zero.as_cell(), r.as_cell()).0.as_ext());
+    }
+    (WhirTranscript::from_squeezed_halves(halves), claim, point)
+}
+
+/// The fixture: absorb `claim0`, draw (the entry is post-squeeze), the counted routine, then
+/// absorb the final claim and draw `r_next`. Publics: `m` (unless `Unpublished`), the final claim,
+/// `r_next`, the outgoing state (two words), the padded point (`cap` words).
+fn e1_program(mode: E1Mode, cap: usize) -> LfmProgram {
+    let mut b = builder();
+    let arena = b.declare_arena((2 + E1_DEG * E1_CAP + E1_CAP) as u32);
+    let claim0 = b.hint_word(arena, 0).as_ext();
+    let m = b.hint_felt(arena, 1);
+    let slots: Vec<[Ext; E1_DEG]> = (0..cap)
+        .map(|j| std::array::from_fn(|k| b.hint_word(arena, (2 + E1_DEG * j + k) as u32).as_ext()))
+        .collect();
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(b"count");
+    t.absorb_ext(&mut b, claim0);
+    let _c0 = t.sample_ext(&mut b);
+    let active = match mode {
+        E1Mode::Straight => Vec::new(),
+        E1Mode::Derived | E1Mode::Unpublished => e1_active_bits(&mut b, m, cap, E1_BITS),
+        E1Mode::FreeBits => (0..cap)
+            .map(|j| {
+                let x = b.hint_felt(arena, (2 + E1_DEG * E1_CAP + j) as u32);
+                // Boolean (x² = x), but free: the mutant's whole point.
+                let sq = b.mul(x, x);
+                b.assert_eq(sq, x);
+                Bit(x.addr())
+            })
+            .collect(),
+    };
+    let (mut t, claim, point) = if mode == E1Mode::Straight {
+        let mut point = Vec::with_capacity(cap);
+        let mut claim = claim0;
+        for evals in &slots {
+            for e in evals {
+                t.absorb_ext(&mut b, *e);
+            }
+            let r = t.sample_ext(&mut b);
+            claim = super::whir_poly::emit_sumcheck_round(&mut b, claim, evals, r);
+            point.push(r);
+        }
+        (t, claim, point)
+    } else {
+        emit_counted_rounds(&mut b, t, claim0, &slots, &active)
+    };
+    t.absorb_ext(&mut b, claim);
+    let r_next = t.sample_ext(&mut b);
+    let state = t.state_digest(&mut b);
+    if !matches!(mode, E1Mode::Unpublished | E1Mode::Straight) {
+        b.public(m.as_cell());
+    }
+    b.public(claim.as_cell());
+    b.public(r_next.as_cell());
+    publish_digest(&mut b, state);
+    for p in point {
+        b.public(p.as_cell());
+    }
+    compile(b.finish())
+}
+
+/// What the program publishes, minus `m`: final claim, `r_next`, state, the zero-padded point.
+type E1Out = (FEE, FEE, [u8; 32], Vec<FEE>);
+
+/// The host: the same prefix, `verify_rounds` over the live rounds `live` (slot indices, in order),
+/// then the absorb and draw.
+fn e1_host(claim0: &FEE, slots: &[[FEE; E1_DEG]], live: &[usize]) -> E1Out {
+    use multilinear::sumcheck::{RoundProof, verify_rounds};
+    let mut host = HostTranscript::new(&[]);
+    host.append_bytes(b"count");
+    host.append_field_element(claim0);
+    let _c0: FEE = host.sample_field_element();
+    let rounds: Vec<RoundProof<GoldilocksExtension>> = live
+        .iter()
+        .map(|&j| RoundProof {
+            evaluations: slots[j].to_vec(),
+        })
+        .collect();
+    let out = verify_rounds(&rounds, *claim0, E1_DEG, &mut host).expect("host rounds");
+    host.append_field_element(&out.expected_evaluation);
+    let r_next = host.sample_field_element();
+    let mut point = out.point;
+    point.resize(E1_CAP, FEE::zero());
+    (out.expected_evaluation, r_next, host.state(), point)
+}
+
+/// Run and split the publics: (`m` if published, the rest).
+fn e1_run(program: &LfmProgram, arena: Vec<LfmWord>, published_m: bool) -> (Option<u64>, E1Out) {
+    let w = run_program(program, &[arena]);
+    let (m, w) = if published_m {
+        (Some(w[0][0].canonical()), &w[1..])
+    } else {
+        (None, &w[..])
+    };
+    let ext = |x: &LfmWord| word_as_ext(x).expect("an ext public");
+    (
+        m,
+        (
+            ext(&w[0]),
+            ext(&w[1]),
+            digest_bytes(&w[2..4]),
+            w[4..].iter().map(ext).collect(),
+        ),
+    )
+}
+
+/// ★ 8e′ E1: one counted routine. A degree-3 round repeated `m` times, `m` from the statement
+/// (published and compared by the outer verifier; range-checked; `m ≤ cap` asserted), each slot's
+/// active bit DERIVED from `m` (`a_j = [m > j]`). Gate: the host's challenges, claim, next draw and
+/// outgoing state for every `m ≤ cap` (0, 1 and 5 among them); dead slots have no effect; `m = cap+1`
+/// and a huge `m` do not execute; a padded write is refused. Mutation: with free active bits, a lost
+/// final round, an extra round and a skipped middle round (count kept) execute under the
+/// statement's `m`; with `m` unpublished, a prover-chosen end counter does. The derived form gives
+/// none of them. Prints the rows a slot costs by chip against the straight production round.
+#[test]
+fn route2_piece8e_counted_rounds() {
+    under_lean(|_| {
+        let claim0 = ext_from(0x8E00);
+        let slots = e1_slots(0x8E10);
+        let no_bits = [0u64; E1_CAP];
+        let derived = e1_program(E1Mode::Derived, E1_CAP);
+        validate(&derived).expect("admissible");
+
+        // Completeness: every m ≤ cap is the host's; dead slots have no effect.
+        for m in 0..=E1_CAP {
+            let live: Vec<usize> = (0..m).collect();
+            let want = e1_host(&claim0, &slots, &live);
+            let (pm, out) = e1_run(
+                &derived,
+                e1_arena(&claim0, m as u64, &slots, &no_bits),
+                true,
+            );
+            assert_eq!(pm, Some(m as u64), "m published");
+            assert_eq!(
+                out, want,
+                "m = {m}: the host's claim, r_next, state and point"
+            );
+            let mut dead = slots.clone();
+            for s in dead.iter_mut().skip(m) {
+                s[0] += FEE::one();
+                s[2] = ext_from(0xDEAD);
+            }
+            let (_, out) = e1_run(&derived, e1_arena(&claim0, m as u64, &dead, &no_bits), true);
+            assert_eq!(out, want, "m = {m}: a dead slot's payload has no effect");
+        }
+        println!("R2P8E E1 host-equal for m = 0..={E1_CAP}; dead slots inert");
+        // m = 0 carries the state unchanged: the claim is claim0 and the next draw is the one the
+        // host makes straight after c0's squeeze and the claim's absorb.
+        let (_, zero) = e1_run(&derived, e1_arena(&claim0, 0, &slots, &no_bits), true);
+        assert_eq!(zero.0, claim0, "m = 0 leaves the claim");
+
+        // Over capacity: no execution.
+        for m in [
+            E1_CAP as u64 + 1,
+            1 << E1_BITS,
+            u64::MAX - ((1 << 32) - 1), /* p − 1 */
+        ] {
+            let r = execute(&derived, &[e1_arena(&claim0, m, &slots, &no_bits)]);
+            assert!(r.is_err(), "m = {m} must not execute");
+        }
+
+        // Forgeries against the statement m = 5.
+        let stmt = 5usize;
+        let honest = e1_host(&claim0, &slots, &(0..stmt).collect::<Vec<_>>());
+        let forgeries: [(&str, Vec<usize>, [u64; E1_CAP]); 3] = [
+            ("lost final round", vec![0, 1, 2, 3], [1, 1, 1, 1, 0, 0]),
+            (
+                "duplicated (extra) round",
+                vec![0, 1, 2, 3, 4, 5],
+                [1; E1_CAP],
+            ),
+            (
+                "skipped middle round, count kept",
+                vec![0, 1, 3, 4, 5],
+                [1, 1, 0, 1, 1, 1],
+            ),
+        ];
+        let free = e1_program(E1Mode::FreeBits, E1_CAP);
+        validate(&free).expect("the mutant is admissible");
+        for (name, live, bits) in &forgeries {
+            let target = e1_host(&claim0, &slots, live);
+            assert_ne!(target, honest, "{name}: a different schedule");
+            // Mutant: free bits run the forged schedule under the statement's m.
+            let (pm, out) = e1_run(&free, e1_arena(&claim0, stmt as u64, &slots, bits), true);
+            assert_eq!(pm, Some(stmt as u64));
+            // (The point is laid out by slot: a skipped slot's place is zero, the host's is compact.)
+            assert_eq!(
+                (&out.0, &out.1, &out.2),
+                (&target.0, &target.1, &target.2),
+                "{name}: ACCEPTED by the free-bits mutant"
+            );
+            // Derived: no counter value publishes the statement's m and reaches the forged outputs.
+            for m in 0..=E1_CAP {
+                let (pm, out) = e1_run(
+                    &derived,
+                    e1_arena(&claim0, m as u64, &slots, &no_bits),
+                    true,
+                );
+                assert!(
+                    !(pm == Some(stmt as u64)
+                        && (&out.0, &out.1, &out.2) == (&target.0, &target.1, &target.2)),
+                    "{name}: the derived form refuses (m = {m})"
+                );
+            }
+            println!("R2P8E forgery '{name}': free-bits mutant ACCEPTS, derived REFUSES");
+        }
+        // A prover-chosen end counter: m = 4 under the statement's 5.
+        let unpub = e1_program(E1Mode::Unpublished, E1_CAP);
+        let (_, out) = e1_run(&unpub, e1_arena(&claim0, 4, &slots, &no_bits), false);
+        assert_eq!(
+            out,
+            e1_host(&claim0, &slots, &[0, 1, 2, 3]),
+            "unpublished: ACCEPTED"
+        );
+        let (pm, _) = e1_run(&derived, e1_arena(&claim0, 4, &slots, &no_bits), true);
+        assert_ne!(
+            pm,
+            Some(stmt as u64),
+            "derived: the outer comparison refuses m = 4"
+        );
+        println!(
+            "R2P8E forgery 'prover-chosen end counter': unpublished mutant ACCEPTS, derived REFUSES"
+        );
+
+        // A padded write.
+        let mut dirty = e1_program(E1Mode::Derived, E1_CAP);
+        let row = dirty.groups.balu.real_rows;
+        dirty
+            .groups
+            .balu
+            .set(row, super::layout::balu::MULT, FE::one());
+        let refusal = validate(&dirty).expect_err("a padded write");
+        println!("R2P8E padded write refused: {refusal:?}");
+
+        // Rows a slot costs (slope over one more slot), counted vs straight.
+        let names = [
+            "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+            "CAP", "CAP_READ",
+        ];
+        let slope = |mode: E1Mode| -> Vec<i64> {
+            let hi = routed_rows(&e1_program(mode, E1_CAP));
+            let lo = routed_rows(&e1_program(mode, E1_CAP - 1));
+            hi.iter()
+                .zip(&lo)
+                .map(|(h, l)| *h as i64 - *l as i64)
+                .collect()
+        };
+        let counted = slope(E1Mode::Derived);
+        let straight = slope(E1Mode::Straight);
+        let fmt = |v: &[i64]| -> String {
+            names
+                .iter()
+                .zip(v)
+                .filter(|(_, d)| **d != 0)
+                .map(|(n, d)| format!("{n} {d}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let over: Vec<i64> = counted.iter().zip(&straight).map(|(c, s)| c - s).collect();
+        println!(
+            "R2P8E rows a slot: counted [{}] = {} | straight [{}] = {} | overhead [{}] = {}",
+            fmt(&counted),
+            counted.iter().sum::<i64>(),
+            fmt(&straight),
+            straight.iter().sum::<i64>(),
+            fmt(&over),
+            over.iter().sum::<i64>()
+        );
+    });
+}

@@ -331,6 +331,33 @@ impl TranscriptReplay {
         edsl::wrap_hash_bytes(b, &packed, self.segment_len)
     }
 
+    /// The eight halves of the segment when it is exactly one squeeze's reversed digest (the
+    /// post-squeeze state); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine
+    /// carries the sponge between rounds as these cells.
+    pub fn squeezed_halves(&self) -> Option<Vec<Felt>> {
+        match self.segment.as_slice() {
+            [Append::Bytes { halves }]
+                if self.segment_len == SQUEEZE_LEN && halves.len() == SQUEEZE_HALVES =>
+            {
+                Some(halves.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The post-squeeze state over `halves`, output buffer dropped. Equal to the host's only where
+    /// the next operation absorbs (an absorb drops the buffer); a draw straight after it would
+    /// refill where the host reads its buffer.
+    pub fn from_squeezed_halves(halves: Vec<Felt>) -> Self {
+        assert_eq!(halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        Self {
+            segment: vec![Append::Bytes { halves }],
+            segment_len: SQUEEZE_LEN,
+            buf: None,
+            out_pos: SQUEEZE_LEN,
+        }
+    }
+
     /// Emit-time buffer position, for tests that pin the consumption schedule.
     pub fn out_pos(&self) -> usize {
         self.out_pos

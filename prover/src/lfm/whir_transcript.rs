@@ -108,6 +108,19 @@ impl WhirTranscript {
         self.t.state(b)
     }
 
+    /// The post-squeeze state's eight halves ([`TranscriptReplay::squeezed_halves`]).
+    pub fn squeezed_halves(&self) -> Option<Vec<Felt>> {
+        self.t.squeezed_halves()
+    }
+
+    /// The post-squeeze state over `halves`; the next operation must absorb
+    /// ([`TranscriptReplay::from_squeezed_halves`]).
+    pub fn from_squeezed_halves(halves: Vec<Felt>) -> Self {
+        Self {
+            t: TranscriptReplay::from_squeezed_halves(halves),
+        }
+    }
+
     /// Whether a runtime absorb here starts on a 4-byte boundary of the
     /// BLAKE3 segment, where its halves go in as they stand: off one, each is
     /// spliced byte by byte ([`append_runtime_halves`]).
