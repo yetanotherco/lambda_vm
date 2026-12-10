@@ -763,7 +763,11 @@ impl VmAirs {
         ) {
             pairs.push((air.as_ref(), trace, &()));
         }
-        assert_eq!(self.edges.len(), traces.edges.len(), "EDGE tables and traces");
+        assert_eq!(
+            self.edges.len(),
+            traces.edges.len(),
+            "EDGE tables and traces"
+        );
         for (air, trace) in self.edges.iter().zip(traces.edges.iter_mut()) {
             pairs.push((air.as_ref(), trace, &()));
         }

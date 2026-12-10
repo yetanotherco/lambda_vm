@@ -191,10 +191,7 @@ impl Run {
     }
 
     /// Range 0's traces, the cut image and the exit file.
-    pub fn build_range0(
-        &self,
-        cut: usize,
-    ) -> (Traces, crate::paged_mem::PagedMem<u8>, Vec<u32>) {
+    pub fn build_range0(&self, cut: usize) -> (Traces, crate::paged_mem::PagedMem<u8>, Vec<u32>) {
         let mut builder = self.builder(
             WindowedTraceBuilder::new(&self.program, &self.private, &self.max_rows)
                 .expect("the builder"),
@@ -367,7 +364,9 @@ fn edge_traces(image: &crate::paged_mem::PagedMem<u8>, pages: &[u64]) -> Vec<Tra
         .map(|&base| {
             crate::tables::page_w::edge::generate_trace(
                 |address| {
-                    (0..8).fold(0u64, |w, k| w | u64::from(image.get(address + k)) << (8 * k))
+                    (0..8).fold(0u64, |w, k| {
+                        w | u64::from(image.get(address + k)) << (8 * k)
+                    })
                 },
                 base,
             )
@@ -432,12 +431,14 @@ pub(crate) fn print_nets(program: &Elf, traces: &mut Traces, header: &RangeHeade
                     Multiplicity::Diff(a, b) => g(*a) - g(*b),
                     Multiplicity::Sum3(a, b, c) => g(*a) + g(*b) + g(*c),
                     Multiplicity::Linear(ts) => ts.iter().fold(FE::zero(), |acc, t| match *t {
-                        LinearTerm::Column { coefficient, column } => {
-                            acc + g(column) * FE::from(coefficient)
-                        }
-                        LinearTerm::ColumnUnsigned { coefficient, column } => {
-                            acc + g(column) * FE::from(coefficient)
-                        }
+                        LinearTerm::Column {
+                            coefficient,
+                            column,
+                        } => acc + g(column) * FE::from(coefficient),
+                        LinearTerm::ColumnUnsigned {
+                            coefficient,
+                            column,
+                        } => acc + g(column) * FE::from(coefficient),
                         LinearTerm::Constant(v) => acc + FE::from(v),
                     }),
                 };
@@ -463,7 +464,10 @@ pub(crate) fn print_nets(program: &Elf, traces: &mut Traces, header: &RangeHeade
         }
     }
     closedr::set(None);
-    let mut left: Vec<_> = net.into_iter().filter(|(_, (v, _))| *v != FE::zero()).collect();
+    let mut left: Vec<_> = net
+        .into_iter()
+        .filter(|(_, (v, _))| *v != FE::zero())
+        .collect();
     left.sort_by(|a, b| a.0.cmp(&b.0));
     eprintln!("CLOSEDR NETS {label}: {} tuples left over", left.len());
     for ((bus, tuple), (v, tables)) in left.iter().take(40) {
@@ -530,7 +534,9 @@ fn closedr_small_program_two_ranges() {
     bad.edge_pages.pop();
     assert_eq!(
         run.verify_pair(&pair, [h0, &bad]),
-        Err(PairRefusal::Header("the EDGE pages are not range 0's pages"))
+        Err(PairRefusal::Header(
+            "the EDGE pages are not range 0's pages"
+        ))
     );
     // A page handed off twice: an EDGE page listed twice in both headers.
     let (mut bad0, mut bad1) = (h0.clone(), h1.clone());
@@ -540,7 +546,9 @@ fn closedr_small_program_two_ranges() {
     }
     assert_eq!(
         run.verify_pair(&pair, [&bad0, &bad1]),
-        Err(PairRefusal::Header("the EDGE pages are not range 0's pages"))
+        Err(PairRefusal::Header(
+            "the EDGE pages are not range 0's pages"
+        ))
     );
     // Each proof under the other range's header (its transcript, its files).
     let swapped = closedr::verify_pair(
@@ -562,13 +570,21 @@ fn closedr_small_edge_word_changed() {
     let _guard = lock();
     let run = Run::asm("closedr_two_ranges");
     let cut = run.middle_cut();
-    let pair = run.prove_pair_with(cut, Faults { edge_word: true, ..Faults::default() });
+    let pair = run.prove_pair_with(
+        cut,
+        Faults {
+            edge_word: true,
+            ..Faults::default()
+        },
+    );
     let [h0, h1] = &pair.headers;
     let verdict = run.verify_pair(&pair, [h0, h1]);
     eprintln!("CLOSEDR edge word changed: {verdict:?}");
     assert_eq!(
         verdict,
-        Err(PairRefusal::Header("the two ranges' EDGE commitments differ"))
+        Err(PairRefusal::Header(
+            "the two ranges' EDGE commitments differ"
+        ))
     );
     closedr::SKIP_EDGE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
     let mutant = run.verify_pair(&pair, [h0, h1]);
@@ -584,11 +600,20 @@ fn closedr_small_lookup_moved() {
     let _guard = lock();
     let run = Run::asm("closedr_two_ranges");
     let cut = run.middle_cut();
-    let pair = run.prove_pair_with(cut, Faults { moved_lookup: true, ..Faults::default() });
+    let pair = run.prove_pair_with(
+        cut,
+        Faults {
+            moved_lookup: true,
+            ..Faults::default()
+        },
+    );
     let [h0, h1] = &pair.headers;
     let verdict = run.verify_pair(&pair, [h0, h1]);
     eprintln!("CLOSEDR lookup moved: {verdict:?}");
-    assert!(matches!(verdict, Err(PairRefusal::Range(0, _))), "{verdict:?}");
+    assert!(
+        matches!(verdict, Err(PairRefusal::Range(0, _))),
+        "{verdict:?}"
+    );
     // Range 1 alone refuses too.
     closedr::set(Some(h1.clone()));
     let one = block_whir::verify_block_whir_traced(

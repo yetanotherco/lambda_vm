@@ -3274,7 +3274,7 @@ fn absorb_block_with_digest(
         for &index in group {
             t.append_bytes(&u64::from(index).to_le_bytes());
         }
-    }    // PoC closed ranges: the range header, when one is set.
+    } // PoC closed ranges: the range header, when one is set.
     crate::closedr::absorb(t);
 }
 
@@ -5160,13 +5160,20 @@ fn prove_traces_with_cluster(
     let edges = crate::closedr::edge_count();
     let sizes = {
         let cut = shapes.len() - edges;
-        let mut sizes =
-            multilinear_block::block_groups(&shapes[..cut], config.format.stack, format.group_polys)
-                .map_err(|e| Error::Prover(format!("{e:?}")))?;
+        let mut sizes = multilinear_block::block_groups(
+            &shapes[..cut],
+            config.format.stack,
+            format.group_polys,
+        )
+        .map_err(|e| Error::Prover(format!("{e:?}")))?;
         if edges > 0 {
             sizes.extend(
-                multilinear_block::block_groups(&shapes[cut..], config.format.stack, format.group_polys)
-                    .map_err(|e| Error::Prover(format!("{e:?}")))?,
+                multilinear_block::block_groups(
+                    &shapes[cut..],
+                    config.format.stack,
+                    format.group_polys,
+                )
+                .map_err(|e| Error::Prover(format!("{e:?}")))?,
             );
         }
         sizes

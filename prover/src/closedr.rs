@@ -57,7 +57,8 @@ static HEADER: Mutex<Option<RangeHeader>> = Mutex::new(None);
 
 /// Test mutant: [`verify_pair`] skips the EDGE root check (to show the
 /// check is what refuses a changed hand-over).
-pub static SKIP_EDGE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SKIP_EDGE_ROOTS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Held by every test that sets a header.
 pub static SERIAL: Mutex<()> = Mutex::new(());
@@ -156,7 +157,10 @@ pub(crate) fn verifier_pages(
         }
     }
     configs.sort_by_key(|c| c.page_base);
-    if let Some(w) = configs.windows(2).find(|w| w[0].page_base == w[1].page_base) {
+    if let Some(w) = configs
+        .windows(2)
+        .find(|w| w[0].page_base == w[1].page_base)
+    {
         return Err(crate::Error::MalformedPageLayout(format!(
             "closedr: page 0x{:x} twice in range 1 (an EDGE page stated as a runtime page)",
             w[0].page_base
@@ -266,20 +270,25 @@ pub fn verify_pair(
         return Err(PairRefusal::Header("range 1's entry is not range 0's exit"));
     }
     if u64::from(h1.commit_start) != proofs[0].public_output.len() as u64 {
-        return Err(PairRefusal::Header("range 1's commit start is not range 0's output"));
+        return Err(PairRefusal::Header(
+            "range 1's commit start is not range 0's output",
+        ));
     }
-    let range0_pages: Vec<u64> = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
-        &program,
-        &proofs[0].runtime_page_ranges,
-        proofs[0].num_private_input_pages,
-        usize::MAX,
-    )
-    .map_err(|_| PairRefusal::Header("range 0's page list"))?
-    .iter()
-    .map(|c| c.page_base)
-    .collect();
+    let range0_pages: Vec<u64> =
+        crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
+            &program,
+            &proofs[0].runtime_page_ranges,
+            proofs[0].num_private_input_pages,
+            usize::MAX,
+        )
+        .map_err(|_| PairRefusal::Header("range 0's page list"))?
+        .iter()
+        .map(|c| c.page_base)
+        .collect();
     if h1.edge_pages != range0_pages || h0.edge_pages != range0_pages {
-        return Err(PairRefusal::Header("the EDGE pages are not range 0's pages"));
+        return Err(PairRefusal::Header(
+            "the EDGE pages are not range 0's pages",
+        ));
     }
     // The EDGE tables: their groups, and those groups' roots, the same in
     // both proofs (one commitment, absorbed in both transcripts).
@@ -291,10 +300,11 @@ pub fn verify_pair(
         let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
         edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
     }
-    if edge_roots[0] != edge_roots[1]
-        && !SKIP_EDGE_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
+    if edge_roots[0] != edge_roots[1] && !SKIP_EDGE_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
     {
-        return Err(PairRefusal::Header("the two ranges' EDGE commitments differ"));
+        return Err(PairRefusal::Header(
+            "the two ranges' EDGE commitments differ",
+        ));
     }
     for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
         set(Some(header.clone()));
@@ -361,7 +371,8 @@ fn edge_group_roots(
             .stack_layouts
             .get(g)
             .ok_or(PairRefusal::Header("a group without a layout"))?;
-        let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), &frame.config).len();
+        let trees =
+            multilinear::stacked_eval::round0_trees(layout.num_polys(), &frame.config).len();
         let edge = group.iter().filter(|&&i| i >= first).count();
         if edge == group.len() {
             groups.push(group.iter().map(|&i| i - first).collect());
@@ -379,7 +390,9 @@ fn edge_group_roots(
     }
     let covered: usize = groups.iter().map(Vec::len).sum();
     if covered != edges {
-        return Err(PairRefusal::Header("the EDGE groups do not hold every EDGE table"));
+        return Err(PairRefusal::Header(
+            "the EDGE groups do not hold every EDGE table",
+        ));
     }
     Ok((groups, roots))
 }

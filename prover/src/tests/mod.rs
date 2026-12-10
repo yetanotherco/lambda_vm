@@ -10,9 +10,6 @@ pub mod block_batched_tests;
 pub mod block_cut_padding_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
-pub mod closedr_block_tests;
-#[cfg(test)]
-#[cfg(feature = "parallel")]
 pub mod block_keccak_lean_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
@@ -23,6 +20,9 @@ pub mod block_onechain_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod block_whir_b3_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
+pub mod closedr_block_tests;
 
 pub mod block_programs_tests;
 #[cfg(test)]

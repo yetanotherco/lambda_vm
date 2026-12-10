@@ -430,10 +430,9 @@ pub fn create_edge_air(proof_options: &ProofOptions, page_base: u64) -> VmAir {
         EmptyConstraints,
         &format!("{}0x{page_base:x}", edge::NAME_PREFIX),
     );
-    Box::new(air.with_preprocessed_columns(
-        1,
-        std::sync::Arc::new(|| vec![page_w::offset_column()]),
-    ))
+    Box::new(
+        air.with_preprocessed_columns(1, std::sync::Arc::new(|| vec![page_w::offset_column()])),
+    )
 }
 
 /// The AIR of `table`, one of the page tables cut from `configs`

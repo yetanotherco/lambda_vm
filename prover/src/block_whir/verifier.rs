@@ -162,7 +162,9 @@ pub(crate) fn block_frame_laps(
         Some(edge) => {
             let configs = crate::closedr::verifier_pages(&edge, statement.runtime_page_ranges)?;
             let private = configs.iter().filter(|c| c.is_private_input).count();
-            if private != statement.num_private_input_pages || configs.len() > max_block_pages(page_room, format) {
+            if private != statement.num_private_input_pages
+                || configs.len() > max_block_pages(page_room, format)
+            {
                 return Err(Error::InvalidTableCounts(
                     "closedr: range 1's private pages are not its EDGE pages".into(),
                 ));
@@ -614,8 +616,7 @@ pub(crate) fn verify_block_whir_traced(
             crate::closedr::commit_start(),
             &z,
             &alpha,
-        )
-        else {
+        ) else {
             return Ok(Err(BlockRefusal::Owed));
         };
         // Each local group's digests are the block verifier's own, from the
