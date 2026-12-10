@@ -1,16 +1,20 @@
 //! PoC (G2, never merged): a level under the closing binding
 //! ([`WlfmPrep::Closing`]) on the lean fixture program: it proves, verifies
 //! natively, and its leg executes in-guest over its proof; a prefix value
-//! changed before or after the closing absorb is refused natively, and a
+//! changed before or after the closing absorb, or a point coordinate changed
+//! before it or in it only, is refused natively, and a
 //! changed word of the closing opening is refused in-guest.
 
 use super::executor::execute;
 use super::wlfm::{
-    ClosingTamper, WlfmLevers, WlfmPrep, WlfmRate, build_wlfm_under, poc_closing_probe, prove_wlfm,
-    test_format, verify_wlfm,
+    ClosingTamper, DigestedTable, WlfmLevers, WlfmPrep, WlfmRate, build_wlfm_under, closing_absorb,
+    poc_closing_probe, prove_wlfm, test_format, verify_wlfm,
 };
 use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_closing, wlfm_leg_program};
 use crate::tables::types::FE;
+use crate::tables::types::GoldilocksExtension;
+use crypto::fiat_shamir::is_transcript::IsTranscript;
+use math::field::element::FieldElement;
 
 #[test]
 fn a_closing_level_round_trips_and_refuses_a_changed_prefix_value() {
@@ -32,7 +36,15 @@ fn a_closing_level_round_trips_and_refuses_a_changed_prefix_value() {
     assert_eq!(proof.prepared.len(), 1, "one closing opening");
     verify_wlfm(a, &proof, &proof.public_words).expect("verifies natively");
     poc_closing_probe(a, &proof, ClosingTamper::None).expect("the honest probe accepts");
-    for tamper in [ClosingTamper::BeforeAbsorb, ClosingTamper::AfterAbsorb] {
+    // Values (opening-checked), then points: `PointInAbsorbOnly` leaves the
+    // opening honest, so it is refused only through the closing absorb's
+    // point absorb (the mutation test for that absorb).
+    for tamper in [
+        ClosingTamper::BeforeAbsorb,
+        ClosingTamper::AfterAbsorb,
+        ClosingTamper::PointBeforeAbsorb,
+        ClosingTamper::PointInAbsorbOnly,
+    ] {
         let refused = poc_closing_probe(a, &proof, tamper);
         assert!(refused.is_err(), "{tamper:?} accepted");
     }
@@ -64,5 +76,66 @@ fn a_closing_level_round_trips_and_refuses_a_changed_prefix_value() {
     assert!(
         execute(&leg, &[bad]).is_err(),
         "the leg accepted a changed closing word"
+    );
+}
+
+/// The closing fork binds every input of `closing_absorb`: one point
+/// coordinate, one prefix value, a table index, a height, a count or the group
+/// count changed each give another fork state.
+#[test]
+fn the_closing_absorb_binds_points_values_heads_and_group_count() {
+    type X = FieldElement<GoldilocksExtension>;
+    let x = |v: u64| X::from(v);
+    let mut post = multilinear::whir_hash::whir_sponge();
+    post.append_bytes(b"post-roots");
+    let points: Vec<Vec<X>> = vec![vec![x(1), x(2), x(3)], vec![x(4), x(5)]];
+    let values: Vec<Vec<X>> = vec![vec![x(10), x(11)], vec![x(12), x(13), x(14)]];
+    let state =
+        |groups: usize, tables: &[DigestedTable<'_>]| closing_absorb(&post, groups, tables).state();
+    let honest = || -> Vec<DigestedTable<'_>> {
+        vec![
+            DigestedTable {
+                table: 0,
+                num_vars: 3,
+                point: &points[0],
+                values: &values[0],
+            },
+            DigestedTable {
+                table: 2,
+                num_vars: 2,
+                point: &points[1],
+                values: &values[1],
+            },
+        ]
+    };
+    let base = state(4, &honest());
+    assert_eq!(base, state(4, &honest()), "deterministic");
+
+    let point = vec![x(4), x(6)];
+    let value = vec![x(12), x(13), x(15)];
+    let longer = vec![x(12), x(13), x(14), x(0)];
+    let mut cases: Vec<(&str, Vec<DigestedTable<'_>>)> = Vec::new();
+    let mut t = honest();
+    t[1].point = &point;
+    cases.push(("a point coordinate", t));
+    let mut t = honest();
+    t[1].values = &value;
+    cases.push(("a prefix value", t));
+    let mut t = honest();
+    t[1].table = 1;
+    cases.push(("a table index", t));
+    let mut t = honest();
+    t[1].num_vars = 3;
+    cases.push(("a height", t));
+    let mut t = honest();
+    t[1].values = &longer;
+    cases.push(("a count", t));
+    for (what, tables) in &cases {
+        assert_ne!(state(4, tables), base, "{what} changed, same closing fork");
+    }
+    assert_ne!(
+        state(5, &honest()),
+        base,
+        "the group count changed, same closing fork"
     );
 }

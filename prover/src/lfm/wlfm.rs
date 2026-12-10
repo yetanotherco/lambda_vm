@@ -4851,6 +4851,13 @@ pub enum ClosingTamper {
     /// The same value changed after the absorb: the transcript holds the
     /// settled value, the opening is checked against another.
     AfterAbsorb,
+    /// The first table's first reduced-point coordinate changed on the
+    /// verifier's copy before the absorb: absorbed and checked changed.
+    PointBeforeAbsorb,
+    /// The same coordinate changed in the absorb only; the opening is checked
+    /// at the settled point. Refused only because the closing absorb binds the
+    /// points (`stacked_eval::verify` absorbs values, not points).
+    PointInAbsorbOnly,
 }
 
 thread_local! {
@@ -4942,17 +4949,30 @@ fn verify_closing(
             .map(|r| (r.point.as_slice(), r.column_values.as_slice()))
     })?;
     // PoC probes ([`poc_closing_probe`]): one prefix value changed before
-    // the absorb (absorbed and checked), or after it (checked only).
+    // the absorb (absorbed and checked) or after it (checked only); one point
+    // coordinate changed before the absorb, or in the absorb only.
     let tamper = CLOSING_TAMPER.with(std::cell::Cell::get);
-    let mut tampered: Vec<FieldElement<E>>;
+    let honest_columns =
+        (tamper == ClosingTamper::PointInAbsorbOnly).then(|| closing_columns(&tables));
+    let tampered: Vec<FieldElement<E>>;
     let mut tables = tables;
-    if tamper == ClosingTamper::BeforeAbsorb {
-        tampered = tables[0].values.to_vec();
-        tampered[0] = &tampered[0] + FieldElement::<E>::one();
-        tables[0].values = &tampered;
+    match tamper {
+        ClosingTamper::BeforeAbsorb => {
+            let mut t = tables[0].values.to_vec();
+            t[0] = &t[0] + FieldElement::<E>::one();
+            tampered = t;
+            tables[0].values = &tampered;
+        }
+        ClosingTamper::PointBeforeAbsorb | ClosingTamper::PointInAbsorbOnly => {
+            let mut t = tables[0].point.to_vec();
+            t[0] = &t[0] + FieldElement::<E>::one();
+            tampered = t;
+            tables[0].point = &tampered;
+        }
+        ClosingTamper::None | ClosingTamper::AfterAbsorb => {}
     }
     let mut fork = closing_absorb(post, artifacts.sizes.len(), &tables);
-    let (points, mut values) = closing_columns(&tables);
+    let (points, mut values) = honest_columns.unwrap_or_else(|| closing_columns(&tables));
     if tamper == ClosingTamper::AfterAbsorb {
         values[0] = &values[0] + FieldElement::<E>::one();
     }
