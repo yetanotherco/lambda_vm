@@ -1151,10 +1151,14 @@ fn prove_block_to(
             );
         }
         for (index, level) in run.levels.iter().enumerate() {
+            let nv = &level.build.artifacts.table_num_vars;
+            let padded: u64 = nv.iter().map(|&v| 1u64 << v).sum();
             eprintln!(
-                "BLOCK LEVEL {} ROWS: {} instrs",
+                "BLOCK LEVEL {} ROWS: {} instrs · padded rows {padded} over {} tables · largest 2^{}",
                 index + 1,
-                level.program.instrs.len()
+                level.program.instrs.len(),
+                nv.len(),
+                nv.iter().max().copied().unwrap_or(0)
             );
         }
         let bins = format!("{:?}", prover::block_whir::BlockFormat::DEFAULT.argue);
