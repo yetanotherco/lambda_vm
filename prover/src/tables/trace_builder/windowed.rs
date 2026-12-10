@@ -1470,6 +1470,27 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok((traces, cut, exit))
     }
 
+    /// PoC closed ranges (piece 4): this build ends at a cut, not on HALT.
+    pub(crate) fn closedr_open_end(&mut self) {
+        self.emitted.open_end = true;
+    }
+
+    /// PoC closed ranges (piece 4): range 1's build seeded from the cut, as
+    /// [`Self::new_from_cut`] seeds it: its memory the cut image (every byte
+    /// at timestamp 0), its registers the cut file (timestamp 1).
+    pub(crate) fn closedr_seed(&mut self, image: PagedMem<u8>, register_init: Vec<u32>) {
+        let lean = self.memory_state.lean;
+        self.memory_state = if self.emitted.host_hoist.image {
+            MemoryState::from_pages_on_pool(&image)
+        } else {
+            MemoryState::from_pages(&image)
+        };
+        self.memory_state.lean = lean;
+        self.register_state = RegisterState::from_init(&register_init);
+        self.image = image;
+        self.register_init = register_init;
+    }
+
     pub(crate) fn range_start(&mut self, cycle: usize) {
         self.range_start = Some(cycle);
     }
@@ -1599,6 +1620,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         let from_tables =
             skip.bitwise_from_tables && skip.tails && slide && cfg!(feature = "parallel");
         skip.p4_beside |= from_tables;
+        let is_final = terminal && !skip.open_end;
         let mut plan = super::finish::FinishPlan::new(
             ops,
             terminal.then_some(&image),
@@ -1609,7 +1631,7 @@ impl<'a> WindowedTraceBuilder<'a> {
             register_state,
             &max_rows,
             private_input,
-            terminal,
+            is_final,
             &skip,
             Some(pre),
         )?;

@@ -192,6 +192,15 @@ fn replay_last(lean: Option<&LeanStream>, history: &WindowHistory) -> Result<Vec
     let halts_before = logs
         .split_last()
         .is_some_and(|(_, before)| before.iter().any(|log| log.next_pc == 0));
+    // PoC closed ranges: range 0's last window ends at the cut, not on HALT.
+    if crate::closedr::prover_open_end() {
+        if halts_last || halts_before {
+            return Err(Error::Prover(
+                "record mode: the open range's last window halts".into(),
+            ));
+        }
+        return Ok(logs);
+    }
     if !halts_last || halts_before {
         return Err(Error::Prover(
             "record mode: the run's last window, re-run, does not halt on its last cycle".into(),
@@ -1385,7 +1394,7 @@ fn record_thread<W: Into<ExecWindow>>(
         let t = Instant::now();
         // A lean window has no log to read: the run's end comes with the one
         // that halts (a halt in any other is refused where it is re-run).
-        let halts = if history.lean {
+        let halts = if history.lean || crate::closedr::prover_open_end() {
             end.is_some()
         } else {
             logs.last().is_some_and(|log| log.next_pc == 0)

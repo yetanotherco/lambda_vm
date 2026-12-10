@@ -800,6 +800,33 @@ impl FastExecutor {
         self.word_history.as_ref().map(|h| &h.shadow)
     }
 
+    /// PoC closed ranges: the clock restarted at a cut, under the word
+    /// history: every word's timestamp 0 (each page's INIT token), every
+    /// register cell at timestamp 1 (REGISTER's INIT token) with its value
+    /// now, the cycle count 0. The run then goes on as a run starting from
+    /// this state would.
+    pub fn closedr_restart_clock(&mut self) -> Result<(), ExecutorError> {
+        let Some(history) = self.word_history.as_deref_mut() else {
+            return Err(ExecutorError::History("the word history is off".into()));
+        };
+        history.shadow.zero_stamps();
+        for (cell, &value) in history.cells.regs.iter_mut().zip(&self.regs) {
+            *cell = (value, 1);
+        }
+        history.cells.regs[0] = (0, 1);
+        history.cells.index.1 = 1;
+        history.cells.pc = (self.pc, 1);
+        self.cycles = 0;
+        Ok(())
+    }
+
+    /// PoC closed ranges: the 64 KiB page bases the word history stamped.
+    pub fn closedr_stamped_pages(&self) -> Option<Vec<u64>> {
+        self.word_history
+            .as_ref()
+            .map(|h| h.shadow.stamped_page_bases())
+    }
+
     /// The register cells now, as the walk holds them (history mode, either
     /// history).
     pub fn history_registers(&self) -> Option<RegisterCells> {

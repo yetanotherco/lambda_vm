@@ -636,6 +636,38 @@ impl WordShadow {
         *known = self.pages.len();
     }
 
+    /// PoC closed ranges: every timestamp back to zero, in place. The page
+    /// lists are kept (a translated run's page table stays valid); a page
+    /// holding no nonzero stamp reads as unstamped to every reader that
+    /// filters on `t > 0`.
+    pub fn zero_stamps(&mut self) {
+        let bases: Vec<u64> = self.pages().into_iter().map(|(base, _)| base).collect();
+        for base in bases {
+            match self.flat(base) {
+                // SAFETY: a whole page of cells inside one live region, held
+                // exclusively.
+                Some(cell) => unsafe { std::slice::from_raw_parts_mut(cell, PAGE_WORDS) }.fill(0),
+                None => {
+                    if let Some(page) = self.other.get_mut(&(base >> PAGE_BITS)) {
+                        page.fill(0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// PoC closed ranges: the 64 KiB page bases holding a nonzero stamp.
+    pub fn stamped_page_bases(&self) -> Vec<u64> {
+        let mut bases: Vec<u64> = self
+            .pages()
+            .into_iter()
+            .filter(|(_, stamps)| stamps.iter().any(|&t| t > 0))
+            .map(|(base, _)| base)
+            .collect();
+        bases.sort_unstable();
+        bases
+    }
+
     /// Every page holding a stamped word: its base address and its 8,192
     /// word timestamps (the word at `base + 8·k` at `k`).
     pub fn pages(&self) -> Vec<(u64, &[u32])> {

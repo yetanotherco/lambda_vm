@@ -6438,6 +6438,23 @@ impl<'a> Packer<'a, '_> {
         sent
     }
 
+    /// PoC closed ranges: every open group closed and sent.
+    fn close_open_groups(&mut self) -> Result<(), Error> {
+        if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
+            self.close_own()?;
+        }
+        if !self.open_keys.is_empty() {
+            self.open_shapes.clear();
+            self.close()?;
+        }
+        Ok(())
+    }
+
+    /// PoC closed ranges: the groups sent so far.
+    fn group_count(&self) -> usize {
+        self.group_keys.len()
+    }
+
     fn seal_range_stream(&mut self) -> Result<(), Error> {
         let Some(job) = self.range.as_ref().map(|range| range.job) else {
             return Ok(());
@@ -7514,6 +7531,7 @@ fn stream_pipelined<'a, 'p, R>(
             let mut placed = Vec::new();
             let mut waiting = std::collections::BTreeMap::new();
             let mut next = 0usize;
+            let mut edges_held = Vec::new();
             for (k, prepared, laid) in rrx {
                 waiting.insert(k, (prepared, laid));
                 while let Some((prepared, laid)) = waiting.remove(&next) {
@@ -7534,7 +7552,12 @@ fn stream_pipelined<'a, 'p, R>(
                     if let Some(prepared) = prepared {
                         packer.reserve_prepared(prepared)?;
                     }
-                    packer.place(Key::Air(i), shape, table, counts)?;
+                    if i >= crate::closedr::EDGE_AIR_FROM.load(std::sync::atomic::Ordering::SeqCst) {
+                        // PoC closed ranges: held for the trailing groups.
+                        edges_held.push((i, shape, table, counts));
+                    } else {
+                        packer.place(Key::Air(i), shape, table, counts)?;
+                    }
                     packer.close_ahead_of_bitwise(next)?;
                     if let Some(gate) = gate {
                         gate.release(next);
@@ -7546,6 +7569,22 @@ fn stream_pipelined<'a, 'p, R>(
                 return Err(Error::Prover(format!(
                     "table {next} of the rest was never laid out"
                 )));
+            }
+            // PoC closed ranges: the EDGE tables in trailing groups of their
+            // own, which draw their commit-time point under the shared EDGE
+            // label from the first of them on.
+            if !edges_held.is_empty() {
+                packer.close_open_groups()?;
+                let first = packer.group_count();
+                stark::multilinear_block::PROVER_EDGE_FROM
+                    .store(first, std::sync::atomic::Ordering::SeqCst);
+                eprintln!(
+                    "CLOSEDR EDGE GROUPS: {} EDGE tables from group {first}",
+                    edges_held.len()
+                );
+                for (i, shape, table, counts) in edges_held {
+                    packer.place(Key::Air(i), shape, table, counts)?;
+                }
             }
             Ok(StreamLaid {
                 packer,
@@ -8191,6 +8230,34 @@ fn lay_out_rest_streamed<'a>(
         );
     }
     let refs = airs.air_refs();
+    // PoC closed ranges (piece 4): the EDGE tables, last in AIR order, laid
+    // out after the finish's tables (before BITWISE when it goes last); the
+    // packer holds them back for trailing groups of their own.
+    let edge_from = refs.len() - airs.edges.len();
+    let mut closedr_edges = if airs.edges.is_empty() {
+        None
+    } else {
+        let edges = crate::closedr::take_prover_edges();
+        if edges.len() != airs.edges.len() {
+            return Err(Error::Prover(format!(
+                "closedr: {} EDGE traces for {} EDGE AIRs",
+                edges.len(),
+                airs.edges.len()
+            )));
+        }
+        if let Some(h) = crate::closedr::get().filter(|h| h.id == 0) {
+            let bases: Vec<u64> = header.page_configs.iter().map(|c| c.page_base).collect();
+            if bases != h.edge_pages {
+                return Err(Error::Prover(format!(
+                    "closedr: range 0's {} pages are not its header's {} EDGE pages",
+                    bases.len(),
+                    h.edge_pages.len()
+                )));
+            }
+        }
+        crate::closedr::EDGE_AIR_FROM.store(edge_from, std::sync::atomic::Ordering::SeqCst);
+        Some(edges)
+    };
     let mut first = if header.keccak_rnd_first {
         let names: Vec<&str> = refs.iter().map(|air| air.name()).collect();
         keccak_rnd_positions(&header.table_counts, &names)?
@@ -8303,6 +8370,22 @@ fn lay_out_rest_streamed<'a>(
     );
     for crate::tables::trace_builder::Emitted { position, table } in held.into_iter().chain(tables)
     {
+        if position == 0
+            && header.bitwise_last
+            && let Some(edges) = closedr_edges.take()
+        {
+            for (j, trace) in edges.into_iter().enumerate() {
+                let p = edge_from + j;
+                order.admit(p, Some(trace.main_table.width))?;
+                if let Some(ahead) = &close_ahead
+                    && order.only_due(0)
+                {
+                    let _ = ahead.last.set((sent, bitwise_shape));
+                }
+                lay_one(refs[p], p, trace, &mut marks, None);
+                sent += 1;
+            }
+        }
         order.admit(position, table.as_ref().map(|t| t.main_table.width))?;
         let Some(trace) = table else {
             continue;
@@ -8319,6 +8402,14 @@ fn lay_out_rest_streamed<'a>(
         let prepared = prepared_run.take_if(|run| run.first == position);
         lay_one(refs[position], position, trace, &mut marks, prepared);
         sent += 1;
+    }
+    if let Some(edges) = closedr_edges.take() {
+        for (j, trace) in edges.into_iter().enumerate() {
+            let p = edge_from + j;
+            order.admit(p, Some(trace.main_table.width))?;
+            lay_one(refs[p], p, trace, &mut marks, None);
+            sent += 1;
+        }
     }
     order.finish()?;
     marks.push(("rest laid out", at()));
@@ -9156,6 +9247,33 @@ fn prove_streamed_on_host<'a>(
                 "range builds require history walkers without prefix rechecks".into(),
             ));
         }
+        // PoC closed ranges (piece 4): the range this prove is, as
+        // `(id, windows before the cut)`.
+        let closedr_cut = match crate::closedr::prover_range() {
+            None => None,
+            Some(r) => {
+                if range.is_some() || !history || walkers == 0 || history_check > 0 {
+                    return Err(Error::Prover(
+                        "closedr: a closed range needs the one-machine record mode (history walkers, no rechecks)".into(),
+                    ));
+                }
+                if r.cut == 0 || r.cut % window != 0 || r.cut % options.max_rows.cpu != 0 {
+                    return Err(Error::Prover(format!(
+                        "closedr: the cut {} is not a multiple of the window {window} and the CPU table {}",
+                        r.cut, options.max_rows.cpu
+                    )));
+                }
+                eprintln!(
+                    "CLOSEDR RANGE: range {} · cut at cycle {} ({} windows)",
+                    r.id,
+                    r.cut,
+                    r.cut / window
+                );
+                Some((r.id, r.cut / window))
+            }
+        };
+        stark::multilinear_block::PROVER_EDGE_FROM.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        crate::closedr::EDGE_AIR_FROM.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
         let shadow_every = if kind == EngineKind::Fast {
             ShadowCheck::every_from_value(cluster::tcp::setting("LAMBDA_VM_EXEC_SHADOW").as_deref())
                 .map_err(Error::Execution)?
@@ -9249,6 +9367,9 @@ fn prove_streamed_on_host<'a>(
             // with walkers, each window with the memory at its start.
             // The logs shared between the walk and the card fill.
             let (ltx, lrx) = std::sync::mpsc::sync_channel::<parallel::ExecWindow>(2);
+            // PoC closed ranges (piece 4): range 1's builder waits for the
+            // cut state its executor reaches by the checkpoint pass.
+            let (cut_tx, cut_rx) = std::sync::mpsc::sync_channel::<crate::closedr::CutStart>(1);
             let executor = scope.spawn(move || -> Result<(f64, ExecutorStamps), Error> {
                 if let Some(ledger) = ledger {
                     ledger.thread("executor");
@@ -9264,7 +9385,8 @@ fn prove_streamed_on_host<'a>(
                 // checkpoint pass ([`Engine::advance_stamps`]): the machine
                 // state and each word's last-access timestamp, no records
                 // (nothing of those windows is sent to a walker).
-                let mut pass = lean_stream && range.is_some_and(|range| range.id > 0);
+                let mut pass = (lean_stream && range.is_some_and(|range| range.id > 0))
+                    || closedr_cut.is_some_and(|(id, _)| id == 1);
                 // The interpreter ([`exec_mode`]), and on the fast one the
                 // sampled re-execution by the reference
                 // (`LAMBDA_VM_EXEC_SHADOW`). The history keeps a timestamp
@@ -9355,6 +9477,68 @@ fn prove_streamed_on_host<'a>(
                     }
                     if let Some(worker) = tcp_worker {
                         worker.check_cancelled()?;
+                    }
+                    // PoC closed ranges: range 1 runs the windows before the
+                    // cut by the checkpoint pass, then restarts the clock.
+                    if let Some((1, cut_windows)) = closedr_cut
+                        && pass
+                    {
+                        let ran = executor.advance_stamps(window).map_err(failed)?;
+                        if ran != window || executor.pc() == 0 {
+                            return Err(Error::Prover(
+                                "closedr: the block ends before the cut".into(),
+                            ));
+                        }
+                        own.windows += 1;
+                        cycles += ran as u64;
+                        if own.windows == cut_windows {
+                            let t_cut = Instant::now();
+                            let cells = executor.history_registers().ok_or_else(|| {
+                                Error::Prover("closedr: no register cells at the cut".into())
+                            })?;
+                            let stamped = executor.closedr_stamped_pages().ok_or_else(|| {
+                                Error::Prover("closedr: no word history at the cut".into())
+                            })?;
+                            let snapshot = executor.snapshot();
+                            let image = crate::closedr::cut_image(
+                                program,
+                                private_inputs,
+                                &stamped,
+                                |base, out| snapshot.read(base, out),
+                            );
+                            drop(snapshot);
+                            let entry = crate::closedr::register_file(&cells);
+                            let edge_pages: Vec<u64> = image.page_bases().collect();
+                            crate::closedr::set_prover_edges(crate::closedr::edge_traces(
+                                &image,
+                                &edge_pages,
+                            ));
+                            crate::closedr::set(Some(crate::closedr::RangeHeader {
+                                id: 1,
+                                entry: entry.clone(),
+                                exit: Vec::new(),
+                                halts: true,
+                                commit_start: cells.index.0,
+                                edge_pages: edge_pages.clone(),
+                            }));
+                            executor.closedr_restart_clock().map_err(failed)?;
+                            pass = false;
+                            eprintln!(
+                                "CLOSEDR CUT: range 1 from cycle {cycles} (pass {:.2}s since the start) · {} EDGE pages · commit start {} · cut state {:.2}s",
+                                start.elapsed().as_secs_f64(),
+                                edge_pages.len(),
+                                cells.index.0,
+                                t_cut.elapsed().as_secs_f64()
+                            );
+                            own.windows = 0;
+                            cycles = 0;
+                            if cut_tx.send(crate::closedr::CutStart { image, entry }).is_err() {
+                                return Err(Error::Prover(
+                                    "closedr: the builder stopped before the cut".into(),
+                                ));
+                            }
+                        }
+                        continue;
                     }
                     let t = Instant::now();
                     if own.logs_pooled && !lean_stream {
@@ -9522,13 +9706,70 @@ fn prove_streamed_on_host<'a>(
                     let next = snapshots.then(|| executor.snapshot());
                     let start = std::mem::replace(&mut at_start, next);
                     // Record mode's last window carries the run's end.
-                    let end = (history && executor.pc() == 0)
-                        .then(|| {
-                            executor
-                                .take_word_history_final()
-                                .map(parallel::RunEnd::boxed_words)
-                        })
-                        .flatten();
+                    // PoC closed ranges: range 0 ends at the cut, its run's
+                    // end taken there; its header and EDGE tables from it.
+                    let at_cut = matches!(closedr_cut, Some((0, w)) if own.windows + 1 == w);
+                    if matches!(closedr_cut, Some((0, _))) && executor.pc() == 0 {
+                        return Err(Error::Prover("closedr: the block halts before the cut".into()));
+                    }
+                    if matches!(closedr_cut, Some((1, _))) && executor.pc() == 0 {
+                        let cells = executor.history_registers().ok_or_else(|| {
+                            Error::Prover("closedr: no register cells at the halt".into())
+                        })?;
+                        let mut h = crate::closedr::get().ok_or_else(|| {
+                            Error::Prover("closedr: range 1 halts without its header".into())
+                        })?;
+                        h.exit = crate::tables::register::halted_fini(cells.index.0);
+                        crate::closedr::set(Some(h));
+                    }
+                    let cut_end = if at_cut {
+                        let t_cut = Instant::now();
+                        let fin = executor.take_word_history_final().ok_or_else(|| {
+                            Error::Prover("closedr: no word history at the cut".into())
+                        })?;
+                        let stamped = fin.shadow.stamped_page_bases();
+                        let image = crate::closedr::cut_image(
+                            program,
+                            private_inputs,
+                            &stamped,
+                            |base, out| fin.memory.read(base, out),
+                        );
+                        let edge_pages: Vec<u64> = image.page_bases().collect();
+                        crate::closedr::set_prover_edges(crate::closedr::edge_traces(
+                            &image,
+                            &edge_pages,
+                        ));
+                        let exit = crate::closedr::register_file(&fin.registers);
+                        eprintln!(
+                            "CLOSEDR CUT: range 0 ends at cycle {cycles} · {} EDGE pages · committed {} · cut state {:.2}s",
+                            edge_pages.len(),
+                            fin.registers.index.0,
+                            t_cut.elapsed().as_secs_f64()
+                        );
+                        crate::closedr::set(Some(crate::closedr::RangeHeader {
+                            id: 0,
+                            entry: crate::tables::register::register_init_from_entry_point(
+                                program.entry_point,
+                            ),
+                            exit,
+                            halts: false,
+                            commit_start: 0,
+                            edge_pages,
+                        }));
+                        Some(parallel::RunEnd::boxed_words(fin))
+                    } else {
+                        None
+                    };
+                    let end = match cut_end {
+                        Some(end) => Some(end),
+                        None => (history && executor.pc() == 0)
+                            .then(|| {
+                                executor
+                                    .take_word_history_final()
+                                    .map(parallel::RunEnd::boxed_words)
+                            })
+                            .flatten(),
+                    };
                     let logs = std::sync::Arc::new(logs);
                     own.windows += 1;
                     own.handoff += ran.elapsed().as_secs_f64();
@@ -9554,6 +9795,9 @@ fn prove_streamed_on_host<'a>(
                         last: end,
                     };
                     if ltx.send(sent_window).is_err() {
+                        break;
+                    }
+                    if at_cut {
                         break;
                     }
                     ProducerWaits::add(&waits.executor_send, t);
@@ -9693,6 +9937,18 @@ fn prove_streamed_on_host<'a>(
                 if let Some(ledger) = ledger {
                     ledger.image.store(builder.image_bytes(), Relaxed);
                     ledger.line("builder created");
+                }
+                // PoC closed ranges: range 0 ends open (no HALT); range 1's
+                // builder starts from the cut its executor reaches.
+                match closedr_cut {
+                    Some((0, _)) => builder.closedr_open_end(),
+                    Some((1, _)) => {
+                        let cut = cut_rx.recv().map_err(|_| {
+                            Error::Prover("closedr: the executor stopped before the cut".into())
+                        })?;
+                        builder.closedr_seed(cut.image, cut.entry);
+                    }
+                    _ => drop(cut_rx),
                 }
                 let setup = builder.setup_stamps();
                 eprintln!(
@@ -9972,6 +10228,11 @@ fn prove_streamed_on_host<'a>(
                 // The rest streamed: the header to the layout thread first,
                 // then each table as its wave is built, under the byte gate.
                 let streams = options.rest_streams() && !deviations.omit_first_keccak_rnd;
+                if closedr_cut.is_some() && !streams {
+                    return Err(Error::Prover(
+                        "closedr: a closed range needs the streamed rest".into(),
+                    ));
+                }
                 if streams {
                     let keep = live_recorder.is_some();
                     // The streamed chunks' regenerator: its thread waits

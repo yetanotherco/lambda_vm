@@ -1062,3 +1062,127 @@ fn closedr_real_verify() {
         ))
     );
 }
+
+/// ★ Piece 4: one part of a real block on the PRODUCTION streamed prover
+/// (`prove_block_whir`, the executor, walkers and streamed commit of a
+/// one-machine prove): `CLOSEDR_PROD_PART` = `whole`, `0` or `1`, the cut at
+/// `CLOSEDR_CUT` cycles (a multiple of the CPU table height). Its proof and
+/// header written under `CLOSEDR_OUT` (`range0`, `range1`, `whole`), for
+/// [`closedr_real_verify`]. Skipped without `CLOSEDR_PROD_PART`.
+#[test]
+fn closedr_prod_part() {
+    let (Some(part), Some(elf), Some(input)) = (
+        std::env::var("CLOSEDR_PROD_PART").ok(),
+        std::env::var_os("CLOSEDR_ELF"),
+        std::env::var_os("CLOSEDR_INPUT"),
+    ) else {
+        eprintln!("CLOSEDR prod: CLOSEDR_PROD_PART / CLOSEDR_ELF / CLOSEDR_INPUT unset, skipped");
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("CLOSEDR_OUT").expect("CLOSEDR_OUT"));
+    std::fs::create_dir_all(&out).expect("the output directory");
+    let elf = std::fs::read(elf).expect("the ELF");
+    let input = std::fs::read(input).expect("the input");
+    let format = BlockFormat::production().with_page_run(0);
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let options = BlockOptions::production();
+    let repeat: usize = std::env::var("CLOSEDR_REPEAT")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(1);
+    let range = match part.as_str() {
+        "whole" => None,
+        "0" | "1" => Some(closedr::ProverRange {
+            id: part.parse().unwrap(),
+            cut: std::env::var("CLOSEDR_CUT")
+                .expect("CLOSEDR_CUT")
+                .parse()
+                .expect("a cycle count"),
+        }),
+        other => panic!("CLOSEDR_PROD_PART {other}"),
+    };
+    let name = match range {
+        None => "whole".to_string(),
+        Some(r) => format!("range{}", r.id),
+    };
+    let _guard = lock();
+    for run in 0..repeat {
+        closedr::set(None);
+        closedr::set_prover_range(range);
+        let t = std::time::Instant::now();
+        let proved = block_whir::prove_block_whir(&elf, &input, &opts, &format, &options);
+        let secs = t.elapsed().as_secs_f64();
+        let header = closedr::get();
+        closedr::set_prover_range(None);
+        closedr::set(None);
+        let (proof, stamps) = proved.expect("the part proves");
+        eprint!("{}", stamps.report());
+        eprintln!(
+            "CLOSEDR PROD {name} run {run}: prove {secs:.2}s · tables {} groups {} bytes {} · output {} bytes · edge pages {}",
+            proof.table_num_vars.len(),
+            proof.groups.len(),
+            proof_bytes(&proof),
+            proof.public_output.len(),
+            header.as_ref().map_or(0, |h| h.edge_pages.len())
+        );
+        std::fs::write(
+            out.join(format!("{name}.proof")),
+            rkyv::to_bytes::<rkyv::rancor::Error>(&proof).unwrap(),
+        )
+        .unwrap();
+        if let Some(h) = &header {
+            std::fs::write(
+                out.join(format!("{name}.header")),
+                rkyv::to_bytes::<rkyv::rancor::Error>(h).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// ★ Piece 4 on the small program: each range proved by the streamed prover
+/// (`prove_block_whir`: executor, record-mode walkers, streamed rest), range 1
+/// from its own checkpoint pass to the cut; the pair verifies, and range 1
+/// proved from a cut one CPU table later is refused against range 0.
+#[test]
+fn closedr_small_streamed_pair() {
+    let _guard = lock();
+    let mut run = Run::asm("closedr_two_ranges");
+    run.options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 3);
+    run.options.layout_workers = 2;
+    let prove = |id: u8, cut: usize| {
+        closedr::set(None);
+        closedr::set_prover_range(Some(closedr::ProverRange { id, cut }));
+        let proved =
+            block_whir::prove_block_whir(&run.elf, &run.private, &run.opts, &run.format, &run.options);
+        let header = closedr::get();
+        closedr::set_prover_range(None);
+        closedr::set(None);
+        let (proof, _) = proved.unwrap_or_else(|e| panic!("range {id} at {cut}: {e:?}"));
+        (proof, header.expect("a header"))
+    };
+    let (p0, h0) = prove(0, 96);
+    let (p1, h1) = prove(1, 96);
+    eprintln!(
+        "CLOSEDR small streamed: range 0 {} tables {} groups, range 1 {} tables {} groups, {} EDGE pages",
+        p0.table_num_vars.len(),
+        p0.groups.len(),
+        p1.table_num_vars.len(),
+        p1.groups.len(),
+        h0.edge_pages.len()
+    );
+    let pair = Pair {
+        proofs: [p0, p1],
+        headers: [h0, h1],
+        stamps: Default::default(),
+    };
+    assert_eq!(run.verify_pair(&pair, [&pair.headers[0], &pair.headers[1]]), Ok(()));
+    // Range 1 from a later cut: its entry is not range 0's exit.
+    let (q1, g1) = prove(1, 128);
+    let later = Pair {
+        proofs: [pair.proofs[0].clone(), q1],
+        headers: [pair.headers[0].clone(), g1],
+        stamps: Default::default(),
+    };
+    assert!(run.verify_pair(&later, [&later.headers[0], &later.headers[1]]).is_err());
+}

@@ -248,6 +248,32 @@ impl Engine {
         }
     }
 
+    /// PoC closed ranges: [`FastExecutor::closedr_restart_clock`].
+    pub fn closedr_restart_clock(&mut self) -> Result<(), ExecutorError> {
+        match self {
+            Self::Reference(_) => Err(ExecutorError::History(
+                "closed ranges need the fast engine".into(),
+            )),
+            Self::Fast(e) => e.closedr_restart_clock(),
+        }
+    }
+
+    /// PoC closed ranges: [`FastExecutor::closedr_stamped_pages`].
+    pub fn closedr_stamped_pages(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Fast(e) => e.closedr_stamped_pages(),
+        }
+    }
+
+    /// [`FastExecutor::history_registers`].
+    pub fn history_registers(&self) -> Option<crate::vm::history::RegisterCells> {
+        match self {
+            Self::Reference(_) => None,
+            Self::Fast(e) => e.history_registers(),
+        }
+    }
+
     /// [`FastExecutor::take_word_history_final`].
     pub fn take_word_history_final(&mut self) -> Option<WordHistoryFinal> {
         match self {

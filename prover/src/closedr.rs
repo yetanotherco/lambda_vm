@@ -295,6 +295,126 @@ pub(crate) fn edge_pages() -> Option<Vec<u64>> {
     get().filter(|h| h.id == 1).map(|h| h.edge_pages)
 }
 
+// ---------------------------------------------------------------------------
+// Piece 4: a range on the production streamed prover (`prove_block_whir`).
+// ---------------------------------------------------------------------------
+
+/// The range the production streamed prover proves (PoC: set by the caller
+/// before `prove_block_whir`, read by it; `None` proves the whole block).
+/// `cut` is in cycles, a multiple of the CPU table height and of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProverRange {
+    pub id: u8,
+    pub cut: usize,
+}
+
+static PROVER_RANGE: Mutex<Option<ProverRange>> = Mutex::new(None);
+
+/// Sets (or clears) the range the streamed prover proves.
+pub fn set_prover_range(range: Option<ProverRange>) {
+    *PROVER_RANGE.lock().unwrap_or_else(|e| e.into_inner()) = range;
+}
+
+/// The range the streamed prover proves, if any.
+pub fn prover_range() -> Option<ProverRange> {
+    *PROVER_RANGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether the streamed prover's run ends at a cut (range 0: no HALT).
+pub(crate) fn prover_open_end() -> bool {
+    prover_range().is_some_and(|r| r.id == 0)
+}
+
+type Trace = stark::trace::TraceTable<
+    crate::tables::types::GoldilocksField,
+    crate::tables::types::GoldilocksExtension,
+>;
+
+/// The EDGE tables' traces the streamed prover lays out after its rest
+/// (set at the cut by the executor's thread).
+static PROVER_EDGES: Mutex<Vec<Trace>> = Mutex::new(Vec::new());
+
+pub(crate) fn set_prover_edges(edges: Vec<Trace>) {
+    *PROVER_EDGES.lock().unwrap_or_else(|e| e.into_inner()) = edges;
+}
+
+pub(crate) fn take_prover_edges() -> Vec<Trace> {
+    std::mem::take(&mut *PROVER_EDGES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The first EDGE table's AIR index in the streamed prove (`usize::MAX`:
+/// none yet), set by the rest's layout once the AIR set is built; the packer
+/// holds those tables back for the trailing groups.
+pub(crate) static EDGE_AIR_FROM: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// What range 1's builder starts from: the cut image and the cut register
+/// file.
+pub(crate) struct CutStart {
+    pub image: crate::paged_mem::PagedMem<u8>,
+    pub entry: Vec<u32>,
+}
+
+/// A register file ([`register::register_word_address_list`] order) from the
+/// executor's register cells.
+pub(crate) fn register_file(cells: &executor::vm::history::RegisterCells) -> Vec<u32> {
+    let mut file = vec![0u32; register::NUM_REGISTER_ADDRESSES];
+    for (r, &(value, _)) in cells.regs.iter().enumerate().skip(1) {
+        file[2 * r] = value as u32;
+        file[2 * r + 1] = (value >> 32) as u32;
+    }
+    file[register::X254_INDEX] = cells.index.0;
+    file[register::PC_LO_INDEX] = cells.pc.0 as u32;
+    file[register::PC_HI_INDEX] = (cells.pc.0 >> 32) as u32;
+    file
+}
+
+/// The memory at the cut as range 0's finish holds its pages: the initial
+/// image's pages and every page holding a word the run stamped (`stamped`:
+/// 64 KiB bases), each page's bytes as `read` gives them.
+pub(crate) fn cut_image(
+    elf: &executor::elf::Elf,
+    private_input: &[u8],
+    stamped: &[u64],
+    read: impl Fn(u64, &mut [u8]) + Sync,
+) -> crate::paged_mem::PagedMem<u8> {
+    use crate::paged_mem::PagedMem;
+    use rayon::prelude::*;
+    let page = crate::tables::page::DEFAULT_PAGE_SIZE;
+    let initial = crate::tables::trace_builder::build_initial_image_paged(elf, private_input);
+    let mut bases: Vec<u64> = initial.page_bases().collect();
+    bases.extend(stamped.iter().map(|&b| PagedMem::<u8>::page_of(b).0));
+    bases.sort_unstable();
+    bases.dedup();
+    let pages: Vec<(u64, Vec<u8>)> = bases
+        .par_iter()
+        .map(|&base| {
+            let mut bytes = vec![0u8; page];
+            read(base, &mut bytes);
+            (base, bytes)
+        })
+        .collect();
+    let mut image = PagedMem::new(0u8);
+    for (base, bytes) in pages {
+        image.set_slice(base, &bytes);
+    }
+    image
+}
+
+/// The EDGE tables' traces: each EDGE page's words in `image`.
+pub fn edge_traces(image: &crate::paged_mem::PagedMem<u8>, pages: &[u64]) -> Vec<Trace> {
+    use rayon::prelude::*;
+    pages
+        .par_iter()
+        .map(|&base| {
+            crate::tables::page_w::edge::generate_trace(
+                |address| (0..8).fold(0u64, |w, k| w | u64::from(image.get(address + k)) << (8 * k)),
+                base,
+            )
+        })
+        .collect()
+}
+
 /// Why [`verify_pair`] refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairRefusal {
