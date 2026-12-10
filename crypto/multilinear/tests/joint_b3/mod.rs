@@ -32,6 +32,8 @@ pub fn sponge() -> multilinear::whir_hash::WhirSponge {
 /// four, the coset order, no grind (its nonce is not reproducible across two
 /// searches).
 pub fn config(round0: Round0Trees) -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -45,6 +47,7 @@ pub fn config(round0: Round0Trees) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(27)
 }
 
 pub fn column(num_vars: usize, seed: u64) -> Mle<F> {

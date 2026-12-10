@@ -66,6 +66,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// First6 then uniform4, caps on every tree, no grind: a ground proof's nonce
 /// is not reproducible across two searches, and the grind is not what moved.
 fn config() -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -77,6 +79,7 @@ fn config() -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 /// Columns of mixed heights in a `2^16` stack — above the device commit and

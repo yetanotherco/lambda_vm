@@ -63,6 +63,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// polynomials, at blowup `2^log_blowup`; no grind, whose nonce is not
 /// reproducible across two searches.
 fn config(log_blowup: usize) -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup,
         log_folding: 4,
@@ -75,6 +77,7 @@ fn config(log_blowup: usize) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 /// Columns stacked as `heights` gives them, each claimed at the point of its

@@ -30,6 +30,8 @@ type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
 
 fn config() -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -42,6 +44,7 @@ fn config() -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 fn column(num_vars: usize, seed: u64) -> Mle<F> {

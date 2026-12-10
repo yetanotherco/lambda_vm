@@ -51,6 +51,8 @@ fn config(leaves: LeafOrder, cap: CapPolicy) -> ChainConfig {
 /// returns any valid nonce (rayon's `find_any`), so two proves of one chain
 /// differ from the first nonce on.
 fn config_at(leaves: LeafOrder, cap: CapPolicy, log_blowup: usize) -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup,
         log_folding: 4,
@@ -63,6 +65,7 @@ fn config_at(leaves: LeafOrder, cap: CapPolicy, log_blowup: usize) -> ChainConfi
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(20)
 }
 
 fn column(num_vars: usize, seed: u64) -> Mle<F> {
