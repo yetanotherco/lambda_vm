@@ -997,3 +997,82 @@ fn early_local_bins_release_their_host_widening() {
         verify_local(&airs, &block, &config, &proved).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     }
 }
+
+/// ★ A pair worker runs its early bins on a thread of its own that owns the
+/// groups, while its attempt thread waits for Bind. Bind comes while a bin
+/// is on the card: the attempt thread asks the bins to stop and joins them.
+/// The bin on the card ends, nothing runs past its boundary, and the groups
+/// come back. Phase B then runs the rest on the attempt thread, and the
+/// proof is phase B's alone, byte for byte.
+#[test]
+fn early_local_bins_on_their_own_thread_stop_at_the_bin_on_the_card() {
+    use std::sync::atomic::AtomicBool;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference =
+        prove_placed(&airs, &block, &config, Placement::PhaseB, honest()).expect("phase B alone");
+    let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+    assert!(all[1] > 1 && all[2] > 0, "{all:?}");
+    // Bind comes while group 1's second bin is on the card. Group 1 is asked
+    // before its upload, after it, then before each bin: its fourth ask
+    // starts that bin.
+    let on_card = (1usize, 4usize);
+    let committed = commit(tables(&airs, &block), &config, Placement::PhaseB).expect("phase A");
+    let stop = AtomicBool::new(false);
+    let (bind_tx, bind_rx) = std::sync::mpsc::channel::<()>();
+    let (committed, early) = std::thread::scope(|scope| {
+        let bins = scope.spawn(|| {
+            let mut committed = committed;
+            let mut early = vec![0usize; SIZES.len()];
+            for (slot, ran) in early.iter_mut().enumerate() {
+                if stop.load(SeqCst) {
+                    break;
+                }
+                let asked = AtomicUsize::new(0);
+                let ask = || {
+                    let n = asked.fetch_add(1, SeqCst) + 1;
+                    if (slot, n) == on_card {
+                        // The bin goes on the card; Bind comes now, and the
+                        // attempt thread asks the stop before the bin ends.
+                        bind_tx.send(()).expect("the attempt thread waits");
+                        let since = Instant::now();
+                        while !stop.load(SeqCst) && since.elapsed() < Duration::from_secs(60) {
+                            std::thread::yield_now();
+                        }
+                        return false;
+                    }
+                    stop.load(SeqCst)
+                };
+                *ran = committed
+                    .advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                        slot, &config, &ask, true,
+                    )
+                    .0;
+            }
+            (committed, early)
+        });
+        // The attempt thread's own wait for Bind, on its deadline.
+        bind_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("Bind by the deadline");
+        stop.store(true, SeqCst);
+        bins.join().expect("the bins thread")
+    });
+    assert_eq!(early[0], 0, "group 0: no local argue");
+    assert_eq!(
+        early[1], 2,
+        "group 1: the bin on the card ends, no later one runs"
+    );
+    assert_eq!(early[2], 0, "group 2: no bin after the stop");
+    let proved = prove_committed(committed, &config, honest()).expect("phase B");
+    for (g, (&ran, &bins)) in early.iter().zip(&all).enumerate() {
+        assert_eq!(
+            proved.3[g].local_b.len(),
+            bins - ran,
+            "group {g}: phase B runs the bins left"
+        );
+    }
+    assert_eq!(bytes(&proved), bytes(&reference), "the bytes moved");
+    verify_local(&airs, &block, &config, &proved).expect("verifies");
+}

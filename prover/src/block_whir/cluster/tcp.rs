@@ -2520,180 +2520,60 @@ fn leaves_in_order<L, R>(
         .collect()
 }
 
-/// Bind as the reader hands it on: when it came in, and the frame.
-type BindFrame = (Instant, WireResult<AlignedVec>);
+/// A worker's committed groups, each with its card, while the early local
+/// bins hold them ([`EarlyBins`]).
+type EarlyGroups<'a> = Vec<(super::Committed<'a>, usize)>;
 
-/// Bind's channel on a worker. While it waits for Bind the worker runs its
-/// local bins and asks between bins whether Bind is in ([`Self::arrived`]);
-/// a Bind that comes then is kept for the wait ([`Self::take`]), which reads
-/// it before the channel.
-struct BindWait {
-    channel: Mutex<mpsc::Receiver<BindFrame>>,
-    kept: Mutex<Option<BindFrame>>,
+/// Work on a thread of its own that owns `G` until [`Self::join`]: a pair
+/// worker's early local bins ([`Worker::advance_local_early`]) while the
+/// attempt's own thread waits for Assign and Bind exactly as it would
+/// without them. The work asks `stop` before every unit (a bin), so it ends
+/// at the first unit boundary after [`Self::join`] asks (the wait is at most
+/// the unit on the card), and hands `G` back. Dropped unjoined (any error
+/// path), it asks the same and waits for the thread, dropping `G` with it:
+/// no thread outlives the attempt's path that started it.
+struct EarlyBins<'scope, G> {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::ScopedJoinHandle<'scope, G>>,
 }
 
-impl BindWait {
-    fn new(channel: mpsc::Receiver<BindFrame>) -> Self {
-        Self {
-            channel: Mutex::new(channel),
-            kept: Mutex::new(None),
-        }
-    }
-
-    /// Whether Bind is in (kept from here on) or the channel closed: the
-    /// worker stops its early bins either way, and [`Self::take`] answers.
-    fn arrived(&self) -> bool {
-        let mut kept = self.kept.lock().unwrap();
-        if kept.is_some() {
-            return true;
-        }
-        match self.channel.lock().unwrap().try_recv() {
-            Ok(bind) => {
-                *kept = Some(bind);
-                true
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => true,
-        }
-    }
-
-    /// Whether a Bind that came during the early bins is kept.
-    fn kept(&self) -> bool {
-        self.kept.lock().unwrap().is_some()
-    }
-
-    /// Bind and when it came in: the one kept, else one already in the
-    /// channel, else the channel's next before `deadline`. The reader took
-    /// Bind within its own deadline, so one already in is honored whatever
-    /// the time now: an early bin that ran past `deadline` refuses no Bind
-    /// that came on time.
-    fn take(&self, deadline: Instant) -> Result<(Instant, AlignedVec), Error> {
-        let kept = self.kept.lock().unwrap().take();
-        let (at, bind) = match kept {
-            Some(frame) => frame,
-            None => {
-                let channel = self.channel.lock().unwrap();
-                match channel.try_recv() {
-                    Ok(frame) => frame,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        return Err(fail("the Bind reader is gone"));
-                    }
-                    Err(mpsc::TryRecvError::Empty) => channel
-                        .recv_timeout(wire::remaining(deadline).map_err(fail)?)
-                        .map_err(fail)?,
-                }
-            }
-        };
-        Ok((at, bind.map_err(fail)?))
-    }
-}
-
-/// The worker watchdog's phase and deadline ([`watch_deadline`] reads what
-/// this sends), moved by the attempt's events rather than by the worker's
-/// own progress: the commit deadline until every receipt is sent and Assign
-/// is checked; then Bind's; from Bind's arrival (or from the moment both
-/// were done, if Bind came first) the opening's. The committer, the Assign
-/// reader and the Bind reader each report their event as it happens, so
-/// early local bins in between never hold a deadline back, and a bin still
-/// running when Bind comes runs under the opening's deadline.
-struct Watch {
-    state: Mutex<WatchState>,
-}
-
-struct WatchState {
-    /// `None` once the attempt's body ended ([`WatchOpen`]): the watchdog
-    /// then sees its channel close and stops.
-    tx: Option<mpsc::Sender<(&'static str, Instant)>>,
-    commit: Instant,
-    bind: Instant,
-    open: Duration,
-    receipts: bool,
-    assign: bool,
-    /// When both the receipts and Assign were done.
-    ready: Option<Instant>,
-    /// When Bind came in.
-    arrived: Option<Instant>,
-}
-
-impl Watch {
-    fn new(
-        tx: mpsc::Sender<(&'static str, Instant)>,
-        commit: Instant,
-        bind: Instant,
-        open: Duration,
+impl<'scope, G: Send + 'scope> EarlyBins<'scope, G> {
+    fn start<'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        mut groups: G,
+        work: impl FnOnce(&mut G, &(dyn Fn() -> bool + Sync)) + Send + 'scope,
     ) -> Self {
-        Self {
-            state: Mutex::new(WatchState {
-                tx: Some(tx),
-                commit,
-                bind,
-                open,
-                receipts: false,
-                assign: false,
-                ready: None,
-                arrived: None,
-            }),
-        }
-    }
-
-    /// Every receipt sent.
-    fn receipts_sent(&self) {
-        self.update(|state| state.receipts = true);
-    }
-
-    /// Assign read and checked.
-    fn assign_checked(&self) {
-        self.update(|state| state.assign = true);
-    }
-
-    /// Bind in at `at` (the first report counts); returns the opening's
-    /// deadline: `open` from the later of `at` and the moment the receipts
-    /// and Assign were both done (now, if they are not).
-    fn bind_arrived(&self, at: Instant) -> Instant {
-        self.update(|state| {
-            state.arrived.get_or_insert(at);
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&stop);
+        let thread = scope.spawn(move || {
+            work(&mut groups, &|| asked.load(Ordering::Acquire));
+            groups
         });
-        let state = self.state.lock().unwrap();
-        let ready = state.ready.unwrap_or_else(Instant::now);
-        ready.max(state.arrived.unwrap_or(at)) + state.open
-    }
-
-    /// A later phase's deadline, sent as is.
-    fn send(&self, phase: &'static str, deadline: Instant) {
-        if let Some(tx) = &self.state.lock().unwrap().tx {
-            let _ = tx.send((phase, deadline));
+        Self {
+            stop,
+            thread: Some(thread),
         }
     }
 
-    /// The attempt's body ended: the watchdog stops.
-    fn close(&self) {
-        self.state.lock().unwrap().tx = None;
-    }
-
-    fn update(&self, event: impl FnOnce(&mut WatchState)) {
-        let mut state = self.state.lock().unwrap();
-        event(&mut state);
-        if state.receipts && state.assign && state.ready.is_none() {
-            state.ready = Some(Instant::now());
-        }
-        let next = match (state.ready, state.arrived) {
-            (Some(ready), Some(arrived)) => ("open", ready.max(arrived) + state.open),
-            (Some(_), None) => ("bind", state.bind),
-            (None, _) => ("commit", state.commit),
-        };
-        if let Some(tx) = &state.tx {
-            let _ = tx.send(next);
-        }
+    /// Stops the work at its next unit boundary and takes `G` back, with the
+    /// time this waited for that boundary.
+    fn join(mut self) -> Result<(G, Duration), Error> {
+        self.stop.store(true, Ordering::Release);
+        let start = Instant::now();
+        let thread = self.thread.take().expect("joined once");
+        let groups = thread
+            .join()
+            .map_err(|_| fail("the early local bins panicked"))?;
+        Ok((groups, start.elapsed()))
     }
 }
 
-/// Closes [`Watch`]'s channel when dropped: at the end of the attempt's body,
-/// or as it unwinds.
-struct WatchOpen<'a>(&'a Watch);
-
-impl Drop for WatchOpen<'_> {
+impl<G> Drop for EarlyBins<'_, G> {
     fn drop(&mut self) {
-        self.0.close();
+        if let Some(thread) = self.thread.take() {
+            self.stop.store(true, Ordering::Release);
+            let _ = thread.join();
+        }
     }
 }
 
@@ -2704,11 +2584,12 @@ pub(in crate::block_whir) struct Worker<'a> {
     machines: usize,
     cards: Vec<usize>,
     commit_deadline: Instant,
+    open: Duration,
     startup: Duration,
-    bind: BindWait,
+    bind: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     cancelled: &'a AtomicBool,
-    watch: &'a Watch,
+    watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
 }
 
@@ -2856,62 +2737,91 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Every receipt sent, the card idle until Bind: runs the local bins
-    /// phase A left, group by group in the range's order, each on its group's
-    /// own local transcript, and yields at the first bin boundary after Bind
-    /// arrives (kept for [`Self::open_sent`]). Phase B runs the bins left; the
-    /// proof's bytes are the same. Nothing here reads Bind's challenges.
-    fn advance_local_until_bind(
+    /// Every receipt sent, the card idle until Bind: on [`EarlyBins`]'
+    /// thread, runs the local bins phase A left, group by group in the
+    /// range's order, each on its group's own local transcript (drawn at its
+    /// commit; nothing here reads Bind or its challenges). `stop`, or a
+    /// cancellation, asked before every bin, ends them at a bin boundary.
+    /// Phase B runs the bins left at the group's turn, so the proof's bytes
+    /// are the same; a failed bin leaves its group whole to phase B.
+    fn advance_local_early(
         &self,
-        sent: &mut [SentGroup<'_>],
+        groups: &mut EarlyGroups<'_>,
         config: &multilinear::whir_chain::ChainConfig,
+        stop: &(dyn Fn() -> bool + Sync),
     ) {
-        let yielded = AtomicBool::new(false);
-        let stop = || {
-            let stop = self.cancelled.load(Ordering::Relaxed) || self.bind.arrived();
-            if stop && !yielded.swap(true, Ordering::Relaxed) {
-                self.clock.mark("early-local-yield");
-            }
-            stop
-        };
+        let stop = || self.cancelled.load(Ordering::Relaxed) || stop();
         self.clock.mark("early-local-start");
-        let (mut groups, mut bins, mut seconds) = (0usize, 0usize, 0.0f64);
-        for (committed, card, _) in sent.iter_mut() {
+        let (mut touched, mut bins, mut seconds) = (0usize, 0usize, 0.0f64);
+        for (committed, card) in groups.iter_mut() {
             if stop() {
                 break;
             }
             let (ran, secs) = multilinear::gpu::on_indexed_card(*card, false, || {
                 committed.advance_local::<multilinear::whir_hash::WhirSponge>(config, &stop)
             });
-            groups += usize::from(ran > 0);
+            touched += usize::from(ran > 0);
             bins += ran;
             seconds += secs;
         }
-        let early = self.bind.kept();
+        let stopped = stop();
         self.clock.mark_with(
             "early-local-end",
-            format_args!(" groups={groups} bins={bins} seconds={seconds:.6} bind_early={early}"),
+            format_args!(" groups={touched} bins={bins} seconds={seconds:.6} stopped={stopped}"),
         );
     }
 
-    /// Every receipt sent (`private`, each under its group's place in
-    /// `plan`): waits for Bind, checks the seal holds each of them at its
-    /// place, and opens.
+    /// Stops the early local bins at their next bin boundary
+    /// ([`EarlyBins::join`]) and puts each group back beside its receipt.
+    fn join_early<'a>(
+        &self,
+        early: EarlyBins<'_, EarlyGroups<'a>>,
+        replies: Vec<CommitReply>,
+    ) -> Result<Vec<SentGroup<'a>>, Error> {
+        let (groups, waited) = early.join()?;
+        self.clock.mark_with(
+            "early-local-join",
+            format_args!(" seconds={:.6}", waited.as_secs_f64()),
+        );
+        if groups.len() != replies.len() {
+            return Err(fail("the early local bins lost a group"));
+        }
+        Ok(groups
+            .into_iter()
+            .zip(replies)
+            .map(|((committed, card), reply)| (committed, card, reply))
+            .collect())
+    }
+
+    /// Every receipt sent (`replies`, each under its group's place in
+    /// `plan`, its group held by the early local bins): waits for Bind, takes
+    /// the groups back, checks the seal holds each receipt at its place, and
+    /// opens.
     fn open_sent(
         &self,
         plan: &Plan,
         leaf_statement: &OwnedBlockStatement,
-        private: Vec<SentGroup<'_>>,
+        (early, replies): (EarlyBins<'_, EarlyGroups<'_>>, Vec<CommitReply>),
         config: &multilinear::whir_chain::ChainConfig,
         (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
     ) -> Result<(), Error> {
-        // The watchdog is on Bind's deadline since the receipts and Assign
-        // ([`Watch`]), and on the opening's from Bind's arrival.
         let bind_deadline = self.commit_deadline + self.startup;
+        let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
-        let (arrived, bind_bytes) = self.bind.take(bind_deadline)?;
+        let bind_bytes = self
+            .bind
+            .lock()
+            .unwrap()
+            .recv_timeout(wire::remaining(bind_deadline).map_err(fail)?)
+            .map_err(fail)?
+            .map_err(fail)?;
         self.clock.mark("bind-received");
-        let deadline = self.watch.bind_arrived(arrived);
+        let deadline = Instant::now() + self.open;
+        let _ = self.watchdog.send(("open", deadline));
+        // Bind is in and the opening's deadline runs: the early local bins
+        // stop at their next bin boundary, and the groups (and the card) are
+        // this thread's again before anything below reads them.
+        let private = self.join_early(early, replies)?;
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
         let mut post = multilinear::whir_hash::whir_sponge();
         if bind.plan.statement != plan.statement
@@ -3205,7 +3115,7 @@ impl Worker<'_> {
             .map_err(fail)?;
         self.clock.mark("opened-all-sent");
         let finish_deadline = deadline + self.startup;
-        self.watch.send("finish", finish_deadline);
+        let _ = self.watchdog.send(("finish", finish_deadline));
         self.clock.mark("wait-finish");
         self.finished
             .lock()
@@ -3324,7 +3234,7 @@ pub(in crate::block_whir) fn fault_pause(name: &str) {
 }
 
 fn watch_deadline(
-    close: &(dyn Fn() + Sync),
+    socket: &Connection,
     cancelled: &AtomicBool,
     deadlines: mpsc::Receiver<(&'static str, Instant)>,
     mut phase: &'static str,
@@ -3338,7 +3248,7 @@ fn watch_deadline(
         }
     }
     cancelled.store(true, Ordering::Relaxed);
-    close();
+    socket.close();
     eprintln!("CLUSTER TCP: worker {phase} deadline expired");
     // Ordinary cancellation unwinds the attempt and drops its card allocations.
     // If the task is stuck in a driver call, exit so the OS and driver can reclaim them.
@@ -3760,14 +3670,6 @@ fn serve_attempt(
     // Automatic cuts start once the job's private input has been checked.
     let auto = start.cuts.is_empty();
     let early_late = range::LateCut::new(commit_deadline);
-    let (watchdog, deadlines) = mpsc::channel();
-    let watch = Watch::new(
-        watchdog,
-        commit_deadline,
-        commit_deadline + topology.startup,
-        topology.open,
-    );
-    let watch = &watch;
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
             let (inputs, early_late, cancelled) = (&inputs, &early_late, &cancelled);
@@ -3793,17 +3695,8 @@ fn serve_attempt(
             })
         });
         let mut close = CloseOnDrop(std::slice::from_ref(socket));
-        // The watchdog's channel closes when this attempt's body ends.
-        let _watching = WatchOpen(watch);
-        scope.spawn(|| {
-            watch_deadline(
-                &|| socket.close(),
-                &cancelled,
-                deadlines,
-                "commit",
-                commit_deadline,
-            )
-        });
+        let (watchdog, deadlines) = mpsc::channel();
+        scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
         let (atx, assign) = mpsc::sync_channel(1);
         let (btx, bind) = mpsc::sync_channel(1);
         let (ftx, finished) = mpsc::sync_channel(1);
@@ -3825,16 +3718,12 @@ fn serve_attempt(
                     &[Kind::Bind],
                 )
                 .map(|(_, _, bytes)| bytes);
-            let at = Instant::now();
             if message.is_err() {
                 cancelled.store(true, Ordering::Relaxed);
-                let _ = btx.send((at, message));
+                let _ = btx.send(message);
                 return;
             }
-            // The opening's deadline runs from here, whatever the worker is
-            // doing (an early local bin may still be on the card).
-            watch.bind_arrived(at);
-            if btx.send((at, message)).is_err() {
+            if btx.send(message).is_err() {
                 return;
             }
             let finish = reader
@@ -3860,11 +3749,12 @@ fn serve_attempt(
                 machines: topology.workers() + 1,
                 cards,
                 commit_deadline,
+                open: topology.open,
                 startup: topology.startup,
-                bind: BindWait::new(bind),
+                bind: Mutex::new(bind),
                 finished: Mutex::new(finished),
                 cancelled,
-                watch,
+                watchdog,
                 clock,
             };
             let trace_seed = start.trace_seed;
@@ -5048,14 +4938,9 @@ fn serve_assigned(
         // Read Assign beside the final commits and receipts. The leaf starts
         // at Bind ([`Worker::open_sent`]).
         let take_assign = &take_assign;
-        let early = scope.spawn(move || {
-            let assigned = with_settings(settings, || take_assign(&assign));
-            if assigned.is_ok() {
-                worker.watch.assign_checked();
-            }
-            assigned
-        });
-        let mut sent = owner_receipts(
+        let bin_settings = settings.clone();
+        let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
+        let sent = owner_receipts(
             worker,
             job,
             &mut built,
@@ -5065,27 +4950,39 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
-        worker.watch.receipts_sent();
-        // The card is idle until Bind: the local bins phase A left run now.
-        worker.advance_local_until_bind(&mut sent, &format.chain_config(&[]));
+        // The card is idle until Bind: the local bins phase A left run on a
+        // thread of their own, which owns the groups until `open_sent` takes
+        // them back at Bind (or, on any error path, until its drop stops and
+        // joins it). This thread waits for Assign and Bind as it would
+        // without them.
+        let (groups, replies): (EarlyGroups<'_>, Vec<_>) = sent
+            .into_iter()
+            .map(|(committed, card, reply)| ((committed, card), reply))
+            .unzip();
+        let bin_config = format.chain_config(&[]);
+        let bins = EarlyBins::start(scope, groups, move |groups, stop| {
+            with_settings(bin_settings, || {
+                worker.advance_local_early(groups, &bin_config, stop)
+            })
+        });
         let (plan, leaf_statement, indices, config) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
         // Each receipt was sent under its group's index in the range: its
         // place in the block is the plan's.
-        let private = sent
+        let replies = replies
             .into_iter()
-            .map(|(committed, card, mut reply)| {
+            .map(|mut reply| {
                 reply.group = *indices
                     .get(reply.group)
                     .ok_or_else(|| fail("a receipt past the range's groups"))?;
-                Ok((committed, card, reply))
+                Ok(reply)
             })
             .collect::<Result<Vec<_>, Error>>()?;
         worker.open_sent(
             &plan,
             &leaf_statement,
-            private,
+            (bins, replies),
             &config,
             (program, opts, format),
         )
@@ -5969,99 +5866,161 @@ mod repeat_tests {
 mod tests {
     use super::*;
 
-    /// The worker asks between its early local bins whether Bind is in: a
-    /// Bind that comes then is kept, and the wait for Bind reads it first and
-    /// once, with the time it came in. A Bind the reader took on time is
-    /// honored after Bind's deadline (an early bin ran past it), kept or
-    /// still in the channel; a closed channel stops the bins and fails the
-    /// wait.
-    #[test]
-    fn a_bind_that_arrives_during_the_early_bins_is_kept_for_the_wait() {
-        let bytes = |word: &[u8]| {
-            let mut bytes = AlignedVec::new();
-            bytes.extend_from_slice(word);
-            bytes
-        };
-        let soon = || Instant::now() + Duration::from_millis(5);
-        let (tx, rx) = mpsc::channel();
-        let bind = BindWait::new(rx);
-        assert!(!bind.arrived(), "nothing in: the bins go on");
-        assert!(!bind.kept());
-        assert!(bind.take(soon()).is_err(), "nothing in by the deadline");
-        let (first, second) = (Instant::now(), Instant::now());
-        tx.send((first, Ok(bytes(b"first")))).unwrap();
-        tx.send((second, Ok(bytes(b"second")))).unwrap();
-        assert!(bind.arrived(), "Bind in: the bins stop");
-        assert!(bind.kept());
-        assert!(bind.arrived(), "a kept Bind stays in");
-        let past = Instant::now() - Duration::from_millis(1);
-        let (at, taken) = bind.take(past).expect("the kept Bind, past the deadline");
-        assert_eq!((at, taken.as_slice()), (first, &b"first"[..]));
-        assert!(!bind.kept(), "read once");
-        let (at, taken) = bind
-            .take(past)
-            .expect("one in the channel, past the deadline");
-        assert_eq!((at, taken.as_slice()), (second, &b"second"[..]));
-        drop(tx);
-        assert!(bind.arrived(), "a closed channel stops the bins");
-        assert!(!bind.kept());
-        assert!(
-            bind.take(soon()).is_err(),
-            "a closed channel fails the wait"
-        );
+    /// A group for [`EarlyBins`]' tests: its bins, and what each bin sent,
+    /// in order. `_alive` counts the groups not yet dropped.
+    struct FakeGroup {
+        bins: usize,
+        sent: Vec<usize>,
+        _alive: Arc<()>,
     }
 
-    /// The watchdog against a worker whose early local bins run past the
-    /// commit deadline: receipts and Assign on time move it to Bind's
-    /// deadline whatever the bins are doing, and Bind's arrival (a bin still
-    /// on the card) to the opening's, counted from that arrival. A worker
-    /// whose receipts are not all sent by the commit deadline is still cut,
-    /// even if Assign and Bind came.
+    impl FakeGroup {
+        fn new(bins: usize, alive: &Arc<()>) -> Self {
+            Self {
+                bins,
+                sent: Vec::new(),
+                _alive: Arc::clone(alive),
+            }
+        }
+
+        fn left(&self) -> bool {
+            self.sent.len() < self.bins
+        }
+
+        fn step(&mut self) {
+            self.sent.push(self.sent.len());
+        }
+    }
+
+    /// ★ Bind comes while an early bin is on the card. The attempt thread
+    /// takes Bind in its own wait, on its own deadline (main's, unchanged),
+    /// then joins the bins: the join waits for that bin's boundary, and no
+    /// later bin starts. Phase B runs the bins left on the attempt thread,
+    /// and what each group sent is what one run without the early bins
+    /// sends.
     #[test]
-    fn early_bins_past_the_commit_deadline_keep_a_timely_worker() {
-        let run = |receipts: bool| {
-            let commit = Instant::now() + Duration::from_millis(100);
-            let (tx, deadlines) = mpsc::channel();
-            let watch = Watch::new(
-                tx,
-                commit,
-                commit + Duration::from_secs(60),
-                Duration::from_secs(60),
-            );
-            let closed = AtomicBool::new(false);
-            let cancelled = AtomicBool::new(false);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    watch_deadline(
-                        &|| closed.store(true, Ordering::SeqCst),
-                        &cancelled,
-                        deadlines,
-                        "commit",
-                        commit,
-                    )
-                });
-                watch.assign_checked();
-                if receipts {
-                    watch.receipts_sent();
-                }
-                // An early bin crosses the old commit deadline.
-                std::thread::sleep(Duration::from_millis(250));
-                let cut = closed.load(Ordering::SeqCst);
-                // Bind comes while the bin is still on the card.
-                let arrived = Instant::now();
-                let open = watch.bind_arrived(arrived);
-                if receipts {
-                    assert_eq!(open, arrived + Duration::from_secs(60));
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                let cut = cut || closed.load(Ordering::SeqCst);
-                // The attempt's body ends: the watchdog stops.
-                watch.close();
-                (cut, cancelled.load(Ordering::SeqCst))
-            })
+    fn a_bind_during_an_early_bin_waits_for_that_bins_boundary_only() {
+        let rest = Duration::from_millis(40);
+        let alive = Arc::new(());
+        let groups = || {
+            (0..3)
+                .map(|_| FakeGroup::new(4, &alive))
+                .collect::<Vec<_>>()
         };
-        assert_eq!(run(true), (false, false), "a timely worker was cut");
-        assert_eq!(run(false), (true, true), "late receipts were not cut");
+        let mut reference = groups();
+        for group in &mut reference {
+            while group.left() {
+                group.step();
+            }
+        }
+        let (on_card_tx, on_card) = mpsc::channel();
+        let (btx, bind) = mpsc::sync_channel::<WireResult<AlignedVec>>(1);
+        let (mut early, waited) = std::thread::scope(|scope| {
+            let bins = EarlyBins::start(scope, groups(), move |groups, stop| {
+                let mut started = 0;
+                for group in groups.iter_mut() {
+                    while group.left() && !stop() {
+                        started += 1;
+                        if started == 6 {
+                            // On the card when Bind comes: the bin runs until
+                            // the stop is asked, then `rest` more.
+                            on_card_tx.send(()).unwrap();
+                            let since = Instant::now();
+                            while !stop() && since.elapsed() < Duration::from_secs(30) {
+                                std::thread::yield_now();
+                            }
+                            std::thread::sleep(rest);
+                        }
+                        group.step();
+                    }
+                }
+            });
+            // The coordinator seals once the sixth bin is on the card.
+            scope.spawn(move || {
+                on_card.recv().unwrap();
+                btx.send(Ok(AlignedVec::new())).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            bind.recv_timeout(wire::remaining(deadline).unwrap())
+                .expect("Bind by its deadline")
+                .expect("a Bind frame");
+            bins.join().expect("the groups come back")
+        });
+        assert!(
+            waited >= rest,
+            "the join did not wait for the bin on the card: {waited:?}"
+        );
+        let ran: Vec<usize> = early.iter().map(|group| group.sent.len()).collect();
+        assert_eq!(ran, [4, 2, 0], "a bin started after the stop");
+        for group in &mut early {
+            while group.left() {
+                group.step();
+            }
+        }
+        let sent = |groups: &[FakeGroup]| {
+            groups
+                .iter()
+                .map(|group| group.sent.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&early), sent(&reference), "phase B moved a bin");
+        drop((early, reference));
+        assert_eq!(Arc::strong_count(&alive), 1, "a group outlived the test");
+    }
+
+    /// ★ The attempt fails while the early bins run (here Bind's wait times
+    /// out; an Assign refusal or a cancellation leaves by the same `?`): the
+    /// error path's drop stops the bins at their next boundary and joins the
+    /// thread before the error leaves, and the groups go with it. A bins
+    /// thread that panics fails the join, and nothing hangs.
+    #[test]
+    fn an_attempt_that_fails_during_the_early_bins_joins_them() {
+        let alive = Arc::new(());
+        let done = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let attempt = || -> Result<(), Error> {
+                let groups = vec![FakeGroup::new(usize::MAX, &alive)];
+                let bins = EarlyBins::start(scope, groups, |groups, stop| {
+                    for group in groups.iter_mut() {
+                        while group.left() && !stop() {
+                            std::thread::sleep(Duration::from_millis(5));
+                            group.step();
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+                let (_btx, bind) = mpsc::sync_channel::<WireResult<AlignedVec>>(1);
+                let deadline = Instant::now() + Duration::from_millis(50);
+                bind.recv_timeout(wire::remaining(deadline).map_err(fail)?)
+                    .map_err(fail)?
+                    .map_err(fail)?;
+                bins.join().map(drop)
+            };
+            assert!(attempt().is_err(), "no Bind by its deadline, no attempt");
+            assert!(
+                done.load(Ordering::SeqCst),
+                "the bins thread outlived the failed attempt"
+            );
+            assert_eq!(
+                Arc::strong_count(&alive),
+                1,
+                "the groups outlived the failed attempt"
+            );
+        });
+        let joined = std::thread::scope(|scope| {
+            EarlyBins::start(scope, vec![FakeGroup::new(1, &alive)], |_, _| {
+                panic!("a test's panicking bin")
+            })
+            .join()
+            .map(drop)
+        });
+        assert!(joined.is_err(), "a panicked bins thread joined as done");
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the failed attempt hung"
+        );
     }
 
     #[test]
