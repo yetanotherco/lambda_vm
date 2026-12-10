@@ -43,6 +43,104 @@ where
         }
     }
 
+    /// Runs this owner group's local bins left by phase A, one bin at a time,
+    /// until `stop` says so (asked before every bin): its local argue begun
+    /// at commit time ([`LocalStarted`]), on the group's own local transcript,
+    /// which nothing after the commit feeds. Phase B runs the bins left at the
+    /// group's turn, so the bytes are the ones phase B alone would send.
+    ///
+    /// For a worker waiting for Bind, when its card is idle until the seal.
+    /// The group's columns go up for the bins and come down after; a store the
+    /// card declines leaves every bin to phase B. A failed bin drops the argue
+    /// begun whole, and phase B argues the group from its challenges again, as
+    /// after a lane job that failed. Returns the bins run and their seconds.
+    pub fn advance_local<T>(
+        &mut self,
+        config: &ChainConfig,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> (usize, f64)
+    where
+        T: IsTranscript<E> + Default + Send + 'static,
+    {
+        let ArgueFormat::Batched {
+            bin_log_cells,
+            pack,
+            ladder,
+        } = config.format.argue
+        else {
+            return (0, 0.0);
+        };
+        let Self {
+            tables,
+            local,
+            local_started,
+            ..
+        } = self;
+        let Some(local) = local.as_ref() else {
+            return (0, 0.0);
+        };
+        let [Some(started)] = local_started.as_mut_slice() else {
+            return (0, 0.0);
+        };
+        let Some(started) = started.downcast_mut::<LocalStarted<E, T>>() else {
+            return (0, 0.0);
+        };
+        if started.prover.as_ref().is_some_and(|p| p.done()) || stop() {
+            return (0, 0.0);
+        }
+        let statements: Vec<TableStatement<'_, F, E>> =
+            tables.iter().map(CommittedTable::statement).collect();
+        let is_local = group_is_local(&statements, &local.buses);
+        drop(statements);
+        if !is_local {
+            return (0, 0.0);
+        }
+        let Some(store) = upload_group(tables) else {
+            return (0, 0.0);
+        };
+        let mut first = 0usize;
+        for table in tables.iter_mut() {
+            table.set_resident(store.clone(), first);
+            first += table.num_committed_columns();
+        }
+        let tick = Instant::now();
+        let mut ran = 0usize;
+        let outcome = (|| {
+            if started.prover.is_none() {
+                started.prover = Some(batched::LocalProver::new(
+                    tables,
+                    &local.buses,
+                    &started.z,
+                    &started.alpha,
+                    bin_log_cells,
+                    pack,
+                    ladder,
+                    ProverFaults::default(),
+                )?);
+            }
+            let prover = started.prover.as_mut().expect("made above");
+            while !prover.done() && !stop() {
+                prover.step(tables, &mut started.transcript, Where::Device)?;
+                ran += 1;
+            }
+            Ok::<_, MlError>(())
+        })();
+        for table in tables.iter_mut() {
+            table.trace().release_device();
+            table.clear_resident();
+        }
+        drop(store);
+        let secs = tick.elapsed().as_secs_f64();
+        if let Err(error) = outcome {
+            eprintln!(
+                "BLOCK EARLY LOCAL: a bin failed ({error:?}); phase B argues the group whole"
+            );
+            local_started[0] = None;
+            return (0, secs);
+        }
+        (ran, secs)
+    }
+
     /// Commit an owner's groups in the order fed, sharing phase A. Each is
     /// fed with its label (`group_label`), which its commit-time transcript
     /// is drawn for and which comes back beside it; the transport still sends

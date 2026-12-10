@@ -1349,6 +1349,15 @@ fn open_owner(
         .iter()
         .filter(|(_, _, s)| s.zc_lane.state == multilinear_block::LaneState::Ran)
         .count();
+    // The local bins left to phase B, run at each group's turn: their count
+    // and seconds (the readout of the bins Bind's wait did not take).
+    let (local_b_bins, local_b_secs) = groups.iter().fold((0usize, 0.0f64), |(n, t), (_, _, s)| {
+        (n + s.local_b.len(), t + s.local_b.iter().sum::<f64>())
+    });
+    clock.mark_with(
+        "owner-local-b",
+        format_args!(" bins={local_b_bins} seconds={local_b_secs:.6}"),
+    );
     let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
     let peak = groups
         .iter()
@@ -2521,6 +2530,9 @@ pub(in crate::block_whir) struct Worker<'a> {
     open: Duration,
     startup: Duration,
     bind: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
+    /// Bind, when it arrived while the worker ran its local bins before it
+    /// ([`Worker::advance_local_until_bind`]).
+    bind_early: Mutex<Option<WireResult<AlignedVec>>>,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
@@ -2671,6 +2683,54 @@ impl Worker<'_> {
         Ok(())
     }
 
+    /// Every receipt sent, the card idle until Bind: runs the local bins
+    /// phase A left, group by group in the range's order, each on its group's
+    /// own local transcript, and yields at the first bin boundary after Bind
+    /// arrives (kept for [`Self::open_sent`]). Phase B runs the bins left; the
+    /// proof's bytes are the same. Nothing here reads Bind's challenges.
+    fn advance_local_until_bind(
+        &self,
+        sent: &mut [SentGroup<'_>],
+        config: &multilinear::whir_chain::ChainConfig,
+    ) {
+        let stop = || {
+            if self.cancelled.load(Ordering::Relaxed) {
+                return true;
+            }
+            let mut early = self.bind_early.lock().unwrap();
+            if early.is_some() {
+                return true;
+            }
+            match self.bind.lock().unwrap().try_recv() {
+                Ok(bytes) => {
+                    self.clock.mark("bind-arrived-early");
+                    *early = Some(bytes);
+                    true
+                }
+                Err(mpsc::TryRecvError::Empty) => false,
+                Err(mpsc::TryRecvError::Disconnected) => true,
+            }
+        };
+        self.clock.mark("early-local-start");
+        let (mut groups, mut bins, mut seconds) = (0usize, 0usize, 0.0f64);
+        for (committed, card, _) in sent.iter_mut() {
+            if stop() {
+                break;
+            }
+            let (ran, secs) = multilinear::gpu::on_indexed_card(*card, false, || {
+                committed.advance_local::<multilinear::whir_hash::WhirSponge>(config, &stop)
+            });
+            groups += usize::from(ran > 0);
+            bins += ran;
+            seconds += secs;
+        }
+        let early = self.bind_early.lock().unwrap().is_some();
+        self.clock.mark_with(
+            "early-local-end",
+            format_args!(" groups={groups} bins={bins} seconds={seconds:.6} bind_early={early}"),
+        );
+    }
+
     /// Every receipt sent (`private`, each under its group's place in
     /// `plan`): waits for Bind, checks the seal holds each of them at its
     /// place, and opens.
@@ -2685,13 +2745,17 @@ impl Worker<'_> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
-        let bind_bytes = self
-            .bind
-            .lock()
-            .unwrap()
-            .recv_timeout(wire::remaining(bind_deadline).map_err(fail)?)
-            .map_err(fail)?
-            .map_err(fail)?;
+        let early = self.bind_early.lock().unwrap().take();
+        let bind_bytes = match early {
+            Some(bytes) => bytes,
+            None => self
+                .bind
+                .lock()
+                .unwrap()
+                .recv_timeout(wire::remaining(bind_deadline).map_err(fail)?)
+                .map_err(fail)?,
+        }
+        .map_err(fail)?;
         self.clock.mark("bind-received");
         let deadline = Instant::now() + self.open;
         let _ = self.watchdog.send(("open", deadline));
@@ -3625,6 +3689,7 @@ fn serve_attempt(
                 open: topology.open,
                 startup: topology.startup,
                 bind: Mutex::new(bind),
+                bind_early: Mutex::new(None),
                 finished: Mutex::new(finished),
                 cancelled,
                 watchdog,
@@ -4812,7 +4877,7 @@ fn serve_assigned(
         // at Bind ([`Worker::open_sent`]).
         let take_assign = &take_assign;
         let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
-        let sent = owner_receipts(
+        let mut sent = owner_receipts(
             worker,
             job,
             &mut built,
@@ -4822,6 +4887,8 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+        // The card is idle until Bind: the local bins phase A left run now.
+        worker.advance_local_until_bind(&mut sent, &format.chain_config(&[]));
         let (plan, leaf_statement, indices, config) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
