@@ -545,6 +545,93 @@ fn a_packed_table_with_a_wrong_preprocessed_column_is_refused() {
     );
 }
 
+/// A pair's prover keeps DECODE's fixed columns for its program and
+/// BITWISE's for the process (`BlockAirInputs::with_kept_columns`): the same
+/// columns as made at every call, and the layout still checks every table
+/// against them, refusing one changed word of the last fixed column in the
+/// last row.
+///
+/// Mutation: the check left out for a kept AIR (the honest and the changed
+/// table both lay out).
+#[test]
+fn kept_fixed_columns_are_the_same_and_still_checked() {
+    use executor::elf::Elf;
+    use executor::vm::execution::Executor;
+
+    let elf = asm_elf_bytes("all_instructions_64");
+    let program = Elf::load(&elf).expect("the ELF loads");
+    let logs = Executor::new(&program, Vec::new())
+        .expect("the executor starts")
+        .run()
+        .expect("the program runs")
+        .logs;
+    let mut traces = crate::test_utils::whole_run_traces(&program, &logs, &MaxRowsConfig::small())
+        .expect("the traces build");
+    let opts = ProofOptions::default_test_options();
+    let decoded = crate::tables::decode::decoded_for_verifier(&elf, &program, b"kept columns")
+        .expect("the program decodes");
+    let inputs = crate::BlockAirInputs::new(
+        &opts,
+        &program,
+        crate::cpu_heights_from_traces(&traces),
+        &traces.public_output_bytes,
+    )
+    .expect("the block's inputs")
+    .with_kept_columns(decoded);
+    let kept = crate::block_airs(
+        &program,
+        &opts,
+        &traces.table_counts(),
+        &inputs,
+        crate::tables::keccak_rnd::KeccakRndForm::Full,
+        crate::tables::ecdas::EcdasForm::Bytes,
+    );
+    let airs = crate::test_utils::word_trace_airs(&program, &opts, &traces);
+    let refs = airs.air_refs();
+    let pairs = airs.air_trace_pairs(&mut traces);
+    let tables: Vec<_> = pairs
+        .into_iter()
+        .zip(refs.iter().copied())
+        .map(|((_, trace, _), air)| (air, trace))
+        .filter(|(air, _)| matches!(air.name(), "BITWISE" | "DECODE"))
+        .collect();
+    assert_eq!(tables.len(), 2, "BITWISE and DECODE");
+    for (plain, trace) in tables {
+        let air = match plain.name() {
+            "BITWISE" => kept.bitwise.as_ref(),
+            _ => kept.decode.as_ref(),
+        };
+        let fixed = air.precomputed_columns();
+        assert!(!fixed.is_empty(), "{}: fixed columns", air.name());
+        assert!(
+            fixed == plain.precomputed_columns(),
+            "{}: the same columns",
+            air.name()
+        );
+        let shape = (
+            trace.main_table.width,
+            trace.main_table.height.trailing_zeros() as usize,
+        );
+        let mut honest = trace.clone();
+        assert!(honest.pack_main_narrow(), "{}: packs", air.name());
+        block_whir::table_of_narrow(air, &mut honest, shape).expect("the honest table lays out");
+        let (row, col) = (trace.main_table.height - 1, fixed.len() - 1);
+        let mut wrong = trace.clone();
+        let word = *wrong.main_table.get(row, col);
+        wrong
+            .main_table
+            .set(row, col, word + FieldElement::<crate::test_utils::F>::one());
+        assert!(wrong.pack_main_narrow());
+        let refused = block_whir::table_of_narrow(air, &mut wrong, shape)
+            .err()
+            .expect("a changed fixed word is refused");
+        assert!(
+            format!("{refused:?}").contains(&format!("preprocessed column {col}")),
+            "{refused:?}"
+        );
+    }
+}
+
 /// A narrow table whose width map is wrong widens to other words than were
 /// committed, and the prover refuses at the opening: the recomputed codeword
 /// does not hash to the kept tree top.

@@ -3,14 +3,14 @@ compile-programs clean-asm clean-rust clean-bench clean-shared \
 clean test test-asm \
 test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph \
 \
-test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
+test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat \
 test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
 bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
 ethrex-gp2-real-block-input print-gp2-real-block-input \
 print-real-block-fixture-url \
-test-ethrex-real-block-converter regen-real-block-fixture
+test-ethrex-real-block-converter regen-real-block-fixture test-ethproofs-client
 
 UNAME := $(shell uname)
 
@@ -547,15 +547,8 @@ test-cli:
 # edit to blake3.cu that broke the hash would reach the merge queue before
 # anything caught it. `crypto/math-cuda/tests/host_kat/` compiles the real kernel
 # source as host C++ through a shim and runs the official BLAKE3 vectors, the
-# canonical 6-round table, the official multi-block vectors against the
+# canonical compression table, the official multi-block vectors against the
 # `Blake3Chain` construction, and every leaf kernel's byte stream through it.
-#
-# BOTH ROUND COUNTS are built and run. The 7-round arm is the shipping BLAKE3;
-# the 6-round arm is the opt-in `blake3-6round` variant that no other CI job
-# compiles, and the round count is a compile-time knob, so a single-arm run
-# would leave the other configuration ungated. The two arms differ only in
-# `-DBLAKE3_ROUNDS`, exactly as build.rs drives the cubin from the
-# `blake3-6round` feature.
 #
 # It checks arithmetic ONLY. Whether nvcc accepts the file, and everything about
 # execution rather than arithmetic — grid indexing, the Merkle tail's barriers,
@@ -569,11 +562,6 @@ test-blake3-host-kat:
 	$(CXX) $(HOST_KAT_CXXFLAGS) \
 	    -o target/host_kat/blake3_host_kat $(HOST_KAT_DIR)/blake3_host_kat.cpp
 	./target/host_kat/blake3_host_kat
-	@echo
-	@echo "=== rebuilding for the 6-round arm (BLAKE3_ROUNDS=6) ==="
-	$(CXX) $(HOST_KAT_CXXFLAGS) -DBLAKE3_ROUNDS=6 \
-	    -o target/host_kat/blake3_host_kat_6r $(HOST_KAT_DIR)/blake3_host_kat.cpp
-	./target/host_kat/blake3_host_kat_6r
 
 # Known-answer tests for the column-major LDE engine's passes (`ntt_cm.cu`), run
 # on the HOST through the same shim: every pass shape against the
@@ -662,26 +650,6 @@ test-fill-host-kat:
 	$(CXX) $(HOST_KAT_CXXFLAGS) \
 	    -o target/host_kat/fill_host_kat $(HOST_KAT_DIR)/fill_host_kat.cpp
 	./target/host_kat/fill_host_kat
-
-# SECOND-SOURCE validation of the 6-round vectors the KAT above trusts.
-#
-# `test-blake3-host-kat` checks the KERNEL against the committed tables. This
-# checks the TABLES, against upstream BLAKE3's own portable C with its round loop
-# parameterised (`tooling/blake3-second-source/reference-impl/`, a 2 KB reviewable diff in
-# PARAMETERISATION.diff). That reference is a different language and author and —
-# the part that matters — a different message-schedule CONSTRUCTION: it indexes a
-# precomputed MSG_SCHEDULE table where our Rust and CUDA compose one permutation
-# between rounds. A bug in the iterative composition is exactly what a single
-# source cannot catch, and check [C] compares the two constructions directly.
-#
-# It exists because 6-round BLAKE3 is computed by no other implementation, so
-# the 6-round column of every table here rests on oracle agreement rather than
-# on a published vector.
-#
-# A ~1 second C compile plus a few seconds of Python; no cargo, no GPU.
-test-blake3-second-source:
-	tooling/blake3-second-source/reference-impl/build.sh
-	python3 tooling/blake3-second-source/reference-impl/check.py
 
 # Prover and STARK device coverage (requires NVIDIA GPU, nvcc and nextest).
 # The cuda profile schedules fresh processes so dispatch counters and cached settings are
@@ -947,20 +915,13 @@ check:
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings -A clippy::op_ref
 	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
-	# BLAKE3 at SIX rounds — the internal variant, `crypto` alone.
-	#
-	# Seven is the default: every BLAKE3 in a default build is standard, and
-	# every blessed constant is seven. So the pass that needs writing down is the
-	# six-round one, which nothing else compiles. Scoped to `crypto`, and it has to
-	# be: `stark::config` refuses the commitment configuration at six rounds, so a
-	# workspace build with the feature does not compile by design.
-	cargo clippy -p crypto --all-targets --features blake3-6round -- -D warnings -A clippy::op_ref
 	# The test security posture (`security_posture`): its test-only half is
 	# `cfg(all(test, feature = "test-security"))`, which no other pass compiles.
 	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref
 
 fmt:
 	cargo fmt --all
+	cargo fmt --manifest-path $(ETHPROOFS_CLIENT)
 
 # Run the fmt check, the `clippy` passes and the passes below (used by CI)
 lint:
@@ -993,6 +954,16 @@ lint:
 	# same binary with `diagnostics`, the performance build.
 	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
 	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
+	# The EthProofs client is a detached workspace (its own lock file and
+	# target), so no pass above reaches it.
+	cargo fmt --check --manifest-path $(ETHPROOFS_CLIENT)
+	cargo clippy --locked --manifest-path $(ETHPROOFS_CLIENT) --all-targets -- -D warnings
+
+# The EthProofs client against a local mock API and fake tools: no card, no
+# network, about ten seconds once built.
+ETHPROOFS_CLIENT := tooling/ethproofs/Cargo.toml
+test-ethproofs-client:
+	cargo test --locked --manifest-path $(ETHPROOFS_CLIENT)
 
 .PHONY: check-production-binaries
 check-production-binaries:

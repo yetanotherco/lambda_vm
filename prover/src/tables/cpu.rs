@@ -460,6 +460,12 @@ impl<'a> CpuOp<'a> {
         self.ecall_of(executor::jumpdest::JUMPDEST_SYSCALL_NUMBER)
     }
 
+    /// Whether this ECALL is a byte swap of x10 (`BSWAP64`).
+    #[inline]
+    pub fn ecall_bswap64(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::BSWAP64_SYSCALL_NUMBER)
+    }
+
     /// Whether this ECALL is a DMA memcpy (also serving `memmove`). Operands are
     /// recovered from x10/x11/x12 in the trace builder.
     #[inline]

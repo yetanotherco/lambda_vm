@@ -126,7 +126,8 @@ cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex_gp2.e
 ```
 
 `make executor/program_artifacts/rust/ethrex_gp2.vkey` generates the trusted verifier key beside the GP2 ELF.
-Regenerate it whenever the ELF or verifier format changes, and pass it to `cli verify --verifier-key`.
+Regenerate it whenever the ELF, the verifier format or the prover build changes, and pass it to `cli verify --verifier-key`.
+The key finds a stack's roots by the stack's inputs without rebuilding its columns, so a build that changes how DECODE or ELF-page columns are built must bump the inputs digest's domain word (`stack_inputs_digest`); a pinned unit test fails until it does.
 
 The legacy guest `executor/program_artifacts/rust/ethrex.elf` (rkyv input, e.g. `executor/tests/ethrex_empty_block.bin`) is still built and proves the same 192-byte statement.
 

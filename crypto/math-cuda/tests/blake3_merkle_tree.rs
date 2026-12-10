@@ -94,14 +94,8 @@ fn blake3_merkle_tree_large() {
 /// which is the property that makes the framing (`h = IV`, `t = 0`,
 /// `block_len = 64`, `flags = CHUNK_START|CHUNK_END|ROOT`) externally anchored
 /// rather than merely self-consistent.
-///
-/// Only meaningful when the kernels are built for 7 rounds; under
-/// `blake3-6round` there is nothing in the world that recomputes the parent.
 #[test]
 fn the_parent_is_the_blake3_crate_at_seven_rounds() {
-    if expected_device_rounds() != 7 {
-        return;
-    }
     let leaves = random_leaves(2, 31337);
     let flat: Vec<u8> = leaves.iter().flatten().copied().collect();
     let gpu = build_merkle_tree_on_device(&flat).unwrap();

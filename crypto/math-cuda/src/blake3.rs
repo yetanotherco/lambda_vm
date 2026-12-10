@@ -745,25 +745,13 @@ pub struct CompressInput {
     pub flags: u32,
 }
 
-/// Which round count [`compress_probe`] should run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeRounds {
-    /// 6 — the internal variant.
-    Six,
-    /// 7 — standard BLAKE3, where the `blake3` crate is an external anchor.
-    Seven,
-    /// Whatever the cubin's production kernels are compiled for. The only way to
-    /// observe from host code which of the two `blake3_merkle_level` uses.
-    CompiledIn,
-}
-
 /// Parity harness: run the device compression function over `inputs` and return
 /// each full 16-word output.
 ///
 /// Not a production path — the device compression is otherwise unreachable from
 /// host code, so without this there would be nothing to check it against the
 /// host reference with.
-pub fn compress_probe(inputs: &[CompressInput], rounds: ProbeRounds) -> Result<Vec<[u32; 16]>> {
+pub fn compress_probe(inputs: &[CompressInput]) -> Result<Vec<[u32; 16]>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -790,11 +778,7 @@ pub fn compress_probe(inputs: &[CompressInput], rounds: ProbeRounds) -> Result<V
     let fl_dev = stream.clone_htod(&flags)?;
     let mut out_dev = stream.alloc_zeros::<u32>(n * 16)?;
 
-    let kernel = match rounds {
-        ProbeRounds::Six => &be.blake3_compress_probe_6r,
-        ProbeRounds::Seven => &be.blake3_compress_probe_7r,
-        ProbeRounds::CompiledIn => &be.blake3_compress_probe_default,
-    };
+    let kernel = &be.blake3_compress_probe;
     let n_u64 = n as u64;
     let cfg = blake3_launch_cfg(n_u64);
     unsafe {
@@ -823,10 +807,9 @@ pub fn compress_probe(inputs: &[CompressInput], rounds: ProbeRounds) -> Result<V
 
 /// The round count `kernels/blake3.cu` was compiled for.
 ///
-/// The host tree's round count and this one are separate crates' features, so
-/// nothing forces them equal; a mismatch would be a GPU tree committing under a
-/// different hash than the CPU one, with no symptom short of a failing verify.
-/// Reading it back makes that assertable.
+/// Always 7 (standard BLAKE3); reading it back lets a test assert the cubin
+/// matches the host's `BLAKE3_ROUNDS` rather than discover a mismatch as a
+/// wrong root.
 pub fn device_rounds() -> Result<u32> {
     let be = backend()?;
     let stream = be.next_stream();
@@ -878,14 +861,9 @@ pub fn serialize_felts(vals: &[u64]) -> Result<Vec<u32>> {
 }
 
 /// Parity harness: `words` streamed through the device `Blake3Chain`, returning
-/// the 32-byte digest.
-///
-/// ★ This is what lets the device be asserted against the COMMITTED KAT TABLE
-/// (`crypto::hash::blake3::chain::CHAIN_KAT_6ROUND`) rather than only against
-/// the host implementation. A device port checked only against the Rust it was
-/// transcribed from shares that Rust's misreadings. The KAT digests
-/// were produced by a Python oracle, so a device digest matching them is checked
-/// against an artifact this tree did not compute.
+/// the 32-byte digest, so the device chain can be asserted against the
+/// `blake3` crate rather than only against the host port it was transcribed
+/// from.
 ///
 /// Word-granular because that is all the device ever hashes: production messages
 /// are whole numbers of 8-byte field elements. KAT lengths that are not

@@ -39,9 +39,9 @@ use super::{
 use crate::{
     ProofOptions,
     block_whir::{
-        BlockFormat, BlockOptions, BlockStatement, OwnedBlockStatement,
+        BlockFormat, BlockOptions, BlockProgram, BlockStatement, OwnedBlockStatement,
         cluster::stages::Clock,
-        cluster_tcp::{self, Topology},
+        cluster_tcp::{self, ClusterGuest, Topology},
     },
 };
 use multilinear::whir_commit::Commitment;
@@ -219,6 +219,7 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
     })
 }
 
+#[cfg(test)]
 pub(crate) fn cluster_plan(
     elf: &[u8],
     options: &ProofOptions,
@@ -227,13 +228,13 @@ pub(crate) fn cluster_plan(
     prepared: Option<&[(usize, Vec<Commitment>)]>,
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
-    cluster_plan_from(elf, options, format, statement, prepared.into(), map)
+    cluster_plan_from(elf.into(), options, format, statement, prepared.into(), map)
 }
 
 /// [`cluster_plan`], its prepared roots from `prepared`
 /// ([`super::whir_block::PreparedRootsFrom`]).
 pub(crate) fn cluster_plan_from(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     options: &ProofOptions,
     format: &BlockFormat,
     statement: BlockStatement<'_>,
@@ -242,7 +243,7 @@ pub(crate) fn cluster_plan_from(
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
     let plan = WhirBlockPlan::derive_blake3_with_share_from(
-        elf,
+        program,
         options,
         format,
         statement,
@@ -726,68 +727,6 @@ fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitme
     Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
 }
 
-/// A range leaf's program and arena marks, compiled and not yet prebuilt:
-/// its streamed fill can start while the prebuild runs on another thread.
-/// Both read the one program; [`CompiledLeaf::join`] takes it back once both
-/// are done.
-#[derive(Clone)]
-pub(crate) struct CompiledLeaf {
-    program: std::sync::Arc<LfmProgram>,
-    marks: Vec<u32>,
-    rounds: Option<u8>,
-    bound: Option<Commitment>,
-}
-
-/// A [`CompiledLeaf`]'s prebuild, before the program is joined back to it.
-pub(crate) struct LeafPrebuilt(WlfmPrebuild);
-
-pub(crate) fn compile_range_leaf(
-    plan: &WhirBlockPlan,
-    leaf: usize,
-    clock: Clock,
-) -> Result<CompiledLeaf, String> {
-    let (program, marks) = range_leaf_program(plan, leaf, clock)?;
-    Ok(CompiledLeaf {
-        program: std::sync::Arc::new(program),
-        marks,
-        rounds: level_rounds(plan),
-        bound: range_leaf_bound(plan, leaf)?,
-    })
-}
-
-impl CompiledLeaf {
-    /// The prebuild (and the program's validation when it runs beside).
-    pub(crate) fn prebuild(&self, clock: Clock) -> Result<LeafPrebuilt, String> {
-        let (pre, ()) = prepare_admitted(
-            &self.program,
-            (self.rounds, 1, JoinFormat::leaf(), self.bound),
-            clock,
-            Ok,
-            || Ok(()),
-        )?;
-        Ok(LeafPrebuilt(pre))
-    }
-
-    /// The leaf's arena, streamed into its execution as the pieces arrive.
-    pub(crate) fn fill(
-        &self,
-        clock: Clock,
-        pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
-    ) -> Result<LeafArena, String> {
-        fill_range_leaf(&self.program, &self.marks, clock, pieces)
-    }
-
-    /// The prebuilt leaf, once every other holder of the program is gone.
-    pub(crate) fn join(self, pre: LeafPrebuilt) -> Result<LeafPrebuild, String> {
-        let program = std::sync::Arc::try_unwrap(self.program)
-            .map_err(|_| "the leaf program is still shared after its prebuild")?;
-        Ok(LeafPrebuild {
-            program,
-            pre: pre.0,
-        })
-    }
-}
-
 fn range_leaf_program(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -1146,25 +1085,29 @@ fn prove_range_wrap(
     compression: ProofCompression,
     mut level: Level,
     mut proof: WlfmProof,
-    mut points: LeafPoints,
+    mut points: JoinPoints,
     mut streamed: Option<levels::StreamedNext>,
     clock: Clock,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Instant), String> {
     let format = JoinFormat::compression(compression);
     for index in 2..=levels::MAX_LEVELS {
         let top = plan.top_layout().total();
-        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.len() {
+        if proof.public_words.len() != top + DIGEST_PUBLIC_WORDS * points.sets.len() {
             return Err(format!(
                 "range level {index} has the wrong carried digest count"
             ));
         }
         let artifacts = &level.build.artifacts;
         if artifacts.prep != WlfmPrep::Digested {
-            clock.mark("file-encode-start");
             let digests: Vec<_> = proof.public_words[top..]
                 .iter()
                 .map(|(_, word)| *word)
                 .collect();
+            let points = points.joined()?;
+            clock.mark("leaf-points-joined");
+            // The proof is in memory: proving ends here, before the encoding.
+            let proved_at = Instant::now();
+            clock.mark("file-encode-start");
             let mut file = range_compression_header(compression, map);
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
@@ -1192,54 +1135,74 @@ fn prove_range_wrap(
                 ),
             );
             file.extend_from_slice(&body);
-            return Ok(file);
+            return Ok((file, proved_at));
         }
-        let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
-        super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
-        let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
-        let grouped = compress_group_points(artifacts, &table_points)?;
-        let digest = super::wlfm::digest_of_values(
-            artifacts,
-            &artifacts.digested_tables(),
-            &table_points,
-            &values,
-        )?;
-        let child = range_wrap_child(plan, artifacts, points.len());
-        let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
-            let build = prebuild
-                .ok_or("missing streamed wrap prebuild")?
-                .commit(StackPlace::Card)?;
-            let filled = execution.map(|(filled, times)| {
-                clock.mark_with(
-                    "wrap-stream-done",
-                    format_args!(
-                        " pieces={} execute={:.6} fill={:.6}",
-                        times.pieces,
-                        times.executed - times.from,
-                        times.fill
-                    ),
-                );
-                mark_filled_level(&filled, clock, "wrap");
-                filled
-            });
-            (Level { program, build }, filled)
-        } else {
-            let level = levels::build_level_bound(
-                levels_leg_program(&child)?,
-                child.artifacts.rounds,
-                false,
-                (format.stop, index + 1),
-                format.last,
-                child.artifacts.bound,
+        // The level's reduced claims, their check against its columns, its
+        // points and its digest: nothing the next level's prove reads, so
+        // they are made beside it, on threads of their own
+        // ([`beside_the_prove`]), and checked before the next level is taken.
+        let derive = || {
+            let claims = super::wlfm::wlfm_reduced_claims(artifacts, &proof)?;
+            super::wlfm::check_claims_against_columns(artifacts, &artifacts.evaluated, &claims)?;
+            let (table_points, values): (Vec<_>, Vec<_>) = claims.into_iter().unzip();
+            let grouped = compress_group_points(artifacts, &table_points)?;
+            let digest = super::wlfm::digest_of_values(
+                artifacts,
+                &artifacts.digested_tables(),
+                &table_points,
+                &values,
             )?;
-            (level, None)
+            Ok::<_, String>((grouped, digest))
         };
-        let next_proof = if let Some(filled) = filled {
-            prove_filled_level(&next, filled, clock, "wrap")?
-        } else {
-            let arena = wlfm_leg_arena(&child, &proof)?;
-            prove_level_staged(&next, &[arena], clock, "wrap")?
-        };
+        let child = range_wrap_child(plan, artifacts, points.sets.len());
+        let (derived, proved) = std::thread::scope(|scope| {
+            let derived = scope.spawn(|| beside_the_prove(derive));
+            let proved = (|| {
+                let (next, filled) = if let Some((program, prebuild, execution)) = streamed.take() {
+                    let build = prebuild
+                        .ok_or("missing streamed wrap prebuild")?
+                        .commit(StackPlace::Card)?;
+                    let filled = execution.map(|(filled, times)| {
+                        clock.mark_with(
+                            "wrap-stream-done",
+                            format_args!(
+                                " pieces={} execute={:.6} fill={:.6}",
+                                times.pieces,
+                                times.executed - times.from,
+                                times.fill
+                            ),
+                        );
+                        mark_filled_level(&filled, clock, "wrap");
+                        filled
+                    });
+                    (Level { program, build }, filled)
+                } else {
+                    let level = levels::build_level_bound(
+                        levels_leg_program(&child)?,
+                        child.artifacts.rounds,
+                        false,
+                        (format.stop, index + 1),
+                        format.last,
+                        child.artifacts.bound,
+                    )?;
+                    (level, None)
+                };
+                let next_proof = if let Some(filled) = filled {
+                    prove_filled_level(&next, filled, clock, "wrap")?
+                } else {
+                    let arena = wlfm_leg_arena(&child, &proof)?;
+                    prove_level_staged(&next, &[arena], clock, "wrap")?
+                };
+                Ok::<_, String>((next, next_proof))
+            })();
+            let derived = derived
+                .join()
+                .unwrap_or_else(|_| Err("the level's claims panicked".to_string()));
+            (derived, proved)
+        });
+        // The claims' refusal first, as when they were made before the prove.
+        let (grouped, digest) = derived?;
+        let (next, next_proof) = proved?;
         let child_words = child.num_public_words;
         if next_proof.public_words.len() != child_words + DIGEST_PUBLIC_WORDS
             || next_proof.public_words[..child_words] != proof.public_words
@@ -1253,12 +1216,55 @@ fn prove_range_wrap(
                 index + 1
             ));
         }
-        points.push(grouped);
+        points.sets.push(grouped);
         level = next;
         proof = next_proof;
     }
     Err("the range chain did not reach a wrap".into())
 }
+
+/// `work` on the claims lane: a pool of its own, beside a level's prove,
+/// which keeps the prover's pool busy; queued there, the claims would end
+/// after the prove. One pool for the process (a pool built per call leaks
+/// its registry, rayon-core 1.13). A pool that fails to build is not kept:
+/// that call's `work` runs on the calling thread (its own, beside the prove)
+/// and the next call builds again.
+fn beside_the_prove<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    #[cfg(feature = "parallel")]
+    {
+        static CLAIMS_LANE: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+        let lane = match CLAIMS_LANE.get() {
+            Some(lane) => Some(lane),
+            None => match rayon::ThreadPoolBuilder::new()
+                .num_threads(CLAIMS_LANE_THREADS)
+                .thread_name(|_| "range-claims-lane".into())
+                .build()
+            {
+                // A pool built at the same time by another caller is dropped.
+                Ok(pool) => {
+                    let _ = CLAIMS_LANE.set(pool);
+                    CLAIMS_LANE.get()
+                }
+                Err(why) => {
+                    eprintln!(
+                        "RANGE CLAIMS LANE not built ({why}): the claims run on their thread"
+                    );
+                    None
+                }
+            },
+        };
+        match lane {
+            Some(lane) => lane.install(work),
+            None => work(),
+        }
+    }
+    #[cfg(not(feature = "parallel"))]
+    work()
+}
+
+/// The claims lane's threads ([`beside_the_prove`]).
+#[cfg(feature = "parallel")]
+const CLAIMS_LANE_THREADS: usize = 4;
 
 /// Test only: the 0x83 range file of `leaves` under `plan` and `map`, their
 /// join proved at `compression`'s format, then its wrap, as the range
@@ -1291,10 +1297,11 @@ pub(crate) fn range_file_of(
         compression,
         *level,
         proof,
-        points,
+        JoinPoints::ready(points),
         retained.streamed_wrap.take().map(|next| *next),
         Clock::default(),
     )
+    .map(|(file, _)| file)
 }
 
 /// Test only: [`range_file_of`] with the join's program `program` (a
@@ -1320,13 +1327,13 @@ pub(crate) fn range_file_of_program(
     let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
     let (proof, points, streamed) =
         prove_built_join(&level, &children, proofs, Clock::default(), format)?;
-    let file = prove_range_wrap(
+    let (file, _) = prove_range_wrap(
         plan,
         map,
         compression,
         level,
         proof.clone(),
-        points,
+        JoinPoints::ready(points),
         streamed,
         Clock::default(),
     )?;
@@ -1345,7 +1352,7 @@ pub(crate) fn verify_range_compression(
     compression: ProofCompression,
 ) -> Result<(), String> {
     check_range_compression(
-        elf,
+        elf.into(),
         statement,
         file,
         compression,
@@ -1361,11 +1368,18 @@ pub(super) fn verify_range_compression_using(
     compression: ProofCompression,
     key: super::verifier_key::KeyMode<'_>,
 ) -> Result<(), String> {
-    check_range_compression(elf, statement, file, compression, FileCheck::Public, key)
+    check_range_compression(
+        elf.into(),
+        statement,
+        file,
+        compression,
+        FileCheck::Public,
+        key,
+    )
 }
 
 fn check_range_compression(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
     file: &[u8],
     compression: ProofCompression,
@@ -1401,7 +1415,7 @@ fn check_range_compression(
         #[cfg(test)]
         DERIVATIONS.with(|count| count.set(count.get() + 1));
         let mut plan = cluster_plan_from(
-            elf,
+            program,
             &options,
             &format,
             statement,
@@ -1656,7 +1670,7 @@ fn prove_built_join(
         (proof, claims)
     });
     let (proof, streamed) = proof?;
-    let points = leaf_points(children, claims?, &proof)?;
+    let points = leaf_points(children, claims?, &proof.public_words)?;
     clock.mark("join-leaves-checked");
     clock.mark("leaf-points-done");
     Ok((proof, points, streamed))
@@ -1709,19 +1723,60 @@ fn prove_filled_join(
     })
 }
 
+/// The point sets a join's result carries to its file: each leaf's, then
+/// each level's as the wrap adds them. The leaves' sets are known, or are
+/// computed beside the wrap ([`BuiltJoin::prove_streamed`]), with the check of
+/// each leaf's digest against the join's words, one placeholder set a leaf
+/// meanwhile. That thread belongs to this result alone: it is joined where the
+/// file is encoded ([`Self::joined`]) or, if the attempt ends first, where the
+/// result is dropped, so no other attempt or coordinator reads its points.
+pub(crate) struct JoinPoints {
+    sets: LeafPoints,
+    beside: Option<std::thread::JoinHandle<Result<LeafPoints, String>>>,
+}
+
+impl JoinPoints {
+    pub(crate) fn ready(sets: LeafPoints) -> Self {
+        Self { sets, beside: None }
+    }
+
+    /// Every set, the leaves' computed beside in place of their placeholders
+    /// (the levels' sets after them stay).
+    fn joined(mut self) -> Result<LeafPoints, String> {
+        let mut sets = std::mem::take(&mut self.sets);
+        if let Some(beside) = self.beside.take() {
+            let leaves = beside
+                .join()
+                .map_err(|_| "the leaf points thread panicked".to_string())??;
+            if leaves.len() > sets.len() {
+                return Err("more leaf point sets than the wrap counted".into());
+            }
+            sets.splice(..leaves.len(), leaves);
+        }
+        Ok(sets)
+    }
+}
+
+impl Drop for JoinPoints {
+    fn drop(&mut self) {
+        if let Some(beside) = self.beside.take() {
+            let _ = beside.join();
+        }
+    }
+}
+
 /// Each digested leaf's points from its reduced claims, once the claims'
 /// columns digest (as the join's leg digests them) is the one the join
 /// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`.
 fn leaf_points(
     children: &[WlfmChild],
     claims: Vec<Vec<super::wlfm::ReducedPrefix>>,
-    join: &WlfmProof,
+    words: &[(u32, super::LfmWord)],
 ) -> Result<LeafPoints, String> {
     use super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     if claims.is_empty() {
         return Ok(Vec::new());
     }
-    let words = &join.public_words;
     let top = words
         .len()
         .checked_sub(DIGEST_PUBLIC_WORDS * children.len())
@@ -1843,7 +1898,7 @@ impl BuiltJoin {
         self,
         clock: Clock,
         retained: &mut Option<JoinLevel>,
-    ) -> Result<(WlfmProof, LeafPoints), String> {
+    ) -> Result<(WlfmProof, JoinPoints), String> {
         let proof = self.proved.ok_or("missing streamed join proof")?;
         let streamed_wrap = self.streamed_wrap;
         let claims = self.claims;
@@ -1856,7 +1911,22 @@ impl BuiltJoin {
         } else {
             Vec::new()
         };
-        let points = leaf_points(&self.children, claims, &proof)?;
+        // The points (and the check of each leaf's digest against the join's
+        // words) beside the wrap: the file's encoding joins them.
+        let points = if claims.is_empty() {
+            JoinPoints::ready(Vec::new())
+        } else {
+            let children = self.children;
+            let leaves = children.len();
+            let words = proof.public_words.clone();
+            JoinPoints {
+                // One (empty) set a leaf until then: the wrap counts them.
+                sets: vec![Vec::new(); leaves],
+                beside: Some(std::thread::spawn(move || {
+                    leaf_points(&children, claims, &words)
+                })),
+            }
+        };
         if !self.leaves_checked_beside {
             clock.mark("join-leaves-checked");
         }
@@ -2285,6 +2355,10 @@ impl VerifiedClusterFile {
     pub fn stage_clock(&self) -> Clock {
         self.clock
     }
+    pub(crate) fn statement(&self) -> &OwnedBlockStatement {
+        &self.statement
+    }
+
     pub fn into_parts(self) -> (OwnedBlockStatement, Vec<u8>) {
         (self.statement, self.file)
     }
@@ -2327,11 +2401,14 @@ impl VerifiedClusterFile {
 /// }
 /// ```
 pub struct UncheckedClusterFile<'elf> {
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     contents: (OwnedBlockStatement, Vec<u8>),
     check: ShipmentCheck,
     clock: Clock,
     join_level: Option<JoinLevel>,
+    pub(crate) cycles: u64,
+    /// When the proof was in memory, before its encoding.
+    proved_at: Instant,
 }
 
 /// The published file a shipment's check reads: a 0x83 range file under
@@ -2372,22 +2449,36 @@ impl<'elf> UncheckedClusterFile<'elf> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compressed(
-        elf: &'elf [u8],
+        program: BlockProgram<'elf>,
         statement: OwnedBlockStatement,
         file: Vec<u8>,
         map: Option<LeafMap>,
         compression: ProofCompression,
         clock: Clock,
+        cycles: u64,
+        proved_at: Instant,
     ) -> Self {
         clock.mark("inner-encode-done");
         Self {
-            elf,
+            program,
             contents: (statement, file),
             check: ShipmentCheck { map, compression },
             clock,
             join_level: None,
+            cycles,
+            proved_at,
         }
+    }
+
+    /// Seconds from `start` to the proof in memory, before its encoding: from
+    /// the start of the call that proved it, every attempt, retry and
+    /// fallback in that call included.
+    pub(crate) fn proving_seconds_since(&self, start: Instant) -> f64 {
+        self.proved_at
+            .saturating_duration_since(start)
+            .as_secs_f64()
     }
 }
 
@@ -2398,25 +2489,31 @@ pub(crate) fn check_shipment(
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
     let UncheckedClusterFile {
-        elf,
+        program,
         contents: (statement, file),
         check,
         clock,
-        join_level: _,
+        ..
     } = shipment;
     let published = match check {
         ShipmentCheck {
             map: None,
             compression,
         } => {
-            levels::verify_blake3_block_compression(elf, statement.view(), &file, compression)?;
+            levels::verify_blake3_block_compression_using(
+                program.elf,
+                statement.view(),
+                &file,
+                compression,
+                super::verifier_key::KeyMode::Host,
+            )?;
             (compression, LAST_FILE_VERSION_COMPRESSION)
         }
         ShipmentCheck {
             map: Some(map),
             compression,
         } => {
-            check_range_shipment(elf, statement.view(), &map, &file, compression)?;
+            check_range_shipment(program, statement.view(), &map, &file, compression)?;
             (compression, CLUSTER_COMPRESSION_FILE_VERSION)
         }
     };
@@ -2434,7 +2531,7 @@ pub(crate) fn check_shipment(
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
 pub(crate) fn check_range_shipment(
-    elf: &[u8],
+    program: BlockProgram<'_>,
     statement: BlockStatement<'_>,
     map: &LeafMap,
     file: &[u8],
@@ -2442,7 +2539,7 @@ pub(crate) fn check_range_shipment(
 ) -> Result<(), String> {
     let start = Instant::now();
     check_range_compression(
-        elf,
+        program,
         statement,
         file,
         compression,
@@ -2493,45 +2590,63 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     topology: &Topology,
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    prove_cluster_attempt(
+        ClusterGuest::OneShot(elf),
+        input,
+        options,
+        topology,
+        compression,
+    )
+}
+
+pub(crate) fn prove_cluster_attempt<'elf>(
+    guest: ClusterGuest<'elf>,
+    input: &[u8],
+    options: &BlockOptions,
+    topology: &Topology,
+    compression: ProofCompression,
+) -> Result<UncheckedClusterFile<'elf>, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
+    let program = guest.program();
+    let resident = guest.session().is_some();
     crate::base_only::refuse_recursion()?;
-    let ((statement, map, proof, points, join_level, plan), clock) =
-        match cluster_tcp::prove_range_levels(
+    let run = || {
+        cluster_tcp::prove_range_levels(
             topology,
-            elf,
+            guest,
             input,
             &opts,
             &format,
             options,
             compression,
-        ) {
+        )
+    };
+    let ((statement, map, proof, points, join_level, plan), clock, cycles) =
+        match retry_disconnected(resident, run) {
             Ok(result) => result,
-            Err(error) if topology.local_fallback() => {
-                let cuts = topology.resolved_cuts(elf, input, options)?;
+            Err(error)
+                if topology.local_fallback()
+                    && (!resident || matches!(error, crate::Error::ClusterTransport(_))) =>
+            {
+                let cuts = topology.resolved_cuts(program, input, options)?;
                 let count = cluster_tcp::count_local_fallback();
                 eprintln!(
                     "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
                 );
                 #[cfg(test)]
-                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.clone()));
-                return prove_range_compression_reference_unchecked(
-                    elf,
-                    input,
-                    options,
-                    &cuts,
-                    compression,
-                );
+                FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.to_string()));
+                return prove_reference_for_program(program, input, options, &cuts, compression);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.to_string()),
         };
     let Some(map) = map else {
-        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
+        return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
     compressed_join_shipment(
-        elf,
+        program,
         statement,
         plan.as_deref().ok_or("missing range wrap plan")?,
         map,
@@ -2540,27 +2655,42 @@ pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
         points,
         join_level,
         clock,
+        cycles,
     )
+}
+
+fn retry_disconnected<T>(
+    resident: bool,
+    mut run: impl FnMut() -> Result<T, crate::Error>,
+) -> Result<T, crate::Error> {
+    match run() {
+        Err(error @ crate::Error::ClusterTransport(_)) if resident => {
+            eprintln!("{error}; retrying with a fresh attempt");
+            run()
+        }
+        result => result,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compressed_join_shipment<'elf>(
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     statement: OwnedBlockStatement,
     plan: &WhirBlockPlan,
     map: LeafMap,
     compression: ProofCompression,
     proof: WlfmProof,
-    points: LeafPoints,
+    points: JoinPoints,
     retained: Option<JoinLevel>,
     clock: Clock,
+    cycles: u64,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     let mut retained = retained.ok_or("missing range join level")?;
     let level = retained
         .level
         .take()
         .ok_or("missing range join artifacts")?;
-    let file = prove_range_wrap(
+    let (file, proved_at) = prove_range_wrap(
         plan,
         &map,
         compression,
@@ -2571,12 +2701,14 @@ fn compressed_join_shipment<'elf>(
         clock,
     )?;
     Ok(UncheckedClusterFile::compressed(
-        elf,
+        program,
         statement,
         file,
         Some(map),
         compression,
         clock,
+        cycles,
+        proved_at,
     ))
 }
 
@@ -2605,7 +2737,7 @@ pub(crate) fn prove_range_compression_reference(
 /// range format, its stage clock `clock`.
 #[allow(clippy::too_many_arguments)]
 fn prove_one_range<'elf>(
-    elf: &'elf [u8],
+    program: BlockProgram<'elf>,
     input: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
@@ -2613,8 +2745,8 @@ fn prove_one_range<'elf>(
     compression: ProofCompression,
     clock: Clock,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let run = levels::prove_block_levels_format(
-        elf,
+    let run = levels::prove_block_levels_program(
+        program,
         input,
         opts,
         format,
@@ -2626,15 +2758,18 @@ fn prove_one_range<'elf>(
         compression.last(),
         wrap_stream_setting()?,
     )?;
+    let proved_at = Instant::now();
     clock.mark("file-encode-start");
     let file = compression_file(&run, compression)?;
     Ok(UncheckedClusterFile::compressed(
-        elf,
+        program,
         run.base_proof.statement().to_owned(),
         file,
         None,
         compression,
         clock,
+        run.base_stamps.executor.cycles,
+        proved_at,
     ))
 }
 
@@ -2647,6 +2782,16 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     cuts: &[usize],
     compression: ProofCompression,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
+    prove_reference_for_program(elf.into(), input, options, cuts, compression)
+}
+
+fn prove_reference_for_program<'elf>(
+    program: BlockProgram<'elf>,
+    input: &[u8],
+    options: &BlockOptions,
+    cuts: &[usize],
+    compression: ProofCompression,
+) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     #[cfg(not(test))]
@@ -2654,7 +2799,7 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     let opts = super::proof::block_base_options_under(&format.zf);
     if cuts.is_empty() {
         return prove_one_range(
-            elf,
+            program,
             input,
             &opts,
             &format,
@@ -2664,16 +2809,24 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
         );
     }
     let clock = Clock::reference();
-    let (base, prepared, (map, owners)) =
-        crate::block_whir::prove_range_reference(elf, input, &opts, &format, options, cuts, clock)
-            .map_err(|e| e.to_string())?;
+    let (base, prepared, (map, owners), cycles) = crate::block_whir::prove_range_reference_program(
+        program, input, &opts, &format, options, cuts, clock,
+    )
+    .map_err(|e| e.to_string())?;
     let statement = base.statement();
     let Some(map) = map else {
         drop(base);
         drop(prepared);
-        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
+        return prove_one_range(program, input, &opts, &format, options, compression, clock);
     };
-    let plan = cluster_plan(elf, &opts, &format, statement, Some(&prepared), Some(&map))?;
+    let plan = cluster_plan_from(
+        program,
+        &opts,
+        &format,
+        statement,
+        Some(prepared.as_slice()).into(),
+        Some(&map),
+    )?;
     clock.mark("leaf-plan-done");
     let mut retained = None;
     let bounds = cluster_bounds(&plan)?;
@@ -2702,15 +2855,16 @@ pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
         &mut retained,
     )?;
     compressed_join_shipment(
-        elf,
+        program,
         statement.to_owned(),
         &plan,
         map,
         compression,
         proof,
-        points,
+        JoinPoints::ready(points),
         retained,
         clock,
+        cycles,
     )
 }
 

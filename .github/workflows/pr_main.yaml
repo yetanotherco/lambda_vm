@@ -43,7 +43,7 @@ jobs:
       # is the only per-PR check on the kernel arithmetic: the GPU parity suites
       # (gpu-tests.yml) run on merge_group alone. Arithmetic only — nvcc
       # acceptance and everything about execution stay with the GPU tests.
-      - name: BLAKE3 host-KAT (7-round and 6-round arms)
+      - name: BLAKE3 host-KAT
         run: make test-blake3-host-kat
 
       - name: Column-major LDE engine host-KAT (NTT passes, coset LDE)
@@ -60,13 +60,6 @@ jobs:
 
       - name: Round-slot host-KAT (a round's sums reduced by its last block)
         run: make test-round-slot-host-kat
-
-      # Second source for the TABLES the BLAKE3 host-KAT trusts: upstream
-      # BLAKE3's portable C with its round loop parameterised, against the
-      # committed 6-round vectors and the Python oracle (cc + python3, both on
-      # the runner).
-      - name: BLAKE3 second-source check of the 6-round tables
-        run: make test-blake3-second-source
 
       - name: Setup Rust Environment
         uses: ./.github/actions/setup-rust
@@ -438,11 +431,14 @@ jobs:
           path: executor/program_artifacts
 
       - name: Run comprehensive prover tests
+        # `all`, not `ignored-only`: the BLAKE3 base test is not #[ignore]d
+        # (the PR shards skip it through ci-slow-tests.txt), and the levels
+        # driver test is; the filter names both.
         run: |
           cargo nextest run \
             --archive-file prover-tests.tar.zst \
             --test-threads=1 \
-            --run-ignored ignored-only \
+            --run-ignored all \
             -E 'test(=tests::block_whir_b3_tests::a_blake3_base_proves_verifies_and_refuses_its_tampers) | test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
 
       - name: Check production posture and prover doctests on the host

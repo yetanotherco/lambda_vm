@@ -4660,10 +4660,11 @@ fn tail_jobs(
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
         let keccak = &kept.rest.keccak_ops;
-        while (e.keccak_rnd + 1) * rows <= keccak.len() * 24 {
+        let len = keccak.len();
+        while (e.keccak_rnd + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
             let t = Instant::now();
-            let (first, end) = super::keccak_rnd_op_range(index, rows, keccak.len());
+            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
             let ops = keccak.range(first, end).into_owned();
             stamps.note(
                 StreamTable::KeccakRnd,

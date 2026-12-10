@@ -318,11 +318,12 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && op.ecall_field().is_none()
         && !op.ecall_bn254()
         && !op.ecall_jumpdest()
+        && !op.ecall_bswap64()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
              keccak256, ECREC, SHA-256, arithmetic, the field calls, the bn254 \
-             multiplication and the JUMPDEST analysis: syscall {:#x} at timestamp {}",
+             multiplication, the JUMPDEST analysis and the byte swap: syscall {:#x} at timestamp {}",
             op.rv1, op.timestamp
         )));
     }

@@ -103,9 +103,8 @@ pub fn blake3_chain(data: &[u8]) -> [u8; 32] {
 /// The round count is the only parameter, exactly as in
 /// [`blake3_compress_rounds`] and for the same reason: at
 /// [`BLAKE3_STANDARD_ROUNDS`](super::BLAKE3_STANDARD_ROUNDS) the result is the
-/// `blake3` crate's, so that arm certifies this whole code path — the block
-/// splitting, the padding, the flag schedule, the `block_len` — and the 6-round
-/// arm differs from it by a loop bound alone.
+/// `blake3` crate's, which certifies this whole code path — the block
+/// splitting, the padding, the flag schedule, the `block_len`.
 pub fn blake3_chain_rounds(data: &[u8], rounds: usize) -> [u8; 32] {
     let mut chain = Blake3Chain::with_rounds(rounds);
     chain.update(data);
@@ -174,8 +173,6 @@ impl Blake3Chain {
     /// is a compile-time crate-global on purpose — a per-instance one would let a
     /// single build commit under two different hashes, which is the failure the
     /// `SOCKET_ROUNDS == BLAKE3_ROUNDS` assertion in `prover` exists to prevent.
-    /// It is exposed because the 7-round arm is the external anchor for the
-    /// 6-round one, so both must be reachable from one build's tests.
     pub fn with_rounds(rounds: usize) -> Self {
         Self {
             cv: BLAKE3_IV,
@@ -336,16 +333,11 @@ impl FixedOutputReset for Blake3Chain {
     }
 }
 
-/// ★ [`Blake3Chain`] pinned at **7 rounds** — standard BLAKE3 — whatever the
-/// build's `blake3-6round` feature says.
+/// ★ [`Blake3Chain`] pinned at **7 rounds** — standard BLAKE3.
 ///
-/// The crate-global [`BLAKE3_ROUNDS`] is 7 in a default build and 6 only under
-/// the `blake3-6round` feature, which the proof system refuses at compile time
-/// (`stark/src/config.rs`). A configuration that must be
-/// standard BLAKE3 in every build (the WHIR base proof's BLAKE3 arm,
-/// `multilinear::whir_hash`) names this type instead, so no feature
-/// can move its rounds: `Digest::new` here is `Blake3Chain::with_rounds(7)`,
-/// and so is every reset.
+/// Configurations that must name standard BLAKE3 explicitly (the WHIR base
+/// proof's BLAKE3 arm, `multilinear::whir_hash`) use this type: `Digest::new`
+/// here is `Blake3Chain::with_rounds(7)`, and so is every reset.
 ///
 /// For a message of at most 1024 bytes it is `blake3::hash`
 /// (`blake3_std_is_the_blake3_crate`). Past one chunk it keeps the chain's own
@@ -411,7 +403,7 @@ pub const fn kat_message_byte(i: usize) -> u8 {
     (i as u8).wrapping_mul(37).wrapping_add(11)
 }
 
-/// The lengths [`CHAIN_KAT_6ROUND`] covers, in order, and what
+/// The chain known-answer lengths, in order, and what
 /// each one discriminates: the empty message is one block (0); `block_len` is
 /// the true length and the tail is zero-padded (1, 31, 63); a 64-byte message is
 /// the parent form (64); the chain's first step moves `CHUNK_END | ROOT` off
@@ -420,144 +412,12 @@ pub const fn kat_message_byte(i: usize) -> u8 {
 /// past one chunk, where this construction leaves standard BLAKE3 (1088).
 pub const CHAIN_KAT_LENS: [usize; 12] = [0, 1, 31, 63, 64, 65, 127, 128, 192, 256, 1024, 1088];
 
-/// [`blake3_chain`] at **6 rounds** over `kat_message_byte` messages of each
-/// [`CHAIN_KAT_LENS`] length.
-///
-/// # What this table is, and how strong its provenance actually is
-///
-/// It is a regression pin — generated from this implementation and committed, so
-/// a later refactor cannot change the construction silently. But it is more than
-/// that, and the difference is worth stating precisely.
-///
-/// It is not "stronger than the compression vectors next door" either: the two
-/// cover different axes. This table pins the FRAMING across blocks — the flag
-/// schedule, the chaining value, the final block's `block_len`. It cannot pin the
-/// counter split, because every message here is hashed with `t = 0`; only
-/// [`CANONICAL_VECTORS`](super::CANONICAL_VECTORS), whose ten vectors all carry
-/// `t >= 2^32`, does that. Neither table is redundant with the other.
-///
-/// Every entry from length 0 to 1024 was **independently reproduced** by #903's
-/// Python oracle (`tooling/blake3-second-source/blake3-oracle/blake3_ref.py`) evaluated at
-/// `rounds = 6`. That oracle is a full standard-BLAKE3
-/// implementation with the round count as a parameter, written by another author
-/// for a different purpose, and at `rounds = 7` it reproduces the official
-/// `blake3` package bit-for-bit at every length checked — including the
-/// multi-chunk ones. So for the whole ≤1-chunk range these digests are not a
-/// self-consistency check: two implementations that share no code agree, and
-/// the conventions they agree on are pinned to the published hash from outside.
-///
-/// Length 1088 is where they part, and that is the point of including it: the
-/// oracle stays standard past one chunk and this construction does not (P3).
-/// Being able to say the divergence is *the chunking* rather than the round
-/// count needs a reference that is standard at 6 rounds too, which is exactly
-/// what the oracle is.
-///
-/// Everything that cross-check needs is tracked, so it is reproducible rather
-/// than merely recorded. `tooling/blake3-second-source/blake3-oracle/` holds the
-/// round-parameterized reference (`blake3_ref.py`, vendored at commit
-/// `65025095`), which exposes raw compression entry points — `compress`,
-/// `compress_cv`, `compress_6round` — as well as `blake3_hash`, alongside
-/// `canonical_6round_vectors.json`, `official_test_vectors.json` and
-/// `test_oracle.py`.
-///
-/// A **second source** sits beside it, and it is the stronger of the two:
-/// `tooling/blake3-second-source/reference-impl/` is upstream BLAKE3 1.8.5's own portable C
-/// with its round loop parameterized, the whole edit being
-/// `PARAMETERISATION.diff`. It reproduces this table at 6 rounds over every
-/// length up to one chunk, and it encodes the message schedule as an indexed
-/// `MSG_SCHEDULE[r]` table where this crate composes a single permutation
-/// between rounds. Those are structurally different expressions of the same
-/// convention, so its agreement cross-validates the schedule instead of
-/// restating it — a bug in the iterative composition is precisely what one
-/// source cannot catch. `make test-blake3-second-source` runs both against these
-/// digests: a ~1 second C compile plus a randomised differential, no cargo and
-/// no GPU.
-///
-/// The 7-round arm remains the primary anchor and needs none of this:
-/// `blake3_chain_rounds(m, 7)` is checked directly against the `blake3` crate
-/// over all 1025 lengths, with no table in between.
-pub const CHAIN_KAT_6ROUND: [[u8; 32]; 12] = [
-    // len 0
-    [
-        0x3C, 0x3B, 0xBB, 0x1F, 0x33, 0x5A, 0x31, 0xEA, 0x86, 0x46, 0x4B, 0x65, 0x1C, 0x02, 0x06,
-        0xFC, 0x81, 0xD3, 0x32, 0x62, 0xAE, 0x00, 0xEA, 0x1A, 0x65, 0xF3, 0xD1, 0xD0, 0x4A, 0xFA,
-        0xEF, 0xC9,
-    ],
-    // len 1
-    [
-        0x2A, 0x50, 0xE4, 0x5B, 0x89, 0x21, 0xF9, 0xEF, 0xA0, 0x08, 0xD9, 0xF3, 0x9F, 0x71, 0x65,
-        0x60, 0x0C, 0xF4, 0x8A, 0x7F, 0x0E, 0x85, 0x9C, 0x21, 0x22, 0xE3, 0xCC, 0xB6, 0xB9, 0x67,
-        0x7E, 0xE5,
-    ],
-    // len 31
-    [
-        0xC3, 0x8B, 0xF6, 0x2F, 0x50, 0x60, 0x40, 0xB2, 0x60, 0x02, 0x73, 0x77, 0x8D, 0x28, 0x1B,
-        0x89, 0x43, 0x62, 0x1E, 0x2B, 0x8A, 0x9F, 0x59, 0xE2, 0x37, 0x9F, 0x8F, 0xD7, 0xE5, 0xC8,
-        0x51, 0x25,
-    ],
-    // len 63
-    [
-        0xC3, 0x73, 0xF5, 0x1A, 0x5E, 0xB8, 0xB2, 0x7E, 0xA0, 0x5B, 0xB1, 0xF6, 0xF4, 0xE6, 0x2E,
-        0x92, 0x4F, 0xF4, 0xD8, 0xA2, 0x79, 0xF0, 0xD0, 0x5A, 0xFA, 0x5C, 0xD5, 0x19, 0x39, 0x1D,
-        0x63, 0x89,
-    ],
-    // len 64
-    [
-        0x59, 0x00, 0xA1, 0xE3, 0x98, 0xBB, 0x2B, 0xF6, 0xD3, 0xBA, 0x7F, 0x1A, 0x29, 0x19, 0x7B,
-        0x79, 0xC8, 0x6B, 0x71, 0xAD, 0x2C, 0x26, 0x31, 0xF4, 0xAC, 0x73, 0x6C, 0x82, 0xDB, 0x04,
-        0x3C, 0xB5,
-    ],
-    // len 65
-    [
-        0x53, 0x95, 0x3F, 0xCA, 0xDC, 0x39, 0xB8, 0x62, 0x39, 0x01, 0xAF, 0x7B, 0x53, 0x4F, 0x2F,
-        0x69, 0x33, 0xE3, 0x12, 0xF5, 0x02, 0x99, 0x33, 0x13, 0x34, 0xE6, 0xC0, 0xA7, 0xC9, 0xDB,
-        0xC2, 0xBE,
-    ],
-    // len 127
-    [
-        0x9E, 0x0D, 0xD8, 0x16, 0x8D, 0x19, 0x9A, 0x04, 0x59, 0x0C, 0x2C, 0xBA, 0x43, 0x9B, 0x27,
-        0x07, 0x76, 0xE4, 0x27, 0x15, 0xD5, 0x18, 0xF6, 0x86, 0x55, 0xE5, 0x66, 0x92, 0x48, 0x3E,
-        0x50, 0x5E,
-    ],
-    // len 128
-    [
-        0x5C, 0xAF, 0xFC, 0x87, 0x84, 0xE8, 0x17, 0xBB, 0xBA, 0x99, 0x1B, 0x21, 0x08, 0xC2, 0x6A,
-        0x3D, 0xFD, 0xF8, 0x04, 0x24, 0x5E, 0xF6, 0x3A, 0xE1, 0x04, 0x0A, 0x3C, 0x34, 0xF1, 0xB3,
-        0x62, 0xFF,
-    ],
-    // len 192
-    [
-        0x39, 0x9D, 0x6B, 0x9A, 0xDE, 0xB2, 0xF8, 0x84, 0x50, 0x77, 0x5F, 0x77, 0x3E, 0x9D, 0xEC,
-        0x08, 0x83, 0x6C, 0x13, 0x57, 0x13, 0xC2, 0xC5, 0xDD, 0x09, 0xF4, 0xCE, 0xCE, 0xB0, 0xED,
-        0x38, 0x88,
-    ],
-    // len 256
-    [
-        0xFB, 0xCA, 0xB3, 0x69, 0x9A, 0x49, 0x59, 0xFA, 0x37, 0x19, 0x0E, 0x98, 0xCA, 0x51, 0x42,
-        0xDD, 0xBC, 0x88, 0x33, 0x0F, 0x2E, 0x7D, 0x12, 0x33, 0x5D, 0xB9, 0xC6, 0xC8, 0x88, 0x1A,
-        0x0B, 0x87,
-    ],
-    // len 1024
-    [
-        0xF3, 0x95, 0xE7, 0xE2, 0x15, 0x03, 0x63, 0xB6, 0xD2, 0x00, 0x48, 0x75, 0x15, 0x42, 0x5B,
-        0x02, 0x04, 0xEE, 0xA4, 0x24, 0x07, 0x21, 0x83, 0xB7, 0x01, 0x17, 0x6E, 0xCC, 0xBE, 0x0F,
-        0xFE, 0x1B,
-    ],
-    // len 1088
-    [
-        0xB4, 0x73, 0x8E, 0xDE, 0x77, 0xA6, 0xEC, 0x16, 0x6E, 0xE9, 0x76, 0x67, 0x11, 0x8D, 0x47,
-        0x93, 0xCB, 0xF2, 0xB0, 0x8B, 0x45, 0xAA, 0xC7, 0xC6, 0xD5, 0x29, 0x43, 0xB5, 0xD2, 0x98,
-        0xC6, 0x88,
-    ],
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::blake3::{BLAKE3_SIX_ROUNDS, BLAKE3_STANDARD_ROUNDS};
+    use crate::hash::blake3::BLAKE3_STANDARD_ROUNDS;
 
-    /// ★ The parent specialization is the streaming path, byte for byte, at
-    /// BOTH round counts.
+    /// ★ The parent specialization is the streaming path, byte for byte.
     ///
     /// This is the gate the specialization needs: it exists only to skip the
     /// sponge, so the one thing that must never differ is the answer. Driven
@@ -576,32 +436,26 @@ mod tests {
             (pattern(7), pattern(200)),
             (pattern(1), pattern(0)),
         ];
-        for rounds in [BLAKE3_SIX_ROUNDS, BLAKE3_STANDARD_ROUNDS] {
-            for (i, (l, r)) in cases.iter().enumerate() {
-                let mut streamed = Blake3Chain::with_rounds(rounds);
-                streamed.update(l);
-                streamed.update(r);
-                assert_eq!(
-                    blake3_parent_rounds(l, r, rounds),
-                    streamed.finalize_digest(),
-                    "rounds {rounds}, case {i}: the specialization must be the \
-                     streaming digest of the two concatenated nodes"
-                );
-            }
+        let rounds = BLAKE3_STANDARD_ROUNDS;
+        for (i, (l, r)) in cases.iter().enumerate() {
+            let mut streamed = Blake3Chain::with_rounds(rounds);
+            streamed.update(l);
+            streamed.update(r);
+            assert_eq!(
+                blake3_parent_rounds(l, r, rounds),
+                streamed.finalize_digest(),
+                "case {i}: the specialization must be the streaming digest of \
+                 the two concatenated nodes"
+            );
         }
 
         // NON-VACUITY: swapping the operands must move the digest, or the test
         // above would pass for a function that ignored its inputs.
         let (l, r) = (pattern(3), pattern(9));
         assert_ne!(
-            blake3_parent_rounds(&l, &r, BLAKE3_SIX_ROUNDS),
-            blake3_parent_rounds(&r, &l, BLAKE3_SIX_ROUNDS),
+            blake3_parent_rounds(&l, &r, rounds),
+            blake3_parent_rounds(&r, &l, rounds),
             "the parent must not be symmetric in its operands"
-        );
-        // And the two round counts must disagree, or "both" means one.
-        assert_ne!(
-            blake3_parent_rounds(&l, &r, BLAKE3_SIX_ROUNDS),
-            blake3_parent_rounds(&l, &r, BLAKE3_STANDARD_ROUNDS),
         );
     }
     use alloc::vec::Vec;
@@ -630,8 +484,7 @@ mod tests {
         }
     }
 
-    /// ★ [`Blake3Std`] is the `blake3` crate up to one chunk in EVERY build —
-    /// the default one (6-round `BLAKE3_ROUNDS`) included — through the
+    /// ★ [`Blake3Std`] is the `blake3` crate up to one chunk, through the
     /// `Digest` interface its users call, a reset included.
     #[test]
     fn blake3_std_is_the_blake3_crate() {
@@ -655,21 +508,6 @@ mod tests {
             parent.finalize_digest(),
             blake3_parent_rounds(&l, &r, BLAKE3_STANDARD_ROUNDS)
         );
-    }
-
-    /// NEGATIVE CONTROL for the anchor: at 6 rounds it must not match, or the
-    /// test above would pass just as well with `rounds` ignored — the one bug
-    /// that would make the whole external-anchor argument vacuous.
-    #[test]
-    fn six_round_chain_is_not_the_blake3_crate() {
-        for len in [0usize, 1, 64, 65, 128, 1024] {
-            let msg = message(len);
-            assert_ne!(
-                blake3_chain_rounds(&msg, BLAKE3_SIX_ROUNDS),
-                *blake3::hash(&msg).as_bytes(),
-                "length {len}"
-            );
-        }
     }
 
     /// ★ **P3, stated as a test.** Past one chunk the construction deliberately
@@ -713,21 +551,19 @@ mod tests {
         msg[..32].copy_from_slice(&left);
         msg[32..].copy_from_slice(&right);
 
-        for rounds in [BLAKE3_SIX_ROUNDS, BLAKE3_STANDARD_ROUNDS] {
-            let words: [u32; 16] = core::array::from_fn(|i| {
-                u32::from_le_bytes(msg[4 * i..4 * i + 4].try_into().unwrap())
-            });
-            let out = blake3_compress_rounds(&BLAKE3_IV, &words, 0, 64, FLAGS_ONE_BLOCK, rounds);
-            let mut expected = [0u8; 32];
-            for i in 0..8 {
-                expected[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
-            }
-            assert_eq!(
-                blake3_chain_rounds(&msg, rounds),
-                expected,
-                "a 64-byte message must be one parent compression, at {rounds} rounds"
-            );
+        let rounds = BLAKE3_STANDARD_ROUNDS;
+        let words: [u32; 16] =
+            core::array::from_fn(|i| u32::from_le_bytes(msg[4 * i..4 * i + 4].try_into().unwrap()));
+        let out = blake3_compress_rounds(&BLAKE3_IV, &words, 0, 64, FLAGS_ONE_BLOCK, rounds);
+        let mut expected = [0u8; 32];
+        for i in 0..8 {
+            expected[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
         }
+        assert_eq!(
+            blake3_chain_rounds(&msg, rounds),
+            expected,
+            "a 64-byte message must be one parent compression"
+        );
     }
 
     /// The `Update` contract: the digest depends on the bytes, not on how they
@@ -840,31 +676,6 @@ mod tests {
                 honest,
                 "a reversed flag schedule must not be this hash, at length {len}"
             );
-        }
-    }
-
-    /// The committed 6-round regression pin. See [`CHAIN_KAT_6ROUND`] for what
-    /// this does and does not establish.
-    #[test]
-    fn six_round_chain_matches_the_committed_table() {
-        for (i, &len) in CHAIN_KAT_LENS.iter().enumerate() {
-            assert_eq!(
-                blake3_chain_rounds(&message(len), BLAKE3_SIX_ROUNDS),
-                CHAIN_KAT_6ROUND[i],
-                "6-round chain KAT at length {len}"
-            );
-        }
-    }
-
-    /// NEGATIVE CONTROL for the table: the entries must be distinct data, or a
-    /// generation bug that wrote one digest twelve times would leave the test
-    /// above passing and pinning nothing.
-    #[test]
-    fn the_committed_table_entries_are_distinct() {
-        for (i, a) in CHAIN_KAT_6ROUND.iter().enumerate() {
-            for (j, b) in CHAIN_KAT_6ROUND.iter().enumerate().skip(i + 1) {
-                assert_ne!(a, b, "KAT entries {i} and {j} are the same digest");
-            }
         }
     }
 
