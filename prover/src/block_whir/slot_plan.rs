@@ -3020,10 +3020,28 @@ mod tests {
                 }
                 nvar += 1;
                 let cap = cap_rows[&c];
-                for i in 0..NUM_CHIPS {
-                    cand[i] = cand[i] - b.parts[g + 1][i] + (cap[i] * 110).div_ceil(100);
-                }
                 let (p, d) = cap_counts[&c];
+                // The counted-execution charge (test input R2_COUNTED): `blanket10` (the note's +10 %
+                // of the group's capacity, the default), `blanket129` (+12.9 %, 8e′ E1's 105 vs 93
+                // rows a round) or `perround` (the bare capacity plus E1's measured overhead a round:
+                // BALU 1, BITDEC 1, MUX 10, charged on every draw, an upper bound on rounds).
+                let mode = std::env::var("R2_COUNTED").unwrap_or_else(|_| "blanket10".into());
+                for i in 0..NUM_CHIPS {
+                    let charged = match mode.as_str() {
+                        "blanket10" => (cap[i] * 110).div_ceil(100),
+                        "blanket129" => (cap[i] * 1129).div_ceil(1000),
+                        "perround" => {
+                            cap[i]
+                                + d * match i {
+                                    i if i == chip::BALU || i == chip::BITDEC => 1,
+                                    i if i == chip::MUX => 10,
+                                    _ => 0,
+                                }
+                        }
+                        other => panic!("R2_COUNTED={other}"),
+                    };
+                    cand[i] = cand[i] - b.parts[g + 1][i] + charged;
+                }
                 routed += p + 5 * d;
                 routed_p += p;
                 routed_d += d;
