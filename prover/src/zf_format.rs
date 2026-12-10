@@ -1194,6 +1194,21 @@ mod tests {
         ChainFormat::DEFAULT
     }
 
+    /// `format` with the WHIR round form a production chain config stamps
+    /// (`ChainConfig::with_security_folds`): the default shrink at the
+    /// production 128-bit target, over chains of at most `max_vars` variables
+    /// running at most `union` rounds.
+    fn stamped(format: ChainFormat, union: usize, max_vars: usize) -> ChainFormat {
+        use multilinear::whir_chain::{DEFAULT_SHRINK, RoundForm, WhirRounds};
+        let rounds = WhirRounds::new(DEFAULT_SHRINK, 128, union)
+            .and_then(|w| w.with_max_vars(max_vars))
+            .expect("a valid production round form");
+        ChainFormat {
+            rounds: RoundForm::Whir(rounds),
+            ..format
+        }
+    }
+
     /// One knob at its off spelling turns off that lever ONLY; the others keep
     /// the default's value.
     #[test]
@@ -1590,7 +1605,7 @@ mod tests {
     fn the_production_chain_config_under_each_arm() {
         use crate::multilinear_prove::chain_config_under;
         let today = chain_config_under(&ZfFormat::LEGACY, &[(1, 25)]);
-        assert_eq!(today.format, legacy_chain_format());
+        assert_eq!(today.format, stamped(legacy_chain_format(), 7, 25));
         assert_eq!((today.rounds(25), today.num_queries), (7, 112));
         // The production config (no knob set) is the measured default's:
         // cap auto, first6 — six rounds at 25; Q 114 at 18 grind bits.
@@ -1599,7 +1614,10 @@ mod tests {
             production,
             chain_config_under(&ZfFormat::DEFAULT, &[(1, 25)])
         );
-        assert_eq!(production.format, ZfFormat::DEFAULT.chain_format());
+        assert_eq!(
+            production.format,
+            stamped(ZfFormat::DEFAULT.chain_format(), 6, 25)
+        );
         assert_eq!((production.rounds(25), production.num_queries), (6, 229));
         assert_eq!(production.schedule(25), vec![6, 4, 4, 4, 4, 3]);
         assert_eq!(
@@ -1808,7 +1826,15 @@ mod tests {
             )
         );
         let chain = crate::multilinear_prove::chain_config(&[(8, 20)]);
-        assert_eq!(chain.format, ZfFormat::DEFAULT.chain_format());
+        let tallest = crate::multilinear_prove::tallest_stack(&ZfFormat::DEFAULT, &[(8, 20)]);
+        assert_eq!(
+            chain.format,
+            stamped(
+                ZfFormat::DEFAULT.chain_format(),
+                chain.rounds(tallest),
+                tallest
+            )
+        );
         assert_eq!(chain.log_folding, PRODUCTION_WHIR_LOG_FOLDING);
     }
 
