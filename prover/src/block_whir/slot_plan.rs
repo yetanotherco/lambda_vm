@@ -2177,6 +2177,416 @@ mod tests {
         }
     }
 
+    /// Piece 8b: one group's planner counts (8a's arithmetic, host planner).
+    #[derive(Clone, Copy, Debug, Default)]
+    struct GroupCounts {
+        trees: usize,
+        bins: usize,
+        rounds: usize,
+        halves: usize,
+        payloads: usize,
+        draws: usize,
+    }
+
+    fn group_counts(frame: &Frame, members: &[usize]) -> GroupCounts {
+        use multilinear::gkr_lockstep::ladder_steps;
+        use stark::multilinear_table::batched::ClassTables;
+        use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+        let multilinear::whir_chain::ArgueFormat::Batched {
+            bin_log_cells,
+            pack,
+            ladder,
+        } = frame.config.format.argue
+        else {
+            panic!("batched")
+        };
+        let buses: &[u64] = if frame.local_base.is_some() {
+            &crate::tables::local_bytes::LOCAL_BUSES
+        } else {
+            &[]
+        };
+        let refs = frame.airs.air_refs();
+        let layouts: Vec<_> = members
+            .iter()
+            .map(|&air| {
+                let (w, v) = frame.shapes[air];
+                crate::multilinear_prove::layout_of(refs[air], w, v).expect("layout")
+            })
+            .collect();
+        let statements: Vec<_> = layouts.iter().map(|l| l.statement()).collect();
+        let is_local = stark::multilinear_block::group_is_local(&statements, buses);
+        let full: Vec<ArgueShape> = statements.iter().map(ArgueShape::of).collect();
+        let nmax = full.iter().map(|s| s.num_vars).max().unwrap_or(0);
+        let dmax = full.iter().map(|s| s.degree).max().unwrap_or(2);
+        let factors: usize = statements.iter().map(|s| s.kinds.len()).sum();
+        let streams: Vec<ClassTables<'_>> = if is_local {
+            vec![
+                ClassTables::split(&statements, buses, true),
+                ClassTables::split(&statements, buses, false),
+            ]
+        } else {
+            vec![ClassTables::all(&statements)]
+        };
+        let mut c = GroupCounts::default();
+        let mut claims = 0;
+        for split in &streams {
+            let cs = split.statements(&statements).expect("class statements");
+            let shapes: Vec<ArgueShape> = cs.iter().map(ArgueShape::of).collect();
+            let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+            claims += split.members.len();
+            c.trees += plan.trees();
+            c.bins += plan.bins.len();
+            for bin in &plan.bins {
+                let mut iv = Vec::new();
+                for &t in bin {
+                    for _ in 0..plan.chunks[t].count {
+                        iv.push(plan.tree_vars(t));
+                    }
+                }
+                c.payloads += 2 * iv.len();
+                for s in ladder_steps(&iv, ladder) {
+                    c.rounds += s.parent;
+                    c.halves += s.halves();
+                    c.payloads += s.parent * s.degree + 4 * s.halves();
+                    c.draws += 2 + s.parent + usize::from(s.draws_second_challenge());
+                }
+            }
+            c.draws += plan.chunks.iter().map(|ch| ch.combine_vars()).sum::<usize>();
+        }
+        c.payloads += 2 * claims + nmax * dmax + factors;
+        c.draws += 2 * nmax + 1;
+        c
+    }
+
+    /// Trace rows by chip of emitted rows: one a row a chip, but the accelerator: seven B3L_ROUND and
+    /// one B3L_HEAD rows a compression, each its own table. Returns (live, padded) by chip, 10 entries
+    /// (the 8 plain chips, B3L_ROUND, B3L_HEAD); const is interned so it is left out.
+    fn trace_rows(c: ChipRows) -> ([usize; 10], [usize; 10]) {
+        let a = c.to_array();
+        let live = [
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            0,
+            a[7],
+            7 * a[8],
+            a[8],
+        ];
+        let pad = live.map(|r| if r == 0 { 0 } else { r.next_power_of_two() });
+        (live, pad)
+    }
+
+    fn chips_max(a: ChipRows, b: ChipRows) -> ChipRows {
+        let (x, y) = (a.to_array(), b.to_array());
+        ChipRows::from_array(core::array::from_fn(|i| x[i].max(y[i])))
+    }
+
+    fn chips_scale(a: ChipRows, num: usize, den: usize) -> ChipRows {
+        ChipRows::from_array(a.to_array().map(|r| (r * num).div_ceil(den.max(1))))
+    }
+
+    /// Routing rows (D-ROUTE2-PIECE8-astra planning scenario): per extension payload one install
+    /// (hint) and one indexed read (select) for each of its six 32-bit halves; per draw a ten-row hand-off
+    /// (five hint, five select).
+    fn routing(c: &GroupCounts) -> ChipRows {
+        ChipRows {
+            hint: 6 * c.payloads + 5 * c.draws,
+            select: 6 * c.payloads + 5 * c.draws,
+            ..ChipRows::default()
+        }
+    }
+
+    /// Piece 8b: price fixed per-tuple chip domains. For each named block: today's emitted chip rows
+    /// (emission-measured, `WhirBlockPlan::derive`), the sparse replay's live rows (today + routing +
+    /// a 10 % counted surcharge on the variable groups), and the fixed physical domain of the tuple
+    /// with every variable position (W, F, P, partial K) at its class capacity: (LB) the named manifests'
+    /// per-chip maximum of the class, (UB) an admission bound from slot multiplicities, integer heights
+    /// and the four-polynomial budget (F; MODEL conversion). Padded by chip to powers of two.
+    #[test]
+    #[ignore = "route-2 piece 8b: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_piece8b_fixed_domains() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use stark::multilinear_table::{ArgueShape, chunking};
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        // Measured L1 seconds per million padded L1 trace rows (Run C control: 0.869 s / 14.66 M,
+        // 1.688 / 29.36, 1.355 / 20.41): 0.059 / 0.057 / 0.066.
+        const S_PER_M: f64 = 0.066;
+        struct Block {
+            name: String,
+            classes: Vec<char>,
+            partial_k: Vec<bool>,
+            loads: Vec<ChipRows>,
+            counts: Vec<GroupCounts>,
+            front: ChipRows,
+        }
+        let mut blocks = Vec::new();
+        // Per F/W kind: (width, factors, chunks max over heights, slot vars, interactions global / local).
+        let mut kind_meta: BTreeMap<String, (usize, usize, usize, usize, bool)> = BTreeMap::new();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame0 = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let canon = super::canonical_order(&super::frame_labels(&frame0));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
+            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let t0 = std::time::Instant::now();
+            let plan = WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive");
+            let (loads, front) = plan.chip_loads();
+            println!("R2P8B derive {} in {:.1} s", block_of(path), t0.elapsed().as_secs_f64());
+            let classes: Vec<char> = super::frame_classes(&frame)
+                .iter()
+                .map(|c| c.unwrap_or('-'))
+                .collect();
+            let refs = frame.airs.air_refs();
+            let mut at = 0usize;
+            let mut counts = Vec::new();
+            let mut partial_k = Vec::new();
+            let pack = match frame.config.format.argue {
+                multilinear::whir_chain::ArgueFormat::Batched { pack, .. } => pack,
+                _ => panic!("batched"),
+            };
+            for &size in &frame.sizes {
+                let members: Vec<usize> = frame.order[at..at + size].to_vec();
+                at += size;
+                counts.push(group_counts(&frame, &members));
+                partial_k.push(
+                    members
+                        .iter()
+                        .filter(|&&a| kind_of(refs[a].name()) == "KECCAK_RND")
+                        .count()
+                        < 5,
+                );
+                for &a in &members {
+                    let kind = kind_of(refs[a].name());
+                    let (w, v) = frame.shapes[a];
+                    let layout = crate::multilinear_prove::layout_of(refs[a], w, v).expect("layout");
+                    let statement = layout.statement();
+                    let shape = ArgueShape::of(&statement);
+                    let chunks = (10..=22)
+                        .map(|n| {
+                            let sh = ArgueShape {
+                                num_vars: n,
+                                input_vars: shape.input_vars - shape.num_vars + n,
+                                ..shape
+                            };
+                            chunking(&sh, pack).count
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    let local = crate::tables::local_bytes::sends_local(refs[a].bus_interactions())
+                        || statement
+                            .interactions
+                            .iter()
+                            .any(|i| crate::tables::local_bytes::LOCAL_BUSES.contains(&i.bus_id));
+                    kind_meta.entry(kind).or_insert((
+                        w,
+                        statement.kinds.len(),
+                        chunks,
+                        shape.input_vars - shape.num_vars,
+                        local,
+                    ));
+                }
+            }
+            blocks.push(Block {
+                name: block_of(path),
+                classes,
+                partial_k,
+                loads: loads.to_vec(),
+                counts,
+                front,
+            });
+        }
+        // Class capacities, lower bound: the per-chip max over the named manifests' groups of the class
+        // (a partial K takes the full K's), and the max routing counts.
+        let key = |b: &Block, g: usize| -> char {
+            match b.classes[g] {
+                'K' if b.partial_k[g] => 'k',
+                c => c,
+            }
+        };
+        let mut cap_rows: BTreeMap<char, ChipRows> = BTreeMap::new();
+        let mut cap_counts: BTreeMap<char, GroupCounts> = BTreeMap::new();
+        for b in &blocks {
+            for g in 0..b.loads.len() {
+                let k = key(b, g);
+                let e = cap_rows.entry(k).or_default();
+                *e = chips_max(*e, b.loads[g]);
+                let c = cap_counts.entry(k).or_default();
+                c.payloads = c.payloads.max(b.counts[g].payloads);
+                c.draws = c.draws.max(b.counts[g].draws);
+                c.rounds = c.rounds.max(b.counts[g].rounds);
+            }
+        }
+        // A partial K's capacity is a full K's.
+        if let Some(full) = cap_rows.get(&'K').copied()
+            && let Some(part) = cap_rows.get_mut(&'k')
+        {
+            *part = chips_max(*part, full);
+        }
+        if let Some(full) = cap_counts.get(&'K').copied()
+            && let Some(part) = cap_counts.get_mut(&'k')
+        {
+            part.payloads = part.payloads.max(full.payloads);
+            part.draws = part.draws.max(full.draws);
+        }
+        for (k, r) in &cap_rows {
+            println!(
+                "R2P8B CAP-LB class {k} rows {:?} payloads {} draws {} rounds {}",
+                r.to_array(),
+                cap_counts[k].payloads,
+                cap_counts[k].draws,
+                cap_counts[k].rounds
+            );
+        }
+        // F capacity, upper bound (admission, analytic): every FINISH_LIST slot present (78 tables with
+        // the closer), each tree at most 29 variables (the four-polynomial budget: < 2^30 input cells), at
+        // most one half a layer per tree, bins per stream at most min(trees, 32) (the note's first-fit
+        // bound), each bin at most R(29) = 0 + 2 + ... + 28 = 210 rounds over 15 steps at degree 5.
+        let mut ub = GroupCounts::default();
+        let (mut trees_g, mut trees_l, mut claims, mut factors, mut unpriced) = (0, 0, 0, 0, Vec::new());
+        for (kind, m) in FINISH_LIST.iter().copied().chain([("LOCAL_BYTES", 1)]) {
+            match kind_meta.get(kind) {
+                Some(&(_, f, c, _, local)) => {
+                    trees_g += m * c;
+                    claims += m;
+                    if local {
+                        trees_l += m * c;
+                        claims += m;
+                    }
+                    factors += m * f;
+                }
+                None => unpriced.push(kind),
+            }
+        }
+        let bins = trees_g.min(32) + trees_l.min(32);
+        ub.trees = trees_g + trees_l;
+        ub.bins = bins;
+        ub.rounds = bins * 210;
+        ub.halves = ub.trees * 29;
+        ub.payloads = 2 * ub.trees + 5 * ub.rounds + 4 * ub.halves + 2 * claims + 29 * 6 + factors;
+        ub.draws = ub.rounds + 3 * 15 * bins + ub.trees + 2 * 29 + 1;
+        println!(
+            "R2P8B CAP-UB F trees {} (global {trees_g} local {trees_l}) bins {bins} rounds {} halves {} payloads {} draws {} factors {factors} | kinds not in the three manifests (unpriced): {unpriced:?}",
+            ub.trees, ub.rounds, ub.halves, ub.payloads, ub.draws
+        );
+        // UB rows (MODEL): the observed F group with the most rows per payload, scaled to ub's payloads.
+        let mut f_ratio = ChipRows::default();
+        let mut f_best = (0usize, 1usize);
+        for b in &blocks {
+            for g in 0..b.loads.len() {
+                if b.classes[g] == 'F' {
+                    let r: usize = b.loads[g].to_array().iter().sum();
+                    if r * f_best.1 > f_best.0 * b.counts[g].payloads {
+                        f_best = (r, b.counts[g].payloads);
+                        f_ratio = b.loads[g];
+                    }
+                }
+            }
+        }
+        let ub_f_rows = chips_scale(f_ratio, ub.payloads, f_best.1);
+        let ub_f_route = routing(&ub);
+        println!(
+            "R2P8B CAP-UB F rows {:?} (scaled from an F group of {} payloads) + routing {:?}",
+            ub_f_rows.to_array(),
+            f_best.1,
+            ub_f_route.to_array()
+        );
+        println!(
+            "R2P8B | block | tuple | today live / padded (M trace rows) | sparse live / padded | fixed LB live / padded | Δ padded LB vs today | s (L1) | fixed UB-F padded | Δ s (UB) |"
+        );
+        for b in &blocks {
+            let n = b.loads.len();
+            let today = b.loads.iter().fold(b.front, |a, &l| a.plus(l));
+            let (tl, tp) = trace_rows(today);
+            let variable = |g: usize| matches!(b.classes[g], 'W' | 'F' | 'P') || (b.classes[g] == 'K' && b.partial_k[g]);
+            // Sparse: today's emission + routing on variable groups + 10 % counted surcharge there.
+            let mut sparse = b.front;
+            let mut fixed_lb = b.front;
+            let mut fixed_ub = b.front;
+            for g in 0..n {
+                let mut l = b.loads[g];
+                if variable(g) {
+                    l = chips_scale(l, 110, 100).plus(routing(&b.counts[g]));
+                    let k = key(b, g);
+                    let cap = chips_scale(cap_rows[&k], 110, 100).plus(routing(&cap_counts[&k]));
+                    fixed_lb = fixed_lb.plus(cap);
+                    fixed_ub = fixed_ub.plus(if b.classes[g] == 'F' {
+                        chips_scale(ub_f_rows, 110, 100).plus(ub_f_route)
+                    } else {
+                        cap
+                    });
+                } else {
+                    fixed_lb = fixed_lb.plus(l);
+                    fixed_ub = fixed_ub.plus(l);
+                }
+                sparse = sparse.plus(l);
+            }
+            let (sl, sp) = trace_rows(sparse);
+            let (ll, lp) = trace_rows(fixed_lb);
+            let (_, up) = trace_rows(fixed_ub);
+            let m = |a: &[usize; 10]| a.iter().sum::<usize>() as f64 / 1e6;
+            let tuple: String = b.classes.iter().collect();
+            // Calibrated: Run C's measured L1 prove seconds over this proxy's padded rows today; O3's
+            // measured total delta; gate B (+0.30 s on the large block 25481021, +0.20 s otherwise).
+            let (l1_s, o3, gate) = match b.name.as_str() {
+                "25475471" => (0.869, 0.023, 0.20),
+                "25481021" => (1.688, -0.088, 0.30),
+                _ => (1.355, 0.049, 0.20),
+            };
+            let spm = l1_s / m(&tp);
+            let d_lb = (m(&lp) - m(&tp)) * spm;
+            let d_sp = (m(&sp) - m(&tp)) * spm;
+            println!(
+                "R2P8B GATE {} s/M(proxy) {spm:.4} | sparse padded Δ {d_sp:+.3} s, total with O3 {:+.3} | fixed-LB padded Δ {d_lb:+.3} s, total with O3 {:+.3} vs gate {gate:+.2} -> {} | fixed-LB live rows vs today {:+.1} %",
+                b.name,
+                o3 + d_sp,
+                o3 + d_lb,
+                if o3 + d_lb <= gate { "PASS" } else { "FAIL" },
+                100.0 * (m(&ll) - m(&tl)) / m(&tl)
+            );
+            println!(
+                "R2P8B | {} | {tuple} | {:.2} / {:.2} | {:.2} / {:.2} | {:.2} / {:.2} | {:+.2} M | {:+.3} | {:.2} | {:+.3} |",
+                b.name,
+                m(&tl),
+                m(&tp),
+                m(&sl),
+                m(&sp),
+                m(&ll),
+                m(&lp),
+                m(&lp) - m(&tp),
+                (m(&lp) - m(&tp)) * S_PER_M,
+                m(&up),
+                (m(&up) - m(&tp)) * S_PER_M,
+            );
+            println!("R2P8B CHIPS {} today live {tl:?}\nR2P8B CHIPS {} today pad  {tp:?}\nR2P8B CHIPS {} sparse pad {sp:?}\nR2P8B CHIPS {} fixedLB pad {lp:?}\nR2P8B CHIPS {} fixedUB pad {up:?}", b.name, b.name, b.name, b.name, b.name);
+            for g in 0..n {
+                println!(
+                    "R2P8B G {} g{g} {} var {} rows {:?} payloads {} draws {} rounds {}",
+                    b.name,
+                    key(b, g),
+                    variable(g),
+                    b.loads[g].to_array(),
+                    b.counts[g].payloads,
+                    b.counts[g].draws,
+                    b.counts[g].rounds
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_kind_past_every_class_list_has_no_class() {
         let t = |k: &str, v: usize| (k.to_string(), v);
