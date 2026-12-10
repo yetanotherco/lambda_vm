@@ -2101,9 +2101,11 @@ mod round_form;
 const ROUTED: usize = 8;
 
 fn routed_values() -> Vec<FEE> {
-    (0..ROUTED as u64)
-        .map(|i| ext_from(0x8C00 + 17 * i))
-        .collect()
+    routed_values_n(ROUTED)
+}
+
+fn routed_values_n(n: usize) -> Vec<FEE> {
+    (0..n as u64).map(|i| ext_from(0x8C00 + 17 * i)).collect()
 }
 
 /// The host: `lead`, r0, the eight values in `order`, the accumulator Σ under r0 (Horner), r1, state.
@@ -2125,9 +2127,14 @@ fn routed_host(values: &[FEE]) -> (FEE, FEE, [u8; 32]) {
 /// from its bits (`cap_read`). With `routed = false`, the same transcript and arithmetic straight from
 /// the hinted words (today's path), for the row count.
 fn routed_program(order: &[usize], routed: bool, from_bits: bool) -> LfmProgram {
+    routed_program_n(ROUTED, order, routed, from_bits)
+}
+
+/// [`routed_program`] over `n` installed payloads.
+fn routed_program_n(n: usize, order: &[usize], routed: bool, from_bits: bool) -> LfmProgram {
     let mut b = builder();
-    let arena = b.declare_arena(ROUTED as u32);
-    let words: Vec<_> = (0..ROUTED as u32).map(|i| b.hint_word(arena, i)).collect();
+    let arena = b.declare_arena(n as u32);
+    let words: Vec<_> = (0..n as u32).map(|i| b.hint_word(arena, i)).collect();
     // The transcript's compressions are lean rows, so the cap tables have their lean tables.
     let handle = routed.then(|| b.cap_table(&words));
     let mut t = WhirTranscript::for_builder(&mut b);
@@ -2271,5 +2278,314 @@ fn route2_piece8c_one_routed_word() {
                 "R2P8C rows {tag}: routed {routed:?} direct {direct:?} | added for {ROUTED} payloads {delta:?}"
             );
         }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Route-2 piece 8d′: two physical layouts, one outer key.
+// ---------------------------------------------------------------------------
+
+type Rows = [usize; super::compiler::NUM_CHIPS];
+
+/// One authorized physical profile of the tuple: its pinned capacity (rows a family) and the
+/// per-family cuts its layout is built with.
+struct Profile {
+    cap: Rows,
+    cuts: [Option<u32>; super::compiler::NUM_CHIPS],
+}
+
+/// A profile's layout, built from source by the production shape builder: every family at its
+/// capacity (`ProgramRows::real` = the capacity, so the padded heights are the capacity's), bound to
+/// `bound`. Returns the artifacts and the W-LFM program ID.
+fn profile_layout(
+    p: &Profile,
+    bound: [u8; 32],
+) -> (
+    super::wlfm::WlfmArtifacts,
+    multilinear::whir_commit::Commitment,
+) {
+    let width = super::compiler::emit_rows(&[], 0)
+        .into_array()
+        .map(|g| g.width);
+    let rows = super::wlfm::ProgramRows {
+        real: p.cap,
+        width,
+        greedy_lean_tail: false,
+    };
+    let _cuts = super::wlfm::test_format::set_chip_cuts(p.cuts);
+    let build = super::levels::build_level_shape(
+        &rows,
+        None,
+        (super::levels::LevelStop::DEFAULT, 1),
+        super::levels::DEFAULT_BLOCK_LAST,
+        Some(bound),
+    )
+    .expect("profile layout");
+    let id = super::wlfm::wlfm_program_id(&build.artifacts);
+    (build.artifacts, id)
+}
+
+/// A catalog leaf: tuple, profile index, capacity, program ID, closing root.
+fn catalog_leaf(profile: u8, cap: &Rows, id: &[u8; 32], closing: &[u8; 32]) -> [u8; 32] {
+    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
+    use digest::Digest;
+    let mut h = Keccak256::new();
+    h.update(b"route2-8d-tuple");
+    h.update([profile]);
+    for c in cap {
+        h.update((*c as u64).to_le_bytes());
+    }
+    h.update(id);
+    h.update(closing);
+    h.finalize().into()
+}
+
+fn node(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
+    use digest::Digest;
+    let mut h = Keccak256::new();
+    h.update(a);
+    h.update(b);
+    h.finalize().into()
+}
+
+/// The closing root a parent opens for a profile's child: here the layout's identity and its table
+/// heights (a fixture stand-in for the prepared/closing roots the real leaf binds).
+fn closing_of(a: &super::wlfm::WlfmArtifacts) -> [u8; 32] {
+    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
+    use digest::Digest;
+    let mut h = Keccak256::new();
+    h.update(b"route2-8d-closing");
+    h.update(&a.table_num_vars);
+    for chunks in &a.lfm_chunks {
+        h.update((chunks.len() as u64).to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+/// What a proof presents to the outer verifier: the profile it claims, that profile's leaf fields,
+/// the sibling to the root, and the layout it was proved under.
+#[derive(Clone)]
+struct Presented {
+    profile: u8,
+    cap: Rows,
+    id: [u8; 32],
+    closing: [u8; 32],
+    sibling: [u8; 32],
+    layout: super::wlfm::WlfmArtifacts,
+}
+
+/// The outer verifier. The capacities are verifier-side constants (`pinned`), never read from the
+/// proof: it selects the profile from the statement's required rows `u` (normal iff it fits, else
+/// overflow iff it fits, else refused), checks the presented profile is that one, its leaf is under
+/// the one root, the layout's own identity is the leaf's, and every family's tables cover `u`.
+fn outer_verify(
+    root: &[u8; 32],
+    pinned: &[Rows; 2],
+    u: &Rows,
+    p: &Presented,
+) -> Result<(), String> {
+    let fits = |cap: &Rows| u.iter().zip(cap).all(|(r, c)| r <= c);
+    let selected = if fits(&pinned[0]) {
+        0u8
+    } else if fits(&pinned[1]) {
+        1
+    } else {
+        return Err("no authorized profile holds the statement".into());
+    };
+    if p.profile != selected {
+        return Err(format!(
+            "profile {} presented, {selected} selected",
+            p.profile
+        ));
+    }
+    if p.cap != pinned[selected as usize] {
+        return Err("capacity is not the pinned one".into());
+    }
+    let leaf = catalog_leaf(p.profile, &p.cap, &p.id, &p.closing);
+    let up = if p.profile == 0 {
+        node(&leaf, &p.sibling)
+    } else {
+        node(&p.sibling, &leaf)
+    };
+    if &up != root {
+        return Err("leaf not under the outer root".into());
+    }
+    if super::wlfm::wlfm_program_id(&p.layout) != p.id {
+        return Err("the proof's layout is not the leaf's program".into());
+    }
+    if closing_of(&p.layout) != p.closing {
+        return Err("closing root mismatch".into());
+    }
+    // Coverage: each LFM family's tables hold its required rows (a missing tail cannot).
+    let lfm = [
+        super::compiler::chip::CONST,
+        super::compiler::chip::BALU,
+        super::compiler::chip::XALU,
+        super::compiler::chip::SELECT,
+        super::compiler::chip::BITDEC,
+        super::compiler::chip::LANES,
+        super::compiler::chip::HINT,
+        super::compiler::chip::PUBLIC,
+    ];
+    for (i, &c) in lfm.iter().enumerate() {
+        let held: usize = p.layout.lfm_chunks.get(i).map_or(0, |ch| ch.iter().sum());
+        if held < u[c] {
+            return Err(format!("family {c}: {held} rows held, {} required", u[c]));
+        }
+    }
+    Ok(())
+}
+
+fn live_rows(n: usize) -> (LfmProgram, Rows) {
+    let order: Vec<usize> = (0..n).collect();
+    let program = routed_program_n(n, &order, true, false);
+    let rows = super::wlfm::ProgramRows::of(&program).real;
+    (program, rows)
+}
+
+/// ★ 8d′: a tiny normal/overflow pair from source under one outer root. The tuple routine is 8c′'s
+/// routed program; the normal profile's capacity is its rows at 8 payloads, the overflow's at 16
+/// (LANES cut at 2^6 there, so it has a tail table). Exact fit and one row over select normal and
+/// overflow; overflow by one is refused. Both legitimate selections verify; a wrong profile, a
+/// swapped closing root, a missing tail and a padded write fail.
+#[test]
+fn route2_piece8d_two_layouts_one_outer_key() {
+    use super::compiler::{NUM_CHIPS, chip};
+    under_lean(|_| {
+        let (_, cap_n) = live_rows(ROUTED);
+        let (_, cap_o) = live_rows(2 * ROUTED);
+        let mut cuts_o = [None; NUM_CHIPS];
+        cuts_o[chip::LANES] = Some(6);
+        let normal = Profile {
+            cap: cap_n,
+            cuts: [None; NUM_CHIPS],
+        };
+        let overflow = Profile {
+            cap: cap_o,
+            cuts: cuts_o,
+        };
+        let bound = [0x8D; 32];
+        let (art_n, id_n) = profile_layout(&normal, bound);
+        let (art_o, id_o) = profile_layout(&overflow, bound);
+        assert_ne!(id_n, id_o, "two physical profiles, two program IDs");
+        println!(
+            "R2P8D normal cap {cap_n:?} chunks {:?} | overflow cap {cap_o:?} chunks {:?}",
+            art_n.lfm_chunks, art_o.lfm_chunks
+        );
+        let (cl_n, cl_o) = (closing_of(&art_n), closing_of(&art_o));
+        let leaf_n = catalog_leaf(0, &cap_n, &id_n, &cl_n);
+        let leaf_o = catalog_leaf(1, &cap_o, &id_o, &cl_o);
+        let root = node(&leaf_n, &leaf_o);
+        let pinned = [cap_n, cap_o];
+        let present_n = Presented {
+            profile: 0,
+            cap: cap_n,
+            id: id_n,
+            closing: cl_n,
+            sibling: leaf_o,
+            layout: art_n.clone(),
+        };
+        let present_o = Presented {
+            profile: 1,
+            cap: cap_o,
+            id: id_o,
+            closing: cl_o,
+            sibling: leaf_n,
+            layout: art_o.clone(),
+        };
+
+        // Exact fit: the 8-payload statement takes normal; its program executes and matches the host.
+        let (prog8, u8_) = live_rows(ROUTED);
+        assert_eq!(u8_, cap_n, "exact fit");
+        outer_verify(&root, &pinned, &u8_, &present_n).expect("normal verifies");
+        assert!(
+            outer_verify(&root, &pinned, &u8_, &present_o).is_err(),
+            "wrong profile: overflow presented where normal is selected"
+        );
+        let vals = routed_values_n(ROUTED);
+        let words = run_program(&prog8, &[vals.iter().map(ext_word).collect()]);
+        let (_, h1, _) = routed_host(&vals);
+        assert_eq!(word_as_ext(&words[1]), Some(h1));
+
+        // One row over (synthetic: one XALU row past normal's capacity): overflow.
+        let mut one_over = cap_n;
+        one_over[chip::XALU] += 1;
+        assert!(
+            outer_verify(&root, &pinned, &one_over, &present_n).is_err(),
+            "one row over normal"
+        );
+        outer_verify(&root, &pinned, &one_over, &present_o).expect("one row over takes overflow");
+        // A real statement past normal: 9 payloads.
+        let (prog9, u9) = live_rows(ROUTED + 1);
+        assert!(outer_verify(&root, &pinned, &u9, &present_n).is_err());
+        outer_verify(&root, &pinned, &u9, &present_o).expect("9 payloads verify under overflow");
+        let vals9 = routed_values_n(ROUTED + 1);
+        let words = run_program(&prog9, &[vals9.iter().map(ext_word).collect()]);
+        assert_eq!(word_as_ext(&words[1]), Some(routed_host(&vals9).1));
+        // Exact overflow fit, then overflow by one: refused by both.
+        let (_, u16_) = live_rows(2 * ROUTED);
+        outer_verify(&root, &pinned, &u16_, &present_o).expect("exact overflow fit");
+        let mut over = cap_o;
+        over[chip::XALU] += 1;
+        assert!(
+            outer_verify(&root, &pinned, &over, &present_o).is_err(),
+            "overflow by one"
+        );
+        assert!(outer_verify(&root, &pinned, &over, &present_n).is_err());
+        let (_, u17) = live_rows(2 * ROUTED + 1);
+        assert!(
+            outer_verify(&root, &pinned, &u17, &present_o).is_err(),
+            "17 payloads"
+        );
+
+        // Swapped closing roots.
+        let mut swapped = present_n.clone();
+        swapped.closing = cl_o;
+        assert!(
+            outer_verify(&root, &pinned, &u8_, &swapped).is_err(),
+            "swapped closing root"
+        );
+        // A proof made under the other layout but presenting normal's leaf.
+        let mut other = present_n.clone();
+        other.layout = art_o.clone();
+        assert!(
+            outer_verify(&root, &pinned, &u8_, &other).is_err(),
+            "layout not the leaf's"
+        );
+        // A missing tail: overflow's LANES without its tail table.
+        let mut tailless = present_o.clone();
+        let lanes = 5; // LANES' place among the LFM chips' chunk lists
+        assert!(
+            tailless.layout.lfm_chunks[lanes].len() > 1,
+            "overflow's LANES has a tail"
+        );
+        tailless.layout.lfm_chunks[lanes].pop();
+        let tables_before: usize = tailless.layout.lfm_chunks[..lanes]
+            .iter()
+            .map(Vec::len)
+            .sum();
+        let at = tables_before + tailless.layout.lfm_chunks[lanes].len();
+        tailless.layout.table_num_vars.remove(at);
+        tailless.layout.counts.remove(at);
+        let refusal = outer_verify(&root, &pinned, &u16_, &tailless).expect_err("missing tail");
+        println!("R2P8D missing tail refused: {refusal}");
+        // Even with the leaf's own ID and closing root re-attached, coverage refuses it.
+        let mut covered = tailless.clone();
+        covered.id = super::wlfm::wlfm_program_id(&covered.layout);
+        covered.closing = closing_of(&covered.layout);
+        assert!(outer_verify(&root, &pinned, &u16_, &covered).is_err());
+
+        // A padded write: a multiplicity in the first padding row of the live program's BALU group
+        // (72 rows, padded to 128).
+        let mut dirty = live_rows(ROUTED).0;
+        validate(&dirty).expect("the honest program is admissible");
+        let row = dirty.groups.balu.real_rows;
+        dirty
+            .groups
+            .balu
+            .set(row, super::layout::balu::MULT, FE::one());
+        let refusal = validate(&dirty).expect_err("a padded write");
+        println!("R2P8D padded write refused: {refusal:?}");
     });
 }
