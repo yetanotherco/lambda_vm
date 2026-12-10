@@ -2147,6 +2147,7 @@ impl<'a> FinishPlan<'a> {
             bytewises,
             cpu32s,
             word_tables: [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws],
+            edges: Vec::new(),
             call_tables,
         };
         // The tables are the ones the header counted, or the build is refused: the

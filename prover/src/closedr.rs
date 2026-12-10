@@ -46,12 +46,18 @@ pub struct RangeHeader {
     pub halts: bool,
     /// x254 at entry: the index of the range's first committed byte.
     pub commit_start: u32,
-    /// Range 1: the pages it takes from range 0 (the EDGE pages), sorted,
-    /// each once; its PAGE_W for each is private-init. Empty for range 0.
+    /// The EDGE pages: range 0's pages, sorted, each once, the same list in
+    /// both headers. Range 0's PAGE_W of each sends its final word on the EDGE
+    /// bus; range 1's PAGE_W of each is private-init and sends its initial
+    /// word; both ranges commit one EDGE table a page that receives them.
     pub edge_pages: Vec<u64>,
 }
 
 static HEADER: Mutex<Option<RangeHeader>> = Mutex::new(None);
+
+/// Test mutant: [`verify_pair`] skips the EDGE root check (to show the
+/// check is what refuses a changed hand-over).
+pub static SKIP_EDGE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Held by every test that sets a header.
 pub static SERIAL: Mutex<()> = Mutex::new(());
@@ -104,7 +110,7 @@ pub(crate) fn prover_pages(configs: Vec<PageConfig>) -> Vec<PageConfig> {
     let Some(h) = get() else {
         return configs;
     };
-    if h.edge_pages.is_empty() {
+    if h.id != 1 || h.edge_pages.is_empty() {
         return configs;
     }
     configs
@@ -250,7 +256,7 @@ pub fn verify_pair(
     if h0.halts || !h1.halts {
         return Err(PairRefusal::Header("only the last range halts"));
     }
-    if h0.commit_start != 0 || !h0.edge_pages.is_empty() {
+    if h0.commit_start != 0 {
         return Err(PairRefusal::Header("range 0 starts the block"));
     }
     if h0.entry != register::register_init_from_entry_point(program.entry_point) {
@@ -272,8 +278,23 @@ pub fn verify_pair(
     .iter()
     .map(|c| c.page_base)
     .collect();
-    if h1.edge_pages != range0_pages {
-        return Err(PairRefusal::Header("range 1's EDGE pages are not range 0's pages"));
+    if h1.edge_pages != range0_pages || h0.edge_pages != range0_pages {
+        return Err(PairRefusal::Header("the EDGE pages are not range 0's pages"));
+    }
+    // The EDGE tables: their groups, and those groups' roots, the same in
+    // both proofs (one commitment, absorbed in both transcripts).
+    let mut edge_roots = Vec::new();
+    for (proof, header) in proofs.iter().zip(headers) {
+        set(Some(header.clone()));
+        let frame = crate::block_whir::block_frame(proof.statement(), elf_bytes, opts, format);
+        set(None);
+        let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
+        edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
+    }
+    if edge_roots[0] != edge_roots[1]
+        && !SKIP_EDGE_ROOTS.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return Err(PairRefusal::Header("the two ranges' EDGE commitments differ"));
     }
     for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
         set(Some(header.clone()));
@@ -292,4 +313,73 @@ pub fn verify_pair(
         }
     }
     Ok(())
+}
+
+/// Which word a PAGE_W of `page_base` sends on the EDGE bus under the header:
+/// `Some(true)` its final word (range 0), `Some(false)` its initial word
+/// (range 1), `None` none (no header, or not an EDGE page).
+pub(crate) fn edge_send(page_base: u64) -> Option<bool> {
+    let h = get()?;
+    h.edge_pages
+        .binary_search(&page_base)
+        .is_ok()
+        .then_some(h.id == 0)
+}
+
+/// The EDGE tables' AIRs under the header, one an EDGE page (none without).
+pub(crate) fn edge_airs(opts: &crate::ProofOptions) -> Vec<crate::VmAir> {
+    get().map_or_else(Vec::new, |h| {
+        h.edge_pages
+            .iter()
+            .map(|&base| crate::table_airs::create_edge_air(opts, base))
+            .collect()
+    })
+}
+
+/// The number of EDGE tables under the header.
+pub(crate) fn edge_count() -> usize {
+    get().map_or(0, |h| h.edge_pages.len())
+}
+
+/// The EDGE tables' groups of `proof` (relative to the first EDGE table) and
+/// their roots: the trailing groups, holding the last `edges` tables and
+/// nothing else.
+fn edge_group_roots(
+    proof: &crate::block_whir::BlockWhirProof,
+    frame: &crate::block_whir::BlockFrame,
+    edges: usize,
+) -> Result<(Vec<Vec<u32>>, Vec<multilinear::whir_commit::Commitment>), PairRefusal> {
+    let tables = frame.shapes.len();
+    let first = tables
+        .checked_sub(edges)
+        .ok_or(PairRefusal::Header("fewer tables than EDGE pages"))? as u32;
+    let mut root_at = 0usize;
+    let mut groups = Vec::new();
+    let mut roots = Vec::new();
+    for (g, group) in proof.groups.iter().enumerate() {
+        let layout = frame
+            .stack_layouts
+            .get(g)
+            .ok_or(PairRefusal::Header("a group without a layout"))?;
+        let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), &frame.config).len();
+        let edge = group.iter().filter(|&&i| i >= first).count();
+        if edge == group.len() {
+            groups.push(group.iter().map(|&i| i - first).collect());
+            roots.extend_from_slice(
+                proof
+                    .proof
+                    .roots
+                    .get(root_at..root_at + trees)
+                    .ok_or(PairRefusal::Header("roots"))?,
+            );
+        } else if edge > 0 {
+            return Err(PairRefusal::Header("a group mixes EDGE and other tables"));
+        }
+        root_at += trees;
+    }
+    let covered: usize = groups.iter().map(Vec::len).sum();
+    if covered != edges {
+        return Err(PairRefusal::Header("the EDGE groups do not hold every EDGE table"));
+    }
+    Ok((groups, roots))
 }

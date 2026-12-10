@@ -5155,8 +5155,22 @@ fn prove_traces_with_cluster(
     let shapes = crate::multilinear_prove::shapes_of(&pairs)?;
     let table_num_vars: Vec<u8> = shapes.iter().map(|&(_, n)| n as u8).collect();
     let config = format.chain_config(&shapes);
-    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, format.group_polys)
-        .map_err(|e| Error::Prover(format!("{e:?}")))?;
+    // PoC closed ranges: the EDGE tables (last) in groups of their own, so
+    // their roots are the same in both ranges' proofs.
+    let edges = crate::closedr::edge_count();
+    let sizes = {
+        let cut = shapes.len() - edges;
+        let mut sizes =
+            multilinear_block::block_groups(&shapes[..cut], config.format.stack, format.group_polys)
+                .map_err(|e| Error::Prover(format!("{e:?}")))?;
+        if edges > 0 {
+            sizes.extend(
+                multilinear_block::block_groups(&shapes[cut..], config.format.stack, format.group_polys)
+                    .map_err(|e| Error::Prover(format!("{e:?}")))?,
+            );
+        }
+        sizes
+    };
     check_group_count(sizes.len(), format.max_groups)?;
 
     stamps.tables = pairs.len();

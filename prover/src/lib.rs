@@ -452,6 +452,8 @@ pub(crate) struct VmAirs {
     /// tables, the kinds in increasing order of id, after CPU32's and before
     /// the LOCAL_BYTES tables in [`Self::air_refs`] order.
     pub call_tables: Vec<VmAir>,
+    /// PoC closed ranges: the EDGE tables (`closedr`), last of all.
+    pub edges: Vec<VmAir>,
 }
 
 /// The verifier-known register files used to rebuild REGISTER's preprocessed
@@ -621,6 +623,7 @@ pub(crate) fn block_airs(
             Arc::new(bitwise::kept_preprocessed_columns),
         ));
     }
+    airs.edges = closedr::edge_airs(opts);
     airs
 }
 
@@ -760,6 +763,10 @@ impl VmAirs {
         ) {
             pairs.push((air.as_ref(), trace, &()));
         }
+        assert_eq!(self.edges.len(), traces.edges.len(), "EDGE tables and traces");
+        for (air, trace) in self.edges.iter().zip(traces.edges.iter_mut()) {
+            pairs.push((air.as_ref(), trace, &()));
+        }
 
         pairs
     }
@@ -868,6 +875,9 @@ impl VmAirs {
             refs.push(air.as_ref());
         }
         for air in &self.local_bytes {
+            refs.push(air.as_ref());
+        }
+        for air in &self.edges {
             refs.push(air.as_ref());
         }
 
@@ -1142,6 +1152,7 @@ impl VmAirs {
             bytewises,
             cpu32s,
             local_bytes: Vec::new(),
+            edges: Vec::new(),
             word_tables: std::array::from_fn(|_| Vec::new()),
             call_tables: Vec::new(),
         }

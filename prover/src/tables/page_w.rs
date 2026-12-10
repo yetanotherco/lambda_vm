@@ -710,7 +710,82 @@ pub fn bus_interactions(page_base: u64, private: bool) -> Result<Vec<BusInteract
             BusInteraction::sender(BusId::IsHalfword, Multiplicity::One, vec![column(half)])
         }));
     }
+    // PoC closed ranges: the word handed over the cut, on the EDGE bus.
+    if let Some(fini) = crate::closedr::edge_send(page_base) {
+        let [a_lo, a_hi] = address();
+        let word = if fini {
+            [column(cols::FINI_LO), column(cols::FINI_HI)]
+        } else {
+            [
+                BusValue::linear(vec![term(1, h0), term(1 << 16, h1)]),
+                BusValue::linear(vec![term(1, h2), term(1 << 16, h3)]),
+            ]
+        };
+        let [w_lo, w_hi] = word;
+        interactions.push(BusInteraction::sender(
+            BusId::Edge,
+            Multiplicity::One,
+            vec![a_lo, a_hi, w_lo, w_hi],
+        ));
+    }
     Ok(interactions)
+}
+
+/// PoC closed ranges (`crate::closedr`): the EDGE table of an EDGE page, one
+/// row a word: the word handed over the cut. Both ranges commit it and the
+/// verifier holds the two roots equal.
+pub mod edge {
+    use super::*;
+
+    pub mod cols {
+        /// The word's index in the page (preprocessed).
+        pub const OFFSET: usize = 0;
+        pub const LO: usize = 1;
+        pub const HI: usize = 2;
+        pub const NUM_COLUMNS: usize = 3;
+    }
+
+    /// The name prefix (`EDGE:0x<base>`).
+    pub const NAME_PREFIX: &str = "EDGE:";
+
+    /// Receives each row's `(address, word)` once on the EDGE bus.
+    pub fn bus_interactions(page_base: u64) -> Result<Vec<BusInteraction>, String> {
+        check_page_base(page_base)?;
+        let (base_lo, base_hi) = halves(page_base);
+        Ok(vec![BusInteraction::receiver(
+            BusId::Edge,
+            Multiplicity::One,
+            vec![
+                BusValue::linear(vec![
+                    LinearTerm::Constant(i64::from(base_lo)),
+                    term(WORD_BYTES as i64, cols::OFFSET),
+                ]),
+                BusValue::constant(u64::from(base_hi)),
+                column(cols::LO),
+                column(cols::HI),
+            ],
+        )])
+    }
+
+    /// The trace: row `r` holds the word at `page_base + 8·r` as `word(addr)` gives it.
+    pub fn generate_trace(
+        word: impl Fn(u64) -> u64,
+        page_base: u64,
+    ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+        let mut trace = TraceTable::new_main(
+            crate::tables::types::zeroed_fe_vec(ROWS * cols::NUM_COLUMNS),
+            cols::NUM_COLUMNS,
+            1,
+        );
+        let table = &mut trace.main_table;
+        for row in 0..ROWS {
+            table.set_u64(row, cols::OFFSET, row as u64);
+            let (lo, hi) = halves(word(page_base + row as u64 * WORD_BYTES));
+            table.set_word(row, cols::LO, lo);
+            table.set_word(row, cols::HI, hi);
+        }
+        trace
+    }
 }
 
 /// The interactions of `table`, one of the page tables cut from `configs`,

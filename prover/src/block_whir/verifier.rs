@@ -183,7 +183,10 @@ pub(crate) fn block_frame_laps(
     // page runs.
     let page_tables = block_page_tables(&page_configs, format)?;
     lap("pages");
-    let Some(expected) = other_tables.checked_add(page_tables.len()) else {
+    let Some(expected) = other_tables
+        .checked_add(page_tables.len())
+        .and_then(|t| t.checked_add(crate::closedr::edge_count()))
+    else {
         return Err(Error::InvalidTableCounts(
             "the table counts do not sum to a usize".to_string(),
         ));

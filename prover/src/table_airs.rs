@@ -418,6 +418,24 @@ pub fn create_page_w_air(
     )))
 }
 
+/// PoC closed ranges: the EDGE table of the page at `page_base`
+/// ([`crate::tables::page_w::edge`]), `OFFSET` preprocessed.
+pub fn create_edge_air(proof_options: &ProofOptions, page_base: u64) -> VmAir {
+    use crate::tables::page_w::{self, edge};
+    let air = build_air(
+        edge::cols::NUM_COLUMNS,
+        edge::bus_interactions(page_base).expect("an aligned EDGE page"),
+        proof_options,
+        1,
+        EmptyConstraints,
+        &format!("{}0x{page_base:x}", edge::NAME_PREFIX),
+    );
+    Box::new(air.with_preprocessed_columns(
+        1,
+        std::sync::Arc::new(|| vec![page_w::offset_column()]),
+    ))
+}
+
 /// The AIR of `table`, one of the page tables cut from `configs`
 /// (`tables::page_w::page_tables`): a page's [`create_page_w_air`], or a
 /// block's, named for its class, base and pages, its `OFFSET` preprocessed at

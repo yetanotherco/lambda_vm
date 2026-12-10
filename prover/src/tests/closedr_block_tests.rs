@@ -34,6 +34,16 @@ pub(crate) struct Pair {
     pub stamps: [RangeTimes; 2],
 }
 
+/// What a test makes the pair's prover do wrong (default honest).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Faults {
+    /// Range 1 starts one word of an EDGE page (one it never touches) at
+    /// another value, its own EDGE table and PAGE_W consistent with it.
+    pub edge_word: bool,
+    /// One DECODE lookup of range 0 counted in range 1's DECODE instead.
+    pub moved_lookup: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RangeTimes {
     pub build: f64,
@@ -160,10 +170,15 @@ impl Run {
 
     /// The honest pair at `cut`.
     pub fn prove_pair(&self, cut: usize) -> Pair {
+        self.prove_pair_with(cut, Faults::default())
+    }
+
+    /// The pair at `cut` under `faults`.
+    pub fn prove_pair_with(&self, cut: usize, faults: Faults) -> Pair {
         let t = std::time::Instant::now();
-        let (mut traces0, image, exit0) = self.build_range0(cut);
+        let (mut traces0, mut image, exit0) = self.build_range0(cut);
         let entry0 = register::register_init_from_entry_point(self.program.entry_point);
-        let range0_pages: Vec<u64> = traces0.page_configs.iter().map(|c| c.page_base).collect();
+        let edge_pages: Vec<u64> = traces0.page_configs.iter().map(|c| c.page_base).collect();
         let committed0 = traces0.public_output_bytes.len() as u32;
         let header0 = RangeHeader {
             id: 0,
@@ -171,8 +186,13 @@ impl Run {
             exit: exit0.clone(),
             halts: false,
             commit_start: 0,
-            edge_pages: Vec::new(),
+            edge_pages: edge_pages.clone(),
         };
+        traces0.edges = edge_traces(&image, &edge_pages);
+        let moved_row = faults.moved_lookup.then(|| moved_row(&traces0));
+        if faults.moved_lookup {
+            move_decode_lookup(&mut traces0, 1);
+        }
         if std::env::var_os("CLOSEDR_NETS").is_some() {
             print_nets(&self.program, &mut traces0, &header0, "range 0");
         }
@@ -184,26 +204,34 @@ impl Run {
         let prove0 = t.elapsed().as_secs_f64();
         drop(traces0);
         let t = std::time::Instant::now();
-        // Range 1 takes every page of range 0 (its memory is the cut image).
-        closedr::set(Some(RangeHeader {
+        if faults.edge_word {
+            // The last word of the first EDGE page: one range 1 never touches.
+            let address = edge_pages[0] + (crate::tables::page_w::ROWS as u64 - 1) * 8;
+            let byte = image.get(address);
+            image.set(address, byte ^ 0x5a);
+        }
+        let header1 = |exit: Vec<u32>| RangeHeader {
             id: 1,
             entry: exit0.clone(),
-            exit: Vec::new(),
+            exit,
             halts: true,
             commit_start: committed0,
-            edge_pages: range0_pages.clone(),
-        }));
+            edge_pages: edge_pages.clone(),
+        };
+        // Range 1 takes every page of range 0 (its memory is the cut image).
+        closedr::set(Some(header1(Vec::new())));
+        let edges1 = edge_traces(&image, &edge_pages);
         let mut traces1 = self.build_range1(cut, image, exit0.clone());
         closedr::set(None);
+        traces1.edges = edges1;
+        if let Some(row) = moved_row.flatten() {
+            let t = &mut traces1.decode;
+            let mu = crate::tables::decode::cols::MU;
+            let v = *t.get_main(row, mu) + crate::tables::types::FE::one();
+            t.main_table.set(row, mu, v);
+        }
         let total = committed0 + traces1.public_output_bytes.len() as u32;
-        let header1 = RangeHeader {
-            id: 1,
-            entry: exit0,
-            exit: register::halted_fini(total),
-            halts: true,
-            commit_start: committed0,
-            edge_pages: range0_pages,
-        };
+        let header1 = header1(register::halted_fini(total));
         if std::env::var_os("CLOSEDR_NETS").is_some() {
             print_nets(&self.program, &mut traces1, &header1, "range 1");
         }
@@ -240,6 +268,43 @@ impl Run {
             &self.format,
         )
     }
+}
+
+/// The EDGE tables' traces: each EDGE page's words in `image`.
+fn edge_traces(image: &crate::paged_mem::PagedMem<u8>, pages: &[u64]) -> Vec<Traces_Table> {
+    pages
+        .iter()
+        .map(|&base| {
+            crate::tables::page_w::edge::generate_trace(
+                |address| {
+                    (0..8).fold(0u64, |w, k| w | u64::from(image.get(address + k)) << (8 * k))
+                },
+                base,
+            )
+        })
+        .collect()
+}
+
+type Traces_Table = stark::trace::TraceTable<
+    crate::tables::types::GoldilocksField,
+    crate::tables::types::GoldilocksExtension,
+>;
+
+/// The first DECODE row with a nonzero count, taken one lower in `traces`
+/// (`by`): the lookup [`Faults::moved_lookup`] moves.
+fn move_decode_lookup(traces: &mut Traces, by: u64) {
+    let row = moved_row(traces).expect("a DECODE row with a count");
+    let t = &mut traces.decode;
+    let mu = crate::tables::decode::cols::MU;
+    let v = *t.get_main(row, mu) - crate::tables::types::FE::from(by);
+    t.main_table.set(row, mu, v);
+}
+
+/// The DECODE row [`move_decode_lookup`] moves (the first with a count).
+fn moved_row(traces: &Traces) -> Option<usize> {
+    let t = &traces.decode;
+    let mu = crate::tables::decode::cols::MU;
+    (0..t.num_rows()).find(|&r| *t.get_main(r, mu) != crate::tables::types::FE::zero())
 }
 
 /// REGISTER's preprocessed columns set to the header's files.
@@ -375,6 +440,75 @@ fn closedr_small_program_two_ranges() {
     bad.edge_pages.pop();
     assert_eq!(
         run.verify_pair(&pair, [h0, &bad]),
-        Err(PairRefusal::Header("range 1's EDGE pages are not range 0's pages"))
+        Err(PairRefusal::Header("the EDGE pages are not range 0's pages"))
     );
+    // A page handed off twice: an EDGE page listed twice in both headers.
+    let (mut bad0, mut bad1) = (h0.clone(), h1.clone());
+    for h in [&mut bad0, &mut bad1] {
+        let p = h.edge_pages[0];
+        h.edge_pages.insert(0, p);
+    }
+    assert_eq!(
+        run.verify_pair(&pair, [&bad0, &bad1]),
+        Err(PairRefusal::Header("the EDGE pages are not range 0's pages"))
+    );
+    // Each proof under the other range's header (its transcript, its files).
+    let swapped = closedr::verify_pair(
+        [&pair.proofs[1], &pair.proofs[0]],
+        [h0, h1],
+        &run.elf,
+        &run.opts,
+        &run.format,
+    );
+    assert!(swapped.is_err(), "{swapped:?}");
+    eprintln!("CLOSEDR small: header probes refused; swapped proofs: {swapped:?}");
+}
+
+/// ★ The hand-over is bound: range 1 starting one EDGE word at another value
+/// (each range consistent by itself) is refused by the EDGE root check, and
+/// accepted when that check is off (the check is load-bearing).
+#[test]
+fn closedr_small_edge_word_changed() {
+    let _guard = lock();
+    let run = Run::asm("closedr_two_ranges");
+    let cut = run.middle_cut();
+    let pair = run.prove_pair_with(cut, Faults { edge_word: true, ..Faults::default() });
+    let [h0, h1] = &pair.headers;
+    let verdict = run.verify_pair(&pair, [h0, h1]);
+    eprintln!("CLOSEDR edge word changed: {verdict:?}");
+    assert_eq!(
+        verdict,
+        Err(PairRefusal::Header("the two ranges' EDGE commitments differ"))
+    );
+    closedr::SKIP_EDGE_ROOTS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mutant = run.verify_pair(&pair, [h0, h1]);
+    closedr::SKIP_EDGE_ROOTS.store(false, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("CLOSEDR edge word changed, root check off: {mutant:?}");
+    assert_eq!(mutant, Ok(()), "the root check is what refuses it");
+}
+
+/// ★ A lookup moved across ranges (one DECODE count of range 0 counted in
+/// range 1's DECODE): both ranges' own balances refuse.
+#[test]
+fn closedr_small_lookup_moved() {
+    let _guard = lock();
+    let run = Run::asm("closedr_two_ranges");
+    let cut = run.middle_cut();
+    let pair = run.prove_pair_with(cut, Faults { moved_lookup: true, ..Faults::default() });
+    let [h0, h1] = &pair.headers;
+    let verdict = run.verify_pair(&pair, [h0, h1]);
+    eprintln!("CLOSEDR lookup moved: {verdict:?}");
+    assert!(matches!(verdict, Err(PairRefusal::Range(0, _))), "{verdict:?}");
+    // Range 1 alone refuses too.
+    closedr::set(Some(h1.clone()));
+    let one = block_whir::verify_block_whir_traced(
+        &pair.proofs[1],
+        &run.elf,
+        &run.opts,
+        &run.format,
+        stark::multilinear_table::batched::VerifierChecks::ALL,
+    );
+    closedr::set(None);
+    eprintln!("CLOSEDR lookup moved, range 1 alone: {one:?}");
+    assert!(!matches!(one, Ok(Ok(()))));
 }

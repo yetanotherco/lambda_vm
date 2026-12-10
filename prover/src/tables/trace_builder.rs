@@ -6257,6 +6257,8 @@ pub struct Traces {
         crate::call_tables::CallTable,
         Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     )>,
+    /// PoC closed ranges: the EDGE tables' traces (`crate::closedr`), set by the caller.
+    pub edges: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 }
 
 /// Intermediate state from Phase 2: all ops collected from CPU, ready for
@@ -8026,6 +8028,7 @@ impl Traces {
             cpu32s,
             word_tables,
             call_tables,
+            edges: _,
         } = self;
         word_tables.iter().map(|ts| all(ts)).sum::<usize>()
             + call_tables.iter().map(|(_, ts)| all(ts)).sum::<usize>()
@@ -8115,6 +8118,7 @@ impl Traces {
             call_tables,
             page_configs: _,
             public_output_bytes: _,
+            edges: _,
         } = self;
 
         let mut total: u64 = 0;
