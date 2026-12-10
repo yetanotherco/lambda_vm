@@ -378,7 +378,7 @@ pub struct Backend {
     pub zc_bus_column: CudaFunction,
     pub zc_halve: CudaFunction,
     pub zc_round_gruen: CudaFunction,
-    /// `zc_round_all_{NA}{g,s}` at `(NA - 1) * 2 + stage`, `NA` in `1..=8`.
+    /// `zc_round_all_{NA}{g,s,r}` at `(NA - 1) * 3 + {0,1,2}`, `NA` in `1..=8`.
     pub zc_round_all: Vec<CudaFunction>,
     // GKR layer rounds used by `crate::gkr::GruenLayer`.
     pub gkr_eq_levels_ext3: CudaFunction,
@@ -1396,7 +1396,7 @@ impl Backend {
             zc_halve: sumcheck.load_function("zc_halve")?,
             zc_round_gruen: sumcheck.load_function("zc_round_gruen")?,
             zc_round_all: (1..=8)
-                .flat_map(|na| ["g", "s"].map(move |v| format!("zc_round_all_{na}{v}")))
+                .flat_map(|na| ["g", "s", "r"].map(move |v| format!("zc_round_all_{na}{v}")))
                 .map(|name| sumcheck.load_function(&name))
                 .collect::<std::result::Result<_, _>>()?,
             gkr_eq_levels_ext3: sumcheck.load_function("gkr_eq_levels_ext3")?,

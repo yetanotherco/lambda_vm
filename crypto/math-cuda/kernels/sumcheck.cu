@@ -1503,8 +1503,11 @@ __device__ __forceinline__ void zc_round_all_body(
     }
 }
 
-#define ZC_ROUND_ALL(NA, STAGE, NAME)                                                          \
-    extern "C" __global__ __launch_bounds__(256, 2) void NAME(                                \
+#define ZC_ROUND_ALL(NA, STAGE, NAME) ZC_ROUND_ALL_LB(NA, STAGE, NAME, 2)
+// `r`: one block an SM guaranteed, so up to 255 registers a thread (no spill).
+#define ZC_ROUND_ALL_R(NA, NAME) ZC_ROUND_ALL_LB(NA, false, NAME, 1)
+#define ZC_ROUND_ALL_LB(NA, STAGE, NAME, MINB)                                                 \
+    extern "C" __global__ __launch_bounds__(256, MINB) void NAME(                             \
         const uint64_t *const *__restrict__ d_factors, uint64_t half,                         \
         const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,                             \
         const uint64_t *__restrict__ d_consts, const uint64_t *__restrict__ d_betas,          \
@@ -1531,6 +1534,14 @@ ZC_ROUND_ALL(5, true, zc_round_all_5s)
 ZC_ROUND_ALL(6, true, zc_round_all_6s)
 ZC_ROUND_ALL(7, true, zc_round_all_7s)
 ZC_ROUND_ALL(8, true, zc_round_all_8s)
+ZC_ROUND_ALL_R(1, zc_round_all_1r)
+ZC_ROUND_ALL_R(2, zc_round_all_2r)
+ZC_ROUND_ALL_R(3, zc_round_all_3r)
+ZC_ROUND_ALL_R(4, zc_round_all_4r)
+ZC_ROUND_ALL_R(5, zc_round_all_5r)
+ZC_ROUND_ALL_R(6, zc_round_all_6r)
+ZC_ROUND_ALL_R(7, zc_round_all_7r)
+ZC_ROUND_ALL_R(8, zc_round_all_8r)
 
 // ── a GKR layer's rounds with Gruen's split (`crate::gkr::GruenLayer`) ─────────────
 //

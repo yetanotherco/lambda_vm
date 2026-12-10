@@ -93,15 +93,21 @@ pub mod all_points {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Mode {
         PerNode,
-        Stage(bool),
+        /// The kernel variant (`g` 0, `s` 1, `r` 2) and whether the
+        /// launch takes today's threads a node (`*`) or today's threads a row
+        /// (today's slot footprint).
+        Variant(usize, bool),
         Shadow,
     }
 
     pub(super) fn mode() -> Mode {
         static MODE: OnceLock<Mode> = OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("LAMBDA_VM_ZC_ALLPTS").as_deref() {
-            Ok("g") => Mode::Stage(false),
-            Ok("s") => Mode::Stage(true),
+            Ok("g") => Mode::Variant(0, false),
+            Ok("g*") => Mode::Variant(0, true),
+            Ok("s") => Mode::Variant(1, false),
+            Ok("r") => Mode::Variant(2, false),
+            Ok("r*") => Mode::Variant(2, true),
             Ok("shadow") => Mode::Shadow,
             _ => Mode::PerNode,
         })
@@ -1014,8 +1020,10 @@ impl<'f> FusedZerocheck<'f> {
         let num_a = nodes.len();
         let mode = all_points::mode();
         let grid = match mode {
-            all_points::Mode::Stage(stage) if all_points::fits(num_a) => {
-                match self.launch_all(half, num_a, stage, None)? {
+            all_points::Mode::Variant(variant, per_point) if all_points::fits(num_a) => {
+                let cap =
+                    self.per_node_threads(half, rows)? * if per_point { num_a as u64 } else { 1 };
+                match self.launch_all(half, num_a, variant, cap, None)? {
                     Some(grid) => grid,
                     None => self.launch_per_node(half, num_a, rows)?,
                 }
@@ -1030,6 +1038,12 @@ impl<'f> FusedZerocheck<'f> {
             self.second_round_enqueue(half, rows)?;
         }
         Ok(rows + extra)
+    }
+
+    /// Threads a row of today's round kernel takes.
+    fn per_node_threads(&self, half: u64, rows: usize) -> Result<u64> {
+        let (grid, block) = self.shape(half, rows, 3 * self.num_slots as u64)?;
+        Ok(grid as u64 * block as u64)
     }
 
     /// Today's round kernel: one block row a walked node, then the bus's two.
@@ -1073,19 +1087,22 @@ impl<'f> FusedZerocheck<'f> {
         &mut self,
         half: u64,
         num_a: usize,
-        stage: bool,
+        variant: usize,
+        cap_threads: u64,
         out: Option<&mut CudaSlice<u64>>,
     ) -> Result<Option<u32>> {
         let be = backend()?;
+        let stage = variant == 1;
         let words = 3 * self.num_slots.max(1) as u64 * num_a as u64;
-        let Some((grid, block)) = fit(half, 1, words, self.slots.len() as u64 / words) else {
+        let cap = (self.slots.len() as u64 / words).min(cap_threads);
+        let Some((grid, block)) = fit(half, 1, words, cap) else {
             return Ok(None);
         };
         let q = self.rows / 4;
         let l = self
             .folded
             .slice(self.width * q * 3..(self.width + 1) * q * 3);
-        let function = &be.zc_round_all[(num_a - 1) * 2 + usize::from(stage)];
+        let function = &be.zc_round_all[(num_a - 1) * 3 + variant];
         let shared = all_points::RED_WORDS + if stage { 2 * all_points::CHUNK } else { 0 };
         let partials = match out {
             Some(out) => out,
@@ -1122,34 +1139,43 @@ impl<'f> FusedZerocheck<'f> {
     fn shadow(&mut self, half: u64, num_a: usize, rows: usize) -> Result<u32> {
         let be = backend()?;
         let timed = || Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
-        let mut extra = [
-            self.stream
-                .alloc_zeros::<u64>(MAX_ROWS * MAX_GRID as usize * 3)?,
-            self.stream
-                .alloc_zeros::<u64>(MAX_ROWS * MAX_GRID as usize * 3)?,
+        let per_row = self.per_node_threads(half, rows)?;
+        // (variant, thread cap): g and r at today's slot footprint, g and r at
+        // today's thread count.
+        let arms = [
+            (0usize, per_row),
+            (0, per_row * num_a as u64),
+            (2, per_row),
+            (2, per_row * num_a as u64),
         ];
-        let mut ms = [f32::MAX; 3];
-        let mut grids = [0u32; 3];
+        let mut extra = Vec::new();
+        for _ in 0..arms.len() {
+            extra.push(
+                self.stream
+                    .alloc_zeros::<u64>(MAX_ROWS * MAX_GRID as usize * 3)?,
+            );
+        }
+        let mut ms = [f32::MAX; 5];
+        let mut grids = [0u32; 5];
         for _ in 0..2 {
             let e0 = self.stream.record_event(timed())?;
             grids[0] = self.launch_per_node(half, num_a, rows)?;
             let e1 = self.stream.record_event(timed())?;
-            let g = self.launch_all(half, num_a, false, Some(&mut extra[0]))?;
-            let e2 = self.stream.record_event(timed())?;
-            let s = self.launch_all(half, num_a, true, Some(&mut extra[1]))?;
-            let e3 = self.stream.record_event(timed())?;
-            let (Some(g), Some(s)) = (g, s) else {
-                eprintln!(
-                    "ZCALL skip half={half} num_a={num_a} slots={}",
-                    self.num_slots
-                );
-                return Ok(grids[0]);
-            };
-            grids[1] = g;
-            grids[2] = s;
             ms[0] = ms[0].min(e0.elapsed_ms(&e1)?);
-            ms[1] = ms[1].min(e1.elapsed_ms(&e2)?);
-            ms[2] = ms[2].min(e2.elapsed_ms(&e3)?);
+            for (k, &(variant, cap)) in arms.iter().enumerate() {
+                let e0 = self.stream.record_event(timed())?;
+                let Some(g) = self.launch_all(half, num_a, variant, cap, Some(&mut extra[k]))?
+                else {
+                    eprintln!(
+                        "ZCALL skip half={half} num_a={num_a} slots={}",
+                        self.num_slots
+                    );
+                    return Ok(grids[0]);
+                };
+                let e1 = self.stream.record_event(timed())?;
+                grids[k + 1] = g;
+                ms[k + 1] = ms[k + 1].min(e0.elapsed_ms(&e1)?);
+            }
         }
         let mut sums = Vec::new();
         for (k, partials) in [&self.partials, &extra[0], &extra[1]]
@@ -1175,20 +1201,24 @@ impl<'f> FusedZerocheck<'f> {
         for sum in &mut sums {
             sum.iter_mut().for_each(|v| *v = canonical(*v));
         }
+        let eq = sums[1..]
+            .iter()
+            .map(|sum| if *sum == sums[0] { "1" } else { "0" })
+            .collect::<String>();
+        let grids = grids.map(|g| g.to_string()).join(",");
         eprintln!(
-            "ZCALL half={half} num_a={num_a} nodes={} slots={} width={} grid={},{},{} \
-             us_old={:.1} us_g={:.1} us_s={:.1} eq_g={} eq_s={}",
+            "ZCALL half={half} num_a={num_a} nodes={} slots={} width={} grid={} \
+             us_old={:.1} us_g={:.1} us_gx={:.1} us_r={:.1} us_rx={:.1} eq={}",
             self.num_nodes,
             self.num_slots,
             self.width,
-            grids[0],
-            grids[1],
-            grids[2],
+            grids,
             ms[0] * 1e3,
             ms[1] * 1e3,
             ms[2] * 1e3,
-            sums[1] == sums[0],
-            sums[2] == sums[0],
+            ms[3] * 1e3,
+            ms[4] * 1e3,
+            eq,
         );
         Ok(grids[0])
     }
