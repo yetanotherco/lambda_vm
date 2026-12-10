@@ -461,6 +461,10 @@ pub enum BusId {
     /// The byte walk's lookups: `(state, byte, next, hit)`, sent by every
     /// JUMPDEST lane and received by JUMPDEST_STEP's fixed rows.
     JumpDestStep = 56,
+    /// PoC closed ranges (`crate::closedr`): a word handed over the cut,
+    /// `(address lo, address hi, word lo, word hi)`, sent by a range's PAGE_W
+    /// and received by the EDGE table both ranges commit.
+    Edge = 57,
 }
 
 impl BusId {
@@ -508,6 +512,7 @@ impl BusId {
             BusId::BnBit => "BnBit",
             BusId::JumpDestNext => "JumpDestNext",
             BusId::JumpDestStep => "JumpDestStep",
+            BusId::Edge => "Edge",
         }
     }
 }
@@ -558,6 +563,7 @@ impl TryFrom<u64> for BusId {
             54 => Ok(BusId::BnBit),
             55 => Ok(BusId::JumpDestNext),
             56 => Ok(BusId::JumpDestStep),
+            57 => Ok(BusId::Edge),
             other => Err(other),
         }
     }

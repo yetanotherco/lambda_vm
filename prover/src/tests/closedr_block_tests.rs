@@ -173,6 +173,9 @@ impl Run {
             commit_start: 0,
             edge_pages: Vec::new(),
         };
+        if std::env::var_os("CLOSEDR_NETS").is_some() {
+            print_nets(&self.program, &mut traces0, &header0, "range 0");
+        }
         let build0 = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
         let (proof0, s0) = self
@@ -201,6 +204,9 @@ impl Run {
             commit_start: committed0,
             edge_pages: range0_pages,
         };
+        if std::env::var_os("CLOSEDR_NETS").is_some() {
+            print_nets(&self.program, &mut traces1, &header1, "range 1");
+        }
         let build1 = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
         let (proof1, s1) = self
@@ -245,6 +251,74 @@ fn set_register_files(traces: &mut Traces, init: &[u32], fini: &[u32]) {
         for (row, value) in column.iter().enumerate() {
             table.main_table.set(row, c, *value);
         }
+    }
+}
+
+/// Every bus's tuples left over on `traces` under `header` (the block's AIRs
+/// as the header makes them), printed: a debugging aid.
+pub(crate) fn print_nets(program: &Elf, traces: &mut Traces, header: &RangeHeader, label: &str) {
+    use crate::tables::types::FE;
+    use stark::lookup::{LinearTerm, Multiplicity};
+    use std::collections::HashMap;
+    set_register_files(traces, &header.entry, &header.exit);
+    closedr::set(Some(header.clone()));
+    let opts = ProofOptions::default_test_options();
+    let airs = crate::test_utils::word_trace_airs(program, &opts, traces);
+    let mut net: HashMap<(u64, Vec<u64>), (FE, String)> = HashMap::new();
+    for (air, trace, _) in airs.air_trace_pairs(traces) {
+        for row in 0..trace.num_rows() {
+            let g = |c: usize| *trace.get_main(row, c);
+            for bi in air.bus_interactions() {
+                let m = match &bi.multiplicity {
+                    Multiplicity::One => FE::one(),
+                    Multiplicity::Column(c) => g(*c),
+                    Multiplicity::Sum(a, b) => g(*a) + g(*b),
+                    Multiplicity::Negated(c) => FE::one() - g(*c),
+                    Multiplicity::Diff(a, b) => g(*a) - g(*b),
+                    Multiplicity::Sum3(a, b, c) => g(*a) + g(*b) + g(*c),
+                    Multiplicity::Linear(ts) => ts.iter().fold(FE::zero(), |acc, t| match *t {
+                        LinearTerm::Column { coefficient, column } => {
+                            acc + g(column) * FE::from(coefficient)
+                        }
+                        LinearTerm::ColumnUnsigned { coefficient, column } => {
+                            acc + g(column) * FE::from(coefficient)
+                        }
+                        LinearTerm::Constant(v) => acc + FE::from(v),
+                    }),
+                };
+                if m == FE::zero() {
+                    continue;
+                }
+                let tuple: Vec<u64> = bi
+                    .values
+                    .iter()
+                    .flat_map(|v| v.combine_from(g))
+                    .map(|x: FE| x.canonical_u64())
+                    .collect();
+                let e = net
+                    .entry((bi.bus_id, tuple))
+                    .or_insert((FE::zero(), String::new()));
+                e.0 = if bi.is_sender { e.0 + m } else { e.0 - m };
+                let family = air.name().split('[').next().unwrap_or("");
+                if !e.1.contains(family) {
+                    e.1.push_str(family);
+                    e.1.push(' ');
+                }
+            }
+        }
+    }
+    closedr::set(None);
+    let mut left: Vec<_> = net.into_iter().filter(|(_, (v, _))| *v != FE::zero()).collect();
+    left.sort_by(|a, b| a.0.cmp(&b.0));
+    eprintln!("CLOSEDR NETS {label}: {} tuples left over", left.len());
+    for ((bus, tuple), (v, tables)) in left.iter().take(40) {
+        let v = v.canonical_u64();
+        let signed = if v > u64::MAX / 2 {
+            -((FE::zero() - FE::from(v)).canonical_u64() as i128)
+        } else {
+            v as i128
+        };
+        eprintln!("CLOSEDR NETS {label}: bus {bus} {tuple:?} net {signed:+} ({tables})");
     }
 }
 
