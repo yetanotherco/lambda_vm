@@ -160,16 +160,25 @@ pub struct LfmRecords {
 impl LfmRecords {
     /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
     /// that chip contributes one record.
+    ///
+    /// Vectors uploaded directly to the card via [`super::chip_records::LfmChipValues`]
+    /// (`balu`, `xalu`, `select`, `lanes`, `hint`, `public`) are allocated inside
+    /// `multilinear::pinned::with_pinned` so level 1/2 H2D copies use pinned DMA instead
+    /// of pageable staging buffers.
     fn with_capacity(groups: &LfmColumnGroups) -> Self {
+        fn pinned_vec<T>(cap: usize) -> Vec<T> {
+            let bytes = cap.saturating_mul(core::mem::size_of::<T>());
+            multilinear::pinned::with_pinned(bytes, || Vec::with_capacity(cap))
+        }
         LfmRecords {
             num_consts: 0,
-            balu: Vec::with_capacity(groups.balu.real_rows),
-            xalu: Vec::with_capacity(groups.xalu.real_rows),
-            select: Vec::with_capacity(groups.select.real_rows),
+            balu: pinned_vec(groups.balu.real_rows),
+            xalu: pinned_vec(groups.xalu.real_rows),
+            select: pinned_vec(groups.select.real_rows),
             bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            lanes: Vec::with_capacity(groups.lanes.real_rows),
-            hint: Vec::with_capacity(groups.hint.real_rows),
-            public: Vec::with_capacity(groups.public.real_rows),
+            lanes: pinned_vec(groups.lanes.real_rows),
+            hint: pinned_vec(groups.hint.real_rows),
+            public: pinned_vec(groups.public.real_rows),
             b3l: Vec::with_capacity(groups.b3l.real_rows),
             mux: Vec::with_capacity(groups.mux.real_rows),
             cap: Vec::with_capacity(groups.cap.real_rows),

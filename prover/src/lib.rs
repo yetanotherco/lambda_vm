@@ -613,6 +613,328 @@ pub(crate) fn block_airs(
     airs
 }
 
+/// Prover-only fast path for [`block_airs`]: builds the exact same [`VmAirs`]
+/// set without constructing and discarding full `KECCAK_RND`, `ECDAS`, or
+/// un-kept `BITWISE` AIRs, and constructs independent AIR families in parallel.
+pub(crate) fn prover_block_airs(
+    program: &Elf,
+    opts: &ProofOptions,
+    table_counts: &TableCounts,
+    inputs: &BlockAirInputs,
+    keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm,
+    ecdas: crate::tables::ecdas::EcdasForm,
+) -> VmAirs {
+    #[cfg(not(feature = "parallel"))]
+    {
+        block_airs(program, opts, table_counts, inputs, keccak_rnd, ecdas)
+    }
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        let cpu_heights = &inputs.cpu_heights;
+        assert_eq!(
+            cpu_heights.len(),
+            table_counts.cpu,
+            "one height per CPU table"
+        );
+        let ts_bases = tables::cpu::timestamp_bases(cpu_heights);
+        let total_cpu_rows: u64 = cpu_heights.iter().map(|&h| h as u64).sum();
+        let final_pc_ts = tables::cpu::final_pc_timestamp(total_cpu_rows + inputs.cpu_start as u64);
+        let RegisterPreprocessed { init, fini } = inputs.register.preprocessed();
+        let (init, fini) = (init.to_vec(), fini.to_vec());
+
+        // Build heavy families and singletons in parallel across the rayon pool.
+        let ((cpus, keccak_rnds, ecdases, rest_a), rest_b) = rayon::join(
+            || {
+                let (cpus, (keccak_rnds, ecdases, rest_a)) = rayon::join(
+                    || -> Vec<VmAir> {
+                        (0..cpu_heights.len())
+                            .into_par_iter()
+                            .map(|i| {
+                                let height = cpu_heights[i];
+                                let ts_base = ts_bases[i];
+                                Box::new(
+                                    create_cpu_air(
+                                        opts,
+                                        ts_base
+                                            + tables::cpu::TIMESTAMP_STRIDE
+                                                * inputs.cpu_start as u64,
+                                    )
+                                    .with_name(&format!("CPU[{i}]"))
+                                    .with_preprocessed_columns(
+                                        tables::cpu::NUM_PRECOMPUTED_COLS,
+                                        Arc::new(move || vec![tables::cpu::timestamp_column(height)]),
+                                    ),
+                                ) as VmAir
+                            })
+                            .collect()
+                    },
+                    || {
+                        let (keccak_rnds, (ecdases, rest_a)) = rayon::join(
+                            || -> Vec<VmAir> {
+                                (0..table_counts.keccak_rnd)
+                                    .into_par_iter()
+                                    .map(|i| {
+                                        let air = if keccak_rnd
+                                            != crate::tables::keccak_rnd::KeccakRndForm::Full
+                                        {
+                                            crate::table_airs::create_keccak_rnd_air_for(
+                                                opts, keccak_rnd,
+                                            )
+                                        } else {
+                                            create_keccak_rnd_air(opts)
+                                        };
+                                        Box::new(air.with_name(&format!("KECCAK_RND[{i}]")))
+                                            as VmAir
+                                    })
+                                    .collect()
+                            },
+                            || {
+                                rayon::join(
+                                    || -> Vec<VmAir> {
+                                        (0..table_counts.ecdas)
+                                            .into_par_iter()
+                                            .map(|i| {
+                                                if ecdas != crate::tables::ecdas::EcdasForm::Bytes {
+                                                    crate::table_airs::create_ecdas_air_for(
+                                                        opts,
+                                                        ecdas,
+                                                        &format!("ECDAS[{i}]"),
+                                                    )
+                                                } else {
+                                                    Box::new(
+                                                        create_ecdas_air(opts)
+                                                            .with_name(&format!("ECDAS[{i}]")),
+                                                    )
+                                                        as VmAir
+                                                }
+                                            })
+                                            .collect()
+                                    },
+                                    || {
+                                        let ecrecs: Vec<VmAir> = (0..table_counts.ecrec)
+                                            .into_par_iter()
+                                            .map(|i| {
+                                                Box::new(
+                                                    crate::table_airs::create_ecrec_w_air(opts)
+                                                        .with_name(&format!(
+                                                            "{}[{i}]",
+                                                            crate::tables::ecrec_w::NAME
+                                                        )),
+                                                )
+                                                    as VmAir
+                                            })
+                                            .collect();
+                                        let keccaks: Vec<VmAir> = (0..table_counts.keccak)
+                                            .into_par_iter()
+                                            .map(|i| {
+                                                Box::new(
+                                                    crate::table_airs::create_keccak_w_air(opts)
+                                                        .with_name(&format!(
+                                                            "{}[{i}]",
+                                                            crate::tables::keccak_w::NAME
+                                                        )),
+                                                )
+                                                    as VmAir
+                                            })
+                                            .collect();
+                                        let copies: Vec<VmAir> = (0..table_counts.copy)
+                                            .into_par_iter()
+                                            .map(|i| {
+                                                Box::new(
+                                                    crate::table_airs::create_copy_w_air(opts)
+                                                        .with_name(&format!(
+                                                            "{}[{i}]",
+                                                            crate::tables::copy_w::NAME
+                                                        )),
+                                                )
+                                                    as VmAir
+                                            })
+                                            .collect();
+                                        (ecrecs, keccaks, copies)
+                                    },
+                                )
+                            },
+                        );
+                        (keccak_rnds, ecdases, rest_a)
+                    },
+                );
+                (cpus, keccak_rnds, ecdases, rest_a)
+            },
+            || {
+                let (part1, part2) = rayon::join(
+                    || {
+                        let bitwise: VmAir = if inputs.kept_bitwise {
+                            Box::new(create_bitwise_air(opts).with_preprocessed_columns(
+                                bitwise::NUM_PRECOMPUTED_COLS,
+                                Arc::new(bitwise::kept_preprocessed_columns),
+                            ))
+                        } else {
+                            Box::new(create_bitwise_air(opts).with_preprocessed_columns(
+                                bitwise::NUM_PRECOMPUTED_COLS,
+                                Arc::new(bitwise::preprocessed_columns),
+                            ))
+                        };
+                        let decode: VmAir = {
+                            type Columns =
+                                Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>;
+                            let columns: Columns = match inputs.decoded.clone() {
+                                Some(decoded) => Arc::new(move || decoded.columns()),
+                                None => {
+                                    let instructions = decode::instructions_from_elf(program)
+                                        .expect("the ELF decodes into instructions");
+                                    Arc::new(move || decode::preprocessed_columns(&instructions))
+                                }
+                            };
+                            Box::new(
+                                create_decode_air(opts).with_preprocessed_columns(
+                                    decode::NUM_PRECOMPUTED_COLS,
+                                    columns,
+                                ),
+                            )
+                        };
+                        let keccak_rc: VmAir = Box::new(
+                            create_keccak_rc_air(opts).with_preprocessed_columns(
+                                tables::keccak_rc::NUM_PRECOMPUTED_COLS,
+                                Arc::new(tables::keccak_rc::preprocessed_columns),
+                            ),
+                        );
+                        let register: VmAir = Box::new(
+                            create_register_air(opts, final_pc_ts)
+                                .with_name("REGISTER")
+                                .with_preprocessed_columns(
+                                    register::inrow::NUM_PREPROCESSED_COLS,
+                                    Arc::new(move || {
+                                        register::inrow::preprocessed_columns(&init, &fini)
+                                    }),
+                                ),
+                        );
+                        let halt: VmAir = Box::new(create_halt_air(opts).with_name("HALT"));
+                        (bitwise, decode, keccak_rc, register, halt)
+                    },
+                    || {
+                        let lts: Vec<VmAir> = (0..table_counts.lt)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_lt_air(opts).with_name(&format!("LT[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        let shifts: Vec<VmAir> = (0..table_counts.shift)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_shift_air(opts).with_name(&format!("SHIFT[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        let muls: Vec<VmAir> = (0..table_counts.mul)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_mul_air(opts).with_name(&format!("MUL[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        let dvrms: Vec<VmAir> = (0..table_counts.dvrm)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_dvrm_air(opts).with_name(&format!("DVRM[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        let branches: Vec<VmAir> = (0..table_counts.branch)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(
+                                    create_branch_air(opts).with_name(&format!("BRANCH[{i}]")),
+                                ) as VmAir
+                            })
+                            .collect();
+                        let memw_registers: Vec<VmAir> = (0..table_counts.memw_register)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(
+                                    create_register_residual_air(opts)
+                                        .with_name(&format!("MEMW_R[{i}]")),
+                                ) as VmAir
+                            })
+                            .collect();
+                        let eqs: Vec<VmAir> = (0..table_counts.eq)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_eq_air(opts).with_name(&format!("EQ[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        let bytewises: Vec<VmAir> = (0..table_counts.bytewise)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(
+                                    create_bytewise_air(opts).with_name(&format!("BYTEWISE[{i}]")),
+                                ) as VmAir
+                            })
+                            .collect();
+                        let cpu32s: Vec<VmAir> = (0..table_counts.cpu32)
+                            .into_par_iter()
+                            .map(|i| {
+                                Box::new(create_cpu32_air(opts).with_name(&format!("CPU32[{i}]")))
+                                    as VmAir
+                            })
+                            .collect();
+                        (
+                            lts,
+                            shifts,
+                            muls,
+                            dvrms,
+                            branches,
+                            memw_registers,
+                            eqs,
+                            bytewises,
+                            cpu32s,
+                        )
+                    },
+                );
+                (part1, part2)
+            },
+        );
+        let (ecrecs, keccaks, copies) = rest_a;
+        let (
+            (bitwise, decode, keccak_rc, register, halt),
+            (lts, shifts, muls, dvrms, branches, memw_registers, eqs, bytewises, cpu32s),
+        ) = rest_b;
+
+        #[cfg(feature = "debug-checks")]
+        debug_report::print_bus_legend();
+
+        VmAirs {
+            cpus,
+            bitwise,
+            lts,
+            shifts,
+            decode,
+            muls,
+            dvrms,
+            branches,
+            halt,
+            copies,
+            keccaks,
+            keccak_rnds,
+            keccak_rc,
+            ecdases,
+            ecrecs,
+            register,
+            pages: Vec::new(),
+            memw_registers,
+            include_halt: true,
+            eqs,
+            bytewises,
+            cpu32s,
+            local_bytes: Vec::new(),
+            word_tables: std::array::from_fn(|_| Vec::new()),
+            call_tables: Vec::new(),
+        }
+    }
+}
+
 impl VmAirs {
     /// Build `(air, trace, public_inputs)` triples for [`Prover::multi_prove`].
     pub fn air_trace_pairs<'a>(&'a self, traces: &'a mut Traces) -> Vec<AirTracePair<'a>> {

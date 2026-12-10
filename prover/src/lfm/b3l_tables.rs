@@ -1172,7 +1172,7 @@ where
     use math::field::traits::IsPrimeField;
     let cols = widths.len();
     let total: usize = widths.iter().map(|&w| rows * w as usize).sum();
-    let mut data = vec![0u8; total];
+    let mut data = multilinear::pinned::with_pinned(total, || vec![0u8; total]);
     // Each column's bytes, cut into its blocks' segments; then by block.
     let num_blocks = rows.div_ceil(BLOCK_ROWS);
     let mut by_block: Vec<Vec<&mut [u8]>> =
@@ -1482,18 +1482,22 @@ fn fill_records<'p>(
         round_op(k, &records[k], block_len, flags)
     };
     let rounds = round_chunks_as_records(n, shape, |k_lo, k_hi| {
+        let len = k_hi - k_lo;
+        let bytes = len.saturating_mul(std::mem::size_of::<B3lRoundOp>());
+        let mut ops: Vec<B3lRoundOp> =
+            multilinear::pinned::with_pinned(bytes, || vec![B3lRoundOp::default(); len]);
         #[cfg(feature = "parallel")]
-        let ops: Vec<_> = {
+        {
             use rayon::prelude::*;
-            (k_lo..k_hi)
-                .into_par_iter()
+            ops.par_iter_mut()
+                .enumerate()
                 .with_min_len(1 << 12)
-                .map(op_of)
-                .collect()
-        };
+                .for_each(|(i, dst)| *dst = op_of(k_lo + i));
+        }
         #[cfg(not(feature = "parallel"))]
-        let ops: Vec<_> = (k_lo..k_hi).map(op_of).collect();
-        let len = ops.len();
+        for (i, dst) in ops.iter_mut().enumerate() {
+            *dst = op_of(k_lo + i);
+        }
         (std::sync::Arc::new(ops), 0, len)
     });
     // The byte table counts every compression's round lookups once.
@@ -1591,7 +1595,10 @@ impl<'p> LeanFillBeside<'p> {
         let n = program.groups.b3l.real_rows;
         LeanFillBeside {
             program,
-            ops: vec![B3lRoundOp::default(); n],
+            ops: multilinear::pinned::with_pinned(
+                n.saturating_mul(std::mem::size_of::<B3lRoundOp>()),
+                || vec![B3lRoundOp::default(); n],
+            ),
             fed: vec![false; n],
             count: 0,
             refused: 0,

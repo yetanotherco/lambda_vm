@@ -220,7 +220,7 @@ impl<'a> WitnessTable<'a> {
             }
             WitnessData::Bitwise(bitwise) => {
                 digest.update(b"BITWISE");
-                put_words(&mut digest, bitwise.counts().iter().copied());
+                put_words(&mut digest, bitwise.counts_iter());
             }
             WitnessData::Trace(trace, _) => {
                 if let Some(records) = trace.records_main() {
