@@ -36,6 +36,34 @@ __device__ __forceinline__ uint64_t sub(uint64_t a, uint64_t b) {
     return diff2 - under2;
 }
 
+#ifdef GL_PTX_REDUCE
+// Measure-only arm (build with LAMBDA_VM_GL_PTX_REDUCE=1): the same reduction
+// as the C++ body below, written as 32-bit carry chains. sm_120 lowers the C++
+// body to 64-bit IADD.64 / ISETP.U64 / SEL.64; this arm lowers to IADD/IADD.X.
+// Raw outputs are bit-identical (wrapping 64-bit semantics kept step by step).
+__device__ __forceinline__ uint64_t reduce128(uint64_t lo, uint64_t hi) {
+    uint32_t r0, r1;
+    asm("{\n\t"
+        ".reg .u32 t0, t1, m, u0, u1, c;\n\t"
+        "sub.cc.u32  t0, %2, %5;\n\t"   // lo - x3 (64-bit, wrapping)
+        "subc.cc.u32 t1, %3, 0;\n\t"
+        "subc.u32    m, 0, 0;\n\t"      // m = borrow ? 0xffffffff : 0
+        "sub.cc.u32  t0, t0, m;\n\t"    // on borrow: -= EPSILON
+        "subc.u32    t1, t1, 0;\n\t"
+        "sub.cc.u32  u0, 0, %4;\n\t"    // x2*EPSILON low word  = -x2
+        "subc.u32    u1, %4, 0;\n\t"    // x2*EPSILON high word = x2 - (x2 != 0)
+        "add.cc.u32  t0, t0, u0;\n\t"   // t0 + x2*EPSILON
+        "addc.cc.u32 t1, t1, u1;\n\t"
+        "addc.u32    c, 0, 0;\n\t"      // carry out
+        "neg.s32     m, c;\n\t"         // carry ? EPSILON : 0
+        "add.cc.u32  %0, t0, m;\n\t"
+        "addc.u32    %1, t1, 0;\n\t"
+        "}"
+        : "=r"(r0), "=r"(r1)
+        : "r"((uint32_t)lo), "r"((uint32_t)(lo >> 32)), "r"((uint32_t)hi), "r"((uint32_t)(hi >> 32)));
+    return ((uint64_t)r1 << 32) | r0;
+}
+#else
 __device__ __forceinline__ uint64_t reduce128(uint64_t lo, uint64_t hi) {
     uint64_t x_hi_hi = hi >> 32;
     uint64_t x_hi_lo = hi & EPSILON;
@@ -49,6 +77,7 @@ __device__ __forceinline__ uint64_t reduce128(uint64_t lo, uint64_t hi) {
 
     return add_no_canonicalize(t0, t1);
 }
+#endif
 
 __device__ __forceinline__ uint64_t mul(uint64_t a, uint64_t b) {
     uint64_t lo = a * b;

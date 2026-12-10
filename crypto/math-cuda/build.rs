@@ -90,6 +90,7 @@ fn compile_kernel(src: &str, out_name: &str, have_nvcc: bool, defines: &[&str]) 
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     println!("cargo:rerun-if-env-changed=CUDARC_NVCC_ARCH");
     println!("cargo:rerun-if-env-changed=LAMBDA_VM_NVCC_LINEINFO");
+    println!("cargo:rerun-if-env-changed=LAMBDA_VM_GL_PTX_REDUCE");
 
     // When nvcc is missing from PATH, emit an empty cubin stub so the crate
     // still compiles. include_bytes! in src/device.rs needs the file to exist
@@ -126,6 +127,10 @@ fn compile_kernel(src: &str, out_name: &str, have_nvcc: bool, defines: &[&str]) 
     let mut cmd = Command::new(nvcc_path());
     cmd.args(["--cubin", "-O3", "-std=c++17", "-arch", &arch]);
     cmd.args(defines);
+    // Measure-only A/B arm: the PTX carry-chain `reduce128` (kernels/goldilocks.cuh).
+    if env::var("LAMBDA_VM_GL_PTX_REDUCE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        cmd.arg("-DGL_PTX_REDUCE");
+    }
     // SASS→source line mapping for Nsight Compute. Unlike -G this does not
     // change codegen, but keep it opt-in so production cubins stay byte-stable.
     if env::var("LAMBDA_VM_NVCC_LINEINFO").is_ok_and(|v| v != "0" && !v.is_empty()) {
