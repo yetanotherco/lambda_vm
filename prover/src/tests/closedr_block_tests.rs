@@ -1090,6 +1090,28 @@ fn closedr_prod_part() {
         .ok()
         .and_then(|r| r.parse().ok())
         .unwrap_or(1);
+    if part == "default" {
+        // Today's product base (`cli prove-base`): the DEFAULT format (local
+        // lookups, page runs on), its own proof type; timed for reference.
+        let (format, opts, options) = crate::lfm::levels::default_block_base().expect("the default base");
+        let _guard = lock();
+        for run in 0..repeat {
+            let t = std::time::Instant::now();
+            let (proof, stamps) = block_whir::prove_block_whir_local_observed_groups(
+                &elf, &input, &opts, &format, &options, &|_, _| {}, &|_| {},
+            )
+            .expect("the default base proves");
+            let secs = t.elapsed().as_secs_f64();
+            eprint!("{}", stamps.report());
+            eprintln!(
+                "CLOSEDR PROD default run {run}: prove {secs:.2}s · tables {} groups {} bytes {}",
+                proof.table_num_vars.len(),
+                proof.groups.len(),
+                proof_bytes(&proof),
+            );
+        }
+        return;
+    }
     let range = match part.as_str() {
         "whole" => None,
         "0" | "1" => Some(closedr::ProverRange {
