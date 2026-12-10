@@ -57,9 +57,10 @@ for rep in 1 2; do
       rss=$(grep -h 'Maximum resident set size' $L.log | awk '{print $NF}')
       gmax=$(sort -n $L.gpumem | tail -1)
       slot=$(grep -ah 'ROUTE2 SLOT PACKER: flush' $L.log | sed -E 's/^ROUTE2 SLOT PACKER: //' || true)
+      pk=$(grep -ah 'BLOCK PACKER GROUPS' $L.log | sed -E 's/^BLOCK PACKER GROUPS: //' | tail -1 || true)
       early=$(grep -ah 'BLOCK EARLY STATEMENT' $L.log | sed -E 's/.*lead ([0-9.]+)s · ([^·]*) ·.*/early_lead=\1 \2/' || true)
       [ "$rc" = 0 ] && [ "$vrc" = 0 ] && [ "$ver" -ge 1 ] || fails=$((fails+1))
-      say "ROW $b $arm rep$rep rc=$rc vrc=$vrc verified=$ver total=$raw $ph $l1 rows=[$rows] base_bytes=$bb host_trees=$(host $L.log) paths=[$(paths $L.log)] host_rss_kb=$rss gpu_max_mib=$gmax [$early] [$slot]"
+      say "ROW $b $arm rep$rep rc=$rc vrc=$vrc verified=$ver total=$raw $ph $l1 rows=[$rows] base_bytes=$bb host_trees=$(host $L.log) paths=[$(paths $L.log)] host_rss_kb=$rss gpu_max_mib=$gmax [$pk] [$early] [$slot]"
     done
   done
 done

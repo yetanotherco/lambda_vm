@@ -476,7 +476,9 @@ pub(crate) fn pack_rest(
 }
 
 /// Open tail groups the streamed packing keeps at once; a table that fits none closes the oldest.
-pub(crate) const SLOT_OPEN_GROUPS: usize = 2;
+pub(crate) const SLOT_OPEN_GROUPS: usize = 8;
+/// A tail group closes once less than this many cells are left under its polynomial budget.
+pub(crate) const SLOT_FULL_SLACK: u128 = 1 << 20;
 /// A full CPU group: tables at 2^21, six a group.
 pub(crate) const SLOT_CPU_VARS: usize = 21;
 pub(crate) const SLOT_CPU_GROUP: usize = 6;
@@ -499,6 +501,8 @@ pub(crate) struct SlotStream {
     /// Full CPU groups closed, and each closed tail group's polynomials at the stack cap.
     pub(crate) cpu_groups: usize,
     pub(crate) tail_polys: Vec<usize>,
+    /// The most tail groups open at once.
+    pub(crate) peak_open: usize,
 }
 
 impl SlotStream {
@@ -512,6 +516,7 @@ impl SlotStream {
             page: Vec::new(),
             cpu_groups: 0,
             tail_polys: Vec::new(),
+            peak_open: 0,
         }
     }
 
@@ -565,7 +570,7 @@ impl SlotStream {
             if layout(&tail_stack(&cand), Some(self.cap)).1 <= self.maxp {
                 *members = cand;
                 *counts.entry(t.kind.clone()).or_default() += 1;
-                return Vec::new();
+                return self.close_full();
             }
         }
         let mut closed = Vec::new();
@@ -576,6 +581,29 @@ impl SlotStream {
         let mut counts = BTreeMap::new();
         counts.insert(t.kind.clone(), 1);
         self.open.push((vec![t], counts));
+        self.peak_open = self.peak_open.max(self.open.len());
+        closed.extend(self.close_full());
+        closed
+    }
+
+    /// Every open tail group with less than [`SLOT_FULL_SLACK`] cells left under the budget, closed.
+    fn close_full(&mut self) -> Vec<Vec<usize>> {
+        let budget = (self.maxp as u128) << self.cap;
+        let mut closed = Vec::new();
+        let mut k = 0;
+        while k < self.open.len() {
+            let used = layout(&tail_stack(&self.open[k].0), Some(self.cap))
+                .2
+                .min(budget);
+            let cells: u128 = self.open[k].0.iter().map(Tab::cells).sum();
+            let full = used >= budget && budget.saturating_sub(cells) < SLOT_FULL_SLACK;
+            if full {
+                let (g, _) = self.open.remove(k);
+                closed.push(self.close_tail(g));
+            } else {
+                k += 1;
+            }
+        }
         closed
     }
 

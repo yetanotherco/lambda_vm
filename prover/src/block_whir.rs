@@ -6006,6 +6006,8 @@ struct SlotBuf<'a> {
     /// Held tables not yet given to the machine, in arrival order: a rest
     /// table can arrive before the run's AIRs (and so its kind) are set.
     pending: Vec<usize>,
+    /// When the last group the machine closed before the finish was sent.
+    last_close: f64,
 }
 
 struct SlotItem<'a> {
@@ -6535,8 +6537,13 @@ impl<'a> Packer<'a, '_> {
             };
             slot.pending.remove(0);
             let closed = slot.stream.place(id, &kind, shape);
+            let any = !closed.is_empty();
             for group in closed {
                 self.send_slot_ids(&group)?;
+            }
+            if any {
+                let at = self.start.elapsed().as_secs_f64();
+                self.slot.as_mut().expect("slot packing").last_close = at;
             }
         }
     }
@@ -6566,10 +6573,17 @@ impl<'a> Packer<'a, '_> {
         for group in &closed {
             self.send_slot_ids(group)?;
         }
-        let (cpu_groups, tail_polys) = self
+        let (cpu_groups, tail_polys, peak_open, last_close) = self
             .slot
             .as_ref()
-            .map(|slot| (slot.stream.cpu_groups, slot.stream.tail_polys.clone()))
+            .map(|slot| {
+                (
+                    slot.stream.cpu_groups,
+                    slot.stream.tail_polys.clone(),
+                    slot.stream.peak_open,
+                    slot.last_close,
+                )
+            })
             .unwrap_or_default();
         let keccak_groups = self
             .group_keys
@@ -6580,7 +6594,7 @@ impl<'a> Packer<'a, '_> {
             })
             .count();
         eprintln!(
-            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} groups at the finish {sizes:?}, sent by {:.3}s, {} groups in all · tuple K {keccak_groups} CPU {cpu_groups} T {} · tail polys {tail_polys:?}",
+            "ROUTE2 SLOT PACKER: flush at {at:.3}s, {} groups at the finish {sizes:?}, sent by {:.3}s, {} groups in all · tuple K {keccak_groups} CPU {cpu_groups} T {} · tail polys {tail_polys:?} · peak open {peak_open} · last streamed close {last_close:.3}s",
             closed.len(),
             self.start.elapsed().as_secs_f64(),
             self.group_keys.len(),
@@ -10407,6 +10421,7 @@ fn prove_streamed_on_host<'a>(
                         stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
                         items: Vec::new(),
                         pending: Vec::new(),
+                        last_close: 0.0,
                     }),
                 };
                 // Off the inline path, the prepared columns wait until the
