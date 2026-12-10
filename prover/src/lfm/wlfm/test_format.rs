@@ -37,6 +37,8 @@ thread_local! {
     static LEAN_BESIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static GROUP_POLYS: Cell<Option<usize>> = const { Cell::new(None) };
     static STACK_LOG: Cell<Option<usize>> = const { Cell::new(None) };
+    static CHIP_CUTS: Cell<[Option<u32>; crate::lfm::compiler::NUM_CHIPS]> =
+        const { Cell::new([None; crate::lfm::compiler::NUM_CHIPS]) };
 }
 
 /// The levels driver builds on scoped threads. Tests that use these
@@ -114,6 +116,25 @@ pub(crate) fn set_chunk_log(log: u32) -> ChunkOverride {
 
 pub(super) fn chunk_log() -> Option<u32> {
     CHUNK_LOG.with(Cell::get)
+}
+
+/// Every W-LFM build on this thread cuts each named LFM chip at its own
+/// `2^log` rows (a keyed per-family cut, route-2 pricing) until the guard
+/// drops; the other chips keep the build's cut.
+pub(crate) struct ChipCuts([Option<u32>; crate::lfm::compiler::NUM_CHIPS]);
+
+impl Drop for ChipCuts {
+    fn drop(&mut self) {
+        CHIP_CUTS.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn set_chip_cuts(cuts: [Option<u32>; crate::lfm::compiler::NUM_CHIPS]) -> ChipCuts {
+    ChipCuts(CHIP_CUTS.with(|c| c.replace(cuts)))
+}
+
+pub(super) fn chip_cut(chip: usize) -> Option<u32> {
+    CHIP_CUTS.with(Cell::get).get(chip).copied().flatten()
 }
 
 pub(crate) fn narrow_chips() -> Option<bool> {

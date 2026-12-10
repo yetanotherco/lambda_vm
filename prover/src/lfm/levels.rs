@@ -3701,6 +3701,22 @@ fn pieces_level_shape(
     Ok((rows, build))
 }
 
+/// Route-2 pricing: level 1's shape-only build from program rows `rows`, as
+/// [`pieces_level_shape`] builds it for the closed block program.
+#[cfg(test)]
+pub(crate) fn level1_shape_of_rows(
+    plan: &WhirBlockPlan,
+    rows: &super::wlfm::ProgramRows,
+) -> Result<WlfmBuild, String> {
+    build_level_shape(
+        rows,
+        level_rounds(plan),
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+}
+
 /// The heights of level 1's points, in the order the ungrouped verifier takes them.
 #[cfg(test)]
 pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>, String> {

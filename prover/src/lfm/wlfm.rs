@@ -2561,6 +2561,10 @@ pub(crate) fn table_rows(
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
     for (source, real, width, padded_rows) in lfm {
+        #[cfg(test)]
+        let cut = source
+            .and_then(|(chip, _)| test_format::chip_cut(chip))
+            .unwrap_or(cut);
         let chunks = chip_chunk_rows(real, padded_rows, cut);
         let mut start = 0usize;
         for &rows in &chunks {

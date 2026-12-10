@@ -2024,8 +2024,7 @@ mod tests {
                     })
                     .collect();
                 let statements: Vec<_> = layouts.iter().map(|l| l.statement()).collect();
-                let kinds: Vec<String> =
-                    members.iter().map(|&a| kind_of(refs[a].name())).collect();
+                let kinds: Vec<String> = members.iter().map(|&a| kind_of(refs[a].name())).collect();
                 // Slot index of each member in the class list's record order (piece 7's rule).
                 let mut slot_of = vec![usize::MAX; size];
                 if let Some(c) = classes[g] {
@@ -2045,10 +2044,8 @@ mod tests {
                     }
                 }
                 let n_kecc = kinds.iter().filter(|k| *k == "KECCAK_RND").count();
-                let variable =
-                    matches!(class, 'W' | 'F' | 'P') || (class == 'K' && n_kecc < 5);
-                let is_local =
-                    stark::multilinear_block::group_is_local(&statements, buses);
+                let variable = matches!(class, 'W' | 'F' | 'P') || (class == 'K' && n_kecc < 5);
+                let is_local = stark::multilinear_block::group_is_local(&statements, buses);
                 let full_shapes: Vec<ArgueShape> = statements.iter().map(ArgueShape::of).collect();
                 let nmax = full_shapes.iter().map(|s| s.num_vars).max().unwrap_or(0);
                 let dmax = full_shapes.iter().map(|s| s.degree).max().unwrap_or(2);
@@ -2057,7 +2054,11 @@ mod tests {
                     .map(|i| {
                         format!(
                             "{}{}:{}@{}",
-                            if slot_of[i] == usize::MAX { "?".to_string() } else { format!("s{}", slot_of[i]) },
+                            if slot_of[i] == usize::MAX {
+                                "?".to_string()
+                            } else {
+                                format!("s{}", slot_of[i])
+                            },
                             "",
                             kinds[i],
                             frame.shapes[members[i]].1
@@ -2117,7 +2118,11 @@ mod tests {
                                 .map(|&t| {
                                     let c = plan.chunks[t].count;
                                     let m = split.members[t];
-                                    if c > 1 { format!("{m}x{c}") } else { format!("{m}") }
+                                    if c > 1 {
+                                        format!("{m}x{c}")
+                                    } else {
+                                        format!("{m}")
+                                    }
                                 })
                                 .collect::<Vec<_>>()
                                 .join(","),
@@ -2251,7 +2256,11 @@ mod tests {
                     c.draws += 2 + s.parent + usize::from(s.draws_second_challenge());
                 }
             }
-            c.draws += plan.chunks.iter().map(|ch| ch.combine_vars()).sum::<usize>();
+            c.draws += plan
+                .chunks
+                .iter()
+                .map(|ch| ch.combine_vars())
+                .sum::<usize>();
         }
         c.payloads += 2 * claims + nmax * dmax + factors;
         c.draws += 2 * nmax + 1;
@@ -2263,18 +2272,7 @@ mod tests {
     /// (the 8 plain chips, B3L_ROUND, B3L_HEAD); const is interned so it is left out.
     fn trace_rows(c: ChipRows) -> ([usize; 10], [usize; 10]) {
         let a = c.to_array();
-        let live = [
-            a[0],
-            a[1],
-            a[2],
-            a[3],
-            a[4],
-            a[5],
-            0,
-            a[7],
-            7 * a[8],
-            a[8],
-        ];
+        let live = [a[0], a[1], a[2], a[3], a[4], a[5], 0, a[7], 7 * a[8], a[8]];
         let pad = live.map(|r| if r == 0 { 0 } else { r.next_power_of_two() });
         (live, pad)
     }
@@ -2337,15 +2335,22 @@ mod tests {
                 .expect("decode")
                 .1
                 .statement;
-            let frame0 = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let frame0 =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
             let canon = super::canonical_order(&super::frame_labels(&frame0));
             st.groups =
                 super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
-            let frame = crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
             let t0 = std::time::Instant::now();
-            let plan = WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive");
+            let plan =
+                WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive");
             let (loads, front) = plan.chip_loads();
-            println!("R2P8B derive {} in {:.1} s", block_of(path), t0.elapsed().as_secs_f64());
+            println!(
+                "R2P8B derive {} in {:.1} s",
+                block_of(path),
+                t0.elapsed().as_secs_f64()
+            );
             let classes: Vec<char> = super::frame_classes(&frame)
                 .iter()
                 .map(|c| c.unwrap_or('-'))
@@ -2372,7 +2377,8 @@ mod tests {
                 for &a in &members {
                     let kind = kind_of(refs[a].name());
                     let (w, v) = frame.shapes[a];
-                    let layout = crate::multilinear_prove::layout_of(refs[a], w, v).expect("layout");
+                    let layout =
+                        crate::multilinear_prove::layout_of(refs[a], w, v).expect("layout");
                     let statement = layout.statement();
                     let shape = ArgueShape::of(&statement);
                     let chunks = (10..=22)
@@ -2456,7 +2462,8 @@ mod tests {
         // most one half a layer per tree, bins per stream at most min(trees, 32) (the note's first-fit
         // bound), each bin at most R(29) = 0 + 2 + ... + 28 = 210 rounds over 15 steps at degree 5.
         let mut ub = GroupCounts::default();
-        let (mut trees_g, mut trees_l, mut claims, mut factors, mut unpriced) = (0, 0, 0, 0, Vec::new());
+        let (mut trees_g, mut trees_l, mut claims, mut factors, mut unpriced) =
+            (0, 0, 0, 0, Vec::new());
         for (kind, m) in FINISH_LIST.iter().copied().chain([("LOCAL_BYTES", 1)]) {
             match kind_meta.get(kind) {
                 Some(&(_, f, c, _, local)) => {
@@ -2511,7 +2518,9 @@ mod tests {
             let n = b.loads.len();
             let today = b.loads.iter().fold(b.front, |a, &l| a.plus(l));
             let (tl, tp) = trace_rows(today);
-            let variable = |g: usize| matches!(b.classes[g], 'W' | 'F' | 'P') || (b.classes[g] == 'K' && b.partial_k[g]);
+            let variable = |g: usize| {
+                matches!(b.classes[g], 'W' | 'F' | 'P') || (b.classes[g] == 'K' && b.partial_k[g])
+            };
             // Sparse: today's emission + routing on variable groups + 10 % counted surcharge there.
             let mut sparse = b.front;
             let mut fixed_lb = b.front;
@@ -2571,7 +2580,10 @@ mod tests {
                 m(&up),
                 (m(&up) - m(&tp)) * S_PER_M,
             );
-            println!("R2P8B CHIPS {} today live {tl:?}\nR2P8B CHIPS {} today pad  {tp:?}\nR2P8B CHIPS {} sparse pad {sp:?}\nR2P8B CHIPS {} fixedLB pad {lp:?}\nR2P8B CHIPS {} fixedUB pad {up:?}", b.name, b.name, b.name, b.name, b.name);
+            println!(
+                "R2P8B CHIPS {} today live {tl:?}\nR2P8B CHIPS {} today pad  {tp:?}\nR2P8B CHIPS {} sparse pad {sp:?}\nR2P8B CHIPS {} fixedLB pad {lp:?}\nR2P8B CHIPS {} fixedUB pad {up:?}",
+                b.name, b.name, b.name, b.name, b.name
+            );
             for g in 0..n {
                 println!(
                     "R2P8B G {} g{g} {} var {} rows {:?} payloads {} draws {} rounds {}",
@@ -2584,6 +2596,347 @@ mod tests {
                     b.counts[g].rounds
                 );
             }
+        }
+    }
+
+    /// One level-1 layout from real program rows: tables, padded rows, committed cells, groups
+    /// (roots), the widest table, under per-chip cuts (`None` = the format's).
+    struct L1Layout {
+        tables: usize,
+        padded: usize,
+        cells: usize,
+        groups: usize,
+        widest: (usize, usize),
+        by_chip: Vec<(usize, Vec<usize>)>,
+        b3l: [usize; 5],
+    }
+
+    fn l1_layout(
+        plan: &WhirBlockPlan,
+        rows: &crate::lfm::wlfm::ProgramRows,
+        cuts: [Option<u32>; crate::lfm::compiler::NUM_CHIPS],
+    ) -> L1Layout {
+        let _cuts = crate::lfm::wlfm::test_format::set_chip_cuts(cuts);
+        let build = crate::lfm::levels::level1_shape_of_rows(plan, rows).expect("level-1 shape");
+        let a = &build.artifacts;
+        let shapes = a.shapes(&a.airs());
+        let padded: usize = a.table_num_vars.iter().map(|&v| 1usize << v).sum();
+        let cells: usize = shapes.iter().map(|&(w, v)| w << v).sum();
+        let widest = shapes
+            .iter()
+            .copied()
+            .max_by_key(|&(w, v)| (w, v))
+            .unwrap_or_default();
+        L1Layout {
+            tables: a.table_num_vars.len(),
+            padded,
+            cells,
+            groups: a.sizes.len(),
+            widest,
+            by_chip: a
+                .lfm_chunks
+                .iter()
+                .enumerate()
+                .map(|(c, ch)| (c, ch.clone()))
+                .collect(),
+            b3l: [
+                a.b3l.rounds.iter().sum::<usize>() + a.b3l.heads.iter().sum::<usize>(),
+                a.b3l.rounds.len() + a.b3l.heads.len(),
+                a.b3l.muxes.iter().sum(),
+                a.b3l.caps.iter().sum(),
+                a.b3l.cap_reads.iter().sum(),
+            ],
+        }
+    }
+
+    /// Piece 8b′ (D-ROUTE2-PIECE8-astra, "Repricing after 8b"): price the normal profile on the
+    /// PRODUCTION level-1 layout. Real `ProgramRows` by compiler family from the closed-block count
+    /// pass (`count_closed_block_parts` + `plan_pieces`, per part: front, each group, tail), laid out by
+    /// the production shape builder (`table_rows`, chip cuts, lean B3L/MUX/CAP/CAP_READ cuts, groups
+    /// = roots). Candidate: every variable position (W, F, P, partial K) at its class's per-family
+    /// maximum over the three manifests, +10 % counted execution there, + routing of one extension
+    /// word a payload: P + 5 D words into each of HINT, CAP and CAP_READ (class-max P, D), with the
+    /// note's keyed cuts on base ALU / ext ALU / HINT.
+    #[test]
+    #[ignore = "route-2 piece 8b': needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_piece8b_prime_layouts() {
+        use crate::lfm::compiler::{NUM_CHIPS, chip};
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use crate::lfm::wlfm::ProgramRows;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let width = crate::lfm::compiler::emit_rows(&[], 0)
+            .into_array()
+            .map(|b| b.width);
+        struct Block {
+            name: String,
+            plan: WhirBlockPlan,
+            classes: Vec<char>,
+            parts: Vec<[usize; NUM_CHIPS]>,
+            totals: [usize; NUM_CHIPS],
+            counts: Vec<GroupCounts>,
+        }
+        let mut blocks = Vec::new();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame0 =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let canon = super::canonical_order(&super::frame_labels(&frame0));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let t0 = std::time::Instant::now();
+            let plan =
+                WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive");
+            let counts = plan.count_closed_block_parts(4).expect("count");
+            let pieces =
+                crate::lfm::pieces::plan_pieces(&counts, plan.closed_block_builder().b3_lean())
+                    .expect("pieces");
+            println!(
+                "R2P8BP derive+count {} in {:.1} s",
+                block_of(path),
+                t0.elapsed().as_secs_f64()
+            );
+            assert_eq!(
+                pieces.rows.len(),
+                frame.sizes.len() + 2,
+                "front + groups + tail"
+            );
+            let refs = frame.airs.air_refs();
+            let mut at = 0usize;
+            let mut classes = Vec::new();
+            let mut gcounts = Vec::new();
+            let fc = super::frame_classes(&frame);
+            for (g, &size) in frame.sizes.iter().enumerate() {
+                let members: Vec<usize> = frame.order[at..at + size].to_vec();
+                at += size;
+                gcounts.push(group_counts(&frame, &members));
+                let k = members
+                    .iter()
+                    .filter(|&&a| kind_of(refs[a].name()) == "KECCAK_RND")
+                    .count();
+                classes.push(match fc[g] {
+                    Some('K') if k < 5 => 'k',
+                    Some(c) => c,
+                    None => '-',
+                });
+            }
+            blocks.push(Block {
+                name: block_of(path),
+                plan,
+                classes,
+                parts: pieces.rows.clone(),
+                totals: pieces.totals,
+                counts: gcounts,
+            });
+        }
+        let variable = |c: char| matches!(c, 'W' | 'F' | 'P' | 'k');
+        // Class capacities: per-family max over the three manifests (a partial K takes a full K's).
+        let mut cap_rows: BTreeMap<char, [usize; NUM_CHIPS]> = BTreeMap::new();
+        let mut cap_counts: BTreeMap<char, (usize, usize)> = BTreeMap::new();
+        for b in &blocks {
+            for (g, &c) in b.classes.iter().enumerate() {
+                let r = cap_rows.entry(c).or_insert([0; NUM_CHIPS]);
+                for (x, &y) in r.iter_mut().zip(&b.parts[g + 1]) {
+                    *x = (*x).max(y);
+                }
+                let e = cap_counts.entry(c).or_default();
+                e.0 = e.0.max(b.counts[g].payloads);
+                e.1 = e.1.max(b.counts[g].draws);
+            }
+        }
+        if let (Some(full), Some(cf)) = (cap_rows.get(&'K').copied(), cap_counts.get(&'K').copied())
+        {
+            if let Some(p) = cap_rows.get_mut(&'k') {
+                for (x, &y) in p.iter_mut().zip(&full) {
+                    *x = (*x).max(y);
+                }
+            }
+            if let Some(p) = cap_counts.get_mut(&'k') {
+                p.0 = p.0.max(cf.0);
+                p.1 = p.1.max(cf.1);
+            }
+        }
+        for (k, r) in &cap_rows {
+            println!(
+                "R2P8BP CAP class {k} rows {r:?} payloads/draws {:?}",
+                cap_counts[k]
+            );
+        }
+        let names = [
+            "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+            "CAP", "CAP_READ",
+        ];
+        for b in &blocks {
+            // Measured (O3 run6): L1 padded rows C / S, Run C control L1 prove s, O3 Δ, gate B, the
+            // note's candidate cuts (BALU, XALU, HINT) and modelled extra padded rows.
+            let (meas_c, meas_s, l1_s, o3, gate, cuts, model_extra) = match b.name.as_str() {
+                "25475471" => (14.66, 14.80, 0.869, 0.023, 0.20, (20, 22, 22), 706_560usize),
+                "25481021" => (29.36, 29.16, 1.688, -0.088, 0.30, (21, 22, 22), 713_216),
+                _ => (20.41, 20.41, 1.355, 0.049, 0.20, (22, 21, 21), 1_206_272),
+            };
+            let base = ProgramRows {
+                real: b.totals,
+                width,
+                greedy_lean_tail: false,
+            };
+            let mut cand = b.totals;
+            let mut routed = 0usize;
+            let mut nvar = 0usize;
+            for (g, &c) in b.classes.iter().enumerate() {
+                if !variable(c) {
+                    continue;
+                }
+                nvar += 1;
+                let cap = cap_rows[&c];
+                for i in 0..NUM_CHIPS {
+                    cand[i] = cand[i] - b.parts[g + 1][i] + (cap[i] * 110).div_ceil(100);
+                }
+                let (p, d) = cap_counts[&c];
+                routed += p + 5 * d;
+            }
+            for c in [chip::HINT, chip::CAP, chip::CAP_READ] {
+                cand[c] += routed;
+            }
+            let cand = ProgramRows {
+                real: cand,
+                width,
+                greedy_lean_tail: false,
+            };
+            let mut keyed = [None; NUM_CHIPS];
+            keyed[chip::BALU] = Some(cuts.0);
+            keyed[chip::XALU] = Some(cuts.1);
+            keyed[chip::HINT] = Some(cuts.2);
+            let lb = l1_layout(&b.plan, &base, [None; NUM_CHIPS]);
+            let ls = l1_layout(&b.plan, &cand, [None; NUM_CHIPS]);
+            let lk = l1_layout(&b.plan, &cand, keyed);
+            // Best keyed cut on the three families over {20, 21, 22}^3 at 6 ms a table.
+            let spm = l1_s / meas_c;
+            let price = |l: &L1Layout, per_table: f64| {
+                o3 + (l.padded as f64 - lb.padded as f64) / 1e6 * spm
+                    + per_table * (l.tables as f64 - lb.tables as f64).max(0.0)
+            };
+            // Also outside the note's premise: SELECT keyed too (its real family is small, near 2^18).
+            let mut best = (f64::MAX, (0, 0, 0));
+            let mut best_sel = (f64::MAX, (0, 0, 0, 0), 0usize);
+            for x in 20..=22 {
+                for y in 20..=22 {
+                    for z in 20..=22 {
+                        for w in [17, 18, 19, 20, 22] {
+                            let mut k = [None; NUM_CHIPS];
+                            k[chip::BALU] = Some(x);
+                            k[chip::XALU] = Some(y);
+                            k[chip::HINT] = Some(z);
+                            if w < 22 {
+                                k[chip::SELECT] = Some(w);
+                            }
+                            let l = l1_layout(&b.plan, &cand, k);
+                            let s = price(&l, 0.006);
+                            if w == 22 && s < best.0 {
+                                best = (s, (x, y, z));
+                            }
+                            if s < best_sel.0 {
+                                best_sel = (s, (x, y, z, w), l.padded);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut ks = keyed;
+            ks[chip::SELECT] = Some(18);
+            let lks = l1_layout(&b.plan, &cand, ks);
+            println!(
+                "R2P8BP GATE {} note cuts + SELECT 18: Δpadded {:+.3} M (ratio {:.2}) Δtables {:+} Δgroups {:+} total {:+.3} s (10 ms {:+.3}) | best with SELECT keyed {:?} total {:+.3} s Δpadded {:+.3} M",
+                b.name,
+                (lks.padded as f64 - lb.padded as f64) / 1e6,
+                (lks.padded as f64 - lb.padded as f64) / model_extra as f64,
+                lks.tables as i64 - lb.tables as i64,
+                lks.groups as i64 - lb.groups as i64,
+                price(&lks, 0.006),
+                price(&lks, 0.010),
+                best_sel.1,
+                best_sel.0,
+                (best_sel.2 as f64 - lb.padded as f64) / 1e6
+            );
+            let m = |x: usize| x as f64 / 1e6;
+            println!(
+                "R2P8BP {} tuple {} variable positions {nvar} routed words a family {routed}",
+                b.name,
+                b.classes.iter().collect::<String>()
+            );
+            println!(
+                "R2P8BP {} real rows base  {:?}",
+                b.name,
+                names.iter().zip(&base.real).collect::<Vec<_>>()
+            );
+            println!(
+                "R2P8BP {} real rows cand  {:?}",
+                b.name,
+                names.iter().zip(&cand.real).collect::<Vec<_>>()
+            );
+            println!(
+                "R2P8BP {} RECONCILE base padded {:.3} M vs O3 measured S {meas_s:.2} / C {meas_c:.2} M ({:+.2} % vs S)",
+                b.name,
+                m(lb.padded),
+                100.0 * (m(lb.padded) - meas_s) / meas_s
+            );
+            for (tag, l) in [
+                ("base", &lb),
+                ("cand stock cuts", &ls),
+                ("cand keyed cuts", &lk),
+            ] {
+                println!(
+                    "R2P8BP {} {tag}: tables {} padded {:.3} M cells {:.1} M groups(roots) {} widest {:?} b3l [rows, tables, mux, cap, cap_read] {:?}",
+                    b.name,
+                    l.tables,
+                    m(l.padded),
+                    m(l.cells),
+                    l.groups,
+                    l.widest,
+                    l.b3l
+                );
+                println!(
+                    "R2P8BP {} {tag} chips {:?}",
+                    b.name,
+                    l.by_chip
+                        .iter()
+                        .map(|(c, ch)| format!("{}:{ch:?}", names.get(*c).unwrap_or(&"RANGE")))
+                        .collect::<Vec<_>>()
+                );
+            }
+            for (tag, l) in [("stock", &ls), ("keyed", &lk)] {
+                println!(
+                    "R2P8BP GATE {} {tag} cuts {cuts:?}: Δpadded {:+.3} M (model {:+.3} M, ratio {:.2}) Δtables {:+} Δgroups {:+} Δcells {:+.1} M | total O3+rows+6ms/table {:+.3} s (10 ms {:+.3}) vs gate {gate:+.2} -> {}",
+                    b.name,
+                    m(l.padded) - m(lb.padded),
+                    m(model_extra),
+                    (l.padded as f64 - lb.padded as f64) / model_extra as f64,
+                    l.tables as i64 - lb.tables as i64,
+                    l.groups as i64 - lb.groups as i64,
+                    m(l.cells) - m(lb.cells),
+                    price(l, 0.006),
+                    price(l, 0.010),
+                    if price(l, 0.006) <= gate {
+                        "PASS"
+                    } else {
+                        "FAIL"
+                    }
+                );
+            }
+            println!(
+                "R2P8BP GATE {} best keyed cuts {:?} total {:+.3} s vs gate {gate:+.2}",
+                b.name, best.1, best.0
+            );
         }
     }
 
