@@ -655,3 +655,109 @@ fn in_order_waves_tap_every_compression_once() {
         assert_eq!(level, in_order, "{order:?}: the level-order waves' taps");
     }
 }
+
+/// ★ Route 2's keyed per-family cuts ([`super::wlfm::ChipCuts`], S2): a level whose levers cut one
+/// chip (the base ALU) below the build's cut lays that chip out in several tables and every other
+/// chip as before; it proves and verifies natively, and its parent's leg executes over its proof
+/// (the parent reads the cut from the child's artifacts). The cut is a verifier constant: the
+/// uncut levers' artifacts (another shape, another identity) refuse the keyed proof, and the keyed
+/// artifacts refuse the uncut proof. Production's levels take theirs from
+/// [`super::levels::level_cuts`]: level 1 the base ALU at 2^20, level 2 the extension ALU at 2^19.
+#[test]
+fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
+    use super::compiler::{NUM_CHIPS, chip};
+    use super::executor::execute;
+    use super::wlfm::{
+        ChipCuts, WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, test_format, verify_wlfm,
+    };
+    use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_program};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build_under = |cuts: ChipCuts| {
+        build_wlfm_under(
+            &program,
+            HASHER,
+            WlfmRate::Two,
+            WlfmLevers {
+                cuts,
+                ..WlfmLevers::DEFAULT
+            },
+            true,
+        )
+        .expect("the lean fixture builds")
+    };
+    let plain = build_under(ChipCuts::NONE);
+    // The fixture's tallest LFM chip (the first eight entries are chips CONST..PUBLIC, in chip
+    // order; the ninth is the fixed range group), keyed at half its height.
+    let (big, rows) = (0..=chip::PUBLIC)
+        .map(|c| (c, plain.artifacts.lfm_chunks[c][0]))
+        .max_by_key(|&(c, n)| (n, std::cmp::Reverse(c)))
+        .expect("a chip");
+    assert!(rows >= 2, "a chip of two rows or more: {rows}");
+    let log = rows.trailing_zeros() - 1;
+    let mut keyed = [None; NUM_CHIPS];
+    keyed[big] = Some(log as u8);
+    let cut = build_under(ChipCuts(keyed));
+    let (a, b) = (&cut.artifacts, &plain.artifacts);
+    println!(
+        "KEYED CUT chip {big} at 2^{log}: {:?} (uncut {:?})",
+        a.lfm_chunks[big], b.lfm_chunks[big]
+    );
+    assert!(
+        a.lfm_chunks[big].len() > 1 && a.lfm_chunks[big].iter().all(|&n| n <= 1 << log),
+        "the keyed chip is cut at its own cut"
+    );
+    for c in 0..a.lfm_chunks.len() {
+        if c != big {
+            assert_eq!(
+                a.lfm_chunks[c], b.lfm_chunks[c],
+                "chip {c}: the build's cut"
+            );
+        }
+    }
+    assert_eq!(b.lfm_chunks[big].len(), 1, "uncut, one table");
+    assert_ne!(a.program_id, b.program_id, "the identity folds the shape");
+    assert_eq!(
+        a.levers().cuts,
+        ChipCuts(keyed),
+        "the artifacts keep the lever"
+    );
+
+    let proof = prove_wlfm(&program, &cut, &[]).expect("the keyed level proves");
+    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies natively");
+    let other = prove_wlfm(&program, &plain, &[]).expect("the uncut level proves");
+    assert!(
+        verify_wlfm(b, &proof, &proof.public_words).is_err(),
+        "the uncut verifier accepted the keyed proof"
+    );
+    assert!(
+        verify_wlfm(a, &other, &other.public_words).is_err(),
+        "the keyed verifier accepted the uncut proof"
+    );
+
+    // The parent: the leg over the keyed child executes over its proof.
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    execute(&leg, &[arena]).expect("the parent's leg accepts the keyed proof");
+
+    // The production key: level 1 base ALU 2^20, level 2 extension ALU 2^19, nothing else.
+    let l1 = super::levels::level_cuts(1);
+    let l2 = super::levels::level_cuts(2);
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        assert_eq!(l1.log_for(Some(chip::BALU), 22), 20);
+        assert_eq!(l2.log_for(Some(chip::XALU), 22), 19);
+        assert_eq!(l1.log_for(Some(chip::XALU), 22), 22);
+        assert_eq!(l2.log_for(Some(chip::BALU), 22), 22);
+        assert_eq!(super::levels::level_cuts(3), ChipCuts::NONE);
+    }
+    assert_eq!(
+        super::levels::levers_bound(super::levels::DEFAULT_BLOCK_LAST, false, 1, false).cuts,
+        ChipCuts::NONE,
+        "an unbound chain takes no keyed cut"
+    );
+}

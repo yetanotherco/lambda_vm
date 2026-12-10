@@ -354,19 +354,23 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None }";
+// `cuts`: route 2's keyed per-family cuts lever (S2); none on an unbound level.
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {} }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
+// `cuts`: route 2's keyed cut, level 1's base ALU (chip 1) at 2^20 (S2).
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, shrink: None, argue_bin: None, grind: None }";
+     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20} }";
 
 /// The last level's levers under the default block's binding.
+// `cuts`: route 2's keyed cut, level 2's extension ALU (chip 2) at 2^19 (S2).
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None }";
+     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {2: 19} }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
+// `cuts`: none on an unbound level (S2's lever).
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), shrink: None, argue_bin: None, grind: None }";
+     first_fold: Some(4), shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {} }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -3189,7 +3193,11 @@ fn pieces_costs(
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log());
+        let (tables, _, _) = super::wlfm::table_rows(
+            &rows,
+            super::wlfm::wlfm_chunk_log(),
+            &super::levels::level_cuts(1),
+        );
         let counts_of: Vec<usize> = {
             let build = super::levels::build_level_shape(
                 &rows,

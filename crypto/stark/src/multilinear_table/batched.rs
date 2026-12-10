@@ -192,9 +192,10 @@ pub fn argue_plan(shapes: &[ArgueShape], bin_log_cells: u8) -> ArguePlan {
 ///
 /// Each table's trees are [`chunking`]'s under `pack`, one unit of
 /// `c·2^{n_T+b}` input cells (`2^{k_T}` under [`GkrPack::Off`]). Bins: units
-/// sorted by `(cells desc, index asc)`, first-fit-decreasing under
-/// `Σ cells ≤ 2^{bin_log_cells}`; a unit at or over the cap sits alone. Bins
-/// run in the order they open, each in table order.
+/// in table order (route 2's canonical first-fit: the group's table order is
+/// its slot order), first-fit under `Σ cells ≤ 2^{bin_log_cells}`; a unit at or
+/// over the cap sits alone. Bins run in the order they open, each in table
+/// order.
 pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack) -> ArguePlan {
     let cap = 1u128 << bin_log_cells.min(127);
     let chunks: Vec<Chunking> = shapes.iter().map(|shape| chunking(shape, pack)).collect();

@@ -19,13 +19,13 @@ use crate::tables::types::{FE, FEE, GoldilocksField};
 use super::builder::LfmProgramSource;
 use super::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
 use super::instr::{Addr, Instr};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_rounds};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_cuts, level_rounds};
 use super::pieces::{
     Joiner, LevelFrame, PieceStart, Refusal, SealedPiece, consume, row_faults::RowFault,
 };
 use super::validator::{LfmViolation, validate};
 use super::whir_block::{ClosedPart, WhirBlockPlan};
-use super::wlfm::{ProgramRows, table_rows, wlfm_chunk_log};
+use super::wlfm::{ChipCuts, ProgramRows, table_rows, wlfm_chunk_log};
 
 /// The closed program emitted part by part: the whole program's source
 /// (finished: its select pass made), each part's instructions as emitted
@@ -220,7 +220,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn frame(&self, points: &[Vec<FEE>]) -> LevelFrame {
-        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log());
+        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log(), &level_cuts(1));
         LevelFrame::new(
             tables,
             &self.counts,
@@ -502,7 +502,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let points = points_for(&a.table_num_vars, &a.counts, 41);
         let frame = std::sync::Arc::new(
             LevelFrame::new(
-                table_rows(&rows, wlfm_chunk_log()).0,
+                table_rows(&rows, wlfm_chunk_log(), &level_cuts(1)).0,
                 &a.counts,
                 &points,
                 pieces.totals,
@@ -741,7 +741,7 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
             .into_array()
             .map(|b| b.width),
     };
-    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log());
+    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log(), &ChipCuts::NONE);
     let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
     let num_vars: Vec<u8> = tables
         .iter()
@@ -1867,7 +1867,7 @@ impl Hand {
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log(), &ChipCuts::NONE);
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -2594,7 +2594,11 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
         );
         // And the shape's tables are the build's (prepare_wlfm_built checks
         // its groups against the shape from the rows, row ranges included).
-        let (tables, _, b3l) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
+        let (tables, _, b3l) = table_rows(
+            &ProgramRows::of(&program),
+            wlfm_chunk_log(),
+            &ChipCuts::NONE,
+        );
         assert_eq!(b3l, whole);
         assert!(!tables.is_empty());
     }

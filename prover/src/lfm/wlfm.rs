@@ -237,6 +237,61 @@ pub struct WlfmLevers {
     /// ([`crate::zf_format::PRODUCTION_WHIR_GRIND_BITS`]). The query count
     /// follows from it by the production rule, so more bits run fewer queries.
     pub grind: Option<u8>,
+    /// Each LFM chip's table cut when not the format's ([`ChipCuts`]): route 2's
+    /// keyed per-family cuts, level by level ([`super::levels::levers_bound`]).
+    pub cuts: ChipCuts,
+}
+
+/// ★ Each LFM chip's own table cut: chip `c`'s tables at most `2^cuts[c]` rows
+/// ([`chip_chunk_rows`]), `None` the build's cut ([`WLFM_CHUNK_LOG`]). A format value
+/// both sides name (route 2's keyed per-family cuts, [`ChipCuts::route2_level`]),
+/// never a proof's; the identity folds the shape it gives (each chip's table count
+/// and every table's height). The shape builder ([`table_rows`]), the prepared
+/// columns ([`prepare_wlfm_built`]), the pieces' frame and every parent read it
+/// from the levers, so one value cuts every side alike.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ChipCuts(pub(crate) [Option<u8>; super::compiler::NUM_CHIPS]);
+
+/// The keyed chips only, `chip: log` (`ChipCuts {}` for none).
+impl std::fmt::Debug for ChipCuts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChipCuts ")?;
+        f.debug_map()
+            .entries(
+                self.0
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(c, log)| log.map(|log| (c, log))),
+            )
+            .finish()
+    }
+}
+
+impl ChipCuts {
+    /// Every chip at the build's cut.
+    pub const NONE: Self = Self([None; super::compiler::NUM_CHIPS]);
+
+    /// Route 2's keyed cuts at chain level `index` (from 1): level 1's base ALU at
+    /// 2^20 rows, level 2's extension ALU at 2^19 (the normal profile's fixed key, P1
+    /// and R3b in ROUTE2-PROTO-log); every other level and chip at the build's cut.
+    /// Per-block cuts belong to the per-tuple profiles, not built.
+    pub const fn route2_level(index: usize) -> Self {
+        use super::compiler::chip;
+        let mut cuts = [None; super::compiler::NUM_CHIPS];
+        match index {
+            1 => cuts[chip::BALU] = Some(20),
+            2 => cuts[chip::XALU] = Some(19),
+            _ => {}
+        }
+        Self(cuts)
+    }
+
+    /// Chip `chip`'s cut (`None`: the fixed range group), else `default`. Never taller
+    /// than `default`: a keyed cut only cuts smaller.
+    pub(crate) fn log_for(&self, chip: Option<usize>, default: u32) -> u32 {
+        chip.and_then(|c| self.0.get(c).copied().flatten())
+            .map_or(default, |log| u32::from(log).min(default))
+    }
 }
 
 impl WlfmLevers {
@@ -249,6 +304,7 @@ impl WlfmLevers {
         shrink: None,
         argue_bin: None,
         grind: None,
+        cuts: ChipCuts::NONE,
     };
 
     /// Today's format with the instruction columns bound per `prep`.
@@ -261,6 +317,7 @@ impl WlfmLevers {
             shrink: None,
             argue_bin: None,
             grind: None,
+            cuts: ChipCuts::NONE,
         }
     }
 }
@@ -320,6 +377,16 @@ fn chunk_log() -> u32 {
         return log;
     }
     WLFM_CHUNK_LOG
+}
+
+/// Chip `chip`'s cut (`None`: the fixed range group) under `cut` and the levers'
+/// `cuts` ([`ChipCuts::log_for`]), or a test's per-chip override (route-2 pricing).
+fn chip_cut(chip: Option<usize>, cut: u32, cuts: &ChipCuts) -> u32 {
+    #[cfg(test)]
+    if let Some(log) = chip.and_then(test_format::chip_cut) {
+        return log;
+    }
+    cuts.log_for(chip, cut)
 }
 
 // The narrow-chips knob is a prover's choice read from the environment, so it
@@ -771,6 +838,9 @@ pub struct WlfmArtifacts {
     pub argue_bin: Option<u8>,
     /// The query grind's bits when not the format's (folded into `config`).
     pub grind: Option<u8>,
+    /// Each LFM chip's table cut when not the build's ([`WlfmLevers::cuts`]; the
+    /// identity folds the shape it gives, `lfm_chunks`).
+    pub cuts: ChipCuts,
 
     /// The chains' round form: `Some(shrink)` under the WHIR round form
     /// ([`wlfm_config_rounds`], folded into `config`), `None` today's. Held
@@ -974,6 +1044,7 @@ impl LeafArtifacts {
             // A leaf bound by evaluation: its columns digested by the join,
             // no prepared stack ([`super::levels::levers_bound`]'s level 1).
             levers.prep = WlfmPrep::Digested;
+            levers.cuts = super::levels::level_cuts(1);
         }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
         let sizes =
@@ -1022,6 +1093,7 @@ impl LeafArtifacts {
             shrink: levers.shrink,
             argue_bin: levers.argue_bin,
             grind: levers.grind,
+            cuts: levers.cuts,
 
             rounds,
             lfm_chunks: self.lfm_chunks,
@@ -1046,6 +1118,7 @@ impl WlfmArtifacts {
             shrink: self.shrink,
             argue_bin: self.argue_bin,
             grind: self.grind,
+            cuts: self.cuts,
         }
     }
 
@@ -1112,6 +1185,7 @@ impl WlfmArtifacts {
             shrink,
             argue_bin,
             grind,
+            cuts,
 
             rounds,
             lfm_chunks,
@@ -1135,6 +1209,7 @@ impl WlfmArtifacts {
             shrink: *shrink,
             argue_bin: *argue_bin,
             grind: *grind,
+            cuts: *cuts,
 
             rounds: *rounds,
             lfm_chunks: lfm_chunks.clone(),
@@ -2527,6 +2602,7 @@ pub(crate) enum TableSource {
 pub(crate) fn table_rows(
     rows: &ProgramRows,
     cut: u32,
+    cuts: &ChipCuts,
 ) -> (Vec<TableRows>, Vec<Vec<usize>>, B3lShape) {
     use super::compiler::chip;
     let padded = super::layout::padded_rows;
@@ -2561,10 +2637,7 @@ pub(crate) fn table_rows(
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
     for (source, real, width, padded_rows) in lfm {
-        #[cfg(test)]
-        let cut = source
-            .and_then(|(chip, _)| test_format::chip_cut(chip))
-            .unwrap_or(cut);
+        let cut = chip_cut(source.map(|(chip, _)| chip), cut, cuts);
         let chunks = chip_chunk_rows(real, padded_rows, cut);
         let mut start = 0usize;
         for &rows in &chunks {
@@ -2664,7 +2737,7 @@ pub(crate) fn wlfm_shape(
     rounds: Option<u8>,
     cut: u32,
 ) -> Result<WlfmShape, String> {
-    let (tables, lfm_chunks, b3l) = table_rows(rows, cut);
+    let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts);
     let lfm = whir_lfm_airs(&air_options());
     let chip_count = lfm.air_refs().len();
     if chip_count != lfm_chunks.len() {
@@ -2756,6 +2829,7 @@ pub(crate) fn prepare_wlfm_shape(
         shrink,
         argue_bin,
         grind,
+        cuts,
     } = levers;
     if !prep.is_bound() {
         return Err(format!(
@@ -2786,6 +2860,7 @@ pub(crate) fn prepare_wlfm_shape(
         shrink,
         argue_bin,
         grind,
+        cuts,
 
         rounds,
         lfm_chunks,
@@ -2838,6 +2913,7 @@ pub(crate) fn prepare_wlfm_built(
         shrink,
         argue_bin,
         grind,
+        cuts,
     } = levers;
     // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
     // their heights and counts, the config and the groups.
@@ -2862,7 +2938,11 @@ pub(crate) fn prepare_wlfm_built(
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
     for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows(group.real_rows, group.padded_rows, cut);
+        let chunks = chip_chunk_rows(
+            group.real_rows,
+            group.padded_rows,
+            chip_cut(chip, cut, &cuts),
+        );
         if chunks.len() == 1 {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
@@ -3032,6 +3112,7 @@ pub(crate) fn prepare_wlfm_built(
             shrink,
             argue_bin,
             grind,
+            cuts,
 
             rounds,
             lfm_chunks,
@@ -3091,6 +3172,7 @@ pub(crate) fn prepare_wlfm_built(
         shrink,
         argue_bin,
         grind,
+        cuts,
 
         rounds,
         lfm_chunks,

@@ -3250,15 +3250,37 @@ mod tests {
                 );
             }
             // R3b: today's program (or, under LAMBDA_VM_ROUTE2_BOUNDED_F, the bounded F ladders)
-            // under P1's fixed keyed cuts: level 1 BALU at 20, level 2 XALU at 19.
+            // under P1's fixed keyed cuts: level 1 BALU at 20, level 2 XALU at 19. S2: those are
+            // the production levers (`ChipCuts::route2_level`, no test override); the override
+            // path must lay out the same tables.
             {
                 let mut c1 = [None; NUM_CHIPS];
                 c1[chip::BALU] = Some(20);
                 let mut c2 = [None; NUM_CHIPS];
                 c2[chip::XALU] = Some(19);
-                let b1 = l1_build(&b.plan, &base, c1);
+                let b1 = l1_build(&b.plan, &base, [None; NUM_CHIPS]);
                 let l1 = layout_of(&b1);
-                let (_, l2) = parent_cut(&b1, c2);
+                let (_, l2) = parent_cut(&b1, [None; NUM_CHIPS]);
+                let o1 = l1_build(&b.plan, &base, c1);
+                let (_, o2) = parent_cut(&o1, c2);
+                assert_eq!(
+                    (
+                        b1.artifacts.table_num_vars.clone(),
+                        &b1.artifacts.lfm_chunks
+                    ),
+                    (
+                        o1.artifacts.table_num_vars.clone(),
+                        &o1.artifacts.lfm_chunks
+                    ),
+                    "{}: level 1's production keyed cuts are the override's",
+                    b.name
+                );
+                assert_eq!(
+                    (l2.padded, l2.tables, &l2.by_chip),
+                    (o2.padded, o2.tables, &o2.by_chip),
+                    "{}: level 2's production keyed cuts are the override's",
+                    b.name
+                );
                 println!(
                     "R2R3B KEYED {} bounded_f {}: L1 BALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
                     b.name,

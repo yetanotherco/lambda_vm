@@ -222,9 +222,33 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
 pub(crate) fn levers_bound(
     last: LastLevel,
     bound: bool,
-    _index: usize,
+    index: usize,
     is_last: bool,
 ) -> WlfmLevers {
+    let levers = levers_bound_uncut(last, bound, is_last);
+    WlfmLevers {
+        cuts: if bound {
+            level_cuts(index)
+        } else {
+            super::wlfm::ChipCuts::NONE
+        },
+        ..levers
+    }
+}
+
+/// The keyed per-family cuts of a bound (block) chain's level `index` (from 1): route 2's
+/// ([`super::wlfm::ChipCuts::route2_level`]) under its slot groups
+/// ([`crate::block_whir::ROUTE2_SLOT_GROUPS`]), else none. A verifier constant of the level.
+pub(crate) fn level_cuts(index: usize) -> super::wlfm::ChipCuts {
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        super::wlfm::ChipCuts::route2_level(index)
+    } else {
+        super::wlfm::ChipCuts::NONE
+    }
+}
+
+/// [`levers_bound`] before its keyed cuts.
+fn levers_bound_uncut(last: LastLevel, bound: bool, is_last: bool) -> WlfmLevers {
     if bound && !is_last && !pinned_poc() {
         return WlfmLevers {
             prep: WlfmPrep::Digested,
@@ -3840,7 +3864,7 @@ pub(crate) fn shape_in_pieces<'a>(
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     let frame = LevelFrame::new(
-        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log()).0,
+        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log(), &build.artifacts.cuts).0,
         &build.artifacts.counts,
         &points,
         pieces.totals,
