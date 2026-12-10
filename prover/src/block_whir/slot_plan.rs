@@ -2930,7 +2930,6 @@ mod tests {
                     if total <= gate { "PASS" } else { "FAIL" }
                 );
             }
-            let m = |x: usize| x as f64 / 1e6;
             println!(
                 "R2P8BP {} tuple {} variable positions {nvar} routed words a family {routed}",
                 b.name,
@@ -3000,6 +2999,354 @@ mod tests {
                 b.name, best.1, best.0
             );
         }
+    }
+
+    /// One F kind's argue metadata at one height: per stream (global, local) the table's unit as the
+    /// host chunks it: (trees, tree input vars, unit input cells, chunk-combine vars, halves).
+    type StreamUnit = Option<(usize, usize, u128, usize, usize)>;
+
+    /// An F kind's AIR metadata: (width, factors, degree, global and local interactions).
+    type FMeta = (usize, usize, usize, usize, usize);
+
+    /// One admitted AIR variant of an F kind: (width, factors, degree, global and local interactions)
+    /// and its units at every height `n` the cell budget allows (`w · 2^n ≤ G`).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FKindCert {
+        meta: FMeta,
+        units: Vec<(usize, [StreamUnit; 2])>,
+    }
+
+    /// The F certificate's raw-cell budget G (four polynomials under the 2^27 stack cap) and bin cap C.
+    const F_CERT_G: u128 = 1 << 29;
+    const F_CERT_C: u128 = 1 << 26;
+
+    /// The F admission premises of the certificate: every table a FINISH_LIST kind (or the closer)
+    /// within its multiplicity, its metadata one certified variant, the closer at log 16, and the
+    /// group's raw cells at most G. `tables` = (kind, metadata, height).
+    fn f_cert_admits(
+        tables: &[(&str, FMeta, usize)],
+        pinned: &BTreeMap<String, Vec<FKindCert>>,
+    ) -> Result<(), String> {
+        let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut cells = 0u128;
+        for &(kind, meta, n) in tables {
+            let cap = FINISH_LIST
+                .iter()
+                .chain(&[("LOCAL_BYTES", 1)])
+                .find(|k| k.0 == kind)
+                .ok_or(format!("{kind}: not an F kind"))?
+                .1;
+            let e = seen.entry(kind).or_default();
+            *e += 1;
+            if *e > cap {
+                return Err(format!("{kind}: more than {cap} slots"));
+            }
+            if !pinned
+                .get(kind)
+                .is_some_and(|v| v.iter().any(|c| c.meta == meta))
+            {
+                return Err(format!(
+                    "{kind}: AIR variant {meta:?} outside the certificate"
+                ));
+            }
+            if kind == "LOCAL_BYTES" && n != 16 {
+                return Err("the closer is not at log 16".into());
+            }
+            cells += (meta.0 as u128) << n;
+        }
+        if cells > F_CERT_G {
+            return Err(format!("{cells} raw cells over G"));
+        }
+        Ok(())
+    }
+
+    /// Piece 8b′.2: the integer F certificate (D-ROUTE2-PIECE8-astra, "A tighter F certificate").
+    /// Metadata from the release AIRs of the three statements' frames (every F-kind instance, as a
+    /// variant), every integer height the cell budget allows, host chunking on each stream. Scores in
+    /// units of 1/G: `a·G + Σ_kind mult · max(0, max_n [f·G − a·w·2^n])`.
+    #[test]
+    #[ignore = "route-2 piece 8b'.2: needs CENSUS_ELF + CENSUS_FILES (slot-packed proofs)"]
+    fn route2_piece8b2_f_certificate() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use multilinear::gkr_lockstep::{GkrLadder, ladder_steps};
+        use stark::multilinear_table::batched::ClassTables;
+        use stark::multilinear_table::{ArgueShape, chunking};
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let buses = &crate::tables::local_bytes::LOCAL_BUSES;
+        // A tree's halves across the double ladder: the most it adds to any taller bin.
+        let lone = |iv: &[usize]| -> usize {
+            ladder_steps(iv, GkrLadder::Double)
+                .iter()
+                .map(|s| s.halves())
+                .sum()
+        };
+        let halves_of = |h: usize| {
+            (h..=32)
+                .map(|top| lone(&[top, h]) - lone(&[top]))
+                .max()
+                .unwrap_or(0)
+        };
+        let mut pinned: BTreeMap<String, Vec<FKindCert>> = BTreeMap::new();
+        let mut stack = None;
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let multilinear::whir_chain::ArgueFormat::Batched {
+                bin_log_cells,
+                pack,
+                ..
+            } = frame.config.format.argue
+            else {
+                panic!("batched")
+            };
+            assert_eq!(1u128 << bin_log_cells, F_CERT_C, "bin cap");
+            stack = Some(frame.config.format.stack);
+            let refs = frame.airs.air_refs();
+            for (a, air) in refs.iter().enumerate() {
+                let kind = kind_of(air.name());
+                if !FINISH_LIST.iter().any(|k| k.0 == kind) && kind != "LOCAL_BYTES" {
+                    continue;
+                }
+                let (w, v0) = frame.shapes[a];
+                let heights: Vec<usize> = if kind == "LOCAL_BYTES" {
+                    vec![16]
+                } else {
+                    (0..=30).filter(|&n| (w as u128) << n <= F_CERT_G).collect()
+                };
+                let mut meta = None;
+                let mut units = Vec::new();
+                for n in heights {
+                    let layout = crate::multilinear_prove::layout_of(*air, w, n).expect("layout");
+                    let s = layout.statement();
+                    let ss = [s];
+                    let (il, ig) = stark::multilinear_table::batched::split_by_class(
+                        ss[0].interactions,
+                        buses,
+                    );
+                    meta = Some((
+                        w,
+                        ss[0].kinds.len(),
+                        ArgueShape::of(&ss[0]).degree,
+                        ig.len(),
+                        il.len(),
+                    ));
+                    let mut su: [StreamUnit; 2] = [None, None];
+                    for (i, local) in [false, true].into_iter().enumerate() {
+                        let split = ClassTables::split(&ss, buses, local);
+                        if split.members.is_empty() {
+                            continue;
+                        }
+                        let cs = split.statements(&ss).expect("class statements");
+                        let shape = ArgueShape::of(&cs[0]);
+                        let ch = chunking(&shape, pack);
+                        let tv = shape.num_vars + ch.slot_vars;
+                        su[i] = Some((
+                            ch.count,
+                            tv,
+                            (ch.count as u128) << tv,
+                            ch.combine_vars(),
+                            ch.count * halves_of(tv),
+                        ));
+                    }
+                    units.push((n, su));
+                }
+                let _ = v0;
+                let cert = FKindCert {
+                    meta: meta.expect("a height"),
+                    units,
+                };
+                let e = pinned.entry(kind).or_default();
+                if !e.contains(&cert) {
+                    e.push(cert);
+                }
+            }
+        }
+        println!("R2P8B2 stack cap {:?}", stack);
+        let mult = |k: &str| {
+            FINISH_LIST
+                .iter()
+                .chain(&[("LOCAL_BYTES", 1)])
+                .find(|x| x.0 == k)
+                .map_or(0, |x| x.1) as u128
+        };
+        for k in FINISH_LIST.iter().map(|k| k.0).chain(["LOCAL_BYTES"]) {
+            let v = pinned.get(k).map_or(0, Vec::len);
+            println!(
+                "R2P8B2 kind {k} x{} variants {v} meta {:?}",
+                mult(k),
+                pinned
+                    .get(k)
+                    .map(|v| v.iter().map(|c| c.meta).collect::<Vec<_>>())
+            );
+            assert!(v >= 1, "{k}: no release AIR seen");
+        }
+        // The additive bound for score f (in units of 1/G) at price a.
+        let bound = |a: u128, f: &dyn Fn(usize, &[StreamUnit; 2]) -> u128| -> u128 {
+            let mut total = a * F_CERT_G;
+            for (k, variants) in &pinned {
+                let mut best = 0u128;
+                for c in variants {
+                    for (n, su) in &c.units {
+                        let cost = a * ((c.meta.0 as u128) << n);
+                        best = best.max(f(*n, su).saturating_sub(cost));
+                    }
+                }
+                total += mult(k) * best;
+            }
+            total
+        };
+        let g = F_CERT_G;
+        let floor = |x: u128| x / g;
+        let frac = |x: u128| x as f64 / g as f64;
+        // Global bins: f = min(1, 2u/C) on the global stream.
+        let gb = bound(16, &|_, su| match su[0] {
+            Some((_, _, u, _, _)) => (2 * u * (g / F_CERT_C)).min(g),
+            _ => 0,
+        });
+        let global_bins = floor(gb) + 1;
+        let local_units: u128 = pinned
+            .iter()
+            .filter(|(_, v)| {
+                v.iter()
+                    .any(|c| c.units.iter().any(|(_, su)| su[1].is_some()))
+            })
+            .map(|(k, _)| mult(k))
+            .sum();
+        let trees = floor(bound(21, &|_, su| {
+            su.iter().flatten().map(|u| u.0 as u128).sum::<u128>() * g
+        }));
+        let halves = floor(bound(630, &|_, su| {
+            su.iter().flatten().map(|u| u.4 as u128).sum::<u128>() * g
+        }));
+        let combine = floor(bound(18, &|_, su| {
+            su.iter().flatten().map(|u| u.3 as u128).sum::<u128>() * g
+        }));
+        let (mut tree_h, mut row_h) = (0usize, 0usize);
+        for v in pinned.values() {
+            for c in v {
+                for (n, su) in &c.units {
+                    row_h = row_h.max(*n);
+                    for u in su.iter().flatten() {
+                        tree_h = tree_h.max(u.1);
+                    }
+                }
+            }
+        }
+        println!(
+            "R2P8B2 global bin score {:.9} (a=16) -> global bins <= {global_bins}; local units {local_units} -> local bins <= {local_units}; trees <= {trees} halves <= {halves} combine draws <= {combine}; tree height <= {tree_h} row height <= {row_h}",
+            frac(gb)
+        );
+        // Steps and rounds: for each even parent j, bins running it <= min(bin bound, tall units)
+        // on each stream. Local tall units: the local kinds' multiplicities with a unit taller than j.
+        let (mut steps, mut rounds) = (0u128, 0u128);
+        let mut j = 0usize;
+        while j < tree_h {
+            // Global units with a tree taller than j: f = 1 for each, the additive bound at its best
+            // price (for j >= 24 such a unit is at least C/2, so this is the bin score's own f).
+            let mut best_g = global_bins;
+            for a in [1u128, 2, 4, 8, 16, 32, 64] {
+                let tall = bound(a, &|_, su| match su[0] {
+                    Some((_, tv, ..)) if tv > j => g,
+                    _ => 0,
+                });
+                best_g = best_g.min(floor(tall));
+            }
+            let tall_l: u128 = pinned
+                .iter()
+                .filter(|(_, v)| {
+                    v.iter()
+                        .any(|c| c.units.iter().any(|(_, su)| su[1].is_some_and(|u| u.1 > j)))
+                })
+                .map(|(k, _)| mult(k))
+                .sum();
+            let count = best_g + tall_l.min(local_units);
+            println!(
+                "R2P8B2 parent {j}: bins <= {best_g} global + {} local",
+                tall_l.min(local_units)
+            );
+            steps += count;
+            rounds += count * j as u128;
+            j += 2;
+        }
+        let claims: u128 = FINISH_LIST.iter().map(|k| k.1 as u128).sum::<u128>() + local_units;
+        let factors: u128 = pinned
+            .iter()
+            .map(|(k, v)| mult(k) * v.iter().map(|c| c.meta.1 as u128).max().unwrap_or(0))
+            .sum();
+        let dmax = 6u128;
+        let payloads =
+            2 * trees + 5 * rounds + 4 * halves + 2 * claims + row_h as u128 * dmax + factors;
+        let draws = 3 * steps + rounds + combine + 2 * row_h as u128 + 1;
+        println!(
+            "R2P8B2 steps {steps} rounds {rounds} claims {claims} factors {factors} -> payloads {payloads} draws {draws} (note: 327 / 3,974 / 44,875 / 5,031)"
+        );
+        let gate = global_bins <= 21
+            && local_units <= 4
+            && tree_h <= 28
+            && row_h <= 26
+            && trees <= 109
+            && halves <= 2173
+            && combine <= 23
+            && payloads <= 44_875
+            && draws <= 5_031;
+        println!(
+            "R2P8B2 GATE certificate within the note's bounds: {}",
+            if gate { "PASS" } else { "FAIL" }
+        );
+        // Premises: a certified layout is admitted; a variant, an over-budget layout, an extra slot,
+        // a non-F kind and a moved closer are refused.
+        let meta = |k: &str| pinned[k][0].meta;
+        let ok: Vec<(&str, _, usize)> = vec![
+            ("KECCAK_RND", meta("KECCAK_RND"), 16),
+            ("LOCAL_BYTES", meta("LOCAL_BYTES"), 16),
+            ("SHIFT", meta("SHIFT"), 20),
+        ];
+        assert_eq!(f_cert_admits(&ok, &pinned), Ok(()));
+        let mut variant = ok.clone();
+        variant[2].1.0 += 1;
+        assert!(
+            f_cert_admits(&variant, &pinned).is_err(),
+            "a wider SHIFT variant"
+        );
+        let mut variant = ok.clone();
+        variant[2].1.3 += 1;
+        assert!(
+            f_cert_admits(&variant, &pinned).is_err(),
+            "an extra interaction"
+        );
+        let w = meta("SHIFT").0;
+        let n_over = (0..40)
+            .find(|&n| (w as u128) << n > F_CERT_G)
+            .expect("height");
+        let over = vec![("SHIFT", meta("SHIFT"), n_over)];
+        assert!(f_cert_admits(&over, &pinned).is_err(), "over G");
+        let four = vec![("KECCAK_RND", meta("KECCAK_RND"), 10); 4];
+        assert!(
+            f_cert_admits(&four, &pinned).is_err(),
+            "a fourth KECCAK_RND"
+        );
+        assert!(
+            f_cert_admits(&[("NOT_A_KIND", (1, 0, 2, 1, 0), 10)], &pinned).is_err(),
+            "a kind outside FINISH_LIST"
+        );
+        let mut moved = ok.clone();
+        moved[1].2 = 17;
+        assert!(
+            f_cert_admits(&moved, &pinned).is_err(),
+            "the closer off log 16"
+        );
+        assert!(gate, "the F certificate exceeds the note's bounds");
     }
 
     #[test]
