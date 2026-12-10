@@ -27,24 +27,81 @@ __device__ __constant__ uint64_t KECCAK_RC[24] = {
     0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
 };
 
-// Rotation offsets indexed by lane position x + 5*y. Standard Keccak rho.
-__device__ __constant__ uint32_t KECCAK_RHO_OFFSETS[25] = {
-    0,  1,  62, 28, 27,  // y=0: x=0..4
-    36, 44, 6,  55, 20,  // y=1
-    3,  10, 43, 25, 39,  // y=2
-    41, 45, 15, 21, 8,   // y=3
-    18, 2,  61, 56, 14,  // y=4
-};
+template <int N>
+__device__ __forceinline__ uint64_t rotl64_c(uint64_t x) {
+    if constexpr (N == 0) return x;
+#if defined(__CUDA_ARCH__)
+    // Single-cycle funnel-shift rotation (formally verified in Lean 4 via `lambdasm`).
+    uint32_t lo, hi, rlo, rhi;
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(lo), "=r"(hi) : "l"(x));
+    if constexpr (N < 32) {
+        asm("shf.l.wrap.b32 %0, %1, %2, %3;" : "=r"(rlo) : "r"(hi), "r"(lo), "n"(N));
+        asm("shf.l.wrap.b32 %0, %1, %2, %3;" : "=r"(rhi) : "r"(lo), "r"(hi), "n"(N));
+    } else if constexpr (N == 32) {
+        rlo = hi;
+        rhi = lo;
+    } else {
+        constexpr int K = N - 32;
+        asm("shf.l.wrap.b32 %0, %1, %2, %3;" : "=r"(rlo) : "r"(lo), "r"(hi), "n"(K));
+        asm("shf.l.wrap.b32 %0, %1, %2, %3;" : "=r"(rhi) : "r"(hi), "r"(lo), "n"(K));
+    }
+    uint64_t out;
+    asm("mov.b64 %0, {%1, %2};" : "=l"(out) : "r"(rlo), "r"(rhi));
+    return out;
+#else
+    return (x << N) | (x >> (64 - N));
+#endif
+}
 
-__device__ __forceinline__ uint64_t rotl64(uint64_t x, uint32_t n) {
-    return (n == 0) ? x : ((x << n) | (x >> (64 - n)));
+__device__ __forceinline__ uint64_t keccak_xor3(uint64_t a, uint64_t b, uint64_t c) {
+#if defined(__CUDA_ARCH__)
+    // Fused 3-input XOR via `lop3.b32 0x96` (formally verified in Lean 4 via `lambdasm`).
+    uint32_t al, ah, bl, bh, cl, ch, rl, rh;
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(al), "=r"(ah) : "l"(a));
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(bl), "=r"(bh) : "l"(b));
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(cl), "=r"(ch) : "l"(c));
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(rl) : "r"(al), "r"(bl), "r"(cl));
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(rh) : "r"(ah), "r"(bh), "r"(ch));
+    uint64_t out;
+    asm("mov.b64 %0, {%1, %2};" : "=l"(out) : "r"(rl), "r"(rh));
+    return out;
+#else
+    return a ^ b ^ c;
+#endif
+}
+
+__device__ __forceinline__ uint64_t keccak_chi(uint64_t a, uint64_t b, uint64_t c) {
+#if defined(__CUDA_ARCH__)
+    // Fused `a ^ (~b & c)` via `lop3.b32 0xd2` (formally verified in Lean 4 via `lambdasm`).
+    uint32_t al, ah, bl, bh, cl, ch, rl, rh;
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(al), "=r"(ah) : "l"(a));
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(bl), "=r"(bh) : "l"(b));
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(cl), "=r"(ch) : "l"(c));
+    asm("lop3.b32 %0, %1, %2, %3, 0xd2;" : "=r"(rl) : "r"(al), "r"(bl), "r"(cl));
+    asm("lop3.b32 %0, %1, %2, %3, 0xd2;" : "=r"(rh) : "r"(ah), "r"(bh), "r"(ch));
+    uint64_t out;
+    asm("mov.b64 %0, {%1, %2};" : "=l"(out) : "r"(rl), "r"(rh));
+    return out;
+#else
+    return a ^ ((~b) & c);
+#endif
 }
 
 __device__ __forceinline__ uint64_t bswap64(uint64_t x) {
     // Reverse byte order: turns a BE-serialised u64 into its LE-read lane.
+#if defined(__CUDA_ARCH__)
+    uint32_t lo, hi, rlo, rhi;
+    asm("mov.b64 {%0, %1}, %2;" : "=r"(lo), "=r"(hi) : "l"(x));
+    asm("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(rlo) : "r"(lo));
+    asm("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(rhi) : "r"(hi));
+    uint64_t out;
+    asm("mov.b64 %0, {%1, %2};" : "=l"(out) : "r"(rhi), "r"(rlo));
+    return out;
+#else
     x = ((x & 0x00ff00ff00ff00ffULL) << 8) | ((x & 0xff00ff00ff00ff00ULL) >> 8);
     x = ((x & 0x0000ffff0000ffffULL) << 16) | ((x & 0xffff0000ffff0000ULL) >> 16);
     return (x << 32) | (x >> 32);
+#endif
 }
 
 __device__ __forceinline__ void keccak_f1600(uint64_t st[25]) {
@@ -54,11 +111,11 @@ __device__ __forceinline__ void keccak_f1600(uint64_t st[25]) {
         // Theta
         #pragma unroll
         for (int x = 0; x < 5; ++x) {
-            C[x] = st[x] ^ st[x + 5] ^ st[x + 10] ^ st[x + 15] ^ st[x + 20];
+            C[x] = keccak_xor3(keccak_xor3(st[x], st[x + 5], st[x + 10]), st[x + 15], st[x + 20]);
         }
         #pragma unroll
         for (int x = 0; x < 5; ++x) {
-            D[x] = C[(x + 4) % 5] ^ rotl64(C[(x + 1) % 5], 1);
+            D[x] = C[(x + 4) % 5] ^ rotl64_c<1>(C[(x + 1) % 5]);
         }
         #pragma unroll
         for (int y = 0; y < 5; ++y) {
@@ -70,15 +127,12 @@ __device__ __forceinline__ void keccak_f1600(uint64_t st[25]) {
 
         // Rho + Pi: B[pi(x,y)] = rotl(st[x,y], rho(x,y))
         //   pi: (x', y') = (y, (2x + 3y) mod 5)
-        #pragma unroll
-        for (int y = 0; y < 5; ++y) {
-            #pragma unroll
-            for (int x = 0; x < 5; ++x) {
-                int nx = y;
-                int ny = (2 * x + 3 * y) % 5;
-                B[nx + 5 * ny] = rotl64(st[x + 5 * y], KECCAK_RHO_OFFSETS[x + 5 * y]);
-            }
-        }
+        B[0]  = st[0];
+        B[10] = rotl64_c<1>(st[1]);   B[20] = rotl64_c<62>(st[2]);  B[5]  = rotl64_c<28>(st[3]);  B[15] = rotl64_c<27>(st[4]);
+        B[16] = rotl64_c<36>(st[5]);  B[1]  = rotl64_c<44>(st[6]);  B[11] = rotl64_c<6>(st[7]);   B[21] = rotl64_c<55>(st[8]);  B[6]  = rotl64_c<20>(st[9]);
+        B[7]  = rotl64_c<3>(st[10]);  B[17] = rotl64_c<10>(st[11]); B[2]  = rotl64_c<43>(st[12]); B[12] = rotl64_c<25>(st[13]); B[22] = rotl64_c<39>(st[14]);
+        B[23] = rotl64_c<41>(st[15]); B[8]  = rotl64_c<45>(st[16]); B[18] = rotl64_c<15>(st[17]); B[3]  = rotl64_c<21>(st[18]); B[13] = rotl64_c<8>(st[19]);
+        B[14] = rotl64_c<18>(st[20]); B[24] = rotl64_c<2>(st[21]);  B[9]  = rotl64_c<61>(st[22]); B[19] = rotl64_c<56>(st[23]); B[4]  = rotl64_c<14>(st[24]);
 
         // Chi
         #pragma unroll
@@ -86,7 +140,7 @@ __device__ __forceinline__ void keccak_f1600(uint64_t st[25]) {
             #pragma unroll
             for (int x = 0; x < 5; ++x) {
                 st[x + 5 * y] =
-                    B[x + 5 * y] ^ ((~B[((x + 1) % 5) + 5 * y]) & B[((x + 2) % 5) + 5 * y]);
+                    keccak_chi(B[x + 5 * y], B[((x + 1) % 5) + 5 * y], B[((x + 2) % 5) + 5 * y]);
             }
         }
 

@@ -58,10 +58,50 @@ __device__ __forceinline__ Fe3 mul_base(const Fe3 &x, uint64_t s) {
 }
 
 /// Dot-product of three (a0*b0 + a1*b1 + a2*b2) mod p, with one reduce128
-/// on the sum of three u128 products. Matches CPU `dot_product_3`.
+/// on the sum of three u128 products. Matches CPU `dot_product_3` mod p.
 __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
                                          uint64_t a1, uint64_t b1,
                                          uint64_t a2, uint64_t b2) {
+#if defined(__CUDA_ARCH__)
+    // Hardware 192-bit carry chain (add.cc/addc.cc/addc) + branchless fold
+    // using 2^128 ≡ -2^32 (mod p) (formally verified in Lean 4 via `lambdasm`).
+    uint64_t out;
+    asm("{\n\t"
+        ".reg .u64 lo0, hi0, lo1, hi1, lo2, hi2, over, hihi64, t0, adj, t1, csh;\n\t"
+        ".reg .u32 hilo, hihi, adj32, c32, over32;\n\t"
+        "mul.lo.u64   lo0, %1, %2;\n\t"
+        "mul.hi.u64   hi0, %1, %2;\n\t"
+        "mul.lo.u64   lo1, %3, %4;\n\t"
+        "mul.hi.u64   hi1, %3, %4;\n\t"
+        "mul.lo.u64   lo2, %5, %6;\n\t"
+        "mul.hi.u64   hi2, %5, %6;\n\t"
+        "add.cc.u64   lo0, lo0, lo1;\n\t"
+        "addc.cc.u64  hi0, hi0, hi1;\n\t"
+        "addc.u32     over32, 0, 0;\n\t"
+        "add.cc.u64   lo0, lo0, lo2;\n\t"
+        "addc.cc.u64  hi0, hi0, hi2;\n\t"
+        "addc.u32     over32, over32, 0;\n\t"
+        "mov.b64      {hilo, hihi}, hi0;\n\t"
+        "cvt.u64.u32  hihi64, hihi;\n\t"
+        "sub.cc.u64   t0, lo0, hihi64;\n\t"
+        "subc.u32     adj32, 0, 0;\n\t"
+        "cvt.u64.u32  adj, adj32;\n\t"
+        "sub.u64      t0, t0, adj;\n\t"
+        "mul.wide.u32 t1, hilo, 0xffffffff;\n\t"
+        "add.cc.u64   t0, t0, t1;\n\t"
+        "addc.u32     c32, 0, 0;\n\t"
+        "sub.u32      c32, 0, c32;\n\t"
+        "cvt.u64.u32  csh, c32;\n\t"
+        "add.u64      t0, t0, csh;\n\t"
+        "mov.b64      over, {0, over32};\n\t"
+        "sub.cc.u64   %0, t0, over;\n\t"
+        "subc.u32     adj32, 0, 0;\n\t"
+        "cvt.u64.u32  adj, adj32;\n\t"
+        "sub.u64      %0, %0, adj;\n\t"
+        "}\n\t"
+        : "=l"(out) : "l"(a0), "l"(b0), "l"(a1), "l"(b1), "l"(a2), "l"(b2));
+    return out;
+#else
     // Split the sum of three u128 products into hi/lo u128 halves, then
     // reduce once. We track overflow-count (at most 2) and add EPSILON^2
     // per overflow, matching the CPU path.
@@ -95,6 +135,7 @@ __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
         }
     }
     return reduced;
+#endif
 }
 
 /// Full ext3 × ext3 multiplication (matches CPU
