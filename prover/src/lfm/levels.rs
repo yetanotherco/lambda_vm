@@ -663,6 +663,11 @@ pub(super) fn stack_place(
         StackPlace::Host
     } else if let Some(place) = forced {
         place
+    } else if pre.artifacts().prep == WlfmPrep::Closing {
+        // PoC (G2): a closing stack is opened once, after every group: let go
+        // at once and revived then over its narrow store (measured faster
+        // than held: 0.08 vs 0.19 s on 250 M cells).
+        StackPlace::CardRetired
     } else if need > budget.saturating_sub(room) {
         StackPlace::CardRetired
     } else {
