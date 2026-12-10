@@ -6617,6 +6617,14 @@ impl<'a> Packer<'a, '_> {
                 self.close()?;
             }
         }
+        // Measurement (route-2 gate A): when the groups closed, on the prove's clock.
+        eprintln!(
+            "BLOCK PACKER GROUPS: {} groups · first closed at {:.3}s · last closed at {:.3}s · packer waited on phase A {:.3}s",
+            self.closed_at.len(),
+            self.closed_at.first().copied().unwrap_or(0.0),
+            self.closed_at.last().copied().unwrap_or(0.0),
+            self.blocked
+        );
         Ok((self.group_keys, self.closed_at, self.blocked))
     }
 }
