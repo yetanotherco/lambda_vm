@@ -702,6 +702,34 @@ pub fn group_label(leaf: usize, local: usize) -> Option<usize> {
     usize::try_from(leaf << GROUP_LABEL_LOCAL_BITS | local).ok()
 }
 
+/// PoC closed ranges: the leaf word of the EDGE groups' labels. No range map
+/// reaches it (a range block's leaves are its owners, a handful).
+pub const EDGE_LEAF: usize = (1 << 31) - 1;
+
+/// PoC closed ranges: the label group `label` draws its commit-time point
+/// under when the groups from `edge_from` on are EDGE groups: the shared EDGE
+/// label `group_label(EDGE_LEAF, label − edge_from)`, the same in both ranges
+/// for the same relative EDGE group, so equal roots under an equal code give
+/// both ranges the same point. Any other group (and every group without
+/// `edge_from`) keeps `label`.
+pub fn ood_label(label: usize, edge_from: Option<usize>) -> usize {
+    match edge_from {
+        Some(first) if label >= first => group_label(EDGE_LEAF, label - first).unwrap_or(label),
+        _ => label,
+    }
+}
+
+/// PoC closed ranges: the PROVER's first EDGE group (`usize::MAX`: none),
+/// set by the closed-range test prover around its commit. The verifier never
+/// reads it: its own is [`VerifierChecks::with_edge_ood_from`], from its frame.
+pub static PROVER_EDGE_FROM: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn prover_edge_from() -> Option<usize> {
+    let first = PROVER_EDGE_FROM.load(std::sync::atomic::Ordering::SeqCst);
+    (first != usize::MAX).then_some(first)
+}
+
 /// The bytes a group's commit-time out-of-domain transcript opens with, in
 /// ONE append: [`COMMIT_OOD_LABEL`], then the group's label ([`group_label`]:
 /// its index in a block of one prover), its stack's variables, its
@@ -1145,7 +1173,7 @@ where
         })
         .collect();
     let started = local_challenges::<E, T>(
-        group,
+        ood_label(group, prover_edge_from()),
         done.retired.layout(),
         &done.roots,
         &done.ood.answers,
@@ -4141,7 +4169,12 @@ where
     let retired = stacked.retire(drop_levels, config)?;
     let retire = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let z0 = commit_ood_point::<E, T>(group, retired.layout(), &roots, config)?;
+    let z0 = commit_ood_point::<E, T>(
+        ood_label(group, prover_edge_from()),
+        retired.layout(),
+        &roots,
+        config,
+    )?;
     let (ood, ood_counts) = stacked_eval::ood_claims::<F, E, C>(
         retired.layout(),
         columns,
@@ -6607,7 +6640,7 @@ where
                                                 // its point for, whatever its
                                                 // fork.
                                                 let (z_g, alpha_g, own) = local_challenges::<E, T>(
-                                                    labels[g],
+                                                    ood_label(labels[g], prover_edge_from()),
                                                     group_layout,
                                                     group_roots,
                                                     group_answers,
@@ -7722,7 +7755,7 @@ where
                     // the local ladders and the local balance; then the
                     // local state into the fork and the global class.
                     let (z_g, alpha_g, mut own) = local_challenges::<E, T>(
-                        g,
+                        ood_label(g, checks.edge_ood_from),
                         layout,
                         opened.roots,
                         opened.commit_ood,
@@ -7805,7 +7838,12 @@ where
         }
     }
 
-    let z0 = commit_ood_point::<E, T>(g, layout, opened.roots, config)?;
+    let z0 = commit_ood_point::<E, T>(
+        ood_label(g, checks.edge_ood_from),
+        layout,
+        opened.roots,
+        config,
+    )?;
     let ood = checks.commit_ood.then_some(CommitOod {
         z0: &z0,
         answers: opened.commit_ood,

@@ -576,6 +576,50 @@ fn closedr_small_program_two_ranges() {
     );
     assert!(swapped.is_err(), "{swapped:?}");
     eprintln!("CLOSEDR small: header probes refused; swapped proofs: {swapped:?}");
+    // Finding 1: equal EDGE roots, one range's EDGE OOD answer changed (the
+    // last answer of range 1's proof: its last EDGE group's last polynomial).
+    // A real second codeword under the same root is impractical to build;
+    // the proof's answer is tampered in the decoded proof instead. The join
+    // refuses it on the answers, and range 1's own opening refuses it too.
+    let mut tampered = pair.proofs[1].clone();
+    let last = tampered.commit_ood.last_mut().expect("answers");
+    *last += math::field::element::FieldElement::<crate::table_airs::E>::one();
+    let forged = Pair {
+        proofs: [pair.proofs[0].clone(), tampered],
+        headers: pair.headers.clone(),
+        stamps: pair.stamps,
+    };
+    assert_eq!(
+        run.verify_pair(&forged, [h0, h1]),
+        Err(PairRefusal::Header("the two ranges' EDGE answers differ"))
+    );
+    let alone = block_whir::verify_block_whir_ranged(
+        &forged.proofs[1],
+        &run.elf,
+        &run.opts,
+        &run.format,
+        stark::multilinear_table::batched::VerifierChecks::ALL,
+        h1,
+    );
+    eprintln!("CLOSEDR small: EDGE answer changed, range 1 alone: {alone:?}");
+    assert!(!matches!(alone, Ok(Ok(()))));
+    // The EDGE points are drawn under the shared label: equal in both ranges
+    // although range 0 has more groups before its EDGE groups.
+    eprintln!(
+        "CLOSEDR small: groups {} / {}, EDGE groups from {:?} / {:?}",
+        pair.proofs[0].groups.len(),
+        pair.proofs[1].groups.len(),
+        closedr::edge_from(
+            &pair.proofs[0].groups,
+            pair.proofs[0].table_num_vars.len(),
+            h0.edge_pages.len()
+        ),
+        closedr::edge_from(
+            &pair.proofs[1].groups,
+            pair.proofs[1].table_num_vars.len(),
+            h1.edge_pages.len()
+        ),
+    );
     // The pair checked as another block's (one output byte different, or
     // one byte more) is refused: a valid pair is not reported as block B.
     let not_this = Err(PairRefusal::Header(

@@ -582,6 +582,12 @@ fn verify_block_whir_in(
         domains,
         ..
     } = &frame;
+    // PoC closed ranges: the EDGE groups (the trailing groups holding the
+    // header's EDGE tables) draw their commit-time point under the shared
+    // EDGE label, from the verifier's frame and header, never the proof.
+    let edge_from = crate::closedr::edge_from(&proof.groups, shapes.len(), crate::closedr::edge_count())
+        .map_err(|e| Error::InvalidTableCounts(format!("closedr: {e}")))?;
+    let argue_checks = argue_checks.with_edge_ood_from(edge_from);
     let air_refs = airs.air_refs();
     let layouts: Vec<TableLayout<'_, F, E>> = air_refs
         .iter()

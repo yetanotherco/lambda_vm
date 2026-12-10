@@ -5179,6 +5179,23 @@ fn prove_traces_with_cluster(
         sizes
     };
     check_group_count(sizes.len(), format.max_groups)?;
+    // PoC closed ranges: the EDGE groups (trailing) draw their commit-time
+    // point under the shared EDGE label; none without a header.
+    {
+        let first = if edges > 0 {
+            let edge_groups = multilinear_block::block_groups(
+                &shapes[shapes.len() - edges..],
+                config.format.stack,
+                format.group_polys,
+            )
+            .map_err(|e| Error::Prover(format!("{e:?}")))?
+            .len();
+            sizes.len() - edge_groups
+        } else {
+            usize::MAX
+        };
+        multilinear_block::PROVER_EDGE_FROM.store(first, std::sync::atomic::Ordering::SeqCst);
+    }
 
     stamps.tables = pairs.len();
     stamps.cells = shapes.iter().map(|&(w, n)| w << n).sum();

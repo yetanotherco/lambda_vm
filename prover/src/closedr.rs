@@ -387,9 +387,8 @@ pub fn verify_pair(
             "the EDGE pages are not range 0's pages",
         ));
     }
-    // The EDGE tables: their groups, and those groups' roots, the same in
-    // both proofs (one commitment, absorbed in both transcripts).
-    let mut edge_roots = Vec::new();
+    // The EDGE tables: their groups and commitments (see below).
+    let mut edge_claims = Vec::new();
     let mut cpu_rows = Vec::new();
     for (proof, header) in proofs.iter().zip(headers) {
         let (frame, heights) = with_header(Some(header), || {
@@ -404,13 +403,33 @@ pub fn verify_pair(
         let frame = frame.map_err(|_| PairRefusal::Header("a range's statement"))?;
         let heights = heights.map_err(|_| PairRefusal::Header("a range's CPU heights"))?;
         cpu_rows.push(heights.iter().map(|&h| h as u64).sum::<u64>());
-        edge_roots.push(edge_group_roots(proof, &frame, header.edge_pages.len())?);
+        edge_claims.push(edge_claim(proof, &frame, header.edge_pages.len())?);
     }
     check_cpu_rows(cpu_rows[0], cpu_rows[1])?;
-    if edge_roots[0] != edge_roots[1] && !skip_edge_check() {
-        return Err(PairRefusal::Header(
-            "the two ranges' EDGE commitments differ",
-        ));
+    // The EDGE commitment is WHIR's whole commitment, the same in both:
+    // tables, code and layout, roots, the point (drawn under the shared EDGE
+    // label, so equal in both) and the answers. Each range's opening then
+    // verifies that one claim.
+    if !skip_edge_check() {
+        let [c0, c1] = [&edge_claims[0], &edge_claims[1]];
+        if c0.groups != c1.groups || c0.codes != c1.codes {
+            return Err(PairRefusal::Header(
+                "the two ranges' EDGE groups or codes differ",
+            ));
+        }
+        if c0.roots != c1.roots {
+            return Err(PairRefusal::Header(
+                "the two ranges' EDGE commitments differ",
+            ));
+        }
+        if c0.points != c1.points {
+            return Err(PairRefusal::Header("the two ranges' EDGE points differ"));
+        }
+        if c0.answers != c1.answers {
+            return Err(PairRefusal::Header(
+                "the two ranges' EDGE answers differ",
+            ));
+        }
     }
     for (r, (proof, header)) in proofs.iter().zip(headers).enumerate() {
         let verdict = crate::block_whir::verify_block_whir_ranged(
@@ -485,21 +504,75 @@ pub(crate) fn edge_count() -> usize {
     get().map_or(0, |h| h.edge_pages.len())
 }
 
-/// The EDGE tables' groups of `proof` (relative to the first EDGE table) and
-/// their roots: the trailing groups, holding the last `edges` tables and
-/// nothing else.
-fn edge_group_roots(
+/// The first EDGE group of a statement's `groups` over `tables` tables, the
+/// last `edges` of them the EDGE tables (`None` without EDGE tables): the
+/// EDGE groups are the trailing groups, each holding EDGE tables only, and
+/// no earlier group holds one. The verifier's own, from the statement.
+pub(crate) fn edge_from(
+    groups: &[Vec<u32>],
+    tables: usize,
+    edges: usize,
+) -> Result<Option<usize>, &'static str> {
+    if edges == 0 {
+        return Ok(None);
+    }
+    let first_table = tables
+        .checked_sub(edges)
+        .ok_or("fewer tables than EDGE pages")? as u64;
+    let first = groups
+        .iter()
+        .position(|g| g.iter().any(|&i| u64::from(i) >= first_table))
+        .ok_or("no EDGE group")?;
+    if groups[first..]
+        .iter()
+        .any(|g| g.iter().any(|&i| u64::from(i) < first_table))
+    {
+        return Err("a group mixes EDGE and other tables, or an EDGE group is not trailing");
+    }
+    let covered: usize = groups[first..].iter().map(Vec::len).sum();
+    if covered != edges {
+        return Err("the EDGE groups do not hold every EDGE table");
+    }
+    Ok(Some(first))
+}
+
+/// One range's EDGE commitment, everything WHIR's commitment is: for each
+/// EDGE group (in order), its tables relative to the first EDGE table, its
+/// code and layout (the commit-time prefix under the shared EDGE label, and
+/// the stack layout), its roots, its commit-time point and its answers in
+/// polynomial order. Two ranges hand over the same words only if all of it
+/// is equal: equal roots alone leave each range free to name a different
+/// codeword close to the same word by its own point and answers.
+#[derive(Debug, PartialEq, Eq)]
+struct EdgeClaim {
+    groups: Vec<Vec<u32>>,
+    codes: Vec<(Vec<u8>, String)>,
+    roots: Vec<multilinear::whir_commit::Commitment>,
+    points: Vec<E4>,
+    answers: Vec<E4>,
+}
+
+type E4 = math::field::element::FieldElement<E>;
+
+/// [`EdgeClaim`] of `proof` under its `frame` (`edges` EDGE tables).
+fn edge_claim(
     proof: &crate::block_whir::BlockWhirProof,
     frame: &crate::block_whir::BlockFrame,
     edges: usize,
-) -> Result<(Vec<Vec<u32>>, Vec<multilinear::whir_commit::Commitment>), PairRefusal> {
+) -> Result<EdgeClaim, PairRefusal> {
     let tables = frame.shapes.len();
-    let first = tables
-        .checked_sub(edges)
-        .ok_or(PairRefusal::Header("fewer tables than EDGE pages"))? as u32;
-    let mut root_at = 0usize;
-    let mut groups = Vec::new();
-    let mut roots = Vec::new();
+    let first = edge_from(&proof.groups, tables, edges)
+        .map_err(PairRefusal::Header)?
+        .ok_or(PairRefusal::Header("no EDGE tables"))?;
+    let first_table = (tables - edges) as u32;
+    let mut claim = EdgeClaim {
+        groups: Vec::new(),
+        codes: Vec::new(),
+        roots: Vec::new(),
+        points: Vec::new(),
+        answers: Vec::new(),
+    };
+    let (mut root_at, mut answer_at) = (0usize, 0usize);
     for (g, group) in proof.groups.iter().enumerate() {
         let layout = frame
             .stack_layouts
@@ -507,28 +580,36 @@ fn edge_group_roots(
             .ok_or(PairRefusal::Header("a group without a layout"))?;
         let trees =
             multilinear::stacked_eval::round0_trees(layout.num_polys(), &frame.config).len();
-        let edge = group.iter().filter(|&&i| i >= first).count();
-        if edge == group.len() {
-            groups.push(group.iter().map(|&i| i - first).collect());
-            roots.extend_from_slice(
-                proof
-                    .proof
-                    .roots
-                    .get(root_at..root_at + trees)
-                    .ok_or(PairRefusal::Header("roots"))?,
-            );
-        } else if edge > 0 {
-            return Err(PairRefusal::Header("a group mixes EDGE and other tables"));
+        let polys = layout.num_polys();
+        if g >= first {
+            let label = stark::multilinear_block::ood_label(g, Some(first));
+            let roots = proof
+                .proof
+                .roots
+                .get(root_at..root_at + trees)
+                .ok_or(PairRefusal::Header("roots"))?;
+            let answers = proof
+                .commit_ood
+                .get(answer_at..answer_at + polys)
+                .ok_or(PairRefusal::Header("EDGE answers"))?;
+            let point = stark::multilinear_block::commit_ood_point::<
+                E,
+                multilinear::whir_hash::WhirSponge,
+            >(label, layout, roots, &frame.config)
+            .map_err(|_| PairRefusal::Header("an EDGE group's point"))?;
+            claim.groups.push(group.iter().map(|&i| i - first_table).collect());
+            claim.codes.push((
+                stark::multilinear_block::commit_ood_prefix(label, layout, &frame.config),
+                format!("{layout:?}"),
+            ));
+            claim.roots.extend_from_slice(roots);
+            claim.points.push(point);
+            claim.answers.extend_from_slice(answers);
         }
         root_at += trees;
+        answer_at += polys;
     }
-    let covered: usize = groups.iter().map(Vec::len).sum();
-    if covered != edges {
-        return Err(PairRefusal::Header(
-            "the EDGE groups do not hold every EDGE table",
-        ));
-    }
-    Ok((groups, roots))
+    Ok(claim)
 }
 
 #[cfg(test)]

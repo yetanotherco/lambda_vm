@@ -583,6 +583,12 @@ macro_rules! verifier_checks {
             /// off, the openings are not read (their prefixes are still skipped
             /// by `check_preprocessed`).
             $vis prepared_stacks: bool,
+            /// PoC closed ranges: the first EDGE group, whose groups from
+            /// there on draw their commit-time point under the shared EDGE
+            /// label (`multilinear_block::ood_label`). `None` = today.
+            /// Set by the verifier from its own frame, never from a proof
+            /// ([`VerifierChecks::with_edge_ood_from`]).
+            $vis edge_ood_from: Option<usize>,
         }
     };
 }
@@ -605,7 +611,15 @@ impl VerifierChecks {
         local_binding: LocalBinding::ALL,
         local_state: true,
         prepared_stacks: true,
+        edge_ood_from: None,
     };
+
+    /// These checks with the EDGE groups from `first` on (PoC closed
+    /// ranges; `None` = today).
+    pub fn with_edge_ood_from(mut self, first: Option<usize>) -> Self {
+        self.edge_ood_from = first;
+        self
+    }
 }
 
 /// Every level of a table's fraction tree, output first, built here.
