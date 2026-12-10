@@ -24,6 +24,39 @@ fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result
     verify_range_compression(elf, statement, file, PROFILE)
 }
 
+/// Each join result owns its leaf points thread: two results' sets never
+/// mix (each takes its own over its own placeholders, the levels' sets after
+/// them kept), and a result dropped before its file (its attempt failed)
+/// joins its thread there.
+///
+/// Mutation: the drop leaves the thread running (the dropped result's thread
+/// has not finished when the drop returns).
+#[test]
+fn a_join_result_owns_its_leaf_points_thread() {
+    use crate::tables::types::FEE;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let beside = |value: FEE, done: std::sync::Arc<AtomicBool>| JoinPoints {
+        sets: vec![Vec::new(); 2],
+        beside: Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            done.store(true, SeqCst);
+            Ok(vec![vec![vec![value]]; 2])
+        })),
+    };
+    let (one, zero) = (FEE::one(), FEE::zero());
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    drop(beside(one, dropped.clone()));
+    assert!(dropped.load(SeqCst), "a dropped result joins its thread");
+    let a = beside(one, Default::default());
+    let mut b = beside(zero, Default::default());
+    b.sets.push(vec![vec![one]]);
+    assert_eq!(
+        b.joined().unwrap(),
+        vec![vec![vec![zero]], vec![vec![zero]], vec![vec![one]]]
+    );
+    assert_eq!(a.joined().unwrap(), vec![vec![vec![one]]; 2]);
+}
+
 #[test]
 fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
     const PIECES: usize = 65;
@@ -646,9 +679,15 @@ fn the_range_reader_refuses_a_bad_map_before_any_derivation() {
     );
     let moved = with_map(&file, groups, moved_map(&f.map).as_bytes());
     assert!(
-        check_range_shipment(&f.elf, f.base.statement(), &f.map, &moved, PROFILE)
-            .unwrap_err()
-            .contains("disagrees with the coordinator's map")
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            &moved,
+            PROFILE
+        )
+        .unwrap_err()
+        .contains("disagrees with the coordinator's map")
     );
     assert_eq!(derived(), before, "nothing derived");
 }
@@ -714,7 +753,14 @@ fn junk_points_are_refused_before_any_derivation_and_a_junk_body_after() {
         let file = headers(f.map.as_bytes(), junk);
         let error = verify_file(&f.elf, f.base.statement(), &file).unwrap_err();
         assert_eq!(
-            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap_err(),
+            check_range_shipment(
+                f.elf.as_slice().into(),
+                f.base.statement(),
+                &f.map,
+                &file,
+                PROFILE
+            )
+            .unwrap_err(),
             error
         );
         assert_eq!(derived(), before, "a program was derived for: {error}");
@@ -1064,7 +1110,14 @@ fn a_file_is_refused_under_any_other_map() {
     let groups = f.base.groups.len();
     let file = join_file();
     verify_file(&f.elf, f.base.statement(), &file).unwrap();
-    check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap();
+    check_range_shipment(
+        f.elf.as_slice().into(),
+        f.base.statement(),
+        &f.map,
+        &file,
+        PROFILE,
+    )
+    .unwrap();
     assert!(
         levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
             .unwrap_err()
@@ -1080,9 +1133,15 @@ fn a_file_is_refused_under_any_other_map() {
     println!("MOVED MAP: refused: {error}");
     let before = DERIVATIONS.with(std::cell::Cell::get);
     assert!(
-        check_range_shipment(&f.elf, f.base.statement(), &f.map, &altered, PROFILE)
-            .unwrap_err()
-            .contains("disagrees with the coordinator's map")
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            &altered,
+            PROFILE
+        )
+        .unwrap_err()
+        .contains("disagrees with the coordinator's map")
     );
     assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
 }
@@ -1106,8 +1165,15 @@ fn the_coordinators_check_refuses_what_the_public_verifier_refuses() {
     let flipped = join_file_with_a_flipped_proof_byte();
     let refused = verify_file(&f.elf, f.base.statement(), &flipped)
         .expect_err("the public verifier refuses the flipped file");
-    let check =
-        |file: &[u8]| check_range_shipment(&f.elf, f.base.statement(), &f.map, file, PROFILE);
+    let check = |file: &[u8]| {
+        check_range_shipment(
+            f.elf.as_slice().into(),
+            f.base.statement(),
+            &f.map,
+            file,
+            PROFILE,
+        )
+    };
     check(&join_file()).expect("the honest file is checked");
     assert_eq!(
         check(&flipped).expect_err("no file the public verifier refuses is checked"),
@@ -1151,8 +1217,14 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     // Its shape is another, and so is the join's over it: refused at leaf
     // 0's points against the derived leaf's tables, at the final body's
     // shape, or by the final proof over the derived leaf's digest.
-    let err = check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
-        .expect_err("no publishable file");
+    let err = check_range_shipment(
+        f.elf.as_slice().into(),
+        f.base.statement(),
+        &f.map,
+        &file,
+        PROFILE,
+    )
+    .expect_err("no publishable file");
     println!("WEAKENED WORKER LEAF: refused: {err}");
 }
 
@@ -1247,6 +1319,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         "check_range_shipment",
         "prove_cluster_block_compression",
         "prove_cluster_block_compression_unchecked",
+        "prove_cluster_attempt",
         "prove_range_compression_reference",
         "prove_range_compression_reference_unchecked",
     ] {
@@ -1272,6 +1345,10 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ("check_shipment", "check_range_shipment("),
         ("check_range_shipment", "check_range_compression("),
         ("prove_cluster_block_compression", "check_before_return("),
+        (
+            "prove_cluster_block_compression_unchecked",
+            "prove_cluster_attempt(",
+        ),
         ("prove_range_compression_reference", "check_before_return("),
         ("check_before_return", "check_shipment("),
         ("check_range_compression", "levels::level_in_pieces("),
@@ -1321,6 +1398,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [
         "prove_cluster_block_compression_unchecked",
+        "prove_cluster_attempt",
         "prove_range_compression_reference_unchecked",
     ] {
         assert!(
@@ -1328,6 +1406,25 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "{function} returns an unchecked file"
         );
     }
+}
+
+#[test]
+fn resident_retries_only_a_disconnected_transport_and_only_once() {
+    let mut calls = 0;
+    let refused = retry_disconnected(true, || {
+        calls += 1;
+        Err::<(), _>(crate::Error::Prover("input digest disagrees".into()))
+    });
+    assert!(refused.is_err());
+    assert_eq!(calls, 1);
+
+    let mut calls = 0;
+    let disconnected = retry_disconnected(true, || {
+        calls += 1;
+        Err::<(), _>(crate::Error::ClusterTransport("peer closed".into()))
+    });
+    assert!(disconnected.is_err());
+    assert_eq!(calls, 2);
 }
 
 /// Every word a verifying process might carry: each `LAMBDA_VM_CLUSTER*`
@@ -1737,8 +1834,14 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
             error.contains("the range wrap does not verify"),
             "{fault:?}: {error}"
         );
-        let shipped = check_range_shipment(&f.elf, base.statement(), &f.map, &file, PROFILE)
-            .expect_err("no publishable file");
+        let shipped = check_range_shipment(
+            f.elf.as_slice().into(),
+            base.statement(),
+            &f.map,
+            &file,
+            PROFILE,
+        )
+        .expect_err("no publishable file");
         assert_eq!(shipped, error, "{fault:?}");
     }
 }
@@ -2908,7 +3011,13 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
     // The coordinator's join over the leaves, then its check of the file.
     let ship = |leaves: Vec<ProvedLeaf>| {
         range_file_of(&f.plan, &f.map, leaves, PROFILE).and_then(|file| {
-            check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE)
+            check_range_shipment(
+                f.elf.as_slice().into(),
+                f.base.statement(),
+                &f.map,
+                &file,
+                PROFILE,
+            )
         })
     };
     ship(vec![a.clone(), (honest, b.1.clone())]).unwrap();
@@ -3696,14 +3805,14 @@ mod tcp {
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn staged_cut_tcp_matches_one_process_reference() {
-        use crate::block_whir::cluster::cut::{CutRule, Staged, rule_cuts};
+        use crate::block_whir::cluster::cut::{CutRule, Staged, Stop, rule_cuts};
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
         let window = 1 << options().window_log2.unwrap();
         let mut weights = Staged::fitted();
         weights.id = "test-weights".into();
         let rule = CutRule::Staged(std::sync::Arc::new(weights.clone()));
-        let cuts = rule_cuts(&program, &[], window, 1, &rule).unwrap();
+        let cuts = rule_cuts(&program, &[], window, 1, &rule, &Stop::UNBOUNDED).unwrap();
         STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(weights));
         let actual = proof(STAGED, None);
         STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
@@ -3723,6 +3832,7 @@ mod tcp {
             window,
             1,
             &crate::block_whir::cluster::cut::CutRule::Sum,
+            &crate::block_whir::cluster::cut::Stop::UNBOUNDED,
         )
         .unwrap()
     }
@@ -3790,7 +3900,7 @@ mod tcp {
     #[test]
     #[ignore = "three prover processes and the serial range reference"]
     fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
-        use crate::block_whir::cluster::cut::{CutRule, rule_cuts};
+        use crate::block_whir::cluster::cut::{CutRule, Stop, rule_cuts};
         for word in [
             "LAMBDA_VM_DETERMINISTIC_GRIND",
             "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -3812,7 +3922,8 @@ mod tcp {
                 } else {
                     CutRule::Sum
                 };
-                let cuts = rule_cuts(&program, &[], 1 << 8, workers, &rule).unwrap();
+                let cuts =
+                    rule_cuts(&program, &[], 1 << 8, workers, &rule, &Stop::UNBOUNDED).unwrap();
                 assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
                 let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
                 if staged {
@@ -4495,4 +4606,34 @@ mod tcp {
         let _fault = JoinBuildFault::set(JOIN_BUILD_PANICS);
         falls_back(Some("early-artifacts-exit"), "worker 0 leaf");
     }
+}
+
+/// The wrap's claims run on one four-thread pool for the process, the same
+/// pool across calls and after a call that panics.
+#[cfg(feature = "parallel")]
+#[test]
+fn the_claims_lane_is_one_pool_for_the_process() {
+    let lane = || {
+        super::beside_the_prove(|| {
+            let threads: std::collections::HashSet<_> =
+                rayon::broadcast(|_| std::thread::current().id())
+                    .into_iter()
+                    .collect();
+            Ok((
+                rayon::current_num_threads(),
+                std::thread::current().name().map(str::to_owned),
+                threads,
+            ))
+        })
+        .expect("the lane runs the work")
+    };
+    let first = lane();
+    assert_eq!(first.0, super::CLAIMS_LANE_THREADS);
+    assert_eq!(first.1.as_deref(), Some("range-claims-lane"));
+    assert_eq!(first.2.len(), super::CLAIMS_LANE_THREADS);
+    let panicked = std::panic::catch_unwind(|| {
+        super::beside_the_prove(|| -> Result<(), String> { panic!("the claims panic") })
+    });
+    assert!(panicked.is_err());
+    assert_eq!(lane(), first, "the same threads");
 }

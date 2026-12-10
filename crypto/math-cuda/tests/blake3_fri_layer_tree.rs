@@ -13,10 +13,6 @@
 //!
 //! Needs a GPU.
 
-mod blake3_reference;
-
-use blake3_reference::expected_device_rounds;
-use crypto::hash::blake3::BLAKE3_ROUNDS;
 use crypto::merkle_tree::backends::types::PairBlake3Backend;
 use crypto::merkle_tree::merkle::MerkleTree;
 use math::field::element::FieldElement;
@@ -39,12 +35,6 @@ fn rand_ext3(rng: &mut ChaCha8Rng) -> Fp3 {
 }
 
 fn run_parity(log_num_leaves: u32, seed: u64) {
-    assert_eq!(
-        BLAKE3_ROUNDS,
-        expected_device_rounds(),
-        "crypto's blake3-6round and math-cuda's are out of lockstep"
-    );
-
     let num_leaves = 1usize << log_num_leaves;
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let evals: Vec<Fp3> = (0..num_leaves * 2).map(|_| rand_ext3(&mut rng)).collect();

@@ -1,12 +1,9 @@
-//! The canonical known-answer vectors for [`super::blake3_compress_rounds`],
-//! at both round counts.
+//! The canonical known-answer vectors for [`super::blake3_compress_rounds`].
 //!
-//! Provenance is recorded in the parent module's header: the 7-round table is
-//! what the official `blake3` crate produces (and is checked against it
-//! directly), and the 6-round table came from #903's Python oracle, whose
-//! conventions the 7-round arm pins from outside.
+//! The output table is what the official `blake3` crate produces (and is
+//! checked against it directly).
 
-/// One canonical 6-round vector: the oracle's inputs and its 16-word output.
+/// One canonical vector's inputs.
 #[derive(Debug, Clone, Copy)]
 pub struct Vector {
     pub h: [u32; 8],
@@ -14,14 +11,11 @@ pub struct Vector {
     pub t: u64,
     pub block_len: u32,
     pub flags: u32,
-    pub out: [u32; 16],
 }
 
-/// The 10 canonical 6-round vectors, transcribed verbatim from #903's
-/// `tooling/blake3-second-source/blake3-oracle/canonical_6round_vectors.json` (head
-/// `89aeeb8c`). Seeds 0..9 of the oracle's generator; `t` is full-width, which
-/// matters — the counter-split order is load-bearing and was behaviourally
-/// verified against the official crate.
+/// The 10 canonical compression inputs (seeds 0..9 of #903's oracle
+/// generator). `t` is full-width, which matters — the counter-split order is
+/// load-bearing.
 pub const CANONICAL_VECTORS: [Vector; 10] = [
     Vector {
         h: [
@@ -36,11 +30,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0xB4E1357D4A84EB03,
         block_len: 42,
         flags: 52,
-        out: [
-            0xCED9D1FF, 0xC248EEAB, 0xBD109B7F, 0x911B48F6, 0x923D62C0, 0xD804903F, 0x5974223E,
-            0xAA4F0C80, 0xAD61007F, 0xB50B8DDB, 0xE7372BE1, 0x33D3D6C3, 0x42AA284B, 0xC5A25F28,
-            0x79AC8370, 0xB75F3915,
-        ],
     },
     Vector {
         h: [
@@ -55,11 +44,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0xC74803E31BA16215,
         block_len: 50,
         flags: 94,
-        out: [
-            0xF2A972E9, 0x81FDB8EC, 0x40C50EBC, 0x4BA1CAF9, 0x9EE9E930, 0x6B1A16B2, 0xE9156F47,
-            0xA89FB436, 0xA2F616B3, 0x12874C12, 0x30768035, 0xE01A17D9, 0xBEE5C17C, 0xD61C0BE0,
-            0x3041FF46, 0xDFB91125,
-        ],
     },
     Vector {
         h: [
@@ -74,11 +58,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x7604E4B4E73695C3,
         block_len: 58,
         flags: 124,
-        out: [
-            0x5AA6B114, 0xC9D6740C, 0x8738CAF4, 0xAC5F4B72, 0x9FC6B9DE, 0x3F2EFB8F, 0x8CB7A912,
-            0xF497A285, 0x3D062266, 0x7F22380C, 0xAFD468FA, 0x122CBA80, 0x446B156D, 0xB239D8C2,
-            0xC3EAB2CF, 0x775F2F92,
-        ],
     },
     Vector {
         h: [
@@ -93,11 +72,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x92D3043AFCF249F3,
         block_len: 36,
         flags: 31,
-        out: [
-            0xEED92FAB, 0x138D9358, 0x915BFE3C, 0x13718B01, 0xB506E277, 0xBE4007CD, 0x35847E06,
-            0xCE1C6896, 0x52FA01B5, 0x4AA26AF8, 0xB1078A61, 0x2C517AED, 0xA08867A0, 0xEA6ECFEA,
-            0x6D33D3B0, 0xDC293166,
-        ],
     },
     Vector {
         h: [
@@ -112,11 +86,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x49C7B59B995253FD,
         block_len: 57,
         flags: 41,
-        out: [
-            0xCA00BDA3, 0x84239A3A, 0xE7C88E6D, 0x33A8A3D6, 0x09DCD1CE, 0xA1B10212, 0xF48E1156,
-            0x8F039915, 0x8A055EAA, 0xFF5B11D5, 0xB725085B, 0x2E1AB267, 0x6AE7323D, 0xB2FF6FA8,
-            0x7102C8A1, 0x7561EB37,
-        ],
     },
     Vector {
         h: [
@@ -131,11 +100,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x6A3753915C76F18A,
         block_len: 18,
         flags: 67,
-        out: [
-            0x14A9F66F, 0x101BDFE8, 0x9B0A50DD, 0xEE4BB45B, 0x7A914502, 0x77B3486B, 0x59BFC114,
-            0xA1AD2AFD, 0xC194DDE6, 0x894EC54D, 0xAD36C805, 0x9018F3F5, 0x165AF5D8, 0x3E85B598,
-            0x78E76653, 0xBB7A485D,
-        ],
     },
     Vector {
         h: [
@@ -150,11 +114,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x390567C27BD6AA42,
         block_len: 26,
         flags: 3,
-        out: [
-            0x32A6FF70, 0xC30560BC, 0xD1C777C8, 0xF1871821, 0x7207AB54, 0x9F5B83C7, 0xB6561C5D,
-            0x991E738F, 0xB38B62B9, 0x0EF6D156, 0x994BECB1, 0x09A85D0E, 0x32221741, 0xADA3CC5F,
-            0x5B654ED6, 0x2A7A62B2,
-        ],
     },
     Vector {
         h: [
@@ -169,11 +128,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x12BD4ACEFAECBD38,
         block_len: 53,
         flags: 42,
-        out: [
-            0xA632AD45, 0x12CE41F4, 0xD21B2CBD, 0x76795C62, 0x6BEC36C1, 0xDAFAFCDE, 0x53CA87B7,
-            0x92E8465B, 0x7B424F5D, 0xE1E6AD7F, 0x753BA387, 0xCCC50824, 0x69AEDF6D, 0xBBBBF253,
-            0x78D04883, 0xF3F33689,
-        ],
     },
     Vector {
         h: [
@@ -188,11 +142,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0x329911DA9FBD8735,
         block_len: 19,
         flags: 91,
-        out: [
-            0x913B2AE1, 0xC7F73082, 0x45E1C023, 0x6F1F3F82, 0x20AEE6F5, 0xDAF21D94, 0xF2C1E4AF,
-            0xD4F7D4AC, 0x44A45F87, 0xF4C40CE5, 0x613E9B94, 0x08CE53DE, 0x4FF07AA4, 0x456BF2E2,
-            0x2066EA7F, 0x3C5A654B,
-        ],
     },
     Vector {
         h: [
@@ -207,11 +156,6 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
         t: 0xEAEB999B8A2E547E,
         block_len: 64,
         flags: 21,
-        out: [
-            0xF5EE9114, 0x856CABB8, 0x29BE2CF1, 0x603BE91C, 0x94A7DD0E, 0x28FC3E27, 0xB64E2CC8,
-            0x2D2C67FF, 0x69FAC1BA, 0x0C949090, 0xD68DE435, 0xCE91A527, 0xE80C1815, 0x6D44EFE6,
-            0x87C7B175, 0xD18A8B94,
-        ],
     },
 ];
 

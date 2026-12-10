@@ -5,16 +5,12 @@
 // THE PARITY REFERENCE is the host `blake3_compress_rounds(h, m, t, block_len,
 // flags, rounds)` in `crypto/crypto/src/hash/blake3/mod.rs` — one function whose ONLY
 // parameter is the round count. `blake3_compress<ROUNDS>` below is a
-// transcription of it and must agree bit-for-bit at both 6 and 7 rounds; at 7
-// rounds both are standard BLAKE3, so the `blake3` crate anchors the pair from
-// outside this tree.
+// transcription of it and must agree bit-for-bit; at 7 rounds both are
+// standard BLAKE3, so the `blake3` crate anchors the pair from outside this tree.
 //
-// ROUND COUNT is a compile-time knob with the same polarity as the host's
-// `BLAKE3_ROUNDS`: 7 (standard BLAKE3) by default, 6 when build.rs passes
-// `-DBLAKE3_ROUNDS=6` under math-cuda's `blake3-6round` feature. The two knobs
-// are separate crates' features and nothing forces them equal — see
-// `blake3_rounds_probe`, which exports this cubin's round count so a caller can
-// assert the match rather than discover it as a wrong commitment.
+// ROUND COUNT is fixed at 7 (standard BLAKE3), matching the host's
+// `BLAKE3_ROUNDS`. `blake3_rounds_probe` exports it so a caller can assert the
+// match rather than discover it as a wrong commitment.
 //
 // THE CHAINING CONSTRUCTION is `Blake3Chain`, implemented on host at
 // `crypto/crypto/src/hash/blake3/chain.rs`: standard
@@ -32,10 +28,11 @@
 #include <cstdint>
 #include "goldilocks.cuh"
 
-// 7 = standard BLAKE3. Overridden to 6 by build.rs; see the header comment.
+// 7 = standard BLAKE3. `blake3_whir.cu` defines it too before including this.
 #ifndef BLAKE3_ROUNDS
 #define BLAKE3_ROUNDS 7
 #endif
+static_assert(BLAKE3_ROUNDS == 7, "the BLAKE3 kernels are standard 7-round BLAKE3");
 
 // The BLAKE3 IV (= SHA-256's initial state). Mirror of `BLAKE3_IV`
 // (in `crypto/crypto/src/hash/blake3/mod.rs`). `IV[0..4]` also seeds `v[8..12]` of the working state.
@@ -680,24 +677,9 @@ __device__ __forceinline__ void compress_probe_body(const uint32_t *h, const uin
                             out + tid * 16);
 }
 
-extern "C" __global__ void blake3_compress_probe_6r(const uint32_t *h, const uint32_t *m,
-                                                    const uint64_t *t, const uint32_t *block_len,
-                                                    const uint32_t *flags, uint64_t n,
-                                                    uint32_t *out) {
-    compress_probe_body<6>(h, m, t, block_len, flags, n, out);
-}
-
-extern "C" __global__ void blake3_compress_probe_7r(const uint32_t *h, const uint32_t *m,
-                                                    const uint64_t *t, const uint32_t *block_len,
-                                                    const uint32_t *flags, uint64_t n,
-                                                    uint32_t *out) {
-    compress_probe_body<7>(h, m, t, block_len, flags, n, out);
-}
-
-// The same probe at the round count this cubin's PRODUCTION kernels are built
-// for. Not redundant with the two above: it is the only way to observe from host
-// code which of them `blake3_merkle_level` actually uses.
-extern "C" __global__ void blake3_compress_probe_default(const uint32_t *h, const uint32_t *m,
+// The compression probe at the round count this cubin's production kernels
+// are built for.
+extern "C" __global__ void blake3_compress_probe(const uint32_t *h, const uint32_t *m,
                                                          const uint64_t *t,
                                                          const uint32_t *block_len,
                                                          const uint32_t *flags, uint64_t n,
@@ -707,12 +689,8 @@ extern "C" __global__ void blake3_compress_probe_default(const uint32_t *h, cons
 
 // `n_words` message words streamed through the device `Blake3Chain`, digest out.
 //
-// ★ This is the harness that lets the device be checked against the COMMITTED
-// KAT TABLE (`CHAIN_KAT_6ROUND`, in `crypto/crypto/src/hash/blake3/chain.rs`)
-// rather than only against the host implementation. That distinction matters: a device port
-// checked solely against the Rust it was transcribed from is checked against
-// nothing. The KAT digests came from a Python oracle, so asserting the device
-// against them closes the loop with an artifact this tree did not produce.
+// The harness that lets the device chain be checked against the `blake3`
+// crate rather than only against the host port it was transcribed from.
 //
 // Word-granular, because that is all the device ever hashes: every production
 // message is a whole number of 8-byte field elements. The KAT lengths that are

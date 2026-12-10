@@ -1141,7 +1141,7 @@ fn the_early_statement_is_the_final_one() {
         // argues local lookups proves a proof of its own kind.
         if format.local_lookups() {
             crate::block_whir::prove_block_whir_local_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1153,7 +1153,7 @@ fn the_early_statement_is_the_final_one() {
             .map(|_| ())
         } else {
             crate::block_whir::prove_block_whir_observed_early(
-                &elf,
+                elf.as_slice().into(),
                 &[],
                 &opts,
                 &format,
@@ -1359,7 +1359,9 @@ fn driven_under_levels_split(setting: math_cuda::device::TwoCardSplit) -> u64 {
     );
     let _restore = Restore;
     // With the test query counts, a production stack can fit the whole
-    // level in one group. Use a smaller cap for the smoke test's two drivers.
+    // level in one group, and one group is never split (`plan_cards`: fewer
+    // than two groups free of a pin). Use a smaller cap for the smoke test's
+    // two drivers: 2^22, at which each level here is five or six groups.
     #[cfg(feature = "test-security")]
     let _stack = super::wlfm::test_format::use_small_card_stack();
     let guest = if cfg!(feature = "test-security") {

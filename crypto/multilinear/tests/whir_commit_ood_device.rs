@@ -61,6 +61,8 @@ fn column(num_vars: usize, seed: u64) -> Mle<F> {
 /// First6 then uniform4, caps on every tree, no grind (a ground proof's nonce
 /// is not reproducible across two searches).
 fn config(group: GroupFold) -> ChainConfig {
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target over the tallest stack here.
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -73,6 +75,7 @@ fn config(group: GroupFold) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
     }
+    .with_test_round_form(16)
 }
 
 struct Case {

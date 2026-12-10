@@ -4,6 +4,52 @@
 
 use super::*;
 
+/// The ELF bytes authenticate the statement. Resident callers also have the
+/// matching parsed program for execution and plan derivation.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockProgram<'a> {
+    pub(crate) elf: &'a [u8],
+    parsed: Option<&'a Elf>,
+}
+
+impl<'a> From<&'a [u8]> for BlockProgram<'a> {
+    fn from(elf: &'a [u8]) -> Self {
+        Self { elf, parsed: None }
+    }
+}
+
+impl<'a> BlockProgram<'a> {
+    pub(crate) fn loaded(elf: &'a [u8], parsed: &'a Elf) -> Self {
+        Self {
+            elf,
+            parsed: Some(parsed),
+        }
+    }
+
+    pub(crate) fn parse(self) -> Result<ParsedProgram<'a>, Error> {
+        match self.parsed {
+            Some(program) => Ok(ParsedProgram::Cached(program)),
+            None => Elf::load(self.elf)
+                .map(ParsedProgram::Owned)
+                .map_err(|e| Error::ElfLoad(e.to_string())),
+        }
+    }
+}
+
+pub(crate) enum ParsedProgram<'a> {
+    Cached(&'a Elf),
+    Owned(Elf),
+}
+
+impl AsRef<Elf> for ParsedProgram<'_> {
+    fn as_ref(&self) -> &Elf {
+        match self {
+            Self::Cached(program) => program,
+            Self::Owned(program) => program,
+        }
+    }
+}
+
 /// What a verifier derives from the program and a statement before any root,
 /// once the statement's checks pass. The host verifier and the recursion's tree
 /// plan both start from it, so they check one statement the same way.
@@ -43,7 +89,7 @@ pub(crate) fn block_frame(
     proof_options: &ProofOptions,
     format: &BlockFormat,
 ) -> Result<BlockFrame, Error> {
-    block_frame_laps(statement, elf_bytes, proof_options, format, None)
+    block_frame_laps(statement, elf_bytes.into(), proof_options, format, None)
 }
 
 /// [`block_frame`], with the seconds of its parts pushed onto `laps` when
@@ -51,7 +97,7 @@ pub(crate) fn block_frame(
 /// the groups' stacks.
 pub(crate) fn block_frame_laps(
     statement: BlockStatement<'_>,
-    elf_bytes: &[u8],
+    program: BlockProgram<'_>,
     proof_options: &ProofOptions,
     format: &BlockFormat,
     mut laps: Option<&mut Vec<(&'static str, f64)>>,
@@ -66,7 +112,9 @@ pub(crate) fn block_frame_laps(
     check_memory_format(format)?;
     // At most the tables a block states, before anything is built from them.
     check_table_count(statement.table_num_vars.len())?;
-    let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    let elf_bytes = program.elf;
+    let parsed = program.parse()?;
+    let program = parsed.as_ref();
     lap("elf");
 
     validate_block_counts(statement.table_counts)?;
@@ -109,7 +157,7 @@ pub(crate) fn block_frame_laps(
         )));
     };
     let page_configs = Traces::page_configs_from_elf_and_runtime(
-        &program,
+        program,
         statement.runtime_page_ranges,
         statement.num_private_input_pages,
         max_block_pages(page_room, format),
@@ -148,16 +196,11 @@ pub(crate) fn block_frame_laps(
 
     let cpu_heights = block_cpu_heights(statement.table_counts, statement.table_num_vars)?;
     let tag = block_format_tag(format);
-    let inputs = BlockAirInputs::new(
-        proof_options,
-        &program,
-        cpu_heights,
-        statement.public_output,
-    )?
-    .decoded(&program, elf_bytes, &tag)?;
+    let inputs = BlockAirInputs::new(proof_options, program, cpu_heights, statement.public_output)?
+        .decoded(program, elf_bytes, &tag)?;
     // The page tables are built straight from the list.
     let mut airs = block_airs(
-        &program,
+        program,
         proof_options,
         statement.table_counts,
         &inputs,

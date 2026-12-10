@@ -39,7 +39,10 @@ fn run(cap: CapPolicy) {
             cap,
             ..ChainFormat::DEFAULT
         },
-    };
+    }
+    // Under the WHIR round form (rounds became mandatory), at the 8-bit test
+    // target.
+    .with_test_round_form(num_vars);
     let f = Mle::new(
         (0..(1u64 << num_vars))
             .map(|i| FE::from(i.wrapping_mul(6364136223846793005).wrapping_add(17) >> 11))

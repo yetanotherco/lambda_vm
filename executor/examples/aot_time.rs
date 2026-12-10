@@ -1,6 +1,7 @@
 //! Compare the architectural state or the ordered lean records at each cut.
 //! With `time`, `time-lean`, or `control-lean`, measure execution through halt.
-//! aot_time <ELF> <input|-> <check|time|check-lean|time-lean|control-lean> [cycle cap]
+//! `check-stamps`, `time-stamps` and `time-stamps-interp`: the checkpoint pass.
+//! aot_time <ELF> <input|-> <mode> [cycle cap | cut windows]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn main() {
     use executor::elf::Elf;
@@ -10,11 +11,18 @@ fn main() {
     if !(4..=5).contains(&args.len())
         || !matches!(
             args[3].as_str(),
-            "check" | "time" | "check-lean" | "time-lean" | "control-lean"
+            "check"
+                | "time"
+                | "check-lean"
+                | "time-lean"
+                | "control-lean"
+                | "time-stamps"
+                | "time-stamps-interp"
+                | "check-stamps"
         )
     {
         eprintln!(
-            "usage: aot_time <ELF> <input|-> <check|time|check-lean|time-lean|control-lean> [cycle cap]"
+            "usage: aot_time <ELF> <input|-> <check|time|check-lean|time-lean|control-lean|time-stamps|time-stamps-interp|check-stamps> [cycle cap | cut windows]"
         );
         std::process::exit(2);
     }
@@ -31,6 +39,10 @@ fn main() {
         "check-lean" | "time-lean" | "control-lean"
     ) {
         lean(&elf, &input, &args, max);
+        return;
+    }
+    if args[3].contains("stamps") {
+        stamps(&elf, &input, &args, max);
         return;
     }
     let start = Instant::now();
@@ -211,6 +223,140 @@ fn lean(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
         run.as_secs_f64(),
         run.as_nanos() as f64 / cycles.max(1) as f64,
         cpu * 1e9 / cycles.max(1) as f64
+    );
+}
+
+/// The checkpoint pass. `time-stamps` (translated) / `time-stamps-interp`:
+/// the whole block state and stamps only, a window at a time, then the
+/// checkpoint dump's cost at the end. `check-stamps <cut>`: three runs, the
+/// interpreted lean stream from cycle 0 (control), and the pass (translated,
+/// then interpreted) for `cut` windows followed by the interpreted lean
+/// stream; the checkpoints at the cut and every later window must be equal.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn stamps(elf: &executor::elf::Elf, input: &[u8], args: &[String], max: u64) {
+    use executor::vm::fast::FastExecutor;
+    use std::time::Instant;
+    let mode = args[3].as_str();
+    let window = 1usize << 20;
+    if mode == "check-stamps" {
+        let cut = if max == u64::MAX { 34 } else { max as usize };
+        let make = |aot: bool| {
+            let mut vm = if aot {
+                FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap()
+            } else {
+                FastExecutor::new(elf, input.to_vec()).unwrap()
+            };
+            vm.enable_word_history().unwrap();
+            vm.enable_lean_stream().unwrap();
+            vm
+        };
+        let (mut control, mut aot, mut interp) = (make(false), make(true), make(false));
+        for w in 0..cut {
+            let c = control
+                .resume_word_lean(window)
+                .unwrap()
+                .map_or(0, |(n, _)| n);
+            let a = aot.advance_stamps(window).unwrap();
+            let i = interp.advance_stamps(window).unwrap();
+            assert_eq!((c, c), (a, i), "cycles of window {w}");
+            // Every window up to the cut.
+            let k = control.checkpoint().unwrap();
+            assert!(
+                k.same(&aot.checkpoint().unwrap()),
+                "translated pass differs at window {w}"
+            );
+            assert!(
+                k.same(&interp.checkpoint().unwrap()),
+                "interpreted pass differs at window {w}"
+            );
+        }
+        // The pass's native code (the run's end drops the images).
+        let code = aot.translated_code_bytes();
+        let mut windows = cut;
+        loop {
+            let c = control.resume_word_lean(window).unwrap();
+            let a = aot.resume_word_lean(window).unwrap();
+            let i = interp.resume_word_lean(window).unwrap();
+            assert!(
+                c == a && c == i,
+                "lean window {windows} differs after the pass"
+            );
+            if c.is_none() {
+                break;
+            }
+            windows += 1;
+        }
+        let (c, a, i) = (
+            control.take_word_history_final().unwrap(),
+            aot.take_word_history_final().unwrap(),
+            interp.take_word_history_final().unwrap(),
+        );
+        assert!(c.registers == a.registers && c.registers == i.registers);
+        assert!(c.memory.same_bytes(&a.memory) && c.memory.same_bytes(&i.memory));
+        assert!(c.shadow.pages() == a.shadow.pages() && c.shadow.pages() == i.shadow.pages());
+        println!(
+            "STAMPS check {} {} cut={cut} windows={windows} cycles={} code={} EQUAL",
+            args[1],
+            args[2],
+            control.cycles(),
+            code
+        );
+        return;
+    }
+    let aot = mode == "time-stamps";
+    // The image built once (as a resident prover does), timed apart.
+    let t = Instant::now();
+    if aot {
+        let mut warm = FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap();
+        warm.enable_word_history().unwrap();
+        warm.enable_lean_stream().unwrap();
+        warm.advance_stamps(1).unwrap();
+    }
+    let build = t.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let mut vm = if aot {
+        FastExecutor::with_translated_stamps(elf, input.to_vec()).unwrap()
+    } else {
+        FastExecutor::new(elf, input.to_vec()).unwrap()
+    };
+    vm.enable_word_history().unwrap();
+    vm.enable_lean_stream().unwrap();
+    let setup = start.elapsed();
+    let start = Instant::now();
+    let cpu_start = thread_seconds();
+    let mut windows = 0;
+    let mut first = None;
+    while vm.cycles() < max {
+        let n = vm.advance_stamps(window).unwrap();
+        if n == 0 {
+            break;
+        }
+        if first.is_none() {
+            first = Some(start.elapsed());
+        }
+        windows += 1;
+        if vm.pc() == 0 {
+            break;
+        }
+    }
+    let cpu = thread_seconds() - cpu_start;
+    let run = start.elapsed();
+    let t = Instant::now();
+    let dump = vm.checkpoint().unwrap();
+    let dump_secs = t.elapsed().as_secs_f64();
+    println!(
+        "STAMPS {mode} {} {} cycles={} windows={windows} image_build={build:.6} setup={:.6} first_window={:.6} run={:.6} mhz={:.1} cpu_ns={:.3} dump={dump_secs:.6} shadow_pages={} shadow_bytes={} code={}",
+        args[1],
+        args[2],
+        vm.cycles(),
+        setup.as_secs_f64(),
+        first.map_or(0.0, |d| d.as_secs_f64()),
+        run.as_secs_f64(),
+        vm.cycles() as f64 / run.as_secs_f64() / 1e6,
+        cpu * 1e9 / vm.cycles().max(1) as f64,
+        dump.shadow.len(),
+        dump.shadow_bytes(),
+        vm.translated_code_bytes(),
     );
 }
 

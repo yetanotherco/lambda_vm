@@ -2790,6 +2790,16 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             )?;
         }
 
+        // A byte swap: x10 updated at T (its old value consumed, the swap
+        // left) and one BSWAP64 record.
+        if op.ecall_bswap64() {
+            memw.push_op(collect_bswap64(op.timestamp, register_state, |call| {
+                if REST {
+                    word_rows.arithmetic.bswap.push(call);
+                }
+            }));
+        }
+
         // --- ALU chip dispatch (no state tracking) ---
         // Word (`*W`) instructions are delegated to CPU32 (which itself drives
         // the ALU chips); the main CPU does not send the ALU bus for them, so we
@@ -2950,6 +2960,25 @@ fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [M
         MemwOperation::new(true, 2 * reg as u64, value, t, 2, true)
             .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
     })
+}
+
+/// The byte swap's update of x10 at the call's timestamp `t`: the old value
+/// consumed and its bytes reversed left, one register message
+/// (`tables::bswap64`); `record` takes the call's row.
+fn collect_bswap64(
+    t: u64,
+    register_state: &mut RegisterState,
+    record: impl FnOnce(super::bswap64::Bswap64Operation),
+) -> MemwOperation {
+    let (old, old_ts) = register_state.read(10);
+    let new = old.swap_bytes();
+    register_state.write(10, new, t);
+    record(super::bswap64::Bswap64Operation {
+        timestamp: t,
+        value: old,
+    });
+    MemwOperation::new(true, 2 * 10, pack_register_value(new), t, 2, true)
+        .with_old(pack_register_value(old), [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
 }
 
 /// The JUMPDEST call's register reads: x10 (the bitmap), x11 (the code) and

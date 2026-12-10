@@ -87,6 +87,12 @@ impl Crypto for LambdaCrypto<'_> {
         out
     }
 
+    /// A code of the dictionary in the program image (`code_dict`), by its Keccak hash: the
+    /// witness index's fallback for a code the witness does not carry.
+    fn known_code(hash: &B256) -> Option<&'static [u8]> {
+        crate::code_dict::code_of(&hash.0)
+    }
+
     fn sha256(&self, data: &[u8]) -> B256 {
         B256(P.sha256(data))
     }

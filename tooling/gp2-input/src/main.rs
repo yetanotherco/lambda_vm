@@ -17,9 +17,17 @@
 //! The successful pairing calls in the native replay supply optional LPR1
 //! advice. An existing legacy input can be enriched without the cache.
 //!
+//! The input written leaves out every witness code whose Keccak-256 the guest's
+//! dictionary names (its named list,
+//! executor/programs/rust/ethrex_gp2/code_dict.list): that guest finds them in its
+//! program image. The native check still runs on the whole witness. `--enrich`
+//! writes the codes it reads.
+//!
 //! Usage: gp2-input <cache.json> <output_path>
 //!        gp2-input --enrich <legacy_input> <output_path>
 
+#[path = "../../../executor/programs/rust/ethrex_gp2/code_dict_build.rs"]
+mod code_dict_build;
 mod pairing;
 
 use std::sync::Arc;
@@ -187,11 +195,46 @@ fn build(cache: Cache) -> Result<Input, Box<dyn std::error::Error>> {
     Ok(input)
 }
 
+fn keccak256(data: &[u8]) -> [u8; 32] {
+    use tiny_keccak::{Hasher, Keccak};
+    let mut hasher = Keccak::v256();
+    hasher.update(data);
+    let mut out = [0u8; 32];
+    hasher.finalize(&mut out);
+    out
+}
+
+/// The codes the guest's dictionary holds, by their Keccak-256: its named list.
+fn known_codes() -> Result<std::collections::HashSet<[u8; 32]>, Box<dyn std::error::Error>> {
+    let list = include_str!("../../../executor/programs/rust/ethrex_gp2/code_dict.list");
+    Ok(code_dict_build::parse_list(list)?
+        .into_iter()
+        .map(|entry| entry.hash)
+        .collect())
+}
+
+/// The input's codes without those in `known`: (codes left out, their bytes).
+fn leave_out(input: &mut Input, known: &std::collections::HashSet<[u8; 32]>) -> (usize, usize) {
+    let before = (
+        input.codes.len(),
+        input.codes.iter().map(Vec::len).sum::<usize>(),
+    );
+    input.codes.retain(|code| !known.contains(&keccak256(code)));
+    let after = input.codes.iter().map(Vec::len).sum::<usize>();
+    (before.0 - input.codes.len(), before.1 - after)
+}
+
+fn encode(input: &Input) -> Vec<u8> {
+    let mut bytes = gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&input.body());
+    bytes
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if let [_, flag, in_path, out_path] = args.as_slice() {
         if flag == "--enrich" {
-            return replay_and_write(std::fs::read(in_path)?, out_path);
+            return replay_and_write(std::fs::read(in_path)?, None, out_path, "");
         }
     }
     let [_, cache_path, out_path] = args.as_slice() else {
@@ -209,9 +252,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let input = build(cache)?;
-    let mut bytes = gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&input.body());
+    let network = cache.network.to_string();
+    let mut input = build(cache)?;
+    let bytes = encode(&input);
+    let (codes, code_bytes) = leave_out(&mut input, &known_codes()?);
+    println!("left out {codes} codes ({code_bytes} bytes) the guest's dictionary holds");
+    let written = Some(encode(&input));
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     println!(
         "block {} with {} transactions, {} state nodes, {} codes, {} headers, requests {}/{}/{}",
@@ -229,10 +275,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hex(&input.payload.block_hash),
         hex(&input.payload.state_root)
     );
-    replay_and_write(bytes, out_path)
+    let summary = format!(
+        ": 1 block(s) from {network} starting at #{}, {} transaction(s), {} gas,",
+        input.payload.block_number,
+        input.payload.transactions.len(),
+        input.payload.gas_used,
+    );
+    replay_and_write(bytes, written, out_path, &summary)
 }
 
-fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// Checks `bytes` natively and writes `written` (`bytes` when `None`) with the pairing
+/// advice of that check.
+fn replay_and_write(
+    bytes: Vec<u8>,
+    written: Option<Vec<u8>>,
+    out_path: &str,
+    summary: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     if !bytes.starts_with(&gp2_stateless::BPO2_SCHEMA_ID.to_be_bytes()) {
         return Err("expected legacy 0x1401 input".into());
     }
@@ -248,6 +307,7 @@ fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::e
         return Err("the input does not validate natively".into());
     }
     let (records, invocations) = replay.finish();
+    let bytes = written.unwrap_or(bytes);
     let bytes = lambda_vm_ethrex_crypto::pairing_advice::enrich_input(bytes, &records);
     let emitted = if bytes.starts_with(b"LPR1") {
         records.len()
@@ -256,8 +316,133 @@ fn replay_and_write(bytes: Vec<u8>, out_path: &str) -> Result<(), Box<dyn std::e
     };
     std::fs::write(out_path, &bytes)?;
     println!(
-        "wrote {out_path} ({} bytes) with {emitted} pairing records from {invocations} calls",
+        "wrote {out_path} ({} bytes){summary} with {emitted} pairing records from {invocations} calls",
         bytes.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::code_dict_build::{Entry, LIST_HEADER, PAD, build, parse_codes, parse_list};
+    use super::keccak256;
+
+    fn codes() -> Vec<Vec<u8>> {
+        vec![vec![0x60; 200], vec![0x5b, 0x00, 0x01], (0..=255).collect()]
+    }
+
+    fn list_text(codes: &[Vec<u8>]) -> String {
+        let mut text = format!("{LIST_HEADER}\n# a comment\n");
+        for (i, code) in codes.iter().enumerate() {
+            let hash: String = keccak256(code).iter().map(|b| format!("{b:02x}")).collect();
+            text += &format!("0x{hash} 0x{:040x}\n", i + 1);
+        }
+        text
+    }
+
+    fn bin(codes: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for code in codes {
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        out
+    }
+
+    fn check(text: &str, bin: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let list: Vec<Entry> = parse_list(text)?;
+        let codes = parse_codes(bin)?;
+        build(&list, &codes, &keccak256)
+    }
+
+    #[test]
+    fn every_code_is_indexed_under_its_keccak() {
+        let codes = codes();
+        let (index, image) = check(&list_text(&codes), &bin(&codes)).unwrap();
+        assert_eq!(index.len(), 40 * codes.len());
+        let mut previous = None;
+        for entry in index.chunks(40) {
+            let prefix = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            assert!(previous.is_none_or(|p| p <= prefix), "index not sorted");
+            previous = Some(prefix);
+            let offset = u32::from_le_bytes(entry[32..36].try_into().unwrap()) as usize;
+            let length = u32::from_le_bytes(entry[36..40].try_into().unwrap()) as usize;
+            assert_eq!(offset % 8, 0);
+            let code = &image[offset..offset + length];
+            assert_eq!(keccak256(code), entry[..32]);
+            assert!(
+                image[offset + length..offset + length + PAD]
+                    .iter()
+                    .all(|&b| b == 0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_code_byte_is_refused() {
+        let codes = codes();
+        let text = list_text(&codes);
+        let mut tampered = codes.clone();
+        tampered[0][17] ^= 1;
+        let err = check(&text, &bin(&tampered)).unwrap_err();
+        assert!(err.contains("keccak-256"), "{err}");
+    }
+
+    #[test]
+    fn a_changed_list_hash_is_refused() {
+        let codes = codes();
+        let text = list_text(&codes);
+        let at = text.find("\n0x").unwrap() + 3;
+        let mut bytes = text.into_bytes();
+        bytes[at] = if bytes[at] == b'0' { b'1' } else { b'0' };
+        let err = check(&String::from_utf8(bytes).unwrap(), &bin(&codes)).unwrap_err();
+        assert!(err.contains("keccak-256"), "{err}");
+    }
+
+    #[test]
+    fn a_missing_or_extra_code_is_refused() {
+        let codes = codes();
+        let text = list_text(&codes);
+        assert!(check(&text, &bin(&codes[..2])).is_err());
+        let mut more = codes.clone();
+        more.push(vec![1, 2, 3]);
+        assert!(check(&text, &bin(&more)).is_err());
+        let mut short = bin(&codes);
+        short.pop();
+        assert!(check(&text, &short).is_err());
+    }
+
+    #[test]
+    fn a_malformed_list_is_refused() {
+        let codes = codes();
+        let text = list_text(&codes);
+        let body = text.split_once('\n').unwrap().1;
+        assert!(parse_list(body).is_err(), "no header");
+        let first = text.lines().nth(2).unwrap();
+        assert!(
+            parse_list(&format!("{text}{first}\n")).is_err(),
+            "repeated hash"
+        );
+        assert!(
+            parse_list(&format!("{text}0x12 0x34\n")).is_err(),
+            "short fields"
+        );
+        assert!(parse_list(&format!("{LIST_HEADER}\n")).is_err(), "no entry");
+    }
+
+    #[test]
+    fn the_committed_list_parses() {
+        let known = super::known_codes().unwrap();
+        assert!(known.len() > 100, "{}", known.len());
+    }
+
+    #[test]
+    fn only_listed_codes_are_left_out() {
+        let codes = codes();
+        let mut input = gp2_ssz::encode::Input::empty(gp2_ssz::PayloadFork::ElectraFulu);
+        input.codes = codes.clone();
+        let known = [keccak256(&codes[1])].into_iter().collect();
+        assert_eq!(super::leave_out(&mut input, &known), (1, 3));
+        assert_eq!(input.codes, vec![codes[0].clone(), codes[2].clone()]);
+    }
 }

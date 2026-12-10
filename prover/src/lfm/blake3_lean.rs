@@ -33,7 +33,7 @@ use super::blake3::{BLAKE3_IV, BLAKE3_MSG_PERMUTATION, blake3_compress_rounds};
 type F = GoldilocksField;
 type E = GoldilocksExtension;
 
-/// Standard BLAKE3: seven rounds, whatever the build's `blake3-6round` says.
+/// Standard BLAKE3: seven rounds.
 pub const ROUNDS: usize = 7;
 
 /// The fixed byte table's bus.

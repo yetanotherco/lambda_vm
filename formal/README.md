@@ -50,7 +50,7 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   the table serves as a `StaticLookupChannel` (read through `toChannel`), with
   the semantic `Guarantees` proven equivalent to table membership. `Lt.lean` is
   the LT chip: the row circuit has the constraints and interactions of `lt.rs`
-  (in the spec's order, except the `μ` delta below), `core` is the
+  (in the spec's order), `core` is the
   arithmetic argument of `spec/src/lt.toml` on naturals, `Honest` is the row
   `generate_lt_trace` produces, `RowSpec` is what an active row establishes, and
   the `GeneralFormalCircuit` proves that a row that pulls its range checks
@@ -419,9 +419,12 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
   loop over all 2^20 rows compares `generate_bitwise_row` with a Rust
   transcription of `Bitwise.row`, not with Lean.
-- **The meaning side is not checked.** The ALU guarantee has no consumer,
-  since the CPU is not modelled. "Proved against the spec" means
-  `spec/main@2eaf1f080`, not the `spec/` copy in this repository.
+- **The meaning side is checked only in part.** The ALU guarantee has one
+  consumer, `../formal-riscv/`: it proves that the LT, EQ and SHIFT clauses give
+  the Sail results of 22 RV64 shift, set-less-than and branch-condition
+  instructions, assuming the operands the CPU sends. The CPU is not modelled.
+  "Proved against the spec" means `spec/main@2eaf1f080`, not the `spec/` copy
+  in this repository.
 
 ## Known differences from the Rust prover
 
