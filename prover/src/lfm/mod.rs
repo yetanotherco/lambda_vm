@@ -14,6 +14,8 @@
 //! levels (`levels`) run on.
 
 pub mod airs;
+#[cfg(test)]
+mod ekill_admit;
 pub mod b3l;
 pub mod b3l_tables;
 pub mod blake3;

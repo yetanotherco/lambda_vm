@@ -2934,6 +2934,17 @@ fn verifier_level_plan_using(
     verifier_level_plan_with(elf, &options, format, statement, cap_mux, key)
 }
 
+/// E-ADMIT probe only: the published verifier's plan with a key mode.
+#[cfg(test)]
+pub(crate) fn verifier_level_plan_for_ekill(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    key: KeyMode<'_>,
+) -> Result<WhirBlockPlan, String> {
+    verifier_level_plan_using(elf, format, statement, CapMux::Packed, key)
+}
+
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
 /// options and the packed cap check ([`verifier_level_plan_with`]).
 #[cfg(test)]

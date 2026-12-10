@@ -198,6 +198,7 @@ pub(crate) fn block_frame_laps(
     let tag = block_format_tag(format);
     let inputs = BlockAirInputs::new(proof_options, program, cpu_heights, statement.public_output)?
         .decoded(program, elf_bytes, &tag)?;
+    lap("decode");
     // The page tables are built straight from the list.
     let mut airs = block_airs(
         program,
