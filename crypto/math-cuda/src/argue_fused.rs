@@ -19,6 +19,8 @@ use crate::Result;
 use crate::device::{DeviceReservation, alloc_or_trim, alloc_zeros_or_trim, backend, htod_or_trim};
 use crate::sumcheck::{FactorView, eq_table_ext3, launch_shape};
 
+mod compiled;
+
 const BLOCK_DIM: u32 = 256;
 const MAX_GRID: u32 = 4096;
 
@@ -141,6 +143,10 @@ pub struct FusedZerocheck<'f> {
     base_consts: CudaSlice<u64>,
     ext_consts: CudaSlice<u64>,
     grid_split: Option<([GridProgram; 2], DeviceReservation)>,
+    /// This table's grid pass compiled (`compiled`), and whether its split
+    /// parts are the compiled ones.
+    compiled: Option<compiled::Kernels>,
+    compiled_split: bool,
     betas: CudaSlice<u64>,
     num_slots: usize,
     term_slots: CudaSlice<u32>,
@@ -340,6 +346,7 @@ impl<'f> FusedZerocheck<'f> {
                 "three u64 a coefficient"
             );
         }
+        let compiled = compiled::Kernels::load(&program)?;
         let be = backend()?;
         assert!(
             grid_rows <= MAX_ROWS && gruen_rows <= MAX_ROWS,
@@ -444,6 +451,8 @@ impl<'f> FusedZerocheck<'f> {
             num_nodes: (program.nodes.len() / 2) as u64,
             base_consts,
             grid_split: None,
+            compiled,
+            compiled_split: false,
             ext_consts,
             betas,
             num_slots: program.num_slots.max(1),
@@ -689,6 +698,10 @@ impl<'f> FusedZerocheck<'f> {
             })
         };
         self.grid_split = Some(([upload(parts[0])?, upload(parts[1])?], room));
+        self.compiled_split = self
+            .compiled
+            .as_ref()
+            .is_some_and(|k| k.matches_split(&parts));
         Ok(true)
     }
 
@@ -744,8 +757,6 @@ impl<'f> FusedZerocheck<'f> {
         part: Option<usize>,
         output_at: usize,
     ) -> Result<()> {
-        let be = backend()?;
-        let q = (self.rows / 4) as u64;
         let packed: Vec<u64> = points
             .iter()
             .map(|&(a, b)| u64::from(a) | (u64::from(b) << 32))
@@ -754,6 +765,26 @@ impl<'f> FusedZerocheck<'f> {
             let mut head = self.points.slice_mut(0..packed.len());
             self.stream.memcpy_htod(&packed, &mut head)?;
         }
+        let use_compiled = self.compiled.is_some() && (part.is_none() || self.compiled_split);
+        if use_compiled && compiled::xcheck() {
+            return self.grid_xcheck(points.len(), keep_corners, part, output_at);
+        }
+        self.launch_grid(points.len(), keep_corners, part, output_at, use_compiled)
+    }
+
+    /// One grid launch over the points already uploaded, and its reduction
+    /// into the sums from row `output_at` on: the table's compiled walk or the
+    /// interpreter, at the same launch shape.
+    fn launch_grid(
+        &mut self,
+        num_points: usize,
+        keep_corners: bool,
+        part: Option<usize>,
+        output_at: usize,
+        use_compiled: bool,
+    ) -> Result<()> {
+        let be = backend()?;
+        let q = (self.rows / 4) as u64;
         let (nodes, num_nodes, base_consts, num_slots) = match part {
             Some(i) => {
                 let p = &self.grid_split.as_ref().expect("split programs uploaded").0[i];
@@ -766,31 +797,83 @@ impl<'f> FusedZerocheck<'f> {
                 self.num_slots,
             ),
         };
-        let (grid, block) = self.shape(q, points.len(), num_slots as u64)?;
+        let (grid, block) = self.shape(q, num_points, num_slots as u64)?;
         let factors = self.source.ptrs;
-        unsafe {
-            self.stream
-                .launch_builder(&be.zc_grid01)
-                .arg(factors)
-                .arg(&q)
-                .arg(nodes)
-                .arg(&num_nodes)
-                .arg(base_consts)
-                .arg(&self.betas)
-                .arg(&self.points)
-                .arg(&self.eq_r)
-                .arg(&mut self.slots)
-                .arg(&mut self.partials)
-                .arg(&mut self.violation)
-                .arg(&u32::from(keep_corners))
-                .arg(&self.source.stride)
-                .launch(LaunchConfig {
-                    grid_dim: (grid, points.len() as u32, 1),
-                    block_dim: (block, 1, 1),
-                    shared_mem_bytes: block * 3 * 8,
-                })?;
+        let config = LaunchConfig {
+            grid_dim: (grid, num_points as u32, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: block * 3 * 8,
+        };
+        if use_compiled {
+            let function = self.compiled.as_ref().expect("compiled").function(part);
+            unsafe {
+                self.stream
+                    .launch_builder(function)
+                    .arg(factors)
+                    .arg(&q)
+                    .arg(&self.betas)
+                    .arg(&self.points)
+                    .arg(&self.eq_r)
+                    .arg(&mut self.partials)
+                    .arg(&mut self.violation)
+                    .arg(&u32::from(keep_corners))
+                    .arg(&self.source.stride)
+                    .launch(config)?;
+            }
+        } else {
+            unsafe {
+                self.stream
+                    .launch_builder(&be.zc_grid01)
+                    .arg(factors)
+                    .arg(&q)
+                    .arg(nodes)
+                    .arg(&num_nodes)
+                    .arg(base_consts)
+                    .arg(&self.betas)
+                    .arg(&self.points)
+                    .arg(&self.eq_r)
+                    .arg(&mut self.slots)
+                    .arg(&mut self.partials)
+                    .arg(&mut self.violation)
+                    .arg(&u32::from(keep_corners))
+                    .arg(&self.source.stride)
+                    .launch(config)?;
+            }
         }
-        self.reduce_enqueue_at(points.len(), grid, output_at)
+        self.reduce_enqueue_at(num_points, grid, output_at)
+    }
+
+    /// `LAMBDA_VM_ZC_GRID_XCHECK=1`: the interpreter's launch, then the
+    /// compiled one from the same violation word, both read back and compared
+    /// limb for limb (sums and violation). The compiled sums are left.
+    fn grid_xcheck(
+        &mut self,
+        num_points: usize,
+        keep_corners: bool,
+        part: Option<usize>,
+        output_at: usize,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        let rows = output_at * 3..(output_at + num_points) * 3;
+        let before = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
+        self.launch_grid(num_points, keep_corners, part, output_at, false)?;
+        let interp = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(rows.clone()))?;
+        let interp_v = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
+        self.stream.synchronize()?;
+        self.stream.memcpy_htod(&before, &mut self.violation)?;
+        self.launch_grid(num_points, keep_corners, part, output_at, true)?;
+        let comp = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(rows))?;
+        let comp_v = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
+        self.stream.synchronize()?;
+        let n = compiled::CHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        let same = interp == comp && interp_v == comp_v;
+        let bad =
+            compiled::MISMATCHED.fetch_add(u64::from(!same), Ordering::Relaxed) + u64::from(!same);
+        eprintln!(
+            "ZC GRID XCHECK part={part:?} points={num_points} rows={} same={same} checked={n} mismatched={bad}",
+            self.rows
+        );
+        Ok(())
     }
 
     /// Both folds at once (`w[2a + b] = eq₁(s₀, a)·eq₁(s₁, b)`, twelve u64), into

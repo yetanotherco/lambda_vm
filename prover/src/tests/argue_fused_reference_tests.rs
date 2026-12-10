@@ -1734,3 +1734,54 @@ fn check_grid_dispatch(expect_split: bool) {
         assert_eq!(fused_corner_checks() - before, u64::from(check));
     }
 }
+
+/// Writes the CPU table's lowered fused program (whole, then the grid split's
+/// low and high parts) to `crypto/math-cuda/zc_programs/cpu.zc`, the input of
+/// the compiled grid pass (`crypto/math-cuda/zc_codegen.rs`). A session runs
+/// the compiled walk only when its live program equals this one word for word.
+///
+/// ```text
+/// cargo test -p lambda-vm-prover --lib tests::argue_fused_reference_tests::export_cpu_grid_program -- --ignored --exact
+/// ```
+#[test]
+#[ignore = "writes crypto/math-cuda/zc_programs/cpu.zc"]
+fn export_cpu_grid_program() {
+    use multilinear::gpu_fused::{LoweredFused, lower_fused, lower_fused_grid_split};
+    use std::fmt::Write as _;
+    let vm = vm_airs();
+    let (air, label) = every_air(&vm)
+        .into_iter()
+        .find(|(_, label)| label == "CPU")
+        .expect("CPU table");
+    let mut rng = Rng::new(0xC0DE);
+    let table = Table::from_air(air, &label, 4, &mut rng);
+    let full = lower_fused(&table.constraints).expect("CPU lowers");
+    let split = lower_fused_grid_split(&table.constraints).expect("CPU splits");
+    let walk = |out: &mut String, w: &LoweredFused| {
+        writeln!(out, "{}", w.num_slots).unwrap();
+        for word in &w.nodes {
+            write!(out, "{word:x} ").unwrap();
+        }
+        out.push('\n');
+        for word in &w.base_consts {
+            write!(out, "{word:x} ").unwrap();
+        }
+    };
+    let mut text = String::new();
+    walk(&mut text, &full);
+    for part in &split {
+        text.push_str("\n---\n");
+        walk(&mut text, part);
+    }
+    text.push('\n');
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crypto/math-cuda/zc_programs/cpu.zc");
+    std::fs::write(&path, text).unwrap();
+    eprintln!(
+        "wrote {}: {} steps, {} + {} split steps",
+        path.display(),
+        full.nodes.len() / 2,
+        split[0].nodes.len() / 2,
+        split[1].nodes.len() / 2
+    );
+}

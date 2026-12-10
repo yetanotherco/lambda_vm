@@ -1,3 +1,5 @@
+mod zc_codegen;
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -205,7 +207,35 @@ fn main() {
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
+    let start = std::time::Instant::now();
     compile_kernel("sumcheck.cu", "sumcheck.cubin", have_nvcc, &[]);
+    if have_nvcc {
+        println!(
+            "cargo:warning=sumcheck nvcc: {:.3}s",
+            start.elapsed().as_secs_f64()
+        );
+    }
+    // The fused zerocheck's grid pass compiled per exported table
+    // (`zc_codegen.rs`, `zc_programs/`), in its own cubin.
+    {
+        let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+        let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+        let programs = zc_codegen::generate(&manifest_dir, &out_dir);
+        let include = format!("-I{}", out_dir.display());
+        let start = std::time::Instant::now();
+        compile_kernel(
+            "zc_grid_compiled.cu",
+            "zc_grid_compiled.cubin",
+            have_nvcc && programs > 0,
+            &[&include, "-Xptxas=-v"],
+        );
+        if have_nvcc {
+            println!(
+                "cargo:warning=zc_grid_compiled nvcc ({programs} programs): {:.3}s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+    }
     compile_kernel("whir_fold.cu", "whir_fold.cubin", have_nvcc, &[]);
     // The first-round cosets evaluated from the polynomial (`src/whir_coset.rs`),
     // a measurement module loaded on first use, never by the backend.

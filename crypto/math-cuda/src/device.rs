@@ -193,6 +193,8 @@ const FRI_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fri.cubin"));
 const INVERSE_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inverse.cubin"));
 const BLAKE3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blake3.cubin"));
 const SUMCHECK_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sumcheck.cubin"));
+const ZC_GRID_COMPILED_CUBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/zc_grid_compiled.cubin"));
 const WHIR_FOLD_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whir_fold.cubin"));
 
 /// Number of CUDA streams in the pool. Larger pools let many rayon-parallel
@@ -372,6 +374,9 @@ pub struct Backend {
     pub sum_partials_ext3: CudaFunction,
     // Fused zerocheck kernels used by `crate::argue_fused`.
     pub zc_grid01: CudaFunction,
+    /// The grid pass compiled per exported table (`zc_grid_compiled.cubin`);
+    /// `None` when nothing was exported or the module does not load.
+    pub(crate) zc_grid_compiled: Option<Arc<cudarc::driver::CudaModule>>,
     pub zc_bus_u: CudaFunction,
     pub zc_bus_u_store: CudaFunction,
     pub zc_fold2: CudaFunction,
@@ -1387,6 +1392,9 @@ impl Backend {
             sumcheck_round_ext3_int: sumcheck.load_function("sumcheck_round_ext3_int")?,
             sum_partials_ext3: sumcheck.load_function("sum_partials_ext3")?,
             zc_grid01: sumcheck.load_function("zc_grid01")?,
+            zc_grid_compiled: (!ZC_GRID_COMPILED_CUBIN.is_empty())
+                .then(|| ctx.load_module(Ptx::from_binary(ZC_GRID_COMPILED_CUBIN.to_vec())).ok())
+                .flatten(),
             zc_bus_u: sumcheck.load_function("zc_bus_u")?,
             zc_bus_u_store: sumcheck.load_function("zc_bus_u_store")?,
             zc_fold2: sumcheck.load_function("zc_fold2")?,
