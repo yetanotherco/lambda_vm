@@ -13,3 +13,10 @@ public import LambdaVM.Tables.Eq
 public import LambdaVM.Tables.Shift
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Channels.Counted
+public import LambdaVM.Verifier.LogUp
+public import LambdaVM.Verifier.Commit
+public import LambdaVM.Verifier.Witness
+public import LambdaVM.Verifier.CommitWitness
+public import LambdaVM.Verifier.Statement
+public import LambdaVM.Verifier.Fixed
+public import LambdaVM.Verifier.EqExample
