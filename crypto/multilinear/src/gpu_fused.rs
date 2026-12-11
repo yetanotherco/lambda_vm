@@ -927,7 +927,7 @@ where
     ) -> Result<Result<FusedStepper<'f, E>, crate::Error>, ZerocheckDecline> {
         use crate::gpu::ext3_from_raw;
         let Self {
-            session,
+            mut session,
             queued,
             tick,
             asked,
