@@ -1,14 +1,15 @@
 //! Build-time CUDA for the fused zerocheck of the tables selected in
-//! `zc_programs/SELECT`: each lowered program (exported by a run with
-//! `LAMBDA_VM_ZC_EXPORT`, `src/argue_fused/compiled.rs`) becomes straight-line
-//! walks — the grid pass in the base field (whole program, or its low and high
-//! parts) and the later rounds in ext3 — one `.cu` a table, compiled by
-//! parallel nvcc processes. The runtime dispatches a session to them only when
-//! its live program equals the exported one word for word.
+//! `zc_programs/SELECT`: each lowered program (exported by the prover's
+//! `tests::zc_compiled_programs`) becomes straight-line walks — the grid pass
+//! in the base field (whole program, or its low and high parts) and the later
+//! rounds in ext3 — one `.cu` a table, compiled by parallel nvcc processes
+//! (`build.rs`). The runtime dispatches a session to them only when its live
+//! program equals the exported one word for word
+//! (`src/argue_fused/compiled.rs`).
 //!
-//! `SELECT` lines: `<key> <flags> [label]`, flags a subset of `g` (whole-program
-//! grid), `s` (split grid, needs `<key>.split`), `r` (later rounds), `o`
-//! (outline the ext3 multiply: big programs).
+//! `SELECT` lines: `<key> <flags>  # comment`, flags a subset of `g`
+//! (whole-program grid), `s` (split grid, needs `<key>.split`), `r` (later
+//! rounds), `t` (a test program: cut into pieces of a few steps).
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -197,7 +198,7 @@ impl Walk {
                             })
                             .clone()
                     });
-                    let beta = format!("zcc_load_ext(betas + {dst} * 3)");
+                    let beta = format!("zcc_load_ext(betas + {}ull)", dst as u64 * 3);
                     let term = match (v, sel, ext) {
                         (Err(0), _, _) => continue,
                         (Err(c), None, _) => format!("ext3::mul_base({beta}, {})", k(c)),
@@ -338,7 +339,6 @@ fn key(w: &Walk) -> u64 {
 pub struct Unit {
     pub source: PathBuf,
     pub cubin: PathBuf,
-    pub outline: bool,
 }
 
 /// Writes one `.cu` a selected table and `zc_programs.rs` (the programs and
@@ -348,7 +348,14 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
     println!("cargo:rerun-if-changed=zc_codegen.rs");
     println!("cargo:rerun-if-changed=zc_programs");
     println!("cargo:rerun-if-changed=kernels/zc_compiled.cuh");
-    let select = fs::read_to_string(dir.join("SELECT")).unwrap_or_default();
+    // Units of an earlier selection must not linger beside this one's.
+    for entry in fs::read_dir(out_dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("zcc_") {
+            fs::remove_file(entry.path()).ok();
+        }
+    }
+    let select = fs::read_to_string(dir.join("SELECT")).expect("zc_programs/SELECT is readable");
+    let mut seen = std::collections::HashSet::new();
     let read = |k: &str| -> Walk {
         let path = dir.join(format!("{k}.zc"));
         println!("cargo:rerun-if-changed={}", path.display());
@@ -368,11 +375,16 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
         let k = words.next().unwrap();
         let flags = words.next().unwrap_or("");
         let full = read(k);
-        let (g, s, r, o) = (
+        assert!(
+            flags.chars().all(|c| "gsrt".contains(c)) && !flags.is_empty(),
+            "zc_programs/SELECT: {k}: unknown flags {flags:?}"
+        );
+        assert!(seen.insert(k.to_owned()), "zc_programs/SELECT: {k} twice");
+        let (g, s, r, t) = (
             flags.contains('g'),
             flags.contains('s'),
             flags.contains('r'),
-            flags.contains('o'),
+            flags.contains('t'),
         );
         let split = s.then(|| {
             let text = fs::read_to_string(dir.join(format!("{k}.split"))).unwrap();
@@ -382,16 +394,9 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
             ((low.clone(), read(&low)), (high.clone(), read(&high)))
         });
         let mut cu = String::new();
-        if o {
-            cu.push_str("#define ZCC_OUTLINE_MUL 1\n");
-        }
-        // Steps per outlined piece (`Walk::emit`); `ZCC_CHUNK_*` override for tuning.
-        let chunk_env = |var: &str, default: usize| {
-            println!("cargo:rerun-if-env-changed={var}");
-            std::env::var(var).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-        };
-        let base_chunk = chunk_env("ZCC_CHUNK_BASE", 384);
-        let ext_chunk = chunk_env("ZCC_CHUNK_EXT", 256);
+        // Steps per outlined piece (`Walk::emit`); a test program (`t`) is cut
+        // every few steps so its pieces' hand-over is exercised.
+        let (base_chunk, ext_chunk) = if t { (4, 4) } else { (384, 256) };
         cu.push_str("#include \"zc_compiled.cuh\"\n\n");
         if g {
             full.emit(&mut cu, &format!("zcg_{k}_full_walk"), false, base_chunk);
@@ -427,12 +432,13 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
             full.slots
         )
         .unwrap();
-        writeln!(cubins, "    include_bytes!({:?}),", cubin.display().to_string()).unwrap();
-        units.push(Unit {
-            source,
-            cubin,
-            outline: o,
-        });
+        writeln!(
+            cubins,
+            "    include_bytes!({:?}),",
+            cubin.display().to_string()
+        )
+        .unwrap();
+        units.push(Unit { source, cubin });
     }
     specs.push_str("];\n");
     cubins.push_str("];\n");

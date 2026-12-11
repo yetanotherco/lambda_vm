@@ -4162,22 +4162,27 @@ mod two_card_openings_tests {
 /// `Once` / `OnceLock` fails here before any card run.
 #[cfg(test)]
 mod device_state_scan_tests {
-    /// Every `src/*.rs` of this crate: (file name, text).
+    /// Every `.rs` under this crate's `src`, nested modules included: (path
+    /// relative to `src`, text).
     fn sources() -> Vec<(String, String)> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-            .expect("the crate's src")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                (name, std::fs::read_to_string(&p).expect("a source file"))
-            })
-            .collect();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("the crate's src") {
+                let p = entry.expect("a directory entry").path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p
+                        .strip_prefix(&root)
+                        .expect("under src")
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((name, std::fs::read_to_string(&p).expect("a source file")));
+                }
+            }
+        }
         out.sort();
         assert!(out.len() >= 30, "found only {} source files", out.len());
         out
@@ -4301,6 +4306,8 @@ mod device_state_scan_tests {
     /// has read it and added it, per the rule.
     const ONCE_CELLS: &[(&str, &str)] = &[
         ("argue_fused.rs", "ON"),
+        // The compiled zerocheck's modules: one cell a backend.
+        ("argue_fused/compiled.rs", "MODULES"),
         ("blake3_whir.rs", "KERNELS"),
         ("card_rows.rs", "BYTES"),
         ("card_rows.rs", "CACHE"),

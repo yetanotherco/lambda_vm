@@ -19,7 +19,7 @@ use crate::Result;
 use crate::device::{DeviceReservation, alloc_or_trim, alloc_zeros_or_trim, backend, htod_or_trim};
 use crate::sumcheck::{FactorView, eq_table_ext3, launch_shape};
 
-mod compiled;
+pub mod compiled;
 
 const BLOCK_DIM: u32 = 256;
 const MAX_GRID: u32 = 4096;
@@ -127,7 +127,6 @@ struct GridProgram {
     num_nodes: u64,
     base_consts: CudaSlice<u64>,
     num_slots: usize,
-    key: u64,
 }
 
 /// One table's fused zerocheck on the card.
@@ -144,12 +143,10 @@ pub struct FusedZerocheck<'f> {
     base_consts: CudaSlice<u64>,
     ext_consts: CudaSlice<u64>,
     grid_split: Option<([GridProgram; 2], DeviceReservation)>,
-    /// The program's census key, its compiled walks (`compiled`), whether the
-    /// split parts are the compiled ones, and the export run's launch timing.
-    key: u64,
+    /// The table's compiled walks (`compiled`), when its program is one the
+    /// build generated, and whether the uploaded split parts are too.
     compiled: Option<compiled::Kernels>,
     compiled_split: bool,
-    timing: compiled::Timing,
     betas: CudaSlice<u64>,
     num_slots: usize,
     term_slots: CudaSlice<u32>,
@@ -349,13 +346,7 @@ impl<'f> FusedZerocheck<'f> {
                 "three u64 a coefficient"
             );
         }
-        let key = compiled::export(program.nodes, program.base_consts, program.num_slots);
-        let compiled = compiled::Kernels::load(
-            program.nodes,
-            program.base_consts,
-            program.num_slots,
-            key,
-        )?;
+        let compiled = compiled::Kernels::load(&program)?;
         let be = backend()?;
         assert!(
             grid_rows <= MAX_ROWS && gruen_rows <= MAX_ROWS,
@@ -460,10 +451,8 @@ impl<'f> FusedZerocheck<'f> {
             num_nodes: (program.nodes.len() / 2) as u64,
             base_consts,
             grid_split: None,
-            key,
             compiled,
             compiled_split: false,
-            timing: compiled::Timing::default(),
             ext_consts,
             betas,
             num_slots: program.num_slots.max(1),
@@ -525,19 +514,10 @@ impl<'f> FusedZerocheck<'f> {
     }
 
     /// The `rows` sums a queued launch left, read back once the stream is idle.
-    pub fn collect(&mut self, rows: usize) -> Result<Vec<u64>> {
+    pub fn collect(&self, rows: usize) -> Result<Vec<u64>> {
         let out = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
         self.stream.synchronize()?;
-        self.timed();
         Ok(out)
-    }
-
-    /// The export run's timed launches, once the stream is idle.
-    fn timed(&mut self) {
-        if compiled::Timing::on() {
-            self.timing.resolve();
-            self.timing.flush(self.rows, self.width);
-        }
     }
 
     /// Rounds 0 and 1's pass: `T` at each grid point `(a, b)` of
@@ -591,7 +571,7 @@ impl<'f> FusedZerocheck<'f> {
 
     /// The sums a [`grid_queue`](Self::grid_queue) left, read back once the
     /// stream is idle.
-    pub fn grid_read(&mut self, queued: GridQueued) -> Result<GridSums> {
+    pub fn grid_read(&self, queued: GridQueued) -> Result<GridSums> {
         let u_at = queued.t_rows * 3;
         let rows = queued.t_rows + 4 + if queued.second { 4 } else { 0 };
         let mut sums = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
@@ -601,7 +581,6 @@ impl<'f> FusedZerocheck<'f> {
             None
         };
         self.stream.synchronize()?;
-        self.timed();
         let second = queued.second.then(|| sums.split_off(u_at + 12));
         let u = sums.split_off(u_at);
         Ok(GridSums {
@@ -703,14 +682,13 @@ impl<'f> FusedZerocheck<'f> {
         let Ok(room) = backend()?.try_reserve(bytes) else {
             return Ok(false);
         };
-        let keys = parts.map(|p| compiled::export(p.nodes, p.base_consts, p.num_slots));
-        compiled::export_split(self.key, keys[0], keys[1]);
-        self.compiled_split = self.compiled.as_ref().is_some_and(|k| {
-            k.matches_split(&parts.map(|p| (p.nodes, p.base_consts, p.num_slots)))
-        });
-        let upload = |p: FusedProgram<'_>, key: u64| -> Result<GridProgram> {
+        // Published with the parts, once both are uploaded.
+        let compiled_split = self
+            .compiled
+            .as_ref()
+            .is_some_and(|k| k.matches_split(&parts));
+        let upload = |p: FusedProgram<'_>| -> Result<GridProgram> {
             Ok(GridProgram {
-                key,
                 nodes: htod_or_trim(&self.stream, p.nodes)?,
                 num_nodes: (p.nodes.len() / 2) as u64,
                 base_consts: htod_or_trim(
@@ -724,10 +702,9 @@ impl<'f> FusedZerocheck<'f> {
                 num_slots: p.num_slots,
             })
         };
-        self.grid_split = Some((
-            [upload(parts[0], keys[0])?, upload(parts[1], keys[1])?],
-            room,
-        ));
+        let uploaded = [upload(parts[0])?, upload(parts[1])?];
+        self.grid_split = Some((uploaded, room));
+        self.compiled_split = compiled_split;
         Ok(true)
     }
 
@@ -798,32 +775,13 @@ impl<'f> FusedZerocheck<'f> {
             }
             _ => None,
         };
-        match function {
-            Some(function) if compiled::xcheck() => {
-                let rows = output_at * 3..(output_at + points.len()) * 3;
-                let before = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
-                self.launch_grid(points.len(), keep_corners, part, output_at, None)?;
-                let interp =
-                    crate::readback::clone_dtoh(&self.stream, &self.sums.slice(rows.clone()))?;
-                let interp_v = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
-                self.stream.synchronize()?;
-                self.stream.memcpy_htod(&before, &mut self.violation)?;
-                self.launch_grid(points.len(), keep_corners, part, output_at, Some(&function))?;
-                let comp = crate::readback::clone_dtoh(&self.stream, &self.sums.slice(rows))?;
-                let comp_v = crate::readback::clone_dtoh(&self.stream, &self.violation)?;
-                self.stream.synchronize()?;
-                compiled::compare(
-                    &format!("grid {:016x} part={part:?} points={}", self.key, points.len()),
-                    &interp,
-                    &comp,
-                    interp_v == comp_v,
-                );
-                Ok(())
-            }
-            function => {
-                self.launch_grid(points.len(), keep_corners, part, output_at, function.as_ref())
-            }
-        }
+        self.launch_grid(
+            points.len(),
+            keep_corners,
+            part,
+            output_at,
+            function.as_ref(),
+        )
     }
 
     /// One grid launch over the points already uploaded and its reduction
@@ -839,17 +797,16 @@ impl<'f> FusedZerocheck<'f> {
     ) -> Result<()> {
         let be = backend()?;
         let q = (self.rows / 4) as u64;
-        let (nodes, num_nodes, base_consts, num_slots, key) = match part {
+        let (nodes, num_nodes, base_consts, num_slots) = match part {
             Some(i) => {
                 let p = &self.grid_split.as_ref().expect("split programs uploaded").0[i];
-                (&p.nodes, p.num_nodes, &p.base_consts, p.num_slots, p.key)
+                (&p.nodes, p.num_nodes, &p.base_consts, p.num_slots)
             }
             None => (
                 &self.nodes,
                 self.num_nodes,
                 &self.base_consts,
                 self.num_slots,
-                self.key,
             ),
         };
         let (grid, block) = self.shape(q, num_points, num_slots as u64)?;
@@ -864,7 +821,7 @@ impl<'f> FusedZerocheck<'f> {
             grid_dim: (num_points as u32, grid, 1),
             ..config
         };
-        let started = compiled::Timing::start(&self.stream);
+        compiled::note_launch(function.is_some());
         match function {
             Some(function) => unsafe {
                 self.stream
@@ -899,19 +856,6 @@ impl<'f> FusedZerocheck<'f> {
                     .launch(config)?;
             },
         }
-        let kind = match part {
-            None => compiled::Kind::GridFull,
-            Some(0) => compiled::Kind::GridLow,
-            Some(_) => compiled::Kind::GridHigh,
-        };
-        self.timing.end(
-            &self.stream,
-            started,
-            key,
-            kind,
-            q * num_points as u64 * num_nodes,
-            function.is_some(),
-        );
         self.reduce_enqueue_at(num_points, grid, output_at)
     }
 
@@ -1095,25 +1039,7 @@ impl<'f> FusedZerocheck<'f> {
         }
         let num_a = nodes.len() as u32;
         let function = self.compiled.as_ref().and_then(|k| k.round.clone());
-        match function {
-            Some(function) if compiled::xcheck() => {
-                self.launch_round(half, rows, num_a, None)?;
-                let interp =
-                    crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
-                self.stream.synchronize()?;
-                self.launch_round(half, rows, num_a, Some(&function))?;
-                let comp =
-                    crate::readback::clone_dtoh(&self.stream, &self.sums.slice(0..rows * 3))?;
-                self.stream.synchronize()?;
-                compiled::compare(
-                    &format!("round {:016x} half={half} nodes={num_a}", self.key),
-                    &interp,
-                    &comp,
-                    true,
-                );
-            }
-            function => self.launch_round(half, rows, num_a, function.as_ref())?,
-        }
+        self.launch_round(half, rows, num_a, function.as_ref())?;
         if self.second.is_some() {
             self.second_round_enqueue(half, rows)?;
         }
@@ -1145,7 +1071,7 @@ impl<'f> FusedZerocheck<'f> {
             grid_dim: (rows as u32, grid, 1),
             ..config
         };
-        let started = compiled::Timing::start(&self.stream);
+        compiled::note_launch(function.is_some());
         match function {
             Some(function) => unsafe {
                 self.stream
@@ -1180,14 +1106,6 @@ impl<'f> FusedZerocheck<'f> {
                     .launch(config)?;
             },
         }
-        self.timing.end(
-            &self.stream,
-            started,
-            self.key,
-            compiled::Kind::Round,
-            half * u64::from(num_a) * self.num_nodes,
-            function.is_some(),
-        );
         self.reduce_enqueue(rows, grid)
     }
 
@@ -1310,6 +1228,12 @@ impl<'f> FusedZerocheck<'f> {
         self.stream.synchronize()?;
         Ok(out)
     }
+}
+
+/// The production split's low points, for the compiled-walk parity test.
+#[cfg(test)]
+pub(crate) fn tests_low_points() -> Vec<(u32, u32)> {
+    vec![(2, 0), (2, 1), (0, 2), (1, 2), (2, 2)]
 }
 
 #[cfg(test)]

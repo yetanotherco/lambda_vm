@@ -22,15 +22,7 @@ __device__ __forceinline__ Fe3 zcc_sub_be(uint64_t s, const Fe3 &x) {
     return ext3::make(goldilocks::sub(s, x.a), goldilocks::neg(x.b), goldilocks::neg(x.c));
 }
 
-// Outlined ext3 multiply: one copy of the code a module, called from every
-// walk, for the big programs (ZCC_OUTLINE_MUL): keeps ptxas' input linear in
-// the program's multiplies.
-__device__ __noinline__ Fe3 zcc_mul_ee_outlined(const Fe3 x, const Fe3 y) { return ext3::mul(x, y); }
-#ifdef ZCC_OUTLINE_MUL
-#define zcc_mul_ee zcc_mul_ee_outlined
-#else
 #define zcc_mul_ee ext3::mul
-#endif
 
 // The grid pass's factor at point (a, b) of group x (`grid_value`).
 struct ZccGrid {
