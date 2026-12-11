@@ -153,7 +153,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let parts = parts_of(&plan);
     let source = LfmProgramSource {
         instrs: parts.source.instrs.clone(),
@@ -162,9 +162,14 @@ fn fixture() -> Fixture {
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
     };
-    let program = compile(source);
+    // Level 1's lean tail, as the plan's programs take it.
+    let program = compile(source).with_lean_tail(super::levels::level_lean_tail(1));
     validate(&program).expect("the whole program is admissible");
     let closed = plan.closed_block_program().expect("the closed program");
+    assert_eq!(
+        program.lean_tail, closed.lean_tail,
+        "the closed program's lean tail"
+    );
     assert_eq!(
         super::whir_chain_tests::program_digest(&program),
         super::whir_chain_tests::program_digest(&closed),
@@ -195,7 +200,8 @@ fn fixture() -> Fixture {
         read_counts: parts.source.read_counts.clone(),
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
-    });
+    })
+    .with_lean_tail(super::levels::level_lean_tail(1));
     let level = build_level_bound(
         copy,
         level_rounds(&plan),
@@ -487,6 +493,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
             .map(|b| b.width);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
             width: widths,
         };
@@ -736,6 +743,7 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
     }
     let hand_rows = ProgramRows {
         greedy_lean_tail: false,
+        lean_tail: None,
         real: rows,
         width: super::compiler::emit_rows(&[], 0)
             .into_array()
@@ -1365,7 +1373,7 @@ struct WholeLevel1 {
 }
 
 fn whole_level1(seed: u64) -> WholeLevel1 {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let level = build_level_bound(
         plan.closed_block_program().expect("level 1"),
         level_rounds(&plan),
@@ -1427,6 +1435,15 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
             w.artifacts.program_id, build.artifacts.program_id,
             "the identity"
         );
+        if seed == 21 {
+            println!(
+                "LEVEL 1 PIECES under {:?}, lean tail {:?}: chips {:?} | lean {:?}",
+                w.artifacts.levers().cuts,
+                super::levels::level_lean_tail(1),
+                build.artifacts.lfm_chunks,
+                build.artifacts.b3l
+            );
+        }
         assert_eq!(w.tables, tables, "the tables with instruction columns");
         assert_eq!(w.values, values, "seed {seed}: every column at its point");
     }
@@ -1862,6 +1879,7 @@ impl Hand {
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: None,
             real: totals,
             width: super::compiler::emit_rows(&[], 0)
                 .into_array()

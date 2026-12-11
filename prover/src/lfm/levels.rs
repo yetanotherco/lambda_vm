@@ -247,6 +247,15 @@ pub(crate) fn level_cuts(index: usize) -> super::wlfm::ChipCuts {
     }
 }
 
+/// The lean tail log of a block chain's level `index` (from 1): route 2's level 1 consolidates each
+/// lean family's remainder below 2^[`super::b3l_tables::ROUTE2_L1_TAIL_LOG`] ([`super::b3l_tables::B3lShape`]),
+/// else the format's. Every program of level 1 takes it from here: the block plan's leaf and
+/// closed-block programs (the prover's and the verifier's) and the pieces' derivation.
+pub(crate) fn level_lean_tail(index: usize) -> Option<u32> {
+    (crate::block_whir::ROUTE2_SLOT_GROUPS && index == 1)
+        .then_some(super::b3l_tables::ROUTE2_L1_TAIL_LOG)
+}
+
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, bound: bool, is_last: bool) -> WlfmLevers {
     if bound && !is_last && !pinned_poc() {
@@ -3718,6 +3727,7 @@ fn pieces_level_shape(
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {
         greedy_lean_tail: false,
+        lean_tail: level_lean_tail(at.1),
         real: pieces.totals,
         width,
     };

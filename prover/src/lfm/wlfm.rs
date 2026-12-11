@@ -2609,6 +2609,8 @@ pub(crate) struct ProgramRows {
     pub(crate) real: [usize; super::compiler::NUM_CHIPS],
     pub(crate) width: [usize; super::compiler::NUM_CHIPS],
     pub(crate) greedy_lean_tail: bool,
+    /// The program's lean tail log ([`LfmProgram::lean_tail`]).
+    pub(crate) lean_tail: Option<u32>,
 }
 
 impl ProgramRows {
@@ -2619,6 +2621,7 @@ impl ProgramRows {
             real: groups.map(|g| g.real_rows),
             width: groups.map(|g| g.width),
             greedy_lean_tail: program.greedy_lean_tail,
+            lean_tail: program.lean_tail,
         }
     }
 
@@ -2734,6 +2737,7 @@ pub(crate) fn table_rows(
         rows.real[chip::CAP],
         rows.real[chip::CAP_READ],
         rows.greedy_lean_tail,
+        rows.lean_tail,
     );
     if !b3l.is_empty() {
         let compressions = rows.real[chip::B3L];

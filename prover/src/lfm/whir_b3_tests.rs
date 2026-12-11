@@ -2311,6 +2311,7 @@ fn profile_layout(
         real: p.cap,
         width,
         greedy_lean_tail: false,
+        lean_tail: super::levels::level_lean_tail(1),
     };
     let _cuts = super::wlfm::test_format::set_chip_cuts(p.cuts);
     let build = super::levels::build_level_shape(

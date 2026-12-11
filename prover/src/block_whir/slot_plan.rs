@@ -3079,6 +3079,7 @@ mod tests {
                 real: b.totals,
                 width,
                 greedy_lean_tail: false,
+                lean_tail: crate::lfm::levels::level_lean_tail(1),
             };
             let mut cand = b.totals;
             let mut routed = 0usize;
@@ -3132,11 +3133,13 @@ mod tests {
                 real: cand_c,
                 width,
                 greedy_lean_tail: false,
+                lean_tail: crate::lfm::levels::level_lean_tail(1),
             };
             let cand = ProgramRows {
                 real: cand,
                 width,
                 greedy_lean_tail: false,
+                lean_tail: crate::lfm::levels::level_lean_tail(1),
             };
             let mut keyed = [None; NUM_CHIPS];
             keyed[chip::BALU] = Some(cuts.0);
@@ -4906,11 +4909,13 @@ mod tests {
                     real: b.totals,
                     width,
                     greedy_lean_tail: false,
+                    lean_tail: crate::lfm::levels::level_lean_tail(1),
                 };
                 let cand_rows = ProgramRows {
                     real: cand,
                     width,
                     greedy_lean_tail: false,
+                    lean_tail: crate::lfm::levels::level_lean_tail(1),
                 };
                 let none = [None; NUM_CHIPS];
                 let b1 = l1_build(&b.plan, &base, none);
@@ -5013,12 +5018,12 @@ mod tests {
                         if tk <= gate { "PASS" } else { "FAIL" }
                     );
                 }
-                // D-ROUTE2-KINDS slice 1 (`T2_GEOM`, needs DEFAULT_BLOCK_CHILD=mutant for the lean
-                // tail): production cuts, and the candidate geometry (L1 LANES keyed at 2^20, each
-                // L1 lean family's remainder consolidated below 2^16); per geometry the same-cut
-                // control (today's T1 rows at those cuts) and the real parent of both.
+                // D-ROUTE2-KINDS slice 1 (`T2_GEOM`): level 1's geometries from the old production
+                // (LANES at 2^22, lean tail 2^12) to today's (LANES 2^20, split remainders, lean tail
+                // 2^16); per geometry the same-cut control (today's T1 rows at those cuts) and the
+                // real parent of both.
                 if std::env::var("T2_GEOM").is_ok() {
-                    use crate::lfm::b3l_tables::{TAIL_LOG, test_tail};
+                    use crate::lfm::b3l_tables::{ROUTE2_L1_TAIL_LOG, TAIL_LOG};
                     use crate::lfm::compiler::chip;
                     let f_tables: i64 = match b.name.as_str() {
                         "25475471" => 32,
@@ -5045,16 +5050,23 @@ mod tests {
                     for (gname, cuts, split, tail) in [
                         ("old production", lanes22, Some(false), TAIL_LOG),
                         ("lanes20", none, Some(false), TAIL_LOG),
-                        ("lanes20+tail16", none, Some(false), 16),
-                        ("production (lanes20+split)", none, None, TAIL_LOG),
-                        ("lanes20+split+tail16", none, None, 16),
+                        ("lanes20+tail16", none, Some(false), ROUTE2_L1_TAIL_LOG),
+                        ("lanes20+split (7bd7f75cc)", none, None, TAIL_LOG),
+                        (
+                            "production (lanes20+split+tail16)",
+                            none,
+                            None,
+                            ROUTE2_L1_TAIL_LOG,
+                        ),
                     ] {
-                        test_tail::set_in_a_mutant_process(tail);
+                        let at = |r: &ProgramRows| ProgramRows {
+                            lean_tail: Some(tail),
+                            ..*r
+                        };
                         let guard = split.map(crate::lfm::wlfm::test_format::set_split_remainders);
-                        let ctl = l1_build(&b.plan, &base, cuts);
-                        let cnd = l1_build(&b.plan, &cand_rows, cuts);
+                        let ctl = l1_build(&b.plan, &at(&base), cuts);
+                        let cnd = l1_build(&b.plan, &at(&cand_rows), cuts);
                         drop(guard);
-                        test_tail::set_in_a_mutant_process(TAIL_LOG);
                         let (lt, lc) = (layout_of(&ctl), layout_of(&cnd));
                         let l2t = crate::lfm::levels::parent_of_shape(&b.plan, &ctl, 1, none)
                             .map(|(_, w)| layout_of(&w))

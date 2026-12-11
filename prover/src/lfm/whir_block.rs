@@ -1207,8 +1207,9 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             marked.then_some(&mut marks),
         )?;
-        let program =
-            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = finish_leaf_program(b, clock, validate)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         Ok((program, marks.arena_ends))
     }
 
@@ -1657,7 +1658,9 @@ impl WhirBlockPlan {
         } else {
             compile(source)
         };
-        let program = program.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = program
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         let compiled = t.elapsed().as_secs_f64();
         if marks.arena_ends.len() != self.partition.leaf(0).len() + 1
             || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
@@ -1796,8 +1799,9 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             Some(&mut marks),
         )?;
-        let program =
-            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = finish_leaf_program(b, clock, validate)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         if marks.arena_ends.len() != self.partition.leaf(k).len() + 1
             || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
         {
@@ -3204,7 +3208,9 @@ pub(crate) fn leaf_program_with(
 ) -> Result<LfmProgram, String> {
     let mut b = plan.leaf_builder();
     emit_leaf(&mut b, plan, k, checks)?;
-    Ok(finish(b)?.with_greedy_lean_tail(plan.greedy_lean_tail))
+    Ok(finish(b)?
+        .with_greedy_lean_tail(plan.greedy_lean_tail)
+        .with_lean_tail(super::levels::level_lean_tail(1)))
 }
 
 /// Mutant carrier assignment for the cluster join's binding tests.
@@ -3224,7 +3230,9 @@ pub(crate) fn leaf_program_as_carrier(
         LeafChecks::ALL,
         None,
     )?;
-    Ok(finish(b)?.with_greedy_lean_tail(plan.greedy_lean_tail))
+    Ok(finish(b)?
+        .with_greedy_lean_tail(plan.greedy_lean_tail)
+        .with_lean_tail(super::levels::level_lean_tail(1)))
 }
 
 fn emit_leaf(

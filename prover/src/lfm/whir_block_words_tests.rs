@@ -2140,8 +2140,39 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
 
 /// [`default_level_1_fixture_plan`]'s ELF and statement.
 pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+    level_1_fixture_statement_under(&crate::block_whir::BlockFormat::DEFAULT)
+}
+
+/// The level-1 fixture's format outside route-2 admission ([`crate::block_whir::slot_plan::route2_governs`]
+/// is false at three polynomials a group): the hand-built statement's groups are no slot classes,
+/// so a governed verifier refuses it. Level 1 still takes route 2's keyed cuts, split remainders
+/// and lean tail ([`super::super::levels::level_cuts`], [`super::super::levels::level_lean_tail`]).
+pub(crate) const UNGOVERNED_FIXTURE_FORMAT: crate::block_whir::BlockFormat =
+    crate::block_whir::BlockFormat {
+        group_polys: 3,
+        ..crate::block_whir::BlockFormat::DEFAULT
+    };
+
+/// The default verifier's level-1 plan over the level-1 fixture's statement under
+/// [`UNGOVERNED_FIXTURE_FORMAT`] (the pieces tests' plan).
+pub(crate) fn level_1_fixture_plan_ungoverned() -> WhirBlockPlan {
+    let format = UNGOVERNED_FIXTURE_FORMAT;
+    assert!(!crate::block_whir::slot_plan::route2_governs(&format));
+    let (elf, owned) = level_1_fixture_statement_under(&format);
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the verifier's plan derives from the hand-built statement, ungoverned")
+}
+
+fn level_1_fixture_statement_under(
+    format: &crate::block_whir::BlockFormat,
+) -> (&'static [u8], OwnedBlockStatement) {
     let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let format = *format;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];

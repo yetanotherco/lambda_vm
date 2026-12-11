@@ -270,12 +270,22 @@ pub struct LfmProgram {
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
+    /// The lean tables' tail log when not the format's ([`super::b3l_tables::TAIL_LOG`]): route
+    /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
+    /// sides; a proof never carries it.
+    pub(crate) lean_tail: Option<u32>,
 }
 
 impl LfmProgram {
     #[cfg(feature = "parallel")]
     pub(crate) fn with_greedy_lean_tail(mut self, greedy: bool) -> Self {
         self.greedy_lean_tail = greedy;
+        self
+    }
+
+    /// The program's lean tail log ([`Self::lean_tail`]).
+    pub(crate) fn with_lean_tail(mut self, tail: Option<u32>) -> Self {
+        self.lean_tail = tail;
         self
     }
 
@@ -420,6 +430,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 
     LfmProgram {
         greedy_lean_tail: false,
+        lean_tail: None,
         instrs,
         num_addrs,
         arena_schema,
@@ -542,6 +553,7 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
     LfmProgram {
         greedy_lean_tail: false,
+        lean_tail: None,
         instrs,
         num_addrs,
         arena_schema,

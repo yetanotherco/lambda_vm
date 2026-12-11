@@ -663,6 +663,66 @@ fn in_order_waves_tap_every_compression_once() {
 /// uncut levers' artifacts (another shape, another identity) refuse the keyed proof, and the keyed
 /// artifacts refuse the uncut proof. Production's levels take theirs from
 /// [`super::levels::level_cuts`]: level 1 the base ALU at 2^20, level 2 the extension ALU at 2^19.
+/// A program's lean tail ([`LfmProgram::lean_tail`], route 2's level 1 at 2^16) cuts its lean
+/// tables at both sides: a tailed fixture level proves and verifies natively, its identity differs,
+/// and the untailed artifacts refuse its proof (and the tailed ones the untailed proof). The
+/// fixture's lean families are short, so the tail that moves them is the largest below the format's
+/// that changes the shape; [`super::b3l_tables::ROUTE2_L1_TAIL_LOG`] against the format's on rows
+/// in [2^12, 2^16) is the unit check after it.
+#[test]
+fn a_lean_tail_proves_verifies_and_binds_the_shape() {
+    use super::b3l_tables::{B3lShape, MIN_CHUNK_LOG, ROUTE2_L1_TAIL_LOG, TAIL_LOG};
+    use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, verify_wlfm};
+    let _fast = test_format::set(Some(2));
+    let fixture = |t: Option<u32>| super::b3l_wlfm_tests::honest().with_lean_tail(t);
+    let plain_program = fixture(None);
+    let shape_at = |t: Option<u32>| B3lShape::of_program(&fixture(t));
+    let tail = (MIN_CHUNK_LOG + 1..=ROUTE2_L1_TAIL_LOG)
+        .rev()
+        .find(|&t| shape_at(Some(t)) != shape_at(None))
+        .expect("some tail moves the fixture's lean shape");
+    let tailed_program = fixture(Some(tail));
+    let build = |p: &LfmProgram| {
+        build_wlfm_under(p, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+            .expect("the lean fixture builds")
+    };
+    let (plain, tailed) = (build(&plain_program), build(&tailed_program));
+    println!(
+        "LEAN TAIL 2^{tail}: {:?} (format {:?})",
+        tailed.artifacts.b3l, plain.artifacts.b3l
+    );
+    assert_ne!(
+        tailed.artifacts.b3l, plain.artifacts.b3l,
+        "the tail moves the lean shape"
+    );
+    assert_ne!(
+        tailed.artifacts.program_id, plain.artifacts.program_id,
+        "the identity folds the lean shape"
+    );
+    let proof = prove_wlfm(&tailed_program, &tailed, &[]).expect("the tailed level proves");
+    verify_wlfm(&tailed.artifacts, &proof, &proof.public_words).expect("and verifies natively");
+    assert!(
+        verify_wlfm(&plain.artifacts, &proof, &proof.public_words).is_err(),
+        "the untailed artifacts refuse the tailed proof"
+    );
+    let other = prove_wlfm(&plain_program, &plain, &[]).expect("the untailed level proves");
+    assert!(
+        verify_wlfm(&tailed.artifacts, &other, &other.public_words).is_err(),
+        "the tailed artifacts refuse the untailed proof"
+    );
+    // Route 2's tail against the format's where it matters: a family between 2^12 and 2^16 rows
+    // is greedy chunks under the format, one padded chunk under 2^16.
+    let n = 1500; // 10,500 round rows, 1,500 head rows
+    let format = B3lShape::of_rows_with_tail(n, 5000, 4100, 9000, false, None);
+    let wide = B3lShape::of_rows_with_tail(n, 5000, 4100, 9000, false, Some(ROUTE2_L1_TAIL_LOG));
+    assert_eq!(TAIL_LOG, 12);
+    assert_eq!(wide.rounds, vec![1 << 14]);
+    assert_eq!(wide.muxes, vec![1 << 13]);
+    assert_eq!(wide.cap_reads, vec![1 << 14]);
+    assert!(format.rounds.len() > 1 && format.muxes.len() > 1 && format.cap_reads.len() > 1);
+    assert_eq!(wide.heads, format.heads, "under 2^12 both take one chunk");
+}
+
 #[test]
 fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
     use super::compiler::{NUM_CHIPS, chip};

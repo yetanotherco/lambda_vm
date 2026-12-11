@@ -53,10 +53,20 @@ pub const MUX_CHUNK_LOG: u32 = 22;
 /// tables would each cost a full set of column claims.
 pub const TAIL_LOG: u32 = 12;
 
+/// Route 2's level-1 lean tail log ([`super::levels::level_lean_tail`]): each lean family's
+/// remainder below 2^16 consolidated in one padded chunk, fewer opening tables at level 1 (the
+/// kinds pricing in ROUTE2-PROTO-log).
+pub const ROUTE2_L1_TAIL_LOG: u32 = 16;
+
 // The tail is a chunk under each family's cap, and above the smallest chunk
 // (at or under it the rule is the greedy cut).
 const _: () =
     assert!(TAIL_LOG > MIN_CHUNK_LOG && TAIL_LOG <= CHUNK_LOG && TAIL_LOG <= MUX_CHUNK_LOG);
+const _: () = assert!(
+    ROUTE2_L1_TAIL_LOG > MIN_CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= MUX_CHUNK_LOG
+);
 
 /// The tail rule's log a shape is cut with: [`TAIL_LOG`], or in a mutant's
 /// prover process another ([`test_tail::set_in_a_mutant_process`]).
@@ -159,6 +169,7 @@ impl B3lShape {
             g.cap.real_rows,
             g.cap_read.real_rows,
             program.greedy_lean_tail,
+            program.lean_tail,
         )
     }
 
@@ -176,8 +187,13 @@ impl B3lShape {
         caps: usize,
         cap_reads: usize,
         greedy: bool,
+        lean_tail: Option<u32>,
     ) -> Self {
-        let tail = if greedy { MIN_CHUNK_LOG } else { tail_log() };
+        let tail = if greedy {
+            MIN_CHUNK_LOG
+        } else {
+            lean_tail.unwrap_or_else(tail_log)
+        };
         Self::of_rows_at(compressions, muxes, caps, cap_reads, tail)
     }
 

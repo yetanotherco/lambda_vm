@@ -3190,6 +3190,7 @@ fn pieces_costs(
         let pieces = super::pieces::plan_pieces(&counts, b3_lean).expect("the plan");
         let rows = super::wlfm::ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
             width: super::compiler::emit_rows(&[], 0)
                 .into_array()
