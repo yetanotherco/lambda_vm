@@ -36,6 +36,13 @@
 //! statements read the claim's interaction coordinates alone, and the opening's high/low split
 //! of `at` is a one-hot shift by `n` (the run weight over `NSTACK_MAX − HLO` high coordinates, the
 //! ones above the member's stack zero).
+//!
+//! Slice 5c: the descriptor words are prover-supplied cells (an arena), not constants. The program
+//! publishes them, and the verifier path ([`derived_descriptor`] over the admitted statement, then
+//! [`check_counts`]) compares them word by word with its own derivation from the statement: the
+//! group's heavy position and factor start, the kind's variant, the member's height and its pieces
+//! from the group's stacked layout (`StackedLayout::build` over the statement's column heights).
+//! A self-consistent program for another statement executes and is refused there.
 
 use crate::tables::types::{FE, FEE};
 
@@ -43,6 +50,7 @@ use super::builder::Felt;
 use super::builder::{Ext, LfmBuilder};
 use super::compiler::compile;
 use super::executor::execute;
+use super::route2_counts::check_counts;
 use super::whir_batch::{
     PairWires, TablePairWires, TermContext, emit_direct_columns, emit_table_term,
     emit_table_term_at,
@@ -453,6 +461,48 @@ fn emit_pow_bits(b: &mut LfmBuilder, gamma: Ext, e: Felt, bits: usize) -> Ext {
     pw
 }
 
+/// The admitted statement's view of one group (5c): its stack, its ECREC_W member's heavy list
+/// position, factor start and height, and the heights of the light columns ahead of and after it.
+struct GroupStatement {
+    n_stack: usize,
+    pos: u64,
+    factor_start: u64,
+    n: usize,
+    before: Vec<usize>,
+    after: Vec<usize>,
+}
+
+/// The verifier's derivation of group `g`'s bank slot descriptor from the admitted statement, in
+/// the order a slot publishes it: group, heavy position, variant, factor start, first column
+/// ordinal, height, then `NP` pieces (polynomial, subcube start, width) from the group's own
+/// stacked layout, empty pieces zero.
+fn derived_descriptor(g: usize, st: &GroupStatement, cols: usize) -> Vec<u64> {
+    let heights = heights_of(&st.before, st.n, cols, &st.after);
+    let layout = StackedLayout::build(&heights, st.n_stack).expect("the statement's layout");
+    let ord0 = st.before.len();
+    let mut pieces: Vec<(u64, u64, u64)> = Vec::new();
+    for place in &layout.placements()[ord0..ord0 + cols] {
+        let start = (place.offset >> st.n) as u64;
+        match pieces.last_mut() {
+            Some(last) if last.0 == place.poly as u64 => last.2 += 1,
+            _ => pieces.push((place.poly as u64, start, 1)),
+        }
+    }
+    assert!(pieces.len() <= NP, "the statement fits the slot's pieces");
+    pieces.resize(NP, (0, 0, 0));
+    [
+        g as u64,
+        st.pos,
+        ECREC_VARIANT,
+        st.factor_start,
+        ord0 as u64,
+        st.n as u64,
+    ]
+    .into_iter()
+    .chain(pieces.into_iter().flat_map(|(p, s, w)| [p, s, w]))
+    .collect()
+}
+
 /// A bank slot's descriptor (statement-bound cells in the real program): the member's group,
 /// heavy position, factor start and variant (slice 4), and its opening (slice 5a): the first
 /// column's batching ordinal and the pieces (polynomial, subcube start, width).
@@ -511,7 +561,7 @@ fn route(
     vals: &[OccValues; 2],
     opens: &[OpenValues; 2],
     tamper: Tamper,
-) -> Result<(), String> {
+) -> Result<Vec<u64>, String> {
     // A lean BLAKE3 program: the cap tables are lean tables (the transcripts compress).
     let mut b = LfmBuilder::new()
         .with_wrap_hash(super::edsl::WrapHash::Blake3)
@@ -614,14 +664,31 @@ fn route(
         Tamper::BelowFloor => desc[0].n = HLO as u64 - 1,
     }
     let felt = |b: &mut LfmBuilder, v: u64| b.felt_const(FE::from(v));
+    // 5c: every descriptor word is a prover-supplied cell, published in order for the verifier.
+    let arena = b.declare_arena(0);
+    let mut words: Vec<u64> = Vec::new();
+    let mut hint = |b: &mut LfmBuilder, v: u64| -> Felt {
+        let f = b.hint_felt(arena, words.len() as u32);
+        words.push(v);
+        b.public(f.as_cell());
+        f
+    };
     let mut results = Vec::new();
     let mut bank_factors: Vec<Vec<Ext>> = Vec::new();
     for (k, d) in desc.iter().enumerate() {
-        let (g, j) = (felt(&mut b, d.g), felt(&mut b, d.j));
+        let (g, j) = (hint(&mut b, d.g), hint(&mut b, d.j));
+        let variant = hint(&mut b, d.variant);
+        let st = hint(&mut b, d.start);
+        let ord0 = hint(&mut b, d.ord0);
+        let nc = hint(&mut b, d.n);
+        let dp: Vec<(Felt, Felt, Felt)> = d
+            .pieces
+            .iter()
+            .map(|&(p, s, w)| (hint(&mut b, p), hint(&mut b, s), hint(&mut b, w)))
+            .collect();
         // Range checks: g < G, j < J (one bit each here).
         b.bit_dec(g, 1);
         b.bit_dec(j, 1);
-        let variant = felt(&mut b, d.variant);
         let want = felt(&mut b, ECREC_VARIANT);
         b.assert_eq(variant, want);
         // The context base (g·J + j)·CTX by bounded arithmetic, from the descriptor's own cells;
@@ -670,7 +737,6 @@ fn route(
             let b0 = felt(&mut b, seg_base[0]);
             b.mul_add(g, diff, b0)
         };
-        let st = felt(&mut b, d.start);
         let first = b.add(sb, st);
         let factors: Vec<Ext> = (0..fcount)
             .map(|x| {
@@ -693,7 +759,6 @@ fn route(
         let mark_term = b.instrs().len();
         // 5b: the height's one-hot over [HLO, NCAP] from its bits, and the active bits.
         let one_f = felt(&mut b, 1);
-        let nc = felt(&mut b, d.n);
         let nb = b.bit_dec(nc, NBITS);
         let oh: Vec<Felt> = (HLO..=NCAP)
             .map(|h| {
@@ -781,7 +846,6 @@ fn route(
             prefix.push(acc.as_cell());
         }
         let sums = b.cap_table(&prefix);
-        let ord0 = felt(&mut b, d.ord0);
         let g0 = emit_pow_bits(&mut b, gamma, ord0, ORD_BITS);
         let nsm = felt(&mut b, NSTACK_MAX as u64);
         let at_base = {
@@ -791,8 +855,7 @@ fn route(
         let mut a = felt(&mut b, 0);
         let mut acc_w = [zero; MAXP];
         let mut acc_c = [zero; MAXP];
-        for &(poly, start, width) in &d.pieces {
-            let (pc, sc, wc) = (felt(&mut b, poly), felt(&mut b, start), felt(&mut b, width));
+        for &(pc, sc, wc) in &dp {
             let pb = b.bit_dec(pc, 2);
             let row = b.mul_add(pc, nsm, at_base);
             let at: Vec<Ext> = (0..NSTACK_MAX)
@@ -902,10 +965,22 @@ fn route(
         let (cn, cr) = (native.sample_ext(&mut b), routed.sample_ext(&mut b));
         b.assert_eq_ext(cn, cr);
     }
+    b.set_arena_len(arena, words.len() as u32);
     let program = compile(b.finish());
-    execute(&program, &[])
-        .map(|_| ())
-        .map_err(|e| format!("{e:?}"))
+    let arena_words: Vec<_> = words
+        .iter()
+        .map(|&v| super::word::base_word(FE::from(v)))
+        .collect();
+    let exec = execute(&program, &[arena_words]).map_err(|e| format!("{e:?}"))?;
+    Ok(exec
+        .public_words
+        .iter()
+        .map(|(_, w)| {
+            super::word::word_as_base(w)
+                .expect("a base word")
+                .canonical()
+        })
+        .collect())
 }
 
 #[test]
@@ -924,8 +999,9 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
                 refs.iter().map(|r| r.name()).collect::<Vec<_>>()
             )
         });
-    // Two heights of the kind: 5 for both members (slices 4 and 5a), then 5 and 7 (5b).
-    let built: Vec<Shapes> = [5usize, 7]
+    // Heights of the kind: 5 for both members (slices 4 and 5a), then 5 and 7 (5b); 6 for 5c's
+    // self-consistent forgery.
+    let built: Vec<Shapes> = [5usize, 7, 6]
         .iter()
         .map(|&n| {
             let mut shapes = frame.shapes.clone();
@@ -934,7 +1010,7 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
         })
         .collect();
     let ts: Vec<_> = built.iter().map(Shapes::table_shapes).collect();
-    let (s5, s7) = (&ts[0][0], &ts[1][0]);
+    let (s5, s7, s6) = (&ts[0][0], &ts[1][0], &ts[2][0]);
     let fcount = s5.kinds.iter().filter(|k| k.source().is_some()).count();
     let cols = s5.num_columns;
     let mut rng = Rng(0x5EED);
@@ -954,6 +1030,7 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
     };
     let same = [occ(5, 5), occ(5, 8)];
     let mixed = [occ(5, 5), occ(7, 10)];
+    let forged = [occ(5, 5), occ(6, 10)];
     // 5a: group 0 stacks at 2^14 with seven light columns of mixed heights ahead of the member
     // (four polynomials, the member in all four); group 1 at 2^15 with the member first and five
     // light columns after it (two polynomials). 5b: group 1's member at height 7 in a 2^16 stack
@@ -968,6 +1045,43 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
         OpenValues::new(&mut rng, 5, cols, 14, group0(), vec![]),
         OpenValues::new(&mut rng, 7, cols, 16, vec![], group1()),
     ];
+    // 5c's self-consistent forgeries of the 5/7 statement: group 1's member at height 6 throughout,
+    // and group 1's light columns ahead of its member.
+    let opens_h6 = [
+        OpenValues::new(&mut rng, 5, cols, 14, group0(), vec![]),
+        OpenValues::new(&mut rng, 6, cols, 16, vec![], group1()),
+    ];
+    let opens_moved = [
+        OpenValues::new(&mut rng, 5, cols, 14, group0(), vec![]),
+        OpenValues::new(&mut rng, 7, cols, 16, group1(), vec![]),
+    ];
+    // The admitted statements, as the verifier sees them.
+    let statement = |n1: usize| {
+        [
+            GroupStatement {
+                n_stack: 14,
+                pos: 1,
+                factor_start: 7,
+                n: 5,
+                before: group0(),
+                after: vec![],
+            },
+            GroupStatement {
+                n_stack: if n1 == 5 { 15 } else { 16 },
+                pos: 0,
+                factor_start: 0,
+                n: n1,
+                before: vec![],
+                after: group1(),
+            },
+        ]
+    };
+    let expected = |n1: usize| -> Vec<u64> {
+        let st = statement(n1);
+        (0..G)
+            .flat_map(|g| derived_descriptor(g, &st[g], cols))
+            .collect()
+    };
     println!(
         "R2K4 ECREC_W at log 5: {cols} columns, {fcount} factors, {} roots, {} interactions, {} α powers",
         s5.ir.num_roots(),
@@ -991,10 +1105,34 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
             );
         }
     }
-    route([s5, s5], &same, &opens_same, Tamper::None)
+    let published = route([s5, s5], &same, &opens_same, Tamper::None)
         .expect("heights 5/5: both terms and both openings equal in place");
-    route([s5, s7], &mixed, &opens_mixed, Tamper::None)
+    check_counts("bank descriptors", &published, &expected(5))
+        .expect("5/5: the published descriptors are the statement's");
+    let published = route([s5, s7], &mixed, &opens_mixed, Tamper::None)
         .expect("heights 5/7 through one body: both terms and both openings equal in place");
+    check_counts("bank descriptors", &published, &expected(7))
+        .expect("5/7: the published descriptors are the statement's");
+    println!(
+        "R2K5C published {} descriptor words, equal to the statement's derivation",
+        published.len()
+    );
+    // 5c: a program self-consistent for another statement executes; the verifier path refuses it.
+    for (name, sh, vals, opens) in [
+        ("height 6 for 7", [s5, s6], &forged, &opens_h6),
+        ("light columns moved ahead", [s5, s7], &mixed, &opens_moved),
+    ] {
+        let published =
+            route(sh, vals, opens, Tamper::None).expect("a self-consistent program executes");
+        let e = check_counts("bank descriptors", &published, &expected(7))
+            .expect_err("the verifier path refuses descriptors the statement does not admit");
+        println!("R2K5C forgery ({name}) executes, refused at the verifier: {e}");
+    }
+    // A single descriptor word off the statement (the honest program's words, slot 1's height).
+    let mut one_off = expected(7);
+    one_off[expected(7).len() / 2 + 5] -= 1;
+    let e = check_counts("bank descriptors", &one_off, &expected(7)).expect_err("refused");
+    println!("R2K5C one word off: {e}");
     for t in [
         Tamper::Duplicate,
         Tamper::Dropped,
