@@ -409,7 +409,11 @@ jobs:
     name: Prover comprehensive tests
     needs: [build-prover-tests, guest-elfs]
     if: github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
+    # The levels-driver test peaks at about 37 GiB of RSS (measured with this job's own test binary pinned to 4 cores),
+    # more than ubuntu-latest's 16 GiB: the hosted runner died mid-test in the merge queue twice. The 16-core runner
+    # has the memory. The timeout keeps a stuck runner from holding the queue for most of an hour.
+    runs-on: lambda-vm-16core
+    timeout-minutes: 30
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
