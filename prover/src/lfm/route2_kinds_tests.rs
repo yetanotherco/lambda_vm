@@ -48,7 +48,7 @@ use crate::tables::types::{FE, FEE};
 
 use super::builder::Felt;
 use super::builder::{Ext, LfmBuilder};
-use super::compiler::compile;
+use super::compiler::{NUM_CHIPS, compile};
 use super::executor::execute;
 use super::route2_counts::check_counts;
 use super::whir_batch::{
@@ -69,19 +69,21 @@ const J: usize = 2;
 const G: usize = 2;
 
 /// Polynomials a group's stack may hold (a piece routes into one of them), pieces a slot's opening
-/// carries, the tallest stack the typed body is compiled for (its `at` vectors are left-padded with
+/// carries (production needs three at 2^27; the fixture's small stacks need four), the tallest
+/// stack the typed body is compiled for (a group's 2^27) (its `at` vectors are left-padded with
 /// zeros to this length, so the high/low split depends on the member's height alone), and the
 /// bits of a column's batching ordinal.
 const MAXP: usize = 4;
 const NP: usize = 4;
-const NSTACK_MAX: usize = 16;
+const NSTACK_MAX: usize = 27;
 const ORD_BITS: usize = 16;
 /// A slot's result cells: term, tag, `MAXP` weight shares, `MAXP` claimed shares.
 const RES: usize = 2 + 2 * MAXP;
-/// 5b: the typed body's lowest admitted height, its capacity, the bits that range-check a height,
+/// 5b: the typed body's lowest admitted height (ECREC_W's smallest observed), its capacity (the
+/// kind's reference height), the bits that range-check a height,
 /// and the run weight's high coordinates (at the lowest height).
 const HLO: usize = 5;
-const NCAP: usize = 8;
+const NCAP: usize = 11;
 const NBITS: usize = 4;
 const PFIX: usize = NSTACK_MAX - HLO;
 
@@ -115,6 +117,8 @@ struct OccValues {
 
 /// The same as wires of the group's fork.
 struct OccWires {
+    beta: Ext,
+    alpha: Ext,
     r: Vec<Ext>,
     xi: Vec<Ext>,
     betas: Vec<Ext>,
@@ -345,6 +349,8 @@ fn wires(b: &mut LfmBuilder, shape: &TableShape<'_>, v: &OccValues) -> OccWires 
     let l3 = b.emul(l2, l);
     let zero = b.ext_const(&FEE::zero());
     OccWires {
+        beta: b.ext_const(&v.beta),
+        alpha: b.ext_const(&v.alpha),
         xi: ext(b, &v.xi),
         betas: powers(b, v.beta, shape.ir.num_roots()),
         lambdas: [l, l2, l3],
@@ -390,7 +396,8 @@ fn term_of(
 
 /// A member's context cells, in the order a bank slot reads them: slice 4's C-phase context at
 /// the body's capacity (`r` and `ξ` to `NCAP` coordinates, the claim point split into its
-/// interaction coordinates and its row coordinates zero-padded to `NCAP`), then the group's `γ`
+/// interaction coordinates and its row coordinates zero-padded to `NCAP`; `β` and `α` as scalars,
+/// the slot forms their powers), then the group's `γ`
 /// and its padded opening points (slice 5a).
 fn context_cells(b: &mut LfmBuilder, n: usize, w: &OccWires, o: &OpenWires) -> Vec<Ext> {
     let one = b.ext_const(&FEE::one());
@@ -404,10 +411,9 @@ fn context_cells(b: &mut LfmBuilder, n: usize, w: &OccWires, o: &OpenWires) -> V
     pad(&w.r)
         .into_iter()
         .chain(pad(&w.xi))
-        .chain(w.betas.iter().copied())
+        .chain([w.beta])
         .chain(w.lambdas)
-        .chain([w.z])
-        .chain(w.alphas.iter().copied())
+        .chain([w.z, w.alpha])
         .chain(w.claim.0[..k].iter().copied())
         .chain(pad(&w.claim.0[k..]))
         .chain([w.padding.unwrap_or(one), o.gamma])
@@ -429,18 +435,27 @@ fn emit_counted_eq(b: &mut LfmBuilder, x: &[Ext], y: &[Ext], act: &[Felt]) -> Ex
     acc
 }
 
-/// Rows by chip of the instructions `from..to` (`(chip, rows)` pairs, nonzero only).
-fn rows_of(b: &LfmBuilder, from: usize, to: usize) -> Vec<(usize, usize)> {
-    let mut rows = [0usize; super::compiler::NUM_CHIPS];
+/// Rows by chip of the instructions `from..to`.
+fn rows_of(b: &LfmBuilder, from: usize, to: usize) -> Rows {
+    let mut rows = [0usize; NUM_CHIPS];
     for i in &b.instrs()[from..to] {
         let (c, n) = super::compiler::chip_rows_of(i);
         rows[c] += n;
     }
-    rows.iter()
-        .copied()
-        .enumerate()
-        .filter(|&(_, n)| n > 0)
-        .collect()
+    rows
+}
+
+/// Rows by chip.
+pub(crate) type Rows = [usize; NUM_CHIPS];
+
+/// What one execution of the fixture returns: the published descriptor words (5c), each slot's
+/// rows by chip (everything its iteration emits: descriptor cells and range checks, context and
+/// factor reads, the counted term, the opening) and the rows of one piece of its opening.
+#[derive(Debug)]
+struct RouteOut {
+    published: Vec<u64>,
+    slots: Vec<Rows>,
+    piece: Rows,
 }
 
 /// `γ^e` from `e`'s low `bits` bits: `Π (1 + bit_k·(γ^(2^k) − 1))` (range-checks `e`).
@@ -561,7 +576,7 @@ fn route(
     vals: &[OccValues; 2],
     opens: &[OpenValues; 2],
     tamper: Tamper,
-) -> Result<Vec<u64>, String> {
+) -> Result<RouteOut, String> {
     // A lean BLAKE3 program: the cap tables are lean tables (the transcripts compress).
     let mut b = LfmBuilder::new()
         .with_wrap_hash(super::edsl::WrapHash::Blake3)
@@ -674,8 +689,11 @@ fn route(
         f
     };
     let mut results = Vec::new();
+    let mut slot_rows: Vec<Rows> = Vec::new();
+    let mut piece_rows: Rows = [0; NUM_CHIPS];
     let mut bank_factors: Vec<Vec<Ext>> = Vec::new();
     for (k, d) in desc.iter().enumerate() {
+        let mark_slot = b.instrs().len();
         let (g, j) = (hint(&mut b, d.g), hint(&mut b, d.j));
         let variant = hint(&mut b, d.variant);
         let st = hint(&mut b, d.start);
@@ -715,10 +733,10 @@ fn route(
         };
         let r = take(&mut b, NCAP);
         let xi = take(&mut b, NCAP);
-        let betas = take(&mut b, shape[0].ir.num_roots());
+        let beta = take(&mut b, 1)[0];
         let l = take(&mut b, 3);
         let z = take(&mut b, 1)[0];
-        let alphas = take(&mut b, w[0].alphas.len());
+        let alpha = take(&mut b, 1)[0];
         let claim = take(
             &mut b,
             super::whir_bus::claim_point_vars(shape[0].bus.len(), 0),
@@ -745,7 +763,11 @@ fn route(
                 b.cap_read_at(segt, idx).as_ext()
             })
             .collect();
+        let betas = emit_challenge_powers(&mut b, beta, shape[0].ir.num_roots());
+        let alphas = emit_challenge_powers(&mut b, alpha, w[0].alphas.len());
         let slot_w = OccWires {
+            beta,
+            alpha,
             r,
             xi,
             betas,
@@ -856,6 +878,7 @@ fn route(
         let mut acc_w = [zero; MAXP];
         let mut acc_c = [zero; MAXP];
         for &(pc, sc, wc) in &dp {
+            let mark_piece = b.instrs().len();
             let pb = b.bit_dec(pc, 2);
             let row = b.mul_add(pc, nsm, at_base);
             let at: Vec<Ext> = (0..NSTACK_MAX)
@@ -909,14 +932,17 @@ fn route(
                 acc_c[q] = b.eadd(acc_c[q], y);
             }
             a = hi;
+            piece_rows = rows_of(&b, mark_piece, b.instrs().len());
         }
         // The pieces cover the kind's columns exactly.
         let total = felt(&mut b, columns.len() as u64);
         b.assert_eq(a, total);
         results.extend(acc_w.iter().chain(&acc_c).map(Ext::as_cell));
+        slot_rows.push(rows_of(&b, mark_slot, b.instrs().len()));
         if tamper == Tamper::None {
             println!(
-                "R2K5A ROWS slot {k}: term {:?}, opening {:?}",
+                "R2K5 ROWS slot: routing {:?} | term {:?} | opening {:?}",
+                rows_of(&b, mark_slot, mark_term),
                 rows_of(&b, mark_term, mark_open),
                 rows_of(&b, mark_open, b.instrs().len())
             );
@@ -972,19 +998,37 @@ fn route(
         .map(|&v| super::word::base_word(FE::from(v)))
         .collect();
     let exec = execute(&program, &[arena_words]).map_err(|e| format!("{e:?}"))?;
-    Ok(exec
-        .public_words
-        .iter()
-        .map(|(_, w)| {
-            super::word::word_as_base(w)
-                .expect("a base word")
-                .canonical()
-        })
-        .collect())
+    Ok(RouteOut {
+        published: exec
+            .public_words
+            .iter()
+            .map(|(_, w)| {
+                super::word::word_as_base(w)
+                    .expect("a base word")
+                    .canonical()
+            })
+            .collect(),
+        slots: slot_rows,
+        piece: piece_rows,
+    })
 }
 
 #[test]
 fn route2_kinds_one_typed_route_for_two_ecrec_w() {
+    run_fixture(true);
+}
+
+/// One ECREC_W bank slot's marginal rows at production geometry (stack 2^27, heights 5..=11, three
+/// pieces): the second slot of the honest 5/7 fixture (constants already interned by the first)
+/// less one measured piece. What the bank pricing charges under `T2_K5`.
+pub(crate) fn ecrec_w_slot_rows() -> Rows {
+    run_fixture(false)
+}
+
+/// Build and run the fixture; `full` adds the 5/5 run, the forgeries and every tamper. Returns the
+/// marginal slot rows of [`ecrec_w_slot_rows`].
+#[allow(clippy::too_many_lines)]
+fn run_fixture(full: bool) -> Rows {
     use crate::lfm::whir_block::Shapes;
     let (elf, st) = super::whir_block::words_tests::default_level_1_fixture_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
@@ -1105,12 +1149,29 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
             );
         }
     }
-    let published = route([s5, s5], &same, &opens_same, Tamper::None)
-        .expect("heights 5/5: both terms and both openings equal in place");
-    check_counts("bank descriptors", &published, &expected(5))
-        .expect("5/5: the published descriptors are the statement's");
-    let published = route([s5, s7], &mixed, &opens_mixed, Tamper::None)
+    if full {
+        let published = route([s5, s5], &same, &opens_same, Tamper::None)
+            .expect("heights 5/5: both terms and both openings equal in place")
+            .published;
+        check_counts("bank descriptors", &published, &expected(5))
+            .expect("5/5: the published descriptors are the statement's");
+    }
+    let honest = route([s5, s7], &mixed, &opens_mixed, Tamper::None)
         .expect("heights 5/7 through one body: both terms and both openings equal in place");
+    let published = honest.published;
+    let marginal: Rows = core::array::from_fn(|i| honest.slots[1][i] - honest.piece[i]);
+    println!(
+        "R2K5 ROWS a slot (NP {NP}, NCAP {NCAP}, NSTACK_MAX {NSTACK_MAX}): {:?} = {}; a piece {:?} = {}; marginal at {} pieces {marginal:?} = {}",
+        honest.slots[1],
+        honest.slots[1].iter().sum::<usize>(),
+        honest.piece,
+        honest.piece.iter().sum::<usize>(),
+        NP - 1,
+        marginal.iter().sum::<usize>()
+    );
+    if !full {
+        return marginal;
+    }
     check_counts("bank descriptors", &published, &expected(7))
         .expect("5/7: the published descriptors are the statement's");
     println!(
@@ -1122,8 +1183,9 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
         ("height 6 for 7", [s5, s6], &forged, &opens_h6),
         ("light columns moved ahead", [s5, s7], &mixed, &opens_moved),
     ] {
-        let published =
-            route(sh, vals, opens, Tamper::None).expect("a self-consistent program executes");
+        let published = route(sh, vals, opens, Tamper::None)
+            .expect("a self-consistent program executes")
+            .published;
         let e = check_counts("bank descriptors", &published, &expected(7))
             .expect_err("the verifier path refuses descriptors the statement does not admit");
         println!("R2K5C forgery ({name}) executes, refused at the verifier: {e}");
@@ -1156,6 +1218,7 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
             e.chars().take(160).collect::<String>()
         );
     }
+    marginal
 }
 
 /// D-ROUTE2-KINDS slice 2: the carry-safe weight of one run piece of a stacked polynomial, with

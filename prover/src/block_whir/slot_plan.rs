@@ -4636,6 +4636,14 @@ mod tests {
                             serial[chip::CAP_READ] = w + heavy;
                             serial[chip::BALU] = w + heavy;
                             serial[chip::MUX] = heavy;
+                            if std::env::var("T2_K5").is_ok() {
+                                // Slice 5's results: ten cells a slot, read at every heavy list
+                                // slot (nine beyond the one read above), eight adds into the
+                                // polynomial weights and claims.
+                                serial[chip::CAP_READ] += 9 * heavy;
+                                serial[chip::BALU] += 9 * heavy;
+                                serial[chip::XALU] += 8 * heavy;
+                            }
                             add("F serial staging/context/inverse".to_owned(), &serial, 1);
                             if f_groups == 1 {
                                 println!(
@@ -4696,12 +4704,34 @@ mod tests {
                                 });
                             assert!(r.iter().sum::<usize>() > 0, "a bank kind");
                             let mut r = r;
+                            // Context gathers (row point + scalars) and two typed results.
+                            r[chip::CAP_READ] += h + T2_CTX_SCALARS;
+                            r[chip::BALU] += h + T2_CTX_SCALARS;
+                            r[chip::CAP] += 2;
+                            // D-ROUTE2-KINDS slice 5 (`T2_K5`): the ECREC_W slot as emitted and
+                            // executed (descriptor cells, range checks, context and factor reads,
+                            // the counted term over heights 5..=11, the opening at 2^27 in three
+                            // pieces), keeping the model's factor/column absorbs (LANES, B3L), plus
+                            // its ten result cells (CAP) and their nine further reads at each heavy
+                            // list slot beyond the model's one (CAP_READ, BALU) and the eight
+                            // per-polynomial adds there (XALU).
+                            if std::env::var("T2_K5").is_ok() && kind == "ECREC_W" {
+                                let m = crate::lfm::route2_kinds_tests::ecrec_w_slot_rows();
+                                let mut x = m;
+                                x[chip::LANES] = r[chip::LANES];
+                                x[chip::B3L] = r[chip::B3L];
+                                x[chip::CAP] += 10;
+                                println!(
+                                    "R2K5 PRICE {} ECREC_W a slot: model {r:?} = {} | measured {x:?} = {}",
+                                    b.name,
+                                    r.iter().sum::<usize>(),
+                                    x.iter().sum::<usize>()
+                                );
+                                r = x;
+                            }
                             for x in &mut r {
                                 *x *= n;
                             }
-                            r[chip::CAP_READ] += n * (h + T2_CTX_SCALARS);
-                            r[chip::BALU] += n * (h + T2_CTX_SCALARS);
-                            r[chip::CAP] += 2 * n;
                             for i in 0..NUM_CHIPS {
                                 moved[i] += r[i] as i64;
                             }
