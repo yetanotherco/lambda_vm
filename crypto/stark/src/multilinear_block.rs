@@ -2623,7 +2623,8 @@ pub struct OverlapFaults {
     /// On a pair owner: the admission's floor, in place of
     /// [`OWNER_OVERLAP_ARGUE_BYTES`] (a tiny block's price can exceed it).
     pub owner_floor: Option<u64>,
-    /// On a pair owner: the card's refusals rose since phase B began, from
+    /// On a pair owner: the card's refusals (and the uploader's staging
+    /// refusals) rose since phase B began, from
     /// this place on.
     pub owner_entry_refusal_at: Option<usize>,
     /// Under the upload once: the plan refuses the store of the group at this
@@ -4848,8 +4849,11 @@ pub(crate) const OVERLAP_MARGIN_BYTES: u64 = 1 << 30;
 /// budget of a 32 GiB card the ledger had at least 17 GiB free at every
 /// admission, so every transition still overlaps there.
 /// Known limits of the price above the floor: it has no term for the argue's
-/// fused zerocheck session, and the ledger's held bytes may include retained
-/// cache a refused reservation would evict (conservative).
+/// fused zerocheck session; the ledger's held bytes may include retained
+/// cache a refused reservation would evict (conservative); and after a
+/// staging refusal the uploader retries with the first store promise still
+/// held, up to 2S + M on the ledger (follow-up: drop the first promise before
+/// the retry). A staging refusal counts toward the entry baseline.
 pub(crate) const OWNER_OVERLAP_ARGUE_BYTES: u64 = 12 << 30;
 
 /// Bytes of one fraction of a GKR tree's layer: a cubic-extension numerator
@@ -4984,17 +4988,13 @@ pub(crate) fn owner_class_tree_bytes_of(
     }
 }
 
-/// What a group's upload beside an argue can promise: its expanded store
-/// `S` (`cells` words) with every packed table's and records' staging `T`
-/// (`staging`) on the default path, or, when that staging is refused, the
-/// older uploader's second store beside the first with its largest single
-/// staging `M` (`largest`): `max(S + T, 2S + M)`
-/// ([`multilinear::gpu::upload_staging`]).
-pub(crate) fn upload_price(cells: usize, staging: u64, largest: u64) -> u64 {
-    let store = next_columns_bytes(cells, false, true);
-    store
-        .saturating_add(staging)
-        .max(store.saturating_mul(2).saturating_add(largest))
+/// What a group's upload beside an argue promises at once on the default
+/// path: its expanded store (`cells` words) and every packed table's and
+/// records' staging (`staging`, [`multilinear::gpu::upload_staging`]). The
+/// retry after a refused staging is not priced (a known limit of
+/// [`OWNER_OVERLAP_ARGUE_BYTES`]).
+pub(crate) fn upload_price(cells: usize, staging: u64) -> u64 {
+    next_columns_bytes(cells, false, true).saturating_add(staging)
 }
 
 /// What a pair owner's transition (the pending group A opening beside the
@@ -6524,7 +6524,9 @@ where
         let mut latched = false;
         // On a pair owner: the card's refusals counted when phase B began; a
         // rise since keeps every later transition's openings alone.
-        let entry_refusals = owner_admission.then(phase_b_refusals);
+        let owner_refusals =
+            || phase_b_refusals().saturating_add(multilinear::gpu::upload_staging_refusals());
+        let entry_refusals = owner_admission.then(owner_refusals);
         // The driver thread's schedstat at the start of the turn under way, and
         // its group: each turn's share is closed at the next turn's start.
         let mut turn_sched: Option<((u64, u64), usize)> = None;
@@ -7199,8 +7201,8 @@ where
                                         .iter()
                                         .map(|t| t.upload_view())
                                         .collect();
-                                let (sum, largest) = multilinear::gpu::upload_staging(&views);
-                                dearest = dearest.max(upload_price(stamps[h].cells, sum, largest));
+                                let staging = multilinear::gpu::upload_staging(&views).0;
+                                dearest = dearest.max(upload_price(stamps[h].cells, staging));
                             }
                             dearest
                         }
@@ -7219,7 +7221,7 @@ where
                     let refused_since_entry = overlap_faults
                         .owner_entry_refusal_at
                         .is_some_and(|at| p >= at)
-                        || entry_refusals.is_some_and(|entry| phase_b_refusals() > entry);
+                        || entry_refusals.is_some_and(|entry| owner_refusals() > entry);
                     // A held prepared stack opens on a fresh turn while the
                     // group's own opening still holds its room: not priced,
                     // so such a group opens alone on a card.

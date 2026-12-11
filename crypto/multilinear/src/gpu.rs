@@ -2020,6 +2020,18 @@ pub fn device_trims() -> u64 {
     0
 }
 
+/// Group uploads whose aggregate staging the ledger refused (the uploader
+/// then retries one table at a time); 0 without a device.
+#[cfg(feature = "cuda")]
+pub fn upload_staging_refusals() -> u64 {
+    math_cuda::card_rows::stats().order_refused
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn upload_staging_refusals() -> u64 {
+    0
+}
+
 /// Whether a group's room is sized to the turns it covers — its commits', two
 /// in flight, and one chain's opening, as the kernels that run them allocate —
 /// rather than one base codeword. `true` unless a test forces it off

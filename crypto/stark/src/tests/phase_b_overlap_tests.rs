@@ -1412,7 +1412,7 @@ mod owner_admission {
     fn fp2_381_shape_is_priced_over_the_floor() {
         let tree = owner_bin_bytes(&[shape(424, 18); 4], 26, GkrPack::PRODUCTION);
         assert_eq!(tree, 48 * ((424u64 << 18) + (1 << 26) + (1u64 << 26) / 3));
-        let store = upload_price(4 * (443 << 18), 0, 0) / 2;
+        let store = upload_price(4 * (443 << 18), 0);
         assert_eq!(store, 4 * 443 * (1u64 << 18) * 8);
         let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, RESIDENT_A, tree, store);
         eprintln!(
@@ -1448,14 +1448,12 @@ mod owner_admission {
     fn a_following_upload_is_priced_with_its_staging() {
         let staging = 21u64 * (1 << 21) * (4 * 4 + 4 * 2 + 4);
         assert_eq!(staging, 1176 * MIB);
-        // The older uploader's retry holds a second store and one table's
-        // staging (56 MiB) beside the first store: 8,120 MiB.
-        let following = upload_price((21 * 12) << 21, staging, staging / 21);
-        assert_eq!(following, (2 * 4032 + 56) * MIB);
+        let following = upload_price((21 * 12) << 21, staging);
+        assert_eq!(following, (4032 + 1176) * MIB);
         let tree = owner_bin_bytes(&[shape(424, 18); 4], 26, GkrPack::PRODUCTION);
         let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, RESIDENT_A, tree, following);
-        // A, B's tree, D's retry: over 20.16 GiB at once, plus margin.
-        assert!(need > 20 * GIB + 163 * MIB + OVERLAP_MARGIN_BYTES, "{need}");
+        // A, B's tree, D and its staging: 17.31681 GiB at once, plus margin.
+        assert!(need > 17 * GIB + 324 * MIB + OVERLAP_MARGIN_BYTES, "{need}");
         assert!(!admits_at(17 * GIB + 325 * MIB, need));
         // The staging counted is what the upload stages: packed bytes.
         let packed = multilinear::narrow::NarrowColumns::pack(&[
@@ -1534,7 +1532,7 @@ fn an_owners_admission_refuses_one_byte_short_through_the_driver() {
     assert_eq!((s[1].owner_why, s[5].owner_why), (OWNER_HELD, OWNER_HELD));
     assert!(s[1].owner_held_alone && s[5].owner_held_alone);
     // The terms: B's columns (charged unless resident), the dearest upload
-    // of the groups after B (twice a store: the retry's), B's trees.
+    // of the groups after B (a store: the tables stage nothing), B's trees.
     for g in 0..n - 1 {
         let t = s[g].owner_terms;
         assert_eq!(
@@ -1547,7 +1545,7 @@ fn an_owners_admission_refuses_one_byte_short_through_the_driver() {
         assert!(t[1] > 0, "edge {g}: A's openings {t:?}");
         assert_eq!(t[2], s[g].owner_tree);
         let dearest = (g + 2..n)
-            .map(|h| 2 * (s[h].cells as u64) * 8)
+            .map(|h| (s[h].cells as u64) * 8)
             .max()
             .unwrap_or(0);
         assert_eq!(t[3], dearest, "edge {g}: the following upload {t:?}");
