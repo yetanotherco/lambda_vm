@@ -78,6 +78,8 @@ abbrev aluConsumer : Component (F p) := LtStaged.countedConsumerComponent Alu.ch
 @[circuit_norm] lemma areBytesTable_name : Bitwise.areBytesTable.name = "ARE_BYTES" := rfl
 @[circuit_norm] lemma byteAluTable_name : Bitwise.byteAluTable.name = "BYTE_ALU" := rfl
 @[circuit_norm] lemma hwslTable_name : Bitwise.hwslTable.name = "HWSL" := rfl
+@[circuit_norm] lemma keccakRcTable_name : KeccakRc.table.name = "KECCAK_RC" := rfl
+@[circuit_norm] lemma keccakChannel_name : (Keccak.channel : Channel (F p) Keccak.Msg).name = "KECCAK" := rfl
 
 /-- Two buses are different channels when their names differ, which is the only way to tell
 `counted` apart from `counted`: the other two fields are closures into `Prop`. -/
@@ -91,7 +93,8 @@ macro "channel_ne" : tactic =>
                Bitwise.AreBytes, Bitwise.IsHalf, Bitwise.Msb16, Bitwise.IsB20, Bitwise.Zero,
                Bitwise.ByteAlu, Bitwise.Hwsl, Bitwise.areBytesTable, Bitwise.isHalfTable,
                Bitwise.msb16Table, Bitwise.isB20Table, Bitwise.zeroTable, Bitwise.byteAluTable,
-               Bitwise.hwslTable, Branch.channel] at this))
+               Bitwise.hwslTable, Branch.channel, Keccak.channel, KeccakRc.channel,
+               keccakRcTable_name] at this))
 
 @[circuit_norm] lemma ltComponent_guarantees :
     ltComponent.circuit.channelsWithGuarantees = [Bitwise.AreBytes.toRaw, LT.IsHalfC, LT.IsHalfC,
@@ -198,34 +201,36 @@ def finished : List (Stage (F p)) :=
   , { channel := Bitwise.ByteAlu.counted muMax }
   , { channel := Bitwise.Hwsl.toRaw }
   , { channel := Bitwise.AreBytes.toRaw }
-  -- `BRANCH`, like `BYTE_ALU` and `HWSL`, is here only so that the covering below reads
-  -- off `modelChannels`; no component of this ensemble touches it.
-  , { channel := Branch.channelC } ]
+  -- `BRANCH`, `KECCAK` and `KECCAK_RC`, like `BYTE_ALU` and `HWSL`, are here only so that the
+  -- covering below reads off `modelChannels`; no component of this ensemble touches them.
+  , { channel := Branch.channelC }
+  , { channel := Keccak.channelC }
+  , { channel := KeccakRc.channel.counted muMax } ]
 
 theorem finished_channels : ∀ s ∈ finished, s.channel ∈ ensemble.channels := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     simp [ensemble, Buses.modelChannels, stageDivrem, stageQuery]
 
 theorem consistent : ∀ s ∈ finished,
     s.channel.ConsistentUpTo (Balance.logUpUpTo (F := F p) muMax).pullBound := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     first
       | exact inferInstance
       | (show (Alu.channelC : RawChannel (F p)).ConsistentUpTo _; exact inferInstance)
 
 /-- Every bus of the model is the channel of a finished stage, and `ALU` of two whose classes
-between them hold every message. `BYTE_ALU` and `HWSL` are here only so that this reads off
-`modelChannels` rather than off a hand-written list of what each chip receives on: the guard
-already proved the chips stay inside that list, and those two are the entries no chip of this
-ensemble touches. -/
+between them hold every message. `BYTE_ALU`, `HWSL`, `BRANCH`, `KECCAK` and `KECCAK_RC` are here
+only so that this reads off `modelChannels` rather than off a hand-written list of what each
+chip receives on: the guard already proved the chips stay inside that list, and those five are
+the entries no chip of this ensemble touches. -/
 theorem modelChannel_covered (c : RawChannel (F p)) (hc : c ∈ Buses.modelChannels)
     (msg : Array (F p)) : ∃ s ∈ finished, s.channel = c ∧ s.cls msg := by
   simp only [Buses.modelChannels, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · -- `ALU`: a message is `DIVREM` or it is not, and there is a stage for each
     by_cases h : IsDivrem msg
     · exact ⟨stageDivrem, by simp [finished], rfl, h⟩
@@ -237,6 +242,8 @@ theorem modelChannel_covered (c : RawChannel (F p)) (hc : c ∈ Buses.modelChann
   · exact ⟨{ channel := Bitwise.Hwsl.toRaw }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsB20.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsHalf.counted muMax }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := Keccak.channelC }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := KeccakRc.channel.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Msb16.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Zero.counted muMax }, by simp [finished], rfl, rfl⟩
 
@@ -311,7 +318,7 @@ theorem lt_staged : ltComponent.StagedRequirementsOn finished := by
   refine ⟨easy _ (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp),
     ?_, ?_, counted (.inr rfl) (by simp), counted (.inl rfl) (by simp),
-    ?_, ?_, ?_, ?_, trivial⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.ltComponent_requirements, Alu.channelC, LT.IsHalfC, LT.Msb16C,
@@ -405,7 +412,7 @@ theorem mul_staged : mulComponent.StagedRequirementsOn finished := by
     exact ⟨_, hc' ▸ hab, rfl, fun _ => rfl⟩
   refine ⟨easy _ (by simp) (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp) (by simp),
-    ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp), ?_, ?_, ?_, ?_, trivial⟩
+    ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp), ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [mulComponent_requirements, Alu.channelC, MUL.IsHalfC, MUL.IsB20C,
@@ -802,7 +809,7 @@ theorem dvrm_staged : dvrmComponent.StagedRequirementsOn finished := by
     ?_, ?_,
     counted (dvrm_requirementsAfter_isHalf
       (earlier := [Bitwise.AreBytes.toRaw]) (by simp)) (by simp),
-    ?_, ?_, ?_, ?_, trivial⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [dvrmComponent_requirements, DVRM.AluC, DVRM.IsHalfC, DVRM.ZeroC,
@@ -831,7 +838,7 @@ theorem consumer_staged :
     have := h table h_comp assumptions constraints (by simp)
     rw [Table.channelRequirements_iff_forall] at this
     exact this i h_i
-  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.countedConsumerComponent_requirements, List.mem_cons, List.not_mem_nil,

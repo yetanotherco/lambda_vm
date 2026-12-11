@@ -143,9 +143,9 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   `round < 24`, which is what makes the prover's eight padding rows — they carry
   the row index in `ROUND` and a zero constant — messages the model does not
   serve. They stay silent because their multiplicity is zero, and
-  `lean_diff_keccak_rc` checks exactly that. It is in no `modelChannels` yet, for
-  the same reason as `MSB8`: no modelled chip pulls it. Its puller would be
-  KECCAK_ROUND.
+  `lean_diff_keccak_rc` checks exactly that. It is in `modelChannels` now, with
+  KECCAK_ROUND as its puller; `MSB8` is the one static table still outside, for
+  want of one.
 
 - `LambdaVM/Buses/Branch.lean` and `Tables/Branch.lean` — the BRANCH chip, the
   jump-target table. `BRANCH[next_pc; pc, offset, register, JALR]` is the second
@@ -162,6 +162,36 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   the chip up is that `ARE_BYTES[μ, next_pc_low[1]]` fires with multiplicity `1`
   on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
   other five columns are bounded only once `μ ≠ 0`.
+
+- `LambdaVM/Tables/KeccakRoundCore.lean`, `Buses/Keccak.lean` and
+  `Tables/KeccakRound.lean` — the KECCAK_ROUND chip, one Keccak-f[1600] round per
+  row: **1,480 columns, 141 constraints and 1,031 bus interactions**, an order of
+  magnitude past DVRM, which has 35. The `Core` is the arithmetic on naturals,
+  and its load-bearing result is that the chip's two-step ρ — `hwsl` by the
+  nibble `rnc`, then π reading bytes a halfword offset `rbc` away — is
+  `rotl64 _ (KECCAK_RHO[x][y])`, the rotation the reference asks for
+  (`rho_two_steps`). It gets there through bit indices rather than arithmetic:
+  `rotl64`'s definition multiplies by `2^s` before reducing, and `omega` loses
+  the `% 2^64` of a product the size of `2^95`, while on bit indices a rotation
+  is a cyclic shift and composing two is adding them (`testBit_rotl64`,
+  `rotl64_comp`). `ofBytes_recombine` carries that from halfwords down to the
+  byte columns the chip actually commits.
+  `KECCAK[key, j, state[200]]` is the first bus here that is **not a lookup**:
+  no output, no table, and both of its users push and pull. Its `Guarantees` is
+  `True`, deliberately — balance is the whole content, and what one round
+  establishes belongs to the chip's `RowSpec`. Its wire order is the **transpose**
+  of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
+  differential check would catch at 192 of the 200 positions.
+  The model is `KeccakRndForm::Full`. The three forms differ in the interaction
+  list alone — `KeccakRndConstraints::eval` does not take the form — and `Full`
+  is the one whose receivers are already modelled; `LeanLocal` would need
+  `LOCAL_BYTES`, which is not. `KeccakRoundCore.cxzLeft_byte_of_theta` is the
+  proof that `Lean`'s twenty dropped `Cxz_left` checks are implied, so the move
+  costs no soundness: without them an even byte could still only be a byte or
+  `-1`, and the θ identity asks an odd number to be even.
+  **Soundness and completeness are not proven yet.** `RowSpec` and `Honest` state
+  the targets and say so; `lean_diff_keccak_round` is what holds the circuit to
+  the Rust meanwhile.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
@@ -200,7 +230,7 @@ The Lean circuits are hand transcriptions of `prover/src/tables/*.rs`. The check
 that they are the same polynomials and the same bus interactions is mechanical:
 
 1. `lake env lean --run LambdaVM/Export.lean` writes
-   `export/{lt,eq,shift,bytewise,mul,dvrm}.json`:
+   `export/{lt,eq,shift,bytewise,mul,dvrm,branch,keccak_round}.json`:
    every `assert` as an expression tree and every `interact` with its channel,
    direction, multiplicity and message, variables numbered in Rust column order.
    Multiplicities are nonnegative; the direction carries the sign. It also writes
@@ -539,6 +569,16 @@ branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
 
 Scope limits, not bugs. Each is also noted where it applies.
 
+- **KECCAK_ROUND has no soundness or completeness proof.** Its circuit is
+  transcribed and differentiated against `keccak_rnd.rs` — 1,480 columns, 141
+  constraints, 1,031 interactions, matched in both directions — and
+  `KeccakRoundCore` carries every arithmetic step the proof will need, ρ's
+  composition included. What is missing is the argument joining them.
+  `RowSpec` and `Honest` state the two ends of it. Until it exists the chip has
+  no `circuit`, so it is in no ensemble and nothing in `Buses/Canonical.lean`
+  checks its channels; `Axioms.lean` prints its pieces one by one instead,
+  because nothing reaches them.
+
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
   answered correctly. Nothing discharges that for the whole system:
@@ -596,8 +636,9 @@ Scope limits, not bugs. Each is also noted where it applies.
   down to everything but a `code = "KCC"`. Its neighbour `keccak_round.toml` does
   not: the branch drops the `["-", "μ"]` sign on the KECCAK interaction, adds
   `IS_BIT` on the multiplicity — which is what makes a ROUND row pull KECCAK_RC
-  at most once — and types the state `Word` rather than `DWordWL`. Whoever models
-  that chip has to follow the branch; this table does not care either way.
+  at most once — and types the state `Word` rather than `DWordWL`.
+  `Tables/KeccakRound.lean` follows the newest revision of that file rather than
+  the `spec/` copy; this table does not care either way.
 - `dvrm.toml` lags in the same way, in two readings the model takes from
   `dvrm.rs` and the newer spec instead: the multiplicities are bytes,
   range-checked through `ARE_BYTES`, and `div_by_zero` pads to `0`, not `1`.

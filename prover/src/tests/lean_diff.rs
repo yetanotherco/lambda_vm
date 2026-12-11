@@ -41,8 +41,10 @@ type Gl = GoldilocksField;
 type Gl3 = GoldilocksExtension;
 
 const TRIALS: usize = 64;
-/// More alpha powers than any interaction has bus elements.
-const MAX_BUS_ELEMENTS: usize = 64;
+/// More alpha powers than any interaction has bus elements. KECCAK_ROUND's two
+/// `KECCAK` messages carry 203 each -- the call key's two limbs, the round, and
+/// the 200 state bytes -- so 64 is no longer enough.
+const MAX_BUS_ELEMENTS: usize = 256;
 
 // =============================================================================
 // Lean side: the exported operations
@@ -152,6 +154,7 @@ fn bus_id_of(channel: &str) -> u64 {
         "ALU" => BusId::Alu,
         "BRANCH" => BusId::Branch,
         "KECCAK_RC" => BusId::KeccakRc,
+        "KECCAK" => BusId::Keccak,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1044,6 +1047,80 @@ fn lean_diff_dvrm() {
 /// export carries all 24 of them -- the table is small enough to go whole, unlike BITWISE,
 /// which is sampled -- and the message is exactly the nine precomputed columns, so comparing
 /// against `generate_row` compares the tables themselves.
+#[test]
+fn lean_diff_keccak_round() {
+    use crate::tables::keccak_rnd::{
+        KeccakRndConstraints, KeccakRoundOperation, bus_interactions, cols,
+        generate_keccak_rnd_trace,
+    };
+    use executor::vm::instruction::execution::keccak_f1600;
+
+    let mut rng = SplitMix64(0xC5);
+    let mut ops = Vec::new();
+    // Saturated and empty states: the parity chain, the rotation carries and chi's
+    // complement each need an operand that is all ones and one that is all zeros, which a
+    // random state reaches on no byte.
+    for seed in [0u64, u64::MAX] {
+        let input = [seed; 25];
+        let mut output = input;
+        keccak_f1600(&mut output);
+        ops.push(KeccakRoundOperation {
+            timestamp: 4,
+            input,
+            output,
+        });
+    }
+    for _ in 0..4 {
+        let input: [u64; 25] = std::array::from_fn(|_| rng.next_u64());
+        let mut output = input;
+        keccak_f1600(&mut output);
+        ops.push(KeccakRoundOperation {
+            timestamp: rng.next_u64(),
+            input,
+            output,
+        });
+    }
+    // Six ops at 24 rows each is 144, which pads to 256: the trace has padding rows without
+    // being asked for them.
+    let trace = generate_keccak_rnd_trace(&ops);
+    let lean = load_lean("keccak_round");
+    let interactions = bus_interactions();
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("KECCAK_ROUND", &honest, &[cols::MU]);
+    assert_eq!(
+        interactions.len(),
+        1031,
+        "[KECCAK_ROUND] the Lean model is `KeccakRndForm::Full`"
+    );
+    let report = compare(
+        "KECCAK_ROUND",
+        &lean,
+        &KeccakRndConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    // The Lean model is the `Full` form: every byte check present, every lookup on the global
+    // `ARE_BYTES` and `BYTE_ALU`. So the two agree exactly, on both sides. Moving the model to
+    // `Lean` would leave twenty Rust-only interactions here, not Lean-only ones.
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[KECCAK_ROUND] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[KECCAK_ROUND] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[KECCAK_ROUND] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[KECCAK_ROUND] Rust-only interactions"
+    );
+}
+
 #[test]
 fn lean_diff_keccak_rc() {
     use crate::tables::keccak_rc::{

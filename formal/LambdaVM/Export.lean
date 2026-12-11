@@ -82,5 +82,6 @@ public meta def main : IO Unit := do
   exportCircuit "mul" MUL.main
   exportCircuit "dvrm" DVRM.main
   exportCircuit "branch" BRANCH.main
+  exportCircuit "keccak_round" KECCAK_ROUND.main
   exportBitwise
   exportKeccakRc

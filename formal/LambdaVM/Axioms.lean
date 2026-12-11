@@ -58,7 +58,28 @@ soundness theorem or global row theorem.
 -- `guarantees_iff`.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
--- `KeccakRc.table` is in the same position as `msb8Table`: a static table no modelled
--- chip pulls yet, so nothing else reaches it and a `sorry` in it would pass unseen.
+-- `KeccakRc.table` is pulled by KECCAK_ROUND's `main`, but `main` carries no proofs and so
+-- reaches nothing; until that chip has a `circuit`, this line is what covers the table.
 #print axioms LambdaVM.KeccakRc.table
+
+-- KECCAK_ROUND. The chip has no `circuit` yet -- `Tables/KeccakRound.lean` says why -- so
+-- nothing above reaches its arithmetic or its index lemmas, and every one needs a line of
+-- its own. `round` and `rho_two_steps` pull in the rest of `KeccakRoundCore` transitively;
+-- the three that follow do not, because nothing else uses them yet.
+#print axioms LambdaVM.KeccakRoundCore.round
+#print axioms LambdaVM.KeccakRoundCore.rho_two_steps
+#print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine
+#print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one
+#print axioms LambdaVM.KeccakRoundCore.cxzLeft_byte_of_theta
+#print axioms LambdaVM.KeccakRoundCore.piSrc_leftInverse
+#print axioms LambdaVM.KeccakRoundCore.piSrc_rightInverse
+#print axioms LambdaVM.KECCAK_ROUND.main
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_eq_table
+#print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_lt
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.laneIdx_inj
+#print axioms LambdaVM.KECCAK_ROUND.cxzIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.cxzRightIdx_surj
+#print axioms LambdaVM.KECCAK_ROUND.wireToLane_inj
+#print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
