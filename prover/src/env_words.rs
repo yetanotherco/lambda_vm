@@ -145,6 +145,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_NVCC_LINEINFO", "build time: compile the CUDA kernels with line info"),
     ("LAMBDA_VM_NVTX_LIB", "the NVTX library's path"),
     ("LAMBDA_VM_PAGES_FIRST", "PAGE's tables handed on first"),
+    ("LAMBDA_VM_PAIR_OWNER_OVERLAP", "measurement only (delete after the A/B): `onecard` runs the pair owners' phase B under the one-card overlap instead of the planned overlap"),
     ("LAMBDA_VM_PHASE_A_CS_PROBE", "measurement: phase A's constraint-sumcheck probe"),
     ("LAMBDA_VM_PHASE_B_MANY_FIRST", "phase B starts with the groups of many tables"),
     ("LAMBDA_VM_PHASE_B_MERGE_PROBE", "measurement: phase B's merge probe"),

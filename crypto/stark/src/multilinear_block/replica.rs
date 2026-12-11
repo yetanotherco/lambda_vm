@@ -293,6 +293,7 @@ where
         card: Option<usize>,
         on_opened: &(dyn Fn(GroupOpened<'_, F, E>) + Sync),
         tail: Option<&mut OpeningTail>,
+        overlap: Option<PhaseBOverlap>,
     ) -> Result<Vec<ReplicaOpening<F, E>>, MlError>
     where
         T: IsTranscript<E>
@@ -310,9 +311,14 @@ where
             .into_iter()
             .map(|(g, block)| (g, Some(block)))
             .unzip();
-        let block = Self::assemble_replica_groups(groups)?
-            .with_phase_b_overlap_planned(true)
-            .with_overlap_next_columns_priced(true);
+        // `overlap`: the one-card policy (every transition beside the next
+        // argue, serial after a refusal) in place of the planned overlap.
+        let block = match overlap {
+            None => Self::assemble_replica_groups(groups)?
+                .with_phase_b_overlap_planned(true)
+                .with_overlap_next_columns_priced(true),
+            Some(overlap) => Self::assemble_replica_groups(groups)?.with_phase_b_overlap(overlap),
+        };
         let sizes = block.sizes.clone();
         let order: Vec<_> = (0..indices.len()).collect();
         let (proof, argues, prepared_proofs, stamps, _, locals) = block_prove_with_front::<F, E, T>(

@@ -1297,6 +1297,28 @@ fn commit_prepared(
 
 type OpenedGroup<'a> = dyn Fn(usize, Parts) + Sync + 'a;
 
+
+/// Measurement only (`LAMBDA_VM_PAIR_OWNER_OVERLAP=onecard`): the owners'
+/// phase B under the one-card overlap policy instead of the planned overlap.
+fn pair_owner_overlap() -> Option<multilinear_block::PhaseBOverlap> {
+    match std::env::var("LAMBDA_VM_PAIR_OWNER_OVERLAP").ok().as_deref().map(str::trim) {
+        Some("onecard") => Some(multilinear_block::PhaseBOverlap::Pinned),
+        _ => None,
+    }
+}
+
+/// The card guards an owner's phase B can trip, as process counters.
+fn owner_guard_counters() -> [u64; 6] {
+    [
+        multilinear::gpu::argue_device_fallbacks(),
+        multilinear::gpu::gkr_tree_refusals(),
+        multilinear::gpu::handed_back_by_preference(),
+        multilinear::gpu::build_trims(),
+        multilinear::gpu::open_host_fallbacks(),
+        multilinear::gpu::room_turn_refusals(),
+    ]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_owner(
     owned: Owned<'_>,
@@ -1309,6 +1331,7 @@ fn open_owner(
     deliver: Option<&OpenedGroup<'_>>,
 ) -> Result<Vec<(usize, Parts)>, Error> {
     let refusals_before = multilinear::gpu::room_turn_refusals();
+    let guards_before = owner_guard_counters();
     let opened = Mutex::new(std::collections::BTreeMap::new());
     let mut tail = multilinear_block::OpeningTail::default();
     let groups = BlockCommitted::open_replica_groups(
@@ -1336,6 +1359,7 @@ fn open_owner(
             }
         },
         clock.sample().is_some().then_some(&mut tail),
+        pair_owner_overlap(),
     )
     .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
     let returned = tail.since(None);
@@ -1363,7 +1387,7 @@ fn open_owner(
         clock.mark_with(
             "owner-group-dump",
             format_args!(
-                " slot={slot} group={group} tables={} cells={} upload_b={:.6} argue={:.6} encode={:.6} open={:.6} revive={:.6} open_paid={:.6} start_b={:.6} end_b={:.6} ovl={} planned_out={} need={} free={} plan_open={} next_cols={} next_up={} store_promised={} store_refused={} serial_after_refusal={} argue_base={} argue_reserved={} open_reserved={} open_room={} transition_reserved={} commit_priced={} commit_base={} commit_reserved={} lane={:?}",
+                " slot={slot} group={group} tables={} cells={} upload_b={:.6} argue={:.6} encode={:.6} open={:.6} revive={:.6} open_paid={:.6} start_b={:.6} end_b={:.6} ovl={} planned_out={} need={} free={} plan_open={} next_cols={} next_up={} store_promised={} store_refused={} serial_after_refusal={} argue_base={} argue_reserved={} open_reserved={} open_room={} transition_reserved={} commit_priced={} commit_base={} commit_reserved={} lane={:?} card_used_peak={} card_free_end={} card_real_peak={}",
                 s.tables, s.cells, s.upload_b, s.argue, s.encode, s.open, s.prepared_revive, s.open_paid,
                 s.start_b, s.end_b, s.overlapped as u8, s.overlap_planned_out as u8,
                 s.overlap_plan_need, s.overlap_plan_free, s.overlap_plan_open,
@@ -1371,9 +1395,27 @@ fn open_owner(
                 s.store_promise_refused as u8, s.serial_after_refusal as u8, s.argue_base,
                 s.argue_reserved, s.open_reserved, s.open_room, s.transition_reserved,
                 s.commit_priced, s.commit_base, s.commit_reserved, s.zc_lane.state,
+                s.argue_card.as_ref().map_or(0, |c| c.used_peak),
+                s.argue_card.as_ref().map_or(0, |c| c.free_now),
+                s.argue_card.as_ref().map_or(0, |c| c.real_peak()),
             ),
         );
     }
+    let guards = owner_guard_counters();
+    clock.mark_with(
+        "owner-guards",
+        format_args!(
+            " mode={} device_fallbacks={} gkr_tree_refusals={} handed_back={} build_trims={} open_host_fallbacks={} room_turn_refusals={} latched_serial={}",
+            if pair_owner_overlap().is_some() { "onecard" } else { "planned" },
+            guards[0] - guards_before[0],
+            guards[1] - guards_before[1],
+            guards[2] - guards_before[2],
+            guards[3] - guards_before[3],
+            guards[4] - guards_before[4],
+            guards[5] - guards_before[5],
+            groups.iter().filter(|(_, _, s)| s.serial_after_refusal).count(),
+        ),
+    );
     let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
     let peak = groups
         .iter()
