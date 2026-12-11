@@ -1732,9 +1732,13 @@ pub(in crate::block_whir) fn commit_many<'a>(
     config: &ChainConfig,
     options: &BlockOptions,
     format: &BlockFormat,
+    worker: bool,
 ) -> Result<Owned<'a>, Error> {
+    // A worker's lane yields to its commits: its receipts never wait for a
+    // local bin, and the bins it leaves run while it waits for Bind.
     let local = format.local_lookups().then(|| {
         multilinear_block::LocalPhaseA::new(local_bytes::LOCAL_BUSES.to_vec(), true, true)
+            .with_commit_yield(worker)
     });
     let mut error = None;
     let groups = groups

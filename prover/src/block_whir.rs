@@ -10495,7 +10495,13 @@ fn prove_streamed_on_host<'a>(
                             groups.push(group);
                             job
                         });
-                        cluster::range::commit_many(jobs, &commit_config, options, format)
+                        cluster::range::commit_many(
+                            jobs,
+                            &commit_config,
+                            options,
+                            format,
+                            range.worker.is_some(),
+                        )
                     };
                     let committed = if let Some(card) = range.worker.and_then(|w| w.owner_card()) {
                         multilinear::gpu::in_indexed_card(card, commit)

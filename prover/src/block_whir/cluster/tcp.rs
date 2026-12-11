@@ -4083,7 +4083,7 @@ fn commit_own_chain<'a>(
         .map(|(group, label)| (label, group));
     let jobs = chain.finish.into_iter().chain(global_jobs).map(Ok);
     let mut local = chain.streamed;
-    local.extend(range::commit_many(jobs, config, options, format)?);
+    local.extend(range::commit_many(jobs, config, options, format, false)?);
     clock.mark("final-commits-done");
     Ok(local)
 }
@@ -4789,7 +4789,7 @@ fn owner_receipts<'a>(
         });
     if let Some(card) = worker.owner_card() {
         owned.extend(multilinear::gpu::on_indexed_card(card, false, || {
-            range::commit_many(finish, &config, options, format)
+            range::commit_many(finish, &config, options, format, true)
         })?);
     } else {
         for job in finish {

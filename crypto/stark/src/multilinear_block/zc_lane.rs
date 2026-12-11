@@ -323,6 +323,9 @@ where
     arrived: AtomicUsize,
     max_store: AtomicU64,
     retry_on: bool,
+    /// A held job's unit waits while a group waits to commit
+    /// ([`super::LocalPhaseA::yield_commits`]).
+    yield_commits: bool,
     #[cfg(test)]
     retry_test: Option<RetryTest>,
     queue: Mutex<LaneQueue<'a, F, E>>,
@@ -374,6 +377,7 @@ where
             arrived: AtomicUsize::new(0),
             max_store: AtomicU64::new(0),
             retry_on: local.is_some_and(|local| local.retry),
+            yield_commits: local.is_some_and(|local| local.retry && local.yield_commits),
             #[cfg(test)]
             retry_test: local.and_then(|local| local.retry_test.clone()),
             queue: Mutex::new(LaneQueue {
@@ -770,7 +774,10 @@ where
             if queue.shed || (retry && (committing || self.arrived.load(Relaxed) > 0)) {
                 return Err(LaneDefer::Shed);
             }
-            if !committing {
+            // Under `yield_commits` a held job's unit also waits while a
+            // group is waiting to commit: the commit never waits for it.
+            let waiting = self.yield_commits && self.arrived.load(Relaxed) > 0;
+            if !committing && !waiting {
                 queue.unit = true;
                 return Ok(());
             }

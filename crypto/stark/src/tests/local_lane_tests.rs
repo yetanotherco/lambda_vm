@@ -152,6 +152,7 @@ fn commit_bound<'a>(
             lane,
             // These placement tests pin how the first attempt is handled.
             retry: false,
+            yield_commits: false,
             retry_test: None,
             binding,
         }),
@@ -314,6 +315,7 @@ fn prove_retry(pause: RetryPause) -> BlockProved<Fp, Ext> {
             buses: BUSES.to_vec(),
             lane: true,
             retry: pause != RetryPause::Off,
+            yield_commits: false,
             retry_test: Some(observer),
             binding: LocalBinding::ALL,
         }),
@@ -938,6 +940,7 @@ fn commit_narrowed<'a>(
             buses: BUSES.to_vec(),
             lane: false,
             retry: false,
+            yield_commits: false,
             retry_test: None,
             binding: LocalBinding::ALL,
         }),

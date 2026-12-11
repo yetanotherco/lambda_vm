@@ -1042,6 +1042,11 @@ pub struct LocalPhaseA {
     /// The block prover enables this by default. This requires `lane` and
     /// applies only through `commit_groups_probed`.
     pub retry: bool,
+    /// A held local job starts no bin while a group waits to commit, so the
+    /// commits never wait for a bin (a pair worker's lane: the bins it does
+    /// not run go to the wait for Bind or to phase B). Needs `retry`, which
+    /// counts the waiting groups.
+    pub yield_commits: bool,
     #[cfg(test)]
     pub(crate) retry_test: Option<zc_lane::RetryTest>,
     /// What each local transcript binds before its challenges:
@@ -1077,10 +1082,17 @@ impl LocalPhaseA {
             buses,
             lane,
             retry,
+            yield_commits: false,
             #[cfg(test)]
             retry_test: None,
             binding: LocalBinding::ALL,
         }
+    }
+
+    /// The same, with [`Self::yield_commits`] set to `on`.
+    pub fn with_commit_yield(mut self, on: bool) -> Self {
+        self.yield_commits = on;
+        self
     }
 }
 
