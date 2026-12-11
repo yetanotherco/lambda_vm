@@ -3321,6 +3321,7 @@ mod tests {
             {
                 let mut c1 = [None; NUM_CHIPS];
                 c1[chip::BALU] = Some(20);
+                c1[chip::XALU] = Some(20);
                 let mut c2 = [None; NUM_CHIPS];
                 c2[chip::XALU] = Some(19);
                 let b1 = l1_build(&b.plan, &base, [None; NUM_CHIPS]);
@@ -3347,7 +3348,7 @@ mod tests {
                     b.name
                 );
                 println!(
-                    "R2R3B KEYED {} bounded F: L1 BALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
+                    "R2R3B KEYED {} bounded F: L1 BALU@20 XALU@20 padded {:.3} M tables {} | L2 XALU@19 padded {:.3} M tables {} | L1 chips {:?}",
                     b.name,
                     mb(l1.padded),
                     l1.tables,
@@ -4136,8 +4137,8 @@ mod tests {
                     s2 * mb(d2 + t1f2),
                     if total <= gate { "PASS" } else { "FAIL" }
                 );
-                // Candidate extra keyed cut: level 1's XALU (production keys only BALU there), each
-                // at 2^19..2^21 with BALU at its production 2^20; the real parent at production cuts.
+                // Level 1's XALU keyed at 2^19..2^21 with BALU at its production 2^20 (production
+                // keys XALU at 2^20 since T2 slice 1); the real parent at production cuts.
                 for x in [19u32, 20, 21] {
                     let mut k = [None; NUM_CHIPS];
                     k[crate::lfm::compiler::chip::BALU] = Some(20);

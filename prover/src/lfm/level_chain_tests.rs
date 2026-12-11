@@ -745,13 +745,15 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
     let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
     execute(&leg, &[arena]).expect("the parent's leg accepts the keyed proof");
 
-    // The production key: level 1 base ALU 2^20, level 2 extension ALU 2^19, nothing else.
+    // The production key: level 1 base and extension ALU 2^20, level 2 extension ALU 2^19,
+    // nothing else.
     let l1 = super::levels::level_cuts(1);
     let l2 = super::levels::level_cuts(2);
     if crate::block_whir::ROUTE2_SLOT_GROUPS {
         assert_eq!(l1.log_for(Some(chip::BALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::XALU), 22), 20);
         assert_eq!(l2.log_for(Some(chip::XALU), 22), 19);
-        assert_eq!(l1.log_for(Some(chip::XALU), 22), 22);
+        assert_eq!(l1.log_for(Some(chip::SELECT), 22), 22);
         assert_eq!(l2.log_for(Some(chip::BALU), 22), 22);
         assert_eq!(super::levels::level_cuts(3), ChipCuts::NONE);
     }

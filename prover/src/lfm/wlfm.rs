@@ -271,15 +271,19 @@ impl ChipCuts {
     /// Every chip at the build's cut.
     pub const NONE: Self = Self([None; super::compiler::NUM_CHIPS]);
 
-    /// Route 2's keyed cuts at chain level `index` (from 1): level 1's base ALU at
-    /// 2^20 rows, level 2's extension ALU at 2^19 (the normal profile's fixed key, P1
-    /// and R3b in ROUTE2-PROTO-log); every other level and chip at the build's cut.
-    /// Per-block cuts belong to the per-tuple profiles, not built.
+    /// Route 2's keyed cuts at chain level `index` (from 1): level 1's base and
+    /// extension ALUs at 2^20 rows, level 2's extension ALU at 2^19 (the normal
+    /// profile's fixed key: P1 and R3b, and level 1's XALU from T2 slice 1 in
+    /// ROUTE2-PROTO-log); every other level and chip at the build's cut. Per-block cuts
+    /// belong to the per-tuple profiles, not built.
     pub const fn route2_level(index: usize) -> Self {
         use super::compiler::chip;
         let mut cuts = [None; super::compiler::NUM_CHIPS];
         match index {
-            1 => cuts[chip::BALU] = Some(20),
+            1 => {
+                cuts[chip::BALU] = Some(20);
+                cuts[chip::XALU] = Some(20);
+            }
             2 => cuts[chip::XALU] = Some(19),
             _ => {}
         }

@@ -358,9 +358,10 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {} }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
-// `cuts`: route 2's keyed cut, level 1's base ALU (chip 1) at 2^20 (S2).
+// `cuts`: route 2's keyed cuts, level 1's base ALU (chip 1) at 2^20 (S2) and its extension ALU
+// (chip 2) at 2^20 (T2 slice 1: clears the 2^22 + 2^21 cliff of the tuple program's XALU).
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20} }";
+     first_fold: None, shrink: None, argue_bin: None, grind: None, cuts: ChipCuts {1: 20, 2: 20} }";
 
 /// The last level's levers under the default block's binding.
 // `cuts`: route 2's keyed cut, level 2's extension ALU (chip 2) at 2^19 (S2).
