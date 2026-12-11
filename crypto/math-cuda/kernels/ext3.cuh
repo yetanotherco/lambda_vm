@@ -57,11 +57,86 @@ __device__ __forceinline__ Fe3 mul_base(const Fe3 &x, uint64_t s) {
                 goldilocks::mul(x.c, s));
 }
 
+/// Mixed: u32 * ext3 → ext3 (componentwise, half the IMADs of 64-bit mul_base).
+__device__ __forceinline__ Fe3 mul_base_u32(const Fe3 &x, uint32_t k) {
+    return make(goldilocks::mul_u32(x.a, k),
+                goldilocks::mul_u32(x.b, k),
+                goldilocks::mul_u32(x.c, k));
+}
+
+/// Deferred 192-bit accumulator for Σ_i (x_i * s_i) (ext3 * base) with one
+/// reduction per limb at the end of the loop.
+struct Acc192Ext3 {
+    goldilocks::Acc192 a, b, c;
+};
+
+__device__ __forceinline__ Acc192Ext3 acc192_from(const Fe3 &init) {
+    Acc192Ext3 r = {
+        goldilocks::acc192_from(init.a),
+        goldilocks::acc192_from(init.b),
+        goldilocks::acc192_from(init.c),
+    };
+    return r;
+}
+
+__device__ __forceinline__ void mac_base(Acc192Ext3 &acc, const Fe3 &x, uint64_t s) {
+    goldilocks::mac192(acc.a, x.a, s);
+    goldilocks::mac192(acc.b, x.b, s);
+    goldilocks::mac192(acc.c, x.c, s);
+}
+
+__device__ __forceinline__ Fe3 reduce192(const Acc192Ext3 &acc) {
+    return make(goldilocks::reduce192(acc.a),
+                goldilocks::reduce192(acc.b),
+                goldilocks::reduce192(acc.c));
+}
+
 /// Dot-product of three (a0*b0 + a1*b1 + a2*b2) mod p, with one reduce128
-/// on the sum of three u128 products. Matches CPU `dot_product_3`.
+/// on the sum of three u128 products. Matches CPU `dot_product_3` mod p.
 __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
                                          uint64_t a1, uint64_t b1,
                                          uint64_t a2, uint64_t b2) {
+#if defined(__CUDA_ARCH__)
+    // Hardware 192-bit carry chain (add.cc/addc.cc/addc) + branchless fold
+    // using 2^128 ≡ -2^32 (mod p) (formally verified in Lean 4 via `lambdasm`).
+    // Accumulate products incrementally so peak live temporaries stay minimal.
+    uint64_t out;
+    asm("{\n\t"
+        ".reg .u64 lo0, hi0, lo1, hi1, over, t0, tmp;\n\t"
+        ".reg .u32 hilo, hihi, c32, over32;\n\t"
+        "mul.lo.u64   lo0, %1, %2;\n\t"
+        "mul.hi.u64   hi0, %1, %2;\n\t"
+        "mul.lo.u64   lo1, %3, %4;\n\t"
+        "mul.hi.u64   hi1, %3, %4;\n\t"
+        "add.cc.u64   lo0, lo0, lo1;\n\t"
+        "addc.cc.u64  hi0, hi0, hi1;\n\t"
+        "addc.u32     over32, 0, 0;\n\t"
+        "mul.lo.u64   lo1, %5, %6;\n\t"
+        "mul.hi.u64   hi1, %5, %6;\n\t"
+        "add.cc.u64   lo0, lo0, lo1;\n\t"
+        "addc.cc.u64  hi0, hi0, hi1;\n\t"
+        "addc.u32     over32, over32, 0;\n\t"
+        "mov.b64      {hilo, hihi}, hi0;\n\t"
+        "cvt.u64.u32  tmp, hihi;\n\t"
+        "sub.cc.u64   t0, lo0, tmp;\n\t"
+        "subc.u32     c32, 0, 0;\n\t"
+        "cvt.u64.u32  tmp, c32;\n\t"
+        "sub.u64      t0, t0, tmp;\n\t"
+        "mul.wide.u32 tmp, hilo, 0xffffffff;\n\t"
+        "add.cc.u64   t0, t0, tmp;\n\t"
+        "addc.u32     c32, 0, 0;\n\t"
+        "sub.u32      c32, 0, c32;\n\t"
+        "cvt.u64.u32  tmp, c32;\n\t"
+        "add.u64      t0, t0, tmp;\n\t"
+        "mov.b64      over, {0, over32};\n\t"
+        "sub.cc.u64   %0, t0, over;\n\t"
+        "subc.u32     c32, 0, 0;\n\t"
+        "cvt.u64.u32  tmp, c32;\n\t"
+        "sub.u64      %0, %0, tmp;\n\t"
+        "}\n\t"
+        : "=l"(out) : "l"(a0), "l"(b0), "l"(a1), "l"(b1), "l"(a2), "l"(b2));
+    return out;
+#else
     // Split the sum of three u128 products into hi/lo u128 halves, then
     // reduce once. We track overflow-count (at most 2) and add EPSILON^2
     // per overflow, matching the CPU path.
@@ -95,6 +170,7 @@ __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0,
         }
     }
     return reduced;
+#endif
 }
 
 /// Full ext3 × ext3 multiplication (matches CPU

@@ -93,9 +93,6 @@ pub struct SumcheckSession {
     /// happens once and the comparison is what decides that.
     t_dev: CudaSlice<u64>,
     t_host: Vec<u64>,
-    /// Three u64 of scratch for the round's challenge, written in place rather
-    /// than allocated per fold.
-    r_dev: CudaSlice<u64>,
 }
 
 impl SumcheckSession {
@@ -166,7 +163,6 @@ impl SumcheckSession {
         // Every partial the round reads is one the round wrote.
         let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
         let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
 
         Ok(Self {
@@ -189,7 +185,6 @@ impl SumcheckSession {
             thread_ceiling: ceiling,
             t_dev,
             t_host: Vec::new(),
-            r_dev,
         })
     }
 
@@ -265,7 +260,6 @@ impl SumcheckSession {
         let slots = unsafe { alloc_or_trim::<u64>(&stream, num_slots * 3 * num_threads as usize) }?;
         let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
         let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
         let _ = be;
 
@@ -289,7 +283,6 @@ impl SumcheckSession {
             thread_ceiling: ceiling,
             t_dev,
             t_host: Vec::new(),
-            r_dev,
         })
     }
 
@@ -468,7 +461,6 @@ impl SumcheckSession {
         assert!(self.len >= 2, "a fold needs a variable to bind");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        self.stream.memcpy_htod(r, &mut self.r_dev)?;
         let total = self.width as u64 * half;
         let grid = total.div_ceil(BLOCK_DIM as u64).min(4096) as u32;
         let cfg = LaunchConfig {
@@ -479,11 +471,13 @@ impl SumcheckSession {
         let width = self.width as u64;
         unsafe {
             self.stream
-                .launch_builder(&be.sumcheck_fold_ext3)
+                .launch_builder(&be.sumcheck_fold_ext3_val)
                 .arg(&mut self.factor_ptrs)
                 .arg(&half)
                 .arg(&width)
-                .arg(&self.r_dev)
+                .arg(&r[0])
+                .arg(&r[1])
+                .arg(&r[2])
                 .launch(cfg)?;
         }
         self.len /= 2;
@@ -499,17 +493,18 @@ impl SumcheckSession {
         assert!(count <= self.width, "the factors to fold are the session's");
         let be = backend()?;
         let half = (self.len / 2) as u64;
-        self.stream.memcpy_htod(r, &mut self.r_dev)?;
         let total = count as u64 * half;
         let grid = total.div_ceil(BLOCK_DIM as u64).min(4096) as u32;
         let width = count as u64;
         unsafe {
             self.stream
-                .launch_builder(&be.sumcheck_fold_ext3)
+                .launch_builder(&be.sumcheck_fold_ext3_val)
                 .arg(&mut self.factor_ptrs)
                 .arg(&half)
                 .arg(&width)
-                .arg(&self.r_dev)
+                .arg(&r[0])
+                .arg(&r[1])
+                .arg(&r[2])
                 .launch(LaunchConfig {
                     grid_dim: (grid.max(1), 1, 1),
                     block_dim: (BLOCK_DIM, 1, 1),

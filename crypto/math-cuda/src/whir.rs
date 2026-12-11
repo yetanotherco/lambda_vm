@@ -2376,34 +2376,76 @@ pub fn encode_successor_sized(
     );
 
     let be = backend()?;
-    // SAFETY: the three scatters below write every limb of every element.
+    // SAFETY: the scatter below writes every limb of every element.
     let mut out = unsafe { alloc_or_trim::<u64>(stream, n_out * 3) }?;
     let len_arg = len as u64;
     let n_out_arg = n_out as u64;
-    for limb in 0..3u32 {
-        // SAFETY: the gather writes every element.
-        let mut plane = unsafe { alloc_or_trim::<u64>(stream, len) }?;
+    // Fused coalesced 3-plane gather/scatter eliminates 3x strided read-modify-write
+    // amplification in GDDR7 when all 3 encoded planes fit comfortably in device memory.
+    if n_out * 24 <= 1536 * 1024 * 1024 {
+        let mut p0 = unsafe { alloc_or_trim::<u64>(stream, len) }?;
+        let mut p1 = unsafe { alloc_or_trim::<u64>(stream, len) }?;
+        let mut p2 = unsafe { alloc_or_trim::<u64>(stream, len) }?;
+        let gather_grid = (len as u32).div_ceil(256).max(1);
         unsafe {
             stream
-                .launch_builder(&be.ext3_limb_gather)
+                .launch_builder(&be.ext3_limb_gather3)
                 .arg(message)
                 .arg(&len_arg)
-                .arg(&limb)
-                .arg(&mut plane)
-                .launch(LaunchConfig::for_num_elems(len as u32))?;
+                .arg(&mut p0)
+                .arg(&mut p1)
+                .arg(&mut p2)
+                .launch(LaunchConfig {
+                    grid_dim: (gather_grid, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
-        let encoded = encode_values(stream, be, plane, log_evals, log_blowup)?;
+        let e0 = encode_values(stream, be, p0, log_evals, log_blowup)?;
+        let e1 = encode_values(stream, be, p1, log_evals, log_blowup)?;
+        let e2 = encode_values(stream, be, p2, log_evals, log_blowup)?;
+        let scatter_grid = (n_out as u32).div_ceil(256).max(1);
         unsafe {
             stream
-                .launch_builder(&be.ext3_limb_scatter)
-                .arg(&encoded)
+                .launch_builder(&be.ext3_limb_scatter3)
+                .arg(&e0)
+                .arg(&e1)
+                .arg(&e2)
                 .arg(&n_out_arg)
-                .arg(&limb)
                 .arg(&mut out)
-                .launch(LaunchConfig::for_num_elems(n_out as u32))?;
+                .launch(LaunchConfig {
+                    grid_dim: (scatter_grid, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
-        // Spent once scattered; the free is stream-ordered.
-        drop(encoded);
+        drop((e0, e1, e2));
+    } else {
+        for limb in 0..3u32 {
+            // SAFETY: the gather writes every element.
+            let mut plane = unsafe { alloc_or_trim::<u64>(stream, len) }?;
+            unsafe {
+                stream
+                    .launch_builder(&be.ext3_limb_gather)
+                    .arg(message)
+                    .arg(&len_arg)
+                    .arg(&limb)
+                    .arg(&mut plane)
+                    .launch(LaunchConfig::for_num_elems(len as u32))?;
+            }
+            let encoded = encode_values(stream, be, plane, log_evals, log_blowup)?;
+            unsafe {
+                stream
+                    .launch_builder(&be.ext3_limb_scatter)
+                    .arg(&encoded)
+                    .arg(&n_out_arg)
+                    .arg(&limb)
+                    .arg(&mut out)
+                    .launch(LaunchConfig::for_num_elems(n_out as u32))?;
+            }
+            // Spent once scattered; the free is stream-ordered.
+            drop(encoded);
+        }
     }
 
     Ok(DeviceCodeword {
