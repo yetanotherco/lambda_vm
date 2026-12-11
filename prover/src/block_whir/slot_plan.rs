@@ -5133,6 +5133,330 @@ mod tests {
         }
     }
 
+    /// D-ROUTE2-KINDS slice 3: the frozen normal entry's reference height per bank kind (the bodies
+    /// compile there; slice 1's named-3 + pair maxima), frozen before any replay.
+    const T2_BANK_REF: [(&str, usize); 10] = [
+        ("KECCAK_RND", 16),
+        ("ECREC_W", 11),
+        ("ECDAS", 17),
+        ("KECCAK_W", 17),
+        ("BN254", 10),
+        ("ECDAS_BN254", 17),
+        ("FP254", 15),
+        ("FP2_254", 18),
+        ("FP381", 18),
+        ("FP2_381", 18),
+    ];
+
+    /// One stated table for admission: (kind, log height, factor words, column words, raw cells).
+    type BankTab = (String, usize, usize, usize, u128);
+
+    /// A statement's groups for admission: (class, tables), in order.
+    type BankGroups = Vec<(char, Vec<BankTab>)>;
+
+    /// D-ROUTE2-KINDS slice 3: the frozen bank entry's admission of a statement's groups, in order:
+    /// `Ok(())` = normal; `Err((true, why))` = the overflow entry (the class-union list program for the
+    /// same tuple: F heavy kinds within `F_count × list`, any height the F cell budget allows, the
+    /// list's own segment); `Err((false, why))` = refusal (no entry: a kind or multiplicity past its
+    /// class list, a partial K before the last, the F cell budget).
+    fn bank_admit(groups: &[(char, Vec<BankTab>)]) -> Result<(), (bool, Vec<String>)> {
+        let mut over = Vec::new();
+        let mut refuse = Vec::new();
+        let mut heavy: BTreeMap<&str, usize> = BTreeMap::new();
+        let ks: Vec<usize> = (0..groups.len()).filter(|&g| groups[g].0 == 'K').collect();
+        for (gi, (c, tabs)) in groups.iter().enumerate() {
+            let mut mult: BTreeMap<&str, usize> = BTreeMap::new();
+            for t in tabs {
+                *mult.entry(t.0.as_str()).or_default() += 1;
+            }
+            let list = class_list(*c);
+            for (k, n) in &mult {
+                let cap = list.iter().find(|x| x.0 == *k).map(|x| x.1);
+                match cap {
+                    None if !matches!(c, 'K' | 'C' | 'E') => {
+                        refuse.push(format!("{c}{gi}: {k} not in the {c} list"));
+                    }
+                    Some(cap) if *n > cap => {
+                        refuse.push(format!("{c}{gi}: {k} {n} > list {cap}"));
+                    }
+                    _ => {}
+                }
+            }
+            if *c == 'K' {
+                let rnd = mult.get("KECCAK_RND").copied().unwrap_or(0);
+                if rnd < 5 && Some(&gi) != ks.last() {
+                    refuse.push(format!("K{gi}: partial K ({rnd}) before the last"));
+                }
+            }
+            if *c == 'F' {
+                let (mut fw, mut cw, mut cells) = (0usize, 0usize, 0u128);
+                for t in tabs {
+                    fw += t.2;
+                    cw += t.3;
+                    cells += t.4;
+                    if let Some(r) = T2_BANK_REF.iter().find(|x| x.0 == t.0) {
+                        *heavy.entry(r.0).or_default() += 1;
+                        if t.1 > r.1 {
+                            over.push(format!("F{gi}: {} at log {} > reference {}", t.0, t.1, r.1));
+                        }
+                    }
+                }
+                if fw > T2_WORD_CAP || cw > T2_WORD_CAP {
+                    over.push(format!(
+                        "F{gi}: words {fw} factors / {cw} columns > {T2_WORD_CAP}"
+                    ));
+                }
+                if cells > F_CERT_G {
+                    refuse.push(format!("F{gi}: {cells} raw cells > G"));
+                }
+            }
+        }
+        for (k, cap) in T2_BANK {
+            let n = heavy.get(k).copied().unwrap_or(0);
+            if n > cap {
+                over.push(format!("bank {k} {n} > {cap}"));
+            }
+        }
+        match (refuse.is_empty(), over.is_empty()) {
+            (true, true) => Ok(()),
+            (true, false) => Err((true, over)),
+            (false, _) => Err((false, refuse.into_iter().chain(over).collect())),
+        }
+    }
+
+    /// A frame's table as a [`BankTab`] at its stated height.
+    fn bank_tab(frame: &Frame, air: usize) -> BankTab {
+        let refs = frame.airs.air_refs();
+        let h = frame.shapes[air].1;
+        let sh =
+            crate::lfm::whir_block::Shapes::build(&refs, &frame.shapes, &[air]).expect("shape");
+        let ts = sh.table_shapes();
+        let arg = stark::multilinear_table::ArgueShape::of(&sh.layouts[0].statement());
+        let (_, factors, _) = crate::lfm::whir_batch::priced_table_rest(&ts[0], arg.shifted, h);
+        (
+            kind_of(refs[air].name()),
+            h,
+            factors,
+            ts[0].num_columns,
+            (frame.shapes[air].0 as u128) << h,
+        )
+    }
+
+    /// D-ROUTE2-KINDS slice 3: release coverage of the frozen bank entry. The run-5 statements
+    /// (`CENSUS_ELF`, `CENSUS_FILES`: the release ELF and packer) with their own groups; the
+    /// historical corpus (`T2_INV_ELF`, `T2_HIST_FILES`) slot-packed by piece 1's packer (a proxy:
+    /// pair/cluster statements, an earlier ELF). Counts normal / overflow / refusal with reasons and
+    /// the tuples; then cap, cap + 1 and a heavy member at an F rank the training never filled.
+    #[test]
+    #[ignore = "route-2 kinds slice 3: needs CENSUS_ELF + CENSUS_FILES, T2_INV_ELF + T2_HIST_FILES"]
+    #[allow(clippy::too_many_lines)]
+    fn route2_kinds_bank_coverage() {
+        use crate::lfm::levels_file::BlockLevelsFile;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let decode = |path: &str| {
+            let bytes = std::fs::read(path).expect("proof");
+            BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement
+        };
+        let tuple_of = |g: &[(char, Vec<BankTab>)]| -> String {
+            "KCEWFP"
+                .chars()
+                .map(|c| format!("{c}{}", g.iter().filter(|x| x.0 == c).count()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut tally: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        let mut tuples: BTreeMap<(&str, String), usize> = BTreeMap::new();
+        let mut verdict = |set: &'static str, name: &str, g: &[(char, Vec<BankTab>)]| {
+            let r = bank_admit(g);
+            let what = match &r {
+                Ok(()) => "normal",
+                Err((true, _)) => "overflow",
+                Err((false, _)) => "refusal",
+            };
+            *tally.entry((set, what)).or_default() += 1;
+            if what != "refusal" {
+                *tuples.entry((set, tuple_of(g))).or_default() += 1;
+            }
+            println!(
+                "R2K3 {set} {name} tuple [{}] -> {what} {:?}",
+                tuple_of(g),
+                r.err().map(|e| e.1).unwrap_or_default()
+            );
+        };
+        // Run 5: the release frames' own groups, canonical order.
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let mut run5: Vec<(String, BankGroups)> = Vec::new();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let mut st = decode(path);
+            let frame0 =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let canon = super::canonical_order(&super::frame_labels(&frame0));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let classes = super::frame_classes(&frame);
+            let mut at = 0usize;
+            let groups: Vec<(char, Vec<BankTab>)> = frame
+                .sizes
+                .iter()
+                .zip(&classes)
+                .map(|(&size, c)| {
+                    let m: Vec<BankTab> = frame.order[at..at + size]
+                        .iter()
+                        .map(|&a| bank_tab(&frame, a))
+                        .collect();
+                    at += size;
+                    (c.expect("class"), m)
+                })
+                .collect();
+            verdict("run5", &block_of(path), &groups);
+            run5.push((block_of(path), groups));
+        }
+        // The historical corpus through piece 1's packer.
+        if let (Ok(ielf), Ok(hfiles)) =
+            (std::env::var("T2_INV_ELF"), std::env::var("T2_HIST_FILES"))
+        {
+            let ielf = std::fs::read(ielf).expect("inventory elf");
+            for path in hfiles.split(':') {
+                let st = decode(path);
+                let frame = crate::block_whir::block_frame(st.view(), &ielf, &opts, &format)
+                    .expect("frame");
+                let refs = frame.airs.air_refs();
+                let census: Vec<Tab> = frame
+                    .order
+                    .iter()
+                    .take(frame.sizes.iter().sum())
+                    .map(|&air| Tab {
+                        air,
+                        kind: kind_of(refs[air].name()),
+                        width: frame.shapes[air].0,
+                        vars: frame.shapes[air].1,
+                    })
+                    .collect();
+                let sp = match slot_pack(&census) {
+                    Ok(sp) => sp,
+                    Err(e) => {
+                        // No groups at all: a refusal with the packer's reason.
+                        println!("R2K3 corpus {} packer: {e}", block_of(path));
+                        let none = ("(no slot plan)".to_owned(), 0, 0, 0, 0);
+                        verdict("corpus", &block_of(path), &[('-', vec![none])]);
+                        continue;
+                    }
+                };
+                let class_of_group = |g: &[Tab]| -> char {
+                    let tl: Vec<(String, usize)> =
+                        g.iter().map(|t| (t.kind.clone(), t.vars)).collect();
+                    let polys = layout(
+                        &g.iter().map(|t| (t.width, t.vars)).collect::<Vec<_>>(),
+                        None,
+                    )
+                    .1;
+                    class_of(&tl, polys).unwrap_or('-')
+                };
+                let groups: Vec<(char, Vec<BankTab>)> = sp
+                    .full_groups
+                    .iter()
+                    .map(|g| {
+                        let c = if g.iter().any(|t| t.kind == "KECCAK_RND") {
+                            'K'
+                        } else {
+                            'C'
+                        };
+                        (c, g.iter().map(|t| bank_tab(&frame, t.air)).collect())
+                    })
+                    .chain(sp.tail.iter().chain(std::iter::once(&sp.page)).map(|g| {
+                        (
+                            class_of_group(g),
+                            g.iter().map(|t| bank_tab(&frame, t.air)).collect(),
+                        )
+                    }))
+                    .collect();
+                verdict("corpus", &block_of(path), &groups);
+            }
+        }
+        // Cap, cap + 1 and an unseen F rank, on 26427147's groups: ECREC_W copies into other F
+        // groups; ECDAS_BN254 moved to the first F rank, where no training statement held it.
+        let (name, base) = run5.last().expect("a run-5 statement").clone();
+        let f: Vec<usize> = (0..base.len()).filter(|&g| base[g].0 == 'F').collect();
+        let find = |g: &[(char, Vec<BankTab>)], k: &str| {
+            f.iter()
+                .find_map(|&gi| g[gi].1.iter().position(|t| t.0 == k).map(|ti| (gi, ti)))
+        };
+        let ecrec = |g: &[(char, Vec<BankTab>)]| {
+            g.iter()
+                .flat_map(|x| &x.1)
+                .filter(|t| t.0 == "ECREC_W")
+                .count()
+        };
+        let (gi, ti) = find(&base, "ECREC_W").expect("an ECREC_W");
+        let tab = base[gi].1[ti].clone();
+        let mut cap = base.clone();
+        for &g in &f {
+            if ecrec(&cap) < 2 && g != gi {
+                cap[g].1.push(tab.clone());
+            }
+        }
+        // The third copy in an F group without one (the F list holds one ECREC_W a group).
+        let mut cap1 = cap.clone();
+        let other = *f
+            .iter()
+            .filter(|&&g| cap[g].1.iter().all(|t| t.0 != "ECREC_W"))
+            .min_by_key(|&&g| cap[g].1.iter().map(|t| t.4).sum::<u128>())
+            .expect("an F group without ECREC_W");
+        cap1[other].1.push(tab.clone());
+        println!(
+            "R2K3 synthetic {name}: ECREC_W {} / {} / {}",
+            ecrec(&base),
+            ecrec(&cap),
+            ecrec(&cap1)
+        );
+        verdict("synthetic", "ECREC_W at cap", &cap);
+        verdict("synthetic", "ECREC_W at cap+1", &cap1);
+        assert!(bank_admit(&cap).is_ok(), "the bank's cap admits");
+        assert!(
+            matches!(bank_admit(&cap1), Err((true, _))),
+            "cap + 1 selects the overflow"
+        );
+        // The F ranks that held ECDAS_BN254 in training (run 5).
+        let mut seen_rank = std::collections::BTreeSet::new();
+        for (_, g) in &run5 {
+            let fr: Vec<usize> = (0..g.len()).filter(|&x| g[x].0 == 'F').collect();
+            for (rank, &gi) in fr.iter().enumerate() {
+                if g[gi].1.iter().any(|t| t.0 == "ECDAS_BN254") {
+                    seen_rank.insert(rank);
+                }
+            }
+        }
+        let unseen = (0..f.len()).find(|r| !seen_rank.contains(r));
+        if let (Some(rank), Some((gi, ti))) = (unseen, find(&base, "ECDAS_BN254")) {
+            let mut moved = base.clone();
+            let t = moved[gi].1.remove(ti);
+            moved[f[rank]].1.push(t);
+            println!(
+                "R2K3 synthetic {name}: ECDAS_BN254 moved from F rank {} to rank {rank} (training ranks {seen_rank:?})",
+                f.iter().position(|&x| x == gi).expect("rank")
+            );
+            verdict("synthetic", "ECDAS_BN254 at an unseen F rank", &moved);
+            assert!(bank_admit(&moved).is_ok(), "the bank is rank-free");
+        }
+        println!("R2K3 TALLY {tally:?}");
+        let normal_tuples: Vec<_> = tuples.iter().filter(|x| x.0.0 != "synthetic").collect();
+        println!(
+            "R2K3 TUPLES admitted {} distinct (run5 + corpus): {normal_tuples:?}; directory entries at normal + overflow a tuple: {}",
+            normal_tuples.len(),
+            2 * normal_tuples.len()
+        );
+    }
+
     /// One F kind's argue metadata at one height: per stream (global, local) the table's unit as the
     /// host chunks it: (trees, tree input vars, unit input cells, chunk-combine vars, halves).
     type StreamUnit = Option<(usize, usize, u128, usize, usize)>;
