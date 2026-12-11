@@ -7,6 +7,8 @@ public import LambdaVM.Tables.Bytewise
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
 public import LambdaVM.Tables.Branch
+public import LambdaVM.Tables.KeccakRc
+public import LambdaVM.Buses.Keccak
 
 @[expose] public section
 
@@ -40,6 +42,8 @@ def modelChannels : List (RawChannel (F p)) :=
   , Hwsl.toRaw              -- "HWSL"
   , IsB20.counted muMax     -- "IS_B20"
   , IsHalf.counted muMax    -- "IS_HALF"
+  , Keccak.channelC         -- "KECCAK"
+  , KeccakRc.channel.counted muMax -- "KECCAK_RC"
   , Msb16.counted muMax     -- "MSB16"
   , Zero.counted muMax ]    -- "ZERO"
 
