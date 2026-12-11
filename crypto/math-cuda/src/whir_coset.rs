@@ -54,11 +54,27 @@ const MAX_CHUNK_LEVELS: usize = 10;
 /// block takes without an attribute, with room for its static arrays.
 const SHARED_LIMIT: usize = 47 * 1024;
 const BLOCK: u32 = 256;
+/// Measure-only A/B arm: the warp tile kernel's block (warps a block) and its
+/// dynamic shared memory ceiling (set as the function's attribute).
+const WARP_BLOCK: u32 = 128;
+const WARP_ROW: usize = 33;
+const WARP_SHARED_LIMIT: usize = 96 * 1024;
+
+/// Measure-only A/B word, listed for deletion: `LAMBDA_VM_COSET_WARP=1` folds
+/// 8-level tiles one warp a tile (`coset_fold_tiles_parts_warp`).
+pub fn coset_warp_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LAMBDA_VM_COSET_WARP").is_ok_and(|v| !v.is_empty() && v != "0")
+    })
+}
 
 struct Module {
     _module: Arc<CudaModule>,
     fold_tiles: CudaFunction,
     fold_tiles_parts: CudaFunction,
+    /// Measure-only A/B arm (`LAMBDA_VM_COSET_WARP=1`): one warp a tile.
+    fold_tiles_parts_warp: CudaFunction,
     tile_map: CudaFunction,
     fold_rest: CudaFunction,
     mobius_level: CudaFunction,
@@ -80,6 +96,14 @@ fn module() -> Result<&'static Module> {
     let m = Module {
         fold_tiles: module.load_function("coset_fold_tiles")?,
         fold_tiles_parts: module.load_function("coset_fold_tiles_parts")?,
+        fold_tiles_parts_warp: {
+            let f = module.load_function("coset_fold_tiles_parts_warp")?;
+            f.set_attribute(
+                cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                WARP_SHARED_LIMIT as i32,
+            )?;
+            f
+        },
         tile_map: module.load_function("coset_tile_map")?,
         fold_rest: module.load_function("coset_fold_rest")?,
         mobius_level: module.load_function("coset_mobius_level")?,
@@ -143,6 +167,8 @@ pub struct CosetPlan {
     level_count: Vec<u32>,
     level_offset: Vec<u32>,
     parents: Vec<u32>,
+    /// Each class's children's indices in the next level, two a class (`u32::MAX`: none).
+    children: Vec<u32>,
     gammas: Vec<u64>,
     buf_len: usize,
     slab_of: Vec<u32>,
@@ -226,6 +252,15 @@ impl CosetPlan {
             }
             keys.push(level);
         }
+        let mut children = vec![u32::MAX; 2 * parents.len()];
+        for t in 1..tile_levels {
+            for k in 0..level_count[t] as usize {
+                let g = level_offset[t] as usize + k;
+                let parent = level_offset[t - 1] as usize + parents[g] as usize;
+                let slot = if children[2 * parent] == u32::MAX { 0 } else { 1 };
+                children[2 * parent + slot] = k as u32;
+            }
+        }
         let buf_len = (0..tile_levels)
             .map(|t| (level_count[t] as usize) << (tile_levels - 1 - t))
             .chain(std::iter::once(1usize << tile_levels))
@@ -262,6 +297,7 @@ impl CosetPlan {
             level_count,
             level_offset,
             parents,
+            children,
             gammas,
             buf_len,
             slab_of,
@@ -342,6 +378,20 @@ impl CosetPlan {
     fn tile_shared_bytes(&self) -> usize {
         let total = self.gammas.len();
         8 * (total + 2 * self.buf_len + self.slab_rows() * TILES_PER_BLOCK) + 4 * total
+    }
+
+    /// Measure-only A/B arm: the warp tile kernel's dynamic shared memory
+    /// (rows for each warp's level-2 classes, the block's last-level values),
+    /// or `None` for a plan it does not take (not 8 tile levels, or too big).
+    fn warp_shared_bytes(&self) -> Option<usize> {
+        if self.tile_levels != MAX_TILE_LEVELS {
+            return None;
+        }
+        let warps = (WARP_BLOCK / 32) as usize;
+        let bytes = 8
+            * (warps * self.level_count[2] as usize * WARP_ROW
+                + self.slab_rows() * TILES_PER_BLOCK);
+        (bytes <= WARP_SHARED_LIMIT).then_some(bytes)
     }
 
     /// Bytes the device evaluation allocates for a polynomial: the assembled
@@ -723,6 +773,36 @@ fn evaluate_from(
                         block_dim: (BLOCK, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
+            }
+            let warp_bytes = coset_warp_default()
+                .then(|| plan.warp_shared_bytes())
+                .flatten();
+            if let Some(bytes) = warp_bytes {
+                let children = htod_or_trim(stream, &plan.children)?;
+                unsafe {
+                    stream
+                        .launch_builder(&m.fold_tiles_parts_warp)
+                        .arg(data)
+                        .arg(&map)
+                        .arg(&off)
+                        .arg(&len)
+                        .arg(&at)
+                        .arg(&nparts)
+                        .arg(&tiles_u64)
+                        .arg(&count)
+                        .arg(&offset)
+                        .arg(&parents)
+                        .arg(&children)
+                        .arg(&gammas)
+                        .arg(&mut slab)
+                        .launch(LaunchConfig {
+                            grid_dim: (capped(tiles.div_ceil(TILES_PER_BLOCK) as u32), 1, 1),
+                            block_dim: (WARP_BLOCK, 1, 1),
+                            shared_mem_bytes: bytes as u32,
+                        })?;
+                }
+            } else {
+              unsafe {
                 stream
                     .launch_builder(&m.fold_tiles_parts)
                     .arg(data)
@@ -741,6 +821,7 @@ fn evaluate_from(
                     .arg(&buf_u32)
                     .arg(&mut slab)
                     .launch(tile_grid)?;
+              }
             }
         }
     }
