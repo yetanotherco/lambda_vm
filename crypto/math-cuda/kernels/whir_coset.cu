@@ -297,6 +297,166 @@ coset_fold_tiles_parts(const uint64_t *__restrict__ data, const uint32_t *__rest
     }
 }
 
+// `coset_fold_tiles_parts` with one WARP a tile and no block barrier inside a tile, for an
+// 8-level tile with at most 16 level-2 classes (`CosetPlan::takes_warp_tiles`; past that the rows'
+// shared memory halves residency and the block kernel wins). Lane `l` holds the tile's values `8l..8l+7`; levels 0-2 fold them in registers,
+// walking the class tree from each level-0 class down its (at most two) children a level, and
+// leave each level-2 class's 32 values, one a lane, in the warp's rows. Levels 3-7 go a lane a
+// level-3 class: the lane reads its parent's row (32 values), folds it to 16 and walks that
+// class's subtree down to level 7 in registers, writing each level-7 value to `fin`. Every value
+// is the same `coset_fold` of the same two words with the same constant as the block kernel's,
+// so the slab is raw-identical. The block takes `COSET_TILES_PER_BLOCK` tiles a pass (warp `w`
+// tiles `w`, `w + warps`, ...), one barrier before the slab write as today.
+//
+// `child[2·g]`, `child[2·g + 1]`: class `g`'s children's indices in the next level (`~0` for
+// none), levels 0-6. Shared memory (dynamic): rows[warps][count[2]·33] · fin[count[7]·TILES],
+// within the block kernel's 47 KiB ceiling for every plan this kernel takes (no opt-in).
+// `fill_shared` (parity tests only; 0 in production): every pass first fills that shared memory
+// with `shared_word`, so a slot read or copied before it is written shows in the slab.
+#define COSET_WARP_ROW 33
+extern "C" __global__ void __launch_bounds__(128)
+coset_fold_tiles_parts_warp(const uint64_t *__restrict__ data, const uint32_t *__restrict__ map,
+                            const uint64_t *__restrict__ part_off,
+                            const uint64_t *__restrict__ part_len,
+                            const uint64_t *__restrict__ part_at, uint32_t nparts,
+                            uint64_t num_tiles, const uint32_t *__restrict__ count,
+                            const uint32_t *__restrict__ offset,
+                            const uint32_t *__restrict__ parent,
+                            const uint32_t *__restrict__ child,
+                            const uint64_t *__restrict__ gamma, uint64_t *__restrict__ slab,
+                            uint32_t fill_shared, uint64_t shared_word) {
+    extern __shared__ uint64_t coset_smem[];
+    __shared__ uint32_t s_count[COSET_MAX_TILE_LEVELS];
+    __shared__ uint32_t s_offset[COSET_MAX_TILE_LEVELS];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, warp = tid >> 5, warps = blockDim.x >> 5;
+    if (tid < COSET_MAX_TILE_LEVELS) {
+        s_count[tid] = count[tid];
+        s_offset[tid] = offset[tid];
+    }
+    __syncthreads();
+    const uint32_t c0 = s_count[0], c2 = s_count[2], c3 = s_count[3];
+    const uint32_t o0 = s_offset[0], o1 = s_offset[1], o2 = s_offset[2], o3 = s_offset[3];
+    const uint32_t o4 = s_offset[4], o5 = s_offset[5], o6 = s_offset[6], o7 = s_offset[7];
+    const uint32_t last_count = s_count[7];
+    uint64_t *rows = coset_smem + (uint64_t)warp * c2 * COSET_WARP_ROW;
+    uint64_t *fin = coset_smem + (uint64_t)warps * c2 * COSET_WARP_ROW;
+    const uint32_t NONE = 0xffffffffu;
+
+    for (uint64_t first = (uint64_t)blockIdx.x * COSET_TILES_PER_BLOCK; first < num_tiles;
+         first += (uint64_t)gridDim.x * COSET_TILES_PER_BLOCK) {
+        if (fill_shared) {  // uniform: a kernel argument
+            const uint32_t words = warps * c2 * COSET_WARP_ROW + last_count * COSET_TILES_PER_BLOCK;
+            for (uint32_t x = tid; x < words; x += blockDim.x) coset_smem[x] = shared_word;
+            __syncthreads();
+        }
+        for (uint32_t i = warp; i < COSET_TILES_PER_BLOCK; i += warps) {
+            const uint64_t at = first + i;
+            if (at >= num_tiles) break;  // the same for every lane of the warp
+            const uint32_t kind = map[at];
+            if (kind == COSET_TILE_ZERO) {
+                for (uint32_t k = lane; k < last_count; k += 32)
+                    fin[(uint64_t)k * COSET_TILES_PER_BLOCK + i] = 0;
+                continue;
+            }
+            const uint64_t base = (at << 8) + 8 * lane;
+            uint64_t v[8];
+            if (kind == COSET_TILE_MIXED) {
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    const uint64_t e = base + j;
+                    const uint32_t upto = coset_parts_upto(part_off, nparts, e);
+                    uint64_t x = 0;
+                    if (upto > 0) {
+                        const uint32_t p = upto - 1;
+                        if (e < part_off[p] + part_len[p]) x = data[part_at[p] + (e - part_off[p])];
+                    }
+                    v[j] = x;
+                }
+            } else {
+                const uint64_t *src = data + part_at[kind] + (base - part_off[kind]);
+#pragma unroll
+                for (int j = 0; j < 8; j++) v[j] = src[j];
+            }
+            // Levels 0-2 in registers, down the class tree.
+            for (uint32_t k0 = 0; k0 < c0; k0++) {
+                const uint64_t g0 = gamma[o0 + k0];
+                uint64_t a[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) a[j] = coset_fold(v[2 * j], v[2 * j + 1], g0);
+#pragma unroll
+                for (int x1 = 0; x1 < 2; x1++) {
+                    const uint32_t k1 = child[2 * (o0 + k0) + x1];
+                    if (k1 == NONE) continue;
+                    const uint64_t g1 = gamma[o1 + k1];
+                    const uint64_t b0 = coset_fold(a[0], a[1], g1);
+                    const uint64_t b1 = coset_fold(a[2], a[3], g1);
+#pragma unroll
+                    for (int x2 = 0; x2 < 2; x2++) {
+                        const uint32_t k2 = child[2 * (o1 + k1) + x2];
+                        if (k2 == NONE) continue;
+                        rows[(uint64_t)k2 * COSET_WARP_ROW + lane] =
+                            coset_fold(b0, b1, gamma[o2 + k2]);
+                    }
+                }
+            }
+            __syncwarp();
+            // Levels 3-7: a lane a level-3 class and its subtree.
+            for (uint32_t k3 = lane; k3 < c3; k3 += 32) {
+                const uint64_t *row = rows + (uint64_t)parent[o3 + k3] * COSET_WARP_ROW;
+                const uint64_t g3 = gamma[o3 + k3];
+                uint64_t l3[16];
+#pragma unroll
+                for (int j = 0; j < 16; j++) l3[j] = coset_fold(row[2 * j], row[2 * j + 1], g3);
+#pragma unroll
+                for (int x4 = 0; x4 < 2; x4++) {
+                    const uint32_t k4 = child[2 * (o3 + k3) + x4];
+                    if (k4 == NONE) continue;
+                    const uint64_t g4 = gamma[o4 + k4];
+                    uint64_t l4[8];
+#pragma unroll
+                    for (int j = 0; j < 8; j++) l4[j] = coset_fold(l3[2 * j], l3[2 * j + 1], g4);
+#pragma unroll
+                    for (int x5 = 0; x5 < 2; x5++) {
+                        const uint32_t k5 = child[2 * (o4 + k4) + x5];
+                        if (k5 == NONE) continue;
+                        const uint64_t g5 = gamma[o5 + k5];
+                        uint64_t l5[4];
+#pragma unroll
+                        for (int j = 0; j < 4; j++)
+                            l5[j] = coset_fold(l4[2 * j], l4[2 * j + 1], g5);
+#pragma unroll
+                        for (int x6 = 0; x6 < 2; x6++) {
+                            const uint32_t k6 = child[2 * (o5 + k5) + x6];
+                            if (k6 == NONE) continue;
+                            const uint64_t g6 = gamma[o6 + k6];
+                            const uint64_t m0 = coset_fold(l5[0], l5[1], g6);
+                            const uint64_t m1 = coset_fold(l5[2], l5[3], g6);
+#pragma unroll
+                            for (int x7 = 0; x7 < 2; x7++) {
+                                const uint32_t k7 = child[2 * (o6 + k6) + x7];
+                                if (k7 == NONE) continue;
+                                fin[(uint64_t)k7 * COSET_TILES_PER_BLOCK + i] =
+                                    coset_fold(m0, m1, gamma[o7 + k7]);
+                            }
+                        }
+                    }
+                }
+            }
+            // The next tile's levels 0-2 write the rows again.
+            __syncwarp();
+        }
+        __syncthreads();
+        for (uint32_t x = tid; x < last_count * COSET_TILES_PER_BLOCK; x += blockDim.x) {
+            const uint32_t k = x / COSET_TILES_PER_BLOCK;
+            const uint64_t at = first + x % COSET_TILES_PER_BLOCK;
+            if (at < num_tiles) slab[(uint64_t)k * num_tiles + at] = fin[x];
+        }
+        // The next pass's tiles write `fin` again.
+        __syncthreads();
+    }
+}
+
 // Folds the bits the tile kernel left (`rest` ≤ 5 of them) per coset: one
 // warp a value, lane `l` holding slab entry `h·2^rest + l` of the coset's
 // class, the pairs a level folds `2^l` lanes apart.

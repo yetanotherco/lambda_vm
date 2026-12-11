@@ -397,6 +397,8 @@ pub struct Backend {
     pub gkr2_round_real: CudaFunction,
     pub gkr2_round_slot: CudaFunction,
     pub gkr2_round_real_slot: CudaFunction,
+    /// `gkr2_ext3::mul` beside `ext3::mul`, for the raw-limb test.
+    pub gkr2_ext3_mul_check: CudaFunction,
     pub gkr2_round_h0: CudaFunction,
     pub gkr2_round_h0_real: CudaFunction,
     pub gkr2_finish: CudaFunction,
@@ -1492,6 +1494,7 @@ impl Backend {
             gkr2_round_real: sumcheck.load_function("gkr2_round_real")?,
             gkr2_round_slot: sumcheck.load_function("gkr2_round_slot")?,
             gkr2_round_real_slot: sumcheck.load_function("gkr2_round_real_slot")?,
+            gkr2_ext3_mul_check: sumcheck.load_function("gkr2_ext3_mul_check")?,
             gkr2_round_h0: sumcheck.load_function("gkr2_round_h0")?,
             gkr2_round_h0_real: sumcheck.load_function("gkr2_round_h0_real")?,
             gkr2_finish: sumcheck.load_function("gkr2_finish")?,
