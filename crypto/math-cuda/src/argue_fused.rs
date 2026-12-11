@@ -16,8 +16,10 @@ use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelA
 use std::sync::Arc;
 
 use crate::Result;
-use crate::device::{DeviceReservation, alloc_or_trim, alloc_zeros_or_trim, backend, htod_or_trim};
-use crate::sumcheck::{FactorView, eq_table_ext3, launch_shape};
+use crate::device::{
+    DeviceReservation, alloc_or_trim_on, alloc_zeros_or_trim_on, backend, htod_or_trim_on,
+};
+use crate::sumcheck::{FactorView, eq_table_ext3_on, launch_shape};
 
 pub mod compiled;
 
@@ -385,11 +387,12 @@ impl<'f> FusedZerocheck<'f> {
         let stream = source.stream.clone();
         let q = rows / 4;
         let nonempty = |v: &[u64]| -> Vec<u64> { if v.is_empty() { vec![0] } else { v.to_vec() } };
-        let nodes = htod_or_trim(&stream, &nonempty(program.nodes))?;
-        let base_consts = htod_or_trim(&stream, &nonempty(program.base_consts))?;
-        let ext_consts = htod_or_trim(&stream, &nonempty(program.ext_consts))?;
-        let betas = htod_or_trim(&stream, &nonempty(program.betas))?;
-        let term_slots = htod_or_trim(
+        let nodes = htod_or_trim_on(be, &stream, &nonempty(program.nodes))?;
+        let base_consts = htod_or_trim_on(be, &stream, &nonempty(program.base_consts))?;
+        let ext_consts = htod_or_trim_on(be, &stream, &nonempty(program.ext_consts))?;
+        let betas = htod_or_trim_on(be, &stream, &nonempty(program.betas))?;
+        let term_slots = htod_or_trim_on(
+            be,
             &stream,
             if bus.slots.is_empty() {
                 &[0u32][..]
@@ -397,15 +400,16 @@ impl<'f> FusedZerocheck<'f> {
                 bus.slots
             },
         )?;
-        let term_coeffs = htod_or_trim(&stream, &nonempty(bus.coeffs))?;
-        let constant = htod_or_trim(&stream, &bus.constant[..])?;
-        let eq_r = eq_table_ext3(&stream, r_tail, q)?;
-        let eq_rho = eq_table_ext3(&stream, rho_tail, q)?;
+        let term_coeffs = htod_or_trim_on(be, &stream, &nonempty(bus.coeffs))?;
+        let constant = htod_or_trim_on(be, &stream, &bus.constant[..])?;
+        let eq_r = eq_table_ext3_on(be, &stream, r_tail, q)?;
+        let eq_rho = eq_table_ext3_on(be, &stream, rho_tail, q)?;
         let buses = 1 + usize::from(second.is_some());
         let second = match second {
             None => None,
             Some(second) => Some(Second {
-                term_slots: htod_or_trim(
+                term_slots: htod_or_trim_on(
+                    be,
                     &stream,
                     if second.bus.slots.is_empty() {
                         &[0u32][..]
@@ -413,41 +417,42 @@ impl<'f> FusedZerocheck<'f> {
                         second.bus.slots
                     },
                 )?,
-                term_coeffs: htod_or_trim(&stream, &nonempty(second.bus.coeffs))?,
+                term_coeffs: htod_or_trim_on(be, &stream, &nonempty(second.bus.coeffs))?,
                 num_terms: second.bus.slots.len() as u64,
-                constant: htod_or_trim(&stream, &second.bus.constant[..])?,
-                eq_rho: eq_table_ext3(&stream, second.rho_tail, q)?,
+                constant: htod_or_trim_on(be, &stream, &second.bus.constant[..])?,
+                eq_rho: eq_table_ext3_on(be, &stream, second.rho_tail, q)?,
             }),
         };
         // SAFETY: every slab is written by `fold2` and `zc_bus_column` before any
         // round reads it.
-        let folded = unsafe { alloc_or_trim::<u64>(&stream, (width + buses) * q * 3) }?;
+        let folded = unsafe { alloc_or_trim_on::<u64>(be, &stream, (width + buses) * q * 3) }?;
         let addresses: Vec<u64> = {
             let (base, _record) = folded.device_ptr(&stream);
             (0..width + buses)
                 .map(|k| base + (k * q * 24) as u64)
                 .collect()
         };
-        let folded_ptrs = htod_or_trim(&stream, &addresses[..width])?;
-        let fold_ptrs = htod_or_trim(&stream, &addresses)?;
+        let folded_ptrs = htod_or_trim_on(be, &stream, &addresses[..width])?;
+        let fold_ptrs = htod_or_trim_on(be, &stream, &addresses)?;
         // SAFETY: a thread writes a slot before it reads it.
-        let slots = unsafe { alloc_or_trim::<u64>(&stream, words) }?;
-        let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_ROWS * MAX_GRID as usize * 3) }?;
+        let slots = unsafe { alloc_or_trim_on::<u64>(be, &stream, words) }?;
+        let partials =
+            unsafe { alloc_or_trim_on::<u64>(be, &stream, MAX_ROWS * MAX_GRID as usize * 3) }?;
         // A round's rows, or a queued grid pass's `T`, `U` and `U'` ([`GridQueued`]).
-        let sums = alloc_zeros_or_trim::<u64>(&stream, (MAX_ROWS + 8) * 3)?;
-        let points = alloc_zeros_or_trim::<u64>(&stream, MAX_ROWS)?;
-        let node_ints = alloc_zeros_or_trim::<u32>(&stream, MAX_ROWS)?;
-        let scratch = alloc_zeros_or_trim::<u64>(&stream, 12)?;
-        let violation = alloc_zeros_or_trim::<u64>(&stream, 1)?;
+        let sums = alloc_zeros_or_trim_on::<u64>(be, &stream, (MAX_ROWS + 8) * 3)?;
+        let points = alloc_zeros_or_trim_on::<u64>(be, &stream, MAX_ROWS)?;
+        let node_ints = alloc_zeros_or_trim_on::<u32>(be, &stream, MAX_ROWS)?;
+        let scratch = alloc_zeros_or_trim_on::<u64>(be, &stream, 12)?;
+        let violation = alloc_zeros_or_trim_on::<u64>(be, &stream, 1)?;
         let rows_l = if from_rows {
             // SAFETY: `zc_bus_u_store` writes every row before the folds read it.
-            let values = unsafe { alloc_or_trim::<u64>(&stream, rows * 3) }?;
+            let values = unsafe { alloc_or_trim_on::<u64>(be, &stream, rows * 3) }?;
             let address = {
                 let (at, _record) = values.device_ptr(&stream);
                 at
             };
-            let table = htod_or_trim(&stream, &[address])?;
-            let challenges = alloc_zeros_or_trim::<u64>(&stream, 6)?;
+            let table = htod_or_trim_on(be, &stream, &[address])?;
+            let challenges = alloc_zeros_or_trim_on::<u64>(be, &stream, 6)?;
             Some((values, table, challenges))
         } else {
             None
@@ -703,9 +708,10 @@ impl<'f> FusedZerocheck<'f> {
             .is_some_and(|k| k.matches_split(&parts));
         let upload = |p: FusedProgram<'_>| -> Result<GridProgram> {
             Ok(GridProgram {
-                nodes: htod_or_trim(&self.stream, p.nodes)?,
+                nodes: htod_or_trim_on(self.be, &self.stream, p.nodes)?,
                 num_nodes: (p.nodes.len() / 2) as u64,
-                base_consts: htod_or_trim(
+                base_consts: htod_or_trim_on(
+                    self.be,
                     &self.stream,
                     if p.base_consts.is_empty() {
                         &[0]
@@ -1224,7 +1230,7 @@ impl<'f> FusedZerocheck<'f> {
         let span = self.len * 3;
         let total = self.width * span;
         // SAFETY: the kernel writes every word of it, one thread per word.
-        let mut out = unsafe { alloc_or_trim::<u64>(&self.stream, total) }?;
+        let mut out = unsafe { alloc_or_trim_on::<u64>(self.be, &self.stream, total) }?;
         let width = self.width as u64;
         let cells = self.len as u64;
         let grid = (total as u64)

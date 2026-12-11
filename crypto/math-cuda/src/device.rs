@@ -623,8 +623,13 @@ impl Drop for DeviceReservation {
 /// — and also what makes a *new* shape of allocation fail while the pool sits
 /// on memory it is not using. Best-effort: a failure leaves things as they are.
 fn trim_default_mempool() {
-    use cudarc::driver::sys;
     let Ok(be) = backend() else { return };
+    trim_mempool_of(be);
+}
+
+/// [`trim_default_mempool`] on `be`'s device.
+fn trim_mempool_of(be: &Backend) {
+    use cudarc::driver::sys;
     // SAFETY: raw driver calls. The device is the backend's, the out-pointer a
     // stack slot, and the target size is read as a u64. Errors are swallowed.
     unsafe {
@@ -670,6 +675,37 @@ fn drain() -> Result<()> {
     let be = backend()?;
     be.ctx.synchronize()?;
     Ok(())
+}
+
+/// [`drain_and_trim`] on an owner the caller already holds (a session's), not
+/// on the thread's current role.
+pub fn drain_and_trim_on(be: &Backend) -> Result<()> {
+    TRIMS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    owner_probe::note(be);
+    be.ctx.synchronize()?;
+    trim_mempool_of(be);
+    Ok(())
+}
+
+/// Tests only: the owners this thread's owner-taking helpers worked on
+/// ([`drain_and_trim_on`], `sumcheck::eq_expand_into_on`).
+#[cfg(test)]
+pub(crate) mod owner_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn note(be: &super::Backend) {
+        SEEN.with(|s| s.borrow_mut().push(be.id.index()));
+    }
+
+    /// The owners noted since the last call, and clears them.
+    pub(crate) fn take() -> Vec<usize> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
 }
 
 /// Calls to [`drain_and_trim`] this process has made. Each one waits for every
@@ -1030,6 +1066,58 @@ pub fn alloc_zeros_or_trim<T: cudarc::driver::DeviceRepr + cudarc::driver::Valid
         Ok(slice) => Ok(slice),
         Err(_) => {
             drain_and_trim()?;
+            stream.alloc_zeros::<T>(len)
+        }
+    }
+}
+
+/// [`alloc_or_trim`] whose retry drains and trims `be`, the stream's owner,
+/// whatever the thread's role.
+///
+/// # Safety
+/// As [`alloc_or_trim`].
+pub unsafe fn alloc_or_trim_on<T: cudarc::driver::DeviceRepr>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>> {
+    // SAFETY: the caller's, forwarded.
+    match unsafe { stream.alloc::<T>(len) } {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
+            // SAFETY: the caller's, forwarded.
+            unsafe { stream.alloc::<T>(len) }
+        }
+    }
+}
+
+/// [`htod_or_trim`] whose retry drains and trims `be`, the stream's owner.
+pub fn htod_or_trim_on<T: cudarc::driver::DeviceRepr + Unpin>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    src: &[T],
+) -> Result<CudaSlice<T>> {
+    match stream.clone_htod(src) {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
+            stream.clone_htod(src)
+        }
+    }
+}
+
+/// [`alloc_zeros_or_trim`] whose retry drains and trims `be`, the stream's
+/// owner.
+pub fn alloc_zeros_or_trim_on<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>> {
+    match stream.alloc_zeros::<T>(len) {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
             stream.alloc_zeros::<T>(len)
         }
     }

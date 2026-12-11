@@ -8,8 +8,9 @@
 //! (`src/argue_fused/compiled.rs`).
 //!
 //! `SELECT` lines: `<key> <flags>  # comment`, flags a subset of `g`
-//! (whole-program grid), `s` (split grid, needs `<key>.split`), `r` (later
-//! rounds), `t` (a test program: cut into pieces of a few steps).
+//! (whole-program grid), `s` (split grid, needs `<key>.split`) and `r` (later
+//! rounds), each at most once. `TEST` has the same lines for the test build's
+//! own programs, cut into pieces of a few steps and never in production.
 
 use std::collections::HashMap;
 use std::fmt::Write;

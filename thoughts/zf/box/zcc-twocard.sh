@@ -1,6 +1,9 @@
 #!/bin/bash
-# The two-physical-cards gate (review round 2): one process, LAMBDA_VM_CARDS=0,1, a native build for
-# both cards' SM. EXPECT_HEAD = the tree rsynced to /root/zf/zcc/src (its .head file).
+# The two-physical-cards gate (review rounds 2 and 3): one process, LAMBDA_VM_CARDS=0,1, a native build
+# for both cards' SM, the role-change owner test on the two cards, then the single-card parity on each
+# card. EXPECT_HEAD = the tree rsynced to /root/zf/zcc/src (its .head file). Every cargo status is kept;
+# any failure or missing required line prints "FAIL: ..." and exits non-zero with
+# "VERDICT: two-card FAIL".
 set -euo pipefail
 EXPECT_HEAD=${EXPECT_HEAD:?}
 OUT=/root/zf/zcc/twocard-$EXPECT_HEAD; mkdir -p $OUT
@@ -22,19 +25,41 @@ for u in $(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits); do
 [ "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)" -eq 0 ] || { echo "GPU busy"; exit 9; }
 cd $SRC
 t0=$(date +%s)
-cargo test --release -p math-cuda --features test-faults --lib --no-run > $OUT/build.log 2>&1 || { echo "build FAILED"; tail -30 $OUT/build.log; exit 1; }
+cargo test --release -p math-cuda --features test-faults --lib --no-run > $OUT/build.log 2>&1 || { echo "FAIL: build"; tail -30 $OUT/build.log; echo "VERDICT: two-card FAIL"; exit 1; }
 echo "test build $(( $(date +%s) - t0 )) s; $(grep 'zcc:' $OUT/build.log | tail -1)"
+
+fail=0
+bad() { echo "FAIL: $*"; fail=1; }
+
+status=0
 LAMBDA_VM_CARDS=0,1 cargo test --release -p math-cuda --features test-faults --lib -- --ignored --exact \
-  argue_fused::compiled::tests::compiled_walks_on_two_physical_cards --nocapture --test-threads=1 > $OUT/twocard.log 2>&1 || true
-grep -E "two-card|panicked|test result" $OUT/twocard.log
-# The single-card parity on each card too (every program, every case).
+  argue_fused::compiled::tests::compiled_walks_on_two_physical_cards --nocapture --test-threads=1 > $OUT/twocard.log 2>&1 || status=$?
+grep -E "two-card|panicked|test result" $OUT/twocard.log || true
+[ $status -eq 0 ] || bad "two-card test exit $status"
+grep -q 'test result: ok. 1 passed' $OUT/twocard.log || bad "two-card: not exactly one test passed"
+grep -q 'two-card compiled zerocheck: PASS' $OUT/twocard.log || bad "two-card marker missing"
+
+status=0
+LAMBDA_VM_CARDS=0,1 cargo test --release -p math-cuda --features test-faults --lib -- --ignored --exact \
+  argue_fused::compiled::tests::a_role_change_during_setup_keeps_the_sessions_owner --nocapture --test-threads=1 > $OUT/owner.log 2>&1 || status=$?
+echo "owner: $(grep -E 'kept its owner|panicked|test result' $OUT/owner.log | tr '\n' ' ')"
+[ $status -eq 0 ] || bad "owner test exit $status"
+grep -q 'test result: ok. 1 passed' $OUT/owner.log || bad "owner: not exactly one test passed"
+grep -q 'the session kept its owner on both backends' $OUT/owner.log || bad "owner marker missing"
+
 for c in 0 1; do
+  status=0
   CUDA_VISIBLE_DEVICES=$c cargo test --release -p math-cuda --features test-faults --lib -- --exact \
-    argue_fused::compiled::tests::compiled_walks_make_the_interpreters_sums --nocapture --test-threads=1 > $OUT/parity-$c.log 2>&1 || true
+    argue_fused::compiled::tests::compiled_walks_make_the_interpreters_sums --nocapture --test-threads=1 > $OUT/parity-$c.log 2>&1 || status=$?
   echo "card $c: $(grep -E 'compiled zerocheck parity|test result' $OUT/parity-$c.log | tr '\n' ' ')"
+  [ $status -eq 0 ] || bad "parity on card $c exit $status"
+  grep -q 'test result: ok. 1 passed' $OUT/parity-$c.log || bad "parity on card $c: not exactly one test passed"
+  grep -Eq 'compiled zerocheck parity: [1-9][0-9]* cases' $OUT/parity-$c.log || bad "parity on card $c: no positive case count"
 done
-if grep -q 'two-card compiled zerocheck: PASS' $OUT/twocard.log && grep -q 'test result: ok. 1 passed' $OUT/twocard.log; then
+
+if [ $fail -eq 0 ]; then
   echo "VERDICT: two-card PASS"
 else
   echo "VERDICT: two-card FAIL"
+  exit 1
 fi

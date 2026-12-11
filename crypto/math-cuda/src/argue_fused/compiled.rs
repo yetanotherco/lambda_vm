@@ -549,6 +549,21 @@ mod tests {
         seed: u64,
         mode: Rows,
     ) -> Arm {
+        run_arm_switching(interpreted, p, rows, stride, seed, mode, None)
+    }
+
+    /// [`run_arm`]; with `switch`, the thread's role moves to that indexed
+    /// backend inside the constructor's reservation callback (after the stream
+    /// check) and stays there for the whole session.
+    fn run_arm_switching(
+        interpreted: bool,
+        p: &CompiledProgram,
+        rows: usize,
+        stride: u64,
+        seed: u64,
+        mode: Rows,
+        switch: Option<usize>,
+    ) -> Arm {
         use cudarc::driver::DevicePtr;
         let be = crate::device::backend().expect("a card");
         let stream = be.next_stream();
@@ -625,6 +640,7 @@ mod tests {
         let r_tail = rng.fes(3 * vars);
         let rho_tail = rng.fes(3 * vars);
         let mut sums = Vec::new();
+        let role = crate::device::current_role();
         let (violation, probe, rounds) = with_interpreter(interpreted, || {
             let mut zc = super::super::FusedZerocheck::new(
                 view,
@@ -635,7 +651,15 @@ mod tests {
                 16,
                 8,
                 Some(second),
-                |be, bytes| be.try_reserve(bytes).ok(),
+                |be, bytes| {
+                    if let Some(index) = switch {
+                        let to = crate::device::card_set().started(index).expect("started");
+                        crate::device::set_thread_role(crate::device::DeviceRole::Card(
+                            crate::device::CardId::of(to),
+                        ));
+                    }
+                    be.try_reserve(bytes).ok()
+                },
             )
             .unwrap()
             .expect("room");
@@ -707,6 +731,7 @@ mod tests {
             let probe = std::mem::take(&mut zc.probe);
             (violation, probe, rounds)
         });
+        crate::device::set_thread_role(role);
         Arm {
             sums,
             violation,
@@ -944,5 +969,49 @@ mod tests {
             a.ordinal(),
             b.ordinal()
         );
+    }
+
+    /// ★ A session keeps the backend it resolved at setup: the thread's role
+    /// moves to another healthy backend inside the reservation callback (after
+    /// the stream check) and stays there, yet every weight expansion and every
+    /// launch of the session is its owner's, and its sums are the reference's.
+    /// Two backends, aliases of one card suffice:
+    /// `LAMBDA_VM_CARDS=0,0 LAMBDA_VM_CARD_ALIASES=1` (or `0,1`).
+    #[test]
+    #[ignore = "two backends: LAMBDA_VM_CARDS=0,0 LAMBDA_VM_CARD_ALIASES=1"]
+    fn a_role_change_during_setup_keeps_the_sessions_owner() {
+        use crate::device::{card_set, in_indexed_card, indexed_card_ready, owner_probe};
+        assert!(native_walks(), "a native build");
+        let registry = card_set();
+        assert_eq!(registry.configured_indices().unwrap(), Some(vec![0, 1]));
+        assert!(indexed_card_ready(0) && indexed_card_ready(1));
+        let p = PROGRAMS
+            .iter()
+            .find(|p| p.split.is_some() && p.round)
+            .expect("a split program");
+        for (owner, other) in [(0usize, 1usize), (1, 0)] {
+            let (rows, stride, seed) = (1usize << 11, 3u64, 0xA11A5 ^ owner as u64);
+            in_indexed_card(owner, || {
+                owner_probe::take();
+                let switched =
+                    run_arm_switching(false, p, rows, stride, seed, Rows::Random, Some(other));
+                let seen = owner_probe::take();
+                assert_eq!(
+                    crate::device::current_role(),
+                    crate::device::DeviceRole::Card(crate::device::CardId::of(
+                        registry.started(owner).unwrap()
+                    )),
+                    "the role restored"
+                );
+                // r, rho and the second bus's rho: three expansions, all the owner's.
+                assert!(seen.len() >= 3, "the weight expansions: {seen:?}");
+                assert!(seen.iter().all(|&i| i == owner), "owner {owner}: {seen:?}");
+                let reference = run_arm(true, p, rows, stride, seed, Rows::Random);
+                expect_launches(p, &switched, true, true, "switched");
+                expect_launches(p, &reference, false, true, "reference");
+                same(&switched, &reference, "a role change during setup");
+            });
+        }
+        eprintln!("role change during setup: the session kept its owner on both backends");
     }
 }
