@@ -649,13 +649,13 @@ pub struct TileCheck {
     /// Fold with the block kernel even where the plan takes the warp kernel.
     pub force_block: bool,
     /// Fill the slab with this word first, so an entry the kernel does not
-    /// write shows in the cosets.
-    pub poison: u64,
+    /// write shows in the cosets (`None`: as production, for timing).
+    pub poison: Option<u64>,
 }
 
 /// [`evaluate_slices`] with the stack read in place, for parity tests: the
 /// tile kernel forced to the block kernel or left to the plan, over a slab
-/// filled with `check.poison` first. Not a production path.
+/// filled with `check.poison` first (if any). Not a production path.
 #[doc(hidden)]
 pub fn evaluate_slices_checked(
     stack: &StackSlices,
@@ -783,7 +783,7 @@ fn evaluate_from(
     let poison = match &tiles_from {
         Tiles::InPlace {
             check: Some(check), ..
-        } => Some(check.poison),
+        } => check.poison,
         _ => None,
     };
     let mut slab = match poison {

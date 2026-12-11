@@ -449,7 +449,7 @@ fn the_warp_tile_kernel_writes_the_block_kernels_words() {
                         &plan,
                         TileCheck {
                             force_block,
-                            poison,
+                            poison: Some(poison),
                         },
                     )
                     .expect("cosets")
@@ -815,5 +815,54 @@ fn coset_eval_bench() {
         (differ_b1, raw, in_place.len()),
         (0, 0, device.len()),
         "the stack read in place differs"
+    );
+}
+
+/// The warp tile kernel against the block kernel on the stack read in place,
+/// timed (each run then a synchronize), interleaved, at `COSET_EVAL_LOG` (27),
+/// `COSET_EVAL_BLOWUP` (1) and `COSET_EVAL_QUERIES` (229): one
+/// `COSET WARP BENCH` line with both medians.
+#[test]
+#[ignore = "measurement arm: run on the box"]
+fn coset_warp_bench() {
+    let num_vars = env_usize("COSET_EVAL_LOG", 27);
+    let log_blowup = env_usize("COSET_EVAL_BLOWUP", 1);
+    let count = env_usize("COSET_EVAL_QUERIES", 229);
+    let reps = env_usize("COSET_EVAL_REPS", 20);
+    let (store, parts) = production_stack(num_vars, 900);
+    let leaves = queries_at(num_vars, log_blowup, count, 901);
+    let plan = CosetPlan::new(num_vars, log_blowup, LOG_FOLD, KEPT, &leaves).expect("plan");
+    let slices = StackSlices::from_resident(&store, &parts, num_vars, log_blowup).expect("slices");
+    let time = |force_block: bool| {
+        let start = Instant::now();
+        let values = evaluate_slices_checked(
+            &slices,
+            &plan,
+            TileCheck {
+                force_block,
+                poison: None,
+            },
+        )
+        .expect("cosets");
+        values.synchronize().expect("done");
+        start.elapsed().as_secs_f64() * 1e3
+    };
+    let (mut block, mut warp) = (Vec::new(), Vec::new());
+    for rep in 0..reps + 3 {
+        let (b, w) = (time(true), time(false));
+        if rep >= 3 {
+            block.push(b);
+            warp.push(w);
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|x, y| x.partial_cmp(y).expect("finite"));
+        v[v.len() / 2]
+    };
+    let (b, w) = (median(&mut block), median(&mut warp));
+    println!(
+        "COSET WARP BENCH n={num_vars} blowup_log={log_blowup} queries={count} takes_warp={} block_ms={b:.3} warp_ms={w:.3} ratio={:.3}",
+        plan.takes_warp_tiles(),
+        w / b
     );
 }
