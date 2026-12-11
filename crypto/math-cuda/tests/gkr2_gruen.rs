@@ -492,7 +492,12 @@ fn lean_rounds_equal_todays_limb_for_limb_and_time_them() {
         eprintln!("no device; skipping");
         return;
     };
-    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
     let m = env("GKR2_BENCH_DEPTH", 20);
     let reps = env("GKR2_BENCH_REPS", 3);
     let low = 6usize.min(m);
@@ -522,7 +527,10 @@ fn lean_rounds_equal_todays_limb_for_limb_and_time_them() {
         for j in 0..card.rounds() {
             let fold = (j > 0).then(|| &challenges[j - 1]);
             let t = std::time::Instant::now();
-            sums.push(card.round(fold, &lambda, &half_lambda, false).expect("a round"));
+            sums.push(
+                card.round(fold, &lambda, &half_lambda, false)
+                    .expect("a round"),
+            );
             times.push(t.elapsed().as_secs_f64());
         }
         let last = (card.rounds() > 0).then(|| &challenges[card.rounds() - 1]);
@@ -535,8 +543,14 @@ fn lean_rounds_equal_todays_limb_for_limb_and_time_them() {
     for (j, (g, w)) in got.0.iter().zip(&want.0).enumerate() {
         assert_eq!(g, w, "m {m}: round {j}'s raw sums, lean against today");
     }
-    assert_eq!(got.1, want.1, "m {m}: the finish's raw limbs, lean against today");
-    eprintln!("GKR2 LEAN XCHECK m {m}: {} rounds + finish equal limb for limb", want.0.len());
+    assert_eq!(
+        got.1, want.1,
+        "m {m}: the finish's raw limbs, lean against today"
+    );
+    eprintln!(
+        "GKR2 LEAN XCHECK m {m}: {} rounds + finish equal limb for limb",
+        want.0.len()
+    );
     let mut best = [vec![f64::MAX; m - low], vec![f64::MAX; m - low]];
     for _ in 0..reps {
         for (arm, lean) in [(0usize, false), (1, true), (1, true), (0, false)] {

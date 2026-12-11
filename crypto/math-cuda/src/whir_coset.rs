@@ -65,10 +65,13 @@ const WARP_SHARED_LIMIT: usize = 96 * 1024;
 pub fn coset_warp_default() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        math::env_word::switch_word("LAMBDA_VM_COSET_WARP", std::env::var("LAMBDA_VM_COSET_WARP").ok().as_deref())
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+        math::env_word::switch_word(
+            "LAMBDA_VM_COSET_WARP",
+            std::env::var("LAMBDA_VM_COSET_WARP").ok().as_deref(),
+        )
+        .ok()
+        .flatten()
+        .unwrap_or(false)
     })
 }
 
@@ -260,7 +263,11 @@ impl CosetPlan {
             for k in 0..level_count[t] as usize {
                 let g = level_offset[t] as usize + k;
                 let parent = level_offset[t - 1] as usize + parents[g] as usize;
-                let slot = if children[2 * parent] == u32::MAX { 0 } else { 1 };
+                let slot = if children[2 * parent] == u32::MAX {
+                    0
+                } else {
+                    1
+                };
                 children[2 * parent + slot] = k as u32;
             }
         }
@@ -808,26 +815,26 @@ fn evaluate_from(
                         })?;
                 }
             } else {
-              unsafe {
-                stream
-                    .launch_builder(&m.fold_tiles_parts)
-                    .arg(data)
-                    .arg(&map)
-                    .arg(&off)
-                    .arg(&len)
-                    .arg(&at)
-                    .arg(&nparts)
-                    .arg(&tiles_u64)
-                    .arg(&levels_u32)
-                    .arg(&count)
-                    .arg(&offset)
-                    .arg(&parents)
-                    .arg(&gammas)
-                    .arg(&total_u32)
-                    .arg(&buf_u32)
-                    .arg(&mut slab)
-                    .launch(tile_grid)?;
-              }
+                unsafe {
+                    stream
+                        .launch_builder(&m.fold_tiles_parts)
+                        .arg(data)
+                        .arg(&map)
+                        .arg(&off)
+                        .arg(&len)
+                        .arg(&at)
+                        .arg(&nparts)
+                        .arg(&tiles_u64)
+                        .arg(&levels_u32)
+                        .arg(&count)
+                        .arg(&offset)
+                        .arg(&parents)
+                        .arg(&gammas)
+                        .arg(&total_u32)
+                        .arg(&buf_u32)
+                        .arg(&mut slab)
+                        .launch(tile_grid)?;
+                }
             }
         }
     }
