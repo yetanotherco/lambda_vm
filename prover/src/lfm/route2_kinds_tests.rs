@@ -28,6 +28,14 @@
 //! piece's result is routed into one of `MAXP` polynomial accumulators by its polynomial's bits.
 //! Native equality: per polynomial, the in-place opening (the production [`emit_weight_at`] and the
 //! claimed sum over every column) equals the group's light part plus the routed member share.
+//!
+//! Slice 5b: the member's height `n` is descriptor data. The slot range-checks it into
+//! `[HLO, NCAP]` (a one-hot over the admitted heights, derived from `n`'s bits, must sum to one)
+//! and pays for `NCAP`: its selectors are the one-hot sum of the selector at each admitted height,
+//! `eq(ξ, r)` and the bus pair's row `eq` are products masked by the active bits `[n > i]`, the bus
+//! statements read the claim's interaction coordinates alone, and the opening's high/low split
+//! of `at` is a one-hot shift by `n` (the run weight over `NSTACK_MAX − HLO` high coordinates, the
+//! ones above the member's stack zero).
 
 use crate::tables::types::{FE, FEE};
 
@@ -37,6 +45,7 @@ use super::compiler::compile;
 use super::executor::execute;
 use super::whir_batch::{
     PairWires, TablePairWires, TermContext, emit_direct_columns, emit_table_term,
+    emit_table_term_at,
 };
 use super::whir_poly::{emit_challenge_powers, emit_eq_eval};
 use super::whir_stacked::{ColumnClaim, emit_weight_at};
@@ -61,6 +70,12 @@ const NSTACK_MAX: usize = 16;
 const ORD_BITS: usize = 16;
 /// A slot's result cells: term, tag, `MAXP` weight shares, `MAXP` claimed shares.
 const RES: usize = 2 + 2 * MAXP;
+/// 5b: the typed body's lowest admitted height, its capacity, the bits that range-check a height,
+/// and the run weight's high coordinates (at the lowest height).
+const HLO: usize = 5;
+const NCAP: usize = 8;
+const NBITS: usize = 4;
+const PFIX: usize = NSTACK_MAX - HLO;
 
 struct Rng(u64);
 impl Rng {
@@ -365,22 +380,45 @@ fn term_of(
     )
 }
 
-/// A member's context cells, in the order a bank slot reads them: slice 4's C-phase context, then
-/// the group's `γ` and its padded opening points (slice 5a).
+/// A member's context cells, in the order a bank slot reads them: slice 4's C-phase context at
+/// the body's capacity (`r` and `ξ` to `NCAP` coordinates, the claim point split into its
+/// interaction coordinates and its row coordinates zero-padded to `NCAP`), then the group's `γ`
+/// and its padded opening points (slice 5a).
 fn context_cells(b: &mut LfmBuilder, n: usize, w: &OccWires, o: &OpenWires) -> Vec<Ext> {
     let one = b.ext_const(&FEE::one());
-    w.r[..n]
-        .iter()
-        .chain(&w.xi[..n])
-        .chain(&w.betas)
-        .chain(&w.lambdas)
-        .chain([&w.z])
-        .chain(&w.alphas)
-        .chain(&w.claim.0)
-        .copied()
+    let zero = b.ext_const(&FEE::zero());
+    let pad = |v: &[Ext]| -> Vec<Ext> {
+        (0..NCAP)
+            .map(|i| v.get(i).copied().unwrap_or(zero))
+            .collect()
+    };
+    let k = w.claim.0.len() - n;
+    pad(&w.r)
+        .into_iter()
+        .chain(pad(&w.xi))
+        .chain(w.betas.iter().copied())
+        .chain(w.lambdas)
+        .chain([w.z])
+        .chain(w.alphas.iter().copied())
+        .chain(w.claim.0[..k].iter().copied())
+        .chain(pad(&w.claim.0[k..]))
         .chain([w.padding.unwrap_or(one), o.gamma])
         .chain(o.at_ctx.iter().copied())
         .collect()
+}
+
+/// `Π_i (1 + a_i·(eq(x_i, y_i) − 1))`: `eq(x[..n], y[..n])` under the active bits `a_i = [n > i]`.
+fn emit_counted_eq(b: &mut LfmBuilder, x: &[Ext], y: &[Ext], act: &[Felt]) -> Ext {
+    let one = b.ext_const(&FEE::one());
+    let mut acc = one;
+    for ((x, y), a) in x.iter().zip(y).zip(act) {
+        let e = emit_eq_eval(b, &[*x], &[*y]);
+        let m = b.esub(e, one);
+        let f = b.emul_base(m, *a);
+        let f = b.eadd(one, f);
+        acc = b.emul(acc, f);
+    }
+    acc
 }
 
 /// Rows by chip of the instructions `from..to` (`(chip, rows)` pairs, nonzero only).
@@ -426,6 +464,8 @@ struct Desc {
     variant: u64,
     ord0: u64,
     pieces: [(u64, u64, u64); NP],
+    /// 5b: the member's height.
+    n: u64,
 }
 
 /// What a test tampers.
@@ -456,6 +496,12 @@ enum Tamper {
     PolySwap,
     /// 5a: slot 1's pieces cover one column fewer than the kind has.
     WidthShort,
+    /// 5b: slot 1's height one less than its member's (still admitted by the body).
+    ForgedHeight,
+    /// 5b: slot 1's height one past the body's capacity.
+    PastCapacity,
+    /// 5b: slot 0's height one below the body's lowest.
+    BelowFloor,
 }
 
 /// Build the two-group fixture's program under `tamper`; `Ok(())` when it executes.
@@ -470,8 +516,7 @@ fn route(
     let mut b = LfmBuilder::new()
         .with_wrap_hash(super::edsl::WrapHash::Blake3)
         .with_b3_lean(true);
-    let n = shape[0].num_vars;
-    assert_eq!(n, shape[1].num_vars, "one typed body: one height");
+    assert_eq!(shape[0].num_columns, shape[1].num_columns, "one kind");
     let w: Vec<OccWires> = (0..2).map(|g| wires(&mut b, shape[g], &vals[g])).collect();
     // In place: each group's own term, as its fork's C phase computes it, and its opening.
     let in_place: Vec<Ext> = (0..2)
@@ -483,11 +528,11 @@ fn route(
     // The members: group 0's ECREC_W at heavy position 1, group 1's at 0 (different ordinals).
     let pos = [1u64, 0];
     // Context table: G·J fixed slots, empty ones zero.
-    let ctx_len = context_cells(&mut b, n, &w[0], &open[0]).len();
+    let ctx_len = context_cells(&mut b, shape[0].num_vars, &w[0], &open[0]).len();
     let zero = b.ext_const(&FEE::zero());
     let mut ctx_nodes = vec![zero.as_cell(); G * J * ctx_len];
     for g in 0..G {
-        let cells = context_cells(&mut b, n, &w[g], &open[g]);
+        let cells = context_cells(&mut b, shape[g].num_vars, &w[g], &open[g]);
         assert_eq!(cells.len(), ctx_len);
         let at = (g * J + pos[g] as usize) * ctx_len;
         for (i, c) in cells.iter().enumerate() {
@@ -525,6 +570,7 @@ fn route(
         variant: ECREC_VARIANT,
         ord0: open[g].ord0,
         pieces: open[g].pieces,
+        n: shape[g].num_vars as u64,
     });
     let mut inverse = [0u64, 1];
     // Where each slot's context base points: its own member, unless `CrossFork`.
@@ -563,6 +609,9 @@ fn route(
             desc[1].pieces[1].0 = p0;
         }
         Tamper::WidthShort => desc[1].pieces[1].2 -= 1,
+        Tamper::ForgedHeight => desc[1].n -= 1,
+        Tamper::PastCapacity => desc[1].n = NCAP as u64 + 1,
+        Tamper::BelowFloor => desc[0].n = HLO as u64 - 1,
     }
     let felt = |b: &mut LfmBuilder, v: u64| b.felt_const(FE::from(v));
     let mut results = Vec::new();
@@ -597,13 +646,17 @@ fn route(
             i += m;
             out
         };
-        let r = take(&mut b, n);
-        let xi = take(&mut b, n);
+        let r = take(&mut b, NCAP);
+        let xi = take(&mut b, NCAP);
         let betas = take(&mut b, shape[0].ir.num_roots());
         let l = take(&mut b, 3);
         let z = take(&mut b, 1)[0];
         let alphas = take(&mut b, w[0].alphas.len());
-        let claim = take(&mut b, w[0].claim.0.len());
+        let claim = take(
+            &mut b,
+            super::whir_bus::claim_point_vars(shape[0].bus.len(), 0),
+        );
+        let claim_row = take(&mut b, NCAP);
         let padding = take(&mut b, 1)[0];
         let gamma = take(&mut b, 1)[0];
         // The opening points are read a piece at a time, by the piece's polynomial.
@@ -638,7 +691,80 @@ fn route(
             padding: None,
         };
         let mark_term = b.instrs().len();
-        let term = term_of(&mut b, shape[0], &slot_w, &factors, Some(padding));
+        // 5b: the height's one-hot over [HLO, NCAP] from its bits, and the active bits.
+        let one_f = felt(&mut b, 1);
+        let nc = felt(&mut b, d.n);
+        let nb = b.bit_dec(nc, NBITS);
+        let oh: Vec<Felt> = (HLO..=NCAP)
+            .map(|h| {
+                let mut acc = one_f;
+                for (i, bit) in nb.iter().enumerate() {
+                    let x = bit.as_felt();
+                    let f = if (h >> i) & 1 == 1 {
+                        x
+                    } else {
+                        b.sub(one_f, x)
+                    };
+                    acc = b.mul(acc, f);
+                }
+                acc
+            })
+            .collect();
+        let mut admitted = oh[0];
+        for &o in &oh[1..] {
+            admitted = b.add(admitted, o);
+        }
+        b.assert_eq(admitted, one_f);
+        let act: Vec<Felt> = (0..NCAP)
+            .map(|i| {
+                let live: Vec<Felt> = (HLO.max(i + 1)..=NCAP).map(|h| oh[h - HLO]).collect();
+                let mut acc = live[0];
+                for &o in &live[1..] {
+                    acc = b.add(acc, o);
+                }
+                acc
+            })
+            .collect();
+        let mut public: Vec<Ext> = shape[0]
+            .ir
+            .public_selectors()
+            .iter()
+            .map(|sel| {
+                let mut acc = zero;
+                for h in HLO..=NCAP {
+                    let v = super::whir_table::emit_selector(&mut b, *sel, &slot_w.r[..h]);
+                    let t = b.emul_base(v, oh[h - HLO]);
+                    acc = b.eadd(acc, t);
+                }
+                acc
+            })
+            .collect();
+        public.push(emit_counted_eq(&mut b, &slot_w.xi, &slot_w.r, &act));
+        public.push(emit_counted_eq(&mut b, &claim_row, &slot_w.r, &act));
+        let term = emit_table_term_at(
+            &mut b,
+            shape[0],
+            TablePairWires {
+                global: Some(PairWires {
+                    claim: &slot_w.claim,
+                    bus: shape[0].bus,
+                    z: slot_w.z,
+                    alpha_powers: &slot_w.alphas,
+                }),
+                local: None,
+            },
+            &factors,
+            &TermContext {
+                r: &slot_w.r,
+                xi: &slot_w.xi,
+                betas: &slot_w.betas,
+                lambdas: slot_w.lambdas,
+                lambda4: None,
+            },
+            &public,
+            0,
+            Some(padding),
+        );
         let mark_open = b.instrs().len();
         let tag = b.mul_add(g, jj, j);
         results.push(term.as_cell());
@@ -662,7 +788,6 @@ fn route(
             let off = felt(&mut b, at_off as u64);
             b.add(base, off)
         };
-        let one_f = felt(&mut b, 1);
         let mut a = felt(&mut b, 0);
         let mut acc_w = [zero; MAXP];
         let mut acc_c = [zero; MAXP];
@@ -677,9 +802,33 @@ fn route(
                     b.cap_read_at(ctx, idx).as_ext()
                 })
                 .collect();
+            // 5b: the split at NSTACK_MAX − n by the height's one-hot. High: `n − HLO` zeros, then
+            // at[..NSTACK_MAX − n]; low: at[NSTACK_MAX − n + i] for i < n.
+            let at_high: Vec<Ext> = (0..PFIX)
+                .map(|x| {
+                    let mut acc = zero;
+                    for h in HLO..=NCAP {
+                        if x >= h - HLO {
+                            let t = b.emul_base(at[x - (h - HLO)], oh[h - HLO]);
+                            acc = b.eadd(acc, t);
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            let at_low: Vec<Ext> = (0..NCAP)
+                .map(|x| {
+                    let mut acc = zero;
+                    for h in (HLO..=NCAP).filter(|&h| x < h) {
+                        let t = b.emul_base(at[NSTACK_MAX - h + x], oh[h - HLO]);
+                        acc = b.eadd(acc, t);
+                    }
+                    acc
+                })
+                .collect();
             let ordk = b.add(ord0, a);
-            let run = emit_run_weight(&mut b, &at[..NSTACK_MAX - n], gamma, sc, wc, ordk, ORD_BITS);
-            let low = emit_eq_eval(&mut b, &slot_w.r[..n], &at[NSTACK_MAX - n..]);
+            let run = emit_run_weight(&mut b, &at_high, gamma, sc, wc, ordk, ORD_BITS);
+            let low = emit_counted_eq(&mut b, &slot_w.r, &at_low, &act);
             let wk = b.emul(run, low);
             let hi = b.add(a, wc);
             let s_hi = b.cap_read_at(sums, hi).as_ext();
@@ -775,20 +924,22 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
                 refs.iter().map(|r| r.name()).collect::<Vec<_>>()
             )
         });
-    let n = 5usize;
-    let mut shapes = frame.shapes.clone();
-    shapes[air].1 = n;
-    let built = Shapes::build(&refs, &shapes, &[air]).expect("shape");
-    let ts = built.table_shapes();
-    let shape = [&ts[0], &ts[0]];
-    let fcount = shape[0]
-        .kinds
+    // Two heights of the kind: 5 for both members (slices 4 and 5a), then 5 and 7 (5b).
+    let built: Vec<Shapes> = [5usize, 7]
         .iter()
-        .filter(|k| k.source().is_some())
-        .count();
+        .map(|&n| {
+            let mut shapes = frame.shapes.clone();
+            shapes[air].1 = n;
+            Shapes::build(&refs, &shapes, &[air]).expect("shape")
+        })
+        .collect();
+    let ts: Vec<_> = built.iter().map(Shapes::table_shapes).collect();
+    let (s5, s7) = (&ts[0][0], &ts[1][0]);
+    let fcount = s5.kinds.iter().filter(|k| k.source().is_some()).count();
+    let cols = s5.num_columns;
     let mut rng = Rng(0x5EED);
     // Group 0 at n_max = n (no padding), group 1 at n_max = n + 3: different λ, r, ξ, β, z, α.
-    let mut occ = |n_max: usize| OccValues {
+    let mut occ = |n: usize, n_max: usize| OccValues {
         n_max,
         r: (0..n_max).map(|_| rng.ext()).collect(),
         xi: (0..n_max).map(|_| rng.ext()).collect(),
@@ -796,40 +947,54 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
         lambda: rng.ext(),
         z: rng.ext(),
         alpha: rng.ext(),
-        claim: (0..super::whir_bus::claim_point_vars(shape[0].bus.len(), n))
+        claim: (0..super::whir_bus::claim_point_vars(s5.bus.len(), n))
             .map(|_| rng.ext())
             .collect(),
         factors: (0..fcount).map(|_| rng.ext()).collect(),
     };
-    let vals = [occ(n), occ(n + 3)];
+    let same = [occ(5, 5), occ(5, 8)];
+    let mixed = [occ(5, 5), occ(7, 10)];
     // 5a: group 0 stacks at 2^14 with seven light columns of mixed heights ahead of the member
     // (four polynomials, the member in all four); group 1 at 2^15 with the member first and five
-    // light columns after it (two polynomials).
-    let cols = shape[0].num_columns;
-    let opens = [
-        OpenValues::new(&mut rng, n, cols, 14, vec![4, 5, 3, 5, 5, 2, 5], vec![]),
-        OpenValues::new(&mut rng, n, cols, 15, vec![], vec![3, 6, 2, 6, 4]),
+    // light columns after it (two polynomials). 5b: group 1's member at height 7 in a 2^16 stack
+    // (four polynomials, no padding of its points).
+    let group0 = || vec![4, 5, 3, 5, 5, 2, 5];
+    let group1 = || vec![3, 6, 2, 6, 4];
+    let opens_same = [
+        OpenValues::new(&mut rng, 5, cols, 14, group0(), vec![]),
+        OpenValues::new(&mut rng, 5, cols, 15, vec![], group1()),
+    ];
+    let opens_mixed = [
+        OpenValues::new(&mut rng, 5, cols, 14, group0(), vec![]),
+        OpenValues::new(&mut rng, 7, cols, 16, vec![], group1()),
     ];
     println!(
-        "R2K4 ECREC_W at log {n}: {} columns, {fcount} factors, {} roots, {} interactions, {} α powers",
-        shape[0].num_columns,
-        shape[0].ir.num_roots(),
-        shape[0].bus.len(),
-        super::whir_bus::alpha_powers_read(shape[0].bus)
+        "R2K4 ECREC_W at log 5: {cols} columns, {fcount} factors, {} roots, {} interactions, {} α powers",
+        s5.ir.num_roots(),
+        s5.bus.len(),
+        super::whir_bus::alpha_powers_read(s5.bus)
     );
-    for (g, o) in opens.iter().enumerate() {
-        let layout = StackedLayout::build(&heights_of(&o.before, n, cols, &o.after), o.n_stack)
-            .expect("layout");
-        println!(
-            "R2K5A group {g}: n_stack {}, {} polynomials, member ordinals {}..{}",
-            o.n_stack,
-            layout.num_polys(),
-            o.before.len(),
-            o.before.len() + cols
-        );
+    for (name, sh, opens) in [
+        ("5/5", [s5, s5], &opens_same),
+        ("5/7", [s5, s7], &opens_mixed),
+    ] {
+        for (g, o) in opens.iter().enumerate() {
+            let n = sh[g].num_vars;
+            let layout = StackedLayout::build(&heights_of(&o.before, n, cols, &o.after), o.n_stack)
+                .expect("layout");
+            println!(
+                "R2K5 {name} group {g}: member height {n}, n_stack {}, {} polynomials, ordinals {}..{}",
+                o.n_stack,
+                layout.num_polys(),
+                o.before.len(),
+                o.before.len() + cols
+            );
+        }
     }
-    route(shape, &vals, &opens, Tamper::None)
-        .expect("the honest route executes: both terms and both openings equal in place");
+    route([s5, s5], &same, &opens_same, Tamper::None)
+        .expect("heights 5/5: both terms and both openings equal in place");
+    route([s5, s7], &mixed, &opens_mixed, Tamper::None)
+        .expect("heights 5/7 through one body: both terms and both openings equal in place");
     for t in [
         Tamper::Duplicate,
         Tamper::Dropped,
@@ -843,10 +1008,13 @@ fn route2_kinds_one_typed_route_for_two_ecrec_w() {
         Tamper::PieceSplit,
         Tamper::PolySwap,
         Tamper::WidthShort,
+        Tamper::ForgedHeight,
+        Tamper::PastCapacity,
+        Tamper::BelowFloor,
     ] {
-        let e = route(shape, &vals, &opens, t).expect_err("a tampered route is refused");
+        let e = route([s5, s7], &mixed, &opens_mixed, t).expect_err("a tampered route is refused");
         println!(
-            "R2K4 {t:?} refused: {}",
+            "R2K5 {t:?} refused: {}",
             e.chars().take(160).collect::<String>()
         );
     }

@@ -849,6 +849,50 @@ pub(crate) fn emit_table_term(
     ctx: &TermContext<'_>,
     padding: Option<Ext>,
 ) -> Ext {
+    let num_vars = shape.num_vars;
+    let at = &ctx.r[..num_vars];
+    let mut public: Vec<Ext> = shape
+        .ir
+        .public_selectors()
+        .iter()
+        .map(|selector| emit_selector(b, *selector, at))
+        .collect();
+    public.push(emit_eq_eval(b, &ctx.xi[..num_vars], at));
+    // Each pair's `eq` weight at its claim's row point, in pair order:
+    // the weight slots after the zerocheck's.
+    for pair in [pair.global, pair.local].into_iter().flatten() {
+        let (claim_point, _, _) = pair.claim;
+        let row_point = &claim_point[claim_point.len() - num_vars..];
+        public.push(emit_eq_eval(b, row_point, at));
+    }
+    emit_table_term_at(
+        b,
+        shape,
+        pair,
+        factor_values,
+        ctx,
+        &public,
+        num_vars,
+        padding,
+    )
+}
+
+/// [`emit_table_term`] after its public factors. `public` holds the table's selectors at its row
+/// point, `eq(ξ, row point)` and each present pair's `eq(claim row point, row point)`, in that
+/// order; each pair's claim point ends with `row_vars` row coordinates (zero when the caller
+/// passes the interaction coordinates alone, as a route-2 slot of counted height does). Reads
+/// `ctx`'s `β` powers and `λ` powers only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_table_term_at(
+    b: &mut LfmBuilder,
+    shape: &TableShape<'_>,
+    pair: TablePairWires<'_>,
+    factor_values: &[Ext],
+    ctx: &TermContext<'_>,
+    public: &[Ext],
+    row_vars: usize,
+    padding: Option<Ext>,
+) -> Ext {
     let [lambda, lambda2, lambda3] = ctx.lambdas;
     let pair_powers = |first: usize| -> (Ext, Ext) {
         match first {
@@ -856,29 +900,13 @@ pub(crate) fn emit_table_term(
             _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
         }
     };
-    let (r, xi, betas) = (ctx.r, ctx.xi, ctx.betas);
-    let num_vars = shape.num_vars;
-    let at = &r[..num_vars];
+    let betas = ctx.betas;
     let (weight_r, weight_z) = weight_slots(shape.kinds.len());
     let present: Vec<(usize, PairWires<'_>)> = [(1, pair.global), (3, pair.local)]
         .into_iter()
         .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
         .collect();
-    let mut public: Vec<Ext> = shape
-        .ir
-        .public_selectors()
-        .iter()
-        .map(|selector| emit_selector(b, *selector, at))
-        .collect();
-    public.push(emit_eq_eval(b, &xi[..num_vars], at));
-    // Each pair's `eq` weight at its claim's row point, in pair order:
-    // the weight slots after the zerocheck's.
-    for (_, pair) in &present {
-        let (claim_point, _, _) = pair.claim;
-        let row_point = &claim_point[claim_point.len() - num_vars..];
-        public.push(emit_eq_eval(b, row_point, at));
-    }
-    let values = weave(shape.kinds, factor_values, &public);
+    let values = weave(shape.kinds, factor_values, public);
     let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
     let zerocheck = b.emul(values[weight_r], combined);
     let mut value = zerocheck;
@@ -889,7 +917,7 @@ pub(crate) fn emit_table_term(
             pair.bus,
             &BusInputs {
                 claim_point,
-                num_row_vars: num_vars,
+                num_row_vars: row_vars,
                 z: pair.z,
                 alpha_powers: pair.alpha_powers,
                 values: &values,
