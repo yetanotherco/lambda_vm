@@ -475,3 +475,108 @@ fn a_two_layer_step_of_the_wrong_shape_is_refused() {
         "a layer of one variable"
     );
 }
+
+/// Measure-only A/B arm (`LAMBDA_VM_GKR2_LEAN`, listed for deletion): the lean round kernels
+/// against today's on the same layer, every round's raw sums and the finish limb for limb, then
+/// each arm's round times. `GKR2_BENCH_DEPTH` (default 20) is the step's card variables `m`;
+/// `GKR2_BENCH_REPS` (default 3) the timed repetitions an arm, alternating.
+///
+/// ```text
+/// GKR2_BENCH_DEPTH=24 cargo test --release -p math-cuda --test gkr2_gruen -- lean --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "device bench; run by name"]
+fn lean_rounds_equal_todays_limb_for_limb_and_time_them() {
+    let _serial = serial();
+    let Ok(be) = backend() else {
+        eprintln!("no device; skipping");
+        return;
+    };
+    let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let m = env("GKR2_BENCH_DEPTH", 20);
+    let reps = env("GKR2_BENCH_REPS", 3);
+    let low = 6usize.min(m);
+    let num_vars = m + 2;
+    let (p, q) = layer(num_vars, 1 << num_vars, 0xBE7C4 + m as u64);
+    let mut rng = Rng(0x1EA1 ^ m as u64);
+    let point: Vec<[u64; 3]> = (0..m).map(|_| rng.ext()).collect();
+    let lambda = rng.ext();
+    let challenges: Vec<[u64; 3]> = (0..m).map(|_| rng.ext()).collect();
+    let half_lambda = raw(&(&value(&lambda) * E::from(2u64).inv().unwrap()));
+    let flat: Vec<u64> = point.iter().flatten().copied().collect();
+    let run = |lean: bool| -> (Run, Vec<f64>) {
+        let stream = be.next_stream();
+        let tree = DeviceFractionTree::from_device(
+            stream.clone(),
+            upload(&stream, &p),
+            upload(&stream, &q),
+        )
+        .expect("a tree");
+        let input = tree.num_layers() - 1;
+        let mut card = tree.layer_gruen2(input, &flat, low).expect("a step");
+        card.use_slot(RoundSlot::On);
+        card.use_lean(lean);
+        stream.synchronize().expect("sync");
+        let mut sums = Vec::new();
+        let mut times = Vec::new();
+        for j in 0..card.rounds() {
+            let fold = (j > 0).then(|| &challenges[j - 1]);
+            let t = std::time::Instant::now();
+            sums.push(card.round(fold, &lambda, &half_lambda, false).expect("a round"));
+            times.push(t.elapsed().as_secs_f64());
+        }
+        let last = (card.rounds() > 0).then(|| &challenges[card.rounds() - 1]);
+        let finish = card.finish(last).expect("the finish");
+        ((sums, finish), times)
+    };
+    let (want, _) = run(false);
+    let (got, _) = run(true);
+    assert_eq!(got.0.len(), want.0.len(), "rounds");
+    for (j, (g, w)) in got.0.iter().zip(&want.0).enumerate() {
+        assert_eq!(g, w, "m {m}: round {j}'s raw sums, lean against today");
+    }
+    assert_eq!(got.1, want.1, "m {m}: the finish's raw limbs, lean against today");
+    eprintln!("GKR2 LEAN XCHECK m {m}: {} rounds + finish equal limb for limb", want.0.len());
+    let mut best = [vec![f64::MAX; m - low], vec![f64::MAX; m - low]];
+    for _ in 0..reps {
+        for (arm, lean) in [(0usize, false), (1, true), (1, true), (0, false)] {
+            let (_, times) = run(lean);
+            for (b, t) in best[arm].iter_mut().zip(times) {
+                *b = b.min(t);
+            }
+        }
+    }
+    let (mut tot, mut big) = ([0.0f64; 2], [0.0f64; 2]);
+    let mut big_bytes = 0.0f64;
+    for j in 0..m - low {
+        let quarter = (1u64 << (m - j - 1)) as f64;
+        let bytes = if j == 0 { 384.0 } else { 1152.0 } * quarter;
+        for arm in 0..2 {
+            tot[arm] += best[arm][j];
+        }
+        if quarter >= (1u64 << 17) as f64 {
+            for arm in 0..2 {
+                big[arm] += best[arm][j];
+            }
+            big_bytes += bytes;
+        }
+        eprintln!(
+            "GKR2 LEAN ROUND m {m} j {j} quarter 2^{} today {:.1} us lean {:.1} us ratio {:.3}",
+            m - j - 1,
+            best[0][j] * 1e6,
+            best[1][j] * 1e6,
+            best[1][j] / best[0][j]
+        );
+    }
+    eprintln!(
+        "GKR2 LEAN SUM m {m}: rounds today {:.3} ms lean {:.3} ms ratio {:.3}; big rounds (quarter >= 2^17) today {:.3} ms ({:.0} GB/s) lean {:.3} ms ({:.0} GB/s) ratio {:.3}",
+        tot[0] * 1e3,
+        tot[1] * 1e3,
+        tot[1] / tot[0],
+        big[0] * 1e3,
+        big_bytes / big[0].max(1e-12) / 1e9,
+        big[1] * 1e3,
+        big_bytes / big[1].max(1e-12) / 1e9,
+        big[1] / big[0].max(1e-12)
+    );
+}
