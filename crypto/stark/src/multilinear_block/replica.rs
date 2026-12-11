@@ -273,6 +273,7 @@ where
                     split_on_host: false,
                     indexed_level: false,
                     inproc: None,
+                    owner_admission: false,
                 },
             ));
         }
@@ -280,9 +281,12 @@ where
     }
 
     /// Phase B of one owner's groups under `overlap`, the one-card base's
-    /// policy. On (pinned or on), every transition opens a group beside the
-    /// next group's argue, and a transition in which a counted refusal, device
-    /// fallback or drain-and-trim rose turns the later openings serial. The
+    /// policy plus an admission test. On (pinned or on), a transition opens a
+    /// group beside the next group's argue when the ledger has room for it
+    /// ([`super::OWNER_OVERLAP_ARGUE_BYTES`]; short, the group opens alone and
+    /// the next transition is tested again), and a transition in which a
+    /// counted refusal, device fallback or drain-and-trim rose turns the later
+    /// openings serial. The
     /// count is compared after an overlapped turn that succeeded: it does not
     /// replay that turn, and an error in the opening or the argue returns
     /// before it (the owner's error). Off, every group opens alone. Either way
@@ -294,6 +298,7 @@ where
     pub(crate) fn set_owner_phase_b(&mut self, overlap: PhaseBOverlap) {
         self.overlap = overlap;
         self.overlap_planned = false;
+        self.owner_admission = true;
     }
 
     /// Open one owner's groups using the common pipeline after Bind. Local

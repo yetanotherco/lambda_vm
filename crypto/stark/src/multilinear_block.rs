@@ -253,6 +253,10 @@ pub struct GroupStamps {
     /// the plan kept the group's openings alone, and the plan's bytes (what
     /// it needed beside the next group's argue, and what the budget had free).
     pub overlap_planned_out: bool,
+    /// On a pair owner: the ledger had less free than the admission test asks
+    /// ([`OWNER_OVERLAP_ARGUE_BYTES`]), so the group's openings ran alone; no
+    /// latch, the next transition is tested again.
+    pub owner_room_short: bool,
     pub overlap_plan_need: u64,
     pub overlap_plan_free: u64,
     /// Under resident pricing, the plan admitted the group's openings beside
@@ -2592,6 +2596,9 @@ pub struct OverlapFaults {
     /// Under the planned overlap: the plan refuses to open the group at this
     /// place beside the next group's argue (it opens alone).
     pub overlap_refused_at: Option<usize>,
+    /// On a pair owner: the admission test ([`OWNER_OVERLAP_ARGUE_BYTES`])
+    /// finds too little free at this place (the group opens alone).
+    pub owner_room_short_at: Option<usize>,
     /// Under the upload once: the plan refuses the store of the group at this
     /// place (it copies its prepared columns twice, as without the knob).
     pub upload_once_refused_at: Option<usize>,
@@ -2731,6 +2738,9 @@ where
     split_on_host: bool,
     indexed_level: bool,
     inproc: Option<InprocRequest<F>>,
+    /// A pair owner's phase B ([`Self::set_owner_phase_b`]): each overlapped
+    /// transition is admitted only on [`OWNER_OVERLAP_ARGUE_BYTES`] of room.
+    owner_admission: bool,
 }
 
 /// Which two-card knob lets a block's phase B split ([`BlockCommitted`]): the
@@ -3690,6 +3700,7 @@ where
             split_on_host: false,
             indexed_level: false,
             inproc: None,
+            owner_admission: false,
         };
         Ok((block, indexes))
     }
@@ -4789,6 +4800,27 @@ fn overlap_commit_growth(next: &GroupStamps) -> u64 {
 /// Under the planned overlap, the card kept free beside the plan.
 const OVERLAP_MARGIN_BYTES: u64 = 1 << 30;
 
+/// A pair owner's admission test for an overlapped transition: the ledger's
+/// free bytes when the group's openings would be put beside the next group's
+/// argue must cover this, the next group's columns still to go up and
+/// [`OVERLAP_MARGIN_BYTES`]; otherwise the group opens alone first and the
+/// next transition is tested again (no latch). It stands for what the
+/// transition adds to the ledger over what is held at admission: the next
+/// argue's carries, trees and zerocheck session, the pending group's opening
+/// (its codewords' working set) and the following group's upload beside the
+/// argue. A group holds at most the format's group polynomials (four of a
+/// 2^27 stack under BLAKE3, `BLOCK_GROUP_POLYS` / `B3_BASE_GROUP_POLYS`), so
+/// its columns are at most 2^29 words (4 GiB); nothing in the code bounds
+/// the argue's working set by that cap (its trees scale with each table's
+/// rows times its power-of-two-padded interaction count), so this is a
+/// measured allowance, not a price: on the pair's blocks up to 167.5 M cycles
+/// a transition added 4.3 to 12.2 GiB, and under a budget short of that the
+/// unguarded overlap fell to host trees, host zerochecks and a physical
+/// out-of-memory recovered on the host (+2 to +31 s a block). At the default
+/// budget of a 32 GiB card the ledger had at least 17 GiB free at every
+/// admission, so every transition still overlaps there.
+pub(crate) const OWNER_OVERLAP_ARGUE_BYTES: u64 = 12 << 30;
+
 /// Whether the card holds `argued`'s openings beside the argue of the group
 /// stamped `next`, and the plan's bytes `(need, free)`: the group's openings'
 /// planned bytes (the larger of its own stack's revive over its resident
@@ -5821,6 +5853,7 @@ where
         split_on_host,
         indexed_level,
         inproc,
+        owner_admission,
     } = committed;
     let n = sizes.len();
     let mut seen = vec![false; n];
@@ -6860,7 +6893,23 @@ where
                         argued.store_promise.is_some()
                     }
                 };
-            if (overlapping || planned_beside) && !latched && next_g.is_some() {
+            // A pair owner's admission test (no latch: a short transition
+            // opens the group alone and the next one is tested again).
+            let owner_room = match next_g {
+                Some(next) if owner_admission && overlapping && !latched => {
+                    let budget = multilinear::gpu::reserve_budget();
+                    let free = budget.saturating_sub(multilinear::gpu::ledger_reserved());
+                    let need = next_columns_bytes(stamps[next].cells, pre_uploaded.is_some(), true)
+                        .saturating_add(OWNER_OVERLAP_ARGUE_BYTES)
+                        .saturating_add(OVERLAP_MARGIN_BYTES);
+                    let room = (budget == 0 || free >= need)
+                        && overlap_faults.owner_room_short_at != Some(p);
+                    stamps[g].owner_room_short = !room;
+                    room
+                }
+                _ => true,
+            };
+            if ((overlapping && owner_room) || planned_beside) && !latched && next_g.is_some() {
                 // Opened beside the next group's argue.
                 prev = Some(argued);
                 continue;

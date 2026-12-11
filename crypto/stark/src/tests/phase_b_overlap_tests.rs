@@ -897,6 +897,55 @@ fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
     );
 }
 
+/// ★ A pair owner's admission test: with room at every admission every
+/// transition overlaps; a transition short of room opens its group alone,
+/// the later ones with room overlap again (no latch), and the proof is the
+/// serial proof.
+#[test]
+fn an_owners_short_transition_opens_alone_and_the_rest_overlap() {
+    let n = SIZES.len();
+    let owner = |faults: OverlapFaults| {
+        prove_block(
+            &config(ArgueFormat::PerTable),
+            PhaseBOverlap::Off,
+            &in_order(),
+            faults,
+            &|block| block.set_owner_phase_b(PhaseBOverlap::Pinned),
+        )
+        .0
+        .expect("prove")
+    };
+    let (serial, _) = prove(
+        ArgueFormat::PerTable,
+        PhaseBOverlap::Off,
+        &in_order(),
+        OverlapFaults::default(),
+    );
+    let serial = serial.expect("prove");
+    let roomy = owner(OverlapFaults::default());
+    assert_eq!(bytes(&roomy), bytes(&serial));
+    let s = stamps(&roomy);
+    assert_eq!(s.iter().filter(|g| g.overlapped).count(), n - 1);
+    assert!(s.iter().all(|g| !g.owner_room_short));
+    let short = owner(OverlapFaults {
+        owner_room_short_at: Some(2),
+        ..OverlapFaults::default()
+    });
+    assert_eq!(bytes(&short), bytes(&serial));
+    let s = stamps(&short);
+    let overlapped: Vec<usize> = (0..n).filter(|&g| s[g].overlapped).collect();
+    let expected: Vec<usize> = (0..n - 1).filter(|&g| g != 2).collect();
+    assert_eq!(
+        overlapped, expected,
+        "only the short transition opens alone"
+    );
+    assert!(s[2].owner_room_short && !s[2].overlapped);
+    assert!(
+        s.iter().all(|g| !g.serial_after_refusal),
+        "a short transition does not latch"
+    );
+}
+
 /// The order phase B takes under `reorder`, from group order: each turn's
 /// re-ranking applied as the prover applies it.
 fn taken_under(reorder: &PhaseBReorder<'_>) -> Vec<usize> {
