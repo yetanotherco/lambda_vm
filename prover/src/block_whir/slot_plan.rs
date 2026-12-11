@@ -3757,14 +3757,36 @@ mod tests {
         // `T2_OPEN=table`: the slot's stack offset from data bits once (three rows a bit), each
         // column's prefix at its constant offset within the table as today.
         let per_table = std::env::var("T2_OPEN").is_ok_and(|v| v == "table");
+        // `T2_OPEN=carry` (D-ROUTE2-KINDS slice 2): the slot's columns as run pieces, each piece's
+        // weight by `emit_run_weight` (measured rows) at the physical maximum of pieces (one more
+        // than the polynomials the slot can span, plus a prepared run), its low equality, its
+        // routing into one of the group's four polynomials; per column the γ power, the claimed
+        // fold and one more (3 XALU).
+        // A kind's width is fixed, so its program takes the cheaper of the run form and the
+        // per-column form (`cols · (3 + 3p)` XALU, a prefix decomposition a column).
+        let carry = std::env::var("T2_OPEN").is_ok_and(|v| v == "carry");
+        let pieces = (cols << h).div_ceil(1 << 27) + 2;
+        let run = run_weight_rows(p, 16);
+        let run_total = pieces * run.iter().sum::<usize>()
+            + cols * 3
+            + pieces * (3 * h + 1 + 2 * MAXP)
+            + pieces * (MAXP + 4);
+        let carry = carry && run_total < cols * (3 + 3 * p) + cols;
+        if reserved && carry {
+            for (i, n) in run.iter().enumerate() {
+                r[i] += pieces * n;
+            }
+            r[chip::XALU] += cols * 3 + pieces * (3 * h + 1 + 2 * MAXP) + 4;
+            r[chip::BALU] += pieces * (MAXP + 4);
+        }
         if reserved && per_table {
             r[chip::XALU] += cols * (3 + p) + 3 * p + 4;
         }
-        if reserved && !per_table {
+        if reserved && !per_table && !carry {
             r[chip::XALU] += cols * (3 + 3 * p) + 4;
         }
         if reserved {
-            r[chip::BITDEC] += cols + 3;
+            r[chip::BITDEC] += if carry { 3 } else { cols + 3 };
             r[chip::CAP] += cols;
             r[chip::CAP_READ] += cols;
             r[chip::BALU] += cols + 3;
@@ -3773,6 +3795,332 @@ mod tests {
             r[chip::XALU] += cols * (3 + p);
         }
         (r, 24 * (factors + cols), arg.degree)
+    }
+
+    /// D-ROUTE2-KINDS slice 2: the carry-safe weight of one run piece of a stacked polynomial, with
+    /// the piece's place as data. `at_high` = the stack's high coordinates (most significant first,
+    /// `p` of them, the piece's columns at height `n_stack − p`), `start` = the first column's
+    /// subcube index (`offset >> h`, `p` bits), `width` = its column count (`p + 1` bits), `ordinal`
+    /// = its first column's batching index (`ord_bits` bits). Returns
+    /// `γ^ordinal · Σ_{j < width, start + j < 2^p} γ^j · eq(bits(start + j), at_high)`: a low-to-high
+    /// scan over four states (address carry, `j < width` so far), each bit's factor `at` or `1 − at`
+    /// from the sum bit, `γ^(2^k)` when `j`'s bit is one. No inverse of γ; γ = 0 keeps γ⁰ = 1.
+    #[allow(clippy::too_many_lines)]
+    fn emit_run_weight(
+        b: &mut crate::lfm::builder::LfmBuilder,
+        at_high: &[crate::lfm::builder::Ext],
+        gamma: crate::lfm::builder::Ext,
+        start: crate::lfm::builder::Felt,
+        width: crate::lfm::builder::Felt,
+        ordinal: crate::lfm::builder::Felt,
+        ord_bits: usize,
+    ) -> crate::lfm::builder::Ext {
+        use crate::lfm::builder::Ext;
+        use crate::tables::types::FEE;
+        let p = at_high.len();
+        let sb = b.bit_dec(start, p);
+        let wb = b.bit_dec(width, p + 1);
+        let ob = b.bit_dec(ordinal, ord_bits);
+        let one = b.ext_const(&FEE::one());
+        let zero = b.ext_const(&FEE::zero());
+        // v[c][l]: carry c out of the bits so far, l = (j's low bits < width's low bits).
+        let mut v: [[Option<Ext>; 2]; 2] = [[Some(one), None], [None, None]];
+        let mut g = gamma;
+        let add = |b: &mut crate::lfm::builder::LfmBuilder, x: Option<Ext>, y: Option<Ext>| match (
+            x, y,
+        ) {
+            (Some(x), Some(y)) => Some(b.eadd(x, y)),
+            (x, None) => x,
+            (None, y) => y,
+        };
+        for k in 0..p {
+            let a = at_high[p - 1 - k];
+            let (s_, u_) = (sb[k].as_felt(), wb[k].as_felt());
+            // e(s) = (1 − a) + s·(2a − 1), e(1 − s) = 1 − e(s).
+            let a2 = b.eadd(a, a);
+            let d = b.esub(a2, one);
+            let na = b.esub(one, a);
+            let sd = b.emul_base(d, s_);
+            let fs = b.eadd(na, sd);
+            let fn_ = b.esub(one, fs);
+            let (fs_g, fn_g) = (b.emul(fs, g), b.emul(fn_, g));
+            // The factor of (carry c, j's bit): the sum bit is s ⊕ j ⊕ c.
+            let factor = |c: usize, j: usize| match (c ^ j, j) {
+                (0, 0) => fs,
+                (0, _) => fs_g,
+                (_, 0) => fn_,
+                _ => fn_g,
+            };
+            let t = |b: &mut crate::lfm::builder::LfmBuilder, c: usize, l: usize, j: usize| {
+                v[c][l].map(|x| b.emul(x, factor(c, j)))
+            };
+            // Destinations: carry c' = c when j = c, else s; l' = u when j = l, else 1 − j.
+            let a_0u = t(b, 0, 0, 0);
+            let a_01 = t(b, 0, 1, 0);
+            let a_10 = t(b, 1, 0, 1);
+            let a_1u = t(b, 1, 1, 1);
+            let x = t(b, 1, 0, 0);
+            let y = t(b, 0, 1, 1);
+            let a_su = add(b, x, y);
+            let a_s1 = t(b, 1, 1, 0);
+            let a_s0 = t(b, 0, 0, 1);
+            let split = |b: &mut crate::lfm::builder::LfmBuilder, x: Option<Ext>, bit| {
+                x.map(|x| {
+                    let hi = b.emul_base(x, bit);
+                    (b.esub(x, hi), hi)
+                })
+                .map_or((None, None), |(lo, hi)| (Some(lo), Some(hi)))
+            };
+            let (q_su, p_su) = split(b, a_su, s_);
+            let (q_s1, p_s1) = split(b, a_s1, s_);
+            let (q_s0, p_s0) = split(b, a_s0, s_);
+            let b0u = add(b, a_0u, q_su);
+            let b1u = add(b, a_1u, p_su);
+            let (b0_ge, b0_lt) = split(b, b0u, u_);
+            let (b1_ge, b1_lt) = split(b, b1u, u_);
+            let n00 = add(b, b0_ge, q_s0);
+            let n01 = add(b, b0_lt, a_01);
+            let n01 = add(b, n01, q_s1);
+            let n10 = add(b, b1_ge, a_10);
+            let n10 = add(b, n10, p_s0);
+            let n11 = add(b, b1_lt, p_s1);
+            v = [[n00, n01], [n10, n11]];
+            if k + 1 < p.max(ord_bits) {
+                g = b.emul(g, g);
+            }
+        }
+        // width = 2^p (its bit p) takes every in-range j.
+        let lt = v[0][1].unwrap_or(zero);
+        let all = v[0][0].map(|x| b.emul_base(x, wb[p].as_felt()));
+        let run = add(b, Some(lt), all).expect("a value");
+        // γ^ordinal = Π (1 + bit·(γ^(2^k) − 1)).
+        let mut pw = one;
+        let mut gk = gamma;
+        for (k, bit) in ob.iter().enumerate() {
+            let m1 = b.esub(gk, one);
+            let f = b.emul_base(m1, bit.as_felt());
+            let f = b.eadd(one, f);
+            pw = b.emul(pw, f);
+            if k + 1 < ord_bits {
+                gk = b.emul(gk, gk);
+            }
+        }
+        b.emul(pw, run)
+    }
+
+    /// The rows [`emit_run_weight`] emits for one piece at `p` high coordinates and `ord_bits`
+    /// ordinal bits, by chip.
+    fn run_weight_rows(p: usize, ord_bits: usize) -> [usize; crate::lfm::compiler::NUM_CHIPS] {
+        use crate::lfm::builder::LfmBuilder;
+        use crate::tables::types::{FE, FEE};
+        let mut b = LfmBuilder::new();
+        let at: Vec<_> = (0..p)
+            .map(|i| b.ext_const(&FEE::from(3 + i as u64)))
+            .collect();
+        let gamma = b.ext_const(&FEE::from(7u64));
+        let (st, w, o) = (
+            b.felt_const(FE::from(1u64)),
+            b.felt_const(FE::from(2u64)),
+            b.felt_const(FE::from(3u64)),
+        );
+        let before = b.instrs().len();
+        let _ = emit_run_weight(&mut b, &at, gamma, st, w, o, ord_bits);
+        let mut rows = [0usize; crate::lfm::compiler::NUM_CHIPS];
+        for i in &b.instrs()[before..] {
+            let (c, n) = crate::lfm::compiler::chip_rows_of(i);
+            rows[c] += n;
+        }
+        rows
+    }
+
+    /// D-ROUTE2-KINDS slice 2: the carry-safe run weight equals the stacked weight natively, run by
+    /// run, on mixed heights, alignments with carries, a table split across two polynomials, a
+    /// prepared/committed pair of layouts, non-Boolean points and γ ∈ {0, 1, random}: per
+    /// polynomial, `emit_weight_at` (the production verifier's emitter) executed, a direct host
+    /// sum, and Σ over runs of `eq(point, at_low) · emit_run_weight` executed agree.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn route2_kinds_carry_safe_run_weight() {
+        use crate::lfm::builder::LfmBuilder;
+        use crate::lfm::compiler::compile;
+        use crate::lfm::executor::execute;
+        use crate::lfm::whir_poly::emit_eq_eval;
+        use crate::lfm::whir_stacked::{ColumnClaim, emit_weight_at};
+        use crate::lfm::word::word_as_ext;
+        use crate::tables::types::{FE, FEE};
+        use multilinear::stacking::StackedLayout;
+        let mut seed = 0x5EED_u64;
+        let mut rnd = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            FE::from(seed >> 1)
+        };
+        // (n_stack, runs as (height, columns)), each run one table: one claimed point.
+        type Case = (&'static str, usize, Vec<(usize, usize)>);
+        let cases: Vec<Case> = vec![
+            ("aligned", 8, vec![(3, 5), (2, 6), (4, 3)]),
+            ("carry", 8, vec![(0, 7), (3, 13), (1, 2)]),
+            (
+                "mixed heights",
+                9,
+                vec![(5, 1), (2, 9), (4, 2), (1, 5), (3, 7)],
+            ),
+            ("two polys", 7, vec![(4, 5), (3, 11), (2, 4)]),
+            ("whole poly", 6, vec![(3, 8), (3, 3)]),
+            ("prepared", 8, vec![(3, 6), (5, 3)]),
+            ("committed", 9, vec![(3, 21), (6, 2), (2, 9)]),
+        ];
+        let mut checked = 0usize;
+        for (name, n_stack, runs) in &cases {
+            let heights: Vec<usize> = runs
+                .iter()
+                .flat_map(|&(h, w)| std::iter::repeat_n(h, w))
+                .collect();
+            let layout = StackedLayout::build(&heights, *n_stack).expect("layout");
+            let pl = layout.placements();
+            for gamma_v in [FEE::zero(), FEE::one(), FEE::new([rnd(), rnd(), rnd()])] {
+                let at_v: Vec<FEE> = (0..*n_stack)
+                    .map(|_| FEE::new([rnd(), rnd(), rnd()]))
+                    .collect();
+                let points_v: Vec<Vec<FEE>> = runs
+                    .iter()
+                    .map(|&(h, _)| (0..h).map(|_| FEE::new([rnd(), rnd(), rnd()])).collect())
+                    .collect();
+                let run_of: Vec<usize> = runs
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(r, &(_, w))| std::iter::repeat_n(r, w))
+                    .collect();
+                // Host: Σ_c γ^c · Π_i eq(prefix bit, at_i) · eq(point, at_low).
+                let eqv = |x: &[FEE], y: &[FEE]| -> FEE {
+                    x.iter().zip(y).fold(FEE::one(), |acc, (a, b)| {
+                        acc * (a * b + (FEE::one() - a) * (FEE::one() - b))
+                    })
+                };
+                let mut host = vec![FEE::zero(); layout.num_polys()];
+                for (c, place) in pl.iter().enumerate() {
+                    let pre = n_stack - place.num_vars;
+                    let ind = place
+                        .prefix_bits()
+                        .iter()
+                        .zip(&at_v[..pre])
+                        .fold(FEE::one(), |acc, (&bit, a)| {
+                            acc * if bit { *a } else { FEE::one() - a }
+                        });
+                    host[place.poly] +=
+                        gamma_v.pow(c as u64) * ind * eqv(&points_v[run_of[c]], &at_v[pre..]);
+                }
+                let mut b = LfmBuilder::new();
+                let at: Vec<_> = at_v.iter().map(|x| b.ext_const(x)).collect();
+                let gamma = b.ext_const(&gamma_v);
+                let points: Vec<Vec<_>> = points_v
+                    .iter()
+                    .map(|pt| pt.iter().map(|x| b.ext_const(x)).collect())
+                    .collect();
+                let powers: Vec<_> = (0..pl.len())
+                    .map(|c| b.ext_const(&gamma_v.pow(c as u64)))
+                    .collect();
+                let claims: Vec<ColumnClaim<'_>> = (0..pl.len())
+                    .map(|c| ColumnClaim {
+                        point: &points[run_of[c]],
+                        weight: powers[c],
+                    })
+                    .collect();
+                let native: Vec<_> = (0..layout.num_polys())
+                    .map(|poly| emit_weight_at(&mut b, &layout, poly, &claims, &at))
+                    .collect();
+                // The runs cut into pieces at polynomial boundaries, each piece's place as data.
+                let mut mine: Vec<Option<crate::lfm::builder::Ext>> =
+                    vec![None; layout.num_polys()];
+                let mut pieces = 0usize;
+                let mut c = 0usize;
+                while c < pl.len() {
+                    let r = run_of[c];
+                    let mut e = c;
+                    while e < pl.len() && run_of[e] == r && pl[e].poly == pl[c].poly {
+                        e += 1;
+                    }
+                    let h = pl[c].num_vars;
+                    let pre = n_stack - h;
+                    let start = b.felt_const(FE::from((pl[c].offset >> h) as u64));
+                    let width = b.felt_const(FE::from((e - c) as u64));
+                    let ord = b.felt_const(FE::from(c as u64));
+                    let w = emit_run_weight(&mut b, &at[..pre], gamma, start, width, ord, 8);
+                    let low = emit_eq_eval(&mut b, &points[r], &at[pre..]);
+                    let term = b.emul(w, low);
+                    let poly = pl[c].poly;
+                    mine[poly] = Some(match mine[poly] {
+                        None => term,
+                        Some(acc) => b.eadd(acc, term),
+                    });
+                    pieces += 1;
+                    c = e;
+                }
+                for poly in 0..layout.num_polys() {
+                    b.public(native[poly].as_cell());
+                    b.public(mine[poly].expect("a run in every polynomial").as_cell());
+                }
+                let program = compile(b.finish());
+                let exec = execute(&program, &[]).expect("executes");
+                let out: Vec<FEE> = exec
+                    .public_words
+                    .iter()
+                    .map(|(_, w)| word_as_ext(w).expect("ext"))
+                    .collect();
+                for poly in 0..layout.num_polys() {
+                    assert_eq!(
+                        out[2 * poly],
+                        host[poly],
+                        "{name} poly {poly}: emit_weight_at vs host"
+                    );
+                    assert_eq!(
+                        out[2 * poly + 1],
+                        host[poly],
+                        "{name} poly {poly} γ {gamma_v:?}: carry-safe run weight vs host"
+                    );
+                    checked += 1;
+                }
+                if gamma_v == FEE::one() {
+                    println!(
+                        "R2K2 {name}: n_stack {n_stack}, runs {runs:?}, polys {}, pieces {pieces}, starts {:?}",
+                        layout.num_polys(),
+                        pl.iter()
+                            .map(|x| (x.poly, x.offset >> x.num_vars))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+        // A tampered start (one more) moves the weight: the check is not vacuous.
+        let mut b = LfmBuilder::new();
+        let at: Vec<_> = (0..5)
+            .map(|i| b.ext_const(&FEE::from(5 + 2 * i as u64)))
+            .collect();
+        let gamma = b.ext_const(&FEE::from(3u64));
+        let (s0, s1, w, o) = (
+            b.felt_const(FE::from(3u64)),
+            b.felt_const(FE::from(4u64)),
+            b.felt_const(FE::from(6u64)),
+            b.felt_const(FE::from(2u64)),
+        );
+        let x = emit_run_weight(&mut b, &at, gamma, s0, w, o, 4);
+        let y = emit_run_weight(&mut b, &at, gamma, s1, w, o, 4);
+        b.public(x.as_cell());
+        b.public(y.as_cell());
+        let exec = execute(&compile(b.finish()), &[]).expect("executes");
+        assert_ne!(
+            word_as_ext(&exec.public_words[0].1),
+            word_as_ext(&exec.public_words[1].1),
+            "a shifted start changes the weight"
+        );
+        for p in [6usize, 11, 16, 22] {
+            println!(
+                "R2K2 ROWS p {p} ordinal bits 16: {:?}",
+                run_weight_rows(p, 16)
+            );
+        }
+        println!("R2K2 checked {checked} polynomial weights, all equal");
     }
 
     /// T2 slice 1a, profile `two`: the kinds the normal profile leaves to a precompile profile.
