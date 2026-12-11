@@ -1174,7 +1174,10 @@ pub struct Gruen2Layer {
 pub fn gkr2_lean_default() -> bool {
     static LEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LEAN.get_or_init(|| {
-        std::env::var("LAMBDA_VM_GKR2_LEAN").is_ok_and(|v| !v.is_empty() && v != "0")
+        math::env_word::switch_word("LAMBDA_VM_GKR2_LEAN", std::env::var("LAMBDA_VM_GKR2_LEAN").ok().as_deref())
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     })
 }
 

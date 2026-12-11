@@ -65,7 +65,10 @@ const WARP_SHARED_LIMIT: usize = 96 * 1024;
 pub fn coset_warp_default() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LAMBDA_VM_COSET_WARP").is_ok_and(|v| !v.is_empty() && v != "0")
+        math::env_word::switch_word("LAMBDA_VM_COSET_WARP", std::env::var("LAMBDA_VM_COSET_WARP").ok().as_deref())
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     })
 }
 
