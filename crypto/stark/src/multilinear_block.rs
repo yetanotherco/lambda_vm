@@ -591,8 +591,8 @@ pub(crate) use zc_lane::{RetryEvent, RetryTest};
 pub use phase_a_lanes::{LanePolicy, PhaseALanes};
 #[doc(hidden)]
 pub use zc_lane::{
-    LaneDefer, LaneLimits, LaneState, MergeStamp, ZcLaneStamp, local_lane_lines, merge_probe_lines,
-    zc_lane_lines,
+    LaneDefer, LaneLimits, LaneState, MergeStamp, ZcLaneStamp, flush_walk_events, local_lane_lines,
+    merge_probe_lines, walk_event, zc_lane_lines,
 };
 
 /// The label that opens a group's probe transcript ([`CsProbe`]): no proof's
@@ -3462,7 +3462,13 @@ where
                         });
                         let _ = room_rx.recv();
                         let t = Instant::now();
+                        walk_event(format_args!("next-upload-start g={index}"));
                         let store = upload_for_commit(&group);
+                        walk_event(format_args!(
+                            "next-upload-end g={index} secs={:.6} ok={}",
+                            t.elapsed().as_secs_f64(),
+                            store.is_some()
+                        ));
                         (
                             group,
                             store,

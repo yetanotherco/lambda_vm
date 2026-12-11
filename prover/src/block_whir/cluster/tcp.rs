@@ -1354,9 +1354,17 @@ fn open_owner(
     let (local_b_bins, local_b_secs) = groups.iter().fold((0usize, 0.0f64), |(n, t), (_, _, s)| {
         (n + s.local_b.len(), t + s.local_b.iter().sum::<f64>())
     });
+    // ⛔ Readout only (the walk's gaps): each group's local bins left to
+    // phase B, `group:bins:seconds`.
+    let local_b_groups = groups
+        .iter()
+        .filter(|(_, _, s)| !s.local_b.is_empty())
+        .map(|(g, _, s)| format!("{g}:{}:{:.6}", s.local_b.len(), s.local_b.iter().sum::<f64>()))
+        .collect::<Vec<_>>()
+        .join(",");
     clock.mark_with(
         "owner-local-b",
-        format_args!(" bins={local_b_bins} seconds={local_b_secs:.6}"),
+        format_args!(" bins={local_b_bins} seconds={local_b_secs:.6} groups={local_b_groups}"),
     );
     let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
     let peak = groups

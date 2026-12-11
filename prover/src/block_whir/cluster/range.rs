@@ -1743,8 +1743,14 @@ pub(in crate::block_whir) fn commit_many<'a>(
                 // A group comes with its tables made (the coordinator's global
                 // groups, [`materialize_all`] beside its finish commits) or as
                 // witness tables, made here.
+                multilinear_block::walk_event(format_args!(
+                    "assign g={index} made={} witness={}",
+                    group.tables.len(),
+                    group.witness.len()
+                ));
                 let mut tables = group.tables;
                 tables.extend(materialize_all(group.witness)?);
+                multilinear_block::walk_event(format_args!("materialized g={index}"));
                 Ok((index, tables))
             });
             match group {
@@ -1783,6 +1789,32 @@ pub(in crate::block_whir) fn commit_many<'a>(
             .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| pick(a, t))))
             .unwrap_or(0.0)
     };
+    // ⛔ Readout only (the walk's gaps): each group's lane line, and the
+    // walk's event timeline.
+    let lane_stamps: Vec<multilinear_block::GroupStamps> =
+        stamps.iter().map(|s| (*s).clone()).collect();
+    eprint!("{}", multilinear_block::local_lane_lines(&lane_stamps));
+    for ((index, _), s) in committed.iter().zip(&lane_stamps) {
+        eprintln!(
+            "WALK GROUP {index}: wait {:.6} · upload {:.6} paid {:.6} · commit {:.6} · committed@{:.6} · lane {} committed@{:.6} start {:.6} end {:.6} · bins {} of {} · store {}",
+            s.wait_a,
+            s.upload_a,
+            s.upload_paid,
+            s.commit,
+            s.committed_at,
+            match s.zc_lane.state {
+                multilinear_block::LaneState::Deferred(why) => format!("{why:?}"),
+                other => format!("{other:?}"),
+            },
+            s.zc_lane.committed_at,
+            s.zc_lane.started_at,
+            s.zc_lane.ended_at,
+            s.zc_lane.bins_ran,
+            s.zc_lane.bins,
+            s.zc_lane.store_bytes,
+        );
+    }
+    multilinear_block::flush_walk_events(&format!("{}", stamps.len()));
     eprintln!(
         "BLOCK OWNER COMMITS: groups {} · wait for tables {:.3} · upload paid {:.3} · commit {:.3} · retire {:.3} (summed) · first done@{:.3} · last done@{:.3}",
         stamps.len(),

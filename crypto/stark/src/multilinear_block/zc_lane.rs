@@ -39,6 +39,44 @@ use crate::multilinear_table::LaneColumns;
 /// Small non-record tables may be copied into an owned retry job.
 const LANE_COPY_MAX_CELLS: usize = 1 << 20;
 
+/// ⛔ Readout only (the walk's gaps): a timeline of the lane's and the
+/// committer's events, each `unix_us event fields`, buffered and printed by
+/// [`flush_walk_events`]. Nothing here reaches a proof.
+static WALK_EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[doc(hidden)]
+pub fn walk_event(args: std::fmt::Arguments<'_>) {
+    let us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros());
+    let line = format!("{us} {args}");
+    WALK_EVENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(line);
+}
+
+/// Prints and clears the buffered walk events (`WALK EV <tag> ...`).
+#[doc(hidden)]
+pub fn flush_walk_events(tag: &str) {
+    let lines = std::mem::take(&mut *WALK_EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut out = String::new();
+    for line in lines {
+        out.push_str("WALK EV ");
+        out.push_str(tag);
+        out.push(' ');
+        out.push_str(&line);
+        out.push('\n');
+    }
+    eprint!("{out}");
+}
+
+macro_rules! ev {
+    ($($t:tt)*) => {
+        walk_event(format_args!($($t)*))
+    };
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryEvent {
@@ -427,6 +465,12 @@ where
     pub(super) fn commit_begins(&self, group: usize, retry_wait: f64) {
         let waited = Instant::now();
         let mut queue = self.lock();
+        ev!(
+            "commit-wait g={group} unit={} retrying={} ledger={}",
+            queue.unit,
+            queue.retrying,
+            multilinear::gpu::ledger_reserved()
+        );
         Self::end_idle(&mut queue);
         self.committing
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -467,6 +511,11 @@ where
             }
         }
         queue.shed = false;
+        ev!(
+            "commit-start g={group} waited={:.6} retry_wait={retry_wait:.6} ledger={}",
+            waited.elapsed().as_secs_f64(),
+            multilinear::gpu::ledger_reserved()
+        );
         queue
             .commit_waits
             .push((group, retry_wait + waited.elapsed().as_secs_f64()));
@@ -475,6 +524,11 @@ where
     /// Record an arriving group before it uploads, so a retry stops at its
     /// next boundary even if the group has yet to reach its commit.
     pub(super) fn group_arrived(&self, group: &[CommittedTable<'a, F, E>]) {
+        ev!(
+            "arrived tables={} store={}",
+            group.len(),
+            group.iter().map(|t| wide_bytes(t) as u64).sum::<u64>()
+        );
         if self.retry_on {
             let mut queue = self.lock();
             Self::end_idle(&mut queue);
@@ -533,6 +587,7 @@ where
 
     /// The commit ended.
     pub(super) fn commit_ends(&self) {
+        ev!("commit-end ledger={}", multilinear::gpu::ledger_reserved());
         self.committing
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.wake.notify_all();
@@ -595,6 +650,22 @@ where
         } else {
             None
         };
+        let unowned: Vec<(usize, usize)> = tables
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.lane_columns(LANE_COPY_MAX_CELLS).is_none())
+            .map(|(i, t)| (i, t.num_committed_columns() << t.num_vars()))
+            .collect();
+        ev!(
+            "submit g={group} defer={:?} held={held} store={store_bytes} ledger={} growth={} budget={budget} \
+             max_store={} unowned={:?} local={}",
+            defer,
+            multilinear::gpu::ledger_reserved(),
+            self.max_growth.load(std::sync::atomic::Ordering::Relaxed),
+            self.max_store.load(Relaxed),
+            unowned,
+            local.is_some()
+        );
         if let Some(why) = defer {
             stamp.state = LaneState::Deferred(why);
             if let Some(local) = local {
@@ -639,6 +710,7 @@ where
 
     /// Phase A's loop ended: the job under way finishes, the rest are dropped.
     pub(super) fn close(&self) {
+        ev!("lane-close");
         let mut queue = self.lock();
         Self::end_idle(&mut queue);
         queue.closing = true;
@@ -682,6 +754,7 @@ where
         let _background = multilinear::gpu::background_streams();
         #[cfg(test)]
         self.retry_event(RetryEvent::WorkerStarted);
+        let mut blocked = (usize::MAX, usize::MAX);
         'jobs: loop {
             let job = {
                 let mut queue = self.lock();
@@ -692,6 +765,7 @@ where
                     if !self.committing.load(std::sync::atomic::Ordering::SeqCst) {
                         if let Some(job) = queue.jobs.pop_front() {
                             queue.running = Some(job.stamp.store_bytes);
+                            ev!("job-start g={}", job.group);
                             break Some(job);
                         }
                         if !queue.retry_closed
@@ -700,6 +774,13 @@ where
                             && self.retry_fits(job.stamp.store_bytes)
                         {
                             let job = queue.retry.pop_front().expect("retry job at the front");
+                            ev!(
+                                "retry-start g={} store={} ledger={} queue={}",
+                                job.group,
+                                job.stamp.store_bytes,
+                                multilinear::gpu::ledger_reserved(),
+                                queue.retry.len()
+                            );
                             queue.retrying = true;
                             queue
                                 .commit_peak
@@ -716,6 +797,30 @@ where
                             queue.idle_since.get_or_insert_with(Instant::now);
                         }
                     }
+                    let why = if queue.retry.is_empty() {
+                        0
+                    } else if self.committing.load(std::sync::atomic::Ordering::SeqCst) {
+                        1
+                    } else if queue.retry_closed {
+                        2
+                    } else if self.arrived.load(Relaxed) > 0 {
+                        3
+                    } else {
+                        4
+                    };
+                    let front = queue.retry.front().map_or(usize::MAX, |j| j.group);
+                    if (why, front) != blocked {
+                        blocked = (why, front);
+                        ev!(
+                            "lane-wait why={} front={front} queued={} ledger={} need={}",
+                            ["empty", "committing", "closed", "arrived", "nofit"][why],
+                            queue.retry.len(),
+                            multilinear::gpu::ledger_reserved(),
+                            queue.retry.front().map_or(0, |j| j.stamp.store_bytes)
+                                + self.limits.margin
+                                + self.max_store.load(Relaxed)
+                        );
+                    }
                     queue = self
                         .wake
                         .wait_timeout(queue, Duration::from_millis(1))
@@ -725,6 +830,12 @@ where
             };
             let Some(job) = job else { break };
             let (group, stamp, local) = self.run_job::<T>(job);
+            ev!(
+                "job-end g={group} state={} bins_ran={} of {}",
+                stamp.state.word(),
+                stamp.bins_ran,
+                stamp.bins
+            );
             let mut queue = self.lock();
             queue.running = None;
             queue.stamps.push((group, stamp));
@@ -807,6 +918,11 @@ where
         let views: Vec<_> = source.iter().map(LaneColumns::upload_view).collect();
         let store = multilinear::gpu::upload_tables(&views).map(Arc::new);
         stamp.retry_upload += tick.elapsed().as_secs_f64();
+        ev!(
+            "retry-upload-end g={group} secs={:.6} ok={}",
+            tick.elapsed().as_secs_f64(),
+            store.is_some()
+        );
         let local = if store.is_none() && !self.host {
             stamp.state = LaneState::Deferred(LaneDefer::NoStore);
             Some(local)
@@ -853,6 +969,12 @@ where
         drop(shells);
         drop(store);
         stamp.ended_at = self.secs(Instant::now());
+        ev!(
+            "retry-end g={group} state={} bins_ran={} of {}",
+            stamp.state.word(),
+            stamp.bins_ran,
+            stamp.bins
+        );
         let mut queue = self.lock();
         queue.retrying = false;
         match local {
@@ -1086,11 +1208,13 @@ where
                 break;
             }
             if let Err(why) = self.begin_unit(retry) {
+                ev!("unit-refused g={group} why={:?} retry={retry}", why);
                 state = LaneState::Deferred(why);
                 break;
             }
             let tick = Instant::now();
             let bin = prover.bins_run();
+            ev!("bin-start g={group} k={bin} retry={retry}");
             #[cfg(test)]
             if retry {
                 self.retry_event(RetryEvent::BinStarted(group, bin));
@@ -1107,6 +1231,10 @@ where
             self.end_unit();
             match ran {
                 Ok(()) => {
+                    ev!(
+                        "bin-end g={group} k={bin} secs={:.6}",
+                        tick.elapsed().as_secs_f64()
+                    );
                     stamp.bins_ran += 1;
                     stamp.ladders += tick.elapsed().as_secs_f64();
                 }
