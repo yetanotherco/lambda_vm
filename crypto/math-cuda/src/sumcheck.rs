@@ -93,9 +93,6 @@ pub struct SumcheckSession {
     /// happens once and the comparison is what decides that.
     t_dev: CudaSlice<u64>,
     t_host: Vec<u64>,
-    /// Three u64 of scratch for the round's challenge, written in place rather
-    /// than allocated per fold.
-    r_dev: CudaSlice<u64>,
 }
 
 impl SumcheckSession {
@@ -166,7 +163,6 @@ impl SumcheckSession {
         // Every partial the round reads is one the round wrote.
         let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
         let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
 
         Ok(Self {
@@ -189,7 +185,6 @@ impl SumcheckSession {
             thread_ceiling: ceiling,
             t_dev,
             t_host: Vec::new(),
-            r_dev,
         })
     }
 
@@ -265,7 +260,6 @@ impl SumcheckSession {
         let slots = unsafe { alloc_or_trim::<u64>(&stream, num_slots * 3 * num_threads as usize) }?;
         let partials = unsafe { alloc_or_trim::<u64>(&stream, MAX_NODES * widest as usize * 3) }?;
         let t_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
-        let r_dev = crate::device::alloc_zeros_or_trim::<u64>(&stream, 3)?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(&stream, MAX_NODES * 3)?;
         let _ = be;
 
@@ -289,7 +283,6 @@ impl SumcheckSession {
             thread_ceiling: ceiling,
             t_dev,
             t_host: Vec::new(),
-            r_dev,
         })
     }
 
