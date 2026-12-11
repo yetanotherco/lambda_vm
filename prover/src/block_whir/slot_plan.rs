@@ -3430,6 +3430,757 @@ mod tests {
         }
     }
 
+    /// T2 slice 1: the bins of `groups` (class, member AIRs) as the host verifier plans them: per
+    /// group, per stream (local before global), the packed plan at the format's cap and pack, each
+    /// bin's ladder. `route2_counts::counted_bins`' loop over caller-given groups (the inventory's
+    /// slot-packed groups have no admitted frame order).
+    fn t2_bins_of(
+        frame: &Frame,
+        groups: &[(char, Vec<usize>)],
+    ) -> Vec<crate::lfm::route2_counts::CountedBin> {
+        use multilinear::gkr_lockstep::ladder_steps;
+        use stark::multilinear_table::batched::ClassTables;
+        use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+        let multilinear::whir_chain::ArgueFormat::Batched {
+            bin_log_cells,
+            pack,
+            ladder,
+        } = frame.config.format.argue
+        else {
+            panic!("batched")
+        };
+        let buses: &[u64] = if frame.local_base.is_some() {
+            &crate::tables::local_bytes::LOCAL_BUSES
+        } else {
+            &[]
+        };
+        let refs = frame.airs.air_refs();
+        let mut out = Vec::new();
+        for (g, (class, members)) in groups.iter().enumerate() {
+            let layouts: Vec<_> = members
+                .iter()
+                .map(|&air| {
+                    let (w, v) = frame.shapes[air];
+                    crate::multilinear_prove::layout_of(refs[air], w, v).expect("layout")
+                })
+                .collect();
+            let statements: Vec<_> = layouts.iter().map(|l| l.statement()).collect();
+            let streams: Vec<(bool, ClassTables<'_>)> =
+                if stark::multilinear_block::group_is_local(&statements, buses) {
+                    vec![
+                        (true, ClassTables::split(&statements, buses, true)),
+                        (false, ClassTables::split(&statements, buses, false)),
+                    ]
+                } else {
+                    vec![(false, ClassTables::all(&statements))]
+                };
+            for (local, split) in &streams {
+                let cs = split.statements(&statements).expect("class statements");
+                let shapes: Vec<ArgueShape> = cs.iter().map(ArgueShape::of).collect();
+                let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+                for (k, bin) in plan.bins.iter().enumerate() {
+                    let input_vars: Vec<usize> = bin
+                        .iter()
+                        .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
+                        .collect();
+                    let steps = ladder_steps(&input_vars, ladder);
+                    out.push(crate::lfm::route2_counts::CountedBin {
+                        group: g,
+                        class: *class,
+                        local: *local,
+                        bin: k,
+                        input_vars,
+                        steps,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// T2 slice 1: one ladder site's envelope over the training statements, keyed by (class, local
+    /// stream, bin ordinal in the group's stream, step): live occurrences, the most halves, the
+    /// degrees and half-count parities seen, the most active trees, whether some active tree
+    /// descends one layer there (then the body carries the single relation as a second arm).
+    #[derive(Clone, Debug, Default)]
+    struct T2Site {
+        seen: usize,
+        hmax: usize,
+        degrees: std::collections::BTreeSet<usize>,
+        parities: std::collections::BTreeSet<usize>,
+        tmax: usize,
+        single: bool,
+    }
+
+    /// (class, local, bin ordinal, step).
+    type T2Key = (char, bool, usize, usize);
+
+    /// The pricing's row sink: rows of one family under one named item.
+    type T2Add<'a> =
+        dyn FnMut(&mut [usize; crate::lfm::compiler::NUM_CHIPS], &'static str, usize, usize) + 'a;
+
+    fn t2_envelope(
+        bins: &[crate::lfm::route2_counts::CountedBin],
+        env: &mut BTreeMap<T2Key, T2Site>,
+        trees: &mut BTreeMap<(char, bool, usize), Vec<usize>>,
+    ) {
+        use multilinear::gkr_lockstep::Relation;
+        for b in bins {
+            let t = trees.entry((b.class, b.local, b.bin)).or_default();
+            if t.len() < b.input_vars.len() {
+                t.resize(b.input_vars.len(), 0);
+            }
+            for (x, &h) in t.iter_mut().zip(&b.input_vars) {
+                *x = (*x).max(h);
+            }
+            for (k, s) in b.steps.iter().enumerate() {
+                let e = env.entry((b.class, b.local, b.bin, k)).or_default();
+                e.seen += 1;
+                e.hmax = e.hmax.max(s.halves());
+                e.degrees.insert(s.degree);
+                e.parities.insert(s.halves() % 2);
+                e.tmax = e.tmax.max(s.relations.len());
+                e.single |= s.relations.iter().any(|r| r.1 == Relation::Single);
+            }
+        }
+    }
+
+    /// Rows by family ([`crate::lfm::compiler::chip`]) of the ladder sites a block's program runs.
+    /// `bounded` = the T2 tuple program over `env` at each of the block's positions; otherwise
+    /// the production program today (T1: F/W/P bins counted at their class capacity, dead slots
+    /// nominal; K/C/E straight). Per compression one B3L row and four message `Pack`s (LANES), the
+    /// cost model's own estimate (`SpongeSchedule::rows`).
+    #[allow(clippy::too_many_lines)]
+    fn t2_price(
+        bins: &[crate::lfm::route2_counts::CountedBin],
+        positions: &[char],
+        env: &BTreeMap<T2Key, T2Site>,
+        trees: &BTreeMap<(char, bool, usize), Vec<usize>>,
+        bounded: bool,
+        detail: &mut BTreeMap<&'static str, usize>,
+    ) -> [usize; crate::lfm::compiler::NUM_CHIPS] {
+        use crate::lfm::compiler::{NUM_CHIPS, chip};
+        use crate::lfm::route2_counts::class_step_cap;
+        use crate::lfm::whir_batch::priced_step;
+        use multilinear::gkr_lockstep::{LadderStep, Relation};
+        use multilinear::whir_chain::GkrLadder;
+        let ladder = GkrLadder::DoubleC2;
+        let mut rows = [0usize; NUM_CHIPS];
+        let mut add = |rows: &mut [usize; NUM_CHIPS], what: &'static str, c: usize, n: usize| {
+            rows[c] += n;
+            *detail.entry(what).or_default() += n;
+        };
+        let nominal = |k: usize, t: usize| LadderStep {
+            parent: 2 * k,
+            degree: Relation::Double.degree(),
+            relations: (0..t).map(|a| (a, Relation::Double)).collect(),
+        };
+        let charge_step =
+            |rows: &mut [usize; NUM_CHIPS], add: &mut T2Add<'_>, step: &LadderStep, mux: bool| {
+                let (ops, lanes, comp, m) = priced_step(step, ladder);
+                add(rows, "XALU ladder arithmetic", chip::XALU, ops - lanes);
+                add(rows, "LANES absorb/draw", chip::LANES, lanes);
+                add(rows, "B3L compressions", chip::B3L, comp);
+                add(rows, "LANES compression packs", chip::LANES, 4 * comp);
+                if mux {
+                    add(rows, "MUX counted-slot carry", chip::MUX, m);
+                }
+            };
+        let bits_of = |cap: usize| usize::BITS as usize - cap.leading_zeros() as usize;
+        if !bounded {
+            for b in bins {
+                let cap = class_step_cap(b.class);
+                if let Some(cap) = cap {
+                    let bits = bits_of(cap);
+                    add(
+                        &mut rows,
+                        "BALU/BITDEC active bits",
+                        chip::BITDEC,
+                        2 * bits + 1 + (cap + 1) * (bits + 3),
+                    );
+                }
+                let m = b.steps.len();
+                for (k, s) in b.steps.iter().enumerate() {
+                    charge_step(&mut rows, &mut add, s, cap.is_some() && k >= 1);
+                }
+                if let Some(cap) = cap {
+                    for slot in m..cap {
+                        charge_step(
+                            &mut rows,
+                            &mut add,
+                            &nominal(slot, b.input_vars.len()),
+                            true,
+                        );
+                    }
+                }
+            }
+            return rows;
+        }
+        // The tuple program: at each position, every enveloped bin of its class and stream, every
+        // enveloped step of that bin, at the site's physical maximum.
+        for &class in positions {
+            for (&(c, local, bin), heights) in
+                trees.range((class, false, 0)..=(class, true, usize::MAX))
+            {
+                debug_assert_eq!(c, class);
+                let sites: Vec<(usize, &T2Site)> = env
+                    .range((c, local, bin, 0)..=(c, local, bin, usize::MAX))
+                    .map(|(k, s)| (k.3, s))
+                    .collect();
+                let cap = sites.len();
+                let bits = bits_of(cap);
+                add(
+                    &mut rows,
+                    "BALU/BITDEC active bits",
+                    chip::BITDEC,
+                    2 * bits + 1 + (cap + 1) * (bits + 3),
+                );
+                let tmax = heights.len();
+                // Descriptor bits a = [h > 2k], b = [h > 2k + 1] a tree a step: a shift (BALU) and
+                // a six-bit decomposition (BITDEC) each.
+                add(&mut rows, "BALU relation bits", chip::BALU, 2 * tmax * cap);
+                add(
+                    &mut rows,
+                    "BITDEC relation bits",
+                    chip::BITDEC,
+                    2 * tmax * cap,
+                );
+                // Leaf: each tree's point read from the bin's challenge table at its exit (one
+                // CAP_READ and one index BALU a coordinate, h̄ coordinates); its p, q selected at
+                // its exit step (two MUX a step); the challenge table's nodes (c₁, c₂ a step).
+                let hbar: usize = heights.iter().sum();
+                add(&mut rows, "CAP_READ leaf points", chip::CAP_READ, hbar);
+                add(&mut rows, "BALU leaf indices", chip::BALU, hbar);
+                add(&mut rows, "CAP challenge table", chip::CAP, 2 * cap + 2);
+                add(&mut rows, "MUX leaf p/q", chip::MUX, 2 * tmax * cap);
+                for &(k, s) in &sites {
+                    let dmax = *s.degrees.iter().max().expect("a degree");
+                    // The body: every enveloped tree two layers (the nominal step), its residual
+                    // gated by a; where some tree goes one layer, the single relation too and the
+                    // a/b selects of residual and claims (two relations + four lines, six XALU).
+                    let body = LadderStep {
+                        parent: 2 * k,
+                        degree: dmax,
+                        relations: (0..s.tmax).map(|a| (a, Relation::Double)).collect(),
+                    };
+                    let (ops, lanes, _, m) = priced_step(&body, ladder);
+                    let lanes_body = 2 * k * dmax + 4 * s.hmax + 3 + 2 * k;
+                    add(&mut rows, "XALU ladder arithmetic", chip::XALU, ops - lanes);
+                    add(&mut rows, "LANES absorb/draw", chip::LANES, lanes_body);
+                    if s.single {
+                        add(
+                            &mut rows,
+                            "XALU single arm + selects",
+                            chip::XALU,
+                            s.tmax * (5 + 4 + 6),
+                        );
+                    }
+                    add(&mut rows, "MUX counted-slot carry", chip::MUX, m);
+                    // The sponge at its physical maximum: μ (two), each round's common prefix
+                    // plus its final arm(s) and refill (3 / 4 a fixed degree, 5 mixed), the
+                    // half segment's full predecessors to H̄, one final a parity seen, two
+                    // refills for c₁ and c₂.
+                    let round = match (s.degrees.contains(&3), s.degrees.contains(&5)) {
+                        (true, true) => 5,
+                        (true, false) => 3,
+                        _ => 4,
+                    };
+                    let full = (32 + 96 * s.hmax).div_ceil(64) - 1;
+                    let finals = s.parities.len();
+                    let comp = 2 + 2 * k * round + full + finals + 2;
+                    add(&mut rows, "B3L compressions", chip::B3L, comp);
+                    add(&mut rows, "LANES compression packs", chip::LANES, 4 * comp);
+                    // CV after exactly N − 1 blocks (two words a candidate) and the final arm's
+                    // block select; mixed-degree rounds the same, a round.
+                    add(
+                        &mut rows,
+                        "MUX segment CV/final selects",
+                        chip::MUX,
+                        2 * (full + finals) + if round == 5 { 2 * 2 * 2 * k } else { 0 },
+                    );
+                    // Byte assembly: each reserved half word routed from the compact arena (one
+                    // CAP node, one CAP_READ, one index BALU: 8c′'s measured routed word).
+                    add(&mut rows, "CAP half words", chip::CAP, 4 * s.hmax);
+                    add(&mut rows, "CAP_READ half words", chip::CAP_READ, 4 * s.hmax);
+                    add(&mut rows, "BALU half-word offsets", chip::BALU, 4 * s.hmax);
+                }
+            }
+        }
+        rows
+    }
+
+    /// Route-2 T2 slice 1 (D-ROUTE2-T2-astra, "Price before protocol or replay changes"). The
+    /// training envelope is the three named run-5 statements (`CENSUS_ELF` = ethrex-gp2.elf,
+    /// `CENSUS_FILES`): their production frames, `counted_bins`, union per (class, stream, bin
+    /// ordinal, step) site. The same-tuple pair (`T2_INV_ELF`, `T2_INV_FILES`, slot-packed by
+    /// piece 1's packer) is checked against it. Each named block is then priced: today's program
+    /// (T1) vs the tuple program at every position of its tuple, the difference added to the
+    /// production L1 rows, laid out under the production (S2) cuts with its real parent.
+    /// Measurement only; prints `R2T2` lines.
+    #[test]
+    #[ignore = "route-2 T2 slice 1: needs CENSUS_ELF + CENSUS_FILES (run 5) and T2_INV_ELF + T2_INV_FILES"]
+    #[allow(clippy::too_many_lines)]
+    fn route2_t2_slice1_pricing() {
+        use crate::lfm::compiler::NUM_CHIPS;
+        use crate::lfm::levels_file::BlockLevelsFile;
+        use crate::lfm::wlfm::ProgramRows;
+        let names = [
+            "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+            "CAP", "CAP_READ",
+        ];
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let width = crate::lfm::compiler::emit_rows(&[], 0)
+            .into_array()
+            .map(|b| b.width);
+        struct Named {
+            name: String,
+            plan: WhirBlockPlan,
+            positions: Vec<char>,
+            bins: Vec<crate::lfm::route2_counts::CountedBin>,
+            totals: [usize; NUM_CHIPS],
+            parts: Vec<[usize; NUM_CHIPS]>,
+        }
+        let mut named = Vec::new();
+        let mut env: BTreeMap<T2Key, T2Site> = BTreeMap::new();
+        let mut trees: BTreeMap<(char, bool, usize), Vec<usize>> = BTreeMap::new();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let mut st = BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                .expect("decode")
+                .1
+                .statement;
+            let frame0 =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let canon = super::canonical_order(&super::frame_labels(&frame0));
+            st.groups =
+                super::stated_groups(&st.groups, &canon, frame0.local_base.unwrap_or(usize::MAX));
+            let frame =
+                crate::block_whir::block_frame(st.view(), &elf, &opts, &format).expect("frame");
+            let bins = crate::lfm::route2_counts::counted_bins(&frame, &format).expect("counted");
+            let classes = super::frame_classes(&frame);
+            let mut at = 0usize;
+            let groups: Vec<(char, Vec<usize>)> = frame
+                .sizes
+                .iter()
+                .zip(&classes)
+                .map(|(&size, c)| {
+                    let m = frame.order[at..at + size].to_vec();
+                    at += size;
+                    (c.expect("class"), m)
+                })
+                .collect();
+            // Reconcile: the test's planner loop is counted_bins' on the admitted frame.
+            let mine = t2_bins_of(&frame, &groups);
+            assert_eq!(mine.len(), bins.len(), "bin count");
+            for (a, b) in mine.iter().zip(&bins) {
+                assert_eq!(
+                    (
+                        a.group,
+                        a.class,
+                        a.local,
+                        a.bin,
+                        &a.input_vars,
+                        a.steps.len()
+                    ),
+                    (
+                        b.group,
+                        b.class,
+                        b.local,
+                        b.bin,
+                        &b.input_vars,
+                        b.steps.len()
+                    )
+                );
+            }
+            let plan =
+                WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None).expect("derive");
+            let counts = plan.count_closed_block_parts(4).expect("count");
+            let pieces =
+                crate::lfm::pieces::plan_pieces(&counts, plan.closed_block_builder().b3_lean())
+                    .expect("pieces");
+            let rounds: usize = bins.iter().flat_map(|b| &b.steps).map(|s| s.parent).sum();
+            let (nl, ng) = (
+                bins.iter().filter(|b| b.local).count(),
+                bins.iter().filter(|b| !b.local).count(),
+            );
+            println!(
+                "R2T2 RECONCILE {} classes {} bins local+global {nl}+{ng} ladder rounds {rounds} | production real rows {:?}",
+                block_of(path),
+                classes.iter().map(|c| c.unwrap_or('-')).collect::<String>(),
+                names.iter().zip(&pieces.totals).collect::<Vec<_>>()
+            );
+            t2_envelope(&bins, &mut env, &mut trees);
+            named.push(Named {
+                name: block_of(path),
+                plan,
+                positions: groups.iter().map(|g| g.0).collect(),
+                bins,
+                totals: pieces.totals,
+                parts: pieces.rows.clone(),
+            });
+        }
+        // The frozen candidate bounds: per (class, stream, bin) the trees and their heights, per
+        // site the live count, H̄, degrees and parities.
+        for (&(c, local, bin), h) in &trees {
+            let sites: Vec<String> = env
+                .range((c, local, bin, 0)..=(c, local, bin, usize::MAX))
+                .map(|(k, s)| {
+                    format!(
+                        "{}:{}x H{} d{:?} par{:?} T{}{}",
+                        k.3,
+                        s.seen,
+                        s.hmax,
+                        s.degrees,
+                        s.parities,
+                        s.tmax,
+                        if s.single { " 1L" } else { "" }
+                    )
+                })
+                .collect();
+            println!(
+                "R2T2 BOUND {c} {} bin {bin}: trees {} heights {h:?} steps {} | {}",
+                if local { "local" } else { "global" },
+                h.len(),
+                sites.len(),
+                sites.join(", ")
+            );
+        }
+        // The same-tuple pair against the frozen bounds.
+        let mut wide_env = env.clone();
+        let mut wide_trees = trees.clone();
+        if let (Ok(ielf), Ok(ifiles)) = (std::env::var("T2_INV_ELF"), std::env::var("T2_INV_FILES"))
+        {
+            let ielf_bytes = std::fs::read(&ielf).expect("inventory elf");
+            for path in ifiles.split(':') {
+                let bytes = std::fs::read(path).expect("proof");
+                let st = BlockLevelsFile::from_published(&bytes, None)
+                    .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                    .expect("decode")
+                    .1
+                    .statement;
+                let frame = crate::block_whir::block_frame(st.view(), &ielf_bytes, &opts, &format)
+                    .expect("frame");
+                let refs = frame.airs.air_refs();
+                // The census's tables (`read_files`): every stated group's members in order.
+                let census: Vec<Tab> = frame
+                    .order
+                    .iter()
+                    .take(frame.sizes.iter().sum())
+                    .map(|&air| Tab {
+                        air,
+                        kind: kind_of(refs[air].name()),
+                        width: frame.shapes[air].0,
+                        vars: frame.shapes[air].1,
+                    })
+                    .collect();
+                let sp = slot_pack(&census).expect("fits");
+                let class_of_group = |g: &[Tab]| -> char {
+                    let tl: Vec<(String, usize)> =
+                        g.iter().map(|t| (t.kind.clone(), t.vars)).collect();
+                    let polys = layout(
+                        &g.iter().map(|t| (t.width, t.vars)).collect::<Vec<_>>(),
+                        None,
+                    )
+                    .1;
+                    class_of(&tl, polys).unwrap_or('-')
+                };
+                // A full group is K or C by its kind (the corpus predates today's frame classes;
+                // the tuple counts 5 K and 4 CPU full groups); tail and page groups by `class_of`.
+                let groups: Vec<(char, Vec<usize>)> = sp
+                    .full_groups
+                    .iter()
+                    .map(|g| {
+                        let c = if g.iter().any(|t| t.kind == "KECCAK_RND") {
+                            'K'
+                        } else {
+                            'C'
+                        };
+                        (c, g.iter().map(|t| t.air).collect())
+                    })
+                    .chain(
+                        sp.tail
+                            .iter()
+                            .chain(std::iter::once(&sp.page))
+                            .map(|g| (class_of_group(g), g.iter().map(|t| t.air).collect())),
+                    )
+                    .collect();
+                let bins = t2_bins_of(&frame, &groups);
+                let mut miss = Vec::new();
+                for b in &bins {
+                    let tk = (b.class, b.local, b.bin);
+                    match trees.get(&tk) {
+                        None => miss.push(format!("{tk:?}: no such bin")),
+                        Some(h) => {
+                            if b.input_vars.len() > h.len() {
+                                miss.push(format!(
+                                    "{tk:?}: {} trees > {}",
+                                    b.input_vars.len(),
+                                    h.len()
+                                ));
+                            }
+                            if b.input_vars.iter().zip(h).any(|(x, y)| x > y) {
+                                miss.push(format!("{tk:?}: heights {:?} over {h:?}", b.input_vars));
+                            }
+                        }
+                    }
+                    for (k, s) in b.steps.iter().enumerate() {
+                        match env.get(&(b.class, b.local, b.bin, k)) {
+                            None => miss.push(format!("{tk:?} step {k}: not enveloped")),
+                            Some(e) => {
+                                if s.halves() > e.hmax
+                                    || !e.degrees.contains(&s.degree)
+                                    || !e.parities.contains(&(s.halves() % 2))
+                                {
+                                    miss.push(format!(
+                                        "{tk:?} step {k}: H{} d{} outside H{} d{:?} par{:?}",
+                                        s.halves(),
+                                        s.degree,
+                                        e.hmax,
+                                        e.degrees,
+                                        e.parities
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "R2T2 INVENTORY {} tuple {:?} classes {} bins {} | outside the frozen bounds: {}",
+                    block_of(path),
+                    sp.tuple,
+                    groups.iter().map(|g| g.0).collect::<String>(),
+                    bins.len(),
+                    miss.len()
+                );
+                for m in miss.iter().take(40) {
+                    println!("R2T2 INVENTORY {}   {m}", block_of(path));
+                }
+                t2_envelope(&bins, &mut wide_env, &mut wide_trees);
+            }
+        }
+        // Prices.
+        for (tag, e, t) in [
+            ("named-3", &env, &trees),
+            ("named-3+pair", &wide_env, &wide_trees),
+        ] {
+            for b in &named {
+                let (s3_fc, gate, s1, f_l1, f_l2, l2_s, l2_meas) = match b.name.as_str() {
+                    "25475471" => (
+                        0.007,
+                        0.20,
+                        0.0576,
+                        14_878_784usize,
+                        2_402_624usize,
+                        0.321,
+                        2.101_568,
+                    ),
+                    "25481021" => (0.039, 0.30, 0.0562, 29_224_000, 4_151_744, 0.555, 4.146_496),
+                    _ => (
+                        -0.029, 0.20, 0.0619, 20_479_552, 3_611_456, 0.458, 3.611_968,
+                    ),
+                };
+                let s2 = l2_s / l2_meas;
+                let mut d_t1 = BTreeMap::new();
+                let mut d_t2 = BTreeMap::new();
+                let t1 = t2_price(&b.bins, &b.positions, e, t, false, &mut d_t1);
+                let t2 = t2_price(&b.bins, &b.positions, e, t, true, &mut d_t2);
+                let mut cand = b.totals;
+                for i in 0..NUM_CHIPS {
+                    cand[i] = (cand[i] + t2[i]).saturating_sub(t1[i]);
+                }
+                // Scenario "+rest": also every variable position's (W, F, P, partial K) rows outside
+                // its ladder sites at its class's per-family maximum over the three named blocks (a
+                // partial K at a full K's), the 8b′ capacity proxy without its blanket surcharge.
+                if std::env::var("T2_REST").is_ok() {
+                    let rest_of = |nb: &Named, g: usize| -> [usize; NUM_CHIPS] {
+                        let mine: Vec<_> =
+                            nb.bins.iter().filter(|x| x.group == g).cloned().collect();
+                        let lad = t2_price(&mine, &[], e, t, false, &mut BTreeMap::new());
+                        core::array::from_fn(|i| nb.parts[g + 1][i].saturating_sub(lad[i]))
+                    };
+                    let key = |nb: &Named, g: usize| -> char {
+                        let c = nb.positions[g];
+                        if c == 'K' {
+                            let full = nb
+                                .bins
+                                .iter()
+                                .any(|x| x.group == g && !x.local && x.input_vars.len() == 5);
+                            if full { 'K' } else { 'k' }
+                        } else {
+                            c
+                        }
+                    };
+                    let mut cap: BTreeMap<char, [usize; NUM_CHIPS]> = BTreeMap::new();
+                    for nb in &named {
+                        for g in 0..nb.positions.len() {
+                            let r = rest_of(nb, g);
+                            let c = cap.entry(key(nb, g)).or_insert([0; NUM_CHIPS]);
+                            for i in 0..NUM_CHIPS {
+                                c[i] = c[i].max(r[i]);
+                            }
+                        }
+                    }
+                    let full_k = cap.get(&'K').copied().unwrap_or([0; NUM_CHIPS]);
+                    if let Some(pk) = cap.get_mut(&'k') {
+                        for i in 0..NUM_CHIPS {
+                            pk[i] = pk[i].max(full_k[i]);
+                        }
+                    }
+                    let mut moved = [0i64; NUM_CHIPS];
+                    for g in 0..b.positions.len() {
+                        let c = key(b, g);
+                        if !matches!(c, 'W' | 'F' | 'P' | 'k') {
+                            continue;
+                        }
+                        let r = rest_of(b, g);
+                        for i in 0..NUM_CHIPS {
+                            moved[i] += cap[&c][i] as i64 - r[i] as i64;
+                            cand[i] = cand[i] + cap[&c][i] - r[i];
+                        }
+                    }
+                    println!(
+                        "R2T2 REST {tag} {}: variable positions' non-ladder rows to class max, Δ {:?}",
+                        b.name,
+                        names
+                            .iter()
+                            .zip(&moved)
+                            .filter(|x| *x.1 != 0)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                let base = ProgramRows {
+                    real: b.totals,
+                    width,
+                    greedy_lean_tail: false,
+                };
+                let cand_rows = ProgramRows {
+                    real: cand,
+                    width,
+                    greedy_lean_tail: false,
+                };
+                let none = [None; NUM_CHIPS];
+                let b1 = l1_build(&b.plan, &base, none);
+                let c1 = l1_build(&b.plan, &cand_rows, none);
+                let (lb, lc) = (layout_of(&b1), layout_of(&c1));
+                let (_, l2b) = crate::lfm::levels::parent_of_shape(&b.plan, &b1, 1, none)
+                    .map(|(r, w)| (r, layout_of(&w)))
+                    .expect("level 2");
+                let (_, l2c) = crate::lfm::levels::parent_of_shape(&b.plan, &c1, 1, none)
+                    .map(|(r, w)| (r, layout_of(&w)))
+                    .expect("level 2");
+                let mb = |x: i64| x as f64 / 1e6;
+                let d_real: i64 = (0..NUM_CHIPS).map(|i| t2[i] as i64 - t1[i] as i64).sum();
+                let d1 = lc.padded as i64 - lb.padded as i64;
+                let t1f = lb.padded as i64 - f_l1 as i64;
+                let d2 = l2c.padded as i64 - l2b.padded as i64;
+                let t1f2 = l2b.padded as i64 - f_l2 as i64;
+                let total = s3_fc + s1 * mb(d1 + t1f) + s2 * mb(d2 + t1f2);
+                println!(
+                    "R2T2 PRICE {tag} {}: T1 sites {:?} | T2 sites {:?}",
+                    b.name,
+                    names
+                        .iter()
+                        .zip(&t1)
+                        .filter(|x| *x.1 > 0)
+                        .collect::<Vec<_>>(),
+                    names
+                        .iter()
+                        .zip(&t2)
+                        .filter(|x| *x.1 > 0)
+                        .collect::<Vec<_>>()
+                );
+                println!(
+                    "R2T2 PRICE {tag} {}: Δ by family {:?}",
+                    b.name,
+                    names
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n, t2[i] as i64 - t1[i] as i64))
+                        .filter(|x| x.1 != 0)
+                        .collect::<Vec<_>>()
+                );
+                let det: Vec<(String, i64)> = d_t2
+                    .keys()
+                    .chain(d_t1.keys())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(|k| {
+                        (
+                            (*k).to_owned(),
+                            *d_t2.get(k).unwrap_or(&0) as i64 - *d_t1.get(k).unwrap_or(&0) as i64,
+                        )
+                    })
+                    .collect();
+                println!("R2T2 PRICE {tag} {}: Δ by item {det:?}", b.name);
+                println!(
+                    "R2T2 GATE {tag} {}: Δreal {:+.3} M | L1 padded {:.3} → {:.3} M (Δ{:+.3}, T1−F {:+.3}) tables {} → {} | L2 padded {:.3} → {:.3} M (Δ{:+.3}, T1−F {:+.3}) | (F−C) {s3_fc:+.3} + L1 {:+.3} + L2 {:+.3} = {total:+.3} s vs gate {gate:+.2} -> {}",
+                    b.name,
+                    mb(d_real),
+                    mb(lb.padded as i64),
+                    mb(lc.padded as i64),
+                    mb(d1),
+                    mb(t1f),
+                    lb.tables,
+                    lc.tables,
+                    mb(l2b.padded as i64),
+                    mb(l2c.padded as i64),
+                    mb(d2),
+                    mb(t1f2),
+                    s1 * mb(d1 + t1f),
+                    s2 * mb(d2 + t1f2),
+                    if total <= gate { "PASS" } else { "FAIL" }
+                );
+                // Candidate extra keyed cut: level 1's XALU (production keys only BALU there), each
+                // at 2^19..2^21 with BALU at its production 2^20; the real parent at production cuts.
+                for x in [19u32, 20, 21] {
+                    let mut k = [None; NUM_CHIPS];
+                    k[crate::lfm::compiler::chip::BALU] = Some(20);
+                    k[crate::lfm::compiler::chip::XALU] = Some(x);
+                    let kb = l1_build(&b.plan, &base, k);
+                    let kc = l1_build(&b.plan, &cand_rows, k);
+                    let (lkb, lkc) = (layout_of(&kb), layout_of(&kc));
+                    let (_, l2k) = crate::lfm::levels::parent_of_shape(&b.plan, &kc, 1, none)
+                        .map(|(r, w)| (r, layout_of(&w)))
+                        .expect("level 2");
+                    let dk1 = lkc.padded as i64 - lb.padded as i64;
+                    let dk2 = l2k.padded as i64 - l2b.padded as i64;
+                    let tk = s3_fc + s1 * mb(dk1 + t1f) + s2 * mb(dk2 + t1f2);
+                    println!(
+                        "R2T2 KEYED {tag} {} L1 XALU@{x}: base {:.3} M tables {} | cand {:.3} M (Δ{:+.3} vs production base) tables {} | L2 {:.3} M (Δ{:+.3}) | total {tk:+.3} s (+6 ms a table over base {:+.3}) vs gate {gate:+.2} -> {}",
+                        b.name,
+                        mb(lkb.padded as i64),
+                        lkb.tables,
+                        mb(lkc.padded as i64),
+                        mb(dk1),
+                        lkc.tables,
+                        mb(l2k.padded as i64),
+                        mb(dk2),
+                        tk + 0.006 * (lkc.tables as f64 - lb.tables as f64).max(0.0),
+                        if tk <= gate { "PASS" } else { "FAIL" }
+                    );
+                }
+                println!(
+                    "R2T2 CHIPS {tag} {}: L1 {:?} | L2 {:?}",
+                    b.name,
+                    lc.by_chip
+                        .iter()
+                        .map(|(c, ch)| format!("{}:{ch:?}", names.get(*c).unwrap_or(&"RANGE")))
+                        .collect::<Vec<_>>(),
+                    l2c.by_chip
+                        .iter()
+                        .map(|(c, ch)| format!("{}:{ch:?}", names.get(*c).unwrap_or(&"RANGE")))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
     /// One F kind's argue metadata at one height: per stream (global, local) the table's unit as the
     /// host chunks it: (trees, tree input vars, unit input cells, chunk-combine vars, halves).
     type StreamUnit = Option<(usize, usize, u128, usize, usize)>;

@@ -1087,6 +1087,30 @@ fn ladders_cost(
     }
 }
 
+/// Test only (route-2 T2 slice 1 pricing): one ladder step under the production cost model
+/// ([`step_cost`]) from a post-squeeze entry (32 bytes pending, nothing in hand): its operation
+/// rows, its absorbed and drawn extension elements (the `Unpack`/`Pack` rows among the operations),
+/// its BLAKE3 compressions, and the counted slot's MUX rows ([`slot_mux_rows`]).
+#[cfg(test)]
+pub(crate) fn priced_step(step: &LadderStep, ladder: GkrLadder) -> (usize, usize, usize, usize) {
+    use super::whir_transcript::{ByteSpongeEntry, CANDIDATES_PER_SQUEEZE};
+    let mut leg = Cost::default();
+    let mut schedule = SpongeSchedule::new(SpongeEntry::Bytes(ByteSpongeEntry {
+        segment: 32,
+        out_pos: CANDIDATES_PER_SQUEEZE,
+    }));
+    step_cost(&mut leg, &mut schedule, &mut Vec::new(), step, ladder);
+    let draws =
+        2 + step.parent + usize::from(step.draws_second_challenge() || ladder.c2_every_step());
+    let lanes = step.parent * step.degree + 4 * step.halves() + draws;
+    (
+        leg.operations(),
+        lanes,
+        schedule.spent(),
+        slot_mux_rows(step),
+    )
+}
+
 /// Rows a counted slot adds over its step: a MUX a carried sponge cell (8 halves, 2 buffer
 /// words), two a running claim, one a point coordinate; the gated residual (a difference, a
 /// product).
