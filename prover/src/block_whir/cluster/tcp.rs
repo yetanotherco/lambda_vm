@@ -1359,7 +1359,13 @@ fn open_owner(
     let local_b_groups = groups
         .iter()
         .filter(|(_, _, s)| !s.local_b.is_empty())
-        .map(|(g, _, s)| format!("{g}:{}:{:.6}", s.local_b.len(), s.local_b.iter().sum::<f64>()))
+        .map(|(g, _, s)| {
+            format!(
+                "{g}:{}:{:.6}",
+                s.local_b.len(),
+                s.local_b.iter().sum::<f64>()
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
     clock.mark_with(
