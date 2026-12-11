@@ -587,11 +587,14 @@ pub(crate) struct BitwiseHistogram {
 #[cfg(test)]
 impl PartialEq for BitwiseHistogram {
     fn eq(&self, other: &Self) -> bool {
-        self.planes.iter().zip(other.planes.iter()).all(|(a, b)| match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a == b,
-            (Some(a), None) | (None, Some(a)) => a.iter().all(|&c| c == 0),
-        })
+        self.planes
+            .iter()
+            .zip(other.planes.iter())
+            .all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                (Some(a), None) | (None, Some(a)) => a.iter().all(|&c| c == 0),
+            })
     }
 }
 
@@ -787,7 +790,9 @@ impl BitwiseHistogram {
                 let z_base = z * PLANE_ROWS;
                 for (offset, &count) in counts.iter().enumerate() {
                     if count != 0 {
-                        trace.main_table.set_fe(z_base + offset, mu_col, FE::from(count));
+                        trace
+                            .main_table
+                            .set_fe(z_base + offset, mu_col, FE::from(count));
                     }
                 }
             }

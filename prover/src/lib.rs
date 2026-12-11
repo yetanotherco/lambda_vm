@@ -663,7 +663,9 @@ pub(crate) fn prover_block_airs(
                                     .with_name(&format!("CPU[{i}]"))
                                     .with_preprocessed_columns(
                                         tables::cpu::NUM_PRECOMPUTED_COLS,
-                                        Arc::new(move || vec![tables::cpu::timestamp_column(height)]),
+                                        Arc::new(move || {
+                                            vec![tables::cpu::timestamp_column(height)]
+                                        }),
                                     ),
                                 ) as VmAir
                             })
@@ -776,8 +778,7 @@ pub(crate) fn prover_block_airs(
                             ))
                         };
                         let decode: VmAir = {
-                            type Columns =
-                                Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>;
+                            type Columns = Arc<dyn Fn() -> Vec<Vec<FieldElement<F>>> + Send + Sync>;
                             let columns: Columns = match inputs.decoded.clone() {
                                 Some(decoded) => Arc::new(move || decoded.columns()),
                                 None => {
@@ -793,12 +794,11 @@ pub(crate) fn prover_block_airs(
                                 ),
                             )
                         };
-                        let keccak_rc: VmAir = Box::new(
-                            create_keccak_rc_air(opts).with_preprocessed_columns(
+                        let keccak_rc: VmAir =
+                            Box::new(create_keccak_rc_air(opts).with_preprocessed_columns(
                                 tables::keccak_rc::NUM_PRECOMPUTED_COLS,
                                 Arc::new(tables::keccak_rc::preprocessed_columns),
-                            ),
-                        );
+                            ));
                         let register: VmAir = Box::new(
                             create_register_air(opts, final_pc_ts)
                                 .with_name("REGISTER")
@@ -844,9 +844,8 @@ pub(crate) fn prover_block_airs(
                         let branches: Vec<VmAir> = (0..table_counts.branch)
                             .into_par_iter()
                             .map(|i| {
-                                Box::new(
-                                    create_branch_air(opts).with_name(&format!("BRANCH[{i}]")),
-                                ) as VmAir
+                                Box::new(create_branch_air(opts).with_name(&format!("BRANCH[{i}]")))
+                                    as VmAir
                             })
                             .collect();
                         let memw_registers: Vec<VmAir> = (0..table_counts.memw_register)

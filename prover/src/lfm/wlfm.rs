@@ -1274,7 +1274,9 @@ fn chunk_columns(
     let col_bytes = rows.saturating_mul(std::mem::size_of::<FieldElement<F>>());
     let mut cols: Vec<Vec<FieldElement<F>>> = (0..width)
         .map(|_| {
-            multilinear::pinned::with_pinned(col_bytes, || crate::tables::types::zeroed_fe_vec(rows))
+            multilinear::pinned::with_pinned(col_bytes, || {
+                crate::tables::types::zeroed_fe_vec(rows)
+            })
         })
         .collect();
     let real = height.saturating_sub(start).min(rows);
@@ -3960,7 +3962,10 @@ fn prove_traces_under(
             // each row's cache lines read once, not once a column.
             TableIn::Wide(trace) => {
                 let mut columns = if trace.main_table.width > 0
-                    && trace.main_table.height.saturating_mul(std::mem::size_of::<FieldElement<F>>())
+                    && trace
+                        .main_table
+                        .height
+                        .saturating_mul(std::mem::size_of::<FieldElement<F>>())
                         >= (1 << 20)
                 {
                     chunk_columns(

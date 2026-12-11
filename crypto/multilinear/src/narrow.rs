@@ -718,7 +718,12 @@ mod tests {
             vec![0, 1, 255, 42],
             vec![0, 256, 65535, 1234],
             vec![0, 65536, 0xFFFF_FFFF, 0x1234_5678],
-            vec![0, 1u64 << 32, 0xFFFF_FFFF_0000_0000u64, 0x0102_0304_0506_0708],
+            vec![
+                0,
+                1u64 << 32,
+                0xFFFF_FFFF_0000_0000u64,
+                0x0102_0304_0506_0708,
+            ],
         ];
         let raw: Vec<&[u64]> = cols.iter().map(Vec::as_slice).collect();
         let packed = NarrowColumns::pack(&raw).unwrap();
@@ -726,8 +731,11 @@ mod tests {
         for (c, col) in cols.iter().enumerate() {
             let mut expected: Vec<FieldElement<GoldilocksField>> =
                 col.iter().map(|&v| FieldElement::from(v)).collect();
-            assert!(packed.column_eq_values(c, &expected), "col {c} should match");
-            expected[2] = expected[2] + FieldElement::one();
+            assert!(
+                packed.column_eq_values(c, &expected),
+                "col {c} should match"
+            );
+            expected[2] += FieldElement::<GoldilocksField>::one();
             assert!(
                 !packed.column_eq_values(c, &expected),
                 "col {c} mismatch should be detected"
