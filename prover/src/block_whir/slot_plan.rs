@@ -3725,6 +3725,20 @@ mod tests {
         nmax: usize,
         reserved: bool,
     ) -> ([usize; crate::lfm::compiler::NUM_CHIPS], usize, usize) {
+        t2_table_cost_open(frame, air, h, h, nmax, reserved)
+    }
+
+    /// [`t2_table_cost`] with the stack prefix charged at height `h_open` (T2 slice 1 of
+    /// D-ROUTE2-KINDS: a bank slot's opening at its kind's smallest observed height, the body at
+    /// its reference height `h`).
+    fn t2_table_cost_open(
+        frame: &Frame,
+        air: usize,
+        h: usize,
+        h_open: usize,
+        nmax: usize,
+        reserved: bool,
+    ) -> ([usize; crate::lfm::compiler::NUM_CHIPS], usize, usize) {
         use crate::lfm::compiler::{NUM_CHIPS, chip};
         let refs = frame.airs.air_refs();
         let mut shapes = frame.shapes.clone();
@@ -3735,7 +3749,7 @@ mod tests {
         let (ops, factors, comp) =
             crate::lfm::whir_batch::priced_table_rest(&ts[0], arg.shifted, nmax);
         let cols = ts[0].num_columns;
-        let p = 27usize.saturating_sub(h).max(1);
+        let p = 27usize.saturating_sub(h_open).max(1);
         let mut r = [0usize; NUM_CHIPS];
         r[chip::XALU] += ops;
         r[chip::LANES] += factors + cols + 4 * comp;
@@ -3772,6 +3786,28 @@ mod tests {
         "FP2_381",
     ];
 
+    /// D-ROUTE2-KINDS (e): the frozen block-wide bank of typed F slots, (kind, slots), 25 in all.
+    const T2_BANK: [(&str, usize); 10] = [
+        ("KECCAK_RND", 4),
+        ("ECREC_W", 2),
+        ("ECDAS", 6),
+        ("KECCAK_W", 2),
+        ("BN254", 1),
+        ("ECDAS_BN254", 3),
+        ("FP254", 1),
+        ("FP2_254", 2),
+        ("FP381", 2),
+        ("FP2_381", 2),
+    ];
+
+    /// D-ROUTE2-KINDS (e): an F group's enforced factor and column word caps (each).
+    const T2_WORD_CAP: usize = 10_240;
+
+    /// D-ROUTE2-KINDS (e): the scalar context cells a bank slot gathers from its F group besides
+    /// the row point: λ power, γ power, two bus challenges a stream (4), chunk leaf (2), group and
+    /// member ordinals, native height, factor range (2), column range (2), stack destination (2).
+    const T2_CTX_SCALARS: usize = 16;
+
     /// T2 slice 1a: the reserved slot list of a variable class under a profile: `observed` = per
     /// kind the most one group of the class held and its tallest height, over `kenv`; `list` = the
     /// class list's multiplicities (`class_list`), heights from `kenv`, else the tail nominal, else
@@ -3801,6 +3837,12 @@ mod tests {
                 .iter()
                 .filter(|(k, _)| k.0 == class && k.1 == rank)
                 .map(|(k, &(m, h))| (k.2.clone(), m, h))
+                .collect(),
+            // The bank: F keeps its light kinds at their list multiplicities (the ten bank kinds
+            // move to the block-wide bank); every other class its list.
+            "bank" => t2_reserved(class, rank, "list", kenv, kenv_rank)
+                .into_iter()
+                .filter(|r| class != 'F' || !T2_BANK.iter().any(|b| b.0 == r.0))
                 .collect(),
             "list" => class_list(class)
                 .into_iter()
@@ -3858,6 +3900,16 @@ mod tests {
         let mut kenv: BTreeMap<(char, String), (usize, usize)> = BTreeMap::new();
         // The same per position rank within its class (the tuple fixes the ranks).
         let mut kenv_rank: BTreeMap<(char, usize, String), (usize, usize)> = BTreeMap::new();
+        // D-ROUTE2-KINDS slice 1: each kind's smallest observed height (named, the pair and the
+        // historical `T2_HIST_FILES`), where a bank slot's opening prefix is charged.
+        let mut kmin: BTreeMap<String, usize> = BTreeMap::new();
+        let mut note_min = |frame: &Frame, members: &mut dyn Iterator<Item = usize>| {
+            let refs = frame.airs.air_refs();
+            for air in members {
+                let e = kmin.entry(kind_of(refs[air].name())).or_insert(usize::MAX);
+                *e = (*e).min(frame.shapes[air].1);
+            }
+        };
         let mut note_kinds = |frame: &Frame, groups: &[(char, Vec<usize>)]| {
             let refs = frame.airs.air_refs();
             let mut ranks: BTreeMap<char, usize> = BTreeMap::new();
@@ -3953,6 +4005,7 @@ mod tests {
             );
             t2_envelope(&bins, &mut env, &mut trees);
             note_kinds(&frame, &groups);
+            note_min(&frame, &mut groups.iter().flat_map(|g| g.1.iter().copied()));
             named.push(Named {
                 name: block_of(path),
                 plan,
@@ -4051,6 +4104,7 @@ mod tests {
                     .collect();
                 let bins = t2_bins_of(&frame, &groups);
                 note_kinds(&frame, &groups);
+                note_min(&frame, &mut groups.iter().flat_map(|g| g.1.iter().copied()));
                 let mut miss = Vec::new();
                 for b in &bins {
                     let tk = (b.class, b.local, b.bin);
@@ -4104,6 +4158,34 @@ mod tests {
                 t2_envelope(&bins, &mut wide_env, &mut wide_trees);
             }
         }
+        // The historical statements (`T2_HIST_FILES`, read with `T2_INV_ELF`): heights only.
+        if let (Ok(ielf), Ok(hfiles)) =
+            (std::env::var("T2_INV_ELF"), std::env::var("T2_HIST_FILES"))
+        {
+            let ielf_bytes = std::fs::read(&ielf).expect("inventory elf");
+            let mut n = 0usize;
+            for path in hfiles.split(':') {
+                let bytes = std::fs::read(path).expect("proof");
+                let st = BlockLevelsFile::from_published(&bytes, None)
+                    .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
+                    .expect("decode")
+                    .1
+                    .statement;
+                let frame = crate::block_whir::block_frame(st.view(), &ielf_bytes, &opts, &format)
+                    .expect("frame");
+                let stated = frame.sizes.iter().sum();
+                note_min(&frame, &mut frame.order.iter().take(stated).copied());
+                n += 1;
+            }
+            println!("R2T2 HIST {n} statements read for the smallest heights");
+        }
+        println!(
+            "R2T2 KMIN bank kinds' smallest observed heights {:?}",
+            T2_BANK
+                .iter()
+                .map(|k| (k.0, kmin.get(k.0).copied()))
+                .collect::<Vec<_>>()
+        );
         // Slice 1a drivers: each W/F/P/K kind's one slot at its tallest height, split into the
         // constraint body (phases C and Rd, absorbs) and the opening (columns), today's form vs a
         // reserved slot's.
@@ -4190,14 +4272,43 @@ mod tests {
                     let mut by_item: BTreeMap<String, i64> = BTreeMap::new();
                     let refs = b.frame.airs.air_refs();
                     let mut ranks: BTreeMap<char, usize> = BTreeMap::new();
+                    // The bank (D-ROUTE2-KINDS (e)): the final K is reserved at five even when
+                    // full; an F group's heavy kinds move to the block-wide bank.
+                    let bank = profile == "bank";
+                    let k_last = b
+                        .groups
+                        .iter()
+                        .filter(|g| g.0 == 'K')
+                        .count()
+                        .saturating_sub(1);
+                    // The most expensive AIR of a kind in any named frame (a block's frame lists
+                    // only the precompiles its statement states): rows, bytes, degree.
+                    let best_of = |kind: &str, h: usize, h_open: usize, nmax: usize| {
+                        named
+                            .iter()
+                            .flat_map(|nb| {
+                                let r = nb.frame.airs.air_refs();
+                                (0..r.len())
+                                    .filter(|&a| kind_of(r[a].name()) == kind)
+                                    .map(|a| {
+                                        t2_table_cost_open(&nb.frame, a, h, h_open, nmax, true)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .max_by_key(|x| x.0.iter().sum::<usize>())
+                    };
+                    let f_list = t2_reserved('F', 0, "list", &kenv, &kenv_rank);
+                    let f_nmax = f_list.iter().map(|r| r.2).max().unwrap_or(0);
+                    let mut f_groups = 0usize;
                     for (c, members) in &b.groups {
                         let rank = *ranks.entry(*c).and_modify(|r| *r += 1).or_insert(0);
                         let partial_k = *c == 'K'
-                            && members
+                            && (members
                                 .iter()
                                 .filter(|&&a| kind_of(refs[a].name()) == "KECCAK_RND")
                                 .count()
-                                < 5;
+                                < 5
+                                || (bank && rank == k_last));
                         if !(matches!(c, 'W' | 'F' | 'P') || partial_k) {
                             continue;
                         }
@@ -4212,7 +4323,12 @@ mod tests {
                             profile.as_str()
                         };
                         let reserved = t2_reserved(*c, rank, prof, &kenv, &kenv_rank);
-                        let nmax_u = reserved.iter().map(|r| r.2).max().unwrap_or(0);
+                        let bank_f = bank && *c == 'F';
+                        let nmax_u = if bank_f {
+                            f_nmax
+                        } else {
+                            reserved.iter().map(|r| r.2).max().unwrap_or(0)
+                        };
                         let nmax_t = members
                             .iter()
                             .map(|&a| b.frame.shapes[a].1)
@@ -4228,19 +4344,7 @@ mod tests {
                         let (mut bytes_u, mut bytes_t, mut deg_u, mut deg_t, mut slots) =
                             (0usize, 0usize, 0usize, 0usize, 0usize);
                         for (kind, mult, h) in &reserved {
-                            // Every AIR of the kind in any named frame (a block's frame lists
-                            // only the precompiles its statement states).
-                            let Some(best) = named
-                                .iter()
-                                .flat_map(|nb| {
-                                    let r = nb.frame.airs.air_refs();
-                                    (0..r.len())
-                                        .filter(|&a| kind_of(r[a].name()) == *kind)
-                                        .map(|a| t2_table_cost(&nb.frame, a, *h, nmax_u, true))
-                                        .collect::<Vec<_>>()
-                                })
-                                .max_by_key(|x| x.0.iter().sum::<usize>())
-                            else {
+                            let Some(best) = best_of(kind, *h, *h, nmax_u) else {
                                 println!("R2T2 UNION {} {c}: no AIR of kind {kind}", b.name);
                                 continue;
                             };
@@ -4260,6 +4364,46 @@ mod tests {
                             bytes_t += by;
                             deg_t = deg_t.max(d);
                         }
+                        if bank_f {
+                            // The group keeps the list's sumcheck degree and record hashing; its
+                            // serial segment is the two enforced word caps, each word staged for
+                            // the bank (one LANES unpack, one CAP node, one CAP_READ, one index
+                            // BALU); its context table (row point + scalars, CAP nodes); one
+                            // inverse read a heavy list slot in group order (CAP_READ, BALU, MUX).
+                            f_groups += 1;
+                            let mut list_bytes = 0usize;
+                            let mut heavy = 0usize;
+                            for (kind, mult, h) in &f_list {
+                                if !T2_BANK.iter().any(|x| x.0 == kind) {
+                                    continue;
+                                }
+                                let best = best_of(kind, *h, *h, nmax_u).expect("a bank kind");
+                                deg_u = deg_u.max(best.2);
+                                heavy += mult;
+                            }
+                            for (kind, mult, h) in &f_list {
+                                if let Some(best) = best_of(kind, *h, *h, nmax_u) {
+                                    list_bytes += mult * best.1;
+                                }
+                            }
+                            slots = f_list.iter().map(|r| r.1).sum();
+                            bytes_u = 24 * 2 * T2_WORD_CAP;
+                            let w = 2 * T2_WORD_CAP;
+                            let mut serial = [0usize; NUM_CHIPS];
+                            serial[chip::LANES] = w;
+                            serial[chip::CAP] = w + nmax_u + T2_CTX_SCALARS;
+                            serial[chip::CAP_READ] = w + heavy;
+                            serial[chip::BALU] = w + heavy;
+                            serial[chip::MUX] = heavy;
+                            add("F serial staging/context/inverse".to_owned(), &serial, 1);
+                            if f_groups == 1 {
+                                println!(
+                                    "R2T2 BANK {} F group words: list {} (factors + columns), caps {w}; heavy list slots a group {heavy}",
+                                    b.name,
+                                    list_bytes / 24
+                                );
+                            }
+                        }
                         // The bounded factor/column segment, the records' hash, the sumcheck.
                         let mut extra = [0usize; NUM_CHIPS];
                         let seg_u = (32 + bytes_u).div_ceil(64) + 2;
@@ -4278,6 +4422,53 @@ mod tests {
                         today[chip::LANES] = 4 * comp_t + nmax_t * (deg_t + 3);
                         today[chip::XALU] = nmax_t * sumcheck_round_rows(deg_t + 1);
                         add(format!("{c} segment/records/sumcheck"), &today, -1);
+                    }
+                    // The bank itself, once a block: each typed slot's body at its reference
+                    // height, its opening prefix at its kind's smallest observed height, its
+                    // context gathers (row point + scalars: CAP_READ and index BALU each) and two
+                    // typed results (CAP).
+                    if bank && f_groups > 0 {
+                        for &(kind, n) in &T2_BANK {
+                            let h = f_list
+                                .iter()
+                                .find(|r| r.0 == kind)
+                                .map(|r| r.2)
+                                .expect("a bank kind in the F list");
+                            let h_open = kmin.get(kind).copied().unwrap_or(h).min(h);
+                            // The bank's bound: each family's maximum over the kind's variants
+                            // (not the variant with the largest sum).
+                            let r = named
+                                .iter()
+                                .flat_map(|nb| {
+                                    let r = nb.frame.airs.air_refs();
+                                    (0..r.len())
+                                        .filter(|&a| kind_of(r[a].name()) == kind)
+                                        .map(|a| {
+                                            t2_table_cost_open(
+                                                &nb.frame, a, h, h_open, f_nmax, true,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .fold([0usize; NUM_CHIPS], |m, x| {
+                                    core::array::from_fn(|i| m[i].max(x.0[i]))
+                                });
+                            assert!(r.iter().sum::<usize>() > 0, "a bank kind");
+                            let mut r = r;
+                            for x in &mut r {
+                                *x *= n;
+                            }
+                            r[chip::CAP_READ] += n * (h + T2_CTX_SCALARS);
+                            r[chip::BALU] += n * (h + T2_CTX_SCALARS);
+                            r[chip::CAP] += 2 * n;
+                            for i in 0..NUM_CHIPS {
+                                moved[i] += r[i] as i64;
+                            }
+                            by_item.insert(
+                                format!("bank {kind} x{n} @{h} open@{h_open}"),
+                                r.iter().sum::<usize>() as i64,
+                            );
+                        }
                     }
                     for i in 0..NUM_CHIPS {
                         cand[i] = (cand[i] as i64 + moved[i]).max(0) as usize;
@@ -4473,6 +4664,110 @@ mod tests {
                         tk + 0.006 * (lkc.tables as f64 - lb.tables as f64).max(0.0),
                         if tk <= gate { "PASS" } else { "FAIL" }
                     );
+                }
+                // D-ROUTE2-KINDS slice 1 (`T2_GEOM`, needs DEFAULT_BLOCK_CHILD=mutant for the lean
+                // tail): production cuts, and the candidate geometry (L1 LANES keyed at 2^20, each
+                // L1 lean family's remainder consolidated below 2^16); per geometry the same-cut
+                // control (today's T1 rows at those cuts) and the real parent of both.
+                if std::env::var("T2_GEOM").is_ok() {
+                    use crate::lfm::b3l_tables::{TAIL_LOG, test_tail};
+                    use crate::lfm::compiler::chip;
+                    let f_tables: i64 = match b.name.as_str() {
+                        "25475471" => 32,
+                        "25481021" => 33,
+                        _ => 36,
+                    };
+                    let mut lanes20 = [None; NUM_CHIPS];
+                    lanes20[chip::LANES] = Some(20);
+                    let real_c: usize = cand.iter().sum();
+                    let real_b: usize = b.totals.iter().sum();
+                    println!(
+                        "R2T2 VECTOR {tag} {}: real L1 by family {:?} | Δ over T1 {:?} | Δreal {:+.3} M",
+                        b.name,
+                        names.iter().zip(&cand).collect::<Vec<_>>(),
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| (n, cand[i] as i64 - b.totals[i] as i64))
+                            .filter(|x| x.1 != 0)
+                            .collect::<Vec<_>>(),
+                        mb(real_c as i64 - real_b as i64)
+                    );
+                    for (gname, cuts, tail) in
+                        [("production", none, TAIL_LOG), ("candidate", lanes20, 16)]
+                    {
+                        test_tail::set_in_a_mutant_process(tail);
+                        let ctl = l1_build(&b.plan, &base, cuts);
+                        let cnd = l1_build(&b.plan, &cand_rows, cuts);
+                        test_tail::set_in_a_mutant_process(TAIL_LOG);
+                        let (lt, lc) = (layout_of(&ctl), layout_of(&cnd));
+                        let l2t = crate::lfm::levels::parent_of_shape(&b.plan, &ctl, 1, none)
+                            .map(|(_, w)| layout_of(&w))
+                            .expect("level 2");
+                        let l2c = crate::lfm::levels::parent_of_shape(&b.plan, &cnd, 1, none)
+                            .map(|(_, w)| layout_of(&w))
+                            .expect("level 2");
+                        let ratio =
+                            (lc.padded as f64 - lt.padded as f64) / (real_c as f64 - real_b as f64);
+                        let l1s = s1 * mb(lc.padded as i64 - f_l1 as i64);
+                        let l2s = s2 * mb(l2c.padded as i64 - f_l2 as i64);
+                        let t0 = s3_fc + l1s + l2s;
+                        let extra = (lc.tables as i64 - f_tables).max(0);
+                        let t6 = t0 + 0.006 * extra as f64;
+                        let sc0 = s3_fc
+                            + s1 * mb(lc.padded as i64 - lt.padded as i64)
+                            + s2 * mb(l2c.padded as i64 - l2t.padded as i64);
+                        let sc6 = sc0 + 0.006 * (lc.tables as f64 - lt.tables as f64).max(0.0);
+                        let xs: Vec<usize> = lc
+                            .by_chip
+                            .iter()
+                            .find(|x| x.0 == chip::XALU)
+                            .map(|x| x.1.clone())
+                            .unwrap_or_default();
+                        let xp: usize = xs.iter().sum();
+                        let last = xs.last().copied().unwrap_or(0);
+                        let x_real = cand[chip::XALU];
+                        println!(
+                            "R2T2 GEOM {tag} {} {gname}: L1 real {:.3} M padded {:.3} M tables {} groups {} | control (T1 rows, same cuts) padded {:.3} M tables {} | rows ratio {ratio:.2} (≤ 1.20) | L2 padded {:.3} M tables {} (control {:.3} M)",
+                            b.name,
+                            mb(real_c as i64),
+                            mb(lc.padded as i64),
+                            lc.tables,
+                            lc.groups,
+                            mb(lt.padded as i64),
+                            lt.tables,
+                            mb(l2c.padded as i64),
+                            l2c.tables,
+                            mb(l2t.padded as i64),
+                        );
+                        println!(
+                            "R2T2 GEOM {tag} {} {gname}: bridge {s3_fc:+.3} + L1 {l1s:+.3} + L2 {l2s:+.3} = {t0:+.3} s (0 ms a table) | +6 ms × {extra} tables over F's {f_tables} = {t6:+.3} s | gate {gate:+.2} -> {} | closing allowance {:+.3} s | same-cut control {sc0:+.3} / {sc6:+.3} s (0 / 6 ms) | L1 XALU real {x_real} chunks {xs:?}: headroom {} rows, {} rows above the next lower boundary (−{} padded)",
+                            b.name,
+                            if t6 <= gate { "PASS" } else { "FAIL" },
+                            gate - t6,
+                            xp as i64 - x_real as i64,
+                            x_real as i64 - (xp - last / 2) as i64,
+                            last / 2,
+                        );
+                        println!(
+                            "R2T2 GEOM {tag} {} {gname}: L1 chunks {:?} | L2 chunks {:?}",
+                            b.name,
+                            lc.by_chip
+                                .iter()
+                                .map(|(c, ch)| format!(
+                                    "{}:{ch:?}",
+                                    names.get(*c).unwrap_or(&"RANGE")
+                                ))
+                                .collect::<Vec<_>>(),
+                            l2c.by_chip
+                                .iter()
+                                .map(|(c, ch)| format!(
+                                    "{}:{ch:?}",
+                                    names.get(*c).unwrap_or(&"RANGE")
+                                ))
+                                .collect::<Vec<_>>()
+                        );
+                    }
                 }
                 println!(
                     "R2T2 CHIPS {tag} {}: L1 {:?} | L2 {:?}",
