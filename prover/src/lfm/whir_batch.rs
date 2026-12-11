@@ -764,53 +764,24 @@ pub(crate) fn emit_argue_rest(
     let betas = emit_challenge_powers(b, beta, max_roots);
     let mut rebuilt: Option<Ext> = None;
     for (t, shape) in shapes.iter().enumerate() {
-        let num_vars = shape.num_vars;
-        let at = &r[..num_vars];
-        let (weight_r, weight_z) = weight_slots(shape.kinds.len());
-        let present: Vec<(usize, PairWires<'_>)> = [(1, pairs[t].global), (3, pairs[t].local)]
-            .into_iter()
-            .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
-            .collect();
-        let mut public: Vec<Ext> = shape
-            .ir
-            .public_selectors()
-            .iter()
-            .map(|selector| emit_selector(b, *selector, at))
-            .collect();
-        public.push(emit_eq_eval(b, &xi[..num_vars], at));
-        // Each pair's `eq` weight at its claim's row point, in pair order:
-        // the weight slots after the zerocheck's.
-        for (_, pair) in &present {
-            let (claim_point, _, _) = pair.claim;
-            let row_point = &claim_point[claim_point.len() - num_vars..];
-            public.push(emit_eq_eval(b, row_point, at));
-        }
-        let values = weave(shape.kinds, &proof.factor_values[t], &public);
-        let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
-        let zerocheck = b.emul(values[weight_r], combined);
-        let mut value = zerocheck;
-        for (k, (first, pair)) in present.iter().enumerate() {
-            let (claim_point, _, _) = pair.claim;
-            let bus = emit_claim_statements(
-                b,
-                pair.bus,
-                &BusInputs {
-                    claim_point,
-                    num_row_vars: num_vars,
-                    z: pair.z,
-                    alpha_powers: pair.alpha_powers,
-                    values: &values,
-                    weight: weight_z + k,
-                },
-            );
-            let (ln, ld) = pair_powers(*first);
-            value = b.emul_add(ln, bus.numerator, value);
-            value = b.emul_add(ld, bus.denominator, value);
-        }
-        let term = match suffix[num_vars] {
-            Some(padding) if num_vars < plan.num_vars => b.emul(value, padding),
-            _ => value,
+        let padding = match suffix[shape.num_vars] {
+            Some(padding) if shape.num_vars < plan.num_vars => Some(padding),
+            _ => None,
         };
+        let term = emit_table_term(
+            b,
+            shape,
+            pairs[t],
+            &proof.factor_values[t],
+            &TermContext {
+                r: &r,
+                xi: &xi,
+                betas: &betas,
+                lambdas: [lambda, lambda2, lambda3],
+                lambda4,
+            },
+            padding,
+        );
         rebuilt = Some(match rebuilt {
             None => term,
             Some(acc) => b.emul_add(weights[t], term, acc),
@@ -852,6 +823,87 @@ pub(crate) fn emit_argue_rest(
         }
     }
     tables
+}
+
+/// The C phase's challenges a table's term reads: the constraint point `r` (its first `n_T`
+/// coordinates are the table's row point), `ξ`, the `β` powers, `λ, λ², λ³` and, in a group that
+/// argues local lookups, `λ⁴`.
+#[derive(Clone, Copy)]
+pub(crate) struct TermContext<'a> {
+    pub(crate) r: &'a [Ext],
+    pub(crate) xi: &'a [Ext],
+    pub(crate) betas: &'a [Ext],
+    pub(crate) lambdas: [Ext; 3],
+    pub(crate) lambda4: Option<Ext>,
+}
+
+/// One table's term of the C phase's rebuilt sum ([`emit_argue_rest`]): its rules with its own
+/// equality weights at its row point, plus each bus pair's numerator and denominator statements at
+/// `λ^j`, times `padding` (`Π_{j ≥ n_T} r_j`) for a table shorter than the group. A pure function of
+/// its inputs: route 2's typed slots evaluate it away from the group's fork.
+pub(crate) fn emit_table_term(
+    b: &mut LfmBuilder,
+    shape: &TableShape<'_>,
+    pair: TablePairWires<'_>,
+    factor_values: &[Ext],
+    ctx: &TermContext<'_>,
+    padding: Option<Ext>,
+) -> Ext {
+    let [lambda, lambda2, lambda3] = ctx.lambdas;
+    let pair_powers = |first: usize| -> (Ext, Ext) {
+        match first {
+            1 => (lambda, lambda2),
+            _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
+        }
+    };
+    let (r, xi, betas) = (ctx.r, ctx.xi, ctx.betas);
+    let num_vars = shape.num_vars;
+    let at = &r[..num_vars];
+    let (weight_r, weight_z) = weight_slots(shape.kinds.len());
+    let present: Vec<(usize, PairWires<'_>)> = [(1, pair.global), (3, pair.local)]
+        .into_iter()
+        .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
+        .collect();
+    let mut public: Vec<Ext> = shape
+        .ir
+        .public_selectors()
+        .iter()
+        .map(|selector| emit_selector(b, *selector, at))
+        .collect();
+    public.push(emit_eq_eval(b, &xi[..num_vars], at));
+    // Each pair's `eq` weight at its claim's row point, in pair order:
+    // the weight slots after the zerocheck's.
+    for (_, pair) in &present {
+        let (claim_point, _, _) = pair.claim;
+        let row_point = &claim_point[claim_point.len() - num_vars..];
+        public.push(emit_eq_eval(b, row_point, at));
+    }
+    let values = weave(shape.kinds, factor_values, &public);
+    let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
+    let zerocheck = b.emul(values[weight_r], combined);
+    let mut value = zerocheck;
+    for (k, (first, pair)) in present.iter().enumerate() {
+        let (claim_point, _, _) = pair.claim;
+        let bus = emit_claim_statements(
+            b,
+            pair.bus,
+            &BusInputs {
+                claim_point,
+                num_row_vars: num_vars,
+                z: pair.z,
+                alpha_powers: pair.alpha_powers,
+                values: &values,
+                weight: weight_z + k,
+            },
+        );
+        let (ln, ld) = pair_powers(*first);
+        value = b.emul_add(ln, bus.numerator, value);
+        value = b.emul_add(ld, bus.denominator, value);
+    }
+    match padding {
+        Some(padding) => b.emul(value, padding),
+        None => value,
+    }
 }
 
 /// A table's column claims when every committed factor reads its column
