@@ -1358,6 +1358,22 @@ fn open_owner(
         "owner-local-b",
         format_args!(" bins={local_b_bins} seconds={local_b_secs:.6}"),
     );
+    // Per-slot transition dump (service order = slot order unless reordered).
+    for (slot, (group, _, s)) in groups.iter().enumerate() {
+        clock.mark_with(
+            "owner-group-dump",
+            format_args!(
+                " slot={slot} group={group} tables={} cells={} upload_b={:.6} argue={:.6} encode={:.6} open={:.6} revive={:.6} open_paid={:.6} start_b={:.6} end_b={:.6} ovl={} planned_out={} need={} free={} plan_open={} next_cols={} next_up={} store_promised={} store_refused={} serial_after_refusal={} argue_base={} argue_reserved={} open_reserved={} open_room={} transition_reserved={} commit_priced={} commit_base={} commit_reserved={} lane={:?}",
+                s.tables, s.cells, s.upload_b, s.argue, s.encode, s.open, s.prepared_revive, s.open_paid,
+                s.start_b, s.end_b, s.overlapped as u8, s.overlap_planned_out as u8,
+                s.overlap_plan_need, s.overlap_plan_free, s.overlap_plan_open,
+                s.overlap_plan_next_columns, s.overlap_plan_next_up as u8, s.store_promised as u8,
+                s.store_promise_refused as u8, s.serial_after_refusal as u8, s.argue_base,
+                s.argue_reserved, s.open_reserved, s.open_room, s.transition_reserved,
+                s.commit_priced, s.commit_base, s.commit_reserved, s.zc_lane.state,
+            ),
+        );
+    }
     let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
     let peak = groups
         .iter()

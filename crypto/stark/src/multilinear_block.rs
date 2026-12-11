@@ -255,6 +255,11 @@ pub struct GroupStamps {
     pub overlap_planned_out: bool,
     pub overlap_plan_need: u64,
     pub overlap_plan_free: u64,
+    /// Of `overlap_plan_need`: this group's openings, the next group's
+    /// columns priced, and whether those columns were already up.
+    pub overlap_plan_open: u64,
+    pub overlap_plan_next_columns: u64,
+    pub overlap_plan_next_up: bool,
     /// Under resident pricing, the plan admitted the group's openings beside
     /// the next argue and took its prepared store's promise then
     /// (`store_promised`), or the card refused that promise and the group
@@ -4808,7 +4813,7 @@ fn overlap_fits<F, E, T>(
     next: &GroupStamps,
     next_columns: u64,
     config: &ChainConfig,
-) -> (bool, u64, u64)
+) -> (bool, u64, u64, u64)
 where
     F: IsFFTField + IsPrimeField + Send + Sync + 'static,
     E: IsField,
@@ -4816,7 +4821,7 @@ where
 {
     let budget = multilinear::gpu::reserve_budget();
     if budget == 0 {
-        return (true, 0, 0);
+        return (true, 0, 0, 0);
     }
     let own = argued
         .retired
@@ -4836,8 +4841,9 @@ where
             _ => None,
         })
         .unwrap_or(0);
-    overlap_plan(
-        own.max(theirs),
+    let openings = own.max(theirs);
+    let (fits, need, free) = overlap_plan(
+        openings,
         planned_commit_growth(
             overlap_commit_growth(next),
             next.commit_priced,
@@ -4846,7 +4852,8 @@ where
         next_columns,
         budget,
         multilinear::gpu::ledger_reserved(),
-    )
+    );
+    (fits, need, free, openings)
 }
 
 /// The planned overlap's sum for one transition, `(fits, need, free)`: the
@@ -6827,9 +6834,12 @@ where
                         pre_uploaded.is_some(),
                         overlap_next_columns,
                     );
-                    let (fits, need, free) =
+                    let (fits, need, free, openings) =
                         overlap_fits(&argued, prepared, &stamps[next], next_columns, config);
                     let fits = fits && overlap_faults.overlap_refused_at != Some(p);
+                    stamps[g].overlap_plan_open = openings;
+                    stamps[g].overlap_plan_next_columns = next_columns;
+                    stamps[g].overlap_plan_next_up = pre_uploaded.is_some();
                     stamps[g].overlap_planned_out = !fits;
                     stamps[g].overlap_plan_need = need;
                     stamps[g].overlap_plan_free = free;
