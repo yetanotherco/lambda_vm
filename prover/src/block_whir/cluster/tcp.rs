@@ -1307,6 +1307,7 @@ fn open_owner(
     clock: Clock,
     card: Option<usize>,
     deliver: Option<&OpenedGroup<'_>>,
+    overlap: multilinear_block::PhaseBOverlap,
 ) -> Result<Vec<(usize, Parts)>, Error> {
     let refusals_before = multilinear::gpu::room_turn_refusals();
     let opened = Mutex::new(std::collections::BTreeMap::new());
@@ -1336,6 +1337,7 @@ fn open_owner(
             }
         },
         clock.sample().is_some().then_some(&mut tail),
+        overlap,
     )
     .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
     let returned = tail.since(None);
@@ -1374,8 +1376,40 @@ fn open_owner(
         .join(",");
     let joins = if joins.is_empty() { "none" } else { &joins };
     let (callback, prepared_drop, group_release) = tail.last_group_times();
+    // Each admission test: the group, the need and the ledger's free (MiB),
+    // its terms (the pending group's openings / the next group's trees / the
+    // following upload / the next group's columns, MiB),
+    // and when its openings ran alone why: `s` short of room, `h` a held
+    // prepared stack, `l` a layout the price does not describe, `e` a refusal
+    // since phase B began.
+    let admits = groups
+        .iter()
+        .filter(|(_, _, s)| s.overlap_plan_need > 0)
+        .map(|(g, _, s)| {
+            let [columns, opening, bins, upload] = s.owner_terms.map(|t| t >> 20);
+            format!(
+                "{g}:{}/{}({opening}/{bins}/{upload}/{columns}){}",
+                s.overlap_plan_need >> 20,
+                s.overlap_plan_free >> 20,
+                match s.owner_why {
+                    0 => String::new(),
+                    why => char::from(why).to_string(),
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let short = groups.iter().filter(|(_, _, s)| s.owner_room_short).count();
+    // Of those, alone for a held prepared stack; and the groups that went
+    // serial after a counted refusal latched the rest of phase B (they skip
+    // the admission, so they are in neither count above).
+    let held = groups.iter().filter(|(_, _, s)| s.owner_held_alone).count();
+    let serial = groups
+        .iter()
+        .filter(|(_, _, s)| s.serial_after_refusal)
+        .count();
     clock.mark_with("owner-groups", format_args!(
-        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
+        " groups={} lane-done={lane_done} overlaps={overlaps} short={short} held={held} serial={serial} admit-mib=[{admits}] refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
         groups.len(),
         tail.driver, tail.worker_join, tail.collector_join,
         tail.scope, tail.records, tail.memory_log, tail.assemble, tail.spill_drop, tail.table_drop,
@@ -1706,6 +1740,8 @@ fn prove_as<'a>(
             at += frame.sizes[*group];
         }
         let deliver = |group, parts| tx.send((group, parts));
+        // The owner's phase B under the one-card base's overlap: it retires
+        // no prepared stack, the case the planned overlap is for.
         let groups = open_owner(
             owned,
             &frame.config,
@@ -1715,6 +1751,7 @@ fn prove_as<'a>(
             clock,
             None,
             Some(&deliver),
+            coordinator.start.options.phase_b_overlap,
         )?;
         clock.mark("base-openings-end");
         let start = Instant::now();
@@ -2809,7 +2846,12 @@ impl Worker<'_> {
         leaf_statement: &OwnedBlockStatement,
         (early, replies): (EarlyBins<'_, EarlyGroups<'_>>, Vec<CommitReply>),
         config: &multilinear::whir_chain::ChainConfig,
-        (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
+        (program, opts, format, options): (
+            BlockProgram<'_>,
+            &ProofOptions,
+            &BlockFormat,
+            &BlockOptions,
+        ),
     ) -> Result<(), Error> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
@@ -2870,6 +2912,7 @@ impl Worker<'_> {
                 let challenges = bind.challenges;
                 let deliver = |group, parts| leaf_groups.send((group, worker_group_parts(parts)));
                 let groups = multilinear::gpu::on_indexed_card(card, false, move || {
+                    // As the coordinator's: the one-card base's overlap.
                     open_owner(
                         owned,
                         config,
@@ -2879,6 +2922,7 @@ impl Worker<'_> {
                         self.clock,
                         Some(card),
                         Some(&deliver),
+                        options.phase_b_overlap,
                     )
                 })?;
                 let start = Instant::now();
@@ -4990,7 +5034,7 @@ fn serve_assigned(
             &leaf_statement,
             (bins, replies),
             &config,
-            (program, opts, format),
+            (program, opts, format, options),
         )
     })
 }

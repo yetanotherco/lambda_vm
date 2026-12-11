@@ -1529,6 +1529,62 @@ pub fn reserve_budget() -> u64 {
     0
 }
 
+/// What a pair owner's admission reads as the card's budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerBudget {
+    /// No card in this build (host builds and host tests).
+    NoCard,
+    /// A card build whose budget is not known: the backend lookup failed, or
+    /// the memory query failed and left the unbounded sentinel.
+    Unknown,
+    /// The ledger's budget; 0 promises nothing.
+    Known(u64),
+}
+
+/// [`reserve_budget`] as an owner's admission reads it ([`OwnerBudget`]).
+#[cfg(feature = "cuda")]
+pub fn owner_budget() -> OwnerBudget {
+    match math_cuda::device::backend().map(|be| be.vram_budget_bytes()) {
+        Err(_) | Ok(u64::MAX) => OwnerBudget::Unknown,
+        Ok(bytes) => OwnerBudget::Known(bytes),
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn owner_budget() -> OwnerBudget {
+    OwnerBudget::NoCard
+}
+
+/// Whether the GKR trees a bin builds under `ladder` take the default layout
+/// (the double ladder skipping the odd levels below the input, two levels
+/// folded a pass), the one an owner's admission prices. Always without a card.
+pub fn gkr_tree_layout_is_default(ladder: crate::gkr_lockstep::GkrLadder) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        ladder == crate::gkr_lockstep::GkrLadder::Double
+            && skip_middle_word()
+            && math_cuda::gkr::two_level_folds::enabled()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = ladder;
+        true
+    }
+}
+
+/// `LAMBDA_VM_GKR_TREE_SKIP_MIDDLE`, read once (on unless `0`).
+#[cfg(feature = "cuda")]
+fn skip_middle_word() -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SKIP.get_or_init(|| {
+        crate::logup::knob_on_unless_zero(
+            std::env::var("LAMBDA_VM_GKR_TREE_SKIP_MIDDLE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// Moves the device ledger's budget to `bytes` and returns the one it
 /// replaces (`0`, and nothing moved, without a device). Promises already made
 /// stay made.
@@ -1964,6 +2020,18 @@ pub fn device_trims() -> u64 {
     0
 }
 
+/// Group uploads whose aggregate staging the ledger refused (the uploader
+/// then retries one table at a time); 0 without a device.
+#[cfg(feature = "cuda")]
+pub fn upload_staging_refusals() -> u64 {
+    math_cuda::card_rows::stats().order_refused
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn upload_staging_refusals() -> u64 {
+    0
+}
+
 /// Whether a group's room is sized to the turns it covers — its commits', two
 /// in flight, and one chain's opening, as the kernels that run them allocate —
 /// rather than one base codeword. `true` unless a test forces it off
@@ -2214,15 +2282,7 @@ pub fn carry_bytes(cells: usize) -> u64 {
 pub fn with_gkr_tree_layout<R>(ladder: crate::gkr_lockstep::GkrLadder, f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "cuda")]
     {
-        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let skip = ladder == crate::gkr_lockstep::GkrLadder::Double
-            && *SKIP.get_or_init(|| {
-                crate::logup::knob_on_unless_zero(
-                    std::env::var("LAMBDA_VM_GKR_TREE_SKIP_MIDDLE")
-                        .ok()
-                        .as_deref(),
-                )
-            });
+        let skip = ladder == crate::gkr_lockstep::GkrLadder::Double && skip_middle_word();
         math_cuda::gkr::with_skip_middle(skip, f)
     }
     #[cfg(not(feature = "cuda"))]
@@ -6285,6 +6345,21 @@ where
     F: math::field::traits::IsField + 'static,
 {
     None
+}
+
+/// What the default upload of `tables` stages on the card beside their
+/// store: every packed table's bytes and every table's records, summed (the
+/// words / order path holds them all at once; a records cache hit stages
+/// less). Wide columns stage nothing.
+pub fn upload_staging<F: math::field::traits::IsField>(tables: &[TableColumns<'_, F>]) -> u64 {
+    tables
+        .iter()
+        .map(|table| match table {
+            TableColumns::Wide(_) => 0,
+            TableColumns::Narrow(packed) => packed.data().len() as u64,
+            TableColumns::Records(records) => records.bytes() as u64,
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// The run of `width` columns from `first` in `store`, packed narrow on the
