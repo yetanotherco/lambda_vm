@@ -1392,8 +1392,16 @@ fn open_owner(
         .collect::<Vec<_>>()
         .join(",");
     let short = groups.iter().filter(|(_, _, s)| s.owner_room_short).count();
+    // Of those, alone for a held prepared stack; and the groups that went
+    // serial after a counted refusal latched the rest of phase B (they skip
+    // the admission, so they are in neither count above).
+    let held = groups.iter().filter(|(_, _, s)| s.owner_held_alone).count();
+    let serial = groups
+        .iter()
+        .filter(|(_, _, s)| s.serial_after_refusal)
+        .count();
     clock.mark_with("owner-groups", format_args!(
-        " groups={} lane-done={lane_done} overlaps={overlaps} short={short} admit-mib=[{admits}] refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
+        " groups={} lane-done={lane_done} overlaps={overlaps} short={short} held={held} serial={serial} admit-mib=[{admits}] refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
         groups.len(),
         tail.driver, tail.worker_join, tail.collector_join,
         tail.scope, tail.records, tail.memory_log, tail.assemble, tail.spill_drop, tail.table_drop,
