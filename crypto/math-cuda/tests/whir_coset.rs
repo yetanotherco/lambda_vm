@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use math_cuda::columns::DeviceColumns;
 use math_cuda::whir_coset::{
-    CosetPlan, StackParts, StackSlices, coset_openings, evaluate_resident, evaluate_slices,
+    CosetPlan, StackParts, StackSlices, TileCheck, coset_openings, evaluate_resident,
+    evaluate_slices, evaluate_slices_checked, warp_tile_launches,
 };
 
 const P: u64 = 0xFFFF_FFFF_0000_0001;
@@ -397,6 +398,87 @@ fn coset_blocks_read_in_place_equal_the_assembled_stack() {
                     assert!(kinds.mixed > 0, "{label}: mixed tiles: {kinds:?}");
                 }
             }
+        }
+    }
+}
+
+/// ★ The warp tile kernel (one warp a tile) writes the block kernel's words:
+/// both run on the same stack read in place, each over a slab filled first
+/// with its own poison word, and the cosets must equal raw, the first
+/// differing word failing. Shapes: the base posture (blowup 2, 229 queries)
+/// at n 24 and n 22, blowup 4 with 8 queries and with one, all of them warp;
+/// blowup 4 with 114 queries (32 level-2 classes) and n 20 (6 tile levels),
+/// which stay on the block kernel; each over the production-like stack (ends
+/// mid-tile, mixed and zero tiles) and the 15 % zero tail, and the base
+/// posture again with the grid cut to one and three blocks (every block
+/// striding over many 8-tile slabs). The launch counter shows which kernel ran.
+#[test]
+fn the_warp_tile_kernel_writes_the_block_kernels_words() {
+    use math_cuda::device::with_grid_cap;
+    let cases: [(usize, usize, usize, bool, Option<u32>); 9] = [
+        (24, 1, 229, true, None),
+        (22, 1, 229, true, None),
+        (24, 2, 8, true, None),
+        (24, 2, 1, true, None),
+        (24, 2, 114, false, None),
+        (20, 1, 229, false, None),
+        (20, 2, 114, false, None),
+        (24, 1, 229, true, Some(1)),
+        (22, 1, 229, true, Some(3)),
+    ];
+    for (k, &(num_vars, log_blowup, count, warp, cap)) in cases.iter().enumerate() {
+        let seed = 700 + k as u64;
+        let (production, production_parts) = production_stack(num_vars, seed);
+        let (tail, tail_parts) = tail_stack(num_vars, seed);
+        for (shape, store, parts) in [
+            ("production", &production, &production_parts),
+            ("tail", &tail, &tail_parts),
+        ] {
+            let label =
+                format!("n {num_vars} blowup 2^{log_blowup} queries {count} cap {cap:?} {shape}");
+            let leaves = queries_at(num_vars, log_blowup, count, seed);
+            let plan = CosetPlan::new(num_vars, log_blowup, LOG_FOLD, KEPT, &leaves).expect("plan");
+            assert_eq!(plan.takes_warp_tiles(), warp, "{label}: the plan's kernel");
+            let slices = StackSlices::from_resident(store, parts, num_vars, log_blowup)
+                .expect("stack slices");
+            let run = |force_block: bool, poison: u64| {
+                with_grid_cap(cap, || {
+                    let before = warp_tile_launches();
+                    let values = evaluate_slices_checked(
+                        &slices,
+                        &plan,
+                        TileCheck {
+                            force_block,
+                            poison,
+                        },
+                    )
+                    .expect("cosets")
+                    .to_host()
+                    .expect("read back");
+                    (values, warp_tile_launches() - before)
+                })
+            };
+            let (block, block_launches) = run(true, 0x0B10_C0B1_0C0B_10C0);
+            let (auto, auto_launches) = run(false, 0x5A5A_A5A5_5A5A_A5A5);
+            assert_eq!(block_launches, 0, "{label}: forced to the block kernel");
+            assert_eq!(
+                auto_launches,
+                u64::from(warp),
+                "{label}: the warp kernel ran where the plan takes it"
+            );
+            assert_eq!(auto.len(), block.len(), "{label}: lengths");
+            if let Some(at) = (0..auto.len()).find(|&i| auto[i] != block[i]) {
+                panic!(
+                    "{label}: word {at} of {}: warp {:#x}, block {:#x}",
+                    auto.len(),
+                    auto[at],
+                    block[at]
+                );
+            }
+            println!(
+                "COSET WARP PARITY {label}: {} words equal, warp={warp}",
+                auto.len()
+            );
         }
     }
 }

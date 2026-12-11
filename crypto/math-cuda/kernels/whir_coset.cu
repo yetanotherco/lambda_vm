@@ -297,9 +297,9 @@ coset_fold_tiles_parts(const uint64_t *__restrict__ data, const uint32_t *__rest
     }
 }
 
-// ── Measure-only A/B arm (`LAMBDA_VM_COSET_WARP=1`, listed for deletion) ─────────────────────
 // `coset_fold_tiles_parts` with one WARP a tile and no block barrier inside a tile, for an
-// 8-level tile. Lane `l` holds the tile's values `8l..8l+7`; levels 0-2 fold them in registers,
+// 8-level tile with at most 16 level-2 classes (`CosetPlan::takes_warp_tiles`; past that the rows'
+// shared memory halves residency and the block kernel wins). Lane `l` holds the tile's values `8l..8l+7`; levels 0-2 fold them in registers,
 // walking the class tree from each level-0 class down its (at most two) children a level, and
 // leave each level-2 class's 32 values, one a lane, in the warp's rows. Levels 3-7 go a lane a
 // level-3 class: the lane reads its parent's row (32 values), folds it to 16 and walks that

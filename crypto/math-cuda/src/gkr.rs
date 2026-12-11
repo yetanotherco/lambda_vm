@@ -1165,23 +1165,6 @@ pub struct Gruen2Layer {
     slot: Option<crate::round_slot::SlotRounds>,
     /// Whether the round queued last handed its sums to the slot.
     slotted: bool,
-    /// Measure-only A/B arm: the `gkr2_*_lean` round kernels (`LAMBDA_VM_GKR2_LEAN=1`).
-    lean: bool,
-}
-
-/// Measure-only A/B word, listed for deletion: `LAMBDA_VM_GKR2_LEAN=1` runs the two-layer rounds
-/// on the carry-chain ext3 product (same raw limbs).
-pub fn gkr2_lean_default() -> bool {
-    static LEAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *LEAN.get_or_init(|| {
-        math::env_word::switch_word(
-            "LAMBDA_VM_GKR2_LEAN",
-            std::env::var("LAMBDA_VM_GKR2_LEAN").ok().as_deref(),
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(false)
-    })
 }
 
 /// The rows a two-layer round sums: `H(1)..H(4)`, and `H(0)` fifth.
@@ -1269,7 +1252,6 @@ impl Gruen2Layer {
             done: 0,
             slot: None,
             slotted: false,
-            lean: gkr2_lean_default(),
         })
     }
 
@@ -1279,12 +1261,6 @@ impl Gruen2Layer {
     pub fn use_slot(&mut self, mode: crate::round_slot::RoundSlot) -> bool {
         self.slot = crate::round_slot::SlotRounds::open(&self.stream, mode);
         self.slot.is_some()
-    }
-
-    /// Measure-only A/B arm: run the rounds on the `gkr2_*_lean` kernels or not, overriding
-    /// `LAMBDA_VM_GKR2_LEAN` (tests compare the two limb for limb).
-    pub fn use_lean(&mut self, lean: bool) {
-        self.lean = lean;
     }
 
     /// The rounds this layer runs on the card, `J`.
@@ -1352,18 +1328,12 @@ impl Gruen2Layer {
         let cube = if fold_by.is_some() { 4 } else { 2 } * quarter;
         let real = stored2 < cube || stored3 < cube;
         let slotted = self.slot.is_some() && !want_h0;
-        let kernel = match (real, slotted, self.lean) {
-            (true, false, false) => &be.gkr2_round_real,
-            (false, false, false) => &be.gkr2_round,
-            (true, true, false) => &be.gkr2_round_real_slot,
-            (false, true, false) => &be.gkr2_round_slot,
-            (true, false, true) => &be.gkr2_round_real_lean,
-            (false, false, true) => &be.gkr2_round_lean,
-            (true, true, true) => &be.gkr2_round_real_slot_lean,
-            (false, true, true) => &be.gkr2_round_slot_lean,
+        let kernel = match (real, slotted) {
+            (true, false) => &be.gkr2_round_real,
+            (false, false) => &be.gkr2_round,
+            (true, true) => &be.gkr2_round_real_slot,
+            (false, true) => &be.gkr2_round_slot,
         };
-        // The lean kernels always take the slot's three arguments; unslotted they are unused.
-        let lean_unslotted = self.lean && !slotted;
         let shared = if slotted {
             gruen2_shared(block).max(crate::round_slot::shared_bytes(block))
         } else {
@@ -1395,11 +1365,8 @@ impl Gruen2Layer {
                 .arg(&stored2)
                 .arg(&stored3)
                 .arg(&mut self.partials);
-            let null = 0u64;
             if let Some((ticket, dev, seq)) = slot_args.as_mut() {
                 launch.arg(&mut **ticket).arg(&*dev).arg(&*seq);
-            } else if lean_unslotted {
-                launch.arg(&null).arg(&null).arg(&null);
             }
             launch.launch(LaunchConfig {
                 grid_dim: (grid, 1, 1),
@@ -1528,6 +1495,41 @@ impl Gruen2Layer {
         self.stream.synchronize()?;
         Ok(values)
     }
+}
+
+/// The two-layer rounds' ext3 product and `ext3::mul` over the same pairs
+/// (`a`, `b`: three limbs a value), both raw, for the limb-for-limb test.
+pub fn gkr2_ext3_mul_check(a: &[u64], b: &[u64]) -> Result<(Vec<u64>, Vec<u64>)> {
+    assert_eq!(a.len(), b.len(), "pairs");
+    assert_eq!(a.len() % 3, 0, "three limbs a value");
+    let be = backend()?;
+    let stream = be.next_stream();
+    let n = (a.len() / 3) as u64;
+    let (da, db) = (
+        crate::device::htod_or_trim(&stream, a)?,
+        crate::device::htod_or_trim(&stream, b)?,
+    );
+    // SAFETY: the kernel writes every limb of both.
+    let mut got = unsafe { crate::device::alloc_or_trim::<u64>(&stream, a.len()) }?;
+    let mut want = unsafe { crate::device::alloc_or_trim::<u64>(&stream, a.len()) }?;
+    unsafe {
+        stream
+            .launch_builder(&be.gkr2_ext3_mul_check)
+            .arg(&da)
+            .arg(&db)
+            .arg(&n)
+            .arg(&mut got)
+            .arg(&mut want)
+            .launch(LaunchConfig {
+                grid_dim: (n.div_ceil(256).clamp(1, 4096) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    let got = crate::readback::clone_dtoh(&stream, &got)?;
+    let want = crate::readback::clone_dtoh(&stream, &want)?;
+    stream.synchronize()?;
+    Ok((got, want))
 }
 
 /// A two-layer round's launch: a lane pair a cube index, 256-lane blocks for a wide cube and

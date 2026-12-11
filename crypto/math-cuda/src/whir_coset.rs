@@ -54,32 +54,38 @@ const MAX_CHUNK_LEVELS: usize = 10;
 /// block takes without an attribute, with room for its static arrays.
 const SHARED_LIMIT: usize = 47 * 1024;
 const BLOCK: u32 = 256;
-/// Measure-only A/B arm: the warp tile kernel's block (warps a block) and its
-/// dynamic shared memory ceiling (set as the function's attribute).
+/// The warp tile kernel (`coset_fold_tiles_parts_warp`): its block (warps a
+/// block), a level-2 row's stride in words, its dynamic shared memory ceiling
+/// (set as the function's attribute) and the most level-2 classes it takes.
 const WARP_BLOCK: u32 = 128;
 const WARP_ROW: usize = 33;
 const WARP_SHARED_LIMIT: usize = 96 * 1024;
+/// Past 16 level-2 classes the warps' rows halve the kernel's residency and it
+/// loses to the block kernel (n 27, blowup 4, 114 queries: 0.88x; blowup 2,
+/// 229 queries, 16 classes: 1.32x).
+const WARP_MAX_LEVEL2: u32 = 16;
 
-/// Measure-only A/B word, listed for deletion: `LAMBDA_VM_COSET_WARP=1` folds
-/// 8-level tiles one warp a tile (`coset_fold_tiles_parts_warp`).
-pub fn coset_warp_default() -> bool {
+/// Warp tile kernel launches since the process started (tests read it to see
+/// which kernel a plan took).
+static WARP_LAUNCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times the warp tile kernel has been launched in this process.
+pub fn warp_tile_launches() -> u64 {
+    WARP_LAUNCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `LAMBDA_VM_TRACE=coset`: each read-in-place coset evaluation's shape and
+/// the tile kernel it took.
+fn trace_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        math::env_word::switch_word(
-            "LAMBDA_VM_COSET_WARP",
-            std::env::var("LAMBDA_VM_COSET_WARP").ok().as_deref(),
-        )
-        .ok()
-        .flatten()
-        .unwrap_or(false)
-    })
+    *ON.get_or_init(|| math::trace::on("coset"))
 }
 
 struct Module {
     _module: Arc<CudaModule>,
     fold_tiles: CudaFunction,
     fold_tiles_parts: CudaFunction,
-    /// Measure-only A/B arm (`LAMBDA_VM_COSET_WARP=1`): one warp a tile.
+    /// One warp a tile, for the plans [`CosetPlan::takes_warp_tiles`] names.
     fold_tiles_parts_warp: CudaFunction,
     tile_map: CudaFunction,
     fold_rest: CudaFunction,
@@ -390,14 +396,20 @@ impl CosetPlan {
         8 * (total + 2 * self.buf_len + self.slab_rows() * TILES_PER_BLOCK) + 4 * total
     }
 
-    /// Measure-only A/B arm: the warp tile kernel's dynamic shared memory
-    /// (rows for each warp's level-2 classes, the block's last-level values),
-    /// or `None` for a plan it does not take (not 8 tile levels, or too big).
+    /// Whether the stack read in place folds this plan's tiles one warp a tile
+    /// (`coset_fold_tiles_parts_warp`) rather than one block a tile: 8 tile
+    /// levels and at most [`WARP_MAX_LEVEL2`] level-2 classes. A function of
+    /// the plan's shape alone (its geometry and the queried leaves' classes);
+    /// both kernels write the same words, so the choice moves no proof byte.
+    pub fn takes_warp_tiles(&self) -> bool {
+        self.warp_shared_bytes().is_some()
+    }
+
+    /// The warp tile kernel's dynamic shared memory (rows for each warp's
+    /// level-2 classes, the block's last-level values), or `None` for a plan
+    /// it does not take.
     fn warp_shared_bytes(&self) -> Option<usize> {
-        // Measured on coset_eval_bench (n 27): 1.32x at blowup 2 / 229 queries
-        // (16 level-2 classes), 0.88x at blowup 4 / 114 (32): the rows' shared
-        // memory halves residency. Only the shape it wins.
-        if self.tile_levels != MAX_TILE_LEVELS || self.level_count[2] > 16 {
+        if self.tile_levels != MAX_TILE_LEVELS || self.level_count[2] > WARP_MAX_LEVEL2 {
             return None;
         }
         let warps = (WARP_BLOCK / 32) as usize;
@@ -600,6 +612,7 @@ pub fn evaluate_slices(
             Tiles::InPlace {
                 data: stack.buffer.as_ref(),
                 parts,
+                check: None,
             },
             Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
         ),
@@ -624,7 +637,51 @@ enum Tiles<'a> {
     InPlace {
         data: &'a CudaSlice<u64>,
         parts: &'a StackParts,
+        /// Tests only ([`evaluate_slices_checked`]): the block kernel whatever
+        /// the plan, and the word the slab is filled with before the tiles.
+        check: Option<TileCheck>,
     },
+}
+
+/// A parity test's run of the read-in-place tile pass.
+#[derive(Clone, Copy, Debug)]
+pub struct TileCheck {
+    /// Fold with the block kernel even where the plan takes the warp kernel.
+    pub force_block: bool,
+    /// Fill the slab with this word first, so an entry the kernel does not
+    /// write shows in the cosets.
+    pub poison: u64,
+}
+
+/// [`evaluate_slices`] with the stack read in place, for parity tests: the
+/// tile kernel forced to the block kernel or left to the plan, over a slab
+/// filled with `check.poison` first. Not a production path.
+#[doc(hidden)]
+pub fn evaluate_slices_checked(
+    stack: &StackSlices,
+    plan: &CosetPlan,
+    check: TileCheck,
+) -> Result<CosetValues> {
+    ensure!(plan.num_vars == stack.num_vars && plan.log_blowup == stack.log_blowup);
+    let be = backend()?;
+    let m = module()?;
+    let stream = be.next_stream();
+    let mut laps = Laps {
+        split: None,
+        clock: std::time::Instant::now(),
+    };
+    let parts = stack.parts_in_place().ok_or_else(crate::invalid_value)?;
+    let tiles = Tiles::InPlace {
+        data: stack.buffer.as_ref(),
+        parts: &parts,
+        check: Some(check),
+    };
+    let len = plan.classes.len() * plan.coset_len();
+    let out = evaluate_from(&stream, m, tiles, plan, &mut laps, 0, len)?;
+    Ok(CosetValues {
+        buffer: out,
+        stream,
+    })
 }
 
 /// A stack's tiles by kind ([`StackParts::tile_kinds`]).
@@ -723,8 +780,17 @@ fn evaluate_from(
     let offset = htod_or_trim(stream, &plan.level_offset)?;
     let parents = htod_or_trim(stream, &plan.parents)?;
     let gammas = htod_or_trim(stream, &plan.gammas)?;
-    // SAFETY: the tile kernel writes every (class, tile) entry.
-    let mut slab = unsafe { alloc_or_trim::<u64>(stream, last * tiles) }?;
+    let poison = match &tiles_from {
+        Tiles::InPlace {
+            check: Some(check), ..
+        } => Some(check.poison),
+        _ => None,
+    };
+    let mut slab = match poison {
+        Some(word) => htod_or_trim(stream, &vec![word; last * tiles])?,
+        // SAFETY: the tile kernel writes every (class, tile) entry.
+        None => unsafe { alloc_or_trim::<u64>(stream, last * tiles) }?,
+    };
     let tiles_u64 = tiles as u64;
     let levels_u32 = plan.tile_levels as u32;
     let total_u32 = plan.gammas.len() as u32;
@@ -757,7 +823,7 @@ fn evaluate_from(
             // Spent; the free is stream-ordered.
             drop(f);
         }
-        Tiles::InPlace { data, parts } => {
+        Tiles::InPlace { data, parts, check } => {
             // A stack with no part (all zeros) still uploads one word a
             // table: a zero-length upload is not an allocation.
             let upload = |v: &[u64]| {
@@ -787,10 +853,25 @@ fn evaluate_from(
                         shared_mem_bytes: 0,
                     })?;
             }
-            let warp_bytes = coset_warp_default()
-                .then(|| plan.warp_shared_bytes())
-                .flatten();
+            let force_block = check.is_some_and(|c| c.force_block);
+            let warp_bytes = plan.warp_shared_bytes().filter(|_| !force_block);
+            if trace_on() {
+                eprintln!(
+                    "COSET TILES n={} blowup_log={} tile_levels={} classes={} level_count={:?} kernel={}",
+                    plan.num_vars,
+                    plan.log_blowup,
+                    plan.tile_levels,
+                    plan.classes.len(),
+                    plan.level_count,
+                    if warp_bytes.is_some() {
+                        "warp"
+                    } else {
+                        "block"
+                    }
+                );
+            }
             if let Some(bytes) = warp_bytes {
+                WARP_LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let children = htod_or_trim(stream, &plan.children)?;
                 unsafe {
                     stream
@@ -1114,6 +1195,7 @@ pub fn coset_openings(
             Tiles::InPlace {
                 data: stack.buffer.as_ref(),
                 parts,
+                check: None,
             },
             Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
         ),
@@ -1229,6 +1311,7 @@ pub fn joint_coset_openings(
                 Tiles::InPlace {
                     data: stack.buffer.as_ref(),
                     parts,
+                    check: None,
                 },
                 Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
             ),
