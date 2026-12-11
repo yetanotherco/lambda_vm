@@ -3710,6 +3710,113 @@ mod tests {
         rows
     }
 
+    /// T2 slice 1a: one table's rows by family outside its ladder (phases C and Rd, its factor
+    /// and column absorbs, its share of the stacked opening), at height `h` in a group whose
+    /// constraint sumcheck runs `nmax` variables; and its absorbed bytes and AIR degree. `reserved`
+    /// = a slot of the tuple program (MODEL): its column routed from the arena (one CAP node, one
+    /// CAP_READ, one index BALU, 8c′'s routed word), its stack prefix indicator from data bits
+    /// (three rows a bit for `27 − h` bits instead of one, the offset's BITDEC), its presence gating
+    /// the rule and claim (four XALU, two MUX) and its record's range checks (three BITDEC, three
+    /// BALU). Otherwise the production program's table: the indicator from constant bits.
+    fn t2_table_cost(
+        frame: &Frame,
+        air: usize,
+        h: usize,
+        nmax: usize,
+        reserved: bool,
+    ) -> ([usize; crate::lfm::compiler::NUM_CHIPS], usize, usize) {
+        use crate::lfm::compiler::{NUM_CHIPS, chip};
+        let refs = frame.airs.air_refs();
+        let mut shapes = frame.shapes.clone();
+        shapes[air].1 = h;
+        let s = crate::lfm::whir_block::Shapes::build(&refs, &shapes, &[air]).expect("shape");
+        let ts = s.table_shapes();
+        let arg = stark::multilinear_table::ArgueShape::of(&s.layouts[0].statement());
+        let (ops, factors, comp) =
+            crate::lfm::whir_batch::priced_table_rest(&ts[0], arg.shifted, nmax);
+        let cols = ts[0].num_columns;
+        let p = 27usize.saturating_sub(h).max(1);
+        let mut r = [0usize; NUM_CHIPS];
+        r[chip::XALU] += ops;
+        r[chip::LANES] += factors + cols + 4 * comp;
+        r[chip::B3L] += comp;
+        // `T2_OPEN=table`: the slot's stack offset from data bits once (three rows a bit), each
+        // column's prefix at its constant offset within the table as today.
+        let per_table = std::env::var("T2_OPEN").is_ok_and(|v| v == "table");
+        if reserved && per_table {
+            r[chip::XALU] += cols * (3 + p) + 3 * p + 4;
+        }
+        if reserved && !per_table {
+            r[chip::XALU] += cols * (3 + 3 * p) + 4;
+        }
+        if reserved {
+            r[chip::BITDEC] += cols + 3;
+            r[chip::CAP] += cols;
+            r[chip::CAP_READ] += cols;
+            r[chip::BALU] += cols + 3;
+            r[chip::MUX] += 2;
+        } else {
+            r[chip::XALU] += cols * (3 + p);
+        }
+        (r, 24 * (factors + cols), arg.degree)
+    }
+
+    /// T2 slice 1a, profile `two`: the kinds the normal profile leaves to a precompile profile.
+    const T2_HEAVY: [&str; 7] = [
+        "ECREC_W",
+        "BN254",
+        "ECDAS_BN254",
+        "FP254",
+        "FP2_254",
+        "FP381",
+        "FP2_381",
+    ];
+
+    /// T2 slice 1a: the reserved slot list of a variable class under a profile: `observed` = per
+    /// kind the most one group of the class held and its tallest height, over `kenv`; `list` = the
+    /// class list's multiplicities (`class_list`), heights from `kenv`, else the tail nominal, else
+    /// 16. (kind, multiplicity, height).
+    fn t2_reserved(
+        class: char,
+        rank: usize,
+        profile: &str,
+        kenv: &BTreeMap<(char, String), (usize, usize)>,
+        kenv_rank: &BTreeMap<(char, usize, String), (usize, usize)>,
+    ) -> Vec<(String, usize, usize)> {
+        let observed = || -> Vec<(String, usize, usize)> {
+            kenv.iter()
+                .filter(|(k, _)| k.0 == class)
+                .map(|(k, &(m, h))| (k.1.clone(), m, h))
+                .collect()
+        };
+        match profile {
+            "observed" | "two-heavy" => observed(),
+            // Two profiles: the normal one without the precompile tail (a statement holding one
+            // of those kinds selects the other profile, `two-heavy` = `observed`).
+            "two" => observed()
+                .into_iter()
+                .filter(|r| !T2_HEAVY.contains(&r.0.as_str()))
+                .collect(),
+            "rank" => kenv_rank
+                .iter()
+                .filter(|(k, _)| k.0 == class && k.1 == rank)
+                .map(|(k, &(m, h))| (k.2.clone(), m, h))
+                .collect(),
+            "list" => class_list(class)
+                .into_iter()
+                .map(|(k, m)| {
+                    let h = kenv
+                        .get(&(class, k.to_owned()))
+                        .map(|x| x.1)
+                        .or_else(|| TAIL_SLOTS.iter().find(|s| s.0 == k).map(|s| s.2))
+                        .unwrap_or(16);
+                    (k.to_owned(), m, h)
+                })
+                .collect(),
+            other => panic!("T2_UNION={other}"),
+        }
+    }
+
     /// Route-2 T2 slice 1 (D-ROUTE2-T2-astra, "Price before protocol or replay changes"). The
     /// training envelope is the three named run-5 statements (`CENSUS_ELF` = ethrex-gp2.elf,
     /// `CENSUS_FILES`): their production frames, `counted_bins`, union per (class, stream, bin
@@ -3742,8 +3849,36 @@ mod tests {
             bins: Vec<crate::lfm::route2_counts::CountedBin>,
             totals: [usize; NUM_CHIPS],
             parts: Vec<[usize; NUM_CHIPS]>,
+            frame: Frame,
+            groups: Vec<(char, Vec<usize>)>,
         }
         let mut named = Vec::new();
+        // Slice 1a: per (class, kind) the most one group held and the tallest height (named and
+        // the pair); K positions under 'K'.
+        let mut kenv: BTreeMap<(char, String), (usize, usize)> = BTreeMap::new();
+        // The same per position rank within its class (the tuple fixes the ranks).
+        let mut kenv_rank: BTreeMap<(char, usize, String), (usize, usize)> = BTreeMap::new();
+        let mut note_kinds = |frame: &Frame, groups: &[(char, Vec<usize>)]| {
+            let refs = frame.airs.air_refs();
+            let mut ranks: BTreeMap<char, usize> = BTreeMap::new();
+            for (c, members) in groups {
+                let rank = *ranks.entry(*c).and_modify(|r| *r += 1).or_insert(0);
+                let mut mult: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                for &air in members {
+                    let e = mult.entry(kind_of(refs[air].name())).or_default();
+                    e.0 += 1;
+                    e.1 = e.1.max(frame.shapes[air].1);
+                }
+                for (k, (m, h)) in mult {
+                    let e = kenv.entry((*c, k.clone())).or_default();
+                    e.0 = e.0.max(m);
+                    e.1 = e.1.max(h);
+                    let e = kenv_rank.entry((*c, rank, k)).or_default();
+                    e.0 = e.0.max(m);
+                    e.1 = e.1.max(h);
+                }
+            }
+        };
         let mut env: BTreeMap<T2Key, T2Site> = BTreeMap::new();
         let mut trees: BTreeMap<(char, bool, usize), Vec<usize>> = BTreeMap::new();
         for path in std::env::var("CENSUS_FILES")
@@ -3817,6 +3952,7 @@ mod tests {
                 names.iter().zip(&pieces.totals).collect::<Vec<_>>()
             );
             t2_envelope(&bins, &mut env, &mut trees);
+            note_kinds(&frame, &groups);
             named.push(Named {
                 name: block_of(path),
                 plan,
@@ -3824,6 +3960,8 @@ mod tests {
                 bins,
                 totals: pieces.totals,
                 parts: pieces.rows.clone(),
+                frame,
+                groups,
             });
         }
         // The frozen candidate bounds: per (class, stream, bin) the trees and their heights, per
@@ -3912,6 +4050,7 @@ mod tests {
                     )
                     .collect();
                 let bins = t2_bins_of(&frame, &groups);
+                note_kinds(&frame, &groups);
                 let mut miss = Vec::new();
                 for b in &bins {
                     let tk = (b.class, b.local, b.bin);
@@ -3965,6 +4104,46 @@ mod tests {
                 t2_envelope(&bins, &mut wide_env, &mut wide_trees);
             }
         }
+        // Slice 1a drivers: each W/F/P/K kind's one slot at its tallest height, split into the
+        // constraint body (phases C and Rd, absorbs) and the opening (columns), today's form vs a
+        // reserved slot's.
+        if std::env::var("T2_UNION").is_ok() {
+            for ((c, kind), &(m, h)) in &kenv {
+                if !matches!(c, 'W' | 'F' | 'P' | 'K') {
+                    continue;
+                }
+                let Some((fi, air)) = named.iter().enumerate().find_map(|(fi, nb)| {
+                    let r = nb.frame.airs.air_refs();
+                    (0..r.len())
+                        .find(|&a| kind_of(r[a].name()) == *kind)
+                        .map(|a| (fi, a))
+                }) else {
+                    continue;
+                };
+                let frame = &named[fi].frame;
+                let refs = frame.airs.air_refs();
+                let mut shapes = frame.shapes.clone();
+                shapes[air].1 = h;
+                let sh =
+                    crate::lfm::whir_block::Shapes::build(&refs, &shapes, &[air]).expect("shape");
+                let ts = sh.table_shapes();
+                let arg = stark::multilinear_table::ArgueShape::of(&sh.layouts[0].statement());
+                let (ops, factors, comp) =
+                    crate::lfm::whir_batch::priced_table_rest(&ts[0], arg.shifted, h);
+                let today = t2_table_cost(frame, air, h, h, false)
+                    .0
+                    .iter()
+                    .sum::<usize>();
+                let res = t2_table_cost(frame, air, h, h, true)
+                    .0
+                    .iter()
+                    .sum::<usize>();
+                println!(
+                    "R2T2 KIND {c} {kind} x{m} @{h}: columns {} body ops {ops} factors {factors} reduce comps {comp} shifted {} | slot rows today {today} reserved {res}",
+                    ts[0].num_columns, arg.shifted
+                );
+            }
+        }
         // Prices.
         for (tag, e, t) in [
             ("named-3", &env, &trees),
@@ -3998,6 +4177,135 @@ mod tests {
                 // Scenario "+rest": also every variable position's (W, F, P, partial K) rows outside
                 // its ladder sites at its class's per-family maximum over the three named blocks (a
                 // partial K at a full K's), the 8b′ capacity proxy without its blanket surcharge.
+                // Slice 1a: the variable positions' (W, F, P, partial K) tables outside their
+                // ladders as the tuple program's reserved slot list (`T2_UNION` = observed | list):
+                // every reserved slot's constraint body, opening and routing, gating and record;
+                // the group's bounded factor/column segment (+2 final arms), its records' hash, and
+                // its constraint sumcheck at the list's tallest height and degree; minus today's
+                // tables.
+                if let Ok(profile) = std::env::var("T2_UNION") {
+                    use crate::lfm::compiler::chip;
+                    use crate::lfm::whir_poly::sumcheck_round_rows;
+                    let mut moved = [0i64; NUM_CHIPS];
+                    let mut by_item: BTreeMap<String, i64> = BTreeMap::new();
+                    let refs = b.frame.airs.air_refs();
+                    let mut ranks: BTreeMap<char, usize> = BTreeMap::new();
+                    for (c, members) in &b.groups {
+                        let rank = *ranks.entry(*c).and_modify(|r| *r += 1).or_insert(0);
+                        let partial_k = *c == 'K'
+                            && members
+                                .iter()
+                                .filter(|&&a| kind_of(refs[a].name()) == "KECCAK_RND")
+                                .count()
+                                < 5;
+                        if !(matches!(c, 'W' | 'F' | 'P') || partial_k) {
+                            continue;
+                        }
+                        let heavy = b
+                            .groups
+                            .iter()
+                            .flat_map(|g| &g.1)
+                            .any(|&a| T2_HEAVY.contains(&kind_of(refs[a].name()).as_str()));
+                        let prof = if profile == "two" && heavy {
+                            "two-heavy"
+                        } else {
+                            profile.as_str()
+                        };
+                        let reserved = t2_reserved(*c, rank, prof, &kenv, &kenv_rank);
+                        let nmax_u = reserved.iter().map(|r| r.2).max().unwrap_or(0);
+                        let nmax_t = members
+                            .iter()
+                            .map(|&a| b.frame.shapes[a].1)
+                            .max()
+                            .unwrap_or(0);
+                        let mut add = |item: String, r: &[usize; NUM_CHIPS], sign: i64| {
+                            for i in 0..NUM_CHIPS {
+                                moved[i] += sign * r[i] as i64;
+                            }
+                            *by_item.entry(item).or_default() +=
+                                sign * r.iter().sum::<usize>() as i64;
+                        };
+                        let (mut bytes_u, mut bytes_t, mut deg_u, mut deg_t, mut slots) =
+                            (0usize, 0usize, 0usize, 0usize, 0usize);
+                        for (kind, mult, h) in &reserved {
+                            // Every AIR of the kind in any named frame (a block's frame lists
+                            // only the precompiles its statement states).
+                            let Some(best) = named
+                                .iter()
+                                .flat_map(|nb| {
+                                    let r = nb.frame.airs.air_refs();
+                                    (0..r.len())
+                                        .filter(|&a| kind_of(r[a].name()) == *kind)
+                                        .map(|a| t2_table_cost(&nb.frame, a, *h, nmax_u, true))
+                                        .collect::<Vec<_>>()
+                                })
+                                .max_by_key(|x| x.0.iter().sum::<usize>())
+                            else {
+                                println!("R2T2 UNION {} {c}: no AIR of kind {kind}", b.name);
+                                continue;
+                            };
+                            let mut r = best.0;
+                            for x in &mut r {
+                                *x *= mult;
+                            }
+                            add(format!("{c} {kind}"), &r, 1);
+                            bytes_u += mult * best.1;
+                            deg_u = deg_u.max(best.2);
+                            slots += mult;
+                        }
+                        for &a in members {
+                            let (r, by, d) =
+                                t2_table_cost(&b.frame, a, b.frame.shapes[a].1, nmax_t, false);
+                            add(format!("{c} {}", kind_of(refs[a].name())), &r, -1);
+                            bytes_t += by;
+                            deg_t = deg_t.max(d);
+                        }
+                        // The bounded factor/column segment, the records' hash, the sumcheck.
+                        let mut extra = [0usize; NUM_CHIPS];
+                        let seg_u = (32 + bytes_u).div_ceil(64) + 2;
+                        let seg_t = (32 + bytes_t).div_ceil(64);
+                        let rec = (16 * slots).div_ceil(64);
+                        let round = |d: usize| (32 + 24 * (d + 2)).div_ceil(64) + 1;
+                        let comp_u = seg_u + rec + nmax_u * round(deg_u + 1);
+                        let comp_t = seg_t + nmax_t * round(deg_t + 1);
+                        extra[chip::B3L] = comp_u;
+                        extra[chip::LANES] = 4 * comp_u + nmax_u * (deg_u + 3);
+                        extra[chip::XALU] = nmax_u * sumcheck_round_rows(deg_u + 1);
+                        extra[chip::MUX] = 2 * (seg_u - seg_t.min(seg_u));
+                        add(format!("{c} segment/records/sumcheck"), &extra, 1);
+                        let mut today = [0usize; NUM_CHIPS];
+                        today[chip::B3L] = comp_t;
+                        today[chip::LANES] = 4 * comp_t + nmax_t * (deg_t + 3);
+                        today[chip::XALU] = nmax_t * sumcheck_round_rows(deg_t + 1);
+                        add(format!("{c} segment/records/sumcheck"), &today, -1);
+                    }
+                    for i in 0..NUM_CHIPS {
+                        cand[i] = (cand[i] as i64 + moved[i]).max(0) as usize;
+                    }
+                    let mut items: Vec<(String, i64)> = by_item.into_iter().collect();
+                    items.sort_by_key(|x| -x.1);
+                    let heavy = b
+                        .groups
+                        .iter()
+                        .flat_map(|g| &g.1)
+                        .any(|&a| T2_HEAVY.contains(&kind_of(refs[a].name()).as_str()));
+                    println!(
+                        "R2T2 UNION {tag} {profile} {} (precompile tail stated: {}): Δ by family {:?} | Δ total {:+.3} M",
+                        b.name,
+                        heavy,
+                        names
+                            .iter()
+                            .zip(&moved)
+                            .filter(|x| *x.1 != 0)
+                            .collect::<Vec<_>>(),
+                        moved.iter().sum::<i64>() as f64 / 1e6
+                    );
+                    println!(
+                        "R2T2 UNION {tag} {profile} {}: top items {:?}",
+                        b.name,
+                        items.iter().take(12).collect::<Vec<_>>()
+                    );
+                }
                 if std::env::var("T2_REST").is_ok() {
                     let rest_of = |nb: &Named, g: usize| -> [usize; NUM_CHIPS] {
                         let mine: Vec<_> =

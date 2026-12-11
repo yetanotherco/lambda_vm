@@ -1111,6 +1111,66 @@ pub(crate) fn priced_step(step: &LadderStep, ladder: GkrLadder) -> (usize, usize
     )
 }
 
+/// Test only (route-2 T2 slice 1a pricing): one table's share of phases C and Rd under the
+/// production cost model ([`argue_rest_cost`]'s per-table body, its bus as one global class): its
+/// operation rows, its factor values absorbed, and its claim reduction's BLAKE3 compressions
+/// from a post-squeeze entry (shifted tables only, the trailing column absorbs hashed).
+#[cfg(test)]
+pub(crate) fn priced_table_rest(
+    shape: &TableShape<'_>,
+    shifted: bool,
+    nmax: usize,
+) -> (usize, usize, usize) {
+    use super::whir_transcript::{ByteSpongeEntry, CANDIDATES_PER_SQUEEZE};
+    let mut leg = Cost::default();
+    let num_vars = shape.num_vars;
+    for selector in shape.ir.public_selectors() {
+        selector_cost(*selector, num_vars, &mut leg);
+    }
+    leg.ops(2 * eq_eval_rows_again(num_vars));
+    leg.ops(combine_rows(shape.ir) - dag_constant_rows(shape.ir));
+    leg.op();
+    leg.merge(&claim_statements_cost(shape.bus, num_vars));
+    leg.ops(2);
+    if num_vars < nmax {
+        leg.op();
+    }
+    leg.op();
+    let sources = shape.sources();
+    let mut compressions = 0;
+    if shifted {
+        leg.ops(claim_reduce_rows(&sources, shape.num_columns, num_vars));
+        let mut schedule = SpongeSchedule::new(SpongeEntry::Bytes(ByteSpongeEntry {
+            segment: 32,
+            out_pos: CANDIDATES_PER_SQUEEZE,
+        }));
+        for _ in 0..sources.len() {
+            schedule.absorb(COORDINATES_PER_EXT);
+        }
+        schedule.draw_ext();
+        for _ in 0..num_vars {
+            for _ in 0..REDUCE_DEGREE {
+                schedule.absorb(COORDINATES_PER_EXT);
+            }
+            schedule.draw_ext();
+        }
+        for _ in 0..shape.num_columns {
+            schedule.absorb(COORDINATES_PER_EXT);
+        }
+        schedule.state();
+        compressions = schedule.spent();
+    } else {
+        let mut seen = vec![false; shape.num_columns];
+        for source in &sources {
+            if seen[source.column] {
+                leg.ops(ASSERT_ROWS);
+            }
+            seen[source.column] = true;
+        }
+    }
+    (leg.operations(), sources.len(), compressions)
+}
+
 /// Rows a counted slot adds over its step: a MUX a carried sponge cell (8 halves, 2 buffer
 /// words), two a running claim, one a point coordinate; the gated residual (a difference, a
 /// product).
