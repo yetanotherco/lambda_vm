@@ -1529,6 +1529,20 @@ pub fn reserve_budget() -> u64 {
     0
 }
 
+/// [`reserve_budget`], told apart from no device: `None` without a backend,
+/// `Some(0)` for a live backend whose budget is 0 (it promises nothing).
+#[cfg(feature = "cuda")]
+pub fn backend_budget() -> Option<u64> {
+    math_cuda::device::backend()
+        .ok()
+        .map(|be| be.vram_budget_bytes())
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn backend_budget() -> Option<u64> {
+    None
+}
+
 /// Moves the device ledger's budget to `bytes` and returns the one it
 /// replaces (`0`, and nothing moved, without a device). Promises already made
 /// stay made.

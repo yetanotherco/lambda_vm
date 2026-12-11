@@ -1376,8 +1376,24 @@ fn open_owner(
         .join(",");
     let joins = if joins.is_empty() { "none" } else { &joins };
     let (callback, prepared_drop, group_release) = tail.last_group_times();
+    // Each admission test: the group, the need and the ledger's free (MiB),
+    // `s` when its openings ran alone.
+    let admits = groups
+        .iter()
+        .filter(|(_, _, s)| s.overlap_plan_need > 0)
+        .map(|(g, _, s)| {
+            format!(
+                "{g}:{}/{}{}",
+                s.overlap_plan_need >> 20,
+                s.overlap_plan_free >> 20,
+                if s.owner_room_short { "s" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let short = groups.iter().filter(|(_, _, s)| s.owner_room_short).count();
     clock.mark_with("owner-groups", format_args!(
-        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
+        " groups={} lane-done={lane_done} overlaps={overlaps} short={short} admit-mib=[{admits}] refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
         groups.len(),
         tail.driver, tail.worker_join, tail.collector_join,
         tail.scope, tail.records, tail.memory_log, tail.assemble, tail.spill_drop, tail.table_drop,

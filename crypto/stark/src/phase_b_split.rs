@@ -310,6 +310,15 @@ impl TurnQueue {
         Some(g)
     }
 
+    /// Card `lane`'s groups neither started nor claimed, in no promised order
+    /// (the hook may still re-rank them).
+    pub fn rest_on(&self, lane: usize) -> impl Iterator<Item = usize> + '_ {
+        self.rest
+            .iter()
+            .copied()
+            .filter(move |&g| self.is_mine(lane, g))
+    }
+
     /// Groups whose turn started, in that order.
     pub fn started(&self) -> &[usize] {
         &self.started
