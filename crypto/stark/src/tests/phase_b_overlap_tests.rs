@@ -836,11 +836,14 @@ fn a_refusal_turns_the_rest_of_phase_b_serial() {
 /// ★ A pair owner's phase B ([`BlockCommitted::set_owner_phase_b`]) runs the
 /// one-card policy, not the planned overlap: on a block whose plan would open
 /// group 1 alone, every transition is opened beside the next argue and none is
-/// planned out; a refusal turns the rest serial; the proof is the same.
+/// planned out; a refusal turns the rest serial; the proof is the same. Under
+/// `Off` on a block planned beforehand, no transition overlaps: the setter
+/// clears the plan (without that, the plan alone would open the transitions
+/// beside the next argue, as the planned overlap's own tests show).
 #[test]
 fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
     let n = SIZES.len();
-    let owner = |faults: OverlapFaults| {
+    let owner_under = |overlap: PhaseBOverlap, faults: OverlapFaults| {
         prove_block(
             &config(ArgueFormat::PerTable),
             PhaseBOverlap::Off,
@@ -848,12 +851,13 @@ fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
             faults,
             &|block| {
                 block.set_phase_b_overlap_planned(true);
-                block.set_owner_phase_b(PhaseBOverlap::Pinned);
+                block.set_owner_phase_b(overlap);
             },
         )
         .0
         .expect("prove")
     };
+    let owner = |faults: OverlapFaults| owner_under(PhaseBOverlap::Pinned, faults);
     let (serial, _) = prove(
         ArgueFormat::PerTable,
         PhaseBOverlap::Off,
@@ -883,6 +887,14 @@ fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
     let serial_after: Vec<usize> = (0..n).filter(|&g| s[g].serial_after_refusal).collect();
     assert_eq!(overlapped, vec![0, 1]);
     assert_eq!(serial_after, (2..n - 1).collect::<Vec<_>>());
+    // Off, on a block planned beforehand: every group opens alone.
+    let proved = owner_under(PhaseBOverlap::Off, OverlapFaults::default());
+    assert_eq!(bytes(&proved), bytes(&serial));
+    let s = stamps(&proved);
+    assert!(
+        s.iter().all(|g| !g.overlapped && !g.overlap_planned_out),
+        "Off clears the plan: no transition overlaps"
+    );
 }
 
 /// The order phase B takes under `reorder`, from group order: each turn's

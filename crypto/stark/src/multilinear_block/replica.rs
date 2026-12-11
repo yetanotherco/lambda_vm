@@ -280,10 +280,14 @@ where
     }
 
     /// Phase B of one owner's groups under `overlap`, the one-card base's
-    /// policy: every transition opens a group beside the next group's argue,
-    /// and a transition in which the card refused a promise turns the rest
-    /// serial. Not the planned overlap ([`Self::with_phase_b_overlap_planned`]),
-    /// which is for retired prepared stacks: an owner retires none (its
+    /// policy. On (pinned or on), every transition opens a group beside the
+    /// next group's argue, and a transition in which a counted refusal, device
+    /// fallback or drain-and-trim rose turns the later openings serial. The
+    /// count is compared after an overlapped turn that succeeded: it does not
+    /// replay that turn, and an error in the opening or the argue returns
+    /// before it (the owner's error). Off, every group opens alone. Either way
+    /// the planned overlap ([`Self::with_phase_b_overlap_planned`]) is
+    /// cleared: it is for retired prepared stacks, an owner retires none (its
     /// prepared stacks are held), and the plan's price of the next argue (its
     /// phase-A commit growth) refused about a third of the transitions the
     /// ledger admits. The proof is the same either way.
