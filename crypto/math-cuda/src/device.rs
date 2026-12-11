@@ -625,8 +625,13 @@ impl Drop for DeviceReservation {
 /// — and also what makes a *new* shape of allocation fail while the pool sits
 /// on memory it is not using. Best-effort: a failure leaves things as they are.
 fn trim_default_mempool() {
-    use cudarc::driver::sys;
     let Ok(be) = backend() else { return };
+    trim_mempool_of(be);
+}
+
+/// [`trim_default_mempool`] on `be`'s device.
+fn trim_mempool_of(be: &Backend) {
+    use cudarc::driver::sys;
     // SAFETY: raw driver calls. The device is the backend's, the out-pointer a
     // stack slot, and the target size is read as a u64. Errors are swallowed.
     unsafe {
@@ -672,6 +677,37 @@ fn drain() -> Result<()> {
     let be = backend()?;
     be.ctx.synchronize()?;
     Ok(())
+}
+
+/// [`drain_and_trim`] on an owner the caller already holds (a session's), not
+/// on the thread's current role.
+pub fn drain_and_trim_on(be: &Backend) -> Result<()> {
+    TRIMS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    owner_probe::note(be);
+    be.ctx.synchronize()?;
+    trim_mempool_of(be);
+    Ok(())
+}
+
+/// Tests only: the owners this thread's owner-taking helpers worked on
+/// ([`drain_and_trim_on`], `sumcheck::eq_expand_into_on`).
+#[cfg(test)]
+pub(crate) mod owner_probe {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn note(be: &super::Backend) {
+        SEEN.with(|s| s.borrow_mut().push(be.id.index()));
+    }
+
+    /// The owners noted since the last call, and clears them.
+    pub(crate) fn take() -> Vec<usize> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
 }
 
 /// Calls to [`drain_and_trim`] this process has made. Each one waits for every
@@ -1032,6 +1068,58 @@ pub fn alloc_zeros_or_trim<T: cudarc::driver::DeviceRepr + cudarc::driver::Valid
         Ok(slice) => Ok(slice),
         Err(_) => {
             drain_and_trim()?;
+            stream.alloc_zeros::<T>(len)
+        }
+    }
+}
+
+/// [`alloc_or_trim`] whose retry drains and trims `be`, the stream's owner,
+/// whatever the thread's role.
+///
+/// # Safety
+/// As [`alloc_or_trim`].
+pub unsafe fn alloc_or_trim_on<T: cudarc::driver::DeviceRepr>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>> {
+    // SAFETY: the caller's, forwarded.
+    match unsafe { stream.alloc::<T>(len) } {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
+            // SAFETY: the caller's, forwarded.
+            unsafe { stream.alloc::<T>(len) }
+        }
+    }
+}
+
+/// [`htod_or_trim`] whose retry drains and trims `be`, the stream's owner.
+pub fn htod_or_trim_on<T: cudarc::driver::DeviceRepr + Unpin>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    src: &[T],
+) -> Result<CudaSlice<T>> {
+    match stream.clone_htod(src) {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
+            stream.clone_htod(src)
+        }
+    }
+}
+
+/// [`alloc_zeros_or_trim`] whose retry drains and trims `be`, the stream's
+/// owner.
+pub fn alloc_zeros_or_trim_on<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
+    be: &Backend,
+    stream: &Arc<CudaStream>,
+    len: usize,
+) -> Result<CudaSlice<T>> {
+    match stream.alloc_zeros::<T>(len) {
+        Ok(slice) => Ok(slice),
+        Err(_) => {
+            drain_and_trim_on(be)?;
             stream.alloc_zeros::<T>(len)
         }
     }
@@ -4165,22 +4253,27 @@ mod two_card_openings_tests {
 /// `Once` / `OnceLock` fails here before any card run.
 #[cfg(test)]
 mod device_state_scan_tests {
-    /// Every `src/*.rs` of this crate: (file name, text).
+    /// Every `.rs` under this crate's `src`, nested modules included: (path
+    /// relative to `src`, text).
     fn sources() -> Vec<(String, String)> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut out: Vec<(String, String)> = std::fs::read_dir(&dir)
-            .expect("the crate's src")
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
-            .map(|p| {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                (name, std::fs::read_to_string(&p).expect("a source file"))
-            })
-            .collect();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("the crate's src") {
+                let p = entry.expect("a directory entry").path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let name = p
+                        .strip_prefix(&root)
+                        .expect("under src")
+                        .to_string_lossy()
+                        .into_owned();
+                    out.push((name, std::fs::read_to_string(&p).expect("a source file")));
+                }
+            }
+        }
         out.sort();
         assert!(out.len() >= 30, "found only {} source files", out.len());
         out
@@ -4304,6 +4397,8 @@ mod device_state_scan_tests {
     /// has read it and added it, per the rule.
     const ONCE_CELLS: &[(&str, &str)] = &[
         ("argue_fused.rs", "ON"),
+        // The compiled zerocheck's modules: one cell a backend.
+        ("argue_fused/compiled.rs", "MODULES"),
         ("blake3_whir.rs", "KERNELS"),
         ("card_rows.rs", "BYTES"),
         ("card_rows.rs", "CACHE"),

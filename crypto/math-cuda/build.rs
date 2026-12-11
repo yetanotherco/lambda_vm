@@ -1,3 +1,5 @@
+mod zc_codegen;
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -206,8 +208,89 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
     compile_kernel("sumcheck.cu", "sumcheck.cubin", have_nvcc, &[]);
+    compile_zc_units(have_nvcc);
     compile_kernel("whir_fold.cu", "whir_fold.cubin", have_nvcc, &[]);
     // The first-round cosets evaluated from the polynomial (`src/whir_coset.rs`),
     // a measurement module loaded on first use, never by the backend.
     compile_kernel("whir_coset.cu", "whir_coset.cubin", have_nvcc, &[]);
+}
+
+/// nvcc's flags for the compiled zerocheck units.
+const ZCC_NVCC_FLAGS: [&str; 4] = ["--cubin", "-O3", "-std=c++17", "-Xptxas=-v"];
+
+/// The fused zerocheck compiled per selected table (`zc_codegen.rs`): one
+/// `.cu` a table, a few nvcc processes in parallel. No cubin outlives the
+/// build's own `OUT_DIR`: Cargo reruns this script only when a watched input
+/// changes, and then every unit is compiled from its generated source.
+fn compile_zc_units(have_nvcc: bool) {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let units = zc_codegen::generate(&manifest_dir, &out_dir);
+    if !have_nvcc || units.is_empty() {
+        for unit in &units {
+            fs::write(&unit.cubin, "").expect("failed to write empty cubin stub");
+        }
+        return;
+    }
+    let arch = env::var("CUDARC_NVCC_ARCH")
+        .map(|a| to_real_arch(&a))
+        .unwrap_or_else(|_| detect_arch());
+    let include = format!("-I{}", manifest_dir.join("kernels").display());
+    let start = std::time::Instant::now();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // Half of Cargo's `-j` (`NUM_JOBS`), at most four: the other jobs of the
+    // build keep running beside this script, which holds one token itself.
+    let workers = (env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(1)
+        / 2)
+    .clamp(1, 4);
+    let times = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(units.len()) {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(unit) = units.get(i) else { break };
+                    let t = std::time::Instant::now();
+                    let output = Command::new(nvcc_path())
+                        .args(ZCC_NVCC_FLAGS)
+                        .args(["-arch", &arch, &include])
+                        .arg("-o")
+                        .arg(&unit.cubin)
+                        .arg(&unit.source)
+                        .output()
+                        .expect("failed to invoke nvcc");
+                    if !output.status.success() {
+                        panic!(
+                            "nvcc failed compiling {}: {}",
+                            unit.source.display(),
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    let ptxas = String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .filter(|l| l.contains("registers") || l.contains("spill"))
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    times.lock().unwrap().push(format!(
+                        "{} {:.1}s {}",
+                        unit.source.file_name().unwrap().to_string_lossy(),
+                        t.elapsed().as_secs_f64(),
+                        ptxas
+                    ));
+                }
+            });
+        }
+    });
+    for line in times.into_inner().unwrap() {
+        println!("cargo:warning=zcc {line}");
+    }
+    println!(
+        "cargo:warning=zcc: {} tables, {workers} nvcc at a time, {:.1}s wall",
+        units.len(),
+        start.elapsed().as_secs_f64()
+    );
 }

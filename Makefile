@@ -509,7 +509,8 @@ test-prover:
 
 # Prover tests including slow ones. Cross-posture exchanges run separately.
 test-prover-all:
-	cargo test -p lambda-vm-prover -- --include-ignored --skip rejects_test_posture
+	cargo test -p lambda-vm-prover -- --include-ignored --skip rejects_test_posture \
+	    --skip tests::zc_compiled_programs::regenerate
 
 # Prover tests with debug-checks (shows the bus balance report).
 test-prover-debug:
@@ -525,8 +526,26 @@ GPU_TEST_TIMEOUT := timeout -k 30 2700
 
 # math-cuda kernel tests (requires NVIDIA GPU + nvcc). Group 1 of gpu_test.sh,
 # so a hang here also costs Groups 2-7: they run after it, sequentially.
+ZCC_PARITY := argue_fused::compiled::tests::compiled_walks_make_the_interpreters_sums
+ZCC_OWNER := argue_fused::compiled::tests::a_role_change_during_setup_keeps_the_sessions_owner
 test-math-cuda:
-	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
+	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1 \
+	    --skip $(ZCC_PARITY)
+	# The compiled zerocheck's card parity, on its own: exactly this test, passed,
+	# with a positive case count (a filter that selects nothing must fail).
+	@log="$${CARGO_TARGET_DIR:-target}/zcc-parity.log"; mkdir -p "$$(dirname "$$log")"; \
+	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults --lib -- \
+	    --exact $(ZCC_PARITY) --nocapture --test-threads=1 >"$$log" 2>&1; status=$$?; \
+	cat "$$log"; [ $$status -eq 0 ] && grep -q 'test result: ok. 1 passed' "$$log" \
+	    && grep -Eq 'compiled zerocheck parity: [1-9][0-9]* cases' "$$log"
+	# A session keeps its owner across a role change during setup: two
+	# backends, aliases of one card.
+	@log="$${CARGO_TARGET_DIR:-target}/zcc-owner.log"; mkdir -p "$$(dirname "$$log")"; \
+	LAMBDA_VM_CARDS=0,0 LAMBDA_VM_CARD_ALIASES=1 $(GPU_TEST_TIMEOUT) cargo test -p math-cuda \
+	    --release --features test-faults --lib -- --ignored --exact $(ZCC_OWNER) --nocapture \
+	    --test-threads=1 >"$$log" 2>&1; status=$$?; \
+	cat "$$log"; [ $$status -eq 0 ] && grep -q 'test result: ok. 1 passed' "$$log" \
+	    && grep -q 'the session kept its owner on both backends' "$$log"
 
 .PHONY: test-multilinear-cuda test-cli test-cluster-cuda-smoke
 # Byte comparisons need the same valid grinding nonce on the host and card paths.
