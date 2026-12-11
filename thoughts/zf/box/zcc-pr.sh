@@ -15,6 +15,14 @@ EXPECT_HEAD=${EXPECT_HEAD:?}
 OUT=/root/zf/zcc/pr-$EXPECT_HEAD; mkdir -p $OUT; cd $OUT
 SRC=/root/zf/zcc/src; ELF=/root/zf/stage-v031/ethrex_gp2.elf; IN=/root/zf/v031/inB
 STEPS=${STEPS:-build,gate,bytes,nsys}
+# Every token must be a known step: an unknown or old name (for example `parity`) must not select nothing
+# and still print PASS.
+[ -n "$STEPS" ] || { echo "FAIL: STEPS is empty"; echo "VERDICT: zcc-pr FAIL"; exit 2; }
+IFS=, read -r -a _steps <<< "$STEPS"
+for _s in "${_steps[@]}"; do
+  case $_s in build|gate|bytes|nsys) ;; *) echo "FAIL: unknown step '$_s' in STEPS=$STEPS (known: build, gate, bytes, nsys)"; echo "VERDICT: zcc-pr FAIL"; exit 2;; esac
+done
+STEPS=",$STEPS,"
 export PATH=/root/.cargo/bin:$PATH CUDA_HOME=/usr/local/cuda
 [ "$(cat $SRC/.head)" = "$EXPECT_HEAD" ] || { echo "HEAD mismatch: $(cat $SRC/.head)"; exit 8; }
 idle() {
@@ -25,7 +33,7 @@ idle() {
 fail=0
 bad() { echo "FAIL: $*"; fail=1; }
 idle
-if [[ $STEPS == *build* ]]; then
+if [[ $STEPS == *,build,* ]]; then
   touch $SRC/crypto/math-cuda/build.rs
   t0=$(date +%s.%N)
   ( cd $SRC; cargo build --release -p cli --features cuda ) > build-cold.log 2>&1 || { echo "FAIL: build"; tail -30 build-cold.log; echo "VERDICT: zcc-pr FAIL"; exit 1; }
@@ -41,7 +49,7 @@ fi
 [ -f ./cli ] || cp $SRC/target/release/cli ./cli
 sha256sum cli | tee cli.sha
 export CUDA_VISIBLE_DEVICES=0
-if [[ $STEPS == *gate* ]]; then
+if [[ $STEPS == *,gate,* ]]; then
   idle
   status=0
   ( cd $SRC; make test-math-cuda ) > gate.log 2>&1 || status=$?
@@ -50,7 +58,7 @@ if [[ $STEPS == *gate* ]]; then
   grep -q 'compiled zerocheck parity: 69 cases' gate.log || bad "parity is not 69 cases"
   grep -q 'the session kept its owner on both backends' gate.log || bad "owner test marker missing"
 fi
-if [[ $STEPS == *bytes* ]]; then
+if [[ $STEPS == *,bytes,* ]]; then
   idle
   printf '%s\n' $IN/input_25475471.bin > one
   for arm in base1 head1 base2 head2; do
@@ -67,7 +75,7 @@ if [[ $STEPS == *bytes* ]]; then
     bad "stock cli-cpu rejects the head proof"
   fi
 fi
-if [[ $STEPS == *nsys* ]]; then
+if [[ $STEPS == *,nsys,* ]]; then
   idle
   printf '%s\n' $IN/input_25475471.bin > one
   rm -rf n-head nsys-head.nsys-rep nsys-head.sqlite nsys-kern*.csv
