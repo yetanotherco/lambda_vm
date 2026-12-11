@@ -247,7 +247,13 @@ where
     stamp: ZcLaneStamp,
     /// A local job's argue begun at commit time ([`super::LocalStarted`]).
     local: Option<Box<dyn Any + Send>>,
+    /// A local job's host copy and empty shells, taken at submit while the
+    /// group's own tables were at hand: a job shed before its end becomes a
+    /// retry job instead of phase B's.
+    retry_source: Option<RetrySource<'a, F, E>>,
 }
+
+type RetrySource<'a, F, E> = (Vec<LaneColumns<F>>, Vec<CommittedTable<'a, F, E>>);
 
 struct RetryJob<'a, F, E>
 where
@@ -323,6 +329,8 @@ where
     arrived: AtomicUsize,
     max_store: AtomicU64,
     retry_on: bool,
+    /// ⛔ A/B word (delete after the A/B): a shed local job becomes a retry.
+    shed_retry: bool,
     #[cfg(test)]
     retry_test: Option<RetryTest>,
     queue: Mutex<LaneQueue<'a, F, E>>,
@@ -374,6 +382,9 @@ where
             arrived: AtomicUsize::new(0),
             max_store: AtomicU64::new(0),
             retry_on: local.is_some_and(|local| local.retry),
+            shed_retry: local.is_some_and(|local| local.retry)
+                && std::env::var("LAMBDA_VM_LOCAL_LANE_SHED_RETRY")
+                    .map_or(true, |v| v.trim() != "0"),
             #[cfg(test)]
             retry_test: local.and_then(|local| local.retry_test.clone()),
             queue: Mutex::new(LaneQueue {
@@ -447,9 +458,20 @@ where
             };
             let mut stamp = job.stamp;
             stamp.state = LaneState::Deferred(LaneDefer::Shed);
-            queue.stamps.push((job.group, stamp));
-            if let Some(local) = job.local {
-                queue.local.push((job.group, local));
+            match (job.local, job.retry_source) {
+                (Some(local), Some((source, shells))) => queue.retry.push_back(RetryJob {
+                    group: job.group,
+                    source,
+                    shells,
+                    stamp,
+                    local,
+                }),
+                (local, _) => {
+                    queue.stamps.push((job.group, stamp));
+                    if let Some(local) = local {
+                        queue.local.push((job.group, local));
+                    }
+                }
             }
             // Its store goes now, before the ledger is read again.
             drop(job.tables);
@@ -625,6 +647,15 @@ where
         }
         // Views over the group's columns: the store lives as long as they do.
         let views = tables.iter().map(|t| t.probe_view(self.host)).collect();
+        let retry_source = if self.shed_retry && local.is_some() {
+            tables
+                .iter()
+                .map(|t| t.lane_columns(LANE_COPY_MAX_CELLS))
+                .collect::<Option<Vec<_>>>()
+                .map(|source| (source, tables.iter().map(|t| t.lane_shell(false)).collect()))
+        } else {
+            None
+        };
         queue.jobs.push_back(LaneJob {
             group,
             tables: views,
@@ -632,6 +663,7 @@ where
             on_card,
             stamp,
             local,
+            retry_source,
         });
         drop(queue);
         self.wake.notify_all();
@@ -724,12 +756,28 @@ where
                 }
             };
             let Some(job) = job else { break };
-            let (group, stamp, local) = self.run_job::<T>(job);
+            let (group, stamp, local, source) = self.run_job::<T>(job);
             let mut queue = self.lock();
             queue.running = None;
-            queue.stamps.push((group, stamp));
-            if let Some(local) = local {
-                queue.local.push((group, local));
+            match (local, source) {
+                // Shed at a unit boundary: its bins left go to the retries.
+                (Some(local), Some((source, shells)))
+                    if stamp.state == LaneState::Deferred(LaneDefer::Shed) =>
+                {
+                    queue.retry.push_front(RetryJob {
+                        group,
+                        source,
+                        shells,
+                        stamp,
+                        local,
+                    })
+                }
+                (local, _) => {
+                    queue.stamps.push((group, stamp));
+                    if let Some(local) = local {
+                        queue.local.push((group, local));
+                    }
+                }
             }
             drop(queue);
             self.wake.notify_all();
@@ -897,7 +945,12 @@ where
     fn run_job<T>(
         &self,
         job: LaneJob<'a, F, E>,
-    ) -> (usize, ZcLaneStamp, Option<Box<dyn Any + Send>>)
+    ) -> (
+        usize,
+        ZcLaneStamp,
+        Option<Box<dyn Any + Send>>,
+        Option<RetrySource<'a, F, E>>,
+    )
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
@@ -908,6 +961,7 @@ where
             on_card,
             mut stamp,
             local,
+            retry_source,
         } = job;
         stamp.started_at = self.secs(Instant::now());
         let at = if on_card { Where::Device } else { Where::Host };
@@ -915,11 +969,11 @@ where
             let local = self.run_local::<T>(group, &tables, local, at, &mut stamp, false);
             drop(tables);
             stamp.ended_at = self.secs(Instant::now());
-            return (group, stamp, local);
+            return (group, stamp, local, retry_source);
         }
         let Some(work) = self.work else {
             drop(tables);
-            return (group, stamp, None);
+            return (group, stamp, None, None);
         };
         let mut state = LaneState::Ran;
         if work.ladders() {
@@ -1023,7 +1077,7 @@ where
         drop(tables);
         stamp.ended_at = self.secs(Instant::now());
         stamp.state = state;
-        (group, stamp, None)
+        (group, stamp, None, None)
     }
 
     /// A local job: its argue's bins, one a unit, from the first not yet

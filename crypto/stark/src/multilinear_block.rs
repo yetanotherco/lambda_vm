@@ -5558,6 +5558,89 @@ fn on_lane_openings<R: Send>(indexed: bool, card: usize, f: impl FnOnce() -> R +
 }
 
 /// Bind the plain upload thread to the same backend as its driver.
+/// ⛔ PoC A/B word: the next group's local bins beside this argue.
+fn local_ahead_on() -> bool {
+    std::env::var("LAMBDA_VM_LOCAL_AHEAD").is_ok_and(|v| v.trim() != "0")
+}
+
+/// ⛔ PoC: runs group `tables`' local bins left in `slot` (its
+/// [`LocalStarted`]) on `store`, background streams, until every bin ran or
+/// `stop` (the argue beside it ended). A failed step drops the argue: its
+/// turn draws it anew. Returns the bins run and their seconds.
+fn local_ahead<F, E, T>(
+    tables: &[CommittedTable<'_, F, E>],
+    store: &Arc<multilinear::gpu::ResidentColumns>,
+    slot: &mut Option<Box<dyn std::any::Any + Send>>,
+    buses: &[u64],
+    argue: ArgueFormat,
+    stop: &std::sync::atomic::AtomicBool,
+) -> (usize, f64)
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
+{
+    let ArgueFormat::Batched {
+        bin_log_cells,
+        pack,
+        ladder,
+    } = argue
+    else {
+        return (0, 0.0);
+    };
+    let _background = multilinear::gpu::background_streams();
+    let mut views: Vec<CommittedTable<'_, F, E>> =
+        tables.iter().map(|t| t.lane_shell(false)).collect();
+    let mut first = 0usize;
+    for view in views.iter_mut() {
+        view.set_resident(store.clone(), first);
+        first += view.num_committed_columns();
+    }
+    let Some(started) = slot
+        .as_mut()
+        .and_then(|b| b.downcast_mut::<LocalStarted<E, T>>())
+    else {
+        return (0, 0.0);
+    };
+    if started.prover.is_none() {
+        match batched::LocalProver::new(
+            &views,
+            buses,
+            &started.z,
+            &started.alpha,
+            bin_log_cells,
+            pack,
+            ladder,
+            ProverFaults::default(),
+        ) {
+            Ok(made) => started.prover = Some(made),
+            Err(_) => return (0, 0.0),
+        }
+    }
+    let Some(prover) = started.prover.as_mut() else {
+        return (0, 0.0);
+    };
+    let tick = Instant::now();
+    let mut ran = 0usize;
+    while !prover.done() && !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        if prover
+            .step(&views, &mut started.transcript, Where::Device)
+            .is_err()
+        {
+            for view in &views {
+                view.trace().release_device();
+            }
+            // Partway through a bin: neither prover nor transcript may go on.
+            *slot = None;
+            return (ran, tick.elapsed().as_secs_f64());
+        }
+        ran += 1;
+    }
+    (ran, tick.elapsed().as_secs_f64())
+}
+
 fn on_lane_upload<R>(indexed: bool, card: usize, f: impl FnOnce() -> R) -> R {
     if indexed {
         multilinear::gpu::in_indexed_card(card, f)
@@ -6405,11 +6488,47 @@ where
             let answers_ref = &answers;
             let opened_on_own_ref = &opened_on_own;
             let second_declined_ref = &second_declined;
+            // ⛔ PoC (A/B word LAMBDA_VM_LOCAL_AHEAD): the next group's local
+            // bins phase A left, run on its store once uploaded, beside this
+            // argue, on the group's own local transcript (drawn in phase A).
+            // The main fork is untouched; what is left runs at its turn.
+            let mut ahead_local: Option<Box<dyn std::any::Any + Send>> = match (
+                next_g.filter(|_| upload_beside && local_ahead_on()),
+                local.as_ref(),
+                config.format.argue,
+            ) {
+                (Some(n), Some(_), ArgueFormat::Batched { .. }) => {
+                    local_started.get_mut(n).and_then(Option::take)
+                }
+                _ => None,
+            };
+            let ahead_buses: Option<&[u64]> = local.as_ref().map(|l| &l.buses[..]);
+            let argue_done = std::sync::atomic::AtomicBool::new(false);
+            let argue_done_ref = &argue_done;
+            let mut ahead_back: Option<Box<dyn std::any::Any + Send>> = None;
+            let mut ahead_stats = (0usize, 0.0f64);
             let (argue_result, argue_end, next_store, joined, opened, open_paid) =
                 std::thread::scope(|scope| {
+                    let mut ahead_slot = ahead_local.take();
                     let uploader = next.map(|next| {
                         scope.spawn(move || {
-                            on_lane_upload(indexed, card_id, move || upload_group(next))
+                            on_lane_upload(indexed, card_id, move || {
+                                let store = upload_group(next);
+                                let mut stats = (0usize, 0.0f64);
+                                if let (Some(held), Some(buses)) = (&store, ahead_buses)
+                                    && ahead_slot.is_some()
+                                {
+                                    stats = local_ahead::<F, E, T>(
+                                        next,
+                                        held,
+                                        &mut ahead_slot,
+                                        buses,
+                                        config.format.argue,
+                                        argue_done_ref,
+                                    );
+                                }
+                                (store, ahead_slot, stats)
+                            })
                         })
                     });
                     let (opening_done, opening_release) = if prev.is_some() && !prev_on_own_card {
@@ -6690,7 +6809,14 @@ where
                     let argue_result =
                         multilinear::gpu_fused::with_opening_release(opening_release, run_argue);
                     let argue_end = Instant::now();
-                    let next_store = uploader.map(|handle| handle.join());
+                    argue_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let next_store = uploader.map(|handle| {
+                        handle.join().map(|(store, back, stats)| {
+                            ahead_back = back;
+                            ahead_stats = stats;
+                            store
+                        })
+                    });
                     let joined = argue_end.elapsed().as_secs_f64();
                     // What of the previous group's openings outlasted the argue
                     // and the upload: the overlap's cost on this thread.
@@ -6719,6 +6845,21 @@ where
                     .into());
                 }
             };
+            if let Some(n) = next_g
+                && let Some(back) = ahead_back.take()
+                && let Some(slot) = local_started.get_mut(n)
+            {
+                *slot = Some(back);
+            }
+            if ahead_stats.0 > 0 {
+                eprintln!(
+                    "BLOCK LOCAL AHEAD: group {} · bins {} beside group {}'s argue · {:.3}s",
+                    next_g.unwrap_or(usize::MAX),
+                    ahead_stats.0,
+                    g,
+                    ahead_stats.1
+                );
+            }
             argue_result?;
             stamps[g].zc_b = zc_b;
             stamps[g].bins_b = bins_b;
