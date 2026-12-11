@@ -1499,6 +1499,7 @@ impl Gruen2Layer {
 
 /// The two-layer rounds' ext3 product and `ext3::mul` over the same pairs
 /// (`a`, `b`: three limbs a value), both raw, for the limb-for-limb test.
+#[doc(hidden)]
 pub fn gkr2_ext3_mul_check(a: &[u64], b: &[u64]) -> Result<(Vec<u64>, Vec<u64>)> {
     assert_eq!(a.len(), b.len(), "pairs");
     assert_eq!(a.len() % 3, 0, "three limbs a value");

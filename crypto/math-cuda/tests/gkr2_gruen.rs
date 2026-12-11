@@ -483,9 +483,10 @@ fn a_two_layer_step_of_the_wrong_shape_is_refused() {
 #[test]
 fn the_rounds_ext3_product_is_ext3_mul_raw() {
     let _serial = serial();
-    if backend().is_err() {
-        eprintln!("no device; skipping");
-        return;
+    // The GPU lane: a backend that fails to start (no card, empty stub cubins,
+    // a missing kernel) fails the test rather than skipping it.
+    if let Err(e) = backend() {
+        panic!("the product check needs a card backend: {e:?}");
     }
     let edges = [
         0u64,
@@ -509,6 +510,10 @@ fn the_rounds_ext3_product_is_ext3_mul_raw() {
             b.extend_from_slice(&[y, y, y]);
         }
     }
+    // Coefficient 2's first two products sum to exactly 2^128 − 1 and the
+    // third adds one: the final high carry against the wrapped partial sum.
+    a.extend_from_slice(&[u64::MAX, u64::MAX, 1]);
+    b.extend_from_slice(&[1, 2, u64::MAX]);
     let mut rng = Rng(0xD073);
     for k in 0..(1usize << 18) {
         let pick = |rng: &mut Rng| match k % 4 {

@@ -309,7 +309,10 @@ coset_fold_tiles_parts(const uint64_t *__restrict__ data, const uint32_t *__rest
 // tiles `w`, `w + warps`, ...), one barrier before the slab write as today.
 //
 // `child[2·g]`, `child[2·g + 1]`: class `g`'s children's indices in the next level (`~0` for
-// none), levels 0-6. Shared memory (dynamic): rows[warps][count[2]·33] · fin[count[7]·TILES].
+// none), levels 0-6. Shared memory (dynamic): rows[warps][count[2]·33] · fin[count[7]·TILES],
+// within the block kernel's 47 KiB ceiling for every plan this kernel takes (no opt-in).
+// `fill_shared` (parity tests only; 0 in production): every pass first fills that shared memory
+// with `shared_word`, so a slot read or copied before it is written shows in the slab.
 #define COSET_WARP_ROW 33
 extern "C" __global__ void __launch_bounds__(128)
 coset_fold_tiles_parts_warp(const uint64_t *__restrict__ data, const uint32_t *__restrict__ map,
@@ -320,7 +323,8 @@ coset_fold_tiles_parts_warp(const uint64_t *__restrict__ data, const uint32_t *_
                             const uint32_t *__restrict__ offset,
                             const uint32_t *__restrict__ parent,
                             const uint32_t *__restrict__ child,
-                            const uint64_t *__restrict__ gamma, uint64_t *__restrict__ slab) {
+                            const uint64_t *__restrict__ gamma, uint64_t *__restrict__ slab,
+                            uint32_t fill_shared, uint64_t shared_word) {
     extern __shared__ uint64_t coset_smem[];
     __shared__ uint32_t s_count[COSET_MAX_TILE_LEVELS];
     __shared__ uint32_t s_offset[COSET_MAX_TILE_LEVELS];
@@ -341,6 +345,11 @@ coset_fold_tiles_parts_warp(const uint64_t *__restrict__ data, const uint32_t *_
 
     for (uint64_t first = (uint64_t)blockIdx.x * COSET_TILES_PER_BLOCK; first < num_tiles;
          first += (uint64_t)gridDim.x * COSET_TILES_PER_BLOCK) {
+        if (fill_shared) {  // uniform: a kernel argument
+            const uint32_t words = warps * c2 * COSET_WARP_ROW + last_count * COSET_TILES_PER_BLOCK;
+            for (uint32_t x = tid; x < words; x += blockDim.x) coset_smem[x] = shared_word;
+            __syncthreads();
+        }
         for (uint32_t i = warp; i < COSET_TILES_PER_BLOCK; i += warps) {
             const uint64_t at = first + i;
             if (at >= num_tiles) break;  // the same for every lane of the warp
