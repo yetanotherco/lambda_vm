@@ -3,9 +3,10 @@
 Lean 4 project that models the Lambda VM arithmetization in
 [Clean](https://github.com/Verified-zkEVM/clean) and proves it against `spec/`.
 
-What it covers: the AIR tables, the LogUp buses (Clean "channels") and the
-semantic specification of each table. What it does not cover: the STARK /
-FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
+What it covers: the AIR tables, the LogUp buses (Clean "channels"), the
+semantic specification of each table, and some of the verifier's checks (see
+`LambdaVM/Verifier/`). What it does not cover: the sumcheck / GKR / WHIR
+protocols, Fiat-Shamir, the executor, GPU code.
 
 ## Layout
 
@@ -59,6 +60,20 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   itself, which only type-checks as a `SoundEnsemble` because every channel is
   finished before the tables that pull from it; the theorem says something
   about active rows once a component pulls from ALU.
+- `LambdaVM/Verifier/` — checks of `verify_block_whir` (`prover/src/block_whir/verifier.rs`)
+  against the Clean model, with sumcheck, GKR, WHIR and hashes taken as given and
+  challenges drawn uniformly from the extension field `K`. `LogUp.lean`: if the
+  buses do not balance, the fraction-sum check passes for at most `(n·L + n)·|K|`
+  of the `|K|²` challenge pairs; if they do, it passes at every pair with no
+  zero denominator. `Witness.lean`: the same
+  for a Clean witness, its balance being `witness.Balanced Balance.logUp`.
+  `Statement.lean`: the table-count and height checks give `InteractionsFit`.
+  `Commit.lean`, `CommitWitness.lean`: the check against the public output
+  (`compute_commit_bus_offset`, any start index) is a LogUp check; in a balanced
+  witness the tables send exactly the published bytes. `Fixed.lean`: multilinear
+  Schwartz-Zippel, so a committed fixed column that differs from the verifier's
+  passes its check with probability at most `n/|K|`. `EqExample.lean`: an
+  integration test on the EQ ensemble.
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in
