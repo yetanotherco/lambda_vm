@@ -7,7 +7,7 @@ set -euo pipefail
 TAG=$1; shift
 SSH="ssh -i $HOME/.ssh/agent_key -o IdentitiesOnly=yes -o BatchMode=yes -o ServerAliveInterval=30 -o LogLevel=ERROR"
 N20="$SSH -p 52754 root@175.28.230.22"; N24="$SSH -p 58668 root@222.230.13.166"
-R=/root/zf/gorder/$TAG; S=/root/zf/stage-v031; B=/root/zf/gorderbin; ELF=$S/ethrex_gp2.elf; IN=/root/zf/v031/inG
+R=/root/zf/gorder/$TAG; S=/root/zf/stage-v031; B=/root/zf/gorderbin; ELF=$S/ethrex_gp2.elf; IN=${IN:-/root/zf/v031/inG}
 BLOCKS=${BLOCKS:-"26603912 26605597 25481021"}
 FIFO=$(mktemp -u /tmp/gorder-lock.XXXXXX); mkfifo $FIFO.a $FIFO.b
 $N20 "touch /root/zf/pair.lock; flock /root/zf/pair.lock timeout 5400 sh -c 'echo LOCKED; cat > /dev/null'" < $FIFO.a > $FIFO.a.out 2>/dev/null &
