@@ -24,8 +24,9 @@ idle
 if [[ $STEPS == *build* ]]; then
   touch $SRC/crypto/math-cuda/build.rs
   t0=$(date +%s.%N)
-  ( cd $SRC; /usr/bin/time -v cargo build --release -p cli --features cuda ) > build-cold.log 2>&1 || { echo "build FAILED"; tail -30 build-cold.log; exit 1; }
-  echo "cold build (math-cuda and dependents) $(echo "$(date +%s.%N) - $t0" | bc) s, peak RSS $(grep 'Maximum resident' build-cold.log | awk '{print $NF}') KiB"
+  TIMEV=; [ -x /usr/bin/time ] && TIMEV="/usr/bin/time -v"
+  ( cd $SRC; $TIMEV cargo build --release -p cli --features cuda ) > build-cold.log 2>&1 || { echo "build FAILED"; tail -30 build-cold.log; exit 1; }
+  echo "cold build (math-cuda and dependents) $(echo "$(date +%s.%N) - $t0" | bc) s, peak RSS $(grep 'Maximum resident' build-cold.log | awk '{print $NF}' || true) KiB"
   grep -E "zcc:" build-cold.log
   t0=$(date +%s.%N)
   ( cd $SRC; cargo build --release -p cli --features cuda ) > build-noop.log 2>&1
