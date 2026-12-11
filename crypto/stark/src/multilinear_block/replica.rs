@@ -279,10 +279,24 @@ where
         Ok(result)
     }
 
+    /// Phase B of one owner's groups under `overlap`, the one-card base's
+    /// policy: every transition opens a group beside the next group's argue,
+    /// and a transition in which the card refused a promise turns the rest
+    /// serial. Not the planned overlap ([`Self::with_phase_b_overlap_planned`]),
+    /// which is for retired prepared stacks: an owner retires none (its
+    /// prepared stacks are held), and the plan's price of the next argue (its
+    /// phase-A commit growth) refused about a third of the transitions the
+    /// ledger admits. The proof is the same either way.
+    pub(crate) fn set_owner_phase_b(&mut self, overlap: PhaseBOverlap) {
+        self.overlap = overlap;
+        self.overlap_planned = false;
+    }
+
     /// Open one owner's groups using the common pipeline after Bind. Local
     /// slots index the tables and prepared stacks and the canonical indices
     /// select the transcript forks; each group's local transcript is
-    /// rebuilt under the label it was committed with.
+    /// rebuilt under the label it was committed with. Phase B runs under
+    /// `overlap` ([`Self::set_owner_phase_b`]).
     #[allow(clippy::too_many_arguments)]
     pub fn open_replica_groups<T>(
         groups: Vec<(usize, Self)>,
@@ -293,6 +307,7 @@ where
         card: Option<usize>,
         on_opened: &(dyn Fn(GroupOpened<'_, F, E>) + Sync),
         tail: Option<&mut OpeningTail>,
+        overlap: PhaseBOverlap,
     ) -> Result<Vec<ReplicaOpening<F, E>>, MlError>
     where
         T: IsTranscript<E>
@@ -310,9 +325,8 @@ where
             .into_iter()
             .map(|(g, block)| (g, Some(block)))
             .unzip();
-        let block = Self::assemble_replica_groups(groups)?
-            .with_phase_b_overlap_planned(true)
-            .with_overlap_next_columns_priced(true);
+        let mut block = Self::assemble_replica_groups(groups)?;
+        block.set_owner_phase_b(overlap);
         let sizes = block.sizes.clone();
         let order: Vec<_> = (0..indices.len()).collect();
         let (proof, argues, prepared_proofs, stamps, _, locals) = block_prove_with_front::<F, E, T>(

@@ -833,6 +833,58 @@ fn a_refusal_turns_the_rest_of_phase_b_serial() {
     assert_eq!(serial_after, (2..n - 1).collect::<Vec<_>>());
 }
 
+/// ★ A pair owner's phase B ([`BlockCommitted::set_owner_phase_b`]) runs the
+/// one-card policy, not the planned overlap: on a block whose plan would open
+/// group 1 alone, every transition is opened beside the next argue and none is
+/// planned out; a refusal turns the rest serial; the proof is the same.
+#[test]
+fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
+    let n = SIZES.len();
+    let owner = |faults: OverlapFaults| {
+        prove_block(
+            &config(ArgueFormat::PerTable),
+            PhaseBOverlap::Off,
+            &in_order(),
+            faults,
+            &|block| {
+                block.set_phase_b_overlap_planned(true);
+                block.set_owner_phase_b(PhaseBOverlap::Pinned);
+            },
+        )
+        .0
+        .expect("prove")
+    };
+    let (serial, _) = prove(
+        ArgueFormat::PerTable,
+        PhaseBOverlap::Off,
+        &in_order(),
+        OverlapFaults::default(),
+    );
+    let serial = serial.expect("prove");
+    let planned_out_at_1 = OverlapFaults {
+        overlap_refused_at: Some(1),
+        ..OverlapFaults::default()
+    };
+    let proved = owner(planned_out_at_1);
+    assert_eq!(bytes(&proved), bytes(&serial));
+    let s = stamps(&proved);
+    assert_eq!(s.iter().filter(|g| g.overlapped).count(), n - 1);
+    assert!(
+        s.iter()
+            .all(|g| !g.overlap_planned_out && !g.serial_after_refusal)
+    );
+    let proved = owner(OverlapFaults {
+        refusal_at: Some(2),
+        ..planned_out_at_1
+    });
+    assert_eq!(bytes(&proved), bytes(&serial));
+    let s = stamps(&proved);
+    let overlapped: Vec<usize> = (0..n).filter(|&g| s[g].overlapped).collect();
+    let serial_after: Vec<usize> = (0..n).filter(|&g| s[g].serial_after_refusal).collect();
+    assert_eq!(overlapped, vec![0, 1]);
+    assert_eq!(serial_after, (2..n - 1).collect::<Vec<_>>());
+}
+
 /// The order phase B takes under `reorder`, from group order: each turn's
 /// re-ranking applied as the prover applies it.
 fn taken_under(reorder: &PhaseBReorder<'_>) -> Vec<usize> {

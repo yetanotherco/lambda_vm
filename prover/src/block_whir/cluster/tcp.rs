@@ -1307,6 +1307,7 @@ fn open_owner(
     clock: Clock,
     card: Option<usize>,
     deliver: Option<&OpenedGroup<'_>>,
+    overlap: multilinear_block::PhaseBOverlap,
 ) -> Result<Vec<(usize, Parts)>, Error> {
     let refusals_before = multilinear::gpu::room_turn_refusals();
     let opened = Mutex::new(std::collections::BTreeMap::new());
@@ -1336,6 +1337,7 @@ fn open_owner(
             }
         },
         clock.sample().is_some().then_some(&mut tail),
+        overlap,
     )
     .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
     let returned = tail.since(None);
@@ -1706,6 +1708,8 @@ fn prove_as<'a>(
             at += frame.sizes[*group];
         }
         let deliver = |group, parts| tx.send((group, parts));
+        // The owner's phase B under the one-card base's overlap: it retires
+        // no prepared stack, the case the planned overlap is for.
         let groups = open_owner(
             owned,
             &frame.config,
@@ -1715,6 +1719,7 @@ fn prove_as<'a>(
             clock,
             None,
             Some(&deliver),
+            coordinator.start.options.phase_b_overlap,
         )?;
         clock.mark("base-openings-end");
         let start = Instant::now();
@@ -2809,7 +2814,12 @@ impl Worker<'_> {
         leaf_statement: &OwnedBlockStatement,
         (early, replies): (EarlyBins<'_, EarlyGroups<'_>>, Vec<CommitReply>),
         config: &multilinear::whir_chain::ChainConfig,
-        (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
+        (program, opts, format, options): (
+            BlockProgram<'_>,
+            &ProofOptions,
+            &BlockFormat,
+            &BlockOptions,
+        ),
     ) -> Result<(), Error> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
@@ -2870,6 +2880,7 @@ impl Worker<'_> {
                 let challenges = bind.challenges;
                 let deliver = |group, parts| leaf_groups.send((group, worker_group_parts(parts)));
                 let groups = multilinear::gpu::on_indexed_card(card, false, move || {
+                    // As the coordinator's: the one-card base's overlap.
                     open_owner(
                         owned,
                         config,
@@ -2879,6 +2890,7 @@ impl Worker<'_> {
                         self.clock,
                         Some(card),
                         Some(&deliver),
+                        options.phase_b_overlap,
                     )
                 })?;
                 let start = Instant::now();
@@ -4990,7 +5002,7 @@ fn serve_assigned(
             &leaf_statement,
             (bins, replies),
             &config,
-            (program, opts, format),
+            (program, opts, format, options),
         )
     })
 }
