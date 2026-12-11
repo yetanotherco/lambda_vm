@@ -548,20 +548,38 @@ const _: () = {
     }
 };
 
+/// Number of `z` planes per lookup type (`z ∈ [0, 16)`).
+const NUM_Z: usize = 16;
+/// Total number of `(type_idx, z)` planes in a [`BitwiseHistogram`].
+const NUM_PLANES: usize = NUM_LOOKUP_TYPES * NUM_Z;
+
+/// Allocate a zeroed 512 KiB `(x, y)` plane directly on the heap (never on the stack).
+#[cold]
+#[inline(never)]
+fn alloc_zeroed_plane() -> Box<[u64; PLANE_ROWS]> {
+    vec![0u64; PLANE_ROWS]
+        .into_boxed_slice()
+        .try_into()
+        .expect("plane length matches PLANE_ROWS")
+}
+
 /// "Histogram-on-the-fly" accumulator for BITWISE lookup multiplicities.
 ///
 /// Replaces materializing the giant `Vec<BitwiseOperation>` (whose only consumer
-/// is the multiplicity count) with a dense counter array. Each lookup increments
-/// `counters[type_idx * NUM_ROWS + row_index(x, y, z)]`.
+/// is the multiplicity count) with lazy 512 KiB `(type_idx, z)` counter planes.
+/// Each lookup increments `planes[type_idx * 16 + z][x + 256 * y]`, which maps
+/// bijectively to the flat cell index `type_idx * NUM_ROWS + row_index(x, y, z)`.
+///
+/// Most lookup types only ever touch `z == 0`, so ~94% of the 160 planes remain
+/// unallocated (`None`), avoiding 80 MiB allocations/zero-faults per worker and
+/// reducing merges, digests, and trace materialization to active planes only.
 ///
 /// The histogram is a commutative monoid: increments and [`merge`](Self::merge)
 /// are order-independent, so per-thread histograms can be tree-reduced and the
 /// resulting multiplicities are byte-identical to a serial per-op count (both
 /// just sum the same lookups per cell).
-///
-/// Memory: `NUM_ROWS * NUM_LOOKUP_TYPES * 8` bytes = 2^20 * 10 * 8 = 80 MiB.
 pub(crate) struct BitwiseHistogram {
-    counters: Box<[u64]>,
+    planes: Box<[Option<Box<[u64; PLANE_ROWS]>>; NUM_PLANES]>,
 }
 
 /// Cell-by-cell equality, so a test can compare a collector against the
@@ -569,41 +587,74 @@ pub(crate) struct BitwiseHistogram {
 #[cfg(test)]
 impl PartialEq for BitwiseHistogram {
     fn eq(&self, other: &Self) -> bool {
-        self.counters == other.counters
+        self.planes
+            .iter()
+            .zip(other.planes.iter())
+            .all(|(a, b)| match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                (Some(a), None) | (None, Some(a)) => a.iter().all(|&c| c == 0),
+            })
     }
 }
 
 impl BitwiseHistogram {
     pub(crate) const LEN: usize = NUM_ROWS * NUM_LOOKUP_TYPES;
 
-    /// Exact multiplicities in lookup-family and row order.
+    /// Exact multiplicities in lookup-family and row order, materialized as a
+    /// dense vector (for cluster wire exchange).
     #[cfg(feature = "parallel")]
-    pub(crate) fn counts(&self) -> &[u64] {
-        &self.counters
+    pub(crate) fn to_counts_vec(&self) -> Vec<u64> {
+        let mut out = vec![0u64; Self::LEN];
+        for (plane_idx, plane) in self.planes.iter().enumerate() {
+            if let Some(counts) = plane {
+                let start = plane_idx * PLANE_ROWS;
+                out[start..start + PLANE_ROWS].copy_from_slice(counts.as_slice());
+            }
+        }
+        out
+    }
+
+    /// Stream every multiplicity in lookup-family and row order without
+    /// materializing an 80 MiB vector.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn counts_iter(&self) -> impl Iterator<Item = u64> + '_ {
+        static ZEROS: [u64; PLANE_ROWS] = [0u64; PLANE_ROWS];
+        self.planes.iter().flat_map(|plane| {
+            let slice: &[u64] = match plane {
+                Some(counts) => counts.as_slice(),
+                None => &ZEROS,
+            };
+            slice.iter().copied()
+        })
     }
 
     #[cfg(feature = "parallel")]
     pub(crate) fn add_range_counts(&mut self, counts: &[u64]) -> Result<(), crate::Error> {
         let invalid = || crate::Error::Prover("invalid range BITWISE counts".into());
-        if counts.len() != self.counters.len() {
+        if counts.len() != Self::LEN {
             return Err(invalid());
         }
-        for (total, count) in self.counters.iter_mut().zip(counts) {
-            *total = total
-                .checked_add(*count)
-                .filter(|&value| value < math::field::goldilocks::GOLDILOCKS_PRIME)
-                .ok_or_else(invalid)?;
+        for (plane_idx, chunk) in counts.chunks_exact(PLANE_ROWS).enumerate() {
+            if chunk.iter().all(|&c| c == 0) {
+                continue;
+            }
+            let dst = self.planes[plane_idx].get_or_insert_with(alloc_zeroed_plane);
+            for (total, &count) in dst.iter_mut().zip(chunk) {
+                *total = total
+                    .checked_add(count)
+                    .filter(|&value| value < math::field::goldilocks::GOLDILOCKS_PRIME)
+                    .ok_or_else(invalid)?;
+            }
         }
         Ok(())
     }
 
-    /// Allocate a zeroed histogram (80 MiB).
-    // No `Default` impl on purpose: `new()` allocates 80 MiB, so a stray
-    // `..Default::default()` / `#[derive(Default)]` must not silently do that.
+    /// Allocate an empty histogram (planes allocated lazily on first nonzero write).
     #[allow(clippy::new_without_default)]
     pub(crate) fn new() -> Self {
         Self {
-            counters: vec![0u64; Self::LEN].into_boxed_slice(),
+            planes: Box::new(std::array::from_fn(|_| None)),
         }
     }
 
@@ -617,19 +668,21 @@ impl BitwiseHistogram {
     /// which all send identical all-zero lookups).
     #[inline]
     pub(crate) fn bump_n(&mut self, op: BitwiseOperation, n: u64) {
-        let idx = lookup_type_index(op.lookup_type) * NUM_ROWS + row_index(op.x, op.y, op.z);
-        // (x, y) are u8, and row_index debug-asserts z < 16, so in debug builds a
-        // corrupt op fails loudly here. In release an out-of-domain z would NOT
-        // panic: the flat index can land in another type's lane and silently
-        // mis-count both cells — the proof then fails verification instead of the
-        // prover crashing. What actually upholds the invariant is that every
-        // `BitwiseOperation` constructor masks or debug-asserts z < 16.
-        self.counters[idx] += n;
+        if n == 0 {
+            return;
+        }
+        debug_assert!(op.z < 16, "z must be in range [0, 16), got {}", op.z);
+        let plane_idx = lookup_type_index(op.lookup_type) * NUM_Z + (op.z as usize);
+        let cell = (op.x as usize) | ((op.y as usize) << 8);
+        let plane = self.planes[plane_idx].get_or_insert_with(alloc_zeroed_plane);
+        plane[cell] += n;
     }
 
-    /// The bytes its counters take on the heap.
+    /// The bytes its allocated planes take on the heap.
     pub(crate) fn heap_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.counters)
+        let allocated_planes = self.planes.iter().filter(|p| p.is_some()).count();
+        std::mem::size_of_val(&*self.planes)
+            + allocated_planes * std::mem::size_of::<[u64; PLANE_ROWS]>()
     }
 
     /// Fold a slice of lookups into the histogram.
@@ -642,8 +695,39 @@ impl BitwiseHistogram {
 
     /// Merge another histogram into this one (commutative, order-independent).
     pub(crate) fn merge(&mut self, other: &BitwiseHistogram) {
-        for (a, b) in self.counters.iter_mut().zip(other.counters.iter()) {
-            *a += *b;
+        for (mine, theirs) in self.planes.iter_mut().zip(other.planes.iter()) {
+            if let Some(b) = theirs {
+                match mine {
+                    Some(a) => {
+                        for (x, &y) in a.iter_mut().zip(b.iter()) {
+                            *x += y;
+                        }
+                    }
+                    None => {
+                        let mut dst = alloc_zeroed_plane();
+                        dst.copy_from_slice(b.as_slice());
+                        *mine = Some(dst);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge another histogram into this one by value, moving planes in O(1)
+    /// when the destination plane is empty.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn merge_owned(&mut self, mut other: BitwiseHistogram) {
+        for (mine, theirs) in self.planes.iter_mut().zip(other.planes.iter_mut()) {
+            if let Some(b) = theirs.take() {
+                match mine {
+                    Some(a) => {
+                        for (x, &y) in a.iter_mut().zip(b.iter()) {
+                            *x += y;
+                        }
+                    }
+                    None => *mine = Some(b),
+                }
+            }
         }
     }
 
@@ -652,10 +736,13 @@ impl BitwiseHistogram {
     pub(crate) fn merge_plane(&mut self, plane: &BitwisePlane) {
         for type_idx in 0..NUM_LOOKUP_TYPES {
             let at = type_idx * PLANE_ROWS;
-            for (cell, &count) in plane.counters[at..at + PLANE_ROWS].iter().enumerate() {
-                if count != 0 {
-                    self.counters[type_idx * NUM_ROWS + cell] += count;
-                }
+            let src = &plane.counters[at..at + PLANE_ROWS];
+            if src.iter().all(|&c| c == 0) {
+                continue;
+            }
+            let dst = self.planes[type_idx * NUM_Z].get_or_insert_with(alloc_zeroed_plane);
+            for (d, &count) in dst.iter_mut().zip(src) {
+                *d += count;
             }
         }
         for &(op, n) in &plane.off_plane {
@@ -668,10 +755,17 @@ impl BitwiseHistogram {
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn digest(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for (cell, &count) in self.counters.iter().enumerate() {
-            if count != 0 {
-                h = (h ^ (cell as u64)).wrapping_mul(0x0100_0000_01b3);
-                h = (h ^ count).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+        for (plane_idx, plane) in self.planes.iter().enumerate() {
+            let Some(counts) = plane else {
+                continue;
+            };
+            let base = plane_idx * PLANE_ROWS;
+            for (offset, &count) in counts.iter().enumerate() {
+                if count != 0 {
+                    let cell = base + offset;
+                    h = (h ^ (cell as u64)).wrapping_mul(0x0100_0000_01b3);
+                    h = (h ^ count).wrapping_mul(0x0100_0000_01b3).rotate_left(29);
+                }
             }
         }
         h
@@ -689,11 +783,17 @@ impl BitwiseHistogram {
     ) {
         for type_idx in 0..NUM_LOOKUP_TYPES {
             let mu_col = type_mu_column(type_idx);
-            let base = type_idx * NUM_ROWS;
-            for row in 0..NUM_ROWS {
-                let count = self.counters[base + row];
-                if count != 0 {
-                    trace.main_table.set_fe(row, mu_col, FE::from(count));
+            for z in 0..NUM_Z {
+                let Some(counts) = self.planes[type_idx * NUM_Z + z].as_deref() else {
+                    continue;
+                };
+                let z_base = z * PLANE_ROWS;
+                for (offset, &count) in counts.iter().enumerate() {
+                    if count != 0 {
+                        trace
+                            .main_table
+                            .set_fe(z_base + offset, mu_col, FE::from(count));
+                    }
                 }
             }
         }
@@ -752,19 +852,29 @@ impl BitwiseHistogram {
         )
     }
 
-    /// [`Self::merge`] in chunks of cells at once (on the pool the caller runs
-    /// on): the same sums.
+    /// [`Self::merge`] across active planes in parallel (on the pool the caller
+    /// runs on): the same sums.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn merge_in_chunks(&mut self, other: &BitwiseHistogram) {
         #[cfg(feature = "parallel")]
         {
-            const CHUNK: usize = 1 << 16;
-            self.counters
-                .par_chunks_mut(CHUNK)
-                .zip(other.counters.par_chunks(CHUNK))
+            self.planes
+                .par_iter_mut()
+                .zip(other.planes.par_iter())
                 .for_each(|(mine, theirs)| {
-                    for (a, b) in mine.iter_mut().zip(theirs) {
-                        *a += *b;
+                    if let Some(b) = theirs {
+                        match mine {
+                            Some(a) => {
+                                for (x, &y) in a.iter_mut().zip(b.iter()) {
+                                    *x += y;
+                                }
+                            }
+                            None => {
+                                let mut dst = alloc_zeroed_plane();
+                                dst.copy_from_slice(b.as_slice());
+                                *mine = Some(dst);
+                            }
+                        }
                     }
                 });
         }
@@ -778,39 +888,61 @@ impl BitwiseHistogram {
     }
 
     /// The rows `rows`' precomputed columns and multiplicities, in order.
+    ///
+    /// Processes rows in contiguous `z` slices so active multiplicity planes
+    /// are gathered once per `<= 65,536` rows instead of probing 10 strided
+    /// 8 MiB lanes per row (for `z > 0`, 8–9 of the 10 planes are empty).
     fn fill_rows(&self, table: &mut impl VmTable, rows: std::ops::Range<usize>) {
-        for row_idx in rows {
-            let (x, y, z) = (
-                (row_idx & 0xFF) as u32,
-                ((row_idx >> 8) & 0xFF) as u32,
-                (row_idx >> 16) as u32,
-            );
-            table.set_byte(row_idx, cols::X, x as u8);
-            table.set_byte(row_idx, cols::Y, y as u8);
-            table.set_byte(row_idx, cols::Z, z as u8);
-            table.set_byte(row_idx, cols::AND, (x & y) as u8);
-            table.set_byte(row_idx, cols::OR, (x | y) as u8);
-            table.set_byte(row_idx, cols::XOR, (x ^ y) as u8);
-            let msb8 = (x >> 7) & 1;
-            let halfword = x + y * 256;
-            let msb16 = (halfword >> 15) & 1;
-            table.set_bool(row_idx, cols::MSB8, msb8 == 1);
-            table.set_bool(row_idx, cols::MSB16, msb16 == 1);
-            table.set_bool(row_idx, cols::ZERO, x == 0 && y == 0 && z == 0);
-            let sll = if z == 0 {
-                halfword
-            } else {
-                (halfword << z) & 0xFFFF
-            };
-            let sllc = if z == 0 { 0 } else { halfword >> (16 - z) };
-            table.set_half(row_idx, cols::SLL, sll as u16);
-            table.set_half(row_idx, cols::SLLC, sllc as u16);
+        let mut cur = rows.start;
+        while cur < rows.end {
+            let z = cur >> 16;
+            let z_end = ((z + 1) << 16).min(rows.end);
+            let mut active: [(usize, Option<&[u64; PLANE_ROWS]>); NUM_LOOKUP_TYPES] =
+                [(0, None); NUM_LOOKUP_TYPES];
+            let mut n_active = 0usize;
             for type_idx in 0..NUM_LOOKUP_TYPES {
-                let count = self.counters[type_idx * NUM_ROWS + row_idx];
-                if count != 0 {
-                    table.set_fe(row_idx, type_mu_column(type_idx), FE::from(count));
+                if let Some(plane) = self.planes[type_idx * NUM_Z + z].as_deref() {
+                    active[n_active] = (type_mu_column(type_idx), Some(plane));
+                    n_active += 1;
                 }
             }
+            let active = &active[..n_active];
+            let z32 = z as u32;
+            let z_zero = z32 == 0;
+            for row_idx in cur..z_end {
+                let x = (row_idx & 0xFF) as u32;
+                let y = ((row_idx >> 8) & 0xFF) as u32;
+                table.set_byte(row_idx, cols::X, x as u8);
+                table.set_byte(row_idx, cols::Y, y as u8);
+                table.set_byte(row_idx, cols::Z, z32 as u8);
+                table.set_byte(row_idx, cols::AND, (x & y) as u8);
+                table.set_byte(row_idx, cols::OR, (x | y) as u8);
+                table.set_byte(row_idx, cols::XOR, (x ^ y) as u8);
+                let msb8 = (x >> 7) & 1;
+                let halfword = x + y * 256;
+                let msb16 = (halfword >> 15) & 1;
+                table.set_bool(row_idx, cols::MSB8, msb8 == 1);
+                table.set_bool(row_idx, cols::MSB16, msb16 == 1);
+                table.set_bool(row_idx, cols::ZERO, z_zero && x == 0 && y == 0);
+                let sll = if z_zero {
+                    halfword
+                } else {
+                    (halfword << z32) & 0xFFFF
+                };
+                let sllc = if z_zero { 0 } else { halfword >> (16 - z32) };
+                table.set_half(row_idx, cols::SLL, sll as u16);
+                table.set_half(row_idx, cols::SLLC, sllc as u16);
+                let cell = row_idx & 0xFFFF;
+                for &(mu_col, plane) in active {
+                    if let Some(plane) = plane {
+                        let count = plane[cell];
+                        if count != 0 {
+                            table.set_fe(row_idx, mu_col, FE::from(count));
+                        }
+                    }
+                }
+            }
+            cur = z_end;
         }
     }
 }

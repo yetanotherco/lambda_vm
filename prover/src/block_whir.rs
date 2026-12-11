@@ -3457,13 +3457,21 @@ pub(crate) fn table_of_narrow<'a>(
             packed.rows()
         )));
     }
-    for (col, expected) in air.precomputed_columns().iter().enumerate() {
-        let same = col < packed.cols()
-            && packed
-                .column(col)
-                .iter()
-                .eq(expected.iter().map(|value| value.value()));
-        if !same {
+    let precomputed = air.precomputed_columns();
+    if !precomputed.is_empty() {
+        #[cfg(feature = "parallel")]
+        let bad = precomputed
+            .par_iter()
+            .enumerate()
+            .find_first(|(col, expected)| !packed.column_eq_values(*col, expected))
+            .map(|(col, _)| col);
+        #[cfg(not(feature = "parallel"))]
+        let bad = precomputed
+            .iter()
+            .enumerate()
+            .find(|(col, expected)| !packed.column_eq_values(*col, expected))
+            .map(|(col, _)| col);
+        if let Some(col) = bad {
             return Err(Error::Prover(format!(
                 "{}: preprocessed column {col} is not what the program implies",
                 air.name(),
@@ -7988,7 +7996,7 @@ fn lay_out_rest_streamed<'a>(
         let mut built = Ok(());
         let airs = run_airs.get_or_init(|| {
             let t = Instant::now();
-            let mut airs = block_airs(
+            let mut airs = crate::prover_block_airs(
                 program,
                 opts,
                 &header.table_counts,

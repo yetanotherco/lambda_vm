@@ -867,7 +867,7 @@ fn add_global(counts: &mut Counts, table: &WitnessTable<'_>) -> Result<(), Error
         (name, WitnessData::Trace(trace, _)) if family(name) == crate::tables::sha256_k::NAME => {
             counts.sha256 = multiplicity(trace, 0, crate::tables::sha256_k::MU) as usize;
         }
-        ("BITWISE", WitnessData::Bitwise(witness)) => counts.bitwise = witness.counts().to_vec(),
+        ("BITWISE", WitnessData::Bitwise(witness)) => counts.bitwise = witness.to_counts_vec(),
         ("DECODE", WitnessData::Trace(trace, _)) => {
             counts.decode = (0..trace.num_rows())
                 .filter_map(|row| {

@@ -730,7 +730,7 @@ fn count_bitwise(
             (h, by, wall, wall)
         };
         let merge_runs = |(mut a, mut by, most, least): Run, (b, more, m, l): Run| -> Run {
-            a.merge(&b);
+            a.merge_owned(b);
             for (name, secs) in more {
                 add_source_seconds(&mut by, name, secs);
             }
@@ -791,7 +791,7 @@ fn count_bitwise(
             h
         });
         if let Some(reduced) = reduced {
-            base.merge(&reduced);
+            base.merge_owned(reduced);
         }
         if let Some(rows) = rows {
             rows.bump_into(&mut base);
@@ -2314,12 +2314,17 @@ impl BitwiseWitness {
 
     #[cfg(feature = "parallel")]
     pub(crate) fn bytes(&self) -> usize {
-        std::mem::size_of_val(self.histogram.counts())
+        self.histogram.heap_bytes()
     }
 
     #[cfg(feature = "parallel")]
-    pub(crate) fn counts(&self) -> &[u64] {
-        self.histogram.counts()
+    pub(crate) fn to_counts_vec(&self) -> Vec<u64> {
+        self.histogram.to_counts_vec()
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn counts_iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.histogram.counts_iter()
     }
 
     #[cfg(feature = "parallel")]

@@ -281,6 +281,38 @@ impl NarrowColumns {
             .collect()
     }
 
+    /// Compare column `c` against `expected` without allocating a widened `Vec<u64>`.
+    pub fn column_eq_values(&self, c: usize, expected: &[FieldElement<GoldilocksField>]) -> bool {
+        if c >= self.cols() || self.rows != expected.len() {
+            return false;
+        }
+        let w = self.widths[c] as usize;
+        let at = self.offsets[c] as usize;
+        let bytes = &self.data[at..at + self.rows * w];
+        match w {
+            1 => bytes
+                .iter()
+                .zip(expected)
+                .all(|(&b, e)| u64::from(b) == *e.value()),
+            2 => bytes
+                .chunks_exact(2)
+                .zip(expected)
+                .all(|(ch, e)| u64::from(u16::from_le_bytes([ch[0], ch[1]])) == *e.value()),
+            4 => bytes.chunks_exact(4).zip(expected).all(|(ch, e)| {
+                u64::from(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]])) == *e.value()
+            }),
+            8 => bytes.chunks_exact(8).zip(expected).all(|(ch, e)| {
+                u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]])
+                    == *e.value()
+            }),
+            _ => bytes.chunks_exact(w).zip(expected).all(|(cell, e)| {
+                let mut word = [0u8; 8];
+                word[..w].copy_from_slice(cell);
+                u64::from_le_bytes(word) == *e.value()
+            }),
+        }
+    }
+
     /// The columns as field elements, their words bit for bit. `None` unless
     /// `F` is Goldilocks.
     pub fn widen<F: IsField + 'static>(&self) -> Option<Vec<Mle<F>>> {
@@ -678,5 +710,38 @@ mod tests {
             store_runs(&lens, usize::MAX),
             vec![0..3, 3..5, 5..10, 10..11, 11..12]
         );
+    }
+
+    #[test]
+    fn column_eq_values_matches_at_every_width() {
+        let cols: Vec<Vec<u64>> = vec![
+            vec![0, 1, 255, 42],
+            vec![0, 256, 65535, 1234],
+            vec![0, 65536, 0xFFFF_FFFF, 0x1234_5678],
+            vec![
+                0,
+                1u64 << 32,
+                0xFFFF_FFFF_0000_0000u64,
+                0x0102_0304_0506_0708,
+            ],
+        ];
+        let raw: Vec<&[u64]> = cols.iter().map(Vec::as_slice).collect();
+        let packed = NarrowColumns::pack(&raw).unwrap();
+        assert_eq!(packed.widths(), &[1, 2, 4, 8]);
+        for (c, col) in cols.iter().enumerate() {
+            let mut expected: Vec<FieldElement<GoldilocksField>> =
+                col.iter().map(|&v| FieldElement::from(v)).collect();
+            assert!(
+                packed.column_eq_values(c, &expected),
+                "col {c} should match"
+            );
+            expected[2] += FieldElement::<GoldilocksField>::one();
+            assert!(
+                !packed.column_eq_values(c, &expected),
+                "col {c} mismatch should be detected"
+            );
+            assert!(!packed.column_eq_values(c, &expected[..3]));
+        }
+        assert!(!packed.column_eq_values(cols.len(), &[]));
     }
 }
