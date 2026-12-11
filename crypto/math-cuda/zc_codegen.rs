@@ -355,6 +355,10 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
         }
     }
     let select = fs::read_to_string(dir.join("SELECT")).expect("zc_programs/SELECT is readable");
+    // The test build's extra programs (synthetic walks cut every few steps so
+    // their pieces' hand-over is exercised): `#[cfg(test)]` only, never in a
+    // production registry.
+    let tests = fs::read_to_string(dir.join("TEST")).expect("zc_programs/TEST is readable");
     let mut seen = std::collections::HashSet::new();
     let read = |k: &str| -> Walk {
         let path = dir.join(format!("{k}.zc"));
@@ -365,8 +369,15 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
     };
     let mut specs = String::from("static PROGRAMS: &[CompiledProgram] = &[\n");
     let mut cubins = String::from("static CUBINS: &[&[u8]] = &[\n");
+    let mut test_specs =
+        String::from("#[cfg(test)]\nstatic TEST_PROGRAMS: &[CompiledProgram] = &[\n");
+    let mut test_cubins = String::from("#[cfg(test)]\nstatic TEST_CUBINS: &[&[u8]] = &[\n");
     let mut units = Vec::new();
-    for line in select.lines() {
+    let rows = select
+        .lines()
+        .map(|l| (l, false))
+        .chain(tests.lines().map(|l| (l, true)));
+    for (line, test) in rows {
         let line = line.split('#').next().unwrap().trim();
         if line.is_empty() {
             continue;
@@ -376,15 +387,19 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
         let flags = words.next().unwrap_or("");
         let full = read(k);
         assert!(
-            flags.chars().all(|c| "gsrt".contains(c)) && !flags.is_empty(),
-            "zc_programs/SELECT: {k}: unknown flags {flags:?}"
+            words.next().is_none()
+                && !flags.is_empty()
+                && flags.chars().all(|c| "gsr".contains(c))
+                && ["g", "s", "r"]
+                    .iter()
+                    .all(|f| flags.matches(f).count() <= 1),
+            "zc_programs: {k}: bad flags {flags:?} (one each of g, s, r)"
         );
-        assert!(seen.insert(k.to_owned()), "zc_programs/SELECT: {k} twice");
-        let (g, s, r, t) = (
+        assert!(seen.insert(k.to_owned()), "zc_programs: {k} twice");
+        let (g, s, r) = (
             flags.contains('g'),
             flags.contains('s'),
             flags.contains('r'),
-            flags.contains('t'),
         );
         let split = s.then(|| {
             let text = fs::read_to_string(dir.join(format!("{k}.split"))).unwrap();
@@ -394,9 +409,9 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
             ((low.clone(), read(&low)), (high.clone(), read(&high)))
         });
         let mut cu = String::new();
-        // Steps per outlined piece (`Walk::emit`); a test program (`t`) is cut
-        // every few steps so its pieces' hand-over is exercised.
-        let (base_chunk, ext_chunk) = if t { (4, 4) } else { (384, 256) };
+        // Steps per outlined piece (`Walk::emit`); a test program is cut every
+        // few steps so its pieces' hand-over is exercised.
+        let (base_chunk, ext_chunk) = if test { (4, 4) } else { (384, 256) };
         cu.push_str("#include \"zc_compiled.cuh\"\n\n");
         if g {
             full.emit(&mut cu, &format!("zcg_{k}_full_walk"), false, base_chunk);
@@ -423,26 +438,29 @@ pub fn generate(manifest_dir: &Path, out_dir: &Path) -> Vec<Unit> {
             ),
             None => "None".to_owned(),
         };
-        writeln!(
-            specs,
-            "    CompiledProgram {{ key: 0x{k}, module: {}, nodes: &{:?}, consts: &{:?}, slots: {}, split: {rust_split}, grid_full: {g}, round: {r} }},",
+        let spec = format!(
+            "    CompiledProgram {{ key: 0x{k}, module: {}, nodes: &{:?}, consts: &{:?}, slots: {}, split: {rust_split}, grid_full: {g}, round: {r} }},\n",
             units.len(),
             full.nodes,
             full.constants,
             full.slots
-        )
-        .unwrap();
-        writeln!(
-            cubins,
-            "    include_bytes!({:?}),",
-            cubin.display().to_string()
-        )
-        .unwrap();
+        );
+        let bytes = format!("    include_bytes!({:?}),\n", cubin.display().to_string());
+        // The test registry is the production one followed by the test rows,
+        // so a module index means the same unit in both.
+        if !test {
+            specs.push_str(&spec);
+            cubins.push_str(&bytes);
+        }
+        test_specs.push_str(&spec);
+        test_cubins.push_str(&bytes);
         units.push(Unit { source, cubin });
     }
-    specs.push_str("];\n");
-    cubins.push_str("];\n");
-    specs.push_str(&cubins);
-    fs::write(out_dir.join("zc_programs.rs"), specs).unwrap();
+    let mut text = String::new();
+    for part in [specs, cubins, test_specs, test_cubins] {
+        text.push_str(&part);
+        text.push_str("];\n");
+    }
+    fs::write(out_dir.join("zc_programs.rs"), text).unwrap();
     units
 }

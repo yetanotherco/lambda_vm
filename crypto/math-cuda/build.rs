@@ -215,11 +215,13 @@ fn main() {
     compile_kernel("whir_coset.cu", "whir_coset.cubin", have_nvcc, &[]);
 }
 
-/// nvcc's flags for the compiled zerocheck units (part of the cache key).
+/// nvcc's flags for the compiled zerocheck units.
 const ZCC_NVCC_FLAGS: [&str; 4] = ["--cubin", "-O3", "-std=c++17", "-Xptxas=-v"];
 
 /// The fused zerocheck compiled per selected table (`zc_codegen.rs`): one
-/// `.cu` a table, nvcc processes in parallel.
+/// `.cu` a table, a few nvcc processes in parallel. No cubin outlives the
+/// build's own `OUT_DIR`: Cargo reruns this script only when a watched input
+/// changes, and then every unit is compiled from its generated source.
 fn compile_zc_units(have_nvcc: bool) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -234,55 +236,16 @@ fn compile_zc_units(have_nvcc: bool) {
         .map(|a| to_real_arch(&a))
         .unwrap_or_else(|_| detect_arch());
     let include = format!("-I{}", manifest_dir.join("kernels").display());
-    // A persistent cubin cache keyed by the generated source, the headers it
-    // includes, the arch and the nvcc version: a table recompiles only when
-    // its program (or the templates) change, not on every clean build.
-    let nvcc_version = Command::new(nvcc_path())
-        .arg("--version")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    let headers: String = ["zc_compiled.cuh", "goldilocks.cuh", "ext3.cuh"]
-        .iter()
-        .map(|h| fs::read_to_string(manifest_dir.join("kernels").join(h)).unwrap_or_default())
-        .collect();
-    let cache_dir = env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".cache/lambda-vm-zcc"))
-        .filter(|d| fs::create_dir_all(d).is_ok());
-    let cache_key = |source: &PathBuf| -> String {
-        let text = fs::read_to_string(source).unwrap_or_default();
-        let fnv = |seed: u64| {
-            let mut h = seed;
-            for b in [
-                &text,
-                &headers,
-                &nvcc_version,
-                &arch,
-                &ZCC_NVCC_FLAGS.join(" "),
-            ]
-            .iter()
-            .flat_map(|s| s.bytes().chain([0u8]))
-            {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x100_0000_01b3);
-            }
-            h
-        };
-        format!(
-            "{:016x}{:016x}",
-            fnv(0xcbf2_9ce4_8422_2325),
-            fnv(0x6c62_272e_07bb_0142)
-        )
-    };
-    let cached = std::sync::atomic::AtomicUsize::new(0);
     let start = std::time::Instant::now();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    // Cargo's `-j` for this build (`NUM_JOBS`), not the host's cores.
-    let workers = env::var("NUM_JOBS")
+    // Half of Cargo's `-j` (`NUM_JOBS`), at most four: the other jobs of the
+    // build keep running beside this script, which holds one token itself.
+    let workers = (env::var("NUM_JOBS")
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
         .unwrap_or(1)
-        .max(1);
+        / 2)
+    .clamp(1, 4);
     let times = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..workers.min(units.len()) {
@@ -291,17 +254,6 @@ fn compile_zc_units(have_nvcc: bool) {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(unit) = units.get(i) else { break };
                     let t = std::time::Instant::now();
-                    let hit = cache_dir
-                        .as_ref()
-                        .map(|d| d.join(format!("{}.cubin", cache_key(&unit.source))));
-                    // A cached cubin is never empty (a stub is never stored).
-                    if let Some(hit) = &hit
-                        && fs::metadata(hit).is_ok_and(|m| m.len() > 0)
-                        && fs::copy(hit, &unit.cubin).is_ok()
-                    {
-                        cached.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        continue;
-                    }
                     let output = Command::new(nvcc_path())
                         .args(ZCC_NVCC_FLAGS)
                         .args(["-arch", &arch, &include])
@@ -316,14 +268,6 @@ fn compile_zc_units(have_nvcc: bool) {
                             unit.source.display(),
                             String::from_utf8_lossy(&output.stderr)
                         );
-                    }
-                    if let Some(hit) = &hit
-                        && fs::metadata(&unit.cubin).is_ok_and(|m| m.len() > 0)
-                    {
-                        let tmp = hit.with_extension(format!("tmp{}", std::process::id()));
-                        if fs::copy(&unit.cubin, &tmp).is_ok() {
-                            fs::rename(&tmp, hit).ok();
-                        }
                     }
                     let ptxas = String::from_utf8_lossy(&output.stderr)
                         .lines()
@@ -345,9 +289,8 @@ fn compile_zc_units(have_nvcc: bool) {
         println!("cargo:warning=zcc {line}");
     }
     println!(
-        "cargo:warning=zcc: {} tables ({} from the cubin cache) in {:.1}s wall",
+        "cargo:warning=zcc: {} tables, {workers} nvcc at a time, {:.1}s wall",
         units.len(),
-        cached.into_inner(),
         start.elapsed().as_secs_f64()
     );
 }

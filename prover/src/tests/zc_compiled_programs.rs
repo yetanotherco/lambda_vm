@@ -2,16 +2,22 @@
 //! the tables they were exported from. A session runs a table's compiled walks
 //! only when its live lowered program equals the export word for word; a
 //! changed constraint set silently falls back to the interpreter. This test
-//! makes that loud: every selected program must still be some table's
-//! lowering (and its split parts that table's split).
+//! makes that loud: every selected program must still be its named table's
+//! lowering word for word (and its split parts that table's split).
 //!
-//! When it fails, regenerate the exports and rebuild:
+//! The sampled configuration: layout height parameter 4 and default uniforms;
+//! the VM tables of `vm_airs`; the LFM tables at the default test options; the
+//! B3L tables of a one-row shape (`B3lShape::of_rows(1, 1, 1, 1)`). A table
+//! whose lowering depends on anything else is checked only at these.
+//!
+//! When it fails, write fresh exports to a scratch directory (nothing in the
+//! source tree is touched), copy them over `crypto/math-cuda/zc_programs/`,
+//! update SELECT's keys and rebuild:
 //!
 //! ```text
 //! cargo test -p lambda-vm-prover --lib tests::zc_compiled_programs::regenerate -- --ignored --exact
 //! ```
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use multilinear::fused::Constraints;
@@ -87,50 +93,96 @@ fn programs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crypto/math-cuda/zc_programs")
 }
 
-/// `(key, flags)` of every SELECT line.
-fn selected() -> Vec<(String, String)> {
+/// `(key, flags, label)` of every SELECT line (the label is the comment's
+/// first word).
+fn selected() -> Vec<(String, String, String)> {
     std::fs::read_to_string(programs_dir().join("SELECT"))
         .expect("zc_programs/SELECT")
         .lines()
         .filter_map(|line| {
-            let mut words = line.split('#').next()?.split_ascii_whitespace();
-            Some((words.next()?.to_string(), words.next()?.to_string()))
+            let (words, comment) = line.split_once('#').unwrap_or((line, ""));
+            let mut words = words.split_ascii_whitespace();
+            let label = comment.split_ascii_whitespace().next().unwrap_or("");
+            Some((
+                words.next()?.to_string(),
+                words.next()?.to_string(),
+                label.to_string(),
+            ))
         })
         .collect()
 }
 
-/// ★ Every compiled program is still a table's lowering, its split parts
-/// that table's split, in order. Host only.
+/// An export's words: `(slots, nodes, base constants)`.
+fn export(key: &str) -> (usize, Vec<u64>, Vec<u64>) {
+    let text = std::fs::read_to_string(programs_dir().join(format!("{key}.zc")))
+        .unwrap_or_else(|e| panic!("{key}.zc: {e}"));
+    let mut lines = text.lines();
+    let slots = lines.next().unwrap().trim().parse().unwrap();
+    let mut words = || -> Vec<u64> {
+        lines
+            .next()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .map(|w| u64::from_str_radix(w, 16).unwrap())
+            .collect()
+    };
+    (slots, words(), words())
+}
+
+/// Why `live` is not the export `key`, if it is not: its words, its slot
+/// count, and every ext3 constant the base one lifted (the walks embed the
+/// base word).
+fn differs(key: &str, live: &LoweredFused) -> Option<String> {
+    let (slots, nodes, consts) = export(key);
+    let lifted: Vec<u64> = live.base_consts.iter().flat_map(|&c| [c, 0, 0]).collect();
+    if live.ext_consts != lifted {
+        return Some(format!(
+            "{key}: an ext3 constant is not its base one lifted"
+        ));
+    }
+    (slots != live.num_slots || nodes != live.nodes || consts != live.base_consts)
+        .then(|| format!("{key}: the words changed"))
+}
+
+/// ★ Every compiled program is its named table's lowering, word for word,
+/// its ext3 constants lifted, its split parts that table's split in order.
+/// Host only.
 #[test]
 fn every_compiled_program_is_a_tables_lowering() {
     let tables = every_table();
-    let by_key: HashMap<String, &Lowered> = tables
-        .iter()
-        .map(|t| (format!("{:016x}", key(&t.full)), t))
-        .collect();
+    let rows = selected();
+    assert!(!rows.is_empty(), "zc_programs/SELECT selects nothing");
     let mut stale = Vec::new();
-    for (k, flags) in selected() {
-        if flags.contains('t') {
-            continue;
-        }
-        let Some(table) = by_key.get(&k) else {
-            stale.push(format!("{k}: no table lowers to it"));
+    for (k, flags, label) in rows {
+        let named: Vec<&Lowered> = tables.iter().filter(|t| t.label == label).collect();
+        let [table] = named[..] else {
+            stale.push(format!("{k}: {} tables named {label:?}", named.len()));
             continue;
         };
+        if format!("{:016x}", key(&table.full)) != k {
+            stale.push(format!(
+                "{k} ({label}): the table lowers to {:016x}",
+                key(&table.full)
+            ));
+        }
+        stale.extend(differs(&k, &table.full).map(|e| format!("{e} ({label})")));
         if flags.contains('s') {
             let text = std::fs::read_to_string(programs_dir().join(format!("{k}.split")))
                 .expect("a split file");
             let parts: Vec<&str> = text.split_ascii_whitespace().collect();
-            let live = table
-                .split
-                .as_ref()
-                .map(|[lo, hi]| vec![format!("{:016x}", key(lo)), format!("{:016x}", key(hi))]);
-            if live.as_deref() != Some(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>()[..])
-            {
-                stale.push(format!("{k} ({}): its split changed", table.label));
+            match (&table.split, &parts[..]) {
+                (Some(live), [low, high]) => {
+                    for (part, live) in [low, high].into_iter().zip(live) {
+                        if format!("{:016x}", key(live)) != *part {
+                            stale.push(format!("{k} ({label}): its split changed"));
+                        }
+                        stale.extend(differs(part, live).map(|e| format!("{e} ({label} split)")));
+                    }
+                }
+                _ => stale.push(format!("{k} ({label}): its split changed")),
             }
         }
-        eprintln!("{k} = {}", table.label);
+        eprintln!("{k} = {label}");
     }
     assert!(
         stale.is_empty(),
@@ -138,15 +190,17 @@ fn every_compiled_program_is_a_tables_lowering() {
     );
 }
 
-/// Rewrites every selected program's export from its table's lowering (by
-/// the label `every_compiled_program_is_a_tables_lowering` printed, given in
-/// SELECT's comment as `# LABEL`). The keys change with the words: update
-/// SELECT's keys to the ones this prints, then rebuild.
+/// Writes every selected program's export from its named table's lowering
+/// (SELECT's comment, `# LABEL`) into a scratch directory, never the source
+/// tree: the keys change with the words, so copy the files over
+/// `zc_programs/`, update SELECT's keys to the ones this prints, then rebuild.
 #[test]
-#[ignore = "writes crypto/math-cuda/zc_programs/"]
+#[ignore = "writes fresh exports to a scratch directory"]
 fn regenerate() {
     use std::fmt::Write as _;
     let tables = every_table();
+    let out = std::env::temp_dir().join(format!("zc_programs-{}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
     let write = |l: &LoweredFused| -> String {
         let k = format!("{:016x}", key(l));
         let mut text = format!("{}\n", l.num_slots);
@@ -158,27 +212,19 @@ fn regenerate() {
             write!(text, "{w:x} ").unwrap();
         }
         text.push('\n');
-        std::fs::write(programs_dir().join(format!("{k}.zc")), text).unwrap();
+        std::fs::write(out.join(format!("{k}.zc")), text).unwrap();
         k
     };
-    let select = std::fs::read_to_string(programs_dir().join("SELECT")).unwrap();
-    for line in select.lines() {
-        let Some((_, comment)) = line.split_once('#') else {
-            continue;
-        };
-        let label = comment.split_ascii_whitespace().next().unwrap_or("");
+    for (_, _, label) in selected() {
         let Some(table) = tables.iter().find(|t| t.label == label) else {
             continue;
         };
         let k = write(&table.full);
         if let Some([lo, hi]) = &table.split {
             let (lo, hi) = (write(lo), write(hi));
-            std::fs::write(
-                programs_dir().join(format!("{k}.split")),
-                format!("{lo} {hi}\n"),
-            )
-            .unwrap();
+            std::fs::write(out.join(format!("{k}.split")), format!("{lo} {hi}\n")).unwrap();
         }
         eprintln!("{label}: {k}");
     }
+    eprintln!("fresh exports in {}", out.display());
 }

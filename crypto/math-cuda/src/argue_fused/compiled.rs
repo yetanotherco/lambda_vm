@@ -10,13 +10,12 @@
 //! the tables and regenerated). A program that changed no longer matches and
 //! falls back; that test fails until the export is regenerated.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use cudarc::driver::{CudaFunction, CudaModule};
 
 use super::FusedProgram;
-use crate::Result;
-
+use crate::device::Backend;
 /// A generated table: the exact words its walks were made from, its module,
 /// and which walks exist (`zc_codegen.rs` writes `PROGRAMS` and `CUBINS`).
 pub(crate) struct CompiledProgram {
@@ -35,6 +34,28 @@ pub(crate) struct CompiledProgram {
 pub(crate) type SplitPart = (u64, &'static [u64], &'static [u64], usize);
 
 include!(concat!(env!("OUT_DIR"), "/zc_programs.rs"));
+
+/// The generated programs: the selected tables', and in a test build the
+/// test programs after them (`zc_programs/TEST`).
+#[cfg(not(test))]
+fn programs() -> &'static [CompiledProgram] {
+    PROGRAMS
+}
+
+#[cfg(test)]
+fn programs() -> &'static [CompiledProgram] {
+    TEST_PROGRAMS
+}
+
+#[cfg(not(test))]
+fn cubins() -> &'static [&'static [u8]] {
+    CUBINS
+}
+
+#[cfg(test)]
+fn cubins() -> &'static [&'static [u8]] {
+    TEST_CUBINS
+}
 
 /// FNV-1a over a program's words (`zc_codegen.rs`'s): the generated names.
 pub fn key(nodes: &[u64], consts: &[u64], slots: usize) -> u64 {
@@ -114,43 +135,71 @@ fn interpreted() -> bool {
     false
 }
 
-/// Interpreted and compiled grid/round launches so far, process-wide.
-static LAUNCHES: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
-pub(super) fn note_launch(compiled: bool) {
-    LAUNCHES[usize::from(compiled)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// A program's walks, loaded from its module on one backend.
+#[derive(Clone)]
+struct Loaded {
+    grid_full: Option<CudaFunction>,
+    grid_split: Option<[CudaFunction; 2]>,
+    round: Option<CudaFunction>,
+    _module: Arc<CudaModule>,
 }
 
-/// `(interpreted, compiled)` grid and round launches so far, process-wide.
-#[doc(hidden)]
-pub fn launches() -> (u64, u64) {
-    let read = |i: usize| LAUNCHES[i].load(std::sync::atomic::Ordering::Relaxed);
-    (read(0), read(1))
-}
-
-/// Module `index` on the current backend, loaded on first use there; `None`
-/// when the build had no nvcc (empty cubin).
-fn module(index: usize) -> Result<Option<Arc<CudaModule>>> {
-    type Modules = Box<[OnceLock<Arc<CudaModule>>]>;
-    static MODULES: crate::device::PerBackend<Modules> = crate::device::PerBackend::new();
-    let cell = MODULES.current()?;
-    let modules = cell.get_or_init(|| (0..CUBINS.len()).map(|_| OnceLock::new()).collect());
-    let Some(slot) = modules.get(index) else {
-        return Ok(None);
-    };
-    if let Some(m) = slot.get() {
-        return Ok(Some(m.clone()));
-    }
-    let bytes = CUBINS[index];
+fn load_walks(be: &Backend, program: &CompiledProgram) -> crate::Result<Option<Loaded>> {
+    let bytes = cubins()[program.module];
     if bytes.is_empty() {
         return Ok(None);
     }
-    let be = crate::device::backend()?;
-    let loaded = be
+    let module = be
         .ctx
         .load_module(cudarc::nvrtc::Ptx::from_binary(bytes.to_vec()))?;
-    Ok(Some(slot.get_or_init(|| loaded).clone()))
+    let name = format!("{:016x}", program.key);
+    let function = |f: String| module.load_function(&f);
+    Ok(Some(Loaded {
+        grid_full: program
+            .grid_full
+            .then(|| function(format!("zcg_{name}_full")))
+            .transpose()?,
+        grid_split: program
+            .split
+            .map(|_| -> crate::Result<[CudaFunction; 2]> {
+                Ok([
+                    function(format!("zcg_{name}_low"))?,
+                    function(format!("zcg_{name}_high"))?,
+                ])
+            })
+            .transpose()?,
+        round: program
+            .round
+            .then(|| function(format!("zcr_{name}")))
+            .transpose()?,
+        _module: module.clone(),
+    }))
+}
+
+/// Program `index`'s walks on `be`, loaded on first use there: one load a
+/// backend and program (the slot's lock serializes a cold load). `None` when
+/// the build had no nvcc (empty cubin) or the module or a walk failed to load
+/// on this backend (said once; its sessions interpret).
+fn walks(be: &'static Backend, index: usize) -> Option<Loaded> {
+    type Slots = Box<[Mutex<Option<Option<Loaded>>>]>;
+    static MODULES: crate::device::PerBackend<Slots> = crate::device::PerBackend::new();
+    let slots = MODULES
+        .of(be)
+        .get_or_init(|| (0..programs().len()).map(|_| Mutex::new(None)).collect());
+    let mut slot = slots[index].lock().unwrap_or_else(|e| e.into_inner());
+    slot.get_or_insert_with(|| {
+        let program = &programs()[index];
+        load_walks(be, program).unwrap_or_else(|error| {
+            eprintln!(
+                "[gpu] compiled zerocheck {:016x} on card {}: not loaded ({error:?}); its \
+                 sessions interpret",
+                program.key,
+                be.ordinal()
+            );
+            None
+        })
+    })
+    .clone()
 }
 
 /// A session's compiled walks, from its backend's module.
@@ -163,41 +212,23 @@ pub(super) struct Kernels {
 }
 
 impl Kernels {
-    pub(super) fn load(live: &FusedProgram<'_>) -> Result<Option<Self>> {
-        if interpreted() || PROGRAMS.is_empty() {
-            return Ok(None);
+    /// The walks of `live`'s program on `be` (the session's backend), if the
+    /// build generated them and they loaded there; otherwise the session
+    /// interprets.
+    pub(super) fn load(be: &'static Backend, live: &FusedProgram<'_>) -> Option<Self> {
+        if interpreted() || programs().is_empty() {
+            return None;
         }
         let k = key(live.nodes, live.base_consts, live.num_slots);
-        let Some(index) = find(PROGRAMS, live, k) else {
-            return Ok(None);
-        };
-        let program = &PROGRAMS[index];
-        let Some(module) = module(program.module)? else {
-            return Ok(None);
-        };
-        let name = format!("{:016x}", program.key);
-        let function = |f: String| module.load_function(&f);
-        Ok(Some(Self {
-            grid_full: program
-                .grid_full
-                .then(|| function(format!("zcg_{name}_full")))
-                .transpose()?,
-            grid_split: program
-                .split
-                .map(|_| -> Result<[CudaFunction; 2]> {
-                    Ok([
-                        function(format!("zcg_{name}_low"))?,
-                        function(format!("zcg_{name}_high"))?,
-                    ])
-                })
-                .transpose()?,
-            round: program
-                .round
-                .then(|| function(format!("zcr_{name}")))
-                .transpose()?,
-            program,
-            _module: module,
-        }))
+        let index = find(programs(), live, k)?;
+        let walks = walks(be, index)?;
+        Some(Self {
+            grid_full: walks.grid_full,
+            grid_split: walks.grid_split,
+            round: walks.round,
+            program: &programs()[index],
+            _module: walks._module,
+        })
     }
 
     /// Whether `parts` are the generated split parts, in order.
@@ -235,7 +266,19 @@ mod tests {
     #[test]
     fn only_the_exact_program_selects_its_walks() {
         assert!(!PROGRAMS.is_empty(), "the build generated no program");
-        for (i, p) in PROGRAMS.iter().enumerate() {
+        // The production registry is the test one's prefix; the test rows
+        // (`zc_programs/TEST`) are not in it.
+        assert!(TEST_PROGRAMS.len() > PROGRAMS.len());
+        assert_eq!(CUBINS.len(), PROGRAMS.len());
+        assert_eq!(TEST_CUBINS.len(), TEST_PROGRAMS.len());
+        for (p, t) in PROGRAMS.iter().zip(TEST_PROGRAMS) {
+            assert_eq!((p.key, p.module), (t.key, t.module));
+        }
+        for t in &TEST_PROGRAMS[PROGRAMS.len()..] {
+            assert!(PROGRAMS.iter().all(|p| p.key != t.key), "{:016x}", t.key);
+        }
+        let all = programs();
+        for (i, p) in all.iter().enumerate() {
             let ext = lifted(p.consts);
             assert_eq!(
                 key(p.nodes, p.consts, p.slots),
@@ -243,11 +286,11 @@ mod tests {
                 "{:016x}: key",
                 p.key
             );
-            assert_eq!(find(PROGRAMS, &live(p, &ext), p.key), Some(i));
+            assert_eq!(find(all, &live(p, &ext), p.key), Some(i));
             // Different live betas still match: they are a kernel argument.
             let mut with_betas = live(p, &ext);
             with_betas.betas = &[1, 2, 3];
-            assert_eq!(find(PROGRAMS, &with_betas, p.key), Some(i));
+            assert_eq!(find(all, &with_betas, p.key), Some(i));
 
             let mut nodes = p.nodes.to_vec();
             *nodes.last_mut().unwrap() ^= 1;
@@ -255,17 +298,17 @@ mod tests {
                 nodes: leak(nodes),
                 ..live(p, &ext)
             };
-            assert_eq!(find(PROGRAMS, &changed, p.key), None, "last node");
+            assert_eq!(find(all, &changed, p.key), None, "last node");
             let shorter = FusedProgram {
                 nodes: &p.nodes[..p.nodes.len() - 2],
                 ..live(p, &ext)
             };
-            assert_eq!(find(PROGRAMS, &shorter, p.key), None, "length");
+            assert_eq!(find(all, &shorter, p.key), None, "length");
             let slots = FusedProgram {
                 num_slots: p.slots + 1,
                 ..live(p, &ext)
             };
-            assert_eq!(find(PROGRAMS, &slots, p.key), None, "slot count");
+            assert_eq!(find(all, &slots, p.key), None, "slot count");
 
             if !p.consts.is_empty() {
                 let mut consts = p.consts.to_vec();
@@ -276,12 +319,12 @@ mod tests {
                     ext_consts: leak(lifted(consts)),
                     ..live(p, &ext)
                 };
-                assert_eq!(find(PROGRAMS, &changed, p.key), None, "constant");
+                assert_eq!(find(all, &changed, p.key), None, "constant");
                 let mut ext2 = ext.clone();
                 ext2[1] = 1;
-                assert_eq!(find(PROGRAMS, &live(p, &ext2), p.key), None, "ext3 triple");
+                assert_eq!(find(all, &live(p, &ext2), p.key), None, "ext3 triple");
                 assert_eq!(
-                    find(PROGRAMS, &live(p, &ext[..ext.len() - 3]), p.key),
+                    find(all, &live(p, &ext[..ext.len() - 3]), p.key),
                     None,
                     "ext3 length"
                 );
@@ -324,10 +367,12 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, CUBINS.len(), "one source a program");
+        assert_eq!(seen, TEST_CUBINS.len(), "one source a program");
     }
 
     // ── card parity: the compiled walks against the interpreter ────────────
+
+    use super::super::probe::{Kind, SENTINEL};
 
     const P: u64 = 0xFFFF_FFFF_0000_0001;
 
@@ -355,6 +400,73 @@ mod tests {
 
     fn canon(v: &[u64]) -> Vec<u64> {
         v.iter().map(|&x| if x >= P { x - P } else { x }).collect()
+    }
+
+    fn fadd(a: u64, b: u64) -> u64 {
+        ((a as u128 + b as u128) % P as u128) as u64
+    }
+    fn fmul(a: u64, b: u64) -> u64 {
+        ((a as u128 * b as u128) % P as u128) as u64
+    }
+    fn fneg(a: u64) -> u64 {
+        (P - a % P) % P
+    }
+    fn finv(a: u64) -> u64 {
+        let (mut base, mut e, mut out) = (a % P, P - 2, 1u64);
+        while e > 0 {
+            if e & 1 == 1 {
+                out = fmul(out, base);
+            }
+            base = fmul(base, base);
+            e >>= 1;
+        }
+        out
+    }
+
+    /// Each root's base value on one row `v` (the interpreter's node loop).
+    fn roots_at(p: &CompiledProgram, v: &[u64]) -> Vec<u64> {
+        let mut slots = vec![0u64; p.slots.max(1)];
+        let mut roots = Vec::new();
+        for n in p.nodes.chunks_exact(2) {
+            let (op, a, b, dst) = (
+                n[0] as u32,
+                (n[0] >> 32) as usize,
+                n[1] as u32,
+                (n[1] >> 32) as usize,
+            );
+            let value = match op {
+                0 => p.consts[a],
+                1 => v[a],
+                2 => fadd(slots[a], slots[b as usize]),
+                3 => fadd(slots[a], fneg(slots[b as usize])),
+                4 => fmul(slots[a], slots[b as usize]),
+                5 => fneg(slots[a]),
+                _ => {
+                    let mut x = slots[a];
+                    if b != u32::MAX {
+                        x = fmul(x, v[b as usize]);
+                    }
+                    if roots.len() <= dst {
+                        roots.resize(dst + 1, 0);
+                    }
+                    roots[dst] = fadd(roots[dst], x);
+                    continue;
+                }
+            };
+            slots[dst] = value % P;
+        }
+        roots
+    }
+
+    /// The corner value `Σ β_i·root_i` (ext3) of a row.
+    fn corner_value(roots: &[u64], betas: &[u64]) -> [u64; 3] {
+        let mut c = [0u64; 3];
+        for (i, &r) in roots.iter().enumerate() {
+            for (j, c) in c.iter_mut().enumerate() {
+                *c = fadd(*c, fmul(betas[3 * i + j], r));
+            }
+        }
+        c
     }
 
     /// Factors read, roots, and degree of a lowered program.
@@ -400,24 +512,59 @@ mod tests {
         (width, roots, top)
     }
 
-    /// Every sum one arm makes: the grid's `T`, `U` and corner word, then each
-    /// later round's rows at nodes `{0, 2.., d}` and at node 1, to the end.
-    #[allow(clippy::too_many_arguments)]
+    /// The factor rows of a case.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Rows {
+        /// Every row random.
+        Random,
+        /// Every row the same, the betas solved so every corner is zero: no
+        /// violation.
+        Satisfied,
+        /// As `Satisfied`, but row `2q + 7` (corner (1, 0) of group 7) is
+        /// random: the first violation is that row.
+        LateViolation,
+    }
+
+    /// One arm's result: every sum it made, every walk launch's partials, its
+    /// successful launches by kind and path, and the card it ran on.
+    struct Arm {
+        sums: Vec<Vec<u64>>,
+        violation: Option<u64>,
+        partials: Vec<(Kind, Vec<u64>)>,
+        launches: [[u64; 2]; 4],
+        rounds: u64,
+        ordinal: usize,
+        device: String,
+    }
+
+    /// One session from deterministic inputs on this thread's backend: the
+    /// grid (the production split order with a split, else the whole grid
+    /// `{0..d}²` with its corners checked), with a second bus, both folds, and
+    /// every later round at nodes `{0, 2.., d}` and at node 1, to the end.
     fn run_arm(
         interpreted: bool,
         p: &CompiledProgram,
         rows: usize,
         stride: u64,
         seed: u64,
-    ) -> (Vec<Vec<u64>>, u64) {
+        mode: Rows,
+    ) -> Arm {
         use cudarc::driver::DevicePtr;
         let be = crate::device::backend().expect("a card");
         let stream = be.next_stream();
         let (width, roots, degree) = shape(p.nodes);
+        let q = rows / 4;
         let mut rng = Rng(seed);
+        let row: Vec<u64> = rng.fes(width);
+        let late = 2 * q + 7;
         let cells: Vec<u64> = (0..width * rows)
-            .flat_map(|_| {
-                let v = rng.fe();
+            .flat_map(|e| {
+                let (k, r) = (e / rows, e % rows);
+                let v = match mode {
+                    Rows::Random => rng.fe(),
+                    Rows::LateViolation if r == late => rng.fe(),
+                    _ => row[k],
+                };
                 if stride == 3 { vec![v, 0, 0] } else { vec![v] }
             })
             .collect();
@@ -437,7 +584,20 @@ mod tests {
             width,
         };
         let vars = (rows / 4).trailing_zeros() as usize;
-        let betas = rng.fes(3 * roots.max(1));
+        let mut betas = rng.fes(3 * roots.max(1));
+        if mode != Rows::Random {
+            // Solve one root's beta (each limb) so the repeated row's corner
+            // value is zero.
+            let r = roots_at(p, &row);
+            if let Some(pivot) = r.iter().position(|&x| x != 0) {
+                for j in 0..3 {
+                    betas[3 * pivot + j] = 0;
+                    let rest = corner_value(&r, &betas)[j];
+                    betas[3 * pivot + j] = fmul(fneg(rest), finv(r[pivot]));
+                }
+            }
+            assert_eq!(corner_value(&r, &betas), [0; 3], "the solved row");
+        }
         let ext = lifted(p.consts);
         let program = FusedProgram {
             nodes: p.nodes,
@@ -452,11 +612,20 @@ mod tests {
             coeffs: &coeffs,
             constant: [rng.fe(), rng.fe(), rng.fe()],
         };
+        let coeffs2 = rng.fes(6);
+        let rho2 = rng.fes(3 * vars);
+        let second = super::super::SecondBus {
+            bus: super::super::FusedBus {
+                slots: &[(width / 2) as u32, 0],
+                coeffs: &coeffs2,
+                constant: [rng.fe(), rng.fe(), rng.fe()],
+            },
+            rho_tail: &rho2,
+        };
         let r_tail = rng.fes(3 * vars);
         let rho_tail = rng.fes(3 * vars);
-        let mut out = Vec::new();
-        let before = launches();
-        with_interpreter(interpreted, || {
+        let mut sums = Vec::new();
+        let (violation, probe, rounds) = with_interpreter(interpreted, || {
             let mut zc = super::super::FusedZerocheck::new(
                 view,
                 program,
@@ -465,102 +634,315 @@ mod tests {
                 &rho_tail,
                 16,
                 8,
-                None,
+                Some(second),
                 |be, bytes| be.try_reserve(bytes).ok(),
             )
             .unwrap()
             .expect("room");
+            assert!(std::ptr::eq(zc.be, be), "the session's backend");
+            assert!(
+                Arc::ptr_eq(zc.stream.context(), &be.ctx),
+                "the session's stream"
+            );
             assert_eq!(zc.compiled.is_some(), !interpreted, "dispatch");
-            let parts: Option<Vec<(Vec<u64>, Vec<u64>)>> = p
-                .split
-                .map(|w| w.iter().map(|w| (lifted(w.2), w.1.to_vec())).collect());
-            let (t, u, violation) = match (&parts, p.split) {
-                (Some(exts), Some([low, high])) => {
-                    let part = |w: SplitPart, e: &[u64]| FusedProgram {
+            zc.probe.capture = true;
+            let split = p.split.filter(|_| mode == Rows::Random);
+            let queued = match split {
+                Some([low, high]) => {
+                    let part = |w: SplitPart| FusedProgram {
                         nodes: w.1,
                         base_consts: w.2,
-                        ext_consts: leak(e.to_vec()),
+                        ext_consts: leak(lifted(w.2)),
                         betas: &betas,
                         num_slots: w.3,
                     };
-                    assert!(
-                        zc.prepare_grid_split([part(low, &exts[0].0), part(high, &exts[1].0)])
-                            .unwrap()
-                    );
+                    assert!(zc.prepare_grid_split([part(low), part(high)]).unwrap());
                     assert_eq!(zc.compiled_split, !interpreted, "split dispatch");
-                    let high_points: Vec<(u32, u32)> = (0..4u32)
-                        .flat_map(|a| (0..4u32).map(move |b| (a, b)))
+                    // Production's order (`gpu_fused`): every non-corner
+                    // point of the cubic grid high, the five low after them.
+                    let high_points: Vec<(u32, u32)> = (0..=3u32)
+                        .flat_map(|a| (0..=3u32).map(move |b| (a, b)))
                         .filter(|&(a, b)| a >= 2 || b >= 2)
-                        .filter(|pt| !super::super::tests_low_points().contains(pt))
                         .collect();
-                    zc.grid(&high_points, false, Some(&super::super::tests_low_points()))
+                    assert_eq!(high_points.len(), 12);
+                    let low = super::super::tests_low_points();
+                    zc.grid_queue(&high_points, false, Some(&low), true)
                         .unwrap()
                 }
-                _ => {
+                None => {
                     let d = degree.max(2) as u32;
-                    let points: Vec<(u32, u32)> = (0..=d)
-                        .flat_map(|a| (0..=d).map(move |b| (a, b)))
-                        .take(super::super::MAX_ROWS / 2)
-                        .collect();
-                    zc.grid(&points, false, None).unwrap()
+                    let points: Vec<(u32, u32)> =
+                        (0..=d).flat_map(|a| (0..=d).map(move |b| (a, b))).collect();
+                    assert!(
+                        points.len() <= super::super::MAX_ROWS,
+                        "{:016x}: grid",
+                        p.key
+                    );
+                    zc.grid_queue(&points, false, None, true).unwrap()
                 }
             };
-            out.push(canon(&t));
-            out.push(canon(&u));
-            out.push(vec![violation.unwrap_or(u64::MAX)]);
+            let grid = zc.grid_read(queued).unwrap();
+            sums.push(canon(&grid.t));
+            sums.push(canon(&grid.u));
+            sums.push(canon(&grid.second.expect("the second bus")));
+            sums.push(vec![grid.violation.unwrap_or(u64::MAX)]);
             let mut w = [0u64; 12];
             w.iter_mut().for_each(|x| *x = rng.fe());
             let mut ch = [0u64; 6];
             ch.iter_mut().for_each(|x| *x = rng.fe());
             zc.fold2(&w, &ch).unwrap();
             let nodes: Vec<u32> = std::iter::once(0).chain(2..=degree.max(2) as u32).collect();
+            let mut rounds = 0;
             while zc.len() >= 2 {
-                out.push(canon(&zc.round(&nodes).unwrap()));
-                out.push(canon(&zc.round(&[1]).unwrap()));
+                sums.push(canon(&zc.round(&nodes).unwrap()));
+                sums.push(canon(&zc.round(&[1]).unwrap()));
+                rounds += 1;
                 let s = [rng.fe(), rng.fe(), rng.fe()];
                 let more = zc.len() / 2 >= 2;
                 zc.fold(&s, more).unwrap();
             }
-            out.push(canon(&zc.values().unwrap().concat()));
+            sums.push(canon(&zc.values().unwrap().concat()));
+            zc.stream.synchronize().unwrap();
+            let violation = grid.violation;
+            let probe = std::mem::take(&mut zc.probe);
+            (violation, probe, rounds)
         });
-        let after = launches();
-        let compiled = after.1 - before.1;
-        (out, compiled)
+        Arm {
+            sums,
+            violation,
+            partials: probe.partials,
+            launches: probe.launches,
+            rounds,
+            ordinal: be.ordinal(),
+            device: format!("{:?}", be.ctx.uuid().map(|u| u.bytes)),
+        }
     }
 
-    /// Card: every generated program, at a small and a multi-chunk height,
-    /// with base (stride 1) and lifted (stride 3) factors: the compiled arm,
-    /// run first on fresh storage, makes every sum the interpreter makes, and
-    /// it ran its compiled kernels. Fails at the first difference.
-    #[test]
-    #[ignore = "card: compiled zerocheck parity"]
-    fn compiled_walks_make_the_interpreters_sums() {
-        let mut checked = 0;
-        for (i, p) in PROGRAMS.iter().enumerate() {
-            for (rows, stride) in [(1usize << 6, 1u64), (1 << 11, 3), (1 << 13, 1)] {
-                let seed = 0x9E37_79B9 ^ (i as u64) << 20 ^ rows as u64 ^ stride;
-                let (compiled, n) = run_arm(false, p, rows, stride, seed);
-                let (interp, m) = run_arm(true, p, rows, stride, seed);
-                assert!(n > 0, "{:016x}: no compiled launch", p.key);
-                assert_eq!(
-                    m, 0,
-                    "{:016x}: the interpreter arm ran compiled walks",
-                    p.key
-                );
-                assert_eq!(compiled.len(), interp.len());
-                for (j, (a, b)) in compiled.iter().zip(&interp).enumerate() {
-                    assert_eq!(
-                        a, b,
-                        "{:016x} rows {rows} stride {stride}: sums #{j} differ",
-                        p.key
-                    );
-                }
-                checked += 1;
+    /// The walk launches a case must have made, on its path.
+    fn expect_launches(p: &CompiledProgram, arm: &Arm, compiled: bool, split: bool, what: &str) {
+        let path = usize::from(compiled);
+        let other = usize::from(!compiled);
+        let want = |kind: Kind| -> u64 {
+            match kind {
+                Kind::Full => u64::from(!split),
+                Kind::Low | Kind::High => u64::from(split),
+                Kind::Round => 2 * arm.rounds,
+            }
+        };
+        for kind in [Kind::Full, Kind::Low, Kind::High, Kind::Round] {
+            let has_walk = match kind {
+                Kind::Full => p.grid_full,
+                Kind::Low | Kind::High => p.split.is_some(),
+                Kind::Round => p.round,
+            };
+            let n = arm.launches[kind as usize];
+            if compiled && !has_walk {
+                // No walk for this kind: the interpreter's launch.
+                assert_eq!(n, [want(kind), 0], "{what}: {kind:?}");
+            } else {
+                assert_eq!(n[path], want(kind), "{what}: {kind:?} launches");
+                assert_eq!(n[other], 0, "{what}: {kind:?} on the other path");
             }
         }
+        assert!(arm.rounds > 0, "{what}: no later round");
+    }
+
+    /// Every sum and every active partial of `a` equals `b`'s, canonically.
+    fn same(a: &Arm, b: &Arm, what: &str) {
+        assert_eq!(a.sums.len(), b.sums.len(), "{what}: sums");
+        for (j, (x, y)) in a.sums.iter().zip(&b.sums).enumerate() {
+            assert_eq!(x, y, "{what}: sums #{j} differ");
+        }
+        assert_eq!(a.violation, b.violation, "{what}: corner");
+        assert_eq!(a.partials.len(), b.partials.len(), "{what}: walk launches");
+        for (j, ((ka, x), (kb, y))) in a.partials.iter().zip(&b.partials).enumerate() {
+            assert_eq!(ka, kb, "{what}: launch #{j} kind");
+            assert_eq!(x.len(), y.len(), "{what}: launch #{j} shape");
+            assert_eq!(
+                canon(x),
+                canon(y),
+                "{what}: launch #{j} ({ka:?}) partials differ"
+            );
+        }
+    }
+
+    /// The interpreter's own partials: every active block stored (no
+    /// sentinel triple left), so the comparison above sees every store.
+    fn every_block_stored(arm: &Arm, what: &str) {
+        for (j, (kind, x)) in arm.partials.iter().enumerate() {
+            assert!(
+                x.chunks_exact(3).all(|t| t != [SENTINEL; 3]),
+                "{what}: launch #{j} ({kind:?}) left a block unstored"
+            );
+        }
+    }
+
+    /// One case on this thread's card: the compiled arm (first, so it inherits
+    /// nothing) and the forced interpreter on the same inputs. Returns the
+    /// compiled arm.
+    fn case(p: &CompiledProgram, rows: usize, stride: u64, seed: u64, mode: Rows) -> Arm {
+        let what = format!("{:016x} rows {rows} stride {stride} {mode:?}", p.key);
+        let compiled = run_arm(false, p, rows, stride, seed, mode);
+        let interp = run_arm(true, p, rows, stride, seed, mode);
+        let split = p.split.is_some() && mode == Rows::Random;
+        expect_launches(p, &compiled, true, split, &format!("{what} compiled"));
+        expect_launches(p, &interp, false, split, &format!("{what} interpreter"));
+        every_block_stored(&interp, &what);
+        same(&compiled, &interp, &what);
+        assert_eq!(
+            (compiled.ordinal, &compiled.device),
+            (interp.ordinal, &interp.device)
+        );
+        match mode {
+            Rows::Random => {}
+            Rows::Satisfied => assert_eq!(compiled.violation, None, "{what}: violation"),
+            Rows::LateViolation => {
+                assert_eq!(
+                    compiled.violation,
+                    Some((2 * (rows / 4) + 7) as u64),
+                    "{what}"
+                )
+            }
+        }
+        compiled
+    }
+
+    /// Whether this build compiled the walks (a build without nvcc embeds
+    /// empty cubins and has no card to run them on).
+    fn native_walks() -> bool {
+        let native = cubins().iter().filter(|c| !c.is_empty()).count();
+        assert!(native == 0 || native == cubins().len(), "some cubins empty");
+        native > 0
+    }
+
+    /// Card (a native build requires one): every generated program, at a
+    /// small and a multi-chunk height, with base (stride 1) and lifted
+    /// (stride 3) factors and a second bus. A split program runs production's
+    /// order (twelve high points, five low); a whole-grid one runs `{0..d}²`
+    /// with its corners checked on random rows, on rows that satisfy every
+    /// corner (no violation) and on rows whose first violation is a later row.
+    /// Each case's compiled arm makes the interpreter's every sum, corner
+    /// word and per-block partial (set to a sentinel before each launch), and
+    /// both arms make exactly their expected launches by kind.
+    #[test]
+    fn compiled_walks_make_the_interpreters_sums() {
+        assert!(!PROGRAMS.is_empty(), "the build generated no program");
+        if !native_walks() {
+            eprintln!("compiled zerocheck parity: no nvcc in this build, nothing to run");
+            return;
+        }
+        let mut checked = 0;
+        for (i, p) in programs().iter().enumerate() {
+            let modes: &[Rows] = if p.grid_full {
+                &[Rows::Random, Rows::Satisfied, Rows::LateViolation]
+            } else {
+                &[Rows::Random]
+            };
+            for (rows, stride) in [(1usize << 6, 1u64), (1 << 11, 3), (1 << 13, 1)] {
+                for &mode in modes {
+                    let seed = 0x9E37_79B9 ^ (i as u64) << 20 ^ rows as u64 ^ stride;
+                    case(p, rows, stride, seed, mode);
+                    checked += 1;
+                }
+            }
+        }
+        let full = programs().iter().filter(|p| p.grid_full).count();
+        assert_eq!(checked, 3 * (programs().len() + 2 * full));
         eprintln!(
             "compiled zerocheck parity: {checked} cases, {} programs",
-            PROGRAMS.len()
+            programs().len()
+        );
+    }
+
+    /// ★ Two physical cards in one process (`LAMBDA_VM_CARDS=0,1` on a box
+    /// with two GPUs): a production split key warmed on card A, then run on
+    /// card B, then on A again; a whole-grid key entered cold on both cards at
+    /// once. Every run makes its own card's forced-interpreter sums and
+    /// partials and the other card's, with successful high, low and round
+    /// compiled launches (or full and round) on each card.
+    #[test]
+    #[ignore = "two physical cards: LAMBDA_VM_CARDS=0,1"]
+    fn compiled_walks_on_two_physical_cards() {
+        use crate::device::{card_set, in_indexed_card, indexed_card_ready};
+        assert!(native_walks(), "a native build");
+        let registry = card_set();
+        assert_eq!(registry.configured_indices().unwrap(), Some(vec![0, 1]));
+        assert!(indexed_card_ready(0) && indexed_card_ready(1));
+        let (a, b) = (registry.started(0).unwrap(), registry.started(1).unwrap());
+        assert_ne!(a.ordinal(), b.ordinal(), "two CUDA ordinals");
+        assert_ne!(
+            format!("{:?}", a.ctx.uuid().unwrap().bytes),
+            format!("{:?}", b.ctx.uuid().unwrap().bytes),
+            "two physical devices"
+        );
+        assert!(!Arc::ptr_eq(&a.ctx, &b.ctx));
+        let split = PROGRAMS
+            .iter()
+            .find(|p| p.split.is_some() && p.round)
+            .expect("a split program");
+        let full = PROGRAMS
+            .iter()
+            .find(|p| p.grid_full && p.round)
+            .expect("a whole-grid program");
+        let on = |card: usize, p: &CompiledProgram, rows, stride, mode| {
+            let arm = in_indexed_card(card, || case(p, rows, stride, 0x5EED ^ rows as u64, mode));
+            let be = registry.started(card).unwrap();
+            assert_eq!(arm.ordinal, be.ordinal(), "card {card}: ran elsewhere");
+            arm
+        };
+        let mut lines = Vec::new();
+        for (rows, stride) in [(1usize << 11, 3u64), (1 << 13, 1)] {
+            let warm = on(0, split, rows, stride, Rows::Random);
+            let other = on(1, split, rows, stride, Rows::Random);
+            let again = on(0, split, rows, stride, Rows::Random);
+            same(&warm, &other, "split: card A vs card B");
+            same(&warm, &again, "split: card A twice");
+            assert_ne!(warm.ordinal, other.ordinal);
+            for (arm, card) in [(&warm, "A"), (&other, "B"), (&again, "A")] {
+                let l = arm.launches;
+                assert!(
+                    l[Kind::High as usize][1] == 1
+                        && l[Kind::Low as usize][1] == 1
+                        && l[Kind::Round as usize][1] > 0,
+                    "split on card {card}: {l:?}"
+                );
+                lines.push(format!(
+                    "split {:016x} rows {rows} card {card} (ordinal {}): high {} low {} round {} compiled",
+                    split.key,
+                    arm.ordinal,
+                    l[Kind::High as usize][1],
+                    l[Kind::Low as usize][1],
+                    l[Kind::Round as usize][1]
+                ));
+            }
+            // Cold on both cards at once (the first rows only: later ones are warm).
+            let [x, y] = std::thread::scope(|s| {
+                [0usize, 1]
+                    .map(|card| s.spawn(move || on(card, full, rows, stride, Rows::LateViolation)))
+                    .map(|h| h.join().unwrap())
+            });
+            same(&x, &y, "whole grid: card A vs card B");
+            assert_ne!(x.ordinal, y.ordinal);
+            for (arm, card) in [(&x, "A"), (&y, "B")] {
+                let l = arm.launches;
+                assert!(l[Kind::Full as usize][1] == 1 && l[Kind::Round as usize][1] > 0);
+                lines.push(format!(
+                    "full {:016x} rows {rows} card {card} (ordinal {}): full {} round {} compiled, first violation {:?}",
+                    full.key,
+                    arm.ordinal,
+                    l[Kind::Full as usize][1],
+                    l[Kind::Round as usize][1],
+                    arm.violation
+                ));
+            }
+        }
+        for line in lines {
+            eprintln!("two-card: {line}");
+        }
+        eprintln!(
+            "two-card compiled zerocheck: PASS (cards {} and {})",
+            a.ordinal(),
+            b.ordinal()
         );
     }
 }
