@@ -384,7 +384,10 @@ impl CosetPlan {
     /// (rows for each warp's level-2 classes, the block's last-level values),
     /// or `None` for a plan it does not take (not 8 tile levels, or too big).
     fn warp_shared_bytes(&self) -> Option<usize> {
-        if self.tile_levels != MAX_TILE_LEVELS {
+        // Measured on coset_eval_bench (n 27): 1.32x at blowup 2 / 229 queries
+        // (16 level-2 classes), 0.88x at blowup 4 / 114 (32): the rows' shared
+        // memory halves residency. Only the shape it wins.
+        if self.tile_levels != MAX_TILE_LEVELS || self.level_count[2] > 16 {
             return None;
         }
         let warps = (WARP_BLOCK / 32) as usize;
