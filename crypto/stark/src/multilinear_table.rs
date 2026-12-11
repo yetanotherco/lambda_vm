@@ -611,6 +611,12 @@ where
         self.trace.drop_widened();
     }
 
+    /// Whether a host widening of narrow columns is held (a test's readout).
+    #[cfg(test)]
+    pub(crate) fn holds_widened(&self) -> bool {
+        self.trace.holds_widened()
+    }
+
     /// The packed columns, when the table holds them narrow.
     pub fn narrow(&self) -> Option<&multilinear::narrow::NarrowColumns> {
         self.trace.narrow()
