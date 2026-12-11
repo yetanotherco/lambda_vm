@@ -1497,6 +1497,42 @@ impl Gruen2Layer {
     }
 }
 
+/// The two-layer rounds' ext3 product and `ext3::mul` over the same pairs
+/// (`a`, `b`: three limbs a value), both raw, for the limb-for-limb test.
+#[doc(hidden)]
+pub fn gkr2_ext3_mul_check(a: &[u64], b: &[u64]) -> Result<(Vec<u64>, Vec<u64>)> {
+    assert_eq!(a.len(), b.len(), "pairs");
+    assert_eq!(a.len() % 3, 0, "three limbs a value");
+    let be = backend()?;
+    let stream = be.next_stream();
+    let n = (a.len() / 3) as u64;
+    let (da, db) = (
+        crate::device::htod_or_trim(&stream, a)?,
+        crate::device::htod_or_trim(&stream, b)?,
+    );
+    // SAFETY: the kernel writes every limb of both.
+    let mut got = unsafe { crate::device::alloc_or_trim::<u64>(&stream, a.len()) }?;
+    let mut want = unsafe { crate::device::alloc_or_trim::<u64>(&stream, a.len()) }?;
+    unsafe {
+        stream
+            .launch_builder(&be.gkr2_ext3_mul_check)
+            .arg(&da)
+            .arg(&db)
+            .arg(&n)
+            .arg(&mut got)
+            .arg(&mut want)
+            .launch(LaunchConfig {
+                grid_dim: (n.div_ceil(256).clamp(1, 4096) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+    }
+    let got = crate::readback::clone_dtoh(&stream, &got)?;
+    let want = crate::readback::clone_dtoh(&stream, &want)?;
+    stream.synchronize()?;
+    Ok((got, want))
+}
+
 /// A two-layer round's launch: a lane pair a cube index, 256-lane blocks for a wide cube and
 /// narrower ones — down to a warp — for a narrow one, at most [`GRUEN_MAX_GRID`] blocks.
 fn gruen2_shape(quarter: u64) -> (u32, u32) {

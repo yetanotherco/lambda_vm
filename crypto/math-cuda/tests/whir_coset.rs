@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use math_cuda::columns::DeviceColumns;
 use math_cuda::whir_coset::{
-    CosetPlan, StackParts, StackSlices, coset_openings, evaluate_resident, evaluate_slices,
+    CosetPlan, StackParts, StackSlices, TileCheck, TileKernel, coset_openings, evaluate_resident,
+    evaluate_slices, evaluate_slices_checked, tile_slab_checked,
 };
 
 const P: u64 = 0xFFFF_FFFF_0000_0001;
@@ -69,14 +70,32 @@ fn stack(num_vars: usize, seed: u64) -> (DeviceColumns, Vec<(usize, usize)>, Vec
 /// junk after the last, none of it in the stack, so a read past a part's end
 /// shows as a wrong value. Returns the store and the parts.
 fn production_stack(num_vars: usize, seed: u64) -> (DeviceColumns, Vec<(usize, usize)>) {
+    production_stack_of(num_vars, seed, false)
+}
+
+/// [`production_stack`]'s layout; with `noncanonical`, the stack's words are
+/// raw `[p, 2^64)` too: column `i` all `p` (`i ≡ 0 mod 3`: full tiles of raw
+/// `p`), all in `[p, 2^64)` (`≡ 1`), or any 64-bit word (`≡ 2`), so the
+/// columns shorter than a tile give mixed tiles of them.
+fn production_stack_of(
+    num_vars: usize,
+    seed: u64,
+    noncanonical: bool,
+) -> (DeviceColumns, Vec<(usize, usize)>) {
     let mut rng = Rng(seed);
     let placed = production_layout(num_vars, &mut rng);
     let mut columns: Vec<Vec<u64>> = Vec::new();
     let mut parts = Vec::new();
-    for (offset, len) in placed {
+    for (i, (offset, len)) in placed.into_iter().enumerate() {
         columns.push((0..1 + rng.next() % 37).map(|_| rng.next() % P).collect());
         parts.push((columns.len(), offset));
-        columns.push((0..len).map(|_| rng.next() % P).collect());
+        let word = |rng: &mut Rng| match (noncanonical, i % 3) {
+            (false, _) => rng.next() % P,
+            (true, 0) => P,
+            (true, 1) => P + rng.next() % (u64::MAX - P + 1),
+            (true, _) => rng.next(),
+        };
+        columns.push((0..len).map(|_| word(&mut rng)).collect());
     }
     columns.push((0..256).map(|_| rng.next() % P).collect());
     let refs: Vec<&[u64]> = columns.iter().map(Vec::as_slice).collect();
@@ -397,6 +416,200 @@ fn coset_blocks_read_in_place_equal_the_assembled_stack() {
                     assert!(kinds.mixed > 0, "{label}: mixed tiles: {kinds:?}");
                 }
             }
+        }
+    }
+}
+
+const BLOCK_POISON: u64 = 0x0B10_C0B1_0C0B_10C0;
+const WARP_POISON: u64 = 0x5A5A_A5A5_5A5A_A5A5;
+const SHARED_POISON: u64 = 0xC3C3_3C3C_C3C3_3C3C;
+
+/// The block kernel's tile pass and the plan's, each over a slab poisoned with
+/// its own word (the warp kernel's shared memory with a third), read back
+/// right after the tile kernel; asserts which kernel each launched and that
+/// no slab entry kept its poison. Returns `(block, plan's)`.
+fn tile_slabs(
+    slices: &StackSlices,
+    plan: &CosetPlan,
+    cap: Option<u32>,
+    label: &str,
+) -> (Vec<u64>, Vec<u64>) {
+    use math_cuda::device::with_grid_cap;
+    let run = |force_block: bool, poison: u64| {
+        with_grid_cap(cap, || {
+            tile_slab_checked(
+                slices,
+                plan,
+                TileCheck {
+                    force_block,
+                    poison: Some(poison),
+                    poison_shared: Some(SHARED_POISON),
+                },
+            )
+            .expect("tile pass")
+        })
+    };
+    let (block, block_kernel) = run(true, BLOCK_POISON);
+    let (auto, auto_kernel) = run(false, WARP_POISON);
+    let want = if plan.takes_warp_tiles() {
+        TileKernel::Warp
+    } else {
+        TileKernel::Block
+    };
+    assert_eq!(block_kernel, TileKernel::Block, "{label}: forced block");
+    assert_eq!(auto_kernel, want, "{label}: the plan's kernel launched");
+    assert_eq!(auto.len(), block.len(), "{label}: slab lengths");
+    for (name, slab) in [("block", &block), ("plan's", &auto)] {
+        if let Some(at) = slab
+            .iter()
+            .position(|&w| w == BLOCK_POISON || w == WARP_POISON || w == SHARED_POISON)
+        {
+            panic!(
+                "{label}: {name} slab entry {at} kept a poison word {:#x}",
+                slab[at]
+            );
+        }
+    }
+    if let Some(at) = (0..auto.len()).find(|&i| auto[i] != block[i]) {
+        panic!(
+            "{label}: slab word {at} of {}: plan's {:#x}, block {:#x}",
+            auto.len(),
+            auto[at],
+            block[at]
+        );
+    }
+    (block, auto)
+}
+
+/// ★ The warp tile kernel (one warp a tile) writes the block kernel's slab,
+/// compared right after the tile pass (before the rest fold can merge two
+/// differing words): each kernel over a slab filled first with its own poison
+/// word and the warp kernel's shared memory poisoned at every pass, the first
+/// differing word failing. Shapes: the base posture (blowup 2, 229 queries)
+/// at n 24 and n 22, blowup 4 with 8 queries and with one, all of them warp;
+/// blowup 4 with 114 queries (32 level-2 classes) and n 20 (6 tile levels),
+/// which stay on the block kernel; each over the production-like stack (ends
+/// mid-tile, mixed and zero tiles), the 15 % zero tail and the production
+/// layout with raw words `≥ p` (full tiles of raw `p`, mixed tiles of words
+/// `≥ p`), and the base posture again with the grid cut to one and three
+/// blocks (every block striding over many 8-tile slabs). The kernel each pass
+/// launched is the one it reports after the launch.
+#[test]
+fn the_warp_tile_kernel_writes_the_block_kernels_slab() {
+    let cases: [(usize, usize, usize, bool, Option<u32>); 9] = [
+        (24, 1, 229, true, None),
+        (22, 1, 229, true, None),
+        (24, 2, 8, true, None),
+        (24, 2, 1, true, None),
+        (24, 2, 114, false, None),
+        (20, 1, 229, false, None),
+        (20, 2, 114, false, None),
+        (24, 1, 229, true, Some(1)),
+        (22, 1, 229, true, Some(3)),
+    ];
+    for (k, &(num_vars, log_blowup, count, warp, cap)) in cases.iter().enumerate() {
+        let seed = 700 + k as u64;
+        let (production, production_parts) = production_stack(num_vars, seed);
+        let (tail, tail_parts) = tail_stack(num_vars, seed);
+        let (raw, raw_parts) = production_stack_of(num_vars, seed, true);
+        for (shape, store, parts) in [
+            ("production", &production, &production_parts),
+            ("tail", &tail, &tail_parts),
+            ("noncanonical", &raw, &raw_parts),
+        ] {
+            let label =
+                format!("n {num_vars} blowup 2^{log_blowup} queries {count} cap {cap:?} {shape}");
+            let leaves = queries_at(num_vars, log_blowup, count, seed);
+            let plan = CosetPlan::new(num_vars, log_blowup, LOG_FOLD, KEPT, &leaves).expect("plan");
+            assert_eq!(plan.takes_warp_tiles(), warp, "{label}: the plan's kernel");
+            let slices = StackSlices::from_resident(store, parts, num_vars, log_blowup)
+                .expect("stack slices");
+            let (block, _) = tile_slabs(&slices, &plan, cap, &label);
+            if shape == "noncanonical" {
+                assert!(
+                    block.iter().any(|&w| w >= P),
+                    "{label}: the slab holds raw words >= p"
+                );
+            }
+            println!(
+                "COSET WARP SLAB PARITY {label}: {} words equal, warp={warp}",
+                block.len()
+            );
+        }
+    }
+}
+
+/// ★ The warp kernel past 65,536 tiles, at the production sizes: n 25 (131,072
+/// tiles, 3 rest levels) and n 27 (524,288 tiles, 5 rest levels), blowup 2,
+/// 229 queries, over the production layout canonical and with raw words `≥
+/// p`. The slab right after the tile pass equals the block kernel's, entries
+/// on both sides of tile 65,536 named, and most tiles past it differ from the
+/// tile 65,536 below (so an index cut to 16 bits fails); then the whole
+/// evaluation (rest fold, transform, NTT, leaf order) equals raw.
+#[test]
+fn the_warp_tile_kernel_past_65536_tiles_writes_the_block_kernels_words() {
+    for (k, num_vars) in [25usize, 27].into_iter().enumerate() {
+        for noncanonical in [false, true] {
+            let seed = 800 + k as u64;
+            let label = format!("n {num_vars} blowup 2 queries 229 noncanonical {noncanonical}");
+            let (store, parts) = production_stack_of(num_vars, seed, noncanonical);
+            let leaves = queries_at(num_vars, 1, 229, seed);
+            let plan = CosetPlan::new(num_vars, 1, LOG_FOLD, KEPT, &leaves).expect("plan");
+            assert!(plan.takes_warp_tiles(), "{label}: the warp kernel's plan");
+            let slices =
+                StackSlices::from_resident(&store, &parts, num_vars, 1).expect("stack slices");
+            let (block, warp) = tile_slabs(&slices, &plan, None, &label);
+            let tiles = 1usize << (num_vars - 8);
+            let rows = block.len() / tiles;
+            assert!(tiles > 1 << 16, "{label}: past 65,536 tiles");
+            for t in [(1usize << 16) - 1, 1 << 16, (1 << 16) + 1, tiles - 1] {
+                for r in 0..rows {
+                    assert_eq!(
+                        warp[r * tiles + t],
+                        block[r * tiles + t],
+                        "{label}: row {r} tile {t}"
+                    );
+                }
+            }
+            let differ = ((1usize << 16)..tiles)
+                .filter(|&t| {
+                    (0..rows).any(|r| block[r * tiles + t] != block[r * tiles + (t & 0xFFFF)])
+                })
+                .count();
+            assert!(
+                differ * 4 > tiles - (1 << 16),
+                "{label}: {differ} tiles past 65,536 differ from tile t mod 2^16"
+            );
+            let run = |force_block: bool, poison: u64| {
+                let (values, kernel) = evaluate_slices_checked(
+                    &slices,
+                    &plan,
+                    TileCheck {
+                        force_block,
+                        poison: Some(poison),
+                        poison_shared: Some(SHARED_POISON),
+                    },
+                )
+                .expect("cosets");
+                (values.to_host().expect("read back"), kernel)
+            };
+            let (block_cosets, block_kernel) = run(true, BLOCK_POISON);
+            let (warp_cosets, warp_kernel) = run(false, WARP_POISON);
+            assert_eq!(
+                (block_kernel, warp_kernel),
+                (TileKernel::Block, TileKernel::Warp)
+            );
+            if let Some(at) = (0..warp_cosets.len()).find(|&i| warp_cosets[i] != block_cosets[i]) {
+                panic!(
+                    "{label}: coset word {at}: warp {:#x}, block {:#x}",
+                    warp_cosets[at], block_cosets[at]
+                );
+            }
+            println!(
+                "COSET WARP PARITY {label}: slab {} words, cosets {} words equal; {differ} tiles past 65,536 differ from t mod 2^16",
+                block.len(),
+                warp_cosets.len()
+            );
         }
     }
 }
@@ -733,5 +946,55 @@ fn coset_eval_bench() {
         (differ_b1, raw, in_place.len()),
         (0, 0, device.len()),
         "the stack read in place differs"
+    );
+}
+
+/// The warp tile kernel against the block kernel on the stack read in place,
+/// timed (each run then a synchronize), interleaved, at `COSET_EVAL_LOG` (27),
+/// `COSET_EVAL_BLOWUP` (1) and `COSET_EVAL_QUERIES` (229): one
+/// `COSET WARP BENCH` line with both medians.
+#[test]
+#[ignore = "measurement arm: run on the box"]
+fn coset_warp_bench() {
+    let num_vars = env_usize("COSET_EVAL_LOG", 27);
+    let log_blowup = env_usize("COSET_EVAL_BLOWUP", 1);
+    let count = env_usize("COSET_EVAL_QUERIES", 229);
+    let reps = env_usize("COSET_EVAL_REPS", 20);
+    let (store, parts) = production_stack(num_vars, 900);
+    let leaves = queries_at(num_vars, log_blowup, count, 901);
+    let plan = CosetPlan::new(num_vars, log_blowup, LOG_FOLD, KEPT, &leaves).expect("plan");
+    let slices = StackSlices::from_resident(&store, &parts, num_vars, log_blowup).expect("slices");
+    let time = |force_block: bool| {
+        let start = Instant::now();
+        let (values, _) = evaluate_slices_checked(
+            &slices,
+            &plan,
+            TileCheck {
+                force_block,
+                poison: None,
+                poison_shared: None,
+            },
+        )
+        .expect("cosets");
+        values.synchronize().expect("done");
+        start.elapsed().as_secs_f64() * 1e3
+    };
+    let (mut block, mut warp) = (Vec::new(), Vec::new());
+    for rep in 0..reps + 3 {
+        let (b, w) = (time(true), time(false));
+        if rep >= 3 {
+            block.push(b);
+            warp.push(w);
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(|x, y| x.partial_cmp(y).expect("finite"));
+        v[v.len() / 2]
+    };
+    let (b, w) = (median(&mut block), median(&mut warp));
+    println!(
+        "COSET WARP BENCH n={num_vars} blowup_log={log_blowup} queries={count} takes_warp={} block_ms={b:.3} warp_ms={w:.3} ratio={:.3}",
+        plan.takes_warp_tiles(),
+        w / b
     );
 }
