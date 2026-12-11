@@ -42,9 +42,9 @@ if [[ ${STEPS:-build,parity,bytes,ab} == *ab* ]]; then
   printf '%s\n' $IN/input_25475471.bin $IN/input_25475471.bin $IN/input_25481021.bin $IN/input_26427147.bin > series
   i=0
   for arm in B H H B B H H B; do
-    i=$((i+1)); case $arm in B) bin=/root/zf/stage-v031/cli;; H) bin=./cli;; esac
+    i=$((i+1)); case $arm in B) bin=${BASE_CLI:-/root/zf/stage-v031/cli};; H) bin=./cli;; esac
     rm -rf p-$i-$arm
-    $bin prove $ELF --inputs series --output-dir p-$i-$arm > ab-$i-$arm.log 2>&1 || echo "ab $i $arm FAILED"
+    $bin prove $ELF --inputs series --output-dir p-$i-$arm --compression 3 > ab-$i-$arm.log 2>&1 || echo "ab $i $arm FAILED"
     grep "BLOCK SERIES [0-9]" ab-$i-$arm.log | sed -E 's/.*input_([0-9]+).bin · levels ([0-9.]+)s · wall ([0-9.]+)s.*/'"$i $arm"' \1 \2 \3/'
   done
   for f in p-2-H/*.proof; do /root/zf/stage-v031/cli-cpu verify $f $ELF --compression 3 > /dev/null 2>&1 && echo "verify $(basename $f) OK" || echo "verify $(basename $f) FAILED"; done
