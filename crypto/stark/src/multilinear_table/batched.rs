@@ -247,7 +247,11 @@ fn gprod_buses() -> Option<&'static [u64]> {
             match word.trim() {
                 "" | "0" => None,
                 "1" => Some(vec![39]),
-                list => Some(list.split(',').filter_map(|b| b.trim().parse().ok()).collect()),
+                list => Some(
+                    list.split(',')
+                        .filter_map(|b| b.trim().parse().ok())
+                        .collect(),
+                ),
             }
         })
         .as_deref()
@@ -2125,129 +2129,138 @@ where
     });
     let handed_before = multilinear::gpu::handed_back_by_preference();
     let build_trims_before = multilinear::gpu::build_trims();
-    let product_of = |i: usize| GPROD_TREES.with(|cell| cell.borrow().get(i).copied().unwrap_or(false));
+    let product_of =
+        |i: usize| GPROD_TREES.with(|cell| cell.borrow().get(i).copied().unwrap_or(false));
     let pending: Vec<Pending<E>> = members
         .iter()
         .map(|&(t, i)| -> Result<Pending<E>, MlError> {
-          multilinear::gpu::with_product_trees(product_of(i), || {
-            let (trace, interactions) = (&tables[class[t]].trace, &lists[i][..]);
-            if at == Where::Host {
-                return Ok(Pending::Ready(BinTree::Host(host_tree(
-                    interactions,
-                    trace,
-                )?)));
-            }
-            let columns_tree = || {
-                if queue {
-                    logup::resident_tree_from_columns_deferred(interactions, trace)
-                        .map(Pending::Queued)
-                } else {
-                    logup::resident_tree_from_columns(interactions, trace)
-                        .map(|tree| Pending::Ready(BinTree::Built(Box::new(tree))))
+            multilinear::gpu::with_product_trees(product_of(i), || {
+                let (trace, interactions) = (&tables[class[t]].trace, &lists[i][..]);
+                if at == Where::Host {
+                    return Ok(Pending::Ready(BinTree::Host(host_tree(
+                        interactions,
+                        trace,
+                    )?)));
                 }
-            };
-            // Where today's argue builds it: written from the base columns
-            // with no lift (`gpu::argue_no_lift`), else from the
-            // lifted factors on the card, else here — and a big host tree
-            // still folds on a device. The same tree every way.
-            let started = std::time::Instant::now();
-            let mut resident_seen = None;
-            let mut public_tried = false;
-            let mut public_why: Option<String> = None;
-            let mut try_card = |hand_back| {
-                (multilinear::gpu::argue_no_lift() && trace.device_factors().is_none())
-                    .then(columns_tree)
-                    .flatten()
-                    .or_else(|| {
-                        // A chunk that reads a public factor (a selector) has no
-                        // plan over the table's columns: built on the card from
-                        // the columns it reads and its selectors
-                        // ([`logup::resident_tree_with_public`]), in a bin that hands
-                        // its trees back. Elsewhere the table's factors are
-                        // lifted as before, which costs less where they fit.
-                        (hand_back && trace.device_factors().is_none())
-                            .then(|| {
-                                public_tried = true;
-                                logup::resident_tree_with_public(interactions, trace)
-                                    .map_err(|why| public_why = Some(why))
-                                    .ok()
-                            })
-                            .flatten()
+                let columns_tree = || {
+                    if queue {
+                        logup::resident_tree_from_columns_deferred(interactions, trace)
+                            .map(Pending::Queued)
+                    } else {
+                        logup::resident_tree_from_columns(interactions, trace)
                             .map(|tree| Pending::Ready(BinTree::Built(Box::new(tree))))
-                    })
-                    .or_else(|| {
-                        let resident = trace.reside_from_columns();
-                        resident_seen = Some(resident.is_some());
-                        let from_columns = (multilinear::gpu::argue_gkr_input()
-                            && resident.is_some())
+                    }
+                };
+                // Where today's argue builds it: written from the base columns
+                // with no lift (`gpu::argue_no_lift`), else from the
+                // lifted factors on the card, else here — and a big host tree
+                // still folds on a device. The same tree every way.
+                let started = std::time::Instant::now();
+                let mut resident_seen = None;
+                let mut public_tried = false;
+                let mut public_why: Option<String> = None;
+                let mut try_card = |hand_back| {
+                    (multilinear::gpu::argue_no_lift() && trace.device_factors().is_none())
                         .then(columns_tree)
-                        .flatten();
-                        from_columns.or_else(|| {
-                            resident
-                                .and_then(|resident| logup::resident_tree(interactions, resident))
+                        .flatten()
+                        .or_else(|| {
+                            // A chunk that reads a public factor (a selector) has no
+                            // plan over the table's columns: built on the card from
+                            // the columns it reads and its selectors
+                            // ([`logup::resident_tree_with_public`]), in a bin that hands
+                            // its trees back. Elsewhere the table's factors are
+                            // lifted as before, which costs less where they fit.
+                            (hand_back && trace.device_factors().is_none())
+                                .then(|| {
+                                    public_tried = true;
+                                    logup::resident_tree_with_public(interactions, trace)
+                                        .map_err(|why| public_why = Some(why))
+                                        .ok()
+                                })
+                                .flatten()
                                 .map(|tree| Pending::Ready(BinTree::Built(Box::new(tree))))
                         })
-                    })
-            };
-            let rows = 1 << trace.num_vars();
-            let slots = interactions.len();
-            let (mut on_card, mut refused) =
-                multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
-            if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
-                // The ledger can grow after the bin's initial estimate.
-                // Recheck this tree with the trim and lighter layout.
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
-                on_card = tree;
-                refused = refusal.or(refused);
-            }
-            #[cfg(test)]
-            if on_card.is_none() {
-                BEFORE_TREE_WAIT.with(|hook| {
-                    if let Some(hook) = hook.take() {
-                        hook();
-                    }
-                });
-            }
-            if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
-                on_card = tree;
-                refused = refusal.or(refused);
-            }
-            let tree = match on_card {
-                Some(tree) => {
-                    split.trees_card += 1;
-                    if product_of(i) {
-                        GPROD_COUNT.with(|c| {
-                            let (n, cells) = c.get();
-                            c.set((n + 1, cells + ((interactions.len() as u64) << trace.num_vars())));
-                        });
-                    }
-                    tree
+                        .or_else(|| {
+                            let resident = trace.reside_from_columns();
+                            resident_seen = Some(resident.is_some());
+                            let from_columns = (multilinear::gpu::argue_gkr_input()
+                                && resident.is_some())
+                            .then(columns_tree)
+                            .flatten();
+                            from_columns.or_else(|| {
+                                resident
+                                    .and_then(|resident| {
+                                        logup::resident_tree(interactions, resident)
+                                    })
+                                    .map(|tree| Pending::Ready(BinTree::Built(Box::new(tree))))
+                            })
+                        })
+                };
+                let rows = 1 << trace.num_vars();
+                let slots = interactions.len();
+                let (mut on_card, mut refused) =
+                    multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
+                if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
+                    // The ledger can grow after the bin's initial estimate.
+                    // Recheck this tree with the trim and lighter layout.
+                    let (tree, refusal) =
+                        multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                    on_card = tree;
+                    refused = refusal.or(refused);
                 }
-                None => {
-                    split.trees_host += 1;
-                    let why = match (public_tried, resident_seen) {
-                        _ if refused.is_some() => {
-                            "the card refused its tree memory promise".to_string()
+                #[cfg(test)]
+                if on_card.is_none() {
+                    BEFORE_TREE_WAIT.with(|hook| {
+                        if let Some(hook) = hook.take() {
+                            hook();
                         }
-                        (true, _) => format!(
-                            "its public-columns card build was declined: {}",
-                            public_why.as_deref().unwrap_or("no reason given")
-                        ),
-                        (false, Some(false)) => {
-                            "no resident columns or factors for its table".to_string()
-                        }
-                        _ => "the card declined the build".to_string(),
-                    };
-                    multilinear::gpu::note_gkr_tree_host_built(&why, b, t, rows, slots, refused);
-                    Pending::Ready(host_built(t, interactions)?)
+                    });
                 }
-            };
-            split.trees += started.elapsed().as_secs_f64();
-            Ok(tree)
-          })
+                if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots)
+                {
+                    let (tree, refusal) =
+                        multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                    on_card = tree;
+                    refused = refusal.or(refused);
+                }
+                let tree = match on_card {
+                    Some(tree) => {
+                        split.trees_card += 1;
+                        if product_of(i) {
+                            GPROD_COUNT.with(|c| {
+                                let (n, cells) = c.get();
+                                c.set((
+                                    n + 1,
+                                    cells + ((interactions.len() as u64) << trace.num_vars()),
+                                ));
+                            });
+                        }
+                        tree
+                    }
+                    None => {
+                        split.trees_host += 1;
+                        let why = match (public_tried, resident_seen) {
+                            _ if refused.is_some() => {
+                                "the card refused its tree memory promise".to_string()
+                            }
+                            (true, _) => format!(
+                                "its public-columns card build was declined: {}",
+                                public_why.as_deref().unwrap_or("no reason given")
+                            ),
+                            (false, Some(false)) => {
+                                "no resident columns or factors for its table".to_string()
+                            }
+                            _ => "the card declined the build".to_string(),
+                        };
+                        multilinear::gpu::note_gkr_tree_host_built(
+                            &why, b, t, rows, slots, refused,
+                        );
+                        Pending::Ready(host_built(t, interactions)?)
+                    }
+                };
+                split.trees += started.elapsed().as_secs_f64();
+                Ok(tree)
+            })
         })
         .collect::<Result<_, _>>()?;
     let handed = multilinear::gpu::handed_back_by_preference() - handed_before;
