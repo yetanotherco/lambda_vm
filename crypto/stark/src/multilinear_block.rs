@@ -7201,7 +7201,7 @@ where
                                         .iter()
                                         .map(|t| t.upload_view())
                                         .collect();
-                                let staging = multilinear::gpu::upload_staging(&views).0;
+                                let staging = multilinear::gpu::upload_staging(&views);
                                 dearest = dearest.max(upload_price(stamps[h].cells, staging));
                             }
                             dearest

@@ -1465,7 +1465,7 @@ mod owner_admission {
             math::field::goldilocks::GoldilocksField,
         >::Narrow(&packed)];
         let bytes = packed.data().len() as u64;
-        assert_eq!(multilinear::gpu::upload_staging(&views), (bytes, bytes));
+        assert_eq!(multilinear::gpu::upload_staging(&views), bytes);
     }
 
     /// Trees by class: two tables at 2^16 rows with 512 local and 512 global
