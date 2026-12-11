@@ -584,16 +584,19 @@ extern "C" __global__ void fraction_fold_ext3(const uint64_t *__restrict__ p,
                                               uint64_t *__restrict__ q_out) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
-    Fe3 p_lo = load_ext(p + j * 3);
-    Fe3 p_hi = load_ext(p + (j + half) * 3);
     Fe3 q_lo = load_ext(q + j * 3);
     Fe3 q_hi = load_ext(q + (j + half) * 3);
-    Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
+    // GPROD (PoC): a product tree has no `p` (null): `q' = q_lo·q_hi` only.
+    if (p) {
+        Fe3 p_lo = load_ext(p + j * 3);
+        Fe3 p_hi = load_ext(p + (j + half) * 3);
+        Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
+        uint64_t *at = p_out + j * 3;
+        at[0] = numerator.a;
+        at[1] = numerator.b;
+        at[2] = numerator.c;
+    }
     Fe3 denominator = ext3::mul(q_lo, q_hi);
-    uint64_t *at = p_out + j * 3;
-    at[0] = numerator.a;
-    at[1] = numerator.b;
-    at[2] = numerator.c;
     uint64_t *down = q_out + j * 3;
     down[0] = denominator.a;
     down[1] = denominator.b;
@@ -617,6 +620,18 @@ __device__ __forceinline__ void store_ext(uint64_t *at, const Fe3 &v) {
     at[2] = v.c;
 }
 
+// GPROD (PoC): `fraction_pair` for a product tree (`prod`): `q` only, `p` left zero.
+__device__ __forceinline__ void pair_or_product(bool prod, const Fe3 &p_lo, const Fe3 &p_hi,
+                                                const Fe3 &q_lo, const Fe3 &q_hi, Fe3 &p_up,
+                                                Fe3 &q_up) {
+    if (prod) {
+        p_up = ext3::zero();
+        q_up = ext3::mul(q_lo, q_hi);
+    } else {
+        fraction_pair(p_lo, p_hi, q_lo, q_hi, p_up, q_up);
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
     const uint64_t *__restrict__ p, const uint64_t *__restrict__ q, uint64_t half,
     uint64_t *__restrict__ p_mid, uint64_t *__restrict__ q_mid,
@@ -629,22 +644,35 @@ extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
     bool live_a = !real || hi < real;
     bool live_b = !real || hi_b < real;
     Fe3 pa, qa, pb, qb;
-    fraction_pair(load_ext(p + i * 3), live_a ? load_ext(p + hi * 3) : ext3::zero(),
-                  load_ext(q + i * 3), live_a ? load_ext(q + hi * 3) : ext3::one(), pa, qa);
-    fraction_pair(load_ext(p + (i + quarter) * 3), live_b ? load_ext(p + hi_b * 3) : ext3::zero(),
-                  load_ext(q + (i + quarter) * 3), live_b ? load_ext(q + hi_b * 3) : ext3::one(),
-                  pb, qb);
-    if (p_mid) {
-        store_ext(p_mid + i * 3, pa);
+    const bool prod = p == nullptr;
+    if (prod) {
+        // GPROD (PoC): a product tree, `q` only.
+        Fe3 z = ext3::zero();
+        pair_or_product(true, z, z, load_ext(q + i * 3),
+                        live_a ? load_ext(q + hi * 3) : ext3::one(), pa, qa);
+        pair_or_product(true, z, z, load_ext(q + (i + quarter) * 3),
+                        live_b ? load_ext(q + hi_b * 3) : ext3::one(), pb, qb);
+    } else {
+        fraction_pair(load_ext(p + i * 3), live_a ? load_ext(p + hi * 3) : ext3::zero(),
+                      load_ext(q + i * 3), live_a ? load_ext(q + hi * 3) : ext3::one(), pa, qa);
+        fraction_pair(load_ext(p + (i + quarter) * 3),
+                      live_b ? load_ext(p + hi_b * 3) : ext3::zero(),
+                      load_ext(q + (i + quarter) * 3),
+                      live_b ? load_ext(q + hi_b * 3) : ext3::one(), pb, qb);
+    }
+    if (q_mid) {
+        if (!prod) {
+            store_ext(p_mid + i * 3, pa);
+            store_ext(p_mid + (i + quarter) * 3, pb);
+        }
         store_ext(q_mid + i * 3, qa);
-        store_ext(p_mid + (i + quarter) * 3, pb);
         store_ext(q_mid + (i + quarter) * 3, qb);
     }
     Fe3 pu, qu;
-    fraction_pair(pa, pb, qa, qb, pu, qu);
+    pair_or_product(prod, pa, pb, qa, qb, pu, qu);
     // ⛔ A negative control's fault only: the upper cell off by one.
     if (fault) pu = ext3::add(pu, ext3::one());
-    store_ext(p_out + i * 3, pu);
+    if (!prod) store_ext(p_out + i * 3, pu);
     store_ext(q_out + i * 3, qu);
 }
 
@@ -660,21 +688,21 @@ extern "C" __global__ void fraction_fold_padded_ext3(const uint64_t *__restrict_
                                                      uint64_t *__restrict__ q_out) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
-    Fe3 p_lo = load_ext(p + j * 3);
     Fe3 q_lo = load_ext(q + j * 3);
     uint64_t hi = j + half;
-    Fe3 p_hi = {0, 0, 0};
     Fe3 q_hi = {1, 0, 0};
-    if (hi < real) {
-        p_hi = load_ext(p + hi * 3);
-        q_hi = load_ext(q + hi * 3);
+    if (hi < real) q_hi = load_ext(q + hi * 3);
+    if (p) {
+        Fe3 p_lo = load_ext(p + j * 3);
+        Fe3 p_hi = {0, 0, 0};
+        if (hi < real) p_hi = load_ext(p + hi * 3);
+        Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
+        uint64_t *at = p_out + j * 3;
+        at[0] = numerator.a;
+        at[1] = numerator.b;
+        at[2] = numerator.c;
     }
-    Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
     Fe3 denominator = ext3::mul(q_lo, q_hi);
-    uint64_t *at = p_out + j * 3;
-    at[0] = numerator.a;
-    at[1] = numerator.b;
-    at[2] = numerator.c;
     uint64_t *down = q_out + j * 3;
     down[0] = denominator.a;
     down[1] = denominator.b;
@@ -1445,13 +1473,18 @@ __device__ __forceinline__ void gkr_round_gruen_body(
     uint64_t *factors[4] = {p, p + half * 3, q, q + half * 3};
     uint64_t mask = ((uint64_t)1 << low) - 1;
     Fe3 acc1 = ext3::zero(), acc2 = ext3::zero(), acc0 = ext3::zero();
+    const bool prod = p == nullptr;
     for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < quarter;
          x += (uint64_t)gridDim.x * blockDim.x) {
         Fe3 lo[4], hi[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint64_t *f = factors[k];
-            if (fold) {
+            if (prod && k < 2) {
+                // GPROD (PoC): a product tree's `p` is zero and never stored.
+                lo[k] = ext3::zero();
+                hi[k] = ext3::zero();
+            } else if (fold) {
                 Fe3 a = gkr_cell<REAL>(f, k, x, stored);
                 Fe3 b = gkr_cell<REAL>(f, k, x + quarter, stored);
                 Fe3 c = gkr_cell<REAL>(f, k, x + 2 * quarter, stored);
@@ -1556,6 +1589,11 @@ __device__ __forceinline__ void gkr_gruen_finish_body(uint64_t *__restrict__ p,
          task += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t k = task / cells;
         uint64_t y = task - k * cells;
+        if (k < 2 && p == nullptr) {
+            // GPROD (PoC): a product tree's `p` is zero.
+            store_ext(out + task * 3, ext3::zero());
+            continue;
+        }
         uint64_t *f = (k < 2 ? p : q) + (k & 1) * half * 3;
         Fe3 v = gkr_cell<REAL>(f, (int)k, y, stored);
         if (fold) {
@@ -1620,6 +1658,8 @@ __device__ __forceinline__ bool gkr2_stored(bool upper, uint64_t i, uint64_t sto
 template <bool REAL>
 __device__ __forceinline__ Fe3 gkr2_cell(const uint64_t *f, uint64_t at, bool upper, bool den,
                                          uint64_t i, uint64_t stored) {
+    // GPROD (PoC): a product tree's `p` (null) is zero.
+    if (f == nullptr) return ext3::zero();
     if (gkr2_stored<REAL>(upper, i, stored)) return load_ext(f + (at + i) * 3);
     return den ? ext3::one() : ext3::zero();
 }
@@ -1637,6 +1677,12 @@ template <bool REAL>
 __device__ __forceinline__ void gkr2_factor(uint64_t *f, uint64_t at, bool upper, bool den,
                                             uint64_t x, uint64_t quarter, uint32_t fold,
                                             const Fe3 &s, uint64_t stored, Fe3 &lo, Fe3 &hi) {
+    if (f == nullptr) {
+        // GPROD (PoC): a product tree's `p`: zero, nothing read or written.
+        lo = ext3::zero();
+        hi = ext3::zero();
+        return;
+    }
     if (fold) {
         Fe3 a = gkr2_cell<REAL>(f, at, upper, den, x, stored);
         Fe3 b = gkr2_cell<REAL>(f, at, upper, den, x + quarter, stored);
@@ -1748,8 +1794,11 @@ __device__ __forceinline__ void gkr2_round_body(
         // Z_r = q_{r+2}·(p_r + h·q_r) + p_{r+2}·q_r.
         const Fe3 b_lo = ext3::add(pl_lo, ext3::mul(h, ql_lo));
         const Fe3 b_hi = ext3::add(pl_hi, ext3::mul(h, ql_hi));
-        const Gkr2Quad z = gkr2_qadd(gkr2_prod(qh_lo, qh_hi, b_lo, b_hi),
-                                     gkr2_prod(ph_lo, ph_hi, ql_lo, ql_hi));
+        // GPROD (PoC): a product tree (`p` null) has `Z_r = q_{r+2}·h·q_r`.
+        const Gkr2Quad z = p == nullptr
+                               ? gkr2_prod(qh_lo, qh_hi, b_lo, b_hi)
+                               : gkr2_qadd(gkr2_prod(qh_lo, qh_hi, b_lo, b_hi),
+                                           gkr2_prod(ph_lo, ph_hi, ql_lo, ql_hi));
         Gkr2Quad u;
         u.v0 = gkr2_shfl(y.v0, partner);
         u.v1 = gkr2_shfl(y.v1, partner);
@@ -1947,10 +1996,16 @@ extern "C" __global__ void gkr_input_from_columns(
             side[0] = ext3::zero();
             side[1] = ext3::one();
         }
-        uint64_t *at = p + task * 3;
-        at[0] = side[0].a;
-        at[1] = side[0].b;
-        at[2] = side[0].c;
+        uint64_t *at;
+        if (p) {
+            at = p + task * 3;
+            at[0] = side[0].a;
+            at[1] = side[0].b;
+            at[2] = side[0].c;
+        } else {
+            // GPROD (PoC): a product leaf, `1 + m·(d − 1)`.
+            side[1] = ext3::add(ext3::one(), ext3::mul(side[0], ext3::sub(side[1], ext3::one())));
+        }
         at = q + task * 3;
         at[0] = side[1].a;
         at[1] = side[1].b;
@@ -2003,6 +2058,7 @@ extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
     uint64_t *__restrict__ p_out, uint64_t *__restrict__ q_out, uint32_t fault, uint32_t single) {
     uint64_t quarter = cube / 4;
     uint64_t stored = stored_slots * rows;
+    const bool prod = p == nullptr;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < quarter;
          i += (uint64_t)gridDim.x * blockDim.x) {
         Fe3 pc[4], qc[4];
@@ -2013,36 +2069,45 @@ extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
             uint64_t r = cell - s * rows;
             gkr_input_cell(d_columns, rows, d_side_start, d_terms, d_coeffs, d_constants,
                            interactions, s, r, pc[k], qc[k]);
+            if (prod) {
+                // GPROD (PoC): a product leaf, `1 + m·(d − 1)`.
+                qc[k] = ext3::add(ext3::one(),
+                                  ext3::mul(pc[k], ext3::sub(qc[k], ext3::one())));
+            }
             if (cell < stored) {
-                store_ext(p + cell * 3, pc[k]);
+                if (!prod) store_ext(p + cell * 3, pc[k]);
                 store_ext(q + cell * 3, qc[k]);
             }
         }
         Fe3 pa, qa, pb, qb;
-        fraction_pair(pc[0], pc[2], qc[0], qc[2], pa, qa);
-        fraction_pair(pc[1], pc[3], qc[1], qc[3], pb, qb);
+        pair_or_product(prod, pc[0], pc[2], qc[0], qc[2], pa, qa);
+        pair_or_product(prod, pc[1], pc[3], qc[1], qc[3], pb, qb);
         if (single) {
             if (fault) {
                 pa = ext3::add(pa, ext3::one());
                 pb = ext3::add(pb, ext3::one());
             }
-            store_ext(p_out + i * 3, pa);
+            if (!prod) {
+                store_ext(p_out + i * 3, pa);
+                store_ext(p_out + (i + quarter) * 3, pb);
+            }
             store_ext(q_out + i * 3, qa);
-            store_ext(p_out + (i + quarter) * 3, pb);
             store_ext(q_out + (i + quarter) * 3, qb);
             continue;
         }
-        if (p_mid) {
-            store_ext(p_mid + i * 3, pa);
+        if (q_mid) {
+            if (!prod) {
+                store_ext(p_mid + i * 3, pa);
+                store_ext(p_mid + (i + quarter) * 3, pb);
+            }
             store_ext(q_mid + i * 3, qa);
-            store_ext(p_mid + (i + quarter) * 3, pb);
             store_ext(q_mid + (i + quarter) * 3, qb);
         }
         Fe3 pu, qu;
-        fraction_pair(pa, pb, qa, qb, pu, qu);
+        pair_or_product(prod, pa, pb, qa, qb, pu, qu);
         // ⛔ A negative control's fault only: the upper cell off by one.
         if (fault) pu = ext3::add(pu, ext3::one());
-        store_ext(p_out + i * 3, pu);
+        if (!prod) store_ext(p_out + i * 3, pu);
         store_ext(q_out + i * 3, qu);
     }
 }

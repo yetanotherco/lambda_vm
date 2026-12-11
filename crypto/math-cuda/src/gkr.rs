@@ -36,6 +36,39 @@ impl DeviceLayer {
     }
 }
 
+// ── GPROD (PoC, timing only): product trees ─────────────────────────────────
+//
+// A tree built while [`with_product`] is on is a PRODUCT tree: its `p` is zero
+// everywhere, so no kernel reads or writes it (the kernels take a null `p`),
+// its leaves are `1 + m·(d − 1)` and each node is `q_lo·q_hi`. The `p` buffers
+// are still allocated (same memory as a fraction tree); only their traffic and
+// arithmetic go. Proofs made this way do NOT verify.
+thread_local! {
+    static PRODUCT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with product trees on or off (GPROD PoC).
+pub fn with_product<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = PRODUCT.with(|cell| cell.replace(on));
+    let out = f();
+    PRODUCT.with(|cell| cell.set(before));
+    out
+}
+
+/// Whether a tree built here now is a product tree (GPROD PoC).
+pub fn product_now() -> bool {
+    PRODUCT.with(std::cell::Cell::get)
+}
+
+/// A slice's device address, or null for a product tree's `p`.
+fn ptr_or_null(stream: &Arc<CudaStream>, slice: &CudaSlice<u64>, null: bool) -> u64 {
+    if null {
+        return 0;
+    }
+    let (at, _guard) = slice.device_ptr(stream);
+    at
+}
+
 fn invalid() -> cudarc::driver::DriverError {
     cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_INVALID_VALUE)
 }
@@ -58,6 +91,8 @@ pub struct DeviceFractionTree {
     /// it. A tree that hands its input layer back does not: the promise has to
     /// outlive it, so the caller holds it.
     _room: Option<crate::device::DeviceReservation>,
+    /// GPROD PoC: a product tree (`p` zero, never touched).
+    product: bool,
 }
 
 /// A layer's two halves as whoever wrote them leaves them: `p` and `q` over
@@ -71,6 +106,8 @@ pub struct InputLayer {
     p: Arc<CudaSlice<u64>>,
     q: Arc<CudaSlice<u64>>,
     num_vars: usize,
+    /// GPROD PoC: the layer of a product tree.
+    product: bool,
 }
 
 impl InputLayer {
@@ -87,6 +124,7 @@ impl InputLayer {
             p: Arc::new(p),
             q: Arc::new(q),
             num_vars,
+            product: product_now(),
         }
     }
 
@@ -181,13 +219,17 @@ impl DeviceFractionTree {
             num_vars: elements.trailing_zeros() as usize,
             real: elements,
         };
-        let layers = fold_upwards(&stream, be, &input.p, &input.q, elements, elements, top)?;
+        let product = product_now();
+        let layers = fold_upwards(
+            &stream, be, &input.p, &input.q, elements, elements, top, product,
+        )?;
         Ok(Self {
             stream,
             layers,
             input_num_vars: input.num_vars,
             input: Some(input),
             _room: Some(room),
+            product,
         })
     }
 
@@ -224,7 +266,7 @@ impl DeviceFractionTree {
         let layers = {
             let p = Arc::new(p);
             let q = Arc::new(q);
-            fold_upwards(&stream, be, &p, &q, real, full, None)?
+            fold_upwards(&stream, be, &p, &q, real, full, None, product_now())?
             // `p` and `q` go here, which is the point of this constructor.
         };
         Ok(Self {
@@ -233,6 +275,7 @@ impl DeviceFractionTree {
             input: None,
             input_num_vars: num_vars,
             _room: None,
+            product: product_now(),
         })
     }
 
@@ -287,13 +330,15 @@ impl DeviceFractionTree {
             num_vars,
             real,
         };
-        let layers = fold_upwards(&stream, be, &input.p, &input.q, real, full, top)?;
+        let product = product_now();
+        let layers = fold_upwards(&stream, be, &input.p, &input.q, real, full, top, product)?;
         Ok(Self {
             stream,
             layers,
             input: Some(input),
             input_num_vars: num_vars,
             _room: None,
+            product,
         })
     }
 
@@ -339,7 +384,11 @@ impl DeviceFractionTree {
             .and_then(Option::as_ref)
             .or(self.input.as_ref())
             .expect("a tree has a top");
-        let p = crate::readback::clone_dtoh(&self.stream, &top.p.slice(0..3))?;
+        let p = if self.product {
+            vec![0; 3]
+        } else {
+            crate::readback::clone_dtoh(&self.stream, &top.p.slice(0..3))?
+        };
         let q = crate::readback::clone_dtoh(&self.stream, &top.q.slice(0..3))?;
         self.stream.synchronize()?;
         Ok(([p[0], p[1], p[2]], [q[0], q[1], q[2]]))
@@ -358,7 +407,11 @@ impl DeviceFractionTree {
             .get(layer)
             .and_then(Option::as_ref)
             .ok_or_else(invalid)?;
-        let p = crate::readback::clone_dtoh(&self.stream, &level.p.slice(0..level.p.len()))?;
+        let p = if self.product {
+            vec![0; level.p.len()]
+        } else {
+            crate::readback::clone_dtoh(&self.stream, &level.p.slice(0..level.p.len()))?
+        };
         let q = crate::readback::clone_dtoh(&self.stream, &level.q.slice(0..level.q.len()))?;
         self.stream.synchronize()?;
         Ok((p, q))
@@ -507,6 +560,7 @@ fn fold_upwards(
     real: usize,
     full: usize,
     top: Option<TopLevels>,
+    product: bool,
 ) -> Result<Vec<Option<DeviceLayer>>> {
     let mut num_vars = full.trailing_zeros() as usize;
     let mut layers: Vec<Option<DeviceLayer>> = (0..num_vars).map(|_| None).collect();
@@ -547,18 +601,20 @@ fn fold_upwards(
             let null = 0u64;
             let real_arg = if padded { real as u64 } else { 0 };
             let fault = two_level_folds::fault();
+            let p_below = ptr_or_null(stream, below.0.as_ref(), product);
+            let p_out_at = ptr_or_null(stream, &p_out, product);
+            let p_mid_at = mid
+                .as_ref()
+                .map_or(0, |(p_mid, _)| ptr_or_null(stream, p_mid, product));
             unsafe {
                 let mut launch = stream.launch_builder(&be.fraction_fold2_ext3);
-                launch
-                    .arg(below.0.as_ref())
-                    .arg(below.1.as_ref())
-                    .arg(&half_arg);
+                launch.arg(&p_below).arg(below.1.as_ref()).arg(&half_arg);
                 match &mut mid {
-                    Some((p_mid, q_mid)) => launch.arg(p_mid).arg(q_mid),
+                    Some((_, q_mid)) => launch.arg(&p_mid_at).arg(q_mid),
                     None => launch.arg(&null).arg(&null),
                 };
                 launch
-                    .arg(&mut p_out)
+                    .arg(&p_out_at)
                     .arg(&mut q_out)
                     .arg(&fault)
                     .arg(&real_arg)
@@ -573,25 +629,27 @@ fn fold_upwards(
                 layers[num_vars - 1] = Some(DeviceLayer::from_halves(mid, num_vars - 1));
             }
         } else {
+            let p_below = ptr_or_null(stream, below.0.as_ref(), product);
+            let p_out_at = ptr_or_null(stream, &p_out, product);
             unsafe {
                 if padded {
                     let real_arg = real as u64;
                     stream
                         .launch_builder(&be.fraction_fold_padded_ext3)
-                        .arg(below.0.as_ref())
+                        .arg(&p_below)
                         .arg(below.1.as_ref())
                         .arg(&half_arg)
                         .arg(&real_arg)
-                        .arg(&mut p_out)
+                        .arg(&p_out_at)
                         .arg(&mut q_out)
                         .launch(LaunchConfig::for_num_elems(half as u32))?;
                 } else {
                     stream
                         .launch_builder(&be.fraction_fold_ext3)
-                        .arg(below.0.as_ref())
+                        .arg(&p_below)
                         .arg(below.1.as_ref())
                         .arg(&half_arg)
-                        .arg(&mut p_out)
+                        .arg(&p_out_at)
                         .arg(&mut q_out)
                         .launch(LaunchConfig::for_num_elems(half as u32))?;
                 }
@@ -764,6 +822,7 @@ impl GruenLayer {
         real: usize,
         point: &[u64],
         low: usize,
+        product: bool,
     ) -> Result<Self> {
         assert!(num_vars > 0, "the output layer has nothing to bind");
         let m = num_vars - 1;
@@ -802,10 +861,7 @@ impl GruenLayer {
             crate::device::alloc_or_trim::<u64>(stream, 3 * GRUEN_MAX_GRID as usize * 3)
         }?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, 3 * 3)?;
-        let p_at = {
-            let (at, _guard) = p.device_ptr(stream);
-            at
-        };
+        let p_at = ptr_or_null(stream, p, product);
         let q_at = {
             let (at, _guard) = q.device_ptr(stream);
             at
@@ -1111,6 +1167,7 @@ impl DeviceFractionTree {
             level.real,
             point,
             low,
+            self.product,
         )
     }
 }
@@ -1126,6 +1183,7 @@ impl InputLayer {
             1usize << self.num_vars,
             point,
             low,
+            self.product,
         )
     }
 }
@@ -1184,6 +1242,7 @@ impl Gruen2Layer {
         real: usize,
         point: &[u64],
         low: usize,
+        product: bool,
     ) -> Result<Self> {
         if num_vars < 2 {
             return Err(invalid());
@@ -1226,10 +1285,7 @@ impl Gruen2Layer {
             crate::device::alloc_or_trim::<u64>(stream, GRUEN2_ROWS * GRUEN_MAX_GRID as usize * 3)
         }?;
         let sums = crate::device::alloc_zeros_or_trim::<u64>(stream, GRUEN2_ROWS * 3)?;
-        let p_at = {
-            let (at, _guard) = p.device_ptr(stream);
-            at
-        };
+        let p_at = ptr_or_null(stream, p, product);
         let q_at = {
             let (at, _guard) = q.device_ptr(stream);
             at
@@ -1525,6 +1581,7 @@ impl DeviceFractionTree {
             level.real,
             point,
             low,
+            self.product,
         )
     }
 }
@@ -1540,6 +1597,7 @@ impl InputLayer {
             1usize << self.num_vars,
             point,
             low,
+            self.product,
         )
     }
 }
@@ -1617,6 +1675,7 @@ pub fn input_from_columns(
     let rows_arg = rows as u64;
     let interactions_arg = interactions as u64;
     let slots_arg = slots as u64;
+    let p_at = ptr_or_null(stream, &p, product_now());
     unsafe {
         stream
             .launch_builder(&be.gkr_input_from_columns)
@@ -1628,7 +1687,7 @@ pub fn input_from_columns(
             .arg(&plan.constants)
             .arg(&interactions_arg)
             .arg(&slots_arg)
-            .arg(&mut p)
+            .arg(&p_at)
             .arg(&mut q)
             .launch(LaunchConfig {
                 grid_dim: ((cells as u64).div_ceil(256).clamp(1, 8192) as u32, 1, 1),
@@ -1731,6 +1790,12 @@ pub fn input_fold2_from_columns(
     let stored_arg = stored_slots as u64;
     let cube_arg = cube as u64;
     let fault = fused_input::fault();
+    let product = product_now();
+    let p_at = ptr_or_null(stream, &p, product);
+    let p_out_at = ptr_or_null(stream, &p_out, product);
+    let p_mid_at = mid
+        .as_ref()
+        .map_or(0, |(p_mid, _)| ptr_or_null(stream, p_mid, product));
     unsafe {
         let mut launch = stream.launch_builder(&be.gkr_input_fold2_from_columns);
         launch
@@ -1743,14 +1808,14 @@ pub fn input_fold2_from_columns(
             .arg(&interactions_arg)
             .arg(&stored_arg)
             .arg(&cube_arg)
-            .arg(&mut p)
+            .arg(&p_at)
             .arg(&mut q);
         match &mut mid {
-            Some((p_mid, q_mid)) => launch.arg(p_mid).arg(q_mid),
+            Some((_, q_mid)) => launch.arg(&p_mid_at).arg(q_mid),
             None => launch.arg(&null).arg(&null),
         };
         launch
-            .arg(&mut p_out)
+            .arg(&p_out_at)
             .arg(&mut q_out)
             .arg(&fault)
             .arg(&single)

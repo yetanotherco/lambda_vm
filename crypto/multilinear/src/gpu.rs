@@ -2208,6 +2208,20 @@ pub fn carry_bytes(cells: usize) -> u64 {
     return (4 * cells) as u64 * 24;
 }
 
+/// GPROD PoC (timing only): runs `f` with the device trees it builds made as
+/// PRODUCT trees (`math_cuda::gkr::with_product`). Proofs made so do not verify.
+pub fn with_product_trees<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "cuda")]
+    {
+        math_cuda::gkr::with_product(on, f)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = on;
+        f()
+    }
+}
+
 /// Applies the compact tree layout to bins whose double ladder skips the odd
 /// levels below the input. Set `LAMBDA_VM_GKR_TREE_SKIP_MIDDLE=0` to keep every
 /// level. The word is read once, with surrounding spaces ignored.
@@ -6796,9 +6810,14 @@ fn tree_from_columns(
     let interactions = plan.interactions();
     let writer_stream = stream.clone();
     let (write_resident, write_plan) = (resident.clone(), uploaded.clone());
+    // GPROD PoC: a product tree's writers write product leaves whenever they run.
+    let product = math_cuda::gkr::product_now();
     let write: InputWriter = std::sync::Arc::new(move |padding| {
         let view = write_resident.0.view(first, width);
-        math_cuda::gkr::input_from_columns(&writer_stream, &view, rows, &write_plan, padding).ok()
+        math_cuda::gkr::with_product(product, || {
+            math_cuda::gkr::input_from_columns(&writer_stream, &view, rows, &write_plan, padding)
+                .ok()
+        })
     });
     // The first build's writer also makes the two levels above the layer
     // (`math_cuda::gkr::fused_input`); a rebuild writes the layer alone.
@@ -6808,14 +6827,16 @@ fn tree_from_columns(
             let top_stream = stream.clone();
             let top: TopWriter = std::sync::Arc::new(move |padding| {
                 let view = resident.0.view(first, width);
-                math_cuda::gkr::input_fold2_from_columns(
-                    &top_stream,
-                    &view,
-                    rows,
-                    &uploaded,
-                    padding,
-                )
-                .ok()
+                math_cuda::gkr::with_product(product, || {
+                    math_cuda::gkr::input_fold2_from_columns(
+                        &top_stream,
+                        &view,
+                        rows,
+                        &uploaded,
+                        padding,
+                    )
+                    .ok()
+                })
             });
             top
         });
@@ -7012,17 +7033,15 @@ fn truncated_tree(
     }
     let num_layers = tree.num_layers();
     let (write, stream) = (write.clone(), stream.clone());
+    let product = math_cuda::gkr::product_now();
     let rebuild = move || {
         if input_rewrite_faulted() {
             return None;
         }
         let (p, q) = write(true)?;
-        Some(math_cuda::gkr::InputLayer::new(
-            stream.clone(),
-            p,
-            q,
-            num_vars,
-        ))
+        Some(math_cuda::gkr::with_product(product, || {
+            math_cuda::gkr::InputLayer::new(stream.clone(), p, q, num_vars)
+        }))
     };
     crate::gkr_input_real::note_kept((full - real) as u64);
     TREE_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -7151,17 +7170,15 @@ fn carried_or_handed_back(
     }
     let num_layers = tree.num_layers();
 
+    let product = math_cuda::gkr::product_now();
     let rebuild = move || {
         if input_rewrite_faulted() {
             return None;
         }
         let (p, q) = write(true)?;
-        Some(math_cuda::gkr::InputLayer::new(
-            stream.clone(),
-            p,
-            q,
-            num_vars,
-        ))
+        Some(math_cuda::gkr::with_product(product, || {
+            math_cuda::gkr::InputLayer::new(stream.clone(), p, q, num_vars)
+        }))
     };
 
     TREE_CALLS.fetch_add(1, Ordering::Relaxed);

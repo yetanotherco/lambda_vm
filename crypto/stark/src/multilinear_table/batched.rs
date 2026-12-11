@@ -235,6 +235,31 @@ pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack
     }
 }
 
+/// GPROD PoC (timing only, `LAMBDA_VM_GPROD`): the buses whose sites a cut
+/// table moves into its first chunk, built as a PRODUCT tree. `1` means the
+/// register-token bus (39). Unset or `0`: off. Proofs made with it on do NOT
+/// verify. A measurement word, to be deleted.
+fn gprod_buses() -> Option<&'static [u64]> {
+    static BUSES: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    BUSES
+        .get_or_init(|| {
+            let word = std::env::var("LAMBDA_VM_GPROD").ok()?;
+            match word.trim() {
+                "" | "0" => None,
+                "1" => Some(vec![39]),
+                list => Some(list.split(',').filter_map(|b| b.trim().parse().ok()).collect()),
+            }
+        })
+        .as_deref()
+}
+
+thread_local! {
+    /// GPROD PoC: per tree of the class being proved, whether it is a product tree.
+    static GPROD_TREES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// GPROD PoC: product trees built on the card, and their input cells.
+    static GPROD_COUNT: std::cell::Cell<(usize, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// The batched argue's messages.
 #[derive(
     Clone,
@@ -1398,11 +1423,40 @@ where
     // whether it reads a shifted row do not depend on its interactions.
     let full_shapes: Vec<ArgueShape> = statements.iter().map(ArgueShape::of).collect();
     let interactions: Vec<Vec<Interaction<E>>> = lower(&class_statements, z, alpha)?;
+    // GPROD PoC: a cut table whose product-bus sites fill exactly one chunk
+    // has them moved to its first chunk, which becomes a product tree.
+    let mut product_trees = vec![false; plan.trees()];
+    let permuted: Vec<Option<Vec<Interaction<E>>>> = plan
+        .chunks
+        .iter()
+        .enumerate()
+        .map(|(t, chunks)| {
+            let buses = gprod_buses()?;
+            if chunks.count < 2 {
+                return None;
+            }
+            let sites = class_statements[t].interactions;
+            let (on, off): (Vec<usize>, Vec<usize>) =
+                (0..sites.len()).partition(|&k| buses.contains(&sites[k].bus_id));
+            if on.len() != 1 << chunks.slot_vars {
+                return None;
+            }
+            product_trees[plan.first_tree(t)] = true;
+            Some(
+                on.iter()
+                    .chain(&off)
+                    .map(|&k| interactions[t][k].clone())
+                    .collect(),
+            )
+        })
+        .collect();
+    GPROD_TREES.with(|cell| *cell.borrow_mut() = product_trees);
     // Each tree's interactions, member order then chunk order: a whole table's
     // own list, or a chunk of it.
     let mut lists: Vec<Cow<'_, [Interaction<E>]>> = Vec::with_capacity(plan.trees());
     for (t, chunks) in plan.chunks.iter().enumerate() {
-        let mut table_lists = chunk_lists(&interactions[t], chunks);
+        let mut table_lists =
+            chunk_lists(permuted[t].as_deref().unwrap_or(&interactions[t]), chunks);
         if faults.swap_chunks == Some(t) && table_lists.len() > 1 {
             table_lists.swap(0, 1);
         }
@@ -1462,6 +1516,14 @@ where
         transcript,
         &mut split,
     )?;
+    if gprod_buses().is_some() {
+        let (n, cells) = GPROD_COUNT.with(|c| c.replace((0, 0)));
+        let marked = GPROD_TREES.with(|cell| cell.borrow().iter().filter(|&&p| p).count());
+        eprintln!(
+            "GPROD argue: product trees marked {marked} · built on the card {n} · their input cells {cells} · trees in all {}",
+            plan.trees()
+        );
+    }
     // Each table's global claim and its interactions in the class, `None` for
     // a table outside it.
     let mut claims: Vec<Option<GkrClaim<E>>> = vec![None; tables.len()];
@@ -2063,9 +2125,11 @@ where
     });
     let handed_before = multilinear::gpu::handed_back_by_preference();
     let build_trims_before = multilinear::gpu::build_trims();
+    let product_of = |i: usize| GPROD_TREES.with(|cell| cell.borrow().get(i).copied().unwrap_or(false));
     let pending: Vec<Pending<E>> = members
         .iter()
         .map(|&(t, i)| -> Result<Pending<E>, MlError> {
+          multilinear::gpu::with_product_trees(product_of(i), || {
             let (trace, interactions) = (&tables[class[t]].trace, &lists[i][..]);
             if at == Where::Host {
                 return Ok(Pending::Ready(BinTree::Host(host_tree(
@@ -2154,6 +2218,12 @@ where
             let tree = match on_card {
                 Some(tree) => {
                     split.trees_card += 1;
+                    if product_of(i) {
+                        GPROD_COUNT.with(|c| {
+                            let (n, cells) = c.get();
+                            c.set((n + 1, cells + ((interactions.len() as u64) << trace.num_vars())));
+                        });
+                    }
                     tree
                 }
                 None => {
@@ -2177,6 +2247,7 @@ where
             };
             split.trees += started.elapsed().as_secs_f64();
             Ok(tree)
+          })
         })
         .collect::<Result<_, _>>()?;
     let handed = multilinear::gpu::handed_back_by_preference() - handed_before;

@@ -11895,6 +11895,9 @@ fn group_cells(shapes: &[(usize, usize)], groups: &[Vec<u32>]) -> Vec<u64> {
 mod group_cells_tests;
 
 #[cfg(test)]
+mod gprod_census_tests;
+
+#[cfg(test)]
 mod rest_order_tests;
 
 #[cfg(test)]
