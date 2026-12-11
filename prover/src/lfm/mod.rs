@@ -159,7 +159,7 @@ mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod round_form_level_tests;
 #[cfg(test)]
-mod route2_kinds_tests;
+pub(crate) mod route2_kinds_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(all(test, feature = "parallel", feature = "cuda"))]

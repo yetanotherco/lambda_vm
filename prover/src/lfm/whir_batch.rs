@@ -909,7 +909,7 @@ pub(crate) fn emit_table_term(
 /// A table's column claims when every committed factor reads its column
 /// unshifted: each column's claim is its factor's value, and a column read
 /// twice must be claimed the same both times (an assert each).
-fn emit_direct_columns(
+pub(crate) fn emit_direct_columns(
     b: &mut LfmBuilder,
     sources: &[FactorSource],
     factor_values: &[Ext],

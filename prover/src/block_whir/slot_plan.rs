@@ -1231,6 +1231,7 @@ pub(crate) fn today_committed(groups: &[Vec<(usize, usize)>]) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lfm::route2_kinds_tests::emit_run_weight;
 
     /// A block's tables in group order: (group, Tab).
     pub(crate) type Census = Vec<(usize, Tab)>;
@@ -3798,117 +3799,6 @@ mod tests {
             r[chip::XALU] += cols * (3 + p);
         }
         (r, 24 * (factors + cols), arg.degree)
-    }
-
-    /// D-ROUTE2-KINDS slice 2: the carry-safe weight of one run piece of a stacked polynomial, with
-    /// the piece's place as data. `at_high` = the stack's high coordinates (most significant first,
-    /// `p` of them, the piece's columns at height `n_stack − p`), `start` = the first column's
-    /// subcube index (`offset >> h`, `p` bits), `width` = its column count (`p + 1` bits), `ordinal`
-    /// = its first column's batching index (`ord_bits` bits). Returns
-    /// `γ^ordinal · Σ_{j < width, start + j < 2^p} γ^j · eq(bits(start + j), at_high)`: a low-to-high
-    /// scan over four states (address carry, `j < width` so far), each bit's factor `at` or `1 − at`
-    /// from the sum bit, `γ^(2^k)` when `j`'s bit is one. No inverse of γ; γ = 0 keeps γ⁰ = 1.
-    #[allow(clippy::too_many_lines)]
-    fn emit_run_weight(
-        b: &mut crate::lfm::builder::LfmBuilder,
-        at_high: &[crate::lfm::builder::Ext],
-        gamma: crate::lfm::builder::Ext,
-        start: crate::lfm::builder::Felt,
-        width: crate::lfm::builder::Felt,
-        ordinal: crate::lfm::builder::Felt,
-        ord_bits: usize,
-    ) -> crate::lfm::builder::Ext {
-        use crate::lfm::builder::Ext;
-        use crate::tables::types::FEE;
-        let p = at_high.len();
-        let sb = b.bit_dec(start, p);
-        let wb = b.bit_dec(width, p + 1);
-        let ob = b.bit_dec(ordinal, ord_bits);
-        let one = b.ext_const(&FEE::one());
-        let zero = b.ext_const(&FEE::zero());
-        // v[c][l]: carry c out of the bits so far, l = (j's low bits < width's low bits).
-        let mut v: [[Option<Ext>; 2]; 2] = [[Some(one), None], [None, None]];
-        let mut g = gamma;
-        let add = |b: &mut crate::lfm::builder::LfmBuilder, x: Option<Ext>, y: Option<Ext>| match (
-            x, y,
-        ) {
-            (Some(x), Some(y)) => Some(b.eadd(x, y)),
-            (x, None) => x,
-            (None, y) => y,
-        };
-        for k in 0..p {
-            let a = at_high[p - 1 - k];
-            let (s_, u_) = (sb[k].as_felt(), wb[k].as_felt());
-            // e(s) = (1 − a) + s·(2a − 1), e(1 − s) = 1 − e(s).
-            let a2 = b.eadd(a, a);
-            let d = b.esub(a2, one);
-            let na = b.esub(one, a);
-            let sd = b.emul_base(d, s_);
-            let fs = b.eadd(na, sd);
-            let fn_ = b.esub(one, fs);
-            let (fs_g, fn_g) = (b.emul(fs, g), b.emul(fn_, g));
-            // The factor of (carry c, j's bit): the sum bit is s ⊕ j ⊕ c.
-            let factor = |c: usize, j: usize| match (c ^ j, j) {
-                (0, 0) => fs,
-                (0, _) => fs_g,
-                (_, 0) => fn_,
-                _ => fn_g,
-            };
-            let t = |b: &mut crate::lfm::builder::LfmBuilder, c: usize, l: usize, j: usize| {
-                v[c][l].map(|x| b.emul(x, factor(c, j)))
-            };
-            // Destinations: carry c' = c when j = c, else s; l' = u when j = l, else 1 − j.
-            let a_0u = t(b, 0, 0, 0);
-            let a_01 = t(b, 0, 1, 0);
-            let a_10 = t(b, 1, 0, 1);
-            let a_1u = t(b, 1, 1, 1);
-            let x = t(b, 1, 0, 0);
-            let y = t(b, 0, 1, 1);
-            let a_su = add(b, x, y);
-            let a_s1 = t(b, 1, 1, 0);
-            let a_s0 = t(b, 0, 0, 1);
-            let split = |b: &mut crate::lfm::builder::LfmBuilder, x: Option<Ext>, bit| {
-                x.map(|x| {
-                    let hi = b.emul_base(x, bit);
-                    (b.esub(x, hi), hi)
-                })
-                .map_or((None, None), |(lo, hi)| (Some(lo), Some(hi)))
-            };
-            let (q_su, p_su) = split(b, a_su, s_);
-            let (q_s1, p_s1) = split(b, a_s1, s_);
-            let (q_s0, p_s0) = split(b, a_s0, s_);
-            let b0u = add(b, a_0u, q_su);
-            let b1u = add(b, a_1u, p_su);
-            let (b0_ge, b0_lt) = split(b, b0u, u_);
-            let (b1_ge, b1_lt) = split(b, b1u, u_);
-            let n00 = add(b, b0_ge, q_s0);
-            let n01 = add(b, b0_lt, a_01);
-            let n01 = add(b, n01, q_s1);
-            let n10 = add(b, b1_ge, a_10);
-            let n10 = add(b, n10, p_s0);
-            let n11 = add(b, b1_lt, p_s1);
-            v = [[n00, n01], [n10, n11]];
-            if k + 1 < p.max(ord_bits) {
-                g = b.emul(g, g);
-            }
-        }
-        // width = 2^p (its bit p) takes every in-range j.
-        let lt = v[0][1].unwrap_or(zero);
-        let all = v[0][0].map(|x| b.emul_base(x, wb[p].as_felt()));
-        let run = add(b, Some(lt), all).expect("a value");
-        // γ^ordinal = Π (1 + bit·(γ^(2^k) − 1)).
-        let mut pw = one;
-        let mut gk = gamma;
-        for (k, bit) in ob.iter().enumerate() {
-            let m1 = b.esub(gk, one);
-            let f = b.emul_base(m1, bit.as_felt());
-            let f = b.eadd(one, f);
-            pw = b.emul(pw, f);
-            if k + 1 < ord_bits {
-                gk = b.emul(gk, gk);
-            }
-        }
-        b.emul(pw, run)
     }
 
     /// The rows [`emit_run_weight`] emits for one piece at `p` high coordinates and `ord_bits`
