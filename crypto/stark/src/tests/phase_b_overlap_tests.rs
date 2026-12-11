@@ -16,6 +16,7 @@ use math::field::{
 };
 use multilinear::{
     Error as MlError,
+    gpu::OwnerBudget,
     mle::Mle,
     stacked_eval::StackedCommitment,
     whir::Domain,
@@ -857,7 +858,16 @@ fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
         .0
         .expect("prove")
     };
-    let owner = |faults: OverlapFaults| owner_under(PhaseBOverlap::Pinned, faults);
+    // The host's policy on any build: no card behind the admission.
+    let owner = |faults: OverlapFaults| {
+        owner_under(
+            PhaseBOverlap::Pinned,
+            OverlapFaults {
+                owner_budget: Some(OwnerBudget::NoCard),
+                ..faults
+            },
+        )
+    };
     let (serial, _) = prove(
         ArgueFormat::PerTable,
         PhaseBOverlap::Off,
@@ -904,17 +914,22 @@ fn an_owners_phase_b_takes_the_one_card_overlap_not_the_plan() {
 #[test]
 fn an_owners_short_transition_opens_alone_and_the_rest_overlap() {
     let n = SIZES.len();
-    let owner = |faults: OverlapFaults| {
+    let owner_on = |budget: OwnerBudget, faults: OverlapFaults| {
         prove_block(
             &config(ArgueFormat::PerTable),
             PhaseBOverlap::Off,
             &in_order(),
-            faults,
+            OverlapFaults {
+                owner_budget: Some(budget),
+                ..faults
+            },
             &|block| block.set_owner_phase_b(PhaseBOverlap::Pinned),
         )
         .0
         .expect("prove")
     };
+    // The host's policy on any build: no card behind the admission.
+    let owner = |faults: OverlapFaults| owner_on(OwnerBudget::NoCard, faults);
     let (serial, _) = prove(
         ArgueFormat::PerTable,
         PhaseBOverlap::Off,
@@ -943,6 +958,25 @@ fn an_owners_short_transition_opens_alone_and_the_rest_overlap() {
     assert!(
         s.iter().all(|g| !g.serial_after_refusal),
         "a short transition does not latch"
+    );
+    // On a card with ample room the per-table argue is a layout the price
+    // does not describe: every group opens alone (the held prepared ones for
+    // their held stack), and the proof is the serial proof.
+    let carded = owner_on(OwnerBudget::Known(1 << 50), OverlapFaults::default());
+    assert_eq!(bytes(&carded), bytes(&serial));
+    let s = stamps(&carded);
+    assert_eq!(s.iter().filter(|g| g.overlapped).count(), 0);
+    let why: Vec<u8> = s[..n - 1].iter().map(|g| g.owner_why).collect();
+    assert_eq!(
+        why,
+        vec![
+            multilinear_block::OWNER_LAYOUT,
+            multilinear_block::OWNER_HELD,
+            multilinear_block::OWNER_LAYOUT,
+            multilinear_block::OWNER_LAYOUT,
+            multilinear_block::OWNER_LAYOUT,
+            multilinear_block::OWNER_HELD,
+        ]
     );
 }
 
@@ -1247,8 +1281,8 @@ mod owner_admission {
 
     use crate::multilinear_block::{
         OVERLAP_MARGIN_BYTES, OWNER_OVERLAP_ARGUE_BYTES, next_columns_bytes, owner_bin_bytes,
-        owner_columns_up, owner_overlap_admits, owner_transition_need, tree_first_promise,
-        upload_price,
+        owner_class_tree_bytes_of, owner_columns_up, owner_overlap_admits, owner_transition_need,
+        tree_first_promise, upload_price,
     };
     use crate::multilinear_table::batched::ArgueShape;
 
@@ -1271,9 +1305,9 @@ mod owner_admission {
 
     /// Free one byte short of, equal to and one byte over the need.
     fn boundary(need: u64) {
-        assert!(!admits_at(need - 1, need), "one byte short admits");
-        assert!(admits_at(need, need), "exactly the need refuses");
-        assert!(admits_at(need + 1, need), "one byte over refuses");
+        assert!(!admits_at(need - 1, need), "one byte short is admitted");
+        assert!(admits_at(need, need), "exactly the need is refused");
+        assert!(admits_at(need + 1, need), "one byte over is refused");
     }
 
     fn shape(interactions: usize, num_vars: usize) -> ArgueShape {
@@ -1289,7 +1323,7 @@ mod owner_admission {
     #[test]
     fn floor_margin_and_columns_by_upload_outcome() {
         let cells = 3usize << 28;
-        let small = owner_transition_need(0, GIB, 2 * GIB, GIB);
+        let small = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, GIB, 2 * GIB, GIB);
         assert_eq!(small, OWNER_OVERLAP_ARGUE_BYTES + OVERLAP_MARGIN_BYTES);
         assert_eq!(small, 13 * GIB);
         boundary(small);
@@ -1300,13 +1334,16 @@ mod owner_admission {
         assert_eq!(charge(Some(None)), pending);
         let resident = charge(Some(Some(())));
         assert_eq!(resident, 0);
-        let need = owner_transition_need(pending, GIB, 2 * GIB, GIB);
+        let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, pending, GIB, 2 * GIB, GIB);
         assert_eq!(
             need,
             pending + OWNER_OVERLAP_ARGUE_BYTES + OVERLAP_MARGIN_BYTES
         );
         boundary(need);
-        assert_eq!(owner_transition_need(resident, GIB, 2 * GIB, GIB), small);
+        assert_eq!(
+            owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, resident, GIB, 2 * GIB, GIB),
+            small
+        );
     }
 
     #[test]
@@ -1375,9 +1412,9 @@ mod owner_admission {
     fn fp2_381_shape_is_priced_over_the_floor() {
         let tree = owner_bin_bytes(&[shape(424, 18); 4], 26, GkrPack::PRODUCTION);
         assert_eq!(tree, 48 * ((424u64 << 18) + (1 << 26) + (1u64 << 26) / 3));
-        let store = upload_price(4 * (443 << 18), 0);
+        let store = upload_price(4 * (443 << 18), 0, 0) / 2;
         assert_eq!(store, 4 * 443 * (1u64 << 18) * 8);
-        let need = owner_transition_need(0, RESIDENT_A, tree, store);
+        let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, RESIDENT_A, tree, store);
         eprintln!(
             "FP2_381 fixture: tree {:.5} GiB, need {:.5} GiB",
             tree as f64 / GIB as f64,
@@ -1398,7 +1435,7 @@ mod owner_admission {
         let tree = owner_bin_bytes(&[shape(777, 18)], 26, GkrPack::PRODUCTION);
         eprintln!("777 fixture: bin {:.5} GiB", tree as f64 / GIB as f64);
         assert!(tree >= 16 * GIB + 779 * MIB, "{tree}");
-        let need = owner_transition_need(0, RESIDENT_A, tree, 0);
+        let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, RESIDENT_A, tree, 0);
         let free = 17 * GIB + 376 * MIB; // 17.367 GiB
         assert!(!admits_at(free, need));
         boundary(need);
@@ -1411,12 +1448,14 @@ mod owner_admission {
     fn a_following_upload_is_priced_with_its_staging() {
         let staging = 21u64 * (1 << 21) * (4 * 4 + 4 * 2 + 4);
         assert_eq!(staging, 1176 * MIB);
-        let following = upload_price((21 * 12) << 21, staging);
-        assert_eq!(following, (4032 + 1176) * MIB);
+        // The older uploader's retry holds a second store and one table's
+        // staging (56 MiB) beside the first store: 8,120 MiB.
+        let following = upload_price((21 * 12) << 21, staging, staging / 21);
+        assert_eq!(following, (2 * 4032 + 56) * MIB);
         let tree = owner_bin_bytes(&[shape(424, 18); 4], 26, GkrPack::PRODUCTION);
-        let need = owner_transition_need(0, RESIDENT_A, tree, following);
-        // A, B's tree, D and its staging: 17.31681 GiB at once, plus margin.
-        assert!(need > 17 * GIB + 324 * MIB + OVERLAP_MARGIN_BYTES, "{need}");
+        let need = owner_transition_need(OWNER_OVERLAP_ARGUE_BYTES, 0, RESIDENT_A, tree, following);
+        // A, B's tree, D's retry: over 20.16 GiB at once, plus margin.
+        assert!(need > 20 * GIB + 163 * MIB + OVERLAP_MARGIN_BYTES, "{need}");
         assert!(!admits_at(17 * GIB + 325 * MIB, need));
         // The staging counted is what the upload stages: packed bytes.
         let packed = multilinear::narrow::NarrowColumns::pack(&[
@@ -1427,40 +1466,96 @@ mod owner_admission {
         let views = [multilinear::gpu::TableColumns::<
             math::field::goldilocks::GoldilocksField,
         >::Narrow(&packed)];
-        assert_eq!(
-            multilinear::gpu::upload_staging_bytes(&views),
-            packed.data().len() as u64
+        let bytes = packed.data().len() as u64;
+        assert_eq!(multilinear::gpu::upload_staging(&views), (bytes, bytes));
+    }
+
+    /// Trees by class: two tables at 2^16 rows with 512 local and 512 global
+    /// interactions each share one bin in either class (5 GiB - 32 B at once),
+    /// and one table at 2^18 rows with 896 global and one local interaction is
+    /// cut in seven dense 128-slot trees in the global class (17.5 GiB).
+    #[test]
+    fn trees_are_priced_by_class() {
+        let pack = GkrPack::PRODUCTION;
+        let shared = owner_class_tree_bytes_of(&[(16, 512, 512), (16, 512, 512)], 26, pack);
+        assert!(shared >= 5 * GIB - 32, "{shared}");
+        let split = owner_class_tree_bytes_of(&[(18, 1, 896)], 26, pack);
+        assert!(split >= 17 * GIB + 511 * MIB, "{split}");
+        // Without local interactions, one class of all of them.
+        let whole = owner_class_tree_bytes_of(&[(18, 0, 777)], 26, pack);
+        assert_eq!(whole, owner_bin_bytes(&[shape(777, 18)], 26, pack));
+        // KECCAK_RND's 1,008 local and 3 global interactions at 2^16 rows.
+        let keccak = owner_class_tree_bytes_of(&[(16, 1008, 3)], 26, pack);
+        eprintln!(
+            "class fixtures: shared {:.5} GiB, split {:.5} GiB, keccak_rnd {:.5} GiB",
+            shared as f64 / GIB as f64,
+            split as f64 / GIB as f64,
+            keccak as f64 / GIB as f64
         );
     }
 }
 
-/// ★ A pair owner's admission through the driver, its forced veto unset: a
-/// card with one byte short of the need at one edge opens that group alone,
-/// with the need exactly it overlaps; and the tree term each edge priced is
-/// the next group's (B's), not the pending one's (A's).
+/// ★ A pair owner's admission through the driver, its forced veto unset, on
+/// a set ledger (the same decisions on any build): the price dominates a test
+/// floor of 0, and each edge's stamped need is the next group's columns, the
+/// pending group's openings, the next group's trees and the dearest upload
+/// still to come, plus the margin; one byte short of the need opens the group
+/// alone, the need exactly overlaps; a held prepared stack opens alone; a
+/// refusal since phase B began opens every later group alone, unlatched.
 #[test]
 fn an_owners_admission_refuses_one_byte_short_through_the_driver() {
+    use multilinear_block::{OWNER_ENTRY, OWNER_HELD, OWNER_ROOM};
     let n = SIZES.len();
     let config =
         config(ArgueFormat::BATCHED.with_ladder(multilinear::whir_chain::GkrLadder::Double));
     let owner = |faults: OverlapFaults| {
-        prove_block(&config, PhaseBOverlap::Off, &in_order(), faults, &|block| {
-            block.set_owner_phase_b(PhaseBOverlap::Pinned)
-        })
+        prove_block(
+            &config,
+            PhaseBOverlap::Off,
+            &in_order(),
+            OverlapFaults {
+                owner_budget: Some(OwnerBudget::Known(1 << 50)),
+                owner_floor: Some(0),
+                ..faults
+            },
+            &|block| block.set_owner_phase_b(PhaseBOverlap::Pinned),
+        )
         .0
         .expect("prove")
     };
-    let at = |free| OverlapFaults {
-        owner_free_at: Some((2, free)),
-        ..OverlapFaults::default()
+    let overlapped = |proved: &BlockProved<Fp, Ext>| -> Vec<usize> {
+        let s = stamps(proved);
+        (0..n).filter(|&g| s[g].overlapped).collect()
     };
-    let roomy = owner(at(u64::MAX / 2));
+    let roomy = owner(OverlapFaults::default());
     let s = stamps(&roomy);
-    assert_eq!(s.iter().filter(|g| g.overlapped).count(), n - 1);
-    let need = s[2].overlap_plan_need;
-    assert!(need > 0);
-    // Groups: CPU | ADD MUL | CPU | ADD | MUL | CPU ADD | MUL. Edge g prices
-    // group g + 1's trees; small trees add within a bin.
+    // Groups 1 and 5 hold prepared stacks.
+    assert_eq!(overlapped(&roomy), vec![0, 2, 3, 4]);
+    assert_eq!((s[1].owner_why, s[5].owner_why), (OWNER_HELD, OWNER_HELD));
+    assert!(s[1].owner_held_alone && s[5].owner_held_alone);
+    // The terms: B's columns (charged unless resident), the dearest upload
+    // of the groups after B (twice a store: the retry's), B's trees.
+    for g in 0..n - 1 {
+        let t = s[g].owner_terms;
+        assert_eq!(
+            s[g].overlap_plan_need,
+            t.iter().sum::<u64>() + multilinear_block::OVERLAP_MARGIN_BYTES,
+            "edge {g}: need is its terms"
+        );
+        let columns = (s[g + 1].cells as u64) * 8;
+        assert!(t[0] == 0 || t[0] == columns, "edge {g}: B's columns {t:?}");
+        assert!(t[1] > 0, "edge {g}: A's openings {t:?}");
+        assert_eq!(t[2], s[g].owner_tree);
+        let dearest = (g + 2..n)
+            .map(|h| 2 * (s[h].cells as u64) * 8)
+            .max()
+            .unwrap_or(0);
+        assert_eq!(t[3], dearest, "edge {g}: the following upload {t:?}");
+    }
+    // Two CPU groups (0, 2) open the same way.
+    assert_eq!(s[0].owner_terms[1], s[2].owner_terms[1]);
+    // Edge g prices group g + 1's trees (CPU | ADD MUL | CPU | ADD | MUL | CPU
+    // ADD | MUL); small trees add within a bin.
     let tree: Vec<u64> = s.iter().map(|g| g.owner_tree).collect();
     assert!(tree[..n - 1].iter().all(|&t| t > 0), "{tree:?}");
     assert_ne!(tree[1], tree[2], "two unequal successive shapes");
@@ -1475,19 +1570,33 @@ fn an_owners_admission_refuses_one_byte_short_through_the_driver() {
         "edge 4 prices CPU ADD: {tree:?}"
     );
     assert_eq!(tree[3], tree[5], "edges 3 and 5 price MUL: {tree:?}");
+    let need = s[2].overlap_plan_need;
+    let at = |free| OverlapFaults {
+        owner_free_at: Some((2, free)),
+        ..OverlapFaults::default()
+    };
     let short = owner(at(need - 1));
-    let s = stamps(&short);
-    let overlapped: Vec<usize> = (0..n).filter(|&g| s[g].overlapped).collect();
-    let expected: Vec<usize> = (0..n - 1).filter(|&g| g != 2).collect();
-    assert_eq!(overlapped, expected, "one byte short opens alone");
-    assert!(s[2].owner_room_short);
+    assert_eq!(
+        overlapped(&short),
+        vec![0, 3, 4],
+        "one byte short opens alone"
+    );
+    assert_eq!(stamps(&short)[2].owner_why, OWNER_ROOM);
     assert_eq!(bytes(&short), bytes(&roomy));
     let exact = owner(at(need));
-    let s = stamps(&exact);
     assert_eq!(
-        s.iter().filter(|g| g.overlapped).count(),
-        n - 1,
+        overlapped(&exact),
+        vec![0, 2, 3, 4],
         "the need exactly overlaps"
     );
     assert_eq!(bytes(&exact), bytes(&roomy));
+    let entry = owner(OverlapFaults {
+        owner_entry_refusal_at: Some(3),
+        ..OverlapFaults::default()
+    });
+    let s = stamps(&entry);
+    assert_eq!(overlapped(&entry), vec![0, 2]);
+    assert_eq!((s[3].owner_why, s[4].owner_why), (OWNER_ENTRY, OWNER_ENTRY));
+    assert!(s.iter().all(|g| !g.serial_after_refusal));
+    assert_eq!(bytes(&entry), bytes(&roomy));
 }

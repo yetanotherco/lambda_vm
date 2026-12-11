@@ -1377,7 +1377,9 @@ fn open_owner(
     let joins = if joins.is_empty() { "none" } else { &joins };
     let (callback, prepared_drop, group_release) = tail.last_group_times();
     // Each admission test: the group, the need and the ledger's free (MiB),
-    // `s` when its openings ran alone.
+    // and when its openings ran alone why: `s` short of room, `h` a held
+    // prepared stack, `l` a layout the price does not describe, `e` a refusal
+    // since phase B began.
     let admits = groups
         .iter()
         .filter(|(_, _, s)| s.overlap_plan_need > 0)
@@ -1386,7 +1388,10 @@ fn open_owner(
                 "{g}:{}/{}{}",
                 s.overlap_plan_need >> 20,
                 s.overlap_plan_free >> 20,
-                if s.owner_room_short { "s" } else { "" }
+                match s.owner_why {
+                    0 => String::new(),
+                    why => char::from(why).to_string(),
+                }
             )
         })
         .collect::<Vec<_>>()

@@ -6336,12 +6336,13 @@ where
 }
 
 /// What the default upload of `tables` stages on the card beside their
-/// store: every packed table's bytes and every table's records, summed (the
-/// words / order path holds them all at once; a records cache hit stages
-/// less). Wide columns stage nothing.
-pub fn upload_staging_bytes<F: math::field::traits::IsField>(
+/// store: `(sum, largest)` over every packed table's bytes and every table's
+/// records (the words / order path holds them all at once, the older
+/// uploader one table's at a time; a records cache hit stages less). Wide
+/// columns stage nothing.
+pub fn upload_staging<F: math::field::traits::IsField>(
     tables: &[TableColumns<'_, F>],
-) -> u64 {
+) -> (u64, u64) {
     tables
         .iter()
         .map(|table| match table {
@@ -6349,7 +6350,9 @@ pub fn upload_staging_bytes<F: math::field::traits::IsField>(
             TableColumns::Narrow(packed) => packed.data().len() as u64,
             TableColumns::Records(records) => records.bytes() as u64,
         })
-        .fold(0u64, u64::saturating_add)
+        .fold((0u64, 0u64), |(sum, largest), bytes| {
+            (sum.saturating_add(bytes), largest.max(bytes))
+        })
 }
 
 /// The run of `width` columns from `first` in `store`, packed narrow on the

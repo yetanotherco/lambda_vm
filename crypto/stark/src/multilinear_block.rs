@@ -264,6 +264,14 @@ pub struct GroupStamps {
     /// On a pair owner: the tree term its admission priced for the next
     /// group ([`owner_bin_bytes`]).
     pub owner_tree: u64,
+    /// On a pair owner: why the group's openings ran alone (0: they did not);
+    /// [`OWNER_ROOM`], [`OWNER_HELD`], [`OWNER_LAYOUT`], [`OWNER_ENTRY`] or
+    /// [`OWNER_FORCED`].
+    pub owner_why: u8,
+    /// On a pair owner: the admission's terms, the next group's columns still
+    /// to go up, the pending group's openings, the next group's trees and the
+    /// following upload ([`owner_transition_need`]).
+    pub owner_terms: [u64; 4],
     pub overlap_plan_need: u64,
     pub overlap_plan_free: u64,
     /// Under resident pricing, the plan admitted the group's openings beside
@@ -2609,6 +2617,15 @@ pub struct OverlapFaults {
     /// On a pair owner: the admission at this place reads a card with this
     /// many bytes free and nothing held, in place of the ledger.
     pub owner_free_at: Option<(usize, u64)>,
+    /// On a pair owner: every admission reads this budget with nothing held,
+    /// in place of the card's (the host policy on any build, or a set card).
+    pub owner_budget: Option<OwnerBudget>,
+    /// On a pair owner: the admission's floor, in place of
+    /// [`OWNER_OVERLAP_ARGUE_BYTES`] (a tiny block's price can exceed it).
+    pub owner_floor: Option<u64>,
+    /// On a pair owner: the card's refusals rose since phase B began, from
+    /// this place on.
+    pub owner_entry_refusal_at: Option<usize>,
     /// Under the upload once: the plan refuses the store of the group at this
     /// place (it copies its prepared columns twice, as without the knob).
     pub upload_once_refused_at: Option<usize>,
@@ -4826,10 +4843,13 @@ pub(crate) const OVERLAP_MARGIN_BYTES: u64 = 1 << 30;
 /// rows times its power-of-two-padded interaction count), so this is a
 /// measured allowance, not a price: on the pair's blocks up to 167.5 M cycles
 /// a transition added 4.3 to 12.2 GiB, and under a budget short of that the
-/// unguarded overlap fell to host trees, host zerochecks and a physical
-/// out-of-memory recovered on the host (+2 to +31 s a block). At the default
+/// unguarded overlap fell to host trees, host zerochecks and ledger-refused
+/// encodes recovered on the host (+2 to +31 s a block). At the default
 /// budget of a 32 GiB card the ledger had at least 17 GiB free at every
 /// admission, so every transition still overlaps there.
+/// Known limits of the price above the floor: it has no term for the argue's
+/// fused zerocheck session, and the ledger's held bytes may include retained
+/// cache a refused reservation would evict (conservative).
 pub(crate) const OWNER_OVERLAP_ARGUE_BYTES: u64 = 12 << 30;
 
 /// Bytes of one fraction of a GKR tree's layer: a cubic-extension numerator
@@ -4880,44 +4900,115 @@ fn chunk_promises(shape: &ArgueShape, chunks: &Chunking, skip: bool) -> u64 {
 /// its trees' promises summed. Smaller units share bins of at most that many
 /// cells, and a tree promises at most 80 bytes a cell of its input (48 × 5/3:
 /// the input and at most two thirds of it above), so such a bin is bounded by
-/// both the sum of every small unit's promises and 80 bytes a cell of the cap.
-/// It holds for any split of the group's tables into classes packed by the
-/// same rule (the local and the global bins). Tables without interactions
-/// build no tree.
+/// both the sum of every unit's promises and 80 bytes a cell of the cap.
+/// `shapes` are one class's, as the argue sees them ([`owner_class_tree_bytes`]).
+/// Tables without interactions build no tree.
 pub(crate) fn owner_bin_bytes(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack) -> u64 {
     let cap = 1u128 << bin_log_cells.min(120);
-    let (mut alone, mut small) = (0u64, 0u64);
+    let (mut alone, mut total) = (0u64, 0u64);
     for shape in shapes.iter().filter(|s| s.interactions > 0) {
         let chunks = batched::chunking(shape, pack);
         let unit = (chunks.count as u128) << (shape.num_vars + chunks.slot_vars).min(120);
         let price = chunk_promises(shape, &chunks, true);
         if unit >= cap {
             alone = alone.max(price);
-        } else {
-            small = small.saturating_add(price);
         }
+        total = total.saturating_add(price);
     }
     let shared = u64::try_from(cap.saturating_mul(80)).unwrap_or(u64::MAX);
-    alone.max(small.min(shared))
+    alone.max(total.min(shared))
 }
 
-/// What a group's upload beside an argue promises at once: its expanded store
-/// (`cells` words) and, on the default path, every packed table's and every
-/// table's records' staging (`staging`, [`multilinear::gpu::upload_staging_bytes`]).
-pub(crate) fn upload_price(cells: usize, staging: u64) -> u64 {
-    next_columns_bytes(cells, false, true).saturating_add(staging)
+/// The most one of a group's bins promises for its trees at once, its tables'
+/// interactions taken by class as the argue takes them: with local buses and
+/// a group that has an interaction on one, the local class (each table's
+/// interactions on a local bus) and the global class (the rest, a table with
+/// none at all staying global) are chunked and packed apart and their ladders
+/// run one after the other, so the larger of the two classes' bounds
+/// ([`owner_bin_bytes`]); otherwise one class of every interaction.
+pub(crate) fn owner_class_tree_bytes<F, E>(
+    tables: &[CommittedTable<'_, F, E>],
+    local_buses: Option<&[u64]>,
+    bin_log_cells: u8,
+    pack: GkrPack,
+) -> u64
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+{
+    let counts: Vec<(usize, usize, usize)> = tables
+        .iter()
+        .map(|t| {
+            let statement = t.statement();
+            let local = local_buses.map_or(0, |buses| {
+                statement
+                    .interactions
+                    .iter()
+                    .filter(|i| buses.contains(&i.bus_id))
+                    .count()
+            });
+            (t.num_vars(), local, statement.interactions.len() - local)
+        })
+        .collect();
+    owner_class_tree_bytes_of(&counts, bin_log_cells, pack)
+}
+
+/// [`owner_class_tree_bytes`] over each table's `(rows in variables, local
+/// interactions, global interactions)`.
+pub(crate) fn owner_class_tree_bytes_of(
+    counts: &[(usize, usize, usize)],
+    bin_log_cells: u8,
+    pack: GkrPack,
+) -> u64 {
+    let shape = |num_vars: usize, interactions: usize| ArgueShape {
+        num_vars,
+        input_vars: num_vars + interactions.next_power_of_two().trailing_zeros() as usize,
+        degree: 2,
+        shifted: false,
+        interactions,
+    };
+    let class = |pick: &dyn Fn(&(usize, usize, usize)) -> usize| {
+        let shapes: Vec<ArgueShape> = counts
+            .iter()
+            .filter(|c| pick(c) > 0)
+            .map(|c| shape(c.0, pick(c)))
+            .collect();
+        owner_bin_bytes(&shapes, bin_log_cells, pack)
+    };
+    if counts.iter().any(|c| c.1 > 0) {
+        class(&|c| c.1).max(class(&|c| c.2))
+    } else {
+        class(&|c| c.1 + c.2)
+    }
+}
+
+/// What a group's upload beside an argue can promise: its expanded store
+/// `S` (`cells` words) with every packed table's and records' staging `T`
+/// (`staging`) on the default path, or, when that staging is refused, the
+/// older uploader's second store beside the first with its largest single
+/// staging `M` (`largest`): `max(S + T, 2S + M)`
+/// ([`multilinear::gpu::upload_staging`]).
+pub(crate) fn upload_price(cells: usize, staging: u64, largest: u64) -> u64 {
+    let store = next_columns_bytes(cells, false, true);
+    store
+        .saturating_add(staging)
+        .max(store.saturating_mul(2).saturating_add(largest))
 }
 
 /// What a pair owner's transition (the pending group A opening beside the
 /// next group B's argue) asks of the ledger's free bytes: the next group's
 /// columns still to go up (`next_columns`, [`next_columns_bytes`]), the
-/// larger of the measured floor [`OWNER_OVERLAP_ARGUE_BYTES`] and the
-/// transition's price, and [`OVERLAP_MARGIN_BYTES`]. The price is what can be
-/// promised at once beside what the ledger holds at admission: A's openings
+/// larger of the measured `floor` ([`OWNER_OVERLAP_ARGUE_BYTES`]) and the
+/// transition's price, and [`OVERLAP_MARGIN_BYTES`]. The price adds what the
+/// listed parts can promise at once beside what the ledger holds at
+/// admission (not the argue's fused zerocheck session): A's openings
 /// (`opening`, their revive's planned bytes as [`overlap_fits`] prices them),
 /// B's largest bin of trees (`tree`, [`owner_bin_bytes`]) and the upload of the
 /// group whose columns go up beside B's argue (`following`, [`upload_price`]).
 pub(crate) fn owner_transition_need(
+    floor: u64,
     next_columns: u64,
     opening: u64,
     tree: u64,
@@ -4925,9 +5016,21 @@ pub(crate) fn owner_transition_need(
 ) -> u64 {
     let priced = opening.saturating_add(tree).saturating_add(following);
     next_columns
-        .saturating_add(OWNER_OVERLAP_ARGUE_BYTES.max(priced))
+        .saturating_add(floor.max(priced))
         .saturating_add(OVERLAP_MARGIN_BYTES)
 }
+
+/// Why a pair owner's group opened alone ([`GroupStamps::owner_why`]): the
+/// ledger had less free than the need.
+pub const OWNER_ROOM: u8 = b's';
+/// Its prepared stack is held (that opening's turn is not priced).
+pub const OWNER_HELD: u8 = b'h';
+/// The argue's layout is not the one the price describes.
+pub const OWNER_LAYOUT: u8 = b'l';
+/// The card refused a promise since phase B began.
+pub const OWNER_ENTRY: u8 = b'e';
+/// A test forced it.
+pub const OWNER_FORCED: u8 = b'f';
 
 /// Whether a pair owner's admission counts the next group's columns as on
 /// the card: only when their upload beside the argue completed with a store.
@@ -7047,16 +7150,19 @@ where
             // the card refused a promise since phase B began).
             let owner_room = match next_g {
                 Some(next) if owner_admission && overlapping && !latched => {
-                    // A test's ledger at one place: that budget, nothing held.
-                    let (budget, reserved) = match overlap_faults.owner_free_at {
-                        Some((at, free)) if at == p => (OwnerBudget::Known(free), 0),
-                        _ => (
-                            multilinear::gpu::owner_budget(),
-                            multilinear::gpu::ledger_reserved(),
-                        ),
-                    };
+                    // A test's ledger: its budget at every place, or a card
+                    // with this many bytes free at one place; nothing held.
+                    let (budget, reserved) =
+                        match (overlap_faults.owner_free_at, overlap_faults.owner_budget) {
+                            (Some((at, free)), _) if at == p => (OwnerBudget::Known(free), 0),
+                            (_, Some(budget)) => (budget, 0),
+                            _ => (
+                                multilinear::gpu::owner_budget(),
+                                multilinear::gpu::ledger_reserved(),
+                            ),
+                        };
                     let up = owner_columns_up(&pre_uploaded);
-                    // B's trees by its bins; a layout the price does not
+                    // B's trees by class and bin; a layout the price does not
                     // describe (not batched on the default double ladder)
                     // opens the group alone on a card.
                     let (tree, layout_priced) = match config.format.argue {
@@ -7065,12 +7171,10 @@ where
                             pack,
                             ladder,
                         } => {
-                            let shapes: Vec<ArgueShape> = lane_ref(&lane_tables, next)?
-                                .iter()
-                                .map(|t| ArgueShape::of(&t.statement()))
-                                .collect();
+                            let tables = lane_ref(&lane_tables, next)?;
+                            let buses = local.as_ref().map(|local| &local.buses[..]);
                             (
-                                owner_bin_bytes(&shapes, bin_log_cells, pack),
+                                owner_class_tree_bytes(tables, buses, bin_log_cells, pack),
                                 ladder == GkrLadder::Double
                                     && multilinear::gpu::gkr_tree_layout_is_default(ladder),
                             )
@@ -7095,36 +7199,51 @@ where
                                         .iter()
                                         .map(|t| t.upload_view())
                                         .collect();
-                                dearest = dearest.max(upload_price(
-                                    stamps[h].cells,
-                                    multilinear::gpu::upload_staging_bytes(&views),
-                                ));
+                                let (sum, largest) = multilinear::gpu::upload_staging(&views);
+                                dearest = dearest.max(upload_price(stamps[h].cells, sum, largest));
                             }
                             dearest
                         }
                         false => 0,
                     };
-                    let need = owner_transition_need(
+                    let terms = [
                         next_columns_bytes(stamps[next].cells, up, true),
                         opening_card_bytes(&argued, prepared, config),
                         tree,
                         following,
-                    );
-                    let refused_since_entry =
-                        entry_refusals.is_some_and(|entry| phase_b_refusals() > entry);
+                    ];
+                    let floor = overlap_faults
+                        .owner_floor
+                        .unwrap_or(OWNER_OVERLAP_ARGUE_BYTES);
+                    let need = owner_transition_need(floor, terms[0], terms[1], terms[2], terms[3]);
+                    let refused_since_entry = overlap_faults
+                        .owner_entry_refusal_at
+                        .is_some_and(|at| p >= at)
+                        || entry_refusals.is_some_and(|entry| phase_b_refusals() > entry);
                     // A held prepared stack opens on a fresh turn while the
                     // group's own opening still holds its room: not priced,
                     // so such a group opens alone on a card.
                     let held = budget != OwnerBudget::NoCard && prepared_is_held(prepared, g);
                     let unpriced = budget != OwnerBudget::NoCard && !layout_priced;
-                    let room = owner_overlap_admits(budget, reserved, need)
-                        && !held
-                        && !unpriced
-                        && !refused_since_entry
-                        && overlap_faults.owner_room_short_at != Some(p);
+                    let why = if overlap_faults.owner_room_short_at == Some(p) {
+                        OWNER_FORCED
+                    } else if held {
+                        OWNER_HELD
+                    } else if unpriced {
+                        OWNER_LAYOUT
+                    } else if refused_since_entry {
+                        OWNER_ENTRY
+                    } else if !owner_overlap_admits(budget, reserved, need) {
+                        OWNER_ROOM
+                    } else {
+                        0
+                    };
+                    let room = why == 0;
                     stamps[g].owner_room_short = !room;
+                    stamps[g].owner_why = why;
                     stamps[g].owner_held_alone = held;
                     stamps[g].owner_tree = tree;
+                    stamps[g].owner_terms = terms;
                     stamps[g].overlap_plan_need = need;
                     stamps[g].overlap_plan_free = match budget {
                         OwnerBudget::Known(budget) => budget.saturating_sub(reserved),
