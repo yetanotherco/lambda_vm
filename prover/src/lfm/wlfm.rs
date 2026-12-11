@@ -250,7 +250,12 @@ pub struct WlfmLevers {
 /// columns ([`prepare_wlfm_built`]), the pieces' frame and every parent read it
 /// from the levers, so one value cuts every side alike.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct ChipCuts(pub(crate) [Option<u8>; super::compiler::NUM_CHIPS]);
+pub struct ChipCuts(
+    pub(crate) [Option<u8>; super::compiler::NUM_CHIPS],
+    /// Split each LFM chip's remainder in two power-of-two tables where that saves at least
+    /// 2^[`SPLIT_MIN_SAVING_LOG`] padded rows ([`chip_chunk_rows_split`]).
+    pub(crate) bool,
+);
 
 /// The keyed chips only, `chip: log` (`ChipCuts {}` for none).
 impl std::fmt::Debug for ChipCuts {
@@ -263,31 +268,39 @@ impl std::fmt::Debug for ChipCuts {
                     .enumerate()
                     .filter_map(|(c, log)| log.map(|log| (c, log))),
             )
-            .finish()
+            .finish()?;
+        if self.1 {
+            f.write_str(" + split remainders")?;
+        }
+        Ok(())
     }
 }
 
 impl ChipCuts {
     /// Every chip at the build's cut.
-    pub const NONE: Self = Self([None; super::compiler::NUM_CHIPS]);
+    pub const NONE: Self = Self([None; super::compiler::NUM_CHIPS], false);
 
     /// Route 2's keyed cuts at chain level `index` (from 1): level 1's base and
-    /// extension ALUs at 2^20 rows, level 2's extension ALU at 2^19 (the normal
-    /// profile's fixed key: P1 and R3b, and level 1's XALU from T2 slice 1 in
+    /// extension ALUs and its lanes at 2^20 rows with split remainders, level 2's
+    /// extension ALU at 2^19 (the normal profile's fixed key: P1 and R3b, level 1's
+    /// XALU from T2 slice 1, its LANES and split remainders from the kinds pricing in
     /// ROUTE2-PROTO-log); every other level and chip at the build's cut. Per-block cuts
     /// belong to the per-tuple profiles, not built.
     pub const fn route2_level(index: usize) -> Self {
         use super::compiler::chip;
         let mut cuts = [None; super::compiler::NUM_CHIPS];
+        let mut split = false;
         match index {
             1 => {
                 cuts[chip::BALU] = Some(20);
                 cuts[chip::XALU] = Some(20);
+                cuts[chip::LANES] = Some(20);
+                split = true;
             }
             2 => cuts[chip::XALU] = Some(19),
             _ => {}
         }
-        Self(cuts)
+        Self(cuts, split)
     }
 
     /// Chip `chip`'s cut (`None`: the fixed range group), else `default`. Never taller
@@ -371,6 +384,51 @@ pub fn chip_chunk_rows(real_rows: usize, padded_rows: usize, chunk_log: u32) -> 
         out.push(super::layout::padded_rows(rem));
     }
     out
+}
+
+/// The least padded rows a split remainder must save ([`chip_chunk_rows_split`]): 2^17 rows
+/// cost more at level 1 (about 7 ms at its measured slope) than the extra table (about 6 ms).
+pub const SPLIT_MIN_SAVING_LOG: u32 = 17;
+
+/// [`chip_chunk_rows`], then, under `split`, a remainder of `r` rows that is not a power of two
+/// cut as `2^⌊log r⌋` and the rest padded to its own power of two, when that saves at least
+/// 2^[`SPLIT_MIN_SAVING_LOG`] padded rows. Both sides derive it from the same rows and lever.
+pub fn chip_chunk_rows_split(
+    real_rows: usize,
+    padded_rows: usize,
+    chunk_log: u32,
+    split: bool,
+) -> Vec<usize> {
+    let mut out = chip_chunk_rows(real_rows, padded_rows, chunk_log);
+    if !split {
+        return out;
+    }
+    let full = real_rows >> chunk_log;
+    let rem = real_rows - (full << chunk_log);
+    if rem == 0 || rem.is_power_of_two() || out.len() != full + 1 {
+        return out;
+    }
+    let head = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+    let rest = super::layout::padded_rows(rem - head);
+    let last = *out.last().expect("a remainder table");
+    let min_saving = 1usize << SPLIT_MIN_SAVING_LOG;
+    #[cfg(test)]
+    let min_saving = test_format::split_min_saving().unwrap_or(min_saving);
+    if head + rest + min_saving.max(1) <= last {
+        out.pop();
+        out.extend([head, rest]);
+    }
+    out
+}
+
+/// Whether chip `chip`'s remainder splits under `cuts` (never the fixed range group), or a
+/// test's override.
+fn chip_split(chip: Option<usize>, cuts: &ChipCuts) -> bool {
+    #[cfg(test)]
+    if let Some(split) = test_format::split_remainders() {
+        return chip.is_some() && split;
+    }
+    chip.is_some() && cuts.1
 }
 
 /// The chunk cap a W-LFM build cuts its chips at: [`WLFM_CHUNK_LOG`], or a
@@ -2641,8 +2699,13 @@ pub(crate) fn table_rows(
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
     for (source, real, width, padded_rows) in lfm {
-        let cut = chip_cut(source.map(|(chip, _)| chip), cut, cuts);
-        let chunks = chip_chunk_rows(real, padded_rows, cut);
+        let chip = source.map(|(chip, _)| chip);
+        let chunks = chip_chunk_rows_split(
+            real,
+            padded_rows,
+            chip_cut(chip, cut, cuts),
+            chip_split(chip, cuts),
+        );
         let mut start = 0usize;
         for &rows in &chunks {
             let end = (start + rows).min(real.max(start));
@@ -2942,10 +3005,11 @@ pub(crate) fn prepare_wlfm_built(
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
     for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows(
+        let chunks = chip_chunk_rows_split(
             group.real_rows,
             group.padded_rows,
             chip_cut(chip, cut, &cuts),
+            chip_split(chip, &cuts),
         );
         if chunks.len() == 1 {
             sliced.push((chip, first, 0, group.real_rows));

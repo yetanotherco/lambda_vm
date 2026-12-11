@@ -5025,8 +5025,9 @@ mod tests {
                         "25481021" => 33,
                         _ => 36,
                     };
-                    let mut lanes20 = [None; NUM_CHIPS];
-                    lanes20[chip::LANES] = Some(20);
+                    // Old production: LANES at the build's 2^22, no split remainders.
+                    let mut lanes22 = [None; NUM_CHIPS];
+                    lanes22[chip::LANES] = Some(22);
                     let real_c: usize = cand.iter().sum();
                     let real_b: usize = b.totals.iter().sum();
                     println!(
@@ -5041,12 +5042,18 @@ mod tests {
                             .collect::<Vec<_>>(),
                         mb(real_c as i64 - real_b as i64)
                     );
-                    for (gname, cuts, tail) in
-                        [("production", none, TAIL_LOG), ("candidate", lanes20, 16)]
-                    {
+                    for (gname, cuts, split, tail) in [
+                        ("old production", lanes22, Some(false), TAIL_LOG),
+                        ("lanes20", none, Some(false), TAIL_LOG),
+                        ("lanes20+tail16", none, Some(false), 16),
+                        ("production (lanes20+split)", none, None, TAIL_LOG),
+                        ("lanes20+split+tail16", none, None, 16),
+                    ] {
                         test_tail::set_in_a_mutant_process(tail);
+                        let guard = split.map(crate::lfm::wlfm::test_format::set_split_remainders);
                         let ctl = l1_build(&b.plan, &base, cuts);
                         let cnd = l1_build(&b.plan, &cand_rows, cuts);
+                        drop(guard);
                         test_tail::set_in_a_mutant_process(TAIL_LOG);
                         let (lt, lc) = (layout_of(&ctl), layout_of(&cnd));
                         let l2t = crate::lfm::levels::parent_of_shape(&b.plan, &ctl, 1, none)
@@ -5057,6 +5064,13 @@ mod tests {
                             .expect("level 2");
                         let ratio =
                             (lc.padded as f64 - lt.padded as f64) / (real_c as f64 - real_b as f64);
+                        // The same against physical rows: a compression is eight lean rows (seven
+                        // ROUND, one HEAD), as the padded side counts them.
+                        let phys = |r: &[usize; NUM_CHIPS]| {
+                            (r.iter().sum::<usize>() + 7 * r[chip::B3L]) as f64
+                        };
+                        let pratio =
+                            (lc.padded as f64 - lt.padded as f64) / (phys(&cand) - phys(&b.totals));
                         let l1s = s1 * mb(lc.padded as i64 - f_l1 as i64);
                         let l2s = s2 * mb(l2c.padded as i64 - f_l2 as i64);
                         let t0 = s3_fc + l1s + l2s;
@@ -5076,7 +5090,7 @@ mod tests {
                         let last = xs.last().copied().unwrap_or(0);
                         let x_real = cand[chip::XALU];
                         println!(
-                            "R2T2 GEOM {tag} {} {gname}: L1 real {:.3} M padded {:.3} M tables {} groups {} | control (T1 rows, same cuts) padded {:.3} M tables {} | rows ratio {ratio:.2} (≤ 1.20) | L2 padded {:.3} M tables {} (control {:.3} M)",
+                            "R2T2 GEOM {tag} {} {gname}: L1 real {:.3} M padded {:.3} M tables {} groups {} | control (T1 rows, same cuts) padded {:.3} M tables {} | rows ratio {ratio:.2} over instructions, {pratio:.2} over physical rows (≤ 1.20) | L2 padded {:.3} M tables {} (control {:.3} M)",
                             b.name,
                             mb(real_c as i64),
                             mb(lc.padded as i64),
@@ -5096,6 +5110,36 @@ mod tests {
                             xp as i64 - x_real as i64,
                             x_real as i64 - (xp - last / 2) as i64,
                             last / 2,
+                        );
+                        // Per family: padded Δ (candidate − control, same cuts) against real Δ.
+                        let fam = |l: &L1Layout, i: usize| -> usize {
+                            if i < 9 {
+                                l.by_chip
+                                    .iter()
+                                    .find(|x| x.0 == i)
+                                    .map_or(0, |x| x.1.iter().sum())
+                            } else {
+                                l.b3l[i - 7]
+                            }
+                        };
+                        let rows_of = |r: &[usize; NUM_CHIPS], i: usize| -> usize {
+                            if i == 8 { 8 * r[chip::B3L] } else { r[i] }
+                        };
+                        let per: Vec<String> = [0usize, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11]
+                            .iter()
+                            .map(|&i| {
+                                let dp = if i == 8 {
+                                    lc.b3l[0] as i64 - lt.b3l[0] as i64
+                                } else {
+                                    fam(&lc, i) as i64 - fam(&lt, i) as i64
+                                };
+                                let dr = rows_of(&cand, i) as i64 - rows_of(&b.totals, i) as i64;
+                                format!("{}:{:+}/{:+}", names[i], dp, dr)
+                            })
+                            .collect();
+                        println!(
+                            "R2T2 GEOM {tag} {} {gname}: padded/real Δ by family {per:?}",
+                            b.name
                         );
                         println!(
                             "R2T2 GEOM {tag} {} {gname}: L1 chunks {:?} | L2 chunks {:?}",

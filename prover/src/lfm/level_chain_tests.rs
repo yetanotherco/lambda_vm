@@ -697,7 +697,7 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
     let log = rows.trailing_zeros() - 1;
     let mut keyed = [None; NUM_CHIPS];
     keyed[big] = Some(log as u8);
-    let cut = build_under(ChipCuts(keyed));
+    let cut = build_under(ChipCuts(keyed, false));
     let (a, b) = (&cut.artifacts, &plain.artifacts);
     println!(
         "KEYED CUT chip {big} at 2^{log}: {:?} (uncut {:?})",
@@ -719,7 +719,7 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
     assert_ne!(a.program_id, b.program_id, "the identity folds the shape");
     assert_eq!(
         a.levers().cuts,
-        ChipCuts(keyed),
+        ChipCuts(keyed, false),
         "the artifacts keep the lever"
     );
 
@@ -745,13 +745,56 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
     let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
     execute(&leg, &[arena]).expect("the parent's leg accepts the keyed proof");
 
-    // The production key: level 1 base and extension ALU 2^20, level 2 extension ALU 2^19,
-    // nothing else.
+    // Split remainders (any saving, the fixture's chips are small): some chip takes two tables
+    // where it took one, the level proves and verifies, and the unsplit artifacts refuse it.
+    {
+        let _min = test_format::set_split_min_saving(1);
+        let split = build_under(ChipCuts([None; NUM_CHIPS], true));
+        let (s, p) = (&split.artifacts, &plain.artifacts);
+        let moved: Vec<usize> = (0..=chip::PUBLIC)
+            .filter(|&c| s.lfm_chunks[c] != p.lfm_chunks[c])
+            .collect();
+        println!(
+            "SPLIT chips {moved:?}: {:?}",
+            moved
+                .iter()
+                .map(|&c| (&p.lfm_chunks[c], &s.lfm_chunks[c]))
+                .collect::<Vec<_>>()
+        );
+        assert!(!moved.is_empty(), "some chip splits its remainder");
+        for &c in &moved {
+            assert_eq!(
+                s.lfm_chunks[c].len(),
+                p.lfm_chunks[c].len() + 1,
+                "chip {c}: one more table"
+            );
+            assert!(
+                s.lfm_chunks[c].iter().sum::<usize>() < p.lfm_chunks[c].iter().sum::<usize>(),
+                "chip {c}: fewer padded rows"
+            );
+        }
+        assert_ne!(
+            s.program_id, p.program_id,
+            "the identity folds the split shape"
+        );
+        let proof = prove_wlfm(&program, &split, &[]).expect("the split level proves");
+        verify_wlfm(s, &proof, &proof.public_words).expect("and verifies natively");
+        assert!(
+            verify_wlfm(p, &proof, &proof.public_words).is_err(),
+            "the unsplit artifacts refuse the split proof"
+        );
+    }
+
+    // The production key: level 1 base and extension ALU and lanes 2^20 with split remainders,
+    // level 2 extension ALU 2^19, nothing else.
     let l1 = super::levels::level_cuts(1);
     let l2 = super::levels::level_cuts(2);
     if crate::block_whir::ROUTE2_SLOT_GROUPS {
         assert_eq!(l1.log_for(Some(chip::BALU), 22), 20);
         assert_eq!(l1.log_for(Some(chip::XALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::LANES), 22), 20);
+        assert!(l1.1, "level 1 splits its remainders");
+        assert!(!l2.1, "level 2 does not");
         assert_eq!(l2.log_for(Some(chip::XALU), 22), 19);
         assert_eq!(l1.log_for(Some(chip::SELECT), 22), 22);
         assert_eq!(l2.log_for(Some(chip::BALU), 22), 22);
