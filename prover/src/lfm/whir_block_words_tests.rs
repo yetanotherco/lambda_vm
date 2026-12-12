@@ -2088,15 +2088,17 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
 /// ([`the_default_blocks_level_1_program_with_the_word_chips_is_pinned`]):
 /// every word chip, a local group, two zero pages and a private page.
 pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
+    default_level_1_fixture_plan_under(super::super::merkle_cap::CapMux::Packed)
+}
+
+/// [`default_level_1_fixture_plan`] with the cap check `cap_mux`.
+pub(crate) fn default_level_1_fixture_plan_under(
+    cap_mux: super::super::merkle_cap::CapMux,
+) -> WhirBlockPlan {
     let (elf, owned) = default_level_1_fixture_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    super::super::levels::verifier_level_plan(
-        elf,
-        &format,
-        owned.view(),
-        super::super::merkle_cap::CapMux::Packed,
-    )
-    .expect("the default verifier's plan derives from the hand-built statement")
+    super::super::levels::verifier_level_plan(elf, &format, owned.view(), cap_mux)
+        .expect("the default verifier's plan derives from the hand-built statement")
 }
 
 /// The default verifier's level-1 plan over a second statement: the small
@@ -2120,6 +2122,13 @@ pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
 /// the small word block's tables with four CPU tables, each a group of its
 /// own.
 pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
+    several_groups_default_plan_under(super::super::merkle_cap::CapMux::Packed)
+}
+
+/// [`several_groups_default_plan`] with the cap check `cap_mux`.
+pub(crate) fn several_groups_default_plan_under(
+    cap_mux: super::super::merkle_cap::CapMux,
+) -> WhirBlockPlan {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -2129,13 +2138,8 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
     mix.push(("CPU", cpus));
     // Each CPU table a group of its own.
     let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]);
-    super::super::levels::verifier_level_plan(
-        elf,
-        &format,
-        owned.view(),
-        super::super::merkle_cap::CapMux::Packed,
-    )
-    .expect("the default verifier's plan derives from the several-group statement")
+    super::super::levels::verifier_level_plan(elf, &format, owned.view(), cap_mux)
+        .expect("the default verifier's plan derives from the several-group statement")
 }
 
 /// [`default_level_1_fixture_plan`]'s ELF and statement.
@@ -2463,7 +2467,8 @@ fn the_census_cuts_level_1_at_its_front_and_each_group() {
 /// KECCAK_W, one KECCAK_RND (its group closed by a LOCAL_BYTES table), one
 /// ECREC_W and one ECDAS table beside the word families; the plan the default
 /// verifier derives (`levels::verifier_level_plan`, prepared roots on the
-/// host, the packed cap check), its closed level-1 program by digest. A change
+/// host, the packed cap check named: the levels take the indexed one,
+/// `merkle_cap::LEVEL_CAP_MUX`), its closed level-1 program by digest. A change
 /// to one of those chips' constraints or bus interactions, or to how the
 /// program checks them, moves it. Not blind: every local fault, and the page
 /// leg taken out, move it. The digest is the build's posture's (its query
@@ -2609,6 +2614,62 @@ fn the_levels_prover_and_verifier_derive_one_indexed_cap_program() {
         digest(&verifier(CapMux::Packed)),
         "the packed program is another"
     );
+}
+
+/// The levels' cap check reaches the level-2+ legs: the plan's child
+/// (`levels::child_of`) names it, and its leg program is not the one a
+/// packed child takes, so a leg cannot fall back to the packed check
+/// silently.
+#[test]
+fn the_level_2_leg_takes_the_plans_cap_check() {
+    use super::super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, child_of};
+    use super::super::merkle_cap::{CapMux, LEVEL_CAP_MUX};
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
+    let plan = super::super::levels::verifier_level_plan(elf, &format, owned.view(), LEVEL_CAP_MUX)
+        .expect("the verifier's plan");
+    let level = build_level_bound(
+        plan.closed_block_program().expect("level 1"),
+        super::super::levels::level_rounds(&plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+    .expect("level 1 builds");
+    let child = child_of(&plan, &level);
+    assert_eq!(
+        child.cap_mux,
+        Some(LEVEL_CAP_MUX),
+        "the child names the plan's"
+    );
+    let leg = |child: &super::super::wlfm_leg::WlfmChild| {
+        super::super::whir_chain_tests::program_digest(
+            &super::super::wlfm_leg::levels_leg_program(child).expect("the leg emits"),
+        )
+    };
+    let packed = super::super::wlfm_leg::WlfmChild {
+        cap_mux: Some(CapMux::Packed),
+        ..child.clone()
+    };
+    assert_ne!(leg(&child), leg(&packed), "the packed leg is another");
+}
+
+/// The range (pair) path keeps the packed cap check: its plan names it
+/// whatever the levels take.
+#[test]
+fn the_range_plan_keeps_the_packed_cap_check() {
+    use super::super::merkle_cap::CapMux;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
+    let plan =
+        super::super::cluster_levels::cluster_plan(elf, &opts, &format, owned.view(), None, None)
+            .expect("the range plan");
+    assert_eq!(plan.cap_mux(), Some(CapMux::Packed));
 }
 
 /// ★ The default block's level-1 program over a statement that states the

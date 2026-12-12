@@ -4254,7 +4254,7 @@ fn no_production_code_builds_weakened_verifier_checks() {
 /// runs. Read from the source, every function on the entry's path down to
 /// the plan and the level children, whitespace collapsed:
 /// - the entry (`verify_blake3_block_compression`) derives its plan through
-///   `verifier_level_plan` under the packed cap check and verifies the tight
+///   `verifier_level_plan` under the levels' cap check (`LEVEL_CAP_MUX`) and verifies the tight
 ///   last proof through `verify_levels_with_points`;
 /// - each link of the path: `verifier_level_plan` calls
 ///   `verifier_level_plan_with`, which calls `level_plan_with(.., None,

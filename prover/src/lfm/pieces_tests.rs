@@ -1365,7 +1365,14 @@ struct WholeLevel1 {
 }
 
 fn whole_level1(seed: u64) -> WholeLevel1 {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    whole_level1_of(
+        super::whir_block::words_tests::default_level_1_fixture_plan(),
+        seed,
+    )
+}
+
+/// [`whole_level1`] of `plan`.
+fn whole_level1_of(plan: WhirBlockPlan, seed: u64) -> WholeLevel1 {
     let level = build_level_bound(
         plan.closed_block_program().expect("level 1"),
         level_rounds(&plan),
@@ -1403,33 +1410,91 @@ fn whole_level1(seed: u64) -> WholeLevel1 {
 #[test]
 fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
     for (seed, on_workers) in [(21u64, false), (22, true)] {
-        let w = whole_level1(seed);
-        super::levels::FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(on_workers));
-        let _ = super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.replace(on_workers.then_some(4)));
-        let mut lap = super::verify_stamps::Lap::start();
-        let ((build, tables, values), _) = super::levels::level1_in_pieces(
-            &w.plan,
-            LevelStop::DEFAULT,
-            DEFAULT_BLOCK_LAST,
-            &w.points,
-            false,
-            &mut lap,
-        )
-        .expect("level 1 in pieces");
-        super::levels::FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(false));
-        super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.set(None));
-        assert_eq!(
-            format!("{:?}", w.artifacts.without_columns()),
-            format!("{:?}", build.artifacts),
-            "the shape"
-        );
-        assert_eq!(
-            w.artifacts.program_id, build.artifacts.program_id,
-            "the identity"
-        );
-        assert_eq!(w.tables, tables, "the tables with instruction columns");
-        assert_eq!(w.values, values, "seed {seed}: every column at its point");
+        level_1_in_pieces_is_the_whole(whole_level1(seed), seed, on_workers);
     }
+}
+
+/// [`the_verifiers_level_1_in_pieces_is_the_whole_derivation`] under the
+/// levels' cap check ([`super::merkle_cap::LEVEL_CAP_MUX`]): every part
+/// resumes the cap-table tags where the parts before it stopped, so the
+/// pieces' cap tables are the whole program's, tag for tag.
+#[test]
+fn the_verifiers_level_1_in_pieces_is_the_whole_derivation_with_indexed_caps() {
+    use super::merkle_cap::LEVEL_CAP_MUX;
+    use super::whir_block::words_tests::{
+        default_level_1_fixture_plan_under, several_groups_default_plan_under,
+    };
+    // The pinned fixture is one group; the several-group block's later
+    // groups resume the tags at a count above zero.
+    for (seed, on_workers, plan, parts) in [
+        (
+            23u64,
+            false,
+            default_level_1_fixture_plan_under(LEVEL_CAP_MUX),
+            1,
+        ),
+        (
+            24,
+            true,
+            default_level_1_fixture_plan_under(LEVEL_CAP_MUX),
+            1,
+        ),
+        (
+            25,
+            false,
+            several_groups_default_plan_under(LEVEL_CAP_MUX),
+            2,
+        ),
+        (
+            26,
+            true,
+            several_groups_default_plan_under(LEVEL_CAP_MUX),
+            2,
+        ),
+    ] {
+        let counted = plan
+            .count_closed_block_parts_chunked(1, None)
+            .expect("the count pass");
+        let parts_with_caps = counted
+            .groups
+            .iter()
+            .chain([&counted.tail])
+            .filter(|p| p.cap_tables > 0)
+            .count();
+        assert!(
+            parts_with_caps >= parts,
+            "seed {seed}: cap tables in {parts_with_caps} parts"
+        );
+        level_1_in_pieces_is_the_whole(whole_level1_of(plan, seed), seed, on_workers);
+    }
+}
+
+fn level_1_in_pieces_is_the_whole(w: WholeLevel1, seed: u64, on_workers: bool) {
+    super::levels::FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(on_workers));
+    let _ = super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.replace(on_workers.then_some(4)));
+    let mut lap = super::verify_stamps::Lap::start();
+    let ((build, tables, values), _) = super::levels::level1_in_pieces(
+        &w.plan,
+        LevelStop::DEFAULT,
+        DEFAULT_BLOCK_LAST,
+        &w.points,
+        false,
+        &mut lap,
+    )
+    .expect("level 1 in pieces");
+    super::levels::FOLD_ON_WORKERS_FOR_TEST.with(|c| c.set(false));
+    super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.set(None));
+    assert_eq!(
+        format!("{:?}", w.artifacts.without_columns()),
+        format!("{:?}", build.artifacts),
+        "the shape"
+    );
+    assert_eq!(
+        w.artifacts.program_id, build.artifacts.program_id,
+        "the identity"
+    );
+    assert_eq!(w.tables, tables, "the tables with instruction columns");
+    assert_eq!(w.values, values, "seed {seed}: every column at its point");
 }
 
 #[test]
@@ -2610,7 +2675,9 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
 /// later chunk's), on one and four threads. Each fixture has a group with a
 /// one-output select, a part reading the front and a part with constants of
 /// its own, and no builder holds more than a chunk, the tail's included.
-/// The cap tables, which no default-format program has, are [`a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count`]'s.
+/// The pinned fixture is counted under both cap checks, so its indexed
+/// form's cap tables are counted too; a hand-built part's are
+/// [`a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count`]'s.
 #[test]
 fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     use super::whir_block::words_tests::{
@@ -2618,6 +2685,12 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     };
     for (name, plan) in [
         ("the pinned level-1 fixture", default_level_1_fixture_plan()),
+        (
+            "the pinned level-1 fixture, indexed caps",
+            super::whir_block::words_tests::default_level_1_fixture_plan_under(
+                super::merkle_cap::LEVEL_CAP_MUX,
+            ),
+        ),
         ("the small word block", small_words_default_plan()),
         ("a block of several groups", several_groups_default_plan()),
     ] {
