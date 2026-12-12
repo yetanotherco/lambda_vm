@@ -39,7 +39,7 @@
 use super::LfmWord;
 use super::compiler::LfmProgram;
 use super::last_level::{LastLevel, ProofCompression};
-use super::merkle_cap::CapMux;
+use super::merkle_cap::{CapMux, LEVEL_CAP_MUX};
 use super::verifier_key::KeyMode;
 use super::verify_stamps::{self, Lap};
 use super::whir_block::{PreparedRootsFrom, WhirBlockPlan, top_claims};
@@ -395,7 +395,7 @@ pub(crate) fn level_plan_measured(
 }
 
 /// [`level_plan`] with the programs' cap check named (`cap_mux`;
-/// `None` is [`CapMux::Packed`])
+/// `None` is [`LEVEL_CAP_MUX`])
 /// before the derivation emits anything; `measure` as
 /// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
@@ -2849,7 +2849,7 @@ pub(super) fn verify_blake3_block_compression_using(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let mut plan = verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?;
+        let mut plan = verifier_level_plan_using(elf, &format, statement, LEVEL_CAP_MUX, key)?;
         stamp_plan(lap.take());
         // The process never returns freed pages on its own (the prover's
         // allocator posture). Hand back what the plan freed before level 1's
@@ -2935,7 +2935,7 @@ fn verifier_level_plan_using(
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
-/// options and the packed cap check ([`verifier_level_plan_with`]).
+/// options and the levels' cap check ([`verifier_level_plan_with`]).
 #[cfg(test)]
 pub(crate) fn verifier_level_plan_for_test(
     elf: &[u8],
@@ -2948,7 +2948,7 @@ pub(crate) fn verifier_level_plan_for_test(
         proof_options,
         format,
         statement,
-        CapMux::Packed,
+        LEVEL_CAP_MUX,
         KeyMode::Host,
     )
 }
@@ -3077,7 +3077,7 @@ fn knob_word<T>(name: &str, parse: fn(Option<&str>) -> Result<T, String>) -> Res
 }
 
 /// The levels' verifier under a format and proof options of the caller's:
-/// the fixture formats and options the tests prove at, the packed cap check
+/// the fixture formats and options the tests prove at, the levels' cap check
 /// and the process's last level. The plan is still derived here, then each digested
 /// level checked at its `points` (the run's, [`LevelsRun::digested_points`])
 /// and the last proof verified ([`verify_levels_with_digests`]). Test-only.
@@ -3096,7 +3096,7 @@ pub(crate) fn verify_block_levels_under(
         proof_options,
         format,
         statement,
-        CapMux::Packed,
+        LEVEL_CAP_MUX,
         KeyMode::Host,
     )?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
