@@ -1771,9 +1771,12 @@ impl<'a> WindowedTraceBuilder<'a> {
                     let walkers = made_counts.len() + 1;
                     let mut made_counts = made_counts;
                     made_counts.push(own_counts);
-                    for counts in made_counts {
-                        counts.add_into(&mut counted.histogram, kept.decode.table(), &decode)?;
-                    }
+                    WalkCounts::add_all_into(
+                        made_counts,
+                        &mut counted.histogram,
+                        kept.decode.table(),
+                        &decode,
+                    )?;
                     eprintln!(
                         "BLOCK WALK COUNTS: the walkers counted {} CPU ops, {} MEMW_R and {} SHIFT \
                          rows · routed by the {} · {walkers} walkers' counts added in {:.3}s",
@@ -2900,23 +2903,40 @@ impl WalkCounts {
             .add_ops(ops);
     }
 
-    /// Adds these counts to the run's: `histogram`, and DECODE's trace
-    /// (settled first, [`Self::settle`]).
-    fn add_into(
-        mut self,
+    /// Adds every walker's counts to the run's: `histogram`, and DECODE's
+    /// trace (each settled first, [`Self::settle`], all at once). The
+    /// histograms are summed in one pass over the cells in chunks, DECODE's
+    /// rows walker by walker: integer sums, the same as adding them one
+    /// walker after another. The first walker's refusal, in order, is the
+    /// one returned.
+    fn add_all_into(
+        mut all: Vec<Self>,
         histogram: &mut bitwise::BitwiseHistogram,
         decode_trace: &mut Table,
         decode: &DecodeTable,
     ) -> Result<(), Error> {
-        self.settle(decode)?;
-        if let Some(mine) = self.histogram {
-            histogram.merge(&mine);
+        #[cfg(feature = "parallel")]
+        let settled: Vec<Result<(), Error>> = all
+            .par_iter_mut()
+            .map(|counts| counts.settle(decode))
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let settled: Vec<Result<(), Error>> =
+            all.iter_mut().map(|counts| counts.settle(decode)).collect();
+        settled.into_iter().collect::<Result<(), Error>>()?;
+        let mine: Vec<&bitwise::BitwiseHistogram> = all
+            .iter()
+            .filter_map(|counts| counts.histogram.as_ref())
+            .collect();
+        histogram.merge_all_in_chunks(&mine);
+        for counts in &all {
+            decode::add_row_counts(decode_trace, &counts.decode_rows).map_err(|row| {
+                Error::Prover(format!(
+                    "a walker counted DECODE row {row}, which DECODE's trace lacks"
+                ))
+            })?;
         }
-        decode::add_row_counts(decode_trace, &self.decode_rows).map_err(|row| {
-            Error::Prover(format!(
-                "a walker counted DECODE row {row}, which DECODE's trace lacks"
-            ))
-        })
+        Ok(())
     }
 }
 

@@ -28,7 +28,7 @@ use super::{
     memory::{GuestMemory, MemorySnapshot},
     registers::{Registers, STACK_TOP},
 };
-use crate::elf::Elf;
+use crate::elf::{Elf, Segment};
 
 /// The most logs [`FastExecutor::resume_owned`] reserves for its next call,
 /// as [`Executor::resume_owned`](super::execution::Executor::resume_owned).
@@ -332,6 +332,41 @@ fn decode_ops(instructions: &InstructionCache) -> (u64, Box<[Op]>) {
     (start, ops.into_boxed_slice())
 }
 
+/// A program's decoded instructions and ops ([`decode_ops`]), kept for the
+/// process: a resident prover runs the same ELF in every block and in
+/// several executors a block (the count pass, the range, the replays), so
+/// each copies them instead of decoding again. One entry, matched on the
+/// whole segments (addresses, flags and every word), so any other program
+/// decodes anew and takes the entry.
+fn decoded(program: &Elf) -> Result<(InstructionCache, u64, Box<[Op]>), ExecutorError> {
+    type Kept = (Vec<Segment>, InstructionCache, u64, Box<[Op]>);
+    static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+    let same = |kept: &[Segment]| {
+        kept.len() == program.data.len()
+            && kept.iter().zip(&program.data).all(|(a, b)| {
+                a.base_addr == b.base_addr
+                    && a.is_executable == b.is_executable
+                    && a.values == b.values
+            })
+    };
+    // Held through a decode, so executors set up at once decode only once.
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((segments, instructions, base, ops)) = kept.as_ref()
+        && same(segments)
+    {
+        return Ok((instructions.clone(), *base, ops.clone()));
+    }
+    let instructions = InstructionCache::new(&program.data)?;
+    let (base, ops) = decode_ops(&instructions);
+    *kept = Some((
+        program.data.clone(),
+        instructions.clone(),
+        base,
+        ops.clone(),
+    ));
+    Ok((instructions, base, ops))
+}
+
 /// The fast engine's state: the reference executor's, held for speed.
 pub struct FastExecutor {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -455,9 +490,8 @@ impl FastExecutor {
     ) -> Result<Self, ExecutorError> {
         // In the reference's order: the input, the decode, the program.
         GuestMemory::store_private_inputs(&mut memory, private_inputs)?;
-        let instructions = InstructionCache::new(&program.data)?;
+        let (instructions, ops_base, ops) = decoded(program)?;
         load_program(&program.data, &mut memory)?;
-        let (ops_base, ops) = decode_ops(&instructions);
         let mut regs = [0u64; 32];
         regs[2] = STACK_TOP;
         debug_assert_eq!(Registers::default().to_array(), regs);
@@ -1419,8 +1453,7 @@ fn replay_error(why: String) -> ExecutorError {
 impl Replay {
     /// The replay of `program`'s windows.
     pub fn new(program: &Elf) -> Result<Self, ExecutorError> {
-        let instructions = InstructionCache::new(&program.data)?;
-        let (ops_base, ops) = decode_ops(&instructions);
+        let (instructions, ops_base, ops) = decoded(program)?;
         let uses = (0..ops.len() as u64)
             .map(|i| instructions.get(ops_base + 4 * i).map(RegUse::of))
             .collect();
@@ -1676,5 +1709,41 @@ impl GuestMemory for ReplayMemory {
 
     fn dma_bulk(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod kept_decode_tests {
+    use super::{decode_ops, decoded};
+    use crate::elf::{Elf, Segment};
+    use crate::vm::execution::InstructionCache;
+
+    fn program(words: Vec<u32>) -> Elf {
+        Elf {
+            entry_point: 0x1000,
+            data: vec![Segment {
+                base_addr: 0x1000,
+                values: words,
+                is_executable: true,
+            }],
+        }
+    }
+
+    /// Each program gets its own ops from the kept entry, never another's:
+    /// two programs one word apart, taken in turn, each as a fresh decode.
+    #[test]
+    fn a_kept_decode_is_the_programs_own() {
+        let nop = 0x0000_0013; // addi x0, x0, 0
+        let one = 0x0010_0093; // addi x1, x0, 1
+        let a = program(vec![nop, one, nop]);
+        let b = program(vec![nop, one, one]);
+        for p in [&a, &b, &a, &a, &b] {
+            let (_, base, ops) = decoded(p).unwrap();
+            let fresh = decode_ops(&InstructionCache::new(&p.data).unwrap());
+            assert_eq!((base, &ops[..]), (fresh.0, &fresh.1[..]));
+        }
+        let (_, _, ops_a) = decoded(&a).unwrap();
+        let (_, _, ops_b) = decoded(&b).unwrap();
+        assert_ne!(ops_a, ops_b);
     }
 }
