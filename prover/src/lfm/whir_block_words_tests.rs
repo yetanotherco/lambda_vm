@@ -2570,6 +2570,47 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     assert_ne!(moved, honest, "the pin sees the page leg");
 }
 
+/// The levels prover and the levels verifier derive one level-1 program,
+/// with indexed cap reads ([`super::super::merkle_cap::LEVEL_CAP_MUX`]), and
+/// it is not the packed program: a proof of either program is refused by a
+/// verifier deriving the other, so a prover and a verifier that disagree on
+/// the cap check cannot meet silently.
+#[test]
+fn the_levels_prover_and_verifier_derive_one_indexed_cap_program() {
+    use super::super::merkle_cap::{CapMux, LEVEL_CAP_MUX};
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
+    assert_eq!(
+        LEVEL_CAP_MUX,
+        CapMux::Indexed,
+        "the levels read the cap indexed"
+    );
+    let prover =
+        super::super::levels::level_plan_measured(elf, &opts, &format, owned.view(), None, false)
+            .expect("the prover's plan");
+    assert_eq!(prover.cap_mux(), Some(CapMux::Indexed));
+    let verifier = |mode| {
+        super::super::levels::verifier_level_plan(elf, &format, owned.view(), mode)
+            .expect("the verifier's plan")
+    };
+    let digest = |plan: &WhirBlockPlan| {
+        super::super::whir_chain_tests::program_digest(
+            &plan
+                .closed_block_program()
+                .expect("the level-1 program emits"),
+        )
+    };
+    let proved = digest(&prover);
+    assert_eq!(proved, digest(&verifier(LEVEL_CAP_MUX)), "one program");
+    assert_ne!(
+        proved,
+        digest(&verifier(CapMux::Packed)),
+        "the packed program is another"
+    );
+}
+
 /// ★ The default block's level-1 program over a statement that states the
 /// four SHA-256 call-table kinds, pinned: the default format
 /// (`levels::blake3_block_format`) over the small word statement with one

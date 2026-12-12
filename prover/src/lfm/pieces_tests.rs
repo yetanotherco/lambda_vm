@@ -474,7 +474,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
             &elf,
             &crate::block_whir::BlockFormat::DEFAULT,
             file.statement.view(),
-            super::merkle_cap::CapMux::Packed,
+            super::merkle_cap::LEVEL_CAP_MUX,
         )
         .expect("the plan");
         let of = PartsOf::Closed;
