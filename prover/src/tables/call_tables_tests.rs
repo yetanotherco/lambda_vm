@@ -91,10 +91,11 @@ const SHA256_KINDS: [CallTable; 4] = [
 /// ★ The kinds are the format's constants: ids 1 to 20 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
 /// other id is a kind and the list's word reads as its name. Only the
-/// SHA-256, arithmetic, bn254, field, JUMPDEST and BSWAP64 kinds have caps, AIRs and
+/// SHA-256, arithmetic, bn254, field, JUMPDEST, BSWAP64 and BLAKE2b kinds have caps, AIRs and
 /// interactions; each field kind at most 128 tables of `2^18` rows, the bn254
 /// steps 256 of `2^18` and its calls 64 of `2^16`, JUMPDEST 128 of `2^17` and
-/// its step table 128 of `2^14`, BSWAP64 the arithmetic kinds' caps.
+/// its step table 128 of `2^14`, BSWAP64 the arithmetic kinds' caps, BLAKE2B
+/// 64 of `2^16` and BLAKE2B_ROUND 4096 of `2^16`.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -141,6 +142,8 @@ fn the_kinds_are_the_formats_constants() {
             CallTable::Jumpdest => 84,
             CallTable::JumpdestStep => 1,
             CallTable::Bswap64 => 6,
+            CallTable::Blake2b => 241,
+            CallTable::Blake2bRound => 266,
             _ => 0,
         };
         assert_eq!(kind.landed(), interactions > 0, "{name}");
@@ -189,6 +192,19 @@ fn the_kinds_are_the_formats_constants() {
         ]
     );
     assert_eq!(
+        [CallTable::Blake2b, CallTable::Blake2bRound].map(|kind| kind.caps()),
+        [
+            Some(crate::call_tables::CallCaps {
+                max_tables: 64,
+                max_vars: 16,
+            }),
+            Some(crate::call_tables::CallCaps {
+                max_tables: 4096,
+                max_vars: 16,
+            })
+        ]
+    );
+    assert_eq!(
         [CallTable::Jumpdest, CallTable::JumpdestStep].map(|kind| kind.caps()),
         [
             Some(crate::call_tables::CallCaps {
@@ -221,6 +237,10 @@ fn the_kinds_are_the_formats_constants() {
             KindRelation::SomeWhenAny {
                 table: CallTable::JumpdestStep,
                 of: CallTable::Jumpdest
+            },
+            KindRelation::Needs {
+                table: CallTable::Blake2bRound,
+                needs: CallTable::Blake2b
             }
         ]
     );
@@ -454,7 +474,8 @@ fn the_word_statement_words_close_with_the_call_tables() {
 /// the kinds at one table each (the mutant takes every kind) is either read
 /// back from its encoding as itself, or refused by a rule between kinds
 /// exactly when it breaks it (SHA256 and SHA256_K; the bn254 steps without
-/// the bn254 calls; JUMPDEST and its step table). So no two lists the reader
+/// the bn254 calls; JUMPDEST and its step table; BLAKE2B_ROUND without
+/// BLAKE2B). So no two lists the reader
 /// takes share an encoding.
 #[test]
 fn the_encoding_round_trips_over_every_set_of_kinds() {
@@ -485,12 +506,17 @@ fn the_encoding_round_trips_over_every_set_of_kinds() {
                             why.starts_with("ECDAS_BN254 is stated "),
                             "{mask:#x}: {why}"
                         );
+                    } else if has(CallTable::Jumpdest) != has(CallTable::JumpdestStep) {
+                        assert!(why.starts_with("JUMPDEST_STEP holds "), "{mask:#x}: {why}");
                     } else {
                         assert!(
-                            has(CallTable::Jumpdest) != has(CallTable::JumpdestStep),
+                            has(CallTable::Blake2bRound) && !has(CallTable::Blake2b),
                             "{mask:#x}: {why}"
                         );
-                        assert!(why.starts_with("JUMPDEST_STEP holds "), "{mask:#x}: {why}");
+                        assert!(
+                            why.starts_with("BLAKE2B_ROUND is stated "),
+                            "{mask:#x}: {why}"
+                        );
                     }
                 }
                 Err(other) => panic!("{other:?}"),
@@ -499,8 +525,9 @@ fn the_encoding_round_trips_over_every_set_of_kinds() {
     });
     assert_eq!(
         taken,
-        3 << (n - 4),
-        "half the sets break the SHA256_K rule, a quarter the bn254 one, half the JUMPDEST one"
+        9 << (n - 6),
+        "half the sets break the SHA256_K rule, a quarter the bn254 one, half the JUMPDEST \
+         one, a quarter the BLAKE2B one"
     );
 }
 
@@ -745,10 +772,10 @@ fn the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name() {
 /// block's BLAKE3 word format).
 fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
+    let why = "the word memory format takes no P256V call yet: no P256V table, not 1";
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
-    let stated = with_kinds(&chip_free, &[CallTable::Blake2b]);
+    let stated = with_kinds(&chip_free, &[CallTable::P256Verify]);
     let refused = crate::lfm::whir_block::WhirBlockPlan::derive(
         &elf,
         &stark::proof::options::ProofOptions::default_test_options(),
@@ -763,7 +790,7 @@ fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
     );
     let default = crate::block_whir::BlockFormat::DEFAULT;
     let chip_free = words_statement(&default, &chip_free_counts(), CPU_WORD_TABLES);
-    let stated = with_kinds(&chip_free, &[CallTable::Blake2b]);
+    let stated = with_kinds(&chip_free, &[CallTable::P256Verify]);
     let refused = crate::lfm::levels::verifier_level_plan(
         &elf,
         &default,
@@ -824,43 +851,41 @@ fn next_index(kind: CallTable, i: usize) -> String {
 fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
-    let one = with_kinds(&chip_free, &[CallTable::Blake2b]);
-    let namings: [(StandInName, &str); 2] = [
-        (suffixed, "BLAKE2B_STAND_IN[0]"),
-        (next_index, "BLAKE2B[1]"),
-    ];
+    let one = with_kinds(&chip_free, &[CallTable::P256Verify]);
+    let namings: [(StandInName, &str); 2] =
+        [(suffixed, "P256V_STAND_IN[0]"), (next_index, "P256V[1]")];
     for (named, got) in namings {
         STAND_IN_NAME.with(|c| c.set(Some(named)));
         let refused = unchecked(|| frame_of(&one, &format));
         STAND_IN_NAME.with(|c| c.set(None));
         assert_eq!(
             refusal(refused),
-            format!("the BLAKE2B table 0 is named {got}, not BLAKE2B[0]")
+            format!("the P256V table 0 is named {got}, not P256V[0]")
         );
     }
     unchecked(|| frame_of(&one, &format)).expect("named by its kind it frames");
 
-    let blake = [(CallTable::Blake2b, 1)];
+    let p256v = [(CallTable::P256Verify, 1)];
     for (tables, n) in [
-        (vec![("BLAKE2B_STAND_IN[0]", 2u8)], 0),
-        (vec![("BLAKE2B", 2)], 0),
-        (vec![("CPU[0]", 2), ("BLAKE2B[0]", 2), ("BLAKE2B[1]", 2)], 2),
+        (vec![("P256V_STAND_IN[0]", 2u8)], 0),
+        (vec![("P256V", 2)], 0),
+        (vec![("CPU[0]", 2), ("P256V[0]", 2), ("P256V[1]", 2)], 2),
     ] {
         assert_eq!(
             refusal(unchecked(move || block_whir::check_call_heights(
-                &blake, tables
+                &p256v, tables
             ))),
-            format!("BLAKE2B tables: 1 stated, {n} in the layout named BLAKE2B[i]")
+            format!("P256V tables: 1 stated, {n} in the layout named P256V[i]")
         );
     }
     assert_eq!(
         refusal(unchecked(|| block_whir::check_call_heights(
-            &blake,
-            [("BLAKE2B[0]", 22)]
+            &p256v,
+            [("P256V[0]", 22)]
         ))),
-        "BLAKE2B[0] states 2^22 rows — a block takes at most 2^21"
+        "P256V[0] states 2^22 rows — a block takes at most 2^21"
     );
-    unchecked(|| block_whir::check_call_heights(&blake, [("CPU[0]", 2), ("BLAKE2B[0]", 21)]))
+    unchecked(|| block_whir::check_call_heights(&p256v, [("CPU[0]", 2), ("P256V[0]", 21)]))
         .expect("one table at its cap");
 }
 

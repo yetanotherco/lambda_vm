@@ -232,10 +232,18 @@ impl CallTable {
                 max_tables: BN254_CALL_MAX_TABLES,
                 max_vars: BN254_CALL_MAX_VARS,
             }),
-            CallTable::P256Steps
-            | CallTable::P256Verify
-            | CallTable::Blake2b
-            | CallTable::Blake2bRound => None,
+            CallTable::P256Steps | CallTable::P256Verify => None,
+            // BLAKE2b: the calls and the rounds each cut at 2^16 rows, as many
+            // as the executor's budget lets a block make (4.2 M calls, 268 M
+            // rounds: past what a block of 268 M gas can pay for).
+            CallTable::Blake2b => Some(CallCaps {
+                max_tables: crate::tables::blake2b::MAX_CALL_TABLES,
+                max_vars: crate::tables::blake2b::CUT_LOG2,
+            }),
+            CallTable::Blake2bRound => Some(CallCaps {
+                max_tables: crate::tables::blake2b::MAX_ROUND_TABLES,
+                max_vars: crate::tables::blake2b::CUT_LOG2,
+            }),
             // A KZG point evaluation is about 14,700 base-field and 20,400
             // extension calls; a block of nothing else at 60 M gas (1,200
             // of them) is 17.6 M and 24.5 M rows. A dense bn254 multiply is
@@ -368,6 +376,12 @@ pub const KIND_RELATIONS: &[KindRelation] = &[
         table: CallTable::JumpdestStep,
         of: CallTable::Jumpdest,
     },
+    // BLAKE2b's rounds are stated only with the calls they chain from (a
+    // block of zero-round calls makes no round).
+    KindRelation::Needs {
+        table: CallTable::Blake2bRound,
+        needs: CallTable::Blake2b,
+    },
 ];
 
 /// Refuses, by name, a list (as [`call_tables_of`] read it) that breaks one
@@ -437,10 +451,9 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         CallTable::Arith256Div => arith256_div::bus_interactions().len(),
         CallTable::Bn254Steps => crate::tables::bn254_steps::NUM_INTERACTIONS,
         CallTable::Bn254 => crate::tables::bn254::NUM_INTERACTIONS,
-        CallTable::P256Steps
-        | CallTable::P256Verify
-        | CallTable::Blake2b
-        | CallTable::Blake2bRound => 0,
+        CallTable::P256Steps | CallTable::P256Verify => 0,
+        CallTable::Blake2b => crate::tables::blake2b::NUM_INTERACTIONS,
+        CallTable::Blake2bRound => crate::tables::blake2b_round::NUM_INTERACTIONS,
         CallTable::Fp381 | CallTable::Fp2Bls381 | CallTable::Fp254 | CallTable::Fp2Bn254 => {
             kind.field().map_or(0, |field| {
                 crate::tables::fp381::Layout::of(field).num_interactions()
@@ -710,6 +723,16 @@ pub(crate) fn call_table_air(
         CallTable::Bswap64 => {
             return Ok(Box::new(
                 crate::table_airs::create_bswap64_air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Blake2b => {
+            return Ok(Box::new(
+                crate::tables::blake2b::air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Blake2bRound => {
+            return Ok(Box::new(
+                crate::tables::blake2b_round::air(opts).with_name(&indexed),
             ));
         }
         _ => {}

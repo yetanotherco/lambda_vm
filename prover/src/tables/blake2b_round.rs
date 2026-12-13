@@ -8,7 +8,8 @@
 //! the tuple holds 67 values. The call's row (BLAKE2B, `tables::blake2b`)
 //! sends the start `(T, 0, 0, v0, m)` and receives the end `(T, R, JR, v_R,
 //! m)`. Each `(T, I)` class then has one send and one receive, which forces
-//! exactly one row at each index `0..R` (D-BLAKE2F-ACCEL-PICK section 4).
+//! exactly one row at each index `0 ≤ I < R`, the terminal index `R` being
+//! the call row's end and no round (D-BLAKE2F-ACCEL-PICK section 4).
 //!
 //! ## Words
 //!
@@ -542,9 +543,15 @@ fn constraint_exprs<B: ConstraintBuilder<F, E>>(b: &B) -> Vec<B::Expr> {
         sum3(&mut out, halves(a), halves(bw), x, a1.clone(), k(0), k(1));
         sum3(&mut out, a1, b1, y, a2, k(2), k(3));
 
-        // A two-addend sum `s = p + q`, carries as expressions: `u ∈ {0,
-        // 2^32}`, then `w = p_hi + q_hi + u / 2^32 − s_hi ∈ {0, 2^32}`. Not
-        // multiplied through by 2^32: that would pass the field's size.
+        // A two-addend sum `s = p + q` with `B = 2^32`, carries as
+        // expressions: `u = p_lo + q_lo − s_lo` with `u (u − B) = 0`, so
+        // `u = B·k0`, `k0 ∈ {0, 1}` (as integers `u` lies in `[−(B − 1),
+        // 2B − 2]`, far inside the field, so a root is the integer); then
+        // `w = p_hi + q_hi + u / B − s_hi` (`u / B = k0` exactly, `1 / B` the
+        // field constant INV_2_32) with `w (w − B) = 0`, `w` in `[−(B − 1),
+        // 2B − 1]` as an integer. Multiplying the second equation through by
+        // `B` would be equivalent in the field, but the integer bound would
+        // then have to be argued on representatives that pass `p`.
         let sum2 = |out: &mut Vec<B::Expr>,
                     [p_lo, p_hi]: [B::Expr; 2],
                     [q_lo, q_hi]: [B::Expr; 2],
