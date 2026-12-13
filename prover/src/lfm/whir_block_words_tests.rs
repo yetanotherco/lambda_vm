@@ -3249,8 +3249,8 @@ fn the_plans_local_class_splits_are_each_groups_own() {
 /// BLAKE2B and BLAKE2B_ROUND (kinds 11 and 12): the default verifier's plan
 /// derives, both kinds' tables are in its AIR set, and the closed level-1
 /// program emits with no level-program change (neither table has a
-/// preprocessed column). Its digest is printed, not pinned yet; the same
-/// statement without them digests otherwise.
+/// preprocessed column). Its digest is pinned, one for each posture, as the
+/// SHA-256 one is; the same statement without them digests otherwise.
 #[test]
 fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     use crate::call_tables::CallTable;
@@ -3295,6 +3295,19 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
         "BLAKE2B LEVEL 1 ({}): {} tables, digest {honest}",
         crate::security_posture::name(),
         names.len()
+    );
+    // Re-bless with two builds (production and `test-security`) when the
+    // program changes on purpose.
+    const PIN_PRODUCTION: &str = "77faf41ed1885bc58a3c8188f9f976874a4edde1d4ecd1bc997ee88a8f71cc6c";
+    const PIN_TEST: &str = "48ba13273c6cf046ba1b42c12614db3996b3ea4d1c7c57ea02fa0383a73c70f0";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(
+        honest, pin,
+        "the BLAKE2B statement's level-1 program's digest"
     );
     let (_, _, without) = digest_of(&[], SMALL_WORDS);
     assert_ne!(without, honest, "the program sees the BLAKE2b tables");

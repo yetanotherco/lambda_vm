@@ -45,9 +45,9 @@ pub const T_WORD: usize = 24;
 pub const RF_WORD: usize = 26;
 
 /// The calls and rounds a run may take: what a block's tables hold (BLAKE2B:
-/// 64 tables of `2^16` rows; BLAKE2B_ROUND: 4,096 tables of `2^16` rows).
+/// 64 tables of `2^16` rows; BLAKE2B_ROUND: 1,024 tables of `2^18` rows).
 pub const MAX_CALLS: u64 = 64 << 16;
-pub const MAX_ROUNDS: u64 = 4096 << 16;
+pub const MAX_ROUNDS: u64 = 1024 << 18;
 
 /// BLAKE2b's initialisation vector (RFC 7693, appendix C.2).
 pub const IV: [u64; 8] = [

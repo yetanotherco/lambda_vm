@@ -1436,7 +1436,7 @@ impl<'a> FinishPlan<'a> {
         tables.extend([
             (
                 CallTable::Blake2b,
-                word_rows.blake2b.len().div_ceil(blake2b::CUT_ROWS),
+                word_rows.blake2b.len().div_ceil(blake2b::CALL_CUT_ROWS),
             ),
             (
                 CallTable::Blake2bRound,
@@ -3518,7 +3518,7 @@ impl<'a> FinishPlan<'a> {
         units.extend(chunked_units(
             family(blake2b::NAME),
             plan.ops.len(),
-            blake2b::CUT_ROWS,
+            blake2b::CALL_CUT_ROWS,
             0,
             false,
             true,

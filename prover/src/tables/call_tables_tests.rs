@@ -95,7 +95,7 @@ const SHA256_KINDS: [CallTable; 4] = [
 /// interactions; each field kind at most 128 tables of `2^18` rows, the bn254
 /// steps 256 of `2^18` and its calls 64 of `2^16`, JUMPDEST 128 of `2^17` and
 /// its step table 128 of `2^14`, BSWAP64 the arithmetic kinds' caps, BLAKE2B
-/// 64 of `2^16` and BLAKE2B_ROUND 4096 of `2^16`.
+/// 64 of `2^16` and BLAKE2B_ROUND 1024 of `2^18`.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -199,8 +199,8 @@ fn the_kinds_are_the_formats_constants() {
                 max_vars: 16,
             }),
             Some(crate::call_tables::CallCaps {
-                max_tables: 4096,
-                max_vars: 16,
+                max_tables: 1024,
+                max_vars: 18,
             })
         ]
     );

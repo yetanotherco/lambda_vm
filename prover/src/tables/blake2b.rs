@@ -72,15 +72,22 @@ pub const NUM_INTERACTIONS: usize = 241;
 /// The register the block's pointer is read from.
 pub const REGISTER: u64 = 10;
 
-/// Each kind is cut at `2^CUT_LOG2` rows: the calls' table and the rounds'.
-pub const CUT_LOG2: usize = 16;
-pub const CUT_ROWS: usize = 1 << CUT_LOG2;
+/// The calls' table (kind 11) is cut at `2^CALL_CUT_LOG2` rows.
+pub const CALL_CUT_LOG2: usize = 16;
+pub const CALL_CUT_ROWS: usize = 1 << CALL_CUT_LOG2;
+/// The rounds' tables (kind 12) are cut at `2^ROUND_CUT_LOG2` rows: at 2^16 a
+/// block of 22 M rounds or more (335 tables) made level 1's argue build a
+/// 2^22-row GKR tree on the host (its group's card room over the budget):
+/// 32 M rounds proved in 36.5 s with 96.9 GiB of host at 2^16, in 21.9 s with
+/// 54.7 GiB at 2^18 (box, 12-13; design/BLAKE2F-IMPL-log.md).
+pub const ROUND_CUT_LOG2: usize = 18;
+pub const ROUND_CUT_ROWS: usize = 1 << ROUND_CUT_LOG2;
 /// The most tables of each kind a block takes: 4.2 M calls, 268 M rounds
 /// (`executor::blake2::MAX_CALLS`, `MAX_ROUNDS`).
 pub const MAX_CALL_TABLES: usize = 64;
-pub const MAX_ROUND_TABLES: usize = 4096;
-const _: () = assert!((MAX_CALL_TABLES * CUT_ROWS) as u64 == executor::blake2::MAX_CALLS);
-const _: () = assert!((MAX_ROUND_TABLES * CUT_ROWS) as u64 == executor::blake2::MAX_ROUNDS);
+pub const MAX_ROUND_TABLES: usize = 1024;
+const _: () = assert!((MAX_CALL_TABLES * CALL_CUT_ROWS) as u64 == executor::blake2::MAX_CALLS);
+const _: () = assert!((MAX_ROUND_TABLES * ROUND_CUT_ROWS) as u64 == executor::blake2::MAX_ROUNDS);
 
 /// The replacements' timestamp offset, inside the CPU's stride.
 const H_AT: i64 = 1;
@@ -128,18 +135,20 @@ pub struct Plan {
     pub tables: Vec<Vec<Span>>,
 }
 
-/// Host bytes a BLAKE2B_ROUND row takes kept packed: 667 one-byte columns
-/// and 50 four-byte ones (D-BLAKE2F-ACCEL-fable 5.3, DERIVED).
-pub const ROW_BYTES: u64 = 867;
+/// Host bytes a BLAKE2B_ROUND row costs the base proof: MEASURED 924 (box,
+/// 12-13, LAMBDA_VM_TRACE=memlog: the base's host peak 38.91 GiB at 7,995,392
+/// rows and 59.59 GiB at 32,014,336), rounded up; the packed row alone is 867
+/// (667 one-byte columns and 50 four-byte ones).
+pub const ROW_BYTES: u64 = 925;
 
 /// Refuses, by name, a run whose round tables, kept on the host until their
 /// groups open, would pass `target` bytes (stage 1 keeps them all).
 pub fn admit(rounds: u64, target: u64) -> Result<(), crate::Error> {
-    let tables = rounds.div_ceil(CUT_ROWS as u64);
-    let bytes = tables * CUT_ROWS as u64 * ROW_BYTES;
+    let tables = rounds.div_ceil(ROUND_CUT_ROWS as u64);
+    let bytes = tables * ROUND_CUT_ROWS as u64 * ROW_BYTES;
     if bytes > target {
         return Err(crate::Error::Prover(format!(
-            "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{CUT_LOG2} rows, about {:.1} \
+            "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{ROUND_CUT_LOG2} rows, about {:.1} \
              GiB kept on the host until their groups open, over the host's memory target of \
              {:.1} GiB (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB); this build does not regenerate them",
             bytes as f64 / f64::from(1u32 << 30),

@@ -112,7 +112,7 @@ impl Scene {
                     ptr,
                 })
                 .collect(),
-            cut: 1 << 16,
+            cut: blake2b::ROUND_CUT_ROWS as u64,
         }
     }
 
@@ -523,7 +523,7 @@ fn b2_call_table_is_pinned() {
     assert_eq!(blake2b::Constraints.meta().len(), blake2b::NUM_CONSTRAINTS);
     // The caps are the executor's budget.
     assert_eq!(
-        (blake2b::MAX_ROUND_TABLES << blake2b::CUT_LOG2) as u64,
+        (blake2b::MAX_ROUND_TABLES << blake2b::ROUND_CUT_LOG2) as u64,
         executor::blake2::MAX_ROUNDS
     );
 }
@@ -534,7 +534,7 @@ fn b2_call_lookups_are_the_rows() {
     use std::collections::BTreeMap;
     let scene = Scene::of(&honest_blocks());
     let ops = scene.ops();
-    let plan = blake2b::plan(&ops, 1 << 16);
+    let plan = blake2b::plan(&ops, blake2b::ROUND_CUT_ROWS as u64);
     let core = blake2b::generate(&ops, &plan.lasts);
     let interactions = blake2b::bus_interactions();
     for (r, op) in ops.iter().enumerate() {
@@ -1533,22 +1533,22 @@ fn b2_neg_e_bits_are_load_bearing() {
 
 /// ★ Statement family: BLAKE2B and BLAKE2B_ROUND at their caps are taken,
 /// one table over either cap is refused by name, BLAKE2B_ROUND without
-/// BLAKE2B is refused by name, and a BLAKE2B_ROUND table of 2^17 rows (or a
-/// BLAKE2B one) is refused by the height check.
+/// BLAKE2B is refused by name, and a BLAKE2B_ROUND table of 2^19 rows (or a
+/// BLAKE2B one of 2^17) is refused by the height check.
 #[test]
 fn b2_neg_the_statement_is_bounded() {
     use crate::call_tables::{CallTable, call_tables_of};
     let (calls, rounds) = (CallTable::Blake2b, CallTable::Blake2bRound);
-    let ok = call_tables_of(&[[calls.id(), 64], [rounds.id(), 4096]]).expect("at the caps");
-    assert_eq!(ok, vec![(calls, 64), (rounds, 4096)]);
+    let ok = call_tables_of(&[[calls.id(), 64], [rounds.id(), 1024]]).expect("at the caps");
+    assert_eq!(ok, vec![(calls, 64), (rounds, 1024)]);
     for (stated, why) in [
         (
             vec![[calls.id(), 65]],
             "BLAKE2B count is 65 — a block takes at most 64",
         ),
         (
-            vec![[calls.id(), 1], [rounds.id(), 4097]],
-            "BLAKE2B_ROUND count is 4097 — a block takes at most 4096",
+            vec![[calls.id(), 1], [rounds.id(), 1025]],
+            "BLAKE2B_ROUND count is 1025 — a block takes at most 1024",
         ),
     ] {
         match call_tables_of(&stated) {
@@ -1566,7 +1566,8 @@ fn b2_neg_the_statement_is_bounded() {
         other => panic!("{other:?}"),
     }
     let stated = [(calls, 1), (rounds, 1)];
-    for (name, vars) in [("BLAKE2B_ROUND[0]", 17u8), ("BLAKE2B[0]", 17)] {
+    // Each kind past its own cut: the rounds' at 2^18, the calls' at 2^16.
+    for (name, vars, cap) in [("BLAKE2B_ROUND[0]", 19u8, 18), ("BLAKE2B[0]", 17, 16)] {
         let other = if name.starts_with("BLAKE2B_ROUND") {
             ("BLAKE2B[0]", 2u8)
         } else {
@@ -1577,14 +1578,35 @@ fn b2_neg_the_statement_is_bounded() {
         match refused {
             Err(crate::Error::InvalidTableCounts(e)) => assert_eq!(
                 e,
-                format!("{name} states 2^{vars} rows — a block takes at most 2^16")
+                format!("{name} states 2^{vars} rows — a block takes at most 2^{cap}")
             ),
             other => panic!("{name}: {other:?}"),
         }
     }
     crate::block_whir::check_call_heights(
         &stated,
-        [("CPU[0]", 2), ("BLAKE2B[0]", 16), ("BLAKE2B_ROUND[0]", 16)],
+        [("CPU[0]", 2), ("BLAKE2B[0]", 16), ("BLAKE2B_ROUND[0]", 18)],
     )
     .expect("tables at the height cap");
+}
+
+/// ★ The admission's pins: a round row costs 925 host bytes (measured 924),
+/// tables are counted at the 2^18 cut, and a run is refused by name one byte
+/// past the target and admitted at it.
+#[test]
+fn b2_admission_counts_tables_at_the_cut() {
+    assert_eq!(blake2b::ROW_BYTES, 925);
+    assert_eq!(blake2b::ROUND_CUT_ROWS, 1 << 18);
+    let rounds = 3 * blake2b::ROUND_CUT_ROWS as u64 + 1;
+    let need = 4 * blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES;
+    blake2b::admit(rounds, need).expect("admitted at the target");
+    match blake2b::admit(rounds, need - 1) {
+        Err(crate::Error::Prover(e)) => {
+            assert!(
+                e.starts_with("BLAKE2B_ROUND: 786433 rounds make 4 tables of 2^18 rows"),
+                "{e}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
 }

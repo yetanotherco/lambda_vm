@@ -3298,14 +3298,14 @@ pub(crate) fn jumpdest_call_tables(
 /// (`tables::blake2b::plan`): the calls in tables of 2^16 rows, then the
 /// rounds' tables at the plan's cut; nothing for no call.
 pub(crate) fn blake2b_call_tables(plan: &super::blake2b::Plan, pack: bool) -> CallTableTraces {
-    use super::blake2b::{self, CUT_ROWS};
+    use super::blake2b::{self, CALL_CUT_ROWS};
     use crate::call_tables::CallTable;
     if plan.ops.is_empty() {
         return Vec::new();
     }
     let calls: Vec<(usize, usize)> = (0..plan.ops.len())
-        .step_by(CUT_ROWS)
-        .map(|start| (start, (start + CUT_ROWS).min(plan.ops.len())))
+        .step_by(CALL_CUT_ROWS)
+        .map(|start| (start, (start + CALL_CUT_ROWS).min(plan.ops.len())))
         .collect();
     let call = |&(start, end): &(usize, usize)| {
         packed_if(
@@ -6423,7 +6423,7 @@ pub struct StreamSkip {
     /// ([`Self::bn254_steps_cut`]); zero: that cut.
     pub bn254_steps_rows: usize,
     /// Rows per BLAKE2B_ROUND table when a test cuts them smaller than
-    /// [`crate::tables::blake2b::CUT_ROWS`] ([`Self::blake2b_round_cut`]);
+    /// [`crate::tables::blake2b::ROUND_CUT_ROWS`] ([`Self::blake2b_round_cut`]);
     /// zero: that cut.
     pub blake2b_round_rows: usize,
     /// Pack each table the build generates at the bytes its columns need as
@@ -6587,11 +6587,11 @@ impl StreamSkip {
     }
 
     /// The rows a BLAKE2B_ROUND table holds before the next is cut:
-    /// [`crate::tables::blake2b::CUT_ROWS`], or a test's
+    /// [`crate::tables::blake2b::ROUND_CUT_ROWS`], or a test's
     /// [`Self::blake2b_round_rows`].
     pub(crate) fn blake2b_round_cut(&self) -> usize {
         if self.blake2b_round_rows == 0 {
-            crate::tables::blake2b::CUT_ROWS
+            crate::tables::blake2b::ROUND_CUT_ROWS
         } else {
             self.blake2b_round_rows
         }

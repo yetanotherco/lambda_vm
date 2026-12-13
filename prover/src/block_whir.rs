@@ -4441,7 +4441,7 @@ pub(crate) struct Deviations {
     /// cross step tables.
     pub bn254_steps_cut: Option<usize>,
     /// BLAKE2B_ROUND cut at this many rows a table instead of
-    /// `tables::blake2b::CUT_ROWS`: a small block's calls cross round tables
+    /// `tables::blake2b::ROUND_CUT_ROWS`: a small block's calls cross round tables
     /// and groups.
     pub blake2b_round_cut: Option<usize>,
 }

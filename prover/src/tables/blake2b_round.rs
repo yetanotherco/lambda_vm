@@ -301,8 +301,8 @@ pub fn generate_as(spans: &[Span], pack: bool) -> TraceTable<F, E> {
 
 /// The packed columns of [`generate`]'s trace, bit for bit those
 /// [`multilinear::narrow::NarrowColumns::pack_row_major`] makes of it, filled
-/// without the 64-bit table (2^16 rows × 717 words = 376 MB a full table,
-/// against about 57 MB packed): each row is filled into one scratch row and
+/// without the 64-bit table (2^18 rows × 717 words = 1.5 GB a full table,
+/// against about 227 MB packed): each row is filled into one scratch row and
 /// its words written into their columns, a column starting one byte a cell and
 /// widening (its rows so far rewritten) the first time a word needs more.
 pub fn generate_packed(spans: &[Span]) -> multilinear::narrow::NarrowColumns {

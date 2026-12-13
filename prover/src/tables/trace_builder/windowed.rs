@@ -1116,7 +1116,7 @@ impl<'a> WindowedTraceBuilder<'a> {
     }
 
     /// BLAKE2B_ROUND cut at `rows` rows a table (a power of two) instead of
-    /// [`crate::tables::blake2b::CUT_ROWS`] ([`StreamSkip::blake2b_round_rows`]):
+    /// [`crate::tables::blake2b::ROUND_CUT_ROWS`] ([`StreamSkip::blake2b_round_rows`]):
     /// a test's small block crosses round tables.
     pub(crate) fn blake2b_round_cut(mut self, rows: usize) -> Result<Self, Error> {
         if !rows.is_power_of_two() || rows < 4 {

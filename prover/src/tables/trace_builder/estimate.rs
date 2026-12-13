@@ -409,13 +409,13 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         CallTable::Blake2b,
         blake2b[0],
         1,
-        crate::tables::blake2b::CUT_ROWS,
+        crate::tables::blake2b::CALL_CUT_ROWS,
     );
     call_table(
         CallTable::Blake2bRound,
         blake2b[1],
         1,
-        crate::tables::blake2b::CUT_ROWS,
+        crate::tables::blake2b::ROUND_CUT_ROWS,
     );
     call_table(
         CallTable::Jumpdest,

@@ -233,16 +233,16 @@ impl CallTable {
                 max_vars: BN254_CALL_MAX_VARS,
             }),
             CallTable::P256Steps | CallTable::P256Verify => None,
-            // BLAKE2b: the calls and the rounds each cut at 2^16 rows, as many
+            // BLAKE2b: the calls cut at 2^16 rows and the rounds at 2^18, as many
             // as the executor's budget lets a block make (4.2 M calls, 268 M
             // rounds: past what a block of 268 M gas can pay for).
             CallTable::Blake2b => Some(CallCaps {
                 max_tables: crate::tables::blake2b::MAX_CALL_TABLES,
-                max_vars: crate::tables::blake2b::CUT_LOG2,
+                max_vars: crate::tables::blake2b::CALL_CUT_LOG2,
             }),
             CallTable::Blake2bRound => Some(CallCaps {
                 max_tables: crate::tables::blake2b::MAX_ROUND_TABLES,
-                max_vars: crate::tables::blake2b::CUT_LOG2,
+                max_vars: crate::tables::blake2b::ROUND_CUT_LOG2,
             }),
             // A KZG point evaluation is about 14,700 base-field and 20,400
             // extension calls; a block of nothing else at 60 M gas (1,200
