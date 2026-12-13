@@ -4001,6 +4001,49 @@ fn a_statement_with_more_local_tables_than_groups_is_refused_before_their_airs()
     }
 }
 
+/// ★ The bound above is the statement's group count, so that count is held
+/// to the block's groups first: a statement that pads its groups past
+/// [`BlockFormat::max_groups`] to state as many LOCAL_BYTES tables is
+/// refused by the group cap before any of their AIRs is built.
+///
+/// Mutation: the group cap checked after the AIRs, as it was; the padded
+/// statement builds its LOCAL_BYTES AIRs first.
+#[test]
+fn a_statement_with_more_groups_than_a_block_takes_is_refused_before_local_airs() {
+    let elf = asm_elf_bytes("sub");
+    let plain = many_groups();
+    let opts = ProofOptions::default_test_options();
+    let proof = prove(&elf, &plain, &options(MaxRowsConfig::default(), 16));
+    let local = BlockFormat {
+        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
+        ..plain
+    };
+    assert!(local.local_lookups());
+    let padded = local.max_groups + 1;
+    let mut p = proof.clone();
+    p.groups.resize(padded, vec![0]);
+    p.table_num_vars.extend(std::iter::repeat_n(
+        crate::tables::local_bytes::LOG_ROWS as u8,
+        padded,
+    ));
+    let built = || crate::LOCAL_BYTES_AIRS_BUILT.with(std::cell::Cell::get);
+    let before = built();
+    let refused = block_whir::block_frame(p.statement(), &elf, &opts, &local)
+        .err()
+        .map(|e| format!("{e:?}"))
+        .expect("refused");
+    assert_eq!(
+        built() - before,
+        0,
+        "a LOCAL_BYTES AIR was built before the refusal"
+    );
+    let name = format!(
+        "{padded} groups — a block takes at most {}",
+        local.max_groups
+    );
+    assert!(refused.contains(&name), "{refused}");
+}
+
 /// What makes a block's ECREC tables, however many, prove what one table
 /// proves: the rows of several accepted ECREC (or ECREC_W) tables, put into
 /// one table and padded with zero rows, are an accepted one-table witness

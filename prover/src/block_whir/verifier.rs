@@ -191,6 +191,10 @@ pub(crate) fn block_frame_laps(
     } else {
         0
     };
+    // At most the groups a block takes, first: the group count bounds the
+    // LOCAL_BYTES tables below, so a statement cannot pad its groups to have
+    // their AIRs built.
+    check_group_count(statement.groups.len(), format.max_groups)?;
     // A group holds at most one LOCAL_BYTES table ([`check_local_groups`],
     // below, holds them to one a group with a local sender): more of them
     // than groups is refused here, before any of their AIRs is built.
@@ -289,7 +293,6 @@ pub(crate) fn block_frame_laps(
 
     // The groups are the statement's; their stacks are built here, from the
     // shapes and the verifier's stack cap.
-    check_group_count(statement.groups.len(), format.max_groups)?;
     let order = validate_groups(statement.groups, shapes.len())?;
     if let Some(base) = local_base {
         let senders: Vec<bool> = airs
