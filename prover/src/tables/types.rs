@@ -439,8 +439,17 @@ pub enum BusId {
     ShaK = 50,
 
     // =========================================================================
+    // BLAKE2b compression (`tables::blake2b`, `tables::blake2b_round`). ID 52
+    // stays reserved.
+    // =========================================================================
+    /// The round chain: `(T, I, I mod 10, v, m)`, the 16-word work vector and
+    /// the 16 message words as 32-bit halves (67 values), from the call row
+    /// (round 0) through BLAKE2B_ROUND's rows and back to the call row (round
+    /// R). Only BLAKE2B and BLAKE2B_ROUND send or receive on it.
+    Blake2bChain = 51,
+
+    // =========================================================================
     // bn254 G1 multiplication (`tables::bn254`, `tables::bn254_steps`).
-    // IDs 51 and 52 are BLAKE2b's reservation.
     // =========================================================================
     /// The step chain: `(curve, T, accumulator, base, round, op)`, the
     /// coordinates as their 64 halfwords, from the call row (seed) through
@@ -504,6 +513,7 @@ impl BusId {
             BusId::ShaRound => "ShaRound",
             BusId::ShaM => "ShaM",
             BusId::ShaK => "ShaK",
+            BusId::Blake2bChain => "Blake2bChain",
             BusId::BnChain => "BnChain",
             BusId::BnBit => "BnBit",
             BusId::JumpDestNext => "JumpDestNext",
@@ -554,6 +564,7 @@ impl TryFrom<u64> for BusId {
             48 => Ok(BusId::ShaRound),
             49 => Ok(BusId::ShaM),
             50 => Ok(BusId::ShaK),
+            51 => Ok(BusId::Blake2bChain),
             53 => Ok(BusId::BnChain),
             54 => Ok(BusId::BnBit),
             55 => Ok(BusId::JumpDestNext),
