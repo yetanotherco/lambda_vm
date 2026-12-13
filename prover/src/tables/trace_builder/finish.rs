@@ -3537,9 +3537,9 @@ impl<'a> FinishPlan<'a> {
                 family: family(super::super::blake2b_round::NAME),
                 rows: rows_of(rows as usize),
                 job: Box::new(move || {
-                    Ok(packed_if(
+                    Ok(super::super::blake2b_round::generate_as(
+                        &plan.tables[t],
                         pack,
-                        super::super::blake2b_round::generate(&plan.tables[t]),
                     ))
                 }),
             }

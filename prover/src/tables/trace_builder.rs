@@ -3313,9 +3313,8 @@ pub(crate) fn blake2b_call_tables(plan: &super::blake2b::Plan, pack: bool) -> Ca
             blake2b::generate(&plan.ops[start..end], &plan.lasts[start..end]),
         )
     };
-    let round = |spans: &Vec<super::blake2b_round::Span>| {
-        packed_if(pack, super::blake2b_round::generate(spans))
-    };
+    let round =
+        |spans: &Vec<super::blake2b_round::Span>| super::blake2b_round::generate_as(spans, pack);
     #[cfg(feature = "parallel")]
     let (calls, rounds) = {
         use rayon::prelude::*;

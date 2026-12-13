@@ -282,6 +282,109 @@ pub fn generate(spans: &[Span]) -> TraceTable<F, E> {
     out.finish()
 }
 
+/// [`generate`] held packed ([`TraceTable::pack_main_narrow`]'s form) when
+/// `pack`: the packed table is written row by row with no 64-bit copy.
+pub fn generate_as(spans: &[Span], pack: bool) -> TraceTable<F, E> {
+    if !pack {
+        return generate(spans);
+    }
+    match TraceTable::try_from_narrow_main(generate_packed(spans), 1) {
+        Ok(table) => table,
+        // Goldilocks with columns always packs; kept total all the same.
+        Err(_) => {
+            let mut table = generate(spans);
+            table.pack_main_narrow();
+            table
+        }
+    }
+}
+
+/// The packed columns of [`generate`]'s trace, bit for bit those
+/// [`multilinear::narrow::NarrowColumns::pack_row_major`] makes of it, filled
+/// without the 64-bit table (2^16 rows × 717 words = 376 MB a full table,
+/// against about 57 MB packed): each row is filled into one scratch row and
+/// its words written into their columns, a column starting one byte a cell and
+/// widening (its rows so far rewritten) the first time a word needs more.
+pub fn generate_packed(spans: &[Span]) -> multilinear::narrow::NarrowColumns {
+    let rows: u64 = spans.iter().map(|s| s.count).sum();
+    let n = (rows as usize).next_power_of_two().max(4);
+    let mut columns: Vec<PackedColumn> = (0..WIDTH).map(|_| PackedColumn::new(n)).collect();
+    let mut scratch = vec![0u64; WIDTH];
+    let mut row = 0usize;
+    for span in spans {
+        let mut v = span.v;
+        for k in 0..span.count {
+            scratch.fill(0);
+            v = fill_row(&mut scratch, span.t, span.first + k, &v, &span.m);
+            for (column, &x) in columns.iter_mut().zip(&scratch) {
+                column.put(row, x);
+            }
+            row += 1;
+        }
+    }
+    let widths: Vec<u8> = columns.iter().map(|c| c.width).collect();
+    let total: usize = columns.iter().map(|c| c.data.len()).sum();
+    // The bytes a group's upload reads: page-locked when that is on (as
+    // `pack_row_major`).
+    let mut data = multilinear::pinned::with_pinned(total, || Vec::with_capacity(total));
+    for column in &columns {
+        data.extend_from_slice(&column.data);
+    }
+    multilinear::narrow::NarrowColumns::from_parts(n, widths, data)
+        .expect("widths are 1, 2, 4 or 8 and the bytes rows x widths")
+}
+
+/// One column of [`generate_packed`]: `rows` cells at `width` bytes each,
+/// little-endian, zero until written.
+struct PackedColumn {
+    width: u8,
+    data: Vec<u8>,
+}
+
+impl PackedColumn {
+    fn new(rows: usize) -> Self {
+        Self {
+            width: 1,
+            data: vec![0; rows],
+        }
+    }
+
+    /// The bytes a word needs: 1, 2, 4 or 8 (as `narrow::width_of`).
+    fn width_of(x: u64) -> u8 {
+        match x {
+            0..=0xff => 1,
+            0x100..=0xffff => 2,
+            0x1_0000..=0xffff_ffff => 4,
+            _ => 8,
+        }
+    }
+
+    #[inline]
+    fn put(&mut self, row: usize, x: u64) {
+        if x == 0 {
+            return;
+        }
+        let need = Self::width_of(x);
+        if need > self.width {
+            self.widen(need);
+        }
+        let w = self.width as usize;
+        self.data[row * w..row * w + w].copy_from_slice(&x.to_le_bytes()[..w]);
+    }
+
+    /// Every cell rewritten at `width` bytes.
+    fn widen(&mut self, width: u8) {
+        let (old, new) = (self.width as usize, width as usize);
+        let rows = self.data.len() / old;
+        let mut data = vec![0u8; rows * new];
+        for (to, from) in data.chunks_exact_mut(new).zip(self.data.chunks_exact(old)) {
+            to[..old].copy_from_slice(from);
+        }
+        self.data = data;
+        self.width = width;
+    }
+}
+
 /// Every BITWISE lookup of one round (`v` before it, round `index`, message
 /// `m`), as `(is_xor, x, y)`: XOR's `(x, y)` or ARE_BYTES's pair. 264 a round:
 /// four XORs of eight bytes and one byte pair a G.

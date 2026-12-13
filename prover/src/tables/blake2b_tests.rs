@@ -471,6 +471,33 @@ fn b2_zero_rounds_and_chained_calls_across_cuts() {
     assert!(v.accepted(), "{v:?}");
 }
 
+/// ★ The packed round table filled directly (`generate_packed`, no 64-bit
+/// copy) is bit for bit the 64-bit table packed afterwards
+/// (`pack_main_narrow`): widths, offsets and bytes, for every table of
+/// honest calls (32-bit halves, so some columns widen past one byte)
+/// cut at 7 rows, a cut falling inside a call; and `generate_as` gives the
+/// same packed trace.
+#[test]
+fn b2_round_tables_pack_directly_as_after() {
+    let mut scene = Scene::of(&honest_blocks());
+    scene.cut = 7;
+    let plan = blake2b::plan(&scene.ops(), scene.cut);
+    assert!(plan.tables.len() > 2, "{} tables", plan.tables.len());
+    for (t, spans) in plan.tables.iter().enumerate() {
+        let mut wide = blake2b_round::generate(spans);
+        assert!(wide.pack_main_narrow(), "table {t}");
+        let after = wide.narrow_main().unwrap();
+        assert_eq!(&blake2b_round::generate_packed(spans), after, "table {t}");
+        let direct = blake2b_round::generate_as(spans, true);
+        assert_eq!(direct.narrow_main(), Some(after), "table {t}");
+        assert_eq!(direct.num_rows(), wide.num_rows(), "table {t}");
+        assert!(
+            after.widths().iter().any(|&w| w > 1),
+            "table {t}: a column past one byte"
+        );
+    }
+}
+
 /// ★ The call table's pins: 490 columns, 2 constraints, 241 interactions
 /// (the ECALL, x10, 27 word messages, 66 byte pairs, 144 XORs, the chain's
 /// two ends of 67 values), every one at multiplicity A.
