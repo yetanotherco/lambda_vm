@@ -498,6 +498,35 @@ fn b2_round_tables_pack_directly_as_after() {
     }
 }
 
+/// ★ The direct fill agrees with the 64-bit table on spans no block makes: a
+/// timestamp at the Goldilocks modulus, past it and at 2^64 - 1, and round
+/// indices that cross the modulus. The 64-bit table holds those cells
+/// reduced; the direct fill writes them reduced too.
+#[test]
+fn b2_round_tables_pack_directly_as_after_past_the_modulus() {
+    const P: u64 = 0xffff_ffff_0000_0001;
+    let scene = Scene::of(&honest_blocks());
+    let plan = blake2b::plan(&scene.ops(), blake2b::ROUND_CUT_ROWS as u64);
+    let honest = &plan.tables[0][0];
+    let spans: Vec<blake2b_round::Span> = [(P, 0), (P + 5, 3), (u64::MAX, 0), (7, P - 2)]
+        .into_iter()
+        .map(|(t, first)| blake2b_round::Span {
+            t,
+            first,
+            count: 4,
+            ..honest.clone()
+        })
+        .collect();
+    let mut wide = blake2b_round::generate(&spans);
+    assert!(wide.pack_main_narrow());
+    let after = wide.narrow_main().unwrap();
+    assert_eq!(&blake2b_round::generate_packed(&spans), after);
+    assert_eq!(
+        blake2b_round::generate_as(&spans, true).narrow_main(),
+        Some(after)
+    );
+}
+
 /// ★ The same at the production cut (2^18 rows): two calls of 100,000 and
 /// 70,000 rounds share ONE round table (more than 2^16 rows, so the old
 /// cut's box byte gate did not cover a table this tall): packed directly is

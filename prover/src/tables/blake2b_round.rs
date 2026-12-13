@@ -305,6 +305,10 @@ pub fn generate_as(spans: &[Span], pack: bool) -> TraceTable<F, E> {
 /// against about 227 MB packed): each row is filled into one scratch row and
 /// its words written into their columns, a column starting one byte a cell and
 /// widening (its rows so far rewritten) the first time a word needs more.
+/// The timestamp and the round index, the two cells a span sets at 64 bits,
+/// are written reduced as [`generate`]'s field cells are, so the two agree on
+/// every span, not only on a block's (whose timestamps and indices are far
+/// below the modulus); every other cell is under 2^32 by its fill.
 pub fn generate_packed(spans: &[Span]) -> multilinear::narrow::NarrowColumns {
     let rows: u64 = spans.iter().map(|s| s.count).sum();
     let n = (rows as usize).next_power_of_two().max(4);
@@ -316,6 +320,8 @@ pub fn generate_packed(spans: &[Span]) -> multilinear::narrow::NarrowColumns {
         for k in 0..span.count {
             scratch.fill(0);
             v = fill_row(&mut scratch, span.t, span.first + k, &v, &span.m);
+            scratch[T] = canonical(scratch[T]);
+            scratch[I] = canonical(scratch[I]);
             for (column, &x) in columns.iter_mut().zip(&scratch) {
                 column.put(row, x);
             }
@@ -332,6 +338,17 @@ pub fn generate_packed(spans: &[Span]) -> multilinear::narrow::NarrowColumns {
     }
     multilinear::narrow::NarrowColumns::from_parts(n, widths, data)
         .expect("widths are 1, 2, 4 or 8 and the bytes rows x widths")
+}
+
+/// `x` as the field holds it: reduced once (as `FE::from`).
+#[inline]
+fn canonical(x: u64) -> u64 {
+    use math::field::goldilocks::GOLDILOCKS_PRIME;
+    if x >= GOLDILOCKS_PRIME {
+        x - GOLDILOCKS_PRIME
+    } else {
+        x
+    }
 }
 
 /// One column of [`generate_packed`]: `rows` cells at `width` bytes each,
