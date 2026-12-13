@@ -1613,21 +1613,27 @@ fn b2_neg_the_statement_is_bounded() {
     .expect("tables at the height cap");
 }
 
-/// ★ The admission's pins: a round row costs 925 host bytes (measured 924),
-/// the base 32 GiB, tables are counted at the 2^18 cut, and a run is refused
-/// by name one byte past the target and admitted at it; no rounds, no target.
+/// ★ The admission's pins: a packed round row is charged 1024 host bytes
+/// (the slope that covers the resident sets measured at 47.94 M and 60 M
+/// rounds), the base 32 GiB, tables are counted at the 2^18 cut, and a run is
+/// refused by name one byte past the target and admitted at it; no rounds, no
+/// target.
 #[test]
 fn b2_admission_counts_tables_at_the_cut() {
-    assert_eq!(blake2b::ROW_BYTES, 925);
+    use blake2b::Kept;
+    const GIB: u64 = 1 << 30;
+    assert_eq!(blake2b::ROW_BYTES, 1024);
     assert_eq!(blake2b::BASE_BYTES, 32 << 30);
     assert_eq!(blake2b::ROUND_CUT_ROWS, 1 << 18);
     let rounds = 3 * blake2b::ROUND_CUT_ROWS as u64 + 1;
     let need = 4 * blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES + blake2b::BASE_BYTES;
-    blake2b::admit(rounds, need).expect("admitted at the target");
-    match blake2b::admit(rounds, need - 1) {
+    blake2b::admit(rounds, Kept::PACKED, need).expect("admitted at the target");
+    match blake2b::admit(rounds, Kept::PACKED, need - 1) {
         Err(crate::Error::Prover(e)) => {
             assert!(
-                e.starts_with("BLAKE2B_ROUND: 786433 rounds make 4 tables of 2^18 rows"),
+                e.starts_with(
+                    "BLAKE2B_ROUND: 786433 rounds make 4 tables of 2^18 rows, about 1.0 GiB"
+                ),
                 "{e}"
             );
             assert!(e.contains("the base proof's 32.0 GiB"), "{e}");
@@ -1635,14 +1641,98 @@ fn b2_admission_counts_tables_at_the_cut() {
         other => panic!("{other:?}"),
     }
     // Under the base alone: refused at the first round, admitted at none.
-    assert!(blake2b::admit(1, blake2b::BASE_BYTES).is_err());
-    blake2b::admit(0, 0).expect("no rounds, no target");
+    assert!(blake2b::admit(1, Kept::PACKED, blake2b::BASE_BYTES).is_err());
+    blake2b::admit(0, Kept::PACKED, 0).expect("no rounds, no target");
+    // The charge covers the resident sets measured (box, 12-13): 77.6 GiB
+    // at 47.94 M rounds (183 tables), 88.3 GiB at 60 M (229 tables).
+    let charged = |tables: u64| {
+        (blake2b::BASE_BYTES + tables * blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES) as f64
+            / GIB as f64
+    };
+    assert!(charged(183) >= 77.6, "{}", charged(183));
+    assert!(charged(229) >= 88.3, "{}", charged(229));
     // A 60 GiB machine (target 50 GiB) takes 18 GiB of round tables, a
-    // 125 GiB one (115) 83 GiB: 79 and 367 tables of 2^18 (about 20.7 M and
-    // 96.2 M rounds).
+    // 125 GiB one (115) 83 GiB: 72 and 332 tables of 2^18 (about 18.9 M and
+    // 87.0 M rounds).
     let max_tables = |target: u64| {
         (target - blake2b::BASE_BYTES) / (blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES)
     };
-    assert_eq!(max_tables(50 << 30), 79);
-    assert_eq!(max_tables(115 << 30), 367);
+    assert_eq!(max_tables(50 << 30), 72);
+    assert_eq!(max_tables(115 << 30), 332);
+}
+
+/// ★ The admission charges what the builder keeps. Wide tables (no packing)
+/// are charged eight bytes a cell: the cap's 64 M rounds, 244 full tables,
+/// are 57.2 GiB packed over the base and several times that wide, so a
+/// target that takes them packed refuses them wide, by name. A test's cut
+/// charges its own padded height. And the base is what the process already
+/// holds when that is more than a fresh process's 32 GiB: a coordinator
+/// resident at 39 GiB on a 58 GiB machine (a target of 48 GiB) is refused the
+/// 16 GiB of round tables a fresh process is admitted.
+#[test]
+fn b2_admission_charges_the_kept_form_and_the_held_base() {
+    use blake2b::Kept;
+    const GIB: u64 = 1 << 30;
+    let cut = blake2b::ROUND_CUT_ROWS as u64;
+    assert_eq!(
+        blake2b::WIDE_ROW_BYTES,
+        8 * blake2b_round::WIDTH as u64 + 157
+    );
+    let wide = Kept {
+        packed: false,
+        ..Kept::PACKED
+    };
+    let rounds = 64 * cut;
+    let packed_need = blake2b::BASE_BYTES + 64 * cut * blake2b::ROW_BYTES;
+    let wide_need = blake2b::BASE_BYTES + 64 * cut * blake2b::WIDE_ROW_BYTES;
+    assert_eq!(packed_need, 48 * GIB);
+    assert!(wide_need > 120 * GIB, "{wide_need}");
+    blake2b::admit(rounds, Kept::PACKED, packed_need).expect("packed at its target");
+    match blake2b::admit(rounds, wide, packed_need) {
+        Err(crate::Error::Prover(e)) => assert!(
+            e.starts_with("BLAKE2B_ROUND: 16777216 rounds make 64 tables of 2^18 rows kept wide"),
+            "{e}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    blake2b::admit(rounds, wide, wide_need).expect("wide at its own target");
+    assert!(blake2b::admit(rounds, wide, wide_need - 1).is_err());
+
+    // A test's cut: 3 tables of 32 rows, not of 2^18.
+    let small = Kept {
+        cut: 32,
+        ..Kept::PACKED
+    };
+    let need = blake2b::BASE_BYTES + 3 * 32 * blake2b::ROW_BYTES;
+    blake2b::admit(65, small, need).expect("three small tables");
+    match blake2b::admit(65, small, need - 1) {
+        Err(crate::Error::Prover(e)) => assert!(
+            e.starts_with("BLAKE2B_ROUND: 65 rounds make 3 tables of 2^5 rows,"),
+            "{e}"
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // The held base: 64 tables are 16 GiB.
+    let rounds = 64 * cut;
+    blake2b::admit(rounds, Kept::PACKED, 48 * GIB).expect("a fresh process: 32 + 16 at the target");
+    let resident = Kept {
+        held: 39 * GIB,
+        ..Kept::PACKED
+    };
+    match blake2b::admit(rounds, resident, 48 * GIB) {
+        Err(crate::Error::Prover(e)) => {
+            assert!(e.contains("the base proof's 39.0 GiB"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    blake2b::admit(rounds, resident, 55 * GIB - 1).expect_err("39 + 16 past the target");
+    blake2b::admit(rounds, resident, 55 * GIB).expect("39 + 16 at the target");
+    // Holding less than the base charges the base.
+    let light = Kept {
+        held: 5 * GIB,
+        ..Kept::PACKED
+    };
+    blake2b::admit(rounds, light, 48 * GIB).expect("32 + 16 at the target");
+    assert!(blake2b::admit(rounds, light, 48 * GIB - 1).is_err());
 }

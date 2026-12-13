@@ -6426,6 +6426,10 @@ pub struct StreamSkip {
     /// [`crate::tables::blake2b::ROUND_CUT_ROWS`] ([`Self::blake2b_round_cut`]);
     /// zero: that cut.
     pub blake2b_round_rows: usize,
+    /// The memory target the BLAKE2B_ROUND admission reads instead of the
+    /// host's ([`crate::block_whir::memory_target_bytes`]): a test's, so its
+    /// small block is admitted on a host under the base's 32 GiB.
+    pub blake2b_admission_target: Option<u64>,
     /// Pack each table the build generates at the bytes its columns need as
     /// soon as it is generated (`TraceTable::pack_main_narrow`), so the build
     /// never holds its tables at eight bytes a cell; the words are the same.

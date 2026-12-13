@@ -1128,6 +1128,13 @@ impl<'a> WindowedTraceBuilder<'a> {
         Ok(self)
     }
 
+    /// The BLAKE2B_ROUND admission reads `bytes` as its memory target
+    /// instead of the host's ([`StreamSkip::blake2b_admission_target`]).
+    pub(crate) fn blake2b_admission_target(mut self, bytes: u64) -> Self {
+        self.emitted.blake2b_admission_target = Some(bytes);
+        self
+    }
+
     /// The bn254 steps cut at `rows` rows a table (a power of two) instead of
     /// [`crate::call_tables::BN254_STEPS_CUT`]: a test's small block crosses
     /// step tables.

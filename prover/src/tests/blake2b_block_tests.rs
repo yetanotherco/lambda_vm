@@ -25,6 +25,16 @@ fn options() -> crate::block_whir::BlockOptions {
     super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9)
 }
 
+/// The tests' deviations: the BLAKE2B_ROUND admission reads no host (a host
+/// under the base's 32 GiB would refuse every block with a round); its own
+/// edges are `tables::blake2b_tests`'.
+fn deviations() -> Deviations {
+    Deviations {
+        blake2b_admission_target: Some(u64::MAX),
+        ..Deviations::default()
+    }
+}
+
 /// Whether the verifier takes `proof` under `checks`.
 fn verdict(proof: &BlockWhirProof, elf: &[u8], checks: VerifierChecks) -> bool {
     matches!(
@@ -100,7 +110,7 @@ fn a_blake2b_block_proves_and_verifies() {
     for (cut, round_tables) in [(None, 1u64), (Some(32), 3)] {
         let deviations = Deviations {
             blake2b_round_cut: cut,
-            ..Deviations::default()
+            ..deviations()
         };
         let (proof, _) =
             prove_block_whir_with(&elf, &[], &test, &words_format(), &options(), &deviations)
@@ -143,7 +153,7 @@ fn a_blake2b_block_needs_both_kinds() {
             &test,
             &words_format(),
             &options(),
-            &Deviations::default(),
+            &deviations(),
             true,
             &|_, _| {},
             &mut stamps,
@@ -196,7 +206,7 @@ fn windowed_proof(elf: &[u8], left_out: &[CallTable]) -> BlockWhirProof {
         &test,
         &words_format(),
         &options(),
-        &Deviations::default(),
+        &deviations(),
         true,
         &|_, _| {},
         &mut stamps,
@@ -314,7 +324,7 @@ fn an_understated_round_count_or_a_moved_round_table_is_refused() {
     let test = ProofOptions::default_test_options();
     let deviations = Deviations {
         blake2b_round_cut: Some(32),
-        ..Deviations::default()
+        ..deviations()
     };
     let (honest, _) =
         prove_block_whir_with(&elf, &[], &test, &words_format(), &options(), &deviations)
@@ -389,15 +399,9 @@ fn a_block_of_zero_round_calls_proves_and_verifies_without_round_tables() {
         })
         .flat_map(u64::to_le_bytes)
         .collect();
-    let (proof, _) = prove_block_whir_with(
-        &elf,
-        &[],
-        &test,
-        &words_format(),
-        &options(),
-        &Deviations::default(),
-    )
-    .expect("the block proves");
+    let (proof, _) =
+        prove_block_whir_with(&elf, &[], &test, &words_format(), &options(), &deviations())
+            .expect("the block proves");
     assert_eq!(proof.call_tables, vec![[CallTable::Blake2b.id(), 1]]);
     assert_eq!(proof.public_output, out);
     assert!(verify_block_whir(&proof, &elf, &test, &words_format()).unwrap_or(false));

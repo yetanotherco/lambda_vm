@@ -135,11 +135,21 @@ pub struct Plan {
     pub tables: Vec<Vec<Span>>,
 }
 
-/// Host bytes a BLAKE2B_ROUND row costs the base proof: MEASURED 924 (box,
-/// 12-13, LAMBDA_VM_TRACE=memlog: the base's host peak 38.91 GiB at 7,995,392
-/// rows and 59.59 GiB at 32,014,336), rounded up; the packed row alone is 867
-/// (667 one-byte columns and 50 four-byte ones).
-pub const ROW_BYTES: u64 = 925;
+/// Host bytes a packed BLAKE2B_ROUND row is charged: 1024. The line through
+/// the first two readings (box, 12-13, LAMBDA_VM_TRACE=memlog: the base's
+/// host peak 38.91 GiB at 7,995,392 rows and 59.59 GiB at 32,014,336) has a
+/// slope of 924, the packed row alone 867 (667 one-byte columns and 50
+/// four-byte ones); the resident set MEASURED at the high end sits above that
+/// line (77.6 GiB at 47.94 M rounds, 88.3 GiB at 60 M, against 73.3 and 83.7
+/// at 925 a row), so the charge is the slope that covers both with
+/// [`BASE_BYTES`]: 77.7 and 89.2 GiB.
+pub const ROW_BYTES: u64 = 1024;
+
+/// Host bytes a BLAKE2B_ROUND row is charged when the builder keeps the
+/// table wide (no `StreamSkip::pack`): eight bytes a cell, and what
+/// [`ROW_BYTES`] charges a packed row past its 867 bytes. DERIVED from the
+/// trace's width; no wide run was measured.
+pub const WIDE_ROW_BYTES: u64 = 8 * super::blake2b_round::WIDTH as u64 + (ROW_BYTES - 867);
 
 /// Host bytes the base proof holds besides its round rows: MEASURED 32.0 GiB
 /// (box, 12-13, LAMBDA_VM_TRACE=memlog, one card, 178.7 GiB cgroup: the
@@ -150,30 +160,65 @@ pub const ROW_BYTES: u64 = 925;
 /// instead: the constant is kept for every machine.
 pub const BASE_BYTES: u64 = 32 << 30;
 
+/// The round tables as the builder keeps them until their groups open, and
+/// what the process holds when it asks: what [`admit`] charges.
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    /// Rows a table is cut at (`StreamSkip::blake2b_round_cut`); a table is
+    /// charged at its padded height, the next power of two.
+    pub cut: usize,
+    /// Whether the builder packs each table as it is generated
+    /// (`StreamSkip::pack`); else it stays at eight bytes a cell.
+    pub packed: bool,
+    /// The process's held bytes now (`block_whir::held_bytes`): a resident
+    /// coordinator's caches make it more than a fresh process's.
+    pub held: u64,
+}
+
+impl Kept {
+    /// The production build's: packed tables at the 2^18 cut, a fresh
+    /// process.
+    pub const PACKED: Self = Self {
+        cut: ROUND_CUT_ROWS,
+        packed: true,
+        held: 0,
+    };
+}
+
 /// Refuses, by name, a run whose round tables, kept on the host until their
-/// groups open, would pass what the base leaves of `target` bytes: `target`
-/// minus [`BASE_BYTES`] (stage 1 keeps them all). A run with no rounds is
-/// always admitted. Reach: it counts the round tables and a measured base;
-/// what the process holds besides (a resident coordinator's caches, about 7
-/// GiB more on the live pair's coordinator) is not counted, so a machine near
-/// the edge can still run out of memory a few GiB before the named refusal.
-pub fn admit(rounds: u64, target: u64) -> Result<(), crate::Error> {
+/// groups open, would pass what the base leaves of `target` bytes (stage 1
+/// keeps them all). The tables are charged as `kept` holds them: every table
+/// at its padded height, a row at [`ROW_BYTES`] packed or [`WIDE_ROW_BYTES`]
+/// wide. The base is the larger of [`BASE_BYTES`] and what the process
+/// already holds (`kept.held`): a resident coordinator that holds more than a
+/// fresh process's base is refused by name where it would have run out of
+/// memory. A run with no rounds is always admitted.
+pub fn admit(rounds: u64, kept: Kept, target: u64) -> Result<(), crate::Error> {
     if rounds == 0 {
         return Ok(());
     }
-    let tables = rounds.div_ceil(ROUND_CUT_ROWS as u64);
-    let bytes = tables * ROUND_CUT_ROWS as u64 * ROW_BYTES;
-    let room = target.saturating_sub(BASE_BYTES);
+    let cut = kept.cut.max(1) as u64;
+    let height = cut.next_power_of_two().max(4);
+    let tables = rounds.div_ceil(cut);
+    let (row, form) = if kept.packed {
+        (ROW_BYTES, "")
+    } else {
+        (WIDE_ROW_BYTES, " kept wide")
+    };
+    let bytes = tables.saturating_mul(height).saturating_mul(row);
+    let base = BASE_BYTES.max(kept.held);
+    let room = target.saturating_sub(base);
     if bytes > room {
         let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
         return Err(crate::Error::Prover(format!(
-            "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{ROUND_CUT_LOG2} rows, about {:.1} \
+            "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{} rows{form}, about {:.1} \
              GiB kept on the host until their groups open, over the {:.1} GiB the base proof's {:.1} GiB \
              leaves of the host's memory target of {:.1} GiB (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB); this \
              build does not regenerate them",
+            height.trailing_zeros(),
             gib(bytes),
             gib(room),
-            gib(BASE_BYTES),
+            gib(base),
             gib(target),
         )));
     }

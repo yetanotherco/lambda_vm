@@ -66,6 +66,8 @@ fn windowed_finish(
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .map(|b| if fault { b.bn254_result_fault() } else { b })
+        // `test_blake2b`'s rounds are admitted on any host.
+        .map(|b| b.blake2b_admission_target(u64::MAX))
         .expect("the builder");
     let window = 1000;
     let body = logs.len() - 1;

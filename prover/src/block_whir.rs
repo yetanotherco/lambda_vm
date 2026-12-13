@@ -268,6 +268,25 @@ pub fn memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
+/// What this process holds now that a block's base does not take back: its
+/// resident set (Linux `VmRSS`) less the allocator's freed pages still
+/// resident ([`held_from`]). 0 where the resident set is not read (off
+/// Linux). The BLAKE2B_ROUND admission's base is at least this
+/// (`tables::blake2b::admit`).
+pub(crate) fn held_bytes() -> u64 {
+    held_from(memlog::proc_rss_bytes(), crate::alloc_purge::stats())
+}
+
+/// `rss` less the allocator's resident bytes past its active ones (its dirty
+/// pages, which the next allocations reuse, the page-locked pool's free part
+/// already off: [`crate::alloc_purge::stats`]); `rss` whole without the
+/// allocator's statistics, 0 without `rss`.
+fn held_from(rss: Option<usize>, stats: Option<crate::alloc_purge::AllocStats>) -> u64 {
+    let Some(rss) = rss else { return 0 };
+    let reusable = stats.map_or(0, |s| s.resident.saturating_sub(s.active));
+    rss.saturating_sub(reusable) as u64
+}
+
 /// `LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB` in `env` as bytes ([`parse_target_gib`]).
 /// Its old name is not read here: set, it refuses the prove.
 fn memory_target_knob(env: impl Fn(&str) -> Option<String>) -> Option<u64> {
@@ -4444,6 +4463,11 @@ pub(crate) struct Deviations {
     /// `tables::blake2b::ROUND_CUT_ROWS`: a small block's calls cross round tables
     /// and groups.
     pub blake2b_round_cut: Option<usize>,
+    /// The BLAKE2B_ROUND admission's memory target instead of the host's
+    /// ([`memory_target_bytes`]): a test's small block is admitted on a host
+    /// under the base's 32 GiB. The regeneration target
+    /// ([`Self::memory_target`]) is another reading and is left alone.
+    pub blake2b_admission_target: Option<u64>,
 }
 
 /// What a host-only build ([`Deviations::host_only`]) drained: its groups,
@@ -9595,6 +9619,9 @@ fn prove_streamed_on_host<'a>(
                 }
                 if let Some(rows) = deviations.blake2b_round_cut {
                     builder = builder.blake2b_round_cut(rows)?;
+                }
+                if let Some(bytes) = deviations.blake2b_admission_target {
+                    builder = builder.blake2b_admission_target(bytes);
                 }
                 if options.drop_streamed_ops {
                     builder = builder.drop_streamed_ops()?;
