@@ -371,8 +371,14 @@ fn guest_case(reps: u8, block: &Block) -> Vec<u8> {
 /// The `blake2f_cases` guest (the ethrex guest's crypto provider) run on
 /// `input`: its public output, its cycles and its BLAKE2B calls.
 fn run_blake2f_cases(input: &[u8]) -> (Vec<u8>, usize, usize) {
+    run_guest("blake2f_cases", input)
+}
+
+/// The guest `name` (under program_artifacts/rust) run on `input`: its public
+/// output, its cycles and its BLAKE2B calls.
+fn run_guest(name: &str, input: &[u8]) -> (Vec<u8>, usize, usize) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("program_artifacts/rust/blake2f_cases.elf");
+        .join(format!("program_artifacts/rust/{name}.elf"));
     let bytes = std::fs::read(&path)
         .unwrap_or_else(|e| panic!("{} (make compile-programs-rust): {e}", path.display()));
     let program = crate::elf::Elf::load(&bytes).unwrap();
@@ -438,4 +444,73 @@ fn the_providers_blake2f_is_one_call_of_bounded_cycles() {
         per_call[0] <= 200,
         "at most 200 cycles a call: {per_call:?}"
     );
+}
+
+/// EIP-152's raw precompile input: the rounds big-endian, `h`, `m` and `t` as
+/// little-endian words, then the flag byte.
+fn eip152_raw(rounds: [u8; 4], h: &[u64; 8], m: &[u64; 16], t: [u64; 2], flag: u8) -> Vec<u8> {
+    let mut raw = rounds.to_vec();
+    for word in h.iter().chain(m).chain(&t) {
+        raw.extend_from_slice(&word.to_le_bytes());
+    }
+    raw.push(flag);
+    raw
+}
+
+/// The `blake2f_evm_cases` guest's input: each raw input as `len (2 LE) ‖ bytes`.
+fn evm_cases_input(raws: &[Vec<u8>]) -> Vec<u8> {
+    let mut input = Vec::new();
+    for raw in raws {
+        input.extend_from_slice(&u16::try_from(raw.len()).unwrap().to_le_bytes());
+        input.extend_from_slice(raw);
+    }
+    input
+}
+
+/// ★ BLAKE2F through GP2's own precompile entry (EIP-152's parser) and the
+/// block guest's `Crypto` adapter, in the `blake2f_evm_cases` guest: EIP-152's
+/// vectors 0 to 3 (empty, 212 bytes, 214 bytes, flag 2) halt without a single
+/// BLAKE2B call; vectors 4 to 7 give the vectors' answers, one call each; and a
+/// call whose rounds read differently big- and little-endian (258), with two
+/// distinct nonzero `t` words, gives the software's answer, so the rounds' byte
+/// order and the counter's word order reach the call as the parser read them.
+#[test]
+fn the_gp2_precompile_parses_eip152_and_calls_once() {
+    let (h, m, _) = body();
+    let v5 = eip152_raw(12u32.to_be_bytes(), &h, &m, [3, 0], 1);
+    let mut long = vec![0u8];
+    long.extend_from_slice(&v5);
+    let mut flag2 = v5.clone();
+    *flag2.last_mut().unwrap() = 2;
+    let invalid = [Vec::new(), v5[1..].to_vec(), long, flag2];
+    assert_eq!(
+        invalid.iter().map(Vec::len).collect::<Vec<_>>(),
+        [0, 212, 214, 213]
+    );
+    let (output, _, calls) = run_guest("blake2f_evm_cases", &evm_cases_input(&invalid));
+    assert_eq!(output, [1, 1, 1, 1], "vectors 0 to 3 halt");
+    assert_eq!(calls, 0, "no BLAKE2B call for an input the parser refuses");
+
+    let mut raws = Vec::new();
+    let mut want = Vec::new();
+    for (block, answer) in eip152_cases() {
+        raws.push(eip152_raw(
+            block.rounds.to_be_bytes(),
+            &block.h,
+            &block.m,
+            block.t,
+            u8::try_from(block.f).unwrap(),
+        ));
+        want.push(0);
+        want.extend(answer.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    let t = [0x0123_4567_89ab_cdef, 0x0fed_cba9_8765_4321];
+    raws.push(eip152_raw(258u32.to_be_bytes(), &h, &m, t, 0));
+    let mut answer = h;
+    compress(258, &mut answer, &m, t, false);
+    want.push(0);
+    want.extend(answer.iter().flat_map(|w| w.to_le_bytes()));
+    let (output, _, calls) = run_guest("blake2f_evm_cases", &evm_cases_input(&raws));
+    assert_eq!(output, want, "the vectors' and the software's answers");
+    assert_eq!(calls, raws.len(), "one BLAKE2B call a valid input");
 }
