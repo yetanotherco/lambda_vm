@@ -372,6 +372,134 @@ fn an_understated_round_count_or_a_moved_round_table_is_refused() {
     assert!(refused(&p), "a round table moved out of group {g}");
 }
 
+/// The word format on a stack of 2^10 cells: every BLAKE2b table is past it,
+/// so each is a group of its own (a table past the stack is never split).
+fn split_format() -> BlockFormat {
+    let mut format = words_format();
+    format.zf.whir_stack = multilinear::whir_chain::StackVars::new(10).expect("a valid stack");
+    format.max_groups = block_whir::BLOCK_MAX_GROUPS;
+    format
+}
+
+/// ★ A call whose rounds cross proof groups. Under a small stack the call
+/// table and the three round tables (a cut of 32 rows; the 70-round call is
+/// in all three) are in four different groups, asserted from the proof's own
+/// partition; the honest block verifies at the base and at level 1 (the
+/// recursion's closed program executes on it). The control leaves the middle
+/// round table out of the same build: its statement is well formed (one call
+/// table, two round tables), every check but the block-wide bus balance takes
+/// it, and the balance refuses it, at the base and at level 1's closure. So
+/// what holds a call's rounds together across groups is the one balance over
+/// every group, and it is load-bearing.
+#[test]
+fn a_call_across_proof_groups_proves_and_verifies_and_its_missing_table_is_refused() {
+    use crate::lfm::executor::execute;
+    use crate::lfm::whir_block::block_leaf_arena;
+    let elf = asm_elf_bytes("test_blake2b");
+    let test = ProofOptions::default_test_options();
+    let format = split_format();
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let (calls, rounds) = (CallTable::Blake2b.id(), CallTable::Blake2bRound.id());
+    let prove = |left_out: Option<usize>| {
+        let mut traces = super::bn254_block_tests::windowed_build_round_cut(&elf, 32);
+        if let Some(t) = left_out {
+            for (kind, tables) in &mut traces.call_tables {
+                if *kind == CallTable::Blake2bRound {
+                    assert_eq!(tables.len(), 3, "three round tables at the cut");
+                    tables.remove(t);
+                }
+            }
+        }
+        let mut stamps = block_whir::BlockStamps::default();
+        block_whir::prove_traces(
+            &program,
+            &elf,
+            &mut traces,
+            &test,
+            &format,
+            &options(),
+            &deviations(),
+            true,
+            &|_, _| {},
+            &mut stamps,
+        )
+        .expect("the build proves")
+    };
+    let takes = |proof: &BlockWhirProof, checks: VerifierChecks| {
+        matches!(
+            block_whir::verify_block_whir_traced(proof, &elf, &test, &format, checks),
+            Ok(Ok(()))
+        )
+    };
+    // The group of each named table, from the proof's partition.
+    let groups_of = |proof: &BlockWhirProof, tables: &[&str]| -> Vec<usize> {
+        let frame =
+            block_whir::block_frame(proof.statement(), &elf, &test, &format).expect("the frame");
+        let names: Vec<String> = frame
+            .airs
+            .air_refs()
+            .iter()
+            .map(|a| a.name().to_string())
+            .collect();
+        tables
+            .iter()
+            .map(|table| {
+                let t = names.iter().position(|n| n == table).expect("the table") as u32;
+                proof
+                    .groups
+                    .iter()
+                    .position(|g| g.contains(&t))
+                    .expect("the table's group")
+            })
+            .collect()
+    };
+    let level_1 = |proof: &BlockWhirProof| {
+        let plan = crate::lfm::levels::level_plan(&elf, &test, &format, proof.statement(), None)
+            .expect("the level plan derives");
+        let closed = plan.closed_block_program().expect("level 1 emits");
+        let arena = block_leaf_arena(&plan, proof, 0).expect("the arena");
+        execute(&closed, &arena).map(|_| ())
+    };
+
+    let honest = prove(None);
+    assert_eq!(honest.call_tables, vec![[calls, 1], [rounds, 3]]);
+    assert_eq!(honest.public_output, compressed());
+    let mut groups = groups_of(
+        &honest,
+        &[
+            "BLAKE2B[0]",
+            "BLAKE2B_ROUND[0]",
+            "BLAKE2B_ROUND[1]",
+            "BLAKE2B_ROUND[2]",
+        ],
+    );
+    println!("BLAKE2B GROUPS: {groups:?} of {}", honest.groups.len());
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(groups.len(), 4, "four tables in four groups: {groups:?}");
+    assert!(takes(&honest, VerifierChecks::ALL), "the base verifies");
+    level_1(&honest).expect("level 1 accepts the honest block");
+
+    let forger = prove(Some(1));
+    assert_eq!(forger.call_tables, vec![[calls, 1], [rounds, 2]]);
+    let mut groups = groups_of(
+        &forger,
+        &["BLAKE2B[0]", "BLAKE2B_ROUND[0]", "BLAKE2B_ROUND[1]"],
+    );
+    groups.sort_unstable();
+    groups.dedup();
+    assert_eq!(groups.len(), 3, "three tables in three groups: {groups:?}");
+    assert!(!takes(&forger, VerifierChecks::ALL), "the base refuses");
+    let unbalanced = VerifierChecks {
+        balance: false,
+        ..VerifierChecks::ALL
+    };
+    assert!(takes(&forger, unbalanced), "only the balance refuses");
+    let refused = level_1(&forger);
+    assert!(refused.is_err(), "level 1 refuses at the bus closure");
+    println!("LEVEL 1 MISSING ROUND TABLE: {:?}", refused.err());
+}
+
 /// ★ A block whose BLAKE2b calls all make zero rounds (EIP-152's vector 4,
 /// with f = 1 and f = 0) states BLAKE2B alone, no BLAKE2B_ROUND, proves and
 /// verifies, and commits the executor's compressions.
