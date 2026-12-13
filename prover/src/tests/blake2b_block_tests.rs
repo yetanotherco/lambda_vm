@@ -388,9 +388,11 @@ fn split_format() -> BlockFormat {
 /// recursion's closed program executes on it). The control leaves the middle
 /// round table out of the same build: its statement is well formed (one call
 /// table, two round tables), every check but the block-wide bus balance takes
-/// it, and the balance refuses it, at the base and at level 1's closure. So
-/// what holds a call's rounds together across groups is the one balance over
-/// every group, and it is load-bearing.
+/// it and the balance refuses it at the base, and level 1's closed program
+/// refuses it too (where in level 1 is not isolated here; the no-rounds
+/// forger's test isolates the closure). So what holds a call's rounds
+/// together across groups is the one balance over every group, and it is
+/// load-bearing.
 #[test]
 fn a_call_across_proof_groups_proves_and_verifies_and_its_missing_table_is_refused() {
     use crate::lfm::executor::execute;
@@ -496,7 +498,7 @@ fn a_call_across_proof_groups_proves_and_verifies_and_its_missing_table_is_refus
     };
     assert!(takes(&forger, unbalanced), "only the balance refuses");
     let refused = level_1(&forger);
-    assert!(refused.is_err(), "level 1 refuses at the bus closure");
+    assert!(refused.is_err(), "level 1 refuses the forger");
     println!("LEVEL 1 MISSING ROUND TABLE: {:?}", refused.err());
 }
 
