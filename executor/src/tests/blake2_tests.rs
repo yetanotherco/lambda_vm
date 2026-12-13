@@ -7,7 +7,10 @@ use crate::blake2::{
     BLAKE2B_SYSCALL_NUMBER, BLOCK_BYTES, BLOCK_WORDS, Blake2Budget, Blake2Refusal, Block, IV,
     MAX_CALLS, MAX_ROUNDS, compress, init, pointer_ok, rounds_from, run_call,
 };
+use crate::vm::instruction::decoding::Instruction;
+use crate::vm::instruction::execution::ExecutionError;
 use crate::vm::memory::Memory;
+use crate::vm::registers::Registers;
 
 /// EIP-152's vectors 4 to 7 share `h`, `m` and `t` (RFC 7693's "abc"); they
 /// differ in the rounds and `f`.
@@ -285,4 +288,71 @@ fn the_budget_takes_calls_and_rounds_before_they_run() {
         budget.take(&memory, PTR + 0x3000),
         Err(Blake2Refusal::OverBudget { .. })
     ));
+}
+
+/// The call through the instruction with `x10 = ptr`; every register and the
+/// pc's step checked, and its log `[number, x10, 0]`.
+fn call(memory: &mut Memory, ptr: u64) -> Result<(), ExecutionError> {
+    let mut pc = 0;
+    let mut registers = Registers::default();
+    for reg in 1..32u32 {
+        registers.write(reg, 0x1000 + u64::from(reg)).unwrap();
+    }
+    registers.write(17, BLAKE2B_SYSCALL_NUMBER).unwrap();
+    registers.write(10, ptr).unwrap();
+    let before: Vec<u64> = (0..32u32).map(|r| registers.read(r).unwrap()).collect();
+    let log = Instruction::EcallEbreak.run(&mut pc, &mut registers, memory)?;
+    assert_eq!(pc, 4, "the call falls through");
+    let after: Vec<u64> = (0..32u32).map(|r| registers.read(r).unwrap()).collect();
+    assert_eq!(after, before, "no register changed");
+    assert_eq!(
+        [log.src1_val, log.src2_val, log.dst_val],
+        [BLAKE2B_SYSCALL_NUMBER, ptr, 0]
+    );
+    Ok(())
+}
+
+/// ★ Through the instruction: EIP-152's vectors 4 to 7 and the rounds around
+/// the SIGMA wrap, h replaced, nothing else written, no register changed;
+/// every refusal by name before anything is written.
+#[test]
+fn the_vectors_through_the_instruction() {
+    for (block, want) in eip152_cases() {
+        let mut memory = Memory::default();
+        store_block(&mut memory, PTR, &block);
+        call(&mut memory, PTR).unwrap();
+        let after = load_words(&memory, PTR, BLOCK_WORDS);
+        assert_eq!(after[..8], want);
+        assert_eq!(after[8..], block.words()[8..]);
+    }
+    for rounds in [2u32, 9, 10, 11, 19, 20, 21] {
+        let block = vector_block(rounds, rounds % 2 == 0);
+        let mut memory = Memory::default();
+        store_block(&mut memory, PTR, &block);
+        call(&mut memory, PTR).unwrap();
+        assert_eq!(load_words(&memory, PTR, 8), block.result(), "{rounds}");
+    }
+    const TOP: u64 = 1 << 32;
+    for (ptr, f, why) in [
+        (PTR + 4, 1, Blake2Refusal::Misaligned(PTR + 4)),
+        (TOP - 208, 1, Blake2Refusal::CrossesBoundary(TOP - 208)),
+        (PTR, 2, Blake2Refusal::Flag(2)),
+        (PTR, u32::MAX, Blake2Refusal::Flag(u32::MAX)),
+    ] {
+        let mut memory = Memory::default();
+        store_block(
+            &mut memory,
+            ptr & !7,
+            &Block {
+                f,
+                ..vector_block(12, true)
+            },
+        );
+        let before = memory.snapshot().content_digest();
+        match call(&mut memory, ptr) {
+            Err(ExecutionError::Blake2b(got)) => assert_eq!(got, why, "{ptr:#x}"),
+            other => panic!("{ptr:#x}: {other:?}"),
+        }
+        assert_eq!(memory.snapshot().content_digest(), before, "{ptr:#x}");
+    }
 }
