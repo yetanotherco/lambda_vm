@@ -435,8 +435,8 @@ fn b2_honest_calls_are_accepted() {
     assert_eq!(messages, 27 * blocks.len());
     for (ptr, block) in &blocks {
         let out = block.result();
-        for i in 0..8 {
-            assert_eq!(final_word(&b, &blocks, ptr + 8 * i as u64), out[i]);
+        for (i, &word) in out.iter().enumerate() {
+            assert_eq!(final_word(&b, &blocks, ptr + 8 * i as u64), word);
         }
     }
     // EIP-152's vector 5 in memory.

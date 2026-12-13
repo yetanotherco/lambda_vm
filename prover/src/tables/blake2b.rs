@@ -105,13 +105,8 @@ impl Blake2bOperation {
         for (i, &w) in words.iter().enumerate().skip(8) {
             v.push((self.ptr + 8 * i as u64, self.timestamp, w, w));
         }
-        for i in 0..8 {
-            v.push((
-                self.ptr + 8 * i as u64,
-                self.timestamp + 1,
-                self.block.h[i],
-                out[i],
-            ));
+        for (i, (&old, &new)) in self.block.h.iter().zip(&out).enumerate() {
+            v.push((self.ptr + 8 * i as u64, self.timestamp + 1, old, new));
         }
         v
     }
@@ -300,11 +295,11 @@ pub fn call_lookups(op: &Blake2bOperation, last: &[u64; 16], mut f: impl FnMut(b
     };
     xor(b.t[0], IV[4]);
     xor(b.t[1], IV[5]);
-    for i in 0..8 {
-        xor(b.h[i], last[i]);
+    for (&h, &l) in b.h.iter().zip(&last[..8]) {
+        xor(h, l);
     }
-    for i in 0..8 {
-        xor(b.h[i] ^ last[i], last[i + 8]);
+    for ((&h, &l), &u) in b.h.iter().zip(&last[..8]).zip(&last[8..]) {
+        xor(h ^ l, u);
     }
 }
 
