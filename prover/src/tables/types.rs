@@ -445,7 +445,11 @@ pub enum BusId {
     /// The round chain: `(T, I, I mod 10, v, m)`, the 16-word work vector and
     /// the 16 message words as 32-bit halves (67 values), from the call row
     /// (round 0) through BLAKE2B_ROUND's rows and back to the call row (round
-    /// R). Only BLAKE2B and BLAKE2B_ROUND send or receive on it.
+    /// R). Only BLAKE2B and BLAKE2B_ROUND send or receive on it, and every
+    /// sender sends halves built from checked bytes (or ROTR63's halves,
+    /// which the byte pair bounds): the round row's half columns (`VA`,
+    /// `VC`, `M`) are bounded by induction from the call row's checked
+    /// bytes through this bus alone.
     Blake2bChain = 51,
 
     // =========================================================================

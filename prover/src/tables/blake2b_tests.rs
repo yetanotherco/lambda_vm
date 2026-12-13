@@ -569,6 +569,15 @@ struct Knobs {
     swap_xy: bool,
     /// The byte rotation the forger takes for `d1` (honest 4).
     rot_d1: Option<usize>,
+    /// The byte rotations for `b1` (honest 3) and `d2` (honest 2).
+    rot_b1: Option<usize>,
+    rot_d2: Option<usize>,
+    /// Added to `A2` (mod 2^64), its carries solved in the field.
+    a2_add: u64,
+    /// Added to `C2` (mod 2^64).
+    c2_add: u64,
+    /// `TOP1 = (2 ZX[7] − y) / 256` in the field for this byte `y`.
+    top1_byte: Option<u8>,
 }
 
 fn fe(x: u64) -> FE {
@@ -631,12 +640,19 @@ fn forge_row(r: &mut [u64], t: u64, index: u64, v: &[u64; 16], m: &[u64; 16], kn
             c1 = c1.wrapping_add(knobs.c1_add);
         }
         let b1x = w[b] ^ c1;
-        let b1 = b1x.rotate_right(24);
-        let a2 = a1.wrapping_add(b1).wrapping_add(y);
+        let rot = |n: Option<usize>, honest: usize| if on { n.unwrap_or(honest) } else { honest };
+        let b1 = b1x.rotate_right(8 * rot(knobs.rot_b1, 3) as u32);
+        let mut a2 = a1.wrapping_add(b1).wrapping_add(y);
+        if on {
+            a2 = a2.wrapping_add(knobs.a2_add);
+        }
         let (k2, k3) = carries(a1, b1, y, a2);
         let d2x = d1 ^ a2;
-        let d2 = d2x.rotate_right(16);
-        let c2 = c1.wrapping_add(d2);
+        let d2 = d2x.rotate_right(8 * rot(knobs.rot_d2, 2) as u32);
+        let mut c2 = c1.wrapping_add(d2);
+        if on {
+            c2 = c2.wrapping_add(knobs.c2_add);
+        }
         let zx = b1 ^ c2;
         let (t0, t1) = ((zx >> 31) & 1, zx >> 63);
         // b2's halves as the AIR reads them, TOP0 possibly a field element.
@@ -644,8 +660,12 @@ fn forge_row(r: &mut [u64], t: u64, index: u64, v: &[u64; 16], m: &[u64; 16], kn
             Some(y) => (fe(2 * ((zx >> 24) & 0xff)) - fe(u64::from(y))) * fe(256).inv().unwrap(),
             None => fe(t0),
         };
-        let b2_lo = fe(2 * (zx & 0xffff_ffff)) - fe(1 << 32) * t0f + fe(t1);
-        let b2_hi = fe(2 * (zx >> 32)) - fe(1 << 32) * fe(t1) + t0f;
+        let t1f = match knobs.top1_byte.filter(|_| on) {
+            Some(y) => (fe(2 * (zx >> 56)) - fe(u64::from(y))) * fe(256).inv().unwrap(),
+            None => fe(t1),
+        };
+        let b2_lo = fe(2 * (zx & 0xffff_ffff)) - fe(1 << 32) * t0f + t1f;
+        let b2_hi = fe(2 * (zx >> 32)) - fe(1 << 32) * t1f + t0f;
         let mut b2 = b2_lo.canonical_u64() | b2_hi.canonical_u64() << 32;
         for (off, word) in [
             (A1, a1),
@@ -660,7 +680,7 @@ fn forge_row(r: &mut [u64], t: u64, index: u64, v: &[u64; 16], m: &[u64; 16], kn
             bytes_into(r, base + off, word);
         }
         r[base + TOP] = t0f.canonical_u64();
-        r[base + TOP + 1] = t1;
+        r[base + TOP + 1] = t1f.canonical_u64();
         for (n, k) in [k0, k1, k2, k3].into_iter().enumerate() {
             r[base + K + n] = k;
         }
@@ -822,8 +842,7 @@ fn b2_neg_the_forger_with_no_knob_is_honest() {
 
 /// ★ Carry family. `A1` off by one with its carries solved in the field
 /// (each a fraction): only the K cubics refuse it, in a column and in a
-/// diagonal G; with them taken out the forgery is accepted (and memory
-/// ends holding a wrong h). The high carry dropped (`A1` off by `−2^32`):
+/// diagonal G; with them taken out the forgery is accepted. The high carry dropped (`A1` off by `−2^32`):
 /// the same.
 #[test]
 fn b2_neg_three_addend_carries_are_load_bearing() {
@@ -910,7 +929,13 @@ fn b2_neg_the_top_bits_are_checked() {
     let flipped = 1 - tables.rounds[0].get_main(5, c).canonical_u64();
     tables.rounds[0].main_table.set(5, c, fe(flipped));
     let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
-    assert!(!v.accepted(), "{v:?}");
+    // `2 ZX[3] − 256 TOP0` leaves the bytes: the byte pair is unanswered.
+    assert!(
+        v.unanswered
+            .iter()
+            .any(|(bus, _)| *bus == u64::from(BusId::AreBytes)),
+        "{v:?}"
+    );
 }
 
 /// ★ A column-step G's `B2` not the rotated `ZX` (its bytes still bytes, the
@@ -953,7 +978,12 @@ fn b2_neg_a_shifted_rotation_is_refused() {
             ..Knobs::default()
         });
         let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
-        assert!(!v.accepted(), "G{g} rot {rot}: {v:?}");
+        // C1 = c + d1 is checked against the AIR's d1: that sum refuses it.
+        let broken = broken_round(&v);
+        assert!(
+            broken.contains(&gc(g, 8)) || broken.contains(&gc(g, 9)),
+            "G{g} rot {rot}: {v:?}"
+        );
     }
 }
 
@@ -974,7 +1004,12 @@ fn b2_neg_the_sigma_row_is_fixed() {
         ..Knobs::default()
     });
     let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
-    assert!(!v.accepted(), "{v:?}");
+    // A1 = a + b + x is checked against the AIR's x: that sum refuses it.
+    let broken = broken_round(&v);
+    assert!(
+        broken.contains(&gc(3, 0)) || broken.contains(&gc(3, 1)),
+        "{v:?}"
+    );
 }
 
 /// ★ E with two bits set, or none with MU = 1: refused by the E sum.
@@ -1163,7 +1198,8 @@ fn b2_neg_the_call_row_is_bound() {
     t.rounds = vec![rows_table(&rows)];
     let v = judge(t);
     assert!(!v.left_on(BusId::Blake2bChain).is_empty(), "{v:?}");
-    // t0 and t1 swapped in TC (TX kept): TC's lookups and memory.
+    // t0 and t1 swapped in TC (TX kept): memory holds t0 at word 24, and
+    // TX = TC xor IV no longer holds.
     let v = edit_core(&|t| {
         for k in 0..8 {
             let (a, b) = (*t.get_main(0, TC + k), *t.get_main(0, TC + 8 + k));
@@ -1171,7 +1207,15 @@ fn b2_neg_the_call_row_is_bound() {
             t.main_table.set(0, TC + 8 + k, a);
         }
     });
-    assert!(!v.accepted(), "{v:?}");
+    assert!(
+        v.left
+            .keys()
+            .any(|&b| b == u64::from(BusId::MemWord) || b == u64::from(BusId::MemWordMsg))
+            && v.unanswered
+                .iter()
+                .any(|(bus, _)| *bus == u64::from(BusId::ByteAlu)),
+        "{v:?}"
+    );
     // One TX byte changed: its XOR lookup (and the chain).
     let v = edit_core(&|t| add(t, TX + 2, 1));
     assert!(!v.unanswered.is_empty(), "{v:?}");
@@ -1216,7 +1260,7 @@ fn b2_neg_the_call_row_is_bound() {
     assert!(broken_round(&v).contains(&0), "{v:?}");
 }
 
-/// ★ The bytes are load-bearing: `A1[0]` of G0 one less and `A1[1]` 256 more
+/// ★ The bytes are load-bearing: `A1[0]` of G0 256 more and `A1[1]` one less
 /// keeps A1's low half (so every sum holds) but sends XOR lookups no
 /// BITWISE row answers: refused by the lookups alone.
 #[test]
@@ -1235,4 +1279,227 @@ fn b2_neg_the_byte_lookups_bound_the_bytes() {
         !v.unanswered.is_empty() && v.broken.is_empty() && v.left.is_empty(),
         "{v:?}"
     );
+}
+
+/// ★ T1, T2: `A2` off by one with field carries (only the A2 cubics refuse
+/// it), `C2` off by one or by 2^32 (only C2's sum refuses it), in column
+/// and diagonal Gs; each accepted with that check taken out.
+#[test]
+fn b2_neg_a2_carries_and_c2_sums_are_load_bearing() {
+    for (g, add) in [(1usize, 1u64), (6, 1)] {
+        let (scene, tables) = forge(Knobs {
+            g,
+            a2_add: add,
+            ..Knobs::default()
+        });
+        let v = verdict(&bench_of(&scene, tables.clone(), &Checks::honest()));
+        let broken = broken_round(&v);
+        assert!(
+            v.left.is_empty()
+                && v.unanswered.is_empty()
+                && !broken.is_empty()
+                && broken.iter().all(|&k| k == gc(g, 6) || k == gc(g, 7)),
+            "G{g}: {v:?}"
+        );
+        let v = verdict(&bench_of(
+            &scene,
+            tables,
+            &without_round(&[gc(g, 6), gc(g, 7)]),
+        ));
+        assert!(v.accepted(), "G{g} without A2's cubics: {v:?}");
+    }
+    for (g, add) in [(5usize, 1u64 << 32), (2, 1)] {
+        let (scene, tables) = forge(Knobs {
+            g,
+            c2_add: add,
+            ..Knobs::default()
+        });
+        let v = verdict(&bench_of(&scene, tables.clone(), &Checks::honest()));
+        let broken = broken_round(&v);
+        assert!(
+            v.left.is_empty()
+                && v.unanswered.is_empty()
+                && !broken.is_empty()
+                && broken.iter().all(|&k| k == gc(g, 10) || k == gc(g, 11)),
+            "G{g}: {v:?}"
+        );
+        let v = verdict(&bench_of(
+            &scene,
+            tables,
+            &without_round(&[gc(g, 10), gc(g, 11)]),
+        ));
+        assert!(v.accepted(), "G{g} without C2's sum: {v:?}");
+    }
+}
+
+/// ★ T3, T4: `TOP1` a fraction keeping its byte pair answered is refused
+/// (its bit check among the refusals); `TOP1` flipped leaves the byte pair
+/// unanswered; `TOP0` a fraction at the LAST round of a diagonal G, with
+/// both TOP bit checks taken out, is still refused (b2's halves leave the
+/// range of the call row's LAST bytes, or the chain).
+#[test]
+fn b2_neg_top1_and_the_last_round() {
+    let honest_byte = |tables: &Tables, row: usize, g: usize, at: usize| {
+        (tables.rounds[0]
+            .get_main(row, g_base(g) + ZX + at)
+            .canonical_u64() as u8)
+            .wrapping_mul(2)
+    };
+    let (scene, tables) = forge(Knobs {
+        g: 6,
+        ..Knobs::default()
+    });
+    let y = honest_byte(&tables, 13, 6, 7) ^ 0x40;
+    let (_, forged) = forge(Knobs {
+        g: 6,
+        top1_byte: Some(y),
+        ..Knobs::default()
+    });
+    let v = verdict(&bench_of(&scene, forged, &Checks::honest()));
+    assert!(broken_round(&v).contains(&gc(6, 13)), "{v:?}");
+    let mut flipped = scene.tables();
+    let c = g_base(1) + TOP + 1;
+    let t1 = 1 - flipped.rounds[0].get_main(4, c).canonical_u64();
+    flipped.rounds[0].main_table.set(4, c, fe(t1));
+    let v = verdict(&bench_of(&scene, flipped, &Checks::honest()));
+    assert!(
+        v.unanswered
+            .iter()
+            .any(|(bus, _)| *bus == u64::from(BusId::AreBytes)),
+        "{v:?}"
+    );
+    // The last round (20) of a diagonal G.
+    let scene = forged_scene();
+    let y = honest_byte(&scene.tables(), 20, 4, 3) ^ 0x40;
+    let (tables, _) = forged_tables(
+        &scene,
+        Forgery {
+            call: 0,
+            round: 20,
+            knobs: Knobs {
+                g: 4,
+                top0_byte: Some(y),
+                ..Knobs::default()
+            },
+        },
+    );
+    let v = verdict(&bench_of(
+        &scene,
+        tables,
+        &without_round(&[gc(4, 12), gc(4, 13)]),
+    ));
+    assert!(
+        !v.left_on(BusId::Blake2bChain).is_empty() || !v.unanswered.is_empty(),
+        "{v:?}"
+    );
+}
+
+/// ★ T5: the forger's `b1` rotated by 2 bytes (not 3) or `d2` by 3 (not
+/// 2): refused by that G's sums (the AIR's own rotations).
+#[test]
+fn b2_neg_shifted_b1_and_d2_rotations() {
+    for knobs in [
+        Knobs {
+            g: 2,
+            rot_b1: Some(2),
+            ..Knobs::default()
+        },
+        Knobs {
+            g: 5,
+            rot_d2: Some(3),
+            ..Knobs::default()
+        },
+    ] {
+        let (scene, tables) = forge(knobs);
+        let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
+        let own = gc(knobs.g, 0)..gc(knobs.g, 0) + 16;
+        assert!(
+            broken_round(&v).iter().any(|k| own.contains(k)),
+            "{knobs:?}: {v:?}"
+        );
+    }
+}
+
+/// ★ T6: v14 inverted under f = 0, the rounds, LAST, X1, OUT and memory's
+/// new h all following it: refused on the chain alone (the call row's start
+/// holds IV[6] itself).
+#[test]
+fn b2_neg_v14_inverted_under_f_0() {
+    let block = abc(12, false);
+    let scene = Scene::of(&[(B0, block)]);
+    let ops = scene.ops();
+    let mut v = block.v0();
+    v[14] = !v[14];
+    let mut rows = Vec::new();
+    for i in 0..12 {
+        let mut r = vec![0u64; blake2b_round::WIDTH];
+        v = blake2b_round::fill_row(&mut r, TS, i, &v, &block.m);
+        rows.push(r);
+    }
+    let tables = Tables {
+        core: blake2b::generate(&ops, &[v]),
+        rounds: vec![rows_table(&rows)],
+    };
+    let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
+    assert!(v.refused_only_on(BusId::Blake2bChain), "{v:?}");
+}
+
+/// ★ T7: a call row's `M` or `R` byte 256 more with the next one less (the
+/// half, so memory, the chain and the round count unchanged): refused by
+/// the byte pairs alone.
+#[test]
+fn b2_neg_call_bytes_are_checked() {
+    let scene = Scene::of(&[(B0, abc(12, true))]);
+    for at in [blake2b::M + 8, blake2b::R] {
+        let mut tables = scene.tables();
+        let (b0, b1) = (
+            tables.core.get_main(0, at).canonical_u64(),
+            tables.core.get_main(0, at + 1).canonical_u64(),
+        );
+        tables.core.main_table.set(0, at, fe(b0) + fe(256));
+        tables.core.main_table.set(0, at + 1, fe(b1) - fe(1));
+        let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
+        assert!(
+            v.left.is_empty()
+                && v.broken.is_empty()
+                && !v.unanswered.is_empty()
+                && v.unanswered
+                    .iter()
+                    .all(|(bus, _)| *bus == u64::from(BusId::AreBytes)),
+            "column {at}: {v:?}"
+        );
+    }
+}
+
+/// ★ T8: JR = 1 on a zero-round call: its start and end no longer cancel,
+/// refused on the chain alone.
+#[test]
+fn b2_neg_jr_on_a_zero_round_call() {
+    let scene = Scene::of(&[(B0, abc(0, true))]);
+    let mut tables = scene.tables();
+    tables.core.main_table.set(0, blake2b::JR, fe(1));
+    let v = verdict(&bench_of(&scene, tables, &Checks::honest()));
+    assert!(v.refused_only_on(BusId::Blake2bChain), "{v:?}");
+}
+
+/// ★ E's bit checks are load-bearing: on a zero message, round 0's E set to
+/// `(2, −2, 1, 0, ...)` keeps E's sum (1), J (0), J' (1) and the selected
+/// words (all zero); refused only by the E bit checks, accepted without.
+#[test]
+fn b2_neg_e_bits_are_load_bearing() {
+    let mut block = abc(3, true);
+    block.m = [0; 16];
+    let scene = Scene::of(&[(B0, block)]);
+    let mut tables = scene.tables();
+    for (j, e) in [(0usize, fe(2)), (1, FE::zero() - fe(2)), (2, fe(1))] {
+        tables.rounds[0].main_table.set(0, E_ + j, e);
+    }
+    let v = verdict(&bench_of(&scene, tables.clone(), &Checks::honest()));
+    let broken = broken_round(&v);
+    assert!(
+        v.left.is_empty() && v.unanswered.is_empty() && broken == vec![1, 2],
+        "{v:?}"
+    );
+    let v = verdict(&bench_of(&scene, tables, &without_round(&[1, 2])));
+    assert!(v.accepted(), "without E's bit checks: {v:?}");
 }
