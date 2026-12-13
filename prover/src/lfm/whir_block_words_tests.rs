@@ -3244,3 +3244,58 @@ fn the_plans_local_class_splits_are_each_groups_own() {
         "a key without the digests shares a split across heights: {faulted:?}"
     );
 }
+
+/// ★ The default block's level-1 program over a statement that states
+/// BLAKE2B and BLAKE2B_ROUND (kinds 11 and 12): the default verifier's plan
+/// derives, both kinds' tables are in its AIR set, and the closed level-1
+/// program emits with no level-program change (neither table has a
+/// preprocessed column). Its digest is printed, not pinned yet; the same
+/// statement without them digests otherwise.
+#[test]
+fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [(CallTable::Blake2b, 1), (CallTable::Blake2bRound, 1)];
+    let four: &[(usize, usize)] = &[(1 << 2, 1)];
+    let sixty_four: &[(usize, usize)] = &[(1 << 6, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((CallTable::Blake2b.name(), four));
+    mix.push((CallTable::Blake2bRound.name(), sixty_four));
+    let digest_of = |calls: &[(CallTable, usize)], mix: &[(&str, &[(usize, usize)])]| {
+        let owned = mix_statement_split(elf, &opts, &format, mix, 2, 1, None, calls);
+        let plan = super::super::levels::verifier_level_plan(
+            elf,
+            &format,
+            owned.view(),
+            super::super::merkle_cap::CapMux::Packed,
+        )
+        .expect("the default verifier's plan derives from the hand-built statement");
+        let names: Vec<String> = plan
+            .frame
+            .airs
+            .air_refs()
+            .iter()
+            .map(|a| a.name().to_string())
+            .collect();
+        let digest = super::super::whir_chain_tests::program_digest(
+            &plan
+                .closed_block_program()
+                .expect("the level-1 program emits"),
+        );
+        (owned, names, digest)
+    };
+    let (owned, names, honest) = digest_of(&calls, &mix);
+    assert_eq!(owned.call_tables, vec![[11, 1], [12, 1]]);
+    for want in ["BLAKE2B[0]", "BLAKE2B_ROUND[0]"] {
+        assert!(names.iter().any(|n| n == want), "{want}: {names:?}");
+    }
+    println!(
+        "BLAKE2B LEVEL 1 ({}): {} tables, digest {honest}",
+        crate::security_posture::name(),
+        names.len()
+    );
+    let (_, _, without) = digest_of(&[], SMALL_WORDS);
+    assert_ne!(without, honest, "the program sees the BLAKE2b tables");
+}
