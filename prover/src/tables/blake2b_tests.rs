@@ -1503,3 +1503,61 @@ fn b2_neg_e_bits_are_load_bearing() {
     let v = verdict(&bench_of(&scene, tables, &without_round(&[1, 2])));
     assert!(v.accepted(), "without E's bit checks: {v:?}");
 }
+
+/// ★ Statement family: BLAKE2B and BLAKE2B_ROUND at their caps are taken,
+/// one table over either cap is refused by name, BLAKE2B_ROUND without
+/// BLAKE2B is refused by name, and a BLAKE2B_ROUND table of 2^17 rows (or a
+/// BLAKE2B one) is refused by the height check.
+#[test]
+fn b2_neg_the_statement_is_bounded() {
+    use crate::call_tables::{CallTable, call_tables_of};
+    let (calls, rounds) = (CallTable::Blake2b, CallTable::Blake2bRound);
+    let ok = call_tables_of(&[[calls.id(), 64], [rounds.id(), 4096]]).expect("at the caps");
+    assert_eq!(ok, vec![(calls, 64), (rounds, 4096)]);
+    for (stated, why) in [
+        (
+            vec![[calls.id(), 65]],
+            "BLAKE2B count is 65 — a block takes at most 64",
+        ),
+        (
+            vec![[calls.id(), 1], [rounds.id(), 4097]],
+            "BLAKE2B_ROUND count is 4097 — a block takes at most 4096",
+        ),
+    ] {
+        match call_tables_of(&stated) {
+            Err(crate::Error::InvalidTableCounts(e)) => assert_eq!(e, why),
+            other => panic!("{stated:?}: {other:?}"),
+        }
+    }
+    match call_tables_of(&[[rounds.id(), 1]]) {
+        Err(crate::Error::InvalidTableCounts(e)) => {
+            assert!(
+                e.starts_with("BLAKE2B_ROUND is stated without BLAKE2B"),
+                "{e}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    let stated = [(calls, 1), (rounds, 1)];
+    for (name, vars) in [("BLAKE2B_ROUND[0]", 17u8), ("BLAKE2B[0]", 17)] {
+        let other = if name.starts_with("BLAKE2B_ROUND") {
+            ("BLAKE2B[0]", 2u8)
+        } else {
+            ("BLAKE2B_ROUND[0]", 2)
+        };
+        let refused =
+            crate::block_whir::check_call_heights(&stated, [("CPU[0]", 2), (name, vars), other]);
+        match refused {
+            Err(crate::Error::InvalidTableCounts(e)) => assert_eq!(
+                e,
+                format!("{name} states 2^{vars} rows — a block takes at most 2^16")
+            ),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    crate::block_whir::check_call_heights(
+        &stated,
+        [("CPU[0]", 2), ("BLAKE2B[0]", 16), ("BLAKE2B_ROUND[0]", 16)],
+    )
+    .expect("tables at the height cap");
+}
