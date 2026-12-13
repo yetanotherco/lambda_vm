@@ -30,7 +30,7 @@ struct Windows([u64; 2 * WINDOW_WORDS - 1]);
 /// EIP-152's `F`: `h` replaced by the compression of `m` with counter `t`
 /// and final-block flag `f` over `rounds` rounds.
 #[cfg(target_arch = "riscv64")]
-#[inline]
+#[inline(never)]
 pub fn compress(rounds: u32, h: &mut [u64; 8], m: &[u64; 16], t: &[u64; 2], f: bool) {
     let mut buffer = core::mem::MaybeUninit::<Windows>::uninit();
     let first = buffer.as_mut_ptr() as *mut u64;
