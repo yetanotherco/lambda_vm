@@ -2745,6 +2745,51 @@ fn census_air_set_with(
     (airs, held)
 }
 
+/// ★ The BLAKE2b chain bus (51) has two users in the block's AIR set: BLAKE2B,
+/// which sends a call's first state and receives its last, and
+/// BLAKE2B_ROUND, which receives a round's state and sends the next. The
+/// chain argument (a call's rounds are its own, in order, whatever tables and
+/// groups hold them) reads the bus as theirs alone: a third AIR on it could
+/// stand in for a round. Over the verifier's AIR set with one table of every
+/// chunked family and of every landed call-table kind, in both KECCAK_RND
+/// forms.
+#[test]
+fn the_blake2b_chain_bus_is_used_by_the_two_blake2b_tables_alone() {
+    use crate::tables::keccak_rnd::KeccakRndForm;
+    use crate::tables::types::BusId;
+    let chain = u64::from(BusId::Blake2bChain);
+    assert_eq!(chain, 51);
+    for form in [BlockFormat::pinned().keccak_rnd, KeccakRndForm::Full] {
+        let (airs, _) = census_air_set_with(form);
+        let refs = airs.air_refs();
+        assert!(refs.len() > 20, "{} AIRs", refs.len());
+        // (AIR, its sends on the bus, its receives).
+        let users: Vec<(String, usize, usize)> = refs
+            .iter()
+            .filter_map(|air| {
+                let on: Vec<bool> = air
+                    .bus_interactions()
+                    .iter()
+                    .filter(|b| b.bus_id == chain)
+                    .map(|b| b.is_sender)
+                    .collect();
+                (!on.is_empty()).then(|| {
+                    let sends = on.iter().filter(|&&s| s).count();
+                    (air.name().to_string(), sends, on.len() - sends)
+                })
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("BLAKE2B[0]".to_string(), 1, 1),
+                ("BLAKE2B_ROUND[0]".to_string(), 1, 1),
+            ],
+            "{form:?}"
+        );
+    }
+}
+
 /// ★ Block-wide LogUp at the group maximum, its worst case over the statements
 /// the verifier accepts: the bus balances once a block, so its support counts
 /// every group, and a group's most fractions are a table alone at
