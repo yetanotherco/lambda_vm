@@ -7,7 +7,7 @@
 //! Usage: `verify_raw <proof> <elf>`; prints `Verification succeeded` and the
 //! public output's length, or exits 1 with the refusal.
 
-use lambda_vm_prover::lfm::levels_file::BlockLevelsFile;
+use lambda_vm_prover::lfm::levels_file::{BlockLevelsFile, read_published_bounded};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -15,7 +15,17 @@ fn main() {
         eprintln!("usage: verify_raw <proof> <elf>");
         std::process::exit(2);
     }
-    let bytes = std::fs::read(&args[1]).expect("the proof file reads");
+    // At most the published limit is read, as `cli verify` reads it.
+    let bytes = match std::fs::File::open(&args[1])
+        .map_err(|e| format!("failed to open the proof: {e}"))
+        .and_then(read_published_bounded)
+    {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            println!("Verification failed: {e}");
+            std::process::exit(1);
+        }
+    };
     let elf = std::fs::read(&args[2]).expect("the ELF reads");
     let start = std::time::Instant::now();
     let verdict = BlockLevelsFile::from_published(&bytes, None).and_then(|(level, file)| {
