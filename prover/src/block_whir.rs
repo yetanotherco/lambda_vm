@@ -4440,6 +4440,10 @@ pub(crate) struct Deviations {
     /// producer's (`call_tables::BN254_STEPS_CUT`): a small block's chains
     /// cross step tables.
     pub bn254_steps_cut: Option<usize>,
+    /// BLAKE2B_ROUND cut at this many rows a table instead of
+    /// `tables::blake2b::CUT_ROWS`: a small block's calls cross round tables
+    /// and groups.
+    pub blake2b_round_cut: Option<usize>,
 }
 
 /// What a host-only build ([`Deviations::host_only`]) drained: its groups,
@@ -9588,6 +9592,9 @@ fn prove_streamed_on_host<'a>(
                 }
                 if let Some(rows) = deviations.bn254_steps_cut {
                     builder = builder.bn254_steps_cut(rows)?;
+                }
+                if let Some(rows) = deviations.blake2b_round_cut {
+                    builder = builder.blake2b_round_cut(rows)?;
                 }
                 if options.drop_streamed_ops {
                     builder = builder.drop_streamed_ops()?;

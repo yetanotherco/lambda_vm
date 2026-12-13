@@ -11,7 +11,7 @@ use crate::call_tables::{
 };
 use crate::tables::fp381::{self, Fp381Operation};
 use crate::tables::trace_hash::with_seed;
-use crate::tables::{bn254, bn254_steps, jumpdest, jumpdest_step};
+use crate::tables::{blake2b, bn254, bn254_steps, jumpdest, jumpdest_step};
 use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
@@ -225,6 +225,8 @@ struct P4Lists<'s> {
     bn254: &'s [bn254::Bn254Operation],
     /// The JUMPDEST analyses ([`super::WordRows::jumpdest`]).
     jumpdest: &'s [jumpdest::JumpdestOperation],
+    /// The BLAKE2b calls laid out ([`super::WordRows::blake2b`], `blake2b::plan`).
+    blake2b: &'s blake2b::Plan,
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
     /// The byte checks SHIFT's and KECCAK_RND's padding rows send
@@ -313,6 +315,7 @@ fn count_bitwise(
         field_calls,
         bn254,
         jumpdest,
+        blake2b,
         max_rows,
         num_padding_rows,
         padding_byte_checks,
@@ -579,6 +582,17 @@ fn count_bitwise(
     starts.push((jumpdest::NAME, collectors.len()));
     for slice in jumpdest.chunks(1024) {
         collectors.push(Box::new(move |h| h.add_ops(&jumpdest::bitwise_ops(slice))));
+    }
+    // The BLAKE2b calls' lookups (210 a call row), a collector a block of
+    // calls; their rounds' (264 a round), a collector a round table, its
+    // rounds run again from the table's first vectors (never a list).
+    starts.push((blake2b::NAME, collectors.len()));
+    for first in (0..blake2b.ops.len()).step_by(1024) {
+        let end = (first + 1024).min(blake2b.ops.len());
+        collectors.push(Box::new(move |h| blake2b.count_calls(first..end, h)));
+    }
+    for table in 0..blake2b.tables.len() {
+        collectors.push(Box::new(move |h| blake2b.count_rounds(table, h)));
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks
@@ -852,6 +866,7 @@ struct P4Shared {
     field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
     bn254: std::sync::Arc<Vec<bn254::Bn254Operation>>,
     jumpdest: std::sync::Arc<Vec<jumpdest::JumpdestOperation>>,
+    blake2b: std::sync::Arc<blake2b::Plan>,
 }
 
 impl P4Shared {
@@ -881,6 +896,7 @@ impl P4Shared {
             field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
             bn254: &self.bn254,
             jumpdest: &self.jumpdest,
+            blake2b: &self.blake2b,
             max_rows,
             num_padding_rows,
             padding_byte_checks,
@@ -1177,6 +1193,7 @@ impl<'a> FinishPlan<'a> {
                 pre,
             }))
         } else {
+            let blake2b_plan = blake2b::plan(&word_rows.blake2b, skip.blake2b_round_cut() as u64);
             let lists = P4Lists {
                 lt: &lt,
                 shift_ops: &shift_ops,
@@ -1195,6 +1212,7 @@ impl<'a> FinishPlan<'a> {
                 field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                 bn254: &word_rows.bn254,
                 jumpdest: &word_rows.jumpdest,
+                blake2b: &blake2b_plan,
                 max_rows,
                 num_padding_rows,
                 padding_byte_checks: padding_byte_checks(shift_ops.len(), rnd_len, max_rows, skip),
@@ -1407,6 +1425,25 @@ impl<'a> FinishPlan<'a> {
             (CallTable::Jumpdest, jumpdest_rows.div_ceil(JUMPDEST_ROWS)),
             (CallTable::JumpdestStep, usize::from(jumpdest_rows > 0)),
         ]);
+        // And the BLAKE2b calls': their calls cut at 2^16 rows, their rounds
+        // at the build's round cut. This build keeps every round table until
+        // its group opens: a run whose round tables would pass the host's
+        // memory target is refused here, by name, before any is built.
+        blake2b::admit(
+            blake2b::round_count(&word_rows.blake2b),
+            crate::block_whir::memory_target_bytes(),
+        )?;
+        tables.extend([
+            (
+                CallTable::Blake2b,
+                word_rows.blake2b.len().div_ceil(blake2b::CUT_ROWS),
+            ),
+            (
+                CallTable::Blake2bRound,
+                (blake2b::round_count(&word_rows.blake2b) as usize)
+                    .div_ceil(skip.blake2b_round_cut()),
+            ),
+        ]);
         tables.sort_by_key(|&(kind, _)| kind);
         let call_counts = crate::call_tables::stated_pairs(&tables);
         crate::call_tables::call_tables_of(&call_counts)?;
@@ -1611,6 +1648,7 @@ impl<'a> FinishPlan<'a> {
             cut_line: _,
             cpu_decoded,
         } = self;
+        let blake2b_plan = blake2b::plan(&word_rows.blake2b, skip.blake2b_round_cut() as u64);
         let bitwise_histogram = match bitwise {
             BitwiseCount::Counted(histogram) => histogram,
             BitwiseCount::Beside(pending) => pending.count(
@@ -1632,6 +1670,7 @@ impl<'a> FinishPlan<'a> {
                     field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                     bn254: &word_rows.bn254,
                     jumpdest: &word_rows.jumpdest,
+                    blake2b: &blake2b_plan,
                     max_rows,
                     num_padding_rows,
                     padding_byte_checks: padding_byte_checks(
@@ -2138,6 +2177,7 @@ impl<'a> FinishPlan<'a> {
             form,
         )?);
         // The JUMPDEST analyses', their step table from their lanes.
+        call_tables.extend(super::blake2b_call_tables(&blake2b_plan, pack));
         call_tables.extend(super::jumpdest_call_tables(
             &word_rows.jumpdest,
             pack,
@@ -2405,7 +2445,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 40 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 42 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2444,6 +2484,11 @@ const FAMILIES: [(&str, usize); 40 + Field::ALL.len()] = [
     (arith256_wide::NAME, arith256_wide::cols::NUM_COLUMNS),
     (bn254_steps::NAME, bn254_steps::cols::NUM_COLUMNS),
     (bn254::NAME, bn254::cols::NUM_COLUMNS),
+    (blake2b::NAME, blake2b::WIDTH),
+    (
+        super::super::blake2b_round::NAME,
+        super::super::blake2b_round::WIDTH,
+    ),
     (arith256_div::NAME, arith256_div::cols::NUM_COLUMNS),
     (
         fp381::name(Field::Fp),
@@ -2885,6 +2930,10 @@ impl<'a> FinishPlan<'a> {
             field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
             bn254: Arc::new(std::mem::take(&mut word_rows.bn254)),
             jumpdest: Arc::new(std::mem::take(&mut word_rows.jumpdest)),
+            blake2b: Arc::new(blake2b::plan(
+                &std::mem::take(&mut word_rows.blake2b),
+                skip.blake2b_round_cut() as u64,
+            )),
         };
 
         // BITWISE, DECODE, KECCAK_RC, REGISTER, HALT. Counted beside the rest's
@@ -3276,6 +3325,7 @@ impl<'a> FinishPlan<'a> {
                 field_calls: _,
                 bn254: _,
                 jumpdest: _,
+                blake2b: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3461,6 +3511,39 @@ impl<'a> FinishPlan<'a> {
                 })
             },
         )?);
+        // The BLAKE2b calls (kind 11), then their rounds (kind 12), from the
+        // shared plan: a job a cut, before ARITH256_DIV (kind 13), in kind
+        // order as the AIRs are.
+        let plan = &shared.blake2b;
+        units.extend(chunked_units(
+            family(blake2b::NAME),
+            plan.ops.len(),
+            blake2b::CUT_ROWS,
+            0,
+            false,
+            true,
+            |start, end| {
+                let plan = Arc::clone(plan);
+                Box::new(move || {
+                    let table = blake2b::generate(&plan.ops[start..end], &plan.lasts[start..end]);
+                    Ok(packed_if(pack, table))
+                })
+            },
+        )?);
+        units.extend(plan.tables.iter().enumerate().map(|(t, spans)| {
+            let plan = Arc::clone(plan);
+            let rows: u64 = spans.iter().map(|s| s.count).sum();
+            Unit::Build {
+                family: family(super::super::blake2b_round::NAME),
+                rows: rows_of(rows as usize),
+                job: Box::new(move || {
+                    Ok(packed_if(
+                        pack,
+                        super::super::blake2b_round::generate(&plan.tables[t]),
+                    ))
+                }),
+            }
+        }));
         units.extend(arithmetic_units(
             CallTable::Arith256Div,
             &shared.arithmetic,

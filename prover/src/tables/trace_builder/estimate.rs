@@ -143,6 +143,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let (mut keccak, mut ecrec, mut ecdas, mut sha256) = (0, 0, 0, 0);
     // The JUMPDEST analyses' rows.
     let mut jumpdest = 0usize;
+    // The BLAKE2b calls and their rounds.
+    let mut blake2b = [0usize; 2];
 
     // Execution and counting are independent once a batch of execution logs
     // exists. Bound the queue so even large guests keep only a few batches.
@@ -206,6 +208,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
             ecrec += walk.ecrec_ops.len();
             ecdas += walk.ecdas_ops.len();
             sha256 += walk.word_rows.sha256.len();
+            blake2b[0] += walk.word_rows.blake2b.len();
+            blake2b[1] += crate::tables::blake2b::round_count(&walk.word_rows.blake2b) as usize;
             jumpdest += walk
                 .word_rows
                 .jumpdest
@@ -400,6 +404,18 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
         bn254[0],
         1,
         crate::call_tables::BN254_CALL_ROWS,
+    );
+    call_table(
+        CallTable::Blake2b,
+        blake2b[0],
+        1,
+        crate::tables::blake2b::CUT_ROWS,
+    );
+    call_table(
+        CallTable::Blake2bRound,
+        blake2b[1],
+        1,
+        crate::tables::blake2b::CUT_ROWS,
     );
     call_table(
         CallTable::Jumpdest,

@@ -126,9 +126,78 @@ pub fn feed_forward(h: &[u64; 8], last: &[u64; 16]) -> [u64; 8] {
 /// call's vector after its last round, and each round table's spans (a span
 /// a call or a part of one), the vector at each table's first row computed
 /// in one pass of the call's rounds.
+#[derive(Default)]
 pub struct Plan {
+    pub ops: Vec<Blake2bOperation>,
     pub lasts: Vec<[u64; 16]>,
     pub tables: Vec<Vec<Span>>,
+}
+
+/// Host bytes a BLAKE2B_ROUND row takes kept packed: 667 one-byte columns
+/// and 50 four-byte ones (D-BLAKE2F-ACCEL-fable 5.3, DERIVED).
+pub const ROW_BYTES: u64 = 867;
+
+/// Refuses, by name, a run whose round tables, kept on the host until their
+/// groups open, would pass `target` bytes (stage 1 keeps them all).
+pub fn admit(rounds: u64, target: u64) -> Result<(), crate::Error> {
+    let tables = rounds.div_ceil(CUT_ROWS as u64);
+    let bytes = tables * CUT_ROWS as u64 * ROW_BYTES;
+    if bytes > target {
+        return Err(crate::Error::Prover(format!(
+            "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{CUT_LOG2} rows, about {:.1} \
+             GiB kept on the host until their groups open, over the host's memory target of \
+             {:.1} GiB (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB); this build does not regenerate them",
+            bytes as f64 / f64::from(1u32 << 30),
+            target as f64 / f64::from(1u32 << 30),
+        )));
+    }
+    Ok(())
+}
+
+/// The rounds the calls `ops` make: the BLAKE2B_ROUND rows.
+pub fn round_count(ops: &[Blake2bOperation]) -> u64 {
+    ops.iter().map(|op| u64::from(op.block.rounds)).sum()
+}
+
+impl Plan {
+    /// Every BITWISE lookup of the call rows `calls` into `h`.
+    pub(crate) fn count_calls(
+        &self,
+        calls: std::ops::Range<usize>,
+        h: &mut super::bitwise::BitwiseHistogram,
+    ) {
+        for k in calls {
+            call_lookups(&self.ops[k], &self.lasts[k], |xor, x, y| {
+                h.bump(lookup(xor, x, y))
+            });
+        }
+    }
+
+    /// Every BITWISE lookup of round table `table`'s rows into `h`: its
+    /// rounds run again from each span's first vector.
+    pub(crate) fn count_rounds(&self, table: usize, h: &mut super::bitwise::BitwiseHistogram) {
+        for span in &self.tables[table] {
+            let mut v = span.v;
+            for k in 0..span.count {
+                v = super::blake2b_round::round_lookups(
+                    &v,
+                    span.first + k,
+                    &span.m,
+                    |xor, x, y| h.bump(lookup(xor, x, y)),
+                );
+            }
+        }
+    }
+}
+
+/// A `(is_xor, x, y)` lookup as BITWISE's operation.
+fn lookup(xor: bool, x: u8, y: u8) -> super::bitwise::BitwiseOperation {
+    use super::bitwise::{BitwiseOperation as Op, BitwiseOperationType as Ty};
+    if xor {
+        Op::byte_op(Ty::ByteAluXor, x, y)
+    } else {
+        Op::byte_op(Ty::AreBytes, x, y)
+    }
 }
 
 /// [`Plan`] of `ops` at `cut` rounds a table.
@@ -161,7 +230,11 @@ pub fn plan(ops: &[Blake2bOperation], cut: u64) -> Plan {
         }
         lasts.push(v);
     }
-    Plan { lasts, tables }
+    Plan {
+        ops: ops.to_vec(),
+        lasts,
+        tables,
+    }
 }
 
 fn put_bytes(r: &mut [u64], c: usize, words: &[u64]) {
