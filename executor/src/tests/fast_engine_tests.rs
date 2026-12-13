@@ -657,16 +657,20 @@ fn the_bn254_budget_stops_every_fast_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_bn254_caps(caps.0, caps.1);
-        let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
-            }
-            Ok(())
-        })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        // The translated engine is Linux x86-64's alone.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+            translated.set_bn254_caps(caps.0, caps.1);
+            let r = (|| {
+                while translated.pc() != 0 {
+                    translated.advance_state(1 << 10)?;
+                }
+                Ok(())
+            })();
+            let (s, v) = stop(&translated, r);
+            out.push(("translated", s, v));
+        }
         out
     };
     let five = ecsm::bn254::mul(&g, &[5, 0, 0, 0]).unwrap();
@@ -772,16 +776,20 @@ fn the_jumpdest_budget_stops_every_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_jumpdest_cap(cap);
-        let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
-            }
-            Ok(())
-        })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        // The translated engine is Linux x86-64's alone.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+            translated.set_jumpdest_cap(cap);
+            let r = (|| {
+                while translated.pc() != 0 {
+                    translated.advance_state(1 << 10)?;
+                }
+                Ok(())
+            })();
+            let (s, v) = stop(&translated, r);
+            out.push(("translated", s, v));
+        }
         out
     };
     for cap in [6, 5] {
