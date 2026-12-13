@@ -1,5 +1,6 @@
 pub mod allocator;
 pub mod arith;
+pub mod blake2;
 pub mod bn254;
 pub mod ef_io;
 // Guest-only: `_start` + the imported `main` are entry symbols that collide

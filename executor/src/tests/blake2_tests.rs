@@ -356,3 +356,86 @@ fn the_vectors_through_the_instruction() {
         assert_eq!(memory.snapshot().content_digest(), before, "{ptr:#x}");
     }
 }
+
+/// One `blake2f_cases` case: `reps`, then the block's operands.
+fn guest_case(reps: u8, block: &Block) -> Vec<u8> {
+    let mut case = vec![reps];
+    case.extend_from_slice(&block.rounds.to_le_bytes());
+    case.push(block.f as u8);
+    for word in block.h.iter().chain(&block.m).chain(&block.t) {
+        case.extend_from_slice(&word.to_le_bytes());
+    }
+    case
+}
+
+/// The `blake2f_cases` guest (the ethrex guest's crypto provider) run on
+/// `input`: its public output, its cycles and its BLAKE2B calls.
+fn run_blake2f_cases(input: &[u8]) -> (Vec<u8>, usize, usize) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("program_artifacts/rust/blake2f_cases.elf");
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{} (make compile-programs-rust): {e}", path.display()));
+    let program = crate::elf::Elf::load(&bytes).unwrap();
+    let result = crate::vm::execution::Executor::new(&program, input.to_vec())
+        .unwrap()
+        .run()
+        .unwrap();
+    let calls = result
+        .logs
+        .iter()
+        .filter(|log| {
+            log.src1_val == BLAKE2B_SYSCALL_NUMBER
+                && matches!(
+                    result.instructions.get(&log.current_pc),
+                    Some(Instruction::EcallEbreak)
+                )
+        })
+        .count();
+    (result.return_values.memory_values, result.logs.len(), calls)
+}
+
+/// ★ The guest's provider (`LambdaVmEcsmCrypto::blake2_compress`, through the
+/// `blake2f_cases` guest) answers EIP-152's vectors 4 to 7 and chained calls
+/// as the software does, one BLAKE2B call a compression; and a call costs the
+/// guest the same cycles at 0, 12 and 100,000 rounds, at most 200 (the cycles
+/// of two compressions in a row less those of one).
+#[test]
+fn the_providers_blake2f_is_one_call_of_bounded_cycles() {
+    let mut input = Vec::new();
+    let mut want = Vec::new();
+    let mut cases = 0;
+    for (block, answer) in eip152_cases() {
+        input.extend(guest_case(1, &block));
+        want.extend(answer.iter().flat_map(|w| w.to_le_bytes()));
+        cases += 1;
+    }
+    // Three compressions in a row, each on the h the last left.
+    let block = vector_block(21, false);
+    input.extend(guest_case(3, &block));
+    let mut h = block.h;
+    for _ in 0..3 {
+        compress(21, &mut h, &block.m, block.t, false);
+    }
+    want.extend(h.iter().flat_map(|w| w.to_le_bytes()));
+    let (output, _, calls) = run_blake2f_cases(&input);
+    assert_eq!(output, want, "the software's answers");
+    assert_eq!(calls, cases + 3, "one call a compression");
+
+    let mut per_call = Vec::new();
+    for rounds in [0u32, 12, 100_000] {
+        let block = vector_block(rounds, true);
+        let (_, one, c1) = run_blake2f_cases(&guest_case(1, &block));
+        let (_, two, c2) = run_blake2f_cases(&guest_case(2, &block));
+        assert_eq!((c1, c2), (1, 2), "{rounds} rounds");
+        per_call.push(two - one);
+    }
+    eprintln!("guest cycles a BLAKE2F call at 0, 12, 100000 rounds: {per_call:?}");
+    assert!(
+        per_call.iter().all(|&c| c == per_call[0]),
+        "independent of the rounds: {per_call:?}"
+    );
+    assert!(
+        per_call[0] <= 200,
+        "at most 200 cycles a call: {per_call:?}"
+    );
+}
