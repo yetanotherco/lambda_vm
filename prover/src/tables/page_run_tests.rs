@@ -1015,9 +1015,12 @@ fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
     );
     // Past the cap: refused by the cap, the range itself past it before any of
     // it is listed. At the cap exactly the list is built, and the statement is
-    // refused by its table count instead (the pages need more tables).
+    // refused by its table count instead (the pages need more tables). A
+    // statement also past the block's runtime pages is refused by that rule,
+    // which the frame checks before the page list.
     let cap = (room << 6) as u64;
     let listed = pages as u64;
+    let runtime: u64 = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
     for (count, by_cap) in [
         (cap - listed, false),
         (cap - listed + 1, true),
@@ -1030,6 +1033,14 @@ fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
             count,
         });
         let refused = super::word_memory_tests::frame_of(&bad, &format);
+        if runtime.saturating_add(count) > block_whir::BLOCK_MAX_RUNTIME_PAGES {
+            assert!(
+                matches!(&refused, Err(crate::Error::RuntimePagesPastCap { .. })),
+                "{count}: {:?}",
+                refused.err()
+            );
+            continue;
+        }
         let capped = matches!(&refused, Err(crate::Error::MalformedPageLayout(e)) if e.contains("needs more than"));
         assert!(
             refused.is_err() && capped == by_cap,

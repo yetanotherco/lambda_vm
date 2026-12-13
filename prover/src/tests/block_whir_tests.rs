@@ -3888,6 +3888,119 @@ fn a_proof_past_the_runtime_page_cap_is_refused_before_any_offset_column() {
     );
 }
 
+/// ★ The frame refuses a statement past
+/// [`block_whir::BLOCK_MAX_RUNTIME_PAGES`] before it lists one runtime page
+/// from the ranges: the pages listed (counted where
+/// [`Traces::page_configs_from_elf_and_runtime`](crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime)
+/// lists a range) do not move on the refusal. At the cap exactly the rule
+/// passes and the frame lists every page of the ranges (whatever it then
+/// makes of the statement). Both statements state a table for each added
+/// page, so the page list's own bound (the pages its tables hold) lets the
+/// range be listed.
+///
+/// Mutation: the cap checked after the page list, as it was; the refused
+/// statement lists its pages first.
+#[test]
+fn a_statement_past_the_runtime_page_cap_is_refused_before_its_pages_are_listed() {
+    let elf = asm_elf_bytes("sub");
+    let format = many_groups();
+    let opts = ProofOptions::default_test_options();
+    let proof = prove(&elf, &format, &options(MaxRowsConfig::default(), 16));
+    let listed = || crate::tables::trace_builder::RUNTIME_PAGES_LISTED.with(std::cell::Cell::get);
+    let cap = block_whir::BLOCK_MAX_RUNTIME_PAGES;
+    let own: u64 = proof.runtime_page_ranges.iter().map(|r| r.count).sum();
+    // The statement with a range that brings its runtime pages to `total`,
+    // framed: the pages listed meanwhile, and the refusal.
+    let framed = |total: u64| {
+        let mut p = proof.clone();
+        let count = total - own;
+        p.runtime_page_ranges.push(crate::RuntimePageRange {
+            base: 1 << 40,
+            count,
+        });
+        p.table_num_vars
+            .extend(std::iter::repeat_n(15, count as usize));
+        let before = listed();
+        let refused = block_whir::block_frame(p.statement(), &elf, &opts, &format).err();
+        (listed() - before, refused)
+    };
+
+    let (pages, refused) = framed(cap);
+    assert_eq!(pages, cap, "at the cap the ranges are listed");
+    assert!(
+        !matches!(&refused, Some(crate::Error::RuntimePagesPastCap { .. })),
+        "at the cap the rule passes, got {refused:?}"
+    );
+
+    let (pages, refused) = framed(cap + 1);
+    assert_eq!(pages, 0, "a runtime page was listed before the refusal");
+    assert!(
+        matches!(
+            &refused,
+            Some(crate::Error::RuntimePagesPastCap { pages, cap: c })
+                if *pages == cap + 1 && *c == cap
+        ),
+        "the frame must refuse it with the cap's error, got {refused:?}"
+    );
+}
+
+/// ★ Under local lookups the heights past the run's tables state LOCAL_BYTES
+/// tables, and a group holds at most one: a statement with more of them than
+/// groups is refused by name before any of their AIRs is built (counted
+/// where [`VmAirs::with_local_bytes`](crate::VmAirs::with_local_bytes) builds
+/// them). With as many as groups the count passes and the AIRs are built
+/// (the frame then refuses the statement for their places, which is not this
+/// rule's to check).
+///
+/// Mutation: the count checked after the AIRs, as it was; the refused
+/// statement builds its LOCAL_BYTES AIRs first.
+#[test]
+fn a_statement_with_more_local_tables_than_groups_is_refused_before_their_airs() {
+    let elf = asm_elf_bytes("sub");
+    let plain = many_groups();
+    let opts = ProofOptions::default_test_options();
+    let proof = prove(&elf, &plain, &options(MaxRowsConfig::default(), 16));
+    // The same statement read under the local form: its tables are the run's,
+    // and every height added past them states a LOCAL_BYTES table.
+    let local = BlockFormat {
+        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
+        ..plain
+    };
+    assert!(local.local_lookups());
+    let groups = proof.groups.len();
+    let built = || crate::LOCAL_BYTES_AIRS_BUILT.with(std::cell::Cell::get);
+    let framed = |locals: usize| {
+        let mut p = proof.clone();
+        p.table_num_vars.extend(std::iter::repeat_n(
+            crate::tables::local_bytes::LOG_ROWS as u8,
+            locals,
+        ));
+        let before = built();
+        let refused = block_whir::block_frame(p.statement(), &elf, &opts, &local)
+            .err()
+            .map(|e| format!("{e:?}"));
+        (built() - before, refused)
+    };
+    let name = |locals: usize| {
+        format!("the statement states {locals} LOCAL_BYTES tables and {groups} groups")
+    };
+
+    let (airs, refused) = framed(groups);
+    assert_eq!(airs, groups, "as many as groups: the AIRs are built");
+    let refused = refused.expect("their places are refused");
+    assert!(!refused.contains("LOCAL_BYTES tables and"), "{refused}");
+
+    for locals in [groups + 1, 1 << 15] {
+        let (airs, refused) = framed(locals);
+        assert_eq!(
+            airs, 0,
+            "{locals}: a LOCAL_BYTES AIR was built before the refusal"
+        );
+        let refused = refused.expect("refused");
+        assert!(refused.contains(&name(locals)), "{locals}: {refused}");
+    }
+}
+
 /// What makes a block's ECREC tables, however many, prove what one table
 /// proves: the rows of several accepted ECREC (or ECREC_W) tables, put into
 /// one table and padded with zero rows, are an accepted one-table witness

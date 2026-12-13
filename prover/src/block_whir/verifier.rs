@@ -156,15 +156,16 @@ pub(crate) fn block_frame_laps(
              {num_tables} heights"
         )));
     };
+    // At most the runtime pages a block holds, before the ranges are listed
+    // page by page (and so before any page table, or any page's fixed
+    // column, is built from them).
+    check_runtime_pages(statement.runtime_page_ranges)?;
     let page_configs = Traces::page_configs_from_elf_and_runtime(
         program,
         statement.runtime_page_ranges,
         statement.num_private_input_pages,
         max_block_pages(page_room, format),
     )?;
-    // At most the runtime pages a block holds, before any page table (and so
-    // any page's fixed column) is built from them.
-    check_runtime_pages(statement.runtime_page_ranges)?;
     // The page tables: cut by the verifier from its own page list, at its own
     // page runs.
     let page_tables = block_page_tables(&page_configs, format)?;
@@ -190,6 +191,16 @@ pub(crate) fn block_frame_laps(
     } else {
         0
     };
+    // A group holds at most one LOCAL_BYTES table ([`check_local_groups`],
+    // below, holds them to one a group with a local sender): more of them
+    // than groups is refused here, before any of their AIRs is built.
+    if local_count > statement.groups.len() {
+        return Err(Error::InvalidTableCounts(format!(
+            "the statement states {local_count} LOCAL_BYTES tables and {} groups: a group holds \
+             at most one",
+            statement.groups.len(),
+        )));
+    }
     check_table_heights(statement.table_num_vars)?;
     check_bitwise_height(statement.table_num_vars)?;
     check_chunked_heights(statement.table_counts, statement.table_num_vars)?;
