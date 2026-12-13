@@ -1428,11 +1428,12 @@ impl<'a> FinishPlan<'a> {
         // And the BLAKE2b calls': their calls cut at 2^16 rows, their rounds
         // at the build's round cut. This build keeps every round table until
         // its group opens: a run whose round tables would pass the host's
-        // memory target is refused here, by name, before any is built.
-        blake2b::admit(
-            blake2b::round_count(&word_rows.blake2b),
-            crate::block_whir::memory_target_bytes(),
-        )?;
+        // memory target is refused here, by name, before any is built. A
+        // block without rounds never reads the target.
+        let rounds = blake2b::round_count(&word_rows.blake2b);
+        if rounds > 0 {
+            blake2b::admit(rounds, crate::block_whir::memory_target_bytes())?;
+        }
         tables.extend([
             (
                 CallTable::Blake2b,

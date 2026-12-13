@@ -498,6 +498,29 @@ fn b2_round_tables_pack_directly_as_after() {
     }
 }
 
+/// ★ The same at the production cut (2^18 rows): two calls of 100,000 and
+/// 70,000 rounds share ONE round table (more than 2^16 rows, so the old
+/// cut's box byte gate did not cover a table this tall): packed directly is
+/// bit for bit the 64-bit table packed afterwards.
+#[test]
+fn b2_a_round_table_past_2_16_rows_packs_directly_as_after() {
+    let blocks = honest_blocks();
+    let mut long = blocks[3];
+    long.1.rounds = 100_000;
+    let mut other = blocks[2];
+    other.1.rounds = 70_000;
+    let scene = Scene::of(&[long, other]);
+    let plan = blake2b::plan(&scene.ops(), blake2b::ROUND_CUT_ROWS as u64);
+    assert_eq!(plan.tables.len(), 1, "170,000 rounds in one table");
+    let spans = &plan.tables[0];
+    assert_eq!(spans.iter().map(|s| s.count).sum::<u64>(), 170_000);
+    let packed = blake2b_round::generate_packed(spans);
+    let mut wide = blake2b_round::generate(spans);
+    assert_eq!(wide.num_rows(), 1 << 18);
+    assert!(wide.pack_main_narrow());
+    assert_eq!(&packed, wide.narrow_main().unwrap());
+}
+
 /// ★ The call table's pins: 490 columns, 2 constraints, 241 interactions
 /// (the ECALL, x10, 27 word messages, 66 byte pairs, 144 XORs, the chain's
 /// two ends of 67 values), every one at multiplicity A.
@@ -1591,22 +1614,35 @@ fn b2_neg_the_statement_is_bounded() {
 }
 
 /// ★ The admission's pins: a round row costs 925 host bytes (measured 924),
-/// tables are counted at the 2^18 cut, and a run is refused by name one byte
-/// past the target and admitted at it.
+/// the base 32 GiB, tables are counted at the 2^18 cut, and a run is refused
+/// by name one byte past the target and admitted at it; no rounds, no target.
 #[test]
 fn b2_admission_counts_tables_at_the_cut() {
     assert_eq!(blake2b::ROW_BYTES, 925);
+    assert_eq!(blake2b::BASE_BYTES, 32 << 30);
     assert_eq!(blake2b::ROUND_CUT_ROWS, 1 << 18);
     let rounds = 3 * blake2b::ROUND_CUT_ROWS as u64 + 1;
-    let need = 4 * blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES;
+    let need = 4 * blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES + blake2b::BASE_BYTES;
     blake2b::admit(rounds, need).expect("admitted at the target");
     match blake2b::admit(rounds, need - 1) {
         Err(crate::Error::Prover(e)) => {
             assert!(
                 e.starts_with("BLAKE2B_ROUND: 786433 rounds make 4 tables of 2^18 rows"),
                 "{e}"
-            )
+            );
+            assert!(e.contains("the base proof's 32.0 GiB"), "{e}");
         }
         other => panic!("{other:?}"),
     }
+    // Under the base alone: refused at the first round, admitted at none.
+    assert!(blake2b::admit(1, blake2b::BASE_BYTES).is_err());
+    blake2b::admit(0, 0).expect("no rounds, no target");
+    // A 60 GiB machine (target 50 GiB) takes 18 GiB of round tables, a
+    // 125 GiB one (115) 83 GiB: 79 and 367 tables of 2^18 (about 20.7 M and
+    // 96.2 M rounds).
+    let max_tables = |target: u64| {
+        (target - blake2b::BASE_BYTES) / (blake2b::ROUND_CUT_ROWS as u64 * blake2b::ROW_BYTES)
+    };
+    assert_eq!(max_tables(50 << 30), 79);
+    assert_eq!(max_tables(115 << 30), 367);
 }

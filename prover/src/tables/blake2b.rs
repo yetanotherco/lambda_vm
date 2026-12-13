@@ -141,18 +141,40 @@ pub struct Plan {
 /// (667 one-byte columns and 50 four-byte ones).
 pub const ROW_BYTES: u64 = 925;
 
+/// Host bytes the base proof holds besides its round rows: MEASURED 32.0 GiB
+/// (box, 12-13, LAMBDA_VM_TRACE=memlog, one card, 178.7 GiB cgroup: the
+/// intercept of the host peak's line through 38.91 GiB at 7,995,392 rows and
+/// 59.59 GiB at 32,014,336, i.e. the pinned pool's 30 GiB and the rest of the
+/// base). A machine under 112 GiB gets a smaller pool (math_cuda's
+/// `default_pool_gib`), but the base's tables then live in pageable memory
+/// instead: the constant is kept for every machine.
+pub const BASE_BYTES: u64 = 32 << 30;
+
 /// Refuses, by name, a run whose round tables, kept on the host until their
-/// groups open, would pass `target` bytes (stage 1 keeps them all).
+/// groups open, would pass what the base leaves of `target` bytes: `target`
+/// minus [`BASE_BYTES`] (stage 1 keeps them all). A run with no rounds is
+/// always admitted. Reach: it counts the round tables and a measured base;
+/// what the process holds besides (a resident coordinator's caches, about 7
+/// GiB more on the live pair's coordinator) is not counted, so a machine near
+/// the edge can still run out of memory a few GiB before the named refusal.
 pub fn admit(rounds: u64, target: u64) -> Result<(), crate::Error> {
+    if rounds == 0 {
+        return Ok(());
+    }
     let tables = rounds.div_ceil(ROUND_CUT_ROWS as u64);
     let bytes = tables * ROUND_CUT_ROWS as u64 * ROW_BYTES;
-    if bytes > target {
+    let room = target.saturating_sub(BASE_BYTES);
+    if bytes > room {
+        let gib = |b: u64| b as f64 / f64::from(1u32 << 30);
         return Err(crate::Error::Prover(format!(
             "BLAKE2B_ROUND: {rounds} rounds make {tables} tables of 2^{ROUND_CUT_LOG2} rows, about {:.1} \
-             GiB kept on the host until their groups open, over the host's memory target of \
-             {:.1} GiB (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB); this build does not regenerate them",
-            bytes as f64 / f64::from(1u32 << 30),
-            target as f64 / f64::from(1u32 << 30),
+             GiB kept on the host until their groups open, over the {:.1} GiB the base proof's {:.1} GiB \
+             leaves of the host's memory target of {:.1} GiB (LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB); this \
+             build does not regenerate them",
+            gib(bytes),
+            gib(room),
+            gib(BASE_BYTES),
+            gib(target),
         )));
     }
     Ok(())
