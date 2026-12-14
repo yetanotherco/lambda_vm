@@ -4202,6 +4202,34 @@ fn the_census_takes_byte_alu_bounds_only_from_bitwise_preprocessed_bytes() {
         unfixed,
         Err("BITWISE: a BYTE_ALU receiver off BITWISE's preprocessed byte columns".to_string())
     );
+    // BITWISE's XOR receiver with its result moved to a preprocessed column
+    // that is no byte (SLL, 0..2^16; Z, 0..16) is refused by the value set;
+    // its twin, the result put back at XOR by the same edit, passes.
+    let xor_result_at = |column: usize| {
+        word_format_census_edited(&calls, |set| {
+            let bitwise = set
+                .iter_mut()
+                .find(|air| air.name == "BITWISE")
+                .expect("BITWISE is in the set");
+            let xor = BusValue::constant(super::types::alu_op::XOR as u64);
+            let receiver = bitwise
+                .interactions
+                .iter_mut()
+                .find(|bi| {
+                    bi.bus_id == u64::from(BusId::ByteAlu) && !bi.is_sender && bi.values[0] == xor
+                })
+                .expect("BITWISE's XOR receiver");
+            receiver.values[3] = col(column);
+        })
+    };
+    for column in [super::bitwise::cols::SLL, super::bitwise::cols::Z] {
+        assert_eq!(
+            xor_result_at(column),
+            Err("BITWISE: a BYTE_ALU receiver off BITWISE's preprocessed byte columns".to_string()),
+            "result at column {column}"
+        );
+    }
+    xor_result_at(super::bitwise::cols::XOR).unwrap_or_else(|e| panic!("{e}"));
     let alone = census_table("BLAKE2B[0]", &super::blake2b::bus_interactions(), 0);
     assert!(
         matches!(&alone, Err(why) if why.contains("not each byte in a checked pair")),
