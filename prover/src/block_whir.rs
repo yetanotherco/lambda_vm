@@ -5192,6 +5192,34 @@ fn prove_traces_with_cluster(
     let sizes = multilinear_block::block_groups(&shapes, config.format.stack, format.group_polys)
         .map_err(|e| Error::Prover(format!("{e:?}")))?;
     check_group_count(sizes.len(), format.max_groups)?;
+    // Route 2: each group committed under the label the default verifier
+    // derives from the statement (its class and rank, [`slot_plan::frame_labels`]),
+    // not under its index; the in-process cluster labels by owner and keeps it.
+    let labels = if ROUTE2_SLOT_GROUPS && inproc.is_none() {
+        let refs = airs.air_refs();
+        let mut at = 0usize;
+        let tables: Vec<Vec<(String, usize, usize)>> = sizes
+            .iter()
+            .map(|&size| {
+                let group = (at..at + size)
+                    .map(|i| (slot_plan::kind_of(refs[i].name()), shapes[i].0, shapes[i].1))
+                    .collect();
+                at += size;
+                group
+            })
+            .collect();
+        let table = multilinear_block::GroupLabels::default();
+        for (index, label) in slot_plan::labels_of_groups(&tables, config.format.stack)
+            .map_err(Error::Prover)?
+            .into_iter()
+            .enumerate()
+        {
+            table.set(index, label);
+        }
+        Some(table)
+    } else {
+        None
+    };
 
     stamps.tables = pairs.len();
     stamps.cells = shapes.iter().map(|&(w, n)| w << n).sum();
@@ -5266,14 +5294,40 @@ fn prove_traces_with_cluster(
                 Ok(busy)
             });
             let mut assignments = CommitAssignments::from(&rx);
-            let block = BlockCommitted::commit_streamed::<multilinear::whir_hash::WhirSponge>(
-                &mut assignments,
-                &sizes,
-                &config,
-                options.drop_levels,
-                options.narrow,
-                options.upload_ahead,
-            );
+            let block = match labels {
+                None => BlockCommitted::commit_streamed::<multilinear::whir_hash::WhirSponge>(
+                    &mut assignments,
+                    &sizes,
+                    &config,
+                    options.drop_levels,
+                    options.narrow,
+                    options.upload_ahead,
+                ),
+                Some(labels) => {
+                    BlockCommitted::commit_groups_labeled::<multilinear::whir_hash::WhirSponge>(
+                        (&mut assignments).take(sizes.len()),
+                        &config,
+                        options.drop_levels,
+                        options.narrow,
+                        options.upload_ahead,
+                        None,
+                        None,
+                        multilinear_block::CsProbe::default(),
+                        None,
+                        Some(labels),
+                    )
+                    .and_then(|block| {
+                        // As `commit_streamed`: a producer that stopped early is refused.
+                        if block.sizes() != sizes.as_slice() {
+                            return Err(multilinear::Error::QueryCountMismatch {
+                                expected: sizes.len(),
+                                got: block.sizes().len(),
+                            });
+                        }
+                        Ok(block)
+                    })
+                }
+            };
             let block = assignments.finish(block);
             drop(rx);
             (block, producer.join())
