@@ -1825,6 +1825,7 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             super::ecrec_w::cols::NUM_COLUMNS,
         )),
         "SHA256" => Some((sha256_constraints as Eval, super::sha256::WIDTH)),
+        "BLAKE2B" => Some((blake2b_constraints as Eval, super::blake2b::WIDTH)),
         "ARITH256" => Some((
             super::arith256::tests::arith_constraints as Eval,
             super::arith256::cols::NUM_COLUMNS,
@@ -1875,6 +1876,10 @@ pub(super) fn ecrec_w_constraints(row: &[FE]) -> Vec<FE> {
 
 pub(super) fn sha256_constraints(row: &[FE]) -> Vec<FE> {
     constraint_values(&super::sha256::Constraints, row)
+}
+
+pub(super) fn blake2b_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&super::blake2b::Constraints, row)
 }
 
 /// Rule c11, a CPU word table's key: the dispatch's timestamp's high word the
@@ -2854,6 +2859,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static BN254_STEPS: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static JUMPDEST: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static BSWAP64: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BLAKE2B: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static FIELDS: [OnceLock<Vec<Vec<FE>>>; Field::ALL.len()] =
         [const { OnceLock::new() }; Field::ALL.len()];
     match name.split('[').next().unwrap_or(name) {
@@ -2867,6 +2873,7 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "ECDAS_BN254" => BN254_STEPS.get_or_init(super::bn254::tests::step_census_rows),
         "JUMPDEST" => JUMPDEST.get_or_init(super::jumpdest::tests::census_rows),
         "BSWAP64" => BSWAP64.get_or_init(super::bswap64::tests::census_rows),
+        "BLAKE2B" => BLAKE2B.get_or_init(super::blake2b_tests::census_rows),
         family => Field::ALL
             .into_iter()
             .find(|&field| super::fp381::name(field) == family)
@@ -3935,6 +3942,8 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Arith256Wide, 1),
             (CallTable::Bn254Steps, 1),
             (CallTable::Bn254, 1),
+            (CallTable::Blake2b, 1),
+            (CallTable::Blake2bRound, 1),
             (CallTable::Arith256Div, 1),
             (CallTable::Fp381, 1),
             (CallTable::Fp2Bls381, 1),
@@ -5699,6 +5708,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             "ARITH256",
             "ARITH256_DIV",
             "ARITH256_WIDE",
+            "BLAKE2B",
             "BN254",
             "BSWAP64",
             "COPY_W",
@@ -5737,6 +5747,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
         ("JUMPDEST", executor::jumpdest::JUMPDEST_SYSCALL_NUMBER),
         ("BSWAP64", BSWAP64_SYSCALL_NUMBER),
+        ("BLAKE2B", executor::blake2::BLAKE2B_SYSCALL_NUMBER),
     ] {
         assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
     }

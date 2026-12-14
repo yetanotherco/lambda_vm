@@ -415,6 +415,17 @@ fn honest_blocks() -> Vec<(u64, Block)> {
     ]
 }
 
+/// Honest rows for the word format's census (`word_memory_tests`): the
+/// honest calls' BLAKE2B rows and the table's padding.
+pub(in crate::tables) fn census_rows() -> Vec<Vec<FE>> {
+    let ops = Scene::of(&honest_blocks()).ops();
+    let plan = blake2b::plan(&ops, blake2b::ROUND_CUT_ROWS as u64);
+    let core = blake2b::generate(&ops, &plan.lasts);
+    (0..core.num_rows())
+        .map(|r| (0..blake2b::WIDTH).map(|c| *core.get_main(r, c)).collect())
+        .collect()
+}
+
 // ---- honest benches ----
 
 /// ★ Honest calls are accepted: EIP-152's "abc" at 12 rounds (f = 1), 0
