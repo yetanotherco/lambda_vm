@@ -82,7 +82,8 @@ pub(crate) use word_walk::WordRows;
 
 #[cfg(test)]
 thread_local! {
-    /// The runtime pages [`Traces::page_configs_from_elf_and_runtime`] listed
+    /// The runtime pages [`Traces::page_configs_with_runtime`] (and so its
+    /// wrapper [`Traces::page_configs_from_elf_and_runtime`]) listed
     /// from ranges on this thread, counted as a range passes its checks and
     /// before its pages are pushed: a test reads it around a frame.
     pub(crate) static RUNTIME_PAGES_LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

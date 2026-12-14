@@ -365,8 +365,8 @@ pub(crate) fn frame_counts(
         ));
     };
     // Under local lookups the LOCAL_BYTES tables come after every other: how
-    // many is the statement's, held below to one a group with a local
-    // sender.
+    // many is the statement's, held to one a group with a local sender by
+    // [`check_local_groups`] in [`frame_stacks`] (step 5).
     let local_count = if format.local_lookups() {
         num_tables.checked_sub(expected).ok_or_else(|| {
             Error::InvalidTableCounts(format!(
@@ -385,7 +385,7 @@ pub(crate) fn frame_counts(
     // their AIRs built.
     check_group_count(statement.groups.len(), format.max_groups)?;
     // A group holds at most one LOCAL_BYTES table ([`check_local_groups`],
-    // below, holds them to one a group with a local sender): more of them
+    // in [`frame_stacks`], holds them to one a group with a local sender): more of them
     // than groups is refused here, before any of their AIRs is built.
     if local_count > statement.groups.len() {
         return Err(Error::InvalidTableCounts(format!(
