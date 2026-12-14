@@ -1168,6 +1168,67 @@ mod tests {
         }
     }
 
+    /// F4's depth-3 guard census (box CPU; `CENSUS_ELF`, `CENSUS_DIR` of base proofs): one key
+    /// build per tuple (the first statement of each, every tuple), printing the tuple, its level
+    /// count and the build time; the guard prints its bound beside it (`R2 DEPTH3 GUARD`). Asserts
+    /// every build succeeds; the depths and bounds are read from the log against the pre-F4 run.
+    #[test]
+    #[ignore = "needs CENSUS_ELF and CENSUS_DIR; box CPU"]
+    fn f4_depth3_guard_census_one_build_per_tuple() {
+        use crate::lfm::last_level::ProofCompression;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let c = ProofCompression::Four;
+        let mut files: Vec<_> = std::fs::read_dir(env("CENSUS_DIR"))
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "proof"))
+            .collect();
+        files.sort();
+        let mut by_tuple: std::collections::BTreeMap<[u8; 6], Vec<(String, _)>> =
+            Default::default();
+        for path in &files {
+            let bytes = std::fs::read(path).expect("proof");
+            let Ok((_, file)) =
+                crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+            else {
+                println!("F4CENSUS skip {}", path.display());
+                continue;
+            };
+            let st = file.statement;
+            let frame = crate::block_whir::block_frame(st.view(), elf.as_slice(), &opts, &format)
+                .expect("frame");
+            let tuple = slot_plan::slot_schedule(&frame)
+                .and_then(|s| crate::lfm::route2_descriptor::tuple_of(&s.classes))
+                .expect("tuple");
+            by_tuple
+                .entry(tuple)
+                .or_default()
+                .push((path.display().to_string(), st));
+        }
+        let mut fails = Vec::new();
+        for (tuple, sts) in &by_tuple {
+            let (path, st) = &sts[0];
+            let t = std::time::Instant::now();
+            match build_entry(&elf, &format, st, c, 0, b"f4census") {
+                Ok((e, _)) => println!(
+                    "F4CENSUS tuple {tuple:?} statements {} first {path} levels {} build {:.1} s",
+                    sts.len(),
+                    e.level_count,
+                    t.elapsed().as_secs_f64()
+                ),
+                Err(err) => {
+                    println!("F4CENSUS tuple {tuple:?} first {path} BUILD-ERR {err}");
+                    fails.push(format!("{tuple:?}: {err}"));
+                }
+            }
+        }
+        println!("F4CENSUS tuples {} failures {}", by_tuple.len(), fails.len());
+        assert!(fails.is_empty(), "{fails:?}");
+    }
+
     /// Lane 34, D-f's census (Opus M3): the entry built from EACH statement of one tuple must be
     /// the same key. The entry holds its S0 (the last-level section) and S0's id, so two
     /// statements' entries can never be byte-identical; every other field (the kinds, the tuple,
