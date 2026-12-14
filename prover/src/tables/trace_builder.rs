@@ -8334,7 +8334,23 @@ impl Traces {
         num_private_input_pages: usize,
         max_pages: usize,
     ) -> Result<Vec<PageConfig>, Error> {
-        let mut configs = Self::page_configs_from_elf(elf);
+        Self::page_configs_with_runtime(
+            Self::page_configs_from_elf(elf),
+            runtime_page_ranges,
+            num_private_input_pages,
+            max_pages,
+        )
+    }
+
+    /// [`Self::page_configs_from_elf_and_runtime`] over the ELF's pages already built (`configs`,
+    /// [`Self::page_configs_from_elf`]'s): the runtime and private pages added, the same limits,
+    /// order and refusals. Route 2's AIR-free frame passes the ELF's pages from its key.
+    pub(crate) fn page_configs_with_runtime(
+        mut configs: Vec<PageConfig>,
+        runtime_page_ranges: &[crate::RuntimePageRange],
+        num_private_input_pages: usize,
+        max_pages: usize,
+    ) -> Result<Vec<PageConfig>, Error> {
         let page_size = page::DEFAULT_PAGE_SIZE;
 
         let too_many = |have: usize| {

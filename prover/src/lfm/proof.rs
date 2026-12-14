@@ -432,6 +432,11 @@ impl LfmFilled {
     }
 }
 
+/// The buses the verifier balances against public terms (the claimed words), not only against
+/// other tables: [`expected_public_balance`]'s bus. The depth-3 guard's idle-bus rule
+/// (`wire::idle_buses`) never pins a multiplicity on one of them.
+pub(crate) const PUBLIC_TERM_BUSES: [BusId; 1] = [BusId::LfmPublic];
+
 /// `Σ_i 1/(z − (LfmPublic + index_i·α + Σ_l v_l·α^{2+l}))` — the fingerprint
 /// layout matches the `LFM_PUBLIC` sender token `(index, v0..v3)`.
 ///
@@ -443,7 +448,7 @@ pub(crate) fn expected_public_balance(
     z: &FieldElement<E>,
     alpha: &FieldElement<E>,
 ) -> Option<FieldElement<E>> {
-    let bus = FieldElement::<E>::from(BusId::LfmPublic as u64);
+    let bus = FieldElement::<E>::from(PUBLIC_TERM_BUSES[0] as u64);
     let mut powers = [FieldElement::<E>::zero(); 5];
     powers[0] = *alpha;
     for i in 1..5 {

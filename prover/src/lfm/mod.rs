@@ -47,6 +47,8 @@ pub mod levels;
 /// The default block proof's file (`prove`, `verify`).
 #[cfg(feature = "parallel")]
 pub mod levels_file;
+/// The batched argue as a machine leg (D-BATCH B-4a).
+pub mod mask;
 pub mod merkle_cap;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
@@ -56,6 +58,9 @@ pub(crate) mod pieces;
 mod pieces_oracle_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
+/// G0 PoC: the pinned chain's per-block-key verifier (measure only).
+#[cfg(feature = "parallel")]
+pub mod pinned_poc;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
@@ -64,6 +69,22 @@ pub mod program_budget;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
+pub(crate) mod route2_admit;
+pub(crate) mod route2_bin;
+pub(crate) mod route2_catalog;
+pub(crate) mod route2_counts;
+pub(crate) mod route2_descriptor;
+pub(crate) mod route2_digests;
+#[cfg(test)]
+pub(crate) mod route2_direct;
+pub mod route2_fixed;
+pub(crate) mod route2_front;
+pub(crate) mod route2_key;
+pub(crate) mod route2_key_build;
+pub(crate) mod route2_open;
+pub(crate) mod route2_phase_c;
+pub(crate) mod route2_routing;
+pub(crate) mod route2_sponge;
 pub mod statement;
 pub mod trace;
 pub mod transcript_replay;
@@ -75,7 +96,6 @@ pub mod verifier_key;
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;
 pub mod whir_air;
-/// The batched argue as a machine leg (D-BATCH B-4a).
 pub mod whir_batch;
 #[cfg(feature = "parallel")]
 pub mod whir_block;
@@ -125,6 +145,8 @@ mod b3l_wlfm_tests;
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod closing_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;
@@ -151,6 +173,10 @@ mod program_fast_tests;
 mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod round_form_level_tests;
+#[cfg(test)]
+pub(crate) mod route2_kinds_tests;
+#[cfg(test)]
+mod route2_leverb_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(all(test, feature = "parallel", feature = "cuda"))]

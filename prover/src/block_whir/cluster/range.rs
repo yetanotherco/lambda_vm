@@ -1947,8 +1947,7 @@ pub(in crate::block_whir) fn prove_local(
         terminal.add_counts(counts, Some(sha256_k))?;
     }
     // Range levels (a map asked for) label each group by owner, as the TCP
-    // owners do; the base alone keeps the default format's labels, the
-    // group indices.
+    // owners do; the base alone takes its host verifier's labels.
     let by_owner = cluster_map.is_some();
     let (laid, plan) = assemble(
         &metas,
@@ -1967,17 +1966,15 @@ pub(in crate::block_whir) fn prove_local(
         Some(map) => {
             *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
                 .map_err(|e| invalid(&e))?;
-            // Rebuild commitment labels from the range map in verifier order. Without a map, the
-            // sole leaf uses block group indices.
-            crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
-                .map_err(|e| invalid(&e))?
+            // Rebuild commitment labels from the range map in verifier order.
+            Some(
+                crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
+                    .map_err(|e| invalid(&e))?,
+            )
         }
-        None => (0..plan.owners.len()).collect(),
-    };
-    #[cfg(all(test, feature = "test-security"))]
-    let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
-        Some(fault) => fault.apply(&labels, &plan.owners),
-        None => labels,
+        // Without a map the sole leaf is the host verifier's block: its labels are that
+        // verifier's, from the admitted frame below (route-2 admission, class and rank).
+        None => None,
     };
     let mut pending: Vec<_> = built
         .into_iter()
@@ -1997,6 +1994,18 @@ pub(in crate::block_whir) fn prove_local(
         None,
     )?;
     crate::block_whir::checked_base(&format.zf.base)?;
+    let labels = match labels {
+        Some(labels) => labels,
+        None if crate::block_whir::ROUTE2_SLOT_GROUPS => {
+            crate::block_whir::slot_plan::route2_admit(&frame, format).map_err(|e| invalid(&e))?
+        }
+        None => (0..plan.owners.len()).collect(),
+    };
+    #[cfg(all(test, feature = "test-security"))]
+    let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
+        Some(fault) => fault.apply(&labels, &plan.owners),
+        None => labels,
+    };
     {
         let mut parts = Vec::with_capacity(laid.groups.len());
         for (index, (id, k)) in order(&metas, by_owner).into_iter().enumerate() {

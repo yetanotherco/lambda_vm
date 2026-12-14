@@ -1,5 +1,9 @@
 //! Emit the table and commitment-group checks of `multilinear_table::multi_verify`. Use the same
 //! transcript and reduced claims across the two walks.
+#![allow(
+    clippy::too_many_arguments,
+    reason = "PoC emitters take the transcript pieces explicitly"
+)]
 
 use multilinear::constraint_argument::FactorKind;
 use multilinear::stacking::StackedLayout;
@@ -11,7 +15,7 @@ use crate::tables::types::{FE, FEE, GoldilocksField};
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::preprocessed::{emit_bitwise_preprocessed, emit_const_mle_at};
 use super::whir_chain::ChainShape;
-use super::whir_stacked::{StackedChainWires, emit_stacked_verify_chains};
+use super::whir_stacked::StackedChainWires;
 use super::whir_table::{TableShape, TableVerdictWires};
 use super::whir_transcript::WhirTranscript;
 use super::word::LfmWord;
@@ -181,6 +185,11 @@ pub struct TableWalk {
     pub widths: Vec<usize>,
     /// Every table's reduced column values, concatenated in table order.
     pub values: Vec<Ext>,
+    /// Route 2 (B7a mode, a routed group): the fork as phase C's last constraint round left it,
+    /// before the factor values' absorb: the carried opening's entry (piece 10's differential).
+    pub entry: Option<super::whir_transcript::WhirTranscript>,
+    /// Route 2 (the `rect` differential): phase C's native values at the tap.
+    pub(crate) native: Option<super::whir_batch::NativePhaseC>,
 }
 
 impl TableWalk {
@@ -383,7 +392,7 @@ pub struct GroupChainWires<'a> {
 /// ★ The commitment-group walk, emitted over each group's chains
 /// ([`GroupChainWires`]): `multi_verify`'s second loop
 /// (`multilinear_table.rs:1254`), each group's opening
-/// [`emit_stacked_verify_chains`].
+/// [`super::whir_stacked::emit_stacked_verify_chains`].
 ///
 /// The three counters are the host's own: `statement_at` advances by the
 /// group's table count, `column_at` by the sum of those tables' COLUMN counts,
@@ -398,6 +407,29 @@ pub fn emit_group_walk_chains(
     sizes: &[usize],
     walk: &TableWalk,
 ) -> Vec<Ext> {
+    emit_group_walk_chains_gamma(b, transcript, groups, sizes, walk, None, None, None)
+}
+
+/// [`emit_group_walk_chains`] for ONE group whose column absorb and `γ` the caller's route-2
+/// carried absorb already did on `transcript` (`gamma` given: route 2's replacing mode).
+pub(crate) fn emit_group_walk_chains_gamma(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    groups: &[GroupChainWires<'_>],
+    sizes: &[usize],
+    walk: &TableWalk,
+    gamma: Option<Ext>,
+    mut after_gamma: Option<&mut Option<WhirTranscript>>,
+    bounded: Option<&super::whir_stacked::BoundedChain<'_>>,
+) -> Vec<Ext> {
+    assert!(
+        gamma.is_none() || groups.len() == 1,
+        "a carried gamma is one group's"
+    );
+    assert!(
+        after_gamma.is_none() || groups.len() == 1,
+        "a transcript after gamma is one group's"
+    );
     assert_eq!(groups.len(), sizes.len(), "one size per commitment group");
     assert_eq!(
         sizes.iter().sum::<usize>(),
@@ -410,7 +442,7 @@ pub fn emit_group_walk_chains(
     let mut gammas = Vec::with_capacity(groups.len());
     for (group, &size) in groups.iter().zip(sizes) {
         let width: usize = walk.widths[statement_at..statement_at + size].iter().sum();
-        gammas.push(emit_stacked_verify_chains(
+        gammas.push(super::whir_stacked::emit_stacked_verify_chains_gamma(
             b,
             transcript,
             group.layout,
@@ -420,6 +452,9 @@ pub fn emit_group_walk_chains(
             group.ood,
             group.shape,
             group.domain,
+            gamma,
+            after_gamma.as_deref_mut(),
+            bounded,
         ));
         statement_at += size;
         column_at += width;

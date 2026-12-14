@@ -1,0 +1,662 @@
+//! Lane r2e2e-29 PoC (MEASURE ONLY; MUST NOT EXIST IN ANY PR): governance rules 3, 4 and 5 computed
+//! DIRECTLY from the statement's heights and a per-ELF key of per-kind constants, without the AIR
+//! objects (`layout_of`, `reads_shifted_row`, D10's canonical bodies) and without the plan
+//! machinery's repeated passes (rule 4 re-runs rule 3; rules 4 and 5 rebuild every layout).
+//!
+//! What the per-statement part needs from the AIR build is ONE small template per record kind (a
+//! key constant per ELF, [`KindTemplate`]): its interaction counts on the local and the global
+//! buses, its batched-rule degree and whether it reads a shifted row. Widths are key constants
+//! per kind too; heights (and the page bases, the group split) are the statement's. D10's instance
+//! check (`r2_admit_d10_instances`) and rule 8b compare the statement's AIRs with the canonical
+//! ones: a verifier that never builds the statement's AIRs (it uses the key's canonical kind AIRs)
+//! holds them by construction, so they are not in the direct path (see the lane's note).
+#![allow(
+    clippy::type_complexity,
+    reason = "route-2 PoC: tuple shapes kept as written"
+)]
+
+use std::collections::HashMap;
+
+use multilinear::whir_chain::ArgueFormat;
+use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+
+use crate::block_whir::BlockFrame;
+use crate::block_whir::slot_plan::{self, SlotSchedule};
+use crate::lfm::route2_counts::{CountedBin, class_step_cap};
+use crate::lfm::route2_routing::{self, StreamRoute};
+
+/// One record kind's per-ELF constants (what the AIR build gives the per-statement rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KindTemplate {
+    pub width: usize,
+    pub local_m: usize,
+    pub global_m: usize,
+    pub degree: usize,
+    pub shifted: bool,
+}
+
+/// The per-ELF key: a template per kind.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirectKey {
+    pub kinds: HashMap<String, KindTemplate>,
+}
+
+impl DirectKey {
+    /// Adds every table of `frame` (the key builder's job, once per ELF; here from statements).
+    /// Returns the kinds whose template disagrees with one already in the key.
+    pub(crate) fn absorb(&mut self, frame: &BlockFrame) -> Vec<String> {
+        let refs = frame.airs.air_refs();
+        let buses: &[u64] = if frame.local_base.is_some() {
+            &crate::tables::local_bytes::LOCAL_BUSES
+        } else {
+            &[]
+        };
+        let mut bad = Vec::new();
+        for &air in &frame.order {
+            let (w, v) = frame.shapes[air];
+            let layout = crate::multilinear_prove::layout_of(refs[air], w, v).expect("layout");
+            let st = layout.statement();
+            let (on_local, rest) =
+                stark::multilinear_table::batched::split_by_class(st.interactions, buses);
+            let shape = ArgueShape::of(&st);
+            assert_eq!(st.num_vars, v, "a statement's rows are its stated height");
+            let t = KindTemplate {
+                width: w,
+                local_m: on_local.len(),
+                global_m: rest.len(),
+                degree: shape.degree,
+                shifted: shape.shifted,
+            };
+            let kind = slot_plan::kind_of(refs[air].name());
+            match self.kinds.get(&kind) {
+                Some(old) if *old != t => bad.push(format!("{kind}: {old:?} vs {t:?}")),
+                Some(_) => {}
+                None => {
+                    self.kinds.insert(kind, t);
+                }
+            }
+        }
+        bad
+    }
+}
+
+/// The statement as the direct path reads it: per table in AIR order its kind and stated height,
+/// the proof's order and group sizes, the page bases (AIR order from `first_page`), whether local
+/// lookups are on, and the format's constants.
+#[derive(Clone, Debug)]
+pub(crate) struct Desc {
+    pub kinds: Vec<String>,
+    pub vars: Vec<usize>,
+    pub order: Vec<usize>,
+    pub sizes: Vec<usize>,
+    pub page_bases: Vec<u64>,
+    pub first_page: usize,
+    pub local: bool,
+    pub argue: ArgueFormat,
+    pub stack: multilinear::whir_chain::StackVars,
+}
+
+impl Desc {
+    /// What a statement carries (heights, groups, page bases) plus the AIR order's kinds (an ELF /
+    /// page-count fact). Read here from a frame for the comparison.
+    pub(crate) fn of(frame: &BlockFrame) -> Self {
+        let refs = frame.airs.air_refs();
+        Self {
+            kinds: refs.iter().map(|a| slot_plan::kind_of(a.name())).collect(),
+            vars: frame.shapes.iter().map(|s| s.1).collect(),
+            order: frame.order.clone(),
+            sizes: frame.sizes.clone(),
+            page_bases: frame.page_tables.iter().map(|t| t.base).collect(),
+            first_page: crate::block_whir::first_page_index(&frame.airs).expect("pages"),
+            local: frame.local_base.is_some(),
+            argue: frame.config.format.argue,
+            stack: frame.config.format.stack,
+        }
+    }
+}
+
+/// The direct answers: rule 3's schedule, rule 4's bins and caps, rule 5's routes.
+#[derive(Clone, Debug)]
+pub(crate) struct DirectOut {
+    pub schedule: SlotSchedule,
+    pub bins: Vec<CountedBin>,
+    pub caps: Vec<Option<usize>>,
+    pub routes: Vec<StreamRoute>,
+}
+
+/// Per-part seconds of [`direct`] (stacks + classes, rule 3, rule 4, rule 5).
+pub(crate) type Laps = [f64; 4];
+
+fn tmpl<'k>(key: &'k DirectKey, kind: &str) -> Result<&'k KindTemplate, String> {
+    key.kinds
+        .get(kind)
+        .ok_or_else(|| format!("kind {kind} not in the key"))
+}
+
+/// One class's ArgueShapes (local or global, or every interaction) of a group's members, with the
+/// class members' indices: [`stark::multilinear_table::batched::ClassTables`] by counts.
+fn class_shapes(
+    members: &[(usize, &KindTemplate)],
+    which: Option<bool>,
+) -> (Vec<usize>, Vec<ArgueShape>) {
+    let mut idx = Vec::new();
+    let mut shapes = Vec::new();
+    for (t, &(vars, k)) in members.iter().enumerate() {
+        let m = match which {
+            None => k.local_m + k.global_m,
+            Some(true) => {
+                if k.local_m == 0 {
+                    continue;
+                }
+                k.local_m
+            }
+            Some(false) => {
+                if k.global_m == 0 && k.local_m > 0 {
+                    continue;
+                }
+                k.global_m
+            }
+        };
+        idx.push(t);
+        shapes.push(ArgueShape {
+            num_vars: vars,
+            input_vars: multilinear::logup::input_layer_vars(m, vars),
+            degree: k.degree,
+            shifted: k.shifted,
+            interactions: m,
+        });
+    }
+    (idx, shapes)
+}
+
+/// ★ Rules 3, 4 and 5 from the heights: the same schedule, bins, caps and routes (and the same
+/// accept / refuse decision) as `r2_statement_checks`, `ladder_caps` / `counted_bins` and
+/// `stream_routes` plus rule 5's envelope loop. D10's instance check is by construction (see the
+/// module doc).
+pub(crate) fn direct(
+    d: &Desc,
+    key: &DirectKey,
+    laps: Option<&mut Laps>,
+) -> Result<DirectOut, String> {
+    let t0 = std::time::Instant::now();
+    let ArgueFormat::Batched {
+        bin_log_cells,
+        pack,
+        ladder,
+    } = d.argue
+    else {
+        return Err("route 2 takes the batched argue".into());
+    };
+    // Per group: members (AIR ids), their (kind, height), the stack.
+    let group_shapes: Vec<(usize, usize)> = d
+        .order
+        .iter()
+        .map(|&a| Ok((tmpl(key, &d.kinds[a])?.width, d.vars[a])))
+        .collect::<Result<_, String>>()?;
+    let layouts = stark::multilinear_table::global_layouts(&group_shapes, &d.sizes, d.stack)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut groups: Vec<&[usize]> = Vec::with_capacity(d.sizes.len());
+    let mut at = 0usize;
+    for &s in &d.sizes {
+        groups.push(&d.order[at..at + s]);
+        at += s;
+    }
+    let tables: Vec<Vec<(String, usize)>> = groups
+        .iter()
+        .map(|m| m.iter().map(|&a| (d.kinds[a].clone(), d.vars[a])).collect())
+        .collect();
+    let classes: Vec<Option<char>> = tables
+        .iter()
+        .zip(&layouts)
+        .map(|(t, l)| slot_plan::class_of(t, l.num_polys()))
+        .collect();
+    let t1 = std::time::Instant::now();
+
+    // ---- Rule 3: the slot schedule and the statement rules.
+    let mut class_str = String::new();
+    let mut records = Vec::new();
+    let mut member_slots = Vec::with_capacity(d.sizes.len());
+    for (g, members) in groups.iter().enumerate() {
+        let tables = &tables[g];
+        let class = classes[g].ok_or_else(|| format!("group {g}: no slot class admits it"))?;
+        let own: Vec<&(String, usize)> = tables.iter().filter(|t| t.0 != "LOCAL_BYTES").collect();
+        if own.windows(2).any(|w| w[0].1 < w[1].1) {
+            return Err(format!(
+                "group {g}: not in canonical (height-descending) order"
+            ));
+        }
+        if tables
+            .iter()
+            .position(|t| t.0 == "LOCAL_BYTES")
+            .is_some_and(|p| p + 1 != tables.len())
+        {
+            return Err(format!("group {g}: the closer is not last"));
+        }
+        class_str.push(class);
+        let layout = &layouts[g];
+        let mut column = 0usize;
+        let mut firsts = Vec::with_capacity(members.len());
+        for &air in members.iter() {
+            let p = layout
+                .placement(column)
+                .ok_or("a table past the stack's columns")?;
+            firsts.push(((p.poly as u64) << p.n_stack) + p.offset as u64);
+            column += tmpl(key, &d.kinds[air])?.width;
+        }
+        let list = slot_plan::class_list(class);
+        let mut used = vec![false; members.len()];
+        let mut slot_of = vec![usize::MAX; members.len()];
+        for (kind, slots) in list {
+            let kind_id = slot_plan::RECORD_KINDS
+                .iter()
+                .position(|k| *k == kind)
+                .map_or(255u8, |i| i as u8);
+            let mut taken = 0usize;
+            for (i, &air) in members.iter().enumerate() {
+                if taken == slots {
+                    break;
+                }
+                if used[i] || tables[i].0 != kind {
+                    continue;
+                }
+                used[i] = true;
+                slot_of[i] = records.len() / slot_plan::RECORD_BYTES;
+                taken += 1;
+                let aux = if kind.starts_with("PAGE") {
+                    air.checked_sub(d.first_page)
+                        .and_then(|i| d.page_bases.get(i))
+                        .map(|b| (b >> 12) as u32)
+                        .ok_or("a page kind's AIR outside the page tables")?
+                } else {
+                    0
+                };
+                let offset = u32::try_from(firsts[i]).map_err(|_| "an offset past 2^32 cells")?;
+                records.extend_from_slice(&[kind_id, 1, tables[i].1 as u8, class as u8]);
+                records.extend_from_slice(&offset.to_le_bytes());
+                records.extend_from_slice(&aux.to_le_bytes());
+            }
+            for _ in taken..slots {
+                records.extend_from_slice(&[kind_id, 0, 0, class as u8]);
+                records.extend_from_slice(&[0u8; 8]);
+            }
+        }
+        if let Some(i) = used.iter().position(|u| !u) {
+            return Err(format!(
+                "group {g}: {} past its class {class} list",
+                tables[i].0
+            ));
+        }
+        member_slots.push(slot_of);
+    }
+    let rank = |c: char| slot_plan::CLASS_ORDER.iter().position(|&k| k == c);
+    let ranks: Vec<Option<usize>> = class_str.chars().map(rank).collect();
+    if ranks.windows(2).any(|w| w[0] > w[1]) {
+        return Err(format!(
+            "the classes {class_str} are not in canonical order"
+        ));
+    }
+    if class_str.matches('P').count() != 1 || !class_str.ends_with('P') {
+        return Err(format!("the classes {class_str}: not one page group, last"));
+    }
+    let digest = crate::statement::elf_digest(&records);
+    let schedule = SlotSchedule {
+        classes: class_str,
+        records,
+        digest,
+        member_slots,
+    };
+    // F degrees, no shift (template facts), CPU record order, page bases.
+    for (g, members) in groups.iter().enumerate() {
+        if classes[g] != Some('F') {
+            continue;
+        }
+        for &air in members.iter() {
+            let degree = tmpl(key, &d.kinds[air])?.degree;
+            if degree > slot_plan::F_CERT_DMAX {
+                return Err(format!("group {g}: degree {degree} past the F certificate"));
+            }
+        }
+    }
+    for &air in &d.order {
+        if tmpl(key, &d.kinds[air])?.shifted {
+            return Err(format!("route 2: table {air} reads a shifted row"));
+        }
+    }
+    let mut by_record: Vec<(usize, usize)> = Vec::new();
+    for (g, members) in groups.iter().enumerate() {
+        for (m, &air) in members.iter().enumerate() {
+            if d.kinds[air] == "CPU" {
+                by_record.push((schedule.member_slots[g][m], air));
+            }
+        }
+    }
+    by_record.sort_unstable();
+    let stated: Vec<usize> = by_record.iter().map(|&(_, a)| a).collect();
+    let air_order: Vec<usize> = (0..d.kinds.len())
+        .filter(|&a| d.kinds[a] == "CPU")
+        .collect();
+    if stated != air_order {
+        return Err("the CPU tables in record order are not the AIR order".into());
+    }
+    for &b in &d.page_bases {
+        slot_plan::page_base_admitted(b)?;
+    }
+    let t2 = std::time::Instant::now();
+
+    // ---- Rule 4: every bin's ladder, the class caps.
+    let mut bins = Vec::new();
+    let mut plans: Vec<Option<(Vec<usize>, stark::multilinear_table::ArguePlan)>> =
+        (0..groups.len()).map(|_| None).collect();
+    for (g, members) in groups.iter().enumerate() {
+        let class = classes[g].ok_or_else(|| format!("group {g}: no class"))?;
+        let ms: Vec<(usize, &KindTemplate)> = members
+            .iter()
+            .map(|&a| Ok((d.vars[a], tmpl(key, &d.kinds[a])?)))
+            .collect::<Result<_, String>>()?;
+        let is_local = d.local && ms.iter().any(|(_, k)| k.local_m > 0);
+        let streams: Vec<(bool, Option<bool>)> = if is_local {
+            vec![(true, Some(true)), (false, Some(false))]
+        } else {
+            vec![(false, None)]
+        };
+        for (local, which) in streams {
+            let (idx, shapes) = class_shapes(&ms, which);
+            let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+            for (k, bin) in plan.bins.iter().enumerate() {
+                let input_vars: Vec<usize> = bin
+                    .iter()
+                    .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
+                    .collect();
+                let steps = multilinear::gkr_lockstep::ladder_steps(&input_vars, ladder);
+                bins.push(CountedBin {
+                    group: g,
+                    class,
+                    local,
+                    bin: k,
+                    input_vars,
+                    steps,
+                });
+            }
+            // Rule 5 routes the global stream (or the one stream): keep its plan.
+            if !local {
+                plans[g] = Some((idx, plan));
+            }
+        }
+    }
+    if let Some(b) = bins
+        .iter()
+        .find(|b| class_step_cap(b.class).is_some_and(|cap| b.steps.len() > cap))
+    {
+        return Err(format!(
+            "route 2: group {} bin {} ({}) runs {} ladder steps, over its capacity",
+            b.group,
+            b.bin,
+            b.class,
+            b.steps.len()
+        ));
+    }
+    let caps: Vec<Option<usize>> = classes.iter().map(|c| c.and_then(class_step_cap)).collect();
+    let t3 = std::time::Instant::now();
+
+    // ---- Rule 5: kind degrees, full K, last-K senders, opening shapes, the routes, envelopes.
+    for &air in &d.order {
+        let kind = &d.kinds[air];
+        let t = tmpl(key, kind)?;
+        if crate::lfm::route2_phase_c::kind_degree(kind) != Some(t.degree) || t.shifted {
+            return Err(format!("route 2: table {air} (kind {kind}): kind degree"));
+        }
+    }
+    route2_routing::check_full_k(&schedule)?;
+    route2_routing::check_last_k_senders(&schedule)?;
+    if d.stack.get() != crate::lfm::route2_open::OPENING_STACK_CAP {
+        return Err("route 2: the openings' stack cap".into());
+    }
+    let last_k = slot_plan::last_k_of(&classes);
+    for (g, layout) in layouts.iter().enumerate() {
+        let (h, t) = (layout.n_stack(), layout.num_polys());
+        let class = classes[g].ok_or_else(|| format!("route 2: group {g}: no class"))?;
+        let ok = crate::lfm::route2_open::opening_envelope(class, Some(g) == last_k)
+            .is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t));
+        if !ok {
+            return Err(format!("route 2: group {g} outside the entry's envelope"));
+        }
+    }
+    let last_k_s = slot_plan::last_k(&schedule.classes);
+    let mut routes = Vec::new();
+    for (g, _) in groups.iter().enumerate() {
+        let class = classes[g].ok_or_else(|| format!("group {g}: no class"))?;
+        let fixed = if class == 'K' && Some(g) != last_k_s {
+            Some(route2_routing::full_k_route())
+        } else {
+            route2_routing::fixed_route(class)
+        };
+        let rcaps = route2_routing::route_caps(class);
+        if rcaps.is_none() && fixed.is_none() {
+            continue;
+        }
+        let (idx, plan) = plans[g].as_ref().expect("a plan per group");
+        let route = route2_routing::route_of_plan(
+            g,
+            class,
+            plan,
+            idx,
+            &schedule.member_slots[g],
+            bin_log_cells,
+        );
+        if let Some(f) = fixed {
+            route2_routing::check_fixed_route(&route, &f)?;
+            continue;
+        }
+        let rcaps = rcaps.expect("a routed class");
+        route2_routing::check_caps(&route, rcaps)?;
+        route2_routing::check_route(&route)?;
+        routes.push(route);
+    }
+    let t4 = std::time::Instant::now();
+    if let Some(l) = laps {
+        *l = [
+            (t1 - t0).as_secs_f64(),
+            (t2 - t1).as_secs_f64(),
+            (t3 - t2).as_secs_f64(),
+            (t4 - t3).as_secs_f64(),
+        ];
+    }
+    Ok(DirectOut {
+        schedule,
+        bins,
+        caps,
+        routes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block_whir::BlockFormat;
+
+    /// The machinery's answers (today's rules 3, 4, 5 as governance calls them).
+    fn machinery(
+        frame: &BlockFrame,
+        format: &BlockFormat,
+    ) -> Result<
+        (
+            SlotSchedule,
+            Vec<CountedBin>,
+            Vec<Option<usize>>,
+            Vec<StreamRoute>,
+        ),
+        String,
+    > {
+        let schedule = slot_plan::r2_statement_checks(frame, format)?;
+        let bins = crate::lfm::route2_counts::counted_bins(frame, format)?;
+        let caps = crate::lfm::route2_counts::ladder_caps(frame, format)?;
+        let routes = route2_routing::stream_routes(frame, &schedule)?;
+        let classes = slot_plan::frame_classes(frame);
+        let last_k = slot_plan::last_k_of(&classes);
+        for (g, class) in classes.iter().enumerate() {
+            class
+                .and_then(|c| crate::lfm::route2_open::opening_envelope(c, Some(g) == last_k))
+                .ok_or_else(|| format!("group {g}: no opening envelope"))?;
+        }
+        Ok((schedule, bins, caps, routes))
+    }
+
+    fn median(v: &mut [f64]) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    /// ★ PoC: the direct path equals the machinery on every census statement (`CENSUS_FILES`, or
+    /// every `*.proof` in `CENSUS_DIR`), and its warm per-part times (`DIRECT_ITERS` runs a
+    /// statement, median) next to the machinery's (`MACH_ITERS` runs). Prints `R2DIRECT` lines.
+    #[test]
+    #[ignore = "lane r2e2e-29 PoC: needs CENSUS_ELF + CENSUS_DIR or CENSUS_FILES"]
+    fn direct_rules_equal_the_machinery_on_census_statements() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let iters: usize = std::env::var("DIRECT_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(200);
+        let mach_iters: usize = std::env::var("MACH_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let files: Vec<std::path::PathBuf> = if let Ok(f) = std::env::var("CENSUS_FILES") {
+            f.split(':').map(Into::into).collect()
+        } else {
+            let dir = std::env::var("CENSUS_DIR").expect("CENSUS_DIR");
+            let mut v: Vec<_> = std::fs::read_dir(dir)
+                .expect("dir")
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "proof"))
+                .collect();
+            v.sort();
+            v
+        };
+        let threads = rayon::current_num_threads();
+        // Frames first; the key from every frame (per ELF: the key builder's job).
+        let mut frames = Vec::new();
+        for path in &files {
+            let bytes = std::fs::read(path).expect("proof");
+            let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| {
+                    crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
+                });
+            let st = match st {
+                Ok(f) => f.1.statement,
+                Err(e) => {
+                    println!(
+                        "R2DIRECT skip {}: not a block proof ({e:?})",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let frame = crate::block_whir::block_frame_laps(
+                st.view(),
+                elf.as_slice().into(),
+                &opts,
+                &format,
+                None,
+            )
+            .expect("frame");
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            frames.push((name, frame));
+        }
+        let mut key = DirectKey::default();
+        let mut bad = Vec::new();
+        for (_, f) in &frames {
+            bad.extend(key.absorb(f));
+        }
+        println!(
+            "R2DIRECT key: {} kinds; template disagreements: {}",
+            key.kinds.len(),
+            bad.len()
+        );
+        assert!(bad.is_empty(), "a kind's template varies: {bad:#?}");
+        let (mut equal, mut total) = (0usize, 0usize);
+        let mut diffs = Vec::new();
+        for (name, frame) in &frames {
+            total += 1;
+            let desc = Desc::of(frame);
+            let dir = direct(&desc, &key, None);
+            let mach = machinery(frame, &format);
+            let same = match (&dir, &mach) {
+                (Ok(a), Ok((s, b, c, r))) => {
+                    a.schedule == *s
+                        && format!("{:?}", a.bins) == format!("{b:?}")
+                        && a.caps == *c
+                        && a.routes == *r
+                }
+                (Err(_), Err(_)) => true,
+                _ => false,
+            };
+            if same {
+                equal += 1;
+            } else {
+                diffs.push(format!(
+                    "{name}: direct {} / machinery {}",
+                    dir.as_ref()
+                        .map(|_| "ok".to_string())
+                        .unwrap_or_else(|e| e.clone()),
+                    mach.as_ref()
+                        .map(|_| "ok".to_string())
+                        .unwrap_or_else(|e| e.clone())
+                ));
+            }
+            // Timing: warm medians.
+            let mut parts: Vec<Vec<f64>> = vec![Vec::new(); 5];
+            for _ in 0..iters {
+                let mut l: Laps = [0.0; 4];
+                let t = std::time::Instant::now();
+                let _ = std::hint::black_box(direct(&desc, &key, Some(&mut l)));
+                let total_s = t.elapsed().as_secs_f64();
+                for i in 0..4 {
+                    parts[i].push(l[i]);
+                }
+                parts[4].push(total_s);
+            }
+            let mut desc_s = Vec::new();
+            for _ in 0..iters {
+                let t = std::time::Instant::now();
+                std::hint::black_box(Desc::of(frame));
+                desc_s.push(t.elapsed().as_secs_f64());
+            }
+            let mut mach_s: Vec<Vec<f64>> = vec![Vec::new(); 3];
+            for _ in 0..mach_iters {
+                let t = std::time::Instant::now();
+                let s = slot_plan::r2_statement_checks(frame, &format).expect("rule 3");
+                let t3 = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let _ = crate::lfm::route2_counts::ladder_caps(frame, &format).expect("rule 4");
+                let t4 = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let _ = route2_routing::stream_routes(frame, &s).expect("rule 5");
+                let t5 = t.elapsed().as_secs_f64();
+                mach_s[0].push(t3);
+                mach_s[1].push(t4);
+                mach_s[2].push(t5);
+            }
+            let us = |v: f64| format!("{:.1}", v * 1e6);
+            println!(
+                "R2DIRECT {name} threads {threads} equal {same} | direct us (median of {iters}): stacks+classes {}, rule3 {}, rule4 {}, rule5 {}, total {}; desc-from-frame {} | machinery ms (median of {mach_iters}): rule3 {:.2}, rule4 {:.2}, rule5 {:.2}",
+                us(median(&mut parts[0])),
+                us(median(&mut parts[1])),
+                us(median(&mut parts[2])),
+                us(median(&mut parts[3])),
+                us(median(&mut parts[4])),
+                us(median(&mut desc_s)),
+                median(&mut mach_s[0]) * 1e3,
+                median(&mut mach_s[1]) * 1e3,
+                median(&mut mach_s[2]) * 1e3,
+            );
+        }
+        println!("R2DIRECT summary: {equal} equal / {total} total");
+        assert!(diffs.is_empty(), "{diffs:#?}");
+    }
+}

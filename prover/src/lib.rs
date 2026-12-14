@@ -373,25 +373,196 @@ pub type AirTracePair<'a> = (
     &'a (),
 );
 
-/// Sub-proof index of the first CPU table: [`VmAirs::air_refs`] puts the four
-/// fixed tables (BITWISE, DECODE, KECCAK_RC, REGISTER), HALT (when included),
-/// the counted COPY, KECCAK, KECCAK_RND, ECDAS and ECREC tables first.
-fn cpu_start(include_halt: bool, counted: [usize; 5]) -> usize {
-    4 + usize::from(include_halt) + counted.iter().sum::<usize>()
+/// A family of tables in sub-proof order (audit pin N4-2): ONE order, [`AIR_FAMILY_ORDER`], that
+/// [`VmAirs::air_refs`], [`cpu_proof_start`], `block_whir::first_page_index` and route 2's AIR-free
+/// frame all read, so no position is a side effect of building the AIRs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AirFamily {
+    Bitwise,
+    Decode,
+    KeccakRc,
+    Register,
+    Halt,
+    Copy,
+    Keccak,
+    KeccakRnd,
+    Ecdas,
+    Ecrec,
+    Cpu,
+    Lt,
+    Shift,
+    Mul,
+    Dvrm,
+    Branch,
+    Page,
+    MemwRegister,
+    Eq,
+    Bytewise,
+    /// The word memory tables of word kind `k` (`VmAirs::word_tables[k]`).
+    Word(usize),
+    Cpu32,
+    Call,
+    LocalBytes,
 }
 
-/// [`cpu_start`] for a proof's declared `table_counts`.
+/// The sub-proof order of the table families (see [`AirFamily`]).
+pub(crate) const AIR_FAMILY_ORDER: [AirFamily; 30] = [
+    AirFamily::Bitwise,
+    AirFamily::Decode,
+    AirFamily::KeccakRc,
+    AirFamily::Register,
+    AirFamily::Halt,
+    AirFamily::Copy,
+    AirFamily::Keccak,
+    AirFamily::KeccakRnd,
+    AirFamily::Ecdas,
+    AirFamily::Ecrec,
+    AirFamily::Cpu,
+    AirFamily::Lt,
+    AirFamily::Shift,
+    AirFamily::Mul,
+    AirFamily::Dvrm,
+    AirFamily::Branch,
+    AirFamily::Page,
+    AirFamily::MemwRegister,
+    AirFamily::Eq,
+    AirFamily::Bytewise,
+    AirFamily::Word(0),
+    AirFamily::Word(1),
+    AirFamily::Word(2),
+    AirFamily::Word(3),
+    AirFamily::Word(4),
+    AirFamily::Word(5),
+    AirFamily::Word(6),
+    AirFamily::Cpu32,
+    AirFamily::Call,
+    AirFamily::LocalBytes,
+];
+
+/// The sub-proof index of `family`'s first table: the tables of every family before it in
+/// [`AIR_FAMILY_ORDER`], `count` giving each family's number of tables.
+pub(crate) fn family_start(family: AirFamily, count: impl Fn(AirFamily) -> usize) -> usize {
+    AIR_FAMILY_ORDER
+        .iter()
+        .take_while(|&&f| f != family)
+        .map(|&f| count(f))
+        .sum()
+}
+
+/// A block's table counts by family, everything [`table_names`] needs: the statement's counts,
+/// HALT, the word tables' counts, the call tables, the page tables and the LOCAL_BYTES count.
+pub(crate) struct FamilyCounts<'a> {
+    pub table_counts: &'a TableCounts,
+    pub include_halt: bool,
+    pub words: [usize; 7],
+    pub calls: &'a [(call_tables::CallTable, usize)],
+    pub page_tables: &'a [crate::tables::page_w::PageTable],
+    pub local: usize,
+}
+
+impl FamilyCounts<'_> {
+    /// The tables of `family`.
+    pub(crate) fn count(&self, family: AirFamily) -> usize {
+        let c = self.table_counts;
+        match family {
+            AirFamily::Bitwise | AirFamily::Decode | AirFamily::KeccakRc | AirFamily::Register => 1,
+            AirFamily::Halt => usize::from(self.include_halt),
+            AirFamily::Copy => c.copy,
+            AirFamily::Keccak => c.keccak,
+            AirFamily::KeccakRnd => c.keccak_rnd,
+            AirFamily::Ecdas => c.ecdas,
+            AirFamily::Ecrec => c.ecrec,
+            AirFamily::Cpu => c.cpu,
+            AirFamily::Lt => c.lt,
+            AirFamily::Shift => c.shift,
+            AirFamily::Mul => c.mul,
+            AirFamily::Dvrm => c.dvrm,
+            AirFamily::Branch => c.branch,
+            AirFamily::Page => self.page_tables.len(),
+            AirFamily::MemwRegister => c.memw_register,
+            AirFamily::Eq => c.eq,
+            AirFamily::Bytewise => c.bytewise,
+            AirFamily::Word(k) => self.words.get(k).copied().unwrap_or(0),
+            AirFamily::Cpu32 => c.cpu32,
+            AirFamily::Call => self.calls.iter().map(|&(_, n)| n).sum(),
+            AirFamily::LocalBytes => self.local,
+        }
+    }
+}
+
+/// Every table's name in sub-proof order ([`AIR_FAMILY_ORDER`]), from the counts alone: the name
+/// each AIR builder gives its table (`block_airs`, `with_word_memory_at`, `with_call_tables`,
+/// `with_local_bytes`). The AIR frame refuses an AIR set whose names are not these, so the
+/// name-based frame checks read the same names with or without the AIRs (route 2's AIR-free
+/// frame, design N3).
+pub(crate) fn table_names(fc: &FamilyCounts<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    let run = |out: &mut Vec<String>, family: &str, n: usize| {
+        out.extend((0..n).map(|i| format!("{family}[{i}]")));
+    };
+    for &family in &AIR_FAMILY_ORDER {
+        let n = fc.count(family);
+        match family {
+            AirFamily::Bitwise => out.push("BITWISE".into()),
+            AirFamily::Decode => out.push("DECODE".into()),
+            AirFamily::KeccakRc => out.push("KECCAK_RC".into()),
+            AirFamily::Register => out.push("REGISTER".into()),
+            AirFamily::Halt => out.extend((0..n).map(|_| "HALT".to_string())),
+            AirFamily::Copy => run(&mut out, tables::copy_w::NAME, n),
+            AirFamily::Keccak => run(&mut out, tables::keccak_w::NAME, n),
+            AirFamily::KeccakRnd => run(&mut out, "KECCAK_RND", n),
+            AirFamily::Ecdas => run(&mut out, "ECDAS", n),
+            AirFamily::Ecrec => run(&mut out, tables::ecrec_w::NAME, n),
+            AirFamily::Cpu => run(&mut out, "CPU", n),
+            AirFamily::Lt => run(&mut out, "LT", n),
+            AirFamily::Shift => run(&mut out, "SHIFT", n),
+            AirFamily::Mul => run(&mut out, "MUL", n),
+            AirFamily::Dvrm => run(&mut out, "DVRM", n),
+            AirFamily::Branch => run(&mut out, "BRANCH", n),
+            AirFamily::Page => out.extend(fc.page_tables.iter().map(|t| t.name())),
+            AirFamily::MemwRegister => run(&mut out, "MEMW_R", n),
+            AirFamily::Eq => run(&mut out, "EQ", n),
+            AirFamily::Bytewise => run(&mut out, "BYTEWISE", n),
+            AirFamily::Word(k) => run(&mut out, tables::word_cpu::WORD_TABLES[k], n),
+            AirFamily::Cpu32 => run(&mut out, "CPU32", n),
+            AirFamily::Call => {
+                for &(kind, count) in fc.calls {
+                    run(&mut out, kind.name(), count);
+                }
+            }
+            AirFamily::LocalBytes => run(&mut out, "LOCAL_BYTES", n),
+        }
+    }
+    out
+}
+
+/// The tables a statement's counts give a family that comes before the CPU tables, `None` for a
+/// family after them (their counts are not all in [`TableCounts`]).
+fn family_count_before_cpu(
+    family: AirFamily,
+    include_halt: bool,
+    table_counts: &TableCounts,
+) -> Option<usize> {
+    Some(match family {
+        AirFamily::Bitwise | AirFamily::Decode | AirFamily::KeccakRc | AirFamily::Register => 1,
+        AirFamily::Halt => usize::from(include_halt),
+        AirFamily::Copy => table_counts.copy,
+        AirFamily::Keccak => table_counts.keccak,
+        AirFamily::KeccakRnd => table_counts.keccak_rnd,
+        AirFamily::Ecdas => table_counts.ecdas,
+        AirFamily::Ecrec => table_counts.ecrec,
+        _ => return None,
+    })
+}
+
+/// Sub-proof index of the first CPU table ([`family_start`] of [`AirFamily::Cpu`]) for a proof's
+/// declared `table_counts`: the four fixed tables (BITWISE, DECODE, KECCAK_RC, REGISTER), HALT
+/// (when included), the counted COPY, KECCAK, KECCAK_RND, ECDAS and ECREC tables first.
 pub(crate) fn cpu_proof_start(include_halt: bool, table_counts: &TableCounts) -> usize {
-    cpu_start(
-        include_halt,
-        [
-            table_counts.copy,
-            table_counts.keccak,
-            table_counts.keccak_rnd,
-            table_counts.ecdas,
-            table_counts.ecrec,
-        ],
-    )
+    family_start(AirFamily::Cpu, |f| {
+        family_count_before_cpu(f, include_halt, table_counts)
+            .expect("every family before CPU is counted")
+    })
 }
 
 /// The CPU tables' heights of a built trace set, for [`VmAirs::new`].
@@ -407,6 +578,15 @@ thread_local! {
     /// another definition, for the tests of the plan's static check).
     pub(crate) static LOCAL_BYTES_INTERACTIONS_FOR_TEST: std::cell::RefCell<Option<Vec<stark::lookup::BusInteraction>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: on this thread, every HALT AIR the frame builds is the shifted variant
+    /// ([`crate::table_airs::create_shifted_halt_air`]): a concrete shifted AIR for the route-2
+    /// admission tests (`route2_phase_c::check_no_shift`).
+    pub(crate) static SHIFTED_HALT_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// All VM AIR instances, grouped by table.
@@ -504,6 +684,25 @@ pub(crate) struct BlockAirInputs {
     kept_bitwise: bool,
 }
 
+/// The statement facts [`BlockAirInputs::new`] refuses before it sizes anything, as ONE function
+/// that route 2's AIR-free frame runs too (audit pin N4-1): the CPU heights
+/// ([`tables::cpu::validate_heights`]: each at least 4 rows, the total within the timestamp range)
+/// and the public output (within the executor's cap and `u32`). Returns the committed byte count.
+pub(crate) fn check_air_inputs(cpu_heights: &[usize], public_output: &[u8]) -> Result<u32, Error> {
+    crate::tables::cpu::validate_heights(cpu_heights)?;
+    // The executor's cap on the committed bytes: a longer output has no
+    // execution, so no statement may claim one.
+    if public_output.len() as u64 > executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE {
+        return Err(Error::InvalidTableCounts(format!(
+            "the public output is {} bytes, past the executor's cap of {}",
+            public_output.len(),
+            executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE
+        )));
+    }
+    u32::try_from(public_output.len())
+        .map_err(|_| Error::InvalidTableCounts("the public output exceeds u32 range".to_string()))
+}
+
 impl BlockAirInputs {
     pub(crate) fn new(
         _opts: &ProofOptions,
@@ -511,19 +710,7 @@ impl BlockAirInputs {
         cpu_heights: Vec<usize>,
         public_output: &[u8],
     ) -> Result<Self, Error> {
-        crate::tables::cpu::validate_heights(&cpu_heights)?;
-        // The executor's cap on the committed bytes: a longer output has no
-        // execution, so no statement may claim one.
-        if public_output.len() as u64 > executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE {
-            return Err(Error::InvalidTableCounts(format!(
-                "the public output is {} bytes, past the executor's cap of {}",
-                public_output.len(),
-                executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE
-            )));
-        }
-        let committed = u32::try_from(public_output.len()).map_err(|_| {
-            Error::InvalidTableCounts("the public output exceeds u32 range".to_string())
-        })?;
+        let committed = check_air_inputs(&cpu_heights, public_output)?;
         Ok(Self {
             cpu_heights,
             cpu_start: 0,
@@ -542,6 +729,13 @@ impl BlockAirInputs {
     pub(crate) fn with_kept_columns(mut self, decoded: Arc<decode::Decoded>) -> Self {
         self.decoded = Some(decoded);
         self.kept_bitwise = true;
+        self
+    }
+
+    /// These inputs with `decoded` as the program's DECODE (route 2's catalog block,
+    /// `lfm::whir_block::canonical_kind_airs`: the frame's own copy).
+    pub(crate) fn with_decoded(mut self, decoded: Arc<decode::Decoded>) -> Self {
+        self.decoded = Some(decoded);
         self
     }
 
@@ -779,88 +973,47 @@ impl VmAirs {
 
     /// Collect AIR references for [`Verifier::multi_verify`].
     pub fn air_refs(&self) -> Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> {
-        let mut refs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
-            self.bitwise.as_ref(),
-            self.decode.as_ref(),
-            self.keccak_rc.as_ref(),
-            self.register.as_ref(),
-        ];
-        if self.include_halt {
-            refs.push(self.halt.as_ref());
-        }
-        for air in &self.copies {
-            refs.push(air.as_ref());
-        }
-        for air in &self.keccaks {
-            refs.push(air.as_ref());
-        }
-        for air in &self.keccak_rnds {
-            refs.push(air.as_ref());
-        }
-        for air in &self.ecdases {
-            refs.push(air.as_ref());
-        }
-        for air in &self.ecrecs {
-            refs.push(air.as_ref());
-        }
-        debug_assert_eq!(
-            refs.len(),
-            cpu_start(
-                self.include_halt,
-                [
-                    self.copies.len(),
-                    self.keccaks.len(),
-                    self.keccak_rnds.len(),
-                    self.ecdases.len(),
-                    self.ecrecs.len(),
-                ],
-            ),
-            "cpu_proof_start must match the air_refs layout"
-        );
-        for air in &self.cpus {
-            refs.push(air.as_ref());
-        }
-        for air in &self.lts {
-            refs.push(air.as_ref());
-        }
-        for air in &self.shifts {
-            refs.push(air.as_ref());
-        }
-        for air in &self.muls {
-            refs.push(air.as_ref());
-        }
-        for air in &self.dvrms {
-            refs.push(air.as_ref());
-        }
-        for air in &self.branches {
-            refs.push(air.as_ref());
-        }
-        for air in &self.pages {
-            refs.push(air.as_ref());
-        }
-        for air in &self.memw_registers {
-            refs.push(air.as_ref());
-        }
-        for air in &self.eqs {
-            refs.push(air.as_ref());
-        }
-        for air in &self.bytewises {
-            refs.push(air.as_ref());
-        }
-        for air in self.word_tables.iter().flatten() {
-            refs.push(air.as_ref());
-        }
-        for air in &self.cpu32s {
-            refs.push(air.as_ref());
-        }
-        for air in &self.call_tables {
-            refs.push(air.as_ref());
-        }
-        for air in &self.local_bytes {
-            refs.push(air.as_ref());
-        }
+        AIR_FAMILY_ORDER
+            .iter()
+            .flat_map(|&f| self.family(f))
+            .map(|air| air.as_ref() as &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>)
+            .collect()
+    }
 
-        refs
+    /// The tables of `family`, in sub-proof order ([`AIR_FAMILY_ORDER`]; HALT only when included).
+    pub(crate) fn family(&self, family: AirFamily) -> &[VmAir] {
+        match family {
+            AirFamily::Bitwise => std::slice::from_ref(&self.bitwise),
+            AirFamily::Decode => std::slice::from_ref(&self.decode),
+            AirFamily::KeccakRc => std::slice::from_ref(&self.keccak_rc),
+            AirFamily::Register => std::slice::from_ref(&self.register),
+            AirFamily::Halt if self.include_halt => std::slice::from_ref(&self.halt),
+            AirFamily::Halt => &[],
+            AirFamily::Copy => &self.copies,
+            AirFamily::Keccak => &self.keccaks,
+            AirFamily::KeccakRnd => &self.keccak_rnds,
+            AirFamily::Ecdas => &self.ecdases,
+            AirFamily::Ecrec => &self.ecrecs,
+            AirFamily::Cpu => &self.cpus,
+            AirFamily::Lt => &self.lts,
+            AirFamily::Shift => &self.shifts,
+            AirFamily::Mul => &self.muls,
+            AirFamily::Dvrm => &self.dvrms,
+            AirFamily::Branch => &self.branches,
+            AirFamily::Page => &self.pages,
+            AirFamily::MemwRegister => &self.memw_registers,
+            AirFamily::Eq => &self.eqs,
+            AirFamily::Bytewise => &self.bytewises,
+            AirFamily::Word(k) => self.word_tables.get(k).map_or(&[], Vec::as_slice),
+            AirFamily::Cpu32 => &self.cpu32s,
+            AirFamily::Call => &self.call_tables,
+            AirFamily::LocalBytes => &self.local_bytes,
+        }
+    }
+
+    /// The sub-proof index of `family`'s first table in this set ([`family_start`]).
+    pub(crate) fn family_start(&self, family: AirFamily) -> usize {
+        family_start(family, |f| self.family(f).len())
     }
 
     /// Create all VM AIR instances. `minimal_bitwise` picks the minimal vs full
@@ -1011,6 +1164,13 @@ impl VmAirs {
             })
             .collect();
         let halt: VmAir = Box::new(create_halt_air(proof_options).with_name("HALT"));
+        // A test's shifted HALT ([`SHIFTED_HALT_FOR_TEST`]).
+        #[cfg(test)]
+        let halt: VmAir = if SHIFTED_HALT_FOR_TEST.with(|c| c.get()) {
+            Box::new(crate::table_airs::create_shifted_halt_air(proof_options).with_name("HALT"))
+        } else {
+            halt
+        };
         // KECCAK's and COPY's counts are KECCAK_W's and COPY_W's tables.
         let copies: Vec<_> = (0..table_counts.copy)
             .map(|i| {

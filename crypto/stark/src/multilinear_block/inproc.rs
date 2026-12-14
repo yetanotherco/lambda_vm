@@ -252,6 +252,8 @@ impl<F: IsField, E: IsField> GroupParts<F, E> {
             tables: &self.tables,
             opening: &self.opening,
             prepared: self.prepared.as_ref(),
+            claim_points: &[],
+            claim_values: &[],
         }
     }
 }

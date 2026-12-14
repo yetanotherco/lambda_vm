@@ -413,7 +413,7 @@ fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> RangeBlock {
     assert!(matches!(
         format.argue,
         multilinear::whir_chain::ArgueFormat::Batched {
-            ladder: multilinear::whir_chain::GkrLadder::Double,
+            ladder: crate::block_whir::B3_BASE_GKR_DEFAULT,
             ..
         }
     ));

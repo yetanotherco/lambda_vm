@@ -37,6 +37,22 @@
 //! every derived root from the program; the leaf
 //! partition and its carrier are the plan's. The proof is read only to fill a
 //! leaf's arena — the witness.
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index loops mirror the spec and walk several arrays"
+)]
+#![allow(
+    clippy::too_many_arguments,
+    reason = "PoC emitters take the transcript pieces explicitly"
+)]
+#![allow(
+    clippy::type_complexity,
+    reason = "route-2 PoC: tuple shapes kept as written"
+)]
+#![allow(
+    dead_code,
+    reason = "route-2 PoC: items kept for the staged pieces and their tests"
+)]
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -69,8 +85,8 @@ use super::verifier_key::KeyMode;
 use super::whir_chain::{ChainShape, ChipRows, LeafQuery};
 use super::whir_epoch::{
     BITWISE_NAME, DECODE_NAME, GroupChainWires, KECCAK_RC_NAME, PreprocessedPlan,
-    PreprocessedRoute, REGISTER_NAME, emit_absorb_roots, emit_expected, emit_group_walk_chains,
-    group_columns, hint_group_chains_shaped,
+    PreprocessedRoute, REGISTER_NAME, emit_absorb_roots, emit_expected, group_columns,
+    hint_group_chains_shaped,
 };
 use super::whir_stacked::{
     OodWires, StackedChainWires, stacked_verify_cost, stacked_verify_cost_ood,
@@ -362,6 +378,896 @@ pub struct WhirBlockPlan {
     /// format's local buses and every table's digest, or `None` for a format
     /// without them. The leaf's format is the deriver's, never the proof's.
     local: Option<PlanLocal>,
+    /// Route 2 (prototype): each group's ladder step capacity under the bounded counted-step form
+    /// (`route2_counts::ladder_caps`: F groups), derived from the admitted statement; empty when
+    /// the form is off (today's straight ladders).
+    ladder_caps: Vec<Option<usize>>,
+    /// Route 2, B7a (prototype): each routed group's stream, when the leaf mode is on.
+    route2_leaf: Option<Route2Leaf>,
+}
+
+impl WhirBlockPlan {
+    /// Group `g`'s ladder step capacity under route 2's bounded form, `None` for straight.
+    fn ladder_cap(&self, g: usize) -> Option<usize> {
+        self.ladder_caps.get(g).copied().flatten()
+    }
+
+    /// Route 2, B7a: group `g`'s routed stream and its entry caps, when the leaf mode routes it.
+    fn routed(&self, g: usize) -> Option<&RoutedGroup> {
+        self.route2_leaf
+            .as_ref()
+            .and_then(|r| r.groups.get(g))
+            .and_then(Option::as_ref)
+    }
+}
+
+/// Route 2, B7a (prototype switch `ZF_R2_LEAF` = `rect` | `stair`, read by the deriver: prover and
+/// verifier derive the same plan): each routed F / W group's phase G runs as the tuple program's
+/// routed stream ([`super::route2_routing::emit_routed_stream`]) at the entry's caps (the rectangle
+/// or the staircase), its wires packed by the real packer (canonical zeros); everything after
+/// phase G stays per block. In this per-block program the group's routing cells are asserted equal
+/// to the plan's constants; the tuple program binds the same cells through descriptor v2's digest.
+#[derive(Clone)]
+pub(crate) struct Route2Leaf {
+    groups: Vec<Option<RoutedGroup>>,
+    /// Piece 10's REPLACING mode (`ZF_R2_LEAF=rect-replace`): a replaced group's carried absorb
+    /// from the phase-C tap produces `γ` AND the fork the native chains, `γ'` and the prepared
+    /// opening run on; its native factor and column absorbs are not emitted. D8: only F, W, P and
+    /// the last K are replaced ([`super::route2_open::replace_cap`]); a full K, C and E group keeps
+    /// its native absorbs. Off = the differential (both absorbs, `γ` asserted equal, every group).
+    pub(crate) replace: bool,
+    /// Under `replace`, each group's carried capacity at the entry's caps (`rect-replace`: the
+    /// single F cap; `stair-replace`: D7's tight F caps), `None` where the native absorb is kept;
+    /// admitted by [`super::route2_open::carried_caps`] from the frame, so prover and verifier
+    /// derive one vector. Empty off `replace`.
+    pub(crate) carried: Vec<Option<usize>>,
+    /// D-ROUTE2-OPENINGS piece 10 in the leaf (`ZF_R2_LEAF=…-chain`): every variable-shape group
+    /// (D6: F, W, the last K, P) verifies its chain with the composed data-shape chain at its class's
+    /// envelope; with the differential the native chain runs too and the two are asserted equal.
+    pub(crate) chain: bool,
+    /// Per group, each member's record index in B1's kind-major slots (`SlotSchedule::
+    /// member_slots`): phase C's typed bodies lay the members out as slots in this order.
+    pub(crate) member_slots: Vec<Vec<usize>>,
+    /// The entry's routing caps (`rect`: [`super::route2_routing::route_caps`], `stair`: the
+    /// staircase).
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    /// The tuple's class sequence (B1's).
+    classes: String,
+    /// Every group's opening `(h, t)` (the admitted layout's).
+    openings: Vec<(usize, usize)>,
+    /// Item 3: descriptor v4's arena words and digest, rebuilt from the admitted statement
+    /// ([`super::route2_routing::descriptor_v4_with`]); set by [`Self::with_descriptor`] once the
+    /// statement's calls exist. The leaf's front hints these words and binds their digest
+    /// ([`super::route2_routing::bind_descriptor_v4`]).
+    descriptor: Option<(Vec<u64>, [u8; 32])>,
+    /// Review R-ROUTE2-DESC-LEAF H1: per group, the opening `(h, t)` read back from the rebuilt
+    /// descriptor's opening record (before any test fault; `None` for a pinned group): the
+    /// emission check against the frame's layout.
+    rebuilt_openings: Option<Vec<Option<(usize, usize)>>>,
+    /// D10 (CPU): the canonical CPU AIR (`ts_base` 0) every typed CPU body compiles, and the same
+    /// AIR at `ts_base` 1 (its bus constants differ by one exactly on the timestamp elements).
+    cpu_d10: Option<std::sync::Arc<[crate::VmAir; 2]>>,
+    /// D10 (REGISTER, piece B): the canonical REGISTER AIR (`final_pc_ts` 0) every typed REGISTER
+    /// body compiles, and the same AIR at `final_pc_ts` 1 (one bus constant differs by one: the
+    /// PC register's final-timestamp element). Its preprocessed columns are placeholders: the
+    /// body reads only their count; the preprocessed leg stays per block (FINI's x254 =
+    /// committed_bytes: a C-list row, BEFORE D2).
+    register_d10: Option<std::sync::Arc<[crate::VmAir; 2]>>,
+    /// D10 (PAGE_*, piece B; the lead's ruling, option (b)): per page kind, its canonical AIR at
+    /// base 0 and the same at base 2^18 (`base_lo` moved by 2^18) and at base 2^32 (`base_hi`
+    /// moved by one): the two instance parameters, each one bus constant at slope one.
+    page_d10: Option<std::sync::Arc<std::collections::BTreeMap<&'static str, [crate::VmAir; 3]>>>,
+    /// Route 2 piece A: every record kind's canonical AIR ([`canonical_kind_airs`]), each present
+    /// table checked equal to its kind's ([`r2_check_kind_airs`]) when the leaf is derived.
+    pub(crate) kinds: Option<Arc<KindAirs>>,
+}
+
+/// One routed group of [`Route2Leaf`]: its map and its caps (its routing cells are descriptor
+/// v4's, hinted once in the leaf's front).
+#[derive(Clone)]
+pub(crate) struct RoutedGroup {
+    route: super::route2_routing::StreamRoute,
+    caps: super::route2_routing::RouteCaps,
+}
+
+/// D13 piece 4: descriptor v5's identity words (eight `u32` limbs; v4 had four `u64` words), what
+/// the host arena's records are offset by.
+#[cfg_attr(not(feature = "r2-fault"), allow(dead_code))]
+const R2_V5_IDENTITY_WORDS: usize = super::route2_front::DIGEST_LIMBS;
+
+/// D13 piece 4: the words descriptor v5 appends after v4's member record (FRONT, OUTPUT, ID).
+const R2_V5_TAIL_WORDS: usize = super::route2_front::FRONT_RECORD_WORDS;
+
+/// D13 piece 6 (the lead's ruling): whether the route-2 leaf governs a statement with this public
+/// output: exactly the entry's pinned length ([`super::route2_front::FRONT_OUTPUT_LEN`], 192
+/// bytes). Any other length takes today's leaf (not a refusal). A verifier constant of the
+/// admitted statement, the same at the prover's and the verifier's derivation.
+pub(crate) fn route2_output_governed(output: &[u8]) -> bool {
+    #[cfg(test)]
+    if R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.get()) {
+        return true;
+    }
+    output.len() == super::route2_front::FRONT_OUTPUT_LEN
+}
+
+/// What governance hands the derivation of a governed statement ([`r2_leaf_governs`]): the ladder
+/// capacities its leaf's bounded ladders run at and the canonical kind AIRs its route-2 leaf reads.
+pub(crate) struct R2Governed {
+    pub(crate) ladder_caps: Vec<Option<usize>>,
+    /// The canonical kind AIRs rule 8 checked (only in [`R2GovMode::Route2Leaf`]).
+    pub(crate) kinds: Option<Arc<KindAirs>>,
+}
+
+/// ★ Route-2 GOVERNANCE (the lead's ruling D14): whether the route-2 leaf governs this admitted
+/// statement. A pure function of the admitted statement (its frame, its public output), the ELF the
+/// verifier holds and verifier constants (the format, the proof options); never of the proof, never
+/// of an environment word. The prover's and the verifier's derivation call this one function (the
+/// plan's `derive_under`, one call), and its one result decides BOTH the level-1 leaf's ladder form
+/// (bounded at the returned capacities, else straight, main's) and, in the route-2 leaf mode, the
+/// leaf (the route-2 leaf, else today's). A statement it refuses is not governed: today's leaf and
+/// today's verifier, the reason printed; nothing is refused here. It runs every statement rule the
+/// route-2 leaf's derivation and emission would otherwise refuse late (the C4 work list), so a
+/// governed statement reaches no late refusal.
+pub(crate) fn r2_leaf_governs(
+    program: crate::block_whir::BlockProgram<'_>,
+    frame: &BlockFrame,
+    statement: &BlockStatement<'_>,
+    format: &BlockFormat,
+    proof_options: &crate::ProofOptions,
+) -> Result<R2Governed, String> {
+    r2_governs_in(
+        R2GovMode::Route2Leaf,
+        program,
+        frame,
+        statement,
+        format,
+        proof_options,
+    )
+}
+
+/// [`r2_leaf_governs`] in a mode ([`R2GovMode`]): a pure function of (statement, mode); the
+/// prover's and the verifier's derivation call it with the same mode.
+pub(crate) fn r2_governs_in(
+    mode: R2GovMode,
+    program: crate::block_whir::BlockProgram<'_>,
+    frame: &BlockFrame,
+    statement: &BlockStatement<'_>,
+    format: &BlockFormat,
+    proof_options: &crate::ProofOptions,
+) -> Result<R2Governed, String> {
+    #[cfg(test)]
+    let skip = R2_GOV_SKIP_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skip = 0u32;
+    // Review R-ROUTE2-GOV (1): governance runs on the DEFAULT verifier's path, where a panic is a
+    // refusal (`levels::refuse_a_panic`). A rule that panics on a statement (an index or an
+    // unwrap on statement-derived values in the rules' helpers: stream routes, carried caps, the
+    // member record, the kind AIRs, the route arenas) makes the statement NOT GOVERNED, by name,
+    // never refused: the rules are the leaf's own helpers and auditing each for totality is not
+    // cheap, so the guard is here, once. Deterministic: the same statement panics on both sides.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r2_leaf_governs_parts(mode, program, frame, statement, format, proof_options, skip)
+    })) {
+        Ok(verdict) => verdict,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            Err(format!("governance: a rule panicked ({why})"))
+        }
+    }
+}
+
+/// Governance rules 0-2 (the format is route 2's, local lookups, the output pin): ONE function for
+/// the deriver's governance and route 2's fixed-key verifier (`route2_fixed::fixed_route`).
+/// `rule1` / `rule2`: tests' mutants leave one out (production passes `true`).
+pub(crate) fn r2_rules_0_to_2(
+    format: &BlockFormat,
+    public_output: &[u8],
+    rule1: bool,
+    rule2: bool,
+) -> Result<(), String> {
+    if !crate::block_whir::ROUTE2_SLOT_GROUPS
+        || !crate::block_whir::slot_plan::route2_governs(format)
+    {
+        return Err(format!("{}: the format is not route 2's", R2_GOV_RULES[0]));
+    }
+    if rule1 && !format.local_lookups() {
+        return Err(format!(
+            "{}: the format has no local lookups",
+            R2_GOV_RULES[1]
+        ));
+    }
+    if rule2 && !route2_output_governed(public_output) {
+        return Err(format!(
+            "{}: the public output is {} bytes, not the entry's {}",
+            R2_GOV_RULES[2],
+            public_output.len(),
+            super::route2_front::FRONT_OUTPUT_LEN
+        ));
+    }
+    Ok(())
+}
+
+/// The rules of [`r2_leaf_governs`] in order, by name ([`R2_GOV_RULES`]); `skip` (tests only: the
+/// mutants) leaves out the rules whose bits it sets.
+fn r2_leaf_governs_parts(
+    mode: R2GovMode,
+    program: crate::block_whir::BlockProgram<'_>,
+    frame: &BlockFrame,
+    statement: &BlockStatement<'_>,
+    format: &BlockFormat,
+    proof_options: &crate::ProofOptions,
+    skip: u32,
+) -> Result<R2Governed, String> {
+    let on = |rule: usize| skip & (1 << rule) == 0;
+    #[cfg(test)]
+    if let Some(rule) = R2_GOV_PANIC_FOR_TEST.with(std::cell::Cell::get) {
+        panic!("test panic in rule {rule}");
+    }
+    let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
+    // Piece 12 (tests only): each rule's seconds, when a measurement asks ([`R2_GOV_LAPS`]).
+    #[cfg(test)]
+    let mut lap_at = std::time::Instant::now();
+    #[cfg(test)]
+    let mut lap = |name: &'static str| {
+        R2_GOV_LAPS.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push((name, lap_at.elapsed().as_secs_f64()));
+            }
+        });
+        lap_at = std::time::Instant::now();
+    };
+    #[cfg(not(test))]
+    let lap = |_: &'static str| {};
+    r2_rules_0_to_2(format, statement.public_output, on(1), on(2))?;
+    lap("rules 0-2 (format, local lookups, output pin)");
+    // Rules 3, 4 and 5: ONE call of the admission core through its frame front end
+    // (`route2_admit`, design N2): the schedule and the statement rules, the ladder caps, the
+    // routes and every group's opening envelope (review R-ROUTE2-EMITINPUTS L3). D10's instance
+    // check sits beside rule 8 (it compares AIRs). NESTED governance (design N2, base-format
+    // change B9): in a mode that cannot select the route-2 leaf ([`R2GovMode::Ladders`]) rules
+    // 0-4 decide the ladder form alone and rules 5-10 are not evaluated.
+    let leaf = mode == R2GovMode::Route2Leaf;
+    let desc = super::route2_admit::Desc::of_frame(frame).map_err(named(3))?;
+    let admitted = super::route2_admit::admit(
+        &desc,
+        super::route2_admit::Enforce {
+            rule4: on(4),
+            rule5: leaf && on(5),
+        },
+        None,
+    )
+    .map_err(|(rule, e)| named(rule)(e))?;
+    lap("rules 3-5 admission core");
+    if !leaf {
+        return Ok(R2Governed {
+            ladder_caps: admitted.caps,
+            kinds: None,
+        });
+    }
+    // Rules 6, 7, 9 and 10 by the same core (they read its layouts and routes); rule 8 between
+    // them in name order only: its refusal is checked after theirs as before.
+    super::route2_admit::admit_late(
+        &desc,
+        &admitted,
+        super::route2_admit::EnforceLate {
+            rule6: on(6),
+            rule7: on(7),
+            rule9: false,
+            rule10: false,
+        },
+    )
+    .map_err(|(rule, e)| named(rule)(e))?;
+    lap("rules 6-7 carried caps, member record");
+    let kinds =
+        canonical_kind_airs(program, &frame.decoded, proof_options, format).map_err(named(8))?;
+    lap("rule 8a canonical kind AIRs (per ELF; cached in process)");
+    if on(8) {
+        r2_check_kind_airs(frame, &kinds).map_err(named(8))?;
+        // D10's instance check (moved here from rule 3, design N2): every CPU, REGISTER and
+        // PAGE_* table = its canonical body plus the cell value B1 derives.
+        r2_admit_d10_instances(frame, &admitted.schedule.member_slots, &frame.proof_options)
+            .map_err(named(8))?;
+    }
+    lap("rule 8b every table's AIR against its kind's");
+    super::route2_admit::admit_late(
+        &desc,
+        &admitted,
+        super::route2_admit::EnforceLate {
+            rule6: false,
+            rule7: false,
+            rule9: on(9),
+            rule10: on(10),
+        },
+    )
+    .map_err(|(rule, e)| named(rule)(e))?;
+    lap("rules 9-10 route arenas, kind heights");
+    Ok(R2Governed {
+        ladder_caps: admitted.caps,
+        kinds: Some(kinds),
+    })
+}
+
+/// Governance's mode (nested governance, design N2 / B9): whether the deriver can select the
+/// route-2 leaf. `Ladders`: rules 0-4 only (the ladder form). `Route2Leaf`: rules 0-10.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum R2GovMode {
+    Ladders,
+    Route2Leaf,
+}
+
+impl R2GovMode {
+    /// The deriver's mode, a verifier-side constant: a VERIFIER deriver
+    /// ([`PreparedRootsFrom::Verifier`]) always derives in [`Self::Ladders`], whatever the
+    /// environment holds (the route-2 leaf is selected only by a caller holding the route, the
+    /// fixed key of piece 9). KNOWN VIOLATION of "the mode never comes from the environment",
+    /// dying with the B7a prototype: a prover-side deriver (`Commit`, `Given`) still reads the
+    /// prototype switch `ZF_R2_LEAF`, so a B7a proof is refused by the default verifier.
+    pub(crate) fn of_deriver(prepared_roots: &PreparedRootsFrom<'_>) -> Self {
+        match prepared_roots {
+            PreparedRootsFrom::Verifier(_) => Self::Ladders,
+            PreparedRootsFrom::KeyBuild => Self::Route2Leaf,
+            PreparedRootsFrom::Commit | PreparedRootsFrom::Given(_) if Route2Leaf::selected() => {
+                Self::Route2Leaf
+            }
+            PreparedRootsFrom::Commit | PreparedRootsFrom::Given(_) => Self::Ladders,
+        }
+    }
+}
+
+/// The record kinds whose height the fixed program pins (review R-ROUTE2-LEGS L1): their tables
+/// sit at exactly this log height (their kind's capacity).
+pub(crate) const R2_FIXED_HEIGHT_KINDS: [&str; 4] =
+    ["KECCAK_RC", "SHA256_K", "REGISTER", "JUMPDEST_STEP"];
+
+/// Governance's kind heights: every table's kind has a capacity
+/// (`route2_phase_c::kind_capacity`, what the typed walk refuses past) and the table's log height
+/// is at most it and at least its kind's floor (`route2_phase_c::kind_lo`: one row for HALT, two
+/// for every other kind); a kind of [`R2_FIXED_HEIGHT_KINDS`] sits exactly at its capacity.
+pub(crate) fn r2_check_kind_heights(frame: &BlockFrame) -> Result<(), String> {
+    let refs = frame.airs.air_refs();
+    // Review R-ROUTE2-EMITINPUTS M2: REGISTER present (the fixed program's REGISTER leg holds the
+    // entry point and the committed bytes as constants; an absent REGISTER is not governed).
+    if !frame
+        .order
+        .iter()
+        .any(|&air| crate::block_whir::slot_plan::kind_of(refs[air].name()) == "REGISTER")
+    {
+        return Err("no REGISTER table: the fixed program's REGISTER leg needs one".into());
+    }
+    for &air in &frame.order {
+        let kind = crate::block_whir::slot_plan::kind_of(refs[air].name());
+        let h = frame.shapes[air].1;
+        let cap = super::route2_phase_c::kind_capacity(&kind)
+            .ok_or_else(|| format!("{}: kind {kind} has no capacity", refs[air].name()))?;
+        if h > cap {
+            return Err(format!(
+                "{} at 2^{h} rows is above its kind's capacity 2^{cap}",
+                refs[air].name()
+            ));
+        }
+        let lo = super::route2_phase_c::kind_lo(&kind);
+        if h < lo {
+            return Err(format!(
+                "{} at 2^{h} rows is below its kind's floor 2^{lo}",
+                refs[air].name()
+            ));
+        }
+        if R2_FIXED_HEIGHT_KINDS.contains(&kind.as_str()) && h != cap {
+            return Err(format!(
+                "{} at 2^{h} rows, not its kind's fixed height 2^{cap}",
+                refs[air].name()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The names of [`r2_leaf_governs`]' rules, in its order (a refusal's reason starts with one).
+pub(crate) const R2_GOV_RULES: [&str; 11] = [
+    "governance: format",
+    "governance: local lookups",
+    "governance: output pin",
+    "governance: statement rules",
+    "governance: ladder steps",
+    "governance: stream routes",
+    "governance: carried caps",
+    "governance: member record",
+    "governance: kind AIRs",
+    "governance: route arenas",
+    "governance: kind heights",
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Piece 12's measurement: when `Some`, governance pushes each rule's seconds (by name).
+    pub(crate) static R2_GOV_LAPS: std::cell::RefCell<Option<Vec<(&'static str, f64)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Governance's mutants: on this thread, the rules of [`R2_GOV_RULES`] whose bits are set
+    /// left out.
+    pub(crate) static R2_GOV_SKIP_FOR_TEST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The panic guard's test: on this thread, governance panics (as a rule would).
+    pub(crate) static R2_GOV_PANIC_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pin's mutant: every output length governed (a non-192 output then reaches descriptor
+    /// v5's plan-time refusal).
+    pub(crate) static R2_OUTPUT_PIN_OFF_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// D13 piece 5: the descriptor digest's public words in the fixed mode (a 32-byte BLAKE3 digest:
+/// two words of four `u32` lanes).
+pub(crate) const R2_DESC_PUBLIC_WORDS: usize = 2;
+
+impl Route2Leaf {
+    /// Whether the B7a prototype switch `ZF_R2_LEAF` is set (read only by a prover-side deriver:
+    /// [`R2GovMode::of_deriver`]).
+    fn selected() -> bool {
+        std::env::var_os("ZF_R2_LEAF").is_some()
+    }
+
+    /// The leaf mode from `ZF_R2_LEAF`, over the admitted frame (`None` when unset).
+    fn from_env(frame: &BlockFrame) -> Result<Option<Self>, String> {
+        let Ok(mode) = std::env::var("ZF_R2_LEAF") else {
+            return Ok(None);
+        };
+        Self::from_mode(frame, mode).map(Some)
+    }
+
+    /// The leaf mode of [`PreparedRootsFrom::KeyBuild`] ([`R2_FIXED_LEAF_MODE`]), else
+    /// `ZF_R2_LEAF`'s ([`Self::from_env`]).
+    fn of_deriver(
+        prepared_roots: &PreparedRootsFrom<'_>,
+        frame: &BlockFrame,
+    ) -> Result<Option<Self>, String> {
+        match prepared_roots {
+            PreparedRootsFrom::KeyBuild => {
+                Self::from_mode(frame, R2_FIXED_LEAF_MODE.to_string()).map(Some)
+            }
+            _ => Self::from_env(frame),
+        }
+    }
+
+    /// The leaf mode `mode` names (`ZF_R2_LEAF`'s words), over the admitted frame.
+    fn from_mode(frame: &BlockFrame, mode: String) -> Result<Self, String> {
+        // `stair-replace` (review R-ROUTE2-REPLACE L3, built): the tree staircase AND D7's tight
+        // F column caps, both entry data; `rect-replace` the rectangle and the single F cap.
+        let (mode, chain) = match mode.strip_suffix("-chain") {
+            Some(m) => (m.to_string(), true),
+            None => (mode, false),
+        };
+        let (geometry, replace) = match mode.strip_suffix("-replace") {
+            Some(g) => (g, true),
+            None => (mode.as_str(), false),
+        };
+        let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = match geometry {
+            "rect" => super::route2_routing::route_caps,
+            "stair" => super::route2_routing::route_caps_stair,
+            other => {
+                return Err(format!(
+                    "ZF_R2_LEAF={other}: rect, stair, rect-replace or stair-replace (each optionally -chain)"
+                ));
+            }
+        };
+        let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
+        let routes = super::route2_routing::stream_routes(frame, &schedule)?;
+        let mut groups = vec![None; frame.sizes.len()];
+        for route in routes {
+            let caps = caps_of(route.class).ok_or("a routed class has caps")?;
+            let g = route.group;
+            groups[g] = Some(RoutedGroup { route, caps });
+        }
+        let openings = super::route2_open::check_opening_shapes(frame)?;
+        let carried = if replace {
+            let classes = crate::block_whir::slot_plan::frame_classes(frame);
+            let mut at = 0usize;
+            let group_cols: Vec<Vec<usize>> = frame
+                .sizes
+                .iter()
+                .map(|&size| {
+                    let cols = frame.order[at..at + size]
+                        .iter()
+                        .map(|&t| frame.shapes[t].0)
+                        .collect();
+                    at += size;
+                    cols
+                })
+                .collect();
+            super::route2_open::carried_caps(&classes, &group_cols, geometry == "stair")?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            groups,
+            replace,
+            carried,
+            chain,
+            member_slots: schedule.member_slots,
+            caps_of,
+            classes: schedule.classes,
+            openings,
+            descriptor: None,
+            rebuilt_openings: None,
+            cpu_d10: None,
+            register_d10: None,
+            page_d10: None,
+            kinds: None,
+        })
+    }
+
+    /// Review R-ROUTE2-DESC-LEAF H1: [`Self::rebuilt_openings`]'s record (after
+    /// [`Self::with_descriptor`]).
+    fn rebuilt_openings(&self) -> Result<&[Option<(usize, usize)>], String> {
+        self.rebuilt_openings
+            .as_deref()
+            .ok_or_else(|| "route 2: the leaf's descriptor v4 is not derived".to_string())
+    }
+
+    /// Item 3: the descriptor rebuilt from the admitted statement (its bytes `statement_bytes`, its
+    /// calls `statement_calls`, its public output; profile 0), as the verifier rebuilds it. D13
+    /// piece 4: descriptor v5 ([`super::route2_front::descriptor_v5_with`]) REPLACES v4 in the
+    /// route-2 leaf: the identity as eight limbs, v4's records, then FRONT (the transcript's state
+    /// after the statement, [`super::route2_front::front_seed`]), OUTPUT and ID.
+    fn with_descriptor(
+        mut self,
+        frame: &BlockFrame,
+        statement_bytes: &[u8],
+        statement_calls: &[Vec<u8>],
+        public_output: &[u8],
+        local_groups: &[bool],
+        proof_options: &crate::ProofOptions,
+    ) -> Result<Self, String> {
+        let d10 = d10_bodies(proof_options)?;
+        self.cpu_d10 = Some(d10.cpu);
+        self.register_d10 = Some(d10.register);
+        self.page_d10 = Some(d10.pages);
+        #[cfg(not(feature = "r2-fault"))]
+        let _ = local_groups;
+        #[cfg_attr(not(feature = "r2-fault"), allow(unused_variables))]
+        let R2V5Host {
+            schedule,
+            routes,
+            members,
+            seed,
+            digest,
+            arena,
+        } = r2_v5_host(
+            frame,
+            statement_bytes,
+            statement_calls,
+            public_output,
+            self.caps_of,
+            &self.openings,
+        )?;
+        // The residues the gates cover (the reviewer's ask): L_S, the compressed blocks, the cursor.
+        eprintln!(
+            "R2FRONT L_S {} q {} cursor {} tuple {}",
+            statement_bytes.len(),
+            (statement_bytes.len() - 1) / 64,
+            seed.cursor,
+            self.classes
+        );
+        // Review R-ROUTE2-DESC-LEAF H1: the opening record read back from the rebuilt words (v5:
+        // the member record is followed by the FRONT, OUTPUT and ID records).
+        let groups = super::route2_open::opening_groups(&self.classes);
+        let at0 = arena
+            .len()
+            .checked_sub(members.len() + 2 * groups.len() + R2_V5_TAIL_WORDS)
+            .ok_or("route 2: the descriptor is shorter than its records")?;
+        let mut rebuilt = vec![None; frame.sizes.len()];
+        for (k, (g, ..)) in groups.iter().enumerate() {
+            let (h, t) = (arena[at0 + 2 * k], arena[at0 + 2 * k + 1]);
+            *rebuilt
+                .get_mut(*g)
+                .ok_or("route 2: an opening record past the groups")? =
+                Some((h as usize, t as usize));
+        }
+        self.rebuilt_openings = Some(rebuilt);
+        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): `desc-open`
+        // moves the first two-height group's opening h, `desc-height` the first present F slot's
+        // B1 height, `desc-open-t` the first variable group's t (another of its envelope), in the
+        // prover's words; the digest unchanged.
+        #[cfg(feature = "r2-fault")]
+        let arena = {
+            let mut arena = arena;
+            if super::route2_open::r2_fault_desc().0 {
+                let groups = super::route2_open::opening_groups(&self.classes);
+                let k = groups
+                    .iter()
+                    .position(|(g, _, hs, _)| {
+                        hs.start() != hs.end() && super::route2_open::r2_fault_target(*g)
+                    })
+                    .ok_or("route 2 fault: no group of two heights")?;
+                let (g, c, hs, _) = &groups[k];
+                let at = arena.len() - R2_V5_TAIL_WORDS - members.len() - 2 * groups.len() + 2 * k;
+                let h = arena[at] as usize;
+                if (h, arena[at + 1] as usize) != self.openings[*g] {
+                    return Err(format!(
+                        "route 2 fault: group {g}'s record word is not its opening"
+                    ));
+                }
+                let moved = hs
+                    .clone()
+                    .find(|&x| x != h)
+                    .ok_or("route 2 fault: one height")?;
+                eprintln!("R2FAULT descriptor group {g} ({c}) opening h {h} -> {moved}");
+                arena[at] = moved as u64;
+            }
+            if super::route2_open::r2_fault_desc_t() {
+                // Prefer a group at an h with no optional round (the inert-optional chain).
+                let groups = super::route2_open::opening_groups(&self.classes);
+                let movable = |ts: &std::ops::RangeInclusive<usize>| ts.start() != ts.end();
+                let inert = |g: usize| {
+                    super::route2_open::chain_case(&frame.config, self.openings[g].0, 1)
+                        .site_round(super::route2_open::Site::Optional)
+                        .is_none()
+                };
+                let target = |g: usize| super::route2_open::r2_fault_target(g);
+                let k = groups
+                    .iter()
+                    .position(|(g, _, _, ts)| movable(ts) && inert(*g) && target(*g))
+                    .or_else(|| {
+                        groups
+                            .iter()
+                            .position(|(g, _, _, ts)| movable(ts) && target(*g))
+                    })
+                    .ok_or("route 2 fault: no group of two polynomial counts")?;
+                let (g, c, _, ts) = &groups[k];
+                let at = arena.len() - R2_V5_TAIL_WORDS - members.len() - 2 * groups.len() + 2 * k;
+                let t = arena[at + 1] as usize;
+                if (arena[at] as usize, t) != self.openings[*g] {
+                    return Err(format!(
+                        "route 2 fault: group {g}'s record word is not its opening"
+                    ));
+                }
+                let moved = ts
+                    .clone()
+                    .find(|&x| x != t)
+                    .ok_or("route 2 fault: one polynomial count")?;
+                eprintln!("R2FAULT descriptor group {g} ({c}) opening t {t} -> {moved}");
+                arena[at + 1] = moved as u64;
+            }
+            // Review R-ROUTE2-DESC-LEAF M1's arms: `routed-slot-move[-noassert|-notie]` moves the
+            // first non-local routed group's member 0 slot word (+1), `routed-present-flip[...]`
+            // marks its first unit with NO table present; `-noassert` drops the bind, `-notie`
+            // the bind and the walk tie.
+            if let Some(present) = super::route2_open::r2_fault_routed() {
+                use super::route2_routing::{route_arena_at, route_member_word};
+                let want_local = super::route2_open::r2_fault_routed_local();
+                let want_class = super::route2_open::r2_fault_routed_class();
+                let nslots = super::route2_descriptor::slots_of(&self.classes)?.len();
+                let mut at =
+                    R2_V5_IDENTITY_WORDS + nslots * super::route2_descriptor::SLOT_ARENA_WORDS;
+                let mut done = false;
+                for route in &routes {
+                    let caps = (self.caps_of)(route.class).ok_or("route 2 fault: caps")?;
+                    let len = route_arena_at(route, caps)?.0.len();
+                    let tables: Vec<&super::route2_routing::Unit> =
+                        route.units.iter().filter(|u| u.chunk == 0).collect();
+                    let u = if present { tables.len() } else { 0 };
+                    if !done
+                        && local_groups.get(route.group).copied() == Some(want_local)
+                        && want_class.is_none_or(|c| c == route.class)
+                        && u < caps.units
+                    {
+                        let w = at + route_member_word(caps, u);
+                        let want = if present {
+                            (0, 0)
+                        } else {
+                            (1, tables[0].slot as u64)
+                        };
+                        if (arena[w], arena[w + 1]) != want {
+                            return Err(format!(
+                                "route 2 fault: group {}'s unit {u} words {:?}, expected {want:?}",
+                                route.group,
+                                (arena[w], arena[w + 1])
+                            ));
+                        }
+                        if present {
+                            arena[w] = 1;
+                        } else {
+                            arena[w + 1] += 1;
+                        }
+                        eprintln!(
+                            "R2FAULT routed group {} unit {u} ({} tables): {}",
+                            route.group,
+                            tables.len(),
+                            if present {
+                                "present 0 -> 1"
+                            } else {
+                                "slot word +1"
+                            }
+                        );
+                        done = true;
+                    }
+                    at += len;
+                }
+                if !done {
+                    return Err(format!(
+                        "route 2 fault: no routed group (local {want_local}) for the arm"
+                    ));
+                }
+            }
+            if super::route2_open::r2_fault_desc().1 {
+                use super::route2_descriptor::{HEIGHT_CAP, RECORD_WORDS, SLOT_ARENA_WORDS};
+                let slots = super::route2_descriptor::slots_of(&self.classes)?;
+                let s = (0..slots.len())
+                    .find(|&s| {
+                        let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
+                        slots[s].0 == 'F'
+                            && arena[at + 1] == 1
+                            && (arena[at + 2] as usize) < HEIGHT_CAP
+                    })
+                    .ok_or("route 2 fault: no present F slot below the cap")?;
+                let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
+                let h = arena[at + 2] as usize;
+                eprintln!("R2FAULT descriptor B1 slot {s} height {h} -> {}", h + 1);
+                arena[at + 2] = (h + 1) as u64;
+                arena[at + RECORD_WORDS + h] = 1;
+            }
+            // D12.3b condition 4: the first local F group's LOCAL_BYTES slot made absent in the
+            // prover's words (record words p, h, offset, aux and the unary bits zeroed).
+            if super::route2_open::r2_fault_local_presence().0 {
+                use super::route2_descriptor::{HEIGHT_CAP, RECORD_WORDS, SLOT_ARENA_WORDS};
+                let slots = super::route2_descriptor::slots_of(&self.classes)?;
+                let fclass = crate::block_whir::slot_plan::frame_classes(frame);
+                let kind = |rec: usize| {
+                    slots
+                        .get(rec)
+                        .map(|k| crate::block_whir::slot_plan::RECORD_KINDS[k.1 as usize])
+                };
+                let (g, s) = (0..fclass.len())
+                    .filter(|&g| fclass[g] == Some('F') && local_groups.get(g) == Some(&true))
+                    .find_map(|g| {
+                        let recs = schedule.member_slots.get(g)?;
+                        let s = recs
+                            .iter()
+                            .copied()
+                            .find(|&r| kind(r) == Some("LOCAL_BYTES"))?;
+                        Some((g, s))
+                    })
+                    .ok_or("route 2 fault: no local F group with a LOCAL_BYTES slot")?;
+                let at = R2_V5_IDENTITY_WORDS + s * SLOT_ARENA_WORDS;
+                if arena[at + 1] != 1 {
+                    return Err(format!("route 2 fault: slot {s} is not present"));
+                }
+                eprintln!(
+                    "R2FAULT local-presence-move: group {g} LOCAL_BYTES slot {s} presence 1 -> 0 \
+                     (height {} offset {} aux {} cleared)",
+                    arena[at + 2],
+                    arena[at + 4],
+                    arena[at + 5]
+                );
+                for i in [1, 2, 4, 5] {
+                    arena[at + i] = 0;
+                }
+                for i in 0..HEIGHT_CAP {
+                    arena[at + RECORD_WORDS + i] = 0;
+                }
+            }
+            // D13 piece 5's tail arms, in the prover's words (the digest unchanged): the OUTPUT
+            // record's byte 0 plus one (`out-byte-bump[-commitconst]`), the ID record's limbs 0
+            // and 1 swapped (`id-limb-swap`). v5 ends with OUTPUT (192) then ID (8).
+            match super::route2_open::r2_fault_word().as_deref() {
+                Some("out-byte-bump" | "out-byte-bump-commitconst") => {
+                    let at = arena.len()
+                        - super::route2_front::DIGEST_LIMBS
+                        - super::route2_front::FRONT_OUTPUT_LEN;
+                    eprintln!(
+                        "R2FAULT out-byte-bump: output byte 0 {} -> {} (arena word {at})",
+                        arena[at],
+                        arena[at] + 1
+                    );
+                    arena[at] += 1;
+                }
+                Some("id-limb-swap") => {
+                    let at = arena.len() - super::route2_front::DIGEST_LIMBS;
+                    if arena[at] == arena[at + 1] {
+                        return Err("route 2 fault: id limbs 0 and 1 are equal".into());
+                    }
+                    eprintln!(
+                        "R2FAULT id-limb-swap: limbs 0 / 1 {} / {} swapped (arena word {at})",
+                        arena[at],
+                        arena[at + 1]
+                    );
+                    arena.swap(at, at + 1);
+                }
+                _ => {}
+            }
+            // D13 piece 4's shadow seed: 25 words after the descriptor's (cv[0] + 1 under
+            // `front-shadow-seed`, the honest seed under `-same`).
+            if let Some(bump) = super::route2_open::r2_fault_front_shadow() {
+                let mut words = seed.words().map(u64::from);
+                if bump {
+                    words[0] = (words[0] + 1) & 0xffff_ffff;
+                }
+                eprintln!(
+                    "R2FAULT front-shadow-seed: shadow cv[0] {} -> {} (cursor {})",
+                    seed.cv[0], words[0], seed.cursor
+                );
+                arena.extend_from_slice(&words);
+            }
+            arena
+        };
+        self.descriptor = Some((arena, digest));
+        Ok(self)
+    }
+
+    /// Item 3: the leaf front's descriptor cells from `arena` words `*at..`, bound at the ONE site
+    /// [`super::route2_routing::bind_descriptor_v4`] (a constant digest equality). D13 piece 4:
+    /// descriptor v5 replaces v4 here (one descriptor, never both); its FRONT cells are the ones
+    /// the main sponge starts from ([`super::route2_front::DescriptorV5Cells::front`]: the hashed
+    /// cells themselves, never a second hint or a copy).
+    fn emit_descriptor(
+        &self,
+        b: &mut LfmBuilder,
+        arena: super::instr::ArenaId,
+        at: &mut u32,
+    ) -> Result<super::route2_front::DescriptorV5Cells, String> {
+        let (words, digest) = self
+            .descriptor
+            .as_ref()
+            .ok_or("route 2: the leaf's descriptor v5 is not derived")?;
+        let cells = super::route2_front::emit_descriptor_v5_cells(
+            b,
+            arena,
+            *at,
+            &self.classes,
+            0,
+            self.caps_of,
+        )?;
+        // TEST FAULT (`front-shadow-seed[-same]`): the host arena carries the shadow seed's words
+        // after the descriptor's; the front hints them.
+        #[cfg(feature = "r2-fault")]
+        let shadow = if super::route2_open::r2_fault_front_shadow().is_some() {
+            super::route2_front::FRONT_SEED_WORDS
+        } else {
+            0
+        };
+        #[cfg(not(feature = "r2-fault"))]
+        let shadow = 0;
+        // Emission-time count: the program hints exactly the host arena's words.
+        if (cells.end - *at) as usize + shadow != words.len() {
+            return Err(format!(
+                "route 2: descriptor v5 hints {} words, the host arena has {}",
+                cells.end - *at,
+                words.len()
+            ));
+        }
+        *at = cells.end;
+        // The ONE bind site. D13 piece 5: in the fixed mode the digest is published by the tail
+        // (after the output halves, `BlockLayout::desc`) and compared outside with the verifier's
+        // rebuilt digest ([`top_claims`]); every other route-2 mode binds it to the constant.
+        if !(self.chain && self.replace) {
+            super::route2_routing::bind_descriptor_v4(b, cells.v4.v3.v2.digest, digest);
+        }
+        Ok(cells)
+    }
+
+    /// Descriptor v4's arena words (empty before [`Self::with_descriptor`]).
+    fn descriptor_words(&self) -> &[u64] {
+        self.descriptor.as_ref().map_or(&[], |(w, _)| w.as_slice())
+    }
+}
+
+impl WhirBlockPlan {
+    /// The leaf front's descriptor words (route 2's leaf modes; empty otherwise).
+    pub(crate) fn r2_descriptor_words(&self) -> &[u64] {
+        self.route2_leaf
+            .as_ref()
+            .map_or(&[], Route2Leaf::descriptor_words)
+    }
 }
 
 /// Whether the test fault `local_faults::Fault::$name` is on: never outside
@@ -547,6 +1453,33 @@ impl WhirBlockPlan {
         measure: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
+        Self::derive_blake3_regime(
+            program,
+            proof_options,
+            format,
+            statement,
+            num_leaves,
+            prepared_roots,
+            measure,
+            cap_mux,
+            LabelRegime::Block,
+        )
+    }
+
+    /// [`Self::derive_blake3_with_share_from`] under `regime`: the block's (route-2 admission, the
+    /// host verifier's labels) or a range map's (its labels replace them; no route-2 claim).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derive_blake3_regime(
+        program: crate::block_whir::BlockProgram<'_>,
+        proof_options: &crate::ProofOptions,
+        format: &BlockFormat,
+        statement: BlockStatement<'_>,
+        num_leaves: usize,
+        prepared_roots: PreparedRootsFrom<'_>,
+        measure: bool,
+        cap_mux: Option<super::merkle_cap::CapMux>,
+        regime: LabelRegime,
+    ) -> Result<Self, String> {
         if format.zf.base != stark::proof::options::BaseFormat::B3_WHIR {
             return Err(format!(
                 "a BLAKE3 plan is over the 7-round BLAKE3 base, not {:?}",
@@ -562,6 +1495,7 @@ impl WhirBlockPlan {
             prepared_roots,
             measure,
             cap_mux,
+            regime,
         )
     }
 
@@ -581,7 +1515,15 @@ impl WhirBlockPlan {
         prepared_roots: PreparedRootsFrom<'_>,
         measure: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
+        regime: LabelRegime,
     ) -> Result<Self, String> {
+        // PoC A/B word (MUST NOT EXIST IN ANY PR; dies after the cap-mux A/B, the winner becomes the
+        // default): when set, `ZF_CAP_MUX` names the leaf's cap check over whatever the deriver
+        // named (the prover derives with none, the verifier names Packed: both must read the word
+        // to derive the same level-1 program).
+        let cap_mux = cap_mux_under(&prepared_roots, cap_mux, || {
+            std::env::var("ZF_CAP_MUX").ok()
+        })?;
         let wrap_hash = super::edsl::WrapHash::Blake3;
         // The derivation's seconds by part, for the levels' stamps
         // ([`take_plan_split`]).
@@ -596,6 +1538,57 @@ impl WhirBlockPlan {
         }
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
+        // Route 2: the host verifier's admission, the same fallible operation, before anything is
+        // derived from the groups; the labels come from the admitted frame.
+        let route2_labels = match regime {
+            LabelRegime::Block if crate::block_whir::ROUTE2_SLOT_GROUPS => {
+                Some(crate::block_whir::slot_plan::route2_admit(&frame, format)?)
+            }
+            LabelRegime::Block => None,
+            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
+            LabelRegime::RangeMap => None,
+        };
+        // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the
+        // prover's and the verifier's derivation. A governed statement's leaf runs its F, W and P
+        // ladders in the bounded counted-step form at the returned capacities and, in the route-2
+        // leaf mode (`ZF_R2_LEAF`, the verifier's own configuration), is the route-2 leaf; a
+        // statement it does not govern takes today's leaf with straight ladders (main's), the
+        // reason printed. Nothing is refused here.
+        // Nested governance (B9): the mode is whether this deriver can select the route-2 leaf
+        // ([`R2GovMode::of_deriver`]: never on the default verifier); in `Ladders` rules 0-4 alone
+        // decide the ladder form and no route-2 leaf is selected.
+        let gov_mode = R2GovMode::of_deriver(&prepared_roots);
+        let governed = match regime {
+            LabelRegime::Block => {
+                match r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options) {
+                    Ok(g) => Some(g),
+                    Err(reason) => {
+                        if crate::block_whir::slot_plan::route2_governs(format) {
+                            eprintln!("R2GOV not governed: {reason}");
+                        }
+                        None
+                    }
+                }
+            }
+            LabelRegime::RangeMap => None,
+        };
+        let (ladder_caps, route2_leaf) = match governed {
+            Some(g) => {
+                // Route 2 piece A: the canonical kind AIRs governance checked every present table
+                // against.
+                let leaf = match g.kinds {
+                    Some(kinds) if gov_mode == R2GovMode::Route2Leaf => {
+                        Route2Leaf::of_deriver(&prepared_roots, &frame)?.map(|mut l| {
+                            l.kinds = Some(kinds);
+                            l
+                        })
+                    }
+                    _ => None,
+                };
+                (g.ladder_caps, leaf)
+            }
+            None => (Vec::new(), None),
+        };
         lap(0);
         // Refused before anything else is derived: the leaves argue batched.
         let planning = batched_cap(&frame.config)?;
@@ -643,7 +1636,7 @@ impl WhirBlockPlan {
         let stacks = group_prepared(prepared_tables, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
         let (given, mut key) = match prepared_roots {
-            PreparedRootsFrom::Commit => (None, KeyMode::Host),
+            PreparedRootsFrom::Commit | PreparedRootsFrom::KeyBuild => (None, KeyMode::Host),
             PreparedRootsFrom::Verifier(key) => (None, key),
             PreparedRootsFrom::Given(roots) => (Some(roots), KeyMode::Host),
         };
@@ -824,11 +1817,12 @@ impl WhirBlockPlan {
             group_classes.push(classes.clone());
             let (tables, local_perms): (usize, Option<usize>) = match local_group {
                 None => (
-                    super::whir_batch::batched_argue_cost(
+                    super::whir_batch::batched_argue_cost_capped(
                         &shapes,
                         &owned.argue_plan(planning),
                         planning.ladder(),
                         entry,
+                        ladder_caps.get(g).copied().flatten(),
                     )
                     .perms(),
                     None,
@@ -843,6 +1837,7 @@ impl WhirBlockPlan {
                         local.digests[start..start + list.len()].len(),
                         &classes.local.plan,
                         planning.ladder(),
+                        ladder_caps.get(g).copied().flatten(),
                     );
                     (
                         super::whir_batch::batched_argue_cost_classed(
@@ -852,6 +1847,7 @@ impl WhirBlockPlan {
                             &classes.cost_pairs(),
                             planning.ladder(),
                             entry,
+                            ladder_caps.get(g).copied().flatten(),
                         )
                         .perms(),
                         Some(own),
@@ -898,10 +1894,32 @@ impl WhirBlockPlan {
         if let Some(local) = &mut local {
             local.classes = group_classes;
         }
+        // Route 2, item 3: descriptor v4 rebuilt from the admitted statement, once the groups'
+        // local classes exist (the M1 test arms pick a non-local routed group).
+        let route2_leaf = match route2_leaf {
+            Some(l) => {
+                let local_groups: Vec<bool> = local.as_ref().map_or_else(
+                    || vec![false; frame.sizes.len()],
+                    |l| l.classes.iter().map(Option::is_some).collect(),
+                );
+                Some(l.with_descriptor(
+                    &frame,
+                    &statement_bytes,
+                    &statement_calls,
+                    statement.public_output,
+                    &local_groups,
+                    proof_options,
+                )?)
+            }
+            None => None,
+        };
         let id = crate::statement::elf_digest(&statement_bytes);
         // The partition comes after the rows are measured, over a plan whose
         // partition the measuring never reads.
         let partition = partition_groups(&costs, 1);
+        // Route 2: each group's commit-time label from its class and rank, the
+        // block verifier's derivation (a range map's labels replace these).
+        let commit_labels = route2_labels;
         let mut plan = Self {
             frame,
             statement_calls,
@@ -919,10 +1937,12 @@ impl WhirBlockPlan {
             loads: Vec::new(),
             front: ChipRows::default(),
             partition,
-            commit_labels: None,
+            commit_labels,
             leaf_query: format.leaf_query,
             id,
             local,
+            ladder_caps,
+            route2_leaf,
         };
         // Under local lookups, the static receiver check over every group, by
         // the routes the leaves check the fixed columns with.
@@ -1087,14 +2107,49 @@ impl WhirBlockPlan {
         &self.id
     }
 
+    /// Whether this plan's level 1 is the route-2 leaf (the fixed chain's key build).
+    pub(crate) fn has_route2_leaf(&self) -> bool {
+        self.route2_leaf.is_some()
+    }
+
     /// What a leaf and a non-top node publish.
     pub fn child_layout(&self) -> BlockLayout {
         BlockLayout::child(self.digest_words(), out_halves(&self.public_output).len())
+            .with_desc(self.r2_desc_public_words())
     }
 
     /// What the top node publishes.
     pub fn top_layout(&self) -> BlockLayout {
         BlockLayout::top(self.digest_words(), out_halves(&self.public_output).len())
+            .with_desc(self.r2_desc_public_words())
+    }
+
+    /// D13 piece 5: route 2's FIXED level-1 mode (`stair-replace-chain` / `rect-replace-chain`):
+    /// the leaf publishes its descriptor v5 digest (2 words after the output halves) instead of
+    /// binding it to a program constant; the verifier compares the published words with its own
+    /// rebuilt digest ([`top_claims`]). 0 words in every other program.
+    pub(crate) fn r2_desc_public_words(&self) -> usize {
+        if self.r2_fixed() {
+            R2_DESC_PUBLIC_WORDS
+        } else {
+            0
+        }
+    }
+
+    /// Route 2's fixed level-1 mode: a `-chain` leaf in the replacing mode.
+    pub(crate) fn r2_fixed(&self) -> bool {
+        self.route2_leaf
+            .as_ref()
+            .is_some_and(|r| r.chain && r.replace)
+    }
+
+    /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
+    /// modes; `None` otherwise).
+    pub(crate) fn r2_descriptor_digest(&self) -> Option<&[u8; 32]> {
+        self.route2_leaf
+            .as_ref()
+            .and_then(|l| l.descriptor.as_ref())
+            .map(|(_, d)| d)
     }
 
     /// ★ The whole block verified by ONE program (the recursion's level 1): the
@@ -1137,8 +2192,9 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             marked.then_some(&mut marks),
         )?;
-        let program =
-            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = finish_leaf_program(b, clock, validate)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         Ok((program, marks.arena_ends))
     }
 
@@ -1561,6 +2617,22 @@ impl WhirBlockPlan {
         &self,
         parallel: bool,
     ) -> Result<TimedProgram, String> {
+        self.closed_block_program_marked_beside(
+            parallel,
+            None::<fn(&[super::instr::Instr], u64, &[u32])>,
+        )
+        .map(|(timed, _)| timed)
+    }
+
+    /// [`Self::closed_block_program_marked_timed`] with `beside` run over the program's
+    /// instructions, its address count and its arena marks beside the parallel compile's rows and
+    /// join ([`super::compiler::compile_parallel_beside`]), or after a serial compile: the same
+    /// program, and what `beside` returned.
+    pub(crate) fn closed_block_program_marked_beside<T: Send>(
+        &self,
+        parallel: bool,
+        beside: Option<impl FnOnce(&[super::instr::Instr], u64, &[u32]) -> T + Send>,
+    ) -> Result<(TimedProgram, Option<T>), String> {
         let t = std::time::Instant::now();
         if self.partition.num_leaves() != 1 {
             return Err(format!(
@@ -1582,12 +2654,21 @@ impl WhirBlockPlan {
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        let program = if parallel {
-            super::compiler::compile_parallel(source)
+        let ends = &marks.arena_ends;
+        let (program, beside) = if parallel {
+            super::compiler::compile_parallel_beside(
+                source,
+                1 << 20,
+                beside.map(|f| move |instrs: &[super::instr::Instr], n: u64| f(instrs, n, ends)),
+            )
         } else {
-            compile(source)
+            let program = compile(source);
+            let beside = beside.map(|f| f(&program.instrs, program.num_addrs, ends));
+            (program, beside)
         };
-        let program = program.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = program
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         let compiled = t.elapsed().as_secs_f64();
         if marks.arena_ends.len() != self.partition.leaf(0).len() + 1
             || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
@@ -1598,7 +2679,7 @@ impl WhirBlockPlan {
                 marks.arena_ends, program.arena_schema.lens
             ));
         }
-        Ok((program, marks.arena_ends, (walk, compiled)))
+        Ok(((program, marks.arena_ends, (walk, compiled)), beside))
     }
 
     /// [`Self::closed_block_program`] under `checks`, with its bus assert
@@ -1726,8 +2807,9 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             Some(&mut marks),
         )?;
-        let program =
-            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program = finish_leaf_program(b, clock, validate)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
         if marks.arena_ends.len() != self.partition.leaf(k).len() + 1
             || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
         {
@@ -1791,12 +2873,69 @@ impl WhirBlockPlan {
     }
 
     /// Where group `g`'s first commit-time answer sits: one a stacked
-    /// polynomial of every group before it.
+    /// polynomial of every group before it (route 2's front at data shape:
+    /// [`Self::answer_slots`] of every group before it).
     fn answer_start(&self, g: usize) -> usize {
-        self.frame.stack_layouts[..g]
-            .iter()
-            .map(StackedLayout::num_polys)
-            .sum()
+        (0..g).map(|k| self.answer_slots(k)).sum()
+    }
+
+    /// Route 2, the front at data shape (H1-CLOSING; lane r2e2e-19): under a `-chain` leaf every
+    /// group's commit-time answers sit in its class's `t_cap` slots (the opening envelope's widest
+    /// `t`: 4 for F, the last K, C, E, W and a full K; 1 for P), its `t` answers first and zeros
+    /// past them; otherwise one slot a stacked polynomial.
+    pub(crate) fn r2_front(&self) -> bool {
+        self.route2_leaf.as_ref().is_some_and(|r| r.chain)
+    }
+
+    /// Group `g`'s answer slots ([`Self::r2_front`]).
+    fn answer_slots(&self, g: usize) -> usize {
+        let t = self.frame.stack_layouts[g].num_polys();
+        if !self.r2_front() {
+            return t;
+        }
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+        // Review R-ROUTE2-EMITINPUTS L3: no fallback to the statement's `t`. Governance's stream
+        // routes (rule 5) require an opening envelope for every group's class, so this is
+        // unreachable for a governed statement; reached, the derivation fails closed (a panic on the
+        // verifier's derivation is a refusal, `levels::refuse_a_panic`).
+        classes[g]
+            .and_then(|c| super::route2_open::opening_envelope(c, Some(g) == last_k))
+            .map(|(_, ts)| *ts.end())
+            .unwrap_or_else(|| panic!("route 2: group {g} has no opening envelope (not governed)"))
+    }
+
+    /// The front's commit-time answers in the arena's layout: the proof's (one a stacked
+    /// polynomial, group by group) at [`Self::answer_slots`], zeros past each group's `t`. The
+    /// identity off the route-2 `-chain` leaf.
+    pub fn r2_front_answers(&self, flat: &[FEE]) -> Result<Vec<FEE>, String> {
+        if !self.r2_front() {
+            return Ok(flat.to_vec());
+        }
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        for (g, layout) in self.frame.stack_layouts.iter().enumerate() {
+            let t = layout.num_polys();
+            let slots = self.answer_slots(g);
+            let answers = flat
+                .get(at..at + t)
+                .ok_or("route 2: the proof is short of commit-time answers")?;
+            if t > slots {
+                return Err(format!(
+                    "route 2: group {g} has {t} commit-time answers, over its {slots} slots"
+                ));
+            }
+            out.extend_from_slice(answers);
+            out.extend(std::iter::repeat_n(FEE::zero(), slots - t));
+            at += t;
+        }
+        if at != flat.len() {
+            return Err(format!(
+                "route 2: {} commit-time answers, the layouts state {at}",
+                flat.len()
+            ));
+        }
+        Ok(out)
     }
 
     /// A stack's round-0 trees under the block's config, each a range of its
@@ -1861,6 +3000,57 @@ pub(crate) fn run_trees(
 /// one zero-padded.
 pub fn out_halves(bytes: &[u8]) -> Vec<FE> {
     super::keccak_host::pack_stream(bytes)
+}
+
+/// D13 piece 5: [`out_halves`] from the output's byte cells (descriptor v5's OUTPUT record: one
+/// cell a byte, digest-bound): each half the little-endian `u32` of four bytes. The record has
+/// exactly the entry's 192 bytes, so no half is padded.
+fn emit_out_halves(
+    b: &mut LfmBuilder,
+    bytes: &[super::builder::Felt],
+) -> Vec<super::builder::Felt> {
+    assert_eq!(bytes.len() % 4, 0, "the pinned output is whole halves");
+    let radix = b.felt_const(FE::from(256u64));
+    bytes
+        .chunks_exact(4)
+        .map(|c| {
+            let hi = b.mul_add(c[3], radix, c[2]);
+            let hi = b.mul_add(hi, radix, c[1]);
+            b.mul_add(hi, radix, c[0])
+        })
+        .collect()
+}
+
+/// D13 piece 5: the COMMIT-bus target ([`super::whir_epoch::emit_expected`]) over the output's byte
+/// cells instead of constant bytes: the same fingerprint `Σ 1 / (z − Commit − (start + i)·α −
+/// byte_i·α²)`, each byte a cell.
+fn emit_expected_cells(
+    b: &mut LfmBuilder,
+    bytes: &[super::builder::Felt],
+    start_index: u64,
+    z: Ext,
+    alpha: Ext,
+) -> Ext {
+    if bytes.is_empty() {
+        return b.ext_const(&FEE::zero());
+    }
+    let alpha_sq = b.emul(alpha, alpha);
+    let bus_id = b.ext_const(&FEE::from(crate::tables::types::BusId::Commit as u64));
+    let base = b.esub(z, bus_id);
+    let one = b.ext_const(&FEE::one());
+    let mut sum: Option<Ext> = None;
+    for (offset, byte) in bytes.iter().enumerate() {
+        let index = b.ext_const(&-FEE::from(start_index + offset as u64));
+        let term = b.emul_add(index, alpha, base);
+        let weighted = b.emul_base(alpha_sq, *byte);
+        let term = b.esub(term, weighted);
+        let inverse = b.ediv(one, term);
+        sum = Some(match sum {
+            None => inverse,
+            Some(running) => b.eadd(running, inverse),
+        });
+    }
+    sum.expect("a non-empty public output")
 }
 
 /// The two published words of the block's id: its eight little-endian `u32`
@@ -1935,6 +3125,245 @@ pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
             .iter()
             .enumerate()
             .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
+        && r2_desc_claims(plan, &layout, words)
+}
+
+/// D13 piece 6: in route 2's fixed mode, the published descriptor-digest words equal the digest
+/// the verifier rebuilt from the one admitted statement (descriptor v5: the statement identity,
+/// the slot / route / opening / member records, the transcript's state after the statement, the
+/// public output and the legacy id). The ONE load-bearing statement comparison of the fixed
+/// program: its program has no per-statement constant, so every statement cell it reads is a
+/// descriptor cell under this digest. Without desc words: nothing to compare. On the TIGHT wire
+/// (production) the final proof's public words are not transmitted: the verifier supplies them
+/// from [`tight_public_words`] (this digest included) to the last level's verification, which is
+/// where the comparison bites; here it is restated over the decoded words.
+fn r2_desc_claims(plan: &WhirBlockPlan, layout: &BlockLayout, words: &[(u32, LfmWord)]) -> bool {
+    if layout.desc_words == 0 {
+        return true;
+    }
+    let Some(digest) = plan.r2_descriptor_digest() else {
+        return false;
+    };
+    let lanes = super::route2_catalog::digest_lanes(digest);
+    layout.desc_words == R2_DESC_PUBLIC_WORDS
+        && (0..layout.desc_words)
+            .all(|h| words[layout.desc(h)].1 == lanes[h].map(|l| FE::from(u64::from(l))))
+}
+
+/// Piece 8 (D-ROUTE2-CLOSING section 8): the HOST half of descriptor v5, split from the leaf's
+/// emission-only parts ([`Route2Leaf::with_descriptor`] calls it; so does the fixed-key verifier's
+/// word builder [`fixed_public_words`]). Everything is a function of the admitted statement (its
+/// bytes and calls, its public output), the admitted frame and the leaf geometry's caps: no
+/// program, no AIR body, no prepared root.
+pub(crate) struct R2V5Host {
+    pub(crate) schedule: crate::block_whir::slot_plan::SlotSchedule,
+    pub(crate) routes: Vec<super::route2_routing::StreamRoute>,
+    pub(crate) members: Vec<u64>,
+    pub(crate) seed: super::route2_front::FrontSeed,
+    pub(crate) digest: [u8; 32],
+    pub(crate) arena: Vec<u64>,
+}
+
+pub(crate) fn r2_v5_host(
+    frame: &BlockFrame,
+    statement_bytes: &[u8],
+    statement_calls: &[Vec<u8>],
+    public_output: &[u8],
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    openings: &[(usize, usize)],
+) -> Result<R2V5Host, String> {
+    let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
+    let routes = super::route2_routing::stream_routes(frame, &schedule)?;
+    let members = super::route2_open::member_record(frame, &schedule)?;
+    r2_v5_host_from(
+        schedule,
+        routes,
+        members,
+        statement_bytes,
+        statement_calls,
+        public_output,
+        caps_of,
+        openings,
+    )
+}
+
+/// [`r2_v5_host`] from the schedule, the routes and the member record it would derive from the
+/// frame (N5: the admission core's direct outputs give them).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn r2_v5_host_from(
+    schedule: crate::block_whir::slot_plan::SlotSchedule,
+    routes: Vec<super::route2_routing::StreamRoute>,
+    members: Vec<u64>,
+    statement_bytes: &[u8],
+    statement_calls: &[Vec<u8>],
+    public_output: &[u8],
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    openings: &[(usize, usize)],
+) -> Result<R2V5Host, String> {
+    let id = super::route2_routing::statement_identity(statement_calls);
+    if statement_calls.concat() != statement_bytes {
+        return Err("route 2: the statement's bytes are not its calls".into());
+    }
+    let seed = super::route2_front::front_seed(statement_bytes)?;
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
+    // `front-seed-rehash` moves the FRONT record's cv[0] by one AND rebuilds the digest over
+    // it (the bind passes): a seed that matches the digest but not the statement.
+    #[cfg(feature = "r2-fault")]
+    let seed = {
+        let mut seed = seed;
+        if super::route2_open::r2_fault_word().as_deref() == Some("front-seed-rehash") {
+            let moved = seed.cv[0].wrapping_add(1);
+            eprintln!(
+                "R2FAULT front-seed-rehash: cv[0] {} -> {moved}, digest rebuilt over it",
+                seed.cv[0]
+            );
+            seed.cv[0] = moved;
+        }
+        seed
+    };
+    let legacy_id = crate::statement::elf_digest(statement_bytes);
+    let (_, digest, arena) = super::route2_front::descriptor_v5_with(
+        &id,
+        0,
+        &schedule,
+        &routes,
+        caps_of,
+        openings,
+        &members,
+        &seed,
+        public_output,
+        &legacy_id,
+    )?;
+    Ok(R2V5Host {
+        schedule,
+        routes,
+        members,
+        seed,
+        digest,
+        arena,
+    })
+}
+
+/// Piece 8: what the fixed-key verifier takes from its key entry to build the words (the entry's
+/// top layout and leaf geometry; never from the environment or the file: ruling D-a (i)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FixedWordsShape {
+    /// The top layout's state words (the wrap hash's words per root).
+    pub(crate) state_words: usize,
+    /// The leaf geometry: the staircase (`stair-replace-chain`) or the rectangle.
+    pub(crate) stair: bool,
+}
+
+impl FixedWordsShape {
+    /// The fixed chain's words' shape (final reviews L3): the BLAKE3 state words and the geometry
+    /// of [`R2_FIXED_LEAF_MODE`], the one constant that names the fixed leaf (the load derives the
+    /// leaf from it, the words follow it here).
+    pub(crate) fn of_fixed_leaf() -> Self {
+        Self {
+            state_words: super::proof_arena::words_per_root_for(super::edsl::WrapHash::Blake3),
+            stair: leaf_geometry(R2_FIXED_LEAF_MODE) == "stair",
+        }
+    }
+}
+
+/// A leaf mode's geometry word (`stair` or `rect`): `mode` without its `-chain` and `-replace`
+/// suffixes, as [`Route2Leaf::from_mode`] reads it.
+pub(crate) fn leaf_geometry(mode: &str) -> &str {
+    let mode = mode.strip_suffix("-chain").unwrap_or(mode);
+    mode.strip_suffix("-replace").unwrap_or(mode)
+}
+
+/// Piece 8: the fixed-key verifier's ONE word builder. The last level's public words from the
+/// admitted statement S (its bytes and calls under the frame's tag, ELF digest and config), the
+/// admitted frame and the key entry's [`FixedWordsShape`]: `Keccak256(S)`'s two id words, the
+/// state placeholders, the output halves, the descriptor v5 digest's two words. Equal to
+/// [`tight_public_words`] of the plan derived in the fixed mode, with no level-1 points (the fixed
+/// chain writes none), without deriving that plan.
+pub(crate) fn fixed_public_words(
+    statement: BlockStatement<'_>,
+    frame: &BlockFrame,
+    shape: FixedWordsShape,
+) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+    let elf_digest = frame.decoded.elf_digest();
+    let statement_bytes = block_statement_bytes(statement, &frame.tag, elf_digest, &frame.config);
+    let statement_calls =
+        block_statement_calls_with_digest(statement, &frame.tag, elf_digest, &frame.config)?;
+    let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = if shape.stair {
+        super::route2_routing::route_caps_stair
+    } else {
+        super::route2_routing::route_caps
+    };
+    let openings = super::route2_open::check_opening_shapes(frame)?;
+    let host = r2_v5_host(
+        frame,
+        &statement_bytes,
+        &statement_calls,
+        statement.public_output,
+        caps_of,
+        &openings,
+    )?;
+    Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
+}
+
+/// N5 (design D-ROUTE2-FIXED-ADMISSION section 2): [`fixed_public_words`] on the admission core's
+/// DIRECT outputs (front end K: no frame, no AIR): the schedule and routes of
+/// [`super::route2_admit::admit`], the member record of
+/// [`super::route2_admit::admit_late`], the openings from the core's stacks (rule 5 checked their
+/// envelopes), the statement bytes under the key's tag, ELF digest and the keyed frame's config.
+/// Equal to [`tight_public_words`] of the fixed plan (the census test).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fixed_public_words_direct(
+    statement: BlockStatement<'_>,
+    tag: &[u8],
+    elf_digest: &[u8; 32],
+    config: &multilinear::whir_chain::ChainConfig,
+    admitted: &super::route2_admit::AdmitOut,
+    members: Vec<u64>,
+    shape: FixedWordsShape,
+) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+    let statement_bytes = block_statement_bytes(statement, tag, elf_digest, config);
+    let statement_calls = block_statement_calls_with_digest(statement, tag, elf_digest, config)?;
+    let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = if shape.stair {
+        super::route2_routing::route_caps_stair
+    } else {
+        super::route2_routing::route_caps
+    };
+    let openings: Vec<(usize, usize)> = admitted
+        .layouts
+        .iter()
+        .map(|l| (l.n_stack(), l.num_polys()))
+        .collect();
+    let host = r2_v5_host_from(
+        admitted.schedule.clone(),
+        admitted.routes.clone(),
+        members,
+        &statement_bytes,
+        &statement_calls,
+        statement.public_output,
+        caps_of,
+        &openings,
+    )?;
+    Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
+}
+
+/// The words of [`fixed_public_words`] from the statement bytes and the descriptor host.
+fn fixed_words_of(
+    statement: BlockStatement<'_>,
+    statement_bytes: &[u8],
+    host: &R2V5Host,
+    shape: FixedWordsShape,
+) -> (Vec<LfmWord>, std::ops::Range<usize>) {
+    let id = crate::statement::elf_digest(statement_bytes);
+    let halves = out_halves(statement.public_output);
+    let layout = BlockLayout::top(shape.state_words, halves.len()).with_desc(R2_DESC_PUBLIC_WORDS);
+    let mut words = Vec::with_capacity(layout.total());
+    words.extend(id_words(&id));
+    let state = layout.state(0)..layout.state(layout.state_words);
+    words.resize(state.end, base_word(FE::zero()));
+    words.extend(halves.into_iter().map(base_word));
+    let lanes = super::route2_catalog::digest_lanes(&host.digest);
+    words.extend((0..R2_DESC_PUBLIC_WORDS).map(|h| lanes[h].map(|l| FE::from(u64::from(l)))));
+    (words, state)
 }
 
 /// The final proof's public statement with placeholders for its state. The
@@ -1950,6 +3379,26 @@ pub(crate) fn tight_public_words(
     let state = layout.state(0)..layout.state(layout.state_words);
     words.resize(state.end, base_word(FE::zero()));
     words.extend(out_halves(&plan.public_output).into_iter().map(base_word));
+    if layout.desc_words > 0 {
+        let digest = plan
+            .r2_descriptor_digest()
+            .expect("route 2's fixed mode has its descriptor");
+        let lanes = super::route2_catalog::digest_lanes(digest);
+        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
+        // `verify-desc-zero`: the verifier expects zero descriptor words (an honest proof must
+        // then be refused: the published digest is part of the verified statement).
+        #[cfg(feature = "r2-fault")]
+        let zero = super::route2_open::r2_fault_word().as_deref() == Some("verify-desc-zero");
+        #[cfg(not(feature = "r2-fault"))]
+        let zero = false;
+        words.extend((0..layout.desc_words).map(|h| {
+            if zero {
+                base_word(FE::zero())
+            } else {
+                lanes[h].map(|l| FE::from(u64::from(l)))
+            }
+        }));
+    }
     words.extend_from_slice(digests);
     (words, state)
 }
@@ -2080,6 +3529,37 @@ impl<'a> Shapes<'a> {
             buses.push(bus);
         }
         Ok(Self { layouts, buses })
+    }
+
+    /// [`Self::build`] over every listed body (`refs[s]` at `shapes[s]`), each distinct
+    /// `(body, width, variables)` derived once and cloned for its repeats: a class list holds many
+    /// slots of one kind's body at one capacity. The same layouts and buses.
+    pub(crate) fn build_dedup(
+        refs: &[&'a DynAir<'a>],
+        shapes: &[(usize, usize)],
+    ) -> Result<Self, String> {
+        let key = |s: usize| {
+            (
+                refs[s] as *const DynAir<'a> as *const () as usize,
+                shapes[s],
+            )
+        };
+        let mut first: Vec<usize> = Vec::with_capacity(refs.len());
+        let mut distinct: Vec<usize> = Vec::new();
+        for s in 0..refs.len() {
+            match distinct.iter().position(|&d| key(d) == key(s)) {
+                Some(i) => first.push(i),
+                None => {
+                    first.push(distinct.len());
+                    distinct.push(s);
+                }
+            }
+        }
+        let built = Self::build(refs, shapes, &distinct)?;
+        Ok(Self {
+            layouts: first.iter().map(|&i| built.layouts[i].clone()).collect(),
+            buses: first.iter().map(|&i| built.buses[i].clone()).collect(),
+        })
     }
 
     pub(crate) fn table_shapes(&self) -> Vec<TableShape<'_>> {
@@ -2310,6 +3790,7 @@ fn local_transcript_perms(
     digests: usize,
     plan: &stark::multilinear_table::ArguePlan,
     ladder: multilinear::whir_chain::GkrLadder,
+    cap: Option<usize>,
 ) -> usize {
     let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(
         super::edsl::WrapHash::Blake3,
@@ -2328,7 +3809,7 @@ fn local_transcript_perms(
     }
     schedule.draw_ext();
     schedule.draw_ext();
-    let mut cost = super::whir_batch::local_ladders_cost(plan, ladder, schedule);
+    let mut cost = super::whir_batch::local_ladders_cost(plan, ladder, schedule, cap);
     cost.schedule.state();
     cost.perms()
 }
@@ -2381,7 +3862,7 @@ impl BatchedPlanning {
 /// routes by name, the page route for a page table, and nothing left for a
 /// prepared table, whose opening settles every one of them. A table with
 /// preprocessed columns and no route is refused, never skipped.
-enum Route {
+pub(crate) enum Route {
     None,
     Bitwise,
     ConstMle(Vec<Vec<FE>>),
@@ -2600,6 +4081,13 @@ fn route_for(
     {
         return Ok(Route::LocalBytes);
     }
+    route_for_air(air, table)
+}
+
+/// [`route_for`]'s routes read from the AIR alone (its name and its preprocessed columns): the
+/// CPU's TIMESTAMP, BITWISE, the constant tables, JUMPDEST_STEP. Also the key build's grid
+/// (`route2_key_build`, audit pin N4-8), which runs it on canonical kind AIRs outside a statement.
+pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, String> {
     // A CPU table's TIMESTAMP is checked by its closed form, by name and with its
     // AIR's one preprocessed column: never materialised (2^21 rows a table).
     if air.name().starts_with(super::whir_epoch::CPU_NAME_PREFIX)
@@ -2700,17 +4188,26 @@ fn emit_front(
     arena: super::instr::ArenaId,
     at: &mut u32,
 ) -> Front {
+    let (carried, answers) = hint_front(b, plan, arena, at);
+    front_transcript(b, plan, carried, answers, None, None)
+}
+
+/// The front's hinted cells: every round-0 root, then the commit-time answers
+/// ([`WhirBlockPlan::answer_slots`] a group).
+fn hint_front(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+) -> (Vec<Cell>, Vec<Ext>) {
     let num_roots: usize = plan
         .frame
         .stack_layouts
         .iter()
         .map(|layout| plan.trees(layout).len())
         .sum();
-    let num_answers: usize = plan
-        .frame
-        .stack_layouts
-        .iter()
-        .map(StackedLayout::num_polys)
+    let num_answers: usize = (0..plan.frame.stack_layouts.len())
+        .map(|g| plan.answer_slots(g))
         .sum();
     // A root is the plan's digest width in words: one under Poseidon1, two
     // under BLAKE3.
@@ -2728,11 +4225,41 @@ fn emit_front(
             cell.as_ext()
         })
         .collect();
-    let mut transcript = WhirTranscript::for_builder(b);
-    // ZisK's sponge binds each call's length: the statement call by call.
-    for call in &plan.statement_calls {
-        transcript.absorb_const_bytes(call);
-    }
+    (carried, answers)
+}
+
+/// The front's main transcript over the hinted cells: the statement, the roots, the commit-time
+/// answers, then `z, α, β`. With `live` (route 2's front at data shape, one entry an answer
+/// slot: `None` a slot live in every statement of the tuple, `Some([t > p])` a variable group's
+/// slot from its descriptor opening cells) the live answers are compacted in group order
+/// ([`super::route2_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ t`
+/// values before the draws: the native bytes in the native order.
+///
+/// With `seed` (D13 piece 4, route 2's `-chain` leaf; `live` is then `Some`) the sponge starts
+/// from the seed's cells, the transcript's state after the statement: the statement is not
+/// emitted; the roots are one fixed run; each answer slot is absorbed in slot order, by
+/// `absorb_ext` when always live and by `absorb_exts_if` under its `[t > p]` bit otherwise (a
+/// bounded tail after a seed is refused by name). Without a seed: today's front.
+fn front_transcript(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    carried: Vec<Cell>,
+    answers: Vec<Ext>,
+    live: Option<&[Option<super::builder::Felt>]>,
+    seed: Option<super::route2_sponge::SeedCells>,
+) -> Front {
+    let seeded = seed.is_some();
+    let mut transcript = match seed {
+        Some(seed) => WhirTranscript::seeded(seed),
+        None => {
+            let mut transcript = WhirTranscript::for_builder(b);
+            // ZisK's sponge binds each call's length: the statement call by call.
+            for call in &plan.statement_calls {
+                transcript.absorb_const_bytes(call);
+            }
+            transcript
+        }
+    };
     let derived: Vec<LfmWord> = plan
         .prepared
         .iter()
@@ -2758,15 +4285,28 @@ fn emit_front(
     };
     #[cfg(not(test))]
     let skipped = 0;
-    if !late {
-        for answer in &answers[skipped..] {
-            transcript.absorb_ext(b, *answer);
+    match live {
+        Some(live) if seeded => {
+            assert_eq!(live.len(), answers.len(), "a live bit an answer slot");
+            for (answer, bit) in answers.iter().zip(live) {
+                match bit {
+                    None => transcript.absorb_ext(b, *answer),
+                    Some(bit) => transcript.absorb_exts_if(b, *bit, &[*answer]),
+                }
+            }
         }
+        Some(live) => emit_front_answer_tail(b, &mut transcript, &answers, live),
+        None if !late => {
+            for answer in &answers[skipped..] {
+                transcript.absorb_ext(b, *answer);
+            }
+        }
+        None => {}
     }
     let z = transcript.sample_ext(b);
     let alpha = transcript.sample_ext(b);
     let beta = transcript.sample_ext(b);
-    if late {
+    if late && live.is_none() {
         for answer in &answers {
             transcript.absorb_ext(b, *answer);
         }
@@ -2874,6 +4414,76 @@ struct LocalChallenges {
     alpha: Ext,
 }
 
+/// Route 2, the front at data shape (H1-CLOSING M1): a bounded local group's continuation
+/// `answers[..t] ‖ suffix` (the label and the table digests, constants) as ONE bounded tail of
+/// the local sponge's segment: each reachable `t`'s byte string built from the answer slots'
+/// halves and the suffix's, the strings muxed by `t`'s one-hot (`(t, bit)` pairs, the
+/// descriptor's opening cells), the length `24·t + |suffix|` the same one-hot's sum. A dead slot
+/// enters no candidate (the answer share holds it zero).
+pub(crate) fn emit_r2_local_tail(
+    b: &mut LfmBuilder,
+    own: &mut WhirTranscript,
+    answers: &[Ext],
+    suffix: &[u8],
+    t_onehot: &[(usize, super::builder::Felt)],
+) -> Result<(), String> {
+    use super::transcript_replay::felt_be_halves;
+    const PER_EXT: usize = 24;
+    if !suffix.len().is_multiple_of(4) {
+        return Err(format!(
+            "route 2: the local continuation's suffix of {} bytes is not whole halves",
+            suffix.len()
+        ));
+    }
+    let t_max = t_onehot.iter().map(|x| x.0).max().unwrap_or(0);
+    if t_max > answers.len() || t_onehot.iter().any(|x| x.0 == 0) {
+        return Err(format!(
+            "route 2: the local continuation's t one-hot over {:?}, {} answer slots",
+            t_onehot.iter().map(|x| x.0).collect::<Vec<_>>(),
+            answers.len()
+        ));
+    }
+    let ans: Vec<Vec<super::builder::Felt>> = answers[..t_max]
+        .iter()
+        .map(|a| {
+            let lanes = b.unpack(a.as_cell());
+            lanes[..3]
+                .iter()
+                .flat_map(|&c| felt_be_halves(b, c))
+                .collect()
+        })
+        .collect();
+    let sfx: Vec<super::builder::Felt> = suffix
+        .chunks_exact(4)
+        .map(|c| {
+            let v = u32::from_le_bytes(c.try_into().expect("four bytes"));
+            b.felt_const(FE::from(u64::from(v)))
+        })
+        .collect();
+    let total = ans.len() * PER_EXT / 4 + sfx.len();
+    let zero = b.felt_const(FE::zero());
+    let mut out: Vec<Option<super::builder::Felt>> = vec![None; total];
+    let mut len = zero;
+    let mut reachable = Vec::with_capacity(t_onehot.len());
+    for &(t, bit) in t_onehot {
+        let cand = ans[..t].iter().flatten().chain(&sfx);
+        for (i, &h) in cand.enumerate() {
+            let w = b.mul(bit, h);
+            out[i] = Some(match out[i] {
+                None => w,
+                Some(acc) => b.add(acc, w),
+            });
+        }
+        let bytes = PER_EXT * t + suffix.len();
+        let c = b.felt_const(FE::from(bytes as u64));
+        len = b.mul_add(bit, c, len);
+        reachable.push(bytes);
+    }
+    let halves: Vec<super::builder::Felt> = out.into_iter().map(|h| h.unwrap_or(zero)).collect();
+    own.absorb_halves_bounded(&halves, len, &reachable);
+    Ok(())
+}
+
 /// ★ `multilinear_block::local_challenges`, emitted: group `g`'s commit-time
 /// transcript ([`emit_commit_ood_transcript`]: the prefix, its `roots` — the
 /// front's cells — and `z0`, refused in the domain) continued by its
@@ -2883,7 +4493,7 @@ struct LocalChallenges {
 /// and the digests, so a prover fixes every committed word and every table
 /// definition before it learns the challenges.
 ///
-/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::LOCAL_LOGUP_LABEL
+/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::local_logup_label
 fn emit_local_challenges(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
@@ -2891,17 +4501,31 @@ fn emit_local_challenges(
     local: &PlanLocal,
     roots: &[Cell],
     answers: &[Ext],
-) -> LocalChallenges {
+    r2_entry: Option<&super::route2_open::OpeningCells>,
+    r2_digests: Option<&R2LocalDigests>,
+) -> Result<LocalChallenges, String> {
     let config = &plan.frame.config;
     let layout = &plan.frame.stack_layouts[g];
     let prefix = stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config);
-    let (point, mut own) = emit_commit_ood_transcript(
-        b,
-        &prefix,
-        roots,
-        layout.n_stack(),
-        layout.n_stack() + config.log_blowup,
-    );
+    // Review R-ROUTE2-DESC-LEAF H1: a bounded local group's entry at the descriptor's (h, t)
+    // cells (the same sponge, continued below).
+    let (point, mut own) = match r2_entry {
+        Some(o) => emit_r2_commit_ood_entry(
+            b,
+            plan.commit_label(g),
+            o,
+            roots,
+            config,
+            plan.digest_words(),
+        )?,
+        None => emit_commit_ood_transcript(
+            b,
+            &prefix,
+            roots,
+            layout.n_stack(),
+            layout.n_stack() + config.log_blowup,
+        ),
+    };
     if local_fault!(NoLocalRoots) {
         own = WhirTranscript::for_builder(b);
         own.absorb_const_bytes(&prefix);
@@ -2910,15 +4534,64 @@ fn emit_local_challenges(
     let start = plan.group_start(g);
     let digests = &local.digests[start..start + plan.groups[g].len()];
     let early = local_fault!(LocalDrawsFirst).then(|| (own.sample_ext(b), own.sample_ext(b)));
-    if !local_fault!(NoLocalAnswers) {
-        for answer in answers {
-            own.absorb_ext(b, *answer);
+    // Route 2, the front at data shape (H1-CLOSING M1): a bounded local group's `answers` are its
+    // t_cap answer SLOTS and its `t` is the descriptor's cell, so `answers[..t] ‖ label ‖ digests`
+    // is ONE bounded tail of the segment, muxed over the envelope's `t` by `t`'s one-hot (the
+    // entry's cells). Elsewhere the native absorb of the `t` answers (the slots' live prefix).
+    #[allow(
+        clippy::nonminimal_bool,
+        reason = "fault macros fold to constants; one clause per fault"
+    )]
+    let r2_tail = r2_entry.filter(|_| {
+        plan.r2_front()
+            && !local_fault!(NoLocalAnswers)
+            && !local_fault!(NoLocalDigests)
+            && early.is_none()
+    });
+    // D12.2 (FRONT M1): the digest suffix at data shape; the differential's twin (its draws
+    // asserted equal to the native ones below).
+    let mut data_twin: Option<WhirTranscript> = None;
+    if let Some(o) = r2_tail {
+        let label = stark::multilinear_block::local_logup_label(config);
+        let data = |b: &mut LfmBuilder, t: &mut WhirTranscript, d: &R2LocalDigests| {
+            super::route2_digests::emit_local_digest_tail(
+                b,
+                t,
+                answers,
+                &o.t_onehot,
+                label,
+                &d.by_pos,
+                &d.walk,
+                &d.live,
+            )
+        };
+        match r2_digests {
+            Some(d) if d.hinted => data(b, &mut own, d)?,
+            _ => {
+                if let Some(d) = r2_digests {
+                    let mut twin = own.clone();
+                    data(b, &mut twin, d)?;
+                    data_twin = Some(twin);
+                }
+                let mut suffix: Vec<u8> = label.to_vec();
+                for digest in digests {
+                    suffix.extend_from_slice(digest);
+                }
+                emit_r2_local_tail(b, &mut own, answers, &suffix, &o.t_onehot)?;
+            }
         }
-    }
-    if !local_fault!(NoLocalDigests) {
-        own.absorb_const_bytes(stark::multilinear_block::LOCAL_LOGUP_LABEL);
-        for digest in digests {
-            own.absorb_const_bytes(digest);
+    } else {
+        let t = layout.num_polys();
+        if !local_fault!(NoLocalAnswers) {
+            for answer in &answers[..t.min(answers.len())] {
+                own.absorb_ext(b, *answer);
+            }
+        }
+        if !local_fault!(NoLocalDigests) {
+            own.absorb_const_bytes(stark::multilinear_block::local_logup_label(config));
+            for digest in digests {
+                own.absorb_const_bytes(digest);
+            }
         }
     }
     let (z, alpha) = match early {
@@ -2929,12 +4602,122 @@ fn emit_local_challenges(
             (z, alpha)
         }
     };
-    LocalChallenges {
+    if let Some(mut twin) = data_twin {
+        let (zd, ad) = (twin.sample_ext(b), twin.sample_ext(b));
+        // TEST FAULT (D12.2; must not exist in any PR): `local-digest-height-noassert` drops the
+        // differential's equality (its twin `local-digest-height` must fail here).
+        #[cfg(feature = "r2-fault")]
+        let check =
+            super::route2_open::r2_fault_word().as_deref() != Some("local-digest-height-noassert");
+        #[cfg(not(feature = "r2-fault"))]
+        let check = true;
+        if check {
+            b.assert_eq_ext(zd, z);
+            b.assert_eq_ext(ad, alpha);
+        }
+    }
+    Ok(LocalChallenges {
         point,
         own,
         z,
         alpha,
+    })
+}
+
+/// Review R-ROUTE2-DESC-LEAF H1: group `g`'s descriptor opening cells when its opening is the
+/// bounded chain's (`-chain`, a variable-shape group: F, P, the last K), else `None`. Emission
+/// checks (each can fail): the host-rebuilt descriptor's opening record for `g` is the frame's
+/// layout `(n_stack, num_polys)`; the group commits ONE round-0 tree (every `t` of the envelope
+/// under `Round0Trees::One`, so the front's root offsets are tuple constants); the front's
+/// answer offset is the sum of the rebuilt record's `t` (pinned groups at their pin) over the
+/// groups before `g`. The answer slice's offset and the main transcript's absorb of those
+/// answers stay Rust-shaped: the front at data shape owns them.
+fn r2_chain_opening(
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+) -> Result<Option<super::route2_open::OpeningCells>, String> {
+    let (Some(r), Some(desc)) = (
+        plan.route2_leaf.as_ref().filter(|r| r.chain),
+        front.r2_desc.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let frame = &plan.frame;
+    // The ONE variable-group predicate (the leaf's and the packer's).
+    if !r2_variable_group(plan, g) {
+        return Ok(None);
     }
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    let o = desc
+        .v3
+        .openings
+        .iter()
+        .find(|o| o.group == g)
+        .ok_or_else(|| format!("group {g}: no opening cells in the descriptor"))?;
+    let layout = &frame.stack_layouts[g];
+    let rebuilt = r.rebuilt_openings()?;
+    if rebuilt.get(g).copied().flatten() != Some((layout.n_stack(), layout.num_polys())) {
+        return Err(format!(
+            "group {g}: the rebuilt descriptor's opening {:?} is not the layout's ({}, {})",
+            rebuilt.get(g),
+            layout.n_stack(),
+            layout.num_polys()
+        ));
+    }
+    if plan.trees(layout).len() != 1 {
+        return Err(format!(
+            "group {g}: a bounded group commits {} round-0 trees, not one",
+            plan.trees(layout).len()
+        ));
+    }
+    // The front at data shape: a group's answers sit at its class's t_cap slots, so its offset
+    // is a tuple constant, the sum of the envelopes' widest t before it (no Rust count).
+    let mut answers_before = 0usize;
+    for (k, c) in classes.iter().enumerate().take(g) {
+        let c = c.ok_or_else(|| format!("group {k}: no class"))?;
+        let (_, ts) = super::route2_open::opening_envelope(c, Some(k) == last_k)
+            .ok_or_else(|| format!("group {k}: no opening envelope"))?;
+        answers_before += *ts.end();
+    }
+    if answers_before != plan.answer_start(g) {
+        return Err(format!(
+            "group {g}: the front's answer offset {} is not the envelopes' {answers_before}",
+            plan.answer_start(g)
+        ));
+    }
+    Ok(Some(o.clone()))
+}
+
+/// Review R-ROUTE2-DESC-LEAF H1: [`super::route2_open::emit_commit_ood_entry`] for a bounded
+/// group: its label, the descriptor's `h` / `t` cells and `h`'s one-hot, the frame's blowup and
+/// fold word, its ONE round-0 root (the front's cells).
+fn emit_r2_commit_ood_entry(
+    b: &mut LfmBuilder,
+    label: usize,
+    o: &super::route2_open::OpeningCells,
+    roots: &[Cell],
+    config: &multilinear::whir_chain::ChainConfig,
+    dw: usize,
+) -> Result<(Vec<Ext>, WhirTranscript), String> {
+    if roots.len() != dw {
+        return Err(format!(
+            "group {}: a bounded group's entry absorbs one root, not {} words",
+            o.group,
+            roots.len()
+        ));
+    }
+    Ok(super::route2_open::emit_commit_ood_entry(
+        b,
+        label as u64,
+        o.h,
+        &o.h_onehot,
+        o.t,
+        config.log_blowup,
+        config.fold_word(),
+        super::edsl::WrapDigest::from_cells(roots),
+    ))
 }
 
 /// Test only: the front, then group `g`'s local challenges, publishing
@@ -2961,7 +4744,7 @@ pub(crate) fn local_challenges_program(
     let answer_at = plan.answer_start(g);
     let roots = &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())];
     let answers = &front.answers[answer_at..answer_at + layout.num_polys()];
-    let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers);
+    let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, None, None)?;
     for e in [drawn.z, drawn.alpha] {
         b.public(e.as_cell());
     }
@@ -2982,6 +4765,15 @@ struct LocalLeaf {
     /// Per table, its local claim (`None` off the local class).
     claims: Vec<Option<(Vec<Ext>, Ext, Ext)>>,
     classes: std::sync::Arc<GroupClasses>,
+    /// Route 2, D12.1 (the route-2 leaf only): the native local argue's tap for the data-shape
+    /// local stream's differential: the local transcript right after `z, α` (before the
+    /// ladders), the hinted local wires and each local member's native claim (local member
+    /// order).
+    r2_tap: Option<(
+        WhirTranscript,
+        super::whir_batch::LocalStore,
+        Vec<(Vec<Ext>, Ext, Ext)>,
+    )>,
 }
 
 /// ★ `multilinear_block::local_challenges` and `batched::verify_local`,
@@ -2997,7 +4789,7 @@ struct LocalLeaf {
 /// transcript's state for the fork, `(z_g, α_g)` and every table's local
 /// claim. The local argue's words are hinted first in the group's arena.
 ///
-/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::LOCAL_LOGUP_LABEL
+/// [`LOCAL_LOGUP_LABEL`]: stark::multilinear_block::local_logup_label
 #[allow(clippy::too_many_arguments)]
 fn emit_local_argue(
     b: &mut LfmBuilder,
@@ -3010,6 +4802,8 @@ fn emit_local_argue(
     answers: &[Ext],
     arena: super::instr::ArenaId,
     at: &mut u32,
+    r2_entry: Option<&super::route2_open::OpeningCells>,
+    r2_digests: Option<&R2LocalDigests>,
 ) -> Result<LocalLeaf, String> {
     // A test's mutant reads the local transcript's roots and answers from
     // hints of its own instead of the front's cells.
@@ -3034,9 +4828,10 @@ fn emit_local_argue(
         mut own,
         z,
         alpha,
-    } = emit_local_challenges(b, plan, g, local, roots, answers);
+    } = emit_local_challenges(b, plan, g, local, roots, answers, r2_entry, r2_digests)?;
     let store =
         super::whir_batch::hint_local_shaped(b, arena, at, &classes.local.plan, planning.ladder());
+    let own_before = plan.route2_leaf.as_ref().map(|_| own.clone());
     let (member_claims, _) = super::whir_batch::emit_ladders(
         b,
         &mut own,
@@ -3044,6 +4839,7 @@ fn emit_local_argue(
         &store.gkr,
         &classes.local.plan,
         planning.ladder(),
+        plan.ladder_cap(g),
     );
     // The local balance, over every local tree's output (a cut table's chunks
     // each), as the host sums them, in an accumulator of its own (never the
@@ -3062,6 +4858,7 @@ fn emit_local_argue(
         b.assert_eq_ext(sum, zero);
     }
     let state = own.state_digest(b);
+    let r2_tap = own_before.map(|t| (t, store, member_claims.clone()));
     let mut claims: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; plan.groups[g].len()];
     for (&t, claim) in classes.local.members.iter().zip(member_claims) {
         claims[t] = Some(claim);
@@ -3073,6 +4870,7 @@ fn emit_local_argue(
         alpha,
         claims,
         classes,
+        r2_tap,
     })
 }
 
@@ -3132,7 +4930,9 @@ pub(crate) fn leaf_program_with(
 ) -> Result<LfmProgram, String> {
     let mut b = plan.leaf_builder();
     emit_leaf(&mut b, plan, k, checks)?;
-    Ok(finish(b)?.with_greedy_lean_tail(plan.greedy_lean_tail))
+    Ok(finish(b)?
+        .with_greedy_lean_tail(plan.greedy_lean_tail)
+        .with_lean_tail(super::levels::level_lean_tail(1)))
 }
 
 /// Mutant carrier assignment for the cluster join's binding tests.
@@ -3152,7 +4952,9 @@ pub(crate) fn leaf_program_as_carrier(
         LeafChecks::ALL,
         None,
     )?;
-    Ok(finish(b)?.with_greedy_lean_tail(plan.greedy_lean_tail))
+    Ok(finish(b)?
+        .with_greedy_lean_tail(plan.greedy_lean_tail)
+        .with_lean_tail(super::levels::level_lean_tail(1)))
 }
 
 fn emit_leaf(
@@ -3284,6 +5086,24 @@ pub(crate) struct LeafFront {
     front: Front,
     arena: super::instr::ArenaId,
     first_page: usize,
+    /// Route 2, item 3: descriptor v4's cells (the leaf modes), hinted once after the front's
+    /// words and bound by its digest; every routed group's routing cells and every variable
+    /// group's opening cells are read from here.
+    r2_desc: Option<super::route2_routing::DescriptorV4Cells>,
+    /// D13: descriptor v5's OUTPUT byte cells and ID limb cells (hashed under the bound digest),
+    /// what a `-chain` tail publishes and its COMMIT target reads (piece 5).
+    r2_out: Option<(
+        Vec<crate::lfm::builder::Felt>,
+        [crate::lfm::builder::Felt; 8],
+    )>,
+    /// D13 piece 5: in route 2's fixed mode, the descriptor v5 digest's cells, which the tail
+    /// publishes after the output halves (the one bind site emits no constant bind there).
+    r2_digest: Option<super::edsl::WrapDigest>,
+    /// D10 (CPU): every CPU slot's `ts_base` cell, by B1 record (from the descriptor's cells).
+    r2_ts: Option<Vec<Option<crate::lfm::builder::Felt>>>,
+    /// D10 (PAGE_*): every page slot's base halves `(base_lo, base_hi)`, by B1 record, from its
+    /// aux cell ([`super::route2_phase_c::emit_page_base_halves`]).
+    r2_page: Option<Vec<Option<(crate::lfm::builder::Felt, crate::lfm::builder::Felt)>>>,
 }
 
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
@@ -3307,8 +5127,28 @@ fn emit_leaf_over(
     }
     super::verify_stamps::mark_part_end(b.emitted());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+    let stamping = marks.is_some();
     for &g in groups {
+        let t_g = std::time::Instant::now();
+        let p0 = r2t_probe();
+        let i0 = b.instrs().len();
         outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
+        if stamping {
+            let p1 = r2t_probe();
+            eprintln!(
+                "R2T WALK g={g} class={} secs={:.4} instrs={} in(typed,local,env)=[{:.4}, {:.4}, {:.4}]",
+                crate::block_whir::slot_plan::frame_classes(&plan.frame)
+                    .get(g)
+                    .copied()
+                    .flatten()
+                    .unwrap_or('?'),
+                t_g.elapsed().as_secs_f64(),
+                b.instrs().len() - i0,
+                p1[0] - p0[0],
+                p1[1] - p0[1],
+                p1[2] - p0[2]
+            );
+        }
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
         }
@@ -3320,6 +5160,96 @@ fn emit_leaf_over(
     Ok(())
 }
 
+/// Route 2, the front at data shape: the main transcript's absorb of the commit-time answers.
+/// The live slots (`None` always, `Some(a)` the boolean `[t > p]`) are compacted in slot order
+/// ([`super::route2_routing::emit_compact_exts`]) and absorbed as ONE bounded tail of `Σ live`
+/// values, the segment's last piece before the draws: the native bytes (the live answers, group
+/// by group, nothing between) in the native order. The tail's length is hashed into the sponge
+/// (the bounded segment's length binding), so another count is another state.
+pub(crate) fn emit_front_answer_tail(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    answers: &[Ext],
+    live: &[Option<super::builder::Felt>],
+) {
+    assert_eq!(live.len(), answers.len(), "a live bit an answer slot");
+    let items: Vec<(Ext, Option<super::builder::Felt>)> =
+        answers.iter().copied().zip(live.iter().copied()).collect();
+    let (packed, count) = super::route2_routing::emit_compact_exts(b, &items);
+    let fixed = live.iter().filter(|l| l.is_none()).count();
+    let reachable: Vec<usize> = (fixed..=live.len()).collect();
+    transcript.absorb_exts_bounded(b, &packed, count, &reachable);
+}
+
+/// Route 2, the front at data shape: each answer slot's live bit, `None` for a slot live in every
+/// statement of the tuple (a group whose `t` is a class constant, and slots below its envelope's
+/// least `t`), else `[t > p]` from the group's descriptor opening cells (`t`'s one-hot: the SAME
+/// cells the chain setup, the closing, the commit-OOD entry and the answer share read). Emission
+/// check (each can fail): a group with no variable `t` holds exactly its `t_cap` answers.
+fn r2_front_live(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    desc: &super::route2_routing::DescriptorV4Cells,
+) -> Result<Vec<Option<super::builder::Felt>>, String> {
+    let frame = &plan.frame;
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    #[cfg(feature = "r2-fault")]
+    let constant = super::route2_open::r2_fault_t_front_constant();
+    #[cfg(not(feature = "r2-fault"))]
+    let constant = false;
+    let mut live = Vec::new();
+    for (g, layout) in frame.stack_layouts.iter().enumerate() {
+        let slots = plan.answer_slots(g);
+        let c = classes[g].ok_or_else(|| format!("group {g}: no class"))?;
+        let (_, ts) = super::route2_open::opening_envelope(c, Some(g) == last_k)
+            .ok_or_else(|| format!("group {g} (class {c}): no opening envelope"))?;
+        if ts.start() == ts.end() {
+            if layout.num_polys() != slots {
+                return Err(format!(
+                    "group {g} (class {c}): {} commit-time answers, its class's t is {slots}",
+                    layout.num_polys()
+                ));
+            }
+            live.extend(std::iter::repeat_n(None, slots));
+            continue;
+        }
+        let o = desc
+            .v3
+            .openings
+            .iter()
+            .find(|o| o.group == g)
+            .ok_or_else(|| format!("group {g}: no opening cells in the descriptor"))?;
+        for p in 0..slots {
+            if p < *ts.start() {
+                live.push(None);
+                continue;
+            }
+            // TEST FAULT (feature `r2-fault`): `desc-open-t-nofront` reads the layout's `t`.
+            if constant {
+                use crate::tables::types::FE;
+                live.push(Some(
+                    b.felt_const(FE::from(u64::from(layout.num_polys() > p))),
+                ));
+                continue;
+            }
+            let mut bit = None;
+            for &(v, cell) in &o.t_onehot {
+                if v > p {
+                    bit = Some(match bit {
+                        None => cell,
+                        Some(acc) => b.add(acc, cell),
+                    });
+                }
+            }
+            live.push(Some(bit.ok_or_else(|| {
+                format!("group {g}: slot {p} past every t of the envelope")
+            })?));
+        }
+    }
+    Ok(live)
+}
+
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
 fn emit_leaf_front(
     b: &mut LfmBuilder,
@@ -3328,12 +5258,3427 @@ fn emit_leaf_front(
 ) -> Result<LeafFront, String> {
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
-    let front = emit_front(b, plan, arena, at);
+    // Route 2, the front at data shape (`-chain` leaves): the descriptor's cells right after the
+    // front's hints (the arena order unchanged: roots, answers, descriptor), so the main
+    // transcript's absorb of the answers reads each variable group's `t` from them.
+    // D13 piece 4: the main sponge starts from descriptor v5's FRONT cells (the transcript's state
+    // after the statement, hashed into the bound digest); no byte of the statement is emitted. The
+    // differential (`-chain` without `-replace`) also runs today's constant-statement front and
+    // asserts `z, α, β` and the state equal.
+    let (front, r2_desc, r2_out, r2_digest) = match &plan.route2_leaf {
+        Some(l) if plan.r2_front() => {
+            let (carried, answers) = hint_front(b, plan, arena, at);
+            let desc = l.emit_descriptor(b, arena, at)?;
+            let live = r2_front_live(b, plan, &desc.v4)?;
+            #[cfg(feature = "r2-fault")]
+            let seed = match super::route2_open::r2_fault_front_shadow() {
+                Some(_) => {
+                    // TEST FAULT (`front-shadow-seed`): the sponge reads a second hinted seed
+                    // (after the descriptor), not the hashed cells.
+                    let mut hint = || {
+                        *at += 1;
+                        b.hint_felt(arena, *at - 1)
+                    };
+                    let cv = core::array::from_fn(|_| hint());
+                    let pending = core::array::from_fn(|_| hint());
+                    let cursor = hint();
+                    eprintln!("R2FAULT front-shadow-seed: the sponge reads a second hinted seed");
+                    super::route2_sponge::SeedCells {
+                        cv,
+                        pending,
+                        cursor,
+                    }
+                }
+                None => desc.front,
+            };
+            #[cfg(not(feature = "r2-fault"))]
+            let seed = desc.front;
+            let front = front_transcript(
+                b,
+                plan,
+                carried.clone(),
+                answers.clone(),
+                Some(&live),
+                Some(seed),
+            );
+            if !l.replace {
+                let native = front_transcript(b, plan, carried, answers, Some(&live), None);
+                b.assert_eq_ext(front.z, native.z);
+                b.assert_eq_ext(front.alpha, native.alpha);
+                b.assert_eq_ext(front.beta, native.beta);
+                for (x, y) in front.state.iter().zip(native.state.iter()) {
+                    let lanes = b.unpack(*y);
+                    super::edsl::assert_word_eq_lanes(b, *x, &lanes);
+                }
+            }
+            let digest = plan.r2_fixed().then_some(desc.v4.v3.v2.digest);
+            (
+                front,
+                Some(desc.v4),
+                Some((desc.output, desc.legacy_id)),
+                digest,
+            )
+        }
+        Some(l) => {
+            let front = emit_front(b, plan, arena, at);
+            let desc = l.emit_descriptor(b, arena, at)?;
+            (
+                front,
+                Some(desc.v4),
+                Some((desc.output, desc.legacy_id)),
+                None,
+            )
+        }
+        None => (emit_front(b, plan, arena, at), None, None, None),
+    };
+    let r2_ts = match (&plan.route2_leaf, &r2_desc) {
+        (Some(l), Some(d)) => Some(super::route2_phase_c::emit_cpu_ts_bases(
+            b,
+            &l.classes,
+            &d.v3.v2.slots,
+        )?),
+        _ => None,
+    };
+    let r2_page = match (&plan.route2_leaf, &r2_desc) {
+        (Some(l), Some(d)) => {
+            let kinds = super::route2_descriptor::slots_of(&l.classes)?;
+            let slots = &d.v3.v2.slots;
+            if kinds.len() != slots.len() {
+                return Err("route 2 D10: page cells: slot count".into());
+            }
+            Some(
+                kinds
+                    .iter()
+                    .zip(slots)
+                    .map(|(k, c)| {
+                        crate::block_whir::slot_plan::RECORD_KINDS[k.1 as usize]
+                            .starts_with("PAGE_")
+                            .then(|| super::route2_phase_c::emit_page_base_halves(b, c.aux))
+                    })
+                    .collect(),
+            )
+        }
+        _ => None,
+    };
     Ok(LeafFront {
         front,
         arena,
         first_page,
+        r2_desc,
+        r2_out,
+        r2_digest,
+        r2_ts,
+        r2_page,
     })
+}
+
+/// Route 2, item 1 (b): a local group's per-table class cells for phase C at data shape: each
+/// table's global member (its position in the global class, the routed stream's member order) and
+/// global interactions, its local claim and local interactions, and the local class's `z` and `α`
+/// powers (as the native classed walk draws them).
+struct R2LocalParts<'a> {
+    global_of: Vec<Option<usize>>,
+    global_bus: Vec<Option<&'a [super::route2_phase_c::BusShape]>>,
+    local: Vec<
+        Option<(
+            &'a (Vec<Ext>, Ext, Ext),
+            &'a [super::route2_phase_c::BusShape],
+        )>,
+    >,
+    z: Ext,
+    alpha_powers: Vec<Ext>,
+    /// D12.3b part 2: the group's `any_local` cell in the replacing mode (the stride mux).
+    any: Option<crate::lfm::builder::Felt>,
+    /// D12.4: the replacing mode's local pairs by list position (`None`: the per-table form).
+    by_pos: Option<Vec<Option<super::route2_phase_c::LocalPos>>>,
+}
+
+impl R2LocalParts<'_> {
+    fn view(&self) -> super::route2_phase_c::LocalPhaseC<'_> {
+        super::route2_phase_c::LocalPhaseC {
+            global_of: &self.global_of,
+            global_bus: &self.global_bus,
+            local: &self.local,
+            z: self.z,
+            alpha_powers: &self.alpha_powers,
+            any: self.any,
+            by_pos: self.by_pos.as_deref(),
+        }
+    }
+}
+
+/// ★ D12.4 (review R-ROUTE2-LOCALARGUE M1; the replacing mode): phase C's local form for EVERY
+/// group that runs the data-shape local argue (a group with a local table and one without alike):
+/// no per-table map. The global pairs' buses come by list position from the slot bodies' global
+/// class; the local pairs by position from the stream's units (`by_pos`); `(z, α)` are the local
+/// argue's (the same `emit_local_challenges` in both cases).
+fn r2_stream_parts(
+    b: &mut LfmBuilder,
+    z: Ext,
+    alpha: Ext,
+    slot_powers: usize,
+    any: crate::lfm::builder::Felt,
+    by_pos: Vec<Option<super::route2_phase_c::LocalPos>>,
+) -> R2LocalParts<'static> {
+    R2LocalParts {
+        global_of: Vec::new(),
+        global_bus: Vec::new(),
+        local: Vec::new(),
+        z,
+        alpha_powers: super::whir_poly::emit_challenge_powers(b, alpha, slot_powers.max(1)),
+        any: Some(any),
+        by_pos: Some(by_pos),
+    }
+}
+
+/// D12.3b part 2: the `any_local` cell phase C's stride reads ([`super::route2_phase_c::
+/// emit_group_stride`]): the speculative local argue's (`lu.any`, LOCAL_BYTES' presence).
+/// TEST FAULT (feature `r2-fault`; must not exist in any PR): `phasec-stride-five` /
+/// `phasec-stride-three` replace it by one / zero in every group (stride five on a group with no
+/// local table, three on a local one: each must be refused where it changes the stride); the
+/// `-noop` twins apply it only where it equals the honest value (must prove).
+fn r2_stride_any(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    g: usize,
+    any: crate::lfm::builder::Felt,
+) -> crate::lfm::builder::Felt {
+    #[cfg(feature = "r2-fault")]
+    {
+        let host = plan.local_classes(g).is_some();
+        let forced = match super::route2_open::r2_fault_word().as_deref() {
+            Some("phasec-stride-five") => Some(true),
+            Some("phasec-stride-five-noop") if host => Some(true),
+            Some("phasec-stride-three") => Some(false),
+            Some("phasec-stride-three-noop") if !host => Some(false),
+            _ => None,
+        };
+        if let Some(one) = forced {
+            eprintln!(
+                "R2FAULT phasec-stride: group {g} stride {} (any_local {})",
+                if one { 5 } else { 3 },
+                u8::from(host)
+            );
+            return b.felt_const(FE::from(u64::from(one)));
+        }
+    }
+    #[cfg(not(feature = "r2-fault"))]
+    let _ = (b, plan, g);
+    any
+}
+
+fn r2_local_parts<'a>(
+    b: &mut LfmBuilder,
+    local: &'a LocalLeaf,
+    n: usize,
+    cpu: Option<&'a R2CpuD10>,
+    slot_powers: usize,
+    any: Option<crate::lfm::builder::Felt>,
+) -> Result<R2LocalParts<'a>, String> {
+    if local.claims.len() != n {
+        return Err(format!(
+            "route 2: a local group's {} local claim slots for {n} tables",
+            local.claims.len()
+        ));
+    }
+    let classes: &'a GroupClasses = &local.classes;
+    let alpha_powers = super::whir_poly::emit_challenge_powers(
+        b,
+        local.alpha,
+        classes
+            .local
+            .buses
+            .iter()
+            .map(|bus| super::whir_bus::alpha_powers_read(bus))
+            .max()
+            .unwrap_or(1)
+            // Review R-ROUTE2-SLOTS M1: over every slot body's local class too (an absent body
+            // may read more powers than any present local table).
+            .max(slot_powers),
+    );
+    let global_of: Vec<Option<usize>> = (0..n).map(|t| classes.global.member(t)).collect();
+    // D10 (LOCALC M2): a CPU member's global pair reads the canonical body's global-class bus
+    // (its `ts_base` enters as the extras), never the instance's.
+    let canon = |t: usize| {
+        cpu.and_then(|c| c.global_bus.get(t))
+            .and_then(Option::as_ref)
+    };
+    let mut global_bus = Vec::with_capacity(n);
+    for (t, k) in global_of.iter().enumerate() {
+        global_bus.push(match (k, canon(t)) {
+            (Some(k), Some(bus)) => {
+                if bus.len() != classes.global.buses[*k].len() {
+                    return Err(format!(
+                        "route 2 D10: table {t}: {} canonical global interactions, {} the instance's",
+                        bus.len(),
+                        classes.global.buses[*k].len()
+                    ));
+                }
+                Some(&bus[..])
+            }
+            (Some(k), None) => Some(&classes.global.buses[*k][..]),
+            (None, Some(_)) => {
+                return Err(format!("route 2 D10: CPU table {t} off the global class"));
+            }
+            (None, None) => None,
+        });
+    }
+    let mut locals = Vec::with_capacity(n);
+    for (t, c) in local.claims.iter().enumerate() {
+        locals.push(match c {
+            None => None,
+            Some(c) => {
+                let k = classes
+                    .local
+                    .member(t)
+                    .ok_or_else(|| format!("route 2: table {t} has a local claim off the class"))?;
+                Some((c, &classes.local.buses[k][..]))
+            }
+        });
+    }
+    Ok(R2LocalParts {
+        global_of,
+        global_bus,
+        local: locals,
+        z: local.z,
+        alpha_powers,
+        any,
+        by_pos: None,
+    })
+}
+
+/// Route 2, item 1 (a): a routed group's typed-body parts: each member's kind compiled at the
+/// kind's capacity ([`super::route2_phase_c::kind_capacity`]; a member above it is a named
+/// refusal), its floor ([`super::route2_phase_c::kind_lo`]) and its position among the group's
+/// members in B1 record order (kind-major, `SlotSchedule::member_slots`).
+/// Item 3 (b): group `g`'s descriptor v4 cells as phase C and the opening share read them (ONE
+/// copy): its B1 slots and their kinds, each table's slot among them and each table's member
+/// record (ordinal and pieces). `None` without the descriptor.
+struct R2GroupCells {
+    slots: Vec<super::route2_descriptor::SlotCells>,
+    kinds: Vec<&'static str>,
+    table_slot: Vec<usize>,
+    ord0: Vec<crate::lfm::builder::Felt>,
+    /// Piece A.2a: every slot of the class range's member-record first ordinal (absent ones
+    /// included).
+    ord0_all: Vec<crate::lfm::builder::Felt>,
+    pieces: Vec<Vec<[crate::lfm::builder::Felt; 3]>>,
+    /// SHARES H2 (lane r2e2e-25): every slot of the class range's member-record pieces (an absent
+    /// slot's are zeros: `member_record`), for the opening's per-slot members.
+    pieces_all: Vec<Vec<[crate::lfm::builder::Felt; 3]>>,
+}
+
+impl R2GroupCells {
+    fn of(
+        plan: &WhirBlockPlan,
+        front: &LeafFront,
+        g: usize,
+        n: usize,
+    ) -> Result<Option<Self>, String> {
+        let (Some(desc), Some(leaf)) = (&front.r2_desc, &plan.route2_leaf) else {
+            return Ok(None);
+        };
+        let range = super::route2_routing::group_slots(&leaf.classes, g)?;
+        let kinds: Vec<&'static str> = super::route2_descriptor::slots_of(&leaf.classes)?
+            [range.clone()]
+        .iter()
+        .map(|&(_, k)| crate::block_whir::slot_plan::RECORD_KINDS[k as usize])
+        .collect();
+        let records = leaf
+            .member_slots
+            .get(g)
+            .ok_or("route 2: a group's member slots")?;
+        // Emission-time counts: one record a table, each inside the group's slots.
+        if records.len() != n || records.iter().any(|r| !range.contains(r)) {
+            return Err(format!(
+                "route 2: group {g}: member slots {records:?} for {n} tables in {range:?}"
+            ));
+        }
+        if desc.v3.v2.slots.len() < range.end || desc.members.len() < range.end {
+            return Err(format!(
+                "route 2: group {g}: the descriptor's slots end early"
+            ));
+        }
+        Ok(Some(Self {
+            slots: desc.v3.v2.slots[range.clone()].to_vec(),
+            kinds,
+            table_slot: records.iter().map(|&r| r - range.start).collect(),
+            ord0: records.iter().map(|&r| desc.members[r].ord0).collect(),
+            ord0_all: range.clone().map(|r| desc.members[r].ord0).collect(),
+            pieces: records
+                .iter()
+                .map(|&r| desc.members[r].pieces.clone())
+                .collect(),
+            pieces_all: range
+                .clone()
+                .map(|r| desc.members[r].pieces.clone())
+                .collect(),
+        }))
+    }
+
+    fn view(&self) -> super::route2_phase_c::GroupCells<'_> {
+        super::route2_phase_c::GroupCells {
+            slots: &self.slots,
+            kinds: &self.kinds,
+            table_slot: &self.table_slot,
+            ord0: &self.ord0,
+            ord0_all: &self.ord0_all,
+        }
+    }
+
+    /// Table `t`'s B1 slot cells.
+    fn slot(&self, t: usize) -> &super::route2_descriptor::SlotCells {
+        &self.slots[self.table_slot[t]]
+    }
+}
+
+/// Item 3 (c): a carried group's member-rank words, slot order: slot `s` holds the rank of the
+/// table it lays out (`slot[m] = s`). TEST FAULT (feature `r2-fault`, prototype only; must not
+/// exist in any PR): `phasec-rank-swap[-noassert]` exchanges two same-kind tables' rank words
+/// (the pairing moved as data, the transcript intact).
+fn push_rank_words(
+    g: usize,
+    words: &mut Vec<LfmWord>,
+    refs: &[&DynAir<'_>],
+    tables: &[usize],
+    slot: &[usize],
+    slots: usize,
+) -> Result<(), String> {
+    let n = slot.len();
+    if tables.len() != n || n > slots {
+        return Err(format!(
+            "route 2: {} tables for {n} member slots of {slots}",
+            tables.len()
+        ));
+    }
+    // Piece A.2a: one word a SLOT of the list; an absent slot's rank is zero.
+    let mut rank = vec![usize::MAX; slots];
+    for (m, &s) in slot.iter().enumerate() {
+        if s >= slots || rank[s] != usize::MAX {
+            return Err(format!(
+                "route 2: rank slots {slot:?} are not distinct slots of {slots}"
+            ));
+        }
+        rank[s] = m;
+    }
+    for r in &mut rank {
+        if *r == usize::MAX {
+            *r = 0;
+        }
+    }
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_target(g)
+        && matches!(
+            super::route2_open::r2_fault_word().as_deref(),
+            Some(
+                "phasec-rank-swap"
+                    | "phasec-rank-swap-noassert"
+                    | "phasec-rank-swap-norebuilt"
+                    | "phasec-rank-swap-bare"
+            )
+        )
+    {
+        let kind = |m: usize| crate::block_whir::slot_plan::kind_of(refs[tables[m]].name());
+        let pair = (0..n).find_map(|a| (a + 1..n).find(|&c| kind(a) == kind(c)).map(|c| (a, c)));
+        match pair {
+            Some((a, c)) => {
+                eprintln!(
+                    "R2FAULT phasec-rank-swap: tables {a} and {c} ({}) exchange rank words",
+                    kind(a)
+                );
+                rank.swap(slot[a], slot[c]);
+            }
+            None => eprintln!("R2FAULT phasec-rank-swap: no same-kind pair (vacuous)"),
+        }
+    }
+    // TEST FAULT (piece A.2a; must not exist in any PR): `slot-absent-rank[-noassert]` sets the
+    // first ABSENT slot's rank word to 1. The pair shows the rank assert `rho_s (1 - present_s)
+    // = 0` is reached and that an absent slot's rank has no other effect (review R-ROUTE2-SLOTS
+    // L2); it does NOT show the absent term gated: that term is not multiplied by presence (only
+    // its column reads are); it stays out of the rebuilt sum because only live steps count and a
+    // live step must visit a present slot (the partition).
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_target(g)
+        && super::route2_open::r2_fault_word()
+            .as_deref()
+            .is_some_and(|w| w.starts_with("slot-absent-rank"))
+    {
+        match (0..slots).find(|s| !slot.contains(s)) {
+            Some(s) => {
+                eprintln!("R2FAULT slot-absent-rank: absent slot {s} of {slots} gets rank 1");
+                rank[s] = 1;
+            }
+            None => eprintln!("R2FAULT slot-absent-rank: no absent slot (vacuous)"),
+        }
+    }
+    #[cfg(not(feature = "r2-fault"))]
+    let _ = (g, refs, tables);
+    words.extend(rank.iter().map(|&m| base_word(FE::from(m as u64))));
+    Ok(())
+}
+
+/// Review R-ROUTE2-DESC-LEAF H2: a carried routed group's partition-walk words after its rank
+/// words: step `i` visits table `i`'s slot (`slot[i]`: the tables are in member order, so the
+/// walk is in ordinal order), then each step's liveness (every table of a block is present: all
+/// ones; the tuple program's absent slots are its dead suffix). TEST FAULT (feature `r2-fault`,
+/// prototype only; must not exist in any PR): `phasec-walk-swap` exchanges the first two walk
+/// words (the partition must refuse).
+fn push_walk_words(words: &mut Vec<LfmWord>, slot: &[usize], slots: usize) {
+    // Piece A.2a: one step a SLOT of the list: the members' slots in member order (live), then
+    // the absent slots in list order (dead steps).
+    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
+    let mut walk: Vec<usize> = slot
+        .iter()
+        .copied()
+        .chain((0..slots).filter(|s| !slot.contains(s)))
+        .collect();
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word().is_some_and(|w| w.starts_with("phasec-walk-swap"))
+        && walk.len() >= 2
+    {
+        eprintln!("R2FAULT phasec-walk-swap: walk words 0 and 1 exchanged");
+        walk.swap(0, 1);
+    }
+    words.extend(walk.iter().map(|&s| base_word(FE::from(s as u64))));
+    words.extend((0..slots).map(|i| {
+        base_word(if i < slot.len() {
+            FE::one()
+        } else {
+            FE::zero()
+        })
+    }));
+}
+
+/// Route 2, pieces A.2a / A.2b (8t A): the TUPLE SLOT ITERATION's scope: group `g`'s typed phase
+/// C lays out EVERY slot of its class range (absent ones at their kind's canonical body,
+/// [`canonical_kind_airs`]) when the leaf has the kind AIRs and the group is an F, W or (routed:
+/// the last) K group, with or without a local argue. Otherwise (P: PAGE_* have no canonical AIR
+/// until piece B) only its PRESENT slots, as before: named per block.
+fn r2_slot_iteration(plan: &WhirBlockPlan, g: usize) -> bool {
+    let Some(leaf) = plan.route2_leaf.as_ref() else {
+        return false;
+    };
+    // Review R-ROUTE2-SLOTS L5: K only for THE last K (one notion, one function: `last_k_of`).
+    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    // Piece B: P too (its absent REGISTER / PAGE_* slots take D10's canonical bodies).
+    leaf.kinds.is_some()
+        && match leaf.classes.chars().nth(g) {
+            Some('F' | 'W' | 'P') => true,
+            Some('K') => Some(g) == last_k,
+            _ => false,
+        }
+}
+
+/// [`r2_typed_parts`]' output: the group's SLOT LIST (every slot of its class range under the
+/// slot iteration, [`r2_slot_iteration`]; its present slots otherwise), in record order.
+struct R2SlotList<'a> {
+    /// Per list position: its kind's body at the kind's capacity (a present table's own AIR,
+    /// equal to its kind's canonical one by the emission check, or the canonical one; CPU: D10's).
+    cap_owned: Shapes<'a>,
+    /// Per list position: its kind's floor.
+    lo: Vec<usize>,
+    /// Per table (member order): its list position.
+    slot: Vec<usize>,
+    /// Per list position: its B1 record index.
+    records: Vec<usize>,
+    /// Per list position: its position in the group's class range (`records[s] - range.start`).
+    positions: Vec<usize>,
+    /// Piece A.2b: per list position, per interaction of its body (AIR order), whether it is on a
+    /// local bus (`LOCAL_BUSES`; `ClassTables::split`'s rule): a KIND property of the body.
+    on_local: Vec<Vec<bool>>,
+    /// Per list position: its body's bus split into the global class and the local class (AIR
+    /// order each), the absent slot's pairs in a local group.
+    class_bus: Vec<(
+        Vec<super::route2_phase_c::BusShape>,
+        Vec<super::route2_phase_c::BusShape>,
+    )>,
+    /// Review R-ROUTE2-D10B L3: per list position, the body is a D10 canonical INSTANCE body (CPU,
+    /// REGISTER, PAGE_*): its instance enters only through its D10 terms ([`r2_check_d10_terms`]).
+    canon: Vec<bool>,
+    /// M4: per list position, its record kind and its body's preprocessed column count.
+    kind: Vec<&'static str>,
+    npre: Vec<usize>,
+}
+
+/// Review R-ROUTE2-D10B L3, fail closed: a canonical instance body without its D10 terms would be
+/// checked at its parameter 0 (`ts_base`, `final_pc_ts`, the page base); an emission error.
+fn r2_check_d10_terms(
+    canon: &[bool],
+    terms: Option<&[Option<super::route2_phase_c::D10Terms>]>,
+) -> Result<(), String> {
+    for (s, &c) in canon.iter().enumerate() {
+        if c && terms
+            .and_then(|t| t.get(s))
+            .and_then(Option::as_ref)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err(format!(
+                "route 2 D10: slot {s} compiles a canonical instance body without its D10 terms"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Piece A.2b: `air`'s interaction shapes over `layout`'s slots, restricted to the local class
+/// (`local`: on `LOCAL_BUSES`) or the global class (off them), AIR order (`ClassTables::split`'s
+/// rule), the same construction as [`Shapes::build`]'s.
+fn r2_class_shapes(
+    air: &DynAir<'_>,
+    layout: &TableLayout<'_, GoldilocksField, GoldilocksExtension>,
+    local: bool,
+) -> Result<Vec<super::route2_phase_c::BusShape>, String> {
+    let slots = layout.slot_of().to_vec();
+    let kept: Vec<stark::lookup::BusInteraction> = air
+        .bus_interactions()
+        .iter()
+        .filter(|i| crate::tables::local_bytes::LOCAL_BUSES.contains(&i.bus_id) == local)
+        .cloned()
+        .collect();
+    stark::multilinear_logup::interaction_shapes(&kept, slots.len(), |column| {
+        slots
+            .get(column)
+            .copied()
+            .ok_or(multilinear::Error::UnknownPolynomial {
+                index: column,
+                len: slots.len(),
+            })
+    })
+    .map_err(|e| format!("{}: class bus: {e:?}", air.name()))
+}
+
+/// Review R-ROUTE2-SLOTS M1: the local alpha powers every slot body's local class reads.
+fn r2_local_slot_powers(list: &R2SlotList<'_>) -> usize {
+    list.class_bus
+        .iter()
+        .map(|(_, l)| super::whir_bus::alpha_powers_read(l))
+        .max()
+        .unwrap_or(0)
+}
+
+impl R2SlotList<'_> {
+    /// Per list position: the kind has a global pair (`gmark`) / a local pair (`lmark`).
+    fn marks(&self) -> (Vec<bool>, Vec<bool>) {
+        (
+            self.on_local
+                .iter()
+                .map(|l| l.iter().any(|&x| !x))
+                .collect(),
+            self.on_local.iter().map(|l| l.iter().any(|&x| x)).collect(),
+        )
+    }
+}
+
+fn r2_typed_parts_inner<'a>(
+    plan: &'a WhirBlockPlan,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+) -> Result<R2SlotList<'a>, String> {
+    let frame = &plan.frame;
+    let leaf = plan
+        .route2_leaf
+        .as_ref()
+        .ok_or("route 2: typed parts without the leaf")?;
+    // D10 (CPU): every CPU body compiles the canonical CPU AIR (`ts_base` 0); the instance's
+    // `ts_base` enters as a cell ([`r2_cpu_d10`]).
+    let canonical: Option<&'a DynAir<'a>> = leaf.cpu_d10.as_ref().map(|a| &*a[0] as &DynAir<'a>);
+    let is_cpu = |kind: &str| kind == "CPU";
+    // D10 (REGISTER, piece B): every REGISTER body compiles the canonical REGISTER AIR
+    // (`final_pc_ts` 0); the instance's `final_pc_ts` enters as a cell ([`r2_cpu_d10`]).
+    let canonical_register: Option<&'a DynAir<'a>> =
+        leaf.register_d10.as_ref().map(|a| &*a[0] as &DynAir<'a>);
+    let records = leaf
+        .member_slots
+        .get(g)
+        .ok_or("route 2: a group's member slots")?;
+    if records.len() != tables.len() {
+        return Err(format!(
+            "route 2: group {g}: {} member slots for {} tables",
+            records.len(),
+            tables.len()
+        ));
+    }
+    for (m, &air) in tables.iter().enumerate() {
+        let kind = crate::block_whir::slot_plan::kind_of(refs[air].name());
+        let cap = super::route2_phase_c::kind_capacity(&kind)
+            .ok_or_else(|| format!("route 2: kind {kind} has no capacity"))?;
+        if frame.shapes[air].1 > cap {
+            return Err(format!(
+                "route 2: group {g}: {} at 2^{} rows is above its kind's capacity 2^{cap} \
+                 (the profile; C1)",
+                refs[air].name(),
+                frame.shapes[air].1
+            ));
+        }
+        let _ = m;
+    }
+    let range = super::route2_routing::group_slots(&leaf.classes, g)?;
+    // The list: every record of the class range, or the present tables' records sorted.
+    let list: Vec<usize> = if r2_slot_iteration(plan, g) {
+        range.clone().collect()
+    } else {
+        let mut r = records.clone();
+        r.sort_unstable();
+        r
+    };
+    if records.iter().any(|r| !range.contains(r)) || list.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(format!(
+            "route 2: group {g}: member slots {records:?} outside {range:?} or repeated"
+        ));
+    }
+    let slot: Vec<usize> = records
+        .iter()
+        .map(|r| {
+            list.binary_search(r)
+                .map_err(|_| "route 2: a member's record off the list")
+        })
+        .collect::<Result<_, _>>()?;
+    let kinds_of_range = super::route2_descriptor::slots_of(&leaf.classes)?;
+    let mut slot_refs: Vec<&'a DynAir<'a>> = Vec::with_capacity(list.len());
+    let mut canon: Vec<bool> = Vec::with_capacity(list.len());
+    let mut slot_kind: Vec<&'static str> = Vec::with_capacity(list.len());
+    let mut dims = Vec::with_capacity(list.len());
+    let mut lo = Vec::with_capacity(list.len());
+    for (s, &rec) in list.iter().enumerate() {
+        let kind = crate::block_whir::slot_plan::RECORD_KINDS[kinds_of_range
+            .get(rec)
+            .ok_or("route 2: a record past the slots")?
+            .1 as usize];
+        let table = slot.iter().position(|&x| x == s).map(|m| tables[m]);
+        let air: &'a DynAir<'a> = match (table, is_cpu(kind), canonical) {
+            (_, true, Some(c)) => c,
+            _ if kind == "REGISTER" && canonical_register.is_some() => {
+                canonical_register.expect("the canonical REGISTER body")
+            }
+            // D10 (PAGE_*, piece B): every page body compiles its kind's canonical AIR (base 0);
+            // the base's halves enter as cells ([`r2_cpu_d10`]).
+            _ if leaf.page_d10.as_ref().is_some_and(|p| p.contains_key(kind)) => {
+                let p = leaf.page_d10.as_ref().expect("page bodies");
+                &*p[kind][0] as &DynAir<'a>
+            }
+            // An instance kind without its D10 body: the present table's own AIR.
+            (Some(t), _, _) if R2_INSTANCE_KINDS.contains(&kind) => refs[t],
+            // Review R-ROUTE2-BYPOS M2: every other slot, present or absent, compiles its kind's
+            // CANONICAL body (a present table's instance AIR equals it: `r2_check_kind_airs` at
+            // the plan, a named refusal otherwise): one code path, so the list's bodies, marks,
+            // local bits and capacities are the catalog's, never the block's.
+            _ => leaf
+                .kinds
+                .as_ref()
+                .ok_or_else(|| format!("route 2: group {g}: no kind AIRs"))?
+                .get(kind)
+                .map_err(|e| format!("route 2: group {g}: {e}"))?,
+        };
+        if let Some(t) = table {
+            let own = crate::block_whir::slot_plan::kind_of(refs[t].name());
+            if own != kind {
+                return Err(format!(
+                    "route 2: group {g}: table {t} ({own}) at a {kind} slot"
+                ));
+            }
+        }
+        let cap = super::route2_phase_c::kind_capacity(kind)
+            .ok_or_else(|| format!("route 2: kind {kind} has no capacity"))?;
+        // BYPOS M2: the body's own width (emission check: a present table's frame width is it).
+        let width = stark::traits::AIR::trace_layout(air).0;
+        if let Some(t) = table
+            && frame.shapes[t].0 != width
+        {
+            return Err(format!(
+                "route 2: group {g}: table {t} is {} columns wide, its {kind} body {width}",
+                frame.shapes[t].0
+            ));
+        }
+        canon.push(
+            (is_cpu(kind) && canonical.is_some())
+                || (kind == "REGISTER" && canonical_register.is_some())
+                || leaf.page_d10.as_ref().is_some_and(|p| p.contains_key(kind)),
+        );
+        slot_refs.push(air);
+        slot_kind.push(kind);
+        dims.push((width, cap));
+        lo.push(super::route2_phase_c::kind_lo(kind));
+    }
+    let npre: Vec<usize> = slot_refs
+        .iter()
+        .map(|a| a.num_precomputed_columns())
+        .collect();
+    let cap_owned = Shapes::build_dedup(&slot_refs, &dims)?;
+    let on_local: Vec<Vec<bool>> = slot_refs
+        .iter()
+        .map(|a| {
+            a.bus_interactions()
+                .iter()
+                .map(|i| crate::tables::local_bytes::LOCAL_BUSES.contains(&i.bus_id))
+                .collect()
+        })
+        .collect();
+    let mut class_bus: Vec<(
+        Vec<super::route2_phase_c::BusShape>,
+        Vec<super::route2_phase_c::BusShape>,
+    )> = Vec::with_capacity(list.len());
+    // A repeated (body, capacity) takes its first slot's class shapes (a function of the two).
+    let class_key = |s: usize| {
+        (
+            slot_refs[s] as *const DynAir<'a> as *const () as usize,
+            dims[s],
+        )
+    };
+    for (s, ol) in on_local.iter().enumerate() {
+        let bus = &cap_owned.buses[s];
+        if bus.len() != ol.len() {
+            return Err(format!(
+                "route 2: group {g}: slot {s}'s body has {} interaction shapes for {} interactions",
+                bus.len(),
+                ol.len()
+            ));
+        }
+        if let Some(d) = (0..s).find(|&d| class_key(d) == class_key(s)) {
+            let same = class_bus[d].clone();
+            class_bus.push(same);
+            continue;
+        }
+        let layout = &cap_owned.layouts[s];
+        class_bus.push((
+            r2_class_shapes(slot_refs[s], layout, false)?,
+            r2_class_shapes(slot_refs[s], layout, true)?,
+        ));
+    }
+    Ok(R2SlotList {
+        cap_owned,
+        lo,
+        slot,
+        positions: list.iter().map(|&r| r - range.start).collect(),
+        records: list,
+        on_local,
+        class_bus,
+        canon,
+        kind: slot_kind,
+        npre,
+    })
+}
+
+/// M4 (reviews R-ROUTE2-BYPOS M4, R-ROUTE2-D10B M2): every list position's preprocessed leg in
+/// data form, by KIND ([`super::route2_phase_c::SlotLeg`]), with today's per-table routes
+/// (`routes`, member order) kept as an EMISSION-TIME differential: a present slot's leg must
+/// check exactly the columns its table's route checks (no instruction). The constants:
+/// KECCAK_RC / SHA256_K the canonical kind AIR's (block-independent); REGISTER the skeleton of
+/// the ELF's entry point (from the present REGISTER instance: ELF data, C1's catalog entry) with
+/// ONE committed-bytes cell (`plan.public_output`'s length: a program constant today, the
+/// statement's cell with the statement calls as cells, a C row); PAGE_W slot `i` the ELF's `i`-th
+/// data page (`page_kind` = Page: a nonzero byte; fixed per ELF), its presence and aux pinned in
+/// the program. Fail closed: a kind with preprocessed columns and no leg is an error.
+/// M4: a kind's leg class, data-independent (what [`r2_slot_legs`] builds for a slot of it) and
+/// the preprocessed columns that leg covers (all of them: a prepared kind's by its opening). ONE
+/// function: the builder and the laptop test that every kind of every class list has its leg
+/// (`kind_airs_tests::every_typed_kind_has_its_preprocessed_leg`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KindLeg {
+    None,
+    Prepared,
+    Ramp,
+    Timestamp,
+    Bitwise,
+    LocalBytes,
+    JumpdestStep,
+    /// KECCAK_RC / SHA256_K: the canonical body's constant columns.
+    Const,
+    Register,
+    PageW,
+}
+
+pub(crate) fn kind_leg(kind: &str, npre: usize) -> Result<KindLeg, String> {
+    let (leg, covers) = match kind {
+        "PAGE_Z" | "PAGE_P" => (KindLeg::Ramp, 1),
+        "CPU" => (KindLeg::Timestamp, crate::tables::cpu::NUM_PRECOMPUTED_COLS),
+        "PAGE_W" => (KindLeg::PageW, crate::tables::page_w::NUM_PREPROCESSED_COLS),
+        "BITWISE" => (
+            KindLeg::Bitwise,
+            crate::tables::bitwise::NUM_PRECOMPUTED_COLS,
+        ),
+        "LOCAL_BYTES" => (
+            KindLeg::LocalBytes,
+            crate::tables::local_bytes::NUM_PRECOMPUTED_COLS,
+        ),
+        "JUMPDEST_STEP" => (
+            KindLeg::JumpdestStep,
+            crate::tables::jumpdest_step::NUM_PRECOMPUTED_COLS,
+        ),
+        "KECCAK_RC" | "SHA256_K" => (KindLeg::Const, npre),
+        "REGISTER" => (
+            KindLeg::Register,
+            crate::tables::register::inrow::NUM_PREPROCESSED_COLS,
+        ),
+        "DECODE" => (KindLeg::Prepared, npre),
+        _ => (KindLeg::None, 0),
+    };
+    if covers != npre {
+        return Err(format!(
+            "route 2 M4: {kind}'s body declares {npre} preprocessed columns, its leg ({leg:?}) \
+             covers {covers}"
+        ));
+    }
+    Ok(leg)
+}
+
+fn r2_slot_legs(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    g: usize,
+    refs: &[&DynAir<'_>],
+    tables: &[usize],
+    list: &R2SlotList<'_>,
+    routes: &[Route],
+) -> Result<Vec<super::route2_phase_c::SlotLeg>, String> {
+    use super::route2_phase_c::{FixedLeg, SlotLeg};
+    use crate::tables::page_w::{PageTableKind, page_kind};
+    let frame = &plan.frame;
+    let leaf = plan
+        .route2_leaf
+        .as_ref()
+        .ok_or("route 2 M4: legs without the leaf")?;
+    let named = |s: usize, e: String| format!("route 2 M4: group {g} slot {s}: {e}");
+    let ns = list.records.len();
+    if list.kind.len() != ns || list.npre.len() != ns || routes.len() != tables.len() {
+        return Err(format!(
+            "route 2 M4: group {g}: list of {ns} slots, {} kinds",
+            list.kind.len()
+        ));
+    }
+    // The ELF's data pages (PAGE_W under page runs), in base order, each with whether the genesis
+    // rule makes it DENSE (a prepared table: `prepared_table_list` over the same page list and
+    // rule, when the format prepares). The dense set is a property of the ELF AND the page-count
+    // band (the threshold follows the genesis page count); for ethrex_gp2 76c6eddb all 52 pages
+    // are dense at every admissible count (measured: `route2_elf_density_margin`). The fixed
+    // program takes it from the catalog entry, checked at admission (C1 / C4).
+    let genesis =
+        crate::genesis::genesis_stack_plan(&frame.page_configs, crate::tables::page_w::NUM_VARS);
+    let prepares = !plan.prepared.is_empty();
+    let elf_pages: Vec<(&crate::tables::page::PageConfig, bool)> = frame
+        .page_configs
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| page_kind(c) == PageTableKind::Page)
+        .map(|(k, c)| {
+            (
+                c,
+                prepares && genesis.routes.get(k).is_some_and(|r| r.dense),
+            )
+        })
+        .collect();
+    let first_page = first_page_index(&frame.airs).map_err(|e| format!("{e:?}"))?;
+    // D13 piece 5 (review R-ROUTE2-LEGS M3, the ruling's form): REGISTER's committed bytes are the
+    // entry's pinned output length (192), a catalog constant, not a per-block value. Binding: the
+    // OUTPUT record holds exactly that many byte cells under the compared digest (v5 cannot be built
+    // for another length), and route 2 governs only statements of that output length (piece 6's
+    // pin at admission), so the constant IS the statement's committed bytes.
+    if plan.public_output.len() != super::route2_front::FRONT_OUTPUT_LEN {
+        return Err(format!(
+            "route 2 M4: a public output of {} bytes, not the entry's {}",
+            plan.public_output.len(),
+            super::route2_front::FRONT_OUTPUT_LEN
+        ));
+    }
+    let committed = super::route2_front::FRONT_OUTPUT_LEN as u32;
+    let mut committed_cell = None;
+    let mut page_w_index = 0usize;
+    let mut legs = Vec::with_capacity(ns);
+    for s in 0..ns {
+        let kind = list.kind[s];
+        let npre = list.npre[s];
+        let member = list.slot.iter().position(|&x| x == s);
+        let table = member.map(|m| tables[m]);
+        let layout = &list.cap_owned.layouts[s];
+        let shape_kinds = list.cap_owned.table_shapes()[s].kinds;
+        let targets = super::whir_epoch::preprocessed_targets(layout.slot_of(), shape_kinds, npre);
+        if targets.iter().enumerate().any(|(c, &t)| c != t) {
+            return Err(named(
+                s,
+                format!("{kind}'s preprocessed columns are not its first {npre}"),
+            ));
+        }
+        let leg = match kind_leg(kind, npre).map_err(|e| named(s, e))? {
+            KindLeg::Ramp => SlotLeg::Ramp,
+            KindLeg::Timestamp => SlotLeg::Timestamp,
+            KindLeg::PageW => {
+                let i = page_w_index;
+                page_w_index += 1;
+                match elf_pages.get(i) {
+                    None => SlotLeg::PinnedAbsent,
+                    Some(&(config, dense)) => {
+                        let cols = crate::tables::page_w::preprocessed_columns(config);
+                        let aux = u64::from((config.page_base >> 12) as u32);
+                        if let Some(t) = table {
+                            let page = frame
+                                .page_tables
+                                .get(t.wrapping_sub(first_page))
+                                .ok_or_else(|| named(s, "PAGE_W past the page tables".into()))?;
+                            if page.base != config.page_base {
+                                return Err(named(
+                                    s,
+                                    format!(
+                                        "PAGE_W slot {i} holds the page at {:#x}, the ELF's data \
+                                         page {i} is at {:#x}",
+                                        page.base, config.page_base
+                                    ),
+                                ));
+                            }
+                        }
+                        SlotLeg::Fixed {
+                            vars: crate::tables::page_w::NUM_VARS,
+                            form: if dense {
+                                FixedLeg::PageWPrepared { aux }
+                            } else {
+                                FixedLeg::PageW {
+                                    init: cols[1..].to_vec(),
+                                    aux,
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            leg @ (KindLeg::Bitwise
+            | KindLeg::LocalBytes
+            | KindLeg::JumpdestStep
+            | KindLeg::Const) => {
+                let kinds = leaf.kinds.as_ref().ok_or("route 2 M4: no kind AIRs");
+                kind_fixed_leg(leg, kind, || kinds.map(Arc::clone).map_err(String::from))
+                    .map_err(|e| named(s, e))?
+            }
+            KindLeg::Register => {
+                use crate::tables::register::{self, inrow};
+                let t = table.ok_or_else(|| {
+                    named(
+                        s,
+                        "REGISTER absent: its entry point is the catalog's (C1)".into(),
+                    )
+                })?;
+                let own = refs[t].precomputed_columns();
+                let entry = own
+                    .get(inrow::cols::INIT_0)
+                    .zip(own.get(inrow::cols::INIT_1))
+                    .and_then(|(lo, hi)| {
+                        let row = register::PC_LO_INDEX / 2;
+                        Some(lo.get(row)?.canonical() | (hi.get(row)?.canonical() << 32))
+                    })
+                    .ok_or_else(|| named(s, "REGISTER's INIT has no PC row".into()))?;
+                let columns = inrow::preprocessed_columns(
+                    &register::register_init_from_entry_point(entry),
+                    &register::halted_fini(0),
+                );
+                let cell = *committed_cell
+                    .get_or_insert_with(|| b.felt_const(FE::from(u64::from(committed))));
+                SlotLeg::Fixed {
+                    vars: inrow::NUM_ROWS.trailing_zeros() as usize,
+                    form: FixedLeg::Register {
+                        columns,
+                        committed: cell,
+                    },
+                }
+            }
+            KindLeg::Prepared => SlotLeg::Prepared,
+            KindLeg::None => SlotLeg::None,
+        };
+        let checked = leg.columns();
+        let counted = match leg {
+            SlotLeg::Prepared
+            | SlotLeg::PinnedAbsent
+            | SlotLeg::Fixed {
+                form: FixedLeg::PageWPrepared { .. },
+                ..
+            } => npre,
+            _ => checked,
+        };
+        if counted != npre {
+            return Err(named(
+                s,
+                format!(
+                    "{kind}'s body declares {npre} preprocessed columns, its leg checks {checked}"
+                ),
+            ));
+        }
+        if let SlotLeg::Fixed { vars, .. } = &leg
+            && list.cap_owned.layouts[s].num_vars() != *vars
+        {
+            return Err(named(
+                s,
+                format!(
+                    "{kind} fixed at 2^{vars} rows, its body at capacity 2^{}",
+                    list.cap_owned.layouts[s].num_vars()
+                ),
+            ));
+        }
+        // The emission-time differential: a present slot's leg checks its table's route.
+        if let Some(m) = member {
+            let same = r2_leg_checks_route(&leg, &routes[m], npre, committed);
+            if !same {
+                return Err(named(
+                    s,
+                    format!("{kind}'s data-form leg is not its table's route"),
+                ));
+            }
+        }
+        legs.push(leg);
+    }
+    Ok(legs)
+}
+
+/// The data-form leg of a kind whose leg reads no statement and no ELF page: BITWISE,
+/// LOCAL_BYTES, JUMPDEST_STEP at their fixed heights, and the constant tables (KECCAK_RC,
+/// SHA256_K) from their canonical AIR (`kinds`). Moved out of [`r2_slot_legs`] unchanged, so the
+/// key build's grid (audit pin N4-8) builds the same leg outside an emission.
+pub(crate) fn kind_fixed_leg(
+    leg: KindLeg,
+    kind: &str,
+    kinds: impl FnOnce() -> Result<Arc<KindAirs>, String>,
+) -> Result<super::route2_phase_c::SlotLeg, String> {
+    use super::route2_phase_c::{FixedLeg, SlotLeg};
+    Ok(match leg {
+        KindLeg::Bitwise => SlotLeg::Fixed {
+            vars: crate::tables::bitwise::NUM_VARS,
+            form: FixedLeg::Bitwise,
+        },
+        KindLeg::LocalBytes => SlotLeg::Fixed {
+            vars: crate::tables::local_bytes::LOG_ROWS,
+            form: FixedLeg::LocalBytes,
+        },
+        KindLeg::JumpdestStep => SlotLeg::Fixed {
+            vars: super::preprocessed::JUMPDEST_STEP_VARS,
+            form: FixedLeg::JumpdestStep,
+        },
+        KindLeg::Const => {
+            let kinds = kinds()?;
+            let canon = kinds.get(kind)?;
+            let cols = canon.precomputed_columns();
+            let vars = cols
+                .first()
+                .map_or(0, |c| c.len().trailing_zeros() as usize);
+            SlotLeg::Fixed {
+                vars,
+                form: FixedLeg::Const(cols),
+            }
+        }
+        other => return Err(format!("{kind}: the leg {other:?} is not a fixed kind's")),
+    })
+}
+
+/// M4's emission-time differential, one slot: its data-form leg checks exactly what its present
+/// table's per-table route checks (no instruction; a pure function, tested on the laptop:
+/// `kind_airs_tests::a_slot_leg_checks_its_tables_route`).
+pub(crate) fn r2_leg_checks_route(
+    leg: &super::route2_phase_c::SlotLeg,
+    route: &Route,
+    npre: usize,
+    committed: u32,
+) -> bool {
+    use super::route2_phase_c::{FixedLeg, SlotLeg};
+    match (leg, route) {
+        (SlotLeg::None, Route::None) => true,
+        (SlotLeg::Prepared, Route::Prepared { settled, .. }) => *settled == npre,
+        (SlotLeg::Ramp, Route::Page(cols)) => cols.len() == 1,
+        // A dense ELF page: the prepared stack settles all five columns.
+        (
+            SlotLeg::Fixed {
+                form: FixedLeg::PageWPrepared { .. },
+                ..
+            },
+            Route::Prepared { settled, .. },
+        ) => *settled == npre,
+        (SlotLeg::Timestamp, Route::Timestamp) => true,
+        (
+            SlotLeg::Fixed {
+                form: FixedLeg::PageW { init, .. },
+                ..
+            },
+            Route::Page(cols),
+        ) => cols.len() == 1 + init.len() && cols[1..] == init[..],
+        (
+            SlotLeg::Fixed {
+                form: FixedLeg::Const(c),
+                ..
+            },
+            Route::ConstMle(cols),
+        ) => c == cols,
+        (
+            SlotLeg::Fixed {
+                form: FixedLeg::Register { columns, .. },
+                ..
+            },
+            Route::ConstMle(cols),
+        ) => {
+            let mut want = columns.clone();
+            want[crate::tables::register::inrow::cols::FINI_0]
+                [crate::tables::register::X254_INDEX / 2] = FE::from(u64::from(committed));
+            &want == cols
+        }
+        (
+            SlotLeg::Fixed {
+                form: FixedLeg::Bitwise,
+                ..
+            },
+            Route::Bitwise,
+        )
+        | (
+            SlotLeg::Fixed {
+                form: FixedLeg::LocalBytes,
+                ..
+            },
+            Route::LocalBytes,
+        )
+        | (
+            SlotLeg::Fixed {
+                form: FixedLeg::JumpdestStep,
+                ..
+            },
+            Route::JumpdestStep,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Lane r2e2e-25 (the leaf tail): a typed group's constraint rounds are hinted (and packed) at
+/// the DATA shape, `HEIGHT_CAP` slots of `D_cap` values: the replacing mode's carried routed groups
+/// (exactly the groups that run phase C's typed bodies). ONE predicate for the leaf and the packer.
+fn r2_rounds_at_data(plan: &WhirBlockPlan, g: usize) -> Option<(usize, usize)> {
+    let carried = plan
+        .route2_leaf
+        .as_ref()
+        .filter(|r| r.replace)
+        .and_then(|r| r.carried.get(g).copied().flatten())
+        .is_some();
+    (carried && plan.routed(g).is_some()).then(|| {
+        (
+            super::route2_descriptor::HEIGHT_CAP,
+            *super::route2_phase_c::REACHABLE_DEGREES
+                .last()
+                .expect("a degree"),
+        )
+    })
+}
+
+/// D10's canonical bodies ([`Route2Leaf`]'s `cpu_d10`, `register_d10`, `page_d10`): the CPU AIR at
+/// `ts_base` 0 and 1, the REGISTER AIR at `final_pc_ts` 0 and 1, each page kind at bases 0, 2^18
+/// and 2^32. ONE builder, the leaf's and admission's ([`r2_admit_d10_instances`]).
+pub(crate) struct D10Bodies {
+    cpu: std::sync::Arc<[crate::VmAir; 2]>,
+    register: std::sync::Arc<[crate::VmAir; 2]>,
+    pages: std::sync::Arc<std::collections::BTreeMap<&'static str, [crate::VmAir; 3]>>,
+}
+
+impl D10Bodies {
+    /// The canonical AIR of instance kind `kind` (CPU, REGISTER, PAGE_W, PAGE_Z, PAGE_P) for the
+    /// fixed key's kind RECORDS only (width, interactions, degree, local facts, preprocessed
+    /// count; never a body): its first D10 body. `None` for any other kind.
+    pub(crate) fn record_air(&self, kind: &str) -> Option<&DynAir<'static>> {
+        match kind {
+            "CPU" => Some(self.cpu[0].as_ref()),
+            "REGISTER" => Some(self.register[0].as_ref()),
+            _ => self.pages.get(kind).map(|airs| airs[0].as_ref()),
+        }
+    }
+}
+
+/// [`D10Bodies`] under `proof_options`.
+pub(crate) fn d10_bodies(proof_options: &crate::ProofOptions) -> Result<D10Bodies, String> {
+    let cpu_air = |ts: u64| -> crate::VmAir {
+        Box::new(
+            crate::table_airs::create_cpu_air(proof_options, ts)
+                .with_name("CPU[canonical]")
+                .with_preprocessed_columns(
+                    crate::tables::cpu::NUM_PRECOMPUTED_COLS,
+                    std::sync::Arc::new(|| vec![crate::tables::cpu::timestamp_column(4)]),
+                ),
+        )
+    };
+    let register_air = |fpts: u64| -> crate::VmAir {
+        use crate::tables::register::inrow;
+        Box::new(
+            crate::table_airs::create_register_air(proof_options, fpts)
+                .with_name("REGISTER")
+                .with_preprocessed_columns(
+                    inrow::NUM_PREPROCESSED_COLS,
+                    std::sync::Arc::new(|| inrow::preprocessed_columns(&[], &[])),
+                ),
+        )
+    };
+    let page_air = |kind: &str, base: u64| -> Result<crate::VmAir, String> {
+        use crate::tables::page::PageConfig;
+        use crate::tables::page_w::{PageTable, PageTableKind};
+        let table = |kind| PageTable {
+            kind,
+            base,
+            log_pages: 0,
+            first: 0,
+        };
+        match kind {
+            "PAGE_W" => {
+                crate::table_airs::create_page_w_air(proof_options, &PageConfig::zero_init(base))
+            }
+            "PAGE_Z" => crate::table_airs::create_page_table_air(
+                proof_options,
+                &table(PageTableKind::Zero),
+                &[PageConfig::zero_init(base)],
+            ),
+            "PAGE_P" => crate::table_airs::create_page_table_air(
+                proof_options,
+                &table(PageTableKind::Private),
+                &[PageConfig::with_private_input(base, Vec::new())],
+            ),
+            _ => Err(format!("route 2 D10: {kind} is not a page kind")),
+        }
+    };
+    let mut pages = std::collections::BTreeMap::new();
+    for kind in ["PAGE_W", "PAGE_Z", "PAGE_P"] {
+        pages.insert(
+            kind,
+            [
+                page_air(kind, 0)?,
+                page_air(kind, 1 << 18)?,
+                page_air(kind, 1 << 32)?,
+            ],
+        );
+    }
+    Ok(D10Bodies {
+        cpu: std::sync::Arc::new([cpu_air(0), cpu_air(1)]),
+        register: std::sync::Arc::new([register_air(0), register_air(1)]),
+        pages: std::sync::Arc::new(pages),
+    })
+}
+
+/// ★ Review R-ROUTE2-D10B M1 (a) (C4's admission list; a statement rule of
+/// [`crate::block_whir::slot_plan::r2_statement_checks`], run by governance, D14): every CPU, REGISTER and PAGE_* table of the statement is
+/// its kind's canonical D10 body ([`d10_bodies`]) plus its derived value times the kind's `δ`
+/// ([`r2_instance_deltas`]: the compiled body, the interactions, every element constant), at the
+/// values the fixed program's cells compute from B1: a CPU record's `ts_base` = 4·Σ rows of the
+/// CPU records before it (B1 record order, `member_slots`), REGISTER's `final_pc_ts` = 4·Σ rows of
+/// every CPU record + 1, a page's two halves of its base (the base admitted, [`crate::block_whir::
+/// slot_plan::page_base_admitted`], and equal to its aux word's). The per-block emission check of
+/// [`r2_cpu_d10`] as a statement check that survives the fixed program (a verifier that no longer
+/// emits the leaf per block still runs it).
+pub(crate) fn r2_admit_d10_instances(
+    frame: &BlockFrame,
+    member_slots: &[Vec<usize>],
+    proof_options: &crate::ProofOptions,
+) -> Result<(), String> {
+    use crate::block_whir::slot_plan::{kind_of, page_base_admitted, page_base_of_aux};
+    let refs = frame.airs.air_refs();
+    if member_slots.len() != frame.sizes.len() {
+        return Err(format!(
+            "route 2 D10 admission: {} member slot lists for {} groups",
+            member_slots.len(),
+            frame.sizes.len()
+        ));
+    }
+    // Each table's B1 record (group order, then member order).
+    let mut record_of: std::collections::BTreeMap<usize, usize> = Default::default();
+    let mut at = 0usize;
+    for (g, &size) in frame.sizes.iter().enumerate() {
+        let members = frame
+            .order
+            .get(at..at + size)
+            .ok_or_else(|| format!("route 2 D10 admission: group {g} past the order"))?;
+        if member_slots[g].len() != size {
+            return Err(format!(
+                "route 2 D10 admission: group {g}: {} slots for {size} members",
+                member_slots[g].len()
+            ));
+        }
+        for (m, &t) in members.iter().enumerate() {
+            record_of.insert(t, member_slots[g][m]);
+        }
+        at += size;
+    }
+    let cpu_rows: std::collections::BTreeMap<usize, u64> = record_of
+        .iter()
+        .filter(|(t, _)| kind_of(refs[**t].name()) == "CPU")
+        .map(|(&t, &rec)| (rec, 1u64 << frame.shapes[t].1))
+        .collect();
+    let fpts = crate::tables::cpu::TIMESTAMP_STRIDE * cpu_rows.values().sum::<u64>() + 1;
+    let first_page =
+        crate::block_whir::first_page_index(&frame.airs).map_err(|e| format!("{e:?}"))?;
+    let bodies = d10_bodies(proof_options)?;
+    for (&t, &rec) in &record_of {
+        let kind = kind_of(refs[t].name());
+        let (width, vars) = frame.shapes[t];
+        let named =
+            |e: String| format!("route 2 D10 admission: {kind} table {t} (record {rec}): {e}");
+        if let Some(airs) = bodies.pages.get(kind.as_str()) {
+            let base = t
+                .checked_sub(first_page)
+                .and_then(|i| frame.page_tables.get(i))
+                .ok_or_else(|| named("not a page table".into()))?
+                .base;
+            page_base_admitted(base).map_err(named)?;
+            if page_base_of_aux((base >> 12) as u32) != base {
+                return Err(named(format!("base {base:#x} is not its aux word's")));
+            }
+            let (lo, hi) = crate::tables::word_memory::halves(base);
+            r2_instance_deltas(
+                &*airs[0],
+                &[(&*airs[1], 1 << 18), (&*airs[2], 1)],
+                refs[t],
+                width,
+                vars,
+                &[u64::from(lo), u64::from(hi)],
+            )
+            .map_err(named)?;
+        } else if kind == "REGISTER" {
+            let reg = &bodies.register;
+            r2_cpu_instance_delta(&*reg[0], &*reg[1], refs[t], width, vars, fpts).map_err(named)?;
+        } else if kind == "CPU" {
+            let ts = r2_cpu_ts_host(&cpu_rows, rec);
+            let cpu = &bodies.cpu;
+            r2_cpu_instance_delta(&*cpu[0], &*cpu[1], refs[t], width, vars, ts).map_err(named)?;
+        }
+    }
+    Ok(())
+}
+
+/// D10 (CPU), host side: the rows of every PRESENT CPU record of the block, by B1 record.
+fn r2_cpu_rows(
+    plan: &WhirBlockPlan,
+    refs: &[&DynAir<'_>],
+) -> Result<std::collections::BTreeMap<usize, u64>, String> {
+    let leaf = plan.route2_leaf.as_ref().ok_or("route 2 D10: no leaf")?;
+    let mut cpu_rows: std::collections::BTreeMap<usize, u64> = Default::default();
+    for (gg, group) in plan.groups.iter().enumerate() {
+        let recs = leaf
+            .member_slots
+            .get(gg)
+            .ok_or("route 2 D10: a group's member slots")?;
+        for (m, &t) in group.iter().enumerate() {
+            if crate::block_whir::slot_plan::kind_of(refs[t].name()) == "CPU" {
+                cpu_rows.insert(recs[m], 1u64 << plan.frame.shapes[t].1);
+            }
+        }
+    }
+    Ok(cpu_rows)
+}
+
+/// D10 (CPU), host side: record `rec`'s `ts_base`, `4·Σ` rows of the present CPU records before
+/// it (the value [`super::route2_phase_c::emit_cpu_ts_bases`] computes from B1's cells).
+fn r2_cpu_ts_host(cpu_rows: &std::collections::BTreeMap<usize, u64>, rec: usize) -> u64 {
+    crate::tables::cpu::TIMESTAMP_STRIDE * cpu_rows.range(..rec).map(|(_, &r)| r).sum::<u64>()
+}
+
+/// [`r2_cpu_d10`]'s output for one group.
+struct R2CpuD10 {
+    /// Per member: `None`, or its `ts_base` cell and, per interaction of the pair it serves (the
+    /// canonical shape's; in a local group its global class), the elements carrying `ts_base`.
+    pairs: Vec<Option<super::route2_phase_c::D10Terms>>,
+    /// Per member of a LOCAL group: a CPU member's global-class interactions of the canonical
+    /// body (its global pair's bus); `None` otherwise.
+    global_bus: Vec<Option<Vec<super::route2_phase_c::BusShape>>>,
+}
+
+/// D10 (CPU): per member of group `g`, `None` or (its `ts_base` cell, per interaction of the
+/// canonical CPU shape the elements carrying `ts_base`). In a LOCAL group (LOCALC M2) the
+/// canonical body serves the global pair: `δ` and the bus over its global-class interactions
+/// (the interactions off `LOCAL_BUSES`, in AIR order: `ClassTables::split`), and no local-class
+/// interaction may carry `ts_base` (refused: the local pair reads the instance's local bus, which
+/// is then the canonical's). The elements are found by comparing the
+/// canonical AIR with the same AIR at `ts_base` 1 (constants differ by exactly one there, zero
+/// elsewhere). Emission checks (each can fail, [`r2_cpu_instance_delta`]): every instance compiles
+/// the canonical's constraint program, its bus has the canonical's terms and its constants are the
+/// canonical's plus `ts·δ` for one `ts`, and that `ts` is `4·Σ 2^h` over the CPU records before the
+/// member's (the value the cell computes from B1's cells).
+fn r2_cpu_d10(
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    refs: &[&DynAir<'_>],
+    tables: &[usize],
+    local: bool,
+) -> Result<Option<R2CpuD10>, String> {
+    // Review R-ROUTE2-D10 L1: fail closed. [`r2_typed_parts`] swaps in the canonical CPU body
+    // exactly when `cpu_d10` is set; from there every CPU member needs its `ts_base` cell, so a
+    // missing `r2_ts` is an error, never "no extras" (which would check every CPU instance at
+    // `ts_base` 0).
+    let Some(leaf) = plan.route2_leaf.as_ref() else {
+        return Ok(None);
+    };
+    let Some(airs) = leaf.cpu_d10.as_ref() else {
+        return Ok(None);
+    };
+    let ts_cells = front.r2_ts.as_ref().ok_or(
+        "route 2 D10: the canonical CPU body is in use but the front has no ts_base cells",
+    )?;
+    let frame = &plan.frame;
+    let records = leaf
+        .member_slots
+        .get(g)
+        .ok_or("route 2 D10: a group's member slots")?;
+    let cpu_rows = r2_cpu_rows(plan, refs)?;
+    // Which canonical interactions sit on a local bus (the local class).
+    let on_local: Vec<bool> = airs[0]
+        .bus_interactions()
+        .iter()
+        .map(|i| crate::tables::local_bytes::LOCAL_BUSES.contains(&i.bus_id))
+        .collect();
+    let mut out = Vec::with_capacity(tables.len());
+    let mut global_bus = Vec::with_capacity(tables.len());
+    // D10 (REGISTER, piece B): `final_pc_ts` = 4·Σ rows of every present CPU record + 1
+    // (`cpu.rs` `final_pc_timestamp`, `cpu_start` 0), the value
+    // [`super::route2_phase_c::emit_cpu_ts_bases`] gives REGISTER's record from B1's cells.
+    let fpts_host = crate::tables::cpu::TIMESTAMP_STRIDE * cpu_rows.values().sum::<u64>() + 1;
+    let first_page =
+        crate::block_whir::first_page_index(&frame.airs).map_err(|e| format!("{e:?}"))?;
+    for (m, &t) in tables.iter().enumerate() {
+        let kind = crate::block_whir::slot_plan::kind_of(refs[t].name());
+        if let Some(airs) = leaf.page_d10.as_ref().and_then(|p| p.get(kind.as_str())) {
+            // D10 (PAGE_*, piece B): the base's two halves as cells from B1's aux; the emission
+            // check compares the instance's two constants with the halves of its base, and the
+            // base with the one its aux word stands for under the admission rule.
+            if local {
+                return Err(format!(
+                    "route 2 D10: page table {t} in a group with a local argue"
+                ));
+            }
+            let base = t
+                .checked_sub(first_page)
+                .and_then(|i| frame.page_tables.get(i))
+                .ok_or_else(|| format!("route 2 D10: {kind} table {t} is not a page table"))?
+                .base;
+            crate::block_whir::slot_plan::page_base_admitted(base)?;
+            if crate::block_whir::slot_plan::page_base_of_aux((base >> 12) as u32) != base {
+                return Err(format!(
+                    "route 2 D10: page base {base:#x} is not its aux word's"
+                ));
+            }
+            let (lo, hi) = crate::tables::word_memory::halves(base);
+            let (width, vars) = frame.shapes[t];
+            let rec = records[m];
+            let (mut deltas, _) = r2_instance_deltas(
+                &*airs[0],
+                &[(&*airs[1], 1 << 18), (&*airs[2], 1)],
+                refs[t],
+                width,
+                vars,
+                &[u64::from(lo), u64::from(hi)],
+            )
+            .map_err(|e| format!("route 2 D10: {kind} table {t} (record {rec}): {e}"))?;
+            let (dhi, dlo) = (deltas.pop().expect("hi"), deltas.pop().expect("lo"));
+            let (clo, chi) = front
+                .r2_page
+                .as_ref()
+                .and_then(|p| p.get(rec).copied().flatten())
+                .ok_or_else(|| format!("route 2 D10: page record {rec} has no base cells"))?;
+            out.push(Some(vec![(clo, dlo), (chi, dhi)]));
+            global_bus.push(None);
+            continue;
+        }
+        if kind == "REGISTER"
+            && let Some(reg) = leaf.register_d10.as_ref()
+        {
+            if local {
+                return Err(format!(
+                    "route 2 D10: REGISTER table {t} in a group with a local argue"
+                ));
+            }
+            let (width, vars) = frame.shapes[t];
+            let rec = records[m];
+            let (delta, _) =
+                r2_cpu_instance_delta(&*reg[0], &*reg[1], refs[t], width, vars, fpts_host)
+                    .map_err(|e| format!("route 2 D10: REGISTER table {t} (record {rec}): {e}"))?;
+            let theta = ts_cells.get(rec).copied().flatten().ok_or_else(|| {
+                format!("route 2 D10: REGISTER record {rec} has no final_pc_ts cell")
+            })?;
+            out.push(Some(vec![(theta, delta)]));
+            global_bus.push(None);
+            continue;
+        }
+        if kind != "CPU" {
+            out.push(None);
+            global_bus.push(None);
+            continue;
+        }
+        let (width, vars) = frame.shapes[t];
+        let rec = records[m];
+        let ts = r2_cpu_ts_host(&cpu_rows, rec);
+        let (delta, bus) = r2_cpu_instance_delta(&*airs[0], &*airs[1], refs[t], width, vars, ts)
+            .map_err(|e| format!("route 2 D10: table {t} (record {rec}): {e}"))?;
+        let delta = if local {
+            let (delta, bus) = r2_cpu_global_class(&on_local, delta, bus)
+                .map_err(|e| format!("route 2 D10: table {t}: {e}"))?;
+            global_bus.push(Some(bus));
+            delta
+        } else {
+            global_bus.push(None);
+            delta
+        };
+        let theta = ts_cells
+            .get(rec)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("route 2 D10: record {rec} has no ts_base cell"))?;
+        // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): `d10-ts-swap`
+        // gives the group's first CPU member the NEXT CPU record's ts_base cell.
+        #[cfg(feature = "r2-fault")]
+        let theta = if super::route2_open::r2_fault_word().as_deref() == Some("d10-ts-swap")
+            && out.iter().all(Option::is_none)
+        {
+            match ts_cells.iter().skip(rec + 1).flatten().next() {
+                Some(&next) => {
+                    eprintln!(
+                        "R2FAULT d10-ts-swap: group {g} (local {local}) record {rec} reads the next \
+                         CPU record's ts_base"
+                    );
+                    next
+                }
+                None => theta,
+            }
+        } else {
+            theta
+        };
+        out.push(Some(vec![(theta, delta)]));
+    }
+    // The lead's condition (1): the page emission check ran on low pages and on the top region.
+    {
+        let bases: Vec<u64> = tables
+            .iter()
+            .filter(|&&t| {
+                leaf.page_d10.as_ref().is_some_and(|p| {
+                    p.contains_key(crate::block_whir::slot_plan::kind_of(refs[t].name()).as_str())
+                })
+            })
+            .filter_map(|&t| {
+                t.checked_sub(first_page)
+                    .and_then(|i| frame.page_tables.get(i))
+            })
+            .map(|p| p.base)
+            .collect();
+        if !bases.is_empty() {
+            let top = bases.iter().filter(|&&b| b >> 43 != 0).count();
+            eprintln!(
+                "R2D10 group {g}: {} page tables checked against their aux halves, {} in the top \
+                 region (max {:#x}), {} low (max {:#x})",
+                bases.len(),
+                top,
+                bases
+                    .iter()
+                    .filter(|&&b| b >> 43 != 0)
+                    .max()
+                    .copied()
+                    .unwrap_or(0),
+                bases.len() - top,
+                bases
+                    .iter()
+                    .filter(|&&b| b >> 43 == 0)
+                    .max()
+                    .copied()
+                    .unwrap_or(0)
+            );
+        }
+    }
+    // TEST FAULT (feature `r2-fault`; must not exist in any PR): `d10-page-swap[-noassert]` gives
+    // the group's first two page members of one kind each other's base cells (the transcript
+    // intact; `-noassert` also drops phase C's rebuilt = residual).
+    #[cfg(feature = "r2-fault")]
+    if matches!(
+        super::route2_open::r2_fault_word().as_deref(),
+        Some("d10-page-swap" | "d10-page-swap-noassert")
+    ) {
+        let kinds: Vec<String> = tables
+            .iter()
+            .map(|&t| crate::block_whir::slot_plan::kind_of(refs[t].name()))
+            .collect();
+        let base_of = |m: usize| {
+            tables[m]
+                .checked_sub(first_page)
+                .and_then(|i| frame.page_tables.get(i))
+                .map_or(0, |p| p.base)
+        };
+        let pairs: Vec<(usize, usize)> = (0..tables.len())
+            .flat_map(|a| (a + 1..tables.len()).map(move |c| (a, c)))
+            .filter(|&(a, c)| {
+                kinds[a] == kinds[c]
+                    && kinds[a].starts_with("PAGE_")
+                    && out[a].is_some()
+                    && out[c].is_some()
+            })
+            .collect();
+        // Prefer a pair whose bases differ in base_hi too (a top-region page with a low one).
+        let pair = pairs
+            .iter()
+            .copied()
+            .find(|&(a, c)| base_of(a) >> 32 != base_of(c) >> 32)
+            .or_else(|| pairs.first().copied());
+        if let Some((a, c)) = pair {
+            eprintln!(
+                "R2FAULT d10-page-swap: group {g} members {a} and {c} ({}) exchange base cells \
+                 (bases {:#x} and {:#x}, base_hi {})",
+                kinds[a],
+                base_of(a),
+                base_of(c),
+                if base_of(a) >> 32 != base_of(c) >> 32 {
+                    "differs"
+                } else {
+                    "equal"
+                }
+            );
+            out.swap(a, c);
+        }
+    }
+    Ok(Some(R2CpuD10 {
+        pairs: out,
+        global_bus,
+    }))
+}
+
+/// Piece A.2a: D10's per-member pairs ([`r2_cpu_d10`]) by position of the group's slot list: a
+/// member's position takes its pair; an ABSENT CPU slot takes its record's `ts_base` cell and the
+/// canonical `δ` (the canonical against itself at `ts_base` 0: every instance's `δ`, checked by
+/// [`r2_cpu_instance_delta`]); its term is gated by its zero presence. `None` without D10.
+#[allow(clippy::type_complexity)]
+fn r2_cpu_by_slot(
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    list: &R2SlotList<'_>,
+    cpu: Option<&R2CpuD10>,
+    local: bool,
+) -> Result<Option<Vec<Option<super::route2_phase_c::D10Terms>>>, String> {
+    let Some(cpu) = cpu else {
+        return Ok(None);
+    };
+    let leaf = plan.route2_leaf.as_ref().ok_or("route 2 D10: no leaf")?;
+    let airs = leaf
+        .cpu_d10
+        .as_ref()
+        .ok_or("route 2 D10: no canonical CPU")?;
+    let ts_cells = front
+        .r2_ts
+        .as_ref()
+        .ok_or("route 2 D10: the front has no ts_base cells")?;
+    if cpu.pairs.len() != list.slot.len() {
+        return Err(format!(
+            "route 2 D10: {} pairs for {} members",
+            cpu.pairs.len(),
+            list.slot.len()
+        ));
+    }
+    let kinds = super::route2_descriptor::slots_of(&leaf.classes)?;
+    let mut canon_delta: Option<Vec<Vec<bool>>> = None;
+    let mut out = Vec::with_capacity(list.records.len());
+    for (s, &rec) in list.records.iter().enumerate() {
+        if let Some(m) = list.slot.iter().position(|&x| x == s) {
+            out.push(cpu.pairs[m].clone());
+            continue;
+        }
+        let kind = crate::block_whir::slot_plan::RECORD_KINDS[kinds
+            .get(rec)
+            .ok_or("route 2 D10: a record past the slots")?
+            .1 as usize];
+        if let Some(pa) = leaf.page_d10.as_ref().and_then(|p| p.get(kind)) {
+            // D10 (PAGE_*): an ABSENT page slot takes its record's base cells (aux 0: both zero)
+            // and the canonical deltas; its term is gated by its zero presence.
+            let shape = &list.cap_owned.layouts[s];
+            let (width, vars) = (shape.slot_of().len(), shape.num_vars());
+            let (mut deltas, _) = r2_instance_deltas(
+                &*pa[0],
+                &[(&*pa[1], 1 << 18), (&*pa[2], 1)],
+                &*pa[0],
+                width,
+                vars,
+                &[0, 0],
+            )
+            .map_err(|e| format!("route 2 D10: the canonical {kind} deltas: {e}"))?;
+            let (dhi, dlo) = (deltas.pop().expect("hi"), deltas.pop().expect("lo"));
+            let (clo, chi) = front
+                .r2_page
+                .as_ref()
+                .and_then(|p| p.get(rec).copied().flatten())
+                .ok_or_else(|| format!("route 2 D10: page record {rec} has no base cells"))?;
+            out.push(Some(vec![(clo, dlo), (chi, dhi)]));
+            continue;
+        }
+        if kind == "REGISTER"
+            && let Some(reg) = leaf.register_d10.as_ref()
+        {
+            // D10 (REGISTER): an ABSENT REGISTER slot takes its record's cell and the canonical
+            // `δ`; its term is gated by its zero presence.
+            let shape = &list.cap_owned.layouts[s];
+            let (width, vars) = (shape.slot_of().len(), shape.num_vars());
+            let (d, _) = r2_cpu_instance_delta(&*reg[0], &*reg[1], &*reg[0], width, vars, 0)
+                .map_err(|e| format!("route 2 D10: the canonical REGISTER delta: {e}"))?;
+            let theta = ts_cells
+                .get(rec)
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("route 2 D10: REGISTER record {rec} has no cell"))?;
+            out.push(Some(vec![(theta, d)]));
+            continue;
+        }
+        if kind != "CPU" {
+            out.push(None);
+            continue;
+        }
+        let delta = match &canon_delta {
+            Some(d) => d.clone(),
+            None => {
+                let shape = &list.cap_owned.layouts[s];
+                let (width, vars) = (shape.slot_of().len(), shape.num_vars());
+                let (d, _) = r2_cpu_instance_delta(&*airs[0], &*airs[1], &*airs[0], width, vars, 0)
+                    .map_err(|e| format!("route 2 D10: the canonical delta: {e}"))?;
+                canon_delta = Some(d.clone());
+                d
+            }
+        };
+        // In a local group the CPU body serves its global pair: `δ` over the global class
+        // (LOCALC M2, [`r2_cpu_global_class`]).
+        let delta = if local {
+            let layout = &list.cap_owned.layouts[s];
+            let bus = r2_class_shapes(&*airs[0], layout, false)?;
+            let all = r2_class_shapes(&*airs[0], layout, false)?
+                .into_iter()
+                .chain(r2_class_shapes(&*airs[0], layout, true)?)
+                .collect::<Vec<_>>();
+            if all.len() != list.on_local[s].len() || bus.len() > all.len() {
+                return Err(format!("route 2 D10: absent CPU slot {s}: class shapes"));
+            }
+            // The canonical CPU has no local interaction today (the split is the identity):
+            // fail closed otherwise, since `all` above is not in AIR order then.
+            if list.on_local[s].iter().any(|&l| l) {
+                return Err(format!(
+                    "route 2 D10: absent CPU slot {s}: a local-class CPU interaction"
+                ));
+            }
+            r2_cpu_global_class(&list.on_local[s], delta, all)
+                .map_err(|e| format!("route 2 D10: absent CPU slot {s}: {e}"))?
+                .0
+        } else {
+            delta
+        };
+        let theta = ts_cells
+            .get(rec)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("route 2 D10: record {rec} has no ts_base cell"))?;
+        out.push(Some(vec![(theta, delta)]));
+    }
+    Ok(Some(out))
+}
+
+/// D10 (CPU) in a LOCAL group: `δ` and the canonical bus restricted to the global class (the
+/// interactions with `on_local` false, AIR order: `ClassTables::split`), refusing a local-class
+/// interaction that carries `ts_base` (its pair reads the instance's local bus). Today the CPU AIR
+/// has no interaction on `LOCAL_BUSES` (only KECCAK_RND's are rewritten onto them), so the filter
+/// is the identity and the refusal unreachable; both are fail-closed guards for a later AIR.
+fn r2_cpu_global_class(
+    on_local: &[bool],
+    delta: Vec<Vec<bool>>,
+    bus: Vec<InteractionShape<GoldilocksExtension>>,
+) -> Result<(Vec<Vec<bool>>, Vec<InteractionShape<GoldilocksExtension>>), String> {
+    if on_local.len() != delta.len() || on_local.len() != bus.len() {
+        return Err(format!(
+            "{} interactions, {} shapes, {} classed",
+            delta.len(),
+            bus.len(),
+            on_local.len()
+        ));
+    }
+    if (0..delta.len()).any(|j| on_local[j] && delta[j].contains(&true)) {
+        return Err("a local-class interaction carries ts_base".into());
+    }
+    fn keep<T>(v: Vec<T>, on_local: &[bool]) -> Vec<T> {
+        v.into_iter()
+            .zip(on_local)
+            .filter(|(_, l)| !**l)
+            .map(|(x, _)| x)
+            .collect()
+    }
+    Ok((keep(delta, on_local), keep(bus, on_local)))
+}
+
+/// D10 (CPU), one instance against the canonical pair: `canon` (the CPU AIR at `ts_base` 0),
+/// `unit` (the same at `ts_base` 1) and the instance `inst`, each laid out at (`width`, `vars`).
+/// Checks, each can fail: the three compile one constraint program (review R-ROUTE2-D10 M2: the
+/// compiled DAG, its roots' steps and selectors, the public selectors, the degree and height, the
+/// factor kinds and slots, the column and preprocessed counts; so the canonical body's zerocheck is
+/// the instance's); their buses have the same interactions, bus ids, numerators and element terms;
+/// `ts_base` 1 moves an element's constant by 0 or 1 (`δ`); the instance's constants are the
+/// canonical's plus `ts·δ`. Returns `δ` per interaction and the canonical's bus.
+pub(crate) fn r2_cpu_instance_delta<'a>(
+    canon: &'a DynAir<'a>,
+    unit: &'a DynAir<'a>,
+    inst: &'a DynAir<'a>,
+    width: usize,
+    vars: usize,
+    ts: u64,
+) -> Result<(Vec<Vec<bool>>, Vec<InteractionShape<GoldilocksExtension>>), String> {
+    let (mut deltas, bus) = r2_instance_deltas(canon, &[(unit, 1)], inst, width, vars, &[ts])?;
+    Ok((deltas.swap_remove(0), bus))
+}
+
+/// D10's emission check for an instance kind with one or more instance parameters (CPU's
+/// `ts_base`, REGISTER's `final_pc_ts`: one; a page table's base halves: two). `units[k]` is the
+/// canonical AIR with parameter `k` moved by `step_k` (the others at 0): every element constant
+/// moves by 0 or `step_k`, and `δ_k` marks the latter (slope one in the parameter). The instance
+/// must be the canonical body (constraint program, selectors, preprocessed count) and its every
+/// element constant the canonical one plus `Σ_k values_k·δ_k`. Returns the `δ_k` and the
+/// canonical bus shapes.
+#[allow(clippy::type_complexity)]
+pub(crate) fn r2_instance_deltas<'a>(
+    canon: &'a DynAir<'a>,
+    units: &[(&'a DynAir<'a>, u64)],
+    inst: &'a DynAir<'a>,
+    width: usize,
+    vars: usize,
+    values: &[u64],
+) -> Result<
+    (
+        Vec<Vec<Vec<bool>>>,
+        Vec<InteractionShape<GoldilocksExtension>>,
+    ),
+    String,
+> {
+    use crate::tables::types::FEE;
+    if units.len() != values.len() {
+        return Err("one value a parameter".into());
+    }
+    let built = |air: &'a DynAir<'a>| Shapes::build(&[air], &[(width, vars)], &[0]);
+    let mut c = built(canon)?;
+    let i = built(inst)?;
+    let us = units
+        .iter()
+        .map(|&(u, _)| built(u))
+        .collect::<Result<Vec<_>, _>>()?;
+    if !r2_same_body(&c, &i) || us.iter().any(|u| !r2_same_body(&c, u)) {
+        return Err("the instance's constraint program is not the canonical body's".into());
+    }
+    let (canon_b, inst_b) = (&c.buses[0], &i.buses[0]);
+    if canon_b.len() != inst_b.len() || us.iter().any(|u| u.buses[0].len() != canon_b.len()) {
+        return Err("interaction counts differ".into());
+    }
+    let mut deltas: Vec<Vec<Vec<bool>>> = vec![Vec::with_capacity(canon_b.len()); units.len()];
+    for (j, (c, i)) in canon_b.iter().zip(inst_b).enumerate() {
+        if c.elements.len() != i.elements.len()
+            || c.bus_id != i.bus_id
+            || c.numerator.terms() != i.numerator.terms()
+            || c.numerator.constant_term() != i.numerator.constant_term()
+        {
+            return Err(format!("interaction {j}: shapes differ"));
+        }
+        let mut rows: Vec<Vec<bool>> = vec![Vec::with_capacity(c.elements.len()); units.len()];
+        for (p, (ce, ie)) in c.elements.iter().zip(&i.elements).enumerate() {
+            if ce.terms() != ie.terms() {
+                return Err(format!("interaction {j} element {p}: terms differ"));
+            }
+            let mut want = FEE::zero();
+            for (k, ((u, &(_, step)), &value)) in us.iter().zip(units).zip(values).enumerate() {
+                let ue = u.buses[0][j]
+                    .elements
+                    .get(p)
+                    .ok_or_else(|| format!("interaction {j} element {p}: a unit's shape"))?;
+                if ue.terms() != ce.terms() {
+                    return Err(format!("interaction {j} element {p}: terms differ"));
+                }
+                let du = *ue.constant_term() - *ce.constant_term();
+                let on = du == FEE::from(step);
+                if !on && du != FEE::zero() {
+                    return Err(format!(
+                        "interaction {j} element {p}: parameter {k} moved by {step} moves it by \
+                         {du:?}"
+                    ));
+                }
+                if on {
+                    want += FEE::from(value);
+                }
+                rows[k].push(on);
+            }
+            let di = *ie.constant_term() - *ce.constant_term();
+            if di != want {
+                return Err(format!(
+                    "interaction {j} element {p}: the instance's constant moves by {di:?}, \
+                     {values:?} expected"
+                ));
+            }
+        }
+        for (k, r) in rows.into_iter().enumerate() {
+            deltas[k].push(r);
+        }
+    }
+    Ok((deltas, c.buses.swap_remove(0)))
+}
+
+/// The compiled body of a one-table [`Shapes`] (review R-ROUTE2-D10 M2): the compiled DAG, its
+/// roots' steps and selectors, the public selectors, the degree and height, the factor kinds and
+/// slots, the column and preprocessed counts. Two tables with equal bodies run one zerocheck.
+/// ONE function for both emission checks ([`r2_cpu_instance_delta`], [`r2_kind_air_check`]).
+fn r2_same_body(x: &Shapes<'_>, y: &Shapes<'_>) -> bool {
+    let body = |s: &Shapes<'_>| {
+        let l = &s.layouts[0];
+        let ir = l.shape();
+        // `Op` compares only through its operands (`PartialEq` on `Op<E>` needs the field type's).
+        let ops: Vec<(
+            u8,
+            u32,
+            u32,
+            Option<math::field::element::FieldElement<GoldilocksExtension>>,
+        )> = ir
+            .steps_as_ops()
+            .into_iter()
+            .map(|op| {
+                use multilinear::program::Op;
+                match op {
+                    Op::Fixed(c) => (0, 0, 0, Some(c)),
+                    Op::Var(v) => (1, v, 0, None),
+                    Op::Add(a, b) => (2, a, b, None),
+                    Op::Sub(a, b) => (3, a, b, None),
+                    Op::Mul(a, b) => (4, a, b, None),
+                    Op::Neg(a) => (5, a, 0, None),
+                }
+            })
+            .collect();
+        (
+            ops,
+            ir.root_steps().to_vec(),
+            ir.selector_of_root().to_vec(),
+            ir.public_selectors().to_vec(),
+            (ir.degree(), ir.num_vars()),
+            l.kinds().to_vec(),
+            l.slot_of().to_vec(),
+            (l.num_columns(), l.preprocessed_count()),
+        )
+    };
+    if x.layouts.len() != 1 || y.layouts.len() != 1 {
+        return false;
+    }
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut by = body(y);
+    // Test-only mutant (review R-ROUTE2-KINDAIRS (b)): one root's selector dropped on the
+    // instance's side.
+    #[cfg(test)]
+    if R2_KIND_MUTANT.with(std::cell::Cell::get) == R2KindMutant::Selector {
+        by.2.pop();
+    }
+    body(x) == by
+}
+
+/// Test-only deviations of [`r2_kind_air_check`] on the INSTANCE's side (review R-ROUTE2-KINDAIRS
+/// (b): each compared field is load-bearing): a root's selector dropped, the preprocessed count
+/// moved by one, the table digest taken one height up, the declared trace layout moved. `Honest`
+/// outside tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum R2KindMutant {
+    Honest,
+    Selector,
+    PreCount,
+    DigestHeight,
+    TraceLayout,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static R2_KIND_MUTANT: std::cell::Cell<R2KindMutant> =
+        const { std::cell::Cell::new(R2KindMutant::Honest) };
+}
+
+/// Whether the test-only mutant `m` is set (never outside tests).
+fn r2_kind_moved(m: R2KindMutant) -> bool {
+    #[cfg(test)]
+    return R2_KIND_MUTANT.with(std::cell::Cell::get) == m;
+    #[cfg(not(test))]
+    {
+        let _ = m;
+        false
+    }
+}
+
+/// Route 2, piece A (8t A.1): every record kind's CANONICAL AIR, built by the verifier's own
+/// builder ([`crate::block_airs`] + [`crate::VmAirs::with_word_memory_at`] + the call tables +
+/// LOCAL_BYTES) at a CATALOG block: one table of every chunked, word and landed call kind, no
+/// page (PAGE_* / REGISTER are piece B: their instance constants are per block). A kind's AIR
+/// is the first AIR whose [`crate::block_whir::slot_plan::kind_of`] is the kind. What makes an
+/// absent slot's body (compiled from it) trustworthy is not the census but the EMISSION CHECK
+/// ([`r2_kind_air_check`]): every PRESENT table's AIR equals its kind's canonical one at the
+/// table's shape.
+pub(crate) struct KindAirs {
+    airs: crate::VmAirs,
+    by_kind: std::collections::BTreeMap<String, usize>,
+}
+
+impl KindAirs {
+    /// Kind `kind`'s canonical AIR. Review R-ROUTE2-KINDAIRS M1: an INSTANCE kind
+    /// ([`R2_INSTANCE_KINDS`]) is refused by name: the catalog's CPU and REGISTER carry the catalog
+    /// block's own instance constants (CPU's body is D10's canonical one; REGISTER and PAGE_* are
+    /// piece B). A kind the catalog does not hold is refused too.
+    pub(crate) fn get(&self, kind: &str) -> Result<&DynAir<'_>, String> {
+        if R2_INSTANCE_KINDS.contains(&kind) {
+            return Err(format!(
+                "route 2: {kind} is an instance kind: no catalog body (CPU: D10; REGISTER, PAGE_*: \
+                 piece B)"
+            ));
+        }
+        let &i = self
+            .by_kind
+            .get(kind)
+            .ok_or_else(|| format!("route 2: kind {kind} has no canonical AIR"))?;
+        self.airs
+            .air_refs()
+            .get(i)
+            .copied()
+            .ok_or_else(|| format!("route 2: kind {kind}'s catalog index"))
+    }
+
+    /// The catalog's kinds.
+    pub(crate) fn kinds(&self) -> impl Iterator<Item = &str> {
+        self.by_kind.keys().map(String::as_str)
+    }
+}
+
+/// Kinds whose AIR carries a per-block INSTANCE constant, not checked by [`r2_kind_air_check`]:
+/// CPU (`ts_base` in its bus constants: D10, [`r2_cpu_instance_delta`]), REGISTER
+/// (`final_pc_ts` in its bus constants) and the page tables (base and size in the AIR's
+/// constants): D10 for these is piece B (8t). Named so a fixed program refuses them by name.
+pub(crate) const R2_INSTANCE_KINDS: [&str; 5] = ["CPU", "REGISTER", "PAGE_W", "PAGE_Z", "PAGE_P"];
+
+/// [`canonical_kind_airs`]' cache key: the options and the format (Debug renderings of two
+/// verifier-side constants) and the ELF's digest.
+type KindAirsKey = (String, String, [u8; 32]);
+
+static KIND_AIRS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<KindAirsKey, Arc<KindAirs>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`KindAirs`] for (`opts`, `format`, the ELF), cached per process on (options incl. format,
+/// ELF digest). `decoded` is the frame's DECODE of `program` (its digest is the key's).
+pub(crate) fn canonical_kind_airs(
+    program: crate::block_whir::BlockProgram<'_>,
+    decoded: &Arc<crate::tables::decode::Decoded>,
+    opts: &crate::ProofOptions,
+    format: &BlockFormat,
+) -> Result<Arc<KindAirs>, String> {
+    let key = (
+        format!("{opts:?}"),
+        format!("{format:?}"),
+        *decoded.elf_digest(),
+    );
+    // Review R-ROUTE2-KINDAIRS L5: a test's thread-local AIR mutator is not in the key, so such
+    // a catalog is neither read from nor written to the process cache.
+    #[cfg(test)]
+    let cacheable = crate::LOCAL_BYTES_INTERACTIONS_FOR_TEST.with(|c| c.borrow().is_none())
+        && !crate::call_tables::CALL_TABLES_UNCHECKED.with(std::cell::Cell::get)
+        && !crate::SHIFTED_HALT_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let cacheable = true;
+    // Review R-ROUTE2-GOV (panic guard, the lead's check 2): governance must be a pure function
+    // of its inputs, never of process history, so a poisoned lock is recovered (its entries are
+    // complete values, inserted whole; the lock is never held while a catalog is built).
+    if cacheable
+        && let Some(hit) = KIND_AIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+    {
+        return Ok(hit.clone());
+    }
+    let airs = catalog_airs(program, decoded, opts, format, 1)?;
+    let mut by_kind = std::collections::BTreeMap::new();
+    for (i, air) in airs.air_refs().iter().enumerate() {
+        by_kind
+            .entry(crate::block_whir::slot_plan::kind_of(air.name()))
+            .or_insert(i);
+    }
+    let kinds = Arc::new(KindAirs { airs, by_kind });
+    if cacheable {
+        // The first catalog cached for the key wins (two threads that missed together return the
+        // same one).
+        return Ok(KIND_AIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert(kinds)
+            .clone());
+    }
+    Ok(kinds)
+}
+
+/// The catalog block's AIRs at `n` tables of every chunked, word and landed call kind and of
+/// LOCAL_BYTES (`n` = 1 for [`canonical_kind_airs`]; tests take `n` = 2 for instances), no page,
+/// by the verifier's own builder.
+fn catalog_airs(
+    program: crate::block_whir::BlockProgram<'_>,
+    decoded: &Arc<crate::tables::decode::Decoded>,
+    opts: &crate::ProofOptions,
+    format: &BlockFormat,
+    n: usize,
+) -> Result<crate::VmAirs, String> {
+    let counts = crate::TableCounts {
+        cpu: n,
+        lt: n,
+        memw: 0,
+        memw_aligned: 0,
+        load: 0,
+        mul: n,
+        dvrm: n,
+        shift: n,
+        branch: n,
+        memw_register: n,
+        eq: n,
+        bytewise: n,
+        store: 0,
+        cpu32: n,
+        keccak: n,
+        keccak_rnd: n,
+        ecsm: 0,
+        ecdas: n,
+        hint: 0,
+        copy: n,
+        blake3: 0,
+        is_wh: 0,
+        ecrec: n,
+    };
+    let parsed = program
+        .parse()
+        .map_err(|e| format!("route 2 kind AIRs: {e:?}"))?;
+    let program = parsed.as_ref();
+    let inputs = crate::BlockAirInputs::new(opts, program, vec![1 << SLOT_CPU_ROWS_LOG; n], &[])
+        .map_err(|e| format!("route 2 kind AIRs: {e:?}"))?
+        .with_decoded(decoded.clone());
+    let mut airs = crate::block_airs(
+        program,
+        opts,
+        &counts,
+        &inputs,
+        format.keccak_rnd,
+        format.ecdas,
+    );
+    airs.with_word_memory_at(opts, [n; 7], &[], format.page_run_log2)
+        .map_err(|e| format!("route 2 kind AIRs: {e:?}"))?;
+    let calls: Vec<(crate::call_tables::CallTable, usize)> = crate::call_tables::CallTable::ALL
+        .iter()
+        .filter(|k| crate::call_tables::caps_of(**k).is_some())
+        .map(|&k| (k, n))
+        .collect();
+    airs.with_call_tables(opts, &calls)
+        .map_err(|e| format!("route 2 kind AIRs: {e:?}"))?;
+    airs.with_local_bytes(opts, n);
+    Ok(airs)
+}
+
+/// The catalog block's CPU height in rows (log): any admitted height; the canonical CPU body is
+/// D10's (`ts_base` 0), never this table's.
+const SLOT_CPU_ROWS_LOG: usize = crate::block_whir::slot_plan::SLOT_CPU_VARS;
+
+/// Route 2, piece A (8t A.1), THE EMISSION CHECK: table `inst` at (`width`, `vars`) is its kind's
+/// canonical AIR `canon` at the same shape: one compiled body ([`r2_same_body`]), the same bus
+/// (interaction count, bus ids, numerators and elements, terms AND constants), the same
+/// preprocessed count and the same table digest at the table's height
+/// ([`stark::multilinear_block::table_digest`]: what the local lookups read of a table; FRONT M1
+/// reads local digests per (kind, height) from this check). A named refusal otherwise.
+pub(crate) fn r2_kind_air_check<'a>(
+    canon: &'a DynAir<'a>,
+    inst: &'a DynAir<'a>,
+    width: usize,
+    vars: usize,
+) -> Result<(), String> {
+    type T = crypto::fiat_shamir::default_transcript::DefaultTranscript<
+        GoldilocksExtension,
+        crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+    >;
+    let kind = crate::block_whir::slot_plan::kind_of(inst.name());
+    let refuse = |what: &str| {
+        Err(format!(
+            "route 2: {} is not its kind {kind}'s canonical AIR ({what}; C4: refuse at admission)",
+            inst.name()
+        ))
+    };
+    if crate::block_whir::slot_plan::kind_of(canon.name()) != kind {
+        return refuse("another kind");
+    }
+    let moved = r2_kind_moved;
+    // Review R-ROUTE2-KINDAIRS (b): the declared trace layout (main width and the rest), not
+    // only the frame's width both sides are built at.
+    let mut inst_layout = stark::traits::AIR::trace_layout(inst);
+    if moved(R2KindMutant::TraceLayout) {
+        inst_layout.0 += 1;
+    }
+    if stark::traits::AIR::trace_layout(canon) != inst_layout {
+        return refuse("trace layout");
+    }
+    let built = |air: &'a DynAir<'a>| Shapes::build(&[air], &[(width, vars)], &[0]);
+    let (c, i) = (built(canon)?, built(inst)?);
+    if !r2_same_body(&c, &i) {
+        return refuse("constraint program");
+    }
+    // Review R-ROUTE2-KINDAIRS L2: the fixed program compiles the body at the kind's capacity:
+    // equal there too.
+    if let Some(cap) = super::route2_phase_c::kind_capacity(&kind).filter(|&cap| cap != vars) {
+        let at_cap = |air: &'a DynAir<'a>| Shapes::build(&[air], &[(width, cap)], &[0]);
+        if !r2_same_body(&at_cap(canon)?, &at_cap(inst)?) {
+            return refuse("constraint program at the kind's capacity");
+        }
+    }
+    let (cb, ib) = (&c.buses[0], &i.buses[0]);
+    let same_affine = |x: &multilinear::logup::Affine<GoldilocksExtension>,
+                       y: &multilinear::logup::Affine<GoldilocksExtension>| {
+        x.terms() == y.terms() && x.constant_term() == y.constant_term()
+    };
+    if cb.len() != ib.len()
+        || cb.iter().zip(ib).any(|(x, y)| {
+            x.bus_id != y.bus_id
+                || !same_affine(&x.numerator, &y.numerator)
+                || x.elements.len() != y.elements.len()
+                || x.elements
+                    .iter()
+                    .zip(&y.elements)
+                    .any(|(a, b)| !same_affine(a, b))
+        })
+    {
+        return refuse("bus interactions");
+    }
+    let pre = |a: &DynAir<'_>| {
+        if a.is_preprocessed() {
+            a.num_precomputed_columns()
+        } else {
+            0
+        }
+    };
+    // Review R-ROUTE2-KINDAIRS L3: the body already compares the layout's preprocessed count;
+    // kept as a named defence on the AIR's declared count (the table digest's input).
+    if pre(canon) != pre(inst) + usize::from(moved(R2KindMutant::PreCount)) {
+        return refuse("preprocessed count");
+    }
+    let digest = |a: &DynAir<'_>, vars: usize| {
+        stark::multilinear_block::table_digest::<GoldilocksExtension, T>(
+            vars,
+            width,
+            pre(a),
+            a.bus_interactions(),
+        )
+    };
+    let inst_vars = vars + usize::from(moved(R2KindMutant::DigestHeight));
+    if digest(canon, vars) != digest(inst, inst_vars) {
+        return refuse("table digest");
+    }
+    Ok(())
+}
+
+/// The emission check over a block: every table of the frame whose kind is not an instance kind
+/// ([`R2_INSTANCE_KINDS`]) has a canonical AIR and is it ([`r2_kind_air_check`]).
+///
+/// The tables are checked on the plan's threads ([`on_plan_threads`]): each check reads only its
+/// table and its kind's AIR, and the first refusal in table order is the one returned, so the
+/// verdict and its reason are the serial loop's.
+pub(crate) fn r2_check_kind_airs(frame: &BlockFrame, kinds: &KindAirs) -> Result<(), String> {
+    let refs = frame.airs.air_refs();
+    let check = |t: usize| -> Result<(), String> {
+        let air = refs[t];
+        let kind = crate::block_whir::slot_plan::kind_of(air.name());
+        if R2_INSTANCE_KINDS.contains(&kind.as_str()) {
+            return Ok(());
+        }
+        let canon = kinds
+            .get(&kind)
+            .map_err(|e| format!("{e} (table {t}; C4: refuse at admission)"))?;
+        let (width, vars) = frame.shapes[t];
+        r2_kind_air_check(canon, air, width, vars)
+    };
+    on_plan_threads(refs.len(), |t| Ok(check(t)))?
+        .into_iter()
+        .collect()
+}
+
+/// Route 2, D12.2 (review R-ROUTE2-FRONT M1): group `g`'s local digest suffix is at data shape
+/// ([`super::route2_digests`]): a local group (F, the last K) of the bounded front under the slot
+/// iteration. One predicate, the leaf's and the packer's.
+fn r2_local_digest_scope(plan: &WhirBlockPlan, g: usize) -> bool {
+    let replace = plan.route2_leaf.as_ref().is_some_and(|r| r.replace);
+    plan.r2_front() && (plan.local_classes(g).is_some() || replace) && r2_local_capable(plan, g)
+}
+
+/// D12 / D12.3b: group `g` runs the local argue at data shape (every F group and the last K: the
+/// variable groups under the slot iteration; W, P and the fixed classes do not).
+fn r2_local_capable(plan: &WhirBlockPlan, g: usize) -> bool {
+    // F and the last K only: P is a variable, slot-iterated group with no local slot.
+    let class = plan
+        .route2_leaf
+        .as_ref()
+        .and_then(|l| l.classes.chars().nth(g));
+    matches!(class, Some('F' | 'K')) && r2_variable_group(plan, g) && r2_slot_iteration(plan, g)
+}
+
+/// D12.2: in the REPLACING mode the partition walk's cells (`walk`, `live`) are hinted before the
+/// group's local argue (its digest suffix reads them; phase C reuses the same cells): the packer
+/// writes them first. One predicate, the leaf's and the packer's.
+fn r2_early_walk(plan: &WhirBlockPlan, g: usize) -> bool {
+    r2_local_digest_scope(plan, g) && plan.route2_leaf.as_ref().is_some_and(|r| r.replace)
+}
+
+/// [`r2_local_digests`]' output: each slot position's digest halves and the walk that reads them.
+struct R2LocalDigests {
+    by_pos: Vec<[crate::lfm::builder::Felt; super::route2_digests::DIGEST_HALVES]>,
+    walk: Vec<crate::lfm::builder::Felt>,
+    live: Vec<crate::lfm::builder::Felt>,
+    /// The replacing mode: `walk` / `live` are the partition walk's hinted cells (phase C reuses
+    /// them) and the suffix replaces the native one. Otherwise (the differential) the plan's walk
+    /// as constants, and the data-shape draws are asserted equal to the native ones.
+    hinted: bool,
+}
+
+/// ★ Route 2, D12.2 (review R-ROUTE2-FRONT M1): group `g`'s local digests at data shape
+/// ([`super::route2_digests`]), `None` off [`r2_local_digest_scope`]. Per slot position of the
+/// group's slot list ([`r2_typed_parts`]): a non-CPU kind's digests per admitted height
+/// (`kind_lo..=kind_capacity`) from its canonical AIR ([`canonical_kind_airs`], at the list's
+/// width), selected by B1's height cells; CPU's in-circuit from D10's canonical AIR and the
+/// slot's `ts_base` cell. The walk: hinted here in the replacing mode ([`r2_early_walk`];
+/// `push_walk_words`' order), the plan's constants in the differential. Emission check (the
+/// per-block consumer, fail closed): every member's native digest is its slot's selection at
+/// its height (CPU: at its `ts_base`).
+#[allow(clippy::too_many_arguments)]
+fn r2_local_digests<'a>(
+    b: &mut LfmBuilder,
+    plan: &'a WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    list: &R2ListCell<'a>,
+) -> Result<Option<R2LocalDigests>, String> {
+    use super::route2_digests::{
+        DigestMutation, DigestSlotCells, SlotDigest, cpu_digest_template, emit_slot_digest,
+        slot_digest_host,
+    };
+    type T = multilinear::whir_hash::WhirSponge;
+    if !r2_local_digest_scope(plan, g) {
+        return Ok(None);
+    }
+    let leaf = plan.route2_leaf.as_ref().ok_or("route 2 D12.2: no leaf")?;
+    let kinds = leaf.kinds.as_ref().ok_or("route 2 D12.2: no kind AIRs")?;
+    let local = plan
+        .local
+        .as_ref()
+        .ok_or("route 2 D12.2: a block without local lookups (C4: refuse at admission)")?;
+    let list = r2_list_once(list, plan, g, refs, tables)?;
+    let cells = R2GroupCells::of(plan, front, g, tables.len())?
+        .ok_or("route 2 D12.2: no descriptor cells")?;
+    let ns = list.records.len();
+    let n = list.slot.len();
+    if ns == 0 || n == 0 || n > ns || list.positions.len() != ns {
+        return Err(format!(
+            "route 2 D12.2: group {g}: {n} members over {ns} slots"
+        ));
+    }
+    let hinted = leaf.replace;
+    let (walk, live) = if hinted {
+        if leaf.carried.get(g).copied().flatten().is_none() || plan.routed(g).is_none() {
+            return Err(format!(
+                "route 2 D12.2: group {g} is a local group of the replacing mode that is not \
+                 carried and routed (its partition walk is the suffix's)"
+            ));
+        }
+        let mut hint_n = |b: &mut LfmBuilder| -> Vec<crate::lfm::builder::Felt> {
+            (0..ns)
+                .map(|_| {
+                    let c = b.hint_felt(arena, *at);
+                    *at += 1;
+                    c
+                })
+                .collect()
+        };
+        let walk = hint_n(b);
+        let live = hint_n(b);
+        (walk, live)
+    } else {
+        let order: Vec<usize> = list
+            .slot
+            .iter()
+            .copied()
+            .chain((0..ns).filter(|s| !list.slot.contains(s)))
+            .collect();
+        let walk = order
+            .iter()
+            .map(|&s| b.felt_const(FE::from(s as u64)))
+            .collect();
+        let live = (0..ns)
+            .map(|i| b.felt_const(FE::from(u64::from(i < n))))
+            .collect();
+        (walk, live)
+    };
+    let kinds_of_range = super::route2_descriptor::slots_of(&leaf.classes)?;
+    let pre = |a: &DynAir<'_>| {
+        if a.is_preprocessed() {
+            a.num_precomputed_columns()
+        } else {
+            0
+        }
+    };
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
+    // `local-digest-height[-noassert]`: the first member whose kind has two admitted heights
+    // selects the next height's digest.
+    #[cfg(feature = "r2-fault")]
+    let fault_slot: Option<usize> = super::route2_open::r2_fault_word()
+        .filter(|w| w.starts_with("local-digest-height"))
+        .and_then(|_| {
+            list.slot.iter().copied().find(|&s| {
+                let kind = crate::block_whir::slot_plan::RECORD_KINDS
+                    [kinds_of_range[list.records[s]].1 as usize];
+                kind != "CPU"
+                    && super::route2_phase_c::kind_capacity(kind)
+                        .is_some_and(|c| c > super::route2_phase_c::kind_lo(kind))
+            })
+        });
+    #[cfg(not(feature = "r2-fault"))]
+    let fault_slot: Option<usize> = None;
+    let mut memo: std::collections::HashMap<&'static str, SlotDigest> = Default::default();
+    let mut sources: Vec<SlotDigest> = Vec::with_capacity(ns);
+    let mut by_pos = Vec::with_capacity(ns);
+    for s in 0..ns {
+        let rec = list.records[s];
+        let kind: &'static str = crate::block_whir::slot_plan::RECORD_KINDS[kinds_of_range
+            .get(rec)
+            .ok_or("route 2 D12.2: a record past the slots")?
+            .1
+            as usize];
+        let width = list.cap_owned.layouts[s].slot_of().len();
+        let d = match memo.get(kind) {
+            Some(d) => d.clone(),
+            None => {
+                let d = if kind == "CPU" {
+                    let airs = leaf
+                        .cpu_d10
+                        .as_ref()
+                        .ok_or("route 2 D12.2: a CPU slot without D10's canonical CPU")?;
+                    cpu_digest_template(
+                        airs[0].bus_interactions(),
+                        airs[1].bus_interactions(),
+                        width,
+                        pre(&*airs[0]),
+                        crate::tables::cpu::TIMESTAMP_STRIDE,
+                    )?
+                } else {
+                    let canon = kinds.get(kind)?;
+                    let cap = super::route2_phase_c::kind_capacity(kind)
+                        .ok_or_else(|| format!("route 2 D12.2: kind {kind} has no capacity"))?;
+                    let lo = super::route2_phase_c::kind_lo(kind);
+                    SlotDigest::ByHeight(
+                        (lo..=cap)
+                            .map(|h| {
+                                (
+                                    h,
+                                    stark::multilinear_block::table_digest::<GoldilocksExtension, T>(
+                                        h,
+                                        width,
+                                        pre(canon),
+                                        canon.bus_interactions(),
+                                    ),
+                                )
+                            })
+                            .collect(),
+                    )
+                };
+                memo.insert(kind, d.clone());
+                d
+            }
+        };
+        let sc = cells
+            .slots
+            .get(list.positions[s])
+            .ok_or("route 2 D12.2: a slot position past the descriptor's")?;
+        let ts = if kind == "CPU" {
+            front
+                .r2_ts
+                .as_ref()
+                .and_then(|t| t.get(rec).copied().flatten())
+        } else {
+            None
+        };
+        let mutation = if fault_slot == Some(s) {
+            eprintln!(
+                "R2FAULT local-digest-height: group {g} slot {s} ({kind}) reads the next height"
+            );
+            DigestMutation::OtherHeight
+        } else {
+            DigestMutation::Honest
+        };
+        by_pos.push(emit_slot_digest(
+            b,
+            &d,
+            &DigestSlotCells {
+                presence: sc.presence,
+                height: sc.height,
+                unary: &sc.unary,
+                ts,
+            },
+            mutation,
+        )?);
+        sources.push(d);
+    }
+    // The per-block consumer: each member's native digest is its slot's selection (a group with
+    // no local argue absorbs no digest natively: its speculative local transcript is discarded).
+    let cpu_rows = r2_cpu_rows(plan, refs)?;
+    let start = plan.group_start(g);
+    let checked: &[usize] = if plan.local_classes(g).is_some() {
+        tables
+    } else {
+        &[]
+    };
+    for (m, &t) in checked.iter().enumerate() {
+        let s = list.slot[m];
+        let h = plan.frame.shapes[t].1;
+        let ts = r2_cpu_ts_host(&cpu_rows, list.records[s]);
+        let want = local
+            .digests
+            .get(start + m)
+            .ok_or("route 2 D12.2: a member past the plan's digests")?;
+        if slot_digest_host::<T>(&sources[s], h, ts).as_ref() != Some(want) {
+            return Err(format!(
+                "route 2 D12.2: group {g} member {m} ({}) at 2^{h}: its digest is not its slot's \
+                 kind's at that height (C4: refuse at admission)",
+                refs[t].name()
+            ));
+        }
+    }
+    Ok(Some(R2LocalDigests {
+        by_pos,
+        walk,
+        live,
+        hinted,
+    }))
+}
+
+/// D12.3a: the local stream's caps: one unit a bin (`units = bins`), one position a bin, no
+/// combine draw, `K_cap` ladder slots. Verifier constants of the slot list.
+fn r2_local_caps(units: usize, k_cap: usize) -> super::route2_routing::RouteCaps {
+    super::route2_routing::RouteCaps {
+        units,
+        bins: units,
+        trees: 1,
+        draws: 1,
+        coords: 0,
+        chunks: 1,
+        slots: k_cap,
+        stair: None,
+    }
+}
+
+/// D12.3a (the replacing mode): the native local argue's words in the data-shape stream's layout
+/// ([`super::route2_routing::push_routed_words`] over [`r2_local_caps`]): unit `u`'s output and
+/// ladder its local member's (`unit_of`), an absent unit's zeros (dead data is zeros).
+fn push_r2_local_words(
+    words: &mut Vec<LfmWord>,
+    argue: Option<&stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>>,
+    shape: &R2LocalUnitShape,
+) -> Result<(), String> {
+    let u_cap = shape.lslots.len();
+    let (outs, ladders) = argue.map_or((&[][..], &[][..]), |a| (&a.bus_outputs[..], &a.gkr[..]));
+    if outs.len() != shape.unit_of.len() || ladders.len() != shape.unit_of.len() {
+        return Err(format!(
+            "route 2 D12.3: the native local argue carries {} outputs and {} ladders for {} local \
+             members",
+            outs.len(),
+            ladders.len(),
+            shape.unit_of.len()
+        ));
+    }
+    let mut outputs = vec![(FEE::zero(), FEE::zero()); u_cap];
+    let mut gkr: Vec<multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>> = (0..u_cap)
+        .map(|_| multilinear::gkr_lockstep::LockstepProof { layers: Vec::new() })
+        .collect();
+    for (j, &u) in shape.unit_of.iter().enumerate() {
+        outputs[u] = outs[j];
+        gkr[u] = ladders[j].clone();
+    }
+    // TEST FAULT (D12.3a, feature `r2-fault`; must not exist in any PR):
+    // `local-absent-output[-noassert|-nobalance]`: the first ABSENT unit's output p is one.
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word().is_some_and(|w| w.starts_with("local-absent-output")) {
+        match (0..u_cap).find(|u| !shape.unit_of.contains(u)) {
+            Some(u) => {
+                eprintln!("R2FAULT local-absent-output: absent local unit {u}'s output p is one");
+                outputs[u].0 = FEE::one();
+            }
+            None => eprintln!("R2FAULT local-absent-output: every local unit present (vacuous)"),
+        }
+    }
+    super::route2_routing::push_routed_words(
+        words,
+        &outputs,
+        &gkr,
+        r2_local_caps(u_cap, shape.k_cap),
+    )
+}
+
+/// ★ Route 2, D12.3a (the replacing mode): group `g`'s LOCAL ARGUE at data shape, replacing the
+/// native local ladders on its local transcript `own` (right after `z_g, α_g`, D12.2): the
+/// local units' wires hinted in [`push_r2_local_words`]' layout; an ABSENT unit's output asserted
+/// zero (class (a): canonical dead data); [`super::route2_routing::emit_routed_stream`] at a fixed
+/// route (unit / bin = the `u`-th local slot, live by presence, its tree height from the height
+/// cells, one chunk: D12.1's construction, there asserted equal to native); THE LOCAL BALANCE
+/// `Σ_u p_u / (q_u + 1 − presence_u) = 0` (an absent unit's share `0 / 1`); the local state after
+/// the stream (its dual state collapsed) for the fork. Returns that state, each table's local
+/// claim (a local member's from its unit, its point cut at the native tree's variables: per
+/// block, phase C's local split) and the unit count.
+#[allow(clippy::too_many_arguments)]
+fn emit_r2_local_stream(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    g: usize,
+    lu: &R2LocalUnits,
+    own: &mut WhirTranscript,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+) -> Result<R2LocalStreamOut, String> {
+    use super::route2_routing::{RouteMutation, RoutedMember, RoutedPosition};
+    // Review R-ROUTE2-BYPOS M2: ONE path for every local-capable group, with or without a local
+    // table: nothing here reads the block's native local classes (the per-table claims and the
+    // native member lists are gone; `unit_of` / `tree_vars` stay emission checks of
+    // [`r2_local_unit_shape`] and feed no instruction).
+    #[cfg(not(feature = "r2-fault"))]
+    let _ = plan;
+    let u_cap = lu.presence.len();
+    let k_cap = lu.k_cap;
+    if u_cap == 0 {
+        return Err(format!("route 2 D12.3: group {g}: no local unit"));
+    }
+    let zero = b.felt_const(FE::zero());
+    let one = b.felt_const(FE::one());
+    let zero_e = b.ext_const(&FEE::zero());
+    let one_e = b.ext_const(&FEE::one());
+    let width = 2 * k_cap + 2;
+    let heads = (0..u_cap)
+        .map(|u| {
+            let id = b.felt_const(FE::from(u as u64));
+            (
+                lu.presence[u],
+                vec![RoutedPosition {
+                    live: lu.presence[u],
+                    id,
+                    unary: lu.unary[u].clone(),
+                }],
+                vec![zero],
+            )
+        })
+        .collect();
+    let (outputs, bins) =
+        super::route2_routing::hint_routed_wires(b, arena, at, heads, r2_local_caps(u_cap, k_cap));
+    #[cfg(feature = "r2-fault")]
+    let word = super::route2_open::r2_fault_word();
+    #[cfg(feature = "r2-fault")]
+    let (canonical, balance) = (
+        !matches!(
+            word.as_deref(),
+            Some("local-absent-output-noassert" | "local-absent-output-nobalance")
+        ),
+        word.as_deref() != Some("local-absent-output-nobalance"),
+    );
+    #[cfg(not(feature = "r2-fault"))]
+    let (canonical, balance) = (true, true);
+    let mut absent = Vec::with_capacity(u_cap);
+    for u in 0..u_cap {
+        let a = b.sub(one, lu.presence[u]);
+        if canonical {
+            for v in [outputs[u].0, outputs[u].1] {
+                let d = b.emul_base(v, a);
+                b.assert_eq_ext(d, zero_e);
+            }
+        }
+        absent.push(a);
+    }
+    let members: Vec<RoutedMember> = (0..u_cap)
+        .map(|u| RoutedMember {
+            present: lu.presence[u],
+            slot: b.felt_const(FE::from(lu.records[u] as u64)),
+            chunks: vec![lu.presence[u]],
+            leaf_at: vec![b.felt_const(FE::from((u * width) as u64))],
+            draw_at: Vec::new(),
+        })
+        .collect();
+    // D12.3b: bin 0 is live iff the group has a local table (`any_local`); with every unit absent
+    // the stream executes and its transcript is discarded (the fork absorbs it iff `any_local`).
+    let (claims_u, dual) = super::route2_routing::emit_routed_stream_entry(
+        b,
+        own,
+        &outputs,
+        &bins,
+        &members,
+        RouteMutation::Honest,
+        &super::route2_routing::StreamEntry {
+            first_live: Some(lu.any),
+            prefix: None,
+            positions_only: false,
+        },
+    );
+    // The local balance over every unit (an absent unit's share is 0 / 1).
+    let mut sum = zero_e;
+    for (u, &(p, q)) in outputs.iter().enumerate() {
+        let a = b.emul_base(one_e, absent[u]);
+        let qa = b.eadd(q, a);
+        let share = emit_share(b, p, qa);
+        sum = b.eadd(sum, share);
+    }
+    if balance && !local_fault!(NoLocalBalance) {
+        b.assert_eq_ext(sum, zero_e);
+    }
+    let mut after = dual.collapse(b);
+    let state = after.state_digest(b);
+    // D12.4: the local pairs BY LIST POSITION (no per-table map): unit u's claim at position
+    // lslots[u], its interaction coordinates (the kind's bits) and its rows over the slot body's
+    // capacity masked by the slot's height unary, every value times the unit's presence.
+    #[cfg(feature = "r2-fault")]
+    let any_print = u8::from(plan.local_classes(g).is_some());
+    #[cfg(not(feature = "r2-fault"))]
+    let any_print = 0u8;
+    let by_pos = r2_local_pairs_by_pos(b, g, &claims_u, lu, (zero, one, zero_e, one_e), any_print)?;
+    Ok(R2LocalStreamOut {
+        state,
+        units: u_cap,
+        by_pos,
+    })
+}
+
+/// D12.4: the local pairs BY LIST POSITION from the local stream's unit claims `claims_u` (one a
+/// unit): unit `u`'s pair at position `lslots[u]`, its interaction coordinates (the kind's `bits`)
+/// and its rows over the slot body's capacity masked by the slot's height unary, every value times
+/// the unit's presence. ONE function: [`emit_r2_local_stream`] and the by-position fixture (review
+/// R-ROUTE2-BYPOS M1). `consts` = the builder's (0, 1) felts and (0, 1) exts; `any_print` only
+/// labels the test faults' lines.
+fn r2_local_pairs_by_pos(
+    b: &mut LfmBuilder,
+    g: usize,
+    claims_u: &[super::route2_routing::MemberClaim],
+    lu: &R2LocalUnits,
+    consts: (
+        crate::lfm::builder::Felt,
+        crate::lfm::builder::Felt,
+        Ext,
+        Ext,
+    ),
+    any_print: u8,
+) -> Result<Vec<Option<super::route2_phase_c::LocalPos>>, String> {
+    #[cfg(not(feature = "r2-fault"))]
+    let _ = any_print;
+    let (zero, one, zero_e, one_e) = consts;
+    #[cfg(not(feature = "r2-fault"))]
+    let _ = one_e;
+    let u_cap = lu.presence.len();
+    if [
+        lu.lslots.len(),
+        lu.bits.len(),
+        lu.caps.len(),
+        lu.row_unary.len(),
+    ] != [u_cap; 4]
+        || lu.lslots.iter().any(|&s| s >= lu.ns)
+    {
+        return Err(format!("route 2 D12.4: group {g}: local unit shapes"));
+    }
+    if claims_u.len() != u_cap {
+        return Err(format!(
+            "route 2 D12.4: group {g}: {} unit claims for {u_cap} units",
+            claims_u.len()
+        ));
+    }
+    let mut by_pos: Vec<Option<super::route2_phase_c::LocalPos>> = vec![None; lu.ns];
+    for u in 0..u_cap {
+        let c = &claims_u[u];
+        let (kl, cap, pr) = (lu.bits[u], lu.caps[u], lu.presence[u]);
+        if !c.combine.is_empty() || c.point.len() < kl + cap || lu.row_unary[u].len() != cap {
+            return Err(format!(
+                "route 2 D12.4: group {g}: unit {u}'s claim has {} coordinates for {kl} + {cap}",
+                c.point.len()
+            ));
+        }
+        // TEST FAULTS (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-BYPOS M1 /
+        // L1, the lead's condition (2)): on unit 0, `local-split-off-by-one` reads the interaction
+        // coordinates one further on (`point[1..kl + 1]`, rows from `kl + 1`: lengths kept, the
+        // coordinate past the point zero) and `local-rows-mask-short` masks the rows by `[h - 1 >
+        // j]`: each changes a PRESENT unit's pair, level 1 must refuse (barrier: phase C's rebuilt
+        // = residual; the `-noassert` twins drop that assert and must PROVE: it is the only
+        // barrier). `local-rows-mask-long` masks by `[h + 1 > j]` (must PROVE: the claim's
+        // rows past the height are zero, the long side of the mask is redundant).
+        #[cfg(feature = "r2-fault")]
+        let (shift, mask_shift): (usize, i64) = match super::route2_open::r2_fault_word().as_deref()
+        {
+            Some("local-split-off-by-one" | "local-split-off-by-one-noassert") if u == 0 => (1, 0),
+            Some("local-rows-mask-short" | "local-rows-mask-short-noassert") if u == 0 => (0, 1),
+            Some("local-rows-mask-long") if u == 0 => (0, -1),
+            _ => (0, 0),
+        };
+        #[cfg(not(feature = "r2-fault"))]
+        let (shift, mask_shift): (usize, i64) = (0, 0);
+        #[cfg(feature = "r2-fault")]
+        if (shift, mask_shift) != (0, 0) {
+            eprintln!(
+                "R2FAULT {}: group {g} local unit {u} (split at {}, mask [h {} > j]; any_local {}, \
+                 present local units {})",
+                super::route2_open::r2_fault_word().unwrap_or_default(),
+                kl + shift,
+                match mask_shift {
+                    1 => "- 1",
+                    -1 => "+ 1",
+                    _ => "+ 0",
+                },
+                any_print,
+                lu.unit_of.len()
+            );
+        }
+        let coord = |i: usize| c.point.get(i).copied().unwrap_or(zero_e);
+        let interaction: Vec<Ext> = (0..kl).map(|i| b.emul_base(coord(i + shift), pr)).collect();
+        let mask = |j: usize| -> crate::lfm::builder::Felt {
+            match mask_shift {
+                0 => lu.row_unary[u][j],
+                // [h - 1 > j] = [h > j + 1]
+                1 => lu.row_unary[u].get(j + 1).copied().unwrap_or(zero),
+                // [h + 1 > j] = [h > j - 1], and 1 at j = 0
+                _ => j.checked_sub(1).map_or(one, |i| lu.row_unary[u][i]),
+            }
+        };
+        let rows: Vec<Ext> = (0..cap)
+            .map(|j| b.emul_base(coord(kl + shift + j), mask(j)))
+            .collect();
+        let p = b.emul_base(c.p, pr);
+        let q = b.emul_base(c.q, pr);
+        // TEST FAULT (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-LOCALARGUE
+        // L1): `local-stream-claim-bump` adds one to unit 0's stream claim p (a present unit in a
+        // group with a local table) before phase C reads it: level 1 must refuse.
+        #[cfg(feature = "r2-fault")]
+        let p = if u == 0
+            && super::route2_open::r2_fault_word().as_deref() == Some("local-stream-claim-bump")
+        {
+            eprintln!(
+                "R2FAULT local-stream-claim-bump: group {g} local unit {u} p + 1 (any_local {})",
+                any_print
+            );
+            let one = b.ext_const(&FEE::one());
+            b.eadd(p, one)
+        } else {
+            p
+        };
+        by_pos[lu.lslots[u]] = Some(super::route2_phase_c::LocalPos {
+            interaction,
+            rows,
+            p,
+            q,
+        });
+    }
+    // TEST FAULT (feature `r2-fault`; must not exist in any PR; review R-ROUTE2-BYPOS L1):
+    // `local-absent-claim-nonzero` sets every ABSENT unit's by-position p to one (on the host's
+    // knowledge of absence: the units no native local member sits at, `unit_of`; fault only): no
+    // live step reads an absent position, so level 1 must PROVE. (Its first version took the
+    // present units as a prefix and hit LOCAL_BYTES, present after an absent KECCAK_RND.)
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word().as_deref() == Some("local-absent-claim-nonzero") {
+        let absent: Vec<usize> = (0..u_cap).filter(|u| !lu.unit_of.contains(u)).collect();
+        for &u in &absent {
+            if let Some(lp) = by_pos[lu.lslots[u]].as_mut() {
+                lp.p = one_e;
+            }
+        }
+        if !absent.is_empty() {
+            eprintln!(
+                "R2FAULT local-absent-claim-nonzero: group {g} units {absent:?} absent of {u_cap}, \
+                 their p set to one (any_local {}, present units {:?})",
+                any_print, lu.unit_of
+            );
+        }
+    }
+    // TEST FAULT (feature `r2-fault`; must not exist in any PR; D12.4): `local-pos-swap` gives
+    // units 0 and 1 (two present KECCAK_RND units of a group with a local table) each other's
+    // position: phase C reads a pair at another slot than its unit's: level 1 must refuse.
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word().as_deref() == Some("local-pos-swap")
+        && lu.unit_of.len() >= 2
+        && lu.unit_of[..2] == [0, 1]
+    {
+        eprintln!(
+            "R2FAULT local-pos-swap: group {g} units 0 and 1 (positions {} and {}) exchanged",
+            lu.lslots[0], lu.lslots[1]
+        );
+        by_pos.swap(lu.lslots[0], lu.lslots[1]);
+    }
+    Ok(by_pos)
+}
+
+/// [`emit_r2_local_stream`]'s output: the local state for the fork, the unit count, and the local
+/// pairs by list position (D12.4).
+struct R2LocalStreamOut {
+    state: super::edsl::WrapDigest,
+    units: usize,
+    by_pos: Vec<Option<super::route2_phase_c::LocalPos>>,
+}
+
+/// D12.1 / D12.3: a local group's LOCAL UNITS over its slot list ([`r2_typed_parts`]): unit `u`
+/// = the `u`-th position whose kind has a local pair (`lmark`: F's KECCAK_RND x3 and
+/// LOCAL_BYTES, the last K's KECCAK_RND x5 and LOCAL_BYTES; D2: one unit a bin, B4a's dead-able
+/// slots), its presence B1's cell, its tree height in unary `[h + b > i]` (`2·K_cap` cells) from
+/// the slot's height cells and its kind's local interaction bits `b`, `K_cap = ceil((cap + b) /
+/// 2)` over the units. Emission checks (named errors): the native local plan is one unit a bin in
+/// local member order, every local member at a local slot in slot order (`unit_of`, increasing),
+/// its tree `h + b` variables (`tree_vars`, the native local claim's length: per block).
+struct R2LocalUnits {
+    /// D12.3b (the lead's condition 1): `any_local` = LOCAL_BYTES' presence, with the structural
+    /// facts asserted: the KECCAK_RND units fill as a prefix and LOCAL_BYTES is present iff the
+    /// first KECCAK_RND is (so `any_local` is the OR of every local slot's presence).
+    any: crate::lfm::builder::Felt,
+    presence: Vec<crate::lfm::builder::Felt>,
+    unary: Vec<Vec<crate::lfm::builder::Felt>>,
+    /// Per unit: its B1 record.
+    records: Vec<usize>,
+    /// Per local member `j` (the native local class's member order): its unit.
+    unit_of: Vec<usize>,
+    /// Per local member `j`: its native tree's variables.
+    tree_vars: Vec<usize>,
+    k_cap: usize,
+    /// D12.4: per unit its list position, its kind's local bits, its slot body's capacity and
+    /// the slot's height unary `[h > j]` (B1's cells, `j < cap`); the list's length.
+    lslots: Vec<usize>,
+    bits: Vec<usize>,
+    caps: Vec<usize>,
+    row_unary: Vec<Vec<crate::lfm::builder::Felt>>,
+    ns: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn r2_local_units<'a>(
+    b: &mut LfmBuilder,
+    plan: &'a WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+    classes: Option<&GroupClasses>,
+    list: &R2ListCell<'a>,
+) -> Result<R2LocalUnits, String> {
+    let cells = R2GroupCells::of(plan, front, g, tables.len())?
+        .ok_or("route 2 D12: no descriptor cells")?;
+    let shape = r2_local_unit_shape(plan, g, refs, tables, classes, list)?;
+    let zero = b.felt_const(FE::zero());
+    let mut presence = Vec::with_capacity(shape.lslots.len());
+    let mut unary = Vec::with_capacity(shape.lslots.len());
+    let mut row_unary = Vec::with_capacity(shape.lslots.len());
+    for (u, &pos) in shape.positions.iter().enumerate() {
+        let slot_cells = cells
+            .slots
+            .get(pos)
+            .ok_or("route 2 D12: a local unit past the descriptor's slots")?;
+        if slot_cells.unary.len() < shape.caps[u] {
+            return Err(format!(
+                "route 2 D12.4: unit {u}'s height cells ({}) under its capacity {}",
+                slot_cells.unary.len(),
+                shape.caps[u]
+            ));
+        }
+        row_unary.push(slot_cells.unary[..shape.caps[u]].to_vec());
+        let p = slot_cells.presence;
+        let bs = shape.bits[u];
+        presence.push(p);
+        unary.push(
+            (0..2 * shape.k_cap)
+                .map(|i| match i.checked_sub(bs) {
+                    None => p,
+                    Some(r) => slot_cells.unary.get(r).copied().unwrap_or(zero),
+                })
+                .collect(),
+        );
+    }
+    let u_cap = presence.len();
+    if u_cap < 2
+        || shape.kinds[u_cap - 1] != "LOCAL_BYTES"
+        || shape.kinds[..u_cap - 1].iter().any(|k| *k != "KECCAK_RND")
+    {
+        return Err(format!(
+            "route 2 D12.3: group {g}'s local units are {:?}, not KECCAK_RND x n then LOCAL_BYTES",
+            shape.kinds
+        ));
+    }
+    // TEST FAULT (D12.3b condition 4; must not exist in any PR): `local-presence-move-nostruct`
+    // drops the structural asserts.
+    #[cfg(feature = "r2-fault")]
+    let structural = !super::route2_open::r2_fault_local_presence().1;
+    #[cfg(not(feature = "r2-fault"))]
+    let structural = true;
+    let any = emit_local_any(b, &presence, structural, structural);
+    Ok(R2LocalUnits {
+        any,
+        presence,
+        unary,
+        records: shape.records,
+        unit_of: shape.unit_of,
+        tree_vars: shape.tree_vars,
+        k_cap: shape.k_cap,
+        lslots: shape.lslots,
+        bits: shape.bits,
+        caps: shape.caps,
+        row_unary,
+        ns: shape.ns,
+    })
+}
+
+/// D12.3b (the lead's condition 1; review R-ROUTE2-LOCALARGUE M2): a group's `any_local` from its
+/// local units' presences (`KECCAK_RND x (n - 1)` then LOCAL_BYTES, boolean B1 cells): LOCAL_BYTES'
+/// presence, with `prefix` the KECCAK_RND presences asserted non-increasing (the one structural
+/// check with its own effect: without it `[0, 1, 0, 0]` gives `any = 0` with a local table
+/// present) and `tie` LOCAL_BYTES' presence asserted equal to the first KECCAK_RND's (REDUNDANT,
+/// KEPT: the local stream asserts bin 0's liveness = `any`, `route2_routing.rs`
+/// `emit_routed_stream_entry`). With both, `any` is the OR of every local presence.
+fn emit_local_any(
+    b: &mut LfmBuilder,
+    presence: &[crate::lfm::builder::Felt],
+    prefix: bool,
+    tie: bool,
+) -> crate::lfm::builder::Felt {
+    let n = presence.len();
+    assert!(n >= 2, "KECCAK_RND units then LOCAL_BYTES");
+    let zero = b.felt_const(FE::zero());
+    let one = b.felt_const(FE::one());
+    if prefix {
+        for u in 0..n - 2 {
+            let gap = b.sub(one, presence[u]);
+            let bad = b.mul(presence[u + 1], gap);
+            b.assert_eq(bad, zero);
+        }
+    }
+    let any = presence[n - 1];
+    if tie {
+        b.assert_eq(any, presence[0]);
+    }
+    any
+}
+
+/// [`R2LocalUnits`]' shape (the packer's and the leaf's: one function): per unit its list
+/// position, its class-range position, its record and its local bits; `unit_of`, `tree_vars`,
+/// `K_cap`.
+struct R2LocalUnitShape {
+    lslots: Vec<usize>,
+    kinds: Vec<&'static str>,
+    positions: Vec<usize>,
+    records: Vec<usize>,
+    bits: Vec<usize>,
+    unit_of: Vec<usize>,
+    tree_vars: Vec<usize>,
+    k_cap: usize,
+    caps: Vec<usize>,
+    ns: usize,
+}
+
+fn r2_local_unit_shape_inner<'a>(
+    plan: &'a WhirBlockPlan,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+    classes: Option<&GroupClasses>,
+    list: &R2ListCell<'a>,
+) -> Result<R2LocalUnitShape, String> {
+    let list = r2_list_once(list, plan, g, refs, tables)?;
+    let (_, lmark) = list.marks();
+    let lslots: Vec<usize> = (0..lmark.len()).filter(|&s| lmark[s]).collect();
+    let u_cap = lslots.len();
+    let leaf = plan.route2_leaf.as_ref().ok_or("route 2 D12: no leaf")?;
+    let kinds_of_range = super::route2_descriptor::slots_of(&leaf.classes)?;
+    let kinds: Vec<&'static str> = lslots
+        .iter()
+        .map(|&s| {
+            kinds_of_range
+                .get(list.records[s])
+                .map(|k| crate::block_whir::slot_plan::RECORD_KINDS[k.1 as usize])
+        })
+        .collect::<Option<_>>()
+        .ok_or("route 2 D12: a local unit's record past the slots")?;
+    // A group with no local argue (D12.3b): no local member.
+    let no_plan;
+    let (lplan, lmembers): (Option<&stark::multilinear_table::ArguePlan>, &[usize]) = match classes
+    {
+        Some(c) => (Some(&c.local.plan), &c.local.members),
+        None => {
+            no_plan = Vec::new();
+            (None, &no_plan)
+        }
+    };
+    if u_cap == 0
+        || lplan.is_some_and(|lplan| {
+            lplan.chunks.iter().any(|c| c.count != 1)
+                || lplan.bins.len() != lmembers.len()
+                || lplan.bins.iter().enumerate().any(|(i, bin)| bin[..] != [i])
+        })
+    {
+        return Err(format!(
+            "route 2 D12: group {g}'s native local plan is not one unit a bin in member order \
+             ({} local slots, {} members, bins {:?})",
+            u_cap,
+            lmembers.len(),
+            lplan.map(|p| &p.bins)
+        ));
+    }
+    // Local member j (table lmembers[j]) at unit unit_of[j]; increasing (slot order = native).
+    let unit_of: Vec<usize> = lmembers
+        .iter()
+        .map(|&t| {
+            let s = *list.slot.get(t)?;
+            lslots.iter().position(|&x| x == s)
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("route 2 D12: group {g}: a local member off the local slots"))?;
+    if unit_of.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(format!(
+            "route 2 D12: group {g}: local members at units {unit_of:?}, not in slot order"
+        ));
+    }
+    let bits: Vec<usize> = lslots
+        .iter()
+        .map(|&s| super::whir_bus::claim_point_vars(list.class_bus[s].1.len(), 0))
+        .collect();
+    let mut tree_vars = Vec::with_capacity(unit_of.len());
+    for (j, &u) in unit_of.iter().enumerate() {
+        let lplan = lplan.ok_or("route 2 D12: a local member without a local plan")?;
+        let t = lmembers[j];
+        let h = plan.frame.shapes[tables[t]].1;
+        if lplan.tree_vars(j) != h + bits[u] {
+            return Err(format!(
+                "route 2 D12: group {g}: local member {j}'s tree has {} variables, not {h} + {}",
+                lplan.tree_vars(j),
+                bits[u]
+            ));
+        }
+        tree_vars.push(lplan.tree_vars(j));
+    }
+    let h_cap = lslots
+        .iter()
+        .zip(&bits)
+        .map(|(&s, &bs)| list.cap_owned.layouts[s].num_vars() + bs)
+        .max()
+        .unwrap_or(0);
+    Ok(R2LocalUnitShape {
+        positions: lslots.iter().map(|&s| list.positions[s]).collect(),
+        records: lslots.iter().map(|&s| list.records[s]).collect(),
+        caps: lslots
+            .iter()
+            .map(|&s| list.cap_owned.layouts[s].num_vars())
+            .collect(),
+        ns: list.records.len(),
+        lslots,
+        kinds,
+        bits,
+        unit_of,
+        tree_vars,
+        k_cap: h_cap.div_ceil(2),
+    })
+}
+
+/// ★ Route 2, D12.1 (the differential, `ZF_R2_LEAF` without `-replace`): group `g`'s LOCAL stream
+/// at data shape at a FIXED route, beside the native local argue, from its real entry (the
+/// native local transcript right after `z, α`). Unit / bin `u` = the `u`-th local slot of the
+/// group's slot list (the positions whose kind has a local pair: F's KECCAK_RND x3 and
+/// LOCAL_BYTES, the last K's KECCAK_RND x5 and LOCAL_BYTES; D2: one unit a bin, B4a's dead-able
+/// slots), each bin's and position's live bit the slot's presence cell, its tree height in unary
+/// `[h + b > i]` from the slot's height cells and its kind's local interaction bits `b`, one
+/// chunk (no combine draw), through the reviewed [`super::route2_routing::emit_routed_stream`].
+/// Asserts every present slot's claim (point, `p`, `q`) and the post-ladder transcript state equal
+/// to native. Emission checks (named errors): the native local plan is one unit a bin in local
+/// member order, every local member at a local slot in slot order, its tree height `h + b`, its
+/// ladder inside the bin's `K_cap = ceil((cap + b) / 2)` slots. Returns the local slots checked.
+fn emit_r2_local_stream_diff(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    refs: &[&DynAir<'_>],
+    tables: &[usize],
+    local: &LocalLeaf,
+) -> Result<Option<usize>, String> {
+    use super::route2_bin::BinSlotWires;
+    use super::route2_routing::{RouteMutation, RoutedBin, RoutedMember, RoutedPosition};
+    let Some(leaf) = plan.route2_leaf.as_ref() else {
+        return Ok(None);
+    };
+    if leaf.replace || !r2_slot_iteration(plan, g) || plan.routed(g).is_none() {
+        return Ok(None);
+    }
+    let Some((own, store, native)) = local.r2_tap.as_ref() else {
+        return Ok(None);
+    };
+    let lmembers = &local.classes.local.members;
+    if store.bus_outputs.len() != lmembers.len()
+        || store.gkr.len() != lmembers.len()
+        || native.len() != lmembers.len()
+    {
+        return Err(format!(
+            "route 2 D12: group {g}'s native local store is not one unit a member"
+        ));
+    }
+    let lu = r2_local_units(
+        b,
+        plan,
+        front,
+        g,
+        refs,
+        tables,
+        Some(&*local.classes),
+        &R2ListCell::new(),
+    )?;
+    let (u_cap, k_cap, unit_of) = (lu.presence.len(), lu.k_cap, &lu.unit_of);
+    let member_at = |u: usize| unit_of.iter().position(|&x| x == u);
+    let zero = b.felt_const(FE::zero());
+    let zero_e = b.ext_const(&FEE::zero());
+    let width = 2 * k_cap + 2;
+    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
+    let mut outputs = Vec::with_capacity(u_cap);
+    let mut bins = Vec::with_capacity(u_cap);
+    let mut members = Vec::with_capacity(u_cap);
+    for u in 0..u_cap {
+        let presence = lu.presence[u];
+        let unary = lu.unary[u].clone();
+        let j = member_at(u);
+        outputs.push(j.map_or((zero_e, zero_e), |j| store.bus_outputs[j]));
+        let steps = j.map_or(&[][..], |j| store.gkr[j].as_slice());
+        if steps.len() > k_cap {
+            return Err(format!(
+                "route 2 D12: group {g}: unit {u}'s ladder has {} steps past {k_cap}",
+                steps.len()
+            ));
+        }
+        let mut slots = Vec::with_capacity(k_cap);
+        for k in 0..k_cap {
+            let step = steps.get(k);
+            if let Some(st) = step
+                && (st.sumcheck.len() != 2 * k
+                    || st.sumcheck.iter().any(|r| r.len() > 5)
+                    || st.halves.len() > 2)
+            {
+                return Err(format!(
+                    "route 2 D12: group {g}: unit {u} step {k}: {} rounds, {} halves",
+                    st.sumcheck.len(),
+                    st.halves.len()
+                ));
+            }
+            slots.push(BinSlotWires {
+                rounds: (0..2 * k)
+                    .map(|r| {
+                        let vals = step.map_or(&[][..], |st| st.sumcheck[r].as_slice());
+                        core::array::from_fn(|i| vals.get(i).copied().unwrap_or(zero_e))
+                    })
+                    .collect(),
+                stream: (0..2)
+                    .map(|h| {
+                        step.and_then(|st| st.halves.get(h).copied())
+                            .unwrap_or([zero_e; 4])
+                    })
+                    .collect(),
+            });
+        }
+        bins.push(RoutedBin {
+            live: presence,
+            positions: vec![RoutedPosition {
+                live: presence,
+                id: b.felt_const(FE::from(u as u64)),
+                unary,
+            }],
+            slots,
+            draws: vec![zero],
+        });
+        members.push(RoutedMember {
+            present: presence,
+            slot: b.felt_const(FE::from(lu.records[u] as u64)),
+            chunks: vec![presence],
+            leaf_at: vec![b.felt_const(FE::from((u * width) as u64))],
+            draw_at: Vec::new(),
+        });
+    }
+    // TEST FAULT (D12.1; must not exist in any PR): `local-presence-swap[-noassert]` gives the
+    // first ABSENT local unit's bin and position the first unit's presence cell.
+    #[cfg(feature = "r2-fault")]
+    let drop_asserts = {
+        let w = super::route2_open::r2_fault_word();
+        if w.as_deref()
+            .is_some_and(|w| w.starts_with("local-presence-swap"))
+        {
+            match (0..u_cap).find(|&u| member_at(u).is_none()) {
+                Some(u) => {
+                    eprintln!(
+                        "R2FAULT local-presence-swap: group {g} unit {u} of {u_cap} reads unit 0's \
+                         presence"
+                    );
+                    let p0 = bins[0].live;
+                    bins[u].live = p0;
+                    bins[u].positions[0].live = p0;
+                    members[u].present = p0;
+                    members[u].chunks[0] = p0;
+                    // A live tree on zero wires has no execution (a zero denominator, the first
+                    // card's -noassert arm): unit 0's outputs, heights and ladder wires go along,
+                    // so the bin executes and only the equality to native can refuse it.
+                    outputs[u] = outputs[0];
+                    bins[u].positions[0].unary = bins[0].positions[0].unary.clone();
+                    bins[u].slots = bins[0].slots.clone();
+                }
+                None => eprintln!(
+                    "R2FAULT local-presence-swap: group {g}: every local unit present (vacuous)"
+                ),
+            }
+        }
+        if w.as_deref()
+            .is_some_and(|w| w.starts_with("local-output-bump"))
+        {
+            eprintln!(
+                "R2FAULT local-output-bump: group {g} unit 0's output p plus one (data copy)"
+            );
+            let one_e = b.ext_const(&FEE::one());
+            outputs[0].0 = b.eadd(outputs[0].0, one_e);
+        }
+        matches!(
+            w.as_deref(),
+            Some("local-presence-swap-noassert" | "local-output-bump-noassert")
+        )
+    };
+    #[cfg(not(feature = "r2-fault"))]
+    let drop_asserts = false;
+    let mut t = own.clone();
+    let (claims, dual) = super::route2_routing::emit_routed_stream(
+        b,
+        &mut t,
+        &outputs,
+        &bins,
+        &members,
+        RouteMutation::Honest,
+    );
+    // TEST FAULT (D12.1; must not exist in any PR): `local-claim-bump[-noassert]` moves the first
+    // local member's data-shape claim p by one AFTER the stream (the ladder's own checks pass: the
+    // pre-stream arms above are refused by them first), so only the equality to native refuses.
+    #[cfg_attr(not(feature = "r2-fault"), allow(unused_mut))]
+    let mut claims = claims;
+    #[cfg(feature = "r2-fault")]
+    if super::route2_open::r2_fault_word()
+        .as_deref()
+        .is_some_and(|w| w.starts_with("local-claim-bump"))
+    {
+        eprintln!(
+            "R2FAULT local-claim-bump: group {g} unit {}'s claim p plus one",
+            unit_of[0]
+        );
+        let one_e = b.ext_const(&FEE::one());
+        let c = &mut claims[unit_of[0]];
+        c.p = b.eadd(c.p, one_e);
+    }
+    #[cfg(feature = "r2-fault")]
+    let drop_asserts = drop_asserts
+        || super::route2_open::r2_fault_word().as_deref() == Some("local-claim-bump-noassert");
+    if drop_asserts {
+        return Ok(Some(u_cap));
+    }
+    for (j, (point, p, q)) in native.iter().enumerate() {
+        let c = &claims[unit_of[j]];
+        if !c.combine.is_empty() || c.point.len() < point.len() {
+            return Err(format!(
+                "route 2 D12: group {g}: unit {}'s claim shape",
+                unit_of[j]
+            ));
+        }
+        for (x, y) in c.point.iter().zip(point) {
+            b.assert_eq_ext(*x, *y);
+        }
+        b.assert_eq_ext(c.p, *p);
+        b.assert_eq_ext(c.q, *q);
+    }
+    let mut after = dual.collapse(b);
+    let got = after.state_digest(b);
+    for (x, y) in got.cells().iter().zip(local.state.cells()) {
+        super::edsl::assert_word_eq(b, *x, *y);
+    }
+    Ok(Some(u_cap))
 }
 
 /// Group `g` of a leaf, on its fork of the front's transcript: its challenge
@@ -3351,6 +8696,7 @@ fn emit_leaf_group(
     let frame = &plan.frame;
     let config = &frame.config;
     let refs = frame.airs.air_refs();
+    let r2_list = R2ListCell::new();
     let first_page = front.first_page;
     let arena = front.arena;
     let Front {
@@ -3425,11 +8771,23 @@ fn emit_leaf_group(
         .map(|(index, (route, view))| preprocessed_plan(route, view, shapes[index].num_vars))
         .collect();
     let slots: Vec<&[usize]> = owned.layouts.iter().map(|l| l.slot_of()).collect();
-    let ladder_len = shapes
+    let mut ladder_len = shapes
         .iter()
         .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
         .max()
         .unwrap_or(1);
+    // Piece A.2a: a slot-iterated group's absent bodies read their kinds' buses too.
+    if plan.routed(g).is_some() && r2_slot_iteration(plan, g) {
+        let list = r2_list_once(&r2_list, plan, g, &refs, tables)?;
+        ladder_len = ladder_len.max(
+            list.cap_owned
+                .buses
+                .iter()
+                .map(|bus| super::whir_bus::alpha_powers_read(bus))
+                .max()
+                .unwrap_or(1),
+        );
+    }
     let ladder = super::whir_poly::emit_challenge_powers(b, alpha, ladder_len);
 
     let layout = &frame.stack_layouts[g];
@@ -3438,11 +8796,109 @@ fn emit_leaf_group(
     let answer_at = plan.answer_start(g);
     let trees = plan.trees(layout);
     let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
+    // Route 2, item 3: a routed group's routing cells are descriptor v4's (hinted once in the
+    // front, bound by its digest), no longer per-block constants.
+    let routed_cells = match plan.routed(g) {
+        Some(r) => {
+            let desc = front
+                .r2_desc
+                .as_ref()
+                .ok_or("route 2: a routed group without the descriptor")?;
+            let k = desc
+                .v3
+                .v2
+                .groups
+                .iter()
+                .position(|&(dg, _)| dg == g)
+                .ok_or_else(|| format!("group {g}: routed, not in the descriptor's streams"))?;
+            if desc.v3.v2.groups[k].1 != r.route.class {
+                return Err(format!("group {g}: the descriptor's stream class differs"));
+            }
+            Some(desc.v3.v2.routes[k].clone())
+        }
+        None => None,
+    };
+    #[cfg(test)]
+    stage_marks::mark("routed-cells", b.emitted());
     // A group under local lookups argues its local class first, on its
     // own transcript: its commit-time one, continued.
     let planning = batched_cap(config)?;
+    // Review R-ROUTE2-DESC-LEAF H1: a bounded (variable-shape, `-chain`) group's opening cells,
+    // read by its commit-OOD entry (local or not) and its chain.
+    let r2_entry = r2_chain_opening(plan, front, g)?;
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the t-only arm's
+    // factorial (review R-ROUTE2-H1-CLOSING): `desc-open-t-noentry` = the entry reads the layout's
+    // (h, t) as constants, `-entryonly` = the chain and the closing read them, `-none` = both (no
+    // consumer reads the moved t: must prove).
+    #[cfg(feature = "r2-fault")]
+    let (r2_entry, r2_chain_cells) = {
+        let (entry_const, chain_const) = super::route2_open::r2_fault_t_consumers();
+        let layout = &frame.stack_layouts[g];
+        let konst = |b: &mut LfmBuilder, o: &super::route2_open::OpeningCells| {
+            let class = crate::block_whir::slot_plan::frame_classes(frame)[g].unwrap_or('?');
+            let last_k = crate::block_whir::slot_plan::last_k_of(
+                &crate::block_whir::slot_plan::frame_classes(frame),
+            );
+            let (hs, ts) = super::route2_open::opening_envelope(class, Some(g) == last_k)
+                .expect("a variable group's envelope");
+            let h = b.felt_const(FE::from(layout.n_stack() as u64));
+            let t = b.felt_const(FE::from(layout.num_polys() as u64));
+            let iv = b.felt_const(FE::from(
+                (usize::BITS - (layout.num_polys() - 1).leading_zeros()) as u64,
+            ));
+            super::route2_open::OpeningCells {
+                group: o.group,
+                h,
+                t,
+                h_onehot: super::route2_open::emit_value_onehot(b, h, &hs.collect::<Vec<_>>()),
+                t_onehot: super::route2_open::emit_value_onehot(b, t, &ts.collect::<Vec<_>>()),
+                index_vars: iv,
+            }
+        };
+        let e = r2_entry
+            .as_ref()
+            .map(|o| if entry_const { konst(b, o) } else { o.clone() });
+        let c = r2_entry
+            .as_ref()
+            .map(|o| if chain_const { konst(b, o) } else { o.clone() });
+        (e, c)
+    };
+    #[cfg(not(feature = "r2-fault"))]
+    let r2_chain_cells = r2_entry.clone();
+    // Route 2, D12.2: the local digest suffix at data shape (the replacing mode hints the
+    // partition walk's cells here, before the local argue's words).
+    let r2_digests = r2_local_digests(b, plan, front, g, &refs, tables, arena, at, &r2_list)?;
+    // D12.3a: in the replacing mode the local argue runs at data shape ([`emit_r2_local_stream`]).
+    let r2_units = if r2_early_walk(plan, g) {
+        Some(r2_local_units(
+            b,
+            plan,
+            front,
+            g,
+            &refs,
+            tables,
+            plan.local_classes(g).map(|c| &**c),
+            &r2_list,
+        )?)
+    } else {
+        None
+    };
+    // Review R-ROUTE2-BYPOS M2: a group that runs the local argue at data shape takes ONE path,
+    // with or without a local table (the native local argue is emitted only outside it). The
+    // path's consumers below read no native local class: it is carried (fail closed otherwise:
+    // the native walk would read classes this path does not build).
+    let r2_replaced_here = plan
+        .route2_leaf
+        .as_ref()
+        .filter(|r| r.replace)
+        .and_then(|r| r.carried.get(g).copied().flatten());
+    if r2_units.is_some() && r2_replaced_here.is_none() {
+        return Err(format!(
+            "route 2 D12.3: group {g} runs the data-shape local argue but is not carried"
+        ));
+    }
     let local = match (&plan.local, plan.local_classes(g)) {
-        (Some(local), Some(classes)) => Some(emit_local_argue(
+        (Some(local), Some(classes)) if r2_units.is_none() => Some(emit_local_argue(
             b,
             plan,
             g,
@@ -3450,107 +8906,824 @@ fn emit_leaf_group(
             classes.clone(),
             planning,
             group_roots,
-            &answers[answer_at..answer_at + layout.num_polys()],
+            &answers[answer_at..answer_at + plan.answer_slots(g)],
             arena,
             at,
+            r2_entry.as_ref(),
+            r2_digests.as_ref(),
         )?),
         _ => None,
     };
 
+    // D12.3b / BYPOS M2: in the replacing mode EVERY local-capable group runs the local argue at
+    // data shape (a group with no local table: every local unit absent): its point is the
+    // group's, its state enters the fork iff `any_local` (B1's cells).
+    let r2_spec = match (&local, &r2_units) {
+        (None, Some(lu)) => {
+            let plan_local = plan
+                .local
+                .as_ref()
+                .ok_or("route 2 D12.3: a block without local lookups (C4: refuse at admission)")?;
+            let LocalChallenges {
+                point,
+                mut own,
+                z,
+                alpha,
+            } = emit_local_challenges(
+                b,
+                plan,
+                g,
+                plan_local,
+                group_roots,
+                &answers[answer_at..answer_at + plan.answer_slots(g)],
+                r2_entry.as_ref(),
+                r2_digests.as_ref(),
+            )?;
+            let out = emit_r2_local_stream(b, plan, g, lu, &mut own, arena, at)?;
+            Some((point, out.state, out.units, z, alpha, out.by_pos))
+        }
+        _ => None,
+    };
+    let r2_stream_units = r2_spec.as_ref().map(|s| s.2);
+    let r2_any_host = plan.local_classes(g).is_some();
+    // Route 2, D12.1: the data-shape local stream beside the native local argue (differential).
+    let r2_local_units = match &local {
+        Some(l) => emit_r2_local_stream_diff(b, plan, front, g, &refs, tables, l)?,
+        None => None,
+    };
+    #[cfg(test)]
+    stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
     fork.absorb_const_bytes(&(g as u64).to_le_bytes());
     // The local argue's state, before anything else on the fork: it binds
     // the local argue into the group's global one.
     let state_first = local_state_first();
+    // D12.3b (the lead's condition 3): in the replacing mode a local-capable group's local state
+    // enters the fork iff `any_local`, merged into the global stream's bin-0 bounded tail (natively
+    // `append_bytes(state)` then bin 0's output appends, no draw between: one byte string).
+    let r2_state = local
+        .as_ref()
+        .map(|l| l.state)
+        .or(r2_spec.as_ref().map(|s| s.1));
+    let mut r2_prefix: Option<(crate::lfm::builder::Felt, Vec<crate::lfm::builder::Felt>)> =
+        match (&r2_units, r2_state) {
+            (Some(lu), Some(state)) => {
+                let halves: Vec<crate::lfm::builder::Felt> =
+                    state.iter().flat_map(|c| b.unpack(*c)).collect();
+                // TEST FAULT (D12.3b; must not exist in any PR): `local-absorb-always` /
+                // `local-absorb-never` replace `any_local` by one / zero.
+                #[cfg(feature = "r2-fault")]
+                let host_any = plan.local_classes(g).is_some();
+                #[cfg(feature = "r2-fault")]
+                let bit = match super::route2_open::r2_fault_word().as_deref() {
+                    // The (c) twins: the mutant applied only where it is a no-op (must prove).
+                    Some("local-absorb-always-noop") if host_any => {
+                        eprintln!(
+                            "R2FAULT local-absorb-always-noop: group {g} absorbs its local state \
+                             (any_local 1)"
+                        );
+                        b.felt_const(FE::one())
+                    }
+                    Some("local-absorb-never-noop") if !host_any => {
+                        eprintln!(
+                            "R2FAULT local-absorb-never-noop: group {g} drops its local state \
+                             (any_local 0)"
+                        );
+                        b.felt_const(FE::zero())
+                    }
+                    Some("local-absorb-always") => {
+                        eprintln!(
+                            "R2FAULT local-absorb-always: group {g} absorbs its local state \
+                             (any_local {})",
+                            u8::from(plan.local_classes(g).is_some())
+                        );
+                        b.felt_const(FE::one())
+                    }
+                    Some("local-absorb-never") => {
+                        eprintln!(
+                            "R2FAULT local-absorb-never: group {g} drops its local state \
+                             (any_local {})",
+                            u8::from(plan.local_classes(g).is_some())
+                        );
+                        b.felt_const(FE::zero())
+                    }
+                    _ => lu.any,
+                };
+                #[cfg(not(feature = "r2-fault"))]
+                let bit = lu.any;
+                Some((bit, halves))
+            }
+            _ => None,
+        };
     if let Some(local) = &local
         && state_first
+        && r2_prefix.is_none()
     {
         fork.absorb_root(b, local.state);
     }
     let argue_plan = owned.argue_plan(planning);
-    let walk = match &local {
-        Some(local) => {
-            let store = super::whir_batch::hint_batched_classed(
-                b,
-                arena,
-                at,
-                &shapes,
-                &argue_plan,
-                &local.classes.global.plan,
-                planning.ladder(),
-            );
-            let alpha_powers = super::whir_poly::emit_challenge_powers(
-                b,
-                local.alpha,
-                local
-                    .classes
-                    .local
-                    .buses
-                    .iter()
-                    .map(|bus| super::whir_bus::alpha_powers_read(bus))
-                    .max()
-                    .unwrap_or(1),
-            );
-            super::whir_batch::emit_batched_walk_classed(
+    // Route 2, piece 10 (B7a): the group's class and, in the REPLACING mode, whether its carried
+    // absorb replaces the native one (D8: F, W, P and the last K; a full K, C and E keep native).
+    let r2_class = crate::block_whir::slot_plan::frame_classes(frame)[g].unwrap_or('?');
+    #[allow(
+        unused_assignments,
+        reason = "set before every read below; the false is a guard"
+    )]
+    let mut r2_bounded = false;
+    let r2_replaced: Option<usize> = plan
+        .route2_leaf
+        .as_ref()
+        .filter(|r| r.replace)
+        .and_then(|r| r.carried.get(g).copied().flatten());
+    // Route 2, B7a: the routed stream's phase G on the fork; `ξ` from its transcript pair, then the
+    // fork is the pair collapsed (the claims' absorb follows).
+    let mut routed_g = None;
+    let mut routed_store = None;
+    // Route 2, item 2 (`rect` modes, a routed group without a local argue): what phase C at data
+    // shape reads, kept for the differential after the walk: the stream's dual state before `ξ`,
+    // its members' cells and per-member claims, the native constraint rounds and factor values.
+    let mut r2_phase_c = None;
+    // Route 2, item 2 (the REPLACING modes, a routed group without a local argue): phase C at data
+    // shape replaces the native one; the walk is built from its point (`r2_walk`).
+    let mut r2_walk: Option<super::whir_epoch::TableWalk> = None;
+    // Item 1 (a): a replaced carried group's stream table built before phase C and the partition
+    // walk's count, for its carried entry.
+    let mut r2_stream: Option<(super::route2_open::StreamTable, super::builder::Felt)> = None;
+    // For the R2LEAF line: the typed bodies' slot count and whether slot order is not member order.
+    let mut r2_typed: Option<(usize, bool)> = None;
+    // D12.3b part 2: phase C ran its local form with the stride muxed on `any_local`.
+    let mut r2_stride_mux = false;
+    // D12.4: phase C read its local pairs by list position (the pre-card emission phase counts it).
+    let mut r2_by_pos_form = false;
+    // SHARES H2 (lane r2e2e-25): a typed group's opening members are its SLOT LIST (each list
+    // position's body width and class-range position), and its row point phase C's whole point.
+    let mut r2_chain_slots: Option<(Vec<usize>, Vec<usize>)> = None;
+    let mut r2_row_point: Option<Vec<Ext>> = None;
+    // LEGS M2 (C item): each member's list position (`list.slot`), for the prepared gather by slot.
+    let mut r2_member_pos: Option<Vec<usize>> = None;
+    if let (Some((heads, members)), Some(r)) = (routed_cells, plan.routed(g)) {
+        // An emission check against the block's native classes (BYPOS M3: a census line, no
+        // instruction depends on it).
+        let class_plan = match plan.local_classes(g) {
+            Some(classes) => &classes.global.plan,
+            None => &argue_plan,
+        };
+        if class_plan.trees() != r.route.units.len() || class_plan.bins.len() != r.route.bins.len()
+        {
+            return Err(format!(
+                "group {g}: the routed stream's {} units / {} bins are not the class plan's {} / {}",
+                r.route.units.len(),
+                r.route.bins.len(),
+                class_plan.trees(),
+                class_plan.bins.len()
+            ));
+        }
+        let (outputs, bins) = super::route2_routing::hint_routed_wires(b, arena, at, heads, r.caps);
+        routed_store = Some(super::whir_batch::hint_batched_after_g_stream(
+            b,
+            arena,
+            at,
+            &shapes,
+            &argue_plan,
+            r2_rounds_at_data(plan, g),
+            // The leaf tail: a typed group's whole carried stream in ONE hint block.
+            r2_rounds_at_data(plan, g)
+                .and(r2_replaced)
+                .map(|nmax| 2 * nmax),
+        ));
+        // Lane r2e2e-25 (the leaf tail's group side): a typed group's bus fractions per routed
+        // position (B_cap x T_cap, dead positions (0, 1)), not one a present table.
+        let r2_positions_only = r2_rounds_at_data(plan, g).is_some();
+        let r2_pos_fractions = r2_positions_only
+            .then(|| super::route2_routing::emit_position_fractions(b, &outputs, &bins));
+        let (claims, outputs, mut dual, member_claims) =
+            super::route2_routing::emit_routed_group_g_members(
                 b,
                 &mut fork,
-                &store,
-                &shapes,
-                &argue_plan,
-                &local.classes.global,
-                &super::whir_batch::LocalPairs {
-                    claims: &local.claims,
-                    class: &local.classes.local,
-                    z: local.z,
-                    alpha_powers: &alpha_powers,
+                &outputs,
+                &bins,
+                &members,
+                &r.route,
+                &super::route2_routing::StreamEntry {
+                    first_live: None,
+                    prefix: r2_prefix.take(),
+                    positions_only: r2_positions_only,
                 },
-                planning.ladder(),
-                &plans,
-                &slots,
-                z,
-                &ladder,
-                beta,
-            )
-        }
-        // The group's tables in one batched argue, its bins the host's.
-        None => {
-            let store = super::whir_batch::hint_batched_shaped(
-                b,
-                arena,
-                at,
-                &shapes,
-                &argue_plan,
-                planning.ladder(),
             );
-            super::whir_batch::emit_batched_walk(
+        if plan.route2_leaf.as_ref().is_some_and(|l| !l.replace) {
+            let store = routed_store.as_ref().ok_or("route 2: a routed store")?;
+            r2_phase_c = Some((
+                dual.clone(),
+                members.clone(),
+                member_claims.clone(),
+                store.constraint.clone(),
+                store.factor_values.clone(),
+            ));
+        }
+        // Item 1 (b): a group with a local argue too, when its absorb is carried (F, P, the last
+        // K; a full K keeps its native phase C, D8).
+        if plan.route2_leaf.as_ref().is_some_and(|l| l.replace)
+            && (local.is_none() || r2_replaced.is_some())
+        {
+            // No native `ξ`, claims absorb, `λ`, constraint rounds or rebuilt sum: the data-shape
+            // phase C on the stream's dual state, then each table's verdict at its prefix of the
+            // counted point (direct columns: no shifted table is admitted) and its preprocessed
+            // leg, as the native walk does; the tap is the data-shape transcript after the rounds.
+            let store = routed_store.take().ok_or("route 2: a routed store")?;
+            // Review R-ROUTE2-PAGE L1: the class-aimed arms act in the replacing mode too.
+            #[cfg(feature = "r2-fault")]
+            let rounds_mutation = super::route2_open::r2_fault_phase_c_in(r2_class);
+            #[cfg(not(feature = "r2-fault"))]
+            let rounds_mutation = super::route2_phase_c::RoundsMutation::Honest;
+            // Each table's columns (direct: no shifted table is admitted), in member order: the
+            // stream's first occurrence.
+            let column_values: Vec<Vec<Ext>> = shapes
+                .iter()
+                .enumerate()
+                .map(|(t, shape)| {
+                    super::whir_batch::emit_direct_columns(
+                        b,
+                        &shape.sources(),
+                        &store.factor_values[t],
+                        shape.num_columns,
+                    )
+                })
+                .collect();
+            // Item 1 (a): a carried group's ONE stream table before phase C (the same arena
+            // cells the carried entry hinted after the walk: nothing is hinted in between), its
+            // members' kinds at their capacities and their B1 slot positions.
+            let typed_parts = match r2_replaced {
+                Some(nmax) => {
+                    let values: Vec<Ext> = column_values.iter().flatten().copied().collect();
+                    let stream = match &store.stream_tail {
+                        Some(tail) => {
+                            super::route2_open::carried_stream_from(b, &values, tail, nmax)?
+                        }
+                        None => {
+                            super::route2_open::hint_carried_stream(b, arena, at, &values, nmax)?
+                        }
+                    };
+                    let list = r2_list_once(&r2_list, plan, g, &refs, tables)?;
+                    let ns = list.records.len();
+                    r2_typed = Some((ns, list.slot.iter().enumerate().any(|(m, &s)| m != s)));
+                    // Item 3 (c): each slot's member-rank cell, the prover's (packed right after
+                    // the stream's second occurrence, `push_rank_words`); piece A.2a: one a
+                    // position of the slot list.
+                    let mut hint_n = |b: &mut LfmBuilder| -> Vec<crate::lfm::builder::Felt> {
+                        (0..ns)
+                            .map(|_| {
+                                let c = b.hint_felt(arena, *at);
+                                *at += 1;
+                                c
+                            })
+                            .collect()
+                    };
+                    let rank = hint_n(b);
+                    // Review R-ROUTE2-DESC-LEAF H2: the partition walk's cells and their
+                    // liveness, the prover's (packed after the rank words, `push_walk_words`;
+                    // D12.2: before the local argue's words, hinted there, reused here).
+                    let (walk, live) = match r2_digests
+                        .as_ref()
+                        .filter(|d| d.hinted)
+                        .map(|d| (d.walk.clone(), d.live.clone()))
+                    {
+                        Some((walk, live)) => {
+                            if walk.len() != ns || live.len() != ns {
+                                return Err(format!(
+                                    "group {g}: the early walk has {} / {} cells for {ns} slots",
+                                    walk.len(),
+                                    live.len()
+                                ));
+                            }
+                            (walk, live)
+                        }
+                        None => {
+                            if r2_early_walk(plan, g) {
+                                return Err(format!(
+                                    "group {g}: the walk was due before the local argue"
+                                ));
+                            }
+                            (hint_n(b), hint_n(b))
+                        }
+                    };
+                    Some((stream, list, rank, walk, live))
+                }
+                None => None,
+            };
+            let cap_shapes = typed_parts.as_ref().map(|t| t.1.cap_owned.table_shapes());
+            // Review R-ROUTE2-DESC-LEAF M1: each member's B1 record (the walk tie's table) and,
+            // for a non-local routed group, the emission check that its routed member order IS
+            // the walk's (member) order: the route's `m`-th table is member `m` at its record.
+            let records: &[usize] = plan
+                .route2_leaf
+                .as_ref()
+                .and_then(|r| r.member_slots.get(g))
+                .map_or(&[], Vec::as_slice);
+            if typed_parts.is_some() {
+                let route = &plan
+                    .routed(g)
+                    .ok_or_else(|| format!("group {g}: typed phase C without a route"))?
+                    .route;
+                let firsts: Vec<&super::route2_routing::Unit> =
+                    route.units.iter().filter(|u| u.chunk == 0).collect();
+                // LOCALC M2: a local group's routed members are its global-class tables in table
+                // (walk) order.
+                // BYPOS M3: an emission check against the native classes (no instruction).
+                let order: Vec<usize> = match plan.local_classes(g) {
+                    None => (0..tables.len()).collect(),
+                    Some(c) => c.global.members.clone(),
+                };
+                if firsts.len() != order.len()
+                    || firsts
+                        .iter()
+                        .zip(&order)
+                        .any(|(u, &m)| u.member != m || records.get(m) != Some(&u.slot))
+                {
+                    return Err(format!(
+                        "group {g}: the routed member order is not the walk's (member) order"
+                    ));
+                }
+            }
+            let cpu = if typed_parts.is_some() {
+                // BYPOS M3: D10's global-class restriction by the group's CLASS (F and the last
+                // K: local-capable), never by the block's native local classes.
+                r2_cpu_d10(plan, front, g, &refs, tables, r2_local_capable(plan, g))?
+            } else {
+                None
+            };
+            let cpu_slots = match &typed_parts {
+                Some((_, list, ..)) => {
+                    r2_cpu_by_slot(plan, front, list, cpu.as_ref(), r2_local_capable(plan, g))?
+                }
+                None => None,
+            };
+            if let Some((_, list, ..)) = &typed_parts {
+                r2_check_d10_terms(&list.canon, cpu_slots.as_deref())?;
+            }
+            let marks = typed_parts.as_ref().map(|t| t.1.marks());
+            if let Some((_, list, ..)) = &typed_parts {
+                r2_member_pos = Some(list.slot.clone());
+                r2_chain_slots = Some((
+                    list.cap_owned
+                        .layouts
+                        .iter()
+                        .map(|l| l.num_columns())
+                        .collect(),
+                    list.positions.clone(),
+                ));
+            }
+            // M4: the preprocessed legs per slot in data form (the per-table legs below then run
+            // as emission checks only).
+            let r2_legs = match &typed_parts {
+                Some((_, list, ..)) => {
+                    Some(r2_slot_legs(b, plan, g, &refs, tables, list, &routes)?)
+                }
+                None => None,
+            };
+            let typed = match (&typed_parts, &cap_shapes, &marks) {
+                (
+                    Some((stream, list, rank, walk, live)),
+                    Some(cap_shapes),
+                    Some((gmark, lmark)),
+                ) => Some(super::route2_phase_c::TypedPhaseC {
+                    gmark,
+                    lmark,
+                    class_bus: &list.class_bus,
+                    cap_shapes,
+                    lo: &list.lo,
+                    stream,
+                    slot: &list.slot,
+                    positions: &list.positions,
+                    rank: Some(rank),
+                    walk: Some((walk, live)),
+                    records: &list.records,
+                    cpu: cpu_slots.as_deref(),
+                    legs: r2_legs.as_deref(),
+                }),
+                _ => None,
+            };
+            let slot_powers = typed_parts
+                .as_ref()
+                .map_or(0, |t| r2_local_slot_powers(t.1));
+            // D12.3b part 2: every group with the speculative local argue runs phase C's local
+            // form, its stride muxed on `any_local`.
+            let r2_any = r2_units
+                .as_ref()
+                .map(|lu| r2_stride_any(b, plan, g, lu.any));
+            // D12.4 (review R-ROUTE2-LOCALARGUE M1): every group that runs the data-shape local
+            // argue takes ONE phase C form: by list position, from its stream, whether or not it
+            // holds a local table.
+            // BYPOS M2: one source, the data-shape stream's (every local-capable group).
+            let stream_parts = match (&r2_spec, r2_any) {
+                (Some(spec), Some(any)) => Some((spec.3, spec.4, any, spec.5.clone())),
+                _ => None,
+            };
+            let local_parts = match (stream_parts, &local, &r2_spec, &typed_parts, &cap_shapes) {
+                (Some((z, alpha, any, bp)), ..) => {
+                    Some(r2_stream_parts(b, z, alpha, slot_powers, any, bp))
+                }
+                (None, Some(l), ..) => Some(r2_local_parts(
+                    b,
+                    l,
+                    shapes.len(),
+                    cpu.as_ref(),
+                    slot_powers,
+                    r2_any,
+                )?),
+                (None, None, Some(_), ..) => {
+                    return Err(format!(
+                        "group {g}: the speculative local argue without typed phase C bodies"
+                    ));
+                }
+                _ => None,
+            };
+            r2_stride_mux = local_parts.as_ref().is_some_and(|l| l.any.is_some());
+            r2_by_pos_form = local_parts.as_ref().is_some_and(|l| l.by_pos.is_some());
+            let local_c = local_parts.as_ref().map(R2LocalParts::view);
+            let r2_cells = R2GroupCells::of(plan, front, g, shapes.len())?;
+            let ds = super::route2_phase_c::emit_phase_c_in_leaf(
                 b,
-                &mut fork,
-                &store,
+                &dual,
+                &members,
+                &member_claims,
                 &shapes,
-                &argue_plan,
-                planning.ladder(),
-                &plans,
-                &slots,
+                &store.constraint,
+                argue_plan.degree,
+                &store.factor_values,
                 z,
                 &ladder,
                 beta,
-            )
+                rounds_mutation,
+                {
+                    #[cfg(feature = "r2-fault")]
+                    let f = super::route2_open::r2_fault_rebuilt();
+                    #[cfg(not(feature = "r2-fault"))]
+                    let f = super::route2_phase_c::RebuiltFault::Honest;
+                    f
+                },
+                typed.as_ref(),
+                local_c.as_ref(),
+                r2_cells.as_ref().map(R2GroupCells::view).as_ref(),
+                r2_rounds_at_data(plan, g).map(|_| argue_plan.num_vars),
+            )?;
+            if typed.is_some() {
+                r2_row_point = Some(ds.point.clone());
+            }
+            let mut walk = super::whir_epoch::TableWalk {
+                outputs: Vec::with_capacity(shapes.len()),
+                points: Vec::with_capacity(shapes.len()),
+                widths: Vec::with_capacity(shapes.len()),
+                values: Vec::new(),
+                entry: Some(ds.transcript.clone()),
+                native: None,
+            };
+            // Review R-ROUTE2-LOCALC L1 / BYPOS M3: the walk carries the routed stream's outputs
+            // whole (one output a global-class table; every table without a local argue). The
+            // count is an emission check against the native classes (no instruction).
+            let want_outputs = match plan.local_classes(g) {
+                Some(c) => c.global.members.len(),
+                None => shapes.len(),
+            };
+            if r2_pos_fractions.is_none() && outputs.len() != want_outputs {
+                return Err(format!(
+                    "group {g}: {} bus outputs for {want_outputs} (route 2 phase C walk)",
+                    outputs.len()
+                ));
+            }
+            for ((t, shape), column_values) in shapes.iter().enumerate().zip(column_values) {
+                let point = ds.point[..shape.num_vars].to_vec();
+                // M4: with the slot legs the per-table leg is not emitted (its route was checked
+                // equal to the slot's leg at emission, `r2_slot_legs`).
+                if r2_legs.is_none() {
+                    super::whir_epoch::emit_preprocessed_leg_at(
+                        b,
+                        &plans[t],
+                        slots[t],
+                        shape,
+                        &point,
+                        &column_values,
+                    );
+                }
+                walk.widths.push(column_values.len());
+                walk.values.extend(column_values.iter().copied());
+                walk.points.push(point);
+            }
+            walk.outputs = match &r2_pos_fractions {
+                Some(f) => f.clone(),
+                None => outputs.clone(),
+            };
+            if let (Some((stream, ..)), Some(count)) = (typed_parts, ds.count) {
+                r2_stream = Some((stream, count));
+            }
+            // The carried absorb continues from the tap (a carried class); otherwise the native
+            // factor absorb follows the rounds on the fork.
+            fork = ds.transcript;
+            if r2_replaced.is_none() {
+                for values in &store.factor_values {
+                    for v in values {
+                        fork.absorb_ext(b, *v);
+                    }
+                }
+            }
+            r2_walk = Some(walk);
+        } else {
+            let xi: Vec<Ext> = (0..argue_plan.num_vars)
+                .map(|_| dual.sample_ext(b))
+                .collect();
+            fork = dual.collapse(b);
+            routed_g = Some(super::whir_batch::RoutedG {
+                claims,
+                outputs,
+                xi,
+            });
         }
+    }
+    let r2_phase_c_replaced = r2_walk.is_some();
+    let walk = match (r2_walk.take(), &local) {
+        (Some(walk), _) => walk,
+        (None, local) => match local {
+            Some(local) => {
+                let store = match routed_store.take() {
+                    Some(store) => store,
+                    None => super::whir_batch::hint_batched_classed(
+                        b,
+                        arena,
+                        at,
+                        &shapes,
+                        &argue_plan,
+                        &local.classes.global.plan,
+                        planning.ladder(),
+                    ),
+                };
+                let alpha_powers = super::whir_poly::emit_challenge_powers(
+                    b,
+                    local.alpha,
+                    local
+                        .classes
+                        .local
+                        .buses
+                        .iter()
+                        .map(|bus| super::whir_bus::alpha_powers_read(bus))
+                        .max()
+                        .unwrap_or(1),
+                );
+                super::whir_batch::emit_batched_walk_classed(
+                    b,
+                    &mut fork,
+                    &store,
+                    &shapes,
+                    &argue_plan,
+                    &local.classes.global,
+                    &super::whir_batch::LocalPairs {
+                        claims: &local.claims,
+                        class: &local.classes.local,
+                        z: local.z,
+                        alpha_powers: &alpha_powers,
+                    },
+                    planning.ladder(),
+                    &plans,
+                    &slots,
+                    z,
+                    &ladder,
+                    beta,
+                    plan.ladder_cap(g),
+                    routed_g.take(),
+                    plan.route2_leaf.as_ref().map(|_| r2_replaced.is_some()),
+                )
+            }
+            // The group's tables in one batched argue, its bins the host's.
+            None => {
+                let store = match routed_store.take() {
+                    Some(store) => store,
+                    None => super::whir_batch::hint_batched_shaped(
+                        b,
+                        arena,
+                        at,
+                        &shapes,
+                        &argue_plan,
+                        planning.ladder(),
+                    ),
+                };
+                super::whir_batch::emit_batched_walk(
+                    b,
+                    &mut fork,
+                    &store,
+                    &shapes,
+                    &argue_plan,
+                    planning.ladder(),
+                    &plans,
+                    &slots,
+                    z,
+                    &ladder,
+                    beta,
+                    plan.ladder_cap(g),
+                    routed_g.take(),
+                    plan.route2_leaf.as_ref().map(|_| r2_replaced.is_some()),
+                )
+            }
+        },
     };
 
+    // Route 2, item 2 (B7a differential): the routed group's phase C at data shape on the stream's
+    // dual state, against the native one on the same proof: its point equals the native constraint
+    // point on the group's rounds, and the draw after its counted rounds equals the draw from the
+    // native phase-C tap (so `λ`, every round's absorb and the residual's transcript agree; the
+    // data-shape rebuilt sum is asserted equal to its own residual inside).
+    let mut r2_phase_c_done = false;
+    if let Some((dual, members, member_claims, constraint, factor_values)) = r2_phase_c.take() {
+        // The typed bodies here too, on a stream table over the group's columns (no copy check:
+        // the differential asserts every stage equal to native instead).
+        let list = r2_list_once(&r2_list, plan, g, &refs, tables)?;
+        let values: Vec<Ext> = factor_values.iter().flatten().copied().collect();
+        let mut doubled: Vec<Ext> = values.iter().chain(&values).copied().collect();
+        // Piece A.2a: an absent slot reads `[0, W)` at ordinal 0 (gated): the differential's
+        // table holds the widest slot body (zeros past the doubled columns, never read by a
+        // present slot, whose reads stay in `[0, C)`).
+        let widest = list
+            .cap_owned
+            .layouts
+            .iter()
+            .map(|l| l.num_columns())
+            .max()
+            .unwrap_or(0);
+        if doubled.len() < widest {
+            let zero = b.ext_const(&FEE::zero());
+            doubled.resize(widest, zero);
+        }
+        let stream = super::route2_open::emit_stream_table(b, &doubled);
+        let cap_shapes = list.cap_owned.table_shapes();
+        let cpu = r2_cpu_d10(plan, front, g, &refs, tables, local.is_some())?;
+        let cpu_slots = r2_cpu_by_slot(plan, front, list, cpu.as_ref(), local.is_some())?;
+        r2_check_d10_terms(&list.canon, cpu_slots.as_deref())?;
+        let (gmark, lmark) = list.marks();
+        let typed = super::route2_phase_c::TypedPhaseC {
+            gmark: &gmark,
+            lmark: &lmark,
+            class_bus: &list.class_bus,
+            cap_shapes: &cap_shapes,
+            lo: &list.lo,
+            stream: &stream,
+            slot: &list.slot,
+            positions: &list.positions,
+            rank: None,
+            walk: None,
+            records: &list.records,
+            cpu: cpu_slots.as_deref(),
+            legs: None,
+        };
+        let slot_powers = r2_local_slot_powers(list);
+        let local_parts = local
+            .as_ref()
+            .map(|l| r2_local_parts(b, l, shapes.len(), cpu.as_ref(), slot_powers, None))
+            .transpose()?;
+        let local_c = local_parts.as_ref().map(R2LocalParts::view);
+        let r2_cells = R2GroupCells::of(plan, front, g, shapes.len())?;
+        let ds = super::route2_phase_c::emit_phase_c_in_leaf(
+            b,
+            &dual,
+            &members,
+            &member_claims,
+            &shapes,
+            &constraint,
+            argue_plan.degree,
+            &factor_values,
+            z,
+            &ladder,
+            beta,
+            {
+                #[cfg(feature = "r2-fault")]
+                let m = super::route2_open::r2_fault_phase_c_in(r2_class);
+                #[cfg(not(feature = "r2-fault"))]
+                let m = super::route2_phase_c::RoundsMutation::Honest;
+                m
+            },
+            {
+                #[cfg(feature = "r2-fault")]
+                let f = super::route2_open::r2_fault_rebuilt();
+                #[cfg(not(feature = "r2-fault"))]
+                let f = super::route2_phase_c::RebuiltFault::Honest;
+                f
+            },
+            Some(&typed),
+            local_c.as_ref(),
+            r2_cells.as_ref().map(R2GroupCells::view).as_ref(),
+            None,
+        )?;
+        // Review R-ROUTE2-PHASEC-LEAF L1: every stage equal to native, not only the point and the
+        // post-rounds draw: `λ`, the claimed sum, the residual, each member's padded term and the
+        // rebuilt sum.
+        let native = walk
+            .native
+            .clone()
+            .ok_or_else(|| format!("route 2: group {g} has no native phase-C values"))?;
+        if native.terms.len() != ds.terms.len() {
+            return Err(format!(
+                "route 2: group {g}: {} native terms, {} data-shape",
+                native.terms.len(),
+                ds.terms.len()
+            ));
+        }
+        for (x, y) in [
+            (ds.lambda, native.lambda),
+            (ds.claimed, native.claimed),
+            (ds.residual, native.residual),
+            (ds.rebuilt, native.rebuilt),
+        ]
+        .into_iter()
+        .chain(ds.terms.iter().copied().zip(native.terms.iter().copied()))
+        {
+            b.assert_eq_ext(x, y);
+        }
+        let native_r = walk
+            .points
+            .iter()
+            .max_by_key(|p| p.len())
+            .ok_or("route 2: a walk point")?
+            .clone();
+        if native_r.len() != argue_plan.num_vars {
+            return Err(format!(
+                "route 2: group {g}'s walk point is not its constraint point"
+            ));
+        }
+        for (x, y) in ds.point.iter().zip(&native_r) {
+            b.assert_eq_ext(*x, *y);
+        }
+        let entry = walk
+            .entry
+            .clone()
+            .ok_or_else(|| format!("route 2: group {g} has no phase-C tap"))?;
+        let x = ds.transcript.clone().sample_ext(b);
+        let y = entry.clone().sample_ext(b);
+        b.assert_eq_ext(x, y);
+        r2_phase_c_done = true;
+    }
+    #[cfg(test)]
+    stage_marks::mark("walk", b.emitted());
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
         fork.absorb_root(b, local.state);
     }
 
+    // Route 2, piece 10 (B7a): the class, the test fault's program arms, and in the REPLACING mode
+    // the carried absorb from the phase-C tap right here: its `γ` and its outgoing fork are the
+    // ones the native chains, `γ'` and the prepared opening run on (the argue skipped the factor
+    // absorb; the chains skip the column absorb). Its second-occurrence cells come before the
+    // group's chain words (`group_arena_words` in the same mode).
+    #[cfg(feature = "r2-fault")]
+    let (r2_mutation, r2_assert) = super::route2_open::r2_fault_program();
+    #[cfg(not(feature = "r2-fault"))]
+    let (r2_mutation, r2_assert) = (super::route2_open::CarriedMutation::Honest, true);
+    let mut carried_gamma = None;
+    let mut carried_table = None;
+    let mut r2_carried_instrs = 0usize;
+    if let Some(nmax) = r2_replaced {
+        let entry = walk
+            .entry
+            .clone()
+            .ok_or_else(|| format!("route 2 (replace): group {g} has no phase-C tap"))?;
+        let before = b.emitted();
+        let (gamma, table, out) = match r2_stream.take() {
+            Some((table, count)) => {
+                let (gamma, out) =
+                    super::route2_open::emit_carried_entry_on(b, entry, &table, count, r2_mutation);
+                (gamma, table, out)
+            }
+            None => super::route2_open::emit_carried_entry_in_leaf(
+                b,
+                arena,
+                at,
+                entry,
+                &walk.values,
+                nmax,
+                r2_mutation,
+            )?,
+        };
+        r2_carried_instrs = b.emitted() - before;
+        fork = out;
+        carried_gamma = Some(gamma);
+        carried_table = Some(table);
+    }
+
     // The group's opening, against its own carried roots, its answers
     // carried at its own commit-time point — the front's root and answer
     // cells, never a second copy. A local group drew its point before its
     // local argue, from the same transcript.
-    let point = match local {
-        Some(local) => local.point,
-        None => emit_commit_ood_point(
+    if r2_prefix.is_some() {
+        return Err(format!(
+            "route 2 D12.3: group {g}'s local state has no routed stream to enter"
+        ));
+    }
+    let point = match (local, &r2_entry) {
+        (Some(local), _) => local.point,
+        (None, _) if r2_spec.is_some() => r2_spec.map(|s| s.0).expect("a speculative point"),
+        // Review R-ROUTE2-DESC-LEAF H1: a bounded group's commit-time OOD entry absorbs the
+        // descriptor's (h, t) cells and refuses z0 in the domain selected by h's one-hot; its
+        // point spans the widest admitted h.
+        (None, Some(o)) => {
+            emit_r2_commit_ood_entry(b, plan.commit_label(g), o, group_roots, config, dw)?.0
+        }
+        (None, None) => emit_commit_ood_point(
             b,
             &stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config),
             group_roots,
@@ -3577,19 +9750,49 @@ fn emit_leaf_group(
     };
     #[cfg(not(test))]
     let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
+    #[cfg(test)]
+    stage_marks::mark("ood-point", b.emitted());
     let chain = plan.chain_shape(layout.n_stack());
-    let held = hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain);
+    // Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): the replacing `-chain` leaf hints a
+    // variable group's chain at its class envelope's fixed offsets (`at` advances by the class
+    // constant), never at the layout's (h, t); the native chain is not hinted (no native word,
+    // the final value included, is read in that mode).
+    let r2_envelope = r2_chain_envelope(plan, g)?.map(|env| {
+        eprintln!(
+            "R2ENV group {g}: chain at its class envelope, {} words at arena word {} (layout ({}, {}))",
+            env.words(),
+            *at,
+            layout.n_stack(),
+            layout.num_polys()
+        );
+        super::route2_open::hint_envelope(b, arena, at, &env)
+    });
+    let held = match r2_envelope {
+        Some(_) => super::whir_epoch::GroupChains {
+            finals: vec![b.ext_const(&FEE::zero())],
+            storage: Vec::new(),
+            runs: chain.chains(layout.num_polys()),
+        },
+        None => hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain),
+    };
+    if r2_envelope.is_some() && held.runs.len() != 1 {
+        return Err(format!(
+            "group {g}: a variable group's chain is not one run"
+        ));
+    }
     let openings: Vec<_> = held
         .storage
         .iter()
         .map(super::whir_chain::RoundStorage::openings)
         .collect();
-    let rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
+    let mut rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
         .storage
         .iter()
         .zip(&openings)
         .map(|(chain, (current, next))| chain.wires(current, next))
         .collect();
+    // The envelope mode's run carries no native round wires.
+    rounds.resize_with(held.runs.len(), Vec::new);
     // Each chain against its run's slice of the carried roots: tree `p` of
     // a run is checked against the root at `root_at` plus the tree's
     // index, a program constant — one root for a joint run.
@@ -3610,8 +9813,175 @@ fn emit_leaf_group(
     let verify_opening = checks.opening;
     #[cfg(not(test))]
     let verify_opening = true;
+    let mut native_gamma = None;
+    // The differential's checkpoints beyond `γ` start from the native transcript right after its
+    // `γ` draw.
+    let mut native_after_gamma = None;
+    let differential = plan.route2_leaf.as_ref().is_some_and(|r| !r.replace);
+    // D-ROUTE2-OPENINGS piece 10 in the leaf (`-chain`): a variable-shape group's (D6: F, W, the
+    // last K, P) chain by the composed data-shape chain at its class's envelope.
+    let bounded_chain = match plan.route2_leaf.as_ref().filter(|r| r.chain) {
+        None => None,
+        Some(_) => {
+            let classes = crate::block_whir::slot_plan::frame_classes(frame);
+            let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+            // One predicate with the packer's (`r2_variable_group`).
+            let variable = r2_variable_group(plan, g);
+            // A column ordinal's bits: above the stream's capacity (the replacing mode's, the
+            // class cap in the differential).
+            let nmax = r2_replaced
+                .or_else(|| super::route2_open::column_cap(r2_class))
+                .unwrap_or(walk.values.len());
+            #[cfg(feature = "r2-fault")]
+            let share = super::route2_open::r2_fault_share();
+            #[cfg(not(feature = "r2-fault"))]
+            let share = super::route2_open::ShareMutation::Honest;
+            // Item 3 (H1): the group's opening cells from descriptor v4 (`r2_entry`, the same
+            // cells the commit-OOD entry absorbed; emission checks in `r2_chain_opening`).
+            let r2_opening = r2_chain_cells.clone();
+            if variable != r2_opening.is_some() && front.r2_desc.is_some() {
+                return Err(format!("group {g}: a variable group without opening cells"));
+            }
+            // Item 3 (b): each member's descriptor cells for the share (B1's presence and unary,
+            // the member record's ordinal and pieces): phase C's same cells.
+            let r2_member_cells = if variable {
+                R2GroupCells::of(plan, front, g, walk.widths.len())?.map(|c| {
+                    match &r2_chain_slots {
+                        // SHARES H2: every list position, absent ones included (presence 0, zero
+                        // unary, ordinal and pieces: their claims and weights are zero).
+                        Some((_, positions)) => {
+                            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any
+                            // PR): `h2-absent-present` claims the first ABSENT slot present in the
+                            // opening's members (its ordinal, pieces and unary still zero): the
+                            // share's width check must refuse it.
+                            // `h2-present-absent` (review R-ROUTE2-ROUNDS L2, the converse): the
+                            // first PRESENT slot claimed absent there: must be refused too.
+                            #[cfg(feature = "r2-fault")]
+                            let flip = match super::route2_open::r2_fault_word()
+                                .as_deref()
+                                .filter(|_| super::route2_open::r2_fault_target(g))
+                            {
+                                Some("h2-absent-present") => {
+                                    positions.iter().position(|p| !c.table_slot.contains(p))
+                                }
+                                Some("h2-present-absent") => {
+                                    positions.iter().position(|p| c.table_slot.contains(p))
+                                }
+                                _ => None,
+                            };
+                            #[cfg(not(feature = "r2-fault"))]
+                            let flip: Option<usize> = None;
+                            let flip_to_absent =
+                                flip.is_some_and(|i| c.table_slot.contains(&positions[i]));
+                            if let Some(i) = flip {
+                                eprintln!(
+                                    "R2FAULT {}: group {g} list position {i} (class position {}, \
+                                     {}) claimed {}",
+                                    if flip_to_absent {
+                                        "h2-present-absent"
+                                    } else {
+                                        "h2-absent-present"
+                                    },
+                                    positions[i],
+                                    if flip_to_absent { "present" } else { "absent" },
+                                    if flip_to_absent { "absent" } else { "present" }
+                                );
+                            }
+                            let one = b.felt_const(FE::one());
+                            let zero_p = b.felt_const(FE::zero());
+                            positions
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &p)| {
+                                    (
+                                        super::route2_open::MemberOpenCells {
+                                            present: match (flip == Some(i), flip_to_absent) {
+                                                (true, true) => zero_p,
+                                                (true, false) => one,
+                                                _ => c.slots[p].presence,
+                                            },
+                                            ord0: c.ord0_all[p],
+                                            pieces: c.pieces_all[p].clone(),
+                                        },
+                                        c.slots[p].unary.clone(),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                        None => (0..walk.widths.len())
+                            .map(|t| {
+                                let slot = c.slot(t);
+                                (
+                                    super::route2_open::MemberOpenCells {
+                                        present: slot.presence,
+                                        ord0: c.ord0[t],
+                                        pieces: c.pieces[t].clone(),
+                                    },
+                                    slot.unary.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    }
+                })
+            } else {
+                None
+            };
+            // SHARES H2: the slot list's widths (kind constants) and phase C's point, only with the
+            // descriptor's per-slot cells (fail closed: never the slot widths over member cells).
+            let slot_members = match (&r2_chain_slots, &r2_member_cells) {
+                (Some((widths, _)), Some(_)) => Some(widths.clone()),
+                _ => None,
+            };
+            match super::route2_open::opening_envelope(r2_class, Some(g) == last_k) {
+                Some((hs, _)) if variable => Some(super::whir_stacked::BoundedChain {
+                    cases: hs
+                        .map(|h| (h, super::route2_open::chain_case(&frame.config, h, 1)))
+                        .collect(),
+                    differential,
+                    members: slot_members.clone().unwrap_or_else(|| walk.widths.clone()),
+                    row_point: slot_members.as_ref().and(r2_row_point.clone()),
+                    stream: carried_table.as_ref(),
+                    ord_bits: (usize::BITS - nmax.leading_zeros()) as usize,
+                    share,
+                    dead: std::cell::RefCell::new(super::route2_open::DeadCells::Zero(None)),
+                    opening: r2_opening.clone(),
+                    member_cells: r2_member_cells.clone(),
+                    data_row: {
+                        #[cfg(feature = "r2-fault")]
+                        let m = super::route2_open::r2_fault_data_row();
+                        #[cfg(not(feature = "r2-fault"))]
+                        let m = super::route2_open::DataRowMutation::Honest;
+                        m
+                    },
+                    answer_slots: Some(&answers[answer_at..answer_at + plan.answer_slots(g)]),
+                    wires: std::cell::RefCell::new(r2_envelope.clone()),
+                }),
+                _ => None,
+            }
+        }
+    };
+    r2_bounded = bounded_chain.is_some();
+    if r2_envelope.is_some() && !r2_bounded {
+        return Err(format!(
+            "group {g}: an envelope chain without its bounded run"
+        ));
+    }
+    if r2_bounded {
+        // Route 2 (B7a prototype): the bounded group's members as (columns, height).
+        let shapes: Vec<(usize, usize)> = walk
+            .widths
+            .iter()
+            .zip(&walk.points)
+            .map(|(&w, p)| (w, p.len()))
+            .collect();
+        eprintln!(
+            "R2SHAPE group {g} class {r2_class} h {} t {}: {shapes:?}",
+            layout.n_stack(),
+            layout.num_polys()
+        );
+    }
     if verify_opening {
-        emit_group_walk_chains(
+        native_gamma = super::whir_epoch::emit_group_walk_chains_gamma(
             b,
             &mut fork,
             &[GroupChainWires {
@@ -3626,11 +9996,38 @@ fn emit_leaf_group(
             }],
             &[tables.len()],
             &walk,
-        );
+            carried_gamma,
+            if differential {
+                Some(&mut native_after_gamma)
+            } else {
+                None
+            },
+            bounded_chain.as_ref(),
+        )
+        .first()
+        .copied();
     }
 
+    #[cfg(test)]
+    stage_marks::mark("opening", b.emitted());
+    // Route 2 (B7a mode): the fork the carried chain left, for the prepared handoff's
+    // differential below.
+    let pre_prepared = plan.route2_leaf.as_ref().map(|_| fork.clone());
+    let mut native_prepared_gamma = None;
     // Its prepared stack, against the derived roots: each table's block at
     // that table's point.
+    // The test fault's real-data PreparedFreshFork (feature `r2-fault` only): the prepared opening
+    // of a replaced group on the phase-C tap instead of the carried chain's outgoing fork.
+    #[cfg(feature = "r2-fault")]
+    if r2_replaced.is_some()
+        && super::route2_open::r2_fault_prepared_fresh()
+        && plan.prepared.iter().any(|p| p.group == g)
+    {
+        fork = walk
+            .entry
+            .clone()
+            .ok_or_else(|| format!("route 2 (fault): group {g} has no phase-C tap"))?;
+    }
     for p in plan.prepared.iter().filter(|p| p.group == g) {
         let shape = plan.chain_shape(p.layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, at, p.layout.num_polys(), &shape);
@@ -3670,17 +10067,232 @@ fn emit_leaf_group(
         }
         let mut points: Vec<&[Ext]> = Vec::new();
         let mut values: Vec<Ext> = Vec::new();
-        for &(slot, _, n) in &p.tables {
-            let column_at = walk.column_at(slot);
-            points.extend(std::iter::repeat_n(walk.points[slot].as_slice(), n));
-            values.extend_from_slice(&walk.values[column_at..column_at + n]);
+        // LEGS M2 (C item, lane r2e2e-25): in the replacing mode's typed groups the prepared claims
+        // are gathered BY SLOT: each prepared table's columns read from the carried stream at its
+        // slot's first-ordinal cell (presence-gated), its point phase C's point cut at the table's
+        // prepared height (`p.vars`, the ELF's), never the present-table walk's offsets.
+        let by_slot = match (
+            &r2_member_pos,
+            &r2_chain_slots,
+            &r2_row_point,
+            carried_table.as_ref(),
+        ) {
+            (Some(pos), Some((_, positions)), Some(rp), Some(table)) => {
+                let cells = R2GroupCells::of(plan, front, g, walk.widths.len())?
+                    .ok_or_else(|| format!("group {g}: a prepared gather by slot without cells"))?;
+                Some((pos, positions, rp, table, cells))
+            }
+            _ => None,
+        };
+        for (k, &(slot, _, n)) in p.tables.iter().enumerate() {
+            match &by_slot {
+                Some((pos, positions, rp, table, cells)) => {
+                    let s = *pos
+                        .get(slot)
+                        .ok_or_else(|| format!("group {g}: prepared member {slot} off the list"))?;
+                    let cp = positions[s];
+                    let vars = p.vars[k];
+                    if vars > rp.len() || walk.points[slot].len() != vars {
+                        return Err(format!(
+                            "group {g}: prepared table {k} at 2^{vars} rows, its table at 2^{}",
+                            walk.points[slot].len()
+                        ));
+                    }
+                    points.extend(std::iter::repeat_n(&rp[..vars], n));
+                    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
+                    // `prep-slot-ord-bump` reads the first prepared table one column on (its
+                    // ordinal cell plus one): the prepared opening must refuse it.
+                    #[cfg(feature = "r2-fault")]
+                    let ord0 = if k == 0
+                        && super::route2_open::r2_fault_word().as_deref()
+                            == Some("prep-slot-ord-bump")
+                    {
+                        eprintln!(
+                            "R2FAULT prep-slot-ord-bump: group {g} prepared table 0 (list position \
+                             {s}) read one column on"
+                        );
+                        let one = b.felt_const(FE::one());
+                        b.add(cells.ord0_all[cp], one)
+                    } else {
+                        cells.ord0_all[cp]
+                    };
+                    #[cfg(not(feature = "r2-fault"))]
+                    let ord0 = cells.ord0_all[cp];
+                    values.extend(super::route2_open::emit_member_columns(
+                        b,
+                        table,
+                        cells.slots[cp].presence,
+                        ord0,
+                        n,
+                    ));
+                }
+                None => {
+                    let column_at = walk.column_at(slot);
+                    points.extend(std::iter::repeat_n(walk.points[slot].as_slice(), n));
+                    values.extend_from_slice(&walk.values[column_at..column_at + n]);
+                }
+            }
         }
         // Prepared roots carry no answers: the verifier derives them, so
         // each is a codeword.
-        super::whir_stacked::emit_stacked_verify_chains(
+        native_prepared_gamma = Some(super::whir_stacked::emit_stacked_verify_chains(
             b, &mut fork, &p.layout, &chains, &points, &values, None, &shape, &p.domain,
+        ));
+    }
+    #[cfg(test)]
+    stage_marks::mark("prepared", b.emitted());
+    // Route 2, piece 10's first slice (B7a mode, a routed group): the carried opening's entry on
+    // the column stream from the fork phase C's last constraint round left, asserted equal to the
+    // native opening's `γ` on the same proof.
+    let has_prepared = plan.prepared.iter().any(|p| p.group == g);
+    if let Some(r2) = plan.route2_leaf.as_ref().filter(|r| !r.replace) {
+        // Review L2: a missing piece is an error, never a silent skip.
+        let entry = walk
+            .entry
+            .clone()
+            .ok_or_else(|| format!("route 2: group {g} has no phase-C tap"))?;
+        let nmax = super::route2_open::column_cap(r2_class).unwrap_or(walk.values.len());
+        let (gamma, table, mut carried_tr) = super::route2_open::emit_carried_entry_in_leaf(
+            b,
+            arena,
+            at,
+            entry,
+            &walk.values,
+            nmax,
+            r2_mutation,
+        )?;
+        let native =
+            native_gamma.ok_or_else(|| format!("route 2: group {g} has no native gamma"))?;
+        // Checkpoints beyond `γ` (review R-ROUTE2-8C-R2 piece 10, admission condition 8): from
+        // the carried transcript after `γ` and the native one after its `γ`, the next draw (`γ′`
+        // when the group has answers) and, after the same append, the draw after it. Equal
+        // `γ` alone fixes the segment's bytes, not the squeeze cursor or the chaining state the
+        // later draws read.
+        let mut native_tr = native_after_gamma
+            .take()
+            .ok_or_else(|| format!("route 2: group {g} has no native transcript after gamma"))?;
+        #[cfg(feature = "r2-fault")]
+        let (skew, assert_checkpoints) = super::route2_open::r2_fault_checkpoint();
+        #[cfg(not(feature = "r2-fault"))]
+        let (skew, assert_checkpoints) = (false, true);
+        if skew {
+            let _ = carried_tr.sample_ext(b);
+        }
+        let carried_cp = super::route2_open::emit_checkpoints_beyond_gamma(b, &mut carried_tr);
+        let native_cp = super::route2_open::emit_checkpoints_beyond_gamma(b, &mut native_tr);
+        if r2_assert {
+            b.assert_eq_ext(gamma, native);
+            if assert_checkpoints {
+                for (c, n) in carried_cp.into_iter().zip(native_cp) {
+                    b.assert_eq_ext(c, n);
+                }
+            }
+        }
+        // The P handoff gather: the prepared append from a clone of the NATIVE fork after the
+        // native carried chain (review M1: this checks `emit_prepared_gather`'s indexing; the
+        // route-2 fork's handoff is the replacing mode's), against the native prepared `γ`.
+        if has_prepared {
+            let p = plan
+                .prepared
+                .iter()
+                .find(|p| p.group == g)
+                .ok_or("a prepared stack")?;
+            let fork = pre_prepared.ok_or_else(|| format!("route 2: group {g}: no fork"))?;
+            let native = native_prepared_gamma
+                .ok_or_else(|| format!("route 2: group {g} has no native prepared gamma"))?;
+            let ords: Vec<(usize, usize)> = p
+                .tables
+                .iter()
+                .map(|&(slot, _, n)| (walk.column_at(slot), n))
+                .collect();
+            let (decode, pages) = ords.split_first().ok_or("an empty prepared stack")?;
+            let gamma =
+                super::route2_open::emit_prepared_append_in_leaf(b, fork, &table, *decode, pages)?;
+            b.assert_eq_ext(gamma, native);
+        }
+        let _ = r2;
+    }
+    if let Some(r2) = &plan.route2_leaf {
+        // Review L2: one line a group the mode covered (the box script counts them by class).
+        eprintln!(
+            "R2LEAF group {g} class {r2_class} C {} nmax {} carried instrs {r2_carried_instrs}: {} | prepared {} | chain {} | h {} t {} | phase C {}{}{}{}",
+            walk.values.len(),
+            r2_replaced.map_or_else(|| "-".to_string(), |n| n.to_string()),
+            if r2.replace && r2_replaced.is_some() {
+                "gamma from the carried absorb (native absorbs not emitted)"
+            } else if r2.replace {
+                "native absorb kept (D8: a fixed-count class)"
+            } else if r2_assert {
+                "gamma, gamma' and a next append asserted equal to native"
+            } else {
+                "gamma NOT asserted (fault twin)"
+            },
+            match (has_prepared, r2.replace, r2_replaced.is_some()) {
+                (false, _, _) => "none",
+                (true, true, true) => "native opening from the route-2 fork",
+                (true, true, false) => "native opening on the native fork",
+                (true, false, _) => "gather asserted equal to native",
+            },
+            match (r2_bounded, differential) {
+                (false, _) => "native",
+                (true, true) => "bounded, data-shape shares, asserted equal to native",
+                (true, false) => "bounded, data-shape shares (native not emitted)",
+            },
+            layout.n_stack(),
+            layout.num_polys(),
+            if r2_phase_c_done {
+                "data shape asserted equal to native".to_string()
+            } else if let Some((slots, permuted)) = r2_typed {
+                format!(
+                    "data shape, typed bodies at capacity: {slots} slots, slot order {} (native not emitted)",
+                    if permuted {
+                        "permuted"
+                    } else {
+                        "= member order"
+                    }
+                )
+            } else if r2_phase_c_replaced {
+                "data shape (native not emitted)".to_string()
+            } else {
+                "native".to_string()
+            },
+            match r2_local_units {
+                Some(u) =>
+                    format!(" | local stream: {u} units at a fixed route, asserted equal to native"),
+                None => String::new(),
+            },
+            match r2_stream_units {
+                // The lead's (a): which branch the muxed absorb takes (any_local's honest value).
+                Some(u) => format!(
+                    " | local stream: {u} units at data shape (native local argue not emitted), \
+                     any_local {}, present local units {}{}",
+                    u8::from(r2_any_host),
+                    r2_units.as_ref().map_or(0, |lu| lu.unit_of.len()),
+                    match (r2_stride_mux, r2_by_pos_form) {
+                        (true, true) =>
+                            ", phase C local form, stride muxed on any_local, \
+                                         local pairs by list position",
+                        (true, false) => ", phase C local form, stride muxed on any_local",
+                        _ => "",
+                    }
+                ),
+                None => String::new(),
+            },
+            match &r2_digests {
+                Some(d) if d.hinted => format!(
+                    " | local digests: data shape, {} steps (native not emitted)",
+                    d.walk.len()
+                ),
+                Some(d) => format!(
+                    " | local digests: data shape, {} steps, asserted equal to native",
+                    d.walk.len()
+                ),
+                None => String::new(),
+            }
         );
     }
+    #[cfg(test)]
+    stage_marks::mark("carried-entry", b.emitted());
     Ok(walk.outputs.to_vec())
 }
 
@@ -3718,8 +10330,33 @@ fn emit_leaf_tail(
         m.shares = b.instrs().len();
     }
     let mut sum = sum.unwrap_or_else(|| b.ext_const(&FEE::zero()));
+    // D13 piece 5: a `-chain` leaf's tail reads the statement's output and id from descriptor
+    // v5's OUTPUT and ID cells (digest-bound), not from program constants.
+    let r2_tail = match (&front.r2_out, plan.r2_front()) {
+        (Some(cells), true) => Some(cells),
+        _ => None,
+    };
     if carrier && checks.target {
-        let target = emit_expected(b, &plan.public_output, 0, z, alpha);
+        let target = match r2_tail {
+            Some((out, _)) => {
+                // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
+                // `out-byte-bump-commitconst` takes the COMMIT target from the program constants.
+                #[cfg(feature = "r2-fault")]
+                let constant = super::route2_open::r2_fault_word().as_deref()
+                    == Some("out-byte-bump-commitconst");
+                #[cfg(not(feature = "r2-fault"))]
+                let constant = false;
+                if constant {
+                    eprintln!(
+                        "R2FAULT out-byte-bump-commitconst: the COMMIT target from constants"
+                    );
+                    emit_expected(b, &plan.public_output, 0, z, alpha)
+                } else {
+                    emit_expected_cells(b, out, 0, z, alpha)
+                }
+            }
+            None => emit_expected(b, &plan.public_output, 0, z, alpha),
+        };
         sum = b.esub(sum, target);
     }
     // A closed leaf holds every table's share: the bus is closed here, as the
@@ -3731,16 +10368,54 @@ fn emit_leaf_tail(
 
     // ---- the publishes, in `BlockLayout::child`'s order (the top's when
     // closed: no sum).
-    for word in id_words(&plan.id) {
-        let cell = b.digest_const(word).as_cell();
-        b.public(cell);
-    }
-    for cell in state.iter() {
-        b.public(*cell);
-    }
-    for half in out_halves(&plan.public_output) {
-        let felt = b.felt_const(half);
-        b.public(felt.as_cell());
+    match r2_tail {
+        Some((out, id)) => {
+            // The differential (`-chain` without `-replace`): the cells equal today's constants.
+            if !plan.r2_fixed() {
+                for (cell, byte) in out.iter().zip(&plan.public_output) {
+                    let c = b.felt_const(FE::from(u64::from(*byte)));
+                    b.assert_eq(*cell, c);
+                }
+                let limbs = super::route2_front::digest_limbs(&plan.id);
+                for (cell, limb) in id.iter().zip(limbs) {
+                    let c = b.felt_const(FE::from(limb));
+                    b.assert_eq(*cell, c);
+                }
+            }
+            for h in 0..2 {
+                let word = b.pack_word([id[4 * h], id[4 * h + 1], id[4 * h + 2], id[4 * h + 3]]);
+                b.public(word);
+            }
+            for cell in state.iter() {
+                b.public(*cell);
+            }
+            for half in emit_out_halves(b, out) {
+                b.public(half.as_cell());
+            }
+            if let Some(digest) = front.r2_digest {
+                assert_eq!(
+                    digest.len(),
+                    R2_DESC_PUBLIC_WORDS,
+                    "a descriptor digest is two words"
+                );
+                for cell in digest.iter() {
+                    b.public(*cell);
+                }
+            }
+        }
+        None => {
+            for word in id_words(&plan.id) {
+                let cell = b.digest_const(word).as_cell();
+                b.public(cell);
+            }
+            for cell in state.iter() {
+                b.public(*cell);
+            }
+            for half in out_halves(&plan.public_output) {
+                let felt = b.felt_const(half);
+                b.public(felt.as_cell());
+            }
+        }
     }
     if !closed {
         b.public(sum.as_cell());
@@ -3761,7 +10436,8 @@ pub fn block_leaf_arena(
     let groups = block_leaf_groups(plan, proof, k)?;
     Ok(leaf_arena_under(
         &proof.proof.roots,
-        &proof.commit_ood,
+        &plan.r2_front_answers(&proof.commit_ood)?,
+        plan.r2_descriptor_words(),
         groups,
         plan.wrap_hash(),
     ))
@@ -3846,7 +10522,8 @@ pub(crate) fn first_groups_arena(
     groups.truncate(k);
     Ok(leaf_arena_under(
         &proof.proof.roots,
-        &proof.commit_ood,
+        &plan.r2_front_answers(&proof.commit_ood)?,
+        plan.r2_descriptor_words(),
         groups,
         plan.wrap_hash(),
     ))
@@ -3882,6 +10559,7 @@ pub(crate) fn first_groups_bus_sum(
 pub fn leaf_arena_under(
     roots: &[Commitment],
     answers: &[FEE],
+    descriptor: &[u64],
     groups: Vec<Vec<LfmWord>>,
     hash: super::edsl::WrapHash,
 ) -> Vec<Vec<LfmWord>> {
@@ -3890,6 +10568,8 @@ pub fn leaf_arena_under(
         .flat_map(|root| super::proof_arena::commitment_words_for(root, hash))
         .collect();
     words.extend(answers.iter().map(super::word::ext_word));
+    // Route 2, item 3: descriptor v4's words after the front's (none off the leaf modes).
+    words.extend(descriptor.iter().map(|&w| base_word(FE::from(w))));
     for group in groups {
         words.extend(group);
     }
@@ -3914,10 +10594,15 @@ pub fn group_arena_words(
         &multilinear::stacked_eval::StackedProof<GoldilocksField, GoldilocksExtension>,
     >,
 ) -> Result<Vec<LfmWord>, String> {
+    let t_all = std::time::Instant::now();
+    let mut derive = [0.0f64; 6];
     let frame = &plan.frame;
     let refs = frame.airs.air_refs();
+    let r2_list = R2ListCell::new();
     let group_tables = plan.groups.get(g).ok_or("a group the plan does not hold")?;
+    let t_d = std::time::Instant::now();
     let owned = Shapes::build(&refs, &frame.shapes, group_tables)?;
+    derive[0] += t_d.elapsed().as_secs_f64();
     let mut words = Vec::new();
     let planning = batched_cap(&frame.config)?;
     let argue = argue.ok_or("the proof is short of batched argues")?;
@@ -3934,7 +10619,20 @@ pub fn group_arena_words(
         }
         // A group's share as phase B hands it over carries no local
         // argue for a group that argues no local lookup.
-        (Some(_), None) if plan.local_classes(g).is_none() => None,
+        (Some(_), None) if plan.local_classes(g).is_none() => {
+            // D12.3b: a local-capable group with no local argue: the walk, then zero local words.
+            if r2_early_walk(plan, g) {
+                let t_d = std::time::Instant::now();
+                let list = r2_list_once(&r2_list, plan, g, &refs, group_tables)?;
+                derive[1] += t_d.elapsed().as_secs_f64();
+                push_walk_words(&mut words, &list.slot, list.records.len());
+                let t_d = std::time::Instant::now();
+                let shape = r2_local_unit_shape(plan, g, &refs, group_tables, None, &r2_list)?;
+                derive[2] += t_d.elapsed().as_secs_f64();
+                push_r2_local_words(&mut words, None, &shape)?;
+            }
+            None
+        }
         (Some(_), None) => {
             return Err(format!(
                 "group {g} argues local lookups and carries no local argue"
@@ -3954,11 +10652,28 @@ pub fn group_arena_words(
                     classes.local.plan.bins.len()
                 ));
             }
-            super::whir_batch::push_local_words(&mut words, local);
-            if words.len() != expected {
+            // D12.2: the partition walk's words first ([`r2_early_walk`]); D12.3a: then the
+            // local argue's words in the data-shape stream's layout.
+            let data_shape = r2_early_walk(plan, g);
+            if data_shape {
+                let t_d = std::time::Instant::now();
+                let list = r2_list_once(&r2_list, plan, g, &refs, group_tables)?;
+                derive[1] += t_d.elapsed().as_secs_f64();
+                push_walk_words(&mut words, &list.slot, list.records.len());
+                let t_d = std::time::Instant::now();
+                let shape =
+                    r2_local_unit_shape(plan, g, &refs, group_tables, Some(&**classes), &r2_list)?;
+                derive[2] += t_d.elapsed().as_secs_f64();
+                push_r2_local_words(&mut words, Some(local), &shape)?;
+            }
+            let before_local = words.len();
+            if !data_shape {
+                super::whir_batch::push_local_words(&mut words, local);
+            }
+            if !data_shape && words.len() - before_local != expected {
                 return Err(format!(
                     "group {g}'s local argue carries {} words, its plan {expected}",
-                    words.len()
+                    words.len() - before_local
                 ));
             }
             Some(classes.global.plan.clone())
@@ -3968,6 +10683,17 @@ pub fn group_arena_words(
                 return Err(format!(
                     "group {g} argues no local lookup and carries a local argue"
                 ));
+            }
+            // D12.3b: a local-capable group with no local argue: the walk, then zero local words.
+            if r2_early_walk(plan, g) {
+                let t_d = std::time::Instant::now();
+                let list = r2_list_once(&r2_list, plan, g, &refs, group_tables)?;
+                derive[1] += t_d.elapsed().as_secs_f64();
+                push_walk_words(&mut words, &list.slot, list.records.len());
+                let t_d = std::time::Instant::now();
+                let shape = r2_local_unit_shape(plan, g, &refs, group_tables, None, &r2_list)?;
+                derive[2] += t_d.elapsed().as_secs_f64();
+                push_r2_local_words(&mut words, None, &shape)?;
             }
             None
         }
@@ -3980,16 +10706,110 @@ pub fn group_arena_words(
         global_plan.as_ref().unwrap_or(&argue_plan),
         planning.ladder(),
     );
-    super::whir_batch::push_batched_words(&mut words, argue);
-    if words.len() - before != expected {
+    // Route 2, B7a: a routed group's words are (after its local argue) its routed stream's
+    // wires (the real packer), then the argue's words after phase G; its routing cells are
+    // descriptor v4's, in the leaf's front (item 3).
+    if let Some(r) = plan.routed(g) {
+        super::route2_routing::push_routed_words(
+            &mut words,
+            &argue.bus_outputs,
+            &argue.gkr,
+            r.caps,
+        )?;
+        super::whir_batch::push_batched_words_after_g_at(
+            &mut words,
+            argue,
+            r2_rounds_at_data(plan, g),
+        )?;
+    } else {
+        super::whir_batch::push_batched_words(&mut words, argue);
+    }
+    if plan.routed(g).is_none() && words.len() - before != expected {
         return Err(format!(
             "group {g}'s batched argue carries {} words, its shapes {expected}",
             words.len() - before
         ));
     }
+    // Route 2, piece 10's REPLACING mode: the carried entry runs right after the walk, so its
+    // second-occurrence cells come before the group's chain words.
+    let replace = plan.route2_leaf.as_ref().is_some_and(|r| r.replace);
+    let class = crate::block_whir::slot_plan::frame_classes(frame)[g].unwrap_or('?');
+    let cols: Vec<usize> = argue.factor_values.iter().map(Vec::len).collect();
+    if let Some(nmax) = plan
+        .route2_leaf
+        .as_ref()
+        .filter(|r| r.replace)
+        .and_then(|r| r.carried.get(g).copied().flatten())
+    {
+        push_second_occurrence_of(&mut words, &argue.factor_values, nmax)?;
+        // Item 3 (c): the typed phase C's member-rank words: a carried ROUTED group runs it (F, W,
+        // P since D11, the last K since the last-K piece; a full K, C and E are not carried).
+        if plan.routed(g).is_some() {
+            let t_d = std::time::Instant::now();
+            let list = r2_list_once(&r2_list, plan, g, &refs, group_tables)?;
+            derive[1] += t_d.elapsed().as_secs_f64();
+            let slots = list.records.len();
+            push_rank_words(g, &mut words, &refs, group_tables, &list.slot, slots)?;
+            if !r2_early_walk(plan, g) {
+                push_walk_words(&mut words, &list.slot, slots);
+            }
+        }
+    }
     let layout = &frame.stack_layouts[g];
     let chain = plan.chain_shape(layout.n_stack());
-    push_chains(&mut words, opening, layout.num_polys(), &chain)?;
+    // Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): in the replacing `-chain` leaf a
+    // variable group's chain goes to the class envelope's slots (the native words placed by the
+    // reviewed placement, dead slots zero, no final-value word); every other case keeps the native
+    // layout. The native words are laid out (and refused) by `push_chains` first either way.
+    let t_d = std::time::Instant::now();
+    let envelope = r2_chain_envelope(plan, g)?;
+    derive[3] += t_d.elapsed().as_secs_f64();
+    let mut native = Vec::new();
+    push_chains(&mut native, opening, layout.num_polys(), &chain)?;
+    // TEST FAULT (feature `r2-fault`, B7a prototype only): the first F group's chain words under
+    // a `-chain` mode (on the native words, before any envelope placement).
+    #[cfg(feature = "r2-fault")]
+    if plan.route2_leaf.as_ref().is_some_and(|r| r.chain)
+        && crate::block_whir::slot_plan::frame_classes(frame)
+            .iter()
+            .position(|&c| c == Some('F'))
+            == Some(g)
+    {
+        let run_shape = super::route2_open::run_shape_at(&chain, layout.num_polys());
+        super::route2_open::r2_fault_chain(&mut native, &run_shape);
+    }
+    match &envelope {
+        None => words.extend(native),
+        Some(env) => {
+            let run_shape = super::route2_open::run_shape_at(&chain, layout.num_polys());
+            let t_d = std::time::Instant::now();
+            let (cases, _) = r2_chain_cases(plan, g).ok_or("a variable group's cases")?;
+            derive[4] += t_d.elapsed().as_secs_f64();
+            let t_d = std::time::Instant::now();
+            let at = super::route2_open::envelope_layout(&run_shape, &cases)?;
+            derive[5] += t_d.elapsed().as_secs_f64();
+            if at.template.dims() != env.template.dims() {
+                return Err(format!(
+                    "group {g}: its chain at ({}, {}) is not at its envelope's dims",
+                    layout.n_stack(),
+                    layout.num_polys()
+                ));
+            }
+            let before = words.len();
+            // `native[0]` is the run's final value (one run: a variable group's joint tree).
+            if chain.chains(layout.num_polys()).len() != 1
+                || native.len() != 1 + super::whir_chain::RoundStorage::words(&run_shape) as usize
+            {
+                return Err(format!(
+                    "group {g}: a variable group's chain is not one run"
+                ));
+            }
+            super::route2_open::push_envelope_chain(&mut words, &native[1..], &at)?;
+            #[cfg(feature = "r2-fault")]
+            r2_fault_envelope(plan, g, &mut words[before..], &at);
+            let _ = before;
+        }
+    }
     let mut planned = plan.prepared.iter().filter(|p| p.group == g);
     match (planned.next(), prepared) {
         (Some(p), Some(opening)) => {
@@ -4003,7 +10823,163 @@ pub fn group_arena_words(
     if planned.next().is_some() {
         return Err(format!("group {g} plans more than one prepared stack"));
     }
+    // Route 2, piece 10's first slice: in the differential every group's second column occurrence
+    // (`route2_open::emit_carried_entry_in_leaf`), after the prepared chains, at the class's column
+    // cap (its own count for a class with none).
+    if plan.route2_leaf.is_some() && !replace {
+        let c = cols.iter().sum();
+        let nmax = super::route2_open::column_cap(class).unwrap_or(c);
+        push_second_occurrence_of(&mut words, &argue.factor_values, nmax)?;
+    }
+    eprintln!(
+        "R2T WORDS g={g} class={class} secs={:.4} derive={:.4} words={} split(shapes,typed,local,env,cases,layout)={:.4?}",
+        t_all.elapsed().as_secs_f64(),
+        derive.iter().sum::<f64>(),
+        words.len(),
+        derive
+    );
     Ok(words)
+}
+
+/// Route 2 (D6): group `g` opens at a variable shape (F, W, P, the last K) under a `-chain` leaf; the
+/// leaf and the packer read this ONE predicate (the test fault `ZF_R2_ONLYGROUP` included).
+pub(crate) fn r2_variable_group(plan: &WhirBlockPlan, g: usize) -> bool {
+    if !plan.route2_leaf.as_ref().is_some_and(|r| r.chain) {
+        return false;
+    }
+    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    let variable = classes
+        .get(g)
+        .copied()
+        .flatten()
+        .is_some_and(|c| super::route2_open::is_variable_class(c, Some(g) == last_k));
+    #[cfg(feature = "r2-fault")]
+    let variable = variable && super::route2_open::r2_fault_only_group(g);
+    variable
+}
+
+/// Group `g`'s admitted chain cases (its class's envelope heights at the frame's config) and the
+/// class's admitted polynomial counts; `None` for a group with no envelope.
+pub(crate) fn r2_chain_cases(
+    plan: &WhirBlockPlan,
+    g: usize,
+) -> Option<(
+    Vec<(usize, super::route2_open::ChainCase)>,
+    std::ops::RangeInclusive<usize>,
+)> {
+    let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    let class = classes.get(g).copied().flatten()?;
+    let (hs, polys) = super::route2_open::opening_envelope(class, Some(g) == last_k)?;
+    Some((
+        hs.map(|h| (h, super::route2_open::chain_case(&plan.frame.config, h, 1)))
+            .collect(),
+        polys,
+    ))
+}
+
+/// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): group `g`'s chain envelope in the
+/// REPLACING `-chain` leaf (a variable group; [`r2_variable_group`]): the class's envelope layout
+/// (its template's dims checked at every admitted `(h, t)`). `None` for every other group, the
+/// differential and the default leaf (the native layout).
+pub(crate) fn r2_chain_envelope_inner(
+    plan: &WhirBlockPlan,
+    g: usize,
+) -> Result<Option<Arc<super::route2_open::EnvelopeLayout>>, String> {
+    if !plan
+        .route2_leaf
+        .as_ref()
+        .is_some_and(|r| r.chain && r.replace)
+        || !r2_variable_group(plan, g)
+    {
+        return Ok(None);
+    }
+    let (cases, polys) = r2_chain_cases(plan, g)
+        .ok_or_else(|| format!("group {g}: a variable group without an envelope"))?;
+    super::route2_open::envelope_of(&|h| plan.chain_shape(h), &cases, polys).map(Some)
+}
+
+/// TEST FAULT (feature `r2-fault`; MUST NOT EXIST IN ANY PR): the packer / arena layout's arms on
+/// the replacing leaf's envelope words. `chain-env-dead-a-index[-noassert]` /
+/// `chain-env-dead-a-tail[-noassert]`: lane 0 of the first class (a) cell (a dead round-0 index
+/// message / a dead tail message) set to one in the FIRST variable group (group order) whose
+/// layout has such a cell (level 1 must fail; the `-noassert` twin drops that assert);
+/// `chain-env-dead-b`: junk of each cell's kind in EVERY class (b) cell of every variable group
+/// (must prove). Logs where each arm lands.
+#[cfg(feature = "r2-fault")]
+fn r2_fault_envelope(
+    plan: &WhirBlockPlan,
+    g: usize,
+    words: &mut [LfmWord],
+    layout: &super::route2_open::EnvelopeLayout,
+) {
+    use super::route2_open::{DeadSlot, EnvelopeSlot};
+    let Some(word) = super::route2_open::r2_fault_word() else {
+        return;
+    };
+    let target = match word.as_str() {
+        "chain-env-dead-a-index" | "chain-env-dead-a-index-noassert" => DeadSlot::IndexMessage,
+        "chain-env-dead-a-tail" | "chain-env-dead-a-tail-noassert" => DeadSlot::TailMessage,
+        "chain-env-dead-b" => {
+            let mut n = 0usize;
+            for (k, slot) in layout.slots.iter().enumerate() {
+                if let EnvelopeSlot::Dead(s, kind) = *slot
+                    && !s.asserted()
+                {
+                    words[k] = super::route2_open::dead_junk(kind, k as u64);
+                    n += 1;
+                }
+            }
+            eprintln!("R2FAULT chain-env-dead-b: group {g}: {n} class (b) cells of junk");
+            return;
+        }
+        _ => return,
+    };
+    let has = |l: &super::route2_open::EnvelopeLayout| {
+        l.slots
+            .iter()
+            .position(|s| matches!(s, EnvelopeSlot::Dead(d, _) if *d == target))
+    };
+    // The first variable group (group order) whose layout at its (h, t) has a cell of the target.
+    let first = (0..plan.frame.stack_layouts.len()).find(|&x| {
+        r2_chain_envelope(plan, x).ok().flatten().is_some()
+            && r2_chain_cases(plan, x).is_some_and(|(cases, _)| {
+                let l = &plan.frame.stack_layouts[x];
+                let run =
+                    super::route2_open::run_shape_at(&plan.chain_shape(l.n_stack()), l.num_polys());
+                super::route2_open::envelope_layout(&run, &cases).is_ok_and(|at| has(&at).is_some())
+            })
+    });
+    if first != Some(g) {
+        // Logged once, from the first envelope group (group 0 never reaches this function).
+        let lowest = (0..plan.frame.stack_layouts.len())
+            .find(|&x| r2_chain_envelope(plan, x).ok().flatten().is_some());
+        if lowest == Some(g) && first.is_none() {
+            eprintln!("R2FAULT {word}: VACUOUS: no variable group has a {target:?} cell");
+        }
+        return;
+    }
+    let k = has(layout).expect("the target group's cell");
+    words[k][0] += FE::one();
+    eprintln!("R2FAULT {word}: group {g} envelope word {k} ({target:?}) set nonzero");
+}
+
+/// The packer's second column occurrence of a group (route 2, B7a), at capacity `nmax` (the
+/// emission's: the differential's class cap, or the replacing mode's [`super::route2_open::replace_cap`]).
+fn push_second_occurrence_of(
+    words: &mut Vec<LfmWord>,
+    factor_values: &[Vec<crate::tables::types::FEE>],
+    nmax: usize,
+) -> Result<(), String> {
+    #[cfg(feature = "r2-fault")]
+    let c = factor_values.iter().map(Vec::len).sum();
+    #[cfg(feature = "r2-fault")]
+    let before = words.len();
+    super::route2_open::push_second_occurrence(words, factor_values, nmax);
+    #[cfg(feature = "r2-fault")]
+    super::route2_open::r2_fault(&mut words[before..], c, nmax)?;
+    Ok(())
 }
 
 /// One opening's chains: per chain (a run of [`ChainShape::chains`]) its final
@@ -4042,7 +11018,35 @@ pub(crate) enum PreparedRootsFrom<'a> {
     Verifier(KeyMode<'a>),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
+    /// Route 2's fixed-key builder (closing chain piece 6): committed on the host like
+    /// [`Self::Commit`], in [`R2GovMode::Route2Leaf`] with the fixed chain's leaf
+    /// ([`R2_FIXED_LEAF_MODE`]), by this argument alone, never from the environment.
+    KeyBuild,
 }
+
+/// The leaf's cap check: the deriver's `cap_mux`, over which the PoC word `ZF_CAP_MUX` (`word`)
+/// wins, except under route 2's fixed-key derivation ([`PreparedRootsFrom::KeyBuild`], the key
+/// build and the fixed verifier's load), which reads no environment word (final reviews M3 / M2):
+/// its cap check is the deriver's argument alone, and `word` is never called.
+pub(crate) fn cap_mux_under(
+    prepared_roots: &PreparedRootsFrom<'_>,
+    cap_mux: Option<super::merkle_cap::CapMux>,
+    word: impl FnOnce() -> Option<String>,
+) -> Result<Option<super::merkle_cap::CapMux>, String> {
+    if matches!(prepared_roots, PreparedRootsFrom::KeyBuild) {
+        return Ok(cap_mux);
+    }
+    match word().as_deref() {
+        None => Ok(cap_mux),
+        Some("indexed") => Ok(Some(super::merkle_cap::CapMux::Indexed)),
+        Some("packed") => Ok(Some(super::merkle_cap::CapMux::Packed)),
+        Some(other) => Err(format!("ZF_CAP_MUX={other}: indexed or packed")),
+    }
+}
+
+/// The route-2 leaf mode of the fixed chain, as `ZF_R2_LEAF` names it (the mode the N6 card run
+/// measured): the staircase with D7's tight F caps, the carried replace, the closing chain.
+pub(crate) const R2_FIXED_LEAF_MODE: &str = "stair-replace-chain";
 
 impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> {
     fn from(roots: Option<&'a [(usize, Vec<Commitment>)]>) -> Self {
@@ -4238,9 +11242,10 @@ pub(super) fn stack_inputs_digest<'p>(
     // `decode::instructions_from_elf`, `decode::preprocessed_columns`), the
     // page builder (`page_w::preprocessed_columns`) or the stack layout
     // (`group_stacks`). Old index entries then miss and the verifier falls
-    // back to the column digest. `the_prepared_columns_of_a_fixture_elf_are_pinned`
+    // back to the column digest. v2 (N1): the key builder's stack order is the page group's
+    // (`slot_plan::page_group_order`). `the_prepared_columns_of_a_fixture_elf_are_pinned`
     // (verifier_key.rs) reds on any such change.
-    const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v1\0";
+    const DOMAIN: &[u8] = b"lambda-vm/prepared-stack-inputs/v2\0";
     let mut hash = blake3::Hasher::new();
     let len = |hash: &mut blake3::Hasher, n: usize| {
         hash.update(&(n as u64).to_le_bytes());
@@ -4622,6 +11627,1432 @@ pub(crate) mod local_faults {
     }
 }
 
+/// D10 (CPU) at the bus: ONE program over the canonical CPU shape (`ts_base` 0) with the
+/// per-interaction extras `θ·Σ_p δ_p·α^{p+1}` from a HINTED `θ` equals the native claim statements
+/// of the CPU AIR at `ts_base` 0 and at `ts_base` 4·2^20 (each at its own `θ`); `θ` swapped (the
+/// other instance's) gives another value.
+#[cfg(test)]
+mod d10_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::{base_word, ext_word, word_as_ext};
+
+    #[test]
+    fn one_canonical_cpu_program_is_every_instance_at_its_ts_base() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let air =
+            |ts: u64| -> crate::VmAir { Box::new(crate::table_airs::create_cpu_air(&opts, ts)) };
+        let (canon, unit) = (air(0), air(1));
+        let (width, vars) = (stark::traits::AIR::trace_layout(&*canon).0, 4);
+        let bus_of = |a: &crate::VmAir| -> Vec<InteractionShape<GoldilocksExtension>> {
+            let mut s =
+                Shapes::build(&[&**a as &DynAir<'_>], &[(width, vars)], &[0]).expect("a CPU shape");
+            s.buses.swap_remove(0)
+        };
+        let cb = bus_of(&canon);
+        // Review R-ROUTE2-D10 L2: `δ` and the extras from the emission's own code paths
+        // ([`r2_cpu_instance_delta`], [`route2_phase_c::emit_cpu_extras`]).
+        let (delta, _) = r2_cpu_instance_delta(&*canon, &*unit, &*canon, width, vars, 0)
+            .expect("the canonical is its own instance at ts_base 0");
+        let on: usize = delta.iter().flatten().filter(|&&x| x).count();
+        assert!(on > 0, "the CPU bus carries ts_base somewhere");
+        let slots = 1 + cb
+            .iter()
+            .flat_map(|sh| {
+                sh.elements
+                    .iter()
+                    .chain(std::iter::once(&sh.numerator))
+                    .flat_map(|a| a.terms().iter().map(|(slot, _)| *slot))
+            })
+            .max()
+            .unwrap_or(0);
+        let np = super::super::whir_bus::alpha_powers_read(&cb);
+        let iv = super::super::whir_bus::claim_point_vars(cb.len(), 0);
+        // Arena: theta, z, alpha, the claim point, the values (the last one the weight).
+        let program = |shapes: &[InteractionShape<GoldilocksExtension>], extras: bool| {
+            let mut b = LfmBuilder::new();
+            let a = b.declare_arena((3 + iv + slots + 1) as u32);
+            let theta = b.hint_felt(a, 0);
+            let z = b.hint_word(a, 1).as_ext();
+            let alpha = b.hint_word(a, 2).as_ext();
+            let point: Vec<Ext> = (0..iv)
+                .map(|i| b.hint_word(a, (3 + i) as u32).as_ext())
+                .collect();
+            let values: Vec<Ext> = (0..=slots)
+                .map(|i| b.hint_word(a, (3 + iv + i) as u32).as_ext())
+                .collect();
+            let powers = super::super::whir_poly::emit_challenge_powers(&mut b, alpha, np);
+            let ex: Option<Vec<Ext>> = extras.then(|| {
+                super::super::route2_phase_c::emit_cpu_extras(&mut b, &delta, theta, &powers)
+            });
+            let out = super::super::whir_bus::emit_claim_statements_with(
+                &mut b,
+                shapes,
+                &super::super::whir_bus::BusInputs {
+                    claim_point: &point,
+                    num_row_vars: 0,
+                    z,
+                    alpha_powers: &powers,
+                    values: &values,
+                    weight: slots,
+                },
+                ex.as_deref(),
+            );
+            b.public(out.numerator.as_cell());
+            b.public(out.denominator.as_cell());
+            compile(b.finish())
+        };
+        let fee = |k: u64| {
+            let f = |x: u64| FE::from(k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(x) >> 3);
+            FEE::new([f(1), f(2), f(3)])
+        };
+        let run = |p: &crate::lfm::compiler::LfmProgram, theta: u64| -> Vec<FEE> {
+            let mut words = vec![
+                base_word(FE::from(theta)),
+                ext_word(&fee(7)),
+                ext_word(&fee(11)),
+            ];
+            words.extend((0..iv).map(|i| ext_word(&fee(100 + i as u64))));
+            words.extend((0..=slots).map(|i| ext_word(&fee(1000 + i as u64))));
+            execute(p, &[words])
+                .expect("executes")
+                .public_words
+                .iter()
+                .map(|(_, w)| word_as_ext(w).expect("ext"))
+                .collect()
+        };
+        let data = program(&cb, true);
+        let big = crate::tables::cpu::TIMESTAMP_STRIDE << 20;
+        for ts in [0u64, big] {
+            let native = program(&bus_of(&air(ts)), false);
+            assert_eq!(
+                run(&data, ts),
+                run(&native, 0),
+                "ts_base {ts}: one program, the native value"
+            );
+        }
+        let native0 = program(&bus_of(&air(0)), false);
+        assert_ne!(
+            run(&data, big),
+            run(&native0, 0),
+            "a swapped ts_base is another value"
+        );
+        // Review R-ROUTE2-D10 section D, mutants (a) and (b) of the extras: each executes, to
+        // another value than the native instance's at the same ts_base.
+        use super::super::route2_phase_c::{D10_MUTANT, D10Mutant};
+        let native_big = run(&program(&bus_of(&air(big)), false), 0);
+        for mutant in [
+            D10Mutant::ExtraDropped,
+            D10Mutant::DeltaShifted,
+            D10Mutant::AlphaP,
+        ] {
+            D10_MUTANT.with(|c| c.set(mutant));
+            let wrong = program(&cb, true);
+            D10_MUTANT.with(|c| c.set(D10Mutant::Honest));
+            assert_ne!(
+                run(&wrong, big),
+                native_big,
+                "{mutant:?} executes to another value"
+            );
+        }
+        assert_eq!(run(&program(&cb, true), big), native_big, "honest again");
+        println!(
+            "D10 CPU: {} interactions, {on} elements carry ts_base; the extras' mutants \
+             (dropped, shifted, alpha^p) execute wrong",
+            cb.len()
+        );
+    }
+
+    /// Review R-ROUTE2-LOCALTIE (2): D10's local branch on the laptop. The canonical CPU AIR has
+    /// no interaction on `LOCAL_BUSES` (READ: only KECCAK_RND's are rewritten onto them), so its
+    /// global class (`ClassTables::split`) is every interaction and [`r2_cpu_global_class`] is the
+    /// identity; an interaction marked local is dropped from `δ` and the bus when it carries no
+    /// `ts_base`, and refused when it does. The card's D differential and `d10-ts-swap` on
+    /// 25475471's local group 11 are the real-data evidence (r2e-localc-ok.sh 241053435).
+    #[test]
+    fn d10s_local_branch_is_the_global_class_split() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let air =
+            |ts: u64| -> crate::VmAir { Box::new(crate::table_airs::create_cpu_air(&opts, ts)) };
+        let (canon, unit) = (air(0), air(1));
+        let width = stark::traits::AIR::trace_layout(&*canon).0;
+        let on_local: Vec<bool> = canon
+            .bus_interactions()
+            .iter()
+            .map(|i| crate::tables::local_bytes::LOCAL_BUSES.contains(&i.bus_id))
+            .collect();
+        assert!(on_local.iter().all(|&l| !l), "CPU has no local interaction");
+        let layout = crate::multilinear_prove::layout_of(&*canon, width, 4).expect("layout");
+        let statements = [layout.statement()];
+        let split = stark::multilinear_table::batched::ClassTables::split(
+            &statements,
+            &crate::tables::local_bytes::LOCAL_BUSES,
+            false,
+        );
+        assert_eq!(split.members, vec![0], "CPU is in the global class");
+        let (delta, bus) =
+            r2_cpu_instance_delta(&*canon, &*unit, &*canon, width, 4, 0).expect("delta");
+        let n = delta.len();
+        assert_eq!(
+            split.buses[0].len(),
+            n,
+            "the global class is every interaction"
+        );
+        let (d, bu) = r2_cpu_global_class(&on_local, delta.clone(), bus).expect("identity");
+        assert_eq!((d.len(), bu.len()), (n, n));
+        assert_eq!(d, delta, "the identity on CPU");
+        let quiet = (0..n)
+            .find(|&j| !delta[j].contains(&true))
+            .expect("an interaction without ts");
+        let loud = (0..n)
+            .find(|&j| delta[j].contains(&true))
+            .expect("an interaction with ts");
+        let mark = |j: usize| -> Vec<bool> { (0..n).map(|k| k == j).collect() };
+        let fresh = || r2_cpu_instance_delta(&*canon, &*unit, &*canon, width, 4, 0).expect("delta");
+        let (d0, b0) = fresh();
+        let (d, bu) = r2_cpu_global_class(&mark(quiet), d0, b0).expect("a quiet local interaction");
+        assert_eq!((d.len(), bu.len()), (n - 1, n - 1), "dropped from both");
+        let (d1, b1) = fresh();
+        let e = r2_cpu_global_class(&mark(loud), d1, b1)
+            .err()
+            .expect("a ts-carrying local interaction");
+        assert!(e.contains("carries ts_base"), "{e}");
+    }
+
+    /// Review R-ROUTE2-D10 L2 and mutants (c)-(e): [`route2_phase_c::emit_cpu_ts_bases`] on hinted
+    /// B1 cells (classes `CFFP`: six CPU slots, then five in each F group with other kinds
+    /// between) equals `tables::cpu::timestamp_bases` over the present CPU slots in record order,
+    /// with absent CPU slots before present ones (inside an F group and across groups) and
+    /// present non-CPU slots between. Each mutant executes to another value at some present slot:
+    /// `θ` in reversed record order, an absent slot's rows counted, `θ` without the stride.
+    #[test]
+    fn cpu_ts_bases_on_hinted_b1_cells_are_the_timestamp_bases() {
+        use super::super::route2_descriptor::{HEIGHT_CAP, SlotCells, slots_of};
+        use super::super::route2_phase_c::{D10_MUTANT, D10Mutant, emit_cpu_ts_bases};
+        let classes = "CFFP";
+        let kinds = slots_of(classes).expect("slots");
+        let cpu = crate::block_whir::slot_plan::RECORD_KINDS
+            .iter()
+            .position(|k| *k == "CPU")
+            .expect("CPU") as u8;
+        let cpu_slots: Vec<usize> = (0..kinds.len()).filter(|&r| kinds[r].1 == cpu).collect();
+        assert_eq!(cpu_slots.len(), 16, "6 + 5 + 5 CPU slots");
+        let register = crate::block_whir::slot_plan::RECORD_KINDS
+            .iter()
+            .position(|k| *k == "REGISTER")
+            .expect("REGISTER") as u8;
+        let register_slots: Vec<usize> = (0..kinds.len())
+            .filter(|&r| kinds[r].1 == register)
+            .collect();
+        assert!(!register_slots.is_empty(), "a REGISTER slot in P");
+        // (present, height) of each CPU slot in record order; other kinds present at height 9.
+        let cpu_cells: [(bool, usize); 16] = [
+            (true, 21),
+            (true, 21),
+            (true, 20),
+            (true, 20),
+            (true, 18),
+            (true, 18),
+            (false, 0),
+            (true, 7),
+            (false, 0),
+            (true, 4),
+            (false, 0),
+            (false, 0),
+            (false, 0),
+            (true, 3),
+            (false, 0),
+            (false, 0),
+        ];
+        let cells_of = |r: usize| -> (bool, usize) {
+            match cpu_slots.iter().position(|&c| c == r) {
+                Some(i) => cpu_cells[i],
+                None => (true, 9),
+            }
+        };
+        let words: Vec<u64> = (0..kinds.len())
+            .flat_map(|r| {
+                let (present, h) = cells_of(r);
+                std::iter::once(u64::from(present))
+                    .chain((1..=HEIGHT_CAP).map(move |k| u64::from(present && h >= k)))
+            })
+            .collect();
+        let program = || {
+            let mut b = LfmBuilder::new();
+            let a = b.declare_arena(words.len() as u32);
+            let per = 1 + HEIGHT_CAP;
+            let slots: Vec<SlotCells> = (0..kinds.len())
+                .map(|r| {
+                    let at = (r * per) as u32;
+                    let presence = b.hint_felt(a, at);
+                    let unary: Vec<_> = (1..=HEIGHT_CAP as u32)
+                        .map(|k| b.hint_felt(a, at + k))
+                        .collect();
+                    let zero = b.felt_const(FE::zero());
+                    SlotCells {
+                        presence,
+                        height: zero,
+                        unary,
+                        offset: zero,
+                        aux: zero,
+                    }
+                })
+                .collect();
+            let ts = emit_cpu_ts_bases(&mut b, classes, &slots).expect("ts bases");
+            for &r in &cpu_slots {
+                b.public(ts[r].expect("a CPU slot's cell").as_cell());
+            }
+            // D10 (REGISTER, piece B): REGISTER's record holds final_pc_ts, published last.
+            for &r in &register_slots {
+                b.public(ts[r].expect("a REGISTER slot's cell").as_cell());
+            }
+            assert!(
+                (0..kinds.len())
+                    .all(|r| ts[r].is_some() == (kinds[r].1 == cpu || kinds[r].1 == register)),
+                "a cell exactly at each CPU and REGISTER slot"
+            );
+            compile(b.finish())
+        };
+        let run = |p: &crate::lfm::compiler::LfmProgram| -> Vec<u64> {
+            let arena: Vec<_> = words.iter().map(|&w| base_word(FE::from(w))).collect();
+            execute(p, &[arena])
+                .expect("executes")
+                .public_words
+                .iter()
+                .map(|(_, w)| crate::lfm::word::word_as_base(w).expect("base").canonical())
+                .collect()
+        };
+        let present: Vec<usize> = (0..16).filter(|&i| cpu_cells[i].0).collect();
+        let heights: Vec<usize> = present.iter().map(|&i| 1 << cpu_cells[i].1).collect();
+        let want = crate::tables::cpu::timestamp_bases(&heights);
+        let fpts = crate::tables::cpu::final_pc_timestamp(heights.iter().map(|&h| h as u64).sum());
+        let check = |got: &[u64]| -> bool {
+            present.iter().zip(&want).all(|(&i, &w)| got[i] == w)
+                && got[16..].iter().all(|&f| f == fpts)
+        };
+        let honest = run(&program());
+        assert!(
+            check(&honest),
+            "honest: {honest:?} vs {want:?} at {present:?}"
+        );
+        for mutant in [
+            D10Mutant::ReversedOrder,
+            D10Mutant::PresenceIgnored,
+            D10Mutant::NoStride,
+        ] {
+            D10_MUTANT.with(|c| c.set(mutant));
+            let p = program();
+            D10_MUTANT.with(|c| c.set(D10Mutant::Honest));
+            let got = run(&p);
+            assert!(
+                !check(&got),
+                "{mutant:?} executes to another value: {got:?}"
+            );
+        }
+        println!(
+            "D10 ts bases: {} present CPU slots = timestamp_bases {want:?}; REGISTER final_pc_ts \
+             {fpts}",
+            present.len()
+        );
+    }
+
+    /// D10 (REGISTER, piece B): the canonical REGISTER body (`final_pc_ts` 0) compiles every
+    /// instance's constraint program and its bus is the instance's at `final_pc_ts·δ`
+    /// ([`r2_cpu_instance_delta`], the emission check), at `final_pc_ts` 1, 4·2^21 + 1, the
+    /// census value 205,520,897 and 4·(2^30 − 2^20) + 1: one `δ` for all, exactly ONE element
+    /// (the PC register's final timestamp, interaction 1 element 1). Refused: a value one CPU row
+    /// off (the constant check).
+    #[test]
+    fn the_canonical_register_body_is_every_instances_program() {
+        use crate::tables::register::inrow;
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let air = |fpts: u64| -> crate::VmAir {
+            Box::new(
+                crate::table_airs::create_register_air(&opts, fpts)
+                    .with_name("REGISTER")
+                    .with_preprocessed_columns(
+                        inrow::NUM_PREPROCESSED_COLS,
+                        std::sync::Arc::new(|| inrow::preprocessed_columns(&[], &[])),
+                    ),
+            )
+        };
+        let (canon, unit) = (air(0), air(1));
+        let width = stark::traits::AIR::trace_layout(&*canon).0;
+        let vars = inrow::NUM_ROWS.trailing_zeros() as usize;
+        let stride = crate::tables::cpu::TIMESTAMP_STRIDE;
+        let mut first: Option<Vec<Vec<bool>>> = None;
+        for fpts in [
+            1u64,
+            (stride << 21) + 1,
+            205_520_897,
+            stride * ((1 << 30) - (1 << 20)) + 1,
+        ] {
+            let inst = air(fpts);
+            let (d, _) = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, fpts)
+                .unwrap_or_else(|e| panic!("final_pc_ts {fpts}: {e}"));
+            match &first {
+                Some(f) => assert_eq!(&d, f, "final_pc_ts {fpts}: one delta"),
+                None => first = Some(d),
+            }
+            let e = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, fpts + stride)
+                .err()
+                .expect("a final_pc_ts one row off");
+            assert!(e.contains("the instance's constant moves by"), "{e}");
+        }
+        let d = first.expect("a delta");
+        let on: Vec<(usize, usize)> = d
+            .iter()
+            .enumerate()
+            .flat_map(|(j, row)| {
+                row.iter()
+                    .enumerate()
+                    .filter(|(_, x)| **x)
+                    .map(move |(p, _)| (j, p))
+            })
+            .collect();
+        assert_eq!(
+            on,
+            vec![(1, 1)],
+            "final_pc_ts reaches exactly interaction 1 element 1"
+        );
+    }
+
+    /// D10 (PAGE_*, piece B; the lead's conditions (1) and (3)): each page kind's canonical body
+    /// (base 0) compiles every instance's program and its bus is the instance's at
+    /// `base_lo·δ_lo + base_hi·δ_hi` ([`r2_instance_deltas`], the emission check) at a low page, a page below
+    /// 2^43, the stack page 0xFFFF_FFFF_FFFC_0000 and the top page: one pair of deltas a kind,
+    /// `δ_lo` exactly the address's first element and `δ_hi` its second, in the two memory
+    /// interactions. Refused: a base one page off (the constant check).
+    #[test]
+    fn the_canonical_page_bodies_are_every_instances_program() {
+        use crate::tables::page::PageConfig;
+        use crate::tables::page_w::{PageTable, PageTableKind};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let air = |kind: &str, base: u64| -> crate::VmAir {
+            let table = |kind| PageTable {
+                kind,
+                base,
+                log_pages: 0,
+                first: 0,
+            };
+            match kind {
+                "PAGE_W" => {
+                    crate::table_airs::create_page_w_air(&opts, &PageConfig::zero_init(base))
+                }
+                "PAGE_Z" => crate::table_airs::create_page_table_air(
+                    &opts,
+                    &table(PageTableKind::Zero),
+                    &[PageConfig::zero_init(base)],
+                ),
+                _ => crate::table_airs::create_page_table_air(
+                    &opts,
+                    &table(PageTableKind::Private),
+                    &[PageConfig::with_private_input(base, Vec::new())],
+                ),
+            }
+            .expect("a page AIR")
+        };
+        for kind in ["PAGE_W", "PAGE_Z", "PAGE_P"] {
+            let (canon, ulo, uhi) = (air(kind, 0), air(kind, 1 << 18), air(kind, 1 << 32));
+            let width = stark::traits::AIR::trace_layout(&*canon).0;
+            let vars = 15;
+            let mut first: Option<Vec<Vec<Vec<bool>>>> = None;
+            for base in [
+                0x4_0000u64,
+                0xFF00_0000,
+                0x7FF_FFFC_0000,
+                0xFFFF_FFFF_FFFC_0000,
+                0xFFFF_F800_0000_0000,
+            ] {
+                let inst = air(kind, base);
+                let (lo, hi) = crate::tables::word_memory::halves(base);
+                let values = [u64::from(lo), u64::from(hi)];
+                let units = [(&*ulo, 1u64 << 18), (&*uhi, 1)];
+                let (d, _) = r2_instance_deltas(&*canon, &units, &*inst, width, vars, &values)
+                    .unwrap_or_else(|e| panic!("{kind} at {base:#x}: {e}"));
+                match &first {
+                    Some(f) => assert_eq!(&d, f, "{kind} at {base:#x}: one delta pair"),
+                    None => first = Some(d),
+                }
+                let off = [values[0] + (1 << 18), values[1]];
+                let e = r2_instance_deltas(&*canon, &units, &*inst, width, vars, &off)
+                    .err()
+                    .expect("a base one page off");
+                assert!(e.contains("the instance's constant moves by"), "{e}");
+            }
+            // Review R-ROUTE2-D10B M1 (c): PAGE_Z / PAGE_P RUNS of 2 to 16 pages (log_pages 1..=4,
+            // each compiled at its own height 2^(15 + log_pages)) are the one-page canonical body
+            // at their base's halves, with the same delta pair; a low and a top-region run each.
+            // Refused: the halves one span off. (PAGE_W is one page under the pinned runs.)
+            if kind != "PAGE_W" {
+                let mut runs = 0;
+                for log_pages in 1..=4u8 {
+                    let span = (1u64 << 18) << log_pages;
+                    for base in [3 * span, span.wrapping_neg()] {
+                        let table = PageTable {
+                            kind: if kind == "PAGE_Z" {
+                                PageTableKind::Zero
+                            } else {
+                                PageTableKind::Private
+                            },
+                            base,
+                            log_pages,
+                            first: 0,
+                        };
+                        let configs: Vec<PageConfig> = (0..table.pages() as u64)
+                            .map(|k| {
+                                let b = base + (k << 18);
+                                if kind == "PAGE_Z" {
+                                    PageConfig::zero_init(b)
+                                } else {
+                                    PageConfig::with_private_input(b, Vec::new())
+                                }
+                            })
+                            .collect();
+                        let inst =
+                            crate::table_airs::create_page_table_air(&opts, &table, &configs)
+                                .unwrap_or_else(|e| panic!("{}: {e}", table.name()));
+                        let vars = table.num_vars();
+                        assert_eq!(vars, 15 + usize::from(log_pages), "{}", table.name());
+                        assert_eq!(
+                            stark::traits::AIR::trace_layout(&*inst).0,
+                            width,
+                            "{}: the one-page width",
+                            table.name()
+                        );
+                        let (lo, hi) = crate::tables::word_memory::halves(base);
+                        let values = [u64::from(lo), u64::from(hi)];
+                        let units = [(&*ulo, 1u64 << 18), (&*uhi, 1)];
+                        let (d, _) =
+                            r2_instance_deltas(&*canon, &units, &*inst, width, vars, &values)
+                                .unwrap_or_else(|e| panic!("{}: {e}", table.name()));
+                        assert_eq!(Some(&d), first.as_ref(), "{}: one delta pair", table.name());
+                        let off = [values[0].wrapping_add(span) & 0xFFFF_FFFF, values[1]];
+                        assert!(
+                            r2_instance_deltas(&*canon, &units, &*inst, width, vars, &off).is_err(),
+                            "{}: halves one span off",
+                            table.name()
+                        );
+                        runs += 1;
+                    }
+                }
+                assert_eq!(runs, 8, "{kind}: four run lengths, two bases each");
+            }
+            let d = first.expect("deltas");
+            let on = |k: usize| -> Vec<(usize, usize)> {
+                d[k].iter()
+                    .enumerate()
+                    .flat_map(|(j, row)| {
+                        row.iter()
+                            .enumerate()
+                            .filter(|(_, x)| **x)
+                            .map(move |(p, _)| (j, p))
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                on(0),
+                vec![(0, 0), (1, 0)],
+                "{kind}: base_lo, the address's first element"
+            );
+            assert_eq!(on(1), vec![(0, 1), (1, 1)], "{kind}: base_hi, its second");
+        }
+    }
+
+    /// Review R-ROUTE2-D10 M2: the canonical CPU body (`ts_base` 0) compiles every instance's
+    /// constraint program and its bus is the instance's at `ts·δ` ([`r2_cpu_instance_delta`], the
+    /// emission's own check), at `ts` 0, 1, 4·2^20 and 4·(2^30 − 2^20) and heights 2^4 and 2^20,
+    /// one `δ` for all. Refused: a `ts` off by one CPU row (the constants), and an instance without
+    /// its preprocessed TIMESTAMP column (the body check: the preprocessed count).
+    #[test]
+    fn the_canonical_cpu_body_is_every_instances_program_at_four_ts() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let air = |ts: u64, preprocessed: bool| -> crate::VmAir {
+            let a = crate::table_airs::create_cpu_air(&opts, ts).with_name("CPU[test]");
+            if preprocessed {
+                Box::new(a.with_preprocessed_columns(
+                    crate::tables::cpu::NUM_PRECOMPUTED_COLS,
+                    std::sync::Arc::new(|| vec![crate::tables::cpu::timestamp_column(4)]),
+                ))
+            } else {
+                Box::new(a)
+            }
+        };
+        let (canon, unit) = (air(0, true), air(1, true));
+        let width = stark::traits::AIR::trace_layout(&*canon).0;
+        let stride = crate::tables::cpu::TIMESTAMP_STRIDE;
+        let mut first: Option<Vec<Vec<bool>>> = None;
+        for vars in [4usize, 20] {
+            for ts in [0u64, 1, stride << 20, stride * ((1 << 30) - (1 << 20))] {
+                let inst = air(ts, true);
+                let (d, _) = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, ts)
+                    .unwrap_or_else(|e| panic!("2^{vars} rows, ts_base {ts}: {e}"));
+                match &first {
+                    Some(f) => assert_eq!(&d, f, "2^{vars} rows, ts_base {ts}: one delta"),
+                    None => first = Some(d),
+                }
+                let e = r2_cpu_instance_delta(&*canon, &*unit, &*inst, width, vars, ts + stride)
+                    .err()
+                    .expect("a ts_base one row off");
+                assert!(e.contains("the instance's constant moves by"), "{e}");
+            }
+        }
+        let on = first.iter().flatten().flatten().filter(|&&x| x).count();
+        assert!(on > 0, "ts_base reaches the bus");
+        let bare = air(stride << 20, false);
+        let e = r2_cpu_instance_delta(&*canon, &*unit, &*bare, width, 4, stride << 20)
+            .err()
+            .expect("an instance without its preprocessed column");
+        assert!(e.contains("constraint program"), "{e}");
+        println!("D10 M2: {on} elements carry ts_base; the bare instance: {e}");
+    }
+
+    /// Review R-ROUTE2-D10 M1: a statement whose CPU tables in record order are not the CPU AIR
+    /// order is refused by route-2 admission, by name, at BOTH governed entries (the host's
+    /// statement step and the recursion plan's derivation). Two shapes: two CPU tables in one group
+    /// (member order) and four CPU tables a group each (group order). The twin: the frame, the slot
+    /// schedule, the F degrees and the no-shift rule all take the reordered statement (equal
+    /// heights), so the new rule is the only refusal.
+    #[test]
+    fn cpu_tables_out_of_air_order_are_refused_at_admission() {
+        use crate::block_whir::slot_plan::{
+            check_f_degrees, kind_of, r2_statement_checks, route2_governs, slot_schedule,
+        };
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        assert!(route2_governs(&format));
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        const NAME: &str = "the CPU tables in record order are";
+        for (shape, (elf, st)) in [
+            ("one group", words_tests::route2_small_statement(2, false)),
+            ("a group each", words_tests::route2_small_statement(4, true)),
+        ] {
+            let (frame, _) =
+                crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+                    .unwrap_or_else(|e| panic!("{shape}: the honest statement is admitted: {e:?}"));
+            r2_statement_checks(&frame, &format)
+                .unwrap_or_else(|e| panic!("{shape}: the honest statement passes the rules: {e}"));
+            let honest = governance_reason(elf, &st, &frame, &format, &opts);
+            assert!(
+                honest.as_ref().is_none_or(|r| !r.contains(NAME)),
+                "{shape}: the honest statement is not refused by the rule: {honest:?}"
+            );
+            let refs = frame.airs.air_refs();
+            let cpus: Vec<u32> = (0..refs.len())
+                .filter(|&a| kind_of(refs[a].name()) == "CPU")
+                .map(|a| a as u32)
+                .collect();
+            assert!(cpus.len() >= 2, "{shape}: two CPU tables");
+            assert_eq!(
+                frame.shapes[cpus[0] as usize].1, frame.shapes[cpus[1] as usize].1,
+                "{shape}: equal heights (any order is canonical)"
+            );
+            // CPU[0] and CPU[1] exchanged in the stated groups.
+            let mut m = st.clone();
+            for t in m.groups.iter_mut().flatten() {
+                if *t == cpus[0] {
+                    *t = cpus[1];
+                } else if *t == cpus[1] {
+                    *t = cpus[0];
+                }
+            }
+            assert_ne!(m.groups, st.groups, "{shape}: the mutant moves something");
+            let frame = crate::block_whir::block_frame(m.view(), elf, &opts, &format)
+                .unwrap_or_else(|e| panic!("{shape}: the frame takes the mutant: {e:?}"));
+            let sched = slot_schedule(&frame).expect("the schedule takes the mutant");
+            check_f_degrees(&frame, &sched.classes).expect("the F degrees take the mutant");
+            crate::lfm::route2_phase_c::check_no_shift(&frame).expect("no shift");
+            let e = r2_statement_checks(&frame, &format).expect_err("refused by the rule");
+            assert!(e.contains(NAME), "{shape}: refused by name: {e}");
+            // D14: governance, not a refusal. The host entry and the recursion plan's derivation
+            // ADMIT the statement; governance does not govern it, by name (today's leaf).
+            crate::block_whir::admit_block_statement(m.view(), elf, &opts, &format)
+                .unwrap_or_else(|e| panic!("{shape}: the host entry admits: {e:?}"));
+            let plan = WhirBlockPlan::derive(elf, &opts, &format, m.view(), None)
+                .unwrap_or_else(|e| panic!("{shape}: the plan derives: {e}"));
+            assert!(plan.route2_leaf.is_none(), "{shape}: today's leaf");
+            assert!(plan.ladder_caps.is_empty(), "{shape}: straight ladders");
+            let reason = governance_reason(elf, &m, &frame, &format, &opts).expect("not governed");
+            assert!(
+                reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
+                "{shape}: not governed, by name: {reason}"
+            );
+            println!("{shape}: {reason}");
+        }
+    }
+
+    /// Governance (D14) over `frame` with the output pin off (the small statements' outputs are
+    /// not the entry's 192 bytes): its refusal reason, or `None` when it governs.
+    fn governance_reason(
+        elf: &[u8],
+        st: &crate::block_whir::OwnedBlockStatement,
+        frame: &BlockFrame,
+        format: &BlockFormat,
+        opts: &crate::ProofOptions,
+    ) -> Option<String> {
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+        let r = r2_leaf_governs(elf.into(), frame, &st.view(), format, opts).err();
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+        r
+    }
+
+    /// D10 for PAGE_* (the lead's ruling, conditions (2) and (4)): a frame whose page table sits at
+    /// a base that is not a sign-extended 44-bit address (bit 43 clear with upper bits set; bit 43
+    /// set with the upper bits clear) or off 4096 is refused by route-2 admission, by name. Both
+    /// governed entries run `route2_admit` (the host's statement step, `block_whir/verifier.rs`,
+    /// and the recursion plan's derivation: [`cpu_tables_out_of_air_order_are_refused_at_admission`]
+    /// shows both refuse through it). The page table is moved in the admitted frame itself: a
+    /// statement cannot move a page past the others without reordering its tables (the small
+    /// statement has no page above 2^32).
+    #[test]
+    fn page_bases_off_the_sign_extended_range_are_refused_at_admission() {
+        use crate::block_whir::slot_plan::{r2_statement_checks, route2_admit};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let (mut frame, _) =
+            crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+                .unwrap_or_else(|e| panic!("the honest statement is admitted: {e:?}"));
+        r2_statement_checks(&frame, &format).expect("the honest frame passes the rules");
+        assert!(!frame.page_tables.is_empty(), "a page table");
+        let last = frame.page_tables.len() - 1;
+        for (base, name) in [
+            (
+                0x0010_0000_0000_0000u64,
+                "is not a sign-extended 44-bit address",
+            ),
+            (
+                0x0000_0800_0000_0000u64,
+                "is not a sign-extended 44-bit address",
+            ),
+            (0x4000_1800u64, "is not a multiple of 4096"),
+        ] {
+            frame.page_tables[last].base = base;
+            let e = r2_statement_checks(&frame, &format).expect_err("refused by the rule");
+            assert!(e.contains(name), "{base:#x}: refused by name: {e}");
+            // D14: route-2 admission refuses nothing; governance does not govern it, by name.
+            route2_admit(&frame, &format).expect("admitted");
+            let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+            assert!(
+                reason.starts_with(R2_GOV_RULES[3]) && reason.contains(name),
+                "{base:#x}: not governed, by name: {reason}"
+            );
+            println!("{base:#x}: {reason}");
+        }
+    }
+
+    /// Review R-ROUTE2-D10B M1 (a): route-2 admission runs D10's instance check on every CPU,
+    /// REGISTER and PAGE_* table ([`r2_admit_d10_instances`]): a frame whose CPU[1] compiles
+    /// another `ts_base` (one CPU row more) is refused by name, and so is one whose last page
+    /// table names another ADMITTED base (2^22 up: the page-base rule passes it) than its AIR's.
+    /// The twin: CPU[1] rebuilt the same way at its own `ts_base` is admitted (the replacement is
+    /// not what is refused). Both governed entries run `route2_admit`
+    /// ([`cpu_tables_out_of_air_order_are_refused_at_admission`] shows both refuse through it).
+    #[test]
+    fn d10_instances_are_checked_at_admission() {
+        use crate::block_whir::slot_plan::{kind_of, page_base_admitted, r2_statement_checks};
+        const NAME: &str = "route 2 D10 admission";
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let (mut frame, _) =
+            crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+                .unwrap_or_else(|e| panic!("the honest statement is admitted: {e:?}"));
+        r2_statement_checks(&frame, &format).expect("the honest frame passes the rules");
+        let c0 = {
+            let refs = frame.airs.air_refs();
+            (0..refs.len())
+                .find(|&a| kind_of(refs[a].name()) == "CPU")
+                .expect("a CPU table")
+        };
+        assert!(frame.airs.cpus.len() >= 2, "two CPU tables");
+        let cpu = |ts: u64| -> crate::VmAir {
+            Box::new(
+                crate::table_airs::create_cpu_air(&opts, ts)
+                    .with_name("CPU[1]")
+                    .with_preprocessed_columns(
+                        crate::tables::cpu::NUM_PRECOMPUTED_COLS,
+                        std::sync::Arc::new(|| vec![crate::tables::cpu::timestamp_column(4)]),
+                    ),
+            )
+        };
+        let ts1 = crate::tables::cpu::TIMESTAMP_STRIDE << frame.shapes[c0].1;
+        frame.airs.cpus[1] = cpu(ts1);
+        r2_statement_checks(&frame, &format).expect("CPU[1] rebuilt at its own ts_base passes");
+        frame.airs.cpus[1] = cpu(ts1 + crate::tables::cpu::TIMESTAMP_STRIDE);
+        let e = r2_statement_checks(&frame, &format).expect_err("CPU[1] one row off");
+        assert!(
+            e.contains(NAME) && e.contains("CPU table"),
+            "refused by name: {e}"
+        );
+        let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+        assert!(
+            reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
+            "not governed, by name: {reason}"
+        );
+        println!("CPU[1] one row off: {e}");
+        frame.airs.cpus[1] = cpu(ts1);
+        let last = frame.page_tables.len() - 1;
+        let base = frame.page_tables[last].base + (1 << 22);
+        page_base_admitted(base).expect("an admitted base");
+        frame.page_tables[last].base = base;
+        let e = r2_statement_checks(&frame, &format).expect_err("a page AIR at another base");
+        assert!(
+            e.contains(NAME) && e.contains("PAGE_"),
+            "refused by name: {e}"
+        );
+        let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+        assert!(
+            reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
+            "not governed, by name: {reason}"
+        );
+        println!("page at another base: {e}");
+    }
+}
+
+#[cfg(test)]
+mod r2_gov_tests {
+    use super::*;
+    use crate::block_whir::OwnedBlockStatement;
+
+    /// Governance over `st` under DEFAULT with the output pin `pin` and rule `skip` left out (the
+    /// mutant), on this thread; the thread-locals restored.
+    fn gov(
+        elf: &[u8],
+        st: &OwnedBlockStatement,
+        frame: &BlockFrame,
+        pin: bool,
+        skip: Option<usize>,
+    ) -> Result<R2Governed, String> {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(!pin));
+        R2_GOV_SKIP_FOR_TEST.with(|c| c.set(skip.map_or(0, |r| 1 << r)));
+        let r = r2_leaf_governs(elf.into(), frame, &st.view(), &format, &opts);
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+        R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
+        r
+    }
+
+    fn frame_of(elf: &[u8], st: &OwnedBlockStatement) -> BlockFrame {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
+            .unwrap_or_else(|e| panic!("the host entry admits: {e:?}"))
+            .0
+    }
+
+    /// The reason's rule, by [`R2_GOV_RULES`] index.
+    fn rule_of(r: &Result<R2Governed, String>) -> Option<usize> {
+        let e = r.as_ref().err()?;
+        R2_GOV_RULES.iter().position(|n| e.starts_with(n))
+    }
+
+    /// ★ D14: governance is ONE decision, by named rule, that the plan's derivation takes for both
+    /// the ladder form and the leaf; a statement it refuses is admitted (no refusal) and takes
+    /// today's leaf with straight ladders. Per rule a refusal and its mutant (the rule left out:
+    /// the same statement passes that rule): the output pin (a small statement's output is not
+    /// 192 bytes); the statement rules (the P group first: the classes out of canonical order);
+    /// the ladder steps (a class capacity lowered on this thread below the statement's F bin); the
+    /// stream routes (the small statement's F group outside the entry's envelope). The honest small
+    /// statement's result with the pin off is printed (the census on real statements is the box's).
+    #[test]
+    fn governance_refuses_by_rule_and_each_rule_is_load_bearing() {
+        use crate::lfm::route2_counts::CAP_OVERRIDE;
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let frame = frame_of(elf, &st);
+        let honest = gov(elf, &st, &frame, false, None);
+        println!(
+            "R2GOV honest small statement (pin off): {}",
+            honest.as_ref().err().map_or("governed", String::as_str)
+        );
+        assert!(
+            rule_of(&honest).is_none_or(|r| r > 4),
+            "the honest small statement passes rules 0-4: {:?}",
+            honest.as_ref().err()
+        );
+        // Rule 5, the stream routes (the small statement's F group opens outside the entry's
+        // envelope): its mutant passes that rule.
+        if rule_of(&honest) == Some(5) {
+            let m = gov(elf, &st, &frame, false, Some(5));
+            assert_ne!(
+                rule_of(&m),
+                Some(5),
+                "the stream routes' mutant passes them"
+            );
+            println!("R2GOV rule 5 left out: {:?}", m.as_ref().err());
+        }
+
+        // Rule 2, the output pin.
+        let r = gov(elf, &st, &frame, true, None);
+        assert_eq!(rule_of(&r), Some(2), "{:?}", r.as_ref().err());
+        let m = gov(elf, &st, &frame, true, Some(2));
+        assert_ne!(rule_of(&m), Some(2), "the pin's mutant passes the pin");
+
+        // Rule 3, the statement rules: the P group moved first.
+        let mut moved = st.clone();
+        moved.groups.rotate_right(1);
+        let moved_frame = frame_of(elf, &moved);
+        let r = gov(elf, &moved, &moved_frame, false, None);
+        assert_eq!(rule_of(&r), Some(3), "{:?}", r.as_ref().err());
+        assert!(
+            r.as_ref()
+                .err()
+                .is_some_and(|e| e.contains("not in canonical order")),
+            "{:?}",
+            r.as_ref().err()
+        );
+
+        // Rule 4, the ladder steps (review R-ROUTE2-GOV (3): non-vacuous). The small statement
+        // stops at rule 5, so on this thread rules 5-10 are left out (`LATE`): it is then GOVERNED
+        // and the plan takes the bounded ladders; with the F capacity lowered to 0 the same
+        // statement is NOT governed (rule 4) and the plan takes straight ladders. Both branches run.
+        const LATE: u32 = 0b111_1110_0000;
+        let derive = |late: u32, cap: Option<(char, usize)>| {
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+            R2_GOV_SKIP_FOR_TEST.with(|c| c.set(late));
+            CAP_OVERRIDE.with(|c| c.set(cap));
+            let g = r2_leaf_governs(elf.into(), &frame, &st.view(), &format, &opts);
+            let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None);
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
+            CAP_OVERRIDE.with(|c| c.set(None));
+            (g.map(|g| g.ladder_caps), plan)
+        };
+        let (g, plan) = derive(LATE, None);
+        let plan = plan.unwrap_or_else(|e| panic!("the governed plan derives: {e}"));
+        let caps = g.unwrap_or_else(|e| panic!("governed with rules 5-10 left out: {e}"));
+        assert!(
+            caps.iter().any(Option::is_some),
+            "the governed statement has a bounded class"
+        );
+        assert_eq!(
+            plan.ladder_caps, caps,
+            "the governed plan takes the bounded ladders"
+        );
+        let (g, plan) = derive(LATE, Some(('F', 0)));
+        let plan = plan.unwrap_or_else(|e| panic!("the over-cap plan derives: {e}"));
+        let reason = g.expect_err("not governed over the cap");
+        assert!(
+            reason.starts_with(R2_GOV_RULES[4]) && reason.contains("ladder steps, over"),
+            "{reason}"
+        );
+        assert!(plan.ladder_caps.is_empty(), "straight ladders over the cap");
+        assert!(plan.route2_leaf.is_none(), "today's leaf");
+        // The ladder rule's mutant: left out too, the over-cap statement is governed, the leaf gets
+        // a capacity its F bin is over, and the derivation fails late (its probe of the bounded
+        // ladders refuses the bin), where the rule makes it today's leaf.
+        let (g, plan) = derive(LATE | 1 << 4, Some(('F', 0)));
+        let caps = g.unwrap_or_else(|e| panic!("the mutant governs: {e}"));
+        assert!(
+            caps.contains(&Some(0)),
+            "the mutant hands the leaf the lowered capacity"
+        );
+        let late = plan.err().expect("the mutant's derivation fails late");
+        println!("R2GOV ladder-rule mutant: governed, derivation fails late: {late}");
+    }
+
+    /// The lead's check on the panic guard (2): governance never depends on process history. With
+    /// the kind-AIR cache's lock POISONED (a thread panicked holding it), the same statement gets
+    /// the same governance result as before (here: the small statement's reason, rule 5, with the
+    /// pin off) and the plan derives.
+    #[test]
+    fn a_poisoned_kind_air_cache_does_not_change_governance() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let frame = frame_of(elf, &st);
+        let before = gov(elf, &st, &frame, false, None).err();
+        let _ = std::thread::spawn(|| {
+            let _guard = KIND_AIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("poison the kind-AIR cache");
+        })
+        .join();
+        assert!(KIND_AIRS.is_poisoned(), "the lock is poisoned");
+        let after = gov(elf, &st, &frame, false, None).err();
+        assert_eq!(after, before, "governance is the same after the poison");
+        WhirBlockPlan::derive(elf, &opts, &format, st.view(), None)
+            .unwrap_or_else(|e| panic!("the plan derives after the poison: {e}"));
+        KIND_AIRS.clear_poison();
+    }
+
+    /// Review R-ROUTE2-GOV (1): a rule that panics makes the statement NOT governed, by name (the
+    /// default verifier's path refuses a panic), and the plan derives with today's leaf.
+    #[test]
+    fn a_panicking_rule_is_not_governed_and_the_plan_derives() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let frame = frame_of(elf, &st);
+        R2_GOV_PANIC_FOR_TEST.with(|c| c.set(Some(5)));
+        let r = r2_leaf_governs(elf.into(), &frame, &st.view(), &format, &opts);
+        let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None);
+        R2_GOV_PANIC_FOR_TEST.with(|c| c.set(None));
+        let e = r.err().expect("not governed");
+        assert!(
+            e.contains("governance: a rule panicked (test panic in rule 5)"),
+            "{e}"
+        );
+        let plan = plan.unwrap_or_else(|e| panic!("the plan derives: {e}"));
+        // Nested governance (B9): the default deriver is in `Ladders` mode, which never runs rule
+        // 5, so the panic there does not reach it: rules 0-4 govern (the output pin is on here, so
+        // rule 2 refuses and the ladders stay straight).
+        assert!(plan.ladder_caps.is_empty() && plan.route2_leaf.is_none());
+    }
+
+    /// Nested governance (design N2, base-format change B9): a statement that passes rules 0-4
+    /// and fails rule 5 (the small statement, output pin off) is governed in `Ladders` mode
+    /// (bounded ladders, no kind AIRs, rules 5-10 not evaluated) and NOT governed in `Route2Leaf`
+    /// mode, by rule 5. The default plan derives in `Ladders` and takes the bounded ladders.
+    #[test]
+    fn nested_governance_rules_5_to_10_only_in_the_route2_leaf_mode() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let frame = frame_of(elf, &st);
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+        let ladders = r2_governs_in(
+            R2GovMode::Ladders,
+            elf.into(),
+            &frame,
+            &st.view(),
+            &format,
+            &opts,
+        );
+        let leaf = r2_governs_in(
+            R2GovMode::Route2Leaf,
+            elf.into(),
+            &frame,
+            &st.view(),
+            &format,
+            &opts,
+        );
+        let plan = WhirBlockPlan::derive(elf, &opts, &format, st.view(), None);
+        R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+        let g = ladders.unwrap_or_else(|e| panic!("Ladders mode governs on rules 0-4: {e}"));
+        assert!(g.kinds.is_none(), "Ladders mode builds no kind AIRs");
+        assert!(g.ladder_caps.iter().any(Option::is_some), "a bounded class");
+        assert_eq!(rule_of(&leaf), Some(5), "{:?}", leaf.as_ref().err());
+        let plan = plan.unwrap_or_else(|e| panic!("the default plan derives: {e}"));
+        assert_eq!(
+            plan.ladder_caps, g.ladder_caps,
+            "the default plan is Ladders"
+        );
+        assert!(plan.route2_leaf.is_none(), "no route-2 leaf by default");
+    }
+
+    /// B9's guard (the lead's ruling: the mode never comes from the environment on the verifier):
+    /// with the B7a switch `ZF_R2_LEAF` set in the process, a VERIFIER deriver is still in
+    /// `Ladders` mode and derives the plan it derives without it. Sets the env: run alone.
+    #[test]
+    #[ignore = "sets ZF_R2_LEAF in the process: run alone with --exact --ignored"]
+    fn the_default_verifier_ignores_the_r2_leaf_switch() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let verify = || {
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(true));
+            let plan =
+                crate::lfm::levels::verifier_level_plan_for_test(elf, &opts, &format, st.view());
+            R2_OUTPUT_PIN_OFF_FOR_TEST.with(|c| c.set(false));
+            plan.unwrap_or_else(|e| panic!("the verifier's plan derives: {e}"))
+        };
+        // SAFETY: the test is ignored and runs alone; nothing else reads the env meanwhile.
+        unsafe { std::env::remove_var("ZF_R2_LEAF") };
+        let without = verify();
+        unsafe { std::env::set_var("ZF_R2_LEAF", "stair-replace-chain") };
+        let verifier_mode = R2GovMode::of_deriver(&PreparedRootsFrom::Verifier(KeyMode::Host));
+        let prover_mode = R2GovMode::of_deriver(&PreparedRootsFrom::Commit);
+        let with = verify();
+        unsafe { std::env::remove_var("ZF_R2_LEAF") };
+        assert_eq!(verifier_mode, R2GovMode::Ladders);
+        assert_eq!(prover_mode, R2GovMode::Route2Leaf, "the switch is live");
+        assert!(without.ladder_caps.iter().any(Option::is_some), "governed");
+        assert_eq!(with.ladder_caps, without.ladder_caps);
+        assert!(with.route2_leaf.is_none() && without.route2_leaf.is_none());
+        assert_eq!(with.id, without.id, "the same plan id with the switch set");
+    }
+
+    /// D14 rule 10 (review R-ROUTE2-LEGS L1, TYPED L4): the kind heights. The small frame passes
+    /// once its synthetic HALT (2^5 rows, refused by name) is at one row; a table above its kind's capacity and REGISTER off its fixed height 2^6 are refused
+    /// by name. (Governance reaches rule 10 only on real statements: the small one stops at rule
+    /// 5, so this is the rule's own refusal; the census shows every real statement passes it.)
+    #[test]
+    fn kind_heights_refuse_past_capacity_and_off_a_fixed_height() {
+        use crate::block_whir::slot_plan::kind_of;
+        let (elf, st) = words_tests::route2_small_statement(2, false);
+        let mut frame = frame_of(elf, &st);
+        // The synthetic fixture's HALT has 2^5 rows (a real block's has one): refused by name, then
+        // set to its kind's height so the rest of the frame is the twin.
+        let e = r2_check_kind_heights(&frame).expect_err("the fixture's HALT");
+        assert!(
+            e.contains("HALT at 2^5 rows is above its kind's capacity 2^0"),
+            "{e}"
+        );
+        {
+            let refs = frame.airs.air_refs();
+            let halts: Vec<usize> = frame
+                .order
+                .iter()
+                .copied()
+                .filter(|&a| kind_of(refs[a].name()) == "HALT")
+                .collect();
+            drop(refs);
+            for a in halts {
+                frame.shapes[a].1 = 0;
+            }
+        }
+        r2_check_kind_heights(&frame).expect("the frame's heights with HALT at one row");
+        let refs = frame.airs.air_refs();
+        let find = |k: &str| {
+            frame
+                .order
+                .iter()
+                .copied()
+                .find(|&a| kind_of(refs[a].name()) == k)
+        };
+        let cpu = find("CPU").expect("a CPU table");
+        let reg = find("REGISTER").expect("a REGISTER table");
+        drop(refs);
+        let (cpu_h, reg_h) = (frame.shapes[cpu].1, frame.shapes[reg].1);
+        frame.shapes[cpu].1 = 22;
+        let e = r2_check_kind_heights(&frame).expect_err("CPU above 2^21");
+        assert!(e.contains("above its kind's capacity 2^21"), "{e}");
+        frame.shapes[cpu].1 = cpu_h;
+        frame.shapes[reg].1 = 5;
+        let e = r2_check_kind_heights(&frame).expect_err("REGISTER off 2^6");
+        assert!(e.contains("not its kind's fixed height 2^6"), "{e}");
+        frame.shapes[reg].1 = reg_h;
+        frame.shapes[cpu].1 = 0;
+        let e = r2_check_kind_heights(&frame).expect_err("CPU below 2^1");
+        assert!(e.contains("below its kind's floor 2^1"), "{e}");
+        frame.shapes[cpu].1 = cpu_h;
+        // (Rule 10 through governance, with its mutant, needs a statement that passes rules 0-9:
+        // a real one, the box's census; the small frame stops at rule 5.)
+        r2_check_kind_heights(&frame).expect("restored");
+        // Review R-ROUTE2-EMITINPUTS M2: REGISTER absent (left out of the frame's table order): not
+        // governed, by name; back in: governed again.
+        let order = frame.order.clone();
+        frame.order.retain(|&a| a != reg);
+        let e = r2_check_kind_heights(&frame).expect_err("no REGISTER");
+        assert!(e.contains("no REGISTER table"), "{e}");
+        frame.order = order;
+        r2_check_kind_heights(&frame).expect("REGISTER back");
+    }
+
+    /// D14: route-2 admission refuses nothing (the cluster no-map path's refusal of honest
+    /// multi-range statements, whose block order is not the CPU AIR order nor the canonical class
+    /// order, goes with it): a frame failing every statement rule is admitted with its labels.
+    #[test]
+    fn route2_admission_refuses_nothing() {
+        use crate::block_whir::slot_plan::{frame_labels, r2_statement_checks, route2_admit};
+        let (elf, st) = words_tests::route2_small_statement(4, true);
+        let mut moved = st.clone();
+        moved.groups.rotate_right(1);
+        moved.groups.swap(1, 2);
+        let frame = frame_of(elf, &moved);
+        let format = BlockFormat::DEFAULT;
+        r2_statement_checks(&frame, &format).expect_err("the statement rules refuse it");
+        assert_eq!(
+            route2_admit(&frame, &format).expect("admitted"),
+            frame_labels(&frame)
+        );
+    }
+
+    /// Governance with the rules of `mask` (bits of [`R2_GOV_RULES`]) left out, the pin ON.
+    fn gov_mask(
+        elf: &[u8],
+        st: &OwnedBlockStatement,
+        frame: &BlockFrame,
+        mask: u32,
+    ) -> Result<R2Governed, String> {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        R2_GOV_SKIP_FOR_TEST.with(|c| c.set(mask));
+        let r = r2_leaf_governs(elf.into(), frame, &st.view(), &format, &opts);
+        R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
+        r
+    }
+
+    /// ★ The card gate's rules 6-10 on REAL statements (review R-ROUTE2-GOV: "a refusal plus
+    /// mutant through `r2_leaf_governs` for rules 6, 7, 8 and 9", rule 10 with the kind floor;
+    /// the small fixture stops at rule 5). On the first governed census statement,
+    /// per rule a bounded search over one family of frame mutations, each frame kept CONSISTENT
+    /// (the groups' stacks and domains rebuilt from the mutated shapes, as admission builds them):
+    /// - rules 6 (carried caps), 7 (member record), 8 (kind AIRs) and 9 (route arenas): one F or
+    ///   last-K member wider by 1, 2, 4, ... 2^14 columns;
+    /// - rule 10: a fixed-height kind's table one row-variable off its height; the kind floor
+    ///   (`kind_lo`, review R-ROUTE2-GOV (4)): a non-HALT table at 2^0 rows.
+    ///
+    /// A candidate counts only if it passes the statement rules (rule 3, which always runs) with
+    /// rules 4-10 left out: that is its MUTANT (the rule under test left out with the others:
+    /// GOVERNED). Its refusal: the same frame with only the rule under test on among 4-10 is
+    /// refused by that rule's name. The first candidate found is printed with its result with
+    /// every rule on. A rule with no candidate in its family is a failure (reported by name).
+    #[test]
+    #[ignore = "route-2 governance rules 6-10 on census statements: needs CENSUS_ELF + CENSUS_FILES"]
+    fn governance_rules_6_to_10_refuse_and_are_load_bearing_on_census_statements() {
+        use crate::block_whir::slot_plan::{frame_classes, kind_of};
+        const LATE: u32 = 0b111_1111_0000; // rules 4..=10
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let files = std::env::var("CENSUS_FILES").expect("CENSUS_FILES");
+        let restack = |f: &mut BlockFrame| -> bool {
+            let shapes: Vec<(usize, usize)> = f.order.iter().map(|&a| f.shapes[a]).collect();
+            match crate::multilinear_prove::stacks(&shapes, &f.sizes, &f.config) {
+                Ok((l, d)) => {
+                    f.stack_layouts = l;
+                    f.domains = d;
+                    true
+                }
+                Err(_) => false,
+            }
+        };
+        let mut failures: Vec<String> = Vec::new();
+        let mut done = 0usize;
+        for path in files.split(':') {
+            // One governed statement (the search is 600+ candidates a rule: about 5 min a
+            // statement on the box; the first run covered 25475471).
+            if done == 1 {
+                break;
+            }
+            let bytes = std::fs::read(path).expect("proof");
+            let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| {
+                    crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
+                })
+                .expect("decode")
+                .1
+                .statement;
+            let mut frame = frame_of(&elf, &st);
+            if gov_mask(&elf, &st, &frame, 0).is_err() {
+                continue;
+            }
+            done += 1;
+            // Candidates: (air, new shape) by family.
+            let classes = frame_classes(&frame);
+            let refs = frame.airs.air_refs();
+            let mut wide: Vec<(usize, (usize, usize))> = Vec::new();
+            let mut fixed: Vec<(usize, (usize, usize))> = Vec::new();
+            let mut floor: Vec<(usize, (usize, usize))> = Vec::new();
+            let mut at = 0usize;
+            for (g, &size) in frame.sizes.iter().enumerate() {
+                let members = &frame.order[at..at + size];
+                let own: Vec<usize> = members
+                    .iter()
+                    .copied()
+                    .filter(|&a| refs[a].name() != "LOCAL_BYTES")
+                    .collect();
+                if matches!(classes[g], Some('F' | 'K')) {
+                    for &a in &own {
+                        let (w, n) = frame.shapes[a];
+                        // Doublings up to 2^14 columns: the tight F caps are thousands of
+                        // columns over a group's census maximum (`tight_f_column_cap`).
+                        let mut d = 1usize;
+                        while d <= 1 << 14 {
+                            wide.push((a, (w + d, n)));
+                            d *= 2;
+                        }
+                    }
+                }
+                for &a in &own {
+                    let kind = kind_of(refs[a].name());
+                    let (w, n) = frame.shapes[a];
+                    if R2_FIXED_HEIGHT_KINDS.contains(&kind.as_str()) {
+                        fixed.push((a, (w, n + 1)));
+                        if n > 0 {
+                            fixed.push((a, (w, n - 1)));
+                        }
+                    }
+                    if kind != "HALT" && n > 0 {
+                        floor.push((a, (w, 0)));
+                    }
+                }
+                at += size;
+            }
+            drop(refs);
+            // Rule 8 compares each table's AIR with its kind's canonical one at the frame's own
+            // width (a width moves both sides): its family is the instance-side deviation
+            // (`R2KindMutant`, the laptop's kind-AIR mutants) on the real statement's tables.
+            let first = frame.order[0];
+            let honest_shape = frame.shapes[first];
+            let kinds: Vec<(usize, (usize, usize))> = vec![(first, honest_shape)];
+            let cases: [(usize, &str, &[(usize, (usize, usize))]); 6] = [
+                (6, "an F / last-K member wider", &wide),
+                (7, "an F / last-K member wider", &wide),
+                (
+                    8,
+                    "every table's trace layout moved on the instance side",
+                    &kinds,
+                ),
+                (9, "an F / last-K member wider", &wide),
+                (10, "a fixed-height kind off its height", &fixed),
+                (10, "a non-HALT table at 2^0 rows (kind_lo)", &floor),
+            ];
+            for (rule, what, family) in cases {
+                let mut found = false;
+                let mut tried = 0usize;
+                // Rule 9 reads the routes rule 5 derives (with rule 5 left out they are derived
+                // unchecked): rule 5 stays on in both of rule 9's runs.
+                let keep = if rule == 9 { 1u32 << 5 } else { 0 };
+                for &(air, shape) in family {
+                    // Mutate in place, the stacks rebuilt; restored after the candidate.
+                    let honest = frame.shapes[air];
+                    frame.shapes[air] = shape;
+                    if rule == 8 {
+                        R2_KIND_MUTANT.with(|c| c.set(R2KindMutant::TraceLayout));
+                    }
+                    let consistent = restack(&mut frame);
+                    let verdicts = consistent.then(|| {
+                        let mutant = gov_mask(&elf, &st, &frame, LATE & !keep);
+                        let refused = gov_mask(&elf, &st, &frame, LATE & !(1 << rule) & !keep);
+                        let all_on = gov_mask(&elf, &st, &frame, 0);
+                        (mutant, refused, all_on)
+                    });
+                    R2_KIND_MUTANT.with(|c| c.set(R2KindMutant::Honest));
+                    frame.shapes[air] = honest;
+                    assert!(restack(&mut frame), "the honest stacks rebuild");
+                    let Some((mutant, refused, all_on)) = verdicts else {
+                        continue;
+                    };
+                    tried += 1;
+                    if mutant.is_err() || rule_of(&refused) != Some(rule) {
+                        // The statement rules (rule 3, always on) meet it, or this rule does not:
+                        // not this rule's case.
+                        continue;
+                    }
+                    let name = frame.airs.air_refs()[air].name().to_string();
+                    println!(
+                        "R2GOVRULE {path} rule {rule} ({what}: {name} {honest:?} -> {shape:?}, candidate {tried}): refused -> {} | mutant (rule left out) -> GOVERNED | every rule on -> {}",
+                        refused.as_ref().err().map_or("", String::as_str),
+                        all_on.as_ref().err().map_or("GOVERNED", String::as_str),
+                    );
+                    if all_on.is_ok() {
+                        failures.push(format!("{path} rule {rule}: governed with every rule on"));
+                    }
+                    found = true;
+                    break;
+                }
+                if !found {
+                    println!(
+                        "R2GOVRULE {path} rule {rule} ({what}): NO candidate of {} ({tried} consistent) passes the statement rules and is refused by this rule",
+                        family.len()
+                    );
+                    failures.push(format!("{path} rule {rule} ({what}): no candidate"));
+                }
+            }
+        }
+        println!(
+            "R2GOVRULE summary: {done} statements, {} failures",
+            failures.len()
+        );
+        assert_eq!(done, 1, "one governed census statement");
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// ★ Closing chain piece 12 (design D-e step 1; the lead's order 12-13 ~15:00Z): the default
+    /// verifier's PLAN FRAME by step, per census statement (`CENSUS_FILES`), `FRAME_LAPS_ITERS`
+    /// iterations in ONE process (iteration 0 = the cold process, the rest warm: the kind-AIR
+    /// catalog is cached per ELF in process). Per iteration: `block_frame` by its own parts,
+    /// `route2_admit`, governance by rule ([`R2_GOV_LAPS`]), then the whole verifier derivation's
+    /// split (its `plan frame` part, which runs the same steps again, warm). Threads: the
+    /// process's rayon pool (`RAYON_NUM_THREADS=1` for one thread). Measurement only.
+    #[test]
+    #[ignore = "piece 12 frame laps: needs CENSUS_ELF + CENSUS_FILES (box CPU)"]
+    fn frame_laps_by_step_on_census_statements() {
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let iters: usize = std::env::var("FRAME_LAPS_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let threads = rayon::current_num_threads();
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+                .or_else(|_| {
+                    crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
+                })
+                .expect("decode")
+                .1
+                .statement;
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for it in 0..iters {
+                let mut laps: Vec<(&'static str, f64)> = Vec::new();
+                let t = std::time::Instant::now();
+                let frame = crate::block_whir::block_frame_laps(
+                    st.view(),
+                    elf.as_slice().into(),
+                    &opts,
+                    &format,
+                    Some(&mut laps),
+                )
+                .expect("frame");
+                let frame_s = t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                crate::block_whir::slot_plan::route2_admit(&frame, &format).expect("admitted");
+                let admit_s = t.elapsed().as_secs_f64();
+                R2_GOV_LAPS.with(|l| *l.borrow_mut() = Some(Vec::new()));
+                let t = std::time::Instant::now();
+                let governed =
+                    r2_leaf_governs(elf.as_slice().into(), &frame, &st.view(), &format, &opts);
+                let gov_s = t.elapsed().as_secs_f64();
+                let gov_laps = R2_GOV_LAPS
+                    .with(|l| l.borrow_mut().take())
+                    .unwrap_or_default();
+                let t = std::time::Instant::now();
+                let _ = WhirBlockPlan::derive(&elf, &opts, &format, st.view(), None)
+                    .expect("the plan derives");
+                let derive_s = t.elapsed().as_secs_f64();
+                let split = take_plan_split().unwrap_or_default();
+                let ms = |v: f64| format!("{:.1}", v * 1e3);
+                println!(
+                    "R2LAPS {name} threads {threads} iter {it}{} | block_frame {} ms [{}] | route2_admit {} ms | governance {} ms ({}) [{}] | derive {} ms: plan frame {} ms, local lookups {} ms, base fixed columns {} ms, group costs {} ms, rest {} ms",
+                    if it == 0 { " (cold process)" } else { "" },
+                    ms(frame_s),
+                    laps.iter()
+                        .map(|(n, v)| format!("{n} {}", ms(*v)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    ms(admit_s),
+                    ms(gov_s),
+                    if governed.is_ok() {
+                        "governed"
+                    } else {
+                        "NOT governed"
+                    },
+                    gov_laps
+                        .iter()
+                        .map(|(n, v)| format!("{n} {}", ms(*v)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    ms(derive_s),
+                    ms(split[0]),
+                    ms(split[1]),
+                    ms(split[2]),
+                    ms(split[3]),
+                    ms(split[4] + split[5]),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod pack_tests {
     use multilinear::whir_chain::{ArgueFormat, ChainConfig, ChainFormat, GkrPack, GrindBits};
@@ -4689,4 +13120,653 @@ mod pack_tests {
             })
         );
     }
+}
+
+/// Which commit-label regime a plan derives under: the block's (route-2 admission over the
+/// statement, then the host verifier's class labels) or a range map's (the map's labels, attached
+/// by [`WhirBlockPlan::with_cluster_leaf_map`]; the range regime makes no route-2 claim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelRegime {
+    Block,
+    RangeMap,
+}
+
+#[cfg(test)]
+#[path = "route2_cache_tests.rs"]
+mod route2_cache_tests;
+
+/// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
+#[cfg(test)]
+pub(crate) mod stage_marks {
+    use std::cell::RefCell;
+    thread_local! {
+        static MARKS: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn mark(stage: &'static str, at: usize) {
+        MARKS.with(|m| m.borrow_mut().push((stage, at)));
+    }
+    pub(crate) fn take() -> Vec<(&'static str, usize)> {
+        MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()))
+    }
+}
+
+/// Route 2 piece A (8t A.1): the canonical kind AIRs and their emission check.
+#[cfg(test)]
+mod kind_airs_tests {
+    use super::*;
+
+    /// Review R-ROUTE2-D10B I2: P's slot list holds no kind with an interaction on a local bus
+    /// (sender or receiver), so a P table's instance constants (REGISTER's `final_pc_ts`, a page's
+    /// base) never enter a transcript through a local group's table digest. Every P kind's body is
+    /// read: the catalog kinds' canonical AIRs, the D10 REGISTER body and the three page kinds' D10
+    /// bodies. Non-vacuous: KECCAK_RND's canonical body, built the same way, has one.
+    #[test]
+    fn every_typed_kind_has_its_preprocessed_leg() {
+        // M4: every kind of every class list (the typed slot bodies), its canonical body's
+        // preprocessed count covered by its leg class (`kind_leg`); the D10 instance kinds on
+        // their D10 bodies. Fails closed on a kind with preprocessed columns and no leg (the
+        // pre-card's first run at `c6ae170d2` found CPU in the F list that way).
+        use crate::block_whir::slot_plan::class_list;
+        use crate::tables::page::PageConfig;
+        use crate::tables::page_w::{PageTable, PageTableKind};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let bytes = crate::test_utils::asm_elf_bytes("add_64bit");
+        let elf = executor::elf::Elf::load(&bytes).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(&bytes, &elf, &tag)
+            .expect("the ELF decodes");
+        let program = crate::block_whir::BlockProgram::loaded(&bytes, &elf);
+        let kinds = canonical_kind_airs(program, &decoded, &opts, &format).expect("kind AIRs");
+        let page = |kind| PageTable {
+            kind,
+            base: 0,
+            log_pages: 0,
+            first: 0,
+        };
+        let d10 = d10_bodies(&opts).expect("D10 bodies");
+        let mut legs: std::collections::BTreeMap<&str, KindLeg> = Default::default();
+        for class in ['K', 'C', 'E', 'W', 'F', 'P'] {
+            for (kind, _) in class_list(class) {
+                let npre = match kind {
+                    "CPU" => d10.cpu[0].num_precomputed_columns(),
+                    "REGISTER" => d10.register[0].num_precomputed_columns(),
+                    "PAGE_W" => {
+                        crate::table_airs::create_page_w_air(&opts, &PageConfig::zero_init(0))
+                            .expect("PAGE_W")
+                            .num_precomputed_columns()
+                    }
+                    "PAGE_Z" | "PAGE_P" => crate::table_airs::create_page_table_air(
+                        &opts,
+                        &page(if kind == "PAGE_Z" {
+                            PageTableKind::Zero
+                        } else {
+                            PageTableKind::Private
+                        }),
+                        &[if kind == "PAGE_Z" {
+                            PageConfig::zero_init(0)
+                        } else {
+                            PageConfig::with_private_input(0, Vec::new())
+                        }],
+                    )
+                    .expect("page block")
+                    .num_precomputed_columns(),
+                    _ => kinds
+                        .get(kind)
+                        .expect("a catalog body")
+                        .num_precomputed_columns(),
+                };
+                let leg = kind_leg(kind, npre).unwrap_or_else(|e| panic!("{class} {kind}: {e}"));
+                legs.insert(kind, leg);
+            }
+        }
+        // The control: the kinds with preprocessed columns are exactly the legs this unit built.
+        let with: Vec<(&str, KindLeg)> = legs
+            .iter()
+            .filter(|(_, l)| **l != KindLeg::None)
+            .map(|(k, l)| (*k, *l))
+            .collect();
+        assert_eq!(
+            with,
+            vec![
+                ("BITWISE", KindLeg::Bitwise),
+                ("CPU", KindLeg::Timestamp),
+                ("DECODE", KindLeg::Prepared),
+                ("JUMPDEST_STEP", KindLeg::JumpdestStep),
+                ("KECCAK_RC", KindLeg::Const),
+                ("LOCAL_BYTES", KindLeg::LocalBytes),
+                ("PAGE_P", KindLeg::Ramp),
+                ("PAGE_W", KindLeg::PageW),
+                ("PAGE_Z", KindLeg::Ramp),
+                ("REGISTER", KindLeg::Register),
+                ("SHA256_K", KindLeg::Const),
+            ],
+            "the kinds with preprocessed columns and their legs"
+        );
+        // Non-vacuous: a kind with columns the mapping does not know is refused.
+        assert!(
+            kind_leg("MUL", 1).is_err(),
+            "an unknown preprocessed kind is refused"
+        );
+    }
+
+    #[test]
+    fn a_slot_leg_checks_its_tables_route() {
+        use super::super::route2_phase_c::{FixedLeg, SlotLeg};
+        let cfg = crate::tables::page::PageConfig::with_data(0x20_0000, vec![7u8; 64]);
+        let cols = crate::tables::page_w::preprocessed_columns(&cfg);
+        let sparse = SlotLeg::Fixed {
+            vars: 15,
+            form: FixedLeg::PageW {
+                init: cols[1..].to_vec(),
+                aux: 0x200,
+            },
+        };
+        let dense = SlotLeg::Fixed {
+            vars: 15,
+            form: FixedLeg::PageWPrepared { aux: 0x200 },
+        };
+        let prepared = Route::Prepared {
+            settled: 5,
+            num_vars: 15,
+        };
+        // The shape the first M4 card run met on the real ELF: a dense PAGE_W is a prepared table.
+        assert!(r2_leg_checks_route(&dense, &prepared, 5, 0));
+        assert!(!r2_leg_checks_route(&sparse, &prepared, 5, 0));
+        assert!(!r2_leg_checks_route(
+            &dense,
+            &Route::Prepared {
+                settled: 4,
+                num_vars: 15
+            },
+            5,
+            0
+        ));
+        assert!(r2_leg_checks_route(
+            &sparse,
+            &Route::Page(cols.clone()),
+            5,
+            0
+        ));
+        assert!(!r2_leg_checks_route(
+            &dense,
+            &Route::Page(cols.clone()),
+            5,
+            0
+        ));
+        let mut other = cols.clone();
+        other[2][3] = FE::from(9u64);
+        assert!(!r2_leg_checks_route(&sparse, &Route::Page(other), 5, 0));
+        assert!(r2_leg_checks_route(
+            &SlotLeg::Timestamp,
+            &Route::Timestamp,
+            1,
+            0
+        ));
+        assert!(!r2_leg_checks_route(
+            &SlotLeg::Ramp,
+            &Route::Timestamp,
+            1,
+            0
+        ));
+        assert!(r2_leg_checks_route(
+            &SlotLeg::Ramp,
+            &Route::Page(vec![crate::tables::page_w::offset_column_of(1 << 16)]),
+            1,
+            0
+        ));
+        assert!(r2_leg_checks_route(&SlotLeg::Prepared, &prepared, 5, 0));
+        assert!(!r2_leg_checks_route(&SlotLeg::None, &prepared, 5, 0));
+    }
+
+    #[test]
+    fn the_page_class_holds_no_local_bus_kind() {
+        use crate::block_whir::slot_plan::class_list;
+        use crate::tables::local_bytes::LOCAL_BUSES;
+        use crate::tables::page::PageConfig;
+        use crate::tables::page_w::{PageTable, PageTableKind};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let bytes = crate::test_utils::asm_elf_bytes("add_64bit");
+        let elf = executor::elf::Elf::load(&bytes).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(&bytes, &elf, &tag)
+            .expect("the ELF decodes");
+        let program = crate::block_whir::BlockProgram::loaded(&bytes, &elf);
+        let kinds = canonical_kind_airs(program, &decoded, &opts, &format).expect("kind AIRs");
+        let on_local = |air: &DynAir<'_>| {
+            air.bus_interactions()
+                .iter()
+                .any(|i| LOCAL_BUSES.contains(&i.bus_id))
+        };
+        let register: crate::VmAir = Box::new(crate::table_airs::create_register_air(&opts, 0));
+        let page = |kind| PageTable {
+            kind,
+            base: 0,
+            log_pages: 0,
+            first: 0,
+        };
+        let page_w =
+            crate::table_airs::create_page_w_air(&opts, &PageConfig::zero_init(0)).expect("PAGE_W");
+        let page_z = crate::table_airs::create_page_table_air(
+            &opts,
+            &page(PageTableKind::Zero),
+            &[PageConfig::zero_init(0)],
+        )
+        .expect("PAGE_Z");
+        let page_p = crate::table_airs::create_page_table_air(
+            &opts,
+            &page(PageTableKind::Private),
+            &[PageConfig::with_private_input(0, Vec::new())],
+        )
+        .expect("PAGE_P");
+        let mut read = 0;
+        for (kind, _) in class_list('P') {
+            let body: &DynAir<'_> = match kind {
+                "REGISTER" => &*register,
+                "PAGE_W" => &*page_w,
+                "PAGE_Z" => &*page_z,
+                "PAGE_P" => &*page_p,
+                _ => kinds.get(kind).unwrap_or_else(|e| panic!("P: {kind}: {e}")),
+            };
+            assert!(!on_local(body), "P's {kind} has a local-bus interaction");
+            read += 1;
+        }
+        assert_eq!(read, class_list('P').len(), "every P kind read");
+        let keccak = kinds.get("KECCAK_RND").expect("KECCAK_RND");
+        assert!(
+            on_local(keccak),
+            "the predicate sees KECCAK_RND's local sends"
+        );
+    }
+
+    /// Every F / W / last-K slot kind has one canonical AIR (built once a process for the options,
+    /// the format and the ELF); every table of a second catalog block (two of each kind: the
+    /// instances `[0]` and `[1]`) passes the emission check at two heights; the check refuses
+    /// another kind, another variant of the kind (KECCAK_RND's other forms, ECDAS's other form:
+    /// constraint program or bus) and a bus whose CONSTANTS alone differ (CPU at another
+    /// `ts_base`: the body barrier passes, so the refusal is the bus barrier's: non-vacuous).
+    #[test]
+    fn every_slot_kind_has_one_canonical_air_and_the_emission_check_refuses_another_variant() {
+        use crate::block_whir::slot_plan::{class_list, kind_of};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let bytes = crate::test_utils::asm_elf_bytes("add_64bit");
+        let elf = executor::elf::Elf::load(&bytes).expect("the ELF loads");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded = crate::tables::decode::decoded_for_verifier(&bytes, &elf, &tag)
+            .expect("the ELF decodes");
+        let program = crate::block_whir::BlockProgram::loaded(&bytes, &elf);
+        let kinds = canonical_kind_airs(program, &decoded, &opts, &format).expect("kind AIRs");
+        let again = canonical_kind_airs(program, &decoded, &opts, &format).expect("kind AIRs");
+        assert!(
+            Arc::ptr_eq(&kinds, &again),
+            "cached per (options, format, ELF)"
+        );
+        let mut slot_kinds = 0;
+        // Review R-ROUTE2-KINDAIRS M1 / L4: every F / W / K slot kind and P's fixed kinds have a
+        // canonical AIR; every instance kind is refused by name.
+        for class in ['F', 'W', 'K', 'P'] {
+            for (kind, _) in class_list(class) {
+                if R2_INSTANCE_KINDS.contains(&kind) {
+                    let Err(e) = kinds.get(kind) else {
+                        panic!("{kind}: an instance kind is refused");
+                    };
+                    assert!(e.contains("instance kind"), "{e}");
+                    continue;
+                }
+                let air = kinds
+                    .get(kind)
+                    .unwrap_or_else(|e| panic!("{class}: {kind}: {e}"));
+                assert_eq!(kind_of(air.name()), kind);
+                slot_kinds += 1;
+            }
+        }
+        for kind in R2_INSTANCE_KINDS {
+            assert!(kinds.get(kind).is_err(), "{kind} refused");
+        }
+        // Instances: a second catalog block, two tables of every kind.
+        let two = catalog_airs(program, &decoded, &opts, &format, 2).expect("catalog x2");
+        let mut checked = 0;
+        for air in two.air_refs() {
+            let kind = kind_of(air.name());
+            if R2_INSTANCE_KINDS.contains(&kind.as_str()) {
+                continue;
+            }
+            let canon = kinds.get(&kind).expect("a canonical AIR");
+            let width = stark::traits::AIR::trace_layout(air).0;
+            let cap = crate::lfm::route2_phase_c::kind_capacity(&kind).unwrap_or(4);
+            for vars in [4usize, cap.max(4)] {
+                r2_kind_air_check(canon, air, width, vars)
+                    .unwrap_or_else(|e| panic!("{} at 2^{vars}: {e}", air.name()));
+                checked += 1;
+            }
+        }
+        // Another kind.
+        let (lt, shift) = (
+            kinds.get("LT").expect("LT"),
+            kinds.get("SHIFT").expect("SHIFT"),
+        );
+        let w = stark::traits::AIR::trace_layout(shift).0;
+        let e = r2_kind_air_check(lt, shift, w, 4).expect_err("another kind refused");
+        assert!(e.contains("another kind"), "{e}");
+        // Another variant of the kind: KECCAK_RND's other forms, ECDAS's other form.
+        use crate::tables::ecdas::EcdasForm;
+        use crate::tables::keccak_rnd::KeccakRndForm;
+        let canon_k = kinds.get("KECCAK_RND").expect("KECCAK_RND");
+        let mut refused = Vec::new();
+        for form in [
+            KeccakRndForm::Full,
+            KeccakRndForm::Lean,
+            KeccakRndForm::LeanLocal,
+        ] {
+            if form == format.keccak_rnd {
+                continue;
+            }
+            let other: crate::VmAir = Box::new(
+                crate::table_airs::create_keccak_rnd_air_for(&opts, form)
+                    .with_name("KECCAK_RND[0]"),
+            );
+            let w = stark::traits::AIR::trace_layout(&*other).0;
+            let e = r2_kind_air_check(canon_k, &*other, w, 16).expect_err("another form refused");
+            refused.push(format!("KECCAK_RND {form:?}: {e}"));
+        }
+        let canon_e = kinds.get("ECDAS").expect("ECDAS");
+        for form in [EcdasForm::Bytes, EcdasForm::Halves] {
+            if form == format.ecdas {
+                continue;
+            }
+            let other = crate::table_airs::create_ecdas_air_for(&opts, form, "ECDAS[0]");
+            let w = stark::traits::AIR::trace_layout(&*other).0;
+            let e = r2_kind_air_check(canon_e, &*other, w, 17).expect_err("another form refused");
+            refused.push(format!("ECDAS {form:?}: {e}"));
+        }
+        assert_eq!(refused.len(), 3, "two KECCAK_RND forms and one ECDAS form");
+        // Constants alone (the bus barrier, non-vacuous: one constraint program).
+        let cpu = |ts: u64| -> crate::VmAir {
+            Box::new(crate::table_airs::create_cpu_air(&opts, ts).with_name("CPU[0]"))
+        };
+        let (c0, c1) = (cpu(0), cpu(crate::tables::cpu::TIMESTAMP_STRIDE << 16));
+        let w = stark::traits::AIR::trace_layout(&*c0).0;
+        let s0 = Shapes::build(&[&*c0 as &DynAir<'_>], &[(w, 4)], &[0]).expect("a CPU shape");
+        let s1 = Shapes::build(&[&*c1 as &DynAir<'_>], &[(w, 4)], &[0]).expect("a CPU shape");
+        assert!(
+            r2_same_body(&s0, &s1),
+            "one constraint program: the body barrier passes"
+        );
+        let e = r2_kind_air_check(&*c0, &*c1, w, 4).expect_err("constants refused");
+        assert!(e.contains("bus interactions"), "{e}");
+        refused.push(format!("CPU ts_base moved: {e}"));
+        // Review R-ROUTE2-KINDAIRS (b): each remaining compared field is load-bearing (the
+        // instance's side moved; every earlier barrier passes, so the named one refuses).
+        let (lt, w) = (
+            kinds.get("LT").expect("LT"),
+            stark::traits::AIR::trace_layout(kinds.get("LT").expect("LT")).0,
+        );
+        r2_kind_air_check(lt, lt, w, 4).expect("LT is its own canonical AIR");
+        for (mutant, barrier) in [
+            (R2KindMutant::TraceLayout, "trace layout"),
+            (R2KindMutant::Selector, "constraint program"),
+            (R2KindMutant::PreCount, "preprocessed count"),
+            (R2KindMutant::DigestHeight, "table digest"),
+        ] {
+            R2_KIND_MUTANT.with(|c| c.set(mutant));
+            let got = r2_kind_air_check(lt, lt, w, 4);
+            R2_KIND_MUTANT.with(|c| c.set(R2KindMutant::Honest));
+            let e = got.expect_err("the mutant refused");
+            assert!(e.contains(barrier), "{mutant:?}: {e}");
+            refused.push(format!("{mutant:?}: {barrier}"));
+        }
+        println!(
+            "KIND AIRS: {} kinds, {slot_kinds} F / W / K slot kinds, {checked} instance checks \
+             pass; refused: another kind; {}",
+            kinds.kinds().count(),
+            refused.join("; ")
+        );
+    }
+}
+
+#[cfg(test)]
+mod local_any_tests {
+    use super::emit_local_any;
+    use crate::lfm::builder::LfmBuilder;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::base_word;
+    use crate::tables::types::FE;
+
+    /// Review R-ROUTE2-LOCALARGUE M2: over EVERY presence vector of an F group's local units
+    /// (KECCAK_RND x 3 then LOCAL_BYTES: 2^4) and of the last K's (x 5 then LOCAL_BYTES: 2^6), the
+    /// structural asserts execute exactly when the KECCAK_RND presences are a prefix and
+    /// LOCAL_BYTES' equals the first KECCAK_RND's, and then `any` is the OR of every local
+    /// presence. The twin with ONLY the prefix assert dropped executes on `[0, 1, 0, 0]` with
+    /// `any = 0` and a local table present (the prefix assert's own effect).
+    #[test]
+    fn any_local_is_the_or_exactly_on_prefix_presence_vectors() {
+        let run = |n: usize, v: &[u64], prefix: bool| -> Option<u64> {
+            let mut b = LfmBuilder::new();
+            let a = b.declare_arena(n as u32);
+            let cells: Vec<_> = (0..n as u32).map(|i| b.hint_felt(a, i)).collect();
+            let any = emit_local_any(&mut b, &cells, prefix, true);
+            b.public(any.as_cell());
+            let p = compile(b.finish());
+            let words = v.iter().map(|&x| base_word(FE::from(x))).collect();
+            execute(&p, &[words]).ok().map(|o| {
+                crate::lfm::word::word_as_base(&o.public_words[0].1)
+                    .expect("base")
+                    .canonical()
+            })
+        };
+        for n in [4usize, 6] {
+            let mut admitted = 0;
+            for mask in 0u32..(1 << n) {
+                let v: Vec<u64> = (0..n).map(|i| u64::from((mask >> i) & 1)).collect();
+                let k = &v[..n - 1];
+                let is_prefix = k.windows(2).all(|w| w[1] <= w[0]);
+                let tied = v[n - 1] == k[0];
+                let or = u64::from(v.contains(&1));
+                let got = run(n, &v, true);
+                if is_prefix && tied {
+                    admitted += 1;
+                    assert_eq!(got, Some(or), "{v:?}: executes, any = the OR");
+                } else {
+                    assert_eq!(got, None, "{v:?}: refused");
+                }
+            }
+            // The admitted vectors: KECCAK_RND count 0..n-1, LOCAL_BYTES = [count >= 1].
+            assert_eq!(
+                admitted, n,
+                "{n} units: one admitted vector a KECCAK_RND count"
+            );
+        }
+        assert_eq!(
+            run(4, &[0, 1, 0, 0], false),
+            Some(0),
+            "the prefix assert dropped: any 0 with KECCAK_RND_1 present"
+        );
+        assert_eq!(
+            run(4, &[0, 1, 0, 0], true),
+            None,
+            "the honest program refuses it"
+        );
+    }
+}
+
+#[cfg(test)]
+mod d10_terms_tests {
+    use super::r2_check_d10_terms;
+    use crate::lfm::builder::LfmBuilder;
+
+    /// Review R-ROUTE2-D10B L3: a canonical instance body without its D10 terms is refused (no
+    /// terms at all, a missing slot entry, an empty term list); with its terms, and a non-canonical
+    /// slot without any, it passes.
+    #[test]
+    fn a_canonical_instance_body_needs_its_d10_terms() {
+        let mut b = LfmBuilder::new();
+        let theta = b.felt_const(crate::tables::types::FE::from(4u64));
+        let term = vec![(theta, vec![vec![true]])];
+        let canon = [false, true];
+        assert!(r2_check_d10_terms(&canon, Some(&[None, Some(term.clone())])).is_ok());
+        assert!(r2_check_d10_terms(&canon, None).is_err());
+        assert!(r2_check_d10_terms(&canon, Some(&[None, None])).is_err());
+        assert!(r2_check_d10_terms(&canon, Some(&[None, Some(Vec::new())])).is_err());
+        assert!(r2_check_d10_terms(&[false, false], None).is_ok());
+    }
+}
+
+/// D13 piece 5: the tail's output reads from descriptor v5's OUTPUT cells.
+#[cfg(test)]
+mod r2_tail_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::{base_word, word_as_ext};
+
+    /// A 192-byte output ending in a zero byte, nonzero elsewhere.
+    fn output() -> Vec<u8> {
+        let mut out: Vec<u8> = (0..192u32).map(|i| (i * 37 + 11) as u8 | 1).collect();
+        out[191] = 0;
+        out
+    }
+
+    /// The cell target and halves (over hinted byte cells) beside the constant ones (over the
+    /// honest bytes), at nontrivial `z, α`: publishes [cell target, constant target, cell halves..,
+    /// constant halves..].
+    fn run(arena_bytes: &[u8], honest: &[u8]) -> (FEE, FEE, Vec<LfmWord>, Vec<LfmWord>) {
+        let mut b = LfmBuilder::new();
+        let arena = b.declare_arena(arena_bytes.len() as u32);
+        let cells: Vec<crate::lfm::builder::Felt> = (0..arena_bytes.len() as u32)
+            .map(|i| b.hint_felt(arena, i))
+            .collect();
+        let z = b.ext_const(&FEE::new([
+            FE::from(0x1234_5678u64),
+            FE::from(9u64),
+            FE::from(77u64),
+        ]));
+        let alpha = b.ext_const(&FEE::new([
+            FE::from(31u64),
+            FE::from(0xdead_beefu64),
+            FE::from(5u64),
+        ]));
+        let t_cells = emit_expected_cells(&mut b, &cells, 0, z, alpha);
+        let t_const = emit_expected(&mut b, honest, 0, z, alpha);
+        b.public(t_cells.as_cell());
+        b.public(t_const.as_cell());
+        for h in emit_out_halves(&mut b, &cells) {
+            b.public(h.as_cell());
+        }
+        for h in out_halves(honest) {
+            let f = b.felt_const(h);
+            b.public(f.as_cell());
+        }
+        let program = compile(b.finish());
+        let words: Vec<LfmWord> = arena_bytes
+            .iter()
+            .map(|&x| base_word(FE::from(u64::from(x))))
+            .collect();
+        let p: Vec<LfmWord> = execute(&program, &[words])
+            .expect("executes")
+            .public_words
+            .iter()
+            .map(|(_, w)| *w)
+            .collect();
+        let n = honest.len() / 4;
+        (
+            word_as_ext(&p[0]).expect("ext"),
+            word_as_ext(&p[1]).expect("ext"),
+            p[2..2 + n].to_vec(),
+            p[2 + n..2 + 2 * n].to_vec(),
+        )
+    }
+
+    #[test]
+    fn the_tail_from_output_cells_is_the_constant_tail() {
+        let out = output();
+        let (tc, tk, hc, hk) = run(&out, &out);
+        assert_eq!(tc, tk, "the COMMIT target from cells is the native one");
+        assert_eq!(
+            hc, hk,
+            "the published halves from cells are the native ones"
+        );
+        assert_eq!(hc.len(), 48);
+    }
+
+    /// The mutant `CommitReadsShadowByte`'s mirror: a changed live byte (the last, a zero byte,
+    /// and a middle one) moves the cell target and the halves: the tail reads the cells, so the
+    /// bus cannot close and the published output differs (the outer comparison refuses it).
+    #[test]
+    fn a_changed_output_cell_moves_the_target_and_the_halves() {
+        let out = output();
+        for at in [0usize, 95, 191] {
+            let mut moved = out.clone();
+            moved[at] = moved[at].wrapping_add(1);
+            let (tc, tk, hc, hk) = run(&moved, &out);
+            assert_ne!(tc, tk, "byte {at}: the target reads the cell");
+            assert_ne!(hc, hk, "byte {at}: the halves read the cell");
+        }
+    }
+}
+
+thread_local! {
+    /// PROBE (lane 35): seconds spent in r2_typed_parts, r2_local_unit_shape, r2_chain_envelope on this thread.
+    static R2T_PROBE: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+}
+fn r2t_probe_add(i: usize, secs: f64) {
+    R2T_PROBE.with(|c| {
+        let mut a = c.get();
+        a[i] += secs;
+        c.set(a);
+    });
+}
+pub(crate) fn r2t_probe() -> [f64; 3] {
+    R2T_PROBE.with(std::cell::Cell::get)
+}
+/// The group's typed slot list ([`r2_typed_parts`]) derived once per emission or words call and
+/// read by every user there: a function of the plan and the group alone.
+type R2ListCell<'a> = std::cell::OnceCell<R2SlotList<'a>>;
+fn r2_list_once<'c, 'a>(
+    cell: &'c R2ListCell<'a>,
+    plan: &'a WhirBlockPlan,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+) -> Result<&'c R2SlotList<'a>, String> {
+    if let Some(list) = cell.get() {
+        return Ok(list);
+    }
+    let list = r2_typed_parts(plan, g, refs, tables)?;
+    Ok(cell.get_or_init(|| list))
+}
+fn r2_typed_parts<'a>(
+    plan: &'a WhirBlockPlan,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+) -> Result<R2SlotList<'a>, String> {
+    let t = std::time::Instant::now();
+    let r = r2_typed_parts_inner(plan, g, refs, tables);
+    r2t_probe_add(0, t.elapsed().as_secs_f64());
+    r
+}
+fn r2_local_unit_shape<'a>(
+    plan: &'a WhirBlockPlan,
+    g: usize,
+    refs: &[&'a DynAir<'a>],
+    tables: &[usize],
+    classes: Option<&GroupClasses>,
+    list: &R2ListCell<'a>,
+) -> Result<R2LocalUnitShape, String> {
+    let t = std::time::Instant::now();
+    let r = r2_local_unit_shape_inner(plan, g, refs, tables, classes, list);
+    r2t_probe_add(1, t.elapsed().as_secs_f64());
+    r
+}
+pub(crate) fn r2_chain_envelope(
+    plan: &WhirBlockPlan,
+    g: usize,
+) -> Result<Option<Arc<super::route2_open::EnvelopeLayout>>, String> {
+    let t = std::time::Instant::now();
+    let r = r2_chain_envelope_inner(plan, g);
+    r2t_probe_add(2, t.elapsed().as_secs_f64());
+    r
 }

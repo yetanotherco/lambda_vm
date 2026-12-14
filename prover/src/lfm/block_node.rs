@@ -11,14 +11,20 @@ use crate::tables::types::{FE, FEE};
 use super::builder::{Ext, LfmBuilder};
 use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
-/// Child public words are `[id₀, id₁, state…, output halves…, bus share]`. The top node omits the
-/// bus share after checking it.
+/// Child public words are `[id₀, id₁, state…, output halves…, descriptor digest…, bus share]`. The
+/// top node omits the bus share after checking it. The descriptor digest's words exist only in
+/// route 2's fixed level-1 mode (D13 piece 5; `desc_words` is 0 otherwise, and every position and
+/// the total are then today's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLayout {
     /// Words the transcript state digest occupies: one on an algebraic hash, two
     /// on a byte hash (`edsl::digest_words`).
     pub state_words: usize,
     pub out_halves: usize,
+    /// Route 2's fixed level-1 leaf: the descriptor v5 digest's words, published after the output
+    /// halves (0 in every other program). No node is built over such a leaf: [`bind_and_publish`]
+    /// refuses the layout by name.
+    pub desc_words: usize,
     /// Whether the last word is the bus sum.
     pub has_sum: bool,
 }
@@ -29,6 +35,7 @@ impl BlockLayout {
         Self {
             state_words,
             out_halves,
+            desc_words: 0,
             has_sum: true,
         }
     }
@@ -38,8 +45,27 @@ impl BlockLayout {
         Self {
             state_words,
             out_halves,
+            desc_words: 0,
             has_sum: false,
         }
+    }
+
+    /// The same layout with `words` descriptor-digest words after the output halves.
+    pub fn with_desc(self, words: usize) -> Self {
+        Self {
+            desc_words: words,
+            ..self
+        }
+    }
+
+    /// Descriptor-digest word `w`'s position.
+    pub fn desc(&self, w: usize) -> usize {
+        assert!(
+            w < self.desc_words,
+            "descriptor word {w} of {}",
+            self.desc_words
+        );
+        2 + self.state_words + self.out_halves + w
     }
 
     pub fn id(&self, half: usize) -> usize {
@@ -53,10 +79,10 @@ impl BlockLayout {
     }
     pub fn sum(&self) -> usize {
         assert!(self.has_sum, "the top node publishes no sum");
-        2 + self.state_words + self.out_halves
+        2 + self.state_words + self.out_halves + self.desc_words
     }
     pub fn total(&self) -> usize {
-        2 + self.state_words + self.out_halves + usize::from(self.has_sum)
+        2 + self.state_words + self.out_halves + self.desc_words + usize::from(self.has_sum)
     }
 }
 
@@ -115,6 +141,12 @@ fn emit_block_bindings(
 ) -> Ext {
     assert!(!legs.is_empty(), "a node has children");
     assert!(layout.has_sum, "children publish their bus share");
+    // Route 2's fixed level-1 leaf publishes its descriptor digest; no node binds it across
+    // children (the cluster path is not built for route 2): refused by name.
+    assert_eq!(
+        layout.desc_words, 0,
+        "route 2: a node over fixed level-1 leaves (descriptor-digest publics) is not built"
+    );
     let first = &legs[0];
     for leg in &legs[1..] {
         if checks.id {
@@ -209,5 +241,61 @@ fn emit_block_publishes(
     }
     if let Some(s) = sum {
         b.public(s.as_cell());
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::BlockLayout;
+
+    /// D13 piece 5: without descriptor words (every program but route 2's fixed level-1 leaf) the
+    /// layout is today's: every position and the total by today's formulas; with them, the words
+    /// sit after the output halves and before the sum, and only the sum and the total move.
+    #[test]
+    fn a_layout_without_descriptor_words_is_todays() {
+        for state in [1usize, 2] {
+            for out in [0usize, 1, 48, 50] {
+                for (layout, sum) in [
+                    (BlockLayout::child(state, out), true),
+                    (BlockLayout::top(state, out), false),
+                ] {
+                    assert_eq!(layout.with_desc(0), layout);
+                    assert_eq!(layout.desc_words, 0);
+                    assert_eq!(layout.total(), 2 + state + out + usize::from(sum));
+                    assert_eq!(layout.state(0), 2);
+                    assert_eq!(layout.out_half(0), 2 + state);
+                    if sum {
+                        assert_eq!(layout.sum(), 2 + state + out);
+                    }
+                    let fixed = layout.with_desc(2);
+                    assert_eq!(fixed.total(), layout.total() + 2);
+                    assert_eq!(fixed.desc(0), 2 + state + out);
+                    assert_eq!(fixed.desc(1), 2 + state + out + 1);
+                    assert_eq!(fixed.out_half(0), layout.out_half(0));
+                    if sum {
+                        assert_eq!(fixed.sum(), layout.sum() + 2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// No node is built over fixed level-1 leaves: a layout with descriptor words is refused by
+    /// name before any child is read.
+    #[test]
+    #[should_panic(expected = "route 2: a node over fixed level-1 leaves")]
+    fn a_node_over_descriptor_words_is_refused_by_name() {
+        let mut b = super::LfmBuilder::new();
+        let zero = b.ext_const(&super::FEE::zero());
+        let leg = super::LegCells {
+            publics: Vec::new(),
+            z_alpha: (zero, zero),
+        };
+        super::bind_and_publish(
+            &mut b,
+            &[leg],
+            &BlockLayout::child(2, 48).with_desc(2),
+            true,
+        );
     }
 }

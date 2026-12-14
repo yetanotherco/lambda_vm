@@ -1,0 +1,514 @@
+//! PoC (G2, never merged): a level under the closing binding
+//! ([`WlfmPrep::Closing`]) on the lean fixture program: it proves, verifies
+//! natively, and its leg executes in-guest over its proof; a prefix value
+//! changed before or after the closing absorb, or a point coordinate changed
+//! before it or in it only, is refused natively, and a
+//! changed word of the closing opening is refused in-guest.
+#![allow(
+    clippy::cloned_ref_to_slice_refs,
+    reason = "tests: one-element slices kept as written"
+)]
+#![allow(
+    clippy::needless_range_loop,
+    reason = "index loops mirror the spec and walk several arrays"
+)]
+
+use super::executor::execute;
+use super::wlfm::{
+    ClosingTamper, DigestedTable, WlfmLevers, WlfmPrep, WlfmRate, build_wlfm_under, closing_absorb,
+    poc_closing_probe, prove_wlfm, test_format, verify_wlfm,
+};
+use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_closing, wlfm_leg_program};
+use crate::tables::types::FE;
+use crate::tables::types::GoldilocksExtension;
+use crypto::fiat_shamir::is_transcript::IsTranscript;
+use math::field::element::FieldElement;
+
+#[test]
+fn a_closing_level_round_trips_and_refuses_a_changed_prefix_value() {
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Closing),
+        true,
+    )
+    .expect("the lean fixture builds under the closing binding");
+    let a = &build.artifacts;
+    assert_eq!(a.stacks.len(), 1, "one closing stack");
+    assert_eq!(a.stacks[0].group, a.sizes.len(), "on the closing fork");
+    assert!(a.derived_roots().is_empty(), "the roots block absorbs none");
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    assert_eq!(proof.prepared.len(), 1, "one closing opening");
+    verify_wlfm(a, &proof, &proof.public_words).expect("verifies natively");
+    poc_closing_probe(a, &proof, ClosingTamper::None).expect("the honest probe accepts");
+    // Values (opening-checked), then points: `PointInAbsorbOnly` leaves the
+    // opening honest, so it is refused only through the closing absorb's
+    // point absorb (the mutation test for that absorb).
+    for tamper in [
+        ClosingTamper::BeforeAbsorb,
+        ClosingTamper::AfterAbsorb,
+        ClosingTamper::PointBeforeAbsorb,
+        ClosingTamper::PointInAbsorbOnly,
+    ] {
+        let refused = poc_closing_probe(a, &proof, tamper);
+        assert!(refused.is_err(), "{tamper:?} accepted");
+    }
+    // A Stacked identity is not a Closing one.
+    let stacked = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::DEFAULT,
+        true,
+    )
+    .expect("builds stacked");
+    assert_ne!(stacked.artifacts.program_id, a.program_id);
+
+    // In-guest: the leg over the closing child executes over its proof.
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    execute(&leg, &[arena.clone()]).expect("the leg accepts the honest proof");
+    // One word of the closing opening changed: refused.
+    let closing = wlfm_leg_closing(&child, &proof.prepared[0]).expect("closing words");
+    let at = arena.len() - closing.len() + closing.len() / 2;
+    let mut bad = arena;
+    bad[at][0] += FE::one();
+    assert!(
+        execute(&leg, &[bad]).is_err(),
+        "the leg accepted a changed closing word"
+    );
+}
+
+/// The closing fork binds every input of `closing_absorb`: one point
+/// coordinate, one prefix value, a table index, a height, a count or the group
+/// count changed each give another fork state.
+#[test]
+fn the_closing_absorb_binds_points_values_heads_and_group_count() {
+    type X = FieldElement<GoldilocksExtension>;
+    let x = |v: u64| X::from(v);
+    let mut post = multilinear::whir_hash::whir_sponge();
+    post.append_bytes(b"post-roots");
+    let points: Vec<Vec<X>> = vec![vec![x(1), x(2), x(3)], vec![x(4), x(5)]];
+    let values: Vec<Vec<X>> = vec![vec![x(10), x(11)], vec![x(12), x(13), x(14)]];
+    let state =
+        |groups: usize, tables: &[DigestedTable<'_>]| closing_absorb(&post, groups, tables).state();
+    let honest = || -> Vec<DigestedTable<'_>> {
+        vec![
+            DigestedTable {
+                table: 0,
+                num_vars: 3,
+                point: &points[0],
+                values: &values[0],
+            },
+            DigestedTable {
+                table: 2,
+                num_vars: 2,
+                point: &points[1],
+                values: &values[1],
+            },
+        ]
+    };
+    let base = state(4, &honest());
+    assert_eq!(base, state(4, &honest()), "deterministic");
+
+    let point = vec![x(4), x(6)];
+    let value = vec![x(12), x(13), x(15)];
+    let longer = vec![x(12), x(13), x(14), x(0)];
+    let mut cases: Vec<(&str, Vec<DigestedTable<'_>>)> = Vec::new();
+    let mut t = honest();
+    t[1].point = &point;
+    cases.push(("a point coordinate", t));
+    let mut t = honest();
+    t[1].values = &value;
+    cases.push(("a prefix value", t));
+    let mut t = honest();
+    t[1].table = 1;
+    cases.push(("a table index", t));
+    let mut t = honest();
+    t[1].num_vars = 3;
+    cases.push(("a height", t));
+    let mut t = honest();
+    t[1].values = &longer;
+    cases.push(("a count", t));
+    for (what, tables) in &cases {
+        assert_ne!(state(4, tables), base, "{what} changed, same closing fork");
+    }
+    assert_ne!(
+        state(5, &honest()),
+        base,
+        "the group count changed, same closing fork"
+    );
+}
+
+/// ★ Route 2, C2b: a catalog leg (`LegCatalog`, default off) over the closing
+/// child takes its program id and closing roots as cells of an entry arena,
+/// proves the entry a member of R1 and verifies the child with those same
+/// cells: the honest entry executes and publishes what the constant leg does;
+/// the program is the same for another id and other roots (one program for
+/// every entry of these shapes). Refused: a foreign entry with its own valid
+/// path, the right entry at a wrong index, a changed sibling, a non-boolean
+/// index bit, a changed closing root or id (no member), and, in a catalog that
+/// holds them, the changed root (the closing opening refuses) and the changed
+/// id (the statement refuses).
+#[test]
+fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
+    // The closing child (route 2's), then a stacked one (its roots in the
+    // roots block and on each group's prepared stack).
+    catalog_leg_case(WlfmPrep::Closing);
+    catalog_leg_case(WlfmPrep::Stacked);
+}
+
+fn catalog_leg_case(prep: WlfmPrep) {
+    use super::route2_catalog::{Catalog, Entry, leaf_of};
+    use super::wlfm_leg::{LegCatalog, leg_catalog_arena, leg_entry_of, wlfm_leg_program_catalog};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(prep),
+        true,
+    )
+    .expect("the lean fixture builds");
+    let a = &build.artifacts;
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    const TAG: u64 = 2;
+    const AT: usize = 5;
+    let mine = leg_entry_of(a);
+    assert!(
+        !mine.roots.is_empty(),
+        "{prep:?}: the child has prepared roots"
+    );
+    let fake = |i: usize| Entry {
+        id: core::array::from_fn(|j| (i * 37 + j) as u8),
+        roots: (0..mine.roots.len())
+            .map(|r| core::array::from_fn(|j| (i * 11 + r * 5 + j) as u8 ^ 0xA5))
+            .collect(),
+    };
+    let catalog_with = |at: Entry| {
+        let mut entries: Vec<Entry> = (0..13).map(fake).collect();
+        entries[AT] = at;
+        let leaves: Vec<[u8; 32]> = entries.iter().map(|e| leaf_of(TAG, e)).collect();
+        (entries, Catalog::build(&leaves))
+    };
+    let (entries, cat) = catalog_with(mine.clone());
+    let lc = LegCatalog {
+        class_tag: TAG,
+        r1: cat.root(),
+        depth: cat.depth(),
+    };
+    let leg = wlfm_leg_program_catalog(&child, &lc).expect("the catalog leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    let honest = execute(
+        &leg,
+        &[arena.clone(), leg_catalog_arena(&mine, AT, &cat.path(AT))],
+    )
+    .expect("the catalog leg accepts its entry");
+    let constant = wlfm_leg_program(&child).expect("the constant leg emits");
+    let want = execute(&constant, &[arena.clone()]).expect("the constant leg accepts");
+    assert_eq!(
+        honest.public_words, want.public_words,
+        "the same publics as the constant leg"
+    );
+    eprintln!(
+        "C2b catalog leg {prep:?}: {} instructions (constant leg {}), depth {}, entry arena {} words",
+        leg.instrs.len(),
+        constant.instrs.len(),
+        cat.depth(),
+        leg_catalog_arena(&mine, AT, &cat.path(AT)).len()
+    );
+    // One program for every entry of these shapes.
+    let mut other = child.clone();
+    other.artifacts.program_id = [0x99; 32];
+    for s in other.artifacts.stacks.iter_mut() {
+        for r in s.roots.iter_mut() {
+            r[0] ^= 1;
+        }
+    }
+    let leg2 = wlfm_leg_program_catalog(&other, &lc).expect("emits");
+    assert!(
+        leg2.instrs == leg.instrs && leg2.arena_schema.lens == leg.arena_schema.lens,
+        "the catalog leg depends on the entry"
+    );
+    let refused = |entry_arena: Vec<super::word::LfmWord>, what: &str| {
+        assert!(
+            execute(&leg, &[arena.clone(), entry_arena]).is_err(),
+            "{what}: accepted"
+        );
+    };
+    refused(
+        leg_catalog_arena(&entries[3], 3, &cat.path(3)),
+        "a foreign entry with its own path",
+    );
+    refused(
+        leg_catalog_arena(&mine, AT ^ 1, &cat.path(AT)),
+        "the entry at a wrong index",
+    );
+    let mut bad = leg_catalog_arena(&mine, AT, &cat.path(AT));
+    let n = bad.len();
+    bad[n - 1][0] += FE::one();
+    refused(bad, "a changed sibling");
+    let mut bad = leg_catalog_arena(&mine, AT, &cat.path(AT));
+    let bit = 2 + 2 * mine.roots.len();
+    bad[bit][0] = FE::from(2u64);
+    refused(bad, "a non-boolean index bit");
+    let mut alt_root = mine.clone();
+    alt_root.roots[0][0] ^= 1;
+    refused(
+        leg_catalog_arena(&alt_root, AT, &cat.path(AT)),
+        "a changed closing root",
+    );
+    let mut alt_id = mine.clone();
+    alt_id.id[0] ^= 1;
+    refused(
+        leg_catalog_arena(&alt_id, AT, &cat.path(AT)),
+        "a changed id",
+    );
+    // In a catalog that holds them, membership passes: the opening and the
+    // statement are what refuse.
+    for (alt, what) in [
+        (alt_root, "a member's changed root"),
+        (alt_id, "a member's changed id"),
+    ] {
+        let (_, cat2) = catalog_with(alt.clone());
+        let lc2 = LegCatalog {
+            class_tag: TAG,
+            r1: cat2.root(),
+            depth: cat2.depth(),
+        };
+        let leg_alt = wlfm_leg_program_catalog(&child, &lc2).expect("emits");
+        assert!(
+            execute(
+                &leg_alt,
+                &[arena.clone(), leg_catalog_arena(&alt, AT, &cat2.path(AT))]
+            )
+            .is_err(),
+            "{what}: accepted"
+        );
+        // The honest entry is not a member of that catalog.
+        assert!(
+            execute(
+                &leg_alt,
+                &[arena.clone(), leg_catalog_arena(&mine, AT, &cat.path(AT))]
+            )
+            .is_err(),
+            "{what}: the honest entry under another R1"
+        );
+    }
+}
+
+/// Closing chain piece 2 (the closing binding out of PoC status; review R-G2 L1, L2, L4): the
+/// lean fixture under the FIXED chain's level-1 levers (`ChainKind::FixedClosing`: closing, the
+/// route-2 keyed cuts) proves, verifies natively and its leg executes; every closing table's
+/// prefix is its first `count` columns (L1, `check_closing_prefix`, now asserted on both sides);
+/// and a caller that skips the closing check is refused by name at the block check (L2).
+#[test]
+fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_closing_check() {
+    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound};
+    use super::wlfm::CLOSING_CHECK_SKIPPED_FOR_TEST;
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let levers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
+    assert_eq!(levers.prep, WlfmPrep::Closing);
+    assert_eq!(levers.cuts, level_cuts(1), "the route-2 keyed cuts");
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        levers,
+        true,
+    )
+    .expect("the lean fixture builds under the fixed chain's level-1 levers");
+    let a = &build.artifacts;
+    let proof = prove_wlfm(&program, &build, &[]).expect("proves");
+    verify_wlfm(a, &proof, &proof.public_words).expect("verifies natively");
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits (its closing prefix checked)");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    execute(&leg, &[arena]).expect("the leg accepts the honest proof");
+    // L2: the same honest proof, with the closing branch telling the block check that no closing
+    // check follows: refused by name.
+    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(true));
+    let skipped = verify_wlfm(a, &proof, &proof.public_words);
+    CLOSING_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(false));
+    let e = skipped.expect_err("a closing level without its closing check");
+    assert!(e.contains("without its closing check"), "{e}");
+    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies again with it");
+}
+
+/// Closing chain piece 3 (laptop half): the fixed chain's level 1 (the lean fixture under
+/// `ChainKind::FixedClosing`'s levers) with a FORGED statement (word 0 claimed and absorbed one
+/// more than the trace published): refused natively, and the parent's leg refuses it in-guest.
+/// The honest proof under one changed word is refused too. The mutant: the leg without its bus
+/// closure (`Fault::SkipClosure`) ACCEPTS the forged word, so the closure is what refuses it. And
+/// the fixed chain proves on one card only, by name.
+#[test]
+fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
+    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};
+    use super::wlfm::FORGE_PUBLIC_WORD_FOR_TEST;
+    use super::wlfm_leg::faults::{Fault, set};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("the lean fixture builds under the fixed chain's level-1 levers");
+    let a = &build.artifacts;
+    let honest = prove_wlfm(&program, &build, &[]).expect("proves");
+    verify_wlfm(a, &honest, &honest.public_words).expect("the honest proof verifies");
+    let mut changed = honest.public_words.clone();
+    changed[0].1[0] += FE::one();
+    assert!(
+        verify_wlfm(a, &honest, &changed).is_err(),
+        "the honest proof under one changed word"
+    );
+    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(Some(0)));
+    let forged = prove_wlfm(&program, &build, &[]);
+    FORGE_PUBLIC_WORD_FOR_TEST.with(|c| c.set(None));
+    let forged = forged.expect("the forged statement proves (the prover lies)");
+    assert_eq!(
+        forged.public_words, changed,
+        "the forged proof claims the changed word"
+    );
+    assert!(
+        verify_wlfm(a, &forged, &forged.public_words).is_err(),
+        "natively, the forged word is refused"
+    );
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: honest.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    execute(&leg, &[wlfm_leg_arena(&child, &honest).expect("arena")])
+        .expect("the leg accepts the honest proof");
+    let forged_arena = wlfm_leg_arena(&child, &forged).expect("the forged arena builds");
+    assert!(
+        execute(&leg, &[forged_arena.clone()]).is_err(),
+        "the leg accepted the forged word"
+    );
+    let skip = {
+        let _f = set(Fault::SkipClosure);
+        wlfm_leg_program(&child).expect("the mutant leg emits")
+    };
+    execute(&skip, &[forged_arena])
+        .expect("the mutant (no closure) accepts the forged word: the closure is load-bearing");
+    // One card only, by name.
+    fixed_on_one_card(ChainKind::FixedClosing, false, false).expect("one card");
+    for (indexed, split) in [(true, false), (false, true)] {
+        let e = fixed_on_one_card(ChainKind::FixedClosing, indexed, split)
+            .expect_err("the fixed chain on two cards");
+        assert!(e.contains("one card only"), "{e}");
+        fixed_on_one_card(ChainKind::Bound([1; 32]), indexed, split).expect("today's chain");
+    }
+}
+
+/// Closing chain piece 3 (box CPU half): the fixed chain end to end on the lean fixture: level 1
+/// closing, level 2 (the leg over it) closing, level 3 (the leg over level 2) evaluated, each
+/// proved and verified natively; the child's words come out unchanged through the two legs; one
+/// level-1 word changed is refused by the last level under the honest words.
+#[test]
+#[ignore = "proves two leg levels; box CPU"]
+fn the_fixed_chain_proves_three_levels_closing_closing_evaluated() {
+    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
+    let _fast = test_format::set(Some(2));
+    let hasher = super::hash::HasherKind::Poseidon1W16;
+    let last = DEFAULT_BLOCK_LAST;
+    let program = super::b3l_wlfm_tests::honest();
+    let mut builds = vec![
+        build_wlfm_under(
+            &program,
+            hasher,
+            WlfmRate::Two,
+            levers_bound(last, ChainKind::FixedClosing, 1, false),
+            true,
+        )
+        .expect("level 1 builds"),
+    ];
+    let mut proofs = vec![prove_wlfm(&program, &builds[0], &[]).expect("level 1 proves")];
+    for index in 2..=3usize {
+        let (cb, cp) = (&builds[index - 2], &proofs[index - 2]);
+        let kind = ChainKind::after(&cb.artifacts);
+        assert_eq!(
+            kind,
+            ChainKind::FixedClosing,
+            "level {index}: above a closing level"
+        );
+        let child = WlfmChild {
+            artifacts: cb.artifacts.without_columns(),
+            num_public_words: cp.public_words.len(),
+            cap_mux: None,
+        };
+        let leg = wlfm_leg_program(&child).expect("the leg emits");
+        let arena = wlfm_leg_arena(&child, cp).expect("the arena builds");
+        let build = build_wlfm_under(
+            &leg,
+            hasher,
+            WlfmRate::Two,
+            levers_bound(last, kind, index, index == 3),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("level {index} builds: {e}"));
+        let want = if index == 3 {
+            WlfmPrep::Evaluated
+        } else {
+            WlfmPrep::Closing
+        };
+        assert_eq!(build.artifacts.prep, want, "level {index}'s binding");
+        let proof = prove_wlfm(&leg, &build, &[arena])
+            .unwrap_or_else(|e| panic!("level {index} proves: {e}"));
+        builds.push(build);
+        proofs.push(proof);
+    }
+    for (k, (b, p)) in builds.iter().zip(&proofs).enumerate() {
+        verify_wlfm(&b.artifacts, p, &p.public_words)
+            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
+        println!(
+            "FIXED3 level {}: {:?} · {} words · {} groups",
+            k + 1,
+            b.artifacts.prep,
+            p.public_words.len(),
+            b.artifacts.sizes.len()
+        );
+    }
+    let words = |p: &super::wlfm::WlfmProof| -> Vec<super::word::LfmWord> {
+        p.public_words.iter().map(|(_, w)| *w).collect()
+    };
+    let w1 = words(&proofs[0]);
+    for k in 1..3 {
+        assert_eq!(
+            words(&proofs[k])[..w1.len()],
+            w1[..],
+            "level {}: the child's words unchanged",
+            k + 1
+        );
+    }
+    let mut changed = proofs[2].public_words.clone();
+    changed[0].1[0] += FE::one();
+    assert!(
+        verify_wlfm(&builds[2].artifacts, &proofs[2], &changed).is_err(),
+        "the last level under one changed level-1 word"
+    );
+}

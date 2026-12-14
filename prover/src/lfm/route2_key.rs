@@ -1,0 +1,976 @@
+//! Closing chain piece 5 (design D-ROUTE2-FIXED-ADMISSION 1.1, closing design 8): route 2's
+//! fixed-key entry, its file and its load checks.
+//!
+//! One entry per (ELF, format, compression, tuple). It holds what the fixed-key verifier reads
+//! instead of the statement's AIRs and the level derivation:
+//! - the verifier format: [`block_format_tag`] AND the FULL [`BlockFormat`] as its `Debug` text
+//!   (audit pin N4-5: the tag omits the KECCAK_RND and ECDAS forms, `format.rs:693`; the text
+//!   names every field, the precedent of `verifier_key::verifier_format`);
+//! - the ELF digest, the options' text and the compression code;
+//! - the ELF frame (1.1 (a)): DECODE's log height and preprocessed count, the genesis pages;
+//! - the kind templates (1.1 (b)), one a record kind, sorted by name, and their digest;
+//! - the tuple entry (1.1 (c)): the tuple, the level count, the prepared stack's inputs digest and
+//!   roots, the carried-root count a group, the provenance record (D-f);
+//! - the last level: its IDENTITY digest (`WlfmArtifacts::program_id`) and its section, the
+//!   program and levers the verifier re-derives the artifacts from at load (lead's ruling (b),
+//!   12-13: no stored columns; the builder, piece 6, writes the section, and the loader refuses
+//!   an entry whose re-derived identity is not the recorded one, [`FixedKeyEntry::check_last_identity`]).
+//!
+//! Every field is a verifier-side constant of the entry, never read from a proof. Load refuses an
+//! entry whose format (tag or full text), ELF or compression is not the verifier's, and an entry
+//! whose kinds digest is not its kinds' ([`FixedKeyEntry::load`]). The encoding is canonical:
+//! [`FixedKeyEntry::to_bytes`] of a read entry gives the bytes read.
+#![allow(
+    dead_code,
+    reason = "route-2 PoC: items kept for the staged pieces and their tests"
+)]
+
+use crate::block_whir::{BlockFormat, block_format_tag};
+use crate::lfm::last_level::ProofCompression;
+use crate::lfm::route2_admit::KindTemplate;
+use crate::lfm::wire::Reader;
+
+/// The entry file's magic.
+pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
+/// The entry file's version. 2: the ELF frame's page list is the ELF's own pages only. 3: the kind
+/// records are every kind the format can produce, from the canonical AIRs (not S0's present kinds).
+/// 4: a walk group closed below four polynomials is class W (W's opening envelope at 1..=4
+/// polynomials; W's caps unchanged), not F: the tuples and programs move.
+pub(crate) const KEY_VERSION: u8 = 5;
+/// The kinds digest's domain word.
+const KINDS_DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/kinds/v1\0";
+
+const MAX_TEXT: usize = 1 << 16;
+const MAX_KINDS: usize = 256;
+const MAX_PAGES: usize = 1 << 16;
+const MAX_ROOTS: usize = 1 << 16;
+const MAX_LEVELS: usize = 16;
+const MAX_GROUPS: usize = crate::block_whir::BLOCK_MAX_GROUPS;
+
+/// One ELF genesis page as the frame reads it: its base, whether it is a private-input page, its
+/// count of nonzero entries and a digest of its config (the contents stay out of the per-proof
+/// path, design section 3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FramePage {
+    pub base: u64,
+    pub private: bool,
+    pub nonzero: u32,
+    pub config: [u8; 32],
+}
+
+/// What the frame takes from the ELF (1.1 (a)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ElfFrame {
+    pub decode_log: u8,
+    pub decode_prep: u32,
+    pub pages: Vec<FramePage>,
+}
+
+/// One record kind's template (1.1 (b)): [`KindTemplate`] plus the two facts the frame checks
+/// read (whether it receives on a local bus; its preprocessed count).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KindRecord {
+    pub kind: String,
+    pub tmpl: KindTemplate,
+    pub receives_local: bool,
+    pub prep: u32,
+}
+
+/// One level of the chain: its id and its closing roots (D-f's provenance).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LevelRecord {
+    pub id: [u8; 32],
+    pub roots: Vec<[u8; 32]>,
+}
+
+/// D-f's provenance record: the statement S0 the entry was built from, the builder, level 1's
+/// identity and each level's id and roots. At load (final reviews L3 / L1): `s0_id`, `levels` and
+/// `level1_program` are compared with the re-derivation; `block` and `builder` are UNAUTHENTICATED
+/// labels for people (any value loads; the verifier never reads them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Provenance {
+    pub s0_id: [u8; 32],
+    /// Unauthenticated label: the block S0 came from, as the builder said.
+    pub block: u64,
+    /// Unauthenticated label: who built the entry, as the builder said.
+    pub builder: Vec<u8>,
+    /// Level 1's identity (`levels[0].id`), compared at load.
+    pub level1_program: [u8; 32],
+    pub levels: Vec<LevelRecord>,
+}
+
+/// Route 2's fixed-key entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FixedKeyEntry {
+    pub format_tag: Vec<u8>,
+    pub format_full: Vec<u8>,
+    pub options: Vec<u8>,
+    pub elf_digest: [u8; 32],
+    pub compression: ProofCompression,
+    pub tuple: [u8; 6],
+    pub frame: ElfFrame,
+    /// Sorted by kind, unique.
+    pub kinds: Vec<KindRecord>,
+    pub level_count: u8,
+    /// v1 (the oracle): the prepared stack's inputs digest, page bytes hashed.
+    pub inputs_digest: [u8; 32],
+    /// v2 (piece 7's per-proof compare): the stack's digest over its shapes and page list, no page
+    /// byte ([`statement_stacks_v2`]).
+    pub stack_v2: [u8; 32],
+    pub prepared_roots: Vec<[u8; 32]>,
+    pub carried_roots: Vec<u32>,
+    pub provenance: Provenance,
+    /// The last level's identity digest, recomputed after the re-derivation at load.
+    pub last_id: [u8; 32],
+    /// The last level's program and levers (piece 6 writes and reads it).
+    pub last_level: Vec<u8>,
+}
+
+/// The verifier's own format words: the tag and the full text (N4-5).
+pub(crate) fn format_words(format: &BlockFormat) -> (Vec<u8>, Vec<u8>) {
+    (block_format_tag(format), format!("{format:?}").into_bytes())
+}
+
+/// The digest of a kinds list, in its stored order.
+pub(crate) fn kinds_digest(kinds: &[KindRecord]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(KINDS_DOMAIN);
+    let mut bytes = Vec::new();
+    put_kinds(&mut bytes, kinds);
+    h.update(&bytes);
+    *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: the full-format compare at load is skipped (piece 5's N4-5 mutant).
+    pub(crate) static SKIP_FULL_FORMAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn put_u32(out: &mut Vec<u8>, v: usize) {
+    out.extend_from_slice(&u32::try_from(v).expect("a count fits u32").to_le_bytes());
+}
+
+fn put_text(out: &mut Vec<u8>, t: &[u8]) {
+    put_u32(out, t.len());
+    out.extend_from_slice(t);
+}
+
+fn put_kinds(out: &mut Vec<u8>, kinds: &[KindRecord]) {
+    put_u32(out, kinds.len());
+    for k in kinds {
+        put_text(out, k.kind.as_bytes());
+        for v in [k.tmpl.width, k.tmpl.local_m, k.tmpl.global_m, k.tmpl.degree] {
+            put_u32(out, v);
+        }
+        out.push(u8::from(k.tmpl.shifted));
+        out.push(u8::from(k.receives_local));
+        put_u32(out, k.prep as usize);
+    }
+}
+
+fn get_u8(r: &mut Reader<'_>) -> Result<u8, String> {
+    Ok(r.take(1)?[0])
+}
+
+fn get_bool(r: &mut Reader<'_>) -> Result<bool, String> {
+    match get_u8(r)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        b => Err(format!("a flag byte {b}")),
+    }
+}
+
+fn get_u32(r: &mut Reader<'_>) -> Result<u32, String> {
+    Ok(u32::from_le_bytes(r.take(4)?.try_into().unwrap()))
+}
+
+fn get_count(r: &mut Reader<'_>, max: usize, what: &str) -> Result<usize, String> {
+    let n = get_u32(r)? as usize;
+    if n > max {
+        return Err(format!("{n} {what}, past the limit {max}"));
+    }
+    Ok(n)
+}
+
+fn get_32(r: &mut Reader<'_>) -> Result<[u8; 32], String> {
+    Ok(r.take(32)?.try_into().unwrap())
+}
+
+fn get_text(r: &mut Reader<'_>, max: usize, what: &str) -> Result<Vec<u8>, String> {
+    let n = get_count(r, max, what)?;
+    Ok(r.take(n)?.to_vec())
+}
+
+fn get_roots(r: &mut Reader<'_>) -> Result<Vec<[u8; 32]>, String> {
+    let n = get_count(r, MAX_ROOTS, "roots")?;
+    (0..n).map(|_| get_32(r)).collect()
+}
+
+fn put_roots(out: &mut Vec<u8>, roots: &[[u8; 32]]) {
+    put_u32(out, roots.len());
+    roots.iter().for_each(|x| out.extend_from_slice(x));
+}
+
+impl FixedKeyEntry {
+    /// The entry's file: magic, version, then every field in declaration order (counts and lengths
+    /// as little-endian u32, the last level's section with a u64 length), then the kinds digest.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut out = KEY_MAGIC.to_vec();
+        out.push(KEY_VERSION);
+        put_text(&mut out, &self.format_tag);
+        put_text(&mut out, &self.format_full);
+        put_text(&mut out, &self.options);
+        out.extend_from_slice(&self.elf_digest);
+        out.push(self.compression.code());
+        out.extend_from_slice(&self.tuple);
+        out.push(self.frame.decode_log);
+        put_u32(&mut out, self.frame.decode_prep as usize);
+        put_u32(&mut out, self.frame.pages.len());
+        for p in &self.frame.pages {
+            out.extend_from_slice(&p.base.to_le_bytes());
+            out.push(u8::from(p.private));
+            put_u32(&mut out, p.nonzero as usize);
+            out.extend_from_slice(&p.config);
+        }
+        put_kinds(&mut out, &self.kinds);
+        out.push(self.level_count);
+        out.extend_from_slice(&self.inputs_digest);
+        out.extend_from_slice(&self.stack_v2);
+        put_roots(&mut out, &self.prepared_roots);
+        put_u32(&mut out, self.carried_roots.len());
+        self.carried_roots
+            .iter()
+            .for_each(|&c| put_u32(&mut out, c as usize));
+        let p = &self.provenance;
+        out.extend_from_slice(&p.s0_id);
+        out.extend_from_slice(&p.block.to_le_bytes());
+        put_text(&mut out, &p.builder);
+        out.extend_from_slice(&p.level1_program);
+        put_u32(&mut out, p.levels.len());
+        for l in &p.levels {
+            out.extend_from_slice(&l.id);
+            put_roots(&mut out, &l.roots);
+        }
+        out.extend_from_slice(&self.last_id);
+        out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.last_level);
+        out.extend_from_slice(&kinds_digest(&self.kinds));
+        out
+    }
+
+    /// Parse an entry file. Refuses a wrong magic or version, an out-of-range count, a truncated
+    /// or overlong file, kinds unsorted or repeated, a kinds digest that is not its kinds', and a
+    /// level count or provenance level list that disagree. It does NOT compare the entry with the
+    /// verifier (that is [`Self::load`]).
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let mut r = Reader::new(bytes);
+        if r.take(KEY_MAGIC.len())? != KEY_MAGIC {
+            return Err("not a route-2 fixed-key entry (magic)".into());
+        }
+        let version = get_u8(&mut r)?;
+        if version != KEY_VERSION {
+            return Err(format!(
+                "fixed-key entry version {version}, expected {KEY_VERSION}"
+            ));
+        }
+        let format_tag = get_text(&mut r, MAX_TEXT, "format tag bytes")?;
+        let format_full = get_text(&mut r, MAX_TEXT, "format text bytes")?;
+        let options = get_text(&mut r, MAX_TEXT, "options bytes")?;
+        let elf_digest = get_32(&mut r)?;
+        let compression = ProofCompression::from_compression_code(get_u8(&mut r)?)?;
+        let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
+        let decode_log = get_u8(&mut r)?;
+        let decode_prep = get_u32(&mut r)?;
+        let n = get_count(&mut r, MAX_PAGES, "pages")?;
+        let mut pages = Vec::with_capacity(n.min(r.left() / 45));
+        for _ in 0..n {
+            pages.push(FramePage {
+                base: u64::from_le_bytes(r.take(8)?.try_into().unwrap()),
+                private: get_bool(&mut r)?,
+                nonzero: get_u32(&mut r)?,
+                config: get_32(&mut r)?,
+            });
+        }
+        let n = get_count(&mut r, MAX_KINDS, "kinds")?;
+        let mut kinds = Vec::with_capacity(n);
+        for _ in 0..n {
+            let kind = String::from_utf8(get_text(&mut r, 256, "kind name bytes")?)
+                .map_err(|_| "a kind name is not UTF-8")?;
+            let mut v = [0usize; 4];
+            for x in &mut v {
+                *x = get_u32(&mut r)? as usize;
+            }
+            kinds.push(KindRecord {
+                kind,
+                tmpl: KindTemplate {
+                    width: v[0],
+                    local_m: v[1],
+                    global_m: v[2],
+                    degree: v[3],
+                    shifted: get_bool(&mut r)?,
+                },
+                receives_local: get_bool(&mut r)?,
+                prep: get_u32(&mut r)?,
+            });
+        }
+        if kinds.windows(2).any(|w| w[0].kind >= w[1].kind) {
+            return Err("the entry's kinds are not sorted and unique".into());
+        }
+        let level_count = get_u8(&mut r)?;
+        let inputs_digest = get_32(&mut r)?;
+        let stack_v2 = get_32(&mut r)?;
+        let prepared_roots = get_roots(&mut r)?;
+        let n = get_count(&mut r, MAX_GROUPS, "groups")?;
+        let carried_roots = (0..n).map(|_| get_u32(&mut r)).collect::<Result<_, _>>()?;
+        let s0_id = get_32(&mut r)?;
+        let block = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+        let builder = get_text(&mut r, MAX_TEXT, "builder bytes")?;
+        let level1_program = get_32(&mut r)?;
+        let n = get_count(&mut r, MAX_LEVELS, "levels")?;
+        let mut levels = Vec::with_capacity(n);
+        for _ in 0..n {
+            levels.push(LevelRecord {
+                id: get_32(&mut r)?,
+                roots: get_roots(&mut r)?,
+            });
+        }
+        if usize::from(level_count) != levels.len() || level_count == 0 {
+            return Err(format!(
+                "the entry states {level_count} levels and records {}",
+                levels.len()
+            ));
+        }
+        let last_id = get_32(&mut r)?;
+        let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
+        let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
+        let last_level = r.take(len)?.to_vec();
+        let digest = get_32(&mut r)?;
+        if r.left() != 0 {
+            return Err(format!("{} bytes after the entry", r.left()));
+        }
+        if digest != kinds_digest(&kinds) {
+            return Err("the entry's kinds digest is not its kinds'".into());
+        }
+        Ok(Self {
+            format_tag,
+            format_full,
+            options,
+            elf_digest,
+            compression,
+            tuple,
+            frame: ElfFrame {
+                decode_log,
+                decode_prep,
+                pages,
+            },
+            kinds,
+            level_count,
+            inputs_digest,
+            stack_v2,
+            prepared_roots,
+            carried_roots,
+            provenance: Provenance {
+                s0_id,
+                block,
+                builder,
+                level1_program,
+                levels,
+            },
+            last_id,
+            last_level,
+        })
+    }
+
+    /// Parse an entry file and require it to be the verifier's: the format tag and the FULL
+    /// format text equal to `format`'s (N4-5), the options' text, the ELF digest and the
+    /// compression equal to the verifier's own. Any refusal is named.
+    pub(crate) fn load(
+        bytes: &[u8],
+        format: &BlockFormat,
+        options: &[u8],
+        elf_digest: &[u8; 32],
+        compression: ProofCompression,
+    ) -> Result<Self, String> {
+        let e = Self::from_bytes(bytes)?;
+        let (tag, full) = format_words(format);
+        if e.format_tag != tag {
+            return Err("the entry's format tag is not the verifier's".into());
+        }
+        #[cfg(test)]
+        let skip = SKIP_FULL_FORMAT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip && e.format_full != full {
+            return Err("the entry's full format is not the verifier's".into());
+        }
+        if e.options != options {
+            return Err("the entry's proof options are not the verifier's".into());
+        }
+        if &e.elf_digest != elf_digest {
+            return Err("the entry's ELF is not the verifier's".into());
+        }
+        if e.compression != compression {
+            return Err(format!(
+                "the entry's compression {} is not the verifier's {}",
+                e.compression.word(),
+                compression.word()
+            ));
+        }
+        Ok(e)
+    }
+
+    /// After the loader re-derives the last level's artifacts from [`Self::last_level`] with the
+    /// verifier's own code: their identity must be the recorded one, or the entry is refused.
+    pub(crate) fn check_last_identity(&self, derived: &[u8; 32]) -> Result<(), String> {
+        if derived != &self.last_id {
+            return Err(
+                "the entry's re-derived last level is not its recorded identity (KEY MISMATCH)"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// The entry's template of `kind`.
+    pub(crate) fn kind(&self, kind: &str) -> Option<&KindRecord> {
+        self.kinds
+            .binary_search_by(|k| k.kind.as_str().cmp(kind))
+            .ok()
+            .map(|i| &self.kinds[i])
+    }
+}
+
+/// Closing chain piece 7 (design section 3, the entry's record of D-f): the statement's prepared
+/// stacks by their INPUTS digest ([`super::whir_block::stack_inputs_digest`]: the ELF digest, the
+/// tag, the config, the shapes, DECODE or a page's whole config, table by table in stack order),
+/// one per prepared group, from the admitted frame and the statement's groups. No column is built.
+pub(crate) fn statement_inputs_digests(
+    frame: &crate::block_whir::BlockFrame,
+    groups: &[Vec<u32>],
+    format: &BlockFormat,
+) -> Result<Vec<(usize, [u8; 32])>, String> {
+    use crate::block_whir::TableInput;
+    let tables = crate::block_whir::prepared_table_list(&frame.airs, &frame.page_configs, format)
+        .map_err(|e| format!("prepared tables: {e:?}"))?;
+    let stacks = crate::block_whir::group_prepared(tables, groups)
+        .map_err(|e| format!("prepared stacks: {e:?}"))?;
+    let decode_vars = frame.decoded.num_vars();
+    Ok(stacks
+        .iter()
+        .map(|stack| {
+            let shapes: Vec<_> = stack
+                .tables
+                .iter()
+                .map(|(_, _, t)| t.shape(decode_vars))
+                .collect();
+            let pages = stack.tables.iter().map(|(_, _, t)| match t {
+                TableInput::Decode { .. } => None,
+                TableInput::Page { config, .. } => Some(config.as_ref()),
+            });
+            let d = super::whir_block::stack_inputs_digest(
+                frame.decoded.elf_digest(),
+                &frame.tag,
+                &frame.config,
+                &shapes,
+                pages,
+            );
+            (stack.group, *d.as_bytes())
+        })
+        .collect())
+}
+
+/// One prepared stack as piece 7's v2 compare reads it: its group, its digest, and its pages
+/// (base, private flag) in stack order.
+pub(crate) type StackV2 = (usize, [u8; 32], Vec<(u64, bool)>);
+
+/// ★ Piece 7, v2 (the lead's ruling 12-13, after v1 measured 5.7 ms a statement): each prepared
+/// group's stack digest over the ELF digest, the tag, the config, the shapes and, table by table
+/// in stack order, DECODE or a page's base and private flag: NO page byte is hashed. Sound because
+/// a page's contents are a function of (ELF, base): the ELF digest is checked when the entry loads,
+/// the entry's per-page config digests are computed at key build from the ELF's own bytes
+/// (`route2_key_build`), and [`FixedKeyEntry::prepared_roots_for`] requires every page of the
+/// stack to be one of the entry's pages, not a private one. FOR THE FINAL SOUNDNESS REVIEW.
+pub(crate) fn statement_stacks_v2(
+    frame: &crate::block_whir::BlockFrame,
+    groups: &[Vec<u32>],
+    format: &BlockFormat,
+) -> Result<Vec<StackV2>, String> {
+    use crate::block_whir::TableInput;
+    const DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/stack/v2\0";
+    let tables = crate::block_whir::prepared_table_list(&frame.airs, &frame.page_configs, format)
+        .map_err(|e| format!("prepared tables: {e:?}"))?;
+    let stacks = crate::block_whir::group_prepared(tables, groups)
+        .map_err(|e| format!("prepared stacks: {e:?}"))?;
+    let decode_vars = frame.decoded.num_vars();
+    let config = format!("{:?}", frame.config);
+    Ok(stacks
+        .iter()
+        .map(|stack| {
+            let mut h = blake3::Hasher::new();
+            h.update(DOMAIN);
+            h.update(frame.decoded.elf_digest());
+            h.update(&(frame.tag.len() as u64).to_le_bytes());
+            h.update(&frame.tag);
+            h.update(&(config.len() as u64).to_le_bytes());
+            h.update(config.as_bytes());
+            h.update(&(stack.tables.len() as u64).to_le_bytes());
+            let mut pages = Vec::new();
+            for (_, _, t) in &stack.tables {
+                let (n, v) = t.shape(decode_vars);
+                h.update(&(n as u64).to_le_bytes());
+                h.update(&(v as u64).to_le_bytes());
+                match t {
+                    TableInput::Decode { .. } => {
+                        h.update(&[0]);
+                    }
+                    TableInput::Page { config, .. } => {
+                        h.update(&[1]);
+                        h.update(&config.page_base.to_le_bytes());
+                        h.update(&[u8::from(config.is_private_input)]);
+                        pages.push((config.page_base, config.is_private_input));
+                    }
+                }
+            }
+            (stack.group, *h.finalize().as_bytes(), pages)
+        })
+        .collect())
+}
+
+/// A test-only deviation of [`FixedKeyEntry::prepared_roots_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum InputsMutation {
+    Honest,
+    /// The stack count alone is checked: the digest is not compared.
+    CountOnly,
+}
+
+impl FixedKeyEntry {
+    /// ★ Piece 7 (v2, the per-proof compare): the entry's prepared roots for a statement whose ONE
+    /// prepared stack has the entry's v2 digest and whose every page is one of the entry's
+    /// (ELF-derived) pages and not private. Otherwise a named refusal: the statement has no fixed
+    /// entry and takes today's path (closing design D-f).
+    pub(crate) fn prepared_roots_for(
+        &self,
+        stacks: &[StackV2],
+        mutation: InputsMutation,
+    ) -> Result<&[[u8; 32]], String> {
+        let [(_, digest, pages)] = stacks else {
+            return Err(format!(
+                "route 2: the statement has {} prepared stacks, the entry one",
+                stacks.len()
+            ));
+        };
+        if mutation == InputsMutation::CountOnly {
+            return Ok(&self.prepared_roots);
+        }
+        if digest != &self.stack_v2 {
+            return Err("route 2: the statement's prepared stack is not the entry's (v2)".into());
+        }
+        for &(base, private) in pages {
+            let ok = !private
+                && self
+                    .frame
+                    .pages
+                    .iter()
+                    .any(|p| p.base == base && !p.private);
+            if !ok {
+                return Err(format!(
+                    "route 2: the prepared page {base:#x} is not one of the entry's ELF pages"
+                ));
+            }
+        }
+        Ok(&self.prepared_roots)
+    }
+
+    /// Piece 7 v1, kept as the oracle of v2 (the census test compares the two selections): the
+    /// entry's roots for ONE stack with the entry's inputs digest (page bytes hashed).
+    pub(crate) fn prepared_roots_for_v1(
+        &self,
+        digests: &[(usize, [u8; 32])],
+        mutation: InputsMutation,
+    ) -> Result<&[[u8; 32]], String> {
+        let [(_, digest)] = digests else {
+            return Err(format!(
+                "route 2: the statement has {} prepared stacks, the entry one",
+                digests.len()
+            ));
+        };
+        if mutation == InputsMutation::Honest && digest != &self.inputs_digest {
+            return Err(
+                "route 2: the statement's prepared stack is not the entry's (inputs digest)".into(),
+            );
+        }
+        Ok(&self.prepared_roots)
+    }
+}
+
+/// Tests (the census oracle): an entry holding a statement's v1 digest, v2 digest and pages.
+#[cfg(test)]
+pub(crate) fn tests_entry_for(
+    v1: &[(usize, [u8; 32])],
+    v2: &[StackV2],
+    pages: &[FramePage],
+) -> FixedKeyEntry {
+    let mut e = tests::entry();
+    e.inputs_digest = v1.first().map(|x| x.1).unwrap_or_default();
+    e.stack_v2 = v2.first().map(|x| x.1).unwrap_or_default();
+    e.frame.pages = pages.to_vec();
+    e
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn entry() -> FixedKeyEntry {
+        let format = BlockFormat::DEFAULT;
+        let (format_tag, format_full) = format_words(&format);
+        let t = |width, local_m, global_m, degree, shifted| KindTemplate {
+            width,
+            local_m,
+            global_m,
+            degree,
+            shifted,
+        };
+        FixedKeyEntry {
+            format_tag,
+            format_full,
+            options: b"opts".to_vec(),
+            elf_digest: [7; 32],
+            compression: ProofCompression::Four,
+            tuple: [2, 1, 0, 0, 1, 1],
+            frame: ElfFrame {
+                decode_log: 17,
+                decode_prep: 9,
+                pages: vec![
+                    FramePage {
+                        base: 0x1000,
+                        private: false,
+                        nonzero: 300,
+                        config: [3; 32],
+                    },
+                    FramePage {
+                        base: 0x2000,
+                        private: true,
+                        nonzero: 0,
+                        config: [4; 32],
+                    },
+                ],
+            },
+            kinds: vec![
+                KindRecord {
+                    kind: "ADD".into(),
+                    tmpl: t(40, 2, 5, 3, false),
+                    receives_local: false,
+                    prep: 0,
+                },
+                KindRecord {
+                    kind: "CPU".into(),
+                    tmpl: t(120, 4, 20, 3, true),
+                    receives_local: true,
+                    prep: 0,
+                },
+                KindRecord {
+                    kind: "DECODE".into(),
+                    tmpl: t(30, 0, 1, 2, false),
+                    receives_local: false,
+                    prep: 9,
+                },
+            ],
+            level_count: 4,
+            inputs_digest: [5; 32],
+            stack_v2: [11; 32],
+            prepared_roots: vec![[6; 32], [8; 32]],
+            carried_roots: vec![1, 0, 2],
+            provenance: Provenance {
+                s0_id: [9; 32],
+                block: 25_481_021,
+                builder: b"916fcba16".to_vec(),
+                level1_program: [10; 32],
+                levels: (0..4u8)
+                    .map(|i| LevelRecord {
+                        id: [20 + i; 32],
+                        roots: vec![[30 + i; 32]; usize::from(i)],
+                    })
+                    .collect(),
+            },
+            last_id: [40; 32],
+            last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
+        }
+    }
+
+    /// Piece 7 on the level-1 fixture: the statement's one prepared stack's inputs digest selects
+    /// the entry's roots; the entry with that digest changed in one byte refuses by name, a page
+    /// config changed in one byte moves the digest, and so does another tag. The mutant (count
+    /// only, no digest compare) takes the entry for the changed page: the compare is load-bearing.
+    /// Prints the per-statement time (box gate: at or under 0.5 ms on one thread).
+    #[test]
+    fn the_entry_selects_its_roots_by_the_statements_inputs_digest() {
+        // The fixture's genesis pages are small: force them dense, so the stack holds pages.
+        crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(true));
+        let (elf, st) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let mut frame =
+            crate::block_whir::block_frame(st.view(), elf, &opts, &format).expect("frame");
+        let groups: Vec<Vec<u32>> = st.view().groups.to_vec();
+        let t = std::time::Instant::now();
+        let digests = statement_inputs_digests(&frame, &groups, &format).expect("digests");
+        let us = t.elapsed().as_secs_f64() * 1e6;
+        println!("R2KEY inputs digest: {} stacks, {us:.1} us", digests.len());
+        assert_eq!(digests.len(), 1, "one prepared stack");
+        let mut e = entry();
+        e.inputs_digest = digests[0].1;
+        assert_eq!(
+            e.prepared_roots_for_v1(&digests, InputsMutation::Honest)
+                .unwrap(),
+            &e.prepared_roots[..]
+        );
+        let mut other = e.clone();
+        other.inputs_digest[0] ^= 1;
+        let err = other
+            .prepared_roots_for_v1(&digests, InputsMutation::Honest)
+            .unwrap_err();
+        assert!(err.contains("not the entry's"), "{err}");
+        assert!(
+            e.prepared_roots_for_v1(&[], InputsMutation::Honest)
+                .is_err()
+        );
+        // One byte of a page in the stack: another digest.
+        let pages = digests_with_a_page_changed(&mut frame, &groups, &format);
+        assert_ne!(pages, digests, "a page config byte moves the digest");
+        assert!(
+            e.prepared_roots_for_v1(&pages, InputsMutation::Honest)
+                .is_err()
+        );
+        // The mutant: count only, the changed page is taken.
+        assert!(
+            e.prepared_roots_for_v1(&pages, InputsMutation::CountOnly)
+                .is_ok()
+        );
+
+        // v2: selected by the stack's shapes and pages, the entry's frame holding its pages.
+        let t = std::time::Instant::now();
+        let v2 = statement_stacks_v2(&frame, &groups, &format).expect("v2");
+        println!("R2KEY v2: {:.1} us", t.elapsed().as_secs_f64() * 1e6);
+        assert_eq!(v2.len(), 1);
+        assert!(!v2[0].2.is_empty(), "the stack holds pages");
+        e.stack_v2 = v2[0].1;
+        e.frame.pages = crate::lfm::route2_key_build::elf_frame_pages(elf).expect("ELF pages");
+        assert_eq!(
+            e.prepared_roots_for(&v2, InputsMutation::Honest).unwrap(),
+            &e.prepared_roots[..]
+        );
+        let mut moved = e.clone();
+        moved.stack_v2[0] ^= 1;
+        let err = moved
+            .prepared_roots_for(&v2, InputsMutation::Honest)
+            .unwrap_err();
+        assert!(err.contains("not the entry's"), "{err}");
+        // A stack page the entry does not hold (its page list without the stack's first page).
+        let mut short = e.clone();
+        short.frame.pages.retain(|p| p.base != v2[0].2[0].0);
+        let err = short
+            .prepared_roots_for(&v2, InputsMutation::Honest)
+            .unwrap_err();
+        assert!(err.contains("ELF pages"), "{err}");
+        // A private page in the stack.
+        let mut private = v2.clone();
+        private[0].2[0].1 = true;
+        assert!(
+            e.prepared_roots_for(&private, InputsMutation::Honest)
+                .is_err()
+        );
+        // Another page base in the stack: another v2 digest; the mutant (count only) takes it.
+        let mut other_base = v2.clone();
+        other_base[0].1[0] ^= 1;
+        assert!(
+            e.prepared_roots_for(&other_base, InputsMutation::Honest)
+                .is_err()
+        );
+        assert!(
+            e.prepared_roots_for(&other_base, InputsMutation::CountOnly)
+                .is_ok()
+        );
+        crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(false));
+    }
+
+    fn digests_with_a_page_changed(
+        frame: &mut crate::block_whir::BlockFrame,
+        groups: &[Vec<u32>],
+        format: &BlockFormat,
+    ) -> Vec<(usize, [u8; 32])> {
+        let before = statement_inputs_digests(frame, groups, format).unwrap();
+        for i in 0..frame.page_configs.len() {
+            let saved = frame.page_configs[i].clone();
+            // One nonzero initial byte to another nonzero value (the page stays dense).
+            let Some(at) = frame.page_configs[i]
+                .init_values
+                .as_ref()
+                .and_then(|v| v.iter().position(|&x| x != 0))
+            else {
+                continue;
+            };
+            let v = frame.page_configs[i].init_values.as_mut().unwrap();
+            v[at] = if v[at] == 0xff { 0x01 } else { v[at] + 1 };
+            let after = statement_inputs_digests(frame, groups, format);
+            frame.page_configs[i] = saved;
+            if let Ok(after) = after
+                && after.len() == 1
+                && after != before
+            {
+                return after;
+            }
+        }
+        panic!("no page of the fixture's prepared stack");
+    }
+
+    fn load(bytes: &[u8], format: &BlockFormat) -> Result<FixedKeyEntry, String> {
+        FixedKeyEntry::load(bytes, format, b"opts", &[7; 32], ProofCompression::Four)
+    }
+
+    /// Piece 5: two writes are byte-identical, a read gives the entry back and its write the bytes
+    /// read; load refuses another format tag, another full format (N4-5: a KECCAK_RND or ECDAS
+    /// form the tag does not name), options, ELF or compression; the file is refused truncated,
+    /// overlong, under another version, with a kinds digest that is not its kinds', with kinds out
+    /// of order and with a level count that disagrees. The mutant: a load that skips the full
+    /// format accepts an entry of another ECDAS form, so the full-format compare is load-bearing.
+    #[test]
+    fn the_fixed_key_entry_round_trips_and_load_refuses_another_verifier() {
+        let format = BlockFormat::DEFAULT;
+        let e = entry();
+        let bytes = e.to_bytes();
+        assert_eq!(bytes, entry().to_bytes(), "two writes byte-identical");
+        let read = load(&bytes, &format).expect("load");
+        assert_eq!(read, e);
+        assert_eq!(read.to_bytes(), bytes, "canonical");
+        assert_eq!(read.kind("CPU").unwrap().prep, 0);
+        assert!(read.kind("MUL").is_none());
+
+        // N4-5: another ECDAS form or KECCAK_RND form keeps the tag and changes the full text.
+        let other_ecdas = BlockFormat {
+            ecdas: match format.ecdas {
+                crate::tables::ecdas::EcdasForm::Halves => crate::tables::ecdas::EcdasForm::Bytes,
+                crate::tables::ecdas::EcdasForm::Bytes => crate::tables::ecdas::EcdasForm::Halves,
+            },
+            ..format
+        };
+        assert_eq!(
+            format_words(&other_ecdas).0,
+            format_words(&format).0,
+            "the tag omits the ECDAS form (format.rs:693)"
+        );
+        let e2 = load(&bytes, &other_ecdas).unwrap_err();
+        assert!(e2.contains("full format"), "{e2}");
+        let other_keccak = format.with_keccak_rnd(crate::tables::keccak_rnd::KeccakRndForm::Full);
+        assert!(load(&bytes, &other_keccak).is_err());
+        // Another tag: another group budget.
+        let other_tag = BlockFormat {
+            group_polys: format.group_polys + 1,
+            ..format
+        };
+        assert!(load(&bytes, &other_tag).unwrap_err().contains("format tag"));
+        // Options, ELF, compression.
+        let r = FixedKeyEntry::load(&bytes, &format, b"other", &[7; 32], ProofCompression::Four);
+        assert!(r.unwrap_err().contains("options"));
+        let r = FixedKeyEntry::load(&bytes, &format, b"opts", &[8; 32], ProofCompression::Four);
+        assert!(r.unwrap_err().contains("ELF"));
+        let r = FixedKeyEntry::load(&bytes, &format, b"opts", &[7; 32], ProofCompression::Three);
+        assert!(r.unwrap_err().contains("compression"));
+
+        // The file: truncated at every length, overlong, another version, the kinds tampered.
+        for cut in 0..bytes.len() {
+            assert!(
+                FixedKeyEntry::from_bytes(&bytes[..cut]).is_err(),
+                "cut {cut}"
+            );
+        }
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(FixedKeyEntry::from_bytes(&long).is_err());
+        // Version 5 (D-ROUTE2-DEPTH3-GUARD): the fixed chain's depth rule moved, so an entry
+        // built under version 4's rule is refused by its version, not 20-30 s into the load.
+        assert_eq!(KEY_VERSION, 5);
+        for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
+            let mut v = bytes.clone();
+            v[4] = other;
+            assert!(
+                FixedKeyEntry::from_bytes(&v)
+                    .unwrap_err()
+                    .contains("version")
+            );
+        }
+        let mut tampered = e.clone();
+        tampered.kinds[1].tmpl.width += 1;
+        let mut t = tampered.to_bytes();
+        let n = t.len();
+        t[n - 32..].copy_from_slice(&kinds_digest(&e.kinds));
+        assert!(
+            FixedKeyEntry::from_bytes(&t)
+                .unwrap_err()
+                .contains("kinds digest")
+        );
+        let mut unsorted = e.clone();
+        unsorted.kinds.swap(0, 1);
+        let err = FixedKeyEntry::from_bytes(&unsorted.to_bytes()).unwrap_err();
+        assert!(err.contains("sorted"), "{err}");
+        let mut levels = e.clone();
+        levels.level_count = 3;
+        assert!(
+            FixedKeyEntry::from_bytes(&levels.to_bytes())
+                .unwrap_err()
+                .contains("levels")
+        );
+
+        // The re-derived identity: the recorded one passes, one byte changed (one lever moved) is
+        // refused by name.
+        read.check_last_identity(&[40; 32])
+            .expect("the recorded identity");
+        let mut moved = [40; 32];
+        moved[31] ^= 1;
+        let err = read.check_last_identity(&moved).unwrap_err();
+        assert!(err.contains("KEY MISMATCH"), "{err}");
+
+        // The mutant: skip the full-format compare and the other ECDAS form is accepted.
+        SKIP_FULL_FORMAT.with(|c| c.set(true));
+        let accepted = load(&bytes, &other_ecdas);
+        SKIP_FULL_FORMAT.with(|c| c.set(false));
+        accepted.expect("a load that compares the tag alone takes another ECDAS form");
+    }
+
+    /// Lane 34 (final reviews L4 / L2, M3 / M2, L3): the load's cheap refusals come before the
+    /// derivation (an ELF on which no derivation could run is refused by the compare's name), the
+    /// cli's profile is the entry's own compression (never the environment), and the level-1
+    /// identity is a re-derived record.
+    #[test]
+    fn lane34_the_cheap_refusals_come_before_the_derivation() {
+        use crate::lfm::route2_key_build::{load_entry, options_text};
+        let format = BlockFormat::DEFAULT;
+        let elf = b"bytes no derivation can decode";
+        let mut e = entry();
+        e.options = options_text(&format);
+        e.elf_digest = crate::statement::elf_digest(elf);
+        let bytes = e.to_bytes();
+        let err = load_entry(&bytes, elf, &format, ProofCompression::One)
+            .expect_err("another compression");
+        assert!(err.contains("compression"), "{err}");
+        let err = load_entry(&bytes, b"another ELF", &format, ProofCompression::Four)
+            .expect_err("another ELF");
+        assert!(
+            err.contains("the entry's ELF is not the verifier's"),
+            "{err}"
+        );
+        let mut other = e.clone();
+        other.options = b"other options".to_vec();
+        let err = load_entry(&other.to_bytes(), elf, &format, ProofCompression::Four)
+            .expect_err("other options");
+        assert!(err.contains("proof options"), "{err}");
+        assert_eq!(
+            crate::lfm::route2_fixed::fixed_entry_compression(&bytes),
+            Ok(ProofCompression::Four)
+        );
+        assert!(crate::lfm::route2_fixed::fixed_entry_compression(&bytes[..10]).is_err());
+    }
+}

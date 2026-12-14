@@ -341,7 +341,8 @@ enum Commands {
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
 
-        /// Require this compression profile.
+        /// Require this compression profile. With `--fixed-key` and no `--compression`, the
+        /// profile is the one the entry names (never the environment's).
         #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
@@ -360,6 +361,18 @@ enum Commands {
         /// seconds and the process's resident set and peak after it
         #[arg(long, conflicts_with = "statement")]
         time: bool,
+
+        /// Verify a route-2 fixed-chain file against this fixed-key entry (trusted like the
+        /// verifier binary and the ELF). The entry is loaded once (its checks and the
+        /// re-derivation); with `--time` its load is printed apart from the verify. Without
+        /// `--compression` the verify takes the compression profile the entry names.
+        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key"])]
+        fixed_key: Option<PathBuf>,
+
+        /// With `--fixed-key`: verify the file this many more times in the process (the entry
+        /// stays loaded) and print the warm median.
+        #[arg(long, default_value_t = 0, requires = "fixed_key")]
+        repeat: usize,
     },
 
     /// Build a trusted verifier key from the guest ELF
@@ -633,6 +646,25 @@ fn main() -> ExitCode {
             ),
             Err(why) => report_block_levels(Err(why)),
         },
+        Commands::Verify {
+            proof,
+            elf,
+            chain_config_hash,
+            time,
+            compression,
+            fixed_key: Some(fixed_key),
+            repeat,
+            statement: None,
+            ..
+        } => report_block_levels(cmd_verify_fixed(
+            &proof,
+            &elf,
+            &fixed_key,
+            time,
+            chain_config_hash,
+            compression,
+            repeat,
+        )),
         Commands::Verify {
             proof,
             elf,
@@ -1110,8 +1142,42 @@ fn prove_block_to(
     let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
-    let file = BlockLevelsFile::of_compression(&run, level)?;
-    let bytes = file.to_published_bytes(level)?;
+    // G0 (measure only): per level its prove, its build (prepare, commit of
+    // the prepared stacks, cells, place), its rows and binding, both modes.
+    for (k, level) in run.levels.iter().enumerate() {
+        let a = &level.build.artifacts;
+        let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
+        let clock = run.times.levels.get(k);
+        let build = run.times.builds.get(k);
+        println!(
+            "G0 LEVEL {}: prep {:?} rows {rows} tables {} prove {:.3} end {:.3} | build prepare {:.3} commit {:.3} cells {} place {:?}",
+            k + 1,
+            a.prep,
+            a.table_num_vars.len(),
+            clock.map_or(0.0, |c| c.prove),
+            clock.map_or(0.0, |c| c.end),
+            build.map_or(0.0, |b| b.prepare),
+            build.map_or(0.0, |b| b.commit),
+            build.map_or(0, |b| b.cells),
+            build.map(|b| b.place),
+        );
+    }
+    let pinned = prover::lfm::levels::pinned_poc();
+    let (bytes, file) = if pinned {
+        // G0 PoC (measure only): the pinned chain's file and verifier.
+        (
+            prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?,
+            None,
+        )
+    } else {
+        let file = BlockLevelsFile::of_compression(&run, level)?;
+        (file.to_published_bytes(level)?, Some(file))
+    };
+    println!(
+        "G0 RESULT: mode {} proving {end:.3} file_bytes {}",
+        if pinned { "pinned" } else { "control" },
+        bytes.len()
+    );
     let output = match output {
         ProofOutput::Replace(output) => {
             std::fs::write(output, &bytes)
@@ -1125,13 +1191,15 @@ fn prove_block_to(
         }
     };
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
-    println!("Output: {}", hex(&file.statement.public_output));
-    if digest {
-        println!(
-            "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
-            &blake3::hash(&file.last_level).to_hex()[..32],
-            file.last_level.len()
-        );
+    if let Some(file) = &file {
+        println!("Output: {}", hex(&file.statement.public_output));
+        if digest {
+            println!(
+                "BLOCK LAST LEVEL DIGEST: {} (blake3 of the last-level file's {} bytes)",
+                &blake3::hash(&file.last_level).to_hex()[..32],
+                file.last_level.len()
+            );
+        }
     }
     let (time, series_timing) = timing;
     if time {
@@ -1150,6 +1218,65 @@ fn prove_block_to(
                 level.end,
             );
         }
+        // Level 1's chain on the driver's clock (route-2 B7a diagnostics): when the base ended,
+        // the plan and the program were ready (walk, compile, validation), when its execution
+        // started and its pieces landed (the packer's words and each wave), and the executor's
+        // own split.
+        {
+            let t = &run.times;
+            let l = &t.landing;
+            let l1 = t.levels.first();
+            let busy: f64 = l.landed.iter().map(|&(_, _, s)| s).sum();
+            let last = l
+                .landed
+                .iter()
+                .map(|&(_, at, s)| at + s)
+                .fold(l.front.0 + l.front.1, f64::max);
+            let last_arrival = l.arrivals.iter().map(|&(_, at)| at).fold(0.0, f64::max);
+            eprintln!(
+                "BLOCK LEVEL 1 CHAIN: base end {:.3} · planned {:.3} · emitted {:.3} · emit walk/compile/validate {:.3}/{:.3}/{:.3} · plan split {:?} · compile split {:?} · builder end {:?} · execute from {:.3} · setup {:.3} · front at {:.3} wave {:.3} · last arrival {:.3} · words {} groups {:.3}s · pieces {} waves {:.3}s · last piece end {:.3} · executed {:.3} · execute tail {:.3}",
+                t.base,
+                t.planned,
+                t.emitted,
+                t.emit_split.0,
+                t.emit_split.1,
+                t.emit_split.2,
+                t.plan_split,
+                t.compile_split,
+                t.builder_end,
+                l1.map_or(0.0, |x| x.execute_from),
+                l.setup,
+                l.front.0,
+                l.front.1,
+                last_arrival,
+                l.words.0,
+                l.words.1,
+                l.landed.len(),
+                busy,
+                last,
+                l1.map_or(0.0, |x| x.executed),
+                t.execute_tail,
+            );
+            if let Some(x) = &t.level1_exec {
+                eprintln!("BLOCK LEVEL 1 EXEC SPLIT: {x:?}");
+            }
+        }
+        for (index, level) in run.levels.iter().enumerate() {
+            let nv = &level.build.artifacts.table_num_vars;
+            let padded: u64 = nv.iter().map(|&v| 1u64 << v).sum();
+            eprintln!(
+                "BLOCK LEVEL {} ROWS: {} instrs · padded rows {padded} over {} tables · largest 2^{}",
+                index + 1,
+                level.program.instrs.len(),
+                nv.len(),
+                nv.iter().max().copied().unwrap_or(0)
+            );
+        }
+        let bins = format!("{:?}", prover::block_whir::BlockFormat::DEFAULT.argue);
+        let base_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&run.base_proof)
+            .map(|b| b.len())
+            .unwrap_or(0);
+        eprintln!("BLOCK BASE BYTES: {base_bytes} · argue {bins}");
         for (name, rows) in run.call_table_rows() {
             eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
         }
@@ -1241,6 +1368,54 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
             .map_err(|e| format!("Invalid verifier key {}: {e}", path.display()))
     })
     .transpose()
+}
+
+/// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). Prints `FIXED VERIFY ACCEPTED`;
+/// with `--time`, the read, the entry's load, the first verify and the warm median.
+fn cmd_verify_fixed(
+    proof: &Path,
+    elf: &Path,
+    entry: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+    expected: Option<ProofCompression>,
+    repeat: usize,
+) -> Result<(), String> {
+    let read = Instant::now();
+    // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
+    let bytes = read_block_proof(proof)?;
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let entry = std::fs::read(entry).map_err(|e| format!("Failed to read the fixed key: {e}"))?;
+    let read = read.elapsed().as_secs_f64();
+    // The profile: `--compression`, else the entry's own; never the environment (final reviews
+    // M3 / M2, Opus L4).
+    let level = match expected {
+        Some(level) => level,
+        None => prover::lfm::route2_fixed::fixed_entry_compression(&entry)?,
+    };
+    let (times, accepted) = prover::lfm::route2_fixed::verify_fixed_ethrex(
+        &bytes,
+        &elf,
+        &entry,
+        level,
+        chain_config_hash,
+        repeat,
+    )?;
+    println!("FIXED VERIFY ACCEPTED ({} B)", bytes.len());
+    println!("Chain configuration hash: {}", accepted.chain_config_hash);
+    println!("Output: {}", hex(&accepted.output));
+    if time {
+        println!(
+            "FIXED VERIFY TIME: read {:.4} s | entry load {:.3} s | first verify {:.2} ms | warm median {:.2} ms over {} | RAYON_NUM_THREADS {}",
+            read,
+            times.load_s,
+            times.first_s * 1e3,
+            times.warm_median_s * 1e3,
+            times.warm_runs,
+            std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
+        );
+    }
+    Ok(())
 }
 
 fn cmd_verify_block_levels(

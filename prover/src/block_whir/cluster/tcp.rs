@@ -1880,10 +1880,26 @@ fn range_leaf_inputs(
     let tx = LeafGroups { tx, clock };
     let build = move || {
         let (plan, leaf) = derive()?;
+        // Route 2's front at data shape lays the answers out at each class's t_cap slots; the
+        // cluster path is not converted (its fixtures, D10's range term and the commit label from
+        // the range map are open): a named refusal, never a silent mislayout.
+        if plan.r2_front() {
+            return Err(Error::Prover(
+                "route 2: the -chain leaf (front at data shape) is not supported on the cluster \
+                 path yet"
+                    .to_string(),
+            ));
+        }
         let (roots, answers) = bind.plan.front();
-        let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
-            .pop()
-            .expect("one leaf arena");
+        let front = leaf_arena_under(
+            &roots,
+            &answers,
+            plan.r2_descriptor_words(),
+            Vec::new(),
+            plan.wrap_hash(),
+        )
+        .pop()
+        .expect("one leaf arena");
         let expected = plan.partition().leaf(leaf);
         let mut groups = rx.into_iter();
         let mut index = 0;

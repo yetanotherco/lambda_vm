@@ -1,0 +1,1259 @@
+//! Closing chain piece 6 (design D-ROUTE2-FIXED-ADMISSION 1.5 and section 6 row 10): the fixed-key
+//! builder's admission of S0.
+//!
+//! The builder admits its statement S0 through BOTH front ends of the admission core and requires
+//! equal results: front end F (each table's template from its own AIR) and front end K (the
+//! templates from the kind records the entry will carry). What can still differ between the two
+//! front ends is small and named (the templates and the kind order, design 1.5); this check pins
+//! them on S0, and the oracle test on generated statements pins them beyond it.
+//!
+//! Audit pin N4-8 (`r2_leg_checks_route` for every preprocessed kind, since `r2_kind_air_check`
+//! compares only the preprocessed COUNT): S0's own emission checks the kinds S0 holds, which must
+//! include [`always_present_kinds`]; [`leg_route_grid`] checks [`GRID_KINDS`] on their canonical
+//! AIRs. Since key version 3 the key holds every kind the format can produce, so a statement's kinds
+//! are within the format's, not within S0's: the two lists must cover every preprocessed kind.
+#![allow(
+    dead_code,
+    reason = "route-2 PoC: items kept for the staged pieces and their tests"
+)]
+
+use crate::block_whir::BlockFrame;
+use crate::block_whir::slot_plan;
+use crate::lfm::route2_admit::{self, AdmitOut, Desc, Enforce, KindKey};
+use crate::lfm::route2_key::KindRecord;
+
+/// The kind records of S0's frame: one per record kind, sorted by name, each its template (front
+/// end F's, refused if two tables of one kind disagree), whether it receives on a local bus and its
+/// preprocessed count (from its AIR, as the frame checks and the prepared shapes read them).
+pub(crate) fn kind_records(frame: &BlockFrame) -> Result<Vec<KindRecord>, String> {
+    let mut key = KindKey::default();
+    let bad = key.absorb(frame)?;
+    if !bad.is_empty() {
+        return Err(format!("S0's kinds disagree with themselves: {bad:?}"));
+    }
+    let refs = frame.airs.air_refs();
+    let buses = &crate::tables::local_bytes::LOCAL_BUSES;
+    let mut out: Vec<KindRecord> = Vec::with_capacity(key.kinds.len());
+    for (kind, tmpl) in &key.kinds {
+        let mut facts: Option<(bool, u32)> = None;
+        for &air in frame.order.iter() {
+            if slot_plan::kind_of(refs[air].name()) != *kind {
+                continue;
+            }
+            let receives = refs[air]
+                .bus_interactions()
+                .iter()
+                .any(|b| !b.is_sender && buses.contains(&b.bus_id));
+            let (w, v) = frame.shapes[air];
+            let prep = crate::multilinear_prove::layout_of(refs[air], w, v)
+                .map_err(|e| format!("table {}: layout {e:?}", refs[air].name()))?
+                .preprocessed_count();
+            let prep = u32::try_from(prep).map_err(|_| "a preprocessed count past u32")?;
+            match facts {
+                None => facts = Some((receives, prep)),
+                Some(f) if f != (receives, prep) => {
+                    return Err(format!(
+                        "kind {kind}: two tables, two local or preprocessed facts"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let (receives_local, prep) = facts.ok_or_else(|| format!("kind {kind}: no table"))?;
+        out.push(KindRecord {
+            kind: kind.clone(),
+            tmpl: *tmpl,
+            receives_local,
+            prep,
+        });
+    }
+    out.sort_by(|a, b| a.kind.cmp(&b.kind));
+    Ok(out)
+}
+
+/// Every kind a governed statement of `format` can hold: the union of the slot classes' kind lists
+/// (`slot_plan::class_list` of K, C, E, W, F and P); LOCAL_BYTES only under local lookups. Sorted,
+/// unique. The keyed frame refuses a statement kind outside it (not in the key).
+pub(crate) fn format_kinds(format: &crate::block_whir::BlockFormat) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = ['K', 'C', 'E', 'W', 'F', 'P']
+        .into_iter()
+        .flat_map(|c| slot_plan::class_list(c).into_iter().map(|(k, _)| k))
+        .filter(|k| *k != "LOCAL_BYTES" || format.local_lookups())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// One kind's record from its AIR at `num_vars` variables, read as [`kind_records`] reads a table
+/// of S0: the template as front end F reads it (`route2_admit::frame_templates`: the local buses
+/// only under local lookups), whether it receives on a local bus, its preprocessed count.
+fn record_of_air(
+    kind: &str,
+    air: &dyn stark::traits::AIR<
+        Field = crate::tables::types::GoldilocksField,
+        FieldExtension = crate::tables::types::GoldilocksExtension,
+        PublicInputs = (),
+    >,
+    num_vars: usize,
+    local: bool,
+) -> Result<KindRecord, String> {
+    let buses = &crate::tables::local_bytes::LOCAL_BUSES;
+    let w = air.trace_layout().0;
+    let layout = crate::multilinear_prove::layout_of(air, w, num_vars)
+        .map_err(|e| format!("the key build: kind {kind}'s canonical layout {e:?}"))?;
+    let st = layout.statement();
+    let (on_local, rest) = stark::multilinear_table::batched::split_by_class(
+        st.interactions,
+        if local { buses } else { &[] },
+    );
+    let shape = stark::multilinear_table::ArgueShape::of(&st);
+    let receives_local = air
+        .bus_interactions()
+        .iter()
+        .any(|b| !b.is_sender && buses.contains(&b.bus_id));
+    let prep =
+        u32::try_from(layout.preprocessed_count()).map_err(|_| "a preprocessed count past u32")?;
+    Ok(KindRecord {
+        kind: kind.to_string(),
+        tmpl: crate::lfm::route2_admit::KindTemplate {
+            width: w,
+            local_m: on_local.len(),
+            global_m: rest.len(),
+            degree: shape.degree,
+            shifted: shape.shifted,
+        },
+        receives_local,
+        prep,
+    })
+}
+
+/// ★ The lead's ruling on lane 34's S0 census (option (a), KEY_VERSION 3): the entry's kind
+/// records are EVERY kind the format can produce ([`format_kinds`]), each from our own canonical
+/// AIR (`whir_block::canonical_kind_airs`; the instance kinds CPU, REGISTER and PAGE_* from
+/// `whir_block::d10_bodies`), at the kind's capacity height (DECODE at the ELF's own height): a
+/// function of (ELF, format, code), never of S0's present kinds. Sorted by kind.
+pub(crate) fn canonical_kind_records(
+    elf: &[u8],
+    decoded: &std::sync::Arc<crate::tables::decode::Decoded>,
+    format: &crate::block_whir::BlockFormat,
+) -> Result<Vec<KindRecord>, String> {
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let catalog = crate::lfm::whir_block::canonical_kind_airs(elf.into(), decoded, &opts, format)?;
+    let d10 = crate::lfm::whir_block::d10_bodies(&opts)?;
+    let local = format.local_lookups();
+    let mut out = Vec::new();
+    for kind in format_kinds(format) {
+        let num_vars = if kind == "DECODE" {
+            decoded.num_vars()
+        } else {
+            crate::lfm::route2_phase_c::kind_capacity(kind)
+                .ok_or_else(|| format!("the key build: kind {kind} has no capacity"))?
+        };
+        let record = match d10.record_air(kind) {
+            Some(air) => record_of_air(kind, air, num_vars, local)?,
+            None => record_of_air(kind, catalog.get(kind)?, num_vars, local)?,
+        };
+        out.push(record);
+    }
+    out.sort_by(|a, b| a.kind.cmp(&b.kind));
+    Ok(out)
+}
+
+/// KEY_VERSION 4 (review R-ROUTE2-PROFILE-L2 M2): no walk kind sends on a local bus. W groups run
+/// no local stream (`r2_local_capable`), and admission refuses a W group with a local sender by
+/// name; this pins the premise on the canonical records the key is built from.
+pub(crate) fn check_walk_kinds_not_local(kinds: &[KindRecord]) -> Result<(), String> {
+    for k in kinds {
+        if slot_plan::WALK_KINDS.contains(&k.kind.as_str()) && k.tmpl.local_m > 0 {
+            return Err(format!(
+                "the key build: walk kind {} has {} local interactions (W runs no local argue)",
+                k.kind, k.tmpl.local_m
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The ruling's condition (1): every kind S0 holds has the canonical record (S0's own tables, read
+/// by [`kind_records`], keep today's evidence), and S0 holds no kind the format cannot produce.
+pub(crate) fn check_s0_records(canonical: &[KindRecord], s0: &[KindRecord]) -> Result<(), String> {
+    for r in s0 {
+        match canonical.iter().find(|c| c.kind == r.kind) {
+            None => {
+                return Err(format!(
+                    "the key build: S0 holds kind {}, which the format cannot produce",
+                    r.kind
+                ));
+            }
+            Some(c) if c != r => {
+                return Err(format!(
+                    "the key build: kind {}'s canonical record {c:?} is not S0's table's {r:?}",
+                    r.kind
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The preprocessed kinds every governed statement holds (the lead's ruling on N4-8 (iii)): their
+/// leg-route differential runs in S0's own level-1 emission, so the key build requires them present
+/// in S0. LOCAL_BYTES only under a format with local lookups. Since key version 3 a statement may
+/// hold a kind S0 lacks (the key holds every kind the format can produce, [`format_kinds`]; no
+/// longer kinds(S) within kinds(S0)), so every preprocessed kind must be here or in [`GRID_KINDS`]
+/// (review R-ROUTE2-KINDS-V3 L1: PAGE_Z and PAGE_P added; the census holds all of them in every
+/// statement). A tuple whose S0 lacks one is refused at the key build by name.
+pub(crate) fn always_present_kinds(format: &crate::block_whir::BlockFormat) -> Vec<&'static str> {
+    let mut v = vec!["CPU", "DECODE", "PAGE_P", "PAGE_W", "PAGE_Z", "REGISTER"];
+    if format.local_lookups() {
+        v.push("LOCAL_BYTES");
+    }
+    v
+}
+
+/// N4-8 (iii): refuses S0 unless every kind of [`always_present_kinds`] is among its kind records.
+pub(crate) fn check_always_present(
+    kinds: &[KindRecord],
+    format: &crate::block_whir::BlockFormat,
+) -> Result<(), String> {
+    for k in always_present_kinds(format) {
+        if !kinds.iter().any(|r| r.kind == k) {
+            return Err(format!(
+                "the key build: S0 holds no {k} table (its leg check needs one)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Front end K's key over kind records.
+pub(crate) fn kind_key(kinds: &[KindRecord]) -> KindKey {
+    KindKey {
+        kinds: kinds.iter().map(|k| (k.kind.clone(), k.tmpl)).collect(),
+    }
+}
+
+/// A test-only deviation of [`admit_both`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum BothMutation {
+    Honest,
+    /// Front end K's answer is not compared with front end F's (the builder trusts the key).
+    SkipCompare,
+}
+
+/// The two results agree: the same verdict (rule number on a refusal), and on admission the same
+/// schedule, classes, bins, caps and routes.
+fn same(
+    f: &Result<AdmitOut, route2_admit::Refusal>,
+    k: &Result<AdmitOut, route2_admit::Refusal>,
+) -> bool {
+    match (f, k) {
+        (Ok(a), Ok(b)) => {
+            a.schedule == b.schedule
+                && a.classes == b.classes
+                && format!("{:?}", a.bins) == format!("{:?}", b.bins)
+                && a.caps == b.caps
+                && a.routes == b.routes
+        }
+        (Err(a), Err(b)) => a.0 == b.0,
+        _ => false,
+    }
+}
+
+/// The two front ends' compare on S0: the kinds and templates front end K reads from `kinds` must
+/// be front end F's (each table's own AIR), and rules 3-5 must give the same verdict and, on
+/// admission, the same results. Returns front end K's verdict (what the fixed-key verifier will
+/// compute); a refusal (`Err`) when the two disagree.
+pub(crate) fn compare_front_ends(
+    frame: &BlockFrame,
+    kinds: &[KindRecord],
+    mutation: BothMutation,
+) -> Result<Result<AdmitOut, route2_admit::Refusal>, String> {
+    let df = Desc::of_frame(frame)?;
+    let dk = Desc::of_frame_keyed(frame, &kind_key(kinds))?;
+    let f = route2_admit::admit(&df, Enforce::ALL, None);
+    let k = route2_admit::admit(&dk, Enforce::ALL, None);
+    if mutation == BothMutation::Honest
+        && (df.kinds != dk.kinds || df.tmpls != dk.tmpls || !same(&f, &k))
+    {
+        return Err(
+            "the key build: S0's admission through the key's templates (front end K) is not its \
+             admission through its own AIRs (front end F)"
+                .into(),
+        );
+    }
+    Ok(k)
+}
+
+/// ★ The builder's admission of S0 (design row 10): [`compare_front_ends`], then S0 must be
+/// admitted.
+pub(crate) fn admit_both(
+    frame: &BlockFrame,
+    kinds: &[KindRecord],
+    mutation: BothMutation,
+) -> Result<AdmitOut, String> {
+    compare_front_ends(frame, kinds, mutation)?
+        .map_err(|(rule, e)| format!("the key build: S0 refused by rule {rule}: {e}"))
+}
+
+/// A frame's page records (base, private flag, nonzero count and a digest of the page's config:
+/// its base, flag and initial bytes), the frame's runtime and private pages among them. NOT the
+/// entry's page list: that is [`elf_frame_pages`].
+pub(crate) fn frame_pages(frame: &BlockFrame) -> Vec<crate::lfm::route2_key::FramePage> {
+    frame.page_configs.iter().map(page_record).collect()
+}
+
+/// ★ The entry's ELF frame pages (design 1.1 (a)): the ELF's OWN pages only
+/// (`Traces::page_configs_from_elf`), never S0's runtime or private pages (a runtime zero page
+/// would look like an all-zero ELF page; lane 33's finding, entry version 2). One function for the
+/// key build and the fixed path.
+pub(crate) fn elf_frame_pages(
+    elf: &[u8],
+) -> Result<Vec<crate::lfm::route2_key::FramePage>, String> {
+    let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("the key build: ELF: {e}"))?;
+    Ok(
+        crate::tables::trace_builder::Traces::page_configs_from_elf(&parsed)
+            .iter()
+            .map(page_record)
+            .collect(),
+    )
+}
+
+/// One page's record ([`frame_pages`]).
+fn page_record(c: &crate::tables::page::PageConfig) -> crate::lfm::route2_key::FramePage {
+    {
+        {
+            let init = c.init_values.as_deref().unwrap_or(&[]);
+            let mut h = blake3::Hasher::new();
+            h.update(b"lambda-vm/route2-fixed-key/page/v1\0");
+            h.update(&c.page_base.to_le_bytes());
+            h.update(&[u8::from(c.is_private_input)]);
+            h.update(&(init.len() as u64).to_le_bytes());
+            h.update(init);
+            crate::lfm::route2_key::FramePage {
+                base: c.page_base,
+                private: c.is_private_input,
+                nonzero: init.iter().filter(|&&b| b != 0).count() as u32,
+                config: *h.finalize().as_bytes(),
+            }
+        }
+    }
+}
+
+/// The lead's condition (1) on piece 7 v2: every page of S0's prepared stack is the ELF's own page,
+/// its record equal to the record of the page the ELF's bytes give at that base
+/// (`Traces::page_configs_from_elf`), never a prover artifact's.
+fn check_stack_pages_from_elf(
+    elf: &[u8],
+    frame_pages: &[crate::lfm::route2_key::FramePage],
+    stack_pages: &[(u64, bool)],
+) -> Result<(), String> {
+    let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("the key build: ELF: {e}"))?;
+    let from_elf = crate::tables::trace_builder::Traces::page_configs_from_elf(&parsed);
+    for &(base, private) in stack_pages {
+        let mine = frame_pages
+            .iter()
+            .find(|p| p.base == base)
+            .ok_or_else(|| format!("the key build: stack page {base:#x} is not in S0's frame"))?;
+        let elf_page = from_elf
+            .iter()
+            .find(|c| c.page_base == base)
+            .ok_or_else(|| format!("the key build: stack page {base:#x} is not an ELF page"))?;
+        if private || mine.private || page_record(elf_page) != *mine {
+            return Err(format!(
+                "the key build: stack page {base:#x}'s record is not the ELF's own page"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The verifier's proof options as the entry records them.
+pub(crate) fn options_text(format: &crate::block_whir::BlockFormat) -> Vec<u8> {
+    format!(
+        "{:?}",
+        crate::lfm::proof::block_base_options_under(&format.zf)
+    )
+    .into_bytes()
+}
+
+/// Everything the entry derives from (ELF, S0): the frame's records and the fixed chain.
+struct Derived {
+    kinds: Vec<KindRecord>,
+    tuple: [u8; 6],
+    frame: crate::lfm::route2_key::ElfFrame,
+    elf_digest: [u8; 32],
+    inputs: [u8; 32],
+    stack_v2: [u8; 32],
+    roots: Vec<[u8; 32]>,
+    carried: Vec<u32>,
+    chain: crate::lfm::levels::FixedChain,
+}
+
+fn derive(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<Derived, String> {
+    crate::lfm::levels_file::fixed_statement_capped(s0)?;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let frame = crate::block_whir::block_frame(s0.view(), elf, &opts, format)
+        .map_err(|e| format!("the key build: S0's frame: {e:?}"))?;
+    let s0_kinds = kind_records(&frame)?;
+    check_always_present(&s0_kinds, format)?;
+    let kinds = canonical_kind_records(elf, &frame.decoded, format)?;
+    check_walk_kinds_not_local(&kinds)?;
+    check_s0_records(&kinds, &s0_kinds)?;
+    leg_route_grid(elf, &frame, format, GridMutation::Honest)?;
+    admit_both(&frame, &kinds, BothMutation::Honest)?;
+    let classes = slot_plan::slot_schedule(&frame)?.classes;
+    let tuple = crate::lfm::route2_descriptor::tuple_of(&classes)?;
+    let digests = crate::lfm::route2_key::statement_inputs_digests(&frame, &s0.groups, format)?;
+    let [(_, inputs)] = digests[..] else {
+        return Err(format!(
+            "the key build: {} prepared stacks, route 2 takes one",
+            digests.len()
+        ));
+    };
+    let v2 = crate::lfm::route2_key::statement_stacks_v2(&frame, &s0.groups, format)?;
+    let [(_, stack_v2, ref stack_pages)] = v2[..] else {
+        return Err("the key build: the v2 stacks are not one".into());
+    };
+    let pages = elf_frame_pages(elf)?;
+    check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
+    let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression)?;
+    let prepared = chain.plan.prepared();
+    let [stack] = prepared else {
+        return Err("the key build: the plan's prepared stacks are not one".into());
+    };
+    let mut carried = vec![0u32; frame.sizes.len()];
+    carried[stack.group] = stack.roots.len() as u32;
+    let decode = kinds
+        .iter()
+        .find(|k| k.kind == "DECODE")
+        .ok_or("the key build: no DECODE kind")?;
+    Ok(Derived {
+        frame: crate::lfm::route2_key::ElfFrame {
+            decode_log: frame.decoded.num_vars() as u8,
+            decode_prep: decode.prep,
+            pages,
+        },
+        elf_digest: *frame.decoded.elf_digest(),
+        kinds,
+        tuple,
+        inputs,
+        stack_v2,
+        roots: stack.roots.clone(),
+        carried,
+        chain,
+    })
+}
+
+/// ★ Piece 6 (b): the fixed-key entry of S0's tuple, built by the verifier's own derivation from
+/// (ELF, S0): S0 admitted through both front ends, the fixed chain to the wrap, every record of the
+/// entry from them. The last-level section is S0's statement (the lead's ruling: the loader
+/// re-derives the chain, no column is stored). `block` and `builder` are provenance only.
+pub(crate) fn build_entry(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    compression: crate::lfm::last_level::ProofCompression,
+    block: u64,
+    builder: &[u8],
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::levels::FixedChain,
+    ),
+    String,
+> {
+    use crate::lfm::route2_key::{FixedKeyEntry, LevelRecord, Provenance, format_words};
+    let d = derive(elf, format, s0, compression)?;
+    let (format_tag, format_full) = format_words(format);
+    let levels: Vec<LevelRecord> = d
+        .chain
+        .levels
+        .iter()
+        .map(|(id, roots)| LevelRecord {
+            id: *id,
+            roots: roots.clone(),
+        })
+        .collect();
+    let entry = FixedKeyEntry {
+        format_tag,
+        format_full,
+        options: options_text(format),
+        elf_digest: d.elf_digest,
+        compression,
+        tuple: d.tuple,
+        frame: d.frame,
+        kinds: d.kinds,
+        level_count: u8::try_from(levels.len()).map_err(|_| "too many levels")?,
+        inputs_digest: d.inputs,
+        stack_v2: d.stack_v2,
+        prepared_roots: d.roots,
+        carried_roots: d.carried,
+        provenance: Provenance {
+            s0_id: *d.chain.plan.id(),
+            block,
+            builder: builder.to_vec(),
+            level1_program: levels[0].id,
+            levels,
+        },
+        last_id: d.chain.last.program_id,
+        last_level: crate::lfm::levels_file::statement_bytes(s0)?,
+    };
+    Ok((entry, d.chain))
+}
+
+/// ★ Piece 6 (b): load an entry file. The file's checks ([`FixedKeyEntry::load`]: format, full
+/// format, options, ELF, compression, kinds digest), then the RE-DERIVATION from (ELF, S0): every
+/// derived record must equal the stored one, and the re-derived last level's identity the recorded
+/// `last_id` ([`FixedKeyEntry::check_last_identity`]). Returns the entry and the re-derived last
+/// level's artifacts (the verifier holds them).
+pub(crate) fn load_entry(
+    bytes: &[u8],
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::wlfm::WlfmArtifacts,
+    ),
+    String,
+> {
+    use crate::lfm::route2_key::FixedKeyEntry;
+    // The cheap refusals first (final reviews L4 / L2): the parse, the format, the options, the
+    // ELF digest (Keccak of the ELF's bytes, the digest the frame derives) and the compression,
+    // before the 20-31 s derivation.
+    let elf_digest = crate::statement::elf_digest(elf);
+    let e = FixedKeyEntry::load(
+        bytes,
+        format,
+        &options_text(format),
+        &elf_digest,
+        compression,
+    )?;
+    let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
+    let d = derive(elf, format, &s0, compression)?;
+    let named =
+        |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");
+    if d.elf_digest != elf_digest {
+        return Err(named("ELF digest"));
+    }
+    if e.kinds != d.kinds {
+        return Err(named("kinds"));
+    }
+    if e.tuple != d.tuple || e.frame != d.frame {
+        return Err(named("tuple or ELF frame"));
+    }
+    if e.inputs_digest != d.inputs
+        || e.stack_v2 != d.stack_v2
+        || e.prepared_roots != d.roots
+        || e.carried_roots != d.carried
+    {
+        return Err(named("prepared stack"));
+    }
+    let levels: Vec<_> = e
+        .provenance
+        .levels
+        .iter()
+        .map(|l| (l.id, l.roots.clone()))
+        .collect();
+    if levels != d.chain.levels || e.provenance.s0_id != *d.chain.plan.id() {
+        return Err(named("provenance levels"));
+    }
+    if d.chain.levels.first().map(|l| l.0) != Some(e.provenance.level1_program) {
+        return Err(named("level-1 identity"));
+    }
+    e.check_last_identity(&d.chain.last.program_id)?;
+    Ok((e, d.chain.last))
+}
+
+/// The preprocessed kinds that may be absent from S0 and whose route and leg read the AIR alone
+/// (audit pin N4-8 (ii)): the key build checks their leg against their route on the canonical AIR.
+/// With [`always_present_kinds`] they cover every preprocessed kind of the format (a statement may
+/// hold a kind S0 lacks since key version 3; the test `lane34_every_preprocessed_kind_is_checked`).
+pub(crate) const GRID_KINDS: [&str; 4] = ["BITWISE", "JUMPDEST_STEP", "KECCAK_RC", "SHA256_K"];
+
+/// A test-only deviation of [`leg_route_grid`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum GridMutation {
+    Honest,
+    /// Each kind's route taken from the NEXT grid kind's AIR.
+    RotateRoutes,
+}
+
+/// ★ N4-8 (ii), the key build's leg-route check for the preprocessed kinds S0 may lack (a
+/// statement may hold them under S0's key since key version 3): for each of
+/// [`GRID_KINDS`], its canonical AIR (`whir_block::canonical_kind_airs`), the data-form leg the
+/// fixed program emits for it (`whir_block::kind_fixed_leg`) and the route today's leaf would take
+/// for a table with that AIR (`whir_block::route_for_air`) must agree
+/// (`whir_block::r2_leg_checks_route`); the leg's fixed height must be the kind's capacity (the
+/// only height its slot admits) and the route's columns that tall. The heights collapse: every grid
+/// kind is fixed at its capacity. Returns one line per kind.
+pub(crate) fn leg_route_grid(
+    elf: &[u8],
+    frame: &BlockFrame,
+    format: &crate::block_whir::BlockFormat,
+    mutation: GridMutation,
+) -> Result<Vec<String>, String> {
+    use crate::lfm::route2_phase_c::SlotLeg;
+    use crate::lfm::whir_block::{
+        Route, kind_fixed_leg, kind_leg, r2_leg_checks_route, route_for_air,
+    };
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let kinds =
+        crate::lfm::whir_block::canonical_kind_airs(elf.into(), &frame.decoded, &opts, format)?;
+    let mut out = Vec::new();
+    for (i, kind) in GRID_KINDS.iter().enumerate() {
+        let canon = kinds.get(kind)?;
+        let route_kind = match mutation {
+            GridMutation::Honest => kind,
+            GridMutation::RotateRoutes => &GRID_KINDS[(i + 1) % GRID_KINDS.len()],
+        };
+        let route_air = kinds.get(route_kind)?;
+        let npre = canon.num_precomputed_columns();
+        let leg = kind_fixed_leg(kind_leg(kind, npre)?, kind, || Ok(kinds.clone()))?;
+        let route = route_for_air(route_air, 0)?;
+        if !r2_leg_checks_route(&leg, &route, npre, 0) {
+            return Err(format!("N4-8: {kind}'s leg does not check its route"));
+        }
+        let SlotLeg::Fixed { vars, .. } = &leg else {
+            return Err(format!("N4-8: {kind}'s leg is not a fixed one"));
+        };
+        let cap = crate::lfm::route2_phase_c::kind_capacity(kind)
+            .ok_or_else(|| format!("N4-8: {kind} has no capacity"))?;
+        if *vars != cap {
+            return Err(format!(
+                "N4-8: {kind}'s leg is fixed at 2^{vars}, its capacity 2^{cap}"
+            ));
+        }
+        if let Route::ConstMle(cols) = &route
+            && cols.iter().any(|c| c.len() != 1 << vars)
+        {
+            return Err(format!(
+                "N4-8: {kind}'s route columns are not 2^{vars} rows"
+            ));
+        }
+        out.push(format!(
+            "{kind}: {npre} preprocessed, fixed at 2^{vars}, leg == route"
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// KEY_VERSION 4, review M2: the key build refuses a walk kind with a local interaction by name
+    /// (W runs no local argue) and accepts the same records with none.
+    #[test]
+    fn the_key_build_refuses_a_walk_kind_with_a_local_sender() {
+        let rec = |kind: &str, local_m: usize| KindRecord {
+            kind: kind.to_string(),
+            tmpl: crate::lfm::route2_admit::KindTemplate {
+                width: 10,
+                local_m,
+                global_m: 2,
+                degree: 2,
+                shifted: false,
+            },
+            receives_local: false,
+            prep: 0,
+        };
+        let honest = vec![rec("KECCAK_RND", 3), rec("MEMW_W", 0), rec("SHIFT", 0)];
+        check_walk_kinds_not_local(&honest).expect("no walk kind is local");
+        let mut bad = honest;
+        bad[2] = rec("SHIFT", 1);
+        let e = check_walk_kinds_not_local(&bad).expect_err("a local walk kind");
+        assert!(
+            e.contains("walk kind SHIFT has 1 local interactions"),
+            "{e}"
+        );
+    }
+
+    /// KEY_VERSION 4, review M2: on the canonical records of the format (the ones every key is
+    /// built from), no walk kind has a local interaction. Needs `CENSUS_ELF` and `CENSUS_FILES`
+    /// (any one statement, for the decoded program).
+    #[test]
+    #[ignore = "needs CENSUS_ELF + CENSUS_FILES"]
+    fn no_walk_kind_sends_on_a_local_bus() {
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let files = std::env::var("CENSUS_FILES").expect("CENSUS_FILES");
+        let path = files.split(':').next().expect("a file");
+        let bytes = std::fs::read(path).expect("proof");
+        let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+            .or_else(|_| {
+                crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
+            })
+            .expect("decode")
+            .1
+            .statement;
+        let decoded = crate::block_whir::block_frame(st.view(), &elf, &opts, &format)
+            .expect("frame")
+            .decoded;
+        let kinds = canonical_kind_records(&elf, &decoded, &format).expect("records");
+        let walk: Vec<_> = kinds
+            .iter()
+            .filter(|k| slot_plan::WALK_KINDS.contains(&k.kind.as_str()))
+            .map(|k| (k.kind.clone(), k.tmpl.local_m))
+            .collect();
+        println!("R2WLOCAL walk kinds {walk:?}");
+        assert_eq!(walk.len(), slot_plan::WALK_KINDS.len());
+        check_walk_kinds_not_local(&kinds).expect("no walk kind is local");
+    }
+
+    fn fixture() -> BlockFrame {
+        let (elf, st) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        crate::block_whir::block_frame(st.view(), elf, &opts, &format).expect("frame")
+    }
+
+    /// Piece 6, the two front ends on the laptop fixture (its hand-built groups are no slot
+    /// classes, so both front ends refuse it at rule 3; a governed S0 is the box census test
+    /// below): the kind records are sorted and unique and give front end K front end F's kinds,
+    /// templates and verdict; [`admit_both`] refuses the fixture by rule 3. A key with one kind's
+    /// width changed is refused (K's width check); one with one kind's degree changed is refused by
+    /// the compare. The mutant: skip the compare and the changed degree passes it, so the compare is
+    /// what refuses it.
+    #[test]
+    fn the_key_build_compares_both_front_ends_and_refuses_a_wrong_template() {
+        let frame = fixture();
+        let kinds = kind_records(&frame).expect("kind records");
+        assert!(kinds.windows(2).all(|w| w[0].kind < w[1].kind));
+        println!("R2KEY fixture kinds {}", kinds.len());
+        let verdict = compare_front_ends(&frame, &kinds, BothMutation::Honest).expect("F == K");
+        assert_eq!(verdict.as_ref().err().map(|e| e.0), Some(3), "{verdict:?}");
+        let e = admit_both(&frame, &kinds, BothMutation::Honest).unwrap_err();
+        assert!(e.contains("rule 3"), "{e}");
+
+        let refs = frame.airs.air_refs();
+        let name = slot_plan::kind_of(refs[frame.order[0]].name());
+        let i = kinds.iter().position(|k| k.kind == name).unwrap();
+        let mut wide = kinds.clone();
+        wide[i].tmpl.width += 1;
+        assert!(
+            compare_front_ends(&frame, &wide, BothMutation::Honest).is_err(),
+            "width"
+        );
+        let mut steep = kinds.clone();
+        steep[i].tmpl.degree += 1;
+        let e = compare_front_ends(&frame, &steep, BothMutation::Honest).unwrap_err();
+        assert!(e.contains("front end K"), "{e}");
+        let r = compare_front_ends(&frame, &steep, BothMutation::SkipCompare);
+        assert!(
+            r.is_ok(),
+            "only the compare refuses the wrong degree: {:?}",
+            r.err()
+        );
+    }
+
+    /// N4-8 (iii): the fixture's kinds hold the always-present list; a list without REGISTER is
+    /// refused by name.
+    #[test]
+    fn the_key_build_requires_the_always_present_kinds() {
+        let frame = fixture();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let kinds = kind_records(&frame).expect("kind records");
+        let r = check_always_present(&kinds, &format);
+        println!("R2KEY fixture always-present: {r:?}");
+        let mut short = kinds.clone();
+        short.retain(|k| k.kind != "REGISTER");
+        let e = check_always_present(&short, &format).unwrap_err();
+        assert!(e.contains("REGISTER"), "{e}");
+    }
+
+    /// The entry's page list is the ELF's own pages: every base of it is an ELF page, and a frame
+    /// page that is not the ELF's (a runtime zero page of the statement) is not in it. Non-vacuous:
+    /// the fixture's frame holds such a page.
+    #[test]
+    fn the_entry_page_list_holds_the_elf_pages_only() {
+        let (elf, _) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
+        let frame = fixture();
+        let elf_pages = elf_frame_pages(elf).expect("ELF pages");
+        let all = frame_pages(&frame);
+        let runtime: Vec<_> = all
+            .iter()
+            .filter(|p| !elf_pages.iter().any(|e| e.base == p.base))
+            .collect();
+        println!(
+            "R2KEY pages: ELF {}, frame {}, frame-only {}",
+            elf_pages.len(),
+            all.len(),
+            runtime.len()
+        );
+        assert!(
+            !runtime.is_empty(),
+            "the fixture's frame holds a non-ELF page"
+        );
+        for p in &runtime {
+            assert!(!elf_pages.iter().any(|e| e.base == p.base));
+        }
+        // Every ELF page the frame holds has the same record in both lists.
+        for e in &elf_pages {
+            if let Some(f) = all.iter().find(|p| p.base == e.base) {
+                assert_eq!(f, e, "page {:#x}", e.base);
+            }
+        }
+    }
+
+    /// N4-8 (ii): the grid kinds' legs check their routes on the fixture ELF's canonical AIRs; the
+    /// mutant (each route from another kind's AIR) is refused.
+    #[test]
+    fn the_grid_kinds_legs_check_their_routes() {
+        let (elf, _) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
+        let frame = fixture();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let lines = leg_route_grid(elf, &frame, &format, GridMutation::Honest).expect("grid");
+        for l in &lines {
+            println!("R2KEY grid {l}");
+        }
+        assert_eq!(lines.len(), GRID_KINDS.len());
+        let e = leg_route_grid(elf, &frame, &format, GridMutation::RotateRoutes).unwrap_err();
+        assert!(e.contains("N4-8"), "{e}");
+    }
+
+    /// Piece 6 (a): the key build's deriver is in the route-2 leaf mode by its argument alone (the
+    /// verifier's stays in Ladders), and the fixed chain of a statement route 2 does not govern (the
+    /// level-1 fixture: its groups are no slot classes) is refused by name.
+    #[test]
+    fn the_fixed_chain_derivation_takes_its_mode_by_argument_and_refuses_an_ungoverned_statement() {
+        use crate::lfm::verifier_key::KeyMode;
+        use crate::lfm::whir_block::{PreparedRootsFrom, R2GovMode};
+        assert_eq!(
+            R2GovMode::of_deriver(&PreparedRootsFrom::KeyBuild),
+            R2GovMode::Route2Leaf
+        );
+        assert_eq!(
+            R2GovMode::of_deriver(&PreparedRootsFrom::Verifier(KeyMode::Host)),
+            R2GovMode::Ladders
+        );
+        let (elf, st) = crate::lfm::whir_block::words_tests::default_level_1_fixture_statement();
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let r = crate::lfm::levels::fixed_chain(
+            elf,
+            &format,
+            st.view(),
+            crate::lfm::last_level::ProofCompression::Four,
+        );
+        let e = r.err().expect("an ungoverned statement has no fixed chain");
+        assert!(e.contains("does not govern"), "{e}");
+    }
+
+    /// Piece 6 (b) on the named blocks (box CPU): per block, the entry built twice is
+    /// byte-identical; two loads (read + re-derivation) give one `last_id`, the entry's; the level
+    /// count is printed; refusals: the entry with its compression byte moved to another profile
+    /// (one lever: the re-derived last level differs) and the entry with one provenance level id
+    /// changed. Prints the build and load seconds and the entry's bytes.
+    #[test]
+    #[ignore = "needs CENSUS_ELF and NAMED_FILES (real statements); box CPU"]
+    fn the_fixed_key_entry_builds_twice_identically_and_loads_by_rederivation() {
+        use crate::lfm::last_level::ProofCompression;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let files = std::env::var("NAMED_FILES").expect("NAMED_FILES");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let c = ProofCompression::Four;
+        for path in files.split(':') {
+            let bytes = std::fs::read(path).expect("proof");
+            let (_, file) = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+                .expect("a block proof");
+            let s0 = file.statement;
+            let t = std::time::Instant::now();
+            let (entry, _) = build_entry(&elf, &format, &s0, c, 0, b"lane32").expect("build");
+            let build = t.elapsed().as_secs_f64();
+            let written = entry.to_bytes();
+            let (again, _) = build_entry(&elf, &format, &s0, c, 0, b"lane32").expect("build 2");
+            assert_eq!(
+                again.to_bytes(),
+                written,
+                "{path}: two builds byte-identical"
+            );
+            let mut ids = Vec::new();
+            let mut loads = Vec::new();
+            for _ in 0..2 {
+                let t = std::time::Instant::now();
+                let (e, last) = load_entry(&written, &elf, &format, c).expect("load");
+                loads.push(t.elapsed().as_secs_f64());
+                assert_eq!(last.program_id, e.last_id);
+                ids.push(last.program_id);
+            }
+            assert_eq!(ids[0], ids[1], "{path}: two loads, one last_id");
+            // One lever: the compression byte moved to profile 3 (the header and the verifier
+            // agree on 3; the re-derived last level is another).
+            let mut moved = entry.clone();
+            moved.compression = ProofCompression::Three;
+            let e = load_entry(&moved.to_bytes(), &elf, &format, ProofCompression::Three)
+                .expect_err("another profile's chain is not the entry's");
+            assert!(e.contains("KEY MISMATCH"), "{path}: {e}");
+            // Condition (1): a key with one page's config record changed is refused at load.
+            let mut page = entry.clone();
+            page.frame.pages[0].config[0] ^= 1;
+            let e = load_entry(&page.to_bytes(), &elf, &format, c).expect_err("forged page");
+            assert!(e.contains("KEY MISMATCH"), "{path}: {e}");
+            let mut forged = entry.clone();
+            forged.provenance.levels[1].id[0] ^= 1;
+            let e = load_entry(&forged.to_bytes(), &elf, &format, c).expect_err("forged level");
+            assert!(e.contains("KEY MISMATCH"), "{path}: {e}");
+            println!(
+                "R2KEYB {path} levels {} entry {} B | build {build:.2} s | load {:.2} s, {:.2} s | last_id equal",
+                entry.level_count,
+                written.len(),
+                loads[0],
+                loads[1]
+            );
+        }
+    }
+
+    /// The end-to-end inputs (box CPU): for each fixed-chain file of `FIXED_FILES` (version 6), the
+    /// entry of its own statement at compression 4, written to `ENTRY_OUT_DIR/<block>.entry`
+    /// (`<block>` the file name before `.fixed.bin`). Prints the bytes and the build seconds.
+    #[test]
+    #[ignore = "needs CENSUS_ELF, FIXED_FILES and ENTRY_OUT_DIR; box CPU"]
+    fn write_the_fixed_key_entries_of_fixed_files() {
+        use crate::lfm::last_level::ProofCompression;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let files = std::env::var("FIXED_FILES").expect("FIXED_FILES");
+        let out = std::path::PathBuf::from(std::env::var("ENTRY_OUT_DIR").expect("ENTRY_OUT_DIR"));
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let c = ProofCompression::Four;
+        for path in files.split(':') {
+            let bytes = std::fs::read(path).expect("fixed file");
+            let (_, file) =
+                crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+                    .expect("a version-6 file");
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".fixed.bin"))
+                .expect("<block>.fixed.bin");
+            let block: u64 = name.parse().unwrap_or(0);
+            let t = std::time::Instant::now();
+            let (entry, _) =
+                build_entry(&elf, &format, &file.statement, c, block, b"lane32").expect("build");
+            let secs = t.elapsed().as_secs_f64();
+            let written = entry.to_bytes();
+            std::fs::write(out.join(format!("{name}.entry")), &written).expect("write entry");
+            println!(
+                "R2KEYW {name} entry {} B levels {} build {secs:.2} s last_id {}",
+                written.len(),
+                entry.level_count,
+                blake3::Hash::from_bytes(entry.last_id).to_hex()
+            );
+        }
+    }
+
+    /// Piece 6 on real statements (box CPU): every census statement admitted through both front
+    /// ends with equal results, its kind records consistent across the census.
+    #[test]
+    #[ignore = "needs CENSUS_ELF and CENSUS_DIR (real statements)"]
+    fn the_key_build_admits_census_statements_through_both_front_ends() {
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let dir = std::env::var("CENSUS_DIR").expect("CENSUS_DIR");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        files.sort();
+        let (mut admitted, mut refused) = (0usize, Vec::new());
+        let mut worst_inputs = 0f64;
+        let mut worst_v2 = 0f64;
+        let mut present: Vec<(String, Vec<String>, bool)> = Vec::new();
+        let elf_pages = elf_frame_pages(&elf).expect("ELF pages");
+        let mut selections = Vec::new();
+        let mut all: Option<Vec<KindRecord>> = None;
+        for path in &files {
+            let bytes = std::fs::read(path).expect("proof");
+            let Ok((_, file)) =
+                crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+            else {
+                println!("R2KEY skip {}", path.display());
+                continue;
+            };
+            let frame = crate::block_whir::block_frame(
+                file.statement.view(),
+                elf.as_slice(),
+                &opts,
+                &format,
+            )
+            .expect("frame");
+            let kinds = kind_records(&frame).expect("kind records");
+            if let Some(a) = &all {
+                for k in &kinds {
+                    if let Some(o) = a.iter().find(|o| o.kind == k.kind) {
+                        assert_eq!(
+                            o,
+                            k,
+                            "{}: kind {} differs across statements",
+                            path.display(),
+                            k.kind
+                        );
+                    }
+                }
+            }
+            all = Some(kinds.clone());
+            present.push((
+                path.display().to_string(),
+                kinds
+                    .iter()
+                    .filter(|k| k.prep > 0)
+                    .map(|k| k.kind.clone())
+                    .collect::<Vec<_>>(),
+                check_always_present(&kinds, &format).is_ok(),
+            ));
+            let t = std::time::Instant::now();
+            match admit_both(&frame, &kinds, BothMutation::Honest) {
+                Ok(_) => admitted += 1,
+                Err(e) => refused.push(format!("{}: {e}", path.display())),
+            }
+            let both = t.elapsed().as_secs_f64() * 1e3;
+            // Piece 7's per-statement cost: the prepared stack's inputs digest (median of 21).
+            let groups = file.statement.view().groups.to_vec();
+            let mut laps = Vec::with_capacity(21);
+            let mut stacks = 0;
+            for _ in 0..21 {
+                let t = std::time::Instant::now();
+                let d = crate::lfm::route2_key::statement_inputs_digests(&frame, &groups, &format)
+                    .expect("inputs digests");
+                laps.push(t.elapsed().as_secs_f64() * 1e3);
+                stacks = d.len();
+            }
+            laps.sort_by(f64::total_cmp);
+            let inputs = laps[10];
+            worst_inputs = worst_inputs.max(inputs);
+            // Piece 7 v2 (the per-proof compare) timed the same way, and its selection against
+            // v1's (the oracle): an entry of this statement selects by both, an entry with
+            // another statement's stack by neither.
+            let mut laps2 = Vec::with_capacity(21);
+            let mut v2 = Vec::new();
+            for _ in 0..21 {
+                let t = std::time::Instant::now();
+                v2 = crate::lfm::route2_key::statement_stacks_v2(&frame, &groups, &format)
+                    .expect("v2 stacks");
+                laps2.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            laps2.sort_by(f64::total_cmp);
+            worst_v2 = worst_v2.max(laps2[10]);
+            let v1 = crate::lfm::route2_key::statement_inputs_digests(&frame, &groups, &format)
+                .expect("v1");
+            selections.push((v1, v2, elf_pages.clone()));
+            println!("R2KEY v2 {:.3} ms", laps2[10]);
+            println!(
+                "R2KEY {} kinds {} both front ends {both:.2} ms | inputs digest ({stacks} stacks) {inputs:.3} ms",
+                path.display(),
+                kinds.len(),
+            );
+        }
+        // N4-8 (iv): the preprocessed kinds absent per statement, against their union.
+        let mut union: Vec<String> = present.iter().flat_map(|p| p.1.clone()).collect();
+        union.sort();
+        union.dedup();
+        println!("R2KEY prep kinds (union {}): {union:?}", union.len());
+        let mut always_ok = 0usize;
+        for (name, kinds, ok) in &present {
+            let absent: Vec<&String> = union.iter().filter(|k| !kinds.contains(k)).collect();
+            println!("R2KEY prep absent {name}: {absent:?} | always-present kinds held {ok}");
+            always_ok += usize::from(*ok);
+        }
+        let mut never_absent: Vec<&String> = union
+            .iter()
+            .filter(|k| present.iter().all(|p| p.1.contains(k)))
+            .collect();
+        never_absent.sort();
+        println!(
+            "R2KEY prep never absent: {never_absent:?} | always-present list held by {always_ok} / {}",
+            present.len()
+        );
+        // v1 against v2 on every (entry of statement i, statement j) pair: the same selection.
+        let (mut agree, mut pairs, mut selected) = (0usize, 0usize, 0usize);
+        for (v1i, v2i, pages) in &selections {
+            let mut e = crate::lfm::route2_key::tests_entry_for(v1i, v2i, pages);
+            for (v1j, v2j, _) in &selections {
+                pairs += 1;
+                let a = e
+                    .prepared_roots_for_v1(v1j, crate::lfm::route2_key::InputsMutation::Honest)
+                    .is_ok();
+                let b = e
+                    .prepared_roots_for(v2j, crate::lfm::route2_key::InputsMutation::Honest)
+                    .is_ok();
+                agree += usize::from(a == b);
+                selected += usize::from(a);
+            }
+            e.prepared_roots.clear();
+        }
+        println!(
+            "R2KEY census admitted {admitted} refused {} inputs digest worst median {worst_inputs:.3} ms v2 worst median {worst_v2:.3} ms v1v2 agree {agree} / {pairs} (v1 selects {selected})",
+            refused.len()
+        );
+        assert_eq!(agree, pairs, "v1 and v2 select differently");
+        assert!(refused.is_empty(), "{refused:#?}");
+        assert!(admitted > 0);
+    }
+
+    /// Lane 34, M1 (Fable), the box half: with level 1 forged inadmissible inside `fixed_chain`
+    /// (`levels::FIXED_L1_INADMISSIBLE_FOR_TEST`), the entry's build and an honest entry's load are
+    /// both refused by the validator's name (`CENSUS_ELF`, `FIXED_FILE` a version-6 file,
+    /// `ENTRY_FILE` its honest entry; box CPU).
+    #[test]
+    #[ignore = "needs CENSUS_ELF, FIXED_FILE and ENTRY_FILE; box CPU"]
+    fn lane34_an_inadmissible_level1_is_refused_at_build_and_load() {
+        use crate::lfm::last_level::ProofCompression;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+        let bytes = std::fs::read(env("FIXED_FILE")).expect("file");
+        let entry = std::fs::read(env("ENTRY_FILE")).expect("entry");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let c = ProofCompression::Four;
+        let (_, file) =
+            crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+                .expect("a version-6 file");
+        crate::lfm::levels::FIXED_L1_INADMISSIBLE_FOR_TEST.with(|f| f.set(true));
+        let built = build_entry(&elf, &format, &file.statement, c, 0, b"lane34").map(|_| ());
+        let loaded = load_entry(&entry, &elf, &format, c).map(|_| ());
+        crate::lfm::levels::FIXED_L1_INADMISSIBLE_FOR_TEST.with(|f| f.set(false));
+        println!("R2FORGE build {built:?}");
+        println!("R2FORGE load {loaded:?}");
+        for r in [&built, &loaded] {
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("level 1's program is not admissible")),
+                "{r:?}"
+            );
+        }
+    }
+
+    /// Lane 34, D-f's census (Opus M3): the entry built from EACH statement of one tuple must be
+    /// the same key. The entry holds its S0 (the last-level section) and S0's id, so two
+    /// statements' entries can never be byte-identical; every other field (the kinds, the tuple,
+    /// the ELF frame, the stack digests, the prepared and carried roots, every level's id and
+    /// roots, level 1's identity, the last identity) must be byte-identical, compared as the
+    /// entry's bytes with those fields blanked. `CENSUS_ELF`; `KEY_FILES` colon list of files
+    /// (version 6 or today's version 5: only the statement is read); groups of two or more
+    /// statements per tuple are built, at most `KEY_MAX_PER_TUPLE` (default 3) each, the largest
+    /// `KEY_MAX_TUPLES` (default 4) groups.
+    #[test]
+    #[ignore = "needs CENSUS_ELF and KEY_FILES; box CPU"]
+    fn lane34_same_tuple_statements_build_one_key() {
+        use crate::lfm::last_level::ProofCompression;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+        let max: usize = std::env::var("KEY_MAX_PER_TUPLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let c = ProofCompression::Four;
+        let mut by_tuple: std::collections::BTreeMap<[u8; 6], Vec<(String, _)>> =
+            Default::default();
+        for path in env("KEY_FILES").split(':').filter(|p| !p.is_empty()) {
+            let bytes = std::fs::read(path).expect("file");
+            let st = match crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(
+                &bytes,
+                Some(c),
+            ) {
+                Ok((_, f)) => f.statement,
+                Err(_) => {
+                    match crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None) {
+                        Ok((_, f)) => f.statement,
+                        Err(e) => {
+                            println!("R2CENSUS skip {path}: {e}");
+                            continue;
+                        }
+                    }
+                }
+            };
+            let Ok(frame) =
+                crate::block_whir::block_frame(st.view(), elf.as_slice(), &opts, &format)
+            else {
+                println!("R2CENSUS skip {path}: frame");
+                continue;
+            };
+            let Ok(tuple) = slot_plan::slot_schedule(&frame)
+                .and_then(|s| crate::lfm::route2_descriptor::tuple_of(&s.classes))
+            else {
+                println!("R2CENSUS skip {path}: no tuple");
+                continue;
+            };
+            by_tuple
+                .entry(tuple)
+                .or_default()
+                .push((path.to_string(), st));
+        }
+        let max_tuples: usize = std::env::var("KEY_MAX_TUPLES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        let mut order: Vec<_> = by_tuple.iter().collect();
+        order.sort_by_key(|(_, sts)| std::cmp::Reverse(sts.len()));
+        let mut differ = Vec::new();
+        let mut groups = 0;
+        for (tuple, sts) in order {
+            println!("R2CENSUS tuple {tuple:?}: {} statements", sts.len());
+            if sts.len() < 2 || groups == max_tuples {
+                continue;
+            }
+            groups += 1;
+            let mut keys: Vec<(String, Vec<u8>, [u8; 32])> = Vec::new();
+            for (path, st) in sts.iter().take(max) {
+                let t = std::time::Instant::now();
+                let (mut e, _) = build_entry(&elf, &format, st, c, 0, b"lane34").expect("build");
+                let last_id = e.last_id;
+                e.provenance.s0_id = [0; 32];
+                e.last_level = Vec::new();
+                let blanked = e.to_bytes();
+                println!(
+                    "R2CENSUS {tuple:?} {path} build {:.1} s key {} last_id {}",
+                    t.elapsed().as_secs_f64(),
+                    blake3::hash(&blanked).to_hex(),
+                    blake3::Hash::from_bytes(last_id).to_hex()
+                );
+                keys.push((path.clone(), blanked, last_id));
+            }
+            for (path, key, _) in &keys[1..] {
+                if key != &keys[0].1 {
+                    differ.push(format!("{tuple:?}: {path} differs from {}", keys[0].0));
+                }
+            }
+        }
+        println!("R2CENSUS groups {groups} differ {}", differ.len());
+        assert!(groups > 0, "no tuple with two statements");
+        assert!(differ.is_empty(), "{differ:#?}");
+    }
+
+    /// Review R-ROUTE2-KINDS-V3 L1: every preprocessed kind the format can produce (a kind whose
+    /// leg is not `KindLeg::None`) is always present in S0 (its leg checked by S0's own emission)
+    /// or a grid kind (its leg checked on its canonical AIR at the key build).
+    #[test]
+    fn lane34_every_preprocessed_kind_is_checked() {
+        use crate::lfm::whir_block::{KindLeg, kind_leg};
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let present = always_present_kinds(&format);
+        let mut preprocessed = Vec::new();
+        for kind in format_kinds(&format) {
+            // `kind_leg` names a leg for every preprocessed kind; at a count of zero it refuses
+            // or names it, never `None`.
+            if kind_leg(kind, 0) != Ok(KindLeg::None) {
+                preprocessed.push(kind);
+                assert!(
+                    present.contains(&kind) || GRID_KINDS.contains(&kind),
+                    "{kind}: a preprocessed kind neither always present nor in the grid"
+                );
+            }
+        }
+        println!("R2KEY preprocessed kinds: {preprocessed:?}");
+        assert_eq!(preprocessed.len(), 11, "{preprocessed:?}");
+    }
+}

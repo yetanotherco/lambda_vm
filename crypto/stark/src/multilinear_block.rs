@@ -721,6 +721,36 @@ pub fn group_label(leaf: usize, local: usize) -> Option<usize> {
     usize::try_from(leaf << GROUP_LABEL_LOCAL_BITS | local).ok()
 }
 
+/// Each group's commit-time label ([`group_label`]'s low word) by the index
+/// it is fed to phase A with, set by the feeder before it hands the group on.
+/// Route 2 labels a group by its class and its rank among that class's
+/// groups, known when the group closes; without a table the label is the
+/// index.
+#[derive(Clone, Default)]
+pub struct GroupLabels(Arc<std::sync::Mutex<Vec<Option<usize>>>>);
+
+impl GroupLabels {
+    /// Sets group `index`'s label.
+    pub fn set(&self, index: usize, label: usize) {
+        let mut labels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if labels.len() <= index {
+            labels.resize(index + 1, None);
+        }
+        labels[index] = Some(label);
+    }
+
+    /// Group `index`'s label, if set.
+    pub fn get(&self, index: usize) -> Option<usize> {
+        let labels = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        labels.get(index).copied().flatten()
+    }
+
+    /// Every label set, by index.
+    pub fn all(&self) -> Vec<Option<usize>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// The bytes a group's commit-time out-of-domain transcript opens with, in
 /// ONE append: [`COMMIT_OOD_LABEL`], then the group's label ([`group_label`]:
 /// its index in a block of one prover), its stack's variables, its
@@ -808,9 +838,26 @@ where
 }
 
 /// The label of a group's local lookups in its local transcript, absorbed
-/// before its tables' digests.
+/// before its tables' digests, under a ladder that draws `c₂` only when used.
 /// 32 bytes, so what follows starts on a felt boundary.
 pub const LOCAL_LOGUP_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_LOCAL_LOGUP1";
+
+/// [`LOCAL_LOGUP_LABEL`] under [`GkrLadder::DoubleC2`] (every step draws `c₂`):
+/// the local ladders start from the group's commit transcript, before the
+/// block's fork absorbs the statement tag, so the draw rule is versioned
+/// here too. 32 bytes.
+///
+/// [`GkrLadder::DoubleC2`]: multilinear::whir_chain::GkrLadder::DoubleC2
+pub const LOCAL_LOGUP_LABEL_C2: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_LOCAL_LOGUP2";
+
+/// The local-lookup label of a group argued under `config`'s ladder.
+pub fn local_logup_label(config: &ChainConfig) -> &'static [u8; 32] {
+    if config.format.argue.ladder().c2_every_step() {
+        LOCAL_LOGUP_LABEL_C2
+    } else {
+        LOCAL_LOGUP_LABEL
+    }
+}
 
 /// The label that opens a table's digest ([`table_digest`]). 32 bytes.
 pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
@@ -821,7 +868,7 @@ pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
 /// The group's commit-time out-of-domain transcript ([`commit_ood_transcript`]:
 /// the prefix, its roots, `z0` drawn and refused inside the domain),
 /// continued: every commit-time answer of the group in polynomial order, then
-/// [`LOCAL_LOGUP_LABEL`] and every table's digest in the group's order
+/// [`local_logup_label`] and every table's digest in the group's order
 /// ([`table_digest`]), then `z_g` and `α_g`. The transcript is returned for
 /// the group's local ladders, whose final state the group's fork absorbs
 /// before anything else.
@@ -875,7 +922,7 @@ where
         }
     }
     if binding.digests {
-        transcript.append_bytes(LOCAL_LOGUP_LABEL);
+        transcript.append_bytes(local_logup_label(config));
         for digest in digests {
             transcript.append_bytes(digest);
         }
@@ -935,6 +982,32 @@ where
     E: IsField + 'static,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
 {
+    let bytes = table_digest_bytes_with(num_vars, width, num_preprocessed, interactions, constants);
+    let mut transcript = T::default();
+    transcript.append_bytes(&bytes);
+    transcript.state()
+}
+
+/// The byte string [`table_digest`] hashes (one `append_bytes` into a fresh transcript, then its
+/// state): [`TABLE_DIGEST_LABEL`], then every word as eight little-endian bytes, the height first.
+/// An in-circuit verifier that holds some words as cells (a fixed program over a table's height
+/// or an instance constant) rebuilds the digest from this string.
+pub fn table_digest_bytes(
+    num_vars: usize,
+    width: usize,
+    num_preprocessed: usize,
+    interactions: &[BusInteraction],
+) -> Vec<u8> {
+    table_digest_bytes_with(num_vars, width, num_preprocessed, interactions, true)
+}
+
+fn table_digest_bytes_with(
+    num_vars: usize,
+    width: usize,
+    num_preprocessed: usize,
+    interactions: &[BusInteraction],
+    constants: bool,
+) -> Vec<u8> {
     let mut words: Vec<u64> = vec![
         num_vars as u64,
         width as u64,
@@ -994,9 +1067,7 @@ where
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    let mut transcript = T::default();
-    transcript.append_bytes(&bytes);
-    transcript.state()
+    bytes
 }
 
 /// A table's digest ([`table_digest`]) from its own layout: its height, its
@@ -2645,21 +2716,63 @@ pub struct OverlapFaults {
 /// Every count of a promise the card refused, or of a wait on every stream at
 /// once, summed: a transition of phase B's overlap in which it rose turns the
 /// rest of phase B serial. The revive's room and an opening's turn refused,
-/// the GKR trees and other argue work the card refused, and drain-and-trims.
-/// Openings whose factors were built on the host are not among them: a small
-/// stack declines the card by policy, with no refusal behind it. Each is 0
+/// the GKR trees and other argue work the card refused, and the drain-and-trims
+/// less those a bin's plan made ([`RefusalReadings::count`]). Openings whose
+/// factors were built on the host are not among them: a small stack declines
+/// the card by policy, with no refusal behind it. Nor are the drains of a bin
+/// whose plan chose to hand its trees back, before each tree and each rewrite:
+/// that plan chose the lighter layout up front, and every promise it then
+/// asks is still counted above when refused. A tree's retry after the card
+/// refused or held up its planned build drains as a refusal does. Each is 0
 /// without a device.
 fn phase_b_refusals() -> u64 {
-    use multilinear::gpu;
-    [
-        gpu::room_revive_refusals(),
-        gpu::room_turn_refusals(),
-        gpu::gkr_tree_refusals(),
-        gpu::argue_device_fallbacks(),
-        gpu::device_trims(),
-    ]
-    .into_iter()
-    .fold(0u64, u64::saturating_add)
+    RefusalReadings::read().count()
+}
+
+/// The counts [`phase_b_refusals`] sums, read at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefusalReadings {
+    pub revive: u64,
+    pub turn: u64,
+    pub gkr_tree: u64,
+    pub argue_fallbacks: u64,
+    /// Every drain-and-trim so far (`multilinear::gpu::device_trims`).
+    pub drains: u64,
+    /// Of them, the ones a bin's plan made
+    /// (`multilinear::gpu::planned_hand_back_drains`).
+    pub planned_drains: u64,
+}
+
+impl RefusalReadings {
+    /// Reads the card's counts. The planned drains are read before every
+    /// drain: each planned one is counted among all drains first, so a drain
+    /// another thread makes between the two reads shows as unplanned, never
+    /// hides one.
+    fn read() -> Self {
+        use multilinear::gpu;
+        let planned_drains = gpu::planned_hand_back_drains();
+        Self {
+            revive: gpu::room_revive_refusals(),
+            turn: gpu::room_turn_refusals(),
+            gkr_tree: gpu::gkr_tree_refusals(),
+            argue_fallbacks: gpu::argue_device_fallbacks(),
+            drains: gpu::device_trims(),
+            planned_drains,
+        }
+    }
+
+    /// The refusal count: every count, and the drains no bin's plan made.
+    pub(crate) fn count(self) -> u64 {
+        [
+            self.revive,
+            self.turn,
+            self.gkr_tree,
+            self.argue_fallbacks,
+            self.drains.saturating_sub(self.planned_drains),
+        ]
+        .into_iter()
+        .fold(0u64, u64::saturating_add)
+    }
 }
 
 /// What phase B proves: the [`MultiProof`] (its `tables` empty under the
@@ -2769,6 +2882,10 @@ where
     /// A pair owner's phase B ([`Self::set_owner_phase_b`]): each overlapped
     /// transition is admitted only on [`OWNER_OVERLAP_ARGUE_BYTES`] of room.
     owner_admission: bool,
+    /// Route 2's canonical order ([`Self::with_canonical_order`]): group `g`
+    /// (its commit index) sits at `canon[g]` in the statement, the roots
+    /// block and the proof; `None`, the commit order.
+    canon: Option<Vec<usize>>,
 }
 
 /// Which two-card knob lets a block's phase B split ([`BlockCommitted`]): the
@@ -2933,6 +3050,7 @@ where
                     None,
                     None,
                     None,
+                    None,
                 )
                 .map(|(block, _)| block)
                 .inspect_err(|err| {
@@ -3062,6 +3180,39 @@ where
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
+        Self::commit_groups_labeled::<T>(
+            groups,
+            config,
+            drop_levels,
+            narrow,
+            upload_ahead,
+            mem,
+            spill,
+            probe,
+            local,
+            None,
+        )
+    }
+
+    /// [`Self::commit_groups_probed`], each group's commit-time label read
+    /// from `labels` by its index when it is taken ([`GroupLabels`]); the
+    /// index when `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_groups_labeled<T>(
+        groups: impl IntoIterator<Item = Vec<CommittedTable<'a, F, E>>>,
+        config: &ChainConfig,
+        drop_levels: multilinear::whir_commit::TreeDrop,
+        narrow: Narrowing,
+        upload_ahead: bool,
+        mem: Option<Arc<BlockMem>>,
+        spill: Option<BlockSpill>,
+        probe: CsProbe,
+        local: Option<LocalPhaseA>,
+        labels: Option<GroupLabels>,
+    ) -> Result<Self, MlError>
+    where
+        T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
+    {
         Self::commit_indexed_probed::<T>(
             groups.into_iter().enumerate(),
             config,
@@ -3072,6 +3223,7 @@ where
             spill,
             probe,
             local,
+            labels.as_ref(),
         )
     }
 
@@ -3086,6 +3238,7 @@ where
         spill: Option<BlockSpill>,
         probe: CsProbe,
         local: Option<LocalPhaseA>,
+        labels: Option<&GroupLabels>,
     ) -> Result<Self, MlError>
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
@@ -3108,6 +3261,7 @@ where
                 None,
                 local.as_ref(),
                 None,
+                labels,
             )
             .map(|(block, _)| block);
         };
@@ -3125,6 +3279,7 @@ where
                 Some(&lane),
                 local.as_ref(),
                 None,
+                labels,
             );
             // Phase A's loop ended: the job under way finishes, the rest go.
             let closing = Instant::now();
@@ -3184,6 +3339,7 @@ where
         lane: Option<&zc_lane::ZcLane<'a, F, E>>,
         local: Option<&LocalPhaseA>,
         commit_lane: Option<(&phase_a_lanes::LaneFeed<'a, F, E>, u8)>,
+        labels: Option<&GroupLabels>,
     ) -> Result<(Self, Vec<usize>), MlError>
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
@@ -3210,6 +3366,7 @@ where
         // Hand the current card and counter slot to the committer and packer.
         let here = multilinear::gpu::card_here();
         let mut indexes = Vec::new();
+        let mut group_labels: Vec<usize> = Vec::new();
         let mut tables = Vec::new();
         let mut ood = Vec::new();
         let mut spilled: Vec<Option<Arc<Parked>>> = Vec::new();
@@ -3332,8 +3489,21 @@ where
                     vec![(index, group)]
                 );
             }
+            // The group's commit-time label: the feeder's, set before it
+            // handed the group on, else its index.
+            let label = match labels {
+                Some(labels) => match labels.get(index) {
+                    Some(label) => label,
+                    None => fail!(
+                        MlError::ClusterProtocol("a group fed without its label"),
+                        vec![(index, group)]
+                    ),
+                },
+                None => index,
+            };
             sizes.push(size);
             indexes.push(index);
+            group_labels.push(label);
             // The index the group was fed with: its place in the block,
             // whichever lane commits it.
             let group_index = index;
@@ -3408,7 +3578,7 @@ where
                             lane.commit_begins(group_index, retry_wait);
                         }
                         let committed = commit_and_retire::<F, E, T, _>(
-                            group_index,
+                            label,
                             layout,
                             columns,
                             resident,
@@ -3422,7 +3592,7 @@ where
                         // and answers.
                         let (digests, mut started) = match (&committed, local) {
                             (Ok(done), Some(local)) => {
-                                begin_local::<F, E, T>(group_index, group_ref, done, config, local)
+                                begin_local::<F, E, T>(label, group_ref, done, config, local)
                             }
                             _ => (Vec::new(), None),
                         };
@@ -3556,7 +3726,7 @@ where
                 committed
             } else {
                 let committed = commit_and_retire::<F, E, T, _>(
-                    group_index,
+                    label,
                     layout,
                     &columns,
                     resident,
@@ -3566,7 +3736,7 @@ where
                 );
                 if let (Ok(done), Some(local)) = (&committed, local) {
                     let (digests, started) =
-                        begin_local::<F, E, T>(group_index, &group, done, config, local);
+                        begin_local::<F, E, T>(label, &group, done, config, local);
                     local_digests.extend(digests);
                     local_started.push(started);
                 }
@@ -3714,7 +3884,7 @@ where
             overlap_next_columns: false,
             sched: false,
             ood,
-            labels: indexes.clone(),
+            labels: group_labels,
             ood_unbound: false,
             merge_probe: (probe.merge && batched).then_some(probe.host),
             local: local.map(|local| BlockLocal {
@@ -3729,6 +3899,7 @@ where
             indexed_level: false,
             inproc: None,
             owner_admission: false,
+            canon: None,
         };
         Ok((block, indexes))
     }
@@ -3757,6 +3928,7 @@ where
             &CsProbe::default(),
             None,
             local.as_ref(),
+            None,
             None,
         )
         .map(|(mut block, _)| {
@@ -3841,6 +4013,16 @@ where
     /// second card is ready ([`phase_b_split`]); groups marked `true` in
     /// `keep_on_card_0` (one per group; a missing one is kept) stay on card 0.
     /// Off unless set here. The proof is the same.
+    /// Route 2: the block's groups go into the roots block, the proof and
+    /// the observer's numbering in the order `canon` gives (group `g`, its
+    /// commit index, at `canon[g]`, a permutation), while phase B keeps its
+    /// state and its order in commit indices. The caller proves group `g` on
+    /// the fork `canon[g]` and states the groups in that order.
+    pub fn with_canonical_order(mut self, canon: Vec<usize>) -> Self {
+        self.canon = Some(canon);
+        self
+    }
+
     pub fn with_two_card_split(mut self, keep_on_card_0: Vec<bool>) -> Self {
         self.two_card_split = Some(keep_on_card_0);
         self.two_card_knob = TwoCardKnob::Split;
@@ -4544,6 +4726,12 @@ pub struct GroupOpened<'a, F: IsField, E: IsField> {
     pub opening: &'a StackedProof<F, E>,
     /// The group's prepared opening, when the group carries one.
     pub prepared: Option<&'a StackedProof<F, E>>,
+    /// The prover's per-column claims the group's argue settled (each
+    /// committed column's point and value, in the group's column order), for
+    /// an opening the caller runs after the last group. Empty on the
+    /// verifier's side.
+    pub claim_points: &'a [Vec<FieldElement<E>>],
+    pub claim_values: &'a [FieldElement<E>],
 }
 
 /// [`block_prove_on_forks`], calling `on_group` after each group's opening
@@ -4995,6 +5183,14 @@ pub(crate) fn owner_class_tree_bytes_of(
 /// [`OWNER_OVERLAP_ARGUE_BYTES`]).
 pub(crate) fn upload_price(cells: usize, staging: u64) -> u64 {
     next_columns_bytes(cells, false, true).saturating_add(staging)
+}
+
+/// Whether a pair owner's admission prices the GKR trees a batched group
+/// builds under `ladder`: both two-layer ladders (`Double` and route 2's
+/// `DoubleC2`, which builds the same trees and only draws `c₂` on more
+/// steps) on the default tree layout. A one-layer ladder is not priced.
+pub(crate) fn owner_prices_ladder(ladder: GkrLadder) -> bool {
+    ladder.layers() == 2 && multilinear::gpu::gkr_tree_layout_is_default(ladder)
 }
 
 /// What a pair owner's transition (the pending group A opening beside the
@@ -6103,8 +6299,36 @@ where
         indexed_level,
         inproc,
         owner_admission,
+        canon,
     } = committed;
     let n = sizes.len();
+    // Route 2's canonical order: a permutation of the groups, or none.
+    if let Some(canon) = &canon {
+        let mut seen = vec![false; n];
+        if canon.len() != n
+            || !canon
+                .iter()
+                .all(|&c| c < n && !std::mem::replace(&mut seen[c], true))
+        {
+            return Err(MlError::QueryCountMismatch {
+                expected: n,
+                got: canon.len(),
+            });
+        }
+        if inproc.is_some() {
+            return Err(MlError::ClusterProtocol(
+                "a canonical order needs the one-machine phase B",
+            ));
+        }
+    }
+    // The observer numbers each group by its canonical place.
+    let on_group = |mut opened: GroupOpened<'_, F, E>| {
+        if let Some(canon) = &canon {
+            opened.group = canon[opened.group];
+        }
+        on_group(opened)
+    };
+    let on_group = &on_group;
     let mut seen = vec![false; n];
     if order.len() != n
         || !order
@@ -6172,6 +6396,33 @@ where
         root_at += trees;
         answer_at += claims.answers.len();
     }
+    // Route 2: the roots, the answers and the prepared roots in canonical
+    // order, and each group's ranges into them; the roots block absorbs them
+    // so, and the proof carries them so.
+    let (roots, answers, derived) = match &canon {
+        None => (roots, answers, derived),
+        Some(canon) => {
+            let mut by_place: Vec<usize> = vec![0; n];
+            for (g, &c) in canon.iter().enumerate() {
+                by_place[c] = g;
+            }
+            let (mut roots_c, mut answers_c) = (Vec::with_capacity(roots.len()), Vec::new());
+            let (mut ranges_c, mut starts_c) = (vec![0..0; n], vec![0; n]);
+            for &g in &by_place {
+                let at = roots_c.len();
+                roots_c.extend_from_slice(&roots[root_ranges[g].clone()]);
+                ranges_c[g] = at..roots_c.len();
+                starts_c[g] = answers_c.len();
+                answers_c.extend(ood[g].answers.iter().cloned());
+            }
+            root_ranges = ranges_c;
+            answer_starts = starts_c;
+            let mut by_canon: Vec<&BlockPrepared<'_, F>> = prepared.iter().collect();
+            by_canon.sort_by_key(|p| canon[p.group]);
+            let derived_c = by_canon.iter().flat_map(|p| p.commitment.roots()).collect();
+            (roots_c, answers_c, derived_c)
+        }
+    };
     let mut verification_inputs = None;
     let (roots, answers, (z, alpha, beta), remote_workers, remote_results) = match inproc {
         None => {
@@ -6793,6 +7044,8 @@ where
                                             tables: &earlier.proofs,
                                             opening: &opened.opening,
                                             prepared: opened.prepared.as_ref(),
+                                            claim_points: &earlier.points,
+                                            claim_values: &earlier.values,
                                         });
                                     }
                                     Ok(opened)
@@ -7165,8 +7418,8 @@ where
                         };
                     let up = owner_columns_up(&pre_uploaded);
                     // B's trees by class and bin; a layout the price does not
-                    // describe (not batched on the default double ladder)
-                    // opens the group alone on a card.
+                    // describe (not batched on a two-layer ladder) opens the
+                    // group alone on a card.
                     let (tree, layout_priced) = match config.format.argue {
                         ArgueFormat::Batched {
                             bin_log_cells,
@@ -7177,8 +7430,7 @@ where
                             let buses = local.as_ref().map(|local| &local.buses[..]);
                             (
                                 owner_class_tree_bytes(tables, buses, bin_log_cells, pack),
-                                ladder == GkrLadder::Double
-                                    && multilinear::gpu::gkr_tree_layout_is_default(ladder),
+                                owner_prices_ladder(ladder),
                             )
                         }
                         ArgueFormat::PerTable => (0, false),
@@ -7309,6 +7561,8 @@ where
                     tables: &argued.proofs,
                     opening: &opened.opening,
                     prepared: opened.prepared.as_ref(),
+                    claim_points: &argued.points,
+                    claim_values: &argued.values,
                 });
             }
             finish(
@@ -7427,8 +7681,9 @@ where
                         }
                     }
                     let post = transcript.clone();
-                    let (abort, starts, sizes, roots, answers, local, z, alpha, beta) = (
+                    let (abort, starts, sizes, roots, answers, local, z, alpha, beta, labels) = (
                         &abort, &starts, &sizes, &roots, &answers, &local, &z, &alpha, &beta,
+                        &labels,
                     );
                     let worker_count = remote_workers.as_ref().map_or(0, inproc::Workers::len);
                     scope.spawn(move || {
@@ -7465,7 +7720,11 @@ where
                                 z,
                                 alpha,
                                 beta,
+                                // Fork at the group's position, but check the
+                                // commitment under the label it was committed
+                                // with (a class label under route 2).
                                 group_fork(&post, g),
+                                labels[g],
                                 VerifierChecks::ALL,
                                 local
                                     .as_ref()
@@ -7669,6 +7928,20 @@ where
             },
         )?,
     };
+    // Route 2: the groups' parts in canonical order.
+    let group_parts = match &canon {
+        None => group_parts,
+        Some(canon) => {
+            let mut placed: Vec<Option<_>> = (0..n).map(|_| None).collect();
+            for (g, parts) in group_parts.into_iter().enumerate() {
+                placed[canon[g]] = Some(parts);
+            }
+            placed
+                .into_iter()
+                .map(|p| p.expect("a permutation"))
+                .collect()
+        }
+    };
     let mut proof_tables = Vec::new();
     let mut columns = Vec::with_capacity(n);
     let mut argues = Vec::new();
@@ -7840,6 +8113,59 @@ where
         transcript,
         checks,
         local,
+        None,
+        &mut |_, _| {},
+    )
+}
+
+/// [`block_verify_with`] with each group's commit-time label given
+/// (`labels`, one a group, the verifier's own derivation: route 2's class
+/// labels); [`block_verify_with`] labels each group by its index.
+#[allow(clippy::too_many_arguments)]
+pub fn block_verify_labeled<F, E, T>(
+    proof: &MultiProof<F, E>,
+    commit_ood: &[FieldElement<E>],
+    argues: &[BatchedArgue<E>],
+    prepared_openings: &[StackedProof<F, E>],
+    prepared: &[BlockPreparedCheck<'_, F>],
+    statements: &[TableStatement<'_, F, E>],
+    layouts: &[StackedLayout],
+    domains: &[Domain<F>],
+    sizes: &[usize],
+    expected: &FieldElement<E>,
+    config: &ChainConfig,
+    transcript: &mut T,
+    checks: VerifierChecks,
+    local: Option<BlockLocalCheck<'_, E>>,
+    labels: &[usize],
+) -> Result<(), MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<
+            Hash = multilinear::whir_hash::WhirTranscriptHash,
+        > + Clone
+        + Default,
+{
+    block_verify_observed::<F, E, T>(
+        proof,
+        commit_ood,
+        argues,
+        prepared_openings,
+        prepared,
+        statements,
+        layouts,
+        domains,
+        sizes,
+        expected,
+        config,
+        transcript,
+        checks,
+        local,
+        Some(labels),
         &mut |_, _| {},
     )
 }
@@ -7867,6 +8193,7 @@ pub fn block_verify_observed<F, E, T>(
     transcript: &mut T,
     checks: VerifierChecks,
     local: Option<BlockLocalCheck<'_, E>>,
+    labels: Option<&[usize]>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), MlError>
 where
@@ -7903,6 +8230,7 @@ where
         || domains.len() != sizes.len()
         || proof.columns.len() != sizes.len()
         || sizes.iter().sum::<usize>() != statements.len()
+        || labels.is_some_and(|labels| labels.len() != sizes.len())
     {
         return Err(MlError::QueryCountMismatch {
             expected: sizes.len(),
@@ -8011,6 +8339,8 @@ where
             local: local.map(|l| &l.argues[g]),
             opening,
             prepared: prepared_at.map(|k| &prepared_openings[k]),
+            claim_points: &[],
+            claim_values: &[],
         };
         // A local group's digests, the verifier's own: from the statements
         // it checks the group's tables against, never an input.
@@ -8035,6 +8365,7 @@ where
             &alpha,
             &beta,
             group_fork(transcript, g),
+            labels.map_or(g, |labels| labels[g]),
             checks,
             local,
             observe,
@@ -8064,6 +8395,7 @@ fn verify_opened_group<F, E, T>(
     alpha: &FieldElement<E>,
     beta: &FieldElement<E>,
     mut fork: T,
+    label: usize,
     checks: VerifierChecks,
     local: Option<(&[u64], &[[u8; 32]])>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
@@ -8117,7 +8449,7 @@ where
                     // the local ladders and the local balance; then the
                     // local state into the fork and the global class.
                     let (z_g, alpha_g, mut own) = local_challenges::<E, T>(
-                        g,
+                        label,
                         layout,
                         opened.roots,
                         opened.commit_ood,
@@ -8200,7 +8532,7 @@ where
         }
     }
 
-    let z0 = commit_ood_point::<E, T>(g, layout, opened.roots, config)?;
+    let z0 = commit_ood_point::<E, T>(label, layout, opened.roots, config)?;
     let ood = checks.commit_ood.then_some(CommitOod {
         z0: &z0,
         answers: opened.commit_ood,

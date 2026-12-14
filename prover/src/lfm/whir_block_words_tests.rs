@@ -2103,10 +2103,8 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
 /// word block's tables alone (no word chip, no local group of the word
 /// chips), two zero pages and a private page.
 pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let (elf, owned) = small_words_default_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -2120,15 +2118,8 @@ pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
 /// the small word block's tables with four CPU tables, each a group of its
 /// own.
 pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let (elf, owned) = several_groups_default_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
-    let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
-    mix.retain(|(family, _)| *family != "CPU");
-    mix.push(("CPU", cpus));
-    // Each CPU table a group of its own.
-    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]);
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -2138,10 +2129,108 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
     .expect("the default verifier's plan derives from the several-group statement")
 }
 
-/// [`default_level_1_fixture_plan`]'s ELF and statement.
-pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+/// [`small_words_default_plan`]'s ELF and statement (two CPU tables of one height).
+pub(crate) fn small_words_default_statement() -> (&'static [u8], OwnedBlockStatement) {
     let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    (elf, mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1))
+}
+
+/// [`several_groups_default_plan`]'s ELF and statement (four CPU tables of one height, each a
+/// group of its own).
+pub(crate) fn several_groups_default_statement() -> (&'static [u8], OwnedBlockStatement) {
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
+    mix.retain(|(family, _)| *family != "CPU");
+    mix.push(("CPU", cpus));
+    // Each CPU table a group of its own.
+    (
+        elf,
+        mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]),
+    )
+}
+
+/// A small statement route-2 admission takes under the governed DEFAULT verifier: the small word
+/// block's tables with `cpus` CPU tables at 2^12, every table that is not a page or fixed table in
+/// one F group (heights non-increasing) or, with `cpu_alone`, each CPU table an F group of its own
+/// after it, and the page and fixed tables in the one P group, last.
+pub(crate) fn route2_small_statement(
+    cpus: usize,
+    cpu_alone: bool,
+) -> (&'static [u8], OwnedBlockStatement) {
+    use crate::block_whir::slot_plan::{class_of, kind_of};
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let cpu_run = [(1usize << 12, cpus)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.retain(|(family, _)| *family != "CPU");
+    mix.push(("CPU", &cpu_run[..]));
+    let ranges = vec![crate::RuntimePageRange {
+        base: RUNTIME_PAGE_BASE,
+        count: 2,
+    }];
+    let st =
+        mix_statement_with_groups(elf, &opts, &format, &mix, ranges, 1, &[], |airs, shapes| {
+            let refs = airs.air_refs();
+            let kind = |i: usize| kind_of(refs[i].name());
+            let page = |i: usize| class_of(&[(kind(i), shapes[i].1)], 1) == Some('P');
+            let alone = |i: usize| cpu_alone && kind(i) == "CPU";
+            let mut rest: Vec<usize> = (0..refs.len()).filter(|&i| !page(i) && !alone(i)).collect();
+            rest.sort_by_key(|&i| std::cmp::Reverse(shapes[i].1));
+            let mut groups: Vec<Vec<u32>> = vec![rest.iter().map(|&i| i as u32).collect()];
+            groups.extend(
+                (0..refs.len())
+                    .filter(|&i| alone(i))
+                    .map(|i| vec![i as u32]),
+            );
+            let mut pages: Vec<usize> = (0..refs.len()).filter(|&i| page(i)).collect();
+            pages.sort_by_key(|&i| std::cmp::Reverse(shapes[i].1));
+            groups.push(pages.iter().map(|&i| i as u32).collect());
+            groups
+        });
+    (elf, st)
+}
+
+/// [`default_level_1_fixture_plan`]'s ELF and statement.
+pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+    level_1_fixture_statement_under(&crate::block_whir::BlockFormat::DEFAULT)
+}
+
+/// The level-1 fixture's format outside route-2 admission ([`crate::block_whir::slot_plan::route2_governs`]
+/// is false at three polynomials a group): the hand-built statement's groups are no slot classes,
+/// so a governed verifier refuses it. Level 1 still takes route 2's keyed cuts, split remainders
+/// and lean tail ([`super::super::levels::level_cuts`], [`super::super::levels::level_lean_tail`]).
+pub(crate) const UNGOVERNED_FIXTURE_FORMAT: crate::block_whir::BlockFormat =
+    crate::block_whir::BlockFormat {
+        group_polys: 3,
+        ..crate::block_whir::BlockFormat::DEFAULT
+    };
+
+/// The default verifier's level-1 plan over the level-1 fixture's statement under
+/// [`UNGOVERNED_FIXTURE_FORMAT`] (the pieces tests' plan).
+pub(crate) fn level_1_fixture_plan_ungoverned() -> WhirBlockPlan {
+    let format = UNGOVERNED_FIXTURE_FORMAT;
+    assert!(!crate::block_whir::slot_plan::route2_governs(&format));
+    let (elf, owned) = level_1_fixture_statement_under(&format);
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the verifier's plan derives from the hand-built statement, ungoverned")
+}
+
+fn level_1_fixture_statement_under(
+    format: &crate::block_whir::BlockFormat,
+) -> (&'static [u8], OwnedBlockStatement) {
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = *format;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];

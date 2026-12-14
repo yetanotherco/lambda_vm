@@ -12,9 +12,7 @@ use crate::tables::types::FEE;
 
 use super::builder::{Ext, LfmBuilder};
 use super::whir_air::{combine_rows, emit_combine};
-use super::whir_bus::{
-    BusInputs, Cost, claim_statements_cost, emit_claim_statements, emit_eq_evals, eq_evals_cost,
-};
+use super::whir_bus::{BusInputs, Cost, claim_statements_cost, emit_eq_evals, eq_evals_cost};
 use super::whir_poly::{
     challenge_powers_rows, emit_challenge_powers, emit_eq_eval, emit_sumcheck_rounds,
     eq_eval_rows_again, sumcheck_round_rows,
@@ -79,7 +77,7 @@ fn emit_fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
 /// one, `(N_a, Q_a)` a one-layer tree's half's fraction (3 rows) or a
 /// two-layer tree's `(N₀D₁ + N₁D₀, D₀D₁)` over its two halves (9 rows): the
 /// host's `step_relation`. Each tree adds two rows to fold, the first one.
-fn emit_relation(
+pub(crate) fn emit_relation(
     b: &mut LfmBuilder,
     weights: &[Ext],
     relations: &[(usize, Relation)],
@@ -135,7 +133,7 @@ fn descend_rows(relations: &[(usize, Relation)]) -> usize {
 }
 
 /// `lo + c·(hi − lo)`.
-fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
+pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
     let spread = b.esub(hi, lo);
     b.emul_add(c, spread, lo)
 }
@@ -145,7 +143,7 @@ fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
 /// `combine_chunk_claims`: `p̃ = Σ_{j<c} eq(s', j)·p̃_j` and
 /// `q̃ = Σ_{j<c} eq(s', j)·q̃_j + Σ_{c≤j<2^ℓ} eq(s', j)`. `c + 1 + ℓ + 2·(2^ℓ − 1)
 /// + c + 2^ℓ − c` rows (the eq table's seed is a constant).
-fn emit_combine_chunks(
+pub(crate) fn emit_combine_chunks(
     b: &mut LfmBuilder,
     chunks: &[(Vec<Ext>, Ext, Ext)],
     combine: &[Ext],
@@ -184,7 +182,7 @@ fn emit_combine_chunks(
 
 /// A cut table's chunk outputs as one fraction: `p/q = Σ_j p_j/q_j`, three rows
 /// a chunk after the first.
-fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
+pub(crate) fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
     let (mut p, mut q) = outputs[0];
     for &(pj, qj) in &outputs[1..] {
         let scaled = b.emul(p, qj);
@@ -197,6 +195,10 @@ fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) 
 /// Emit `verify_argue` using the shared challenges drawn by the roots block and the host plan over
 /// the table shapes.
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    private_interfaces,
+    reason = "Tap stays crate-internal; the PoC keeps this entry point pub"
+)]
 pub fn emit_batched_argue(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -207,6 +209,8 @@ pub fn emit_batched_argue(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
+    entry: Option<Tap<'_>>,
 ) -> BatchedVerdictWires {
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
@@ -220,7 +224,15 @@ pub fn emit_batched_argue(
     assert_eq!(proof.reduces.len(), n, "a reduction slot per table");
 
     // ── G ──
-    let (claims, outputs) = emit_ladders(b, transcript, proof.bus_outputs, proof.gkr, plan, ladder);
+    let (claims, outputs) = emit_ladders(
+        b,
+        transcript,
+        proof.bus_outputs,
+        proof.gkr,
+        plan,
+        ladder,
+        cap,
+    );
     let pairs: Vec<TablePairWires<'_>> = shapes
         .iter()
         .zip(&claims)
@@ -234,7 +246,9 @@ pub fn emit_batched_argue(
             local: None,
         })
         .collect();
-    let tables = emit_argue_rest(b, transcript, proof, shapes, plan, &pairs, false, beta);
+    let tables = emit_argue_rest_xi(
+        b, transcript, proof, shapes, plan, &pairs, false, beta, None, entry,
+    );
     BatchedVerdictWires {
         bus_outputs: outputs,
         tables,
@@ -268,7 +282,9 @@ pub(crate) struct TablePairWires<'a> {
 pub(crate) type ClassClaim = (Vec<Ext>, Ext, Ext);
 
 /// For each bin, absorb its tree outputs, verify the ladder and combine each cut table's chunk
-/// claims at its own `s'`. Return each plan entry's point, claim and output.
+/// claims at its own `s'`. Return each plan entry's point, claim and output. `cap`: route 2's
+/// bounded form, each bin's steps in `cap` counted slots ([`emit_counted_steps`], the ladder
+/// [`GkrLadder::DoubleC2`] only); `None`, the straight ladder.
 pub(crate) fn emit_ladders(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -276,6 +292,7 @@ pub(crate) fn emit_ladders(
     gkr: &[Vec<LadderStepWires>],
     plan: &ArguePlan,
     ladder: GkrLadder,
+    cap: Option<usize>,
 ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
     let n = plan.shapes.len();
     assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
@@ -320,7 +337,27 @@ pub(crate) fn emit_ladders(
             }
         }
         let mut point: Vec<Ext> = Vec::new();
-        for (wires, step) in ladder.iter().zip(&schedule) {
+        // Route 2: the bin's steps after its first as counted slots, `dead` inert slots past them;
+        // the first step stays straight. Every step draws `c₂` (`DoubleC2`), so a closing
+        // one-layer step (odd tallest tree) is a slot like any other: one exit cursor.
+        let m = schedule.len();
+        let counted: Option<usize> = (form.c2_every_step() && m >= 1)
+            .then(|| match cap {
+                Some(cap) => {
+                    assert!(m <= cap, "the plan admits only bins within the capacity");
+                    Some(cap - m)
+                }
+                None => bounded_dead_steps(),
+            })
+            .flatten();
+        assert!(
+            counted.is_none() || form.c2_every_step(),
+            "the bounded form needs every step to draw c₂"
+        );
+        for (k, (wires, step)) in ladder.iter().zip(&schedule).enumerate() {
+            if counted.is_some() && k >= 1 {
+                continue;
+            }
             let i = step.parent;
             assert_eq!(
                 wires.halves.len(),
@@ -344,11 +381,13 @@ pub(crate) fn emit_ladders(
             }
             // `c₁`, then `c₂` — its own draw, never `c₁` again — when a tree
             // of the step descends two layers: on the diagonal `c₂ = c₁` the
-            // plane cannot see `p₀₁ + δ, p₁₀ − δ`.
+            // plane cannot see `p₀₁ + δ, p₁₀ − δ`. Under `DoubleC2` every step
+            // draws `c₂` and uses it only then (the native rule).
             let c1 = transcript.sample_ext(b);
-            let c2 = step
-                .draws_second_challenge()
-                .then(|| transcript.sample_ext(b));
+            let used = step.draws_second_challenge();
+            let c2 = (used || form.c2_every_step())
+                .then(|| transcript.sample_ext(b))
+                .filter(|_| used);
 
             let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
             let mut claimed: Option<Ext> = None;
@@ -399,6 +438,21 @@ pub(crate) fn emit_ladders(
                 }
             }
             point = double_point.unwrap_or(single_point);
+            if k == 0
+                && let Some(dead) = counted
+            {
+                emit_counted_steps(
+                    b,
+                    transcript,
+                    ladder,
+                    &schedule,
+                    dead,
+                    &heights,
+                    &mut running,
+                    &mut leaves,
+                    &point,
+                );
+            }
         }
         // Each table's claim and output: its one tree's, or its chunks'
         // combined at `s'`, drawn after the bin's ladder (the host's
@@ -436,6 +490,163 @@ pub(crate) fn emit_ladders(
     (claims, outputs)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only (route 2, R3): on this thread, each bin's two-layer ladder runs its steps after
+    /// the first as the bounded counted form ([`emit_counted_steps`]) with this many dead slots.
+    pub(crate) static BOUNDED_DEAD_STEPS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn bounded_dead_steps() -> Option<usize> {
+    #[cfg(test)]
+    {
+        BOUNDED_DEAD_STEPS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+/// ★ Route 2 (R3, parity option b): a bin's steps `1..m` as the bounded form, under
+/// [`GkrLadder::DoubleC2`] (every step draws `c₂`, so every step exits at one sponge position).
+/// `schedule` is the bin's whole ladder (`m` steps: the two-layer ones, then a closing one-layer
+/// or mixed step when the tallest tree is odd); step 0 has run straight, so the transcript is
+/// post-squeeze at its `c₂` and `point` is step 0's point. The routine runs `m − 1 + dead` slots;
+/// slot `k` is live iff `a_k = [m > k]`, the bits derived from the count `m`, a verifier constant
+/// (the program the verifier derives from the admitted statement). Every slot draws `μ`, `2k`
+/// rounds, absorbs its halves and draws `c₁, c₂` from the carried state; a live slot is the real
+/// step (its relations, degree and halves, the proof's wires; a one-layer tree continues at
+/// `(c₁, ρ)`), a dead slot a nominal one (every tree two layers, zero payloads). The step's
+/// residual check is gated by `a_k`; the sponge state (pending halves and buffer), the running
+/// claims and the zero-padded point are carried through one MUX each. A tree's leaf is read at
+/// the live slot that reaches its input layer.
+#[allow(clippy::too_many_arguments)]
+fn emit_counted_steps(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    wires: &[LadderStepWires],
+    schedule: &[LadderStep],
+    dead: usize,
+    heights: &[usize],
+    running: &mut [(Ext, Ext)],
+    leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
+    point: &[Ext],
+) {
+    use super::route2_counts::{emit_active_bits, mux_squeezed_state};
+    let m = schedule.len();
+    let cap = m + dead;
+    let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+    let count = b.felt_const(crate::tables::types::FE::from(m as u64));
+    let active = emit_active_bits(b, count, cap, bits);
+    let zero = b.ext_const(&FEE::zero());
+    let mut state = transcript
+        .squeezed_state()
+        .expect("the first step ends just after a draw");
+    let mut padded: Vec<Ext> = point.to_vec();
+    padded.resize(2 * cap, zero);
+    let nominal = |k: usize| LadderStep {
+        parent: 2 * k,
+        degree: Relation::Double.degree(),
+        relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+    };
+    for (k, &a_k) in active.iter().enumerate().skip(1) {
+        let live = k < m;
+        let step = if live {
+            schedule[k].clone()
+        } else {
+            nominal(k)
+        };
+        let (sumcheck, halves): (Vec<Vec<Ext>>, Vec<[Ext; 4]>) = if live {
+            (wires[k].sumcheck.clone(), wires[k].halves.clone())
+        } else {
+            (
+                vec![vec![zero; step.degree]; step.parent],
+                vec![[zero; 4]; step.halves()],
+            )
+        };
+        assert_eq!(step.parent, 2 * k, "a double-ladder step over layer 2k");
+        let mut t = WhirTranscript::from_squeezed_state(state.clone());
+        let mu = t.sample_ext(b);
+        let mut rounds = Vec::with_capacity(step.parent);
+        for evaluations in &sumcheck {
+            assert_eq!(evaluations.len(), step.degree, "the step's degree");
+            for e in evaluations {
+                t.absorb_ext(b, *e);
+            }
+            rounds.push(t.sample_ext(b));
+        }
+        for h in &halves {
+            for v in h {
+                t.absorb_ext(b, *v);
+            }
+        }
+        // Every slot draws `c₁, c₂` (`DoubleC2`), live or dead, whatever its relations.
+        let c1 = t.sample_ext(b);
+        let c2 = t.sample_ext(b);
+        let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
+        let mut claimed: Option<Ext> = None;
+        for (j, &(a, _)) in step.relations.iter().enumerate() {
+            let (p, q) = running[a];
+            let with_p = match claimed {
+                None => p,
+                Some(acc) => b.emul_add(weights[2 * j], p, acc),
+            };
+            claimed = Some(b.emul_add(weights[2 * j + 1], q, with_p));
+        }
+        let claimed = claimed.expect("a step has a tree");
+        let residual = emit_sumcheck_rounds(b, claimed, &sumcheck, &rounds);
+        let eq_at = emit_eq_eval(b, &padded[..step.parent], &rounds);
+        let relation = emit_relation(b, &weights, &step.relations, &halves);
+        let expected = b.emul(eq_at, relation);
+        // Gated: a dead slot's residual is the prover's garbage, a live one must vanish.
+        let diff = b.esub(expected, residual);
+        let gated = b.emul_base(diff, a_k.as_felt());
+        b.assert_eq_ext(gated, zero);
+        let fresh_point: Vec<Ext> = [c1, c2].into_iter().chain(rounds).collect();
+        let mut at = 0;
+        for &(a, relation) in &step.relations {
+            let (p, q) = match relation {
+                Relation::Single => {
+                    let [p_lo, p_hi, q_lo, q_hi] = halves[at];
+                    (emit_line(b, p_lo, p_hi, c1), emit_line(b, q_lo, q_hi, c1))
+                }
+                Relation::Double => {
+                    let [p0_lo, p0_hi, q0_lo, q0_hi] = halves[at];
+                    let [p1_lo, p1_hi, q1_lo, q1_hi] = halves[at + 1];
+                    let p0 = emit_line(b, p0_lo, p0_hi, c1);
+                    let p1 = emit_line(b, p1_lo, p1_hi, c1);
+                    let q0 = emit_line(b, q0_lo, q0_hi, c1);
+                    let q1 = emit_line(b, q1_lo, q1_hi, c1);
+                    (emit_line(b, p0, p1, c2), emit_line(b, q0, q1, c2))
+                }
+            };
+            at += relation.halves();
+            let (old_p, old_q) = running[a];
+            running[a] = (
+                b.select(a_k, old_p.as_cell(), p.as_cell()).0.as_ext(),
+                b.select(a_k, old_q.as_cell(), q.as_cell()).0.as_ext(),
+            );
+            if live && heights[a] == step.parent + relation.layers() {
+                let reached: Vec<Ext> = match relation {
+                    Relation::Single => std::iter::once(c1)
+                        .chain(fresh_point[2..].iter().copied())
+                        .collect(),
+                    Relation::Double => fresh_point.clone(),
+                };
+                leaves[a] = Some((reached, running[a].0, running[a].1));
+            }
+        }
+        let fresh = t.squeezed_state().expect("a slot ends just after c₂");
+        state = mux_squeezed_state(b, a_k, &state, &fresh);
+        for (x, f) in padded.iter_mut().zip(fresh_point) {
+            *x = b.select(a_k, x.as_cell(), f.as_cell()).0.as_ext();
+        }
+    }
+    *transcript = WhirTranscript::from_squeezed_state(state);
+}
+
 /// The ladders' messages a class carries: every tree's output and one
 /// ladder a bin.
 struct LadderWires<'a> {
@@ -448,6 +659,7 @@ struct LadderWires<'a> {
 /// point, rebuild each table's rules with its own equality weights, absorb factor values and reduce
 /// shifted claims.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
 pub(crate) fn emit_argue_rest(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -457,6 +669,56 @@ pub(crate) fn emit_argue_rest(
     pairs: &[TablePairWires<'_>],
     local: bool,
     beta: Ext,
+) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    emit_argue_rest_xi(
+        b, transcript, proof, shapes, plan, pairs, local, beta, None, None,
+    )
+}
+
+/// Route 2, piece 10: the phase-C tap. `fork` receives the transcript exactly as phase C's last
+/// constraint round left it (before the factor absorb); with `replace` the argue does not absorb
+/// the factor values (the caller's carried absorb does, from `fork`: B7a's replacing mode).
+pub(crate) struct Tap<'a> {
+    pub fork: &'a mut Option<WhirTranscript>,
+    pub replace: bool,
+    /// Review R-ROUTE2-PHASEC-LEAF L1: phase C's native values, for the data-shape differential.
+    pub native: &'a mut Option<NativePhaseC>,
+}
+
+/// Phase C's native values at the tap (review R-ROUTE2-PHASEC-LEAF L1): `λ`, the claimed sum, the
+/// residual, each table's padded term (before its `λ^{s·t}` weight) and the rebuilt sum.
+#[derive(Clone, Debug)]
+pub(crate) struct NativePhaseC {
+    pub lambda: Ext,
+    pub claimed: Ext,
+    pub residual: Ext,
+    pub terms: Vec<Ext>,
+    pub rebuilt: Ext,
+}
+
+/// Route 2, B7a: phase G's results handed to a walk by a routed stream
+/// ([`super::route2_routing::emit_routed_group_g`]): each class member's claim and output, and
+/// `ξ` already drawn on the stream's transcript pair (the walk's transcript is the pair collapsed).
+pub(crate) struct RoutedG {
+    pub claims: Vec<ClassClaim>,
+    pub outputs: Vec<(Ext, Ext)>,
+    pub xi: Vec<Ext>,
+}
+
+/// [`emit_argue_rest`] with `ξ` drawn by the caller when `xi` is given (route 2: after a routed
+/// stream, `ξ` comes from its transcript pair).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_argue_rest_xi(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    proof: &BatchedArgueWires<'_>,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    pairs: &[TablePairWires<'_>],
+    local: bool,
+    beta: Ext,
+    xi: Option<Vec<Ext>>,
+    entry: Option<Tap<'_>>,
 ) -> Vec<(Vec<Ext>, Vec<Ext>)> {
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
@@ -475,9 +737,15 @@ pub(crate) fn emit_argue_rest(
     assert_eq!(proof.reduces.len(), n, "a reduction slot per table");
 
     // ── C: one front-loaded sumcheck ──
-    let xi: Vec<Ext> = (0..plan.num_vars)
-        .map(|_| transcript.sample_ext(b))
-        .collect();
+    let xi: Vec<Ext> = match xi {
+        Some(xi) => {
+            assert_eq!(xi.len(), plan.num_vars, "n_max draws of ξ");
+            xi
+        }
+        None => (0..plan.num_vars)
+            .map(|_| transcript.sample_ext(b))
+            .collect(),
+    };
     for pair in pairs
         .iter()
         .filter_map(|p| p.global)
@@ -557,54 +825,27 @@ pub(crate) fn emit_argue_rest(
     let max_roots = shapes.iter().map(|s| s.ir.num_roots()).max().unwrap_or(0);
     let betas = emit_challenge_powers(b, beta, max_roots);
     let mut rebuilt: Option<Ext> = None;
+    let mut native_terms = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
-        let num_vars = shape.num_vars;
-        let at = &r[..num_vars];
-        let (weight_r, weight_z) = weight_slots(shape.kinds.len());
-        let present: Vec<(usize, PairWires<'_>)> = [(1, pairs[t].global), (3, pairs[t].local)]
-            .into_iter()
-            .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
-            .collect();
-        let mut public: Vec<Ext> = shape
-            .ir
-            .public_selectors()
-            .iter()
-            .map(|selector| emit_selector(b, *selector, at))
-            .collect();
-        public.push(emit_eq_eval(b, &xi[..num_vars], at));
-        // Each pair's `eq` weight at its claim's row point, in pair order:
-        // the weight slots after the zerocheck's.
-        for (_, pair) in &present {
-            let (claim_point, _, _) = pair.claim;
-            let row_point = &claim_point[claim_point.len() - num_vars..];
-            public.push(emit_eq_eval(b, row_point, at));
-        }
-        let values = weave(shape.kinds, &proof.factor_values[t], &public);
-        let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
-        let zerocheck = b.emul(values[weight_r], combined);
-        let mut value = zerocheck;
-        for (k, (first, pair)) in present.iter().enumerate() {
-            let (claim_point, _, _) = pair.claim;
-            let bus = emit_claim_statements(
-                b,
-                pair.bus,
-                &BusInputs {
-                    claim_point,
-                    num_row_vars: num_vars,
-                    z: pair.z,
-                    alpha_powers: pair.alpha_powers,
-                    values: &values,
-                    weight: weight_z + k,
-                },
-            );
-            let (ln, ld) = pair_powers(*first);
-            value = b.emul_add(ln, bus.numerator, value);
-            value = b.emul_add(ld, bus.denominator, value);
-        }
-        let term = match suffix[num_vars] {
-            Some(padding) if num_vars < plan.num_vars => b.emul(value, padding),
-            _ => value,
+        let padding = match suffix[shape.num_vars] {
+            Some(padding) if shape.num_vars < plan.num_vars => Some(padding),
+            _ => None,
         };
+        let term = emit_table_term(
+            b,
+            shape,
+            pairs[t],
+            &proof.factor_values[t],
+            &TermContext {
+                r: &r,
+                xi: &xi,
+                betas: &betas,
+                lambdas: [lambda, lambda2, lambda3],
+                lambda4,
+            },
+            padding,
+        );
+        native_terms.push(term);
         rebuilt = Some(match rebuilt {
             None => term,
             Some(acc) => b.emul_add(weights[t], term, acc),
@@ -613,9 +854,34 @@ pub(crate) fn emit_argue_rest(
     let rebuilt = rebuilt.expect("a proof argues a table");
     // The host's `BatchMismatch`.
     b.assert_eq_ext(rebuilt, residual);
-    for values in proof.factor_values {
-        for v in values {
-            transcript.absorb_ext(b, *v);
+    // Route 2: the fork the last constraint round left, for the carried opening's entry. In the
+    // replacing mode the carried absorb (seed, factor occurrence, column occurrence) is the
+    // caller's, from that fork: no factor absorb here.
+    let mut replaced = false;
+    if let Some(tap) = entry {
+        *tap.fork = Some(transcript.clone());
+        *tap.native = Some(NativePhaseC {
+            lambda,
+            claimed,
+            residual,
+            terms: native_terms,
+            rebuilt,
+        });
+        replaced = tap.replace;
+    }
+    // Review R-ROUTE2-REPLACE L1, fail closed at emission: a replaced argue skips the factor
+    // absorb, so a shifted table's claim reduction would run on a fork that never absorbed its
+    // factor values. Admission refuses a shifted table first (`check_no_shift`); this holds
+    // independently of it.
+    assert!(
+        !(replaced && plan.shapes.iter().any(|s| s.shifted)),
+        "route 2: a replaced argue with a shifted table"
+    );
+    if !replaced {
+        for values in proof.factor_values {
+            for v in values {
+                transcript.absorb_ext(b, *v);
+            }
         }
     }
 
@@ -648,10 +914,147 @@ pub(crate) fn emit_argue_rest(
     tables
 }
 
+/// The C phase's challenges a table's term reads: the constraint point `r` (its first `n_T`
+/// coordinates are the table's row point), `ξ`, the `β` powers, `λ, λ², λ³` and, in a group that
+/// argues local lookups, `λ⁴`.
+#[derive(Clone, Copy)]
+pub(crate) struct TermContext<'a> {
+    pub(crate) r: &'a [Ext],
+    pub(crate) xi: &'a [Ext],
+    pub(crate) betas: &'a [Ext],
+    pub(crate) lambdas: [Ext; 3],
+    pub(crate) lambda4: Option<Ext>,
+}
+
+/// One table's term of the C phase's rebuilt sum ([`emit_argue_rest`]): its rules with its own
+/// equality weights at its row point, plus each bus pair's numerator and denominator statements at
+/// `λ^j`, times `padding` (`Π_{j ≥ n_T} r_j`) for a table shorter than the group. A pure function of
+/// its inputs: route 2's typed slots evaluate it away from the group's fork.
+pub(crate) fn emit_table_term(
+    b: &mut LfmBuilder,
+    shape: &TableShape<'_>,
+    pair: TablePairWires<'_>,
+    factor_values: &[Ext],
+    ctx: &TermContext<'_>,
+    padding: Option<Ext>,
+) -> Ext {
+    let num_vars = shape.num_vars;
+    let at = &ctx.r[..num_vars];
+    let mut public: Vec<Ext> = shape
+        .ir
+        .public_selectors()
+        .iter()
+        .map(|selector| emit_selector(b, *selector, at))
+        .collect();
+    public.push(emit_eq_eval(b, &ctx.xi[..num_vars], at));
+    // Each pair's `eq` weight at its claim's row point, in pair order:
+    // the weight slots after the zerocheck's.
+    for pair in [pair.global, pair.local].into_iter().flatten() {
+        let (claim_point, _, _) = pair.claim;
+        let row_point = &claim_point[claim_point.len() - num_vars..];
+        public.push(emit_eq_eval(b, row_point, at));
+    }
+    emit_table_term_at(
+        b,
+        shape,
+        pair,
+        factor_values,
+        ctx,
+        &public,
+        num_vars,
+        padding,
+    )
+}
+
+/// [`emit_table_term`] after its public factors. `public` holds the table's selectors at its row
+/// point, `eq(ξ, row point)` and each present pair's `eq(claim row point, row point)`, in that
+/// order; each pair's claim point ends with `row_vars` row coordinates (zero when the caller
+/// passes the interaction coordinates alone, as a route-2 slot of counted height does). Reads
+/// `ctx`'s `β` powers and `λ` powers only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_table_term_at(
+    b: &mut LfmBuilder,
+    shape: &TableShape<'_>,
+    pair: TablePairWires<'_>,
+    factor_values: &[Ext],
+    ctx: &TermContext<'_>,
+    public: &[Ext],
+    row_vars: usize,
+    padding: Option<Ext>,
+) -> Ext {
+    emit_table_term_at_with(
+        b,
+        shape,
+        pair,
+        factor_values,
+        ctx,
+        public,
+        row_vars,
+        padding,
+        [None, None],
+    )
+}
+
+/// [`emit_table_term_at`] with each class pair's per-interaction fingerprint extras (`[global,
+/// local]`; route 2's D10, [`super::whir_bus::emit_claim_statements_with`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_table_term_at_with(
+    b: &mut LfmBuilder,
+    shape: &TableShape<'_>,
+    pair: TablePairWires<'_>,
+    factor_values: &[Ext],
+    ctx: &TermContext<'_>,
+    public: &[Ext],
+    row_vars: usize,
+    padding: Option<Ext>,
+    extras: [Option<&[Ext]>; 2],
+) -> Ext {
+    let [lambda, lambda2, lambda3] = ctx.lambdas;
+    let pair_powers = |first: usize| -> (Ext, Ext) {
+        match first {
+            1 => (lambda, lambda2),
+            _ => (lambda3, ctx.lambda4.expect("a local pair in a local group")),
+        }
+    };
+    let betas = ctx.betas;
+    let (weight_r, weight_z) = weight_slots(shape.kinds.len());
+    let present: Vec<(usize, PairWires<'_>)> = [(1, pair.global), (3, pair.local)]
+        .into_iter()
+        .filter_map(|(first, pair)| pair.map(|pair| (first, pair)))
+        .collect();
+    let values = weave(shape.kinds, factor_values, public);
+    let combined = emit_combine(b, shape.ir, &betas[..shape.ir.num_roots()], &values);
+    let zerocheck = b.emul(values[weight_r], combined);
+    let mut value = zerocheck;
+    for (k, (first, pair)) in present.iter().enumerate() {
+        let (claim_point, _, _) = pair.claim;
+        let bus = super::whir_bus::emit_claim_statements_with(
+            b,
+            pair.bus,
+            &BusInputs {
+                claim_point,
+                num_row_vars: row_vars,
+                z: pair.z,
+                alpha_powers: pair.alpha_powers,
+                values: &values,
+                weight: weight_z + k,
+            },
+            extras[usize::from(*first == 3)],
+        );
+        let (ln, ld) = pair_powers(*first);
+        value = b.emul_add(ln, bus.numerator, value);
+        value = b.emul_add(ld, bus.denominator, value);
+    }
+    match padding {
+        Some(padding) => b.emul(value, padding),
+        None => value,
+    }
+}
+
 /// A table's column claims when every committed factor reads its column
 /// unshifted: each column's claim is its factor's value, and a column read
 /// twice must be claimed the same both times (an assert each).
-fn emit_direct_columns(
+pub(crate) fn emit_direct_columns(
     b: &mut LfmBuilder,
     sources: &[FactorSource],
     factor_values: &[Ext],
@@ -724,6 +1127,17 @@ pub fn batched_argue_cost(
     ladder: GkrLadder,
     entry: SpongeEntry,
 ) -> TableCost {
+    batched_argue_cost_capped(shapes, plan, ladder, entry, None)
+}
+
+/// [`batched_argue_cost`] with route 2's bounded ladder at `cap` ([`emit_ladders`]).
+pub(crate) fn batched_argue_cost_capped(
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    ladder: GkrLadder,
+    entry: SpongeEntry,
+    cap: Option<usize>,
+) -> TableCost {
     let pairs: Vec<CostPairs<'_>> = shapes
         .iter()
         .map(|shape| CostPairs {
@@ -734,7 +1148,7 @@ pub fn batched_argue_cost(
     let mut leg = Cost::default();
     let mut schedule = SpongeSchedule::new(entry);
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder, cap);
     argue_rest_cost(
         &mut leg,
         &mut schedule,
@@ -759,11 +1173,12 @@ pub(crate) fn batched_argue_cost_classed(
     pairs: &[CostPairs<'_>],
     ladder: GkrLadder,
     entry: SpongeEntry,
+    cap: Option<usize>,
 ) -> TableCost {
     let mut leg = Cost::default();
     let mut schedule = SpongeSchedule::new(entry);
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, global, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, global, ladder, cap);
     argue_rest_cost(
         &mut leg,
         &mut schedule,
@@ -815,44 +1230,43 @@ fn ladders_cost(
     degrees: &mut Vec<usize>,
     plan: &ArguePlan,
     ladder: GkrLadder,
+    cap: Option<usize>,
 ) {
-    let one = FEE::one();
-    let zero = FEE::zero();
     for bin in &plan.bins {
         let heights = tree_heights(plan, bin);
         absorb_ext(leg, schedule, 2 * heights.len());
-        for step in ladder_steps(&heights, ladder) {
-            let LadderStep {
-                parent: i,
-                degree,
-                ref relations,
-            } = step;
-            let active = relations.len();
-            draw_ext(leg, schedule, 1);
-            for _ in 0..i {
-                absorb_ext(leg, schedule, degree);
-                draw_ext(leg, schedule, 1);
+        let steps = ladder_steps(&heights, ladder);
+        let m = steps.len();
+        // Route 2's bounded form ([`emit_counted_steps`]): the steps after the first as `cap`
+        // slots, the live ones on the schedule, the dead ones (nominal: every tree two layers)
+        // each on a copy of the carried state, their compressions charged.
+        let counted = cap.filter(|_| ladder.c2_every_step() && m >= 1);
+        if let Some(cap) = counted {
+            let bits = usize::BITS as usize - cap.leading_zeros() as usize;
+            // The active bits: the counter's decomposition, then a bit-dec a slot.
+            leg.ops(2 * bits + 1 + (cap + 1) * (bits + 3));
+        }
+        for (k, step) in steps.iter().enumerate() {
+            step_cost(leg, schedule, degrees, step, ladder);
+            if counted.is_some() && k >= 1 {
+                leg.ops(slot_mux_rows(step));
             }
-            absorb_ext(leg, schedule, 4 * step.halves());
-            draw_ext(
-                leg,
-                schedule,
-                1 + usize::from(step.draws_second_challenge()),
-            );
-
-            leg.constant(one);
-            leg.ops(challenge_powers_rows(2 * active));
-            leg.ops(2 * active - 1);
-            leg.ops(i * sumcheck_round_rows(degree));
-            if i > 0 {
-                degrees.push(degree);
+            if k + 1 == m
+                && let Some(cap) = counted
+            {
+                for slot in m..cap {
+                    let nominal = LadderStep {
+                        parent: 2 * slot,
+                        degree: Relation::Double.degree(),
+                        relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
+                    };
+                    let mut copy = schedule.clone();
+                    let before = copy.spent();
+                    step_cost(leg, &mut copy, &mut Vec::new(), &nominal, ladder);
+                    schedule.charge(copy.spent() - before);
+                    leg.ops(slot_mux_rows(&nominal));
+                }
             }
-            leg.ops(eq_eval_rows_again(i));
-            leg.ops(relation_rows(relations));
-            leg.op();
-            leg.ops(ASSERT_ROWS);
-            leg.constant(zero);
-            leg.ops(descend_rows(relations));
         }
         // A cut table's `ℓ` draws, its eq table over them, the two sums and
         // the padding chunks' weights, and its outputs added as fractions.
@@ -868,6 +1282,133 @@ fn ladders_cost(
             leg.ops(3 * (chunks.count - 1));
         }
     }
+}
+
+/// Test only (route-2 T2 slice 1 pricing): one ladder step under the production cost model
+/// ([`step_cost`]) from a post-squeeze entry (32 bytes pending, nothing in hand): its operation
+/// rows, its absorbed and drawn extension elements (the `Unpack`/`Pack` rows among the operations),
+/// its BLAKE3 compressions, and the counted slot's MUX rows ([`slot_mux_rows`]).
+#[cfg(test)]
+pub(crate) fn priced_step(step: &LadderStep, ladder: GkrLadder) -> (usize, usize, usize, usize) {
+    use super::whir_transcript::{ByteSpongeEntry, CANDIDATES_PER_SQUEEZE};
+    let mut leg = Cost::default();
+    let mut schedule = SpongeSchedule::new(SpongeEntry::Bytes(ByteSpongeEntry {
+        segment: 32,
+        out_pos: CANDIDATES_PER_SQUEEZE,
+    }));
+    step_cost(&mut leg, &mut schedule, &mut Vec::new(), step, ladder);
+    let draws =
+        2 + step.parent + usize::from(step.draws_second_challenge() || ladder.c2_every_step());
+    let lanes = step.parent * step.degree + 4 * step.halves() + draws;
+    (
+        leg.operations(),
+        lanes,
+        schedule.spent(),
+        slot_mux_rows(step),
+    )
+}
+
+/// Test only (route-2 T2 slice 1a pricing): one table's share of phases C and Rd under the
+/// production cost model ([`argue_rest_cost`]'s per-table body, its bus as one global class): its
+/// operation rows, its factor values absorbed, and its claim reduction's BLAKE3 compressions
+/// from a post-squeeze entry (shifted tables only, the trailing column absorbs hashed).
+#[cfg(test)]
+pub(crate) fn priced_table_rest(
+    shape: &TableShape<'_>,
+    shifted: bool,
+    nmax: usize,
+) -> (usize, usize, usize) {
+    use super::whir_transcript::{ByteSpongeEntry, CANDIDATES_PER_SQUEEZE};
+    let mut leg = Cost::default();
+    let num_vars = shape.num_vars;
+    for selector in shape.ir.public_selectors() {
+        selector_cost(*selector, num_vars, &mut leg);
+    }
+    leg.ops(2 * eq_eval_rows_again(num_vars));
+    leg.ops(combine_rows(shape.ir) - dag_constant_rows(shape.ir));
+    leg.op();
+    leg.merge(&claim_statements_cost(shape.bus, num_vars));
+    leg.ops(2);
+    if num_vars < nmax {
+        leg.op();
+    }
+    leg.op();
+    let sources = shape.sources();
+    let mut compressions = 0;
+    if shifted {
+        leg.ops(claim_reduce_rows(&sources, shape.num_columns, num_vars));
+        let mut schedule = SpongeSchedule::new(SpongeEntry::Bytes(ByteSpongeEntry {
+            segment: 32,
+            out_pos: CANDIDATES_PER_SQUEEZE,
+        }));
+        for _ in 0..sources.len() {
+            schedule.absorb(COORDINATES_PER_EXT);
+        }
+        schedule.draw_ext();
+        for _ in 0..num_vars {
+            for _ in 0..REDUCE_DEGREE {
+                schedule.absorb(COORDINATES_PER_EXT);
+            }
+            schedule.draw_ext();
+        }
+        for _ in 0..shape.num_columns {
+            schedule.absorb(COORDINATES_PER_EXT);
+        }
+        schedule.state();
+        compressions = schedule.spent();
+    } else {
+        let mut seen = vec![false; shape.num_columns];
+        for source in &sources {
+            if seen[source.column] {
+                leg.ops(ASSERT_ROWS);
+            }
+            seen[source.column] = true;
+        }
+    }
+    (leg.operations(), sources.len(), compressions)
+}
+
+/// Rows a counted slot adds over its step: a MUX a carried sponge cell (8 halves, 2 buffer
+/// words), two a running claim, one a point coordinate; the gated residual (a difference, a
+/// product).
+fn slot_mux_rows(step: &LadderStep) -> usize {
+    10 + 2 * step.relations.len() + (step.parent + 2) + 2
+}
+
+/// One ladder step's rows and sponge operations ([`emit_ladders`]' per-step body).
+fn step_cost(
+    leg: &mut Cost,
+    schedule: &mut SpongeSchedule,
+    degrees: &mut Vec<usize>,
+    step: &LadderStep,
+    ladder: GkrLadder,
+) {
+    let (i, degree, relations) = (step.parent, step.degree, &step.relations);
+    let active = relations.len();
+    draw_ext(leg, schedule, 1);
+    for _ in 0..i {
+        absorb_ext(leg, schedule, degree);
+        draw_ext(leg, schedule, 1);
+    }
+    absorb_ext(leg, schedule, 4 * step.halves());
+    draw_ext(
+        leg,
+        schedule,
+        1 + usize::from(step.draws_second_challenge() || ladder.c2_every_step()),
+    );
+    leg.constant(FEE::one());
+    leg.ops(challenge_powers_rows(2 * active));
+    leg.ops(2 * active - 1);
+    leg.ops(i * sumcheck_round_rows(degree));
+    if i > 0 {
+        degrees.push(degree);
+    }
+    leg.ops(eq_eval_rows_again(i));
+    leg.ops(relation_rows(relations));
+    leg.op();
+    leg.ops(ASSERT_ROWS);
+    leg.constant(FEE::zero());
+    leg.ops(descend_rows(relations));
 }
 
 /// Phases C and Rd's cost ([`emit_argue_rest`]).
@@ -1008,6 +1549,10 @@ pub(crate) struct BatchedStore {
     pub(crate) factor_values: Vec<Vec<Ext>>,
     /// Per table, a shifted table's reduction rounds and column values.
     reduce_parts: Vec<Option<ReduceParts>>,
+    /// Route 2 (lane r2e2e-25, the leaf tail): a typed group's carried stream cells past its
+    /// factor values, hinted in the SAME block as them ([`hint_batched_after_g_at`] with a stream
+    /// size), so the hint count is the stream's, not the block's column count.
+    pub(crate) stream_tail: Option<Vec<Ext>>,
 }
 
 /// A reduction's rounds and column values, as wires.
@@ -1128,8 +1673,71 @@ pub(crate) fn hint_batched_classed(
                 .collect()
         })
         .collect();
-    let constraint = (0..plan.num_vars).map(|_| take(b, plan.degree)).collect();
-    let factor_values = shapes.iter().map(|s| take(b, s.sources().len())).collect();
+    let mut store = hint_batched_after_g(b, arena, at, shapes, plan);
+    store.bus_outputs = bus_outputs;
+    store.gkr = gkr;
+    store
+}
+
+/// Route 2, B7a: a batched argue's wires after phase G ([`push_batched_words_after_g`]'s order);
+/// the store's phase-G wires are empty (a routed group's come from the routed stream).
+pub(crate) fn hint_batched_after_g(
+    b: &mut LfmBuilder,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+) -> BatchedStore {
+    hint_batched_after_g_at(b, arena, at, shapes, plan, None)
+}
+
+/// [`hint_batched_after_g`] with the constraint rounds at DATA shape when `rounds_at` is
+/// `Some((K, D_cap))` (route 2's replacing mode, a typed group: `K` round slots of `D_cap` values,
+/// whatever the group's height and degree; the packer writes the native rounds zero-padded,
+/// [`push_batched_words_after_g_at`]), so the hint count is the tuple's, not the block's.
+pub(crate) fn hint_batched_after_g_at(
+    b: &mut LfmBuilder,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    rounds_at: Option<(usize, usize)>,
+) -> BatchedStore {
+    hint_batched_after_g_stream(b, arena, at, shapes, plan, rounds_at, None)
+}
+
+/// [`hint_batched_after_g_at`] that, with `stream_cells = Some(S)`, hints the carried stream's
+/// remaining `S - C` cells right after the `C` factor values (no shifted table: a reduction would
+/// sit between them; refused by the caller's typed path), so the whole stream is ONE hint block.
+pub(crate) fn hint_batched_after_g_stream(
+    b: &mut LfmBuilder,
+    arena: super::instr::ArenaId,
+    at: &mut u32,
+    shapes: &[TableShape<'_>],
+    plan: &ArguePlan,
+    rounds_at: Option<(usize, usize)>,
+    stream_cells: Option<usize>,
+) -> BatchedStore {
+    let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<Ext> {
+        (0..count)
+            .map(|_| {
+                let wire = b.hint_word(arena, *at).as_ext();
+                *at += 1;
+                wire
+            })
+            .collect()
+    };
+    let bus_outputs = Vec::new();
+    let gkr = Vec::new();
+    let constraint = match rounds_at {
+        Some((k, d_cap)) => (0..k).map(|_| take(b, d_cap)).collect(),
+        None => (0..plan.num_vars).map(|_| take(b, plan.degree)).collect(),
+    };
+    let factor_values: Vec<Vec<Ext>> = shapes.iter().map(|s| take(b, s.sources().len())).collect();
+    let stream_tail = stream_cells.map(|total| {
+        let c: usize = factor_values.iter().map(Vec::len).sum();
+        take(b, total.saturating_sub(c))
+    });
     let reduce_parts = shapes
         .iter()
         .enumerate()
@@ -1148,6 +1756,7 @@ pub(crate) fn hint_batched_classed(
         constraint,
         factor_values,
         reduce_parts,
+        stream_tail,
     }
 }
 
@@ -1171,8 +1780,81 @@ pub(crate) fn push_batched_words(
             }
         }
     }
-    for round in &argue.constraint.rounds {
-        words.extend(round.evaluations.iter().map(ext_word));
+    push_batched_words_after_g(words, argue);
+}
+
+/// Route 2, B7a: a batched argue's words after phase G (constraint rounds, factor values,
+/// reductions), in [`hint_batched_after_g`]'s order: a routed group's G words are
+/// `route2_routing::push_routed_words`'.
+pub(crate) fn push_batched_words_after_g(
+    words: &mut Vec<super::word::LfmWord>,
+    argue: &stark::multilinear_table::BatchedArgue<crate::tables::types::GoldilocksExtension>,
+) {
+    push_batched_words_after_g_at(words, argue, None)
+        .expect("the native rounds need no data shape");
+}
+
+/// [`push_batched_words_after_g`] with the constraint rounds at DATA shape when `rounds_at` is
+/// `Some((K, D_cap))` ([`hint_batched_after_g_at`]): each native round's evaluations then zeros to
+/// `D_cap`, then `D_cap` zeros a slot past the native rounds (the canonical zeros the counted
+/// rounds' bounded absorb expects past the count). A native round past `K` or wider than `D_cap`
+/// is refused.
+pub(crate) fn push_batched_words_after_g_at(
+    words: &mut Vec<super::word::LfmWord>,
+    argue: &stark::multilinear_table::BatchedArgue<crate::tables::types::GoldilocksExtension>,
+    rounds_at: Option<(usize, usize)>,
+) -> Result<(), String> {
+    use super::word::ext_word;
+    let zero = ext_word(&crate::tables::types::FEE::zero());
+    match rounds_at {
+        None => {
+            for round in &argue.constraint.rounds {
+                words.extend(round.evaluations.iter().map(ext_word));
+            }
+        }
+        Some((k, d_cap)) => {
+            let rounds: Vec<&[crate::tables::types::FEE]> = argue
+                .constraint
+                .rounds
+                .iter()
+                .map(|r| &r.evaluations[..])
+                .collect();
+            #[allow(unused_mut)]
+            let mut packed: Vec<super::word::LfmWord> = rounds_at_data(&rounds, k, d_cap)?
+                .into_iter()
+                .map(|v| v.map_or(zero, ext_word))
+                .collect();
+            // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR), review
+            // R-ROUTE2-ROUNDS M1: `rounds-pad-nonzero` writes 1 at value `d` of round 0 when its
+            // degree `d < D_cap` (a LIVE round's padding: the bounded absorb's zero tail must
+            // refuse); `rounds-dead-junk` writes junk at value `D_cap - 1` of the LAST slot when
+            // it is past the native rounds (a DEAD slot's block-1 cell: unread, must prove).
+            #[cfg(feature = "r2-fault")]
+            match super::route2_open::r2_fault_word().as_deref() {
+                Some("rounds-pad-nonzero") => {
+                    if let Some(d) = rounds.first().map(|r| r.len()).filter(|&d| d < d_cap) {
+                        eprintln!(
+                            "R2FAULT rounds-pad-nonzero: round 0 of degree {d}: value {d} set to 1 \
+                             ({} native rounds)",
+                            rounds.len()
+                        );
+                        packed[d] = ext_word(&crate::tables::types::FEE::one());
+                    }
+                }
+                Some("rounds-dead-junk") if rounds.len() < k => {
+                    eprintln!(
+                        "R2FAULT rounds-dead-junk: slot {} (dead: {} native rounds) value {} junk",
+                        k - 1,
+                        rounds.len(),
+                        d_cap - 1
+                    );
+                    packed[(k - 1) * d_cap + d_cap - 1] =
+                        ext_word(&crate::tables::types::FEE::from(0x5EED_u64));
+                }
+                _ => {}
+            }
+            words.extend(packed);
+        }
     }
     for values in &argue.factor_values {
         words.extend(values.iter().map(ext_word));
@@ -1183,6 +1865,31 @@ pub(crate) fn push_batched_words(
         }
         words.extend(reduce.column_values.iter().map(ext_word));
     }
+    Ok(())
+}
+
+/// The constraint rounds at the DATA shape ([`push_batched_words_after_g_at`]): `K · D_cap` entries,
+/// slot `j` the native round `j`'s evaluations then `None` (a canonical zero) to `D_cap`, every
+/// slot past the native rounds all `None`. Refused: more rounds than `K`, a round wider than
+/// `D_cap`.
+pub(crate) fn rounds_at_data<'a, T>(
+    rounds: &[&'a [T]],
+    k: usize,
+    d_cap: usize,
+) -> Result<Vec<Option<&'a T>>, String> {
+    if rounds.len() > k || rounds.iter().any(|r| r.len() > d_cap) {
+        return Err(format!(
+            "route 2: {} constraint rounds past the {k} x {d_cap} data shape",
+            rounds.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(k * d_cap);
+    for j in 0..k {
+        let evals = rounds.get(j).copied().unwrap_or(&[]);
+        out.extend(evals.iter().map(Some));
+        out.extend(std::iter::repeat_n(None, d_cap - evals.len()));
+    }
+    Ok(out)
 }
 
 /// One LogUp class of a group's tables, as the leg reads it — the host's
@@ -1304,10 +2011,11 @@ pub(crate) fn local_ladders_cost(
     plan: &ArguePlan,
     ladder: GkrLadder,
     mut schedule: SpongeSchedule,
+    cap: Option<usize>,
 ) -> TableCost {
     let mut leg = Cost::default();
     let mut degrees: Vec<usize> = Vec::new();
-    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder);
+    ladders_cost(&mut leg, &mut schedule, &mut degrees, plan, ladder, cap);
     finish_cost(leg, schedule, degrees)
 }
 
@@ -1340,19 +2048,29 @@ pub(crate) fn emit_batched_walk_classed(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
+    routed: Option<RoutedG>,
+    tap: Option<bool>,
 ) -> super::whir_epoch::TableWalk {
     let n = shapes.len();
     assert_eq!(n, plans.len(), "one preprocessed plan per table");
     assert_eq!(n, slots.len(), "one slot map per table");
     assert_eq!(local.claims.len(), n, "a local claim slot per table");
-    let (claims, outputs) = emit_ladders(
-        b,
-        transcript,
-        &store.bus_outputs,
-        &store.gkr,
-        &global.plan,
-        ladder,
-    );
+    let (claims, outputs, xi) = match routed {
+        Some(r) => (r.claims, r.outputs, Some(r.xi)),
+        None => {
+            let (claims, outputs) = emit_ladders(
+                b,
+                transcript,
+                &store.bus_outputs,
+                &store.gkr,
+                &global.plan,
+                ladder,
+                cap,
+            );
+            (claims, outputs, None)
+        }
+    };
     let pairs: Vec<TablePairWires<'_>> = (0..n)
         .map(|t| TablePairWires {
             global: global.member(t).map(|k| PairWires {
@@ -1373,7 +2091,9 @@ pub(crate) fn emit_batched_walk_classed(
         })
         .collect();
     let reduces = store.reduces();
-    let tables = emit_argue_rest(
+    let mut entry = None;
+    let mut native = None;
+    let tables = emit_argue_rest_xi(
         b,
         transcript,
         &BatchedArgueWires {
@@ -1388,12 +2108,20 @@ pub(crate) fn emit_batched_walk_classed(
         &pairs,
         true,
         beta,
+        xi,
+        tap.map(|replace| Tap {
+            fork: &mut entry,
+            replace,
+            native: &mut native,
+        }),
     );
     let mut walk = super::whir_epoch::TableWalk {
         outputs,
         points: Vec::with_capacity(n),
         widths: Vec::with_capacity(n),
         values: Vec::new(),
+        entry,
+        native,
     };
     for (t, (point, columns)) in tables.into_iter().enumerate() {
         super::whir_epoch::emit_preprocessed_leg_at(
@@ -1425,32 +2153,85 @@ pub(crate) fn emit_batched_walk(
     z: Ext,
     alpha_powers: &[Ext],
     beta: Ext,
+    cap: Option<usize>,
+    routed: Option<RoutedG>,
+    tap: Option<bool>,
 ) -> super::whir_epoch::TableWalk {
     assert_eq!(shapes.len(), plans.len(), "one preprocessed plan per table");
     assert_eq!(shapes.len(), slots.len(), "one slot map per table");
     let reduces = store.reduces();
-    let verdict = emit_batched_argue(
-        b,
-        transcript,
-        &BatchedArgueWires {
-            bus_outputs: &store.bus_outputs,
-            gkr: &store.gkr,
-            constraint: &store.constraint,
-            factor_values: &store.factor_values,
-            reduces: &reduces,
-        },
-        shapes,
-        plan,
-        ladder,
-        z,
-        alpha_powers,
-        beta,
-    );
+    let wires = BatchedArgueWires {
+        bus_outputs: &store.bus_outputs,
+        gkr: &store.gkr,
+        constraint: &store.constraint,
+        factor_values: &store.factor_values,
+        reduces: &reduces,
+    };
+    let mut entry = None;
+    let mut native = None;
+    let verdict = match routed {
+        None => emit_batched_argue(
+            b,
+            transcript,
+            &wires,
+            shapes,
+            plan,
+            ladder,
+            z,
+            alpha_powers,
+            beta,
+            cap,
+            tap.map(|replace| Tap {
+                fork: &mut entry,
+                replace,
+                native: &mut native,
+            }),
+        ),
+        // Route 2, B7a: phase G was the routed stream's; phase C onward as [`emit_batched_argue`].
+        Some(r) => {
+            assert_eq!(r.claims.len(), shapes.len(), "a claim per table");
+            let pairs: Vec<TablePairWires<'_>> = shapes
+                .iter()
+                .zip(&r.claims)
+                .map(|(shape, claim)| TablePairWires {
+                    global: Some(PairWires {
+                        claim,
+                        bus: shape.bus,
+                        z,
+                        alpha_powers,
+                    }),
+                    local: None,
+                })
+                .collect();
+            let tables = emit_argue_rest_xi(
+                b,
+                transcript,
+                &wires,
+                shapes,
+                plan,
+                &pairs,
+                false,
+                beta,
+                Some(r.xi.clone()),
+                tap.map(|replace| Tap {
+                    fork: &mut entry,
+                    replace,
+                    native: &mut native,
+                }),
+            );
+            BatchedVerdictWires {
+                bus_outputs: r.outputs.clone(),
+                tables,
+            }
+        }
+    };
     let mut walk = super::whir_epoch::TableWalk {
         outputs: Vec::with_capacity(shapes.len()),
         points: Vec::with_capacity(shapes.len()),
         widths: Vec::with_capacity(shapes.len()),
         values: Vec::new(),
+        entry,
+        native,
     };
     for (t, ((point, columns), output)) in verdict
         .tables
@@ -1470,4 +2251,27 @@ pub(crate) fn emit_batched_walk(
         walk.points.push(table.point);
     }
     walk
+}
+
+#[cfg(test)]
+mod rounds_at_data_tests {
+    /// Lane r2e2e-25: the packer's data-shape rounds: each native round's evaluations at its slot
+    /// start, zeros to `D_cap`, zero slots past the native rounds; refused past `K` or `D_cap`.
+    #[test]
+    fn the_rounds_pack_at_the_data_shape() {
+        let (a, b2) = ([1u64, 2], [3u64, 4, 5]);
+        let rounds: Vec<&[u64]> = vec![&a, &b2];
+        let got = super::rounds_at_data(&rounds, 3, 4).expect("fits");
+        let flat: Vec<u64> = got.iter().map(|v| v.copied().unwrap_or(0)).collect();
+        assert_eq!(flat, vec![1, 2, 0, 0, 3, 4, 5, 0, 0, 0, 0, 0]);
+        assert_eq!(got.len(), 12, "K x D_cap whatever the native count");
+        assert!(
+            super::rounds_at_data(&rounds, 1, 4).is_err(),
+            "more rounds than K"
+        );
+        assert!(
+            super::rounds_at_data(&rounds, 3, 2).is_err(),
+            "a round wider than D_cap"
+        );
+    }
 }

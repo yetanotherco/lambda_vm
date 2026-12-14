@@ -1556,14 +1556,14 @@ pub fn owner_budget() -> OwnerBudget {
 }
 
 /// Whether the GKR trees a bin builds under `ladder` take the default layout
-/// (the double ladder skipping the odd levels below the input, two levels
-/// folded a pass), the one an owner's admission prices. Always without a card.
+/// (a two-layer ladder skipping the odd levels below the input, two levels
+/// folded a pass), the one an owner's admission prices. Both two-layer
+/// ladders build the same trees (`DoubleC2` only draws `c₂` on more steps).
+/// Always without a card.
 pub fn gkr_tree_layout_is_default(ladder: crate::gkr_lockstep::GkrLadder) -> bool {
     #[cfg(feature = "cuda")]
     {
-        ladder == crate::gkr_lockstep::GkrLadder::Double
-            && skip_middle_word()
-            && math_cuda::gkr::two_level_folds::enabled()
+        ladder.layers() == 2 && skip_middle_word() && math_cuda::gkr::two_level_folds::enabled()
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -2282,7 +2282,7 @@ pub fn carry_bytes(cells: usize) -> u64 {
 pub fn with_gkr_tree_layout<R>(ladder: crate::gkr_lockstep::GkrLadder, f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "cuda")]
     {
-        let skip = ladder == crate::gkr_lockstep::GkrLadder::Double && skip_middle_word();
+        let skip = ladder.layers() == 2 && skip_middle_word();
         math_cuda::gkr::with_skip_middle(skip, f)
     }
     #[cfg(not(feature = "cuda"))]
@@ -2305,6 +2305,46 @@ pub fn bin_cannot_carry(held: u64, budget: u64, carries: &[u64]) -> bool {
 std::thread_local! {
     /// Set while this thread builds a bin's trees under [`prefer_hand_back`].
     static HAND_BACK_PREFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while this thread builds a tree in the layout its bin's plan chose
+    /// ([`batched_tree_attempt_as_planned`]), not in a retry after the card
+    /// refused or held up the planned one.
+    static HAND_BACK_PLANNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Drains a hand-back tree made because its bin's plan chose the hand-back
+/// layout up front ([`batched_tree_attempt_as_planned`]): before the tree's
+/// build and before its input layer is written again. A retry's drains are
+/// not among them. Each such drain is also one of
+/// `math_cuda::device::trims`, counted there first.
+static PLANNED_HAND_BACK_DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// See [`PLANNED_HAND_BACK_DRAINS`].
+pub fn planned_hand_back_drains() -> u64 {
+    PLANNED_HAND_BACK_DRAINS.load(Ordering::Relaxed)
+}
+
+/// Whether this thread builds a tree in its bin's planned layout.
+#[cfg(feature = "cuda")]
+fn hand_back_planned() -> bool {
+    HAND_BACK_PLANNED.with(std::cell::Cell::get)
+}
+
+/// [`batched_tree_attempt`] in the layout the bin's plan chose: a drain its
+/// hand-back makes counts as planned ([`planned_hand_back_drains`]). A retry
+/// after a refusal or a wait calls [`batched_tree_attempt`] itself, and its
+/// drains stay unplanned.
+pub fn batched_tree_attempt_as_planned<R>(
+    hand_back: bool,
+    build: impl FnOnce() -> R,
+) -> (R, Option<u64>) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HAND_BACK_PLANNED.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(HAND_BACK_PLANNED.with(|c| c.replace(hand_back)));
+    batched_tree_attempt(hand_back, build)
 }
 
 /// Trees that handed their input layer back because their bin preferred it.
@@ -2415,6 +2455,9 @@ impl DeviceTree {
     fn rewrite_input(&self) -> Option<math_cuda::gkr::InputLayer> {
         if self.trim_before_rewrite && math_cuda::device::drain_and_trim().is_ok() {
             REWRITE_TRIMS.fetch_add(1, Ordering::Relaxed);
+            if self.rewrite_planned {
+                PLANNED_HAND_BACK_DRAINS.fetch_add(1, Ordering::Relaxed);
+            }
         }
         (self.rebuild.as_ref()?)()
     }
@@ -4245,6 +4288,9 @@ pub struct DeviceTree {
     /// is written again ([`DeviceTree::rewrite_input`]): set for a tree its
     /// bin preferred to hand back ([`prefer_hand_back`]).
     trim_before_rewrite: bool,
+    /// Whether that trim is its bin's plan's ([`hand_back_planned`] at the
+    /// build), so it counts in [`planned_hand_back_drains`].
+    rewrite_planned: bool,
     num_layers: usize,
     input_num_vars: usize,
     /// The output fraction, read off the top level.
@@ -4390,6 +4436,7 @@ where
         rebuild: None,
         input_truncated: false,
         trim_before_rewrite: false,
+        rewrite_planned: false,
         num_layers,
         input_num_vars,
         output: output_cell,
@@ -7011,6 +7058,9 @@ fn input_layer_tree_impl(
     // unused blocks back.
     if hand_back_preferred() && math_cuda::device::drain_and_trim().is_ok() {
         BUILD_TRIMS.fetch_add(1, Ordering::Relaxed);
+        if hand_back_planned() {
+            PLANNED_HAND_BACK_DRAINS.fetch_add(1, Ordering::Relaxed);
+        }
     }
     let full = interactions.next_power_of_two() * rows;
     let real = interactions * rows;
@@ -7106,6 +7156,7 @@ fn truncated_tree(
         rebuild: Some(Box::new(rebuild)),
         input_truncated: true,
         trim_before_rewrite: false,
+        rewrite_planned: false,
         num_layers,
         input_num_vars: num_vars,
         output,
@@ -7185,6 +7236,7 @@ fn carried_or_handed_back(
             rebuild: None,
             input_truncated: false,
             trim_before_rewrite: false,
+            rewrite_planned: false,
             num_layers,
             input_num_vars,
             output,
@@ -7245,6 +7297,7 @@ fn carried_or_handed_back(
         rebuild: Some(Box::new(rebuild)),
         input_truncated: false,
         trim_before_rewrite: preferred,
+        rewrite_planned: preferred && hand_back_planned(),
         num_layers,
         input_num_vars: num_vars,
         output,
