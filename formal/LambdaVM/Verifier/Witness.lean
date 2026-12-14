@@ -210,4 +210,32 @@ theorem card_bad_challenges_le [Fintype K] (hbus : DistinctBusIds busId ens.chan
     (fun hb => hbal (witness_balanced hbus witness hb))
   simpa only [Fintype.card_fin] using h
 
+
+/-! ## Counted pulls
+
+`Balance.logUpUpTo N` (the LT ensembles, with `N = 255`) checks the same field sums as
+`Balance.logUp`; only `fits` differs (`Statement.lean`). So the results above carry over. -/
+
+/-- Balance under `logUpUpTo N` is balance under `logUp`. -/
+theorem balanced_upTo_iff (witness : EnsembleWitness ens) (N : ℕ) :
+    witness.Balanced (Balance.logUpUpTo N) ↔ witness.Balanced Balance.logUp :=
+  Iff.rfl
+
+open scoped Classical in
+/-- `card_bad_challenges_le` for `Balance.logUpUpTo N`. -/
+theorem card_bad_upTo [Fintype K] (hbus : DistinctBusIds busId ens.channels) (L N : ℕ)
+    (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
+    (witness : EnsembleWitness ens) (hbal : ¬ witness.Balanced (Balance.logUpUpTo N)) :
+    (univ.filter fun αz : K × K =>
+        Passes (witnessNum witness) (witnessMsg busId witness) αz.1 αz.2).card ≤
+      (witness.interactions.length * L + witness.interactions.length) * Fintype.card K :=
+  card_bad_challenges_le hbus L hL witness ((balanced_upTo_iff witness N).not.1 hbal)
+
+/-- `passes_of_witness_balanced` for `Balance.logUpUpTo N`. -/
+theorem passes_upTo (hbus : DistinctBusIds busId ens.channels) (N : ℕ)
+    (witness : EnsembleWitness ens) (hbal : witness.Balanced (Balance.logUpUpTo N)) (α z : K)
+    (hz : ∀ k, z ≠ compress α (witnessMsg busId witness k)) :
+    Passes (witnessNum witness) (witnessMsg busId witness) α z :=
+  passes_of_witness_balanced hbus witness ((balanced_upTo_iff witness N).1 hbal) α z hz
+
 end LambdaVM.Verifier

@@ -57,8 +57,12 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.LogUp.passes_of_balanced
 #print axioms LambdaVM.Verifier.card_bad_challenges_le
 #print axioms LambdaVM.Verifier.passes_of_witness_balanced
+#print axioms LambdaVM.Verifier.card_bad_upTo
+#print axioms LambdaVM.Verifier.passes_upTo
 #print axioms LambdaVM.Verifier.Statement.witness_interactionsFit
 #print axioms LambdaVM.Verifier.Statement.goldilocks_fits
+#print axioms LambdaVM.Verifier.Statement.witness_fitsUpTo
+#print axioms LambdaVM.Verifier.Statement.goldilocks_fitsUpTo
 #print axioms LambdaVM.Verifier.Commit.card_bad_challenges_le
 #print axioms LambdaVM.Verifier.Commit.check_of_balanced
 #print axioms LambdaVM.Verifier.CommitWitness.check_of_balanced

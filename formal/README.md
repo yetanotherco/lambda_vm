@@ -69,7 +69,8 @@ protocols, Fiat-Shamir, the executor, GPU code.
   of the `|K|²` challenge pairs; if they do, it passes at every pair with no
   zero denominator. `Witness.lean`: the same
   for a Clean witness, its balance being `witness.Balanced Balance.logUp`.
-  `Statement.lean`: the table-count and height checks give `InteractionsFit`.
+  `Statement.lean`: the table-count and height checks give `InteractionsFit`,
+  also for counted pulls (`Balance.logUpUpTo N`), from a per-table bound.
   `Commit.lean`, `CommitWitness.lean`: the check against the public output
   (`compute_commit_bus_offset`, any start index) is a LogUp check; in a balanced
   witness the tables send exactly the published bytes. `Fixed.lean`: multilinear
