@@ -1826,6 +1826,10 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
         )),
         "SHA256" => Some((sha256_constraints as Eval, super::sha256::WIDTH)),
         "BLAKE2B" => Some((blake2b_constraints as Eval, super::blake2b::WIDTH)),
+        "BLAKE2B_ROUND" => Some((
+            super::blake2b_round_tests::round_eval as Eval,
+            super::blake2b_round::WIDTH,
+        )),
         "ARITH256" => Some((
             super::arith256::tests::arith_constraints as Eval,
             super::arith256::cols::NUM_COLUMNS,
@@ -2098,11 +2102,23 @@ fn is_checked_half(
                 .and_then(|(k, c)| (c == 1).then_some(k?))
         })
         .collect();
+    // A BYTE_ALU lookup's operands and result are bytes when the set's
+    // receivers are BITWISE's preprocessed byte columns (rule c-alu, which the
+    // set's census checks before it turns [`ByteAluBounds`] on).
+    let alu_bounds = BYTE_ALU_BOUNDS.with(|b| b.get());
     let bytes: BTreeSet<usize> = interactions
         .iter()
         .filter(at_mu)
-        .filter(|bi| bi.bus_id == u64::from(BusId::AreBytes))
-        .flat_map(|bi| bi.values.iter().filter_map(|v| form(v).ok()))
+        .flat_map(|bi| {
+            let values: &[BusValue] = if bi.bus_id == u64::from(BusId::AreBytes) {
+                &bi.values
+            } else if alu_bounds && bi.bus_id == u64::from(BusId::ByteAlu) && bi.values.len() == 4 {
+                &bi.values[1..]
+            } else {
+                &[]
+            };
+            values.iter().filter_map(|v| form(v).ok())
+        })
         .filter(|g| g.len() == 1)
         .filter_map(|g| {
             g.into_iter()
@@ -2485,7 +2501,7 @@ pub(super) fn census_table_with(
         // multiplicity a bit, its written words checked; c16, a chained
         // chip's message at its call's timestamp carried by its chain; c19,
         // a key's carry into the high word held by the chip's constraints.
-        check_carry_pairs(name, interactions)?;
+        check_carry_pairs(name, interactions, eval)?;
         let carries = chip_carries(interactions);
         for &k in &carries {
             check_chip_carry(name, k, eval)?;
@@ -3216,6 +3232,7 @@ fn chip_carries(interactions: &[BusInteraction]) -> BTreeSet<usize> {
     for bi in interactions {
         for pair in bi.values.windows(2) {
             if let (Ok(lo), Ok(hi)) = (form(&pair[0]), form(&pair[1]))
+                && rotation_of(&lo, &hi).is_none()
                 && let Some(k) = carry_of(&lo, &hi)
             {
                 out.insert(k);
@@ -3228,19 +3245,158 @@ fn chip_carries(interactions: &[BusInteraction]) -> BTreeSet<usize> {
 /// Rule c19's shape: a column at `−2^32` in a value of any of a chip's
 /// interactions (a message's key, its chain's, a register read's) is a carry,
 /// at 1 in the next value: a low word's carry always lands in its high word.
-fn check_carry_pairs(name: &str, interactions: &[BusInteraction]) -> Result<(), String> {
+///
+/// Or a rotation's wrap (rule c19r, [`rotation_of`]): a 64-bit word rotated
+/// left by one as two adjacent values `2·lo − 2^32·t0 + t1` and `2·hi −
+/// 2^32·t1 + t0`, each top `t_k` taken out of its own half at `−2^32` and put
+/// back into the paired half at 1, both tops held to bits by the table's
+/// constraints.
+fn check_carry_pairs(
+    name: &str,
+    interactions: &[BusInteraction],
+    eval: Option<(Eval, usize)>,
+) -> Result<(), String> {
     for bi in interactions {
-        for (i, v) in bi.values.iter().enumerate() {
-            let Ok(f) = form(v) else { continue };
-            let next = bi.values.get(i + 1).and_then(|n| form(n).ok());
-            for (k, &c) in &f {
+        let forms: Vec<Option<BTreeMap<Option<usize>, i128>>> =
+            bi.values.iter().map(|v| form(v).ok()).collect();
+        let mut rotated = vec![false; forms.len()];
+        for i in 1..forms.len() {
+            if let (Some(lo), Some(hi)) = (&forms[i - 1], &forms[i])
+                && let Some((t0, t1)) = rotation_of(lo, hi)
+            {
+                for t in [t0, t1] {
+                    let bit = [FE::from(2u64), FE::zero() - FE::one()]
+                        .into_iter()
+                        .all(|bad| breaks_alone(eval, t, bad));
+                    if !bit {
+                        return Err(format!("{name}: rotation top {t} is not held to a bit"));
+                    }
+                }
+                rotated[i - 1] = true;
+                rotated[i] = true;
+            }
+        }
+        for (i, f) in forms.iter().enumerate() {
+            let Some(f) = f else { continue };
+            if rotated[i] {
+                continue;
+            }
+            let next = forms.get(i + 1).and_then(|n| n.as_ref());
+            for (k, &c) in f {
                 if let Some(col) = k
                     && c == -(1i128 << 32)
-                    && next.as_ref().and_then(|n| n.get(k)) != Some(&1)
+                    && next.and_then(|n| n.get(k)) != Some(&1)
                 {
                     return Err(format!(
                         "{name}: column {col} at −2^32 in a value whose next does not carry it"
                     ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rule c19r's shape: `lo` and `hi` the halves of a word rotated left by
+/// one, `2·x_lo − 2^32·t0 + t1` and `2·x_hi − 2^32·t1 + t0`: two distinct
+/// columns `t0`, `t1`, each the one column at `−2^32` in its own half and at
+/// 1 in the other, and no constant. Returns `(t0, t1)`.
+fn rotation_of(
+    lo: &BTreeMap<Option<usize>, i128>,
+    hi: &BTreeMap<Option<usize>, i128>,
+) -> Option<(usize, usize)> {
+    let top = |f: &BTreeMap<Option<usize>, i128>| -> Option<usize> {
+        let tops: Vec<usize> = f
+            .iter()
+            .filter(|(k, c)| k.is_some() && **c == -(1i128 << 32))
+            .filter_map(|(k, _)| *k)
+            .collect();
+        match tops.as_slice() {
+            [t] => Some(*t),
+            _ => None,
+        }
+    };
+    let (t0, t1) = (top(lo)?, top(hi)?);
+    (t0 != t1
+        && lo.get(&Some(t1)) == Some(&1)
+        && hi.get(&Some(t0)) == Some(&1)
+        && !lo.contains_key(&None)
+        && !hi.contains_key(&None))
+    .then_some((t0, t1))
+}
+
+thread_local! {
+    /// Whether the set under census passed rule c-alu, so a BYTE_ALU send
+    /// bounds its operands and result to bytes ([`is_checked_half`]).
+    static BYTE_ALU_BOUNDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turns [`BYTE_ALU_BOUNDS`] on for a census pass; off again when dropped.
+struct ByteAluBounds;
+
+impl ByteAluBounds {
+    fn on() -> Self {
+        BYTE_ALU_BOUNDS.with(|b| b.set(true));
+        ByteAluBounds
+    }
+}
+
+impl Drop for ByteAluBounds {
+    fn drop(&mut self) {
+        BYTE_ALU_BOUNDS.with(|b| b.set(false));
+    }
+}
+
+/// The values BITWISE's preprocessed column `c` takes over its rows.
+fn bitwise_column_values(c: usize) -> &'static BTreeSet<u64> {
+    use super::bitwise::{NUM_PRECOMPUTED_COLS, NUM_ROWS, generate_bitwise_row};
+    static VALUES: std::sync::OnceLock<Vec<BTreeSet<u64>>> = std::sync::OnceLock::new();
+    &VALUES.get_or_init(|| {
+        let mut out = vec![BTreeSet::new(); NUM_PRECOMPUTED_COLS];
+        for i in 0..NUM_ROWS {
+            for (k, v) in generate_bitwise_row(i).into_iter().enumerate() {
+                out[k].insert(v);
+            }
+        }
+        out
+    })[c]
+}
+
+/// Rule c-alu: every `BYTE_ALU` receiver of the set, read off each table's
+/// interactions, is BITWISE's (its preprocessed columns BITWISE's), and takes
+/// `(op, x, y, result)` with the op a constant and `x`, `y` and `result` each
+/// one of its preprocessed columns whose rows hold exactly the bytes
+/// `0..=255`. So a `BYTE_ALU` send that balances has its operands and result
+/// bytes; a receiver elsewhere, or off those columns, voids that.
+fn check_byte_alu_receivers(set: &[CensusAir]) -> Result<(), String> {
+    use super::bitwise::NUM_PRECOMPUTED_COLS;
+    let bytes: BTreeSet<u64> = (0..=255).collect();
+    for air in set {
+        for bi in &air.interactions {
+            if bi.bus_id != u64::from(BusId::ByteAlu) || bi.is_sender {
+                continue;
+            }
+            let refuse = || {
+                Err(format!(
+                    "{}: a BYTE_ALU receiver off BITWISE's preprocessed byte columns",
+                    air.name
+                ))
+            };
+            if air.name != "BITWISE"
+                || air.preprocessed != NUM_PRECOMPUTED_COLS
+                || bi.values.len() != 4
+            {
+                return refuse();
+            }
+            let op = form(&bi.values[0])?;
+            if !columns(&op).is_empty() {
+                return refuse();
+            }
+            for v in &bi.values[1..] {
+                let at = form(v).ok().and_then(|f| single(&f));
+                match at {
+                    Some(c) if c < air.preprocessed && *bitwise_column_values(c) == bytes => {}
+                    _ => return refuse(),
                 }
             }
         }
@@ -3768,26 +3924,59 @@ fn word_format_census() -> Result<(), String> {
 /// whatever `calls` states, so a kind that lands is under the census's rules
 /// (a chip's word messages at its call's `T..T+2`, c10) or the census fails.
 fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String> {
+    word_format_census_edited(calls, |_| {})
+}
+
+/// A table of the census's set: its name, its interactions and its count of
+/// preprocessed columns, as the verifier's AIR states them.
+#[derive(Clone)]
+pub(super) struct CensusAir {
+    name: String,
+    interactions: Vec<BusInteraction>,
+    preprocessed: usize,
+}
+
+/// [`word_format_census_stating`] on the frame's set after `edit` (a test's
+/// stand-in for a table the frame does not build).
+fn word_format_census_edited(
+    calls: &[(CallTable, usize)],
+    edit: impl FnOnce(&mut Vec<CensusAir>),
+) -> Result<(), String> {
     let format = block_whir::BlockFormat {
         ..block_whir::BlockFormat::pinned().with_page_run(0)
     };
     let statement = words_statement_calling(&format, &words_counts(), [1; 7], calls);
     let frame = frame_with_chips(&statement, &format).map_err(|e| format!("the frame: {e:?}"))?;
-    let set = frame.airs.air_refs();
+    let mut set: Vec<CensusAir> = frame
+        .airs
+        .air_refs()
+        .iter()
+        .map(|air| CensusAir {
+            name: air.name().to_string(),
+            interactions: air.bus_interactions().to_vec(),
+            preprocessed: air.num_precomputed_columns(),
+        })
+        .collect();
+    edit(&mut set);
     for (kind, _) in landed_calls() {
         let first = format!("{}[0]", kind.name());
-        if !set.iter().any(|air| air.name() == first) {
+        if !set.iter().any(|air| air.name == first) {
             return Err(format!(
                 "{first}: a landed call kind's table is not in the census"
             ));
         }
     }
+    // c-alu: every BYTE_ALU receiver is BITWISE's, on its preprocessed byte
+    // columns; only then does a BYTE_ALU send bound its operands and result
+    // to bytes ([`is_checked_half`]).
+    check_byte_alu_receivers(&set)?;
+    let _bounds = ByteAluBounds::on();
     let mut on_words = BTreeSet::new();
     let mut message_receivers = BTreeSet::new();
     let mut chains = Vec::new();
     for air in &set {
-        let name = air.name();
-        let interactions = air.bus_interactions();
+        let name = air.name.as_str();
+        let interactions = air.interactions.as_slice();
         // c8: no byte page.
         if name.starts_with("PAGE:") {
             return Err(format!("{name}: a byte page under the word format"));
@@ -3810,7 +3999,7 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
         {
             message_receivers.insert(name.split('[').next().unwrap_or("").to_string());
         }
-        census_table(name, interactions, air.num_precomputed_columns())?;
+        census_table(name, interactions, air.preprocessed)?;
         check_set_member(name, interactions)?;
         if let Some(chain) = chain_of(interactions) {
             chains.push((name.to_string(), chain.bus));
@@ -3822,15 +4011,15 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
     // byte ([`is_stepped_half`]); and JUMPDEST alone sends on it, so no other
     // table's column is taken as checked by a send of its own.
     for air in &set {
-        for bi in air.bus_interactions() {
+        for bi in &air.interactions {
             if bi.bus_id != u64::from(BusId::JumpDestStep) {
                 continue;
             }
             if bi.is_sender {
-                if !air.name().starts_with("JUMPDEST[") {
+                if !air.name.starts_with("JUMPDEST[") {
                     return Err(format!(
                         "{}: sends on the JUMPDEST step bus, which JUMPDEST alone sends on",
-                        air.name()
+                        air.name
                     ));
                 }
                 continue;
@@ -3840,15 +4029,15 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
                 .iter()
                 .enumerate()
                 .all(|(k, v)| form(v).ok().and_then(|f| single(&f)) == Some(k));
-            if !air.name().starts_with("JUMPDEST_STEP[")
+            if !air.name.starts_with("JUMPDEST_STEP[")
                 || bi.values.len() != super::jumpdest_step::NUM_PRECOMPUTED_COLS
                 || !leading
-                || air.num_precomputed_columns() < super::jumpdest_step::NUM_PRECOMPUTED_COLS
+                || air.preprocessed < super::jumpdest_step::NUM_PRECOMPUTED_COLS
             {
                 return Err(format!(
                     "{}: receives on the JUMPDEST step bus off the fixed step table's \
                      preprocessed columns",
-                    air.name()
+                    air.name
                 ));
             }
         }
@@ -3857,13 +4046,10 @@ fn word_format_census_stating(calls: &[(CallTable, usize)]) -> Result<(), String
     for (owner, bus) in &chains {
         let family = owner.split('[').next().unwrap_or(owner);
         if let Some(other) = set.iter().find(|air| {
-            air.name().split('[').next() != Some(family)
-                && air.bus_interactions().iter().any(|bi| bi.bus_id == *bus)
+            air.name.split('[').next() != Some(family)
+                && air.interactions.iter().any(|bi| bi.bus_id == *bus)
         }) {
-            return Err(format!(
-                "{}: touches {owner}'s chain bus {bus}",
-                other.name()
-            ));
+            return Err(format!("{}: touches {owner}'s chain bus {bus}", other.name));
         }
     }
     // c1 and c6: the word bus is PAGE_W's, MEMW_W's and the CPU word tables'
@@ -3969,6 +4155,101 @@ fn every_landed_call_kind_is_in_the_census() {
     assert_eq!(
         none,
         Err("SHA256[0]: a landed call kind's table is not in the census".to_string())
+    );
+}
+
+/// ★ Rule c-alu: a BYTE_ALU send bounds its bytes only while every BYTE_ALU
+/// receiver of the set is BITWISE's, on its preprocessed byte columns. The
+/// honest set passes; a second receiver taking a witness column, or BITWISE
+/// with its columns not preprocessed, is refused. And the rule is what admits
+/// BLAKE2B: read without it (a table's census alone), its counter's bytes,
+/// bounded only by BYTE_ALU lookups, are refused.
+#[test]
+fn the_census_takes_byte_alu_bounds_only_from_bitwise_preprocessed_bytes() {
+    use super::sha256_common::col;
+    let calls = landed_calls();
+    word_format_census_stating(&calls).unwrap_or_else(|e| panic!("{e}"));
+    let stray = word_format_census_edited(&calls, |set| {
+        set.push(CensusAir {
+            name: "STRAY_ALU[0]".to_string(),
+            interactions: vec![BusInteraction::receiver(
+                BusId::ByteAlu,
+                Multiplicity::Column(4),
+                vec![
+                    BusValue::constant(super::types::alu_op::XOR as u64),
+                    col(0),
+                    col(1),
+                    col(2),
+                ],
+            )],
+            preprocessed: 0,
+        });
+    });
+    assert_eq!(
+        stray,
+        Err(
+            "STRAY_ALU[0]: a BYTE_ALU receiver off BITWISE's preprocessed byte columns".to_string()
+        )
+    );
+    let unfixed = word_format_census_edited(&calls, |set| {
+        let bitwise = set
+            .iter_mut()
+            .find(|air| air.name == "BITWISE")
+            .expect("BITWISE is in the set");
+        bitwise.preprocessed = 0;
+    });
+    assert_eq!(
+        unfixed,
+        Err("BITWISE: a BYTE_ALU receiver off BITWISE's preprocessed byte columns".to_string())
+    );
+    let alone = census_table("BLAKE2B[0]", &super::blake2b::bus_interactions(), 0);
+    assert!(
+        matches!(&alone, Err(why) if why.contains("not each byte in a checked pair")),
+        "{alone:?}"
+    );
+}
+
+/// ★ Rule c19r: a rotation's wrap `(2·lo − 2^32·t0 + t1, 2·hi − 2^32·t1 +
+/// t0)` passes with both tops held to bits (BLAKE2B_ROUND's, and a stand-in);
+/// a top not held to a bit, or a wrap whose top does not land in its paired
+/// half, is refused; and a rotation's tops are not taken as key carries.
+#[test]
+fn the_census_takes_a_rotation_only_with_bit_tops_and_a_matched_wrap() {
+    use super::sha256_common::lin;
+    let round = super::blake2b_round::bus_interactions();
+    let round_eval = evaluator("BLAKE2B_ROUND[0]");
+    check_carry_pairs("BLAKE2B_ROUND[0]", &round, round_eval).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        chip_carries(&round).is_empty(),
+        "{:?}",
+        chip_carries(&round)
+    );
+    let two = 1i64 << 32;
+    let rotation = |wrap: usize| {
+        vec![BusInteraction::sender(
+            BusId::Blake2bChain,
+            Multiplicity::One,
+            vec![
+                lin(vec![(2, 2), (0, -two), (1, 1)], 0),
+                lin(vec![(3, 2), (1, -two), (wrap, 1)], 0),
+            ],
+        )]
+    };
+    fn bits(row: &[FE]) -> Vec<FE> {
+        (0..2).map(|c| row[c] * (row[c] - FE::one())).collect()
+    }
+    fn first_bit(row: &[FE]) -> Vec<FE> {
+        vec![row[0] * (row[0] - FE::one())]
+    }
+    check_carry_pairs("STAND_IN", &rotation(0), Some((bits as Eval, 5)))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        check_carry_pairs("STAND_IN", &rotation(0), Some((first_bit as Eval, 5))),
+        Err("STAND_IN: rotation top 1 is not held to a bit".to_string())
+    );
+    assert_eq!(
+        check_carry_pairs("STAND_IN", &rotation(4), Some((bits as Eval, 5))),
+        Err("STAND_IN: column 0 at −2^32 in a value whose next does not carry it".to_string())
     );
 }
 
