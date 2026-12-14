@@ -532,8 +532,9 @@ pub(crate) fn fixed_chain(
     Err(format!("the fixed chain: no last level in {MAX_LEVELS}"))
 }
 
-/// Tests only (F4): the fixed chain's level-1 artifacts for `statement`, prepared as
-/// [`fixed_chain`] prepares them (the same plan, program, rounds and levers), not committed.
+/// Tests only (F4): the fixed chain's level-1 artifacts for `statement`, built as
+/// [`fixed_chain`] builds them (the same plan, program, rounds and levers; the closing stack
+/// committed on the host).
 #[cfg(test)]
 pub(crate) fn fixed_level1_artifacts(
     elf: &[u8],
@@ -557,7 +558,7 @@ pub(crate) fn fixed_level1_artifacts(
     let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
         prepare_level_packs_as(&program, rate, levers, rounds, false, false)
     })?;
-    Ok(pre.artifacts().clone())
+    Ok(pre.commit(StackPlace::Host)?.artifacts)
 }
 
 /// Route 2's fixed chain, final reviews M1 (Fable): level 1's program through the admission
