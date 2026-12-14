@@ -752,6 +752,72 @@ fn f4_a_wrap_is_decided_on_the_full_shapes_and_checked_on_the_last_level() {
     assert!(e.contains("not one group of at most"), "{e}");
 }
 
+/// Review LOW-1, on synthetic heights: a closing level whose FULL shapes need more polynomials
+/// than the wrap allows while its stacked shapes (the instruction prefix left out) fit. The wrap is
+/// decided on the full shapes, so `fits_wrap` says no; deciding on the stacked shapes (the earlier
+/// rule) would say yes, and this test turns red. The same level, evaluated as one group, is refused
+/// by the post-condition's polynomial arm. Shapes only: no proof.
+#[test]
+fn f4_a_wrap_refuses_a_level_whose_full_shapes_are_too_wide_on_synthetic_heights() {
+    use super::levels::{check_wrap_shape, fits_wrap};
+    use super::wlfm::{table_shapes, wlfm_config};
+    use stark::multilinear_block::block_groups;
+    use stark::multilinear_table::global_layout;
+    const BOUND: usize = 2;
+    let program = super::b3l_wlfm_tests::honest();
+    let build = fixed_closing_build(&program);
+    let a = &build.artifacts;
+    assert_eq!(a.prep, WlfmPrep::Closing);
+    let airs = a.airs();
+    let n = a.table_num_vars.len();
+    // The table whose prefix is the largest share of its width (on the lean fixture the wide
+    // instruction table, 134 of 200 columns) is raised to `hp` variables and every other table to
+    // `ho`, until the full widths need more than BOUND polynomials and the stacked ones fit in one
+    // group of at most BOUND.
+    let full_now = table_shapes(&airs.air_refs(), &a.table_num_vars);
+    let tall = (0..n)
+        .max_by(|&s, &t| (a.counts[s] * full_now[t].0).cmp(&(a.counts[t] * full_now[s].0)))
+        .expect("tables");
+    let mut found = None;
+    'search: for hp in 1u8..=40 {
+        for ho in 1u8..=hp {
+            let mut c = a.clone();
+            c.table_num_vars = (0..n).map(|t| if t == tall { hp } else { ho }).collect();
+            let full = table_shapes(&airs.air_refs(), &c.table_num_vars);
+            let stacked = c.stacked_shapes(&airs).expect("stacked shapes");
+            let stack = wlfm_config(c.rate, &full).format.stack;
+            let polys = |s: &[(usize, usize)]| global_layout(s, stack).expect("layout").num_polys();
+            let one_group = block_groups(&stacked, stack, BOUND)
+                .map(|g| g.as_slice() == [n])
+                .unwrap_or(false);
+            if polys(&full) > BOUND && polys(&stacked) <= BOUND && one_group {
+                println!(
+                    "F4 SYNTHETIC WRAP: table {tall} at 2^{hp}, the others at 2^{ho}: full {} \
+                     polys, stacked {} polys",
+                    polys(&full),
+                    polys(&stacked)
+                );
+                found = Some((c, polys(&full)));
+                break 'search;
+            }
+        }
+    }
+    let (closing, full_polys) = found.expect("synthetic heights where only the stacked shapes fit");
+    assert!(
+        !fits_wrap(&closing, closing.rate, BOUND).expect("decides"),
+        "the wrap is decided on the full shapes, which need {full_polys} polynomials"
+    );
+    // The same level evaluated, as the last level is: every column stacked, one group.
+    let mut evaluated = closing.clone();
+    evaluated.prep = WlfmPrep::Evaluated;
+    evaluated.sizes = vec![n];
+    let e = check_wrap_shape(&evaluated, BOUND).expect_err("the polynomial arm refuses");
+    assert!(
+        e.contains(&format!("1 groups of {full_polys} polynomials")),
+        "{e}"
+    );
+}
+
 /// Review LOW-5: the closing fork's tag, the V2 layout's (the closing stack is the prefix's only
 /// commitment), as a literal. It is not an input of the level's identity, so the pinned identity
 /// above does not catch a revert to V1; this does.
