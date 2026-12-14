@@ -58,22 +58,23 @@ soundness theorem or global row theorem.
 -- `guarantees_iff`.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
--- `KeccakRc.table` is pulled by KECCAK_ROUND's `main`, but `main` carries no proofs and so
--- reaches nothing; until that chip has a `circuit`, this line is what covers the table.
+-- `KeccakRc.table` is pulled by KECCAK_ROUND, whose `circuit` reaches it below; the line is
+-- kept so the table stays covered if that chip ever stops pulling it.
 #print axioms LambdaVM.KeccakRc.table
 
--- KECCAK_ROUND. The chip has no `circuit` yet -- `Tables/KeccakRound.lean` says why -- so
--- nothing above reaches its arithmetic or its index lemmas, and every one needs a line of
--- its own. `round` and `rho_two_steps` pull in the rest of `KeccakRoundCore` transitively;
--- the three that follow do not, because nothing else uses them yet.
-#print axioms LambdaVM.KeccakRoundCore.round
+-- KECCAK_ROUND. `circuit` carries soundness and completeness, so it reaches `main`, `RowSpec`,
+-- `Honest` and the arithmetic those run through -- most of `KeccakRoundCore` included. The
+-- lines that follow are the pieces it does **not** reach: the two π inverses and the table
+-- check, which hold the index functions to `cols::pi_src_cols`; `cxzLeft_byte_of_theta`, which
+-- is about the `Lean` form this model does not take; and `laneIdx_inj` with `wireToLane_inj`,
+-- which are about the push order rather than the row. Without a line each, a `sorry` in them
+-- would pass the check, since this chip is in no ensemble and nothing else uses them.
+#print axioms LambdaVM.KECCAK_ROUND.circuit
 #print axioms LambdaVM.KeccakRoundCore.rho_two_steps
-#print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine
 #print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one
 #print axioms LambdaVM.KeccakRoundCore.cxzLeft_byte_of_theta
 #print axioms LambdaVM.KeccakRoundCore.piSrc_leftInverse
 #print axioms LambdaVM.KeccakRoundCore.piSrc_rightInverse
-#print axioms LambdaVM.KECCAK_ROUND.main
 #print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_eq_table
 #print axioms LambdaVM.KECCAK_ROUND.piSrcBytes_lt
 #print axioms LambdaVM.KECCAK_ROUND.laneIdx_surj

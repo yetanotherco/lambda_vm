@@ -189,9 +189,18 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   proof that `Lean`'s twenty dropped `Cxz_left` checks are implied, so the move
   costs no soundness: without them an even byte could still only be a byte or
   `-1`, and the θ identity asks an odd number to be even.
-  **Soundness and completeness are not proven yet.** `RowSpec` and `Honest` state
-  the targets and say so; `lean_diff_keccak_round` is what holds the circuit to
-  the Rust meanwhile.
+  **Both directions are proven.** Soundness: a row meeting the 141 constraints
+  with its 1,031 pulls answered sends, when active, one round of Keccak-f[1600].
+  Completeness: an honest row meets the constraints and every pull it makes is
+  legal. They meet at `rowSpec_of_honest`, so the Keccak arithmetic is written
+  once — soundness derives `Honest` from the lookups, completeness assumes it
+  and owes the constraints. Two facts the chip relies on and nothing had stated
+  fall out of that: a `rotated_Cxz` byte stays a byte because its halfword is
+  `2·H mod 2^16`, hence even, so the carry cannot push 255 to 256
+  (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
+  stays a byte because its two sources sit a halfword apart and their bits never
+  collide inside one (`piVal_lt`). Without them χ's lookups would carry operands
+  `BYTE_ALU` has no row for.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
@@ -570,15 +579,15 @@ branch; naming the disjunct and clearing the conjunction took it from 15s to 9s.
 
 Scope limits, not bugs. Each is also noted where it applies.
 
-- **KECCAK_ROUND has no soundness or completeness proof.** Its circuit is
-  transcribed and differentiated against `keccak_rnd.rs` — 1,480 columns, 141
-  constraints, 1,031 interactions, matched in both directions — and
-  `KeccakRoundCore` carries every arithmetic step the proof will need, ρ's
-  composition included. What is missing is the argument joining them.
-  `RowSpec` and `Honest` state the two ends of it. Until it exists the chip has
-  no `circuit`, so it is in no ensemble and nothing in `Buses/Canonical.lean`
-  checks its channels; `Axioms.lean` prints its pieces one by one instead,
-  because nothing reaches them.
+- **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
+  carries soundness and completeness over 1,480 columns, 141 constraints and
+  1,031 interactions. What it has no counterpart for is its `KECCAK` push, which
+  `keccak_w.rs` — the sponge — answers in the prover and which no model pulls.
+  An ensemble holding this chip alone would push messages nothing pulls, a
+  balanced witness would force `μ = 0` on every row, and all three row theorems
+  would go vacuous: the defect `Ensembles/DvrmStaged.lean` records having had.
+  So the chip stands alone until the sponge has a model, and `Axioms.lean`
+  prints the few pieces `circuit` does not reach one by one.
 
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
