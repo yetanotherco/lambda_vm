@@ -573,15 +573,13 @@ fn f4_a_forged_instruction_is_refused_only_by_the_closing_opening() {
     );
 }
 
-/// F4 T7, T8, T11 and review LOW-1 on the lean fixture's closing build: the groups are cut on
+/// F4 T7, T8 and review LOW-1 on the lean fixture's closing build: the groups are cut on
 /// the stacked shapes (`width - count`), and artifacts cut otherwise are refused by the frame by
 /// name; every table with a prefix keeps a column in its group; the stacked shapes are the full
 /// ones off a closing level; and the config is the one over the FULL shapes (no query override).
 #[test]
 fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones() {
-    use super::wlfm::{
-        WlfmLevers, stacked_shapes, table_shapes, wlfm_config_levers, wlfm_group_polys,
-    };
+    use super::wlfm::{stacked_shapes, table_shapes, wlfm_config_levers, wlfm_group_polys};
     use stark::multilinear_block::block_groups;
     // LOW-1: no `test_format` override here, so the config is the production derivation.
     let program = super::b3l_wlfm_tests::honest();
@@ -618,6 +616,11 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
         stacked_config.num_queries,
         stacked_config.format.stack,
         full_config != stacked_config
+    );
+    // Review LOW-2: the fixture must tell the two configs apart, or the assertion above is blind.
+    assert_ne!(
+        full_config, stacked_config,
+        "the fixture must tell the two configs apart"
     );
     // T7: the cut is the stacked shapes'; artifacts cut on the full shapes (or any other cut)
     // are refused by the frame by name.
@@ -678,18 +681,74 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     let e = stacked_shapes(WlfmPrep::Closing, &shapes, &[2, 0, 2]).expect_err("count == width");
     assert!(e.contains("whole width"), "{e}");
     assert!(stacked_shapes(WlfmPrep::Closing, &shapes, &[2, 0]).is_err());
-    // T11: the closing identity names the format; a Stacked identity is not a Closing one.
-    let stacked_build = build_wlfm_under(
-        &program,
-        super::hash::HasherKind::Poseidon1W16,
-        WlfmRate::Two,
-        WlfmLevers::DEFAULT,
-        true,
-    )
-    .expect("builds stacked");
-    assert_ne!(stacked_build.artifacts.program_id, a.program_id);
-    let id: String = a.program_id.iter().map(|b| format!("{b:02x}")).collect();
+}
+
+/// F4 T11 (review LOW-3): the lean fixture's closing identity, pinned as a literal. It moves with
+/// the closing format (the identity's `CLOSING PREFIX ONCE` tail, the closing tag, the stacked
+/// cut): re-bless on purpose when the format moves, under both postures (production and
+/// `test-security`, whose query counts differ).
+#[test]
+fn f4_the_lean_closing_identity_is_pinned() {
+    const PRODUCTION: &str = "unpinned";
+    const TEST: &str = "unpinned";
+    let program = super::b3l_wlfm_tests::honest();
+    let build = fixed_closing_build(&program);
+    let id: String = build
+        .artifacts
+        .program_id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     println!("F4 CLOSING ID {id}");
+    let want = if crate::security_posture::TEST_POSTURE {
+        TEST
+    } else {
+        PRODUCTION
+    };
+    assert_eq!(id, want, "the lean fixture's closing identity moved");
+}
+
+/// Review LOW-1: a wrap is decided on the FULL shapes, the ones the last level (evaluated) stacks,
+/// even when the level is prepared as a closing one (which stacks fewer columns); and the wrap's
+/// post-condition ([`super::levels::check_wrap_shape`]) agrees with that decision at every
+/// polynomial bound, and refuses a last level of more than one group by name.
+#[test]
+fn f4_a_wrap_is_decided_on_the_full_shapes_and_checked_on_the_last_level() {
+    use super::levels::{check_wrap_shape, fits_wrap};
+    use super::wlfm::{table_shapes, wlfm_group_polys};
+    use stark::multilinear_block::block_groups;
+    use stark::multilinear_table::global_layout;
+    let program = super::b3l_wlfm_tests::honest();
+    let build = fixed_closing_build(&program);
+    let a = &build.artifacts;
+    assert_eq!(a.prep, WlfmPrep::Closing);
+    let airs = a.airs();
+    let full = table_shapes(&airs.air_refs(), &a.table_num_vars);
+    let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
+    let stack = a.config.format.stack;
+    // The same level, evaluated: every column stacked, cut on the full shapes.
+    let mut evaluated = a.clone();
+    evaluated.prep = WlfmPrep::Evaluated;
+    evaluated.sizes = block_groups(&full, stack, wlfm_group_polys()).expect("the full cut");
+    let polys =
+        |shapes: &[(usize, usize)]| global_layout(shapes, stack).expect("layout").num_polys();
+    println!(
+        "F4 WRAP: full {} polys in {} group(s), stacked {} polys",
+        polys(&full),
+        evaluated.sizes.len(),
+        polys(&stacked)
+    );
+    for p in 1..=wlfm_group_polys() {
+        let decided = fits_wrap(a, a.rate, p).expect("decides");
+        let checked = check_wrap_shape(&evaluated, p);
+        assert_eq!(decided, checked.is_ok(), "bound {p}: {checked:?}");
+    }
+    let mut split = evaluated.clone();
+    let n = split.sizes.iter().sum::<usize>();
+    assert!(n >= 2, "the fixture has two tables");
+    split.sizes = vec![1, n - 1];
+    let e = check_wrap_shape(&split, wlfm_group_polys()).expect_err("two groups");
+    assert!(e.contains("not one group of at most"), "{e}");
 }
 
 /// F4 T7 / mutant M3 on REAL shapes (box CPU; `CENSUS_ELF`, `F4_FIXED_FILE` a fixed-chain file of

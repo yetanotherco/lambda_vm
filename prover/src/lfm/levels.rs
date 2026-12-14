@@ -772,6 +772,8 @@ pub(crate) fn prepare_as_level_bound(
     let (rate, levers) = format_at(known_last(stop, index));
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
+    // The polynomial bound a wrap was taken under (the stop's, or the level-3 PoC's).
+    let mut wrap_polys = None;
     let is_last = match stop {
         LevelStop::Wrap { polys } => {
             if kind == ChainKind::Unbound || !last.evaluated {
@@ -781,19 +783,21 @@ pub(crate) fn prepare_as_level_bound(
             }
             let min = wrap_min_level(kind);
             let fits_stop = index >= min && fits_wrap(a, last.rate, polys)?;
-            let fits = fits_stop
-                || index >= min.max(3)
-                    && match poc_wrap_at3_for(kind) {
-                        Some(p) => {
-                            let at3 = fits_wrap(a, last.rate, p)?;
-                            eprintln!(
-                                "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
-                                if at3 { "yes (last)" } else { "no" }
-                            );
-                            at3
-                        }
-                        None => false,
-                    };
+            if fits_stop {
+                wrap_polys = Some(polys);
+            } else if index >= min.max(3) {
+                if let Some(p) = poc_wrap_at3_for(kind) {
+                    let at3 = fits_wrap(a, last.rate, p)?;
+                    eprintln!(
+                        "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
+                        if at3 { "yes (last)" } else { "no" }
+                    );
+                    if at3 {
+                        wrap_polys = Some(p);
+                    }
+                }
+            }
+            let fits = wrap_polys.is_some();
             if !fits && index >= MAX_LEVELS {
                 return Err(format!(
                     "no wrap of at most {polys} polynomials in {MAX_LEVELS} levels"
@@ -825,26 +829,35 @@ pub(crate) fn prepare_as_level_bound(
                     .into(),
             );
         }
+        if let Some(p) = wrap_polys {
+            check_wrap_shape(pre.artifacts(), p)?;
+        }
         return finish(pre);
     }
     let last_pre = prepare(want_rate, want_levers)?;
     if guarded && !fixed_depth3_fits(last_pre.artifacts())? {
         return finish(pre);
     }
+    if let Some(p) = wrap_polys {
+        check_wrap_shape(last_pre.artifacts(), p)?;
+    }
     finish(last_pre)
 }
 
 /// Size the candidate with the final rate's stack cap. In particular,
 /// blowup 16 uses 26-variable stacks while the ordinary level uses 27.
-fn fits_wrap(a: &WlfmArtifacts, rate: WlfmRate, max_polys: usize) -> Result<bool, String> {
+pub(crate) fn fits_wrap(
+    a: &WlfmArtifacts,
+    rate: WlfmRate,
+    max_polys: usize,
+) -> Result<bool, String> {
     use stark::multilinear_table::global_layout;
-    let airs = a.airs();
-    // The config over the full shapes; the cut and the layout over what the
-    // groups stack ([`super::wlfm::stacked_shapes`]).
-    let stack = super::wlfm::wlfm_config(rate, &a.shapes(&airs))
-        .format
-        .stack;
-    let shapes = a.stacked_shapes(&airs)?;
+    // The FULL shapes, on purpose: the level this decides about is the last one, evaluated,
+    // and an evaluated level stacks every column. `a` may be the closing prebuild, whose groups
+    // leave the instruction prefix out (`stacked_shapes`); deciding on those would let a last
+    // level wider than the wrap through ([`check_wrap_shape`] refuses that by name).
+    let shapes = a.shapes(&a.airs());
+    let stack = super::wlfm::wlfm_config(rate, &shapes).format.stack;
     let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
     let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
         .map_err(|e| format!("wrap groups: {e:?}"))?;
@@ -853,6 +866,30 @@ fn fits_wrap(a: &WlfmArtifacts, rate: WlfmRate, max_polys: usize) -> Result<bool
             .map_err(|e| format!("wrap layout: {e:?}"))?
             .num_polys()
             <= max_polys)
+}
+
+/// The wrap's post-condition (`LevelStop::Wrap`'s contract): the level taken as the last one is
+/// one group whose stacked layout is at most `max_polys` polynomials. Refused by name otherwise.
+pub(crate) fn check_wrap_shape(a: &WlfmArtifacts, max_polys: usize) -> Result<(), String> {
+    use stark::multilinear_table::global_layout;
+    let shapes = a.stacked_shapes(&a.airs())?;
+    let polys = global_layout(&shapes, a.config.format.stack)
+        .map_err(|e| format!("wrap layout: {e:?}"))?
+        .num_polys();
+    let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
+    #[cfg(test)]
+    println!(
+        "WRAP SHAPE last level: {} group(s), {polys} polynomials (at most {max_polys})",
+        a.sizes.len()
+    );
+    if a.sizes.len() != 1 || polys > max_polys {
+        return Err(format!(
+            "the wrap's last level is {} groups of {polys} polynomials, not one group of at most \
+             {max_polys}",
+            a.sizes.len()
+        ));
+    }
+    Ok(())
 }
 
 /// Require the BLAKE3 block base.
