@@ -79,6 +79,14 @@ mod word_walk;
 #[cfg(test)]
 mod word_walk_tests;
 pub(crate) use word_walk::WordRows;
+
+#[cfg(test)]
+thread_local! {
+    /// The runtime pages [`Traces::page_configs_from_elf_and_runtime`] listed
+    /// from ranges on this thread, counted as a range passes its checks and
+    /// before its pages are pushed: a test reads it around a frame.
+    pub(crate) static RUNTIME_PAGES_LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 #[cfg(test)]
 mod direct_count_tests {
     //! The direct counts of LT's and KECCAK's lookups against the lists the
@@ -8404,6 +8412,8 @@ impl Traces {
                          the address space",
                     ))
                 })?;
+            #[cfg(test)]
+            RUNTIME_PAGES_LISTED.with(|listed| listed.set(listed.get() + count));
             for i in 0..count {
                 configs.push(PageConfig::zero_init(base + i * page_size as u64));
             }

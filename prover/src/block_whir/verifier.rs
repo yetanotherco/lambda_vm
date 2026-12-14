@@ -345,15 +345,16 @@ pub(crate) fn frame_counts(
              {num_tables} heights"
         )));
     };
+    // At most the runtime pages a block holds, before the ranges are listed
+    // page by page (and so before any page table, or any page's fixed
+    // column, is built from them).
+    check_runtime_pages(statement.runtime_page_ranges)?;
     let page_configs = Traces::page_configs_with_runtime(
         genesis(),
         statement.runtime_page_ranges,
         statement.num_private_input_pages,
         max_block_pages(page_room, format),
     )?;
-    // At most the runtime pages a block holds, before any page table (and so
-    // any page's fixed column) is built from them.
-    check_runtime_pages(statement.runtime_page_ranges)?;
     // The page tables: cut by the verifier from its own page list, at its own
     // page runs.
     let page_tables = block_page_tables(&page_configs, format)?;
@@ -379,6 +380,20 @@ pub(crate) fn frame_counts(
     } else {
         0
     };
+    // At most the groups a block takes, first: the group count bounds the
+    // LOCAL_BYTES tables below, so a statement cannot pad its groups to have
+    // their AIRs built.
+    check_group_count(statement.groups.len(), format.max_groups)?;
+    // A group holds at most one LOCAL_BYTES table ([`check_local_groups`],
+    // below, holds them to one a group with a local sender): more of them
+    // than groups is refused here, before any of their AIRs is built.
+    if local_count > statement.groups.len() {
+        return Err(Error::InvalidTableCounts(format!(
+            "the statement states {local_count} LOCAL_BYTES tables and {} groups: a group holds \
+             at most one",
+            statement.groups.len(),
+        )));
+    }
     check_table_heights(statement.table_num_vars)?;
     check_bitwise_height(statement.table_num_vars)?;
     check_chunked_heights(statement.table_counts, statement.table_num_vars)?;
@@ -477,7 +492,6 @@ pub(crate) fn frame_stacks(
     let config = format.chain_config(shapes);
     // The groups are the statement's; their stacks are built here, from the
     // shapes and the verifier's stack cap.
-    check_group_count(statement.groups.len(), format.max_groups)?;
     let order = validate_groups(statement.groups, shapes.len())?;
     if let Some(base) = local_base {
         check_local_groups(statement.groups, &senders(), base)?;
