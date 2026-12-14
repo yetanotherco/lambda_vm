@@ -207,6 +207,7 @@ impl FixedRouteKey<'_> {
         crate::lfm::whir_block::r2_rules_0_to_2(self.format, st.public_output, true, true)?;
         crate::lfm::levels_file::fixed_statement_capped(&st.to_owned())?;
         check_decode_height(st.table_num_vars, self.entry.frame.decode_log)?;
+        check_call_kinds_keyed(st.call_tables, &self.entry.kinds)?;
         let (frame, desc) =
             Desc::of_statement_keyed(st, self.genesis, self.format, &self.entry.kinds, self.facts)?;
         if frame.kinds.get(DECODE_TABLE).map(String::as_str) != Some("DECODE") {
@@ -241,6 +242,30 @@ impl FixedRouteKey<'_> {
             members,
         })
     }
+}
+
+/// Every call kind the statement names must have a record in the fixed key: a kind no slot class
+/// lists (BLAKE2B and BLAKE2B_ROUND today) is not fixed, by name, before the keyed frame is built.
+/// Such a block proves on today's chain. The rule reads the key's records, so it covers any later
+/// call kind too.
+pub(crate) fn check_call_kinds_keyed(
+    call_tables: &[[u64; 2]],
+    kinds: &[crate::lfm::route2_key::KindRecord],
+) -> Result<(), String> {
+    for &[id, _] in call_tables {
+        let name = crate::call_tables::CallTable::from_id(id).map(|kind| kind.name());
+        if !name.is_some_and(|name| {
+            let name = crate::block_whir::slot_plan::kind_of(name);
+            kinds.iter().any(|record| record.kind == name)
+        }) {
+            return Err(format!(
+                "route 2: call kind {id} ({}) has no slot in the fixed key; the block proves on \
+                 today's chain",
+                name.unwrap_or("unknown")
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What [`FixedVerifier::fixed_route`] admitted: the keyed frame, the core's outputs and the member
@@ -960,6 +985,100 @@ mod tests {
         assert_eq!(len(&big), FIXED_STATEMENT_CAP + 1);
         let err = key.fixed_route(big.view()).err().expect("over the cap");
         assert!(err.contains("statement cap"), "{err}");
+    }
+
+    /// T3 (D-ROUTE2-BLAKE2B 5.1): the fixed route refuses a statement that names BLAKE2B (kind 11),
+    /// with or without BLAKE2B_ROUND (kind 12), by the rule's name and before the keyed frame; the
+    /// same statement without the kinds passes the rule (it is refused later, by another name, on
+    /// this fixture). Under the default format no slot class lists either kind, so a real key has
+    /// no record for them; a kind the key records passes the rule.
+    #[test]
+    fn t3_the_fixed_route_refuses_blake2b_kinds_by_name() {
+        use crate::call_tables::CallTable;
+        let entry = crate::lfm::route2_key::tests::entry();
+        let format = BlockFormat::DEFAULT;
+        let pages = genesis_pages(&entry.frame.pages);
+        let genesis = genesis_configs(&pages);
+        let facts = crate::lfm::route2_admit::kind_facts(&entry.kinds);
+        let tag = crate::block_whir::block_format_tag(&format);
+        let key = FixedRouteKey {
+            entry: &entry,
+            format: &format,
+            tag: &tag,
+            pages: &pages,
+            genesis: &genesis,
+            facts: &facts,
+        };
+        let (calls, rounds) = (CallTable::Blake2b.id(), CallTable::Blake2bRound.id());
+        assert_eq!((calls, rounds), (11, 12));
+        let statement = |call_tables: Vec<[u64; 2]>| OwnedBlockStatement {
+            table_num_vars: vec![16, entry.frame.decode_log, 5, 6],
+            runtime_page_ranges: Vec::new(),
+            table_counts: crate::TableCounts {
+                cpu: 1,
+                lt: 0,
+                memw: 0,
+                memw_aligned: 0,
+                load: 0,
+                mul: 0,
+                dvrm: 0,
+                shift: 0,
+                branch: 0,
+                memw_register: 0,
+                eq: 0,
+                bytewise: 0,
+                store: 0,
+                cpu32: 0,
+                keccak: 0,
+                keccak_rnd: 0,
+                ecsm: 0,
+                ecdas: 0,
+                hint: 0,
+                copy: 0,
+                blake3: 0,
+                is_wh: 0,
+                ecrec: 0,
+            },
+            public_output: vec![0; crate::lfm::route2_front::FRONT_OUTPUT_LEN],
+            num_private_input_pages: 0,
+            groups: vec![vec![0, 1, 2, 3]],
+            fused_memory: [0; 2],
+            word_memory: [0; 7],
+            call_tables,
+        };
+        const RULE: &str = "has no slot in the fixed key; the block proves on today's chain";
+        for stated in [vec![[calls, 1], [rounds, 1]], vec![[calls, 1]]] {
+            let err = key
+                .fixed_route(statement(stated.clone()).view())
+                .err()
+                .expect("a BLAKE2B statement is not fixed");
+            assert_eq!(
+                err,
+                "route 2: call kind 11 (BLAKE2B) has no slot in the fixed key; the block proves \
+                 on today's chain",
+                "{stated:?}"
+            );
+        }
+        let err = key
+            .fixed_route(statement(Vec::new()).view())
+            .err()
+            .expect("refused later on this fixture");
+        assert!(!err.contains(RULE), "{err}");
+        // A real key's records are the default format's kinds: neither BLAKE2B kind is one.
+        let kinds = crate::lfm::route2_key_build::format_kinds(&format);
+        for kind in [CallTable::Blake2b, CallTable::Blake2bRound] {
+            assert!(!kinds.contains(&kind.name()), "{}", kind.name());
+        }
+        // The rule reads the key's records: a recorded call kind passes it, an unrecorded one not.
+        let mut recorded = entry.kinds.clone();
+        recorded[0].kind = CallTable::Sha256.name().into();
+        check_call_kinds_keyed(&[[CallTable::Sha256.id(), 2]], &recorded).expect("recorded");
+        let err = check_call_kinds_keyed(&[[CallTable::Sha256.id(), 2], [rounds, 1]], &recorded)
+            .expect_err("kind 12 alone");
+        assert!(
+            err.starts_with("route 2: call kind 12 (BLAKE2B_ROUND)"),
+            "{err}"
+        );
     }
 
     /// L3: the words' geometry follows the one leaf-mode constant.
