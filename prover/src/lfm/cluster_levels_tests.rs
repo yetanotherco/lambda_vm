@@ -2107,8 +2107,12 @@ fn bn254_calls_in_two_ranges_verify() {
 /// cut after 5 windows states a call table and a round table a range, and its
 /// base verifies under the default format: the rounds' chain bus (51), the
 /// calls' and the words' buses balance over the whole block, across the cut,
-/// with the cluster path's labels.
+/// with the cluster path's labels. Ignored in CI: the range reference takes
+/// no deviations, so BLAKE2B_ROUND's host admission reads the host's memory
+/// target, which a small CI runner's (5.6 GiB) refuses; it runs on a host of
+/// 32 GiB or more.
 #[test]
+#[ignore = "host tier: BLAKE2B_ROUND's admission needs a host over the base's 32 GiB"]
 fn blake2b_calls_in_two_ranges_verify() {
     use crate::call_tables::CallTable;
     let elf = crate::test_utils::asm_elf_bytes("test_blake2b");
