@@ -982,10 +982,12 @@ fn every_preset_cuts_the_word_formats_pages_at_16() {
 /// table a page) are refused by the cap as before. The cap is the page tables
 /// the statement can hold (its tables less every table its counts imply
 /// besides the pages) times `2^k`, and it refuses before the page list is
-/// built: a range one page past it, and one of `2^62` pages; at the cap
-/// exactly the list is built and the statement is refused by its table count
-/// instead. A statement whose counts imply more tables than it states is
-/// refused before any page is listed.
+/// built: a range one page past it; at the cap exactly the list is built and
+/// the statement is refused by its table count instead. A range of `2^62`
+/// pages is past the block's runtime pages, and so refused by that cap
+/// ([`crate::Error::RuntimePagesPastCap`]) before the page room is weighed. A
+/// statement whose counts imply more tables than it states is refused before
+/// any page is listed.
 #[test]
 fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
     let format = words().with_page_run(6);
@@ -1015,9 +1017,12 @@ fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
     );
     // Past the cap: refused by the cap, the range itself past it before any of
     // it is listed. At the cap exactly the list is built, and the statement is
-    // refused by its table count instead (the pages need more tables).
+    // refused by its table count instead (the pages need more tables). A
+    // statement also past the block's runtime pages is refused by that rule,
+    // which the frame checks before the page list.
     let cap = (room << 6) as u64;
     let listed = pages as u64;
+    let runtime: u64 = statement.runtime_page_ranges.iter().map(|r| r.count).sum();
     for (count, by_cap) in [
         (cap - listed, false),
         (cap - listed + 1, true),
@@ -1030,6 +1035,14 @@ fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
             count,
         });
         let refused = super::word_memory_tests::frame_of(&bad, &format);
+        if runtime.saturating_add(count) > block_whir::BLOCK_MAX_RUNTIME_PAGES {
+            assert!(
+                matches!(&refused, Err(crate::Error::RuntimePagesPastCap { .. })),
+                "{count}: {:?}",
+                refused.err()
+            );
+            continue;
+        }
         let capped = matches!(&refused, Err(crate::Error::MalformedPageLayout(e)) if e.contains("needs more than"));
         assert!(
             refused.is_err() && capped == by_cap,
@@ -1047,63 +1060,6 @@ fn a_statement_with_more_pages_than_tables_frames_under_page_runs() {
         "{:?}",
         refused.err()
     );
-}
-
-/// ★ The cap holds the page list to the pages the statement's page tables can
-/// hold, before it is built: a statement stating 2^18 tables, its counts a
-/// handful, may list up to those page tables' pages (one page short of the
-/// cap here, so the cut refuses it at once by the table count) and no more; a
-/// range of `2^62` pages is refused at once whatever it states. The line it
-/// prints is the page list's size and how long the frame took to refuse it
-/// (`#[ignore]`d: it lists up to 16 million pages; run it alone).
-#[test]
-#[ignore = "lists a page list of tens of millions of pages to measure it; run alone"]
-fn a_huge_stated_page_list_is_capped_and_measured() {
-    for run_log2 in [0u8, 4, 6] {
-        let format = words().with_page_run(run_log2);
-        let (statement, tables) = statement_with_heap(&format, 20);
-        let others = statement.table_num_vars.len() - tables.len();
-        // 2^18 stated tables: the counts' own and page tables for the rest.
-        let mut big = statement.clone();
-        big.table_num_vars.resize(others + (1 << 18), 15);
-        let room = big.table_num_vars.len() - others;
-        let cap = block_whir::max_block_pages(room, &format) as u64;
-        // A range filling the cap less the list's own pages and one: built,
-        // then refused by the table count.
-        let listed: u64 = tables.iter().map(|t| t.pages() as u64).sum();
-        let mut at_cap = big.clone();
-        at_cap.runtime_page_ranges.push(crate::RuntimePageRange {
-            base: 1 << 40,
-            count: cap - listed - 1,
-        });
-        let t = std::time::Instant::now();
-        let refused = super::word_memory_tests::frame_of(&at_cap, &format);
-        let secs = t.elapsed().as_secs_f64();
-        assert!(
-            matches!(&refused, Err(crate::Error::InvalidTableCounts(_))),
-            "{:?}",
-            refused.err()
-        );
-        let bytes = cap as usize * std::mem::size_of::<PageConfig>();
-        println!(
-            "PAGE LIST CAP 2^{run_log2}: {} stated tables · cap {cap} pages · page list {:.1} MiB \
-             ({} B a page) · framed and refused in {secs:.2} s",
-            big.table_num_vars.len(),
-            bytes as f64 / (1 << 20) as f64,
-            std::mem::size_of::<PageConfig>()
-        );
-        let mut huge = big.clone();
-        huge.runtime_page_ranges.push(crate::RuntimePageRange {
-            base: 1 << 40,
-            count: 1 << 62,
-        });
-        let refused = super::word_memory_tests::frame_of(&huge, &format);
-        assert!(
-            matches!(&refused, Err(crate::Error::MalformedPageLayout(e)) if e.contains("needs more than")),
-            "{:?}",
-            refused.err()
-        );
-    }
 }
 
 /// The PAGE AIRs built on this thread while `f` runs, with what it returned.

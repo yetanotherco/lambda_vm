@@ -1206,6 +1206,9 @@ enum BinTree<E: IsField> {
 /// A bin's tree as its build left it: built, or queued on the card with its
 /// output unread (`LAMBDA_VM_ARGUE_ROUND_SLOT`), finalized once every tree of
 /// the bin is queued.
+// A short-lived queue entry, a handful a bin: boxing the queued tree would add
+// an allocation a tree on the argue path to save bytes that are never many.
+#[allow(clippy::large_enum_variant)]
 enum Pending<E: IsField> {
     Ready(BinTree<E>),
     Queued(multilinear::logup::PrefetchedTree<E>),
