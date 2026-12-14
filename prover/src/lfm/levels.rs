@@ -260,17 +260,76 @@ impl From<Option<[u8; 32]>> for ChainKind {
     }
 }
 
-/// Level 1's chain kind for `plan`: today's chain, bound to the plan's statement; under the G2
-/// PoC word (`ZF_POC_PINNED=1`, [`pinned_closing`]) the fixed chain. TEMPORARY (pieces 1-8 of
-/// the closing chain): the PoC word is the one selector until the route decision
-/// (`fixed_route`, pieces 9-10) replaces it; it must not exist in any PR.
+/// Level 1's chain kind for `plan`: route 2's fixed chain when the plan's level 1 is the fixed
+/// leaf ([`WhirBlockPlan::r2_fixed`]), else today's chain, bound to the plan's statement. The leaf
+/// and the chain follow ONE decision ([`fixed_plan_decision`]): the file version follows the run's
+/// chain ([`LevelsRun::is_fixed`]).
 pub(crate) fn level1_kind(plan: &WhirBlockPlan) -> ChainKind {
-    if pinned_poc() && pinned_closing() {
+    if plan.r2_fixed() {
         ChainKind::FixedClosing
     } else {
         ChainKind::Bound(*plan.id())
     }
 }
+
+/// Whether a block proof is asked for on route 2's fixed chain: an explicit request of the
+/// caller (`cli prove --fixed`, [`prove_blake3_block_compression_fixed`]), never an environment
+/// word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FixedRequest {
+    /// Today's chain and file (version [`super::last_level::LAST_FILE_VERSION_COMPRESSION`]).
+    #[default]
+    Off,
+    /// The fixed chain and file when the statement is eligible, else today's, with one line
+    /// saying why.
+    Prefer,
+    /// The fixed chain and file, or an error before level 1 when the statement is not eligible.
+    Require,
+}
+
+/// The fixed route's eligibility of a plan derived for it ([`PreparedRootsFrom::GivenFixed`]):
+/// route 2 governs the statement in the fixed leaf mode (its rules, the output pin and the call
+/// kinds among them), the statement is within the fixed file's cap and its output is the fixed
+/// output's size. ONE decision, made before level 1, selects the leaf, the chain and the file.
+pub(crate) fn fixed_plan_decision(
+    plan: &WhirBlockPlan,
+    statement: crate::block_whir::BlockStatement<'_>,
+) -> Result<(), String> {
+    fixed_statement_decision(plan.r2_fixed(), statement)
+}
+
+/// [`fixed_plan_decision`] once governance has answered (`governed`: the plan's level 1 is the
+/// fixed leaf).
+pub(crate) fn fixed_statement_decision(
+    governed: bool,
+    statement: crate::block_whir::BlockStatement<'_>,
+) -> Result<(), String> {
+    if !governed {
+        return Err("route 2 does not govern this statement (its reason is above)".into());
+    }
+    if statement.public_output.len() != FIXED_OUTPUT_BYTES {
+        return Err(format!(
+            "the output is {} bytes, the fixed route's is {FIXED_OUTPUT_BYTES}",
+            statement.public_output.len()
+        ));
+    }
+    for &[id, _] in statement.call_tables {
+        if FIXED_UNKEYED_CALL_KINDS.contains(&id) {
+            return Err(format!("call kind {id} has no slot in the fixed key"));
+        }
+    }
+    super::levels_file::fixed_statement_capped(&statement.to_owned())
+}
+
+/// The fixed route's output size (the ethrex guest's block output).
+pub(crate) const FIXED_OUTPUT_BYTES: usize = 192;
+
+/// The call kinds no slot class lists (BLAKE2B and BLAKE2B_ROUND): a block naming one proves on
+/// today's chain ([`super::route2_fixed::check_call_kinds_keyed`] refuses them at the verifier).
+pub(crate) const FIXED_UNKEYED_CALL_KINDS: [u64; 2] = [
+    crate::call_tables::CallTable::Blake2b.id(),
+    crate::call_tables::CallTable::Blake2bRound.id(),
+];
 
 #[cfg(test)]
 thread_local! {
@@ -374,23 +433,6 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
     }
 }
 
-/// PoC only (G0, never merged): `ZF_POC_PINNED=1` puts every non-last level
-/// on prepared stacks ([`WlfmPrep::Stacked`]) even in the bound chain, so the
-/// chain is the unbound one (each parent holds its child's prepared roots as
-/// constants) and the last level is host-evaluated from held columns.
-pub fn pinned_poc() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1" || v == "g0"))
-}
-
-/// PoC only (G2, never merged): under [`pinned_poc`], `ZF_POC_PINNED=1` puts
-/// the non-last levels on ONE closing stack each ([`WlfmPrep::Closing`]);
-/// `ZF_POC_PINNED=g0` keeps G0's stack a group ([`WlfmPrep::Stacked`]).
-pub fn pinned_closing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_POC_PINNED").is_ok_and(|v| v == "1"))
-}
-
 /// PoC only (G2, never merged): `ZF_POC_PLAN=1`: the chain's level plans
 /// derived from level 1's build, each next level's program emitted over the
 /// one below's shape and built with its stacks committed on the host, no
@@ -446,7 +488,7 @@ fn poc_plan_chain(
 /// Closing chain piece 6 (a): route 2's fixed chain of one statement, derived as the key builder
 /// and the key's loader derive it. Level 1's plan in the route-2 leaf mode by argument
 /// ([`PreparedRootsFrom::KeyBuild`]: no environment word selects it), level 1 under the
-/// [`ChainKind::FixedClosing`] kind (not [`level1_kind`], which reads the PoC switch), every
+/// [`ChainKind::FixedClosing`] kind (not [`level1_kind`], which follows the plan's leaf), every
 /// level's stacks committed on the host, each next level emitted over the one below to the wrap
 /// of `compression`'s stop. No proof.
 pub(crate) struct FixedChain {
@@ -4984,6 +5026,13 @@ pub struct LevelsRun {
 }
 
 impl LevelsRun {
+    /// Whether this run proved on route 2's fixed chain (its level 1 the fixed leaf, its levels
+    /// closing): its file is the fixed file (version [`super::last_level::FIXED_FILE_VERSION`]),
+    /// else today's. The same decision as the run's leaf and chain ([`fixed_plan_decision`]).
+    pub fn is_fixed(&self) -> bool {
+        self.plan.r2_fixed()
+    }
+
     /// The levels clock when the final proof is in memory.
     pub fn proving_seconds(&self) -> f64 {
         self.times
@@ -5038,6 +5087,19 @@ pub fn prove_blake3_block_compression(
     compression: ProofCompression,
     stream_wrap: bool,
 ) -> Result<LevelsRun, String> {
+    prove_blake3_block_compression_fixed(elf, input, compression, stream_wrap, FixedRequest::Off)
+}
+
+/// [`prove_blake3_block_compression`] under the caller's fixed-route request (`fixed`): an
+/// eligible statement proves on route 2's fixed chain ([`LevelsRun::is_fixed`]), any other on
+/// today's chain (or, under [`FixedRequest::Require`], is refused before level 1).
+pub fn prove_blake3_block_compression_fixed(
+    elf: &[u8],
+    input: &[u8],
+    compression: ProofCompression,
+    stream_wrap: bool,
+    fixed: FixedRequest,
+) -> Result<LevelsRun, String> {
     #[cfg(test)]
     if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
         return Err(format!(
@@ -5046,8 +5108,9 @@ pub fn prove_blake3_block_compression(
     }
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
-    prove_block_levels_format(
-        elf,
+    crate::base_only::refuse_recursion()?;
+    prove_block_levels_routed(
+        elf.into(),
         input,
         &super::proof::block_base_options_under(&format.zf),
         &format,
@@ -5058,6 +5121,7 @@ pub fn prove_blake3_block_compression(
         false,
         compression.last(),
         stream_wrap,
+        fixed,
     )
 }
 
@@ -5224,7 +5288,9 @@ pub(super) fn prove_block_levels_with(
     )
 }
 
-/// The levels driver under an explicitly selected final format.
+/// The levels driver under an explicitly selected final format (tests; the default prover is
+/// [`prove_blake3_block_compression_fixed`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_format(
     elf: &[u8],
@@ -5271,6 +5337,39 @@ pub(super) fn prove_block_levels_program(
     greedy_lean_tail: bool,
     last: LastLevel,
     stream_wrap: bool,
+) -> Result<LevelsRun, String> {
+    prove_block_levels_routed(
+        program,
+        input,
+        base_options,
+        format,
+        options,
+        stop,
+        beside,
+        build_beside,
+        greedy_lean_tail,
+        last,
+        stream_wrap,
+        FixedRequest::Off,
+    )
+}
+
+/// [`prove_block_levels_program`] under the caller's fixed-route request (`fixed`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_block_levels_routed(
+    program: crate::block_whir::BlockProgram<'_>,
+    input: &[u8],
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    options: &crate::block_whir::BlockOptions,
+
+    stop: LevelStop,
+    beside: bool,
+    build_beside: bool,
+    greedy_lean_tail: bool,
+    last: LastLevel,
+    stream_wrap: bool,
+    fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
@@ -5546,15 +5645,35 @@ pub(super) fn prove_block_levels_program(
             let plan_step = |statement: &crate::block_whir::OwnedBlockStatement,
                              roots: &[crate::block_whir::PreparedRoots]| {
                 on_program_pool(pool, || -> Result<Planned, String> {
-                    let mut plan = level_plan_with(
-                        elf_ref,
-                        opts_ref,
-                        format_ref,
-                        statement.view(),
-                        Some(roots).into(),
-                        None,
-                        false,
-                    )?;
+                    let derive = |from: PreparedRootsFrom<'_>| {
+                        level_plan_with(
+                            elf_ref,
+                            opts_ref,
+                            format_ref,
+                            statement.view(),
+                            from,
+                            None,
+                            false,
+                        )
+                    };
+                    // The fixed route's ONE decision, before level 1: it selects the leaf, the
+                    // chain ([`level1_kind`]) and the file ([`LevelsRun::is_fixed`]) together.
+                    let mut plan = match fixed {
+                        FixedRequest::Off => derive(Some(roots).into())?,
+                        FixedRequest::Prefer | FixedRequest::Require => {
+                            let plan = derive(PreparedRootsFrom::GivenFixed(roots))?;
+                            match fixed_plan_decision(&plan, statement.view()) {
+                                Ok(()) => plan,
+                                Err(why) if fixed == FixedRequest::Require => {
+                                    return Err(format!("the fixed route was required: {why}"));
+                                }
+                                Err(why) => {
+                                    eprintln!("R2 FIXED not taken: {why}; proving today's chain");
+                                    derive(Some(roots).into())?
+                                }
+                            }
+                        }
+                    };
                     plan.greedy_lean_tail = greedy_lean_tail;
                     let planned = now();
                     Ok((plan, planned, super::whir_block::take_plan_split()))
@@ -6739,4 +6858,36 @@ fn level1_points_checked(
         );
     }
     Ok(claims.into_iter().map(|(point, _)| point).collect())
+}
+
+#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+mod fixed_decision_tests {
+    use super::*;
+
+    /// Review feedback (one fixed-route decision): the basic program's statement (no output),
+    /// derived for the fixed route as the prover asks for it, is not governed; the decision refuses
+    /// it, and its level 1 is today's leaf on today's chain (bound to the statement), so its proof
+    /// is today's file, which the ordinary verifier reads (the shipped fixture of this statement).
+    #[test]
+    fn a_statement_route_2_does_not_govern_takes_todays_leaf_and_chain() {
+        use super::super::levels_file::BlockLevelsFile;
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let bytes = include_bytes!("testdata/basic-program-levels-v7.wproof");
+        let (_, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let options = super::super::proof::block_base_options_under(&format.zf);
+        let plan = level_plan_with(
+            elf[..].into(),
+            &options,
+            &format,
+            file.statement.view(),
+            PreparedRootsFrom::KeyBuild,
+            None,
+            false,
+        )
+        .expect("the plan");
+        let e = fixed_plan_decision(&plan, file.statement.view()).expect_err("not eligible");
+        assert!(e.contains("does not govern"), "{e}");
+        assert!(matches!(level1_kind(&plan), ChainKind::Bound(id) if id == *plan.id()));
+    }
 }

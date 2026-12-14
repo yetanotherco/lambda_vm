@@ -703,13 +703,13 @@ impl R2GovMode {
     /// The deriver's mode, a verifier-side constant: a VERIFIER deriver
     /// ([`PreparedRootsFrom::Verifier`]) always derives in [`Self::Ladders`], whatever the
     /// environment holds (the route-2 leaf is selected only by a caller holding the route, the
-    /// fixed key of piece 9). KNOWN VIOLATION of "the mode never comes from the environment",
-    /// dying with the B7a prototype: a prover-side deriver (`Commit`, `Given`) still reads the
-    /// prototype switch `ZF_R2_LEAF`, so a B7a proof is refused by the default verifier.
+    /// fixed key of piece 9, or the prover asked for the fixed route,
+    /// [`PreparedRootsFrom::GivenFixed`]). The mode never comes from the environment in a
+    /// production build; a test build's box tests may name one ([`Route2Leaf::test_mode`]).
     pub(crate) fn of_deriver(prepared_roots: &PreparedRootsFrom<'_>) -> Self {
         match prepared_roots {
             PreparedRootsFrom::Verifier(_) => Self::Ladders,
-            PreparedRootsFrom::KeyBuild => Self::Route2Leaf,
+            PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => Self::Route2Leaf,
             PreparedRootsFrom::Commit | PreparedRootsFrom::Given(_) if Route2Leaf::selected() => {
                 Self::Route2Leaf
             }
@@ -811,31 +811,37 @@ thread_local! {
 pub(crate) const R2_DESC_PUBLIC_WORDS: usize = 2;
 
 impl Route2Leaf {
-    /// Whether the B7a prototype switch `ZF_R2_LEAF` is set (read only by a prover-side deriver:
-    /// [`R2GovMode::of_deriver`]).
+    /// Tests only: the leaf mode a box test names for a prover-side deriver
+    /// (`ZF_R2_LEAF`, read in the test build alone; a production build reads no leaf word: the
+    /// fixed leaf is asked for by argument, [`PreparedRootsFrom::GivenFixed`]).
+    #[cfg(test)]
+    fn test_mode() -> Option<String> {
+        std::env::var("ZF_R2_LEAF").ok()
+    }
+
+    #[cfg(not(test))]
+    fn test_mode() -> Option<String> {
+        None
+    }
+
+    /// Whether a test names a leaf mode for a prover-side deriver ([`Self::test_mode`]).
     fn selected() -> bool {
-        std::env::var_os("ZF_R2_LEAF").is_some()
+        Self::test_mode().is_some()
     }
 
-    /// The leaf mode from `ZF_R2_LEAF`, over the admitted frame (`None` when unset).
-    fn from_env(frame: &BlockFrame) -> Result<Option<Self>, String> {
-        let Ok(mode) = std::env::var("ZF_R2_LEAF") else {
-            return Ok(None);
-        };
-        Self::from_mode(frame, mode).map(Some)
-    }
-
-    /// The leaf mode of [`PreparedRootsFrom::KeyBuild`] ([`R2_FIXED_LEAF_MODE`]), else
-    /// `ZF_R2_LEAF`'s ([`Self::from_env`]).
+    /// The leaf mode of [`PreparedRootsFrom::KeyBuild`] and [`PreparedRootsFrom::GivenFixed`]
+    /// ([`R2_FIXED_LEAF_MODE`]), else a test's ([`Self::test_mode`]), else none.
     fn of_deriver(
         prepared_roots: &PreparedRootsFrom<'_>,
         frame: &BlockFrame,
     ) -> Result<Option<Self>, String> {
         match prepared_roots {
-            PreparedRootsFrom::KeyBuild => {
+            PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => {
                 Self::from_mode(frame, R2_FIXED_LEAF_MODE.to_string()).map(Some)
             }
-            _ => Self::from_env(frame),
+            _ => Self::test_mode()
+                .map(|mode| Self::from_mode(frame, mode))
+                .transpose(),
         }
     }
 
@@ -1544,7 +1550,7 @@ impl WhirBlockPlan {
         // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the
         // prover's and the verifier's derivation. A governed statement's leaf runs its F, W and P
         // ladders in the bounded counted-step form at the returned capacities and, in the route-2
-        // leaf mode (`ZF_R2_LEAF`, the verifier's own configuration), is the route-2 leaf; a
+        // leaf mode (the fixed route's derivers, `KeyBuild` and `GivenFixed`), is the route-2 leaf; a
         // statement it does not govern takes today's leaf with straight ladders (main's), the
         // reason printed. Nothing is refused here.
         // Nested governance (B9): the mode is whether this deriver can select the route-2 leaf
@@ -1631,7 +1637,9 @@ impl WhirBlockPlan {
         let (given, mut key) = match prepared_roots {
             PreparedRootsFrom::Commit | PreparedRootsFrom::KeyBuild => (None, KeyMode::Host),
             PreparedRootsFrom::Verifier(key) => (None, key),
-            PreparedRootsFrom::Given(roots) => (Some(roots), KeyMode::Host),
+            PreparedRootsFrom::Given(roots) | PreparedRootsFrom::GivenFixed(roots) => {
+                (Some(roots), KeyMode::Host)
+            }
         };
         if let Some(roots) = given
             && roots
@@ -11011,6 +11019,11 @@ pub(crate) enum PreparedRootsFrom<'a> {
     Verifier(KeyMode<'a>),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
+    /// The prover's own, its level 1 asked for route 2's fixed leaf ([`R2_FIXED_LEAF_MODE`], in
+    /// [`R2GovMode::Route2Leaf`]): the prover's side of the fixed route, by this argument alone
+    /// ([`super::levels::FixedRequest`]). A statement governance does not take derives today's
+    /// leaf here, and the prover then derives its plan again under [`Self::Given`].
+    GivenFixed(&'a [(usize, Vec<Commitment>)]),
     /// Route 2's fixed-key builder (closing chain piece 6): committed on the host like
     /// [`Self::Commit`], in [`R2GovMode::Route2Leaf`] with the fixed chain's leaf
     /// ([`R2_FIXED_LEAF_MODE`]), by this argument alone, never from the environment.

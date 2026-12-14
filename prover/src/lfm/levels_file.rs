@@ -527,8 +527,6 @@ mod tests {
         }
     }
 
-    /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
-    /// one byte more is refused by name, by the cap check and by the fixed file's writer.
     /// Format cutover: the files of the format before route 2 (main's version 5 and range 0x83,
     /// kept as they shipped) are refused at the header, by both readers, as a proof of an
     /// earlier format version, before their statement is read.
@@ -551,6 +549,50 @@ mod tests {
         }
     }
 
+    /// Review feedback (one fixed-route decision): the decision before level 1 takes the fixed
+    /// route only for a governed statement with no unkeyed call kind (BLAKE2B 11, BLAKE2B_ROUND
+    /// 12), a 192-byte output and a statement within the cap (exactly the cap admitted, one byte
+    /// more refused). Every refusal sends the whole proof to today's leaf, chain and file.
+    #[test]
+    fn the_fixed_route_decision_takes_only_an_eligible_statement() {
+        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
+        use super::{FIXED_STATEMENT_CAP, statement_bytes};
+        let mut s = statement();
+        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
+        let pad = FIXED_STATEMENT_CAP - statement_bytes(&s).expect("bytes").len();
+        // One byte a table height (the count's varint stays two bytes past 127 entries).
+        s.table_num_vars.extend(std::iter::repeat_n(1, pad - 1));
+        assert_eq!(
+            statement_bytes(&s).expect("bytes").len(),
+            FIXED_STATEMENT_CAP
+        );
+        fixed_statement_decision(true, s.view()).expect("governed, keyed, 192 bytes, at the cap");
+        let refused = |s: &OwnedBlockStatement, governed: bool, why: &str| {
+            let e = fixed_statement_decision(governed, s.view()).expect_err(why);
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        refused(&s, false, "does not govern");
+        let mut over = s.clone();
+        over.table_num_vars.push(1);
+        refused(&over, true, "statement cap");
+        for kind in [11, 12] {
+            let mut unkeyed = s.clone();
+            unkeyed.call_tables.push([kind, 1]);
+            unkeyed
+                .table_num_vars
+                .truncate(unkeyed.table_num_vars.len() - 2);
+            refused(&unkeyed, true, &format!("call kind {kind}"));
+        }
+        for len in [0, FIXED_OUTPUT_BYTES - 1, FIXED_OUTPUT_BYTES + 1] {
+            let mut output = s.clone();
+            output.public_output = vec![7; len];
+            output.table_num_vars.truncate(10);
+            refused(&output, true, "the fixed route's is 192");
+        }
+    }
+
+    /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
+    /// one byte more is refused by name, by the cap check and by the fixed file's writer.
     #[test]
     fn the_fixed_statement_cap_admits_the_cap_and_refuses_one_byte_more() {
         use super::{FIXED_STATEMENT_CAP, fixed_statement_capped, statement_bytes};

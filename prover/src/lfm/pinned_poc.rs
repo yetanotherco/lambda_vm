@@ -1,6 +1,8 @@
-//! G0 PoC (measure only, never merged): the pinned chain's verifier.
+//! G0 PoC (measure only, never merged): the pinned chain's verifier. Today its one live caller
+//! is `cli prove --fixed`'s writer of route 2's fixed file ([`pinned_poc_report`] on a fixed
+//! run, `LevelsRun::is_fixed`); the G0 chain itself has no selector left.
 //!
-//! Under `ZF_POC_PINNED=1` every non-last level carries its instruction
+//! Under the G0 chain every non-last level carries its instruction
 //! columns in prepared stacks (the parent holds the child's prepared roots as
 //! constants), and the last level is host-evaluated. This module builds a
 //! PER-BLOCK key entry (statement id -> the top level's artifacts, i.e. its
@@ -209,7 +211,7 @@ pub fn pinned_poc_report(
     // The file: the published header and statement, then the last-level
     // header, no digested points, the tight last proof.
     let body = super::last_level::encode_wrap(&run.plan, final_level, final_proof, &[])?;
-    // Route 2's fixed chain (closing levels, ZF_POC_PINNED=1): the minimal piece-10 path writes
+    // Route 2's fixed chain (closing levels, `prove --fixed`): the minimal piece-10 path writes
     // the fixed-chain FILE (piece 4, version 6) that piece 9's `verify --fixed-key` reads, and
     // stops here (this PoC's per-block verifier predates the descriptor words and refuses it).
     if run.levels[..run.levels.len() - 1]

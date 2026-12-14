@@ -266,6 +266,20 @@ enum Commands {
         #[arg(long, conflicts_with = "topology")]
         digest: bool,
 
+        /// Prove on route 2's fixed chain and write its file (version 6) when the
+        /// statement is eligible (route 2 governs it, its call kinds are keyed, it
+        /// is within the 1,280-byte statement cap and its output is 192 bytes);
+        /// otherwise prove today's chain and file, with one line saying why.
+        /// `--fixed=require` refuses an ineligible statement before level 1.
+        #[arg(
+            long,
+            conflicts_with = "topology",
+            num_args = 0..=1,
+            default_missing_value = "prefer",
+            value_parser = ["prefer", "require"]
+        )]
+        fixed: Option<String>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -577,6 +591,7 @@ fn main() -> ExitCode {
             digest,
             compression,
             topology: None,
+            fixed,
             ..
         } => report_block_levels(cmd_prove_block_series(
             &elf,
@@ -585,6 +600,7 @@ fn main() -> ExitCode {
             time,
             digest,
             compression,
+            fixed_request(fixed.as_deref()),
         )),
         Commands::Prove {
             elf,
@@ -594,6 +610,7 @@ fn main() -> ExitCode {
             digest,
             compression,
             topology: None,
+            fixed,
             ..
         } => report_block_levels(cmd_prove_block_levels(
             &elf,
@@ -602,6 +619,7 @@ fn main() -> ExitCode {
             time,
             digest,
             compression,
+            fixed_request(fixed.as_deref()),
         )),
         // Clap requires `--output` unless `--inputs` is given, `--inputs`
         // requires `--output-dir` and conflicts with `--topology`.
@@ -716,6 +734,16 @@ fn report_block_levels(result: Result<(), String>) -> ExitCode {
     }
 }
 
+/// `prove --fixed`'s word as the prover's request (none: today's chain).
+fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
+    use prover::lfm::levels::FixedRequest;
+    match word {
+        None => FixedRequest::Off,
+        Some("require") => FixedRequest::Require,
+        Some(_) => FixedRequest::Prefer,
+    }
+}
+
 fn cmd_prove_block_levels(
     elf: &Path,
     input: Option<&PathBuf>,
@@ -723,6 +751,7 @@ fn cmd_prove_block_levels(
     time: bool,
     digest: bool,
     compression: Option<ProofCompression>,
+    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -739,6 +768,7 @@ fn cmd_prove_block_levels(
         digest,
         level,
         stream_wrap,
+        fixed,
     )?;
     #[cfg(feature = "jemalloc-stats")]
     println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
@@ -763,6 +793,7 @@ fn cmd_prove_block_series(
     time: bool,
     digest: bool,
     compression: Option<ProofCompression>,
+    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -803,6 +834,7 @@ fn cmd_prove_block_series(
                     digest,
                     level,
                     stream_wrap,
+                    fixed,
                 )
             });
         let wall = wall.elapsed().as_secs_f64();
@@ -981,6 +1013,7 @@ fn cmd_prove_cluster_series(
                         false,
                         level,
                         stream_wrap,
+                        prover::lfm::levels::FixedRequest::Off,
                     )
                 })
         };
@@ -1124,6 +1157,7 @@ enum ProofOutput<'a> {
 
 /// Prove one block and write its published file to `output`, with `prove`'s
 /// lines. Returns the levels driver's raw clock and the guest cycle count.
+#[allow(clippy::too_many_arguments)]
 fn prove_block_to(
     elf: &[u8],
     input: &[u8],
@@ -1132,14 +1166,15 @@ fn prove_block_to(
     digest: bool,
     level: ProofCompression,
     stream_wrap: bool,
+    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(f64, u64), String> {
-    use prover::lfm::levels::prove_blake3_block_compression;
+    use prover::lfm::levels::prove_blake3_block_compression_fixed;
     use prover::lfm::levels_file::BlockLevelsFile;
 
     if let ProofOutput::New(output) = output {
         cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
     }
-    let run = prove_blake3_block_compression(elf, input, level, stream_wrap)
+    let run = prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, fixed)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
     // G0 (measure only): per level its prove, its build (prepare, commit of
@@ -1162,9 +1197,10 @@ fn prove_block_to(
             build.map(|b| b.place),
         );
     }
-    let pinned = prover::lfm::levels::pinned_poc();
+    // The file follows the run's chain (one decision with its leaf and chain): route 2's fixed
+    // file (version 6) for a fixed run, today's otherwise.
+    let pinned = run.is_fixed();
     let (bytes, file) = if pinned {
-        // G0 PoC (measure only): the pinned chain's file and verifier.
         (
             prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?,
             None,
@@ -2069,6 +2105,7 @@ mod tests {
             false,
             ProofCompression::DEFAULT,
             false,
+            prover::lfm::levels::FixedRequest::Off,
         )
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");
@@ -2218,6 +2255,7 @@ mod tests {
     /// `prove` still needs `--output`. `worker --guest` serves resident.
     #[test]
     fn the_series_prove_takes_a_list_and_a_directory() {
+        use prover::lfm::levels::FixedRequest;
         let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
         let series = [
             "cli",
@@ -2250,6 +2288,36 @@ mod tests {
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
+        // `--fixed`: prefer by default, `require` on request, no other word, not with a topology.
+        for (args, want) in [
+            (&["cli", "prove", "g.elf", "-o", "p"][..], FixedRequest::Off),
+            (
+                &["cli", "prove", "g.elf", "-o", "p", "--fixed"][..],
+                FixedRequest::Prefer,
+            ),
+            (
+                &["cli", "prove", "g.elf", "-o", "p", "--fixed=require"][..],
+                FixedRequest::Require,
+            ),
+        ] {
+            match Cli::try_parse_from(args).map(|c| c.command) {
+                Ok(Commands::Prove { fixed, .. }) => {
+                    assert_eq!(fixed_request(fixed.as_deref()), want, "{args:?}");
+                }
+                _ => panic!("{args:?} parses"),
+            }
+        }
+        assert!(!ok(&["cli", "prove", "g.elf", "-o", "p", "--fixed=always"]));
+        assert!(!ok(&[
+            "cli",
+            "prove",
+            "g.elf",
+            "-o",
+            "p",
+            "--fixed",
+            "--topology",
+            "t"
+        ]));
         match Cli::try_parse_from(series).map(|c| c.command) {
             Ok(Commands::Prove {
                 inputs: Some(inputs),
