@@ -25,7 +25,7 @@ For such an ensemble:
   the number of positions that publish it. For Goldilocks and `s + m ≤ p` (the verifier caps the
   output at 1 MiB): `tables_send_output_goldilocks`, the net sends are `1` for a published
   `(s + j, bⱼ)` and `0` for anything else, counted in `F`, so modulo `p`;
-* `card_bad_challenges_le_of_not_sent`: the end-to-end form. If the tables do not send exactly
+* `card_bad_of_not_sent`: the end-to-end form. If the tables do not send exactly
   the published bytes, the Rust check passes for few challenges.
 
 No ensemble on `main` has a COMMIT channel yet (that comes with COPY_W and the CPU), so these
@@ -239,7 +239,7 @@ open scoped Classical in
 /-- **End to end, for Goldilocks.** If, on the COMMIT channel, the tables' net sends of some
 message differ from "once if it is a published `(s + j, bⱼ)`, else zero", the Rust check passes
 for at most `(n · L + n) · |K|` challenge pairs. -/
-theorem card_bad_challenges_le_of_not_sent {K : Type} [Field K] [DecidableEq K] [Fintype K]
+theorem card_bad_of_not_sent {K : Type} [Field K] [DecidableEq K] [Fintype K]
     [Algebra (F p) K] {PublicIO : TypeMap} [ProvableType PublicIO] {ens : Ensemble (F p) PublicIO}
     {witness : EnsembleWitness ens} {ch : RawChannel (F p)} {h : ch.arity = 2} {m : ℕ}
     {s : ℕ} {out : Fin m → F p} (hm : s + m ≤ p) (hpub : Publishes witness ch h s out)

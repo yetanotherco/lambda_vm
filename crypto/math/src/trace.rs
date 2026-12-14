@@ -6,6 +6,7 @@
 //! | name | report |
 //! |---|---|
 //! | `argue-rounds` | the argue's host GKR rounds, timed |
+//! | `coset` | each read-in-place first-round coset evaluation's shape and tile kernel |
 //! | `card` | each card hold's wait, held time and wall-clock bounds |
 //! | `head` | the head of a streamed phase A, stamped |
 //! | `memlog` | the block's host memory at its build, commit and proof boundaries |

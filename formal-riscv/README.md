@@ -85,10 +85,11 @@ Done so far:
 - That the Clean model matches the Rust circuit is checked by `prover/src/tests/lean_diff.rs`,
   a randomized test, not a proof, for LT, SHIFT and BITWISE. EQ has no such test since
   `lean_diff_eq` was removed in #1014, so `BEQ`/`BNE` rest on reading `eq.rs` against `Eq.lean`.
-- For LT the match is exact except the two deltas documented in `../formal/README.md`: `μ` is a
-  bit in Lean and a byte in Rust. So the `SLT`, `SLTU`, `SLTI`, `SLTIU` and
-  `BLT`/`BGE`/`BLTU`/`BGEU` theorems cover LT rows with `μ ∈ {0, 1}` only. The deduplicated rows
-  `lt.rs` produces with `μ ≥ 2` are not covered until Clean grants a guarantee to counted pulls.
+- For LT the match is exact, `μ` a byte in Lean as in Rust. The `SLT`, `SLTU`, `SLTI`, `SLTIU`
+  and `BLT`/`BGE`/`BLTU`/`BGEU` theorems cover LT rows with `μ ∈ [0, 255]`, the deduplicated rows
+  `lt.rs` produces included, through the counted channel of the `yetanotherco/clean` fork (#1031;
+  `../formal/README.md`, "Counted pulls"). The BITWISE answers LT pulls (`ARE_BYTES`, `IS_HALF`,
+  `MSB16`) are assumed, and the CPU is not modeled (below).
 - The PC and the register file are not modeled on the circuit side yet: that needs the CPU in
   Clean. Steps 1 to 3 connect values only.
 - Word shifts: only the 32-bit result (`outLo`) is connected. The sign extension to 64 bits

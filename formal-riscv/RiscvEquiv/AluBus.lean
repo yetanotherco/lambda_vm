@@ -44,7 +44,7 @@ lemma shift_alu (m : Alu.Msg (F p)) (hg : Alu.Guarantees m)
     (x : ℕ) (b : BitVec 64) (ha : dword m.in1Lo m.in1Hi = x)
     (hb : dword m.in2Lo m.in2Hi % 64 = b.toNat % 64) :
     dword m.outLo m.outHi = Alu.shiftResult 0 s d x b.toNat := by
-  obtain ⟨-, -, hshift⟩ := hg
+  obtain ⟨-, -, hshift, -⟩ := hg
   obtain ⟨-, -, hout⟩ := hshift 0 s d (by norm_num) hs hd (by simpa using hflags)
   have hamt : m.in2Lo.val % 256 % 64 = b.toNat % 64 := by
     rw [← hb, dword]
@@ -60,7 +60,7 @@ lemma shift_word_alu_low (m : Alu.Msg (F p)) (hg : Alu.Guarantees m)
     (x : ℕ) (b : BitVec 64) (ha : dword m.in1Lo m.in1Hi = x)
     (hb : dword m.in2Lo m.in2Hi % 32 = b.toNat % 32) :
     m.outLo.val = Alu.shiftResult 1 s d x b.toNat % 2^32 := by
-  obtain ⟨-, -, hshift⟩ := hg
+  obtain ⟨-, -, hshift, -⟩ := hg
   obtain ⟨hlo, -, hout⟩ := hshift 1 s d (by norm_num) hs hd hflags
   have hamt : m.in2Lo.val % 256 % 32 = b.toNat % 32 := by
     rw [← hb, dword]

@@ -475,3 +475,72 @@ fn a_two_layer_step_of_the_wrong_shape_is_refused() {
         "a layer of one variable"
     );
 }
+
+/// ★ The two-layer rounds' carry-chain ext3 product (`gkr2_ext3::mul`) is
+/// `ext3::mul` limb for limb, raw: random limbs, non-canonical limbs in
+/// `[p, 2^64)`, every limb at `2^64 − 1` and `p − 1` (the u128 sums' overflow
+/// counts 1 and 2), zeros and ones. The first differing word fails.
+#[test]
+fn the_rounds_ext3_product_is_ext3_mul_raw() {
+    let _serial = serial();
+    // The GPU lane: a backend that fails to start (no card, empty stub cubins,
+    // a missing kernel) fails the test rather than skipping it.
+    if let Err(e) = backend() {
+        panic!("the product check needs a card backend: {e:?}");
+    }
+    let edges = [
+        0u64,
+        1,
+        2,
+        P - 1,
+        P,
+        P + 1,
+        u64::MAX,
+        u64::MAX - 1,
+        0xFFFF_FFFF,
+        1 << 32,
+    ];
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for &x in &edges {
+        for &y in &edges {
+            a.extend_from_slice(&[x, y, x]);
+            b.extend_from_slice(&[y, x, y]);
+            a.extend_from_slice(&[x, x, x]);
+            b.extend_from_slice(&[y, y, y]);
+        }
+    }
+    // Coefficient 2's first two products sum to exactly 2^128 − 1 and the
+    // third adds one: the final high carry against the wrapped partial sum.
+    a.extend_from_slice(&[u64::MAX, u64::MAX, 1]);
+    b.extend_from_slice(&[1, 2, u64::MAX]);
+    let mut rng = Rng(0xD073);
+    for k in 0..(1usize << 18) {
+        let pick = |rng: &mut Rng| match k % 4 {
+            0 => rng.next(),
+            1 => rng.limb(),
+            2 => u64::MAX - (rng.next() & 0xFFFF_FFFF),
+            _ => P - 1 + (rng.next() & 0xFF),
+        };
+        for _ in 0..3 {
+            a.push(pick(&mut rng));
+            b.push(pick(&mut rng));
+        }
+    }
+    let (got, want) = math_cuda::gkr::gkr2_ext3_mul_check(&a, &b).expect("the product kernel");
+    assert_eq!(got.len(), a.len());
+    if let Some(at) = (0..got.len()).find(|&i| got[i] != want[i]) {
+        let e = at / 3;
+        panic!(
+            "product {e}: {:?} x {:?} gave {:?}, ext3::mul {:?}",
+            &a[e * 3..e * 3 + 3],
+            &b[e * 3..e * 3 + 3],
+            &got[e * 3..e * 3 + 3],
+            &want[e * 3..e * 3 + 3]
+        );
+    }
+    eprintln!(
+        "gkr2 ext3 product: {} products equal ext3::mul raw",
+        a.len() / 3
+    );
+}

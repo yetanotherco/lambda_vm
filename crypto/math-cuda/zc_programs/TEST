@@ -1,0 +1,4 @@
+# Test-build-only programs (`#[cfg(test)]` registry, never in production): key flags.
+# Synthetic: NEG, both subtraction orders, selector and sentinel ACC, constant ACC, late
+# factor load and destructive reuse across pieces of 4 steps (card parity test).
+2893faf2741aff4f gr

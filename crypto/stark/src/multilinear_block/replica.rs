@@ -273,16 +273,39 @@ where
                     split_on_host: false,
                     indexed_level: false,
                     inproc: None,
+                    owner_admission: false,
                 },
             ));
         }
         Ok(result)
     }
 
+    /// Phase B of one owner's groups under `overlap`, the one-card base's
+    /// policy plus an admission test. On (pinned or on), a transition opens a
+    /// group beside the next group's argue when the ledger has room for it
+    /// ([`super::OWNER_OVERLAP_ARGUE_BYTES`]; short, the group opens alone and
+    /// the next transition is tested again), and a transition in which a
+    /// counted refusal, device fallback or drain-and-trim rose turns the later
+    /// openings serial. The
+    /// count is compared after an overlapped turn that succeeded: it does not
+    /// replay that turn, and an error in the opening or the argue returns
+    /// before it (the owner's error). Off, every group opens alone. Either way
+    /// the planned overlap ([`Self::with_phase_b_overlap_planned`]) is
+    /// cleared: it is for retired prepared stacks, an owner retires none (its
+    /// prepared stacks are held), and the plan's price of the next argue (its
+    /// phase-A commit growth) refused about a third of the transitions the
+    /// ledger admits. The proof is the same either way.
+    pub(crate) fn set_owner_phase_b(&mut self, overlap: PhaseBOverlap) {
+        self.overlap = overlap;
+        self.overlap_planned = false;
+        self.owner_admission = true;
+    }
+
     /// Open one owner's groups using the common pipeline after Bind. Local
     /// slots index the tables and prepared stacks and the canonical indices
     /// select the transcript forks; each group's local transcript is
-    /// rebuilt under the label it was committed with.
+    /// rebuilt under the label it was committed with. Phase B runs under
+    /// `overlap` ([`Self::set_owner_phase_b`]).
     #[allow(clippy::too_many_arguments)]
     pub fn open_replica_groups<T>(
         groups: Vec<(usize, Self)>,
@@ -293,6 +316,7 @@ where
         card: Option<usize>,
         on_opened: &(dyn Fn(GroupOpened<'_, F, E>) + Sync),
         tail: Option<&mut OpeningTail>,
+        overlap: PhaseBOverlap,
     ) -> Result<Vec<ReplicaOpening<F, E>>, MlError>
     where
         T: IsTranscript<E>
@@ -310,9 +334,8 @@ where
             .into_iter()
             .map(|(g, block)| (g, Some(block)))
             .unzip();
-        let block = Self::assemble_replica_groups(groups)?
-            .with_phase_b_overlap_planned(true)
-            .with_overlap_next_columns_priced(true);
+        let mut block = Self::assemble_replica_groups(groups)?;
+        block.set_owner_phase_b(overlap);
         let sizes = block.sizes.clone();
         let order: Vec<_> = (0..indices.len()).collect();
         let (proof, argues, prepared_proofs, stamps, _, locals) = block_prove_with_front::<F, E, T>(
