@@ -247,6 +247,38 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
 
+- `LambdaVM/Buses/Reg.lean` and `Tables/Register.lean` — the REGISTER chip,
+  one row a register (`x0`-`x31`, `x254` the commit index, `x255` the PC),
+  padded from 34 rows to 64. Six of its seven columns are preprocessed and
+  `table_airs.rs:239` builds it with `EmptyConstraints`, so like DECODE it has
+  no `circuit`: soundness over an empty constraint set would say nothing. Its
+  content is the three `REG` interactions — push `(reg, 1, init)`, pull
+  `(reg, final_pc_ts, fini)` on `is_pc` and `(reg, T, fini)` on `1 − is_pc` —
+  which open and close the register chain, and `lean_diff_register` pins them.
+  `REG` is the second non-lookup bus here after `KECCAK`: no table, no output,
+  all four of its users pushing and pulling, so its `Guarantees` is `True` for
+  the reason `Buses/Keccak.lean` gives. What the model proves about the table is
+  that `registerOfRow` and `registerBaseAddress` are injective on its own rows —
+  two rows naming one register would let their tokens cancel — and that every
+  register word sits below 512. `traceRow` is what `generate_trace` writes, and
+  it is where the four `precomputed = true` entries of `register.toml` land:
+  `is_pc` being a `Bit` and `reg` a `Byte` are facts about the preprocessed
+  columns and **not** about the AIR, which has no constraint at all, so the two
+  multiplicities `is_pc` and `1 − is_pc` are complementary by construction.
+  `padding_cancels` is what makes the padding sound: past the 34 registers the
+  row pushes the very token it pulls, so it adds nothing to the `REG` balance —
+  `register.rs:177` says so in prose, and here it is the two messages proven
+  equal. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
+  the *count* of addresses rather than their span: `x0`-`x31` take 0-63 and
+  `x254`, `x255` take 508-511, with a gap between, so a reader who takes that
+  constant for a bound gets the wrong answer. Nothing in the AIR binds `init` or
+  `fini`; the verifier checks the preprocessed columns against the program
+  (`check_preprocessed`), outside anything modelled here. **`register.toml`
+  exists only in PR #1049**: the vendored copy has `memw_register.toml` and
+  `spec/main` has `reg_read.toml` and `reg_write.toml`, both of an architecture
+  the prover no longer has, so here the PR is not the newest revision but the
+  only one.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -378,6 +410,18 @@ enforces, on every PR:
   and 64 pseudo-random fillings. There are no fixed rows to compare, since the
   table is the program. The test range-checks each field itself, so a field out
   of range is reported as an export bug and not as a packing disagreement.
+- REGISTER: no constraints and no circuit either, so `lean_diff_register`
+  checks the three `REG` interactions and their multiplicities -- `1`,
+  `IS_PC`, `1 − IS_PC` -- against all 64 rows of a generated trace. The
+  register file is pseudo-random with `x0` pinned to zero, `x1` all ones, and
+  one word pair differing only in its high limb -- which a model that dropped
+  `INIT_1` would otherwise pass -- and every fifth register is left unaccessed,
+  so both branches of the `final_ts` fallback appear.
+  `final_pc_ts` is a constant the AIR is built with, so it has to be fixed on
+  both sides; the export is taken at `1234567`, deliberately neither `0` nor
+  `1`, since `1` is the initial token's timestamp and a value shared with it
+  would hide a swap between the two pulls. The test also asserts the trace has
+  exactly one `IS_PC` row.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were

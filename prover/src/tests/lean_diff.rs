@@ -159,6 +159,9 @@ fn bus_id_of(channel: &str) -> u64 {
         // picks one pair or the other by which bus its group argues on, not by what it asks.
         "LOCAL_ARE_BYTES" => BusId::LocalAreBytes,
         "LOCAL_BYTE_ALU" => BusId::LocalByteAlu,
+        // Not a lookup: no table and no output, four chips pushing and pulling. See
+        // `formal/LambdaVM/Buses/Reg.lean`.
+        "REG" => BusId::Reg,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1044,6 +1047,81 @@ fn lean_diff_dvrm() {
         report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
         "[DVRM] interactions differ"
     );
+}
+
+/// REGISTER has no constraints at all -- `table_airs.rs` builds it with `EmptyConstraints` --
+/// so what there is to compare is the three `REG` interactions and the column count. The AIR
+/// takes `final_pc_ts` as a constant that changes with every proof, so the two sides have to
+/// agree on one value: the model exports at `REGISTER.exportFinalPcTs`, repeated here. The
+/// trace is the real one, built from a register file and a `final_ts` map, so the padding
+/// rows past the 34 registers are the prover's own.
+#[test]
+fn lean_diff_register() {
+    use stark::constraints::builder::EmptyConstraints;
+
+    use crate::tables::register::inrow::{NUM_ROWS, bus_interactions, cols, generate_trace};
+    use crate::tables::register::{NUM_REGISTERS, WORDS_PER_REGISTER};
+
+    // `LambdaVM.REGISTER.exportFinalPcTs`. Neither 0 nor 1: `1` is the initial token's
+    // timestamp, so a constant equal to it would hide a swap between the two pulls.
+    const FINAL_PC_TS: u64 = 1_234_567;
+
+    let mut rng = SplitMix64(0x5E);
+    let n = NUM_REGISTERS * WORDS_PER_REGISTER;
+    // Edge values on the first registers, random after: x0 zero, x1 all ones, and a word
+    // pair that differs only in its high limb, which a model that dropped `INIT_1` would pass.
+    let mut init: Vec<u32> = (0..n).map(|_| rng.next_u64() as u32).collect();
+    let mut fini: Vec<u32> = (0..n).map(|_| rng.next_u64() as u32).collect();
+    init[0] = 0;
+    init[1] = 0;
+    fini[0] = 0;
+    fini[1] = 0;
+    init[2] = u32::MAX;
+    init[3] = u32::MAX;
+    fini[4] = 0;
+    fini[5] = 1;
+    // A register never accessed takes `TS = 1`; give most of them a timestamp and leave a few
+    // without, so both branches of the `final_ts` lookup appear in the trace.
+    let final_ts = |reg: u64| -> Option<u64> {
+        if reg % 5 == 0 { None } else { Some(reg * 977 + 3) }
+    };
+    let trace = generate_trace(&init, &fini, &final_ts);
+    let lean = load_lean("register");
+    let interactions = bus_interactions(FINAL_PC_TS);
+    assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_eq!(honest.len(), NUM_ROWS, "[REGISTER] 34 registers padded to 64");
+    let report = compare(
+        "REGISTER",
+        &lean,
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[REGISTER] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[REGISTER] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[REGISTER] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[REGISTER] Rust-only interactions"
+    );
+    // The PC row is the only one whose final token carries `final_pc_ts`; without it in the
+    // trace the two pulls are indistinguishable and the `is_pc` multiplicities go untested.
+    let pc_rows = honest
+        .iter()
+        .filter(|r| r[cols::IS_PC].canonical_u64() == 1)
+        .count();
+    assert_eq!(pc_rows, 1, "[REGISTER] exactly one PC row");
 }
 
 /// KECCAK_ROUND is the largest chip modelled: 1,480 columns, 141 constraints and 1,011
