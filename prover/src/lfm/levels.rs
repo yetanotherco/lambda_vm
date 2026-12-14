@@ -785,16 +785,16 @@ pub(crate) fn prepare_as_level_bound(
             let fits_stop = index >= min && fits_wrap(a, last.rate, polys)?;
             if fits_stop {
                 wrap_polys = Some(polys);
-            } else if index >= min.max(3) {
-                if let Some(p) = poc_wrap_at3_for(kind) {
-                    let at3 = fits_wrap(a, last.rate, p)?;
-                    eprintln!(
-                        "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
-                        if at3 { "yes (last)" } else { "no" }
-                    );
-                    if at3 {
-                        wrap_polys = Some(p);
-                    }
+            } else if index >= min.max(3)
+                && let Some(p) = poc_wrap_at3_for(kind)
+            {
+                let at3 = fits_wrap(a, last.rate, p)?;
+                eprintln!(
+                    "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
+                    if at3 { "yes (last)" } else { "no" }
+                );
+                if at3 {
+                    wrap_polys = Some(p);
                 }
             }
             let fits = wrap_polys.is_some();

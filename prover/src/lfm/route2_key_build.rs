@@ -1172,6 +1172,12 @@ mod tests {
     /// build per tuple (the first statement of each, every tuple), printing the tuple, its level
     /// count and the build time; the guard prints its bound beside it (`R2 DEPTH3 GUARD`). Asserts
     /// every build succeeds; the depths and bounds are read from the log against the pre-F4 run.
+    /// Each wrapped last level prints its group and polynomial count (`WRAP SHAPE`); the wrap's
+    /// post-condition refuses a last level over the bound, so a violation is a build failure.
+    /// The census holds 33 tuples where the design names 34: the census proof of 26427147 carries
+    /// its old statement, whose classes are not in canonical order, and is skipped by name. That
+    /// block's depth is checked by the d3guard box test (`D3_UNDER`, in `route2_fixed`:
+    /// `d3guard_depth_follows_the_guard_and_the_other_depth_is_refused`) and by the warm gate.
     #[test]
     #[ignore = "needs CENSUS_ELF and CENSUS_DIR; box CPU"]
     fn f4_depth3_guard_census_one_build_per_tuple() {

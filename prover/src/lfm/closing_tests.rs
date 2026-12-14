@@ -689,7 +689,7 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
 /// `test-security`, whose query counts differ).
 #[test]
 fn f4_the_lean_closing_identity_is_pinned() {
-    const PRODUCTION: &str = "unpinned";
+    const PRODUCTION: &str = "102e16fb25f26ecea68e55650c8d2870e83a2aea05fa8d11107b1d70faef6369";
     const TEST: &str = "unpinned";
     let program = super::b3l_wlfm_tests::honest();
     let build = fixed_closing_build(&program);
