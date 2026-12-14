@@ -125,6 +125,46 @@ fn verify_pinned(
     Ok(l)
 }
 
+/// Lane r2e2e-28 (measure only): each level's own proof verified natively against its own
+/// artifacts with the proof's own words (no statement binding: a timing of the check alone),
+/// one thread and the global pool, the median of `reps`: the last level's is the fixed-key
+/// verifier's last-proof check; a closing level's is what one more level would cost if it
+/// were verified.
+fn native_levels(run: &LevelsRun, reps: usize, one: &rayon::ThreadPool) {
+    for (k, (level, proof)) in run.levels.iter().zip(&run.proofs).enumerate() {
+        let a = &level.build.artifacts;
+        let mut line = format!(
+            "POC PINNED native level {} prep {:?} rows {}",
+            k + 1,
+            a.prep,
+            a.table_num_vars.iter().map(|&v| 1u64 << v).sum::<u64>()
+        );
+        for (name, pool) in [("one", Some(one)), ("many", None)] {
+            let mut secs = Vec::new();
+            let mut verdict = Ok(());
+            for _ in 0..reps {
+                let t = Instant::now();
+                let go = || super::wlfm::verify_wlfm(a, proof, &proof.public_words);
+                verdict = match pool {
+                    Some(p) => p.install(go),
+                    None => go(),
+                };
+                secs.push(t.elapsed().as_secs_f64());
+            }
+            line.push_str(&format!(
+                " | {name} first {} median {} ms {}",
+                ms(secs[0]),
+                ms(median(secs[1..].to_vec())),
+                match &verdict {
+                    Ok(()) => "ACCEPTED".to_string(),
+                    Err(e) => format!("REFUSED ({e})"),
+                }
+            ));
+        }
+        println!("{line}");
+    }
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.partial_cmp(b).unwrap());
     v[v.len() / 2]
@@ -188,6 +228,18 @@ pub fn pinned_poc_report(
             bytes.len(),
             body.len()
         );
+        // Measure only, under the report's own `ZF_POC_VERIFY_REPS`: each closing level's proof
+        // (made on the card path) verified natively against its artifacts, after the clock.
+        if let Some(reps) = std::env::var("ZF_POC_VERIFY_REPS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            let one = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .map_err(|e| format!("pool: {e}"))?;
+            native_levels(run, reps.max(2), &one);
+        }
         return Ok(bytes);
     }
     let mut last_file = super::last_level::LAST_FILE_MAGIC.to_vec();
@@ -247,44 +299,7 @@ pub fn pinned_poc_report(
         .num_threads(1)
         .build()
         .map_err(|e| format!("pool: {e}"))?;
-    // Lane r2e2e-28 (measure only): each level's own proof verified natively against its own
-    // artifacts with the proof's own words (no statement binding: a timing of the check alone),
-    // one thread and the global pool, the median of `reps`: the last level's is the fixed-key
-    // verifier's last-proof check; a closing level's is what one more level would cost if it
-    // were verified.
-    for (k, (level, proof)) in run.levels.iter().zip(&run.proofs).enumerate() {
-        let a = &level.build.artifacts;
-        let mut line = format!(
-            "POC PINNED native level {} prep {:?} rows {}",
-            k + 1,
-            a.prep,
-            a.table_num_vars.iter().map(|&v| 1u64 << v).sum::<u64>()
-        );
-        for (name, pool) in [("one", Some(&one)), ("many", None)] {
-            let mut secs = Vec::new();
-            let mut verdict = Ok(());
-            for _ in 0..reps {
-                let t = Instant::now();
-                let go = || super::wlfm::verify_wlfm(a, proof, &proof.public_words);
-                verdict = match pool {
-                    Some(p) => p.install(go),
-                    None => go(),
-                };
-                secs.push(t.elapsed().as_secs_f64());
-            }
-            line.push_str(&format!(
-                " | {name} first {} median {} ms {}",
-                ms(secs[0]),
-                ms(median(secs[1..].to_vec())),
-                if verdict.is_ok() {
-                    "ACCEPTED"
-                } else {
-                    "REFUSED"
-                }
-            ));
-        }
-        println!("{line}");
-    }
+    native_levels(run, reps, &one);
     for (name, pool) in [("one", Some(&one)), ("many", None)] {
         let mut all = Vec::new();
         for _ in 0..reps {
