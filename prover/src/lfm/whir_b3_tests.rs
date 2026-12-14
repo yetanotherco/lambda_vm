@@ -4951,6 +4951,10 @@ mod route2_chain {
     /// range, the chain's setup and the composed chain are ONE instruction stream (canonical form:
     /// constants by value, cells by order); the envelope's arena length is the class constant.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_envelope_chain_is_one_instruction_stream_across_shapes() {
         let a = check_env(21, 1);
         for (h, t) in [(22, 2), (23, 1)] {
@@ -4983,16 +4987,28 @@ mod route2_chain {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_composed_chain_with_data_shape_shares_is_native_at_21_1() {
         check(21, 1);
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_composed_chain_with_data_shape_shares_is_native_at_22_2() {
         check(22, 2);
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_composed_chain_with_data_shape_shares_is_native_at_23_1() {
         check(23, 1);
     }

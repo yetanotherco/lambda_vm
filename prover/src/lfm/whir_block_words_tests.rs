@@ -2211,6 +2211,11 @@ pub(crate) const UNGOVERNED_FIXTURE_FORMAT: crate::block_whir::BlockFormat =
         ..crate::block_whir::BlockFormat::DEFAULT
     };
 
+/// The level-1 fixture's ELF and statement under [`UNGOVERNED_FIXTURE_FORMAT`].
+pub(crate) fn level_1_fixture_statement_ungoverned() -> (&'static [u8], OwnedBlockStatement) {
+    level_1_fixture_statement_under(&UNGOVERNED_FIXTURE_FORMAT)
+}
+
 /// The default verifier's level-1 plan over the level-1 fixture's statement under
 /// [`UNGOVERNED_FIXTURE_FORMAT`] (the pieces tests' plan).
 pub(crate) fn level_1_fixture_plan_ungoverned() -> WhirBlockPlan {

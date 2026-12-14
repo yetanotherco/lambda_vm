@@ -12360,6 +12360,16 @@ mod d10_tests {
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let (elf, st) = words_tests::route2_small_statement(2, false);
+        // D10 is checked beside rule 8 (the admission core no longer runs it at rule 3). The small
+        // statement stops at rule 5 (its groups open below the envelope), so rules 5-7 are left out
+        // on this thread for governance to reach rule 8.
+        const RULES_5_TO_7: u32 = 0b1110_0000;
+        let d10_reason = |frame: &BlockFrame| {
+            R2_GOV_SKIP_FOR_TEST.with(|c| c.set(RULES_5_TO_7));
+            let r = governance_reason(elf, &st, frame, &format, &opts);
+            R2_GOV_SKIP_FOR_TEST.with(|c| c.set(0));
+            r
+        };
         let (mut frame, _) =
             crate::block_whir::admit_block_statement(st.view(), elf, &opts, &format)
                 .unwrap_or_else(|e| panic!("the honest statement is admitted: {e:?}"));
@@ -12390,9 +12400,9 @@ mod d10_tests {
             e.contains(NAME) && e.contains("CPU table"),
             "refused by name: {e}"
         );
-        let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+        let reason = d10_reason(&frame).expect("not governed");
         assert!(
-            reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
+            reason.starts_with(R2_GOV_RULES[8]) && reason.contains(NAME),
             "not governed, by name: {reason}"
         );
         println!("CPU[1] one row off: {e}");
@@ -12406,9 +12416,9 @@ mod d10_tests {
             e.contains(NAME) && e.contains("PAGE_"),
             "refused by name: {e}"
         );
-        let reason = governance_reason(elf, &st, &frame, &format, &opts).expect("not governed");
+        let reason = d10_reason(&frame).expect("not governed");
         assert!(
-            reason.starts_with(R2_GOV_RULES[3]) && reason.contains(NAME),
+            reason.starts_with(R2_GOV_RULES[8]) && reason.contains(NAME),
             "not governed, by name: {reason}"
         );
         println!("page at another base: {e}");

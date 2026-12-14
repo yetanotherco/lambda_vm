@@ -623,9 +623,10 @@ pub(crate) enum LabelFault {
     /// The first owner's first group and the second owner's first group
     /// committed under each other's label.
     Swapped,
-    /// Every group under its place in the block, the default format's
-    /// labels: a base the default block verifier reads, for the tests of
-    /// the base alone.
+    /// Every group under the default block verifier's labels (route-2
+    /// admission's class and rank under the slot groups, else its place in
+    /// the block): a base that verifier reads, for the tests of the base
+    /// alone. The range reference derives them from the base's frame.
     ByPlace,
 }
 
@@ -634,9 +635,6 @@ impl LabelFault {
     /// `labels` (each group's, in block order) as this fault commits them;
     /// `owners` names each group's owner.
     pub(crate) fn apply(self, labels: &[usize], owners: &[usize]) -> Vec<usize> {
-        if self == Self::ByPlace {
-            return (0..labels.len()).collect();
-        }
         let mut faulted = labels.to_vec();
         let second = owners
             .iter()
@@ -659,7 +657,7 @@ impl LabelFault {
                 }
             }
             Self::Swapped => faulted.swap(0, second),
-            Self::ByPlace => unreachable!("handled above"),
+            Self::ByPlace => unreachable!("the range reference takes the block verifier's labels"),
         }
         faulted
     }
@@ -1994,15 +1992,23 @@ pub(in crate::block_whir) fn prove_local(
         None,
     )?;
     crate::block_whir::checked_base(&format.zf.base)?;
+    // The host block verifier's labels: route-2 admission's (class and rank) under the slot groups,
+    // else each group's place.
+    let block_labels = || -> Result<Vec<usize>, _> {
+        if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            crate::block_whir::slot_plan::route2_admit(&frame, format).map_err(|e| invalid(&e))
+        } else {
+            Ok((0..plan.owners.len()).collect())
+        }
+    };
     let labels = match labels {
         Some(labels) => labels,
-        None if crate::block_whir::ROUTE2_SLOT_GROUPS => {
-            crate::block_whir::slot_plan::route2_admit(&frame, format).map_err(|e| invalid(&e))?
-        }
-        None => (0..plan.owners.len()).collect(),
+        None => block_labels()?,
     };
     #[cfg(all(test, feature = "test-security"))]
     let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
+        // A base the default block verifier reads: that verifier's labels, whatever the map.
+        Some(LabelFault::ByPlace) => block_labels()?,
         Some(fault) => fault.apply(&labels, &plan.owners),
         None => labels,
     };

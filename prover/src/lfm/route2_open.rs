@@ -4312,7 +4312,7 @@ mod opening_record_tests {
     use crate::lfm::executor::execute;
     use crate::lfm::word::{base_word, word_as_base};
 
-    /// The record's cells over a class string with every variable kind (last K, three F, P): one
+    /// The record's cells over a class string with every variable kind (last K, W, three F, P): one
     /// program publishes each group's h / t one-hots and index variables, which equal the
     /// indicators at every admitted (h, t); a value outside a group's envelope has no execution.
     #[test]
@@ -4321,7 +4321,8 @@ mod opening_record_tests {
         let groups = opening_groups(classes);
         assert_eq!(
             groups.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>(),
-            vec![(1, 'K'), (4, 'F'), (5, 'F'), (6, 'F'), (7, 'P')]
+            vec![(1, 'K'), (3, 'W'), (4, 'F'), (5, 'F'), (6, 'F'), (7, 'P')],
+            "KEY_VERSION 4: a W group's opening is data like an F's"
         );
         let mut b = LfmBuilder::new()
             .with_wrap_hash(crate::lfm::edsl::WrapHash::Blake3)
@@ -4364,10 +4365,11 @@ mod opening_record_tests {
                 })
                 .collect()
         };
+        // One (h, t) per variable group: the last K, the W, three F, the P.
         for record in [
-            [(27, 1), (21, 1), (27, 4), (26, 1), (26, 1)],
-            [(27, 4), (27, 3), (23, 1), (27, 2), (27, 1)],
-            [(27, 2), (25, 1), (22, 1), (24, 1), (27, 1)],
+            [(27, 1), (22, 2), (21, 1), (27, 4), (26, 1), (26, 1)],
+            [(27, 4), (27, 4), (27, 3), (23, 1), (27, 2), (27, 1)],
+            [(27, 2), (21, 1), (25, 1), (22, 1), (24, 1), (27, 1)],
         ] {
             assert_eq!(run(&record).expect("admitted"), want(&record), "{record:?}");
         }
@@ -4375,12 +4377,14 @@ mod opening_record_tests {
             (0, (26, 1)),
             (0, (27, 5)),
             (1, (20, 1)),
-            (1, (28, 1)),
-            (1, (27, 0)),
-            (4, (25, 1)),
-            (4, (27, 2)),
+            (1, (27, 5)),
+            (2, (20, 1)),
+            (2, (28, 1)),
+            (2, (27, 0)),
+            (5, (25, 1)),
+            (5, (27, 2)),
         ] {
-            let mut record = [(27, 1), (21, 1), (27, 4), (26, 1), (26, 1)];
+            let mut record = [(27, 1), (22, 2), (21, 1), (27, 4), (26, 1), (26, 1)];
             record[k] = bad;
             assert!(run(&record).is_err(), "group slot {k} at {bad:?}");
         }
@@ -4395,7 +4399,7 @@ mod opening_record_tests {
             (26, 1),
             (26, 1),
         ];
-        assert_eq!(opening_record(classes, &all).expect("record").len(), 10);
+        assert_eq!(opening_record(classes, &all).expect("record").len(), 12);
         let mut pinned = all;
         pinned[2] = (27, 3);
         assert!(
@@ -7822,6 +7826,10 @@ mod chain_case_tests {
     /// height and `t`; the index variables are 0 / 1 / 2 / 2 for `t` 1..4 and change no domain,
     /// depth, cap or count.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_chain_cases_are_the_designs_table() {
         // (h, schedule, queried D, d, d − c, Q, final (r, v)).
         type Row = (
@@ -7927,6 +7935,10 @@ mod chain_case_tests {
     /// variables and 229 from 23: a different config, never a witness-selected arm of the pinned
     /// one (design rule (a)).
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_generic_config_charges_228_below_23() {
         let generic = |h: usize| {
             crate::multilinear_prove::chain_config_under(
@@ -8838,6 +8850,10 @@ mod site_path_tests {
     /// ungated inert site (each refuses an honest opening somewhere). Prices a query against the
     /// native emitter under both cap modes.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn a_bounded_site_path_verifies_every_depth() {
         let total = |r: &[usize; NUM_CHIPS]| r.iter().sum::<usize>() + 7 * r[chip::B3L];
         for site in [Site::First, Site::Optional, Site::Final] {
@@ -9613,6 +9629,10 @@ mod successor_tests {
     /// every shift power and point, the claim and the next draw. A changed block value and a
     /// changed nonce are refused by both. Mutant ShiftNoPowers moves the claim.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn a_successor_round_at_a_data_height_is_the_native_round() {
         use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapMux};
         for (site, mode) in [Site::First, Site::Optional]
@@ -10259,6 +10279,10 @@ mod round0_body_tests {
     /// nothing; a changed live value and a changed nonce are refused. Mutants: `NoEqCombine` and
     /// `ShiftAtFoldPoint` each execute with another result.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn round_0s_body_at_a_data_shape_is_the_native_round() {
         let q = q0();
         let max = cases()
@@ -10492,6 +10516,10 @@ mod final_hash_tests {
     /// of the query bytes, the nonce before the work seed, no work check, the widest length
     /// always, the last snapshot always (each refuses or moves an output somewhere).
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_final_round_at_a_data_length_is_the_native_round() {
         let (bounded, brows) = program(None, FinalMutation::Honest);
         print!("FINAL bounded {brows} rows;");
@@ -10863,6 +10891,10 @@ mod final_eval_tests {
     /// draw agrees. A changed live block value is refused by both. Mutants: no tiling (refuses at
     /// some v < 9), a dead query's encoding check ungated (refuses at Q = 39).
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_final_evaluation_at_a_data_height_is_the_native_one() {
         let (prog, brows) = bounded(FinalMutation::Honest);
         let notile = bounded(FinalMutation::NoTiling).0;
@@ -12682,6 +12714,10 @@ mod envelope_tests {
     /// all dead exactly where `h` has none. Prints `E`, the native `N = 1 + words(h, t)` and the
     /// dead counts by slot.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn every_admitted_shape_packs_at_its_class_envelope() {
         for (class, last_k) in [('F', false), ('P', false), ('K', true)] {
             let (hs, polys) = opening_envelope(class, last_k).expect("an envelope");
@@ -12767,8 +12803,8 @@ mod envelope_tests {
     }
 
     /// Review R-ROUTE2-PACKER L2: [`opening_groups`] (the descriptor's opening record) is the set
-    /// of variable groups by the ONE predicate, and that predicate is D6's rule (every F, the P,
-    /// the last K) over class strings with and without a K, several K, and a K that is not last.
+    /// of variable groups by the ONE predicate, and that predicate is D6's rule (every F and, since
+    /// KEY_VERSION 4, every W, the P, the last K) over class strings with and without a K, several K, and a K that is not last.
     #[test]
     fn the_opening_groups_are_the_variable_groups() {
         for classes in ["KKFFP", "FFP", "KCFWEKFP", "KKKFFFFFFFP", "CEFP", "KFKFP"] {
@@ -12776,7 +12812,7 @@ mod envelope_tests {
             let by_rule: Vec<usize> = classes
                 .chars()
                 .enumerate()
-                .filter(|&(g, c)| matches!(c, 'F' | 'P') || (c == 'K' && Some(g) == last_k))
+                .filter(|&(g, c)| matches!(c, 'F' | 'W' | 'P') || (c == 'K' && Some(g) == last_k))
                 .map(|(g, _)| g)
                 .collect();
             let by_predicate: Vec<usize> = classes
@@ -12795,6 +12831,10 @@ mod envelope_tests {
     /// canonical cell `k` (consecutive offsets, `at` advanced by `E`), and its dims are the
     /// template's.
     #[test]
+    #[cfg_attr(
+        feature = "test-security",
+        ignore = "production posture: route 2's shapes (229 queries, R0_CAP)"
+    )]
     fn the_envelope_hints_in_the_canonical_order() {
         let cases: Vec<(usize, ChainCase)> =
             (21..=27).map(|h| (h, chain_case(&cfg(), h, 1))).collect();
