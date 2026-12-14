@@ -235,10 +235,10 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // The published file: `LVBLOCK3`, version 5, the default profile's code,
+    // The published file: `LVBLOCK3`, version 7, the default profile's code,
     // its last level's tight body; the profile's chain stop and last level.
     assert!(BlockLevelsFile::is_published(b"LVBLOCK3"));
-    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 5);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_COMPRESSION, 7);
     assert_eq!(super::last_level::TIGHT_WIRE_CODE, 3);
     assert_eq!(ProofCompression::DEFAULT, ProofCompression::One);
     assert_eq!(ProofCompression::DEFAULT.code(), 1);
@@ -499,7 +499,7 @@ fn the_default_prover_refuses_the_shared_test_process() {
 #[test]
 fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
     use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_compression};
-    // A version-5 header and one empty group-point set, so the file's reader
+    // A version-7 header and one empty group-point set, so the file's reader
     // does not refuse before the derivation.
     let level = ProofCompression::DEFAULT;
     let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
@@ -963,32 +963,32 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "LVLF version 0, expected version 5",
+            "LVLF version 0, expected version 7",
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "LVLF version 1, expected version 5",
+            "LVLF version 1, expected version 7",
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "LVLF version 2, expected version 5",
+            "LVLF version 2, expected version 7",
         ),
         (
             "version 3",
             v(&with_last_level(&file, |b| b[4] = 3)),
-            "LVLF version 3, expected version 5",
+            "LVLF version 3, expected version 7",
         ),
         (
             "version 4",
             v(&with_last_level(&file, |b| b[4] = 4)),
-            "LVLF version 4, expected version 5",
+            "LVLF version 4, expected version 7",
         ),
         (
             "version 0x83",
             v(&with_last_level(&file, |b| b[4] = 0x83)),
-            "LVLF version 131, expected version 5",
+            "block proof version 0x83: a proof of an earlier format version",
         ),
         (
             "profile 2's code",
@@ -1324,12 +1324,12 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the outer version 4",
             published(&with_bytes(&|b| b[8] = 4), None),
-            "block proof version 0x4, expected 0x5",
+            "block proof version 0x4, expected 0x7",
         ),
         (
             "the outer version 0x83",
             published(&with_bytes(&|b| b[8] = 0x83), None),
-            "block proof version 0x83, expected 0x5",
+            "block proof version 0x83: a proof of an earlier format version; verify it with the release that made it",
         ),
         (
             "the outer profile 2 over the inner profile 1",
@@ -1485,7 +1485,7 @@ struct Change {
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
     /// The last level's version byte written in place of the published
-    /// file's (`None`: version 5, which the child asserts).
+    /// file's (`None`: version 7, which the child asserts).
     file_version: Option<u8>,
     /// The BLAKE3 base's cap height and final polynomial moved in the prover
     /// alone (`block_whir::test_base`; `None`: the format's constants).
@@ -2366,7 +2366,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["LVLF version 2, expected version 5"]),
+        expect: Expect::Refused(&["LVLF version 2, expected version 7"]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill

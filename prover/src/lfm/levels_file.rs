@@ -1,4 +1,4 @@
-//! The block statement and the last-level proof. Published version-5 files
+//! The block statement and the last-level proof. Published version-7 files
 //! use a flat statement encoding and extend the tight inner proof to EOF.
 
 use super::last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file};
@@ -210,7 +210,7 @@ pub struct BlockLevelsFile {
 }
 
 impl BlockLevelsFile {
-    /// The statement and version-5 last-level file for a compression profile.
+    /// The statement and version-7 last-level file for a compression profile.
     pub fn of_compression(run: &LevelsRun, compression: ProofCompression) -> Result<Self, String> {
         Ok(Self {
             statement: run.base_proof.statement().to_owned(),
@@ -218,7 +218,7 @@ impl BlockLevelsFile {
         })
     }
 
-    /// Publish a flat statement and the version-5 proof, with no padding.
+    /// Publish a flat statement and the version-7 proof, with no padding.
     pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
         Self::write_published(
             &self.statement,
@@ -290,7 +290,7 @@ impl BlockLevelsFile {
         Ok((compression, file))
     }
 
-    /// Read a version-0x83 published range archive.
+    /// Read a version-0x84 published range archive.
     pub fn from_range_published(
         bytes: &[u8],
         expected: Option<ProofCompression>,
@@ -344,6 +344,9 @@ impl BlockLevelsFile {
         }
         let header = reader.take(2)?;
         if header[0] != version {
+            if let Some(refusal) = super::last_level::earlier_format_refusal(header[0]) {
+                return Err(refusal);
+            }
             return Err(format!(
                 "block proof version {:#x}, expected {version:#x}",
                 header[0]
@@ -379,7 +382,7 @@ impl BlockLevelsFile {
         Ok((body.len(), all.len() - body.len()))
     }
 
-    /// Verify an ordinary version-5 proof under the compression profile, for
+    /// Verify an ordinary version-7 proof under the compression profile, for
     /// any guest.
     ///
     /// Checks the proof only, never a chain configuration: a caller verifying
@@ -526,6 +529,28 @@ mod tests {
 
     /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
     /// one byte more is refused by name, by the cap check and by the fixed file's writer.
+    /// Format cutover: the files of the format before route 2 (main's version 5 and range 0x83,
+    /// kept as they shipped) are refused at the header, by both readers, as a proof of an
+    /// earlier format version, before their statement is read.
+    #[test]
+    fn a_file_of_the_earlier_format_is_refused_at_the_header() {
+        let earlier = [
+            &include_bytes!("testdata/basic-program-levels-v5.wproof")[..],
+            &include_bytes!("testdata/range-levels-v83.wproof")[..],
+        ];
+        for bytes in earlier {
+            for error in [
+                BlockLevelsFile::from_published(bytes, None).unwrap_err(),
+                BlockLevelsFile::from_range_published(bytes, None).unwrap_err(),
+            ] {
+                assert!(
+                    error.contains("a proof of an earlier format version; verify it with the release that made it"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_fixed_statement_cap_admits_the_cap_and_refuses_one_byte_more() {
         use super::{FIXED_STATEMENT_CAP, fixed_statement_capped, statement_bytes};
@@ -622,7 +647,7 @@ mod tests {
         assert!(e.contains("group-point sets"), "{e}");
         // Today's reader refuses the fixed file, outer and inner.
         let e = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
-        assert!(e.contains("version 0x6, expected 0x5"), "{e}");
+        assert!(e.contains("version 0x6, expected 0x7"), "{e}");
         assert!(
             compression_file_parts(&read.last_level, c, LAST_FILE_VERSION_COMPRESSION).is_err()
         );
@@ -645,7 +670,7 @@ mod tests {
         .to_published_bytes(c)
         .unwrap();
         let e = BlockLevelsFile::from_fixed_published(&poc, None).unwrap_err();
-        assert!(e.contains("version 0x5, expected 0x6"), "{e}");
+        assert!(e.contains("version 0x7, expected 0x6"), "{e}");
         // The mutant: ignore the version and the PoC's file is read as a fixed one.
         test_fixed::set_ignore_version(true);
         let accepted = BlockLevelsFile::from_fixed_published(&poc, None);
@@ -790,7 +815,7 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify`'s entries: version 5 and the 0x83
+    /// without the hash is refused. `verify`'s entries: version 7 and the 0x84
     /// range file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {

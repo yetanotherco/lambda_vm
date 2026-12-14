@@ -2076,7 +2076,7 @@ mod tests {
     }
 
     /// `verify` checks the chain configuration on both compression paths: the
-    /// CLI calls the version-5 and range entries only in their `_ethrex`
+    /// CLI calls the version-7 and range entries only in their `_ethrex`
     /// forms, never the proof-only ones. (The names are split so that this
     /// test's own text matches neither.)
     #[test]

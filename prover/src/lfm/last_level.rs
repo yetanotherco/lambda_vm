@@ -539,8 +539,17 @@ pub const LAST_FILE_VERSION: u8 = 1;
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
-/// digested level, followed by a deduplicated final proof.
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = 5;
+/// digested level, followed by a deduplicated final proof. Version 7 since
+/// route 2's slot groups changed the ladder and the group labels (the format
+/// cutover from [`LAST_FILE_VERSION_COMPRESSION_EARLIER`]).
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = 7;
+
+/// The retired version of [`LAST_FILE_VERSION_COMPRESSION`]: the same layout,
+/// its levels' programs before route 2's slot groups (main's ladder and
+/// group labels). No reader reads it; it is refused at the header as an
+/// earlier format ([`earlier_format_refusal`]) and named so no new file takes
+/// its number.
+pub const LAST_FILE_VERSION_COMPRESSION_EARLIER: u8 = 5;
 
 /// Closing chain piece 4: route 2's FIXED chain's file, inner and outer version byte: the
 /// compression header, ZERO group-point sets (its levels are closing levels: no level-1 points),
@@ -592,7 +601,32 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// proof. Each base group's commit-time point is drawn under its label by
 /// owner (`multilinear_block::group_label`: its leaf in the map and its index
 /// among that leaf's groups), which every leaf derives from the map.
-pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 3;
+/// 0x84 since route 2's slot groups changed the ladder and the group labels
+/// (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_EARLIER`]).
+pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 4;
+
+/// The retired version of [`CLUSTER_COMPRESSION_FILE_VERSION`]: the same
+/// layout, its levels' programs before route 2's slot groups. No reader reads
+/// it; it is refused at the header as an earlier format
+/// ([`earlier_format_refusal`]) and named so no new file takes its number.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_EARLIER: u8 = CLUSTER_FILE_VERSIONS | 3;
+
+/// The refusal of a file whose version is one of the format before the
+/// current one (the cutover at [`LAST_FILE_VERSION_COMPRESSION`] and
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`]): its layout parses, its proof does
+/// not verify under today's programs, so it is refused by its version alone.
+pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    matches!(
+        version,
+        LAST_FILE_VERSION_COMPRESSION_EARLIER | CLUSTER_COMPRESSION_FILE_VERSION_EARLIER
+    )
+    .then(|| {
+        format!(
+            "block proof version {version:#x}: a proof of an earlier format version; \
+             verify it with the release that made it"
+        )
+    })
+}
 
 /// A retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
@@ -925,6 +959,9 @@ pub(crate) fn compression_file_parts(
         return Err("missing LVLF compression header".into());
     }
     if header[4] != version {
+        if let Some(refusal) = earlier_format_refusal(header[4]) {
+            return Err(refusal);
+        }
         return Err(format!(
             "LVLF version {}, expected version {version}",
             header[4]
