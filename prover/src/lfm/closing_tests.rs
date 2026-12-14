@@ -512,3 +512,163 @@ fn the_fixed_chain_proves_three_levels_closing_closing_evaluated() {
         "the last level under one changed level-1 word"
     );
 }
+
+/// The lean fixture's build under the fixed chain's level-1 levers (closing).
+fn fixed_closing_build(program: &super::compiler::LfmProgram) -> super::wlfm::WlfmBuild {
+    use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
+    build_wlfm_under(
+        program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("the lean fixture builds under the fixed chain's level-1 levers")
+}
+
+/// F4 T6 (review R-ROUTE2-F4 MED-2, MED-3): a VALID execution of a twin program that differs
+/// from the key's in one instruction (the last head's flags), proved against the honest
+/// program's closing build with the prover's prefix check off. The argue accepts its own trace;
+/// only the instruction prefix differs from the key's. Natively it is refused by the closing
+/// opening, by name; in-guest the leg refuses it too, and the leg with its closing opening left
+/// unchecked (`Fault::SkipClosingOpening`) ACCEPTS it: the closing piece is the leg's only check
+/// of the prefix, since no group's stack holds it any more.
+#[test]
+fn f4_a_forged_instruction_is_refused_only_by_the_closing_opening() {
+    use super::wlfm::prove_wlfm_traces;
+    use super::wlfm_leg::faults::{Fault, set};
+    let _fast = test_format::set(Some(2));
+    let honest = super::b3l_wlfm_tests::honest();
+    let twin =
+        super::b3l_wlfm_tests::program(crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8 ^ 0x10);
+    let build = fixed_closing_build(&honest);
+    let a = &build.artifacts;
+    let filled = super::wlfm::execute_and_fill(&twin, &[], super::hash::HasherKind::Poseidon1W16)
+        .expect("the twin program executes");
+    let forged = prove_wlfm_traces(&build, filled, false).expect("the forger's prover");
+    let e = verify_wlfm(a, &forged, &forged.public_words)
+        .expect_err("a forged instruction column must be refused");
+    println!("F4 FORGED INSTRUCTION (native): {e}");
+    assert!(e.starts_with("the closing opening"), "{e}");
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: forged.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &forged).expect("the forged arena builds");
+    let refused = execute(&leg, &[arena.clone()]);
+    println!("F4 FORGED INSTRUCTION (in-guest): {:?}", refused.as_ref().err());
+    assert!(refused.is_err(), "the leg accepted a forged instruction");
+    let skip = {
+        let _f = set(Fault::SkipClosingOpening);
+        wlfm_leg_program(&child).expect("the mutant leg emits")
+    };
+    execute(&skip, &[arena]).expect(
+        "the mutant (closing opening unchecked) accepts the forged instruction: the closing \
+         piece is the only refusal",
+    );
+}
+
+/// F4 T7, T8, T11 and review LOW-1 on the lean fixture's closing build: the groups are cut on
+/// the stacked shapes (`width - count`), and artifacts cut otherwise are refused by the frame by
+/// name; every table with a prefix keeps a column in its group; the stacked shapes are the full
+/// ones off a closing level; and the config is the one over the FULL shapes (no query override).
+#[test]
+fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones() {
+    use super::wlfm::{
+        WlfmLevers, stacked_shapes, table_shapes, wlfm_config_levers, wlfm_group_polys,
+    };
+    use stark::multilinear_block::block_groups;
+    // LOW-1: no `test_format` override here, so the config is the production derivation.
+    let program = super::b3l_wlfm_tests::honest();
+    let build = fixed_closing_build(&program);
+    let a = &build.artifacts;
+    let airs = a.airs();
+    let refs = airs.air_refs();
+    let full = table_shapes(&refs, &a.table_num_vars);
+    let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
+    assert_eq!(a.outside(), a.counts, "a closing level's outside counts are its AIRs'");
+    for (t, ((&(w, n), &(sw, sn)), &c)) in full.iter().zip(&stacked).zip(&a.counts).enumerate() {
+        assert!(c < w, "table {t}: a prefix of {c} must leave a column of its {w}");
+        assert_eq!((sw, sn), (w - c, n), "table {t}");
+    }
+    let full_config =
+        wlfm_config_levers(a.rate, &a.levers(), a.rounds, &full).expect("the full config");
+    assert_eq!(a.config, full_config, "the config is sized over the FULL shapes");
+    let stacked_config =
+        wlfm_config_levers(a.rate, &a.levers(), a.rounds, &stacked).expect("the stacked config");
+    println!(
+        "F4 CONFIG: full Q {} stack {:?} | stacked Q {} stack {:?} | differ {}",
+        full_config.num_queries,
+        full_config.format.stack,
+        stacked_config.num_queries,
+        stacked_config.format.stack,
+        full_config != stacked_config
+    );
+    // T7: the cut is the stacked shapes'; artifacts cut on the full shapes (or any other cut)
+    // are refused by the frame by name.
+    let cap = a.config.format.stack;
+    let stacked_cut = block_groups(&stacked, cap, wlfm_group_polys()).expect("the stacked cut");
+    let full_cut = block_groups(&full, cap, wlfm_group_polys()).expect("the full cut");
+    assert_eq!(a.sizes, stacked_cut, "the build cuts on the stacked shapes");
+    println!("F4 CUT: stacked {stacked_cut:?} full {full_cut:?}");
+    let other = if full_cut != stacked_cut {
+        full_cut
+    } else {
+        // The fixture's two cuts agree: split the first group of two or more instead.
+        let mut sizes = a.sizes.clone();
+        let g = sizes.iter().position(|&s| s >= 2).expect("a group of two tables");
+        sizes[g] -= 1;
+        sizes.insert(g + 1, 1);
+        sizes
+    };
+    let mut wrong = a.clone();
+    wrong.sizes = other;
+    let proof = {
+        let _fast = test_format::set(Some(2));
+        let fast = fixed_closing_build(&program);
+        let proof = prove_wlfm(&program, &fast, &[]).expect("proves");
+        let mut wrong_fast = fast.artifacts.clone();
+        wrong_fast.sizes = wrong.sizes.clone();
+        let e = verify_wlfm(&wrong_fast, &proof, &proof.public_words)
+            .expect_err("artifacts cut otherwise");
+        assert!(e.contains("the artifacts' groups are not their shapes'"), "{e}");
+        verify_wlfm(&fast.artifacts, &proof, &proof.public_words).expect("the honest artifacts");
+        proof
+    };
+    let _ = proof;
+    // T8: the rule's own cases.
+    let shapes = [(5usize, 3usize), (4, 2), (2, 1)];
+    assert_eq!(
+        stacked_shapes(WlfmPrep::Closing, &shapes, &[2, 0, 1]).expect("keeps"),
+        vec![(3, 3), (4, 2), (1, 1)]
+    );
+    for prep in [
+        WlfmPrep::Stacked,
+        WlfmPrep::Digested,
+        WlfmPrep::Evaluated,
+        WlfmPrep::EvaluatedBound,
+    ] {
+        assert_eq!(
+            stacked_shapes(prep, &shapes, &[2, 0, 1]).expect("full"),
+            shapes.to_vec(),
+            "{prep:?}"
+        );
+    }
+    let e = stacked_shapes(WlfmPrep::Closing, &shapes, &[2, 0, 2]).expect_err("count == width");
+    assert!(e.contains("whole width"), "{e}");
+    assert!(stacked_shapes(WlfmPrep::Closing, &shapes, &[2, 0]).is_err());
+    // T11: the closing identity names the format; a Stacked identity is not a Closing one.
+    let stacked_build = build_wlfm_under(
+        &program,
+        super::hash::HasherKind::Poseidon1W16,
+        WlfmRate::Two,
+        WlfmLevers::DEFAULT,
+        true,
+    )
+    .expect("builds stacked");
+    assert_ne!(stacked_build.artifacts.program_id, a.program_id);
+    let id: String = a.program_id.iter().map(|b| format!("{b:02x}")).collect();
+    println!("F4 CLOSING ID {id}");
+}

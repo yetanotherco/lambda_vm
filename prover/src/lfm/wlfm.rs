@@ -1113,8 +1113,9 @@ impl LeafArtifacts {
             levers.cuts = super::levels::level_cuts(1);
         }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
+        let stacked = stacked_shapes(levers.prep, &shapes, &counts)?;
         let sizes =
-            multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
+            multilinear_block::block_groups(&stacked, config.format.stack, wlfm_group_polys())
                 .map_err(|e| format!("worker leaf groups: {e:?}"))?;
         let mut start = 0;
         let mut stacks = Vec::new();
@@ -1201,6 +1202,17 @@ impl WlfmArtifacts {
     /// `(main width, height)` per table.
     pub fn shapes(&self, airs: &WlfmAirs) -> Vec<(usize, usize)> {
         table_shapes(&airs.air_refs(), &self.table_num_vars)
+    }
+
+    /// `(columns its group's stack holds, height)` per table
+    /// ([`stacked_shapes`]): what the cut and every group layout read.
+    pub fn stacked_shapes(&self, airs: &WlfmAirs) -> Result<Vec<(usize, usize)>, String> {
+        stacked_shapes(self.prep, &self.shapes(airs), &self.counts)
+    }
+
+    /// Per table, the leading columns in no group's stack ([`outside_counts`]).
+    pub fn outside(&self) -> Vec<usize> {
+        outside_counts(self.prep, &self.counts)
     }
 
     /// Each group's tables, as positions.
@@ -2084,8 +2096,10 @@ pub fn check_closing_coverage(
 }
 
 /// The closing fork's tag ([`WlfmPrep::Closing`]): 32 bytes, so the head
-/// (tag and table count, 40 bytes) ends on a 4-byte boundary.
-pub const CLOSING_PREFIXES_TAG: &[u8] = b"LAMBDAVM_LFM_CLOSING_PREFIX_V1/B";
+/// (tag and table count, 40 bytes) ends on a 4-byte boundary. V2: the
+/// closing stack is the only commitment of the instruction prefix (no group's
+/// stack holds it, [`stacked_shapes`]).
+pub const CLOSING_PREFIXES_TAG: &[u8] = b"LAMBDAVM_LFM_CLOSING_PREFIX_V2/B";
 
 /// The closing fork's head: the tag and the number of tables (u64 LE).
 pub fn closing_head(tables: usize) -> Vec<u8> {
@@ -2873,8 +2887,10 @@ pub(crate) fn wlfm_shape(
         counts.push(count);
     }
     let shapes = table_shapes(&refs, &table_num_vars);
+    // The config over the full shapes; the cut over what the groups stack.
     let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
-    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
+    let stacked = stacked_shapes(levers.prep, &shapes, &counts)?;
+    let sizes = multilinear_block::block_groups(&stacked, config.format.stack, wlfm_group_polys())
         .map_err(|e| format!("{e:?}"))?;
     let group_lists: Vec<Vec<u32>> = {
         let mut at = 0u32;
@@ -3908,9 +3924,12 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
         h.update(b"EVALUATED BOUND");
         h.update(a.bound.unwrap_or_default());
     }
-    // PoC (G2): the one closing stack, opened on the closing fork.
+    // PoC (G2): the one closing stack, opened on the closing fork. "PREFIX
+    // ONCE": the closing stack is the prefix's only commitment, no group's
+    // stack holds it ([`stacked_shapes`]), so a layout from before cannot
+    // share an identity with this one even where the cut is unchanged.
     if a.prep == WlfmPrep::Closing {
-        h.update(b"CLOSING");
+        h.update(b"CLOSING PREFIX ONCE");
     }
     h.finalize().into()
 }
@@ -4361,6 +4380,29 @@ fn prove_traces_under(
             host.0 += 1;
             host.1 += bytes;
         }
+    }
+    // A closing level: each table's instruction prefix is in no group's
+    // stack ([`stacked_shapes`], the verifier's rule too); the closing stack
+    // holds it once. Nowhere else does a table leave a column out.
+    let outside = artifacts.outside();
+    if !outside.is_empty() {
+        if outside.len() != tables.len() {
+            return Err(format!(
+                "{} tables and {} closing prefixes",
+                tables.len(),
+                outside.len()
+            ));
+        }
+        tables = tables
+            .into_iter()
+            .zip(&outside)
+            .enumerate()
+            .map(|(t, (table, &count))| {
+                table
+                    .with_outside_prefix(count)
+                    .map_err(|e| format!("table {t}: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
     }
     parts[5] -= narrow.0;
     let prep_secs =
@@ -4886,9 +4928,15 @@ fn verifier_frame_as(
     {
         return Err("the artifacts' config is not their rate's over their shapes".into());
     }
-    let sizes =
-        multilinear_block::block_groups(&shapes, artifacts.config.format.stack, wlfm_group_polys())
-            .map_err(|e| format!("{e:?}"))?;
+    // The cut and the groups' layouts over what each group stacks; the
+    // config above and the frame's returned shapes are the full ones.
+    let stacked = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts)?;
+    let sizes = multilinear_block::block_groups(
+        &stacked,
+        artifacts.config.format.stack,
+        wlfm_group_polys(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
     if sizes != artifacts.sizes {
         return Err("the artifacts' groups are not their shapes'".into());
     }
@@ -4925,7 +4973,7 @@ fn verifier_frame_as(
         }
     }
     let (layouts, domains) =
-        stacks(&shapes, &artifacts.sizes, &artifacts.config).map_err(|e| format!("{e:?}"))?;
+        stacks(&stacked, &artifacts.sizes, &artifacts.config).map_err(|e| format!("{e:?}"))?;
     check_wlfm_round_form(artifacts, &layouts)?;
     Ok((shapes, layouts, domains))
 }
@@ -5407,6 +5455,9 @@ fn verify_block_under(
         checks,
         None,
         None,
+        // The closing level's prefix counts, the verifier's own (its AIRs'),
+        // behind the `closing_follows` refusal above: none elsewhere.
+        &artifacts.outside(),
         observe,
     )
     .map_err(|e| format!("{e:?}"))?;
@@ -6095,6 +6146,64 @@ pub fn table_shapes(airs: &[DynLfmAir<'_>], table_num_vars: &[u8]) -> Vec<(usize
         .zip(table_num_vars)
         .map(|(air, &num_vars)| (air.trace_layout().0, num_vars as usize))
         .collect()
+}
+
+/// ★ THE ONE RULE for what a group's stack holds of each table: every
+/// table's `(columns its group's stack holds, height in variables)`.
+///
+/// On a closing level ([`WlfmPrep::Closing`]) a table's instruction prefix,
+/// its AIR's leading `count` columns, is in no group's stack: the closing
+/// stack holds it once, and the closing opening settles it at the argue's
+/// point. Its group's stack holds columns `count..width`, so the shape is
+/// `(width - count, height)`. Everywhere else it is the full shape.
+///
+/// The group cut, every group's layout (prover, verifier frame, the leg's
+/// child frame) and the plan print read these; the level's config (rate,
+/// queries, round form, stack cap) stays sized over the FULL shapes, and the
+/// argue reads every column. Refuses a length mismatch and, on a closing
+/// level, a table whose prefix is its whole width: it must keep a column in
+/// its group.
+pub fn stacked_shapes(
+    prep: WlfmPrep,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    if prep != WlfmPrep::Closing {
+        return Ok(shapes.to_vec());
+    }
+    if shapes.len() != counts.len() {
+        return Err(format!(
+            "{} table shapes and {} closing prefixes",
+            shapes.len(),
+            counts.len()
+        ));
+    }
+    shapes
+        .iter()
+        .zip(counts)
+        .enumerate()
+        .map(|(t, (&(width, num_vars), &count))| {
+            if count >= width {
+                Err(format!(
+                    "table {t}: its closing prefix of {count} columns is its whole width \
+                     {width}: refused (a table keeps a column in its group)"
+                ))
+            } else {
+                Ok((width - count, num_vars))
+            }
+        })
+        .collect()
+}
+
+/// Per table, the leading columns in no group's stack (the block path's
+/// `outside` counts): the AIRs' preprocessed counts on a closing level, none
+/// (empty) elsewhere. The complement of [`stacked_shapes`]' kept range.
+pub fn outside_counts(prep: WlfmPrep, counts: &[usize]) -> Vec<usize> {
+    if prep == WlfmPrep::Closing {
+        counts.to_vec()
+    } else {
+        Vec::new()
+    }
 }
 
 /// A TEST-ONLY override of every W-LFM config on this thread: grinding off

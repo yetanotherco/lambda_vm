@@ -405,7 +405,7 @@ fn poc_plan_chain(
 ) -> Result<(), String> {
     let print = |index: usize, a: &WlfmArtifacts| -> Result<(), String> {
         let rows: u64 = a.table_num_vars.iter().map(|&v| 1u64 << v).sum();
-        let shapes = a.shapes(&a.airs());
+        let shapes = a.stacked_shapes(&a.airs())?;
         let layouts = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
             .map_err(|e| format!("{e:?}"))?
             .0;
@@ -809,8 +809,11 @@ pub(crate) fn prepare_as_level_bound(
 /// blowup 16 uses 26-variable stacks while the ordinary level uses 27.
 fn fits_wrap(a: &WlfmArtifacts, rate: WlfmRate, max_polys: usize) -> Result<bool, String> {
     use stark::multilinear_table::global_layout;
-    let shapes = a.shapes(&a.airs());
-    let stack = super::wlfm::wlfm_config(rate, &shapes).format.stack;
+    let airs = a.airs();
+    // The config over the full shapes; the cut and the layout over what the
+    // groups stack ([`super::wlfm::stacked_shapes`]).
+    let stack = super::wlfm::wlfm_config(rate, &a.shapes(&airs)).format.stack;
+    let shapes = a.stacked_shapes(&airs)?;
     let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
     let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
         .map_err(|e| format!("wrap groups: {e:?}"))?;

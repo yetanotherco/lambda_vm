@@ -462,6 +462,74 @@ pub(crate) fn emit_group_walk_chains_gamma(
     gammas
 }
 
+/// The walk's cells a group's stack holds when each table's leading `outside[k]` columns are
+/// left out: `(table k, global column)` for table `k`'s columns `outside[k]..widths[k]`, the
+/// tables' columns laid end to end in table order. Refuses a count at or over its width.
+pub fn kept_walk_columns(
+    widths: &[usize],
+    outside: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    if outside.len() != widths.len() {
+        return Err(format!(
+            "a group of {} tables and {} closing prefixes",
+            widths.len(),
+            outside.len()
+        ));
+    }
+    let mut kept = Vec::new();
+    let mut at = 0usize;
+    for (k, (&width, &count)) in widths.iter().zip(outside).enumerate() {
+        if count >= width {
+            return Err(format!(
+                "the group's table {k}: its closing prefix of {count} columns is its whole \
+                 width {width}: refused"
+            ));
+        }
+        kept.extend((at + count..at + width).map(|column| (k, column)));
+        at += width;
+    }
+    Ok(kept)
+}
+
+/// [`emit_group_walk_chains`] for ONE group whose stack holds each table's columns
+/// `outside[k]..width` (a closing child: the leading `outside[k]` columns, the instruction prefix,
+/// are the closing stack's, read there from the same walk). The kept points and values are the
+/// walk's own cells, selected: no new instruction. Refused at emit time: a count at or over its
+/// table's width (a table keeps a column in its group), and a kept column count that is not the
+/// layout's.
+pub fn emit_group_walk_chains_kept(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    group: &GroupChainWires<'_>,
+    walk: &TableWalk,
+    outside: &[usize],
+) -> Result<Ext, String> {
+    let kept = kept_walk_columns(&walk.widths, outside)?;
+    let points: Vec<&[Ext]> = kept.iter().map(|&(k, _)| walk.points[k].as_slice()).collect();
+    let values: Vec<Ext> = kept.iter().map(|&(_, at)| walk.values[at]).collect();
+    if values.len() != group.layout.placements().len() {
+        return Err(format!(
+            "the group keeps {} columns and its layout places {}",
+            values.len(),
+            group.layout.placements().len()
+        ));
+    }
+    Ok(super::whir_stacked::emit_stacked_verify_chains_gamma(
+        b,
+        transcript,
+        group.layout,
+        group.chains,
+        &points,
+        &values,
+        group.ood,
+        group.shape,
+        group.domain,
+        None,
+        None,
+        None,
+    ))
+}
+
 // =============================================================================
 // The tables a verify settles by name
 // =============================================================================
@@ -517,4 +585,21 @@ pub(crate) struct GroupChains {
     pub(crate) storage: Vec<super::whir_chain::RoundStorage>,
     /// Each chain's polynomials, a range of the stack's ([`ChainShape::chains`]).
     pub(crate) runs: Vec<std::ops::Range<usize>>,
+}
+
+#[cfg(test)]
+mod kept_columns_tests {
+    /// Review R-ROUTE2-F4 MED-1 (a): the leg's kept slice, by literal indices. Widths `[5, 3]`,
+    /// outside `[2, 1]` keep global columns `[2, 3, 4, 6, 7]`.
+    #[test]
+    fn f4_the_legs_kept_slice_keeps_the_literal_range() {
+        let kept = super::kept_walk_columns(&[5, 3], &[2, 1]).expect("keeps");
+        assert_eq!(kept, vec![(0, 2), (0, 3), (0, 4), (1, 6), (1, 7)]);
+        assert_eq!(
+            super::kept_walk_columns(&[5, 3], &[0, 0]).expect("keeps"),
+            (0..8).map(|c| (usize::from(c >= 5), c)).collect::<Vec<_>>()
+        );
+        assert!(super::kept_walk_columns(&[5, 3], &[5, 0]).is_err());
+        assert!(super::kept_walk_columns(&[5, 3], &[1]).is_err());
+    }
 }

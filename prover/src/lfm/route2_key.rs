@@ -35,8 +35,11 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// The entry file's version. 2: the ELF frame's page list is the ELF's own pages only. 3: the kind
 /// records are every kind the format can produce, from the canonical AIRs (not S0's present kinds).
 /// 4: a walk group closed below four polynomials is class W (W's opening envelope at 1..=4
-/// polynomials; W's caps unchanged), not F: the tuples and programs move.
-pub(crate) const KEY_VERSION: u8 = 5;
+/// polynomials; W's caps unchanged), not F: the tuples and programs move. 5: the fixed chain's
+/// depth rule (D-ROUTE2-DEPTH3-GUARD). 6: a closing level commits its instruction prefix once, in
+/// the closing stack only (F4): its groups' stacks, cut and identity move, so every entry's level
+/// programs and recorded identities move.
+pub(crate) const KEY_VERSION: u8 = 6;
 /// The kinds digest's domain word.
 const KINDS_DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/kinds/v1\0";
 
@@ -892,7 +895,9 @@ pub(crate) mod tests {
         assert!(FixedKeyEntry::from_bytes(&long).is_err());
         // Version 5 (D-ROUTE2-DEPTH3-GUARD): the fixed chain's depth rule moved, so an entry
         // built under version 4's rule is refused by its version, not 20-30 s into the load.
-        assert_eq!(KEY_VERSION, 5);
+        // Version 6 (F4): a closing level's prefix is committed once, so a version-5 entry (its
+        // levels' identities from the old layout) is refused by its version the same way.
+        assert_eq!(KEY_VERSION, 6);
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
             v[4] = other;

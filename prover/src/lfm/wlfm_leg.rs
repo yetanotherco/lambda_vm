@@ -149,7 +149,7 @@ fn trees(layout: &StackedLayout, config: &ChainConfig) -> Vec<std::ops::Range<us
 /// polynomial or fold otherwise than the pinned chain.
 fn child_frame(
     a: &WlfmArtifacts,
-    shapes: &[(usize, usize)],
+    airs: &super::wlfm::WlfmAirs,
 ) -> Result<
     (
         Vec<StackedLayout>,
@@ -157,6 +157,25 @@ fn child_frame(
     ),
     String,
 > {
+    // Review R-ROUTE2-F4 LOW-2: the child's counts are its AIRs' (the native
+    // frame's check), since they now cut the groups' stacks too.
+    let refs = airs.air_refs();
+    if refs.len() != a.counts.len() {
+        return Err(format!(
+            "the child's AIR set has {} tables and its artifacts {} counts",
+            refs.len(),
+            a.counts.len()
+        ));
+    }
+    for (air, &count) in refs.iter().zip(&a.counts) {
+        if air.num_precomputed_columns() != count {
+            return Err(format!(
+                "{}: the child's artifacts count {count} preprocessed columns and the AIR {}",
+                air.name(),
+                air.num_precomputed_columns()
+            ));
+        }
+    }
     match a.prep {
         WlfmPrep::Stacked => {}
         WlfmPrep::Closing => {
@@ -195,7 +214,11 @@ fn child_frame(
             .collect();
         check_coverage(&a.counts, &a.sizes, &plan)?;
     }
-    let (layouts, domains) = stacks(shapes, &a.sizes, &a.config).map_err(|e| format!("{e:?}"))?;
+    // The groups' layouts over what each group stacks, derived here from the
+    // child's own artifacts ([`super::wlfm::stacked_shapes`]), so no caller can
+    // hand in the full shapes of a closing child.
+    let stacked = a.stacked_shapes(airs)?;
+    let (layouts, domains) = stacks(&stacked, &a.sizes, &a.config).map_err(|e| format!("{e:?}"))?;
     // No chain emitted under a round form the host refuses.
     super::wlfm::check_wlfm_round_form(a, &layouts)?;
     // Nor a run whose index domain the field lacks: the host verifier refuses
@@ -296,7 +319,7 @@ fn emit_wlfm_leg_digesting(
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, domains) = child_frame(a, &shapes)?;
+    let (layouts, domains) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     let mut at = 0u32;
     // Route 2, C2b: the child's entry (its id and closing roots) as cells of an
@@ -405,6 +428,9 @@ fn emit_wlfm_leg_digesting(
     // identity, the number of tables with instruction columns), then each
     // table as its group reaches it.
     let digested = a.digested_tables();
+    // A closing child's per-table prefix counts, in no group's stack (the
+    // native verifier's `outside`, from the same rule); empty elsewhere.
+    let outside = a.outside();
     let mut digest = (a.prep == WlfmPrep::Digested).then(|| {
         let mut d = WhirTranscript::for_builder(b);
         d.absorb_const_bytes(&digested_columns_head(&a.program_id, digested.len()));
@@ -543,22 +569,31 @@ fn emit_wlfm_leg_digesting(
                 }
             })
             .collect();
-        emit_group_walk_chains(
-            b,
-            &mut fork,
-            &[GroupChainWires {
-                layout,
-                chains: &chains,
-                shape: &chain,
-                domain: &domains[g],
-                ood: Some(OodWires {
-                    point: &point,
-                    answers: group_answers,
-                }),
-            }],
-            &[tables.len()],
-            &walk,
-        );
+        let group_wires = GroupChainWires {
+            layout,
+            chains: &chains,
+            shape: &chain,
+            domain: &domains[g],
+            ood: Some(OodWires {
+                point: &point,
+                answers: group_answers,
+            }),
+        };
+        if outside.is_empty() {
+            emit_group_walk_chains(b, &mut fork, &[group_wires], &[tables.len()], &walk);
+        } else {
+            // A closing child: the group's stack holds each table's columns
+            // `count..width` ([`super::wlfm::stacked_shapes`]); its prefix
+            // claims are the closing opening's, below.
+            let kept: Vec<usize> = tables.iter().map(|&t| outside[t]).collect();
+            super::whir_epoch::emit_group_walk_chains_kept(
+                b,
+                &mut fork,
+                &group_wires,
+                &walk,
+                &kept,
+            )?;
+        }
 
         // A digested child: each of the group's tables with instruction
         // columns into the columns digest, in table order: its index, height
@@ -787,17 +822,23 @@ fn emit_wlfm_leg_digesting(
             points.extend(std::iter::repeat_n(point.as_slice(), vals.len()));
             values.extend_from_slice(vals);
         }
-        super::whir_stacked::emit_stacked_verify_chains(
-            b,
-            &mut fork,
-            &stack.layout,
-            &chains,
-            &points,
-            &values,
-            None,
-            &shape,
-            &stack.domain,
-        );
+        #[cfg(test)]
+        let checked = faults::get() != faults::Fault::SkipClosingOpening;
+        #[cfg(not(test))]
+        let checked = true;
+        if checked {
+            super::whir_stacked::emit_stacked_verify_chains(
+                b,
+                &mut fork,
+                &stack.layout,
+                &chains,
+                &points,
+                &values,
+                None,
+                &shape,
+                &stack.domain,
+            );
+        }
         if let Some(m) = marks {
             m.push(at);
         }
@@ -847,7 +888,7 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     if proof.public_words.len() != child.num_public_words {
         return Err(format!(
@@ -949,8 +990,7 @@ pub fn wlfm_leg_front(
 ) -> Result<Vec<LfmWord>, String> {
     let a = &child.artifacts;
     let airs = a.airs();
-    let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     if public_words.len() != child.num_public_words {
         return Err(format!(
             "the proof publishes {} words and the child {}",
@@ -996,7 +1036,7 @@ pub fn wlfm_leg_group(
     let airs = a.airs();
     let refs = airs.air_refs();
     let shapes = a.shapes(&airs);
-    let (layouts, _) = child_frame(a, &shapes)?;
+    let (layouts, _) = child_frame(a, &airs)?;
     let cap = child_planning(&a.config)?;
     let tables = a
         .groups()
@@ -1364,6 +1404,11 @@ pub(crate) mod faults {
         /// The closure's assert (the tables' shares against the words'
         /// `LfmPublic` balance) left out.
         SkipClosure,
+        /// A closing child's closing opening (piece 3b) left unchecked: its
+        /// words still read, its chains not verified (F4's mutant, review
+        /// R-ROUTE2-F4 MED-2: the closing piece is the leg's only check of
+        /// the instruction prefix).
+        SkipClosingOpening,
     }
 
     std::thread_local! {
