@@ -301,7 +301,13 @@ mod tests {
     /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
     /// only), and `LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1`
     /// for the shipped bytes, under `--features cuda,test-security --
-    /// --ignored --exact`.
+    /// --ignored --exact`. In full, on a card from the repository root:
+    /// `DEFAULT_BLOCK_CHILD=1 LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1
+    /// LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove cargo test
+    /// --release -p lambda-vm-prover --lib --features cuda,test-security -- --ignored --exact
+    /// security_posture::tests::generate_default_levels_v5_test_fixture`; then copy the file to
+    /// `lfm/testdata/` and move the SHA-256 pin in
+    /// `the_default_levels_v5_fixture_is_pinned_to_test_security`.
     #[cfg(all(feature = "parallel", feature = "cuda", feature = "test-security"))]
     #[test]
     #[ignore = "generates or verifies the levels fixture in a fresh test-security process"]
@@ -344,7 +350,7 @@ mod tests {
         let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "cfb67d3e76bd33a002acd5a7bed76f75b67e911eaf357b4e730809709b691105"
+            "675df0c25877ce294a48aeeb987f671c5eec8246be407793ffe0d6359fd86172"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");

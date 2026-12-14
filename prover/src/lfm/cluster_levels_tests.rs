@@ -337,7 +337,12 @@ fn the_range_fixture_refuses_its_leaves_points_exchanged() {
 /// (into `LAMBDA_VM_TEST_RANGE_FILE`, at `LAMBDA_VM_TEST_RANGE_PROFILE`), for
 /// `production_pin::a_range_file_refuses_a_changed_join_point` (whose join
 /// is digested at the production posture only). Each run prints its leaf
-/// and point-set counts.
+/// and point-set counts. On a card, from the repository root:
+/// `LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1
+/// LAMBDA_VM_TEST_RANGE_FIXTURE_DIR=<dir> cargo test --release -p lambda-vm-prover --lib
+/// --features cuda,test-security -- --ignored --exact
+/// lfm::cluster_levels::tests::generate_range_v83_test_fixture` (the asm ELFs built first), then
+/// copy both files into `prover/src/lfm/testdata/`.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "card: generates the range fixture"]
