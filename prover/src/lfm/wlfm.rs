@@ -4633,12 +4633,13 @@ fn prove_traces_under(
     // PoC (G2): each group's phase-B seconds, to split a level's cost.
     for (g, st) in group_stamps.iter().enumerate() {
         eprintln!(
-            "G2 GROUP prep {:?} groups {} g {g}: tables {} polys {} cells {} argue {:.3} encode {:.3} open {:.3} revive {:.3} b {:.3}..{:.3}",
+            "G2 GROUP prep {:?} groups {} g {g}: tables {} polys {} cells {} stacked {} argue {:.3} encode {:.3} open {:.3} revive {:.3} b {:.3}..{:.3}",
             artifacts.prep,
             artifacts.sizes.len(),
             st.tables,
             st.polys,
             st.cells,
+            st.stacked_cells,
             st.argue,
             st.encode,
             st.open,
