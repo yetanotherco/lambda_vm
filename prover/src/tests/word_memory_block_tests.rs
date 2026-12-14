@@ -314,7 +314,7 @@ fn a_word_block_stating_a_retired_chip_table_is_refused() {
 
 /// ★ A hand-built word block stating a call table whose kind has not landed
 /// is refused by the call-table rule alone: an honest chip-free build with
-/// one stand-in table of padding rows added as the BLAKE2B kind's (the
+/// one stand-in table of padding rows added as the P256V kind's (the
 /// stand-in AIR under the kind's name, every interaction at
 /// multiplicity zero, so every bus still balances) is refused by the prover
 /// by name, proves with the rule taken out, and the verifier refuses it by
@@ -327,10 +327,10 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
-        CallTable::Blake2b,
+        CallTable::P256Verify,
         vec![crate::table_airs::create_stand_in_trace()],
     )];
-    let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
+    let why = "the word memory format takes no P256V call yet: no P256V table, not 1";
     let refused = prove_built(&elf, &mut forged, &words);
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(w)) if w == why),
@@ -346,11 +346,11 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let proof = prove_built(&elf, &mut forged, &words);
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     let proof = proof.expect("the forged build proves under the mutant");
-    assert_eq!(proof.call_tables, vec![[CallTable::Blake2b.id(), 1]]);
+    assert_eq!(proof.call_tables, vec![[CallTable::P256Verify.id(), 1]]);
     let refused = verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &words);
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
-            if why == "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1"),
+            if why == "the word memory format takes no P256V call yet: no P256V table, not 1"),
         "refused by the call-table rule: {refused:?}"
     );
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
@@ -402,7 +402,7 @@ fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
 /// ★ A hand-built word block whose call table's AIR declares a preprocessed
 /// column by count alone (no column builder, so it hands the verifier no copy)
 /// is refused by the block verifier by name, before any proof byte is read:
-/// the stand-in table of the BLAKE2B kind (the stand-in AIR under the kind's name,
+/// the stand-in table of the P256V kind (the stand-in AIR under the kind's name,
 /// under the call-table control mutant so the kind is taken) declaring one
 /// fixed column proves, and the verifier refuses it for the column it was
 /// not handed. Taken as handed, the statement would check no column and the
@@ -415,7 +415,7 @@ fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
-        CallTable::Blake2b,
+        CallTable::P256Verify,
         vec![crate::table_airs::create_stand_in_trace()],
     )];
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
@@ -429,11 +429,11 @@ fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
     STAND_IN_DECLARED.with(|c| c.set(None));
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     let proof = proof.expect("the stand-in declaring a fixed column proves");
-    assert_eq!(proof.call_tables, vec![[CallTable::Blake2b.id(), 1]]);
+    assert_eq!(proof.call_tables, vec![[CallTable::P256Verify.id(), 1]]);
     let verdict = verdict.expect("verified");
     assert!(
         matches!(&verdict, Err(crate::Error::InvalidTableCounts(why))
-            if why == "BLAKE2B[0]: the AIR declares 1 preprocessed columns and hands 0"),
+            if why == "P256V[0]: the AIR declares 1 preprocessed columns and hands 0"),
         "refused by the declared count: {verdict:?}"
     );
 }
