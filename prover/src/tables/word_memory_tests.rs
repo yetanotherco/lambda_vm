@@ -3368,6 +3368,11 @@ fn bitwise_column_values(c: usize) -> &'static BTreeSet<u64> {
 /// one of its preprocessed columns whose rows hold exactly the bytes
 /// `0..=255`. So a `BYTE_ALU` send that balances has its operands and result
 /// bytes; a receiver elsewhere, or off those columns, voids that.
+///
+/// Premise: no `BYTE_ALU` (or `ARE_BYTES`) sender takes a negative
+/// multiplicity, or its row would provide the tuple it names and cancel a
+/// forged one. [`every_byte_lookup_sender_weighs_one_a_bit_or_a_bounded_count`]
+/// pins every such sender of the set with why it never is negative.
 fn check_byte_alu_receivers(set: &[CensusAir]) -> Result<(), String> {
     use super::bitwise::NUM_PRECOMPUTED_COLS;
     let bytes: BTreeSet<u64> = (0..=255).collect();
@@ -6093,3 +6098,582 @@ fn word_memory_forgeries_are_refused() {
         a_chip_statement_is_refused_across_the_word_format,
     );
 }
+
+/// The `BYTE_ALU` and `ARE_BYTES` senders of `set`, as `(bus, family,
+/// multiplicity)`.
+fn byte_lookup_senders<'a>(
+    set: impl IntoIterator<Item = (&'a str, &'a [BusInteraction])>,
+) -> BTreeSet<(String, String, String)> {
+    let mut out = BTreeSet::new();
+    for (name, interactions) in set {
+        for i in interactions.iter().filter(|i| i.is_sender) {
+            let bus = if i.bus_id == u64::from(BusId::ByteAlu) {
+                "BYTE_ALU"
+            } else if i.bus_id == u64::from(BusId::AreBytes) {
+                "ARE_BYTES"
+            } else {
+                continue;
+            };
+            out.insert((
+                bus.to_string(),
+                family(name),
+                format!("{:?}", i.multiplicity),
+            ));
+        }
+    }
+    out
+}
+
+/// The senders of `senders` that [`PINNED_BYTE_LOOKUP_SENDERS`] does not
+/// classify.
+fn unpinned_byte_lookup_senders(
+    senders: &BTreeSet<(String, String, String)>,
+) -> Vec<(String, String, String)> {
+    let pinned: BTreeSet<(String, String, String)> = PINNED_BYTE_LOOKUP_SENDERS
+        .iter()
+        .map(|(b, t, m, _, _)| (b.to_string(), t.to_string(), m.to_string()))
+        .collect();
+    senders.difference(&pinned).cloned().collect()
+}
+
+/// ★ The byte lookups take no negative weight: every `BYTE_ALU` and
+/// `ARE_BYTES` sender of the census's set, by bus, table and multiplicity, is
+/// one of [`PINNED_BYTE_LOOKUP_SENDERS`]' (a constant 1, a column or a form
+/// the table's constraints hold to a bit, or a count they keep non-negative).
+/// A new sender, or a sender's multiplicity changed, fails here, to be
+/// classified before it lands. Where the table has the census's constraints
+/// ([`evaluator`]), a single-column claim is also read off them, as rule c5
+/// reads a bit: the column at −1 (and, for a bit, at 2) alone on a zero row
+/// breaks one. A stand-in sender at a free column is refused.
+#[test]
+fn every_byte_lookup_sender_weighs_one_a_bit_or_a_bounded_count() {
+    // The columns the reasons below name.
+    assert_eq!(super::keccak_w::cols::MU, 402);
+    assert_eq!(super::keccak_w::cols::LAST, 404);
+    assert_eq!(
+        (0..super::keccak_w::BLOCK_WORDS)
+            .map(super::keccak_w::cols::read)
+            .collect::<Vec<_>>(),
+        (974..992).collect::<Vec<_>>()
+    );
+    assert_eq!(super::keccak_w::cols::W4, 1030);
+    assert_eq!(
+        [
+            super::copy_w::cols::READ_A,
+            super::copy_w::cols::READ_B,
+            super::copy_w::cols::MU_W
+        ],
+        [16, 17, 18]
+    );
+    assert_eq!((super::blake2b::A, super::blake2b_round::MU), (0, 0));
+    assert_eq!(super::sha256::MU, 149);
+    let frame = census_frame();
+    let set = frame.airs.air_refs();
+    let senders = byte_lookup_senders(set.iter().map(|air| (air.name(), air.bus_interactions())));
+    for (bus, table, m) in &senders {
+        println!("{bus} SENDER {table}: {m}");
+    }
+    assert_eq!(
+        unpinned_byte_lookup_senders(&senders),
+        Vec::<(String, String, String)>::new(),
+        "unclassified BYTE_ALU or ARE_BYTES senders"
+    );
+    let all: BTreeSet<(String, String, String)> = PINNED_BYTE_LOOKUP_SENDERS
+        .iter()
+        .map(|(b, t, m, _, _)| (b.to_string(), t.to_string(), m.to_string()))
+        .collect();
+    assert_eq!(all, senders, "a pinned sender left the set: drop its pin");
+    let mut read = 0;
+    for (_, table, m, kind, why) in PINNED_BYTE_LOOKUP_SENDERS {
+        let column = m
+            .strip_prefix("Column(")
+            .and_then(|r| r.strip_suffix(')'))
+            .and_then(|c| c.parse::<usize>().ok());
+        match kind {
+            Weight::One => assert_eq!(*m, "One", "{table}: {why}"),
+            Weight::Bit | Weight::Count => {
+                let (Some(c), Some(eval)) = (column, evaluator(table)) else {
+                    continue;
+                };
+                assert!(
+                    breaks_alone(Some(eval), c, FE::zero() - FE::one()),
+                    "{table}: {m} at −1 breaks nothing ({why})"
+                );
+                if *kind == Weight::Bit {
+                    assert!(
+                        breaks_alone(Some(eval), c, FE::from(2u64)),
+                        "{table}: {m} at 2 breaks nothing ({why})"
+                    );
+                }
+                read += 1;
+            }
+        }
+    }
+    assert!(read > 30, "{read} claims read off the constraints");
+    // A stand-in sender at a free column, beside the set or in a pinned
+    // table at a column no pin names, is refused.
+    let free = vec![BusInteraction::sender(
+        BusId::ByteAlu,
+        Multiplicity::Column(5),
+        vec![BusValue::constant(0); 4],
+    )];
+    for name in ["STAND_IN[0]", "BLAKE2B[0]"] {
+        let mut with = senders.clone();
+        with.extend(byte_lookup_senders([(name, free.as_slice())]));
+        assert_eq!(
+            unpinned_byte_lookup_senders(&with),
+            vec![(
+                "BYTE_ALU".to_string(),
+                family(name),
+                "Column(5)".to_string()
+            )]
+        );
+    }
+}
+
+/// How a pinned byte-lookup sender's multiplicity is never negative.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Weight {
+    /// The constant 1.
+    One,
+    /// 0 or 1.
+    Bit,
+    /// A non-negative integer the constraints or a lookup of weight 1 bound.
+    Count,
+}
+
+/// [`every_byte_lookup_sender_weighs_one_a_bit_or_a_bounded_count`]'s census:
+/// `(bus, table, multiplicity, kind, why it is never negative)`, read in each
+/// table's constraints.
+const PINNED_BYTE_LOOKUP_SENDERS: &[(&str, &str, &str, Weight, &str)] = &[
+    (
+        "ARE_BYTES",
+        "ARITH256",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "ARITH256_DIV",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "ARITH256_WIDE",
+        "Column(10)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "BLAKE2B",
+        "Column(0)",
+        Weight::Bit,
+        "A, a bit (`blake2b::Constraints`: A·(A − 1))",
+    ),
+    (
+        "ARE_BYTES",
+        "BLAKE2B_ROUND",
+        "Column(0)",
+        Weight::Bit,
+        "MU, a bit (`blake2b_round` constraints: bit(MU))",
+    ),
+    (
+        "ARE_BYTES",
+        "BN254",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    ("ARE_BYTES", "BRANCH", "One", Weight::One, "the constant 1"),
+    (
+        "ARE_BYTES",
+        "BSWAP64",
+        "Column(0)",
+        Weight::Bit,
+        "A, a bit (`Bswap64Constraints`: A·(1 − A))",
+    ),
+    (
+        "ARE_BYTES",
+        "BYTEWISE",
+        "One",
+        Weight::One,
+        "the constant 1",
+    ),
+    (
+        "ARE_BYTES",
+        "COPY_W",
+        "Column(16)",
+        Weight::Bit,
+        "READ_A = FIRST·[START + SHIFT < 8] (idx 43), FIRST and the START, SHIFT bits bits",
+    ),
+    (
+        "ARE_BYTES",
+        "COPY_W",
+        "Column(17)",
+        Weight::Bit,
+        "READ_B = (MU − END) + END·[LAST + SHIFT ≥ 8] (idx 44): END only on an active row \
+         (idx 6), so MU − END is 0 or 1, and 0 when END is",
+    ),
+    (
+        "ARE_BYTES",
+        "COPY_W",
+        "Column(18)",
+        Weight::Bit,
+        "MU_W = (MU − ZERO)·(1 − IS_WRITE) (idx 45): MU − ZERO is the sum of START's eight \
+         bits (idx 12–20), so 0 or 1; IS_WRITE a bit",
+    ),
+    ("ARE_BYTES", "CPU", "One", Weight::One, "the constant 1"),
+    (
+        "ARE_BYTES",
+        "CPU32",
+        "Column(37)",
+        Weight::Bit,
+        "a bit column",
+    ),
+    ("ARE_BYTES", "DVRM", "One", Weight::One, "the constant 1"),
+    (
+        "ARE_BYTES",
+        "ECDAS",
+        "Column(514)",
+        Weight::Bit,
+        "the limb form's μ, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "ECDAS_BN254",
+        "Column(5)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "ECREC_W",
+        "Column(9)",
+        Weight::Bit,
+        "MU, IS_BIT (ECREC's constraint 0, which ECREC_W runs)",
+    ),
+    (
+        "ARE_BYTES",
+        "ECREC_W",
+        "Column(10)",
+        Weight::Bit,
+        "OK, a bit column (ECREC's constraints, which ECREC_W runs)",
+    ),
+    (
+        "ARE_BYTES",
+        "ECREC_W",
+        "Sum(10, 1546)",
+        Weight::Bit,
+        "OK + NQR, a bit: OK and NQR are bits (IS_BIT) and NQR·(1 − MU + OK) = 0, whose \
+         factor is 1 when OK = 1, so never both (ECREC's constraints, which ECREC_W runs)",
+    ),
+    (
+        "ARE_BYTES",
+        "FP254",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "FP2_254",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "FP2_381",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "FP381",
+        "Column(8)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_RND",
+        "One",
+        Weight::One,
+        "the constant 1",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(1030)",
+        Weight::Bit,
+        "W4 = LAST·(1 − Q_0), LAST and Q_0 bits",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(404)",
+        Weight::Bit,
+        "LAST, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(974)",
+        Weight::Bit,
+        "READ_0 = mask_0·(FIRST + (1 − FIRST)·OFF_0): bits, the mask 0 off a row",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(975)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(976)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(977)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(978)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(979)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(980)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(981)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(982)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(983)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(984)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(985)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(986)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(987)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(988)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(989)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(990)",
+        Weight::Bit,
+        "READ_w = Σ_k OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    (
+        "ARE_BYTES",
+        "KECCAK_W",
+        "Column(991)",
+        Weight::Bit,
+        "READ_17 = Σ_{k≥1} OFF_k·mask, OFF one-hot and the mask bits (0 off a row)",
+    ),
+    ("ARE_BYTES", "LT", "One", Weight::One, "the constant 1"),
+    (
+        "ARE_BYTES",
+        "MEM_LOAD2W",
+        "Column(45)",
+        Weight::Count,
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    (
+        "ARE_BYTES",
+        "MEM_LOADW",
+        "Column(30)",
+        Weight::Count,
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    (
+        "ARE_BYTES",
+        "MEM_STORE2W",
+        "Column(46)",
+        Weight::Count,
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    (
+        "ARE_BYTES",
+        "MEM_STOREW",
+        "Column(30)",
+        Weight::Count,
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    ("ARE_BYTES", "MUL", "One", Weight::One, "the constant 1"),
+    (
+        "ARE_BYTES",
+        "SHA256",
+        "Column(149)",
+        Weight::Bit,
+        "MU, a bit (`sha256` constraints: check_bits on MU)",
+    ),
+    (
+        "ARE_BYTES",
+        "SHA256_ROUND",
+        "Column(113)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "ARE_BYTES",
+        "SHA256_SCHEDULE",
+        "Column(73)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    ("ARE_BYTES", "SHIFT", "One", Weight::One, "the constant 1"),
+    (
+        "BYTE_ALU",
+        "BLAKE2B",
+        "Column(0)",
+        Weight::Bit,
+        "A, a bit (`blake2b::Constraints`: A·(A − 1))",
+    ),
+    (
+        "BYTE_ALU",
+        "BLAKE2B_ROUND",
+        "Column(0)",
+        Weight::Bit,
+        "MU, a bit (`blake2b_round` constraints: bit(MU))",
+    ),
+    (
+        "BYTE_ALU",
+        "BRANCH",
+        "Column(13)",
+        Weight::Count,
+        "μ, a byte by ARE_BYTES[μ, next_pc_low[1]] at weight 1",
+    ),
+    (
+        "BYTE_ALU",
+        "BYTEWISE",
+        "Column(25)",
+        Weight::Count,
+        "μ, a byte by ARE_BYTES[μ, 0] at weight 1",
+    ),
+    (
+        "BYTE_ALU",
+        "CPU32",
+        "Column(37)",
+        Weight::Bit,
+        "a bit column",
+    ),
+    (
+        "BYTE_ALU",
+        "KECCAK_RND",
+        "Column(1479)",
+        Weight::Bit,
+        "μ, a bit (`KeccakRndConstraints`: MuIsBit μ·(1 − μ))",
+    ),
+    (
+        "BYTE_ALU",
+        "KECCAK_W",
+        "Column(402)",
+        Weight::Bit,
+        "μ, a bit column",
+    ),
+    (
+        "BYTE_ALU",
+        "SHA256_ROUND",
+        "Column(113)",
+        Weight::Bit,
+        "MU, a bit column",
+    ),
+    (
+        "BYTE_ALU",
+        "SHIFT",
+        "Column(25)",
+        Weight::Bit,
+        "μ, a bit (`ShiftConstraints` idx 20, MuIsBit)",
+    ),
+    (
+        "BYTE_ALU",
+        "SHIFT",
+        "Column(5)",
+        Weight::Bit,
+        "direction, a bit (`ShiftConstraints` idx 16, FlagIsBit)",
+    ),
+    (
+        "BYTE_ALU",
+        "SHIFT",
+        "Diff(25, 5)",
+        Weight::Bit,
+        "μ − direction, a bit: both bits and direction·(1 − μ) = 0 (idx 0), so never \
+         direction 1 with μ 0",
+    ),
+];
