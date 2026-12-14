@@ -1102,6 +1102,40 @@ mod tests {
         assert!(admitted > 0);
     }
 
+    /// H1 (D-ROUTE2-BLAKE2B 6.5, box CPU): the BLAKE2F merge (#1094) moved no fixed program. An
+    /// entry built BEFORE the merge (`ENTRY_FILE`) loads under the merged code (the load re-derives
+    /// every record from `CENSUS_ELF` and its S0), and an entry rebuilt now from the same ELF and
+    /// S0 (`FIXED_FILE`) has the old entry's level-1 program id and kinds digest. `CENSUS_ELF` is
+    /// the ELF the old entry was built for.
+    #[test]
+    #[ignore = "needs CENSUS_ELF, FIXED_FILE and ENTRY_FILE (built before the merge); box CPU"]
+    fn h1_an_entry_rebuilt_after_the_blake2f_merge_keeps_its_programs() {
+        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::route2_key::kinds_digest;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+        let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+        let bytes = std::fs::read(env("FIXED_FILE")).expect("file");
+        let old = std::fs::read(env("ENTRY_FILE")).expect("entry");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let c = ProofCompression::Four;
+        let (_, file) =
+            crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+                .expect("a version-6 file");
+        let (old, _) = load_entry(&old, &elf, &format, c).expect("the old entry loads");
+        let (new, _) = build_entry(&elf, &format, &file.statement, c, 0, b"h1").expect("build");
+        let hex = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex();
+        println!(
+            "R2H1 level1 old {} new {} kinds old {} new {}",
+            hex(&old.provenance.level1_program),
+            hex(&new.provenance.level1_program),
+            hex(&kinds_digest(&old.kinds)),
+            hex(&kinds_digest(&new.kinds))
+        );
+        assert_eq!(new.provenance.level1_program, old.provenance.level1_program);
+        assert_eq!(kinds_digest(&new.kinds), kinds_digest(&old.kinds));
+        assert_eq!(new.tuple, old.tuple);
+    }
+
     /// Lane 34, M1 (Fable), the box half: with level 1 forged inadmissible inside `fixed_chain`
     /// (`levels::FIXED_L1_INADMISSIBLE_FOR_TEST`), the entry's build and an honest entry's load are
     /// both refused by the validator's name (`CENSUS_ELF`, `FIXED_FILE` a version-6 file,
