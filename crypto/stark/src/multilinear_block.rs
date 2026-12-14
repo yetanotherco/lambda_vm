@@ -181,7 +181,13 @@ pub struct GroupStamps {
     pub commit_card: u8,
     pub tables: usize,
     pub polys: usize,
+    /// The column store's cells of the group's tables, at full widths: what
+    /// the overlap plan prices the store's upload by. The store holds every
+    /// column, also a closing level's prefix that no group stacks.
     pub cells: usize,
+    /// The cells the group's stack holds (`cells` less the tables' outside
+    /// prefixes): the `G2 GROUP` readout's size of the commitment.
+    pub stacked_cells: usize,
     /// Phase A: the wait for the group's tables (a streamed producer), the
     /// columns up, the commit, the roots, the tops home.
     pub wait_a: f64,
@@ -3519,11 +3525,17 @@ where
                     spill.as_ref(),
                 )?;
             }
+            // The store's cells stay at full widths (see `GroupStamps::cells`);
+            // the layout is over the columns the group's stack holds.
+            stamp.cells = group
+                .iter()
+                .map(|t| t.num_committed_columns() << t.num_vars())
+                .sum();
             let shapes: Vec<(usize, usize)> = group
                 .iter()
-                .map(|t| (t.num_committed_columns(), t.num_vars()))
+                .map(|t| (t.stacked_columns(), t.num_vars()))
                 .collect();
-            stamp.cells = shapes.iter().map(|&(w, n)| w << n).sum();
+            stamp.stacked_cells = shapes.iter().map(|&(w, n)| w << n).sum();
             let layout = match global_layout(&shapes, config.format.stack) {
                 Ok(layout) => layout,
                 Err(e) => fail!(e, vec![(index, group)]),
@@ -3558,9 +3570,11 @@ where
             }
             // Handles, not field elements: a table held narrow is read on the
             // host only by a host fallback.
-            let handles = group_columns(&group);
+            let (handles, store_map) = group_columns(&group);
             let columns: Vec<&ColumnOf<'_, _>> = handles.iter().collect();
-            let resident = store.as_ref().map(|store| (&**store, 0));
+            let resident = store
+                .as_ref()
+                .map(|store| (&**store, group_at(store_map.as_deref())));
             let mut probed: Option<CsProbeStamp> = None;
             let committed = if upload_ahead {
                 // Whether the next group (or the producer's end) has come.
@@ -4324,7 +4338,7 @@ fn commit_and_retire<F, E, T, C>(
     group: usize,
     layout: StackedLayout,
     columns: &[&C],
-    resident: Option<(&multilinear::gpu::ResidentColumns, usize)>,
+    resident: Option<(&multilinear::gpu::ResidentColumns, ColumnsAt<'_>)>,
     config: &ChainConfig,
     drop_levels: multilinear::whir_commit::TreeDrop,
     on_room: &dyn Fn(),
@@ -4351,7 +4365,7 @@ where
         StackedCommitment::<F>::commit_to_retire(
             layout,
             columns,
-            resident.map(|(store, first)| (store, ColumnsAt::From(first))),
+            resident,
             config,
             on_room,
         )
@@ -4366,7 +4380,7 @@ where
     let (ood, ood_counts) = stacked_eval::ood_claims::<F, E, C>(
         retired.layout(),
         columns,
-        resident.map(|(store, first)| (store, ColumnsAt::From(first))),
+        resident,
         &z0,
     )?;
     Ok(CommittedGroup {
@@ -4583,27 +4597,99 @@ where
     multilinear::gpu::upload_tables(&tables).map(Arc::new)
 }
 
-/// A group's columns in table order, each read on the host only by a path
-/// that asks ([`multilinear::narrow::HostColumn`]): the revive and the opening take them so, and
-/// the card holds them.
+/// The columns a group's stack holds, in table order: each table's columns
+/// `outside()..width` (all of them unless a closing level leaves its prefix
+/// out), each read on the host only by a path that asks
+/// ([`multilinear::narrow::HostColumn`]): the revive and the opening take them
+/// so, and the card holds them.
+///
+/// With them, where each sits in the group's column store, which keeps every
+/// table's columns contiguous: `None` when no table leaves a prefix out (the
+/// stack is the store's one run, `ColumnsAt::From`), else one store position
+/// per returned column. One function gives both, so a filtered column list
+/// never travels with an unfiltered store position.
+#[allow(clippy::type_complexity)]
 fn group_columns<'t, F, E>(
     group: &'t [CommittedTable<'_, F, E>],
-) -> Vec<ColumnOf<'t, multilinear::constraint_argument::TraceData<F, E>>>
+) -> (
+    Vec<ColumnOf<'t, multilinear::constraint_argument::TraceData<F, E>>>,
+    Option<Vec<usize>>,
+)
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
 {
-    group
+    let columns = group
         .iter()
         .flat_map(|table| {
-            (0..table.num_committed_columns()).map(move |index| ColumnOf {
+            (table.outside()..table.num_committed_columns()).map(move |index| ColumnOf {
                 columns: table.trace(),
-                index,
+                index: table.stacked_source(index),
             })
         })
+        .collect();
+    if group.iter().all(|t| t.outside() == 0) {
+        return (columns, None);
+    }
+    let widths: Vec<usize> = group.iter().map(|t| t.num_committed_columns()).collect();
+    let outside: Vec<usize> = group.iter().map(|t| t.outside()).collect();
+    let firsts = column_starts(&widths);
+    (
+        columns,
+        Some(crate::multilinear_table::settled_column_map(
+            &widths, &firsts, &outside,
+        )),
+    )
+}
+
+/// Where each table's columns start when the tables' columns are laid end to
+/// end in table order (a group's store, or its per-column claim lists).
+fn column_starts(widths: &[usize]) -> Vec<usize> {
+    widths
+        .iter()
+        .scan(0usize, |at, &w| {
+            let start = *at;
+            *at += w;
+            Some(start)
+        })
         .collect()
+}
+
+/// Where [`group_columns`]' columns sit in the group's store (first column 0).
+fn group_at(map: Option<&[usize]>) -> ColumnsAt<'_> {
+    map.map_or(ColumnsAt::From(0), ColumnsAt::Map)
+}
+
+/// A group's per-column claims (full widths, table order) kept for the
+/// columns its stack holds ([`group_columns`]): each table's `outside()..`.
+/// `None` when no table leaves a prefix out (the claims are the stack's).
+#[allow(clippy::type_complexity)]
+fn group_kept_claims<F, E>(
+    group: &[CommittedTable<'_, F, E>],
+    points: &[Vec<FieldElement<E>>],
+    values: &[FieldElement<E>],
+) -> Result<Option<(Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)>, MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+{
+    if group.iter().all(|t| t.outside() == 0) {
+        return Ok(None);
+    }
+    let widths: Vec<usize> = group.iter().map(|t| t.num_committed_columns()).collect();
+    let outside: Vec<usize> = group.iter().map(|t| t.outside()).collect();
+    let starts = column_starts(&widths);
+    if points.len() != widths.iter().sum::<usize>() || values.len() != points.len() {
+        return Err(MlError::QueryCountMismatch {
+            expected: widths.iter().sum(),
+            got: points.len().min(values.len()),
+        });
+    }
+    crate::multilinear_table::unsettled_claims(&widths, &starts, &outside, points, values).map(Some)
 }
 
 /// The fork a group proves on: `S_post` then the group's index.
@@ -5666,8 +5752,9 @@ where
         got: 0,
     })?;
     let draws = multilinear::gpu::stream_draws();
-    let handles = group_columns(group);
+    let (handles, store_map) = group_columns(group);
     let columns: Vec<&ColumnOf<'_, _>> = handles.iter().collect();
+    let at = group_at(store_map.as_deref());
     let store = argued.store.as_ref();
     let t = Instant::now();
     if own_window {
@@ -5680,22 +5767,26 @@ where
     // started): the host link's extra bytes a measurement prices. When that
     // card declined it, `store` is `None` and this revive reads the host's
     // columns.
-    let stacked = retired.revive(
-        &columns,
-        store.map(|store| (&**store, ColumnsAt::From(0))),
-        config,
-    )?;
+    let stacked = retired.revive(&columns, store.map(|store| (&**store, at)), config)?;
     let encode = t.elapsed().as_secs_f64();
     let open_room = before_revive.map_or(0, |before| {
         multilinear::gpu::ledger_reserved().saturating_sub(before)
     });
     let t = Instant::now();
+    // The group's opening settles the claims of the columns its stack holds;
+    // a closing level's prefix claims are the closing opening's. `argued`'s
+    // own lists stay full: the observer and the closing read them.
+    let kept = group_kept_claims(group, &argued.points, &argued.values)?;
+    let (points, values) = match &kept {
+        Some((points, values)) => (points.as_slice(), values.as_slice()),
+        None => (argued.points.as_slice(), argued.values.as_slice()),
+    };
     let opening = stacked_eval::prove_mapped_ood::<F, E, T, _>(
         &stacked,
         &columns,
-        store.map(|store| (&**store, ColumnsAt::From(0))),
-        &Claimed::PerColumn(&argued.points),
-        &argued.values,
+        store.map(|store| (&**store, at)),
+        &Claimed::PerColumn(points),
+        values,
         argued.ood.as_ref(),
         config,
         &mut argued.fork,
@@ -6355,6 +6446,17 @@ where
     prepared_shape(&entries, &starts, tables.len(), &|t| {
         tables[t].num_committed_columns()
     })?;
+    // A table that leaves its prefix out of its group (a closing level) has
+    // no group-prepared stack: its prefix is the closing stack's.
+    if prepared
+        .iter()
+        .flat_map(|p| p.tables.iter())
+        .any(|&(t, _)| tables.get(t).is_some_and(|table| table.outside() > 0))
+    {
+        return Err(MlError::OutsidePrefix(
+            "a table with an outside prefix has a group-prepared stack",
+        ));
+    }
     if ood.len() != n {
         return Err(MlError::CommitOodCount {
             expected: n,
@@ -7712,6 +7814,9 @@ where
                                 parts.view(g, &receipt.roots, &receipt.answers),
                                 &statements[tables.clone()],
                                 &settled[tables],
+                                // The in-process cluster carries no closing
+                                // level: no table leaves a prefix out here.
+                                &[],
                                 at,
                                 prepared.as_ref(),
                                 layout,
@@ -8114,6 +8219,7 @@ where
         checks,
         local,
         None,
+        &[],
         &mut |_, _| {},
     )
 }
@@ -8166,6 +8272,7 @@ where
         checks,
         local,
         Some(labels),
+        &[],
         &mut |_, _| {},
     )
 }
@@ -8176,6 +8283,14 @@ where
 /// opening is checked. The observer reads; the verdict is the same with any
 /// observer, and a claim it saw is the proof's only if the call returns
 /// `Ok`.
+///
+/// `outside` is, per table, the leading columns in no group's stack (a
+/// closing level's instruction prefix, which its closing stack holds once
+/// and the caller checks against the argue's claims), or empty for none,
+/// as `settled` on the per-table path. The observer still sees every
+/// column's claim; each group's opening settles only the columns its stack
+/// holds. The caller computes `outside` itself, never from the proof, and
+/// only where the closing check runs.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn block_verify_observed<F, E, T>(
@@ -8194,6 +8309,7 @@ pub fn block_verify_observed<F, E, T>(
     checks: VerifierChecks,
     local: Option<BlockLocalCheck<'_, E>>,
     labels: Option<&[usize]>,
+    outside: &[usize],
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), MlError>
 where
@@ -8301,6 +8417,7 @@ where
             settled[table] = n;
         }
     }
+    let outside = outside_shape(outside, statements, &settled, layouts, sizes)?;
     let derived: Vec<Commitment> = prepared
         .iter()
         .flat_map(|p| p.roots.iter().copied())
@@ -8356,6 +8473,7 @@ where
             opened,
             &statements[statement_at..statement_at + size],
             &settled[statement_at..statement_at + size],
+            &outside[statement_at..statement_at + size],
             statement_at,
             prepared_at.map(|k| &prepared[k]),
             layout,
@@ -8380,12 +8498,69 @@ where
     Ok(())
 }
 
+/// The block verifier's `outside` counts checked against the block's shape,
+/// before anything is absorbed, and given one a table (zeros for none):
+/// empty or one a statement; each under its table's width (a table keeps a
+/// column in its group); never on a table with a group-prepared stack; and,
+/// when any is set, each group's layout holding exactly its tables' kept
+/// columns (`width - outside`).
+pub(crate) fn outside_shape<F, E>(
+    outside: &[usize],
+    statements: &[TableStatement<'_, F, E>],
+    settled: &[usize],
+    layouts: &[StackedLayout],
+    sizes: &[usize],
+) -> Result<Vec<usize>, MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+{
+    if outside.is_empty() {
+        return Ok(vec![0; statements.len()]);
+    }
+    if outside.len() != statements.len() {
+        return Err(MlError::OutsidePrefix(
+            "the outside counts are not one a statement",
+        ));
+    }
+    for ((&count, statement), &settled) in outside.iter().zip(statements).zip(settled) {
+        if count >= statement.slot_of.len() {
+            return Err(MlError::OutsidePrefix(
+                "a table's prefix is its whole width (count >= width)",
+            ));
+        }
+        if count > 0 && settled > 0 {
+            return Err(MlError::OutsidePrefix(
+                "a table with an outside prefix has a group-prepared stack",
+            ));
+        }
+    }
+    let mut at = 0usize;
+    for (layout, &size) in layouts.iter().zip(sizes) {
+        let kept: usize = statements[at..at + size]
+            .iter()
+            .zip(&outside[at..at + size])
+            .map(|(s, &count)| s.slot_of.len() - count)
+            .sum();
+        if layout.placements().len() != kept {
+            return Err(MlError::OutsidePrefix(
+                "a group's layout does not hold exactly its tables' kept columns",
+            ));
+        }
+        at += size;
+    }
+    Ok(outside.to_vec())
+}
+
 /// Verify a group's arguments and both openings on its coordinator-derived fork.
 #[allow(clippy::too_many_arguments)]
 fn verify_opened_group<F, E, T>(
     opened: GroupOpened<'_, F, E>,
     group_statements: &[TableStatement<'_, F, E>],
     group_settled: &[usize],
+    group_outside: &[usize],
     statement_at: usize,
     prepared: Option<&BlockPreparedCheck<'_, F>>,
     layout: &StackedLayout,
@@ -8537,12 +8712,33 @@ where
         z0: &z0,
         answers: opened.commit_ood,
     });
+    // The group's opening settles the columns its stack holds: each table's
+    // `outside..width`. A closing level's prefix claims (`..outside`) are its
+    // closing opening's, which the caller checks; `points` / `values` stay
+    // full for the prepared stack.
+    let kept = if group_outside.iter().any(|&count| count > 0) {
+        let widths: Vec<usize> = group_statements.iter().map(|s| s.slot_of.len()).collect();
+        let starts = column_starts(&widths);
+        Some(crate::multilinear_table::unsettled_claims(
+            &widths,
+            &starts,
+            group_outside,
+            &points,
+            &values,
+        )?)
+    } else {
+        None
+    };
+    let (open_points, open_values) = match &kept {
+        Some((p, v)) => (p.as_slice(), v.as_slice()),
+        None => (points.as_slice(), values.as_slice()),
+    };
     stacked_eval::verify_ood::<F, E, T>(
         opened.opening,
         layout,
         opened.roots,
-        &Claimed::PerColumn(&points),
-        &values,
+        &Claimed::PerColumn(open_points),
+        open_values,
         ood,
         domain,
         config,
