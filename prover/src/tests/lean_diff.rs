@@ -155,6 +155,10 @@ fn bus_id_of(channel: &str) -> u64 {
         "BRANCH" => BusId::Branch,
         "KECCAK_RC" => BusId::KeccakRc,
         "KECCAK" => BusId::Keccak,
+        // The local twins of `ARE_BYTES` and `BYTE_ALU`, received by `LOCAL_BYTES`. A chip
+        // picks one pair or the other by which bus its group argues on, not by what it asks.
+        "LOCAL_ARE_BYTES" => BusId::LocalAreBytes,
+        "LOCAL_BYTE_ALU" => BusId::LocalByteAlu,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1042,17 +1046,22 @@ fn lean_diff_dvrm() {
     );
 }
 
-/// KECCAK_RC is a preprocessed table, not a row circuit, so there is nothing to match as
-/// constraint polynomials: the whole content is which messages the channel serves. The Lean
-/// export carries all 24 of them -- the table is small enough to go whole, unlike BITWISE,
-/// which is sampled -- and the message is exactly the nine precomputed columns, so comparing
-/// against `generate_row` compares the tables themselves.
+/// KECCAK_ROUND is the largest chip modelled: 1,480 columns, 141 constraints and 1,011
+/// interactions, against DVRM's 35. The trace below mixes six operations -- the all-zeros and
+/// all-ones states among them, which the parity chain, the rotation carries and chi's
+/// complement each need and a random state reaches on no byte -- and pads to 256 rows, so the
+/// padding row is checked without being asked for.
 #[test]
 fn lean_diff_keccak_round() {
     use crate::tables::keccak_rnd::{
-        KeccakRndConstraints, KeccakRoundOperation, bus_interactions, cols,
+        KeccakRndConstraints, KeccakRndForm, KeccakRoundOperation, bus_interactions_for, cols,
         generate_keccak_rnd_trace,
     };
+    // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
+    // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
+    // `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is `Full`, which the prover uses
+    // only when a caller names it, so comparing against that would check the wrong list.
+    let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
     let mut rng = SplitMix64(0xC5);
@@ -1089,8 +1098,9 @@ fn lean_diff_keccak_round() {
     assert_has_padding("KECCAK_ROUND", &honest, &[cols::MU]);
     assert_eq!(
         interactions.len(),
-        1031,
-        "[KECCAK_ROUND] the Lean model is `KeccakRndForm::Full`"
+        1011,
+        "[KECCAK_ROUND] the Lean model is `KeccakRndForm::LeanLocal`: the lean list, which \
+         drops the twenty `Cxz_left` byte checks, with each byte send moved to a local bus"
     );
     let report = compare(
         "KECCAK_ROUND",

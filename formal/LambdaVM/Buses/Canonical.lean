@@ -9,6 +9,7 @@ public import LambdaVM.Tables.Dvrm
 public import LambdaVM.Tables.Branch
 public import LambdaVM.Tables.KeccakRc
 public import LambdaVM.Buses.Keccak
+public import LambdaVM.Tables.LocalBytes
 
 @[expose] public section
 
@@ -44,6 +45,8 @@ def modelChannels : List (RawChannel (F p)) :=
   , IsHalf.counted muMax    -- "IS_HALF"
   , Keccak.channelC         -- "KECCAK"
   , KeccakRc.channel.counted muMax -- "KECCAK_RC"
+  , LocalBytes.LocalAreBytes.toRaw -- "LOCAL_ARE_BYTES"
+  , LocalBytes.LocalByteAlu.counted muMax -- "LOCAL_BYTE_ALU"
   , Msb16.counted muMax     -- "MSB16"
   , Zero.counted muMax ]    -- "ZERO"
 

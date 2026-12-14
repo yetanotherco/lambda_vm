@@ -3,6 +3,7 @@ module
 public import LambdaVM.Tables.KeccakRoundCore
 public import LambdaVM.Buses.Keccak
 public import LambdaVM.Tables.Bitwise
+public import LambdaVM.Tables.LocalBytes
 public import LambdaVM.Templates.IsBit
 public import LambdaVM.Templates.IsByte
 public import Clean.Air.CountedChannel
@@ -186,12 +187,10 @@ def cxzChain : Vector (Expression (F p) × Expression (F p) × Expression (F p))
     if stage = 0 then (startAt r x 0 b, startAt r x 1 b, cxzAt r x 0 b)
     else (cxzAt r x (stage - 1) b, startAt r x (stage + 1) b, cxzAt r x stage b)
 
-/-- The 20 `ARE_BYTES` pairs on `Cxz_left`, adjacent bytes batched as `is_byte.typ` advises.
-Multiplicity `1`, not `μ`: these are the spec's default `cond`, and they are what `Full` has
-and `Lean` drops. -/
-def cxzLeftPairs : Vector (Expression (F p) × Expression (F p)) 20 :=
-  Vector.ofFn fun i : Fin 20 =>
-    (cxzLeftAt r (i.val / 4) (2 * (i.val % 4)), cxzLeftAt r (i.val / 4) (2 * (i.val % 4) + 1))
+-- The 20 `ARE_BYTES` pairs on `Cxz_left` that `KeccakRndForm::Full` sends have no definition
+-- here, because this model is `LeanLocal` and does not send them. They are not lost: the
+-- soundness proof derives the same bound from the `D` operands and the θ identity, which is
+-- what `keccak_rnd.rs:819` claims when it drops them.
 
 /-- The 40 `BYTE_ALU[XOR]` of `D[x] = C[(x-1) % 5] ⊕ rotated_C[(x+1) % 5]`. The second
 operand is virtual: `rotatedCAt` recombines it from `Cxz_left` and a carry bit. -/
@@ -284,7 +283,7 @@ def rhoShifts : Vector (Expression (F p)) 100 :=
 
 /-- `BYTE_ALU`, `ARE_BYTES` and the two chip buses, with pulls of multiplicity up to `muMax`.
 `μ` is a bit here, so `pullIf` would do; `Buses/Canonical.lean` is why it is not used. -/
-abbrev ByteAluC : RawChannel (F p) := ByteAlu.counted muMax
+abbrev ByteAluC : RawChannel (F p) := LocalBytes.LocalByteAlu.counted muMax
 abbrev KeccakRcC : RawChannel (F p) := KeccakRc.channel.counted muMax
 
 def main (r : Var Row (F p)) : Circuit (F p) Unit := do
@@ -301,24 +300,22 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
      vget r.rc 4, vget r.rc 5, vget r.rc 6, vget r.rc 7⟩
   -- θ: the parity chain
   Circuit.forEach (cxzChain r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
-  -- θ: the twenty byte checks `Lean` drops
-  Circuit.forEach (cxzLeftPairs r) fun q => areBytes q.1 q.2
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
   -- θ: D, and the state after θ
   Circuit.forEach (dxzOps r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
   Circuit.forEach (thetaOps r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
   -- ρ: the byte checks that make the (left, right) decomposition unique
-  Circuit.forEach (rotPairs r) fun q => areBytes q.1 q.2
+  Circuit.forEach (rotPairs r) fun q => LocalBytes.localAreBytes q.1 q.2
   -- χ
   Circuit.forEach (chiAndOps r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselAND : F p), q.1, q.2.1, q.2.2⟩
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselAND : F p), q.1, q.2.1, q.2.2⟩
   Circuit.forEach (chiXorOps r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
   -- ι
   Circuit.forEach (iotaOps r) fun q =>
-    ByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
+    LocalBytes.LocalByteAlu.pullUpTo muMax r.mu ⟨(opselXOR : F p), q.1, q.2.1, q.2.2⟩
   -- constraints
   Circuit.forEach (cxzRightBits r) fun b => isBit b
   Circuit.forEach (thetaShifts r) fun e => assertZero e
@@ -612,43 +609,39 @@ than at each of the 808 sites. -/
 
 /-- A `BYTE_ALU[XOR]` answer: both operands are bytes, and the result is their XOR. -/
 theorem byteAlu_xor {a b out : F p}
-    (h : Bitwise.byteAluTable.Guarantees
+    (h : LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselXOR : ℕ) : F p), x := a, y := b, out := out }) :
     a.val < 2 ^ 8 ∧ b.val < 2 ^ 8 ∧ out.val = a.val ^^^ b.val := by
   obtain ⟨ha, hb, hop⟩ := h
   refine ⟨ha, hb, ?_⟩
-  rcases hop with ⟨he, -⟩ | ⟨he, -⟩ | ⟨-, hr⟩
+  rcases hop with ⟨he, -⟩ | ⟨-, hr⟩
   · exact absurd (natCast_inj_of_lt (by norm_num [opselXOR]) (by norm_num [opselAND]) he)
       (by norm_num [opselXOR, opselAND])
-  · exact absurd (natCast_inj_of_lt (by norm_num [opselXOR]) (by norm_num [opselOR]) he)
-      (by norm_num [opselXOR, opselOR])
   · exact hr
 
 /-- A `BYTE_ALU[AND]` answer, which is χ's. -/
 theorem byteAlu_and {a b out : F p}
-    (h : Bitwise.byteAluTable.Guarantees
+    (h : LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselAND : ℕ) : F p), x := a, y := b, out := out }) :
     a.val < 2 ^ 8 ∧ b.val < 2 ^ 8 ∧ out.val = a.val &&& b.val := by
   obtain ⟨ha, hb, hop⟩ := h
   refine ⟨ha, hb, ?_⟩
-  rcases hop with ⟨-, hr⟩ | ⟨he, -⟩ | ⟨he, -⟩
+  rcases hop with ⟨-, hr⟩ | ⟨he, -⟩
   · exact hr
-  · exact absurd (natCast_inj_of_lt (by norm_num [opselAND]) (by norm_num [opselOR]) he)
-      (by norm_num [opselAND, opselOR])
   · exact absurd (natCast_inj_of_lt (by norm_num [opselAND]) (by norm_num [opselXOR]) he)
       (by norm_num [opselAND, opselXOR])
 
 /-- The converse of `byteAlu_xor`, for completeness: an honest XOR is a legal pull. -/
 theorem byteAlu_xor' {a b out : F p} (ha : a.val < 2 ^ 8) (hb : b.val < 2 ^ 8)
     (h : out.val = a.val ^^^ b.val) :
-    Bitwise.byteAluTable.Guarantees
+    LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselXOR : ℕ) : F p), x := a, y := b, out := out } :=
-  ⟨ha, hb, Or.inr (Or.inr ⟨rfl, h⟩)⟩
+  ⟨ha, hb, Or.inr ⟨rfl, h⟩⟩
 
 /-- The converse of `byteAlu_and`. -/
 theorem byteAlu_and' {a b out : F p} (ha : a.val < 2 ^ 8) (hb : b.val < 2 ^ 8)
     (h : out.val = a.val &&& b.val) :
-    Bitwise.byteAluTable.Guarantees
+    LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselAND : ℕ) : F p), x := a, y := b, out := out } :=
   ⟨ha, hb, Or.inl ⟨rfl, h⟩⟩
 
@@ -1291,11 +1284,13 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
   main
   Spec r _ _ := RowSpec r
   ProverAssumptions r _ _ := Honest r
-  channelsWithRequirements := [Keccak.channelC, ByteAluC, KeccakRcC, Bitwise.AreBytes.toRaw]
+  channelsWithRequirements :=
+    [Keccak.channelC, ByteAluC, KeccakRcC, LocalBytes.LocalAreBytes.toRaw]
 
   requirementsChannelsLawful input_var i₀ := by
     simp only [circuit_norm, main, Keccak.channelC, ByteAluC, KeccakRcC,
-      Bitwise.ByteAlu, Bitwise.AreBytes, areBytes, isBit, Keccak.channel, KeccakRc.channel]
+      LocalBytes.LocalByteAlu, LocalBytes.LocalAreBytes, LocalBytes.localAreBytes, isBit,
+      Keccak.channel, KeccakRc.channel]
     intro channel h
     tauto
 
@@ -1303,7 +1298,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     intro i₀ env input_var input h_input h_assumptions h_holds
     subst h_input
     simp only [circuit_norm, main, RowSpec] at h_holds ⊢
-    obtain ⟨-, hrc, hchain, hcl, hdxz, hth, hrot, hand, hxor, hio, hbits, hs1, hsr, hmub⟩ :=
+    obtain ⟨-, hrc, hchain, hdxz, hth, hrot, hand, hxor, hio, hbits, hs1, hsr, hmub⟩ :=
       h_holds
     -- `μ` is a bit, so a nonzero one is a count of one
     have hmu : IsBool (ProvableStruct.eval env input_var).mu := mul_one_sub_eq_zero_iff.mp hmub
@@ -1393,23 +1388,88 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       rcases mul_one_sub_eq_zero_iff.mp c with h | h
       · rw [h]; simp
       · rw [h, val_one_eq]; norm_num
-    -- `Cxz_left` is bytes, batched in pairs
+    -- the θ carries, as booleans rather than as counts
+    have Hcrb : ∀ x < 5, ∀ hw < 4,
+        IsBool (Expression.eval env (cxzRightAt input_var x hw)) := by
+      intro x hx hw hhw
+      have c := hbits ⟨cxzRightIdx x hw, cxzRightIdx_lt hx hhw⟩
+      simpa only [cxzRightBits, Vector.getElem_ofFn, cxzRightAt] using
+        mul_one_sub_eq_zero_iff.mp c
+    -- the second operand of every `D` lookup is a byte: `Cxz_left` plus, on even bytes, a
+    -- carry. This is all `LeanLocal` gives about `Cxz_left`, the 20 checks being dropped.
+    have Hop : ∀ x < 5, ∀ b < 8,
+        (Expression.eval env (rotatedCAt input_var x b)).val < 2 ^ 8 := by
+      intro x hx b hb
+      have hx4 : (x + 4) % 5 < 5 := Nat.mod_lt _ (by norm_num)
+      have d := dec40 hx4 hb
+      have c := hdxz ⟨8 * ((x + 4) % 5) + b, by omega⟩ hcount
+      simp only [dxzOps, Vector.getElem_ofFn, cxzAt, dxzAt, d.1, d.2] at c
+      rw [show ((x + 4) % 5 + 1) % 5 = x by omega] at c
+      exact (byteAlu_xor c).2.1
+    -- `rotatedCAt` is an `if` on the byte's parity; open it once here rather than at each use
+    have Hrodd : ∀ (x b : ℕ), b % 2 = 1 →
+        rotatedCAt input_var x b = cxzLeftAt input_var x b := by
+      intro x b hbm; simp only [rotatedCAt, hbm]; norm_num
+    have Hreven : ∀ (x b : ℕ), b % 2 = 0 → rotatedCAt input_var x b
+        = cxzLeftAt input_var x b + cxzRightAt input_var x ((b / 2 + 3) % 4) := by
+      intro x b hbm; simp only [rotatedCAt, hbm]; norm_num
+    -- `Cxz_left` is bytes. An odd byte *is* the operand above, so it falls out; an even one
+    -- is the operand less a carry, and only `-1` could be a non-byte there. The θ identity
+    -- rules that out by parity: `in·2` is even, so the halfword it equals is too, and `-1`
+    -- would make it odd. That is `cxzLeft_byte_of_theta`, and it is exactly the argument
+    -- `keccak_rnd.rs` gives for dropping these 20 sends.
+    have Hclodd : ∀ x < 5, ∀ b < 8, b % 2 = 1 →
+        (Expression.eval env (cxzLeftAt input_var x b)).val < 2 ^ 8 := by
+      intro x hx b hb hbm
+      have h := Hop x hx b hb
+      rw [Hrodd x b hbm] at h
+      exact h
     have Hcl : ∀ i < 40, vval r.cxzLeft i < 2 ^ 8 := by
       intro i hi
       obtain ⟨x, hx, b, hb, rfl⟩ := byteRowIdx_surj i hi
-      have d := dec20 hx (show b / 2 < 4 by omega)
-      have c := hcl ⟨4 * x + b / 2, by omega⟩
-      simp only [cxzLeftPairs, Vector.getElem_ofFn, cxzLeftAt, d.1, d.2] at c
       rw [Ecl]
       rcases Nat.even_or_odd b with he | ho
-      · have hbm : b % 2 = 0 := Nat.even_iff.mp he
-        rw [show byteRowIdx x b = byteRowIdx x (2 * (b / 2)) by
-          rw [show 2 * (b / 2) = b by omega]]
-        exact c.1
-      · have hbm : b % 2 = 1 := Nat.odd_iff.mp ho
-        rw [show byteRowIdx x b = byteRowIdx x (2 * (b / 2) + 1) by
-          rw [show 2 * (b / 2) + 1 = b by omega]]
-        exact c.2
+      · -- even: the parity argument. `b = 2·(b/2)`, so `b` names the low byte of halfword
+        -- `b/2`, and `b + 1` the high one. The θ identity is stated on that halfword; it is
+        -- rewritten into `b` here rather than the goal into `b/2`, since rewriting the goal
+        -- would reach inside `b/2` as well and leave `2 * (b / 2) / 2` for `ring` to choke on.
+        have hbm : b % 2 = 0 := Nat.even_iff.mp he
+        have hhw4 : b / 2 < 4 := by omega
+        have hb2 : 2 * (b / 2) = b := by omega
+        -- the `D` operand: `Cxz_left[b]` plus the carry coming into this halfword
+        have hop := Hop x hx b hb
+        rw [Hreven x b hbm] at hop
+        simp only [cxzLeftAt, cxzRightAt] at hop
+        -- the odd byte above it, a byte outright
+        have hhi := Hclodd x hx (b + 1) (by omega) (by omega)
+        simp only [cxzLeftAt] at hhi
+        -- `in` is a halfword, being two `Cxz` bytes
+        have b0 := Hcxz (cxzIdx x 3 b) (cxzIdx_lt hx (by omega) hb)
+        have b1 := Hcxz (cxzIdx x 3 (b + 1)) (cxzIdx_lt hx (by omega) (by omega))
+        rw [Ecx] at b0 b1
+        have hinp : (Expression.eval env (vget input_var.cxz (cxzIdx x 3 b))
+            + 256 * Expression.eval env (vget input_var.cxz (cxzIdx x 3 (b + 1)))).val
+              < 2 ^ 16 := by
+          rw [val_hw (by omega)]; omega
+        -- the θ shift identity on an active row
+        have c := hs1 ⟨4 * x + b / 2, by omega⟩
+        have d := dec20 hx hhw4
+        simp only [thetaShifts, Vector.getElem_ofFn, halfword, cxzAt, cxzLeftAt, cxzRightAt,
+          d.1, d.2, circuit_norm] at c
+        have c' := of_mu_mul hne' c
+        rw [hb2] at c'
+        refine KeccakRoundCore.cxzLeft_byte_of_theta
+          (carry := Expression.eval env (vget input_var.cxzRight (cxzRightIdx x ((b / 2 + 3) % 4))))
+          (rgt := Expression.eval env (vget input_var.cxzRight (cxzRightIdx x (b / 2))))
+          (hi := Expression.eval env (vget input_var.cxzLeft (byteRowIdx x (b + 1))))
+          (inp := Expression.eval env (vget input_var.cxz (cxzIdx x 3 b))
+            + 256 * Expression.eval env (vget input_var.cxz (cxzIdx x 3 (b + 1))))
+          hop ?_ ?_ hhi hinp ?_
+        · simpa only [cxzRightAt] using Hcrb x hx _ (Nat.mod_lt _ (by norm_num))
+        · simpa only [cxzRightAt] using Hcrb x hx (b / 2) hhw4
+        · linear_combination c'
+      · have h := Hclodd x hx b hb (Nat.odd_iff.mp ho)
+        simpa only [cxzLeftAt] using h
     -- ρ's two output rows are bytes
     have Hrot : ∀ i < 200, vval r.rotLeft i < 2 ^ 8 ∧ vval r.rotRight i < 2 ^ 8 := by
       intro i hi
@@ -1654,7 +1714,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       rw [Erl] at hl; rw [Err] at hrr
       simp only [piAt, piVal, circuit_norm]
       rw [val_add_small (by omega), ← Erl, ← Err]
-    refine ⟨fun _ => trivial, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    refine ⟨fun _ => trivial, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     -- `KECCAK_RC`: the per-byte answer follows from the lane `Honest` carries
     · intro hcount
       have hne := ne_zero_of_countUpTo hcount
@@ -1682,12 +1742,6 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
         exact byteAlu_xor' (by rw [← Ecx]; exact h.cxzByte _ (cxzIdx_lt hx (by omega) hb))
           (by rw [← Est]; exact h.startByte _ (laneIdx_lt hx (by omega) hb))
           (by rw [← Ecx, ← Ecx, ← Est]; exact hc)
-    -- `Cxz_left` is bytes
-    · rintro ⟨i, hi⟩
-      have hx : i / 4 < 5 := by omega
-      simp only [cxzLeftPairs, Vector.getElem_ofFn, cxzLeftAt]
-      exact ⟨by rw [← Ecl]; exact h.cxzLeftByte _ (byteRowIdx_lt hx (by omega)),
-        by rw [← Ecl]; exact h.cxzLeftByte _ (byteRowIdx_lt hx (by omega))⟩
     -- D[x]
     · rintro ⟨i, hi⟩ -
       have hx : i / 8 < 5 := by omega

@@ -62,13 +62,22 @@ soundness theorem or global row theorem.
 -- kept so the table stays covered if that chip ever stops pulling it.
 #print axioms LambdaVM.KeccakRc.table
 
+-- LOCAL_BYTES. No constraints and no `circuit`, like KECCAK_RC: four preprocessed
+-- columns and three receivers. The two tables are what the model asserts, and KECCAK_ROUND's
+-- `circuit` reaches both, but a line each keeps them covered if it ever stops pulling them.
+#print axioms LambdaVM.LocalBytes.localAreBytesTable
+#print axioms LambdaVM.LocalBytes.localByteAluTable
+
 -- KECCAK_ROUND. `circuit` carries soundness and completeness, so it reaches `main`, `RowSpec`,
 -- `Honest` and the arithmetic those run through -- most of `KeccakRoundCore` included. The
 -- lines that follow are the pieces it does **not** reach: the two π inverses and the table
--- check, which hold the index functions to `cols::pi_src_cols`; `cxzLeft_byte_of_theta`, which
--- is about the `Lean` form this model does not take; and `laneIdx_inj` with `wireToLane_inj`,
--- which are about the push order rather than the row. Without a line each, a `sorry` in them
--- would pass the check, since this chip is in no ensemble and nothing else uses them.
+-- check, which hold the index functions to `cols::pi_src_cols`; and `laneIdx_inj` with
+-- `wireToLane_inj`, which are about the push order rather than the row. Without a line each, a
+-- `sorry` in them would pass the check, since this chip is in no ensemble and nothing else
+-- uses them. `cxzLeft_byte_of_theta` is no longer one of them -- now that the model is
+-- `LeanLocal`, soundness runs through it, which is the whole point of that form -- but its
+-- line stays, the way `KeccakRc.table`'s does, so it keeps its own cover if the proof ever
+-- stops reaching it.
 #print axioms LambdaVM.KECCAK_ROUND.circuit
 #print axioms LambdaVM.KeccakRoundCore.rho_two_steps
 #print axioms LambdaVM.KeccakRoundCore.ofBytes_recombine_one

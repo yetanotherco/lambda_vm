@@ -163,9 +163,22 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
   other five columns are bounded only once `μ ≠ 0`.
 
+- `LambdaVM/Tables/LocalBytes.lean` — the LOCAL_BYTES table, a static lookup
+  channel and not a chip: `2^16` rows, four preprocessed columns (`X`, `Y`,
+  `X ∧ Y`, `X ⊕ Y`) and no constraints at all, which is what `table_airs.rs`
+  says by building it with `EmptyConstraints`. It is BITWISE's byte half with
+  two differences a caller feels: `LOCAL_BYTE_ALU` serves `AND` and `XOR` only,
+  where `BYTE_ALU` serves three operations, and there is no shift amount, so the
+  table is `2^16` rows against BITWISE's `2^20`.
+  It exists for a reason about the proof system rather than about bytes: a
+  lookup on a **local** bus is argued under its own group's challenges, and only
+  LOCAL_BYTES receives those buses, so a sender's group placement decides
+  whether its send can balance. None of that is visible in the AIR, so the model
+  states none of it; what it states is the table. KECCAK_ROUND is its only
+  sender today.
 - `LambdaVM/Tables/KeccakRoundCore.lean`, `Buses/Keccak.lean` and
   `Tables/KeccakRound.lean` — the KECCAK_ROUND chip, one Keccak-f[1600] round per
-  row: **1,480 columns, 141 constraints and 1,031 bus interactions**, an order of
+  row: **1,480 columns, 141 constraints and 1,011 bus interactions**, an order of
   magnitude past DVRM, which has 35. The `Core` is the arithmetic on naturals,
   and its load-bearing result is that the chip's two-step ρ — `hwsl` by the
   nibble `rnc`, then π reading bytes a halfword offset `rbc` away — is
@@ -182,15 +195,25 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   establishes belongs to the chip's `RowSpec`. Its wire order is the **transpose**
   of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
   differential check would catch at 192 of the 200 positions.
-  The model is `KeccakRndForm::Full`. The three forms differ in the interaction
-  list alone — `KeccakRndConstraints::eval` does not take the form — and `Full`
-  is the one whose receivers are already modelled; `LeanLocal` would need
-  `LOCAL_BYTES`, which is not. `KeccakRoundCore.cxzLeft_byte_of_theta` is the
-  proof that `Lean`'s twenty dropped `Cxz_left` checks are implied, so the move
-  costs no soundness: without them an even byte could still only be a byte or
-  `-1`, and the θ identity asks an odd number to be even.
+  The model is `KeccakRndForm::LeanLocal`, the form production runs:
+  `block_whir::format` sets `B3_BASE_LOCAL_DEFAULT = true`, so
+  `B3_BASE_KECCAK_RND` is `LeanLocal`, *"the form the levels verifier pins"*.
+  The three forms differ in the interaction list alone —
+  `KeccakRndConstraints::eval` does not take the form — so the 141 constraints,
+  and everything proven about them, are the chip's whatever the form.
+  `LeanLocal` is `Lean` with each `AreBytes` send moved to `LOCAL_ARE_BYTES` and
+  each `ByteAlu` send to `LOCAL_BYTE_ALU`, and `Lean` is `Full` without the
+  twenty `ARE_BYTES` checks on `Cxz_left`.
+  Those twenty are not lost. `KeccakRoundCore.cxzLeft_byte_of_theta` derives the
+  same bound from what the `D` lookups already carry: an odd `Cxz_left` byte
+  *is* a `D` operand, so it is a byte outright; an even one is a `D` operand
+  less a carry, which leaves `-1` as the only non-byte it could be, and the
+  θ shift identity rules that out by parity, since `in·2` is even and `-1`
+  would make the halfword it equals odd. That is the argument
+  `keccak_rnd.rs:819` gives for dropping the sends, and soundness now runs
+  through it rather than citing it.
   **Both directions are proven.** Soundness: a row meeting the 141 constraints
-  with its 1,031 pulls answered sends, when active, one round of Keccak-f[1600].
+  with its 1,011 pulls answered sends, when active, one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
   legal. They meet at `rowSpec_of_honest`, so the Keccak arithmetic is written
   once — soundness derives `Honest` from the lookups, completeness assumes it
@@ -315,6 +338,17 @@ enforces, on every PR:
   wraps past `2^64` and an odd unmasked target named among the cases rather
   than left to the random ones, so `carry_1 = 1` and the `254` mask are both
   exercised.
+- KECCAK_ROUND: 141 constraints and 1,011 interactions, over 1,480 columns.
+  `lean_diff_keccak_round` compares against
+  `bus_interactions_for(KeccakRndForm::LeanLocal)` and **not** `bus_interactions()`,
+  which is `Full`: the model follows the form
+  `block_whir::format::B3_BASE_KECCAK_RND` pins, so comparing against the
+  default would check a list the prover uses only when a caller names it. The
+  interaction split (`LOCAL_BYTE_ALU` 808, `LOCAL_ARE_BYTES` 200, `KECCAK`
+  twice, `KECCAK_RC` once) is what the export carries. Its honest-trace cases
+  include the all-ones and all-zeros states, which the parity chain, the
+  rotation carries and χ's complement each need and a random state reaches on
+  no byte.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -499,13 +533,17 @@ finish both before and after DVRM. A `Stage` is a channel together with a class
 of its messages, and the class is read off `flags`, the fifth element of an
 `Alu.Msg`, which carries the `alu_op` descriptor. `divremFlags` is
 `[8, 40, 136, 168]`, the four bytes DVRM writes; `stageQuery` is the
-complement, where the `LT` and `MUL` answers live. The nine entries of
-`finished` end with `stageQuery` and then `stageDivrem`.
+complement, where the `LT` and `MUL` answers live. `finished` opens with
+`stageDivrem` and `stageQuery` and then carries one whole-channel stage per
+remaining entry of `modelChannels`, fourteen in all; the five that no component
+of this ensemble touches — `BRANCH`, `BYTE_ALU`, `HWSL`, `KECCAK`, `KECCAK_RC`
+— and the two local byte buses are there only so that `modelChannel_covered`
+reads off `modelChannels` instead of a hand-written list.
 
-The `staged` premise is nine stages for each of the three chips and the
-consumer. Five of each chip's nine are buses it does not require, and are
-vacuous; the consumer requires only `ALU`, where its one pull is a count of one
-whatever has finished before.
+The `staged` premise is one obligation per stage of `finished` — fourteen — for
+each of the three chips and the consumer. Ten of each chip's fourteen are buses
+it does not require, and are vacuous; the consumer requires only `ALU`, where
+its one pull is a count of one whatever has finished before.
 
 The chain behind `dvrm_stageDivrem` is the content; the rest is plumbing. If
 `muQ ≠ 0` then `mu ≠ 0`, so the counted pulls are active; `ZERO` answers, which
@@ -581,7 +619,7 @@ Scope limits, not bugs. Each is also noted where it applies.
 
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
   carries soundness and completeness over 1,480 columns, 141 constraints and
-  1,031 interactions. What it has no counterpart for is its `KECCAK` push, which
+  1,011 interactions. What it has no counterpart for is its `KECCAK` push, which
   `keccak_w.rs` — the sponge — answers in the prover and which no model pulls.
   An ensemble holding this chip alone would push messages nothing pulls, a
   balanced witness would force `μ = 0` on every row, and all three row theorems
