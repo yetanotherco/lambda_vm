@@ -684,8 +684,9 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
 }
 
 /// F4 T11 (review LOW-3): the lean fixture's closing identity, pinned as a literal. It moves with
-/// the closing format (the identity's `CLOSING PREFIX ONCE` tail, the closing tag, the stacked
-/// cut): re-bless on purpose when the format moves, under both postures (production and
+/// the closing format (the identity's `CLOSING PREFIX ONCE` tail and the stacked cut; the closing
+/// fork's tag is no input of the identity and has its own test, `f4_the_closing_fork_tag_is_v2`):
+/// re-bless on purpose when the format moves, under both postures (production and
 /// `test-security`, whose query counts differ).
 #[test]
 fn f4_the_lean_closing_identity_is_pinned() {
@@ -749,6 +750,19 @@ fn f4_a_wrap_is_decided_on_the_full_shapes_and_checked_on_the_last_level() {
     split.sizes = vec![1, n - 1];
     let e = check_wrap_shape(&split, wlfm_group_polys()).expect_err("two groups");
     assert!(e.contains("not one group of at most"), "{e}");
+}
+
+/// Review LOW-5: the closing fork's tag, the V2 layout's (the closing stack is the prefix's only
+/// commitment), as a literal. It is not an input of the level's identity, so the pinned identity
+/// above does not catch a revert to V1; this does.
+#[test]
+fn f4_the_closing_fork_tag_is_v2() {
+    use super::wlfm::{CLOSING_PREFIXES_TAG, closing_head};
+    assert_eq!(CLOSING_PREFIXES_TAG, b"LAMBDAVM_LFM_CLOSING_PREFIX_V2/B");
+    assert_eq!(CLOSING_PREFIXES_TAG.len(), 32);
+    let head = closing_head(3);
+    assert_eq!(&head[..32], CLOSING_PREFIXES_TAG);
+    assert_eq!(&head[32..], &3u64.to_le_bytes());
 }
 
 /// F4 T7 / mutant M3 on REAL shapes (box CPU; `CENSUS_ELF`, `F4_FIXED_FILE` a fixed-chain file of
