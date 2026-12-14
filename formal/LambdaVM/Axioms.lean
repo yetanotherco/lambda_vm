@@ -62,7 +62,7 @@ soundness theorem or global row theorem.
 -- kept so the table stays covered if that chip ever stops pulling it.
 #print axioms LambdaVM.KeccakRc.table
 
--- LOCAL_BYTES. No constraints and no `circuit`, like KECCAK_RC: four preprocessed
+-- LOCAL_BYTES. No constraints and no `circuit`, like DECODE and KECCAK_RC: four preprocessed
 -- columns and three receivers. The two tables are what the model asserts, and KECCAK_ROUND's
 -- `circuit` reaches both, but a line each keeps them covered if it ever stops pulling them.
 #print axioms LambdaVM.LocalBytes.localAreBytesTable
@@ -93,3 +93,13 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.KECCAK_ROUND.wireToLane_inj
 #print axioms LambdaVM.Keccak.statePos_eq_stateCol_iff
 
+
+-- DECODE. The chip has no constraints and no `circuit`, the way `KeccakRc` has none: its
+-- value columns are preprocessed from the program and its one interaction carries them
+-- unchanged. So `table` is what the model asserts, and the two lines after it are the
+-- interface CPU and CPU32 take -- `pack_inj` is not reached by `table`, since the channel
+-- only says a message is some entry, not that the entry is unique.
+#print axioms LambdaVM.DECODE.table
+#print axioms LambdaVM.DECODE.unpack_of_guarantees
+#print axioms LambdaVM.DECODE.bounds_of_guarantees
+#print axioms LambdaVM.DecodeCore.pack_inj

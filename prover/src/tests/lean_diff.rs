@@ -1251,3 +1251,71 @@ fn lean_diff_keccak_rc() {
         }
     }
 }
+
+/// DECODE's `packed_decode`, against `ShrunkDecode::pack`.
+///
+/// The chip itself has nothing else for a differential to hold: it has no constraints, its
+/// five value columns are preprocessed from the program rather than computed, and its one bus
+/// interaction carries them unchanged. The packing is the one piece of arithmetic it does, and
+/// the one CPU and CPU32 undo with constraints, so the Lean model is checked against it here.
+///
+/// The samples are the Lean side's: each flag alone, each byte field at its edges, all of them
+/// at once, and pseudo-random mixtures.
+#[test]
+fn lean_diff_decode() {
+    use crate::tables::types::ShrunkDecode;
+
+    let json = load_export("decode");
+    let samples = json["samples"].as_array().expect("samples");
+    assert!(
+        samples.len() >= 100,
+        "[DECODE] expected the full sample set, got {}",
+        samples.len()
+    );
+
+    for (i, sample) in samples.iter().enumerate() {
+        let v: Vec<u64> = sample
+            .as_array()
+            .expect("sample is an array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect();
+        assert_eq!(v.len(), 17, "[DECODE] sample {i}: sixteen fields and the packed value");
+
+        // Lean carries the flags as naturals; the Rust struct wants bools, so a flag that is
+        // neither 0 nor 1 is a bug in the export rather than a disagreement about packing.
+        let flag = |k: usize| -> bool {
+            assert!(v[k] < 2, "[DECODE] sample {i}: flag {k} is {}, not a bit", v[k]);
+            v[k] == 1
+        };
+        let byte = |k: usize| -> u8 {
+            assert!(v[k] < 256, "[DECODE] sample {i}: byte {k} is {}, over 255", v[k]);
+            v[k] as u8
+        };
+
+        let decoded = ShrunkDecode {
+            read_register1: flag(0),
+            read_register2: flag(1),
+            write_register: flag(2),
+            word_instr: flag(3),
+            alu: flag(4),
+            add: flag(5),
+            sub: flag(6),
+            memory: flag(7),
+            branch: flag(8),
+            ecall: flag(9),
+            rs1: byte(10),
+            rs2: byte(11),
+            rd: byte(12),
+            half_instruction_length: byte(13),
+            alu_flags: byte(14),
+            mem_flags: byte(15),
+        };
+
+        assert_eq!(
+            decoded.pack(),
+            v[16],
+            "[DECODE] sample {i}: ShrunkDecode::pack disagrees with DecodeCore.pack"
+        );
+    }
+}

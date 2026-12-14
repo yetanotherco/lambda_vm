@@ -74,6 +74,46 @@ meta def exportKeccakRc : IO Unit := do
   IO.FS.writeFile "export/keccak_rc.json" json.compress
   IO.println "wrote export/keccak_rc.json"
 
+/-- Field sets to sample for DECODE. `decode.rs` has no constraints and no fixed table -- its
+rows are the program's -- so there is no circuit or table to export. What the differential can
+pin is the one piece of arithmetic the chip does carry: `packed_decode`. These cover each flag
+alone, each byte field at its edges, and pseudo-random mixtures. -/
+meta def decodeSamples : List DecodeCore.Fields :=
+  let zero : DecodeCore.Fields :=
+    ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩
+  let ofLists (f : List ℕ) (b : List ℕ) : DecodeCore.Fields :=
+    ⟨f.getD 0 0, f.getD 1 0, f.getD 2 0, f.getD 3 0, f.getD 4 0, f.getD 5 0, f.getD 6 0,
+     f.getD 7 0, f.getD 8 0, f.getD 9 0,
+     b.getD 0 0, b.getD 1 0, b.getD 2 0, b.getD 3 0, b.getD 4 0, b.getD 5 0⟩
+  -- one flag at a time, every other field zero
+  let singles := (List.range 10).map fun i =>
+    ofLists ((List.range 10).map fun j => if i = j then 1 else 0) []
+  -- one byte field at a time, at each edge; 0 is left out because `zero` already covers it
+  -- and repeating it per field would give six identical rows
+  let edges := [1, 0x1F, 0x7F, 0x80, 0xFF]
+  let bytes := (List.range 6).flatMap fun i =>
+    edges.map fun v => ofLists [] ((List.range 6).map fun j => if i = j then v else 0)
+  -- every flag and every byte at once
+  let full := ofLists (List.replicate 10 1) (List.replicate 6 0xFF)
+  let random := (List.range 64).map fun k =>
+    let h := fun (s : ℕ) => (k * 2654435761 + s * 40503 + 12345)
+    ofLists ((List.range 10).map fun j => h (j + 1) % 2)
+            ((List.range 6).map fun j => h (j + 20) % 256)
+  [zero, full] ++ singles ++ bytes ++ random
+
+/-- DECODE exports the sixteen fields of each sample and the element they pack into, so
+`lean_diff_decode` can check `DecodeCore.pack` against `ShrunkDecode::pack`. The chip's five
+value columns are preprocessed from the program and its one bus interaction carries them
+unchanged, so there is nothing else of the chip for a differential to hold. -/
+meta def exportDecode : IO Unit := do
+  let samples := decodeSamples.map fun f =>
+    toJson [f.flag 0, f.flag 1, f.flag 2, f.flag 3, f.flag 4, f.flag 5, f.flag 6, f.flag 7,
+            f.flag 8, f.flag 9, f.byte 0, f.byte 1, f.byte 2, f.byte 3, f.byte 4, f.byte 5,
+            DecodeCore.pack f]
+  let json := Json.mkObj [("name", "decode"), ("samples", Json.arr samples.toArray)]
+  IO.FS.writeFile "export/decode.json" json.compress
+  IO.println "wrote export/decode.json"
+
 public meta def main : IO Unit := do
   exportCircuit "lt" LT.main
   exportCircuit "eq" EQ.main
@@ -85,3 +125,4 @@ public meta def main : IO Unit := do
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportBitwise
   exportKeccakRc
+  exportDecode
