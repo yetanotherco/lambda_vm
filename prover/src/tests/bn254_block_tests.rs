@@ -43,7 +43,15 @@ fn verifies(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
 /// `elf`'s traces from a windowed build under the word format (windows of
 /// 1000 cycles), its streamed chunks put back.
 pub(super) fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
-    windowed_finish(elf, false).expect("the last window")
+    windowed_finish(elf, false, None).expect("the last window")
+}
+
+/// [`windowed_build`] with BLAKE2B_ROUND cut at `rows` rows a table.
+pub(super) fn windowed_build_round_cut(
+    elf: &[u8],
+    rows: usize,
+) -> crate::tables::trace_builder::Traces {
+    windowed_finish(elf, false, Some(rows)).expect("the last window")
 }
 
 /// [`windowed_build`]'s finish, its refusal returned; with `fault`, the first
@@ -51,6 +59,7 @@ pub(super) fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces
 fn windowed_finish(
     elf: &[u8],
     fault: bool,
+    round_cut: Option<usize>,
 ) -> Result<crate::tables::trace_builder::Traces, crate::Error> {
     use crate::tables::trace_builder::WindowedTraceBuilder;
     use crate::tables::trace_builder::in_row_forgery_tests::with_verifier_files;
@@ -66,6 +75,12 @@ fn windowed_finish(
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .map(|b| if fault { b.bn254_result_fault() } else { b })
+        // `test_blake2b`'s rounds are admitted on any host.
+        .map(|b| b.blake2b_admission_target(u64::MAX))
+        .and_then(|b| match round_cut {
+            Some(rows) => b.blake2b_round_cut(rows),
+            None => Ok(b),
+        })
         .expect("the builder");
     let window = 1000;
     let body = logs.len() - 1;
@@ -415,7 +430,7 @@ fn the_dense_guest_runs_at_the_call_cap_and_is_refused_one_over() {
 #[test]
 fn a_moved_result_in_the_finish_is_refused_by_name() {
     let elf = asm_elf_bytes("test_bn254_mul");
-    let why = match std::panic::catch_unwind(|| windowed_finish(&elf, true)) {
+    let why = match std::panic::catch_unwind(|| windowed_finish(&elf, true, None)) {
         Ok(Err(e)) => e.to_string(),
         Ok(Ok(_)) => panic!("the finish built a moved result"),
         Err(_) => panic!("the finish panicked instead of refusing"),
@@ -424,7 +439,7 @@ fn a_moved_result_in_the_finish_is_refused_by_name() {
         why.contains("BN254 call 0") && why.contains("the result is not P"),
         "{why}"
     );
-    assert!(windowed_finish(&elf, false).is_ok());
+    assert!(windowed_finish(&elf, false, None).is_ok());
 }
 
 #[test]

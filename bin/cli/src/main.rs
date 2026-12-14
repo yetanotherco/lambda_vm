@@ -1736,6 +1736,8 @@ struct AccelCounts {
     arith256_div: u64,
     /// bn254 G1 scalar multiplications.
     bn254: u64,
+    /// BLAKE2b compressions (their rounds are in memory, not in the log).
+    blake2b: u64,
     /// JUMPDEST analyses, their code bytes and their JUMPDEST rows (a row a
     /// 64 bytes of a code).
     jumpdest: u64,
@@ -1771,6 +1773,7 @@ impl AccelCounts {
             Accelerator::Arith256Wide => self.arith256_wide += 1,
             Accelerator::Arith256Div => self.arith256_div += 1,
             Accelerator::Bn254 => self.bn254 += 1,
+            Accelerator::Blake2b => self.blake2b += 1,
             // `dst_val` is the code's length and `rows` its bitmap words.
             Accelerator::Jumpdest => {
                 self.jumpdest += 1;
@@ -1989,6 +1992,7 @@ fn cmd_execute(
             println!("Keccak256 calls: {}", counts.keccak256);
             println!("Ecrec calls: {}", counts.ecrec);
             println!("Sha256 calls: {}", counts.sha256);
+            println!("Blake2b calls: {}", counts.blake2b);
             println!("Fp381 calls: {}", counts.fp381);
             println!("Fp2_381 calls: {}", counts.fp2_381);
             println!("Fp254 calls: {}", counts.fp254);
@@ -2405,6 +2409,7 @@ mod tests {
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
         (SyscallNumbers::Bn254, Some(Accelerator::Bn254)),
         (SyscallNumbers::Jumpdest, Some(Accelerator::Jumpdest)),
+        (SyscallNumbers::Blake2b, Some(Accelerator::Blake2b)),
         (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
         (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
         (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
@@ -2475,6 +2480,7 @@ mod tests {
                     + counts.arith256_div
                     + counts.bn254
                     + counts.jumpdest
+                    + counts.blake2b
                     + counts.fp381
                     + counts.fp2_381
                     + counts.fp254
@@ -2496,6 +2502,7 @@ mod tests {
                 Accelerator::Arith256Div => counts.arith256_div,
                 Accelerator::Bn254 => counts.bn254,
                 Accelerator::Jumpdest => counts.jumpdest,
+                Accelerator::Blake2b => counts.blake2b,
             };
             assert_eq!(
                 expected, 1,
