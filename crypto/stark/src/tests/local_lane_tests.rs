@@ -800,3 +800,279 @@ fn a_lanes_begun_argue_finishes_on_the_second_driver() {
     assert_eq!(bytes(&two), bytes(&one), "two drivers moved a byte");
     verify_local(&airs, &block, &config, &two).expect("two drivers verify");
 }
+
+/// A pair worker's early bins ([`BlockCommitted::advance_local`]): every
+/// group's bins run after phase A on the group's own local transcript,
+/// stopped after `stop` bins (asked before each, so it stops at a bin
+/// boundary), with phase B left to run the rest. Returns the block proved
+/// and the bins each group ran early.
+fn prove_advanced(
+    airs: &Airs,
+    block: &Block,
+    config: &ChainConfig,
+    stop: usize,
+) -> (BlockProved<Fp, Ext>, Vec<usize>) {
+    let mut committed = commit(tables(airs, block), config, Placement::PhaseB).expect("phase A");
+    let early = (0..SIZES.len())
+        .map(|slot| {
+            // Asked before the upload, after it (before the plan is built:
+            // phase A left none here), then before each bin.
+            let asked = AtomicUsize::new(0);
+            let stop_after = || asked.fetch_add(1, SeqCst) > stop.saturating_add(1);
+            let (ran, _) = committed.advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                slot,
+                config,
+                &stop_after,
+                true,
+            );
+            ran
+        })
+        .collect();
+    (
+        prove_committed(committed, config, honest()).expect("phase B"),
+        early,
+    )
+}
+
+/// ★ The bins a pair worker runs while it waits for Bind move no byte:
+/// stopped after each bin index, phase B runs exactly the bins left (the
+/// stop lands on a bin boundary), and the proof is phase B's alone, byte for
+/// byte, and verifies.
+#[test]
+fn local_bins_run_before_the_seal_move_no_byte() {
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    for config in [production(), config(2, GkrPack::Off)] {
+        let reference = prove_placed(&airs, &block, &config, Placement::PhaseB, honest())
+            .expect("phase B alone");
+        let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+        assert_eq!(all[0], 0, "group 0: no local argue");
+        assert!(all[1] > 0 && all[2] > 0, "{all:?}");
+        let most = *all.iter().max().unwrap();
+        for stop in 0..=most {
+            let (proved, early) = prove_advanced(&airs, &block, &config, stop);
+            assert_eq!(
+                bytes(&proved),
+                bytes(&reference),
+                "stop {stop}: the bytes moved"
+            );
+            verify_local(&airs, &block, &config, &proved)
+                .unwrap_or_else(|e| panic!("stop {stop}: {e:?}"));
+            for (g, (&ran, &bins)) in early.iter().zip(&all).enumerate() {
+                assert_eq!(ran, stop.min(bins), "group {g}, stop {stop}");
+                assert_eq!(
+                    proved.3[g].local_b.len(),
+                    bins - ran,
+                    "group {g}, stop {stop}: phase B runs the bins left"
+                );
+            }
+        }
+    }
+}
+
+/// ★ An early bin that fails after it ran (its transcript moved past what it
+/// sent) drops the argue begun: phase B argues the group whole from its
+/// challenges again, and the proof is phase B's alone. Without the drop the
+/// resumed transcript would differ and so would the bytes.
+#[test]
+fn a_failed_early_local_bin_is_argued_again_in_phase_b() {
+    use crate::multilinear_block::replica::EARLY_FAIL_BIN;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference =
+        prove_placed(&airs, &block, &config, Placement::PhaseB, honest()).expect("phase B alone");
+    let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+    for fail in [0, 1] {
+        EARLY_FAIL_BIN.with(|bin| bin.set(Some(fail)));
+        let (proved, early) = prove_advanced(&airs, &block, &config, usize::MAX - 1);
+        EARLY_FAIL_BIN.with(|bin| bin.set(None));
+        assert_eq!(
+            bytes(&proved),
+            bytes(&reference),
+            "fail {fail}: the bytes moved"
+        );
+        verify_local(&airs, &block, &config, &proved)
+            .unwrap_or_else(|e| panic!("fail {fail}: {e:?}"));
+        for (g, &bins) in all.iter().enumerate().skip(1) {
+            if bins > fail {
+                assert_eq!(
+                    early[g], 0,
+                    "group {g}, fail {fail}: the early argue dropped"
+                );
+                assert_eq!(
+                    proved.3[g].local_b.len(),
+                    bins,
+                    "group {g}, fail {fail}: phase B argues the group whole"
+                );
+            }
+        }
+    }
+}
+
+/// [`commit`] with no lane, each group's committed columns held as `narrow`
+/// says.
+fn commit_narrowed<'a>(
+    tables: Vec<CommittedTable<'a, Fp, Ext>>,
+    config: &ChainConfig,
+    narrow: Narrowing,
+) -> BlockCommitted<'a, Fp, Ext> {
+    let mut tables = tables.into_iter();
+    let groups: Vec<Vec<_>> = SIZES
+        .iter()
+        .map(|&size| tables.by_ref().take(size).collect())
+        .collect();
+    BlockCommitted::commit_groups_probed::<multilinear::whir_hash::WhirSponge>(
+        groups,
+        config,
+        TreeDrop::uniform(1),
+        narrow,
+        true,
+        None,
+        None,
+        CsProbe {
+            host: true,
+            ..CsProbe::default()
+        },
+        Some(LocalPhaseA {
+            buses: BUSES.to_vec(),
+            lane: false,
+            retry: false,
+            retry_test: None,
+            binding: LocalBinding::ALL,
+        }),
+    )
+    .expect("phase A")
+}
+
+/// ★ Early bins that read narrow columns on the host (no card here; on a
+/// card, a tree it declines) leave no widening behind: the widened copy goes
+/// with the bins, whether they all ran, stopped, or one failed. A worker
+/// holds every group until Bind, so a kept copy a group would pile up.
+#[test]
+fn early_local_bins_release_their_host_widening() {
+    use crate::multilinear_block::replica::EARLY_FAIL_BIN;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference = prove_committed(
+        commit_narrowed(tables(&airs, &block), &config, Narrowing::Host),
+        &config,
+        honest(),
+    )
+    .expect("phase B alone");
+    for (stop, fail) in [(usize::MAX - 1, None), (1, None), (usize::MAX - 1, Some(0))] {
+        let case = format!("stop {stop}, fail {fail:?}");
+        let mut committed = commit_narrowed(tables(&airs, &block), &config, Narrowing::Host);
+        assert!(
+            committed.tables().iter().any(|t| t.narrow().is_some()),
+            "{case}: no narrow table to widen"
+        );
+        assert!(
+            committed.tables().iter().all(|t| !t.holds_widened()),
+            "{case}: phase A left a widening"
+        );
+        EARLY_FAIL_BIN.with(|bin| bin.set(fail));
+        let mut ran = 0;
+        for slot in 0..SIZES.len() {
+            let asked = AtomicUsize::new(0);
+            let stop_after = || asked.fetch_add(1, SeqCst) > stop.saturating_add(1);
+            ran += committed
+                .advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                    slot,
+                    &config,
+                    &stop_after,
+                    true,
+                )
+                .0;
+            assert!(
+                committed.tables().iter().all(|t| !t.holds_widened()),
+                "{case}, group {slot}: a host widening outlived the early bins"
+            );
+        }
+        EARLY_FAIL_BIN.with(|bin| bin.set(None));
+        assert!(fail.is_some() || ran > 0, "{case}: no early bin ran");
+        let proved = prove_committed(committed, &config, honest()).expect("phase B");
+        assert_eq!(bytes(&proved), bytes(&reference), "{case}: the bytes moved");
+        verify_local(&airs, &block, &config, &proved).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    }
+}
+
+/// ★ A pair worker runs its early bins on a thread of its own that owns the
+/// groups, while its attempt thread waits for Bind. Bind comes while a bin
+/// is on the card: the attempt thread asks the bins to stop and joins them.
+/// The bin on the card ends, nothing runs past its boundary, and the groups
+/// come back. Phase B then runs the rest on the attempt thread, and the
+/// proof is phase B's alone, byte for byte.
+#[test]
+fn early_local_bins_on_their_own_thread_stop_at_the_bin_on_the_card() {
+    use std::sync::atomic::AtomicBool;
+    let airs = Airs::new(None);
+    let block = Block::honest();
+    let config = config(2, GkrPack::Off);
+    let reference =
+        prove_placed(&airs, &block, &config, Placement::PhaseB, honest()).expect("phase B alone");
+    let all: Vec<usize> = reference.3.iter().map(|s| s.local_b.len()).collect();
+    assert!(all[1] > 1 && all[2] > 0, "{all:?}");
+    // Bind comes while group 1's second bin is on the card. Group 1 is asked
+    // before its upload, after it, then before each bin: its fourth ask
+    // starts that bin.
+    let on_card = (1usize, 4usize);
+    let committed = commit(tables(&airs, &block), &config, Placement::PhaseB).expect("phase A");
+    let stop = AtomicBool::new(false);
+    let (bind_tx, bind_rx) = std::sync::mpsc::channel::<()>();
+    let (committed, early) = std::thread::scope(|scope| {
+        let bins = scope.spawn(|| {
+            let mut committed = committed;
+            let mut early = vec![0usize; SIZES.len()];
+            for (slot, ran) in early.iter_mut().enumerate() {
+                if stop.load(SeqCst) {
+                    break;
+                }
+                let asked = AtomicUsize::new(0);
+                let ask = || {
+                    let n = asked.fetch_add(1, SeqCst) + 1;
+                    if (slot, n) == on_card {
+                        // The bin goes on the card; Bind comes now, and the
+                        // attempt thread asks the stop before the bin ends.
+                        bind_tx.send(()).expect("the attempt thread waits");
+                        let since = Instant::now();
+                        while !stop.load(SeqCst) && since.elapsed() < Duration::from_secs(60) {
+                            std::thread::yield_now();
+                        }
+                        return false;
+                    }
+                    stop.load(SeqCst)
+                };
+                *ran = committed
+                    .advance_group_local::<multilinear::whir_hash::WhirSponge>(
+                        slot, &config, &ask, true,
+                    )
+                    .0;
+            }
+            (committed, early)
+        });
+        // The attempt thread's own wait for Bind, on its deadline.
+        bind_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("Bind by the deadline");
+        stop.store(true, SeqCst);
+        bins.join().expect("the bins thread")
+    });
+    assert_eq!(early[0], 0, "group 0: no local argue");
+    assert_eq!(
+        early[1], 2,
+        "group 1: the bin on the card ends, no later one runs"
+    );
+    assert_eq!(early[2], 0, "group 2: no bin after the stop");
+    let proved = prove_committed(committed, &config, honest()).expect("phase B");
+    for (g, (&ran, &bins)) in early.iter().zip(&all).enumerate() {
+        assert_eq!(
+            proved.3[g].local_b.len(),
+            bins - ran,
+            "group {g}: phase B runs the bins left"
+        );
+    }
+    assert_eq!(bytes(&proved), bytes(&reference), "the bytes moved");
+    verify_local(&airs, &block, &config, &proved).expect("verifies");
+}

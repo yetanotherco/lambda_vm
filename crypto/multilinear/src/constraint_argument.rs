@@ -549,6 +549,16 @@ impl<F: IsField + 'static, E: IsField + 'static> TraceData<F, E> {
         }
     }
 
+    /// Whether a host widening of narrow or record columns is held
+    /// ([`Self::columns`]; a test's readout).
+    #[doc(hidden)]
+    pub fn holds_widened(&self) -> bool {
+        match &self.columns {
+            Held::Narrow { widened, .. } | Held::Records { widened, .. } => widened.get().is_some(),
+            Held::Wide(_) | Held::Spilled => false,
+        }
+    }
+
     /// Lets a narrow table's host widening go, keeping the packed columns (or
     /// the records).
     pub fn drop_widened(&mut self) {
