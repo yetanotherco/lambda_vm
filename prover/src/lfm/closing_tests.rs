@@ -691,3 +691,54 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     let id: String = a.program_id.iter().map(|b| format!("{b:02x}")).collect();
     println!("F4 CLOSING ID {id}");
 }
+
+/// F4 T7 / mutant M3 on REAL shapes (box CPU; `CENSUS_ELF`, `F4_FIXED_FILE` a fixed-chain file of
+/// 25475471, whose level 1 cuts 4 groups on the full widths and 3 on the stacked ones): the fixed
+/// chain's level-1 artifacts are cut on the stacked shapes, the two cuts differ, and the old cut
+/// (full widths) against the new key is refused: the verifier frame refuses those artifacts by
+/// name, and their identity is not the key's. Under M3 (the old cut in `wlfm_shape`) the build's
+/// cut is the full one and this test turns red.
+#[test]
+#[ignore = "needs CENSUS_ELF and F4_FIXED_FILE; box CPU"]
+fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
+    use super::last_level::ProofCompression;
+    use super::wlfm::{check_verifier_frame, wlfm_group_polys, wlfm_program_id};
+    use stark::multilinear_block::block_groups;
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+    let c = ProofCompression::Four;
+    let bytes = std::fs::read(env("F4_FIXED_FILE")).expect("fixed file");
+    let (_, file) = super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+        .expect("a version-6 file");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let a = super::levels::fixed_level1_artifacts(&elf, &format, file.statement.view(), c)
+        .expect("level 1's artifacts");
+    assert_eq!(a.prep, WlfmPrep::Closing);
+    let airs = a.airs();
+    let full = a.shapes(&airs);
+    let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
+    let cap = a.config.format.stack;
+    let full_cut = block_groups(&full, cap, wlfm_group_polys()).expect("the full cut");
+    let stacked_cut = block_groups(&stacked, cap, wlfm_group_polys()).expect("the stacked cut");
+    println!(
+        "F4 L1 CUT: stacked {} groups {stacked_cut:?} | full {} groups {full_cut:?} | sizes {:?}",
+        stacked_cut.len(),
+        full_cut.len(),
+        a.sizes
+    );
+    assert_ne!(full_cut, stacked_cut, "this statement's two cuts differ");
+    assert_eq!(a.sizes, stacked_cut, "level 1 is cut on the stacked shapes");
+    check_verifier_frame(&a).expect("the key's own artifacts pass the frame");
+    let mut old = a.clone();
+    old.sizes = full_cut;
+    let e = check_verifier_frame(&old).expect_err("the old cut against the new key");
+    assert!(
+        e.contains("the artifacts' groups are not their shapes'"),
+        "{e}"
+    );
+    assert_ne!(
+        wlfm_program_id(&old),
+        a.program_id,
+        "the old cut's identity is not the key's"
+    );
+}

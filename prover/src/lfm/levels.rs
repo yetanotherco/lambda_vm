@@ -532,6 +532,34 @@ pub(crate) fn fixed_chain(
     Err(format!("the fixed chain: no last level in {MAX_LEVELS}"))
 }
 
+/// Tests only (F4): the fixed chain's level-1 artifacts for `statement`, prepared as
+/// [`fixed_chain`] prepares them (the same plan, program, rounds and levers), not committed.
+#[cfg(test)]
+pub(crate) fn fixed_level1_artifacts(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    compression: ProofCompression,
+) -> Result<WlfmArtifacts, String> {
+    let options = super::proof::block_base_options_under(&format.zf);
+    let plan = level_plan_with(
+        elf.into(),
+        &options,
+        format,
+        statement,
+        PreparedRootsFrom::KeyBuild,
+        None,
+        false,
+    )?;
+    let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let rounds = level_rounds(&plan);
+    let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
+        prepare_level_packs_as(&program, rate, levers, rounds, false, false)
+    })?;
+    Ok(pre.artifacts().clone())
+}
+
 /// Route 2's fixed chain, final reviews M1 (Fable): level 1's program through the admission
 /// validator (write-once, read-after-write, acyclicity, bounded multiplicities, arenas, groups), as
 /// today's verifier validates every level. Levels 2 on are validated where they are emitted

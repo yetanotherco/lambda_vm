@@ -1179,25 +1179,41 @@ mod tests {
             FLIP.with(|f| f.set(false));
             r.expect("the entry builds")
         };
-        // (g)
-        let (_, over) = read("D3_OVER");
-        let (e, _) = build(&over, false);
-        println!("D3T over level_count {}", e.level_count);
+        let bound_of = |last: &crate::lfm::wlfm::WlfmArtifacts| {
+            let shape = crate::lfm::wire::TightShape::of(last).expect("shape");
+            let zeros = crate::lfm::wire::known_zero_factors(last).expect("zeros");
+            let state = crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
+            crate::lfm::levels::FIXED_FILE_FRAME
+                + crate::lfm::levels_file::FIXED_STATEMENT_CAP
+                + crate::lfm::wire::tight_bytes_max(&shape, state, Some(&zeros))
+                    .expect("bound")
+                    .total()
+        };
+        // (g), re-pinned for F4 (KEY_VERSION 6): `D3_OVER` is 26605585, the tuple over the line
+        // before F4. Its level 2 now batches fewer columns, so it wraps at level 3 (bound 295,564
+        // B, file 291,141 B on Oklahoma) and the guard's bound covers its file. The over-the-line
+        // behaviour stays covered by the boundary tests (the line, and one byte over). The
+        // census's tightest tuple is now 25481021 (558 B under the line).
+        let (over_bytes, over) = read("D3_OVER");
+        let (e, over_chain) = build(&over, false);
+        let over_bound = bound_of(&over_chain.last);
+        println!(
+            "D3T over level_count {} file {} B bound {over_bound} B",
+            e.level_count,
+            over_bytes.len()
+        );
         assert_eq!(
-            e.level_count, 4,
-            "(g) a tuple over the line wraps at level 4"
+            e.level_count, 3,
+            "(g) after F4 the formerly-over tuple wraps at level 3"
+        );
+        assert!(
+            over_bound >= over_bytes.len(),
+            "(g) the bound covers its file"
         );
         // (h)
         let (bytes, under) = read("D3_UNDER");
         let (honest, chain) = build(&under, false);
-        let shape = crate::lfm::wire::TightShape::of(&chain.last).expect("shape");
-        let zeros = crate::lfm::wire::known_zero_factors(&chain.last).expect("zeros");
-        let state = crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
-        let bound = crate::lfm::levels::FIXED_FILE_FRAME
-            + crate::lfm::levels_file::FIXED_STATEMENT_CAP
-            + crate::lfm::wire::tight_bytes_max(&shape, state, Some(&zeros))
-                .expect("bound")
-                .total();
+        let bound = bound_of(&chain.last);
         println!(
             "D3T under level_count {} file {} B bound {bound} B",
             honest.level_count,

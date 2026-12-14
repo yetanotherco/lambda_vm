@@ -4979,6 +4979,13 @@ fn verifier_frame_as(
     Ok((shapes, layouts, domains))
 }
 
+/// Tests only (F4): the verifier frame's refusals of `artifacts` (its counts, config, cut,
+/// coverage and layouts), with no proof.
+#[cfg(test)]
+pub(crate) fn check_verifier_frame(artifacts: &WlfmArtifacts) -> Result<(), String> {
+    verifier_frame_as(artifacts, &artifacts.airs(), false).map(|_| ())
+}
+
 /// ★ Verifies a W-LFM proof against the program's artifacts and the CLAIMED
 /// public words: `Ok` exactly when the proof is accepted.
 ///

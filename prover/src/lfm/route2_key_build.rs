@@ -1198,11 +1198,23 @@ mod tests {
                 continue;
             };
             let st = file.statement;
-            let frame = crate::block_whir::block_frame(st.view(), elf.as_slice(), &opts, &format)
-                .expect("frame");
-            let tuple = slot_plan::slot_schedule(&frame)
+            let Ok(frame) =
+                crate::block_whir::block_frame(st.view(), elf.as_slice(), &opts, &format)
+            else {
+                println!("F4CENSUS skip {}: frame", path.display());
+                continue;
+            };
+            // As the lane-34 census: a statement with no tuple (its classes not in canonical
+            // order) is not a fixed-chain statement, and is skipped by name.
+            let tuple = match slot_plan::slot_schedule(&frame)
                 .and_then(|s| crate::lfm::route2_descriptor::tuple_of(&s.classes))
-                .expect("tuple");
+            {
+                Ok(tuple) => tuple,
+                Err(e) => {
+                    println!("F4CENSUS skip {}: no tuple ({e})", path.display());
+                    continue;
+                }
+            };
             by_tuple
                 .entry(tuple)
                 .or_default()
@@ -1225,7 +1237,11 @@ mod tests {
                 }
             }
         }
-        println!("F4CENSUS tuples {} failures {}", by_tuple.len(), fails.len());
+        println!(
+            "F4CENSUS tuples {} failures {}",
+            by_tuple.len(),
+            fails.len()
+        );
         assert!(fails.is_empty(), "{fails:?}");
     }
 
