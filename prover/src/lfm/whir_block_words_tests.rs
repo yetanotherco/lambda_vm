@@ -3393,8 +3393,8 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "77faf41ed1885bc58a3c8188f9f976874a4edde1d4ecd1bc997ee88a8f71cc6c";
-    const PIN_TEST: &str = "48ba13273c6cf046ba1b42c12614db3996b3ea4d1c7c57ea02fa0383a73c70f0";
+    const PIN_PRODUCTION: &str = "bbd7734514e63dd95edf3e46639631aa7848719a8c4926fa3a8508a112c5ea27";
+    const PIN_TEST: &str = "ea3aaa4a73f9893c65c4e3befe9489832b2e2ee3f30709d8b2e0644250443ccc";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3406,4 +3406,60 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     );
     let (_, _, without) = digest_of(&[], SMALL_WORDS);
     assert_ne!(without, honest, "the program sees the BLAKE2b tables");
+}
+
+/// T2 (D-ROUTE2-BLAKE2B 4.2): under the default format a statement that
+/// states BLAKE2B and BLAKE2B_ROUND (kinds 11 and 12, no slot class lists
+/// either) is not governed by route 2, by name: the group holding their
+/// tables has no class, so the statement checks refuse it with "no slot class
+/// admits it" and it takes today's leaf; the default verifier's plan still
+/// derives. Kinds outside the class lists are never governed.
+#[test]
+fn a_blake2b_statement_is_not_governed_by_route_2() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [(CallTable::Blake2b, 1), (CallTable::Blake2bRound, 1)];
+    let four: &[(usize, usize)] = &[(1 << 2, 1)];
+    let sixty_four: &[(usize, usize)] = &[(1 << 6, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((CallTable::Blake2b.name(), four));
+    mix.push((CallTable::Blake2bRound.name(), sixty_four));
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, None, &calls);
+    assert_eq!(owned.call_tables, vec![[11, 1], [12, 1]]);
+    let plan = super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives");
+    let frame = &plan.frame;
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let tables = crate::block_whir::slot_plan::frame_group_tables(frame);
+    let blake2b: Vec<usize> = (0..tables.len())
+        .filter(|&g| tables[g].iter().any(|t| t.0.starts_with("BLAKE2B")))
+        .collect();
+    assert!(!blake2b.is_empty(), "{tables:?}");
+    for &g in &blake2b {
+        assert_eq!(
+            classes[g], None,
+            "group {g} holds a BLAKE2B table: {tables:?}"
+        );
+    }
+    let first = classes
+        .iter()
+        .position(Option::is_none)
+        .expect("a group without a class");
+    assert!(
+        blake2b.contains(&first),
+        "the first group without a class holds BLAKE2B: {classes:?}"
+    );
+    let err = crate::block_whir::slot_plan::r2_statement_checks(frame, &format)
+        .expect_err("not governed");
+    assert!(
+        err.contains(&format!("group {first}: no slot class admits it")),
+        "{err}"
+    );
 }
