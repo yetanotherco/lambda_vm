@@ -69,3 +69,14 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.CommitWitness.card_bad_of_not_sent
 #print axioms LambdaVM.Verifier.Fixed.fixed_columns_sound
 #print axioms LambdaVM.Verifier.eq_wrong_row_few_challenges
+#print axioms LambdaVM.Verifier.Sumcheck.sound
+#print axioms LambdaVM.Verifier.Sumcheck.complete
+#print axioms LambdaVM.Verifier.Zerocheck.sound_table
+#print axioms LambdaVM.Verifier.Zerocheck.complete_table
+#print axioms LambdaVM.Verifier.Zerocheck.sound_witness
+#print axioms LambdaVM.Verifier.Zerocheck.complete_witness
+#print axioms LambdaVM.Verifier.Gkr.sound
+#print axioms LambdaVM.Verifier.Gkr.complete
+#print axioms LambdaVM.Verifier.Gkr.root_ratio
+#print axioms LambdaVM.Verifier.Gkr.witness_passes_iff_rootsCheck
+#print axioms LambdaVM.Verifier.Gkr.check_iff_rootsCheck

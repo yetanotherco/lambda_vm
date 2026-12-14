@@ -23,3 +23,6 @@ public import LambdaVM.Verifier.CommitWitness
 public import LambdaVM.Verifier.Statement
 public import LambdaVM.Verifier.Fixed
 public import LambdaVM.Verifier.EqExample
+public import LambdaVM.Verifier.Sumcheck
+public import LambdaVM.Verifier.Zerocheck
+public import LambdaVM.Verifier.Gkr
