@@ -1517,13 +1517,6 @@ impl WhirBlockPlan {
         cap_mux: Option<super::merkle_cap::CapMux>,
         regime: LabelRegime,
     ) -> Result<Self, String> {
-        // PoC A/B word (MUST NOT EXIST IN ANY PR; dies after the cap-mux A/B, the winner becomes the
-        // default): when set, `ZF_CAP_MUX` names the leaf's cap check over whatever the deriver
-        // named (the prover derives with none, the verifier names Packed: both must read the word
-        // to derive the same level-1 program).
-        let cap_mux = cap_mux_under(&prepared_roots, cap_mux, || {
-            std::env::var("ZF_CAP_MUX").ok()
-        })?;
         let wrap_hash = super::edsl::WrapHash::Blake3;
         // The derivation's seconds by part, for the levels' stamps
         // ([`take_plan_split`]).
@@ -11022,26 +11015,6 @@ pub(crate) enum PreparedRootsFrom<'a> {
     /// [`Self::Commit`], in [`R2GovMode::Route2Leaf`] with the fixed chain's leaf
     /// ([`R2_FIXED_LEAF_MODE`]), by this argument alone, never from the environment.
     KeyBuild,
-}
-
-/// The leaf's cap check: the deriver's `cap_mux`, over which the PoC word `ZF_CAP_MUX` (`word`)
-/// wins, except under route 2's fixed-key derivation ([`PreparedRootsFrom::KeyBuild`], the key
-/// build and the fixed verifier's load), which reads no environment word (final reviews M3 / M2):
-/// its cap check is the deriver's argument alone, and `word` is never called.
-pub(crate) fn cap_mux_under(
-    prepared_roots: &PreparedRootsFrom<'_>,
-    cap_mux: Option<super::merkle_cap::CapMux>,
-    word: impl FnOnce() -> Option<String>,
-) -> Result<Option<super::merkle_cap::CapMux>, String> {
-    if matches!(prepared_roots, PreparedRootsFrom::KeyBuild) {
-        return Ok(cap_mux);
-    }
-    match word().as_deref() {
-        None => Ok(cap_mux),
-        Some("indexed") => Ok(Some(super::merkle_cap::CapMux::Indexed)),
-        Some("packed") => Ok(Some(super::merkle_cap::CapMux::Packed)),
-        Some(other) => Err(format!("ZF_CAP_MUX={other}: indexed or packed")),
-    }
 }
 
 /// The route-2 leaf mode of the fixed chain, as `ZF_R2_LEAF` names it (the mode the N6 card run

@@ -606,29 +606,6 @@ pub(crate) fn inadmissible_for_test(program: LfmProgram) -> LfmProgram {
     })
 }
 
-/// PoC only (G1, never merged): `ZF_POC_WRAP_AT3=<polys>` lets level 3 or
-/// later take the wrap at up to this many polynomials (capped by the group's
-/// own), so a chain that does not fit the stop's polynomials at level 3 ends
-/// there instead of adding a fourth level. Levels 2's rule is unchanged.
-pub fn poc_wrap_at3() -> Option<usize> {
-    static ON: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("ZF_POC_WRAP_AT3")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-    })
-}
-
-/// [`poc_wrap_at3`] for a chain of `kind`: never for route 2's fixed chain (final reviews M3 / M2),
-/// whose wrap level is a verifier constant ([`wrap_min_level`]) and whose derivation at the key
-/// build and at the load reads no environment word; the word is not even read for it.
-pub(crate) fn poc_wrap_at3_for(kind: ChainKind) -> Option<usize> {
-    match kind {
-        ChainKind::FixedClosing => None,
-        ChainKind::Bound(_) | ChainKind::Unbound => poc_wrap_at3(),
-    }
-}
-
 /// N6 (D-ROUTE2-FIXED-ADMISSION section 4, the file line): the first level that may take the
 /// wrap, a verifier constant of the chain kind: level 2 for today's chain (unchanged), level 3 for
 /// route 2's fixed chain (its level 2 is a closing level). The fixed chain wraps at level 3 only
@@ -772,7 +749,7 @@ pub(crate) fn prepare_as_level_bound(
     let (rate, levers) = format_at(known_last(stop, index));
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
-    // The polynomial bound a wrap was taken under (the stop's, or the level-3 PoC's).
+    // The polynomial bound a wrap was taken under (the stop's).
     let mut wrap_polys = None;
     let is_last = match stop {
         LevelStop::Wrap { polys } => {
@@ -782,22 +759,10 @@ pub(crate) fn prepare_as_level_bound(
                 );
             }
             let min = wrap_min_level(kind);
-            let fits_stop = index >= min && fits_wrap(a, last.rate, polys)?;
-            if fits_stop {
+            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            if fits {
                 wrap_polys = Some(polys);
-            } else if index >= min.max(3)
-                && let Some(p) = poc_wrap_at3_for(kind)
-            {
-                let at3 = fits_wrap(a, last.rate, p)?;
-                eprintln!(
-                    "G1 WRAP level {index}: {polys} polys no, {p} polys {}",
-                    if at3 { "yes (last)" } else { "no" }
-                );
-                if at3 {
-                    wrap_polys = Some(p);
-                }
             }
-            let fits = wrap_polys.is_some();
             if !fits && index >= MAX_LEVELS {
                 return Err(format!(
                     "no wrap of at most {polys} polynomials in {MAX_LEVELS} levels"

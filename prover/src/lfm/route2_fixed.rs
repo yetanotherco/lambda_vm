@@ -1097,32 +1097,6 @@ mod tests {
         );
     }
 
-    /// M3 / M2: the fixed chain's derivation reads no environment word: the cap check under the
-    /// key-build deriver is its argument (the word is never asked), the PoC wrap word is never
-    /// consulted for the fixed chain kind. Other derivers keep reading the cap word.
-    #[test]
-    fn lane34_the_fixed_chain_reads_no_environment_word() {
-        use crate::lfm::levels::{ChainKind, poc_wrap_at3_for};
-        use crate::lfm::merkle_cap::CapMux;
-        use crate::lfm::whir_block::{PreparedRootsFrom, cap_mux_under};
-        let never = || -> Option<String> { panic!("the fixed chain read ZF_CAP_MUX") };
-        assert_eq!(
-            cap_mux_under(&PreparedRootsFrom::KeyBuild, None, never),
-            Ok(None)
-        );
-        assert_eq!(
-            cap_mux_under(&PreparedRootsFrom::KeyBuild, Some(CapMux::Packed), never),
-            Ok(Some(CapMux::Packed))
-        );
-        let word = || Some("indexed".to_string());
-        assert_eq!(
-            cap_mux_under(&PreparedRootsFrom::Commit, None, word),
-            Ok(Some(CapMux::Indexed))
-        );
-        assert!(cap_mux_under(&PreparedRootsFrom::Commit, None, || Some("x".into())).is_err());
-        assert_eq!(poc_wrap_at3_for(ChainKind::FixedClosing), None);
-    }
-
     /// M1 (Fable): the fixed chain's level-1 validator refuses an inadmissible program (the
     /// test forgery the box test injects into `fixed_chain`) and admits the honest one.
     #[test]

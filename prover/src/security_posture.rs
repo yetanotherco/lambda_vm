@@ -371,6 +371,29 @@ mod tests {
         }
     }
 
+    /// Review feedback: the ordinary verifier reads no environment word. The pinned fixture's
+    /// test above, run again in a child process with the retired cap-check and level-3 wrap
+    /// words set, gives the same verdict (they once made the verifier derive another level-1
+    /// program and refuse its own fixture).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_default_levels_v5_fixture_ignores_the_environment() {
+        let name =
+            "security_posture::tests::the_default_levels_v5_fixture_is_pinned_to_test_security";
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("ZF_CAP_MUX", "indexed")
+            .env("ZF_POC_WRAP_AT3", "1")
+            .output()
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the fixture's verdict moved with the environment:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     fn published_fixture() -> (&'static [u8], crate::lfm::levels_file::BlockLevelsFile) {
         use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
