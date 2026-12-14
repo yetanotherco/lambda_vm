@@ -32,10 +32,10 @@ namespace LambdaVM.Verifier
 
 open Finset Air.Flat LambdaVM.Ensembles
 
-/-- The bus IDs of `BusId` (`prover/src/tables/types.rs`), by channel name, copied by hand:
-nothing checks them against the Rust enum, so a change there goes unnoticed here. Other names
-get `-1`; `DistinctBusIds` is proved per ensemble, so the fallback only matters if an ensemble
-uses such a name. -/
+/-- The bus IDs of `BusId` (`prover/src/tables/types.rs`), by channel name. `Export.lean` writes
+them to `export/bus_ids.json` and `lean_diff_bus_ids` (`prover/src/tests/lean_diff.rs`) checks
+each against the Rust enum. Other names get `-1`; `DistinctBusIds` is proved per ensemble, so
+the fallback only matters if an ensemble uses such a name. -/
 def rustBusId (name : String) : F p :=
   match name with
   | "ARE_BYTES" => 0 | "IS_HALF" => 1 | "IS_B20" => 2 | "MSB8" => 6 | "MSB16" => 7

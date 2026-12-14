@@ -19,11 +19,11 @@ from committing other values: a BITWISE table where `3 AND 5 = 7` would let look
 on wrong results. The Clean model rules this out by construction: a fixed table is a
 `StaticLookupChannel`, a list of rows the verifier knows.
 
-The verifier rules it out with one evaluation per column (`spec/block_proof.typ`, "Phase B and
-prepared openings"; `crypto/stark/src/multilinear_block.rs`). The constraint sumcheck ends at a
-random point `r`, where the proof claims a value for every column; WHIR shows the claim is the
-committed column's multilinear extension at `r`. For a fixed column the verifier also computes
-the extension of *its own* column at `r` and requires the two to be equal.
+The verifier rules it out with one evaluation per column (`crypto/stark/src/multilinear_block.rs`;
+"Phase B and prepared openings" in `spec/block_proof.typ` of PR #1049). The constraint sumcheck
+ends at a random point `r`, where the proof claims a value for every column; WHIR shows the
+claim is the committed column's multilinear extension at `r`. For a fixed column the verifier
+also computes the extension of *its own* column at `r` and requires the two to be equal.
 
 `card_agree_mul_le` is why that suffices (multilinear Schwartz-Zippel): two different columns of
 `2^n` rows have extensions that agree on at most `n · |K|^(n−1)` of the `|K|^n` points, so at a

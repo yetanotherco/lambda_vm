@@ -9,8 +9,8 @@ public import Clean.Air.FlatEnsemble
 # From the LogUp check to Clean's balance
 
 `LogUp.lean` works with abstract leaves. Here the leaves are the interactions of a Clean
-ensemble witness, the way the verifier builds them (`spec/logup.typ`, "From a row to a
-fraction"):
+ensemble witness, the way the verifier builds them (`crypto/stark/src/multilinear_logup.rs`;
+"From a row to a fraction" in `spec/logup.typ` of PR #1049):
 
 * the numerator is the signed multiplicity, `+m` for a push and `−m` for a pull;
 * the message is the bus ID of the interaction's channel followed by the message's elements;

@@ -16,11 +16,11 @@ signed multiplicity `nᵢ` and denominator
 
   `z − (b + α·v₁ + α²·v₂ + …)`
 
-where `(b, v₁, v₂, …)` is the message with its bus ID in front (`spec/logup.typ`,
-`crypto/stark/src/multilinear_logup.rs`). The verifier rejects a zero denominator and accepts
-only if the fractions add up to zero (`Passes`). With the public COMMIT counterparty moved to
-the left-hand side, this is the check `Σ global fractions = O` of
-`prover/src/block_whir/verifier.rs`; see `Commit.lean`.
+where `(b, v₁, v₂, …)` is the message with its bus ID in front
+(`crypto/stark/src/multilinear_logup.rs`; `spec/logup.typ` in the spec update of PR #1049).
+The verifier rejects a zero denominator and accepts only if the fractions add up to zero
+(`Passes`). With the public COMMIT counterparty moved to the left-hand side, this is the check
+`Σ global fractions = O` of `prover/src/block_whir/verifier.rs`; see `Commit.lean`.
 
 What the model needs is balance message by message (`Balanced`): for every message, the
 signed multiplicities of the interactions carrying it add up to zero. This file proves that the
