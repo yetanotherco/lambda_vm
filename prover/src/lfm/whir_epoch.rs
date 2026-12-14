@@ -505,7 +505,10 @@ pub fn emit_group_walk_chains_kept(
     outside: &[usize],
 ) -> Result<Ext, String> {
     let kept = kept_walk_columns(&walk.widths, outside)?;
-    let points: Vec<&[Ext]> = kept.iter().map(|&(k, _)| walk.points[k].as_slice()).collect();
+    let points: Vec<&[Ext]> = kept
+        .iter()
+        .map(|&(k, _)| walk.points[k].as_slice())
+        .collect();
     let values: Vec<Ext> = kept.iter().map(|&(_, at)| walk.values[at]).collect();
     if values.len() != group.layout.placements().len() {
         return Err(format!(

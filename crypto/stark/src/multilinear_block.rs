@@ -4362,13 +4362,7 @@ where
     // Retired right below, so a joint run may be streamed into its tree
     // (`multilinear::gpu::streamed_joint_leaves`).
     let stacked = multilinear::stacked_eval::with_pairs_off_pool(true, || {
-        StackedCommitment::<F>::commit_to_retire(
-            layout,
-            columns,
-            resident,
-            config,
-            on_room,
-        )
+        StackedCommitment::<F>::commit_to_retire(layout, columns, resident, config, on_room)
     })?;
     let roots = stacked.roots();
     let commit = t.elapsed().as_secs_f64();
@@ -4377,12 +4371,8 @@ where
     let retire = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let z0 = commit_ood_point::<E, T>(group, retired.layout(), &roots, config)?;
-    let (ood, ood_counts) = stacked_eval::ood_claims::<F, E, C>(
-        retired.layout(),
-        columns,
-        resident,
-        &z0,
-    )?;
+    let (ood, ood_counts) =
+        stacked_eval::ood_claims::<F, E, C>(retired.layout(), columns, resident, &z0)?;
     Ok(CommittedGroup {
         roots,
         retired,

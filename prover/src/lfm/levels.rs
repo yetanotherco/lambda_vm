@@ -812,7 +812,9 @@ fn fits_wrap(a: &WlfmArtifacts, rate: WlfmRate, max_polys: usize) -> Result<bool
     let airs = a.airs();
     // The config over the full shapes; the cut and the layout over what the
     // groups stack ([`super::wlfm::stacked_shapes`]).
-    let stack = super::wlfm::wlfm_config(rate, &a.shapes(&airs)).format.stack;
+    let stack = super::wlfm::wlfm_config(rate, &a.shapes(&airs))
+        .format
+        .stack;
     let shapes = a.stacked_shapes(&airs)?;
     let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
     let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)

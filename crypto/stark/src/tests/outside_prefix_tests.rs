@@ -13,7 +13,6 @@ use multilinear::{Error as MlError, whir::Domain, whir_chain::ArgueFormat, whir_
 
 use super::phase_b_overlap_tests::{SIZES, airs, config, tables};
 use crate::multilinear_air::Uniforms;
-use crate::traits::AIR;
 use crate::multilinear_block::{
     self, ArgueDeviation, BlockCommitted, BlockProved, Narrowing, outside_shape,
 };
@@ -21,6 +20,7 @@ use crate::multilinear_table::{
     TableLayout, TableStatement, batched::VerifierChecks, global_layouts, settled_column_map,
     unsettled_claims,
 };
+use crate::traits::AIR;
 
 /// Per table (CPU 5, ADD 4, MUL 4 columns, three copies; groups
 /// `[1, 2, 1, 1, 1, 2, 1]`): group 0 none, group 1 a prefix on every table,
@@ -175,7 +175,11 @@ fn f4_a_groups_stamp_prices_the_store_at_full_width() {
     let proved = prove(&OUTSIDE, None).expect("proves");
     // Group 1: ADD and MUL, four columns on two variables each, prefixes 1, 2.
     let g1 = &proved.3[1];
-    assert_eq!(g1.cells, (4 << 2) + (4 << 2), "the store's cells, full widths");
+    assert_eq!(
+        g1.cells,
+        (4 << 2) + (4 << 2),
+        "the store's cells, full widths"
+    );
     assert_eq!(g1.stacked_cells, (3 << 2) + (2 << 2), "the stack's cells");
     // Group 0: no prefix out, the two agree.
     assert_eq!(proved.3[0].cells, proved.3[0].stacked_cells);
@@ -268,8 +272,14 @@ fn f4_each_outside_check_refuses_by_name() {
         .collect();
     let stacks = global_layouts(&stacked, &SIZES, config(argue()).format.stack).expect("stacks");
     assert!(
-        refusal(outside_shape(&OUTSIDE, &statements, &settled, &stacks, &SIZES))
-            .contains("group-prepared stack")
+        refusal(outside_shape(
+            &OUTSIDE,
+            &statements,
+            &settled,
+            &stacks,
+            &SIZES
+        ))
+        .contains("group-prepared stack")
     );
     // And the honest shape passes it.
     outside_shape(&OUTSIDE, &statements, &[0; 9], &stacks, &SIZES).expect("the honest shape");
@@ -308,7 +318,10 @@ fn f4_the_provers_column_map_keeps_the_literal_range() {
         settled_column_map(&[5, 3], &[0, 5], &[2, 1]),
         vec![2, 3, 4, 6, 7]
     );
-    assert_eq!(settled_column_map(&[5, 3], &[0, 5], &[0, 0]), (0..8).collect::<Vec<_>>());
+    assert_eq!(
+        settled_column_map(&[5, 3], &[0, 5], &[0, 0]),
+        (0..8).collect::<Vec<_>>()
+    );
 }
 
 /// Review MED-1 (a): the verifier's claim filter, by literal indices.

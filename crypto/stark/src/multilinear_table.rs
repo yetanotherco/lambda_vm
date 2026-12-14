@@ -813,7 +813,11 @@ pub fn stack_height(shapes: &[(usize, usize)], cap: StackVars) -> usize {
 /// `settled[k]` columns are left out: table `k`'s columns `settled[k]..width`,
 /// which sit at `firsts[k] + settled[k]..firsts[k] + width` in a store that
 /// keeps every table's columns contiguous.
-pub(crate) fn settled_column_map(widths: &[usize], firsts: &[usize], settled: &[usize]) -> Vec<usize> {
+pub(crate) fn settled_column_map(
+    widths: &[usize],
+    firsts: &[usize],
+    settled: &[usize],
+) -> Vec<usize> {
     widths
         .iter()
         .zip(firsts)

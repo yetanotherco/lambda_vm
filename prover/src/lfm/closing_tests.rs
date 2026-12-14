@@ -558,7 +558,10 @@ fn f4_a_forged_instruction_is_refused_only_by_the_closing_opening() {
     let leg = wlfm_leg_program(&child).expect("the leg emits");
     let arena = wlfm_leg_arena(&child, &forged).expect("the forged arena builds");
     let refused = execute(&leg, &[arena.clone()]);
-    println!("F4 FORGED INSTRUCTION (in-guest): {:?}", refused.as_ref().err());
+    println!(
+        "F4 FORGED INSTRUCTION (in-guest): {:?}",
+        refused.as_ref().err()
+    );
     assert!(refused.is_err(), "the leg accepted a forged instruction");
     let skip = {
         let _f = set(Fault::SkipClosingOpening);
@@ -588,14 +591,24 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     let refs = airs.air_refs();
     let full = table_shapes(&refs, &a.table_num_vars);
     let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
-    assert_eq!(a.outside(), a.counts, "a closing level's outside counts are its AIRs'");
+    assert_eq!(
+        a.outside(),
+        a.counts,
+        "a closing level's outside counts are its AIRs'"
+    );
     for (t, ((&(w, n), &(sw, sn)), &c)) in full.iter().zip(&stacked).zip(&a.counts).enumerate() {
-        assert!(c < w, "table {t}: a prefix of {c} must leave a column of its {w}");
+        assert!(
+            c < w,
+            "table {t}: a prefix of {c} must leave a column of its {w}"
+        );
         assert_eq!((sw, sn), (w - c, n), "table {t}");
     }
     let full_config =
         wlfm_config_levers(a.rate, &a.levers(), a.rounds, &full).expect("the full config");
-    assert_eq!(a.config, full_config, "the config is sized over the FULL shapes");
+    assert_eq!(
+        a.config, full_config,
+        "the config is sized over the FULL shapes"
+    );
     let stacked_config =
         wlfm_config_levers(a.rate, &a.levers(), a.rounds, &stacked).expect("the stacked config");
     println!(
@@ -618,7 +631,10 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     } else {
         // The fixture's two cuts agree: split the first group of two or more instead.
         let mut sizes = a.sizes.clone();
-        let g = sizes.iter().position(|&s| s >= 2).expect("a group of two tables");
+        let g = sizes
+            .iter()
+            .position(|&s| s >= 2)
+            .expect("a group of two tables");
         sizes[g] -= 1;
         sizes.insert(g + 1, 1);
         sizes
@@ -633,7 +649,10 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
         wrong_fast.sizes = wrong.sizes.clone();
         let e = verify_wlfm(&wrong_fast, &proof, &proof.public_words)
             .expect_err("artifacts cut otherwise");
-        assert!(e.contains("the artifacts' groups are not their shapes'"), "{e}");
+        assert!(
+            e.contains("the artifacts' groups are not their shapes'"),
+            "{e}"
+        );
         verify_wlfm(&fast.artifacts, &proof, &proof.public_words).expect("the honest artifacts");
         proof
     };
