@@ -114,6 +114,9 @@ pub mod ood_window_ir_tests;
 pub mod blake2b_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+pub mod blake2b_route2_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
 pub mod bn254_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]

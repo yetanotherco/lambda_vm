@@ -2102,6 +2102,48 @@ fn bn254_calls_in_two_ranges_verify() {
     );
 }
 
+/// T4 (D-ROUTE2-BLAKE2B 4.2): BLAKE2B calls in two ranges. test_blake2b
+/// (five calls of 70 rounds, one every five cycles) in windows of 4 cycles
+/// cut after 5 windows states a call table and a round table a range, and its
+/// base verifies under the default format: the rounds' chain bus (51), the
+/// calls' and the words' buses balance over the whole block, across the cut,
+/// with the cluster path's labels.
+#[test]
+fn blake2b_calls_in_two_ranges_verify() {
+    use crate::call_tables::CallTable;
+    let elf = crate::test_utils::asm_elf_bytes("test_blake2b");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &options(),
+        &[5],
+        Clock::default(),
+    );
+    LABEL_FAULT.with(|f| f.set(labels));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    assert_eq!(
+        map.expect("two ranges, two leaves").partition.num_leaves(),
+        2
+    );
+    assert_eq!(
+        base.statement().call_tables,
+        &[
+            [CallTable::Blake2b.id(), 2],
+            [CallTable::Blake2bRound.id(), 2]
+        ][..],
+        "a call table and a round table a range"
+    );
+    assert_eq!(
+        base_verdicts(&elf, &base, &format, &[VerifierChecks::ALL]),
+        [Ok(())]
+    );
+}
+
 /// ★ JUMPDEST calls in two ranges: test_jumpdest in windows of 4 cycles cut
 /// after 4 windows (its first two calls in the first range, the other two
 /// in the second) states a JUMPDEST table and a step table a range (each
