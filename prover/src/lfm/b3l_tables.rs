@@ -895,16 +895,17 @@ fn hist_of(table: &HeldTable) -> TableHist {
 /// Add a program's `B2L_ROUND` and `B2L_HEAD` chunks to its lean tables
 /// (`b3l`, `None` for a program with no BLAKE3 compression) from the
 /// executor's B2L records, their byte lookups counted into the byte table.
-/// The B2L tables are held as `hold` says, the records hold as narrow.
+/// The B2L tables are held as `hold` says, the records hold as narrow: a
+/// narrow hold fills every chunk block by block straight into its narrow
+/// columns ([`b2l_fill_narrow`]), falling back to the wide fill
+/// ([`b2l_fill_wide`]) if a value outgrows its column (never on an honest fill).
 pub fn add_b2l_traces(
     b3l: Option<B3lTraces>,
     program: &LfmProgram,
     records: &[super::blake2b_lean::B2lValues],
     hold: B3lHold,
 ) -> Option<B3lTraces> {
-    use super::blake2b_lean as b2;
-    let g = &program.groups.b2l;
-    let n = g.real_rows;
+    let n = program.groups.b2l.real_rows;
     assert_eq!(
         records.len(),
         n,
@@ -913,16 +914,68 @@ pub fn add_b2l_traces(
     if n == 0 {
         return b3l;
     }
+    let narrow = match hold {
+        B3lHold::Wide => None,
+        B3lHold::Narrow | B3lHold::Records => b2l_fill_narrow(program, records),
+    };
+    let (b2l_rounds, b2l_heads, hist) =
+        narrow.unwrap_or_else(|| b2l_fill_wide(program, records, hold));
+    let (mut traces, hist) = match b3l {
+        Some(t) => {
+            let merged = hist_of(&t.table).merge(&hist);
+            (t, merged)
+        }
+        None => (
+            B3lTraces {
+                rounds: Vec::new(),
+                heads: Vec::new(),
+                b2l_rounds: Vec::new(),
+                b2l_heads: Vec::new(),
+                table: HeldTable::Wide(Box::new(TraceTable::new_main(Vec::new(), 1, 1))),
+                muxes: Vec::new(),
+                caps: Vec::new(),
+                cap_reads: Vec::new(),
+            },
+            hist,
+        ),
+    };
+    let table = lean::table_trace(&hist);
+    traces.table = match hold {
+        B3lHold::Wide => HeldTable::Wide(Box::new(table)),
+        B3lHold::Narrow | B3lHold::Records => HeldTable::from_rows(
+            table.main_table.row_major_data().to_vec(),
+            table::NUM_COLUMNS,
+            hold,
+        ),
+    };
+    traces.b2l_rounds = b2l_rounds;
+    traces.b2l_heads = b2l_heads;
+    Some(traces)
+}
+
+/// The `B3L_XOR` sends of `interactions` (the B2L tables' byte-table lookups).
+fn xor_sends(v: Vec<stark::lookup::BusInteraction>) -> Vec<stark::lookup::BusInteraction> {
+    v.into_iter()
+        .filter(|i| i.bus_id == lean::XOR_BUS)
+        .collect()
+}
+
+/// The B2L round and head chunks and their byte-table counts, every
+/// compression filled wide (all round rows at once), then cut into chunks
+/// held as `hold` says (records as narrow). The narrow fill's fallback.
+pub(crate) fn b2l_fill_wide(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+    hold: B3lHold,
+) -> (Vec<HeldTable>, Vec<HeldTable>, TableHist) {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
     let shape = B3lShape::of_program(program);
     let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
-    let sends = |v: Vec<stark::lookup::BusInteraction>| -> Vec<stark::lookup::BusInteraction> {
-        v.into_iter()
-            .filter(|i| i.bus_id == lean::XOR_BUS)
-            .collect()
-    };
     let (round_sends, head_sends) = (
-        sends(b2::round_interactions()),
-        sends(b2::head_interactions()),
+        xor_sends(b2::round_interactions()),
+        xor_sends(b2::head_interactions()),
     );
     let mut rounds_all = zeroed_fe_vec(b2::ROUNDS * n * rw);
     let mut heads_all = zeroed_fe_vec(n * hw);
@@ -978,38 +1031,128 @@ pub fn add_b2l_traces(
     let b2l_rounds = chunked(&rounds_all, rw, b2::ROUNDS * n, shape.b2l_rounds());
     drop(rounds_all);
     let b2l_heads = chunked(&heads_all, hw, n, shape.b2l_heads());
-    drop(heads_all);
-    let (mut traces, hist) = match b3l {
-        Some(t) => {
-            let merged = hist_of(&t.table).merge(&hist);
-            (t, merged)
-        }
-        None => (
-            B3lTraces {
-                rounds: Vec::new(),
-                heads: Vec::new(),
-                b2l_rounds: Vec::new(),
-                b2l_heads: Vec::new(),
-                table: HeldTable::Wide(Box::new(TraceTable::new_main(Vec::new(), 1, 1))),
-                muxes: Vec::new(),
-                caps: Vec::new(),
-                cap_reads: Vec::new(),
-            },
-            hist,
-        ),
-    };
-    let table = lean::table_trace(&hist);
-    traces.table = match hold {
-        B3lHold::Wide => HeldTable::Wide(Box::new(table)),
-        B3lHold::Narrow | B3lHold::Records => HeldTable::from_rows(
-            table.main_table.row_major_data().to_vec(),
-            table::NUM_COLUMNS,
-            hold,
-        ),
-    };
-    traces.b2l_rounds = b2l_rounds;
-    traces.b2l_heads = b2l_heads;
-    Some(traces)
+    (b2l_rounds, b2l_heads, hist)
+}
+
+/// The bytes each `B2L_ROUND` column's values need: the tag and the half
+/// columns (`v0..3`, `v8..11`, the message) four, everything else one
+/// (bytes, `TOP` bits, carries, `MU`, `RND`, the one-hot `E`).
+fn b2l_round_widths() -> Vec<u8> {
+    use super::blake2b_lean::round as r;
+    let mut w = vec![1u8; r::NUM_COLUMNS];
+    w[r::TAG] = 4;
+    // `VA..VB`: `v0..3` then `v8..11`, sixteen halves.
+    for c in w.iter_mut().take(r::VB).skip(r::VA) {
+        *c = 4;
+    }
+    for c in w.iter_mut().skip(r::M).take(32) {
+        *c = 4;
+    }
+    w
+}
+
+/// The bytes each `B2L_HEAD` column's values need: addresses and the
+/// canonicity inverses eight, the tag, `v12`'s halves and the read counts
+/// four, everything else one (bytes, flags).
+fn b2l_head_widths() -> Vec<u8> {
+    use super::blake2b_lean::head as h;
+    let mut w = vec![1u8; h::NUM_COLUMNS];
+    w[h::TAG] = 4;
+    w[h::V12] = 4;
+    w[h::V12 + 1] = 4;
+    // `HADDR`, `MADDR`, `OADDR`: sixteen addresses.
+    for c in w.iter_mut().take(h::OCNT).skip(h::HADDR) {
+        *c = 8;
+    }
+    for c in w.iter_mut().skip(h::OCNT).take(4) {
+        *c = 4;
+    }
+    w[h::TADDR] = 8;
+    w[h::TCNT] = 4;
+    for j in 0..2 {
+        w[h::RADDR + j] = 8;
+        w[h::RCNT + j] = 4;
+    }
+    for c in w.iter_mut().skip(h::CG).take(16) {
+        *c = 8;
+    }
+    w
+}
+
+/// The B2L round and head chunks filled block by block straight into their
+/// narrow columns ([`fill_narrow`]), blocks in parallel, with their
+/// byte-table counts: no wide copy of the table is ever held. A round block
+/// fills each compression that reaches into it and keeps (and counts) its
+/// rows there; a head block computes each compression's final state natively.
+/// `None` when a value does not fit its column's width.
+pub(crate) fn b2l_fill_narrow(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, Vec<HeldTable>, TableHist)> {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
+    let (round_sends, head_sends) = (
+        xor_sends(b2::round_interactions()),
+        xor_sends(b2::head_interactions()),
+    );
+    let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
+    let total = b2::ROUNDS * n;
+    let mut hist = TableHist::default();
+    let widths = b2l_round_widths();
+    let mut rounds = Vec::with_capacity(shape.b2l_rounds().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_rounds() {
+        let chunk_start = start;
+        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
+            let lo = chunk_start + first;
+            let hi = (lo + len).min(total);
+            let written = (hi.saturating_sub(lo) * rw).min(scratch.len());
+            scratch[written..].iter_mut().for_each(|v| *v = FE::zero());
+            if lo >= hi {
+                return;
+            }
+            let mut rows = zeroed_fe_vec(b2::ROUNDS * rw);
+            for k in lo / b2::ROUNDS..hi.div_ceil(b2::ROUNDS) {
+                b2::fill_compression_rounds(&mut rows, prep(k), &records[k]);
+                for (r, row) in rows.chunks(rw).enumerate() {
+                    let global = b2::ROUNDS * k + r;
+                    if (lo..hi).contains(&global) {
+                        count_xor_sends(&round_sends, row, &mut hists.counted);
+                        let at = (global - lo) * rw;
+                        scratch[at..at + rw].copy_from_slice(row);
+                    }
+                }
+            }
+        })?;
+        hist = hist.merge(&part);
+        rounds.push(HeldTable::Narrow(packed));
+        start += size;
+    }
+    let widths = b2l_head_widths();
+    let mut heads = Vec::with_capacity(shape.b2l_heads().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_heads() {
+        let chunk_start = start;
+        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
+            let lo = chunk_start + first;
+            let hi = (lo + len).min(n);
+            // Every row zeroed before its fill (a head fill leaves one of
+            // `CZ`/`CG` unwritten a felt), the padding rows too.
+            scratch.iter_mut().for_each(|v| *v = FE::zero());
+            for k in lo..hi {
+                let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
+                b2::fill_compression_head(row, prep(k), &records[k]);
+                count_xor_sends(&head_sends, row, &mut hists.counted);
+            }
+        })?;
+        hist = hist.merge(&part);
+        heads.push(HeldTable::Narrow(packed));
+        start += size;
+    }
+    Some((rounds, heads, hist))
 }
 
 /// Rows `[start, start + rows)` of a row-major `width`-wide matrix whose
