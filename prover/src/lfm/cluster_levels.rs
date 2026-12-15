@@ -944,6 +944,9 @@ pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
 pub(crate) struct JoinFormat {
     stop: LevelStop,
     last: LastLevel,
+    /// The block's final level (compression 1): its phase B runs serial
+    /// ([`super::wlfm::WlfmBuild::serial_phase_b`]).
+    final_join: bool,
 }
 
 impl JoinFormat {
@@ -953,6 +956,7 @@ impl JoinFormat {
         Self {
             stop: LevelStop::DEFAULT,
             last: LastLevel::pinned(),
+            final_join: false,
         }
     }
 
@@ -961,6 +965,7 @@ impl JoinFormat {
         Self {
             stop: compression.stop(),
             last: compression.last(),
+            final_join: compression == ProofCompression::One,
         }
     }
 }
@@ -2302,8 +2307,9 @@ fn build_join_program(
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let level =
+    let mut level =
         levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
+    level.build.serial_phase_b = format.final_join;
     clock.mark("join-build-end");
     Ok(level)
 }

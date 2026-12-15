@@ -1401,6 +1401,12 @@ pub enum WlfmProving {
 /// A program's artifacts and the prover's half of its prepared stacks.
 pub struct WlfmBuild {
     pub artifacts: WlfmArtifacts,
+    /// Phase B serial (each group's openings after its argue, none beside
+    /// the next group's argue): the compression-1 final join, where an
+    /// opening beside the next argue slows that argue more than it saves
+    /// (one 5090, 3 blocks: phase B -0.08 to -0.45 s serial). The same proof
+    /// either way.
+    pub(crate) serial_phase_b: bool,
     prove_layouts: Option<Vec<TableLayout<'static, F, E>>>,
     stacks: WlfmStacks,
     /// Under the levels' split, each group's card for the level's phase-A
@@ -2256,6 +2262,7 @@ impl WlfmPrebuild {
         let commit_cards = commit_cards.filter(|cards| committed.is_empty() && cards.contains(&1));
         Ok(WlfmBuild {
             artifacts,
+            serial_phase_b: false,
             prove_layouts,
             stacks: committed,
             commit_cards,
@@ -3881,8 +3888,8 @@ pub(crate) fn prove_wlfm_traces_observed(
 /// argue and the opening held 23.9 of 25.09 GiB and the revive's encode was
 /// refused. Alone, a group's openings have the argue's room too. The same
 /// proof either way (the overlap moves no byte).
-fn phase_b_overlap(stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
-    if any_retired(stacks) {
+fn phase_b_overlap(build: &WlfmBuild, stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
+    if build.serial_phase_b || any_retired(stacks) {
         multilinear_block::PhaseBOverlap::Off
     } else {
         multilinear_block::PhaseBOverlap::On
@@ -4299,7 +4306,7 @@ fn prove_traces_under(
     if matches!(proving, WlfmProving::Streamed) {
         if indexed.is_some() {
             block = block
-                .with_phase_b_overlap(phase_b_overlap(stacks))
+                .with_phase_b_overlap(phase_b_overlap(build, stacks))
                 .with_phase_b_upload_beside(uploads_beside(stacks));
         }
         block = block
@@ -4323,7 +4330,7 @@ fn prove_traces_under(
     let t_b = std::time::Instant::now();
     let block = if lanes.is_some() {
         block
-            .with_phase_b_overlap(phase_b_overlap(stacks))
+            .with_phase_b_overlap(phase_b_overlap(build, stacks))
             .with_phase_b_upload_beside(uploads_beside(stacks))
     } else {
         block
