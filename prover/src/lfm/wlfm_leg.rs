@@ -763,6 +763,11 @@ fn emit_wlfm_leg_digesting(
                 stack.tables
             ));
         }
+        #[cfg(test)]
+        super::whir_chain::onechain_steps::mark(
+            b,
+            super::whir_chain::onechain_steps::Step::Closing,
+        );
         let mut fork = transcript.clone();
         fork.absorb_const_bytes(&(a.sizes.len() as u64).to_le_bytes());
         fork.absorb_const_bytes(&closing_head(closing_entries.len()));
