@@ -1187,6 +1187,7 @@ pub fn add_b2l_traces(
     if n == 0 {
         return b3l;
     }
+    let t_all = std::time::Instant::now();
     // The card's path: the round chunks and the spread table held as their
     // records, the heads narrow.
     let card = if hold == B3lHold::Records && b2l_records_on() {
@@ -1206,6 +1207,8 @@ pub fn add_b2l_traces(
             (rounds, heads, hist, None)
         }
     };
+    let rounds_heads_s = t_all.elapsed().as_secs_f64();
+    let t_table = std::time::Instant::now();
     let (mut traces, hist) = match b3l {
         Some(t) => {
             let merged = hist_of(&t.table).merge(&hist);
@@ -1237,7 +1240,21 @@ pub fn add_b2l_traces(
     };
     traces.b2l_rounds = b2l_rounds;
     traces.b2l_heads = b2l_heads;
+    let table_s = t_table.elapsed().as_secs_f64();
+    let t_spread = std::time::Instant::now();
+    let card = spread.is_some();
     traces.spread = Some(spread.unwrap_or_else(|| b2l_spread_table(program, records, hold)));
+    // `LAMBDA_VM_TRACE=b2lfill`: where a level's B2L fill goes.
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL: compressions {n} · round chunks {} · {} · rounds+heads {rounds_heads_s:.3} · \
+             byte table {table_s:.3} · spread {:.3} · total {:.3}",
+            traces.b2l_rounds.len(),
+            if card { "card records" } else { "host narrow" },
+            t_spread.elapsed().as_secs_f64(),
+            t_all.elapsed().as_secs_f64()
+        );
+    }
     Some(traces)
 }
 
@@ -1292,7 +1309,14 @@ pub(crate) fn b2l_fill_records(
         }))));
         start += size;
     }
+    let t_heads = std::time::Instant::now();
     let (heads, hist) = b2l_heads_narrow(program, records)?;
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL records: heads {:.3}",
+            t_heads.elapsed().as_secs_f64()
+        );
+    }
     let spread = HeldTable::Records(Records(Arc::new(B2lSpreadRecords { ops })));
     Some((rounds, heads, hist, spread))
 }
@@ -1488,7 +1512,14 @@ pub(crate) fn b2l_fill_narrow(
         rounds.push(HeldTable::Narrow(packed));
         start += size;
     }
+    let t_heads = std::time::Instant::now();
     let (heads, part) = b2l_heads_narrow(program, records)?;
+    if math::trace::on("b2lfill") {
+        eprintln!(
+            "B2L FILL narrow: heads {:.3}",
+            t_heads.elapsed().as_secs_f64()
+        );
+    }
     Some((rounds, heads, hist.merge(&part)))
 }
 
