@@ -28,6 +28,20 @@ fn b2l_basic_program_levels_verify_from_the_published_file() {
         run.times.base,
         run.proving_seconds()
     );
+    // The final proof's published transcript state, as the file carries it (each lane four
+    // little-endian bytes): under `blake2b-320` three words, the whole 40-byte state.
+    let layout = run.plan.top_layout();
+    let final_words = &run.proofs.last().expect("a final proof").public_words;
+    let state_lanes: Vec<u8> = (0..layout.state_words)
+        .flat_map(|w| final_words[layout.state(w)].1)
+        .flat_map(|lane| (lane.canonical() as u32).to_le_bytes())
+        .collect();
+    let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+    assert_eq!(
+        layout.state_words,
+        width.div_ceil(16),
+        "the state publishes the node width"
+    );
     let file = BlockLevelsFile::of_compression(&run, compression).expect("file");
     let bytes = file.to_published_bytes(compression).expect("bytes");
     let t = std::time::Instant::now();
@@ -51,5 +65,18 @@ fn b2l_basic_program_levels_verify_from_the_published_file() {
         .and_then(|(c, f)| f.verify_compression(&elf, c));
     println!("B2L-FILE hash={hash} tampered byte {at}: {refused:?}");
     assert!(refused.is_err(), "a tampered proof was accepted");
+    // A tamper in the state's last eight bytes (the BLAKE2b-320 tail under 320) is refused.
+    let state_at = bytes
+        .windows(state_lanes.len())
+        .position(|w| w == state_lanes.as_slice())
+        .expect("the file carries the published state");
+    let mut tampered = bytes.clone();
+    tampered[state_at + width - 1] ^= 1;
+    let refused = BlockLevelsFile::from_published(&tampered, Some(compression))
+        .and_then(|(c, f)| f.verify_compression(&elf, c));
+    println!(
+        "B2L-FILE hash={hash} state at {state_at}, {width} bytes; last state byte tampered: {refused:?}"
+    );
+    assert!(refused.is_err(), "a tampered state tail was accepted");
     println!("B2L-FILE hash={hash} verified");
 }

@@ -249,6 +249,11 @@ where
         self.hasher.clone().finalize().into()
     }
 
+    fn binding_state(&self) -> alloc::vec::Vec<u8> {
+        crate::hash_metrics::count_transcript_state::<T::Digest>();
+        T::binding_state(&self.hasher)
+    }
+
     fn sample_field_element(&mut self) -> FieldElement<F> {
         match T::CANDIDATES_PER_COORDINATE {
             None => F::sample_field_element_from(|| self.next_sample_u64()),

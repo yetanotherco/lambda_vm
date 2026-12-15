@@ -84,6 +84,18 @@ pub fn whir_sponge() -> WhirSponge {
     DefaultTranscript::new(&[])
 }
 
+/// The sponge's binding state, at the node width: what a statement publishes
+/// for a transcript (a leaf's front, a columns digest). `state()`'s 32 bytes
+/// at 32-byte nodes; under `blake2b-320` the whole 40-byte BLAKE2b-320 digest
+/// of what was absorbed (a 32-byte state caps collisions at 128 bits). The
+/// grinding seed and every challenge stay the 32-byte squeeze.
+pub fn sponge_state(t: &WhirSponge) -> Commitment {
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    t.binding_state()
+        .try_into()
+        .expect("the sponge's binding state is one node wide")
+}
+
 /// The leaf of a joint round-0 tree (`whir_chain::Round0Trees::One`):
 /// `values` is `blocks` equal coset blocks laid end to end, hashed under
 /// `Blake3Std` over a one-block prefix that carries the leaf's byte count, its

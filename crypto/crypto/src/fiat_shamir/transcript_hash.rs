@@ -48,6 +48,13 @@ pub trait TranscriptHash: 'static {
     /// A power-of-two query bound makes that threshold zero independently of
     /// this field-coordinate schedule. The batch size must be nonzero.
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize>;
+
+    /// The whole digest of what `digest` has absorbed, without advancing it:
+    /// the binding state ([`crate::fiat_shamir::is_transcript::IsTranscript::binding_state`]).
+    /// The 32-byte finalization for every 32-byte hash.
+    fn binding_state(digest: &Self::Digest) -> alloc::vec::Vec<u8> {
+        digest.clone().finalize().to_vec()
+    }
 }
 
 /// The Keccak-256 configuration used by a default `DefaultTranscript`.
@@ -134,4 +141,9 @@ impl TranscriptHash for Blake2b320TranscriptHash {
     const NAME: &'static str = "blake2b-320";
     const REVERSES_SQUEEZE: bool = true;
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(2);
+
+    /// All 40 bytes: the squeeze is 32, but a binding state is the whole digest.
+    fn binding_state(digest: &Self::Digest) -> alloc::vec::Vec<u8> {
+        digest.state40().to_vec()
+    }
 }

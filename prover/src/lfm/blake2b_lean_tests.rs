@@ -751,7 +751,8 @@ fn b2l_wrap_seam_is_the_base_backend() {
 
 /// ★ A transcript STEP under the build's BLAKE2b sponge equals the host's: seed, a node absorbed
 /// (40 bytes under 320: ten halves of three words), a squeeze, more bytes, a second squeeze, a
-/// candidate drawn off it, and the state. Under `blake2b-320` the second squeeze is over the
+/// candidate drawn off it, the state, and the published (binding) state: all 40 bytes of the
+/// BLAKE2b-320 digest under 320 (`IsTranscript::binding_state`). Under `blake2b-320` the second squeeze is over the
 /// carried 8 bytes, the reversed first squeeze and the new bytes (`Blake2b320Sponge`), so a
 /// replay that drops the carry differs from the host here.
 #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
@@ -780,6 +781,18 @@ fn b2l_transcript_step_is_the_host_sponge() {
     let s2 = h.sample();
     h.append_bytes(&extra[..8]);
     let st = h.state();
+    let wide = h.binding_state();
+    assert_eq!(wide.len(), multilinear::whir_hash::WHIR_DIGEST_BYTES);
+    assert_eq!(
+        &wide[..32],
+        &st[..],
+        "the squeeze is the binding state's first 32 bytes"
+    );
+    assert_eq!(
+        multilinear::whir_hash::sponge_state(&h).to_vec(),
+        wide,
+        "the published state is the binding state"
+    );
 
     let mut b = LfmBuilder::new();
     let felts: Vec<_> = vals.iter().map(|v| b.felt_const(*v)).collect();
@@ -799,7 +812,8 @@ fn b2l_transcript_step_is_the_host_sponge() {
     let r2 = t.sample(&mut b);
     t.append_halves(&extra_halves[..2]);
     let state = t.state(&mut b);
-    let outs: Vec<Cell> = [r1, r2, state]
+    let state_wide = t.state_wide(&mut b);
+    let outs: Vec<Cell> = [r1, r2, state, state_wide]
         .iter()
         .flat_map(|d| d.cells().to_vec())
         .collect();
@@ -822,6 +836,65 @@ fn b2l_transcript_step_is_the_host_sponge() {
         "second squeeze (over the carry under 320)"
     );
     assert_eq!(le(&state), st.to_vec(), "state");
+    // The published state: the whole node-width digest, its padding lanes zero.
+    let got = le(&state_wide);
+    assert_eq!(
+        got[..wide.len()],
+        wide[..],
+        "the in-circuit binding state is the host's (40 bytes under 320)"
+    );
+    assert!(got[wide.len()..].iter().all(|&x| x == 0), "padding lanes");
+}
+
+/// A group's fork absorbs the local argue's state as the host's does
+/// (`fork.append_bytes(&own.binding_state())`): the whole node-width state, 40 bytes under
+/// `blake2b-320`. The fork's own state after the absorb, in-circuit, equals the host's, so the
+/// two absorbed the same bytes; a 32-byte absorb (or a three-word root's padding) would differ.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn a_group_fork_absorbs_the_local_state_as_the_host_does() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::whir_transcript::WhirTranscript;
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    let bytes: Vec<u8> = (0..40u8)
+        .map(|i| i.wrapping_mul(29).wrapping_add(5))
+        .collect();
+    let tag = 7u64.to_le_bytes();
+
+    let mut own = multilinear::whir_hash::whir_sponge();
+    own.append_bytes(&bytes);
+    let mut fork = multilinear::whir_hash::whir_sponge();
+    fork.append_bytes(&tag);
+    fork.append_bytes(&own.binding_state());
+    let host = fork.binding_state();
+
+    let mut b = LfmBuilder::new();
+    let mut own_c = WhirTranscript::for_builder(&mut b);
+    own_c.absorb_const_bytes(&bytes);
+    let local = own_c.state_digest_wide(&mut b);
+    let mut fork_c = WhirTranscript::for_builder(&mut b);
+    fork_c.absorb_const_bytes(&tag);
+    fork_c.absorb_state(&mut b, local);
+    let after = fork_c.state_digest_wide(&mut b);
+    let outs: Vec<Cell> = after.cells().to_vec();
+    for c in &outs {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible");
+    let exec = execute(&program, &[]).expect("executes");
+    let got: Vec<u8> = after
+        .iter()
+        .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+        .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+        .collect();
+    assert_eq!(
+        got[..host.len()],
+        host[..],
+        "the fork absorbed the host's bytes"
+    );
 }
 
 /// A lean program whose only compressions are BLAKE2b ones turns a select

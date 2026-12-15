@@ -185,7 +185,8 @@ impl VerifierKey {
     /// digests. Version 2 then has a little-endian u32 count of inputs pairs,
     /// each a 32-byte inputs digest and the 32-byte stack digest of an entry.
     /// Each entry to EOF has a 32-byte stack digest, a little-endian u32 root
-    /// count and that many 32-byte roots.
+    /// count and that many roots of the build's node width (32 bytes, 40
+    /// under `blake2b-320`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
@@ -218,10 +219,15 @@ impl VerifierKey {
         while reader.left() != 0 {
             let stack = *digest(&mut reader)?.as_bytes();
             let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
-            let len = count.checked_mul(32).ok_or("too many verifier key roots")?;
+            // A root is a whole WHIR node: 32 bytes, 40 under `blake2b-320`
+            // ([`Self::to_bytes`] writes each root whole).
+            let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+            let len = count
+                .checked_mul(width)
+                .ok_or("too many verifier key roots")?;
             let roots = reader
                 .take(len)?
-                .chunks_exact(32)
+                .chunks_exact(width)
                 .map(|root| root.try_into().unwrap())
                 .collect();
             if entries.insert(stack, roots).is_some() {
@@ -449,6 +455,32 @@ pub(super) fn check_default_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key round-trips its roots whole at the build's node width: several
+    /// distinct roots whose every byte, the tail of a 40-byte node included,
+    /// is nonzero and differs, come back equal (the reader once took 32 bytes
+    /// a root while the writer wrote 40), and a cut last byte is refused.
+    #[test]
+    fn a_key_round_trips_whole_node_width_roots() {
+        let root = |seed: u8| -> Commitment {
+            core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8 + 1))
+        };
+        let mut entries = KeyEntries::new();
+        entries.insert([1u8; 32], vec![root(1), root(2), root(3)]);
+        entries.insert([2u8; 32], vec![root(4)]);
+        let key = VerifierKey {
+            format: blake3::hash(b"format"),
+            elf: blake3::hash(b"elf"),
+            entries,
+            inputs: BTreeMap::from([([9u8; 32], [2u8; 32])]),
+        };
+        let bytes = key.to_bytes();
+        let back = VerifierKey::from_bytes(&bytes).expect("a written key reads back");
+        assert_eq!(back.entries, key.entries);
+        assert_eq!(back.inputs, key.inputs);
+        assert_eq!(back.to_bytes(), bytes);
+        assert!(VerifierKey::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
 
     /// Every input of a prepared stack's columns moves its inputs digest:
     /// the ELF, the tag, the config, the shapes, the table order and kinds, and each

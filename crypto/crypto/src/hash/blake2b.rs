@@ -38,6 +38,15 @@ pub struct Blake2b320Sponge {
     inner: Blake2b320,
 }
 
+impl Blake2b320Sponge {
+    /// The whole 40-byte BLAKE2b-320 digest of what has been absorbed, without
+    /// advancing the chain: the binding state a 160-bit statement publishes
+    /// (the squeeze stays [`FixedOutput`]'s first 32 bytes).
+    pub fn state40(&self) -> [u8; 40] {
+        FixedOutput::finalize_fixed(self.inner.clone()).into()
+    }
+}
+
 impl HashMarker for Blake2b320Sponge {}
 
 impl OutputSizeUser for Blake2b320Sponge {

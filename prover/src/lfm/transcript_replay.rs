@@ -332,6 +332,13 @@ impl TranscriptReplay {
         edsl::wrap_hash_bytes(b, &packed, self.segment_len)
     }
 
+    /// [`Self::state`] at the node width ([`edsl::wrap_hash_bytes_wide`]): the binding state a
+    /// statement publishes. 40 bytes under `blake2b-320`, [`Self::state`] otherwise.
+    pub fn state_wide(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
+        let packed = self.pack_segment(b);
+        edsl::wrap_hash_bytes_wide(b, &packed, self.segment_len)
+    }
+
     /// Emit-time buffer position, for tests that pin the consumption schedule.
     pub fn out_pos(&self) -> usize {
         self.out_pos
