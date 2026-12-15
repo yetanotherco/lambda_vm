@@ -1304,7 +1304,7 @@ __device__ __forceinline__ void gkr_round_gruen_body(
     uint32_t want_h0, uint64_t stored, uint64_t *__restrict__ d_partials, unsigned int *d_ticket,
     uint64_t *d_slot, uint64_t seq);
 
-extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_round_gruen(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
     uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
@@ -1313,7 +1313,7 @@ extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen(
                                        e_lo, low, want_h0, 0, d_partials, nullptr, nullptr, 0);
 }
 
-extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_real(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_round_gruen_real(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
     uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
@@ -1323,7 +1323,7 @@ extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_real(
 }
 
 // The two rounds again with their sums through a slot (`slot_sums`): no second launch.
-extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_slot(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_round_gruen_slot(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
     uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
@@ -1333,7 +1333,7 @@ extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_slot(
                                       e_lo, low, want_h0, 0, d_partials, d_ticket, d_slot, seq);
 }
 
-extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_real_slot(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_round_gruen_real_slot(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
     uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
