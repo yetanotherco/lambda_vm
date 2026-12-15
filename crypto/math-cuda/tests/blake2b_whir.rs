@@ -130,7 +130,7 @@ fn b2_leaves_match_the_host() {
                 let at = if bits == 0 {
                     j
                 } else {
-                    (j.reverse_bits() >> (64 - bits)) as usize
+                    j.reverse_bits() >> (64 - bits)
                 };
                 assert_eq!(
                     &got_rev[at * outlen..(at + 1) * outlen],
@@ -234,7 +234,7 @@ fn b2_joint_leaves_match_the_host() {
                         bytes.extend(felt_bytes(&vals));
                     }
                     let want = host(outlen, &bytes);
-                    let at = (j.reverse_bits() >> (64 - bits)) as usize;
+                    let at = j.reverse_bits() >> (64 - bits);
                     assert_eq!(
                         &got[at * outlen..(at + 1) * outlen],
                         &want[..],
