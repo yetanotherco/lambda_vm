@@ -85,8 +85,9 @@ fn launch1(n: u64) -> LaunchConfig {
     }
 }
 
-/// Base and ext3 coset leaves and the bit-reversed variant: leaf `j` hashes
-/// `codeword[j + t * num_leaves]`, canonical big-endian bytes.
+/// Base and extension coset leaves and the bit-reversed variant: leaf `j`
+/// hashes `codeword[j + t * num_leaves]`, canonical big-endian bytes, every
+/// coordinate of an extension value (3, or 4 under `ext4`).
 #[test]
 fn b2_leaves_match_the_host() {
     let s = stream();
@@ -138,8 +139,10 @@ fn b2_leaves_match_the_host() {
                     "rev leaf {j}"
                 );
             }
-            // ext3
-            let cw3 = rng_vals((num_leaves * block * 3) as usize, 7 + block);
+            // Extension leaves: `EXT_DEGREE` coordinates a value (4 under
+            // `ext4`), as the host's `whir_hash` leaf streams them.
+            let d = math_cuda::EXT_DEGREE;
+            let cw3 = rng_vals((num_leaves * block) as usize * d, 7 + block);
             let d_cw3 = s.clone_htod(&cw3).unwrap();
             let mut out3 = s.alloc_zeros::<u8>(num_leaves as usize * outlen).unwrap();
             unsafe {
@@ -155,14 +158,14 @@ fn b2_leaves_match_the_host() {
             for j in 0..num_leaves as usize {
                 let mut vals = vec![];
                 for t in 0..block as usize {
-                    let at = (j + t * num_leaves as usize) * 3;
-                    vals.extend_from_slice(&cw3[at..at + 3]);
+                    let at = (j + t * num_leaves as usize) * d;
+                    vals.extend_from_slice(&cw3[at..at + d]);
                 }
                 let want = host(outlen, &felt_bytes(&vals));
                 assert_eq!(
                     &got3[j * outlen..(j + 1) * outlen],
                     &want[..],
-                    "ext3 leaf {j}"
+                    "extension leaf {j} (degree {d})"
                 );
             }
         }
