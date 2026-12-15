@@ -1,4 +1,4 @@
-use super::join_split_probe::{PairExchange, SilentParts, TamperedParts};
+use super::join_split_probe::{PairExchange, SilentParts, TamperedParts, TamperedReceipts};
 use super::*;
 use crate::block_whir::{BlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
 use crate::lfm::{
@@ -4694,7 +4694,9 @@ fn the_claims_lane_is_one_pool_for_the_process() {
 /// bytes when the worker's parts are lost, when they arrive well formed and
 /// wrong (the coordinator's check of the assembled proof refuses them: without
 /// it the moved value would be in the bytes), and when the worker sends
-/// nothing: the coordinator proves the worker's group itself. Under the
+/// nothing: the coordinator proves the worker's group itself. And when the
+/// worker's receipt is not its commit (one root byte flipped): the
+/// coordinator refuses that front and proves the join again whole. Under the
 /// deterministic grind (the nonce enters the transcript; a re-run in a child
 /// sets it). Box gate only (about 90 s on a laptop's CPU).
 #[test]
@@ -4742,7 +4744,9 @@ fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
     let whole = prove_filled_level_observed(&level, fill(), clock, "join", &observe).unwrap();
     let whole_seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(whole_seen.len(), groups);
-    for case in ["honest", "lost", "tampered", "absent"] {
+    let refill = || Ok::<_, String>(fill());
+    let refill: &dyn Fn() -> Result<LfmFilled, String> = &refill;
+    for case in ["honest", "lost", "tampered", "absent", "receipt"] {
         let (mut coordinator, worker) = PairExchange::pair(groups, &[1]);
         let split = std::thread::scope(|scope| {
             let share = scope.spawn(|| match case {
@@ -4752,17 +4756,19 @@ fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
                 }
                 "lost" => prove_join_share(&level, fill(), clock, &mut SilentParts(worker)),
                 "tampered" => prove_join_share(&level, fill(), clock, &mut TamperedParts(worker)),
+                "receipt" => prove_join_share(&level, fill(), clock, &mut TamperedReceipts(worker)),
                 _ => {
                     drop(worker);
                     Ok(())
                 }
             });
-            let proof = prove_filled_level_split(
+            let proof = prove_filled_level_split_or_whole(
                 &level,
                 fill(),
                 clock,
                 "join",
                 Some(&mut coordinator),
+                Some(refill),
                 &observe,
             );
             share.join().unwrap().unwrap();

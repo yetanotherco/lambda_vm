@@ -493,6 +493,33 @@ fn prove_filled_level_observed(
         .ok_or_else(|| "a whole level prove returned no proof".into())
 }
 
+/// [`prove_filled_level_split`], the level proved again whole from `refill`
+/// when this process assembles a split whose front it refuses (a peer
+/// receipt that is not this host's commit of that group: every challenge
+/// drawn from that front is another prove's). The observer sees the groups
+/// once, from the proof returned: a split calls it only after its check.
+fn prove_filled_level_split_or_whole(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    stage: &str,
+    split: Option<&mut dyn GroupExchange>,
+    refill: Option<&dyn Fn() -> Result<LfmFilled, String>>,
+    on_group: super::wlfm::WlfmObserver<'_>,
+) -> Result<Option<WlfmProof>, String> {
+    let assembles = split.as_ref().is_some_and(|exchange| exchange.assembles());
+    match prove_filled_level_split(level, filled, clock, stage, split, on_group) {
+        Err(error) if assembles && error.starts_with(super::wlfm::SPLIT_FRONT_REFUSED) => {
+            let refill =
+                refill.ok_or_else(|| format!("{error}; no input kept to prove the join whole"))?;
+            eprintln!("JOIN SPLIT: {error}; the join is proved whole here");
+            clock.mark("join-split-front-refused");
+            prove_filled_level_split(level, refill()?, clock, stage, None, on_group)
+        }
+        proved => proved,
+    }
+}
+
 /// [`prove_filled_level_observed`], its groups split with a peer when
 /// `split` is given ([`super::wlfm::prove_wlfm_traces_split`]): `None` on
 /// the process that only contributes its groups.
@@ -1724,12 +1751,19 @@ fn prove_built_join_split(
                 .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
                 .collect::<Result<Vec<_>, String>>()
         });
-        let proof =
-            super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)
-                .and_then(|filled| {
-                    mark_filled_level(&filled, clock, "join");
-                    prove_filled_join_split(level, filled, clock, format, split)
-                });
+        let fill =
+            || super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher);
+        let proof = fill().and_then(|filled| {
+            mark_filled_level(&filled, clock, "join");
+            prove_filled_join_split(
+                level,
+                filled,
+                clock,
+                format,
+                split,
+                Some(&fill as &dyn Fn() -> _),
+            )
+        });
         let claims = claims
             .join()
             .unwrap_or_else(|_| Err("a leaf's replay panicked".into()));
@@ -1771,6 +1805,7 @@ fn prove_filled_join_split(
     clock: Clock,
     format: JoinFormat,
     mut split: Option<&mut dyn GroupExchange>,
+    refill: Option<&dyn Fn() -> Result<LfmFilled, String>>,
 ) -> Result<(WlfmProof, Option<levels::StreamedNext>), String> {
     if split
         .as_deref()
@@ -1781,7 +1816,15 @@ fn prove_filled_join_split(
     let assembled = |proof: Option<WlfmProof>| proof.ok_or("the join's assembler has no proof");
     let a = &level.build.artifacts;
     if a.prep != WlfmPrep::Digested || !wrap_stream_setting()? {
-        let proof = prove_filled_level_split(level, filled, clock, "join", split, &|_| {})?;
+        let proof = prove_filled_level_split_or_whole(
+            level,
+            filled,
+            clock,
+            "join",
+            split,
+            refill,
+            &|_| {},
+        )?;
         return Ok((assembled(proof)?, None));
     }
     let public = filled.public_words().to_vec();
@@ -1809,11 +1852,18 @@ fn prove_filled_join_split(
                 false,
             )
         });
-        let proof =
-            prove_filled_level_split(level, filled, clock, "join", split.take(), &|opened| {
+        let proof = prove_filled_level_split_or_whole(
+            level,
+            filled,
+            clock,
+            "join",
+            split.take(),
+            refill,
+            &|opened| {
                 pieces.send(&child, &public, &tx, opened);
-            })
-            .and_then(|proof| Ok(assembled(proof)?));
+            },
+        )
+        .and_then(|proof| Ok(assembled(proof)?));
         drop(tx);
         pieces.finish(3)?;
         let streamed = wrap
@@ -1942,6 +1992,9 @@ pub(crate) struct BuiltJoin {
     level: Level,
     format: JoinFormat,
     filled: Option<LfmFilled>,
+    /// The join's input words, each leaf's arena whole, when the build was
+    /// asked to keep them ([`build_early_join`]'s `keep_arenas`).
+    kept: Option<Vec<Vec<super::LfmWord>>>,
     children: Vec<WlfmChild>,
     claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>>,
     /// The leaves whose proofs had not arrived when the last piece landed.
@@ -1969,10 +2022,19 @@ impl BuiltJoin {
             .filled
             .take()
             .ok_or("missing streamed join execution")?;
+        let level = &self.level;
+        let refill = self.kept.as_ref().map(|arenas| {
+            move || {
+                super::wlfm::execute_and_fill(&level.program, arenas, level.build.artifacts.hasher)
+            }
+        });
+        let refill = refill
+            .as_ref()
+            .map(|f| f as &dyn Fn() -> Result<LfmFilled, String>);
         // Read the outstanding leaf proofs beside the join's prove.
         let Some(rest) = self.rest.take() else {
             let (proof, wrap) =
-                prove_filled_join_split(&self.level, filled, clock, self.format, split)?;
+                prove_filled_join_split(&self.level, filled, clock, self.format, split, refill)?;
             self.proved = Some(proof);
             self.streamed_wrap = wrap;
             return Ok(());
@@ -1984,7 +2046,7 @@ impl BuiltJoin {
                 clock.mark("join-leaves-checked");
                 Ok::<_, String>(())
             });
-            let proved = prove_filled_join_split(level, filled, clock, self.format, split);
+            let proved = prove_filled_join_split(level, filled, clock, self.format, split, refill);
             let checked = checks
                 .join()
                 .map_err(|_| "the join's leaf checks panicked".to_string())
@@ -2301,6 +2363,44 @@ impl JoinLander {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The leaves' arenas whole from the pieces that landed, by their places in
+/// `layout` (each piece once, the arenas tiled).
+fn kept_arenas(
+    layout: &[ArenaPiece],
+    mut landed: Vec<(usize, Vec<super::LfmWord>)>,
+) -> Result<Vec<Vec<super::LfmWord>>, String> {
+    let leaves = layout
+        .iter()
+        .map(|p| p.arena as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut arenas: Vec<Vec<super::LfmWord>> = vec![Vec::new(); leaves];
+    let mut places: Vec<(u32, u32, u32)> = Vec::with_capacity(landed.len());
+    for (index, _) in &landed {
+        let piece = layout
+            .iter()
+            .find(|p| p.group == *index)
+            .ok_or("a kept join piece has no place")?;
+        places.push((piece.arena, piece.start, piece.len));
+    }
+    let mut order: Vec<usize> = (0..landed.len()).collect();
+    order.sort_by_key(|&i| (places[i].0, places[i].1));
+    for i in order {
+        let (arena, start, len) = places[i];
+        let words = std::mem::take(&mut landed[i].1);
+        let arena = &mut arenas[arena as usize];
+        if arena.len() != start as usize || words.len() != len as usize {
+            return Err("the kept join pieces do not tile their arenas".into());
+        }
+        arena.extend(words);
+    }
+    Ok(arenas)
+}
+
+/// `keep_arenas`: the join's input words are kept beside its fill
+/// ([`BuiltJoin::kept`]), so a split join whose front is refused is proved
+/// again whole (about 26 MB on the 160-bit B join).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_early_join(
     children: &[WlfmChild],
     layout: &BlockLayout,
@@ -2309,6 +2409,7 @@ pub(crate) fn build_early_join(
     bound: Option<Commitment>,
     clock: Clock,
     inputs: mpsc::Receiver<JoinInput>,
+    keep_arenas: bool,
 ) -> Result<BuiltJoin, String> {
     check_leaf_stop(
         format.stop,
@@ -2345,7 +2446,14 @@ pub(crate) fn build_early_join(
                 ),
             );
             let arenas = lander.arena_pieces();
-            let pieces = std::iter::from_fn(|| lander.next_piece(children, &mut claims, clock));
+            let layout = keep_arenas.then(|| arenas.clone());
+            let mut landed: Vec<(usize, Vec<super::LfmWord>)> = Vec::new();
+            let pieces = std::iter::from_fn(|| lander.next_piece(children, &mut claims, clock))
+                .inspect(|piece| {
+                    if let (true, Ok((index, words))) = (keep_arenas, piece) {
+                        landed.push((*index, words.clone()));
+                    }
+                });
             let (filled, times) = levels::stream_level_over_arenas(
                 &program,
                 arenas,
@@ -2364,14 +2472,19 @@ pub(crate) fn build_early_join(
             );
             mark_filled_level(&filled, clock, "join");
             let rest = lander.proved.iter().any(|&p| !p).then_some(lander);
-            Ok((Some(filled), claims, rest))
+            let kept = layout
+                .map(|layout| kept_arenas(&layout, landed))
+                .transpose()?;
+            Ok((Some(filled), claims, (rest, kept)))
         },
     )?;
+    let (rest, kept) = rest;
     let level = Level { program, build };
     Ok(BuiltJoin {
         level,
         format,
         filled,
+        kept,
         children: children.to_vec(),
         claims,
         rest,

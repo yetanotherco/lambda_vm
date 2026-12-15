@@ -3952,6 +3952,11 @@ pub(crate) fn split_worker_groups(groups: usize) -> Vec<usize> {
     if groups >= 2 { vec![1] } else { Vec::new() }
 }
 
+/// The start of a split prove's error when the assembler refuses the front:
+/// a peer receipt is not this host's commit of that group, so no group of
+/// that front is kept and the level is proved again whole.
+pub(crate) const SPLIT_FRONT_REFUSED: &str = "split front refused:";
+
 /// Opened groups by canonical index, as the exchange carries them.
 pub(crate) type OpenedGroups = Vec<(usize, GroupParts<F, E>)>;
 
@@ -4206,7 +4211,7 @@ fn prove_split<'a>(
         for (g, block) in &committed {
             if !block.replica_receipt(Vec::new()).matches(&plan.groups[*g]) {
                 return Err(format!(
-                    "the peer's receipt for group {g} is not this host's commit of it"
+                    "{SPLIT_FRONT_REFUSED} the peer's receipt for group {g} is not this host's commit of it"
                 ));
             }
         }

@@ -767,9 +767,60 @@ impl LeafPieceReply {
     }
 }
 
-/// How long either side of a split join waits for the other's receipts or
-/// parts before the coordinator proves the worker's groups itself.
-const JOIN_PEER_WAIT: Duration = Duration::from_secs(10);
+/// How long the coordinator waits for the worker's split-join receipts
+/// (from the end of the leaf relay) or opened groups before it proves the
+/// worker's groups itself: on the 160-bit pair the worker's groups arrive by
+/// +1.64 s of a 1.78 s join (B, 12-15), so a stalled but connected worker
+/// costs at most this, not a block.
+const JOIN_PEER_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the worker waits for the coordinator's side of a split join (its
+/// OpenedAll going out, the coordinator's receipts) before it abstains. The
+/// coordinator always sends its receipts in a split attempt (empty when it
+/// does not exchange), so this bounds only a coordinator that stalled.
+const JOIN_WORKER_WAIT: Duration = Duration::from_secs(10);
+
+/// The worker abstains from a split join (the coordinator proves the join
+/// alone) when the host has less memory available than this, in KiB: its
+/// share fills the whole join beside its leaf (+3.6 GB of peak resident set
+/// on the 160-bit B join, 31.6 GB against 28.0), and a worker killed for
+/// memory is gone for the blocks after it.
+const JOIN_SHARE_MIN_AVAILABLE_KIB: u64 = 8 << 20;
+
+/// This process's peak resident set since its last reset and the host's
+/// available memory, in KiB (Linux; `None` elsewhere).
+fn memory_kib() -> (Option<u64>, Option<u64>) {
+    let field = |path: &str, key: &str| -> Option<u64> {
+        std::fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    };
+    (
+        field("/proc/self/status", "VmHWM:"),
+        field("/proc/meminfo", "MemAvailable:"),
+    )
+}
+
+/// The groups the pair's worker proves in a split join of `groups` groups
+/// ([`crate::lfm::wlfm::split_worker_groups`]); under the test fault
+/// `join-one-group` (both hosts, the first split attempt of each process),
+/// none: the coordinator proves the join alone, as for a one-group join.
+fn worker_groups(groups: usize) -> Vec<usize> {
+    #[cfg(any(test, feature = "test-faults"))]
+    {
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        if fault_is("join-one-group") && !FIRED.swap(true, Ordering::SeqCst) {
+            eprintln!("CLUSTER TEST: this split join is one group's");
+            return Vec::new();
+        }
+    }
+    crate::lfm::wlfm::split_worker_groups(groups)
+}
 
 /// The coordinator's start of a split join (design D-160-JOIN-SPLIT: the
 /// pair's compression-1 final join is proved by both hosts, the worker's
@@ -809,17 +860,90 @@ enum JoinOut {
 
 /// The coordinator's end of a split join: it reads the worker's frames only
 /// once the leaf relay and Finish are done (`go`), and assembles.
+///
+/// Every split attempt sends the worker exactly one JoinReceipts: ours, or an
+/// empty one when the coordinator did not exchange (a one-group join, a join
+/// that failed first), sent when this end is dropped, so the worker's reader
+/// always ends. A read that fails (a timeout can leave a frame half read)
+/// marks the session not finished: it is dialled again, never reused.
 struct CoordinatorSplit<'a> {
     peer: &'a Connection,
     attempt: Attempt,
     plan: PlanSeal,
     go: mpsc::Receiver<()>,
     clock: Clock,
+    /// The coordinator's [`Coordinator::finished`].
+    finished: &'a AtomicBool,
+    /// The coordinator's [`Coordinator::split_drain`]: the worker's Finish is
+    /// still to be read (cleared when a reply read here was that Finish).
+    drain: &'a AtomicBool,
+    receipts_sent: bool,
+}
+
+impl CoordinatorSplit<'_> {
+    /// One frame of `kinds` (or the worker's Finish) from the worker; any
+    /// error leaves the session unusable for the next job.
+    fn read(&self, kinds: &[Kind]) -> Result<(Kind, AlignedVec), String> {
+        let mut admitted = kinds.to_vec();
+        admitted.push(Kind::Finish);
+        let read = self.peer.reader().receive(
+            Instant::now() + JOIN_PEER_WAIT,
+            Some(self.attempt),
+            &admitted,
+        );
+        match read {
+            Ok((_, kind, bytes)) => {
+                if kind == Kind::Finish {
+                    self.drain.store(false, Ordering::Relaxed);
+                }
+                Ok((kind, bytes))
+            }
+            Err(error) => {
+                self.finished.store(false, Ordering::Relaxed);
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn send_receipts(&mut self, receipts: Vec<(u32, Committed<E>)>) -> Result<(), String> {
+        self.receipts_sent = true;
+        let msg = JoinReceiptsMsg {
+            plan: self.plan,
+            receipts,
+        };
+        self.peer
+            .send_sized_marked(
+                Instant::now() + JOIN_PEER_WAIT,
+                self.attempt,
+                Kind::JoinReceipts,
+                &msg,
+                Some((self.clock, &"join-receipts")),
+            )
+            .map(|_| ())
+            .map_err(|e| {
+                self.finished.store(false, Ordering::Relaxed);
+                e.to_string()
+            })
+    }
+}
+
+impl Drop for CoordinatorSplit<'_> {
+    fn drop(&mut self) {
+        // After Finish (the worker's reader takes receipts only then); a
+        // relay that ended without Finish ended the attempt.
+        if !self.receipts_sent && self.go.recv().is_ok() {
+            let sent = self.send_receipts(Vec::new());
+            self.clock.mark_with(
+                "join-receipts-empty-sent",
+                format_args!(" ok={}", sent.is_ok()),
+            );
+        }
+    }
 }
 
 impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
     fn own(&self, groups: usize) -> Vec<usize> {
-        let worker = crate::lfm::wlfm::split_worker_groups(groups);
+        let worker = worker_groups(groups);
         (0..groups).filter(|g| !worker.contains(g)).collect()
     }
 
@@ -834,31 +958,10 @@ impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
         self.go
             .recv()
             .map_err(|_| "the leaf relay ended without Finish")?;
-        let deadline = Instant::now() + JOIN_PEER_WAIT;
-        let msg = JoinReceiptsMsg {
-            plan: self.plan,
-            receipts: own.iter().map(|(g, r)| (*g as u32, r.clone())).collect(),
-        };
-        self.peer
-            .send_sized_marked(
-                deadline,
-                self.attempt,
-                Kind::JoinReceipts,
-                &msg,
-                Some((self.clock, &"join-receipts")),
-            )
-            .map_err(|e| e.to_string())?;
+        self.send_receipts(own.iter().map(|(g, r)| (*g as u32, r.clone())).collect())?;
         // A worker that does not share the join sends its Finish instead:
         // read whole, so the session's stream stays in step.
-        let (_, kind, bytes) = self
-            .peer
-            .reader()
-            .receive(
-                deadline,
-                Some(self.attempt),
-                &[Kind::JoinReceipts, Kind::Finish],
-            )
-            .map_err(|e| e.to_string())?;
+        let (kind, bytes) = self.read(&[Kind::JoinReceipts])?;
         if kind == Kind::Finish {
             return Err("the worker finished without its share of the join".into());
         }
@@ -886,16 +989,7 @@ impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
         &mut self,
         seal: &multilinear::whir_commit::Commitment,
     ) -> Result<crate::lfm::wlfm::OpenedGroups, String> {
-        let deadline = Instant::now() + JOIN_PEER_WAIT;
-        let (_, kind, bytes) = self
-            .peer
-            .reader()
-            .receive(
-                deadline,
-                Some(self.attempt),
-                &[Kind::JoinParts, Kind::Finish],
-            )
-            .map_err(|e| e.to_string())?;
+        let (kind, bytes) = self.read(&[Kind::JoinParts])?;
         if kind == Kind::Finish {
             return Err("the worker finished without its opened groups".into());
         }
@@ -932,9 +1026,9 @@ impl WorkerSplit<'_> {
     /// A share that failed sends what the coordinator waits for next, empty:
     /// the coordinator then proves the worker's groups at once.
     fn abstain(&mut self) {
-        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let deadline = Instant::now() + JOIN_WORKER_WAIT;
         let sent = if !self.receipts_sent {
-            if self.opened_all.recv_timeout(JOIN_PEER_WAIT).is_err() {
+            if self.opened_all.recv_timeout(JOIN_WORKER_WAIT).is_err() {
                 return;
             }
             self.socket.send(
@@ -968,7 +1062,7 @@ impl WorkerSplit<'_> {
 
 impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
     fn own(&self, groups: usize) -> Vec<usize> {
-        crate::lfm::wlfm::split_worker_groups(groups)
+        worker_groups(groups)
     }
 
     fn assembles(&self) -> bool {
@@ -980,9 +1074,9 @@ impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
         own: &[(usize, Committed<E>)],
     ) -> Result<Vec<(usize, Committed<E>)>, String> {
         self.opened_all
-            .recv_timeout(JOIN_PEER_WAIT)
+            .recv_timeout(JOIN_WORKER_WAIT)
             .map_err(|_| "the leaf's OpenedAll was not sent")?;
-        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let deadline = Instant::now() + JOIN_WORKER_WAIT;
         let msg = JoinReceiptsMsg {
             plan: self.plan,
             receipts: own.iter().map(|(g, r)| (*g as u32, r.clone())).collect(),
@@ -999,7 +1093,7 @@ impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
         self.receipts_sent = true;
         let reply = self
             .peer
-            .recv_timeout(JOIN_PEER_WAIT)
+            .recv_timeout(JOIN_WORKER_WAIT)
             .map_err(|_| "no receipts from the coordinator")?;
         self.clock.mark("join-receipts-received-C");
         if reply.plan != self.plan {
@@ -1024,7 +1118,7 @@ impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
         };
         self.socket
             .send_sized_marked(
-                Instant::now() + JOIN_PEER_WAIT,
+                Instant::now() + JOIN_WORKER_WAIT,
                 self.attempt,
                 Kind::JoinParts,
                 &msg,
@@ -1279,6 +1373,10 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     clock: Clock,
     compression: ProofCompression,
     finished: AtomicBool,
+    /// The attempt split its join with the worker, whose Finish then comes
+    /// after its share and is read once the attempt's levels are proved
+    /// ([`drain_split_finish`]).
+    split_drain: AtomicBool,
     resident: bool,
 }
 
@@ -1362,6 +1460,7 @@ impl<'a> Coordinator<'a> {
             clock,
             compression,
             finished: AtomicBool::new(false),
+            split_drain: AtomicBool::new(false),
             resident: session.is_some(),
         })
     }
@@ -2096,8 +2195,48 @@ fn prove_as<'a>(
     ))
 }
 
+/// A split attempt's last read of a resident worker ([`Coordinator::split_drain`]):
+/// what the worker sent that the join did not read (an abstention, replies
+/// after the coordinator stopped waiting), up to its Finish. A worker whose
+/// Finish does not come leaves the session unusable: it is dialled again for
+/// the next job. Its Finish follows its share, so it is in by now on a
+/// healthy pair.
+fn drain_split_finish(coordinator: &Coordinator<'_>) {
+    if !coordinator.split_drain.swap(false, Ordering::Relaxed)
+        || !coordinator.finished.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let deadline = Instant::now() + SESSION_CONTROL_TIMEOUT;
+    let clock = coordinator.clock;
+    let mut reader = coordinator.peers[0].reader();
+    let mut skipped = 0usize;
+    loop {
+        match reader.receive(
+            deadline,
+            Some(coordinator.attempt),
+            &[Kind::JoinReceipts, Kind::JoinParts, Kind::Finish],
+        ) {
+            Ok((_, Kind::Finish, _)) => {
+                clock.mark_with("finish-received-W0", format_args!(" skipped={skipped}"));
+                return;
+            }
+            Ok(_) => skipped += 1,
+            Err(error) => {
+                coordinator.finished.store(false, Ordering::Relaxed);
+                clock.mark("finish-failed-W0");
+                eprintln!(
+                    "CLUSTER TCP: worker 0 missing its Finish after the split join; the session is dialled again: {error}"
+                );
+                return;
+            }
+        }
+    }
+}
+
 /// `split`: the pair's join is split with its worker, whose Finish then comes
-/// after its share of the join; it is not waited for here.
+/// after its share of the join; it is read after the attempt's levels
+/// ([`drain_split_finish`]), not here.
 fn finish_peers(coordinator: &Coordinator<'_>, split: bool) {
     let limit = if coordinator.resident {
         SESSION_CONTROL_TIMEOUT
@@ -2434,12 +2573,25 @@ fn build_join_from_artifacts(
         Some(bounds.join),
         clock,
         proofs,
+        split.is_some(),
     )
     .map_err(fail)?;
     local_free
         .recv()
         .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
     clock.mark("join-local-card-free");
+    #[cfg(any(test, feature = "test-faults"))]
+    {
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        if split.is_some()
+            && fault_is("join-fails-before-receipts")
+            && !FIRED.swap(true, Ordering::SeqCst)
+        {
+            return Err(fail(
+                "test fault: the coordinator's split join fails before its receipts",
+            ));
+        }
+    }
     level
         .prove_filled_split(
             clock,
@@ -2495,12 +2647,16 @@ fn open_levels(
         && coordinator.peers.len() == 1
         && coordinator.compression == ProofCompression::One;
     let (go_tx, go_rx) = mpsc::channel::<()>();
+    coordinator.split_drain.store(split_join, Ordering::Relaxed);
     let split = split_join.then(|| CoordinatorSplit {
         peer: &coordinator.peers[0],
         attempt: coordinator.attempt,
         plan: bind.digest,
         go: go_rx,
         clock,
+        finished: &coordinator.finished,
+        drain: &coordinator.split_drain,
+        receipts_sent: false,
     });
     let (free_tx, free_rx) = mpsc::channel();
     let mut piece_bytes = vec![0usize; coordinator.peers.len()];
@@ -3679,6 +3835,15 @@ impl Worker<'_> {
                 return Ok(());
             };
             self.clock.mark("join-start-received");
+            let enough_memory = || -> Result<(), Error> {
+                match memory_kib().1 {
+                    Some(kib) if kib < JOIN_SHARE_MIN_AVAILABLE_KIB => Err(fail(format!(
+                        "{} MiB available, under the share's floor: the coordinator proves the join",
+                        kib >> 10
+                    ))),
+                    _ => Ok(()),
+                }
+            };
             let mut exchange = WorkerSplit {
                 socket: self.socket,
                 attempt: self.attempt,
@@ -3693,6 +3858,7 @@ impl Worker<'_> {
                 if start.plan != plan {
                     return Err(fail("a JoinStart for another plan"));
                 }
+                enough_memory()?;
                 let compression =
                     ProofCompression::from_compression_code(start.compression).map_err(fail)?;
                 let own_child = child
@@ -3720,16 +3886,28 @@ impl Worker<'_> {
                     Some(bounds.join),
                     self.clock,
                     inputs,
+                    false,
                 )
                 .map_err(fail)?;
                 card_free
                     .recv()
                     .map_err(|_| fail("the worker's leaf ended unproved"))?;
+                enough_memory()?;
                 self.clock.mark("join-share-card-free");
                 built.prove_share(self.clock, &mut exchange).map_err(fail)?;
-                self.clock.mark("join-share-sent");
+                let (peak, available) = memory_kib();
+                self.clock.mark_with(
+                    "join-share-sent",
+                    format_args!(" peak_rss_kib={peak:?} available_kib={available:?}"),
+                );
                 Ok(())
             })();
+            if let Err(error) = &proved {
+                eprintln!(
+                    "CLUSTER TCP: worker {} abstains from the split join: {error}",
+                    self.id
+                );
+            }
             if proved.is_err() {
                 exchange.abstain();
             }
@@ -4232,6 +4410,9 @@ fn serve_attempt(
         Incoming::Session(guest, (attempt, bytes)) => (attempt, bytes, Some(guest)),
     };
     let clock = Clock::new(Instant::now(), attempt, Some(id));
+    // Each attempt's peak resident set from its own start (Linux): the
+    // resident worker's peak a block, stamped when the attempt finishes.
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
     clock.mark("attempt-start");
     let input_deadline = Instant::now() + topology.commit;
     let report_refusal = |error: &Error| report_error(socket, attempt, error);
@@ -4361,11 +4542,9 @@ fn serve_attempt(
                 }
             }
             if split {
-                let receipts = reader.receive(
-                    Instant::now() + JOIN_PEER_WAIT,
-                    Some(attempt),
-                    &[Kind::JoinReceipts],
-                );
+                // The coordinator sends one in every split attempt (empty
+                // when it did not exchange): wait for it as long as for Finish.
+                let receipts = reader.receive(open_deadline, Some(attempt), &[Kind::JoinReceipts]);
                 match receipts {
                     Ok((_, kind, bytes)) => {
                         let _ = jtx.send((kind, bytes));
@@ -4447,7 +4626,11 @@ fn serve_attempt(
     socket
         .write_frame(deadline, Kind::Finish, attempt, &[])
         .map_err(fail)?;
-    clock.mark("finish-sent");
+    let (peak, available) = memory_kib();
+    clock.mark_with(
+        "finish-sent",
+        format_args!(" peak_rss_kib={peak:?} available_kib={available:?}"),
+    );
     Ok(())
 }
 
@@ -4605,6 +4788,9 @@ pub(crate) fn prove_range_levels(
             early,
         )?;
         let clock = coordinator.clock;
+        if session.is_some() {
+            drain_split_finish(&coordinator);
+        }
         if let Some(session) = session
             && coordinator.finished.load(Ordering::Relaxed)
         {
@@ -6496,6 +6682,7 @@ mod repeat_tests {
                 clock: Clock::default(),
                 compression: ProofCompression::DEFAULT,
                 finished: AtomicBool::new(false),
+                split_drain: AtomicBool::new(false),
                 resident: false,
             });
             worker.join().unwrap().unwrap();

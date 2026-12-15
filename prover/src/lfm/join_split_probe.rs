@@ -161,6 +161,35 @@ impl GroupExchange for OneCard {
     }
 }
 
+/// A worker whose receipt is not its commit: one byte of its first root
+/// flipped. The coordinator's front is then another prove's.
+#[cfg_attr(not(feature = "test-security"), allow(dead_code))]
+pub(super) struct TamperedReceipts(pub(super) PairExchange);
+
+impl GroupExchange for TamperedReceipts {
+    fn own(&self, groups: usize) -> Vec<usize> {
+        self.0.own(groups)
+    }
+
+    fn assembles(&self) -> bool {
+        false
+    }
+
+    fn receipts(&mut self, own: &[Receipt]) -> Result<Receipts, String> {
+        let mut sent = own.to_vec();
+        sent[0].1.roots[0][0] ^= 1;
+        self.0.receipts(&sent)
+    }
+
+    fn send_parts(&mut self, seal: &Commitment, own: SplitParts) -> Result<(), String> {
+        self.0.send_parts(seal, own)
+    }
+
+    fn peer_parts(&mut self, _seal: &Commitment) -> Result<SplitParts, String> {
+        Err("a contributor waits for no parts".into())
+    }
+}
+
 /// A worker whose opened groups arrive well formed and wrong: one factor
 /// value of its first group's argue moved by one.
 #[cfg_attr(not(feature = "test-security"), allow(dead_code))]
