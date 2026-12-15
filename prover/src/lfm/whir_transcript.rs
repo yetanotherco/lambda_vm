@@ -65,6 +65,17 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, &lanes);
     }
 
+    /// `append_bytes(state, 32)` of a transcript state (`state()` is 32 bytes
+    /// under every byte hash): two words of `u32` lanes, all eight halves.
+    /// Not [`Self::absorb_root`]: under `blake2b-320` a root is a three-word
+    /// (40-byte) node, but a state stays `wrap_hash_bytes`' 32 bytes.
+    pub fn absorb_state(&mut self, b: &mut LfmBuilder, digest: WrapDigest) {
+        let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
+        assert_eq!(lanes.len(), 2, "a transcript state is two words of u32 lanes");
+        let halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        append_runtime_halves(&mut self.t, &halves);
+    }
+
     /// Absorb one 32-byte root: eight little-endian halves.
     pub fn absorb_digest_lanes(&mut self, _b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         assert_eq!(

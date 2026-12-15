@@ -3477,7 +3477,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && state_first
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
     let argue_plan = owned.argue_plan(planning);
     let walk = match &local {
@@ -3553,7 +3553,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
 
     // The group's opening, against its own carried roots, its answers
