@@ -717,7 +717,7 @@ mod openings {
         last[w][l] = FE::from(last[w][l].canonical() ^ 1);
         assert!(run(&last, 1).is_err(), "the last lane on a live site");
         run(&last, 0).expect("an inert site checks nothing");
-        if NODE_HALVES % 4 != 0 {
+        if !NODE_HALVES.is_multiple_of(4) {
             let mut pad = honest.clone();
             pad[NODE_WORDS - 1][3] = FE::from(1u64);
             assert!(run(&pad, 1).is_err(), "a padding lane on a live site");
