@@ -143,6 +143,11 @@ fn select_one_hot(b: &mut LfmBuilder, ind: &[Felt], cands: &[Cell]) -> Cell {
 /// the stream, each below `2^32`). The caller binds `len`. Refuses (no execution) a length outside
 /// the set and a nonzero byte of the final block past `L`.
 ///
+/// The counter word (the head's data-counter mode reads `len`'s word as `(t_lo, t_hi, 0, 0)` and
+/// does not range-check it) is safe here: the one-hot pins `len`'s field value to one of the
+/// reachable constants, each below `2^32`, and `len` is a base cell the ALU reads (lanes 1..3
+/// zero), so the head's counter is that length exactly.
+///
 /// The circuit: the one-hot of `len` over the set; the stream's blocks packed once; the chain of
 /// full blocks at constant counters (the longest case's predecessors); the final block's index
 /// `N − 1` (`N` the case's block count) selects its chaining value (the IV for `N = 1`) and its
@@ -244,7 +249,8 @@ pub(crate) fn b2_bounded_hash(
 /// the chaining value before it and its bytes are read from lookup tables at that index; its halves
 /// past `F_r` are zeroed by the one-hot of `r`; one final compression at counter `L`.
 ///
-/// `count ≥ 2` is asserted (as the BLAKE3 twin's) and `count ≤ nmax` by its bits. Every block
+/// `count ≥ 2` is asserted (as the BLAKE3 twin's) and `count ≤ nmax` by its bits, so the counter
+/// `L` (an ALU output, at most `S + per·nmax < 2^32`, asserted at emission) is the true length. Every block
 /// feeds the chain raw: the chaining value before the final block is the native state because the
 /// blocks before it hold live bytes only; later blocks feed only compressions whose outputs are
 /// never read. The caller binds `count`. Returns the final compression's output (the plain digest
@@ -366,7 +372,9 @@ fn gcd(a: usize, b: usize) -> usize {
 /// [`super::route2_open::emit_stream_absorb`] under BLAKE2b: the post-squeeze transcript `tr`
 /// appends the first `count` of `stream` (each value's [`super::whir_transcript::COORDINATES_PER_EXT`]
 /// coordinates, eight big-endian bytes each) and draws ([`b2_stream_absorb`]). `tr` leaves after
-/// the draw (the native buffer and cursor). The caller binds `count`.
+/// the draw (the native buffer and cursor). The caller binds `count`. Needs the replay's
+/// post-squeeze state at its BLAKE2b-320 shape (the carried 8 bytes then the reversed 32: ten
+/// halves, 40 bytes) from `squeezed_halves` and `from_squeezed_state`.
 pub(crate) fn emit_stream_absorb_b2(
     b: &mut LfmBuilder,
     tr: &mut super::whir_transcript::WhirTranscript,
@@ -385,7 +393,8 @@ pub(crate) fn emit_stream_absorb_b2(
         }
     }
     let o = b2_stream_absorb(b, &seed, &values, 8 * COORDINATES_PER_EXT, count);
-    let mut next: Vec<Felt> = Vec::with_capacity(super::transcript_replay::POST_SQUEEZE_HALVES);
+    // The next segment: the carried tail word's two lanes (BLAKE2b-320), then the reversed squeeze.
+    let mut next: Vec<Felt> = Vec::with_capacity(10);
     if let Some(tail) = o.tail {
         next.extend_from_slice(&b.unpack(tail)[..2]);
     }
@@ -405,6 +414,180 @@ pub(crate) fn emit_stream_absorb_b2(
 
 #[cfg(all(test, feature = "blake2b-320"))]
 mod tests {
+    use super::*;
+    use crate::lfm::compiler::{LfmProgram, compile};
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::{LfmWord, base_word, ext_word};
+    use crate::tables::types::FEE;
+    use blake2::Digest;
+
+    fn builder() -> LfmBuilder {
+        LfmBuilder::new()
+            .with_wrap_hash(crate::lfm::edsl::WrapHash::Blake3)
+            .with_b3_lean(true)
+    }
+
+    fn ext(seed: u64) -> FEE {
+        let f = |k: u64| FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(k) >> 3);
+        FEE::new(core::array::from_fn(|k| f(k as u64 + 1)))
+    }
+
+    fn publics(p: &LfmProgram, a: &[LfmWord]) -> Result<Vec<LfmWord>, String> {
+        execute(p, &[a.to_vec()])
+            .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Words' `u32` lanes as little-endian bytes.
+    fn le(words: &[LfmWord]) -> Vec<u8> {
+        words
+            .iter()
+            .flatten()
+            .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+            .collect()
+    }
+
+    /// The 40-byte digest and the reversed first 32 bytes, published in that order (four
+    /// output words, the tail word, two reversed words).
+    fn publish(b: &mut LfmBuilder, o: &B2Out) {
+        for c in o.words {
+            b.public(c);
+        }
+        b.public(o.tail.expect("a 40-byte output's tail"));
+        for c in o.rev.expect("requested") {
+            b.public(c);
+        }
+    }
+
+    /// The published digest's 40 bytes and reversed 32.
+    fn read(got: &[LfmWord]) -> (Vec<u8>, Vec<u8>) {
+        let mut d = le(&got[..2]);
+        d.extend_from_slice(&le(&got[4..5])[..8]);
+        (d, le(&got[5..7]))
+    }
+
+    fn host(bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let d = blake2::Blake2b::<blake2::digest::consts::U40>::digest(bytes).to_vec();
+        let mut rev = d[..32].to_vec();
+        rev.reverse();
+        (d, rev)
+    }
+
+    fn halves_of(bytes: &[u8]) -> Vec<LfmWord> {
+        bytes
+            .chunks(4)
+            .map(|c| {
+                let mut w = [0u8; 4];
+                w[..c.len()].copy_from_slice(c);
+                base_word(FE::from(u64::from(u32::from_le_bytes(w))))
+            })
+            .collect()
+    }
+
+    /// ★ The bounded tail ([`b2_bounded_hash`]) is BLAKE2b-320 of the live bytes: ONE program
+    /// (the length and the stream's halves from the arena; a 40-byte prefix, as a post-squeeze
+    /// segment's) at every length `40 + 8i` up to 360 bytes (every eight-byte residue mod 128 at
+    /// two or three absolute lengths, exact blocks included) has the crate's digest and its
+    /// reversal. A nonzero byte past the length in the final block, a length outside the set and
+    /// a field-wrapped length (`p − 3`) have no execution.
+    #[test]
+    fn a_bounded_tail_is_blake2b_at_every_residue() {
+        const MAX: usize = 360;
+        let reachable: Vec<usize> = (5..=MAX / 8).map(|i| 8 * i).collect();
+        let msg: Vec<u8> = (0..MAX as u32).map(|i| (i * 29 + 7) as u8).collect();
+        let nh = MAX.div_ceil(BLOCK) * HALVES_PER_BLOCK;
+        let mut b = builder();
+        let arena = b.declare_arena((1 + nh) as u32);
+        let len = b.hint_felt(arena, 0);
+        let stream: Vec<Felt> = (0..nh).map(|i| b.hint_felt(arena, 1 + i as u32)).collect();
+        let o = b2_bounded_hash(&mut b, &stream, len, &reachable, true);
+        publish(&mut b, &o);
+        let program = compile(b.finish());
+        let arena_of = |l: FE, live: usize, poke: Option<usize>| -> Vec<LfmWord> {
+            let mut bytes = msg[..live].to_vec();
+            bytes.resize(4 * nh, 0);
+            if let Some(i) = poke {
+                bytes[i] = 1;
+            }
+            let mut a = vec![base_word(l)];
+            a.extend(halves_of(&bytes));
+            a
+        };
+        for &l in &reachable {
+            let got = publics(&program, &arena_of(FE::from(l as u64), l, None))
+                .unwrap_or_else(|e| panic!("L {l}: {e}"));
+            assert_eq!(read(&got), host(&msg[..l]), "L {l}");
+            if !l.is_multiple_of(BLOCK) {
+                assert!(
+                    publics(&program, &arena_of(FE::from(l as u64), l, Some(l))).is_err(),
+                    "L {l}: a dirty byte past the length"
+                );
+            }
+        }
+        assert!(publics(&program, &arena_of(FE::from(44u64), 44, None)).is_err(), "L 44");
+        let wrapped = FE::zero() - FE::from(3u64);
+        assert!(publics(&program, &arena_of(wrapped, 0, None)).is_err(), "L = p - 3");
+        println!("B2 BOUNDED: {} lengths equal to blake2b-320", reachable.len());
+    }
+
+    /// ★ The carried stream ([`b2_stream_absorb`]) is BLAKE2b-320 of the seed then the first
+    /// `count` values' bytes: ONE program (the count and 40 quartic values from the arena, a
+    /// 40-byte seed as a post-squeeze segment's) at counts covering every residue mod 4 (final
+    /// live lengths 40 / 72 / 104 / 8) at several absolute lengths has the crate's digest and its
+    /// reversal, whatever the values past the count. Counts 0, 1, 41 and `p − 3` have no execution.
+    #[test]
+    fn a_stream_absorb_is_blake2b_of_the_live_values() {
+        const CAP: usize = 40;
+        let per = 8 * crate::tables::types::EXT_DEGREE;
+        let seed: Vec<u8> = (0..40u32).map(|i| (i * 13 + 3) as u8).collect();
+        let mut b = builder();
+        let arena = b.declare_arena((1 + CAP) as u32);
+        let count = b.hint_felt(arena, 0);
+        let mut values: Vec<Felt> = Vec::new();
+        for i in 0..CAP {
+            let v = b.hint_word(arena, 1 + i as u32);
+            let lanes = b.unpack(v);
+            for c in &lanes[..crate::tables::types::EXT_DEGREE] {
+                values.extend(crate::lfm::transcript_replay::felt_be_halves(&mut b, *c));
+            }
+        }
+        let seed_halves: Vec<Felt> = halves_of(&seed)
+            .iter()
+            .map(|w| b.felt_const(w[0]))
+            .collect();
+        let o = b2_stream_absorb(&mut b, &seed_halves, &values, per, count);
+        publish(&mut b, &o);
+        let program = compile(b.finish());
+        let vals: Vec<FEE> = (0..CAP as u64).map(|i| ext(31 + i)).collect();
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| {
+                ext_word(v)[..crate::tables::types::EXT_DEGREE]
+                    .iter()
+                    .flat_map(|c| c.canonical().to_be_bytes())
+                    .collect::<Vec<u8>>()
+            })
+            .collect();
+        let arena_of = |n: FE| -> Vec<LfmWord> {
+            let mut a = vec![base_word(n)];
+            a.extend(vals.iter().map(ext_word));
+            a
+        };
+        for n in [2usize, 3, 4, 5, 6, 7, 8, 13, 18, 31, 39, CAP] {
+            let got = publics(&program, &arena_of(FE::from(n as u64)))
+                .unwrap_or_else(|e| panic!("n {n}: {e}"));
+            let mut m = seed.clone();
+            m.extend_from_slice(&bytes[..per * n]);
+            assert_eq!(read(&got), host(&m), "n {n} ({} bytes)", 40 + per * n);
+        }
+        for n in [FE::zero(), FE::one(), FE::from((CAP + 1) as u64), FE::zero() - FE::from(3u64)] {
+            assert!(publics(&program, &arena_of(n)).is_err(), "count {n:?}");
+        }
+        println!("B2 STREAM: equal to blake2b-320");
+    }
+}
+#[cfg(all(test, feature = "blake2b-320"))]
+mod replay_tests {
     use super::*;
     use crate::lfm::compiler::{LfmProgram, compile};
     use crate::lfm::executor::execute;
@@ -556,5 +739,130 @@ mod tests {
             assert!(publics(&program, &arena_of(n)).is_err(), "count {n}");
         }
         println!("B2 STREAM: equal to the host");
+    }
+}
+
+/// Measurement (lane 118, not for merge): the bounded tail through [`b2_bounded_hash`] against
+/// the same tail as the cursor sponge's conditional pieces (each present iff the live length
+/// reaches its end; lane 115's dfe781113 replay), on one 40-byte post-squeeze prefix: B2L
+/// compressions, other instructions, and both digests equal at every reachable length.
+#[cfg(all(test, feature = "blake2b-320"))]
+mod cost_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::instr::Instr;
+    use crate::lfm::route2_sponge::{B2CursorSponge, Flag};
+    use crate::lfm::word::{LfmWord, base_word};
+
+    fn builder() -> LfmBuilder {
+        LfmBuilder::new()
+            .with_wrap_hash(crate::lfm::edsl::WrapHash::Blake3)
+            .with_b3_lean(true)
+    }
+
+    /// (program, arena length): the prefix's ten constant halves, `len` and the tail's halves from
+    /// the arena, the 40-byte digest and its reversal published.
+    fn program(reachable: &[usize], ours: bool) -> crate::lfm::compiler::LfmProgram {
+        let max = *reachable.iter().max().expect("a length");
+        let nh = max / 4;
+        let mut b = builder();
+        let arena = b.declare_arena((1 + nh) as u32);
+        let len = b.hint_felt(arena, 0);
+        let tail: Vec<Felt> = (0..nh).map(|i| b.hint_felt(arena, 1 + i as u32)).collect();
+        let prefix: Vec<Felt> = (0..10u64)
+            .map(|i| b.felt_const(FE::from(i * 0x0101_0101 + 7)))
+            .collect();
+        let o = if ours {
+            let fixed = b.felt_const(FE::from(40u64));
+            let len = b.add(fixed, len);
+            let abs: Vec<usize> = reachable.iter().map(|l| 40 + l).collect();
+            let blocks = abs.iter().map(|&l| num_blocks(l)).max().expect("a length");
+            let mut stream = prefix.clone();
+            stream.extend_from_slice(&tail);
+            stream.truncate(blocks * HALVES_PER_BLOCK);
+            b2_bounded_hash(&mut b, &stream, len, &abs, true)
+        } else {
+            let mut sponge = B2CursorSponge::new(&mut b);
+            sponge.absorb(&mut b, &prefix, Flag::Const(true));
+            let mut lens: Vec<(usize, usize)> =
+                reachable.iter().copied().enumerate().map(|(i, l)| (l, i)).collect();
+            lens.sort_unstable();
+            let sel = length_one_hot(&mut b, len, reachable);
+            let mut from = 0usize;
+            for (k, &(l, _)) in lens.iter().enumerate() {
+                let mut acc: Option<Felt> = None;
+                for &(_, i) in &lens[k..] {
+                    acc = Some(match acc {
+                        None => sel[i],
+                        Some(x) => b.add(x, sel[i]),
+                    });
+                }
+                let flag = if k == 0 {
+                    Flag::Const(true)
+                } else {
+                    Flag::Cell(acc.expect("a length"))
+                };
+                let end = l / 4;
+                if end > from {
+                    sponge.absorb(&mut b, &tail[from..end], flag);
+                }
+                from = end;
+            }
+            sponge.finish(&mut b, true)
+        };
+        for c in o.words {
+            b.public(c);
+        }
+        b.public(o.tail.expect("a tail"));
+        for c in o.rev.expect("requested") {
+            b.public(c);
+        }
+        compile(b.finish())
+    }
+
+    #[test]
+    fn bounded_tail_cells_against_the_cursor_sponge() {
+        let cases: Vec<(&str, Vec<usize>)> = vec![
+            ("8-byte steps 0..=320 (41)", (0..=40).map(|i| 8 * i).collect()),
+            ("quartics 0..=8 (32-byte steps, 9)", (0..=8).map(|i| 32 * i).collect()),
+            ("40-byte digests 0..=10 (11)", (0..=10).map(|i| 40 * i).collect()),
+            ("two counts 3 / 5 quartics", vec![96, 160]),
+            ("quartics 1..=24 (24)", (1..=24).map(|i| 32 * i).collect()),
+        ];
+        for (name, reachable) in cases {
+            let max = *reachable.iter().max().expect("a length");
+            let mut seen = Vec::new();
+            for ours in [true, false] {
+                let p = program(&reachable, ours);
+                let comps = p
+                    .instrs
+                    .iter()
+                    .filter(|i| matches!(i, Instr::B2l(_)))
+                    .count();
+                let other = p.instrs.len() - comps;
+                println!(
+                    "B2 TAIL COST {name}: {} B2L {comps} ({} cells), other instructions {other}",
+                    if ours { "route2_b2" } else { "cursor pieces" },
+                    comps * 6068
+                );
+                let mut digests = Vec::new();
+                for &l in &reachable {
+                    let msg: Vec<u8> = (0..max as u32).map(|i| (i * 29 + 7) as u8).collect();
+                    let mut bytes = msg[..l].to_vec();
+                    bytes.resize(max, 0);
+                    let mut a: Vec<LfmWord> = vec![base_word(FE::from(l as u64))];
+                    a.extend(bytes.chunks(4).map(|c| {
+                        base_word(FE::from(u64::from(u32::from_le_bytes(
+                            c.try_into().expect("4 bytes"),
+                        ))))
+                    }));
+                    let e = execute(&p, &[a]).unwrap_or_else(|e| panic!("{name} L {l}: {e:?}"));
+                    digests.push(e.public_words.iter().map(|(_, w)| *w).collect::<Vec<_>>());
+                }
+                seen.push(digests);
+            }
+            assert_eq!(seen[0], seen[1], "{name}: both paths hash alike");
+        }
     }
 }
