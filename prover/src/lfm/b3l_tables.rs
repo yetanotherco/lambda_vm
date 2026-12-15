@@ -1533,18 +1533,23 @@ fn b2l_heads_narrow(
     let mut start = 0usize;
     for &size in shape.b2l_heads() {
         let chunk_start = start;
-        let (packed, part) = fill_narrow_turns(size, &widths, B2L_HEAD_BLOCKS_PER_TURN, |first, len, scratch, hists| {
-            let lo = chunk_start + first;
-            let hi = (lo + len).min(n);
-            // Every row zeroed before its fill (a head fill leaves one of
-            // `CZ`/`CG` unwritten a felt), the padding rows too.
-            scratch.iter_mut().for_each(|v| *v = FE::zero());
-            for k in lo..hi {
-                let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
-                b2::fill_compression_head(row, prep(k), &records[k]);
-                head_sends.count(row, &mut hists.counted);
-            }
-        })?;
+        let (packed, part) = fill_narrow_turns(
+            size,
+            &widths,
+            B2L_HEAD_BLOCKS_PER_TURN,
+            |first, len, scratch, hists| {
+                let lo = chunk_start + first;
+                let hi = (lo + len).min(n);
+                // Every row zeroed before its fill (a head fill leaves one of
+                // `CZ`/`CG` unwritten a felt), the padding rows too.
+                scratch.iter_mut().for_each(|v| *v = FE::zero());
+                for k in lo..hi {
+                    let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
+                    b2::fill_compression_head(row, prep(k), &records[k]);
+                    head_sends.count(row, &mut hists.counted);
+                }
+            },
+        )?;
         hist = hist.merge(&part);
         heads.push(HeldTable::Narrow(packed));
         start += size;
