@@ -21,6 +21,16 @@ use super::layout::b3l::DIGEST_WORDS;
 /// `u32` halves in one 32-byte squeeze.
 const SQUEEZE_HALVES: usize = SQUEEZE_LEN / BYTES_PER_HALF;
 
+/// The bytes a squeeze carries into the next segment beyond its 32 reversed bytes: BLAKE2b-320's
+/// last 8 digest bytes (`Blake2b320Sponge`), none otherwise.
+const CARRY_LEN: usize = if cfg!(feature = "blake2b-320") { 8 } else { 0 };
+
+/// A post-squeeze segment's bytes: the carried bytes, then the reversed squeeze.
+pub(crate) const POST_SQUEEZE_LEN: usize = CARRY_LEN + SQUEEZE_LEN;
+
+/// A post-squeeze segment's `u32` halves.
+pub(crate) const POST_SQUEEZE_HALVES: usize = POST_SQUEEZE_LEN / BYTES_PER_HALF;
+
 /// Bytes in one 64-bit candidate.
 const CANDIDATE_BYTES: usize = 8;
 
@@ -89,8 +99,8 @@ struct SqueezeBuf {
 }
 
 /// The replay state at a squeeze boundary, everything a consumer resuming the transcript needs:
-/// the pending segment (one squeeze's reversed digest as eight `u32` halves; its true length is
-/// [`SQUEEZE_LEN`]), the output buffer (the plain digest's two words, `None` when empty) and the
+/// the pending segment (one squeeze's reversed digest as eight `u32` halves, after the carried
+/// bytes' two under `blake2b-320`; its true length is [`POST_SQUEEZE_LEN`]), the output buffer (the plain digest's two words, `None` when empty) and the
 /// candidate cursor (`out_pos`, an emit-time constant: a program position, not a cell). The cells
 /// are what a counted routine selects between; two states can be selected only at one cursor.
 #[derive(Clone, Debug)]
@@ -467,20 +477,48 @@ impl TranscriptReplay {
 
     /// The bounded segment's digest: the fixed prefix's packed halves, then the tail's, hashed at
     /// the tail's length (a cell over its reachable set, or one of two counts by a bit).
+    /// Under BLAKE2b ([`super::route2_b2::b2_bounded_hash`], the data-counter head): one final
+    /// compression at the segment's length; the two-case tail is the bounded one over its two
+    /// lengths (`len = short + long·(long_len − short_len)`, `long` boolean by the caller). The
+    /// third value is the squeeze's carried tail word under `blake2b-320`.
+    #[allow(clippy::type_complexity)]
     fn tail_hash(
         &self,
         b: &mut LfmBuilder,
         tail: &BoundedTail,
         want_rev: bool,
-    ) -> (edsl::WrapDigest, Option<[Cell; DIGEST_WORDS]>) {
-        assert!(
-            !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")),
-            "route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only"
-        );
+    ) -> (edsl::WrapDigest, Option<[Cell; DIGEST_WORDS]>, Option<Cell>) {
         let mut stream = self.pack_segment(b);
         debug_assert_eq!(BYTES_PER_HALF * stream.len(), self.segment_len);
         stream.extend_from_slice(&tail.halves);
-        match &tail.len {
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            let fixed = b.felt_const(FE::from(self.segment_len as u64));
+            let (len, reachable) = match &tail.len {
+                TailLen::Cell { len, reachable } => (*len, reachable.clone()),
+                TailLen::TwoCase {
+                    long,
+                    short_len,
+                    long_len,
+                    ..
+                } => {
+                    let short = b.felt_const(FE::from(*short_len as u64));
+                    let step = b.felt_const(FE::from((long_len - short_len) as u64));
+                    (b.mul_add(*long, step, short), vec![*short_len, *long_len])
+                }
+            };
+            let len = b.add(fixed, len);
+            let reachable: Vec<usize> = reachable.iter().map(|l| self.segment_len + l).collect();
+            // The stream holds whole blocks up to the longest case and none past it.
+            let max_blocks = reachable
+                .iter()
+                .map(|l| l.div_ceil(128).max(1))
+                .max()
+                .expect("a reachable length");
+            stream.truncate(max_blocks * 128 / BYTES_PER_HALF);
+            let o = super::route2_b2::b2_bounded_hash(b, &stream, len, &reachable, want_rev);
+            return (edsl::b2_digest32(&o), o.rev, o.tail);
+        }
+        let (d, rev) = match &tail.len {
             TailLen::Cell { len, reachable } => {
                 let fixed = b.felt_const(FE::from(self.segment_len as u64));
                 let len = b.add(fixed, *len);
@@ -509,7 +547,8 @@ impl TranscriptReplay {
                 want_rev,
                 *mutation,
             ),
-        }
+        };
+        (d, rev, None)
     }
 
     fn assert_appendable(&self) {
@@ -566,8 +605,8 @@ impl TranscriptReplay {
                 (d, rev.expect("requested"), None)
             }
             Some(tail) => {
-                let (d, rev) = self.tail_hash(b, &tail, true);
-                (d, rev.expect("requested"), None)
+                let (d, rev, carry) = self.tail_hash(b, &tail, true);
+                (d, rev.expect("requested"), carry)
             }
             None => {
                 let packed = self.pack_segment(b);
@@ -723,7 +762,7 @@ impl TranscriptReplay {
         }
         match self.segment.as_slice() {
             [Append::Bytes { halves }]
-                if self.segment_len == SQUEEZE_LEN && halves.len() == SQUEEZE_HALVES =>
+                if self.segment_len == POST_SQUEEZE_LEN && halves.len() == POST_SQUEEZE_HALVES =>
             {
                 Some(halves.clone())
             }
@@ -735,10 +774,10 @@ impl TranscriptReplay {
     /// the next operation absorbs (an absorb drops the buffer); a draw straight after it would
     /// refill where the host reads its buffer.
     pub fn from_squeezed_halves(halves: Vec<Felt>) -> Self {
-        assert_eq!(halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        assert_eq!(halves.len(), POST_SQUEEZE_HALVES, "one squeeze's halves");
         Self {
             segment: vec![Append::Bytes { halves }],
-            segment_len: SQUEEZE_LEN,
+            segment_len: POST_SQUEEZE_LEN,
             buf: None,
             out_pos: SQUEEZE_LEN,
             bounded: None,
@@ -762,7 +801,7 @@ impl TranscriptReplay {
     /// Resume replay at `state`: the next absorb, draw or state read is the host's at that point,
     /// a draw reading the carried buffer from the carried cursor.
     pub fn from_squeezed_state(state: SqueezedState) -> Self {
-        assert_eq!(state.halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        assert_eq!(state.halves.len(), POST_SQUEEZE_HALVES, "one squeeze's halves");
         assert!(
             state.buf.is_some() || state.out_pos == SQUEEZE_LEN,
             "a cursor inside the buffer needs the buffer"
@@ -771,7 +810,7 @@ impl TranscriptReplay {
             segment: vec![Append::Bytes {
                 halves: state.halves,
             }],
-            segment_len: SQUEEZE_LEN,
+            segment_len: POST_SQUEEZE_LEN,
             buf: state.buf.map(|words| SqueezeBuf {
                 words,
                 lanes: [None; DIGEST_WORDS],
