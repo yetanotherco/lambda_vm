@@ -215,7 +215,7 @@ pub(super) fn cases() -> Vec<Case> {
 fn point(n: usize) -> Vec<FEE> {
     (0..n)
         .map(|i| {
-            FEE::new([
+            crate::tables::types::fee3([
                 FE::from(201 + i as u64),
                 FE::from(5 * i as u64 + 9),
                 FE::from(i as u64 + 4),

@@ -44,10 +44,11 @@ const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
 /// The BLAKE3 digest of an AIR's captured constraint program (its
 /// constraints and its LogUp emission), as the recursion reads it.
+#[cfg(not(feature = "ext4"))]
 fn program_digest(
     air: &dyn AIR<Field = GoldilocksField, FieldExtension = GoldilocksExtension, PublicInputs = ()>,
 ) -> String {
-    let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
+    let artifact = stark::constraint_ir::ConstraintArtifact::<3>::capture(air);
     let bytes = artifact.to_bytes().expect("the artifact serializes");
     blake3::hash(&bytes).to_hex().to_string()
 }
@@ -56,6 +57,7 @@ fn program_digest(
 /// the one before the limb form existed, byte for byte (taken at the commit
 /// the limb form was added on), and the format presets keep it.
 #[test]
+#[cfg(not(feature = "ext4"))]
 fn the_byte_forms_air_is_pinned() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
     assert_eq!(
@@ -1246,6 +1248,7 @@ fn each_flag_constraint_refuses_its_row() {
 /// as built at the commit that added it. Moved by any change to the limb
 /// form's constraint body or interactions.
 #[test]
+#[cfg(not(feature = "ext4"))]
 fn the_limb_forms_air_is_pinned() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
     assert_eq!(

@@ -28,24 +28,13 @@
 //! deserialized artifact against the folders on random frames. Regenerating
 //! these files does not bless a constraint change.
 
-#[cfg(not(feature = "ext4"))]
 use std::path::PathBuf;
 
-#[cfg(not(feature = "ext4"))]
+use lambda_vm_prover::tables::types::EXT_DEGREE;
 use lambda_vm_prover::test_utils::production_airs;
-#[cfg(not(feature = "ext4"))]
 use stark::constraint_ir::ConstraintArtifact;
-#[cfg(not(feature = "ext4"))]
 use stark::proof::options::GoldilocksCubicProofOptions;
 
-/// The constraint IR stores cubic constants: no artifacts under the PoC `ext4`.
-#[cfg(feature = "ext4")]
-fn main() {
-    eprintln!("compute_constraint_artifacts: the constraint IR is cubic-only (ext4 build)");
-    std::process::exit(2);
-}
-
-#[cfg(not(feature = "ext4"))]
 fn main() {
     let out_dir: PathBuf = std::env::args()
         .nth(1)
@@ -70,7 +59,7 @@ fn main() {
     );
 
     for (label, air) in production_airs(&options) {
-        let artifact = ConstraintArtifact::capture(&*air);
+        let artifact = ConstraintArtifact::<EXT_DEGREE>::capture(&*air);
         artifact
             .validate_against(&*air)
             .unwrap_or_else(|e| panic!("[{label}] artifact rejected against its own AIR: {e}"));

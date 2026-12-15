@@ -106,6 +106,7 @@ pub mod mul_mu_carrier_poc;
 pub mod mul_tests;
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod multilinear_table_tests;
 #[cfg(test)]
 pub mod ood_window_ir_tests;
@@ -183,6 +184,7 @@ pub mod verifier_device_poison_tests;
 #[cfg(test)]
 pub mod verifier_pin_tests;
 #[cfg(test)]
+#[cfg(not(feature = "ext4"))] // cubic-only: constraint artifacts / explicit Degree3
 pub mod whir_identity_tests;
 #[cfg(test)]
 pub mod zc_compiled_programs;

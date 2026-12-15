@@ -1,26 +1,17 @@
-//! Device (GPU) lowering of a Goldilocks [`ConstraintProgram`] to a flat,
-//! `#[repr(C)]` blob a CUDA interpreter kernel can walk directly — plus a CPU
-//! reference walker over that same blob.
+//! Flat device layout of a Goldilocks [`ConstraintProgram`], with a CPU
+//! interpreter for the lowered program.
 //!
-//! This is the *one* concrete lowering point: the rest of the constraint IR is
-//! field-generic (`<F, E>`), but genericity does not cross to CUDA, so here we
-//! commit to the Goldilocks base field and its degree-3 extension. Any other
-//! field tower never reaches this module — it stays on the generic
-//! [`interp`](super::interp) path.
+//! The base field is Goldilocks and the extension degree `D` is part of the
+//! program's type. Extension constants and slots use `D` consecutive limbs,
+//! with the constant coordinate first. WHIR's live CUDA zerocheck uses the
+//! fused program lowering in `multilinear::gpu_fused`.
 //!
 //! ## Slot-based value layout (dim-split)
 //!
-//! The kernel keeps per-thread value scratch in global memory, so its size and
-//! traffic are the dominant cost of the constraint walk. The lowering therefore
-//! does three things beyond serializing ops:
+//! The lowering limits the scratch space needed to walk the constraints.
 //!
-//! - **Dim split**: a node's value lives in a *base* (`u64`) or *ext*
-//!   (`[u64; 3]`) slot class according to its [`Dim`] tag, and arithmetic on
-//!   base nodes is base-field arithmetic. Because embedding is a ring
-//!   homomorphism and the device field ops are bit-identical to the CPU's,
-//!   this is bit-for-bit equal to the all-ext evaluation it replaces, at a
-//!   third of the scratch traffic and ~1/9 of the multiply cost for base
-//!   nodes.
+//! - A node's [`Dim`] tag selects a base (`u64`) or extension (`[u64; D]`)
+//!   slot class. Base nodes use base-field arithmetic and one limb per value.
 //! - **Liveness slot reuse**: slots are assigned by a linear scan that frees
 //!   an operand's slot at its last use, so the scratch working set is the
 //!   program's max-live-set, not its node count (root nodes are pinned: both
@@ -37,23 +28,18 @@
 //!   raw limbs via `FieldElement::to_raw`, byte-identical to how
 //!   [`crate::gpu_lde`] hands Goldilocks elements to the device.
 //!
-//! - [`eval_device_program`] — a CPU forward pass over the *flat* node array
-//!   (not the [`Op`] enum), decoding operands exactly as the kernel does and
-//!   reproducing the [`interp::run`](super::interp) semantics. It is the model
-//!   of the GPU kernel's per-thread walk, so a bit-for-bit match against
-//!   [`eval_program`](super::interp::eval_program) pins the on-device layout
-//!   and control flow *before* any CUDA runs. The kernel is a transliteration
-//!   of this walk with the `FieldElement` arithmetic swapped for
-//!   `goldilocks.cuh` / `ext3.cuh`.
+//! - [`eval_device_program`] evaluates the flat node array with the same field
+//!   semantics as [`eval_program`](super::interp::eval_program).
 
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as GoldilocksExtension;
 use math::field::goldilocks::GoldilocksField;
+use math::field::traits::{IsField, IsSubFieldOf};
+use std::marker::PhantomData;
 
 use super::ir::{ConstraintProgram, Dim, Op};
 
-type FpE = FieldElement<GoldilocksField>;
-type Ext3E = FieldElement<GoldilocksExtension>;
+pub(super) type FpE = FieldElement<GoldilocksField>;
 
 // -------------------------------------------------------------------------
 // Wire tags — MUST match the CUDA kernel's `switch (op)` and operand decode.
@@ -91,7 +77,7 @@ pub const OPK_SHIFT: u32 = 29;
 pub const OPK_PAYLOAD_MASK: u32 = (1 << OPK_SHIFT) - 1;
 /// Payload = base (`u64`) scratch-slot index.
 pub const OPK_BASE_SLOT: u32 = 0;
-/// Payload = ext (`[u64; 3]`) scratch-slot index.
+/// Payload = ext (`[u64; D]`) scratch-slot index.
 pub const OPK_EXT_SLOT: u32 = 1;
 /// Payload = `base_consts` index.
 pub const OPK_BASE_CONST: u32 = 2;
@@ -144,10 +130,10 @@ pub fn unpack_var(a: u32, b: u32) -> (bool, u8, u8, u16) {
 
 /// A [`ConstraintProgram`] lowered to flat, device-uploadable arrays with
 /// dim-split, liveness-reused value slots. Constants are canonical raw limbs
-/// (`u64` base / `[u64; 3]` extension), matching the `#[repr(transparent)]`
+/// (`u64` base / `[u64; D]` extension), matching the `#[repr(transparent)]`
 /// layout the GPU trace buffers already use.
 #[derive(Clone, Debug)]
-pub struct DeviceProgram {
+pub struct DeviceProgram<E = GoldilocksExtension, const D: usize = 3> {
     /// Topologically ordered instruction list (operands reference slots
     /// already written or uniform tables). Uniform leaves and dead nodes are
     /// not materialized.
@@ -157,7 +143,7 @@ pub struct DeviceProgram {
     pub base_consts: Vec<u64>,
     /// Extension-field constant table, indexed by [`OPK_EXT_CONST`] operands
     /// (and [`OP_CONST_EXT`] root nodes).
-    pub ext_consts: Vec<[u64; 3]>,
+    pub ext_consts: Vec<[u64; D]>,
     /// Per-constraint root slots (`slot | RES_EXT_BIT`), indexed by
     /// `constraint_idx`. Root slots are pinned — never reused — so both
     /// kernels can read them after the walk.
@@ -167,8 +153,9 @@ pub struct DeviceProgram {
     pub num_base: u32,
     /// Size of the base (`u64`) slot class, per thread.
     pub num_base_slots: u32,
-    /// Size of the ext (`[u64; 3]`) slot class, per thread.
+    /// Size of the ext (`[u64; D]`) slot class, per thread.
     pub num_ext_slots: u32,
+    field: PhantomData<E>,
 }
 
 /// Whether an op is a row-invariant leaf (uniform per proof).
@@ -192,12 +179,16 @@ fn operands(op: &Op) -> [Option<u32>; 2] {
     }
 }
 
-impl DeviceProgram {
+impl<E, const D: usize> DeviceProgram<E, D>
+where
+    E: IsField<BaseType = [FpE; D]>,
+    GoldilocksField: IsSubFieldOf<E>,
+{
     /// Lower a concrete-Goldilocks [`ConstraintProgram`] to its flat device
     /// form: dim-split slot assignment with liveness reuse, uniform-leaf
     /// propagation into operands, and root pinning. Pure serialization plus
     /// the slot scan — no field arithmetic, no device access.
-    pub fn lower(prog: &ConstraintProgram<GoldilocksField, GoldilocksExtension>) -> Self {
+    pub fn lower(prog: &ConstraintProgram<GoldilocksField, E>) -> Self {
         let n = prog.nodes.len();
         assert!(
             n <= OPK_PAYLOAD_MASK as usize,
@@ -354,51 +345,50 @@ impl DeviceProgram {
             num_base: prog.num_base as u32,
             num_base_slots,
             num_ext_slots,
+            field: PhantomData,
         }
     }
 }
 
-/// `[u64; 3]` → extension element.
 #[inline]
-fn decode_ext(limbs: [u64; 3]) -> Ext3E {
-    Ext3E::from_raw([
-        FpE::from_raw(limbs[0]),
-        FpE::from_raw(limbs[1]),
-        FpE::from_raw(limbs[2]),
-    ])
+pub(super) fn decode_ext<E: IsField<BaseType = [FpE; D]>, const D: usize>(
+    limbs: [u64; D],
+) -> FieldElement<E> {
+    FieldElement::from_raw(limbs.map(FpE::from_raw))
 }
 
-/// Extension element → `[u64; 3]`.
 #[inline]
-fn encode_ext(x: &Ext3E) -> [u64; 3] {
-    let limbs = x.value();
-    [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
+pub(super) fn encode_ext<E: IsField<BaseType = [FpE; D]>, const D: usize>(
+    value: &FieldElement<E>,
+) -> [u64; D] {
+    value.value().map(|limb| *limb.value())
 }
 
-/// Full prover-shaped forward pass over the *flat* device blob, in raw limbs —
-/// the CPU model of the GPU kernel: dim-split slot files, encoded-operand
-/// loads, mixed ops evaluated as full ext ops on embedded operands (the GPU's
-/// mixed-op shortcuts are bit-identical to that by construction). Mirrors
+/// Evaluate the flat device program on the host with raw-limb inputs and
+/// outputs. Mixed operations embed their base operand into the extension. As in
 /// [`eval_program`](super::interp::eval_program): base-rooted constraints
 /// (`c < num_base`) land in `base_evals`, the rest in `ext_evals`.
 ///
 /// `main[offset][col]` / `aux[offset][col]` are the frame's trace cells;
 /// `rap_challenges` / `alpha_powers` / `table_offset` are the per-proof
-/// uniforms. All values are the same raw `u64` / `[u64; 3]` limbs the device
+/// uniforms. All values are the same raw `u64` / `[u64; D]` limbs the device
 /// buffers carry.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_device_program(
-    dev: &DeviceProgram,
+pub fn eval_device_program<E, const D: usize>(
+    dev: &DeviceProgram<E, D>,
     main: &[Vec<u64>],
-    aux: &[Vec<[u64; 3]>],
-    rap_challenges: &[[u64; 3]],
-    alpha_powers: &[[u64; 3]],
-    table_offset: [u64; 3],
+    aux: &[Vec<[u64; D]>],
+    rap_challenges: &[[u64; D]],
+    alpha_powers: &[[u64; D]],
+    table_offset: [u64; D],
     base_evals: &mut [u64],
-    ext_evals: &mut [[u64; 3]],
-) {
+    ext_evals: &mut [[u64; D]],
+) where
+    E: IsField<BaseType = [FpE; D]>,
+    GoldilocksField: IsSubFieldOf<E>,
+{
     let mut base_slots = vec![FpE::zero(); dev.num_base_slots as usize];
-    let mut ext_slots = vec![Ext3E::zero(); dev.num_ext_slots as usize];
+    let mut ext_slots = vec![FieldElement::<E>::zero(); dev.num_ext_slots as usize];
 
     let load_base = |enc: u32, base_slots: &[FpE]| -> FpE {
         let payload = (enc & OPK_PAYLOAD_MASK) as usize;
@@ -408,21 +398,20 @@ pub fn eval_device_program(
             other => panic!("base operand with non-base kind {other}"),
         }
     };
-    let load_ext = |enc: u32, base_slots: &[FpE], ext_slots: &[Ext3E]| -> Ext3E {
-        let payload = (enc & OPK_PAYLOAD_MASK) as usize;
-        match enc >> OPK_SHIFT {
-            OPK_BASE_SLOT => base_slots[payload].to_extension::<GoldilocksExtension>(),
-            OPK_EXT_SLOT => ext_slots[payload],
-            OPK_BASE_CONST => {
-                FpE::from_raw(dev.base_consts[payload]).to_extension::<GoldilocksExtension>()
+    let load_ext =
+        |enc: u32, base_slots: &[FpE], ext_slots: &[FieldElement<E>]| -> FieldElement<E> {
+            let payload = (enc & OPK_PAYLOAD_MASK) as usize;
+            match enc >> OPK_SHIFT {
+                OPK_BASE_SLOT => base_slots[payload].to_extension::<E>(),
+                OPK_EXT_SLOT => ext_slots[payload].clone(),
+                OPK_BASE_CONST => FpE::from_raw(dev.base_consts[payload]).to_extension::<E>(),
+                OPK_EXT_CONST => decode_ext(dev.ext_consts[payload]),
+                OPK_RAP => decode_ext(rap_challenges[payload]),
+                OPK_ALPHA => decode_ext(alpha_powers[payload]),
+                OPK_OFFSET => decode_ext(table_offset),
+                other => panic!("unknown operand kind {other}"),
             }
-            OPK_EXT_CONST => decode_ext(dev.ext_consts[payload]),
-            OPK_RAP => decode_ext(rap_challenges[payload]),
-            OPK_ALPHA => decode_ext(alpha_powers[payload]),
-            OPK_OFFSET => decode_ext(table_offset),
-            other => panic!("unknown operand kind {other}"),
-        }
-    };
+        };
 
     for node in &dev.nodes {
         let res_slot = (node.res & !RES_EXT_BIT) as usize;
@@ -491,7 +480,7 @@ pub fn eval_device_program(
         } else if is_ext {
             ext_evals[c] = encode_ext(&ext_slots[slot]);
         } else {
-            ext_evals[c] = encode_ext(&base_slots[slot].to_extension::<GoldilocksExtension>());
+            ext_evals[c] = encode_ext(&base_slots[slot].to_extension::<E>());
         }
     }
 }
@@ -507,6 +496,7 @@ mod tests {
 
     type Gl = GoldilocksField;
     type Ext = GoldilocksExtension;
+    type Ext3E = FieldElement<Ext>;
 
     fn fp(v: u64) -> FpE {
         FpE::from(v)

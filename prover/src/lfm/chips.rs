@@ -21,7 +21,7 @@
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 
-use crate::tables::types::{BusId, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{BusId, EXT_DEGREE, GoldilocksExtension, GoldilocksField};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -65,15 +65,14 @@ fn base_token(addr_col: usize, val_col: usize) -> Vec<BusValue> {
 }
 
 /// An ext-value memory token: `(addr, v0, v1, v2, 0)` — lane 3 is a tuple
-/// constant, which is exactly what pins ext cells to lane-3-zero.
+/// constant, which is exactly what pins ext cells to lane-3-zero. Under the
+/// PoC feature `ext4` the quartic fills all four lanes (`(addr, v0..v3)`), so
+/// that typing is gone (EXT4-MAP section 10).
 fn ext_token(addr_col: usize, lanes_start: usize) -> Vec<BusValue> {
-    vec![
-        direct(addr_col),
-        direct(lanes_start),
-        direct(lanes_start + 1),
-        direct(lanes_start + 2),
-        zero(),
-    ]
+    let mut v = vec![direct(addr_col)];
+    v.extend((0..EXT_DEGREE).map(|j| direct(lanes_start + j)));
+    v.extend((EXT_DEGREE..4).map(|_| zero()));
+    v
 }
 
 /// A full-word memory token: `(addr, v0..v3)`.
@@ -209,7 +208,8 @@ pub mod balu {
 }
 
 // =========================================================================
-// LFM_XALU — Fp3 ALU on word lanes 0–2 (w³ = 2)
+// LFM_XALU — extension ALU: Fp3 on word lanes 0–2 (w³ = 2), or Fp4 on all four
+// lanes (v⁴ = 7) under the PoC feature `ext4`
 // =========================================================================
 
 pub mod xalu {
@@ -217,11 +217,14 @@ pub mod xalu {
 
     pub mod cols {
         pub use crate::lfm::layout::xalu::*;
-        pub const A0: usize = PREP_WIDTH; // ..A2
-        pub const B0: usize = PREP_WIDTH + 3; // ..B2
-        pub const C0: usize = PREP_WIDTH + 6; // ..C2
-        pub const OUT0: usize = PREP_WIDTH + 9; // ..OUT2
-        pub const NUM_COLUMNS: usize = PREP_WIDTH + 12;
+        use crate::tables::types::EXT_DEGREE as D;
+        // One column group of `D` lanes an operand (`D` = 3 on the cubic,
+        // 4 under `ext4`).
+        pub const A0: usize = PREP_WIDTH;
+        pub const B0: usize = PREP_WIDTH + D;
+        pub const C0: usize = PREP_WIDTH + 2 * D;
+        pub const OUT0: usize = PREP_WIDTH + 3 * D;
+        pub const NUM_COLUMNS: usize = PREP_WIDTH + 4 * D;
     }
 
     pub fn bus_interactions() -> Vec<BusInteraction> {
@@ -255,7 +258,12 @@ pub mod xalu {
         /// The three product lanes of `X·Y` in `Fp[w]/(w³ − 2)`:
         /// `p0 = x0y0 + 2(x1y2 + x2y1)`, `p1 = x0y1 + x1y0 + 2·x2y2`,
         /// `p2 = x0y2 + x1y1 + x2y0` (matches `Degree3GoldilocksExtensionField::mul`).
-        fn product<B: ConstraintBuilder<F, E>>(b: &B, x0: usize, y0: usize) -> [B::Expr; 3] {
+        #[cfg(not(feature = "ext4"))]
+        pub(crate) fn product<B: ConstraintBuilder<F, E>>(
+            b: &B,
+            x0: usize,
+            y0: usize,
+        ) -> [B::Expr; EXT_DEGREE] {
             let x = |i: usize| b.main(0, x0 + i);
             let y = |i: usize| b.main(0, y0 + i);
             let two = b.const_base(2);
@@ -263,6 +271,27 @@ pub mod xalu {
                 x(0) * y(0) + two.clone() * (x(1) * y(2) + x(2) * y(1)),
                 x(0) * y(1) + x(1) * y(0) + two * x(2) * y(2),
                 x(0) * y(2) + x(1) * y(1) + x(2) * y(0),
+            ]
+        }
+
+        /// The four product lanes of `X·Y` in `Fp[v]/(v⁴ − 7)` (feature `ext4`):
+        /// `p0 = x0y0 + 7(x1y3 + x2y2 + x3y1)`, `p1 = x0y1 + x1y0 + 7(x2y3 + x3y2)`,
+        /// `p2 = x0y2 + x1y1 + x2y0 + 7·x3y3`, `p3 = x0y3 + x1y2 + x2y1 + x3y0`
+        /// (matches `Degree4GoldilocksExtensionField::mul`). Degree 2, like the cubic's.
+        #[cfg(feature = "ext4")]
+        pub(crate) fn product<B: ConstraintBuilder<F, E>>(
+            b: &B,
+            x0: usize,
+            y0: usize,
+        ) -> [B::Expr; EXT_DEGREE] {
+            let x = |i: usize| b.main(0, x0 + i);
+            let y = |i: usize| b.main(0, y0 + i);
+            let seven = b.const_base(7);
+            [
+                x(0) * y(0) + seven.clone() * (x(1) * y(3) + x(2) * y(2) + x(3) * y(1)),
+                x(0) * y(1) + x(1) * y(0) + seven.clone() * (x(2) * y(3) + x(3) * y(2)),
+                x(0) * y(2) + x(1) * y(1) + x(2) * y(0) + seven * x(3) * y(3),
+                x(0) * y(3) + x(1) * y(2) + x(2) * y(1) + x(3) * y(0),
             ]
         }
     }
@@ -276,50 +305,56 @@ pub mod xalu {
             let sel = |b: &B, i: usize| b.main(0, cols::SEL_ADD + i);
             let lane = |b: &B, base: usize, j: usize| b.main(0, base + j);
 
-            // idx 0–2 add / 3–5 sub: componentwise.
-            for j in 0..3 {
+            // `D` lanes an operand: on the cubic the indices below are
+            // 0–2 add, 3–5 sub, 6–8 mul, 9–11 div, 12–14 mul-add, 15–17
+            // mul-base, 18–19 MulBase's B lanes, 20 the selector (21 in all);
+            // under `ext4` the same layout at `D` = 4 (28 in all).
+            const D: usize = EXT_DEGREE;
+            // idx [0, D) add / [D, 2D) sub: componentwise.
+            for j in 0..D {
                 let a = lane(b, cols::A0, j);
                 let bb = lane(b, cols::B0, j);
                 let out = lane(b, cols::OUT0, j);
                 b.emit_base(j, sel(b, 0) * (a.clone() + bb.clone() - out.clone()));
-                b.emit_base(3 + j, sel(b, 1) * (a - bb - out));
+                b.emit_base(D + j, sel(b, 1) * (a - bb - out));
             }
-            // idx 6–8 mul: P(A, B) = OUT.
+            // idx [2D, 3D) mul: P(A, B) = OUT.
             let p_ab = Self::product(b, cols::A0, cols::B0);
             for (j, p) in p_ab.into_iter().enumerate() {
-                b.emit_base(6 + j, sel(b, 2) * (p - lane(b, cols::OUT0, j)));
+                b.emit_base(2 * D + j, sel(b, 2) * (p - lane(b, cols::OUT0, j)));
             }
-            // idx 9–11 div as reversed mul: P(B, OUT) = A (0/0 = (1,0,0) in
-            // the executor; x/0 unprovable — the ext assert mechanism).
+            // idx [3D, 4D) div as reversed mul: P(B, OUT) = A (0/0 = (1,0,..)
+            // in the executor; x/0 unprovable — the ext assert mechanism).
             let p_bout = Self::product(b, cols::B0, cols::OUT0);
             for (j, p) in p_bout.into_iter().enumerate() {
-                b.emit_base(9 + j, sel(b, 3) * (p - lane(b, cols::A0, j)));
+                b.emit_base(3 * D + j, sel(b, 3) * (p - lane(b, cols::A0, j)));
             }
-            // idx 12–14 mul-add: P(A, B) + C = OUT.
+            // idx [4D, 5D) mul-add: P(A, B) + C = OUT.
             let p_ab = Self::product(b, cols::A0, cols::B0);
             for (j, p) in p_ab.into_iter().enumerate() {
                 b.emit_base(
-                    12 + j,
+                    4 * D + j,
                     sel(b, 4) * (p + lane(b, cols::C0, j) - lane(b, cols::OUT0, j)),
                 );
             }
-            // idx 15–17 mul-base: OUT_j = A_j · B0.
-            for j in 0..3 {
+            // idx [5D, 6D) mul-base: OUT_j = A_j · B0.
+            for j in 0..D {
                 b.emit_base(
-                    15 + j,
+                    5 * D + j,
                     sel(b, 5)
                         * (lane(b, cols::A0, j) * lane(b, cols::B0, 0) - lane(b, cols::OUT0, j)),
                 );
             }
-            // idx 18–19: MulBase's operand is a base word — the shared B
-            // lanes 1–2 must vanish on its rows or the received token would
-            // not match any base writer's.
-            b.emit_base(18, sel(b, 5) * lane(b, cols::B0, 1));
-            b.emit_base(19, sel(b, 5) * lane(b, cols::B0, 2));
-            // idx 20: selector sum-boolean.
+            // idx [6D, 7D − 1): MulBase's operand is a base word — the shared
+            // B lanes 1..D must vanish on its rows or the received token
+            // would not match any base writer's.
+            for j in 1..D {
+                b.emit_base(6 * D + j - 1, sel(b, 5) * lane(b, cols::B0, j));
+            }
+            // idx 7D − 1: selector sum-boolean.
             let sum = (1..cols::NUM_SELECTORS).fold(sel(b, 0), |acc, i| acc + sel(b, i));
             let one = b.one();
-            b.emit_base(20, sum.clone() * (one - sum));
+            b.emit_base(7 * D - 1, sum.clone() * (one - sum));
         }
     }
 }

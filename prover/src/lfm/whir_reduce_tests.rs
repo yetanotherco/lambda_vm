@@ -49,7 +49,7 @@ fn pseudo(seed: u64, count: usize) -> Vec<FE> {
 fn ext_point(seed: u64, n: usize) -> Vec<FEE> {
     pseudo(seed, 3 * n)
         .chunks(3)
-        .map(|c| FEE::new([c[0], c[1], c[2]]))
+        .map(|c| crate::tables::types::fee3([c[0], c[1], c[2]]))
         .collect()
 }
 

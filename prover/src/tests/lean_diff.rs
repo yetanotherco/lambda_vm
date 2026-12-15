@@ -174,7 +174,7 @@ struct Challenges {
 }
 
 fn random_fee(rng: &mut SplitMix64) -> FEE {
-    FEE::new([
+    crate::tables::types::fee3([
         FE::from(rng.next_u64()),
         FE::from(rng.next_u64()),
         FE::from(rng.next_u64()),

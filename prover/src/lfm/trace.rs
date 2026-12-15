@@ -207,10 +207,11 @@ pub(super) fn build_traces_filled(
         xalu: held(xalu::cols::NUM_COLUMNS, &|| {
             chip_trace(walk, &g.xalu, xalu::cols::NUM_COLUMNS, |row, out| {
                 let r = &records.xalu[row];
-                out[xalu::cols::A0..xalu::cols::A0 + 3].copy_from_slice(&r.a);
-                out[xalu::cols::B0..xalu::cols::B0 + 3].copy_from_slice(&r.b);
-                out[xalu::cols::C0..xalu::cols::C0 + 3].copy_from_slice(&r.c);
-                out[xalu::cols::OUT0..xalu::cols::OUT0 + 3].copy_from_slice(&r.out);
+                const D: usize = crate::tables::types::EXT_DEGREE;
+                out[xalu::cols::A0..xalu::cols::A0 + D].copy_from_slice(&r.a);
+                out[xalu::cols::B0..xalu::cols::B0 + D].copy_from_slice(&r.b);
+                out[xalu::cols::C0..xalu::cols::C0 + D].copy_from_slice(&r.c);
+                out[xalu::cols::OUT0..xalu::cols::OUT0 + D].copy_from_slice(&r.out);
             })
         }),
         select: held(select::cols::NUM_COLUMNS, &|| {

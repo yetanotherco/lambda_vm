@@ -2686,6 +2686,7 @@ fn the_declared_bitwise_lookups_are_the_sent_ones() {
 /// by).
 #[test]
 fn sha256_table_programs_lower_and_match_folders() {
+    use super::types::EXT_DEGREE;
     use math::field::element::FieldElement;
     use stark::constraint_ir::{DeviceProgram, eval_device_program};
     use stark::frame::Frame;
@@ -2693,8 +2694,8 @@ fn sha256_table_programs_lower_and_match_folders() {
     use stark::table::TableView;
     use stark::traits::TransitionEvaluationContext;
     type Gl = super::types::GoldilocksField;
-    type Ext3 = super::types::GoldilocksExtension;
-    type Fp3 = FieldElement<Ext3>;
+    type Ext = super::types::GoldilocksExtension;
+    type FpExt = FieldElement<Ext>;
 
     let opts = GoldilocksCubicProofOptions::with_blowup(2)
         .map(crate::security_posture::stark_options)
@@ -2715,19 +2716,12 @@ fn sha256_table_programs_lower_and_match_folders() {
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^ (z >> 31)
         }
-        fn fp3(&mut self) -> Fp3 {
-            Fp3::new([
-                FE::from(self.next()),
-                FE::from(self.next()),
-                FE::from(self.next()),
-            ])
+        fn fp_ext(&mut self) -> FpExt {
+            FpExt::new(std::array::from_fn(|_| FE::from(self.next())))
         }
     }
     let mut rng = Rng(0xDECA_FBAD);
-    let enc = |x: &Fp3| {
-        let limbs = x.value();
-        [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
-    };
+    let enc = |x: &FpExt| x.value().map(|limb| *limb.value());
     for (label, air) in &airs {
         let n = air.context().num_transition_constraints;
         let num_base = air.num_base_transition_constraints();
@@ -2738,13 +2732,15 @@ fn sha256_table_programs_lower_and_match_folders() {
         for trial in 0..50 {
             let step = |rng: &mut Rng| {
                 let main: Vec<FE> = (0..n_main).map(|_| FE::from(rng.next())).collect();
-                let aux: Vec<Fp3> = (0..n_aux).map(|_| rng.fp3()).collect();
+                let aux: Vec<FpExt> = (0..n_aux).map(|_| rng.fp_ext()).collect();
                 TableView::new(vec![main], vec![aux])
             };
-            let frame = Frame::<Gl, Ext3>::new(vec![step(&mut rng), step(&mut rng)]);
-            let challenges = vec![rng.fp3(), rng.fp3()];
-            let alphas: Vec<Fp3> = (0..air.max_bus_elements() + 2).map(|_| rng.fp3()).collect();
-            let offset = rng.fp3();
+            let frame = Frame::<Gl, Ext>::new(vec![step(&mut rng), step(&mut rng)]);
+            let challenges = vec![rng.fp_ext(), rng.fp_ext()];
+            let alphas: Vec<FpExt> = (0..air.max_bus_elements() + 2)
+                .map(|_| rng.fp_ext())
+                .collect();
+            let offset = rng.fp_ext();
             let main_raw: Vec<Vec<u64>> = (0..2)
                 .map(|off| {
                     let s = frame.get_evaluation_step(off);
@@ -2753,7 +2749,7 @@ fn sha256_table_programs_lower_and_match_folders() {
                         .collect()
                 })
                 .collect();
-            let aux_raw: Vec<Vec<[u64; 3]>> = (0..2)
+            let aux_raw: Vec<Vec<[u64; EXT_DEGREE]>> = (0..2)
                 .map(|off| {
                     let s = frame.get_evaluation_step(off);
                     (0..n_aux)
@@ -2761,8 +2757,8 @@ fn sha256_table_programs_lower_and_match_folders() {
                         .collect()
                 })
                 .collect();
-            let rap_raw: Vec<[u64; 3]> = challenges.iter().map(enc).collect();
-            let alpha_raw: Vec<[u64; 3]> = alphas.iter().map(enc).collect();
+            let rap_raw: Vec<[u64; EXT_DEGREE]> = challenges.iter().map(enc).collect();
+            let alpha_raw: Vec<[u64; EXT_DEGREE]> = alphas.iter().map(enc).collect();
             let ctx = TransitionEvaluationContext::new_prover(
                 frame.as_row_frame(),
                 &challenges,
@@ -2770,10 +2766,10 @@ fn sha256_table_programs_lower_and_match_folders() {
                 &offset,
             );
             let mut f_base = vec![FE::zero(); num_base];
-            let mut f_ext = vec![Fp3::zero(); n];
+            let mut f_ext = vec![FpExt::zero(); n];
             air.compute_transition_prover(&ctx, &mut f_base, &mut f_ext);
             let mut d_base = vec![0u64; num_base];
-            let mut d_ext = vec![[0u64; 3]; n];
+            let mut d_ext = vec![[0u64; EXT_DEGREE]; n];
             eval_device_program(
                 &dev,
                 &main_raw,

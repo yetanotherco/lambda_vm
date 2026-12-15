@@ -94,7 +94,7 @@ fn artifact_carries_the_end_exemptions_capture_discards() {
 
     // ... and it must survive the wire.
     let bytes = artifact.to_bytes().expect("serialize");
-    let back = ConstraintArtifact::from_bytes(&bytes).expect("deserialize");
+    let back = ConstraintArtifact::<3>::from_bytes(&bytes).expect("deserialize");
     assert_eq!(back, artifact, "artifact must round-trip exactly");
     assert_eq!(
         back.meta
@@ -140,7 +140,7 @@ fn lift_is_the_inverse_of_lower() {
     let air = exempt_air();
     let captured = air.constraint_program();
     let artifact = ConstraintArtifact::capture(&air);
-    let lifted = artifact.program();
+    let lifted = artifact.program::<Ext3>();
 
     assert_eq!(
         lifted.nodes, captured.nodes,
@@ -157,9 +157,9 @@ fn lift_is_the_inverse_of_lower() {
 
     // And through the wire, not just in memory.
     let bytes = artifact.to_bytes().expect("serialize");
-    let lifted2 = ConstraintArtifact::from_bytes(&bytes)
+    let lifted2 = ConstraintArtifact::<3>::from_bytes(&bytes)
         .expect("deserialize")
-        .program();
+        .program::<Ext3>();
     assert_eq!(lifted2.nodes, captured.nodes);
     assert_eq!(lifted2.dims, captured.dims);
     assert_eq!(lifted2.base_consts, captured.base_consts);
@@ -172,7 +172,7 @@ fn constants_survive_as_exact_field_values() {
     // silently, so pin the values rather than only their count.
     let air = exempt_air();
     let artifact = ConstraintArtifact::capture(&air);
-    let lifted = artifact.program();
+    let lifted = artifact.program::<Ext3>();
     for (i, (a, b)) in lifted
         .base_consts
         .iter()
@@ -290,7 +290,7 @@ fn from_bytes_rejects_a_corrupt_artifact() {
     artifact.roots[0] = 9999;
     let bytes = artifact.to_bytes().expect("serialize");
     assert!(matches!(
-        ConstraintArtifact::from_bytes(&bytes),
+        ConstraintArtifact::<3>::from_bytes(&bytes),
         Err(ArtifactError::Malformed(_))
     ));
 }
@@ -319,7 +319,7 @@ fn precaptured_is_none_even_after_a_capture() {
 
 #[test]
 fn supplying_a_program_short_circuits_capture() {
-    let program = ConstraintArtifact::capture(&exempt_air()).program();
+    let program = ConstraintArtifact::capture(&exempt_air()).program::<Ext3>();
     let air = exempt_air().with_precaptured(program);
 
     let supplied = air
@@ -337,12 +337,12 @@ fn supplying_a_program_short_circuits_capture() {
 #[test]
 fn a_supplied_program_still_evaluates_correctly() {
     // Supplying a program must not change what the AIR computes.
-    let program = ConstraintArtifact::capture(&exempt_air()).program();
+    let program = ConstraintArtifact::capture(&exempt_air()).program::<Ext3>();
     let air = exempt_air().with_precaptured(program);
     let artifact = ConstraintArtifact::capture(&air);
     assert!(artifact.validate_against(&air).is_ok());
     assert_eq!(
-        artifact.program().nodes,
+        artifact.program::<Ext3>().nodes,
         exempt_air().constraint_program().nodes,
         "a supplied program must be the same program the AIR would have captured"
     );
@@ -352,7 +352,7 @@ fn a_supplied_program_still_evaluates_correctly() {
 #[should_panic(expected = "roots")]
 fn supplying_a_mismatched_program_panics() {
     // A program for a different constraint count must not be installable.
-    let mut program = ConstraintArtifact::capture(&exempt_air()).program();
+    let mut program = ConstraintArtifact::capture(&exempt_air()).program::<Ext3>();
     program.roots.pop();
     let _ = exempt_air().with_precaptured(program);
 }
@@ -391,4 +391,61 @@ fn base_constants_are_goldilocks_limbs() {
             "constant {c} is not a canonical Goldilocks limb"
         );
     }
+}
+
+#[test]
+fn quartic_constant_survives_codec_and_device_lowering() {
+    use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField as Ext4;
+
+    use crate::constraint_ir::{IrBuilder, eval_device_program};
+    use crate::constraints::builder::EmptyConstraints;
+    use crate::lookup::{BusInteraction, Multiplicity, Packing};
+
+    let limbs = [1u64, 2, 3, 17];
+    let constant = FieldElement::<Ext4>::new(limbs.map(FieldElement::<Gl>::from));
+    let mut ir = IrBuilder::<Gl, Ext4>::new();
+    let root = ir.const_ext(constant);
+    ir.emit(0, root);
+    let air: AirWithBuses<Gl, Ext4, NullBoundaryConstraintBuilder, (), _> = AirWithBuses::new(
+        1,
+        AuxiliaryTraceBuildData {
+            interactions: vec![BusInteraction::sender(
+                0u64,
+                Multiplicity::Column(0),
+                Packing::Direct.columns(&[0]),
+            )],
+        },
+        &options(),
+        1,
+        EmptyConstraints,
+    )
+    .with_precaptured(ir.finish(0));
+
+    let artifact = ConstraintArtifact::<4>::capture(&air);
+    let bytes = artifact.to_bytes().unwrap();
+    assert!(ConstraintArtifact::<3>::from_bytes(&bytes).is_err());
+    assert!(
+        ConstraintArtifact::<4>::from_bytes(
+            &ConstraintArtifact::<3>::capture(&exempt_air())
+                .to_bytes()
+                .unwrap()
+        )
+        .is_err()
+    );
+    let decoded = ConstraintArtifact::<4>::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, artifact);
+    assert_eq!(decoded.program::<Ext4>().ext_consts, [constant]);
+
+    let mut evals = [[0; 4]];
+    eval_device_program(
+        &decoded.device_program::<Ext4>(),
+        &[],
+        &[],
+        &[],
+        &[],
+        [0; 4],
+        &mut [],
+        &mut evals,
+    );
+    assert_eq!(evals, [limbs]);
 }

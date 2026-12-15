@@ -48,6 +48,16 @@ pub type FE = FieldElement<GoldilocksField>;
 /// Field element in the Goldilocks extension field
 pub type FEE = FieldElement<GoldilocksExtension>;
 
+/// Tests: an extension element from three coordinates, as the cubic-era tests
+/// write them. Under `ext4` the fourth coordinate is zero, so a test value
+/// keeps its meaning (a base value stays a base value).
+#[cfg(test)]
+pub(crate) fn fee3(c: [FE; 3]) -> FEE {
+    FEE::new(core::array::from_fn(
+        |i| if i < 3 { c[i] } else { FE::zero() },
+    ))
+}
+
 /// Decompose a `u64` into its two little-endian 32-bit limbs as field elements:
 /// `[x[0..32], x[32..64]]` (the `DWordWL` column encoding).
 ///

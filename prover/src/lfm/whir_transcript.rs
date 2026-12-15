@@ -14,8 +14,9 @@ use super::transcript_replay::TranscriptReplay;
 /// host's bytes (`default_transcript.rs:19`).
 pub const CANDIDATES_PER_SQUEEZE: usize = 4;
 
-/// Coordinates in a cubic extension element, one candidate each.
-pub const COORDINATES_PER_EXT: usize = 3;
+/// Coordinates in an extension element (3 on the cubic, 4 under the PoC
+/// feature `ext4`), each streamed as one felt.
+pub const COORDINATES_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 
 /// Bytes one felt occupies in the sponge's stream.
 const BYTES_PER_FELT: usize = 8;
@@ -53,8 +54,9 @@ impl WhirTranscript {
         }
     }
 
-    /// `append_field_element` of a cubic extension element: its three
-    /// coordinates, big-endian and in order, are three felts of the stream.
+    /// `append_field_element` of an extension element: its
+    /// [`COORDINATES_PER_EXT`] coordinates, big-endian and in order, are that
+    /// many felts of the stream.
     pub fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {
         let lanes = b.unpack(value.as_cell());
         self.absorb_felts(b, &lanes[..COORDINATES_PER_EXT]);
@@ -88,7 +90,7 @@ impl WhirTranscript {
         self.absorb_felts(b, felts);
     }
 
-    /// Draw three coordinates: two candidates per coordinate, and
+    /// Draw [`COORDINATES_PER_EXT`] coordinates: two candidates per coordinate, and
     /// [`TranscriptReplay::sample_felt`] rejects only if both miss, where the
     /// host would draw again.
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
@@ -230,8 +232,9 @@ impl SpongeSchedule {
         t.out_pos += 1;
     }
 
-    /// `sample_field_element` on the cubic extension: two candidates a
-    /// coordinate (drawn whichever lands).
+    /// `sample_field_element` on the extension: two candidates a coordinate
+    /// (drawn whichever lands), so 6 on the cubic and 8 (two whole squeezes)
+    /// under `ext4`.
     pub fn draw_ext(&mut self) {
         for _ in 0..COORDINATES_PER_EXT * BYTE_CANDIDATES_PER_COORDINATE {
             self.candidate();

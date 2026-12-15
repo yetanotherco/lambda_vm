@@ -96,13 +96,19 @@ impl BlockBindings {
     }
 }
 
-/// The sum a child published, as an extension cell. Lane 3 of an extension
-/// publish is zero by construction; asserted so a word that is not one cannot be
-/// summed as if it were.
+/// The sum a child published, as an extension cell. Lanes past `EXT_DEGREE`
+/// of an extension publish are zero by construction (lane 3 on the cubic, none
+/// under `ext4`); asserted so a word that is not one cannot be summed as if it
+/// were.
 fn hinted_ext(b: &mut LfmBuilder, w: &HintedPublicWord) -> Ext {
-    let zero = b.felt_const(FE::from(0u64));
-    b.assert_eq(w.lanes[3], zero);
-    b.pack_ext(w.lanes[0], w.lanes[1], w.lanes[2])
+    const D: usize = crate::tables::types::EXT_DEGREE;
+    if D < 4 {
+        let zero = b.felt_const(FE::from(0u64));
+        for lane in &w.lanes[D..] {
+            b.assert_eq(*lane, zero);
+        }
+    }
+    b.pack_ext(core::array::from_fn(|i| w.lanes[i]))
 }
 
 /// The cross-child checks on verified children's published words, and the sum of

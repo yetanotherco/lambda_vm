@@ -28,7 +28,8 @@ pub fn word_as_base(w: &LfmWord) -> Option<FE> {
     (w[1] == FE::zero() && w[2] == FE::zero() && w[3] == FE::zero()).then(|| w[0])
 }
 
-/// Reads a word as an Fp3 value. `None` unless lane 3 is zero.
+/// Reads a word as an extension value. `None` unless the lanes past
+/// `EXT_DEGREE` are zero (lane 3 on the cubic; none under `ext4`).
 pub fn word_as_ext(w: &LfmWord) -> Option<FEE> {
     w[EXT_DEGREE..]
         .iter()
