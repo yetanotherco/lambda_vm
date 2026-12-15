@@ -71,7 +71,11 @@ impl WhirTranscript {
     /// (40-byte) node, but a state stays `wrap_hash_bytes`' 32 bytes.
     pub fn absorb_state(&mut self, b: &mut LfmBuilder, digest: WrapDigest) {
         let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
-        assert_eq!(lanes.len(), 2, "a transcript state is two words of u32 lanes");
+        assert_eq!(
+            lanes.len(),
+            2,
+            "a transcript state is two words of u32 lanes"
+        );
         let halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
         append_runtime_halves(&mut self.t, &halves);
     }
