@@ -49,7 +49,12 @@ fn same(what: &str, card: &[Vec<u64>], host: &[Vec<u64>]) {
 fn the_card_fills_the_b2l_records_word_for_word() {
     let (card_before, _) = multilinear::records::fills();
     let mut tables = 0u64;
-    for (outlen, n) in [(32u8, 600usize), (40, 377)] {
+    // One digest length per build (`LfmBuilder::b2_compress` refuses the other); every other
+    // block of the chain in the data-counter mode.
+    for (outlen, n) in [(32u8, 600usize), (40, 377)]
+        .into_iter()
+        .filter(|&(l, _)| usize::from(l) == super::b3l_tables::b2l_outlen())
+    {
         let (program, records) = b2l_chain(n, outlen, 7 + u32::from(outlen));
         let (rounds, _, _) = b2l_fill_narrow(&program, &records).expect("fits");
         let (c_rounds, _, _, c_spread) =

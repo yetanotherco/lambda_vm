@@ -621,9 +621,12 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
 /// tag binds a head row to its twelve round rows), exactly one block mode per
 /// 64-byte half (the memory reads that bind the block are gated by those
 /// flags: a half with no mode would hash bytes no read binds), boolean `IVF`
-/// and `FINAL`, no chaining-value words under the IV, and no third or fourth
-/// word under a felt half. `group` holds the rows from the program's row
-/// `first` on.
+/// and `FINAL`, no chaining-value words under the IV, no third or fourth
+/// word under a felt half, and a boolean data-counter flag `CTR` whose row
+/// has a zero `V12` and a transition `DT < 2^32` (the head adds `V12` to the
+/// data-counter's `v12` bytes, and its carry analysis needs `DT < 2^32`), or,
+/// off it, a zero counter address and transition. `group` holds the rows from
+/// the program's row `first` on.
 fn check_b2l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation> {
     use super::blake2b_lean::head as h;
     const CHIP: &str = "B2L_HEAD";
@@ -650,6 +653,16 @@ fn check_b2l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation>
             if felts == 1 && (2..4).any(|w| at(local, h::MADDR + 4 * k + w) != 0) {
                 return Err(bad());
             }
+        }
+        let ctr_ok = match at(local, h::CTR) {
+            0 => at(local, h::CADDR) == 0 && at(local, h::DT) == 0,
+            1 => {
+                at(local, h::V12) == 0 && at(local, h::V12 + 1) == 0 && at(local, h::DT) < 1 << 32
+            }
+            _ => false,
+        };
+        if !ctr_ok {
+            return Err(bad());
         }
     }
     Ok(())

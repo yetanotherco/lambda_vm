@@ -1031,9 +1031,21 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
                         b2l.set(r, l::MADDR + 4 * k + j, fe(a.0));
                     }
                 }
-                let v12 = executor::blake2::IV[4] ^ op.t;
-                b2l.set(r, l::V12, fe(v12 & 0xFFFF_FFFF));
-                b2l.set(r, l::V12 + 1, fe(v12 >> 32));
+                match op.ctr {
+                    // The immediate mode: `v12 = IV[4] ⊕ t` is the program's.
+                    None => {
+                        let v12 = executor::blake2::IV[4] ^ op.t;
+                        b2l.set(r, l::V12, fe(v12 & 0xFFFF_FFFF));
+                        b2l.set(r, l::V12 + 1, fe(v12 >> 32));
+                    }
+                    // The data-counter mode: the word's count plus the transition `t`;
+                    // `V12` stays zero.
+                    Some(word) => {
+                        b2l.set(r, l::CTR, FE::one());
+                        b2l.set(r, l::CADDR, fe(word.0));
+                        b2l.set(r, l::DT, fe(op.t));
+                    }
+                }
                 b2l.set(r, l::FINAL, fe(u64::from(op.last)));
                 for j in 0..4 {
                     b2l.set(r, l::OADDR + j, fe(op.outs[j].0));
