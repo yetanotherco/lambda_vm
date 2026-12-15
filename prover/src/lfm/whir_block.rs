@@ -82,6 +82,10 @@ use super::word::{LfmWord, base_word};
 /// The leaf that subtracts the COMMIT-bus target.
 pub const CARRIER: usize = 0;
 
+/// Words the transcript's state digest is published as ([`WhirBlockPlan::state_words`]):
+/// `edsl::wrap_hash_bytes`'s 32 bytes, as two words of four `u32` lanes.
+const STATE_WORDS: usize = 2;
+
 /// One table's share `p/q` of the block's bus sum, as `p · ediv(1, q)`:
 /// `q · inv = 1` has no assignment for any `q = 0`, whatever `p` is — the
 /// host's `contribution() = None` refusal. Never `ediv(p, q)`: XALU division
@@ -1058,6 +1062,14 @@ impl WhirBlockPlan {
         super::proof_arena::words_per_root_for(self.wrap_hash())
     }
 
+    /// Words the transcript's state digest publishes: its 32-byte squeeze,
+    /// two words under every byte hash. Not [`Self::digest_words`]: under
+    /// `blake2b-320` a root is a three-word (40-byte) node, but the state the
+    /// leaf publishes is `wrap_hash_bytes`'s 32 bytes (`b2_digest32`).
+    pub fn state_words(&self) -> usize {
+        STATE_WORDS
+    }
+
     pub fn carrier(&self) -> usize {
         CARRIER
     }
@@ -1089,12 +1101,12 @@ impl WhirBlockPlan {
 
     /// What a leaf and a non-top node publish.
     pub fn child_layout(&self) -> BlockLayout {
-        BlockLayout::child(self.digest_words(), out_halves(&self.public_output).len())
+        BlockLayout::child(self.state_words(), out_halves(&self.public_output).len())
     }
 
     /// What the top node publishes.
     pub fn top_layout(&self) -> BlockLayout {
-        BlockLayout::top(self.digest_words(), out_halves(&self.public_output).len())
+        BlockLayout::top(self.state_words(), out_halves(&self.public_output).len())
     }
 
     /// ★ The whole block verified by ONE program (the recursion's level 1): the
