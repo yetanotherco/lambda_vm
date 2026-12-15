@@ -1110,9 +1110,9 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `Full` form: every byte check present, every lookup on the global
-    // `ARE_BYTES` and `BYTE_ALU`. So the two agree exactly, on both sides. Moving the model to
-    // `Lean` would leave twenty Rust-only interactions here, not Lean-only ones.
+    // The Lean model is the `LeanLocal` form, the one the block presets pin, so both sides
+    // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
+    // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(
         report.lean_asserts_unmatched.is_empty(),
         "[KECCAK_ROUND] Lean-only constraints"

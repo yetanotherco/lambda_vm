@@ -14,7 +14,7 @@ public import Clean.Circuit.Loops
 /-!
 # KECCAK_ROUND (`prover/src/tables/keccak_rnd.rs`, `spec/src/keccak_round.toml`)
 
-One row per Keccak-f[1600] round: 1,480 columns, 141 constraints and 1,031 bus interactions,
+One row per Keccak-f[1600] round: 1,480 columns, 141 constraints and 1,011 bus interactions,
 an order of magnitude past every other chip of this model. The arithmetic is in
 `KeccakRoundCore`; this file is the circuit.
 
@@ -48,11 +48,12 @@ interactions as multisets of functions, so a column or a bus message that disagr
 there. `RowSpec` and `Honest` state what an active row establishes and what the generator
 writes, and `circuit` proves both directions between them.
 
-Soundness: a row that satisfies the 141 constraints and whose 1,031 pulls are answered sends,
+Soundness: a row that satisfies the 141 constraints and whose 1,011 pulls are answered sends,
 when it is active, one round of Keccak-f[1600] from the state it receives to the state it
 pushes. Completeness: an honest row satisfies the constraints and every pull it makes is
-legal. Both run through `rowSpec_of_honest`, so the Keccak arithmetic is written once:
-soundness derives `Honest` from the lookups, completeness assumes it and owes the constraints.
+legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`: soundness derives
+`Honest` from the lookups and applies it, completeness assumes `Honest` and owes the
+constraints instead, so what the two proofs share is that structure and not the lemma.
 
 The chip is in **no ensemble**, and that is deliberate rather than pending. Its `KECCAK` push
 is answered by `keccak_w.rs`, the sponge, which is not modelled; putting this chip in an
@@ -368,13 +369,12 @@ theorem piSrcBytes_lt : ∀ x < 5, ∀ y < 5, ∀ z < 8,
 
 /-! ## What a row means
 
-`RowSpec` is the statement soundness has to reach and `Honest` the one completeness starts
-from. **Neither is proven here.** The chip above is checked against the Rust by
-`lean_diff_keccak_round` -- same columns, same 141 constraints, same 1,031 interactions, in
+`RowSpec` is the statement soundness reaches and `Honest` the one completeness starts from.
+Both are proven, in `circuit` below. The chip is also checked against the Rust by
+`lean_diff_keccak_round` -- same columns, same 141 constraints, same 1,011 interactions, in
 both directions -- and `KeccakRoundCore` carries the arithmetic each step needs, ρ's
-composition included. What is missing is the argument joining them, and at 1,031 interactions
-that is its own piece of work rather than a tail of this one. Stating the target here is how
-the next person starts from the right place instead of guessing it. -/
+composition included. The two are independent: the differential says the model is this chip,
+`circuit` says this chip computes a Keccak round. -/
 
 /-- Byte `i` of a committed vector, as a natural. -/
 def vval {n : ℕ} (v : Vector (F p) n) (i : ℕ) : ℕ := (v[i]?.getD 0).val

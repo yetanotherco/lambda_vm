@@ -43,7 +43,7 @@ in the Rust and a push in the model for the same reason; see `Buses/Branch.lean`
 `8·(5x + y) + b`, while the column it reads at that position is `START + 8·(x + 5y) + b`.
 The two indexings disagree: the wire is row-major in `(x, y)`, the columns are column-major.
 `prover/src/tests/lean_diff.rs` matches interactions as multisets of fingerprints, so a model
-that pushes the lanes in column order is a different bus entry at 192 of the 200 positions and
+that pushes the lanes in column order is a different bus entry at 160 of the 200 positions and
 the differential check fails. `statePos` is the wire indexing and `stateCol` the column one,
 kept apart here so that neither is written twice.
 

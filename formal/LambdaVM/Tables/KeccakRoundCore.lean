@@ -66,11 +66,11 @@ it.
 
 A second gap matters more than the names. `keccak_rnd.rs` on `main` is not the file these
 definitions were read against: it gained `KeccakRndForm::{Full, Lean, LeanLocal}`, and the
-block presets use `Lean`, whose 1,011 bus interactions drop the twenty `Cxz_left` checks that
-`Full`'s 1,031 keep, on the argument that the bound is inherited from the XOR of `D`. That
-argument is exactly the kind a proof should check rather than take. The arithmetic below is
-unaffected -- Keccak did not change -- but the circuit has to be modelled against `main` and
-against a chosen form.
+block presets pin `LeanLocal`, whose 1,011 bus interactions drop the twenty `Cxz_left` checks
+that `Full`'s 1,031 keep, on the argument that the bound is inherited from the XOR of `D`. That
+argument is exactly the kind a proof should check rather than take, and `cxzLeft_byte_of_theta`
+below is where it is checked. The arithmetic is unaffected -- Keccak did not change -- but the
+circuit has to be modelled against `main` and against a chosen form.
 -/
 
 namespace LambdaVM.KeccakRoundCore

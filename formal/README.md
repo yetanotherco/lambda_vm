@@ -194,7 +194,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   `True`, deliberately — balance is the whole content, and what one round
   establishes belongs to the chip's `RowSpec`. Its wire order is the **transpose**
   of the column order (`8·(5x + y) + b` against `8·(x + 5y) + b`), which the
-  differential check would catch at 192 of the 200 positions.
+  differential check would catch at 160 of the 200 positions — they agree
+  exactly when `x = y`, which `statePos_eq_stateCol_iff` proves.
   The model is `KeccakRndForm::LeanLocal`, the form production runs:
   `block_whir::format` sets `B3_BASE_LOCAL_DEFAULT = true`, so
   `B3_BASE_KECCAK_RND` is `LeanLocal`, *"the form the levels verifier pins"*.
@@ -215,9 +216,10 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   **Both directions are proven.** Soundness: a row meeting the 141 constraints
   with its 1,011 pulls answered sends, when active, one round of Keccak-f[1600].
   Completeness: an honest row meets the constraints and every pull it makes is
-  legal. They meet at `rowSpec_of_honest`, so the Keccak arithmetic is written
-  once — soundness derives `Honest` from the lookups, completeness assumes it
-  and owes the constraints. Two facts the chip relies on and nothing had stated
+  legal. The Keccak arithmetic is written once, in `rowSpec_of_honest`:
+  soundness derives `Honest` from the lookups and applies it, completeness
+  assumes `Honest` and owes the constraints instead, so what the two proofs
+  share is that structure and not the lemma. Two facts the chip relies on and nothing had stated
   fall out of that: a `rotated_Cxz` byte stays a byte because its halfword is
   `2·H mod 2^16`, hence even, so the carry cannot push 255 to 256
   (`rotatedCVal_lt`, the ℕ twin of `cxzLeft_byte_of_theta`); and a `pi` byte
