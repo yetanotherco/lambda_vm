@@ -113,7 +113,7 @@ pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
 /// SCRATCH (lane 118 cost measurement, not for merge): the overflow profile's F rectangle as the
 /// only F caps.
 pub(crate) const OVF_F_UNITS: usize = 48;
-pub(crate) const OVF_F_TREES: usize = 26;
+pub(crate) const OVF_F_TREES: usize = 24;
 
 pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
     match class {

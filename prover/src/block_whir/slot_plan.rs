@@ -93,7 +93,7 @@ pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) 
 /// The page-group slot list (corpus maxima): page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
     ("PAGE_W", 52),
-    ("PAGE_Z", 26), // SCRATCH (lane 118 cost): the overflow profile
+    ("PAGE_Z", 24), // SCRATCH (lane 118 cost): the overflow profile
     ("PAGE_P", 5),
     ("DECODE", 1),
     ("BITWISE", 1),
