@@ -884,7 +884,11 @@ pub struct TraceClaim<'a, F: IsFFTField + IsPrimeField> {
 
 /// A proof that the committed columns satisfy the statements.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[cfg_attr(not(feature = "blake2b-320"), derive(serde::Serialize, serde::Deserialize), serde(bound = ""))]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
+)]
 pub struct ConstraintProof<F: IsField, E: IsField> {
     pub core: ConstraintCore<E>,
     /// The columns' values at the reduced point, against the stack.

@@ -6590,7 +6590,10 @@ fn blake2b_poc_basic_program_size_and_times() {
         let mut bad = proof.clone();
         let tampered = tamper_first_root(&mut bad);
         if tampered {
-            assert!(!verify(&bad, &elf, &format), "{name}: a tampered root is refused");
+            assert!(
+                !verify(&bad, &elf, &format),
+                "{name}: a tampered root is refused"
+            );
         }
         println!("B2H program={name} tampered_root_refused={tampered}");
     }

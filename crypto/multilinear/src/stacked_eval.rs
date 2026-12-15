@@ -821,7 +821,11 @@ where
 /// One weighted, chained evaluation proof per chain: per stacked polynomial,
 /// or per run of them under [`GroupFold::Indexed`] ([`index_chains`]).
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[cfg_attr(not(feature = "blake2b-320"), derive(serde::Serialize, serde::Deserialize), serde(bound = ""))]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
+)]
 pub struct StackedProof<F: IsField, E: IsField> {
     pub polys: Vec<ChainProof<F, E>>,
 }

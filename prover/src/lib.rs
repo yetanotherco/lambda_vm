@@ -21,8 +21,8 @@ macro_rules! require_production_build {
     () => {};
 }
 
-pub(crate) mod b2h;
 pub mod alloc_purge;
+pub(crate) mod b2h;
 // The block prover runs its phases on threads and rayon: a host prover, built
 // with `parallel` (the guests take the crate without it).
 #[cfg(feature = "parallel")]

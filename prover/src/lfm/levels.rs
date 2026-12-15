@@ -315,7 +315,9 @@ pub(crate) fn prepare_as_level_bound(
         prepare(want_rate, want_levers)?
     };
     if pre.artifacts().prep.is_bound() {
-        pre.bind(crate::b2h::from32(bound.ok_or("a bound level is bound to a statement")?))?;
+        pre.bind(crate::b2h::from32(
+            bound.ok_or("a bound level is bound to a statement")?,
+        ))?;
     }
     Ok(pre)
 }
@@ -1411,9 +1413,13 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(stop, index, last, crate::b2h::to32o(bound), |rate, levers| {
-        prepare_level_as(&program, rate, levers, rounds)
-    })?;
+    let pre = prepare_as_level_bound(
+        stop,
+        index,
+        last,
+        crate::b2h::to32o(bound),
+        |rate, levers| prepare_level_as(&program, rate, levers, rounds),
+    )?;
     Ok((program, pre, marks))
 }
 
@@ -2419,9 +2425,13 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(stop, index, last, crate::b2h::to32o(bound), |rate, levers| {
-            prepare_level_as(&program, rate, levers, rounds)
-        })
+        prepare_as_level_bound(
+            stop,
+            index,
+            last,
+            crate::b2h::to32o(bound),
+            |rate, levers| prepare_level_as(&program, rate, levers, rounds),
+        )
     };
     let (pre, streamed) = prepare_and_stream(&program, &marks, prepare, pieces, t0, opts, early)?;
     Ok((program, pre, streamed))
@@ -3577,7 +3587,13 @@ fn pieces_level_shape(
         real: pieces.totals,
         width,
     };
-    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(crate::b2h::to32(bound)))?;
+    let build = build_level_shape(
+        &rows,
+        level_rounds(plan),
+        at,
+        last,
+        Some(crate::b2h::to32(bound)),
+    )?;
     Ok((rows, build))
 }
 

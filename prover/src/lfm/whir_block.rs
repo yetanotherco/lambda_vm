@@ -2737,9 +2737,9 @@ fn emit_front(
         .prepared
         .iter()
         .flat_map(|p| {
-            p.roots
-                .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash()))
+            p.roots.iter().flat_map(|root| {
+                super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash())
+            })
         })
         .collect();
     emit_absorb_roots(b, &mut transcript, &carried, &derived);
@@ -3637,7 +3637,9 @@ fn emit_leaf_group(
         let roots: Vec<Cell> = p
             .roots
             .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash()))
+            .flat_map(|root| {
+                super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash())
+            })
             .map(|word| b.digest_const(word).as_cell())
             .collect();
         let openings: Vec<_> = held

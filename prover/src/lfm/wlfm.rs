@@ -3123,7 +3123,10 @@ pub fn digested_columns_digest(
 /// The words a parent publishes a 32-byte digest as: two words of `u32`
 /// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
 pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
-    super::proof_arena::commitment_words_for(&crate::b2h::to32(digest), super::edsl::WrapHash::Blake3)
+    super::proof_arena::commitment_words_for(
+        &crate::b2h::to32(digest),
+        super::edsl::WrapHash::Blake3,
+    )
 }
 
 /// Each column's multilinear extension at `point`, `point[0]` its top
@@ -3586,14 +3589,20 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ([`check_bound`] refuses a digested level bound to none).
     if a.prep == WlfmPrep::Digested {
         h.update(b"DIGESTED BOUND");
-        h.update(a.bound.unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]));
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
     // A last level the host evaluates whose level 1 is digested: no column
     // digest either (the host evaluates every column at its point), the
     // statement instead.
     if a.prep == WlfmPrep::EvaluatedBound {
         h.update(b"EVALUATED BOUND");
-        h.update(a.bound.unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]));
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
     crate::b2h::from32(h.finalize())
 }
