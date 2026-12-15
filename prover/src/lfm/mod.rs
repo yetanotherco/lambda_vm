@@ -90,8 +90,6 @@ pub(crate) mod route2_open;
 pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
 pub(crate) mod route2_sponge;
-// DIAGNOSTIC (coverage piece 1): a statement's full route-2 demand.
-pub(crate) mod route2_demand;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 #[allow(dead_code)]
 pub(crate) mod route2_b2;

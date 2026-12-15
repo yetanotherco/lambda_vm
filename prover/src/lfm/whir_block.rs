@@ -1017,11 +1017,12 @@ impl Route2Leaf {
         )?;
         // The residues the gates cover (the reviewer's ask): L_S, the compressed blocks, the cursor.
         eprintln!(
-            "R2FRONT L_S {} q {} cursor {} tuple {}",
+            "R2FRONT L_S {} q {} cursor {} tuple {} profile {:?}",
             statement_bytes.len(),
             (statement_bytes.len() - 1) / 64,
             seed.cursor,
-            self.classes
+            self.classes,
+            self.profile
         );
         // Review R-ROUTE2-DESC-LEAF H1: the opening record read back from the rebuilt words (v5:
         // the member record is followed by the FRONT, OUTPUT and ID records).
@@ -1616,16 +1617,6 @@ impl WhirBlockPlan {
         // ([`R2GovMode::of_deriver`]: never on the default verifier); in `Ladders` rules 0-4 alone
         // decide the ladder form and no route-2 leaf is selected.
         let gov_mode = R2GovMode::of_deriver(&prepared_roots);
-        // DIAGNOSTIC (coverage piece 1): the statement's full route-2 demand and every limit it
-        // would violate, before governance's first refusal.
-        if matches!(regime, LabelRegime::Block)
-            && crate::block_whir::slot_plan::route2_governs(format)
-            && let Ok(d) = super::route2_admit::Desc::of_frame(&frame)
-        {
-            let bytes =
-                super::levels_file::statement_bytes(&statement.to_owned()).map_or(0, |b| b.len());
-            eprintln!("{}", super::route2_demand::demand_line(&d, bytes));
-        }
         let governed = match regime {
             LabelRegime::Block => {
                 match r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options) {

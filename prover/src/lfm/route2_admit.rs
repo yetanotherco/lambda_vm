@@ -282,7 +282,7 @@ pub(crate) type Refusal = (usize, String);
 
 /// One class's ArgueShapes (local, global, or every interaction) of a group's members, with the
 /// class members' indices ([`stark::multilinear_table::batched::ClassTables`] by counts).
-pub(crate) fn class_shapes(
+fn class_shapes(
     members: &[(usize, KindTemplate)],
     which: Option<bool>,
 ) -> (Vec<usize>, Vec<ArgueShape>) {
