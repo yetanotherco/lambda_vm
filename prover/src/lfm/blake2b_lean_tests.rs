@@ -67,8 +67,16 @@ fn build(ops: &[B2lOp]) -> Built {
         let mut head_row = vec![FE::zero(); head::NUM_COLUMNS];
         fill_head(&mut head_row, &op.prep(tag), op, &fs);
         out.heads.push(head_row);
-        out.outputs.push(op.output());
+        let h = op.output();
+        out.outputs.push(h);
         out.memory.extend(op.block_reads());
+        for (w, &a) in op.out_addr.iter().enumerate() {
+            let word: [u64; 4] = core::array::from_fn(|l| {
+                let j = 4 * w + l;
+                (h[j / 2] >> (32 * (j % 2))) & 0xFFFF_FFFF
+            });
+            out.memory.insert(a, word);
+        }
     }
     out
 }
@@ -133,12 +141,12 @@ fn check(b: &Built, outlen: usize) -> Result<(), String> {
             }
             continue;
         }
-        let message_read = *bus == u64::from(BusId::LfmMem) && !*sender && values[0] >= 1_000_000;
-        if message_read {
-            if *mult != FE::one() || b.memory.get(&values[0]).map(|w| &w[..]) != Some(&values[1..])
-            {
+        // Every memory read and write is of what memory holds there.
+        if *bus == u64::from(BusId::LfmMem) {
+            if b.memory.get(&values[0]).map(|w| &w[..]) != Some(&values[1..]) {
                 return Err(format!(
-                    "a block read of {values:?} that memory does not hold"
+                    "a memory {} of {values:?} that memory does not hold",
+                    if *sender { "write" } else { "read" }
                 ));
             }
             continue;
@@ -257,7 +265,7 @@ fn b2l_one_compression_matches_the_reference() {
     let b = build(core::slice::from_ref(&op));
     // The h read is the only unbalanced memory tuple (its writer is not here).
     let err = check(&b, 40).expect_err("the h read has no writer in this test");
-    assert!(err.contains("unbalanced on bus 32"), "{err}");
+    assert!(err.contains("memory read"), "{err}");
     let mut h = op.h;
     executor::blake2::compress(12, &mut h, &op.message(), [op.t, 0], op.last);
     assert_eq!(head_output(&b.heads[0]), h);
@@ -391,4 +399,157 @@ fn b2l_non_canonical_felt_is_refused() {
 /// `K`'s offset inside a G (the guest round's).
 fn guest_k() -> usize {
     crate::tables::blake2b_round::K
+}
+
+/// Words of four `u32` lanes holding `bytes` little-endian (zero past the end), as constants.
+fn lane_consts(
+    b: &mut crate::lfm::builder::LfmBuilder,
+    bytes: &[u8],
+) -> Vec<crate::lfm::builder::Cell> {
+    bytes
+        .chunks(16)
+        .map(|c| {
+            let mut w = [0u8; 16];
+            w[..c.len()].copy_from_slice(c);
+            let lanes: crate::lfm::word::LfmWord = core::array::from_fn(|l| {
+                FE::from(u64::from(u32::from_le_bytes(
+                    w[4 * l..4 * l + 4].try_into().unwrap(),
+                )))
+            });
+            b.digest_const(lanes).as_cell()
+        })
+        .collect()
+}
+
+/// An unkeyed BLAKE2b of `msg` as the machine chains it: lanes blocks, `h'` carried as four
+/// words; the last block also writes its tail and reversed words.
+fn emit_hash(
+    b: &mut crate::lfm::builder::LfmBuilder,
+    msg: &[u8],
+    outlen: u8,
+) -> crate::lfm::builder::B2Out {
+    use crate::lfm::builder::{B2Cv, B2Half};
+    let n = msg.len().div_ceil(BLOCK_BYTES).max(1);
+    let mut padded = msg.to_vec();
+    padded.resize(n * BLOCK_BYTES, 0);
+    let words = lane_consts(b, &padded);
+    let mut cv = B2Cv::Iv;
+    let mut out = None;
+    for i in 0..n {
+        let w = &words[8 * i..8 * i + 8];
+        let last = i == n - 1;
+        let o = b.b2_compress(
+            outlen,
+            cv,
+            [
+                B2Half::Lanes([w[0], w[1], w[2], w[3]]),
+                B2Half::Lanes([w[4], w[5], w[6], w[7]]),
+            ],
+            msg.len().min(BLOCK_BYTES * (i + 1)) as u64,
+            last,
+            last,
+            last,
+        );
+        cv = B2Cv::Words(o.words);
+        out = Some(o);
+    }
+    out.expect("a block")
+}
+
+/// The instruction end to end on the CPU: a program hashing through `Instr::B2l` compiles,
+/// validates and executes to the `blake2` crate's digest (and its tail and reversed words), and
+/// the B2L tables filled from the compiled `B2L_HEAD` group and the executor's records satisfy
+/// every relation, every memory tuple matching what the run wrote.
+#[test]
+fn b2l_instruction_executes_and_fills_the_tables() {
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    let parent: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(29) ^ 0x33).collect();
+    let long: Vec<u8> = (0..300u32).map(|i| (i * 13 + 1) as u8).collect();
+    for outlen in [32u8, 40] {
+        for msg in [&b"abc"[..], &parent[..64], &parent, &long] {
+            let mut b = crate::lfm::builder::LfmBuilder::new();
+            let o = emit_hash(&mut b, msg, outlen);
+            for c in o
+                .words
+                .iter()
+                .chain(o.tail.iter())
+                .chain(o.rev.iter().flatten())
+            {
+                b.public(*c);
+            }
+            let program = compile(b.finish());
+            crate::lfm::validator::validate(&program).expect("admissible");
+            let exec = execute(&program, &[]).expect("executes");
+            let word = |c: crate::lfm::builder::Cell| -> Vec<u64> {
+                exec.memory
+                    .get(c.addr())
+                    .expect("written")
+                    .iter()
+                    .map(|x| x.canonical())
+                    .collect()
+            };
+            let le = |ws: &[u64]| -> Vec<u8> {
+                ws.iter().flat_map(|x| (*x as u32).to_le_bytes()).collect()
+            };
+            let mut bytes = le(&o.words.iter().flat_map(|c| word(*c)).collect::<Vec<_>>());
+            bytes.truncate(usize::from(outlen));
+            let mut want = reference(msg, usize::from(outlen));
+            let what = format!("{} bytes, outlen {outlen}", msg.len());
+            assert_eq!(bytes[..32], want[..32], "{what}");
+            if outlen == 40 {
+                assert_eq!(
+                    le(&word(o.tail.unwrap())[..2]),
+                    want[32..40],
+                    "tail, {what}"
+                );
+            }
+            want.truncate(32);
+            want.reverse();
+            let rev = le(&o
+                .rev
+                .unwrap()
+                .iter()
+                .flat_map(|c| word(*c))
+                .collect::<Vec<_>>());
+            assert_eq!(rev, want, "reversed, {what}");
+
+            // The tables from the program's group and the run's records.
+            let g = &program.groups.b2l;
+            assert_eq!(g.real_rows, exec.records.b2l.len());
+            let mut built = Built {
+                heads: vec![],
+                rounds: vec![],
+                outputs: vec![],
+                memory: HashMap::new(),
+            };
+            for (r, values) in exec.records.b2l.iter().enumerate() {
+                let prep: Vec<FE> = (0..head::PREP_WIDTH).map(|c| *g.at(r, c)).collect();
+                let mut head_row = vec![FE::zero(); head::NUM_COLUMNS];
+                let mut rows = vec![FE::zero(); ROUNDS * round::NUM_COLUMNS];
+                fill_compression(&mut head_row, &mut rows, &prep, values);
+                built.heads.push(head_row);
+                for k in 0..ROUNDS {
+                    let row = &rows[k * round::NUM_COLUMNS..(k + 1) * round::NUM_COLUMNS];
+                    built.rounds.push(row.to_vec());
+                }
+            }
+            // Memory as the run left it, at every address a head row names.
+            for row in &built.heads {
+                let cols = (head::HADDR..head::HADDR + 4)
+                    .chain(head::MADDR..head::MADDR + 8)
+                    .chain(head::OADDR..head::OADDR + 4)
+                    .chain([head::TADDR, head::RADDR, head::RADDR + 1]);
+                for c in cols {
+                    let a = row[c].canonical();
+                    if let Some(w) = exec.memory.get(crate::lfm::instr::Addr(a)) {
+                        built
+                            .memory
+                            .insert(a, core::array::from_fn(|l| w[l].canonical()));
+                    }
+                }
+            }
+            check(&built, usize::from(outlen)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+    }
 }

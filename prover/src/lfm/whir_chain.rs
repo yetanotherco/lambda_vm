@@ -2671,7 +2671,7 @@ impl ChipRows {
                 Instr::BitDec { .. } => &mut rows.bitdec,
                 Instr::Const { .. } => &mut rows.consts,
                 Instr::Public { .. } => &mut rows.public,
-                Instr::B3l(_) => &mut rows.accel,
+                Instr::B3l(_) | Instr::B2l(_) => &mut rows.accel,
             };
             *chip += 1;
         }

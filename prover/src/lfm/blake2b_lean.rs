@@ -585,11 +585,40 @@ fn set_bytes8(row: &mut [FE], col: usize, w: u64) {
 /// Fill one head row from its instruction group `prep`, the op's values and the final state `fs`
 /// (the vector after round 12).
 pub fn fill_head(row: &mut [FE], prep: &[FE], op: &B2lOp, fs: &[u64; 16]) {
+    let values = B2lValues {
+        h: op.chaining_value(),
+        block: op.block,
+    };
+    fill_head_values(row, prep, &values, fs);
+}
+
+/// The counter and final flag a head row's instruction group names.
+pub fn prep_t_last(prep: &[FE]) -> (u64, bool) {
+    let v12 = prep[head::V12].canonical() | (prep[head::V12 + 1].canonical() << 32);
+    (v12 ^ IV[4], prep[head::FINAL] == FE::one())
+}
+
+/// One compression's head row and twelve round rows from its instruction group `prep` (a
+/// compiled program's `B2L_HEAD` row) and the executor's record `values`.
+pub fn fill_compression(head_row: &mut [FE], rounds: &mut [FE], prep: &[FE], values: &B2lValues) {
+    let (t, last) = prep_t_last(prep);
+    let tag = prep[head::TAG].canonical();
+    let m: [u64; 16] = core::array::from_fn(|i| {
+        u64::from_le_bytes(values.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
+    });
+    let v0 = executor::blake2::init(&values.h, [t, 0], last);
+    let fs = fill_rounds(rounds, tag, &v0, &m);
+    fill_head_values(head_row, prep, values, &fs);
+}
+
+/// [`fill_head`] from the recorded values.
+pub fn fill_head_values(row: &mut [FE], prep: &[FE], values: &B2lValues, fs: &[u64; 16]) {
+    let op = values;
     row[..head::PREP_WIDTH].copy_from_slice(&prep[..head::PREP_WIDTH]);
     for (k, &byte) in op.block.iter().enumerate() {
         row[head::MB + k] = FE::from(u64::from(byte));
     }
-    let h = op.chaining_value();
+    let h = op.h;
     for i in 0..8 {
         set_bytes8(row, head::HB + 8 * i, h[i]);
         set_bytes8(row, head::FS + 8 * i, fs[i]);
@@ -657,6 +686,60 @@ pub fn hash_ops_with(
         ops.push(op);
     }
     ops
+}
+
+/// One `B2L_HEAD` row's values as the executor records them: the chaining value (the
+/// parameter-block IV on an IV row) and the block. Everything else is the program's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct B2lValues {
+    pub h: [u64; 8],
+    pub block: [u8; BLOCK_BYTES],
+}
+
+impl B2lValues {
+    /// `h'` under `op`'s counter and final flag.
+    pub fn output(&self, op: &crate::lfm::instr::B2lOperands) -> [u64; 8] {
+        let mut h = self.h;
+        let m: [u64; 16] = core::array::from_fn(|i| {
+            u64::from_le_bytes(self.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
+        });
+        executor::blake2::compress(ROUNDS as u32, &mut h, &m, [op.t, 0], op.last);
+        h
+    }
+}
+
+/// `h'` as its four memory words of four `u32` lanes (lane `2i` the low half of word `i`).
+pub fn out_words(h: &[u64; 8]) -> [crate::lfm::word::LfmWord; 4] {
+    core::array::from_fn(|w| {
+        core::array::from_fn(|l| {
+            let j = 4 * w + l;
+            FE::from((h[j / 2] >> (32 * (j % 2))) & 0xFFFF_FFFF)
+        })
+    })
+}
+
+/// The tail word `(h'_lane8, h'_lane9, 0, 0)`.
+pub fn tail_word(h: &[u64; 8]) -> crate::lfm::word::LfmWord {
+    [
+        FE::from(h[4] & 0xFFFF_FFFF),
+        FE::from(h[4] >> 32),
+        FE::zero(),
+        FE::zero(),
+    ]
+}
+
+/// The first 32 digest bytes reversed, as two words of four little-endian `u32` lanes.
+pub fn reversed_words(h: &[u64; 8]) -> [crate::lfm::word::LfmWord; 2] {
+    let mut bytes = digest_bytes(h, 32);
+    bytes.reverse();
+    core::array::from_fn(|w| {
+        core::array::from_fn(|l| {
+            let at = 16 * w + 4 * l;
+            FE::from(u64::from(u32::from_le_bytes(
+                bytes[at..at + 4].try_into().expect("4 bytes"),
+            )))
+        })
+    })
 }
 
 /// A digest's bytes from `h'`: the first `outlen` little-endian bytes.

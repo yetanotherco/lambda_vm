@@ -1206,6 +1206,7 @@ const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "LEAN_MUX",
     "LEAN_CAP",
     "LEAN_CAP_READ",
+    "B2L_HEAD",
 ];
 
 /// A written cell's multiplicity slot: its writer's chip, the column and the
@@ -1260,6 +1261,20 @@ fn mult_slots(instr: &Instr, row: usize, mut slot: impl FnMut(Addr, usize, usize
             if let Some(rev) = &k.rev {
                 for j in 0..l::b3l::DIGEST_WORDS {
                     slot(rev.outs[j], l::b3l::rcnt(j), row);
+                }
+            }
+        }
+        Instr::B2l(k) => {
+            use super::blake2b_lean::head as h;
+            for j in 0..4 {
+                slot(k.outs[j], h::OCNT + j, row);
+            }
+            if let Some((a, _)) = k.tail {
+                slot(a, h::TCNT, row);
+            }
+            if let Some(rev) = &k.rev {
+                for j in 0..2 {
+                    slot(rev.outs[j], h::RCNT + j, row);
                 }
             }
         }

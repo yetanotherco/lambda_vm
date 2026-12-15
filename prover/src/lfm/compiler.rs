@@ -141,10 +141,13 @@ pub struct LfmColumnGroups {
     /// `LEAN_CAP_READ`'s instruction group: one row an [`Instr::CapRead`]
     /// ([`layout::cap_read`]), on the same terms as [`Self::b3l`].
     pub cap_read: ColumnGroup,
+    /// `B2L_HEAD`'s instruction group: one row an [`Instr::B2l`]
+    /// ([`super::blake2b_lean::head`]), on the same terms as [`Self::b3l`].
+    pub b2l: ColumnGroup,
 }
 
 /// The chips with an instruction group, in [`LfmColumnGroups`]' order.
-pub(crate) const NUM_CHIPS: usize = 12;
+pub(crate) const NUM_CHIPS: usize = 13;
 
 /// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
 pub(crate) mod chip {
@@ -160,6 +163,7 @@ pub(crate) mod chip {
     pub(crate) const MUX: usize = 9;
     pub(crate) const CAP: usize = 10;
     pub(crate) const CAP_READ: usize = 11;
+    pub(crate) const B2L: usize = 12;
 }
 
 impl LfmColumnGroups {
@@ -179,6 +183,7 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         ] = groups;
         Self {
             const_,
@@ -193,6 +198,7 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         }
     }
 
@@ -213,9 +219,10 @@ impl LfmColumnGroups {
             mux,
             cap,
             cap_read,
+            b2l,
         } = self;
         [
-            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l,
         ]
     }
 
@@ -234,6 +241,7 @@ impl LfmColumnGroups {
             &self.mux,
             &self.cap,
             &self.cap_read,
+            &self.b2l,
         ]
     }
 }
@@ -252,6 +260,7 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::Hint { .. } => (chip::HINT, 1),
         Instr::Public { .. } => (chip::PUBLIC, 1),
         Instr::B3l(_) => (chip::B3L, 1),
+        Instr::B2l(_) => (chip::B2L, 1),
         Instr::Mux { .. } => (chip::MUX, 1),
         Instr::CapTable(t) => (chip::CAP, t.nodes.len()),
         Instr::CapRead { .. } => (chip::CAP_READ, 1),
@@ -362,6 +371,19 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
             }
             if let Some(rev) = &mut k.rev {
                 for i in 0..layout::b3l::DIGEST_WORDS {
+                    rev.mults[i] = take_mult(rev.outs[i]);
+                }
+            }
+        }
+        Instr::B2l(k) => {
+            for i in 0..4 {
+                k.mults[i] = take_mult(k.outs[i]);
+            }
+            if let Some((a, m)) = &mut k.tail {
+                *m = take_mult(*a);
+            }
+            if let Some(rev) = &mut k.rev {
+                for i in 0..2 {
                     rev.mults[i] = take_mult(rev.outs[i]);
                 }
             }
@@ -569,6 +591,7 @@ pub(crate) struct GroupBuilders {
     mux: ColumnGroupBuilder,
     cap: ColumnGroupBuilder,
     cap_read: ColumnGroupBuilder,
+    b2l: ColumnGroupBuilder,
 }
 
 impl GroupBuilders {
@@ -587,6 +610,7 @@ impl GroupBuilders {
             self.mux,
             self.cap,
             self.cap_read,
+            self.b2l,
         ]
     }
 
@@ -608,6 +632,7 @@ impl GroupBuilders {
             mux: next(),
             cap: next(),
             cap_read: next(),
+            b2l: next(),
         }
     }
 
@@ -625,6 +650,7 @@ impl GroupBuilders {
             mux: self.mux.finish(),
             cap: self.cap.finish(),
             cap_read: self.cap_read.finish(),
+            b2l: self.b2l.finish(),
         }
     }
 }
@@ -659,6 +685,7 @@ impl GroupBuilders {
             mux: ColumnGroupBuilder::new(layout::mux::PREP_WIDTH),
             cap: ColumnGroupBuilder::new(layout::cap::PREP_WIDTH),
             cap_read: ColumnGroupBuilder::new(layout::cap_read::PREP_WIDTH),
+            b2l: ColumnGroupBuilder::new(super::blake2b_lean::head::PREP_WIDTH),
         }
     }
 
@@ -676,6 +703,7 @@ impl GroupBuilders {
             &mut self.mux,
             &mut self.cap,
             &mut self.cap_read,
+            &mut self.b2l,
         ]
     }
 
@@ -712,9 +740,10 @@ impl GroupBuilders {
             mux,
             cap,
             cap_read,
+            b2l,
         } = groups;
         let given = [
-            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read,
+            const_, balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l,
         ];
         for (b, g) in self.all_mut().into_iter().zip(given) {
             b.data = g.data;
@@ -740,6 +769,7 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
         mux,
         cap,
         cap_read,
+        b2l,
     } = groups;
 
     for instr in instrs {
@@ -927,6 +957,51 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
                     for j in 0..l::DIGEST_WORDS {
                         b3l.set(r, l::raddr(j), fe(rev.outs[j].0));
                         b3l.set(r, l::rcnt(j), fe(rev.mults[j]));
+                    }
+                }
+            }
+            Instr::B2l(op) => {
+                use super::blake2b_lean::head as l;
+                use super::instr::{B2lCv, B2lHalf};
+                // The tag is the first output word's address + 1: unique (each address is
+                // written once) and the program's.
+                let r = b2l.open_row();
+                b2l.set(r, l::MU, FE::one());
+                b2l.set(r, l::TAG, fe(op.outs[0].0 + 1));
+                match &op.cv {
+                    B2lCv::Iv => b2l.set(r, l::IVF, FE::one()),
+                    B2lCv::Words(w) => {
+                        for (j, a) in w.iter().enumerate() {
+                            b2l.set(r, l::HADDR + j, fe(a.0));
+                        }
+                    }
+                }
+                for (k, half) in op.halves.iter().enumerate() {
+                    let (flag, words): (usize, &[super::instr::Addr]) = match half {
+                        B2lHalf::Lanes(w) => (l::LANES + k, w),
+                        B2lHalf::Felts(w) => (l::FELTS + k, w),
+                    };
+                    b2l.set(r, flag, FE::one());
+                    for (j, a) in words.iter().enumerate() {
+                        b2l.set(r, l::MADDR + 4 * k + j, fe(a.0));
+                    }
+                }
+                let v12 = executor::blake2::IV[4] ^ op.t;
+                b2l.set(r, l::V12, fe(v12 & 0xFFFF_FFFF));
+                b2l.set(r, l::V12 + 1, fe(v12 >> 32));
+                b2l.set(r, l::FINAL, fe(u64::from(op.last)));
+                for j in 0..4 {
+                    b2l.set(r, l::OADDR + j, fe(op.outs[j].0));
+                    b2l.set(r, l::OCNT + j, fe(op.mults[j]));
+                }
+                if let Some((a, m)) = op.tail {
+                    b2l.set(r, l::TADDR, fe(a.0));
+                    b2l.set(r, l::TCNT, fe(m));
+                }
+                if let Some(rev) = &op.rev {
+                    for j in 0..2 {
+                        b2l.set(r, l::RADDR + j, fe(rev.outs[j].0));
+                        b2l.set(r, l::RCNT + j, fe(rev.mults[j]));
                     }
                 }
             }

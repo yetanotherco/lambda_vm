@@ -294,6 +294,19 @@ pub(crate) fn check_instr_multiplicities(
                 }
             }
         }
+        Instr::B2l(k) => {
+            for i in 0..4 {
+                check(k.outs[i], k.mults[i])?;
+            }
+            if let Some((a, m)) = k.tail {
+                check(a, m)?;
+            }
+            if let Some(rev) = &k.rev {
+                for i in 0..2 {
+                    check(rev.outs[i], rev.mults[i])?;
+                }
+            }
+        }
         Instr::Public { .. } => {}
     }
     Ok(())
@@ -343,6 +356,7 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         ("LEAN_MUX", &g.mux),
         ("LEAN_CAP", &g.cap),
         ("LEAN_CAP_READ", &g.cap_read),
+        ("B2L_HEAD", &g.b2l),
     ] {
         for row in group.real_rows..group.padded_rows {
             for col in 0..group.width {
@@ -383,6 +397,7 @@ pub(crate) fn check_group_shapes(
     chip_real("LEAN_MUX", &g.mux, counts.mux)?;
     chip_real("LEAN_CAP", &g.cap, counts.cap)?;
     chip_real("LEAN_CAP_READ", &g.cap_read, counts.cap_read)?;
+    chip_real("B2L_HEAD", &g.b2l, counts.b2l)?;
     Ok(())
 }
 
@@ -477,6 +492,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> 
         (chip::MUX, 3),    // BIT, IN_L, IN_R
         (chip::CAP, 1),    // the node
         (chip::CAP_READ, 2), // the handle, the index
+        (chip::B2L, 12),   // h (4) | the block (8)
     ];
     let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
         acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
@@ -530,6 +546,13 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
                 .chain((0..layout::b3l::DIGEST_WORDS).map(layout::b3l::rcnt))
                 .collect(),
         ),
+        ("B2L_HEAD", &g.b2l, {
+            use super::blake2b_lean::head as h;
+            (0..4)
+                .map(|j| h::OCNT + j)
+                .chain([h::TCNT, h::RCNT, h::RCNT + 1])
+                .collect()
+        }),
     ]
 }
 
@@ -702,6 +725,7 @@ pub(crate) struct PartitionCounts {
     /// `LEAN_CAP` rows: one a node of every cap table.
     cap: usize,
     cap_read: usize,
+    b2l: usize,
 }
 
 fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
@@ -718,6 +742,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         mux: 0,
         cap: 0,
         cap_read: 0,
+        b2l: 0,
     };
     for i in instrs {
         match i {
@@ -727,6 +752,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
             Instr::B3l(_) => c.b3l += 1,
+            Instr::B2l(_) => c.b2l += 1,
             Instr::Mux { .. } => c.mux += 1,
             Instr::CapTable(t) => c.cap += t.nodes.len(),
             Instr::CapRead { .. } => c.cap_read += 1,

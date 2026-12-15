@@ -155,6 +155,8 @@ pub struct LfmRecords {
     /// tables in program order. The reads' counts are the fill's.
     pub cap: Vec<LfmWord>,
     pub cap_read: Vec<CapReadRow>,
+    /// One `B2L_HEAD` row: a BLAKE2b compression's chaining value and block.
+    pub b2l: Vec<super::blake2b_lean::B2lValues>,
 }
 
 impl LfmRecords {
@@ -174,6 +176,7 @@ impl LfmRecords {
             mux: Vec::with_capacity(groups.mux.real_rows),
             cap: Vec::with_capacity(groups.cap.real_rows),
             cap_read: Vec::with_capacity(groups.cap_read.real_rows),
+            b2l: Vec::with_capacity(groups.b2l.real_rows),
         }
     }
 }
@@ -214,7 +217,7 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read
+            balu, xalu, select, bitdec, lanes, hint, public, b3l, mux, cap, cap_read, b2l
         );
     }
 
@@ -227,6 +230,7 @@ impl LfmRecords {
             + groups.b3l.real_rows * size_of::<B3lValues>()
             + groups.mux.real_rows * size_of::<MuxRow>()
             + groups.cap_read.real_rows * size_of::<CapReadRow>()
+            + groups.b2l.real_rows * size_of::<super::blake2b_lean::B2lValues>()
             + (groups.lanes.real_rows
                 + groups.hint.real_rows
                 + groups.public.real_rows
@@ -480,6 +484,54 @@ fn b3l_compute(
     let values = B3lValues { h, block };
     let digest = values.digest(op.block_len, op.flags);
     Ok((values, digest))
+}
+
+/// A lean BLAKE2b compression's values: its chaining value (the parameter-block IV under the IV)
+/// and its block, every `u32` lane read checked below `2^32`.
+fn b2l_compute(
+    memory: &WriteOnceMemory,
+    op: &super::instr::B2lOperands,
+) -> Result<super::blake2b_lean::B2lValues, LfmExecError> {
+    use super::instr::{B2lCv, B2lHalf};
+    let u32_word = |cell: Addr| -> Result<[u32; 4], LfmExecError> {
+        let w = memory.read(cell)?;
+        let mut out = [0u32; 4];
+        for (lane, value) in w.iter().enumerate() {
+            out[lane] = super::b3l::lane_u32(value)
+                .ok_or(LfmExecError::NotU32Half { addr: cell.0, lane })?;
+        }
+        Ok(out)
+    };
+    let h = match &op.cv {
+        B2lCv::Iv => super::blake2b_lean::param_iv(usize::from(op.outlen)),
+        B2lCv::Words(ws) => {
+            let mut lanes = [0u32; 16];
+            for (j, cell) in ws.iter().enumerate() {
+                lanes[4 * j..4 * j + 4].copy_from_slice(&u32_word(*cell)?);
+            }
+            core::array::from_fn(|i| u64::from(lanes[2 * i]) | (u64::from(lanes[2 * i + 1]) << 32))
+        }
+    };
+    let mut block = [0u8; super::blake2b_lean::BLOCK_BYTES];
+    for (k, half) in op.halves.iter().enumerate() {
+        let bytes = &mut block[64 * k..64 * k + 64];
+        match half {
+            B2lHalf::Lanes(ws) => {
+                for (j, cell) in ws.iter().enumerate() {
+                    for (l, x) in u32_word(*cell)?.into_iter().enumerate() {
+                        let at = 16 * j + 4 * l;
+                        bytes[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                    }
+                }
+            }
+            B2lHalf::Felts(ws) => {
+                let (a, b) = (memory.read(ws[0])?, memory.read(ws[1])?);
+                let felts: [FE; 8] = core::array::from_fn(|f| if f < 4 { a[f] } else { b[f - 4] });
+                bytes.copy_from_slice(&super::b3l::felt_block(&felts));
+            }
+        }
+    }
+    Ok(super::blake2b_lean::B2lValues { h, block })
 }
 
 /// A lean BLAKE3 compression's writes: the digest's two words, and the
@@ -759,6 +811,23 @@ fn step(
                 let (values, digest) = b3l_compute(&m.memory, op)?;
                 b3l_apply(&mut m.memory, op, &digest)?;
                 sink.put(&mut records.b3l, values);
+            }
+            Instr::B2l(op) => {
+                let values = b2l_compute(&m.memory, op)?;
+                let out = values.output(op);
+                for (cell, word) in op.outs.iter().zip(super::blake2b_lean::out_words(&out)) {
+                    m.memory.write(*cell, word)?;
+                }
+                if let Some((cell, _)) = op.tail {
+                    m.memory.write(cell, super::blake2b_lean::tail_word(&out))?;
+                }
+                if let Some(rev) = &op.rev {
+                    let words = super::blake2b_lean::reversed_words(&out);
+                    for (cell, word) in rev.outs.iter().zip(words) {
+                        m.memory.write(*cell, word)?;
+                    }
+                }
+                sink.put(&mut records.b2l, values);
             }
             Instr::Hint {
                 arena, index, out, ..
