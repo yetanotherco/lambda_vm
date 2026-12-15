@@ -871,7 +871,7 @@ pub fn count_compression_spread(prep: &[FE], values: &B2lValues, hist: &mut Spre
 /// [`count_compression_spread`] the slow way, every round row filled and its lookups read back
 /// through the AIR's wiring ([`SpreadHist::count_round_row`]): the reference the word count is
 /// tested against.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
 pub fn count_compression_spread_rows(prep: &[FE], values: &B2lValues, hist: &mut SpreadHist) {
     let (tag, mut v, m) = compression_start(prep, values);
     let mut row = [0u64; round::NUM_COLUMNS];

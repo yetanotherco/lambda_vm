@@ -1129,7 +1129,7 @@ impl XorSends {
 /// Count every `B3L_XOR` lookup `interactions` (the B2L tables' byte-table
 /// sends) make from one filled `row` into `hist`: the reference the compiled
 /// count ([`XorSends`]) is tested against.
-#[cfg(test)]
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
 pub(crate) fn count_xor_sends(
     interactions: &[stark::lookup::BusInteraction],
     row: &[FE],
