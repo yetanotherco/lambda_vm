@@ -327,7 +327,7 @@ fn a_wrap_that_never_fits_is_refused_at_level_eight() {
     let profile = ProofCompression::Two;
     let stop = profile.stop();
     let last = profile.last();
-    let bound = Some([0; 32]);
+    let bound = Some([0; multilinear::whir_hash::WHIR_DIGEST_BYTES]);
 
     // Give every candidate the same unfit layout. Both preparation paths
     // can build the digested levels, then must refuse the eighth candidate.

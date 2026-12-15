@@ -2046,7 +2046,7 @@ fn worker_child(
     groups: usize,
     layout: &BlockLayout,
     rounds: Option<u8>,
-    bound: stark::config::Commitment,
+    bound: multilinear::whir_commit::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
         return Err(fail(
@@ -2054,7 +2054,7 @@ fn worker_child(
         ));
     }
     let artifacts = artifacts
-        .into_artifacts(rounds, Some(crate::b2h::from32(bound)))
+        .into_artifacts(rounds, Some(bound))
         .map_err(fail)?;
     let tables = artifacts.table_num_vars.len();
     if !within_worker_leaf_cap(tables, groups) {
@@ -2124,7 +2124,7 @@ fn build_join_from_artifacts(
             groups[leaf],
             &layout,
             rounds,
-            crate::b2h::to32(bounds.leaves[leaf]),
+            bounds.leaves[leaf],
         )
     })?;
     clock.mark("leaf-artifacts-ready");
@@ -3070,7 +3070,7 @@ impl Worker<'_> {
                         let artifacts = faulted_shapes(
                             LeafArtifacts::from_build(&child.artifacts),
                             level_rounds(&plan),
-                            crate::b2h::to32o(child.artifacts.bound),
+                            child.artifacts.bound,
                         )?;
                         #[cfg(all(test, feature = "test-security"))]
                         let artifacts = if fault_is("early-other-program") {
@@ -3185,7 +3185,7 @@ impl Worker<'_> {
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     rounds: Option<u8>,
-    bound: Option<stark::config::Commitment>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     if fault_is("oversized-leaf") {
         // One chip table a variable above the format's chip cut.
@@ -3206,7 +3206,7 @@ fn faulted_shapes(
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     _: Option<u8>,
-    _: Option<stark::config::Commitment>,
+    _: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     Ok(artifacts)
 }

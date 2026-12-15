@@ -184,8 +184,6 @@ pub(crate) struct ClusterBounds {
 /// map: each group's byte its leaf). Refused unless it has two to
 /// [`MAX_CLUSTER_LEAVES`] leaves.
 pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, String> {
-    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
-    use digest::Digest;
     let partition = plan.partition();
     let leaves = partition.num_leaves();
     if !(2..=MAX_CLUSTER_LEAVES).contains(&leaves) {
@@ -200,23 +198,35 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
         }
     }
     let len = u32::try_from(map.len()).map_err(|_| "leaf map length overflows u32")?;
-    let bound = |tag: &[u8], leaf: Option<u32>| -> Commitment {
-        let mut h = Keccak256::new();
-        h.update(tag);
-        h.update(plan.id());
-        h.update(len.to_le_bytes());
-        h.update(&map);
-        if let Some(leaf) = leaf {
-            h.update(leaf.to_le_bytes());
-        }
-        crate::b2h::from32(h.finalize())
-    };
+    let bound = |tag: &[u8], leaf: Option<u32>| range_bound(tag, plan.id(), len, &map, leaf);
     Ok(ClusterBounds {
         leaves: (0..leaves as u32)
             .map(|leaf| bound(CLUSTER_LEAF_BOUND_TAG, Some(leaf)))
             .collect(),
         join: bound(CLUSTER_JOIN_BOUND_TAG, None),
     })
+}
+
+/// One bound of [`cluster_bounds`]: [`crate::b2h::BindHash`] over the tag, the
+/// block id `id` (whole: one node), the map's length and bytes, and the leaf
+/// (none for the join). One node wide: 40 bytes under `blake2b-320`.
+pub(crate) fn range_bound(
+    tag: &[u8],
+    id: &Commitment,
+    len: u32,
+    map: &[u8],
+    leaf: Option<u32>,
+) -> Commitment {
+    use digest::Digest;
+    let mut h = crate::b2h::BindHash::new();
+    h.update(tag);
+    h.update(id);
+    h.update(len.to_le_bytes());
+    h.update(map);
+    if let Some(leaf) = leaf {
+        h.update(leaf.to_le_bytes());
+    }
+    crate::b2h::bind_node(h)
 }
 
 #[cfg(test)]
@@ -395,7 +405,7 @@ fn join_level(
             rounds,
             (stop, 2),
             last,
-            crate::b2h::to32o(bound),
+            bound,
         );
     }
     levels::build_level_bound(
@@ -404,7 +414,7 @@ fn join_level(
         on_host,
         (stop, 2),
         last,
-        crate::b2h::to32o(bound),
+        bound,
     )
 }
 
@@ -434,7 +444,7 @@ fn build_leaf_program(
         on_host,
         (LevelStop::DEFAULT, 1),
         LastLevel::pinned(),
-        crate::b2h::to32o(bound),
+        bound,
     )
 }
 
@@ -540,7 +550,7 @@ impl LeafPrebuild {
             rounds,
             (LevelStop::DEFAULT, 1),
             last,
-            crate::b2h::to32o(bound),
+            bound,
         )?;
         hold_prefixes_in_prebuild(&mut pre)?;
         clock.mark("leaf-prebuild-done");
@@ -685,7 +695,7 @@ fn prepare_admitted<T, B: Send>(
                 rounds,
                 (format.stop, index),
                 format.last,
-                crate::b2h::to32o(bound),
+                bound,
             )
             .and_then(|mut pre| {
                 hold_prefixes_in_prebuild(&mut pre)?;
@@ -1194,7 +1204,7 @@ fn prove_range_wrap(
                         false,
                         (format.stop, index + 1),
                         format.last,
-                        crate::b2h::to32o(child.artifacts.bound),
+                        child.artifacts.bound,
                     )?;
                     (level, None)
                 };
@@ -1513,7 +1523,7 @@ fn check_range_compression(
                 on_host,
                 (stop, index + 1),
                 last,
-                crate::b2h::to32o(child.artifacts.bound),
+                child.artifacts.bound,
             )?
             .build
             .artifacts;
@@ -2303,7 +2313,7 @@ fn build_join_program(
         false,
         (format.stop, 2),
         format.last,
-        crate::b2h::to32o(bound),
+        bound,
     )?;
     clock.mark("join-build-end");
     Ok(level)

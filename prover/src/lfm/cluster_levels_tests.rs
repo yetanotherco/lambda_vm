@@ -877,7 +877,7 @@ fn the_join_refuses_a_leaf_of_another_block() {
         .is_err()
     );
     let mut isolated = f.words.clone();
-    for half in 0..2 {
+    for half in 0..crate::lfm::block_node::ID_WORDS {
         isolated[1][layout.id(half)] = foreign[layout.id(half)];
     }
     refused_binding(&layout, &isolated, "id");
@@ -2821,7 +2821,7 @@ fn three_leaves_refuse_a_tamper_in_the_last() {
             tampers.push((layout.state(word), lane, "state"));
         }
     }
-    for half in 0..2 {
+    for half in 0..crate::lfm::block_node::ID_WORDS {
         tampers.push((layout.id(half), 0, "id"));
     }
     tampers.push((layout.sum(), 0, "bus"));

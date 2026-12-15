@@ -11,7 +11,11 @@ use crate::tables::types::{FE, FEE};
 use super::builder::{Ext, LfmBuilder};
 use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
-/// Child public words are `[id₀, id₁, state…, output halves…, bus share]`. The top node omits the
+/// Words of the block's id in a [`BlockLayout`]: the id is one node wide
+/// ([`crate::b2h::bind_digest`]), two words at 32-byte nodes, three under `blake2b-320`.
+pub const ID_WORDS: usize = super::edsl::NODE_WORDS;
+
+/// Child public words are `[id…, state…, output halves…, bus share]`. The top node omits the
 /// bus share after checking it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLayout {
@@ -46,17 +50,17 @@ impl BlockLayout {
         half
     }
     pub fn state(&self, w: usize) -> usize {
-        2 + w
+        ID_WORDS + w
     }
     pub fn out_half(&self, i: usize) -> usize {
-        2 + self.state_words + i
+        ID_WORDS + self.state_words + i
     }
     pub fn sum(&self) -> usize {
         assert!(self.has_sum, "the top node publishes no sum");
-        2 + self.state_words + self.out_halves
+        ID_WORDS + self.state_words + self.out_halves
     }
     pub fn total(&self) -> usize {
-        2 + self.state_words + self.out_halves + usize::from(self.has_sum)
+        ID_WORDS + self.state_words + self.out_halves + usize::from(self.has_sum)
     }
 }
 
@@ -124,7 +128,7 @@ fn emit_block_bindings(
     let first = &legs[0];
     for leg in &legs[1..] {
         if checks.id {
-            for half in 0..2 {
+            for half in 0..ID_WORDS {
                 assert_words_equal(
                     b,
                     &first.publics[layout.id(half)],
@@ -200,7 +204,7 @@ fn emit_block_publishes(
     layout: &BlockLayout,
     sum: Option<Ext>,
 ) {
-    for half in 0..2 {
+    for half in 0..ID_WORDS {
         let lanes = &first.publics[layout.id(half)].lanes;
         let word = b.pack_word([lanes[0], lanes[1], lanes[2], lanes[3]]);
         b.public(word);
