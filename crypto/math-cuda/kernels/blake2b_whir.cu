@@ -22,6 +22,9 @@
 
 #include <cstdint>
 #include "goldilocks.cuh"
+// The extension's coordinates a value (3, or 4 under `ext4`): the same
+// `EXT_DEGREE` the BLAKE3 twin (`b3w_leaves_ext3_coset`) strides by.
+#include "extension.cuh"
 
 #ifndef B2_OUTLEN
 #define B2_OUTLEN 32
@@ -181,9 +184,9 @@ extern "C" __global__ void b2w_leaves_ext3_coset(const uint64_t *__restrict__ co
     B2Chain h;
     h.init();
     for (uint64_t t = 0; t < block; ++t) {
-        const uint64_t *at = codeword + (tid + t * num_leaves) * 3;
+        const uint64_t *at = codeword + (tid + t * num_leaves) * EXT_DEGREE;
 #pragma unroll
-        for (int k = 0; k < 3; ++k) h.push_felt(at[k]);
+        for (int k = 0; k < EXT_DEGREE; ++k) h.push_felt(at[k]);
     }
     h.finalize(out + tid * B2_OUTLEN);
 }
