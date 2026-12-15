@@ -167,9 +167,11 @@ pub const CLUSTER_LEAF_BOUND_TAG: &[u8] = b"LAMBDAVM_CLUSTER_LEAF_BOUND_V1";
 pub const CLUSTER_JOIN_BOUND_TAG: &[u8] = b"LAMBDAVM_CLUSTER_JOIN_BOUND_V1";
 
 /// The statements a range plan's leaves and join are bound to under the
-/// evaluation binding: leaf `k`'s is `Keccak256(CLUSTER_LEAF_BOUND_TAG ‖
-/// plan id ‖ map length (u32 LE) ‖ map bytes ‖ k (u32 LE))`, the join's
-/// `Keccak256(CLUSTER_JOIN_BOUND_TAG ‖ plan id ‖ map length ‖ map bytes)`.
+/// evaluation binding: leaf `k`'s is `H(CLUSTER_LEAF_BOUND_TAG ‖ plan id ‖
+/// map length (u32 LE) ‖ map bytes ‖ k (u32 LE))`, the join's
+/// `H(CLUSTER_JOIN_BOUND_TAG ‖ plan id ‖ map length ‖ map bytes)`, `H` the
+/// node-wide [`crate::b2h::BindHash`] ([`range_bound`]: Keccak-256, BLAKE2b-320
+/// under `blake2b-320`).
 /// A leaf's program is derived from the statement, the map and its index,
 /// and its identity holds no column (`WlfmPrep::Digested`), so the identity
 /// is bound to all three before its points are drawn: a map chosen after the
