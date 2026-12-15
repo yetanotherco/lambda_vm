@@ -279,6 +279,44 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   the prover no longer has, so here the PR is not the newest revision but the
   only one.
 
+- `LambdaVM/Buses/Memw.lean` and `Tables/MemwR.lean` — MEMW_R, the residual
+  register table (`prover/src/tables/register_residual.rs`): the chip that does
+  what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus six chips
+  send on, `cpu32` among them, so it is what gives that bus an answerer. Its
+  rows are register writes from outside the CPU and *keep-alives*, which advance
+  a register's clock without changing its value when the CPU's step range is too
+  small to span the gap. A keep-alive has no `MEMW` requester at all — the
+  prover adds the row itself — so nothing outside says what the new value should
+  be, and `MU_KEEP · (OLDᵢ − VALᵢ) = 0` is what stops it from being a write in
+  disguise. `step_bounds` is the other half: with both step limbs halfwords, a
+  row moves the clock forward by between 1 and 2³², so it cannot run a register
+  backwards and replay a token already consumed. `MEMW` carries **two shapes
+  under one tag** — `signatures.toml` declares it twice, once with an eight-word
+  output and once without, as it also does for `MEM_WORD_MSG`, the only two
+  repeated tags of its 42 — because a write states what it stores and a read has
+  to be told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so
+  the two live on one `BusId` as independent balances, and the model carries two
+  channels under the one name. That is a tension to settle before an ensemble
+  holds either, since `Buses/Canonical.lean` keys on the name; neither is
+  registered in `modelChannels`, so nothing forces the question yet. Note also
+  that the read's wire order is `output ++ input`, not the other way round. The
+  `circuit` carries both obligations. **Soundness** turns the six equations and
+  the two `IS_HALF` pulls into `RowSpec`: at most one of the three relations is
+  selected, the token the row consumes sits strictly before the one it produces
+  and no further back than 2³², and a keep-alive produces the value it consumed.
+  **Completeness** owes the equations back from an honest row. Only `IS_HALF`
+  carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
+  soundness takes nothing from them. What the proofs do **not** cover is
+  `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
+  `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
+  what has to hold outside the circuit — the AIR has no column counting rows.
+  `equations_independent_of_reg` proves what is usually only asserted: nothing
+  here bounds the register index, which `memw_r.toml` types a `Byte` but
+  declares `auxiliary` rather than `precomputed`, unlike REGISTER's. What keeps
+  a row from naming a register no REGISTER row opened is the `REG` balance. Like
+  `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
+  and `spec/main` describe an architecture the prover no longer has.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -410,6 +448,15 @@ enforces, on every PR:
   and 64 pseudo-random fillings. There are no fixed rows to compare, since the
   table is the program. The test range-checks each field itself, so a field out
   of range is reported as an export bug and not as a packing disagreement.
+- MEMW_R: `lean_diff_memw_r` pins the six constraints and the six interactions,
+  the two `MEMW` arities included, on a trace holding a read, a write and a
+  keep-alive. All three kinds are there deliberately: with only one, a model
+  that confused two of the multiplicities would still pass, and the test
+  asserts each kind is present rather than trusting the generator. One row
+  takes a step whose high limb is non-zero, which a model that dropped `D1`
+  would otherwise pass, and one takes the smallest step a row can take. `x0`
+  and the two high registers are included, their base addresses being the far
+  ends of the span.
 - REGISTER: no constraints and no circuit either, so `lean_diff_register`
   checks the three `REG` interactions and their multiplicities -- `1`,
   `IS_PC`, `1 − IS_PC` -- against all 64 rows of a generated trace. The

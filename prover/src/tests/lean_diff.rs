@@ -162,6 +162,9 @@ fn bus_id_of(channel: &str) -> u64 {
         // Not a lookup: no table and no output, four chips pushing and pulling. See
         // `formal/LambdaVM/Buses/Reg.lean`.
         "REG" => BusId::Reg,
+        // Carries two shapes under one tag -- a read is 24 elements and a write 16 -- which
+        // never cancel against each other in logUp. See `formal/LambdaVM/Buses/Memw.lean`.
+        "MEMW" => BusId::Memw,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1048,6 +1051,100 @@ fn lean_diff_dvrm() {
         "[DVRM] interactions differ"
     );
 }
+
+/// MEMW_R, the residual register table. No `circuit` in the model, so this pins the six
+/// constraints and the six interactions -- including the two shapes `MEMW` carries under one
+/// tag, which `formal/LambdaVM/Buses/Memw.lean` explains.
+#[test]
+fn lean_diff_memw_r() {
+    use crate::tables::gpack::TraceForm;
+    use crate::tables::register_residual::{
+        RegRow, ResidualConstraints, bus_interactions, cols,
+        generate_residual_trace_segments_as,
+    };
+
+    let mut rng = SplitMix64(0xB1);
+    let mut rows: Vec<RegRow> = Vec::new();
+    // A read, a write and a keep-alive, so each of the three multiplicities is exercised and
+    // the two MEMW shapes both appear. Steps are deliberately varied: 1 is the smallest a row
+    // can take, and a step whose high limb is non-zero is what a model that dropped D1 would
+    // pass.
+    rows.push(RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true));
+    rows.push(RegRow::residual(
+        2 * 9,
+        5_000_000,
+        [0, 1],
+        [u32::MAX, 0],
+        5_000_000 - (1 << 20),
+        false,
+    ));
+    rows.push(RegRow::keep_alive(2 * 31, 5_000, [42, 99], 4_999));
+    // x0 and the two high registers, whose base addresses are the far ends of the span.
+    rows.push(RegRow::residual(0, 77, [0, 0], [0, 0], 76, true));
+    rows.push(RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false));
+    rows.push(RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999));
+    // Random accesses after the edges.
+    for _ in 0..10 {
+        let reg = (rng.next_u64() % 32) * 2;
+        let ts = 10_000_000 + rng.next_u64() % 1_000_000;
+        let step = 1 + rng.next_u64() % 1_000_000;
+        let is_read = rng.next_u64() % 2 == 0;
+        rows.push(RegRow::residual(
+            reg,
+            ts,
+            [rng.next_u64() as u32, rng.next_u64() as u32],
+            [rng.next_u64() as u32, rng.next_u64() as u32],
+            ts - step,
+            is_read,
+        ));
+    }
+    let trace = generate_residual_trace_segments_as(&[&rows], TraceForm::Wide);
+    let lean = load_lean("memw_r");
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 6, "[MEMW_R] six interactions");
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert!(
+        honest.len() >= rows.len(),
+        "[MEMW_R] the trace is padded to a power of two"
+    );
+    let report = compare(
+        "MEMW_R",
+        &lean,
+        &ResidualConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[MEMW_R] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[MEMW_R] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[MEMW_R] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[MEMW_R] Rust-only interactions"
+    );
+    // Each of the three row kinds really is in the trace: without all three, a model that
+    // confused two of the multiplicities would still pass.
+    for (name, col) in [
+        ("read", cols::MU_READ),
+        ("write", cols::MU_WRITE),
+        ("keep", cols::MU_KEEP),
+    ] {
+        assert!(
+            honest.iter().any(|r| r[col].canonical_u64() == 1),
+            "[MEMW_R] no {name} row in the trace"
+        );
+    }
+}
+
 
 /// REGISTER has no constraints at all -- `table_airs.rs` builds it with `EmptyConstraints` --
 /// so what there is to compare is the three `REG` interactions and the column count. The AIR

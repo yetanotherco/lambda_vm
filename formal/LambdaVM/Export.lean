@@ -124,6 +124,7 @@ public meta def main : IO Unit := do
   exportCircuit "branch" BRANCH.main
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportCircuit "register" (REGISTER.main (REGISTER.exportFinalPcTs : F p))
+  exportCircuit "memw_r" MEMW_R.main
   exportBitwise
   exportKeccakRc
   exportDecode
