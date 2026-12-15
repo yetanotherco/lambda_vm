@@ -511,7 +511,6 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     "LAMBDA_VM_EXEC_SHADOW",
     "LAMBDA_VM_FINISH_BITWISE_DIRECT",
     "LAMBDA_VM_FINISH_KECCAK_W_SPLIT",
-    JOIN_SPLIT_ENV,
 ];
 
 thread_local! {
@@ -768,38 +767,19 @@ impl LeafPieceReply {
     }
 }
 
-/// The pair's split final join (design D-160-JOIN-SPLIT): the join groups the
-/// worker proves, from `LAMBDA_VM_JOIN_SPLIT` on the coordinator (`1`, or
-/// `1,3`); unset, the coordinator proves the whole join. Only the pair's
-/// compression-1 join splits. An A/B word: it goes once the A/B is decided.
-const JOIN_SPLIT_ENV: &str = "LAMBDA_VM_JOIN_SPLIT";
-
 /// How long either side of a split join waits for the other's receipts or
 /// parts before the coordinator proves the worker's groups itself.
 const JOIN_PEER_WAIT: Duration = Duration::from_secs(10);
 
-fn join_split_groups() -> Option<Vec<usize>> {
-    let value = std::env::var(JOIN_SPLIT_ENV).ok()?;
-    let groups: Result<Vec<usize>, _> = value.split(',').map(|g| g.trim().parse()).collect();
-    match groups {
-        Ok(groups) if !groups.is_empty() && groups.windows(2).all(|w| w[0] < w[1]) => Some(groups),
-        _ => {
-            eprintln!(
-                "CLUSTER TCP: {JOIN_SPLIT_ENV}={value:?} is not ascending join groups; the join is proved whole"
-            );
-            None
-        }
-    }
-}
-
-/// The coordinator's start of a split join: the worker's join groups, the
-/// final compression, and the coordinator leaf's artifacts (the worker builds
-/// the whole join from both leaves and proves its groups).
+/// The coordinator's start of a split join (design D-160-JOIN-SPLIT: the
+/// pair's compression-1 final join is proved by both hosts, the worker's
+/// groups by [`crate::lfm::wlfm::split_worker_groups`]): the final
+/// compression and the coordinator leaf's artifacts (the worker builds the
+/// whole join from both leaves and proves its groups).
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct JoinStartMsg {
     plan: PlanSeal,
     compression: u8,
-    groups: Vec<u32>,
     artifacts: LeafArtifacts,
 }
 
@@ -833,14 +813,14 @@ struct CoordinatorSplit<'a> {
     peer: &'a Connection,
     attempt: Attempt,
     plan: PlanSeal,
-    worker: Vec<usize>,
     go: mpsc::Receiver<()>,
     clock: Clock,
 }
 
 impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
     fn own(&self, groups: usize) -> Vec<usize> {
-        (0..groups).filter(|g| !self.worker.contains(g)).collect()
+        let worker = crate::lfm::wlfm::split_worker_groups(groups);
+        (0..groups).filter(|g| !worker.contains(g)).collect()
     }
 
     fn assembles(&self) -> bool {
@@ -884,13 +864,8 @@ impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
         }
         self.clock.mark("join-receipts-received-W0");
         let reply: JoinReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
-        let groups: Vec<usize> = reply.receipts.iter().map(|(g, _)| *g as usize).collect();
-        if reply.plan != self.plan || groups != self.worker {
-            return Err(format!(
-                "the worker's receipts are for groups {groups:?} (another plan: {}), not {:?}",
-                reply.plan != self.plan,
-                self.worker
-            ));
+        if reply.plan != self.plan {
+            return Err("the worker's receipts are for another plan".into());
         }
         Ok(reply
             .receipts
@@ -946,7 +921,6 @@ struct WorkerSplit<'a> {
     socket: &'a Connection,
     attempt: Attempt,
     plan: PlanSeal,
-    own: Vec<usize>,
     opened_all: mpsc::Receiver<()>,
     peer: mpsc::Receiver<JoinReceiptsMsg>,
     clock: Clock,
@@ -993,8 +967,8 @@ impl WorkerSplit<'_> {
 }
 
 impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
-    fn own(&self, _groups: usize) -> Vec<usize> {
-        self.own.clone()
+    fn own(&self, groups: usize) -> Vec<usize> {
+        crate::lfm::wlfm::split_worker_groups(groups)
     }
 
     fn assembles(&self) -> bool {
@@ -2515,18 +2489,16 @@ fn open_levels(
         attempt: coordinator.attempt,
     };
     let closed = owners.len() == 1;
-    let worker_groups = (!closed
+    // The pair's compression-1 final join is split between its hosts.
+    let split_join = !closed
         && owners.len() == 2
         && coordinator.peers.len() == 1
-        && coordinator.compression == ProofCompression::One)
-        .then(join_split_groups)
-        .flatten();
+        && coordinator.compression == ProofCompression::One;
     let (go_tx, go_rx) = mpsc::channel::<()>();
-    let split = worker_groups.clone().map(|worker| CoordinatorSplit {
+    let split = split_join.then(|| CoordinatorSplit {
         peer: &coordinator.peers[0],
         attempt: coordinator.attempt,
         plan: bind.digest,
-        worker,
         go: go_rx,
         clock,
     });
@@ -2545,8 +2517,8 @@ fn open_levels(
         let local_proofs = proof_tx.clone();
         // The split join's coordinator leaf, to the worker as it is made.
         let (join_out, join_out_rx) = mpsc::channel::<JoinOut>();
-        let join_out = worker_groups.is_some().then_some(join_out);
-        let join_sender = worker_groups.is_some().then(|| {
+        let join_out = split_join.then_some(join_out);
+        let join_sender = split_join.then(|| {
             let (peer, attempt, plan) = (&coordinator.peers[0], coordinator.attempt, bind.digest);
             scope.spawn(move || -> Result<usize, Error> {
                 let mut bytes = 0;
@@ -2572,7 +2544,6 @@ fn open_levels(
                 Ok(bytes)
             })
         });
-        let worker_groups = &worker_groups;
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
         let join = (!closed).then(|| {
@@ -2623,11 +2594,10 @@ fn open_levels(
                     arena,
                     clock,
                     |child| {
-                        if let (Some(out), Some(groups)) = (join_out.as_ref(), worker_groups) {
+                        if let Some(out) = join_out.as_ref() {
                             let _ = out.send(JoinOut::Start(Box::new(JoinStartMsg {
                                 plan: bind.digest,
                                 compression: coordinator.compression as u8,
-                                groups: groups.iter().map(|&g| g as u32).collect(),
                                 artifacts: LeafArtifacts::from_build(&child.artifacts),
                             })));
                         }
@@ -2805,7 +2775,7 @@ fn open_levels(
         }
         // Acknowledge the completed leaves while the join build can still be
         // running, and before proving the join or checking the file.
-        finish_peers(coordinator, worker_groups.is_some());
+        finish_peers(coordinator, split_join);
         let _ = go_tx.send(());
         drop(go_tx);
         let join = join
@@ -3028,9 +2998,6 @@ pub(in crate::block_whir) struct Worker<'a> {
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     /// A split join's frames from the coordinator, in arrival order.
     join: Mutex<mpsc::Receiver<(Kind, AlignedVec)>>,
-    /// The coordinator's forwarded [`JOIN_SPLIT_ENV`] is set: this worker
-    /// takes a share of the join when the coordinator splits it.
-    join_split: bool,
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
@@ -3402,7 +3369,6 @@ impl Worker<'_> {
         let (card_tx, card_rx) = mpsc::channel::<()>();
         let (child_tx, child_rx) = mpsc::channel::<WlfmChild>();
         let (inputs_tx, inputs_rx) = mpsc::channel::<cluster_levels::JoinInput>();
-        let pair = pair && self.join_split;
         let share_inputs = pair.then_some(inputs_tx);
         let mut share_ends = Some((opened_rx, card_rx, child_rx, inputs_rx));
         std::thread::scope(|outer| -> Result<(), Error> {
@@ -3717,7 +3683,6 @@ impl Worker<'_> {
                 socket: self.socket,
                 attempt: self.attempt,
                 plan,
-                own: start.groups.iter().map(|&g| g as usize).collect(),
                 opened_all,
                 peer: receipts_rx,
                 clock: self.clock,
@@ -4429,8 +4394,6 @@ fn serve_attempt(
                 bind: Mutex::new(bind),
                 finished: Mutex::new(finished),
                 join: Mutex::new(join),
-                // Read here, where the forwarded settings are installed.
-                join_split: setting(JOIN_SPLIT_ENV).is_some(),
                 cancelled,
                 watchdog,
                 clock,

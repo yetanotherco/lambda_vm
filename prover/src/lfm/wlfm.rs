@@ -3941,6 +3941,17 @@ pub(crate) trait GroupExchange {
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
 
+/// The groups the pair's worker proves in a split level of `groups` groups:
+/// group 1, none for a one-group level (the coordinator then proves it
+/// whole). Group 1 is the measured choice on the 160-bit pair's
+/// compression-1 joins of G, A and B (D-160-JOIN-SPLIT; PA + NJ1, 12-15):
+/// the worker's later start (its fill waits for the coordinator's last leaf
+/// piece) leaves it room for one group. Both hosts derive it from the same
+/// level, so nothing about it crosses the wire.
+pub(crate) fn split_worker_groups(groups: usize) -> Vec<usize> {
+    if groups >= 2 { vec![1] } else { Vec::new() }
+}
+
 /// Opened groups by canonical index, as the exchange carries them.
 pub(crate) type OpenedGroups = Vec<(usize, GroupParts<F, E>)>;
 
@@ -4094,10 +4105,26 @@ fn prove_split<'a>(
         .map(|(g, block)| (*g, block.replica_receipt(Vec::new())))
         .collect();
     let phase_a = t_a.elapsed().as_secs_f64();
-    let mut peer_present = true;
-    let peer = match exchange.receipts(&receipts) {
-        Ok(peer) => peer,
-        Err(error) if assembles => {
+    // A one-group level is the coordinator's alone: no exchange.
+    let mut peer_present = !theirs.is_empty();
+    let received = peer_present.then(|| exchange.receipts(&receipts));
+    let peer = match received {
+        None => Vec::new(),
+        Some(Ok(peer)) if peer.iter().map(|(g, _)| *g).eq(theirs.iter().copied()) => peer,
+        Some(Ok(peer)) if !assembles => {
+            let groups: Vec<usize> = peer.iter().map(|(g, _)| *g).collect();
+            return Err(format!(
+                "the peer's receipts are for groups {groups:?}, not {theirs:?}"
+            ));
+        }
+        Some(result) if assembles => {
+            let error = match result {
+                Ok(peer) => format!(
+                    "receipts for groups {:?}, not {theirs:?}",
+                    peer.iter().map(|(g, _)| *g).collect::<Vec<_>>()
+                ),
+                Err(error) => error,
+            };
             // No peer: every group is committed here, as one process would.
             eprintln!(
                 "JOIN SPLIT: no receipts from the peer; its groups {theirs:?} are proved here ({error})"
@@ -4112,7 +4139,8 @@ fn prove_split<'a>(
             committed.sort_by_key(|(g, _)| *g);
             peer
         }
-        Err(error) => return Err(error),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(_)) => unreachable!("the contributor's receipts are placed above"),
     };
     for (g, receipt) in &peer {
         if !receipt.prepared_roots.is_empty() || !receipt.local_digests.is_empty() {

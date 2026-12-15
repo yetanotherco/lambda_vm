@@ -99,7 +99,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_GRIND_SCAN_FACTOR", "number: expected hit distances one grind launch covers (default 8)"),
     ("LAMBDA_VM_HOST_HOIST", "the host work hoisted out of the walk, as a list"),
     ("LAMBDA_VM_INROW_SIDES_PINNED", "where the in-row side records are walked into"),
-    ("LAMBDA_VM_JOIN_SPLIT", "the join groups the pair's worker proves in a split compression-1 final join (coordinator; `1` or `1,3`)"),
     ("LAMBDA_VM_KECCAK_RND_ARRIVALS", "measurement: record KECCAK_RND's arrivals"),
     ("LAMBDA_VM_KECCAK_RND_OWN_GROUPS", "KECCAK_RND in groups of its own"),
     ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "test only: the host-verified last level's blowup"),
