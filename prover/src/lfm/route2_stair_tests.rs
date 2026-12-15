@@ -24,9 +24,9 @@ fn route2_stair_census() {
     let mut n = 0usize;
     for path in files.split(':') {
         let bytes = std::fs::read(path).expect("proof");
-        let st = match BlockLevelsFile::from_published(&bytes, None)
-            .or_else(|_| BlockLevelsFile::from_range_published(&bytes, None))
-        {
+        // The census files are of an earlier outer version: read the statement at the file's own.
+        let version = bytes.get(8).copied().unwrap_or(0);
+        let st = match BlockLevelsFile::read_published(&bytes, None, version) {
             Ok(f) => f.1.statement,
             Err(e) => {
                 println!("R2STAIR skip {path}: {e:?}");
