@@ -3312,12 +3312,21 @@ fn absorb_block_with_digest(
     // nothing new).
     if let Some(split) = split {
         t.append_bytes(PAIR_SPLIT_LABEL);
-        t.append_bytes(split);
+        t.append_bytes(&pair_split_word(split));
     }
 }
 
-/// The domain word before a pair statement's split record in the statement's absorb.
-const PAIR_SPLIT_LABEL: &[u8] = b"lambda-vm route2 pair split v1";
+/// The domain word before a pair statement's split record in the statement's absorb, 32 bytes: the
+/// statement's bytes stay a multiple of 8 (route 2's front seed reads them in 8-byte words).
+const PAIR_SPLIT_LABEL: &[u8; 32] = b"lambda-vm route2 pair split v1\0\0";
+
+/// A split record as the statement absorbs it: its five bytes and three zero bytes (one 8-byte
+/// word, the statement's alignment).
+fn pair_split_word(split: &slot_plan::Split) -> [u8; 8] {
+    let mut word = [0u8; 8];
+    word[..split.len()].copy_from_slice(split);
+    word
+}
 
 /// A partition of `tables` tables into non-empty groups: every index below
 /// `tables`, each exactly once. Returns the indices in proof order.
@@ -6181,6 +6190,10 @@ struct PackLabels<'a> {
     /// groups held back to the finish, and the groups held.
     hold: Option<char>,
     held: Vec<HeldGroup<'a>>,
+    /// Route 2 pair: the class of the slot group about to be sent, from its items' kinds and shapes
+    /// (a group of made and witness tables together, which [`Self::class_of`] reads one or the
+    /// other of).
+    item_class: Option<char>,
 }
 
 /// A group held back by [`PackLabels::hold`]: [`Packer::send`]'s arguments.
@@ -6671,10 +6684,12 @@ impl<'a> Packer<'a, '_> {
     ) -> Result<(), Error> {
         // Route 2: the group's class, from its tables; a test's held class
         // waits for the finish.
-        let class = self
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.class_of(&keys, &tables, &witness, self.cap));
+        let class = self.labels.as_mut().and_then(|labels| {
+            let item_class = labels.item_class.take();
+            labels
+                .class_of(&keys, &tables, &witness, self.cap)
+                .or(item_class)
+        });
         if let Some(labels) = self.labels.as_mut()
             && class.is_some()
             && class == labels.hold
@@ -6725,7 +6740,17 @@ impl<'a> Packer<'a, '_> {
                 class => class,
             };
             let label = match labels.owned.as_mut() {
-                Some(owned) => owned.label(class).map_err(Error::Prover)?,
+                Some(owned) => owned
+                    .label(class)
+                    .inspect_err(|_| {
+                        eprintln!(
+                            "ROUTE2 PAIR UNCLASSED group {}: {} made, {} witness, keys {keys:?}",
+                            reached - 1,
+                            tables.len(),
+                            witness.len()
+                        )
+                    })
+                    .map_err(Error::Prover)?,
                 None => labels.labeler.label(class),
             };
             labels.table.set(reached - 1, label);
@@ -6766,6 +6791,37 @@ impl<'a> Packer<'a, '_> {
     /// Route 2: one slot group to phase A, its local counts summed into its
     /// LOCAL_BYTES closer.
     fn send_slot_group(&mut self, items: Vec<SlotItem<'a>>) -> Result<(), Error> {
+        // Route 2 pair: the group's class from its items (and the LOCAL_BYTES closer the counts
+        // add), whatever mix of made and witness tables they are.
+        if let (Some(labels), Some(slot)) = (self.labels.as_mut(), self.slot.as_ref()) {
+            let mut kinds = Vec::with_capacity(items.len() + 1);
+            let mut shapes = Vec::with_capacity(items.len() + 1);
+            let mut known = true;
+            for item in &items {
+                let kind = match item.key {
+                    Key::Streamed(t, _) => Some(stream_base(t).to_string()),
+                    Key::Air(i) => slot
+                        .run_airs
+                        .get()
+                        .map(|airs| slot_plan::kind_of(airs.air_refs()[i].name())),
+                    Key::Local(_) => Some("LOCAL_BYTES".to_string()),
+                };
+                let Some(kind) = kind else {
+                    known = false;
+                    break;
+                };
+                kinds.push((kind, item.shape.1));
+                shapes.push(item.shape);
+            }
+            if items.iter().any(|item| item.counts.is_some()) && self.local.is_some() {
+                kinds.push(("LOCAL_BYTES".to_string(), local_bytes::LOG_ROWS));
+                shapes.push((local_bytes::cols::NUM_COLUMNS, local_bytes::LOG_ROWS));
+            }
+            labels.item_class = known
+                .then(|| stark::multilinear_table::global_layout(&shapes, self.cap).ok())
+                .flatten()
+                .and_then(|layout| slot_plan::class_of(&kinds, layout.num_polys()));
+        }
         let mut tables = Vec::new();
         let mut witness = Vec::new();
         let mut keys = Vec::new();
@@ -10780,6 +10836,7 @@ fn prove_streamed_on_host<'a>(
                                 fault: deviations.class_label_fault,
                                 hold: deviations.hold_class,
                                 held: Vec::new(),
+                                item_class: None,
                             }),
                         slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
                             .then(|| SlotBuf {
@@ -12429,7 +12486,7 @@ pub(crate) fn block_statement_bytes(
     // ([`absorb_block_with_digest`]): one machine's bytes are unchanged.
     if let Some(split) = statement.split.as_ref() {
         bytes.extend_from_slice(PAIR_SPLIT_LABEL);
-        bytes.extend_from_slice(split);
+        bytes.extend_from_slice(&pair_split_word(split));
     }
     bytes
 }

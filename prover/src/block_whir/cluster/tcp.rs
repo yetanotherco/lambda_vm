@@ -5122,6 +5122,22 @@ fn prove_ranges_with(
                     clock.map_or(0.0, |c| c.end),
                 );
             }
+            let t = &run.times;
+            eprintln!(
+                "R2 PAIR TIMES (driver clock, from assembly): planned {:.3} emitted {:.3} (walk {:.3} compile {:.3}) base end {:.3} level 1 built {:.3} plan split {:?}",
+                t.planned, t.emitted, t.emit_split.0, t.emit_split.1, t.base, t.built, t.plan_split,
+            );
+            for (k, c) in t.levels.iter().enumerate() {
+                eprintln!(
+                    "R2 PAIR TIMES level {}: execute {:.3}-{:.3} fill {:.3} prove {:.3} end {:.3}",
+                    k + 1,
+                    c.execute_from,
+                    c.executed,
+                    c.fill,
+                    c.prove,
+                    c.end
+                );
+            }
             let bytes = crate::lfm::pinned_poc::pair_fixed_file(&run, compression).map_err(fail)?;
             clock.mark_with(
                 "pair-fixed-file",
@@ -6426,6 +6442,7 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
+                fixed: FIXED_OFF,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket

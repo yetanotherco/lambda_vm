@@ -986,7 +986,15 @@ fn cmd_prove_cluster_series(
     let (stdin, total, blocks) = series_blocks(inputs, output_dir)?;
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
-    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| "0".into());
+    // Route 2 pair, piece 5: a fixed series' coordinator may run with no card list (its closing
+    // levels are one card's); every other series names card 0.
+    let cards = std::env::var("LAMBDA_VM_CARDS").unwrap_or_else(|_| {
+        if fixed == prover::lfm::levels::FixedRequest::Off {
+            "0".into()
+        } else {
+            String::new()
+        }
+    });
     let mut coordinator = cluster_runner::ResidentCoordinator::new(topology, elf, level, &cards)
         .map_err(|e| format!("cluster: {e}"))?;
     let series = Instant::now();
