@@ -250,9 +250,10 @@ enforces, on every PR:
   asked for both results so the row carries `μ_q > 1` and `μ_r > 1`.
 
 - BRANCH: 5 constraints and 6 interactions, over 14 columns. The column count
-  (`cols::NUM_COLUMNS = 14`), the five constraints in the order `branch.rs`
-  emits them (the two guarded `ADD` carry pairs, `pc` path then `register`
-  path, then `IS_BIT<JALR>`) and the interaction split (`ARE_BYTES` once at
+  (`cols::NUM_COLUMNS = 14`), the five constraints as a set (`IS_BIT<JALR>`
+  and the two guarded `ADD` carry pairs, `pc` path and `register` path; the
+  model emits the bit first, `BranchConstraints` last, and `lean_diff_branch`
+  matches them as a multiset) and the interaction split (`ARE_BYTES` once at
   multiplicity `1`, `BYTE_ALU` once, `IS_HALF` three times, `BRANCH` pushed)
   all agree with `branch.rs`. `lean_diff_branch` checks it, with a sum that
   wraps past `2^64` and an odd unmasked target named among the cases rather
@@ -538,8 +539,8 @@ Scope limits, not bugs. Each is also noted where it applies.
   checked.
 - **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
   only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
-  CPU reaches ten buses of which six — `Memory`, `MemoryOp`, `Memw`, `Ecall`,
-  `Decode`, `Cpu32` — have no model at all. So `BRANCH.circuit` is a row
+  CPU reaches nine buses of which five — `Reg`, `Decode`, `Cpu32`,
+  `MemoryOp`, `Ecall` — have no model at all. So `BRANCH.circuit` is a row
   theorem and a differential check, and no more: no `LogUpBalanced` argument
   ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
   Adding it to `DvrmStaged` would not help, since a bus that is only pushed
