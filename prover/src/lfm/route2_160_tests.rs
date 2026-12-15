@@ -416,3 +416,268 @@ mod draws {
         assert!(EXT_DEGREE != 4 || fourth, "the fourth coordinate is drawn");
     }
 }
+
+// ============================ step 4: the openings ============================
+
+mod openings {
+    use super::*;
+    use crate::lfm::edsl::{NODE_HALVES, NODE_WORDS, WrapDigest};
+    use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapCells, CapMux};
+    use crate::lfm::route2_open::{
+        LeafMutation, R0_BLOCK, R0_MAX_POLYS, emit_round0_leaf, emit_round0_setup,
+        emit_value_onehot,
+    };
+    use crate::lfm::word::{LfmWord, base_word};
+    use crate::tables::types::GoldilocksField;
+    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+
+    /// Canonical felts, every one nonzero.
+    fn felts(seed: u64, n: usize) -> Vec<u64> {
+        (0..n as u64)
+            .map(|i| {
+                (seed.wrapping_add(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1) % 0xFFFF_FFFF_0000_0001
+            })
+            .collect()
+    }
+
+    /// The native round-0 leaf of `t` live polynomials (the build's leaves: `whir_hash`).
+    fn native(values: &[u64], t: usize) -> Vec<u8> {
+        let live: Vec<FE> = values[..t * R0_BLOCK].iter().map(|&v| FE::from(v)).collect();
+        if t == 1 {
+            multilinear::whir_hash::WhirBackend::<GoldilocksField>::hash_data(&live).to_vec()
+        } else {
+            multilinear::whir_hash::joint_leaf(&live, t)
+                .expect("a joint leaf")
+                .to_vec()
+        }
+    }
+
+    fn leaf_program(mutation: LeafMutation) -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let arena = b.declare_arena(1 + (R0_MAX_POLYS * R0_BLOCK) as u32);
+        let t = b.hint_felt(arena, 0);
+        let values: Vec<_> = (0..R0_MAX_POLYS * R0_BLOCK)
+            .map(|i| b.hint_felt(arena, 1 + i as u32))
+            .collect();
+        let oh = emit_value_onehot(&mut b, t, &[1, 2, 3, 4]);
+        let setup = emit_round0_setup(&mut b, &oh, mutation);
+        let (d, _) = emit_round0_leaf(&mut b, &setup, &values, mutation);
+        assert_eq!(d.len(), NODE_WORDS, "a node-width leaf");
+        for &c in d.cells() {
+            b.public(c);
+        }
+        compile(b.finish())
+    }
+
+    fn leaf_run(p: &crate::lfm::compiler::LfmProgram, t: usize, values: &[u64]) -> Vec<u8> {
+        let words: Vec<LfmWord> = std::iter::once(t as u64)
+            .chain(values.iter().copied())
+            .map(|v| base_word(FE::from(v)))
+            .collect();
+        let exec = execute(p, &[words]).expect("executes");
+        let bytes: Vec<u8> = exec
+            .public_words
+            .iter()
+            .flat_map(|(_, w)| w.iter().map(|x| x.canonical() as u32))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        bytes
+    }
+
+    /// ★ Step 4 (leaves): one program's round-0 leaf at every live count `t = 1..=4` (a cell) is
+    /// the build's native leaf (the singleton at `t = 1`; under BLAKE2b the joint leaf's 64-byte
+    /// prefix is half of its first 128-byte block, every counter a program constant) with junk in
+    /// the dead blocks; a 40-byte leaf's last bytes are hash output and its padding lanes zero.
+    /// The last live value moves the leaf; interior finals (no final flag) are another hash.
+    #[test]
+    fn a_round0_leaf_at_a_data_count_is_the_native_leaf() {
+        let honest = leaf_program(LeafMutation::Honest);
+        let interior = leaf_program(LeafMutation::InteriorFinal);
+        for t in 1..=R0_MAX_POLYS {
+            let values = felts(0xB0 + t as u64, R0_MAX_POLYS * R0_BLOCK);
+            let want = native(&values, t);
+            let got = leaf_run(&honest, t, &values);
+            assert_eq!(got[..want.len()], want[..], "t {t}: the native leaf");
+            assert!(got[want.len()..].iter().all(|&x| x == 0), "t {t}: padding lanes");
+            let mut moved = values.clone();
+            moved[t * R0_BLOCK - 1] ^= 2;
+            assert_ne!(leaf_run(&honest, t, &moved)[..want.len()], want[..], "t {t}: last value");
+            assert_ne!(leaf_run(&interior, t, &values)[..want.len()], want[..], "t {t}: finals");
+        }
+    }
+
+    /// The final round's grind bits in the test (any of 1..=64; small so the host finds a nonce).
+    const GRIND: u8 = 3;
+    /// The final positions' bits in the test.
+    const WIDTH: usize = 20;
+
+    /// ONE program for every admitted `L`: a post-squeeze transcript, the final message of
+    /// `L` values (a cell; junk past it), the work check and the query squeeze, two positions and
+    /// a draw. Published: the work seed's words, the positions' bits, the draw.
+    fn final_program() -> crate::lfm::compiler::LfmProgram {
+        use crate::lfm::route2_open::{FINAL_MAX_VALUES, FinalMutation, emit_final_hash};
+        let mut b = builder();
+        let a = b.declare_arena(2 + FINAL_MAX_VALUES as u32);
+        let l = b.hint_felt(a, 0);
+        let nonce = b.hint_felt(a, 1);
+        let values: Vec<_> = (0..FINAL_MAX_VALUES as u32)
+            .map(|i| b.hint_word(a, 2 + i).as_ext())
+            .collect();
+        let mut t = WhirTranscript::for_builder(&mut b);
+        t.absorb_const_bytes(b"route2 160 final");
+        let _ = t.sample_ext(&mut b);
+        let l_onehot = emit_value_onehot(&mut b, l, &[64, 128, 256, 512]);
+        let (seed, _) = emit_final_hash(
+            &mut b,
+            &mut t,
+            &values,
+            &l_onehot,
+            nonce,
+            GRIND,
+            FinalMutation::Honest,
+        );
+        for &c in seed.cells() {
+            b.public(c);
+        }
+        for _ in 0..2 {
+            for bit in t.sample_u64_pow2(&mut b, WIDTH) {
+                b.public(bit.as_cell());
+            }
+        }
+        let e = t.sample_ext(&mut b);
+        b.public(e.as_cell());
+        compile(b.finish())
+    }
+
+    /// ★ Step 4 (the final hash): the final message at every admitted `L` (a cell; 40 + 32L
+    /// bytes at 160 bits, its last block's counter a constant a case) gives the host's work seed
+    /// (`state()`'s 32 bytes), and after the nonce the host's positions and next draw: the query
+    /// squeeze's carried tail and reversal resume the native sponge.
+    #[test]
+    fn the_final_hash_at_a_data_length_is_the_hosts() {
+        use crate::lfm::word::word_as_ext;
+        let program = final_program();
+        crate::lfm::validator::validate(&program).expect("admissible");
+        for l in [64usize, 128, 256, 512] {
+            let values: Vec<FEE> = (0..512u64).map(|i| ext_value(1000 + i)).collect();
+            let mut h = multilinear::whir_hash::whir_sponge();
+            h.append_bytes(b"route2 160 final");
+            let _: FEE = h.sample_field_element();
+            for v in &values[..l] {
+                h.append_field_element(v);
+            }
+            let seed = h.state();
+            let nonce = crypto::grinding::generate_nonce_smallest::<
+                multilinear::whir_hash::GrindingDigest,
+            >(&seed, GRIND)
+            .expect("a nonce");
+            h.append_bytes(&nonce.to_be_bytes());
+            let q: Vec<u64> = (0..2).map(|_| h.sample_u64(1 << WIDTH)).collect();
+            let e: FEE = h.sample_field_element();
+
+            let mut words: Vec<LfmWord> = vec![base_word(FE::from(l as u64)), base_word(FE::from(nonce))];
+            words.extend(values.iter().map(crate::lfm::word::ext_word));
+            let exec = execute(&program, &[words]).unwrap_or_else(|err| panic!("L {l}: {err:?}"));
+            let pubs: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+            let got_seed: Vec<u8> = pubs[..2]
+                .iter()
+                .flat_map(|w| w.iter().map(|x| x.canonical() as u32))
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(got_seed, seed.to_vec(), "L {l}: the work seed");
+            for (k, want) in q.iter().enumerate() {
+                let got = (0..WIDTH).fold(0u64, |acc, i| {
+                    acc | (pubs[2 + WIDTH * k + i][0].canonical() << i)
+                });
+                assert_eq!(got, *want, "L {l}: position {k}");
+            }
+            assert_eq!(word_as_ext(&pubs[2 + 2 * WIDTH]), Some(e), "L {l}: the draw after");
+        }
+    }
+
+    /// A cap check at a computed index under a gate, on hinted nodes (the cap's root is its own:
+    /// the test is the node comparison): arena = cap nodes, the walked node, the index, the gate.
+    fn cap_program(c: usize) -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let n = 1usize << c;
+        let words = (n + 1) * NODE_WORDS + 2;
+        let a = b.declare_arena(words as u32);
+        let mut at = 0u32;
+        let mut digest = |b: &mut LfmBuilder| {
+            let cells: Vec<Cell> = (0..NODE_WORDS)
+                .map(|_| {
+                    at += 1;
+                    b.hint_word(a, at - 1)
+                })
+                .collect();
+            WrapDigest::from_cells(&cells)
+        };
+        let cap: Vec<WrapDigest> = (0..n).map(|_| digest(&mut b)).collect();
+        let walked = digest(&mut b);
+        let index = b.hint_felt(a, at);
+        let gate = b.hint_felt(a, at + 1);
+        let root = crate::lfm::edsl::wrap_merkle_tree_root(&mut b, &cap);
+        let lanes: Vec<[crate::lfm::builder::Felt; 4]> =
+            root.iter().map(|w| b.unpack(*w)).collect();
+        let cells = CapCells::authenticate_at(&mut b, &cap, c, &lanes);
+        cells.verify_walked_at(
+            &mut b,
+            walked,
+            index,
+            Some(crate::lfm::builder::Bit(gate.addr())),
+        );
+        compile(b.finish())
+    }
+
+    /// A node's words: `NODE_HALVES` `u32` lanes from `seed`, the padding lanes zero.
+    fn node(seed: u64) -> Vec<LfmWord> {
+        (0..NODE_WORDS)
+            .map(|w| {
+                core::array::from_fn(|l| {
+                    let i = 4 * w + l;
+                    if i < NODE_HALVES {
+                        FE::from(seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64) & 0xFFFF_FFFF)
+                    } else {
+                        FE::zero()
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// ★ Step 4 (caps): the cap check of a computed index under a gate compares every `u32`
+    /// lane of the node, at a log-7 cap (round 1's at 160 bits). A walked node equal to the cap
+    /// node at the index executes; one differing only in its LAST lane (a 40-byte node's byte 39)
+    /// or, at 40 bytes, in a padding lane is refused where the gate is live and executes where it
+    /// is inert.
+    #[test]
+    fn a_gated_cap_check_is_lane_exact_on_live_sites_only() {
+        CAP_MUX_OVERRIDE.with(|m| m.set(Some(CapMux::Plain)));
+        let c = 7usize;
+        let program = cap_program(c);
+        crate::lfm::validator::validate(&program).expect("admissible");
+        let cap: Vec<Vec<LfmWord>> = (0..1u64 << c).map(|i| node(1000 + i)).collect();
+        let idx = 77usize;
+        let run = |walked: &[LfmWord], gate: u64| {
+            let mut words: Vec<LfmWord> = cap.iter().flatten().copied().collect();
+            words.extend_from_slice(walked);
+            words.push(base_word(FE::from(idx as u64)));
+            words.push(base_word(FE::from(gate)));
+            execute(&program, &[words]).map(|_| ())
+        };
+        let honest = cap[idx].clone();
+        run(&honest, 1).expect("the honest node");
+        let mut last = honest.clone();
+        let (w, l) = ((NODE_HALVES - 1) / 4, (NODE_HALVES - 1) % 4);
+        last[w][l] = FE::from(last[w][l].canonical() ^ 1);
+        assert!(run(&last, 1).is_err(), "the last lane on a live site");
+        run(&last, 0).expect("an inert site checks nothing");
+        if NODE_HALVES % 4 != 0 {
+            let mut pad = honest.clone();
+            pad[NODE_WORDS - 1][3] = FE::from(1u64);
+            assert!(run(&pad, 1).is_err(), "a padding lane on a live site");
+            run(&pad, 0).expect("an inert site checks nothing");
+        }
+        CAP_MUX_OVERRIDE.with(|m| m.set(None));
+    }
+}
