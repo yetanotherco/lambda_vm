@@ -10545,9 +10545,23 @@ pub fn block_leaf_groups(
     proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<Vec<LfmWord>>, String> {
-    // The plan's format decides whether a proof carries local argues, never
-    // the proof: the other kind is refused.
-    let local = match (plan.local.is_some(), proof.local.as_slice()) {
+    let local = block_local_argues(plan, proof)?;
+    let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
+    for &g in plan.partition.leaf(k) {
+        groups.push(block_group_words(plan, proof, local, g)?);
+    }
+    check_commit_answers(plan, proof)?;
+    Ok(groups)
+}
+
+/// The proof's local argues as the plan's format reads them: every group's under local lookups,
+/// none without. The plan's format decides whether a proof carries local argues, never the
+/// proof: the other kind is refused.
+pub(crate) fn block_local_argues<'p>(
+    plan: &WhirBlockPlan,
+    proof: &'p BlockWhirProof,
+) -> Result<Option<&'p [stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>, String> {
+    Ok(match (plan.local.is_some(), proof.local.as_slice()) {
         (true, argues) if argues.len() == plan.groups.len() => Some(argues),
         (false, []) => None,
         (true, other) => {
@@ -10560,32 +10574,44 @@ pub fn block_leaf_groups(
         (false, _) => {
             return Err("a proof carrying local argues under a plan without local lookups".into());
         }
+    })
+}
+
+/// Group `g`'s words from the block proof ([`group_arena_words`] over its share of the proof):
+/// one group of [`block_leaf_groups`], on its own (`local`: [`block_local_argues`]'s).
+pub(crate) fn block_group_words(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+    local: Option<&[stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>,
+    g: usize,
+) -> Result<Vec<LfmWord>, String> {
+    let prepared = match plan.prepared.iter().position(|p| p.group == g) {
+        Some(index) => Some(
+            proof
+                .prepared
+                .get(index)
+                .ok_or("the proof is short of prepared openings")?,
+        ),
+        None => None,
     };
-    let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
-    for &g in plan.partition.leaf(k) {
-        let prepared = match plan.prepared.iter().position(|p| p.group == g) {
-            Some(index) => Some(
-                proof
-                    .prepared
-                    .get(index)
-                    .ok_or("the proof is short of prepared openings")?,
-            ),
-            None => None,
-        };
-        let opening = proof
-            .proof
-            .columns
-            .get(g)
-            .ok_or("the proof is short of openings")?;
-        groups.push(group_arena_words(
-            plan,
-            g,
-            proof.argues.get(g),
-            local.map(|argues| &argues[g]),
-            opening,
-            prepared,
-        )?);
-    }
+    let opening = proof
+        .proof
+        .columns
+        .get(g)
+        .ok_or("the proof is short of openings")?;
+    group_arena_words(
+        plan,
+        g,
+        proof.argues.get(g),
+        local.map(|argues| argues.get(g).ok_or("the proof is short of local argues")).transpose()?,
+        opening,
+        prepared,
+    )
+}
+
+/// The proof's commit-time answers counted against the plan's stacked polynomials (what
+/// [`block_leaf_groups`] refuses after its groups).
+pub(crate) fn check_commit_answers(plan: &WhirBlockPlan, proof: &BlockWhirProof) -> Result<(), String> {
     let polys: usize = plan
         .frame
         .stack_layouts
@@ -10599,7 +10625,7 @@ pub fn block_leaf_groups(
             polys
         ));
     }
-    Ok(groups)
+    Ok(())
 }
 
 /// Test only: the arena of [`WhirBlockPlan::first_groups_program_marked`]'s

@@ -218,12 +218,13 @@ pub fn pinned_poc_report(
         .iter()
         .all(|l| l.build.artifacts.prep == WlfmPrep::Closing)
     {
-        let file = super::levels_file::BlockLevelsFile {
-            statement: run.base_proof.statement().to_owned(),
-            last_level: super::last_level::fixed_file(compression, &body)?,
-        };
-        let bytes = file.to_fixed_published_bytes(compression)?;
-        super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(compression))?;
+        let bytes = super::levels::fixed_file_of(
+            &run.plan,
+            &run.base_proof.statement().to_owned(),
+            &run.levels,
+            &run.proofs,
+            compression,
+        )?;
         println!(
             "POC PINNED fixed file (version {}) file_bytes {} (last body {} B; gate 307200)",
             super::last_level::FIXED_FILE_VERSION,

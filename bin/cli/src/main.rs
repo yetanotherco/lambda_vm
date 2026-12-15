@@ -1329,6 +1329,49 @@ fn prove_block_to(
         println!("Cycles: {}", run.base_stamps.executor.cycles);
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
+    // Probe (measure only, `ZF_R2_OVER_BASE_CHECK=1`): route 2's fixed chain proved again over
+    // this run's base by the over-base driver a pair's coordinator calls. Under a deterministic
+    // grind and trace hash the two files are the same bytes.
+    if pinned && std::env::var("ZF_R2_OVER_BASE_CHECK").is_ok_and(|v| v == "1") {
+        let cycles = run.base_stamps.executor.cycles;
+        let mut run = run;
+        drop(std::mem::take(&mut run.levels));
+        drop(std::mem::take(&mut run.proofs));
+        let t = std::time::Instant::now();
+        let over = prover::lfm::levels::prove_fixed_levels_over_base(
+            &run.plan,
+            &run.base_proof,
+            level,
+            stream_wrap,
+        )
+        .map_err(|e| format!("levels over the base: {e}"))?;
+        let wall = t.elapsed().as_secs_f64();
+        let path = output.with_extension("overbase");
+        std::fs::write(&path, &over.file).map_err(|e| format!("Failed to write {path:?}: {e}"))?;
+        for (k, c) in over.times.levels.iter().enumerate() {
+            println!(
+                "R2 OVER BASE LEVEL {}: execute {:.3}..{:.3} fill {:.3} prove {:.3} end {:.3}",
+                k + 1,
+                c.execute_from,
+                c.executed,
+                c.fill,
+                c.prove,
+                c.end
+            );
+        }
+        println!(
+            "R2 OVER BASE IDENTITY: {} · one machine {} B · over base {} B · wall {wall:.3} s · levels clock {:.3} s · file {path:?}",
+            if over.file == bytes {
+                "SAME"
+            } else {
+                "DIFFERENT"
+            },
+            bytes.len(),
+            over.file.len(),
+            over.times.levels.last().map_or(0.0, |c| c.end),
+        );
+        return Ok((end, cycles));
+    }
     Ok((end, run.base_stamps.executor.cycles))
 }
 
