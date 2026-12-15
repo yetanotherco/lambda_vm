@@ -15,7 +15,6 @@ use super::wlfm::{
 };
 use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_closing};
 use crate::tables::types::FE;
-use stark::traits::AIR as _;
 
 const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
 
@@ -144,13 +143,24 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
         let is_last = index == 3;
         let child = child_of(&builds[index - 2], &proofs[index - 2]);
         let kind = ChainKind::after(&child.artifacts);
-        assert_eq!(kind, ChainKind::FixedClosing, "level {index}: above a closing level");
+        assert_eq!(
+            kind,
+            ChainKind::FixedClosing,
+            "level {index}: above a closing level"
+        );
         let (leg, _) = next_program(&child, index, false).expect("the level program emits");
         assert_eq!(
             leg.lean_tail,
             chain_lean_tail(kind, index),
             "level {index}: the chain's lean tail"
         );
+        if index >= 3 {
+            assert_eq!(
+                leg.lean_tail,
+                Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG),
+                "level {index}: the fixed chain's tail 2^16"
+            );
+        }
         let arena = wlfm_leg_arena(&child, &proofs[index - 2]).expect("the arena builds");
         // The prover's stacks on the card in a cuda build (the key side's on the host).
         let build = build_wlfm_under(
@@ -208,7 +218,12 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
     #[cfg(feature = "blake2b-320")]
     for (k, b) in builds.iter().enumerate() {
         let a = &b.artifacts;
-        assert_ne!(a.program_id[32..], [0u8; 8], "level {}: the id's tail", k + 1);
+        assert_ne!(
+            a.program_id[32..],
+            [0u8; 8],
+            "level {}: the id's tail",
+            k + 1
+        );
         for r in roots(a) {
             assert_ne!(r[32..], [0u8; 8], "level {}: a root's tail", k + 1);
         }
@@ -268,7 +283,10 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
             .map_err(|e| format!("{e:?}"))
     });
     println!("CLOSE160 level 3 leg over a closing root with its last byte changed: {r:?}");
-    assert!(r.is_err(), "a closing root's last byte is not bound in-guest");
+    assert!(
+        r.is_err(),
+        "a closing root's last byte is not bound in-guest"
+    );
 
     // One level-1 word changed under the last level.
     let mut changed = proofs[2].public_words.clone();
@@ -285,9 +303,6 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
 #[test]
 fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
     use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
-    if !crate::block_whir::ROUTE2_SLOT_GROUPS {
-        return;
-    }
     let _fast = test_format::set(Some(2));
     let fixture = super::b3l_wlfm_tests::honest();
     let closing = build_wlfm_under(
@@ -322,10 +337,154 @@ fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
     {
         assert!(b2 > 0, "the leg hashes with the B2L instruction");
-        assert!(!shape.b2l_heads().is_empty(), "the B2L rows are in the shape");
+        assert!(
+            !shape.b2l_heads().is_empty(),
+            "the B2L rows are in the shape"
+        );
         assert!(
             shape.b2l_rounds().iter().sum::<usize>() >= super::blake2b_lean::ROUNDS * b2,
             "every B2L round row has a padded row"
         );
     }
+}
+
+/// Piece 6 (box CPU, shape only, no proof): the fixed chain over the lean fixture priced under
+/// compression 5's last level (blowup 8, at most two polynomials, the 2^30 argue bin) at the
+/// production query counts. For each level from 3 on, prepared as the last: its wrap fit, its tight
+/// bound by component and the file bound against [`super::levels::FIXED_FILE_LINE`]. The fixture's
+/// level 1 is tiny, so its upper levels are the floor of a real chain's (a real block's level 3 sits
+/// over a larger level 2): a level that misses the line here misses it on a real block too.
+#[test]
+#[ignore = "prices four leg levels at production queries; box CPU"]
+fn close160_c5_prices_the_fixed_chain_levels_on_the_fixture() {
+    use super::last_level::ProofCompression;
+    use super::levels::{FIXED_FILE_FRAME, FIXED_FILE_LINE, fits_wrap, fixed_depth3_body_bound};
+    use super::levels_file::FIXED_STATEMENT_CAP;
+    let c = ProofCompression::Five;
+    let last = c.last();
+    let polys = 2;
+    let fixture = super::b3l_wlfm_tests::honest();
+    let l1 = build_wlfm_under(
+        &fixture,
+        HASHER,
+        WlfmRate::Two,
+        levers_bound(last, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("level 1 builds on a closing stack");
+    let mut child = WlfmChild {
+        artifacts: l1.artifacts.without_columns(),
+        num_public_words: fixture.public_len as usize,
+        cap_mux: None,
+    };
+    let mut first_fit = None;
+    for index in 2..=5usize {
+        let (program, _) = next_program(&child, index, false).expect("the level program emits");
+        if index >= 3 {
+            let t = std::time::Instant::now();
+            let as_last = prepare_wlfm_rounds(
+                &program,
+                HASHER,
+                last.rate,
+                levers_bound(last, ChainKind::FixedClosing, index, true),
+                Some(3),
+            )
+            .unwrap_or_else(|e| panic!("level {index} prepares as the last: {e}"))
+            .artifacts()
+            .clone();
+            let fits = fits_wrap(&as_last, last.rate, polys).expect("the wrap fit");
+            let bound = fixed_depth3_body_bound(&as_last).expect("the bound");
+            let file = FIXED_FILE_FRAME + FIXED_STATEMENT_CAP + bound;
+            println!(
+                "CLOSE160 C5 level {index} as last: wrap fit {fits} · {} tables · groups {:?} · \
+                 heights {:?} · file bound {file} B vs line {FIXED_FILE_LINE}: {} ({:.1} s)",
+                as_last.table_num_vars.len(),
+                as_last.sizes,
+                as_last.table_num_vars,
+                if file <= FIXED_FILE_LINE {
+                    "UNDER"
+                } else {
+                    "OVER"
+                },
+                t.elapsed().as_secs_f64()
+            );
+            if fits && first_fit.is_none() {
+                first_fit = Some((index, file));
+            }
+        }
+        let build = build_wlfm_under(
+            &program,
+            HASHER,
+            WlfmRate::Two,
+            levers_bound(last, ChainKind::FixedClosing, index, false),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("level {index} builds on a closing stack: {e}"));
+        println!(
+            "CLOSE160 C5 level {index} closing: {} tables · groups {:?} · rows b2l {} mux {}",
+            build.artifacts.table_num_vars.len(),
+            build.artifacts.sizes,
+            program.groups.b2l.real_rows,
+            program.groups.mux.real_rows,
+        );
+        child = WlfmChild {
+            artifacts: build.artifacts.without_columns(),
+            num_public_words: program.public_len as usize,
+            cap_mux: None,
+        };
+    }
+    println!("CLOSE160 C5 first wrap fit (level, file bound): {first_fit:?}");
+}
+
+/// Piece 5a (fast, shape only): an all-BLAKE2b program's lean shape at tail 2^16, just below, at
+/// and above each threshold: the tail (2^16 round rows), the round chunk cap (2^18 round rows) and
+/// the head tail (2^16 heads). Twelve round rows a compression. A B2-only program is not empty and
+/// carries the B2L spread; no B3L family appears.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn close160_a_b2_only_shape_at_each_threshold() {
+    use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
+    let tail = Some(ROUTE2_FIXED_UPPER_TAIL_LOG);
+    let shape = |c: usize| B3lShape::of_rows_with_tail(0, c, 0, 0, 0, false, tail);
+    assert_eq!(super::blake2b_lean::ROUNDS, 12);
+    let k = 1usize << 10;
+    for (c, rounds, heads) in [
+        // 65,532 round rows: under the tail, one chunk.
+        (5461usize, vec![64 * k], vec![8 * k]),
+        // 65,544: one 2^16 chunk and the 8-row rest.
+        (5462, vec![64 * k, 8], vec![8 * k]),
+        // 262,140: under the 2^18 cap: 2^17, 2^16, then the tail's 2^16.
+        (21_845, vec![128 * k, 64 * k, 64 * k], vec![32 * k]),
+        // 262,152: one capped 2^18 chunk and the rest.
+        (21_846, vec![256 * k, 8], vec![32 * k]),
+        // Heads at the head tail: 65,535 heads, one chunk; 65,536, one; 65,537, a 2^16 and the rest.
+        (
+            65_535,
+            vec![256 * k, 256 * k, 128 * k, 64 * k, 64 * k],
+            vec![64 * k],
+        ),
+        (65_536, vec![256 * k, 256 * k, 256 * k], vec![64 * k]),
+        (65_537, vec![256 * k, 256 * k, 256 * k, 16], vec![64 * k, 8]),
+    ] {
+        let s = shape(c);
+        assert_eq!(
+            s.b2l_rounds(),
+            rounds.as_slice(),
+            "{c} compressions: rounds"
+        );
+        assert_eq!(s.b2l_heads(), heads.as_slice(), "{c} compressions: heads");
+        assert!(
+            s.b2l_rounds().iter().sum::<usize>() >= 12 * c,
+            "{c}: every round row has a padded row"
+        );
+        assert!(
+            s.rounds.is_empty() && s.heads.is_empty(),
+            "{c}: no B3L family"
+        );
+        assert!(
+            !s.is_empty() && s.has_spread(),
+            "{c}: a B2-only shape is a shape"
+        );
+    }
+    assert!(shape(0).is_empty(), "no compression, no lean table");
 }
