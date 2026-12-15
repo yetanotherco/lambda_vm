@@ -1109,7 +1109,7 @@ pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> 
 pub(crate) struct SlotSchedule {
     pub classes: String,
     pub records: Vec<u8>,
-    pub digest: [u8; 32],
+    pub digest: multilinear::whir_commit::Commitment,
     /// Per group, each member's slot (its record's index in the block's records): the map from a
     /// group's member order to B1's kind-major slots (route 2, B4b).
     pub member_slots: Vec<Vec<usize>>,
@@ -4202,6 +4202,7 @@ mod tests {
     /// prepared/committed pair of layouts, non-Boolean points and γ ∈ {0, 1, random}: per
     /// polynomial, `emit_weight_at` (the production verifier's emitter) executed, a direct host
     /// sum, and Σ over runs of `eq(point, at_low) · emit_run_weight` executed agree.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     #[allow(clippy::too_many_lines)]
     fn route2_kinds_carry_safe_run_weight() {
@@ -4487,6 +4488,7 @@ mod tests {
     /// (T1) vs the tuple program at every position of its tuple, the difference added to the
     /// production L1 rows, laid out under the production (S2) cuts with its real parent.
     /// Measurement only; prints `R2T2` lines.
+    #[cfg(not(feature = "blake2b-320"))]
     #[test]
     #[ignore = "route-2 T2 slice 1: needs CENSUS_ELF + CENSUS_FILES (run 5) and T2_INV_ELF + T2_INV_FILES"]
     #[allow(clippy::too_many_lines)]

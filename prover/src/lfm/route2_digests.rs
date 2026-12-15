@@ -27,8 +27,9 @@ use super::builder::{Ext, Felt, LfmBuilder};
 use super::whir_transcript::WhirTranscript;
 use crate::tables::types::FE;
 
-/// Bytes of a table digest.
-const DIGEST_BYTES: usize = 32;
+/// Bytes of a table digest: a node ([`stark::multilinear_block::TableDigest`]), 32 under BLAKE3,
+/// 40 under `blake2b-320`.
+const DIGEST_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 /// `u32` halves of a table digest.
 pub(crate) const DIGEST_HALVES: usize = DIGEST_BYTES / 4;
 /// Bytes before a digest's first word: [`stark::multilinear_block::TABLE_DIGEST_LABEL`].
@@ -40,7 +41,7 @@ pub(crate) enum SlotDigest {
     /// A kind whose digest is a function of (kind, height) alone: per admitted height `h`
     /// (ascending, contiguous, the kind's floor to its capacity), its canonical AIR's digest at
     /// `h`.
-    ByHeight(Vec<(usize, [u8; 32])>),
+    ByHeight(Vec<(usize, stark::multilinear_block::TableDigest)>),
     /// CPU (D10): the digest's byte string at height 0 and `ts_base` 0
     /// ([`stark::multilinear_block::table_digest_bytes`]), and each word carrying `ts_base` (its
     /// index among the words, its constant at `ts_base` 0).
@@ -116,7 +117,11 @@ pub(crate) fn cpu_digest_template(
 
 /// The host's value of [`emit_slot_digest`] for a PRESENT slot at height `h` (and, CPU, its
 /// `ts_base`), under the transcript `T`: `None` when `h` is not an admitted height.
-pub(crate) fn slot_digest_host<T>(d: &SlotDigest, h: usize, ts: u64) -> Option<[u8; 32]>
+pub(crate) fn slot_digest_host<T>(
+    d: &SlotDigest,
+    h: usize,
+    ts: u64,
+) -> Option<stark::multilinear_block::TableDigest>
 where
     T: crypto::fiat_shamir::is_transcript::IsTranscript<crate::tables::types::GoldilocksExtension>
         + Default,
@@ -133,13 +138,20 @@ where
             }
             let mut t = T::default();
             t.append_bytes(&bytes);
-            Some(t.state())
+            // The table digest is the transcript's whole binding state (a node wide).
+            let state = t.binding_state();
+            let mut out = [0u8; DIGEST_BYTES];
+            out.get_mut(..state.len())?.copy_from_slice(&state);
+            Some(out)
         }
     }
 }
 
 /// A digest's eight `u32` halves (four little-endian bytes each), as constants.
-fn const_halves(b: &mut LfmBuilder, d: &[u8; 32]) -> [Felt; DIGEST_HALVES] {
+fn const_halves(
+    b: &mut LfmBuilder,
+    d: &stark::multilinear_block::TableDigest,
+) -> [Felt; DIGEST_HALVES] {
     core::array::from_fn(|w| {
         let v = u32::from_le_bytes(d[4 * w..4 * w + 4].try_into().expect("four bytes"));
         b.felt_const(FE::from(u64::from(v)))
@@ -367,7 +379,7 @@ pub(crate) fn emit_local_digest_tail(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::lfm::compiler::compile;

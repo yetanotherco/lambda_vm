@@ -39,7 +39,7 @@ pub struct PinnedEntry {
     state: std::ops::Range<usize>,
 }
 
-pub type PinnedKey = HashMap<[u8; 32], PinnedEntry>;
+pub type PinnedKey = HashMap<multilinear::whir_commit::Commitment, PinnedEntry>;
 
 #[derive(Default, Clone, Copy, Debug)]
 struct Laps {

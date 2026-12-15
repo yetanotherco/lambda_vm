@@ -58,7 +58,7 @@ pub(crate) fn keyed_stacks_v2(
     groups: &[Vec<u32>],
     format: &BlockFormat,
     tag: &[u8],
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     elf_pages: &[GenesisPage],
     decode_log: u8,
     decode_prep: u32,
@@ -544,7 +544,7 @@ pub fn verify_fixed_ethrex(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::block_whir::{BlockFrame, OwnedBlockStatement};

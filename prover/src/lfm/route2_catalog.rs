@@ -171,7 +171,7 @@ pub(crate) fn emit_membership(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::lfm::compiler::{LfmProgram, compile};

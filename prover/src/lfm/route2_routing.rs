@@ -2503,7 +2503,7 @@ pub(crate) fn emit_routed_stream_entry(
     (claims, dual.expect("a bin"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 

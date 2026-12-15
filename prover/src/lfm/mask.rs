@@ -140,7 +140,8 @@ mod tests {
     }
 
     fn ext(i: u64) -> FEE {
-        FEE::new([FE::from(i * 7 + 3), FE::from(i + 11), FE::from(i * i + 1)])
+        let c = [i * 7 + 3, i + 11, i * i + 1, i * 5 + 2];
+        FEE::new(core::array::from_fn(|k| FE::from(c[k])))
     }
 
     /// A program over hinted unary bits (arena 0) and `max + 1` hinted values (arena 1) that publishes

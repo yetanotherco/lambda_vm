@@ -1175,7 +1175,7 @@ impl Route2Leaf {
             match super::route2_open::r2_fault_word().as_deref() {
                 Some("out-byte-bump" | "out-byte-bump-commitconst") => {
                     let at = arena.len()
-                        - super::route2_front::DIGEST_LIMBS
+                        - super::route2_front::ID_LIMBS
                         - super::route2_front::FRONT_OUTPUT_LEN;
                     eprintln!(
                         "R2FAULT out-byte-bump: output byte 0 {} -> {} (arena word {at})",
@@ -1185,7 +1185,7 @@ impl Route2Leaf {
                     arena[at] += 1;
                 }
                 Some("id-limb-swap") => {
-                    let at = arena.len() - super::route2_front::DIGEST_LIMBS;
+                    let at = arena.len() - super::route2_front::ID_LIMBS;
                     if arena[at] == arena[at + 1] {
                         return Err("route 2 fault: id limbs 0 and 1 are equal".into());
                     }
@@ -3345,7 +3345,7 @@ pub(crate) fn fixed_public_words(
 pub(crate) fn fixed_public_words_direct(
     statement: BlockStatement<'_>,
     tag: &[u8],
-    elf_digest: &[u8; 32],
+    elf_digest: &Commitment,
     config: &multilinear::whir_chain::ChainConfig,
     admitted: &super::route2_admit::AdmitOut,
     members: Vec<u64>,
@@ -5126,7 +5126,7 @@ pub(crate) struct LeafFront {
     /// what a `-chain` tail publishes and its COMMIT target reads (piece 5).
     r2_out: Option<(
         Vec<crate::lfm::builder::Felt>,
-        [crate::lfm::builder::Felt; 8],
+        [crate::lfm::builder::Felt; super::route2_front::ID_LIMBS],
     )>,
     /// D13 piece 5: in route 2's fixed mode, the descriptor v5 digest's cells, which the tail
     /// publishes after the output halves (the one bind site emits no constant bind there).
@@ -7370,7 +7370,7 @@ pub(crate) const R2_INSTANCE_KINDS: [&str; 5] = ["CPU", "REGISTER", "PAGE_W", "P
 
 /// [`canonical_kind_airs`]' cache key: the options and the format (Debug renderings of two
 /// verifier-side constants) and the ELF's digest.
-type KindAirsKey = (String, String, [u8; 32]);
+type KindAirsKey = (String, String, Commitment);
 
 static KIND_AIRS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<KindAirsKey, Arc<KindAirs>>>,
@@ -10408,7 +10408,7 @@ fn emit_leaf_tail(
                     let c = b.felt_const(FE::from(u64::from(*byte)));
                     b.assert_eq(*cell, c);
                 }
-                let limbs = super::route2_front::digest_limbs(&plan.id);
+                let limbs = super::route2_front::node_limbs(&plan.id);
                 for (cell, limb) in id.iter().zip(limbs) {
                     let c = b.felt_const(FE::from(limb));
                     b.assert_eq(*cell, c);
@@ -11649,7 +11649,7 @@ pub(crate) mod local_faults {
 /// per-interaction extras `θ·Σ_p δ_p·α^{p+1}` from a HINTED `θ` equals the native claim statements
 /// of the CPU AIR at `ts_base` 0 and at `ts_base` 4·2^20 (each at its own `θ`); `θ` swapped (the
 /// other instance's) gives another value.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod d10_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -12443,7 +12443,7 @@ mod d10_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod r2_gov_tests {
     use super::*;
     use crate::block_whir::OwnedBlockStatement;
@@ -13643,7 +13643,7 @@ mod d10_terms_tests {
 }
 
 /// D13 piece 5: the tail's output reads from descriptor v5's OUTPUT cells.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod r2_tail_tests {
     use super::*;
     use crate::lfm::compiler::compile;

@@ -950,7 +950,7 @@ impl CursorSponge {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use crypto::fiat_shamir::is_transcript::IsTranscript;

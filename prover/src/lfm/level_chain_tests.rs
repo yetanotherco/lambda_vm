@@ -880,6 +880,7 @@ fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
 /// none. The level above a closing level is the fixed chain's. A closing level refuses a
 /// statement (`check_bound`). The mutant (cuts keyed on a statement, today's rule) drops the fixed
 /// chain's cuts: the cut assertion is load-bearing.
+#[cfg(not(feature = "blake2b-320"))]
 #[test]
 fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
     use super::levels::{
@@ -966,6 +967,7 @@ fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
 /// its body bound, on the level prepared from the level-3 program as the fixed chain's last, is
 /// the tight bound of the tables that level proves. The mutant, a guard computed on the same
 /// program at the format's tail, bounds another table list (another count, another bound).
+#[cfg(not(feature = "blake2b-320"))]
 #[test]
 fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout() {
     use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
@@ -1049,7 +1051,10 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
         wide,
         B3lShape::of_rows_with_tail(c, 0, m, k, r, false, Some(16))
     );
-    assert_eq!(narrow, B3lShape::of_rows_with_tail(c, 0, m, k, r, false, None));
+    assert_eq!(
+        narrow,
+        B3lShape::of_rows_with_tail(c, 0, m, k, r, false, None)
+    );
     let count = |s: &B3lShape| {
         s.rounds.len() + s.heads.len() + s.muxes.len() + s.caps.len() + s.cap_reads.len()
     };
@@ -1090,6 +1095,7 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
 /// N6 and D-ROUTE2-DEPTH3-GUARD: the wrap's first level is a constant of the chain kind: 2 for
 /// today's and the unbound chain (today's chain unchanged), 3 for route 2's fixed chain, which
 /// wraps there only under the depth-3 guard, at level 4 otherwise.
+#[cfg(not(feature = "blake2b-320"))]
 #[test]
 fn the_fixed_chain_wraps_no_earlier_than_level_3_under_the_guard() {
     use super::levels::{ChainKind, FIXED_DEPTH3_LEVEL, wrap_min_level};

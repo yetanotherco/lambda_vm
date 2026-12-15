@@ -469,7 +469,7 @@ pub(crate) fn direct(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::block_whir::BlockFormat;

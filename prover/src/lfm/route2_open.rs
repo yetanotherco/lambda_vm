@@ -2419,7 +2419,7 @@ pub(crate) fn emit_stream_absorb(
     tr.sample_ext(b)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -3824,7 +3824,7 @@ pub(crate) fn emit_prepared_gather(
     values
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod prepared_gather_tests {
     use super::successor_tests::{builder, ext, publics};
     use super::*;
@@ -3963,7 +3963,7 @@ mod prepared_gather_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod prepared_tests {
     use super::*;
 
@@ -4305,7 +4305,7 @@ pub(crate) fn emit_opening_cells(
     Ok((out, hashed))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod opening_record_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -7811,7 +7811,7 @@ pub(crate) fn emit_suffix_eq(
     acc.expect("a nonempty suffix")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod chain_case_tests {
     use super::*;
 
@@ -7981,7 +7981,7 @@ mod chain_case_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod round0_leaf_tests {
     use super::*;
     use crate::lfm::compiler::{NUM_CHIPS, chip, chip_rows_of, compile};
@@ -8138,7 +8138,7 @@ mod round0_leaf_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod index_sumcheck_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -8292,7 +8292,7 @@ mod index_sumcheck_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod commit_entry_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -8444,7 +8444,7 @@ mod commit_entry_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod r0_path_tests {
     use super::*;
     use crate::lfm::compiler::{NUM_CHIPS, chip, chip_rows_of, compile};
@@ -8662,7 +8662,7 @@ mod r0_path_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod site_path_tests {
     use super::*;
     use crate::lfm::compiler::{NUM_CHIPS, chip, chip_rows_of, compile};
@@ -8958,7 +8958,7 @@ mod site_path_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod site_factor_tests {
     use super::*;
     use crate::lfm::compiler::{NUM_CHIPS, chip, chip_rows_of, compile};
@@ -9159,7 +9159,7 @@ mod site_factor_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod successor_tests {
     use super::*;
     use crate::lfm::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
@@ -9899,7 +9899,7 @@ mod successor_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod round0_body_tests {
     use super::successor_tests::{
         Host, Node, builder, cases, config, ext, node, parent, prefix, publics, root_of, rows,
@@ -10344,7 +10344,7 @@ mod round0_body_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod final_hash_tests {
     use super::*;
     use crate::lfm::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
@@ -10577,7 +10577,7 @@ mod final_hash_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod final_eval_tests {
     use super::successor_tests::{
         Host, Node, builder, cases, config, ext, leaf_digests, node, parent, prefix, publics,
@@ -11044,7 +11044,7 @@ mod final_eval_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod suffix_eq_tests {
     use super::successor_tests::{builder, cases, ext, publics};
     use super::*;
@@ -11188,7 +11188,7 @@ mod suffix_eq_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod stream_tests {
     use super::successor_tests::{builder, ext, prefix, publics};
     use super::*;
@@ -11513,7 +11513,7 @@ mod stream_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod carried_tests {
     use super::successor_tests::{builder, ext, publics};
     use super::*;
@@ -12539,7 +12539,7 @@ mod carried_tests {
 
 /// Review R-ROUTE2-CHAIN M3: [`super::merkle_cap::CapCells::select_live`] (the final site's cap
 /// from the last live successor) under every cap lowering.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod select_live_tests {
     use super::successor_tests::{Node, node, parent, words};
     use super::*;
@@ -12647,7 +12647,7 @@ mod select_live_tests {
 /// Review R-ROUTE2-CHAIN M2's packer arms address live cells by [`chain_sites`]: its walk equals
 /// `round_words` round by round at every admitted `(h, t)` of the default format, and every named
 /// site lies inside the run's words.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod chain_sites_tests {
     use super::*;
 
@@ -12692,7 +12692,7 @@ mod chain_sites_tests {
 /// Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): the class envelopes' layouts at every
 /// admitted `(h, t)`, without a proof (the placement is value-blind: [`envelope_layout`] traces
 /// [`ChainWiresOwned::from_native_with`]'s cells back to their hints).
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod envelope_tests {
     use super::*;
     use crate::lfm::edsl::WrapHash;
@@ -12864,7 +12864,7 @@ mod envelope_tests {
 /// positions 6 and 7 of the KEY_VERSION 4 table) EXECUTES and reads zeros, while a
 /// present slot beside it reads its own columns; the former `[0, W)` reads would index past these
 /// tables (no execution) and the former emission assert panicked.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod absent_read_tests {
     use super::*;
     use crate::lfm::compiler::compile;

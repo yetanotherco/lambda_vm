@@ -120,7 +120,7 @@ pub(crate) fn front_seed(s: &[u8]) -> Result<FrontSeed, String> {
 /// nonzero pending half at or past it) but cannot tell a reachable chaining value from another, so
 /// it is test-only: the verifier needs `front_seed(S)` and the descriptor comparison, never a
 /// transcript resumed from data.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) fn resume(seed: &FrontSeed) -> Result<multilinear::whir_hash::WhirSponge, String> {
     if !FRONT_CURSORS.contains(&(seed.cursor as usize)) {
         return Err(format!("a front cursor of {} halves", seed.cursor));
@@ -148,8 +148,24 @@ pub(crate) const FRONT_OUTPUT_LEN: usize = 192;
 /// `u32` limbs of a 32-byte digest.
 pub(crate) const DIGEST_LIMBS: usize = 8;
 
+/// `u32` limbs of the statement's flat id (the ID record): a node, 8 limbs under BLAKE3, 10 under
+/// `blake2b-320`.
+pub(crate) const ID_LIMBS: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES / 4;
+
 /// The words v5 adds after v4's records: FRONT, OUTPUT, ID.
-pub(crate) const FRONT_RECORD_WORDS: usize = FRONT_SEED_WORDS + FRONT_OUTPUT_LEN + DIGEST_LIMBS;
+pub(crate) const FRONT_RECORD_WORDS: usize = FRONT_SEED_WORDS + FRONT_OUTPUT_LEN + ID_LIMBS;
+
+/// A node (the statement's flat id) as its little-endian `u32` limbs, one word each.
+pub(crate) fn node_limbs(d: &multilinear::whir_commit::Commitment) -> [u64; ID_LIMBS] {
+    core::array::from_fn(|i| {
+        u64::from(u32::from_le_bytes([
+            d[4 * i],
+            d[4 * i + 1],
+            d[4 * i + 2],
+            d[4 * i + 3],
+        ]))
+    })
+}
 
 /// A 32-byte digest as eight little-endian `u32` limbs, one word each.
 pub(crate) fn digest_limbs(d: &[u8; 32]) -> [u64; DIGEST_LIMBS] {
@@ -175,7 +191,7 @@ pub(crate) fn descriptor_v5_prefix(classes: &str, profile: u8) -> Result<[u8; 64
 pub(crate) fn front_records(
     seed: &FrontSeed,
     output: &[u8],
-    legacy_id: &[u8; 32],
+    legacy_id: &multilinear::whir_commit::Commitment,
 ) -> Result<Vec<u64>, String> {
     if output.len() != FRONT_OUTPUT_LEN {
         return Err(format!(
@@ -186,7 +202,7 @@ pub(crate) fn front_records(
     let mut out = Vec::with_capacity(FRONT_RECORD_WORDS);
     out.extend(seed.words().map(u64::from));
     out.extend(output.iter().map(|&b| u64::from(b)));
-    out.extend(digest_limbs(legacy_id));
+    out.extend(node_limbs(legacy_id));
     Ok(out)
 }
 
@@ -205,7 +221,7 @@ pub(crate) fn descriptor_v5_with(
     members: &[u64],
     seed: &FrontSeed,
     output: &[u8],
-    legacy_id: &[u8; 32],
+    legacy_id: &multilinear::whir_commit::Commitment,
 ) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
     use digest::Update;
     let (v4_words, _, v4_arena) = super::route2_routing::descriptor_v4_with(
@@ -257,7 +273,7 @@ pub(crate) struct DescriptorV5Cells {
     pub identity: [super::builder::Felt; DIGEST_LIMBS],
     pub front: super::route2_sponge::SeedCells,
     pub output: Vec<super::builder::Felt>,
-    pub legacy_id: [super::builder::Felt; DIGEST_LIMBS],
+    pub legacy_id: [super::builder::Felt; ID_LIMBS],
     /// The arena word after the descriptor's.
     pub end: u32,
 }
@@ -314,7 +330,7 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     let pending: [Felt; FRONT_PENDING_HALVES] = core::array::from_fn(|_| hint(b));
     let cursor = hint(b);
     let output: Vec<Felt> = (0..FRONT_OUTPUT_LEN).map(|_| hint(b)).collect();
-    let legacy_id: [Felt; DIGEST_LIMBS] = core::array::from_fn(|_| hint(b));
+    let legacy_id: [Felt; ID_LIMBS] = core::array::from_fn(|_| hint(b));
     let front = super::route2_sponge::SeedCells {
         cv,
         pending,
@@ -346,7 +362,7 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use crypto::fiat_shamir::is_transcript::IsTranscript;
     use crypto::hash::blake3::{BLAKE3_IV, blake3_compress_rounds};

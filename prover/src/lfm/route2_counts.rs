@@ -333,7 +333,7 @@ pub(crate) fn count_vector(bins: &[CountedBin], classes: &str) -> Vec<u64> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 

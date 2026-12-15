@@ -799,7 +799,7 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) mod tests {
     use super::*;
     use crate::block_whir::BlockFormat;

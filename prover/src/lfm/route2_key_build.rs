@@ -385,10 +385,10 @@ struct Derived {
     kinds: Vec<KindRecord>,
     tuple: [u8; 6],
     frame: crate::lfm::route2_key::ElfFrame,
-    elf_digest: [u8; 32],
+    elf_digest: multilinear::whir_commit::Commitment,
     inputs: [u8; 32],
     stack_v2: [u8; 32],
-    roots: Vec<[u8; 32]>,
+    roots: Vec<multilinear::whir_commit::Commitment>,
     carried: Vec<u32>,
     chain: crate::lfm::levels::FixedChain,
 }
@@ -649,7 +649,7 @@ pub(crate) fn leg_route_grid(
     Ok(out)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 

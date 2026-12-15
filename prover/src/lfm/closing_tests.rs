@@ -159,6 +159,7 @@ fn the_closing_absorb_binds_points_values_heads_and_group_count() {
 /// holds them, the changed root (the closing opening refuses) and the changed
 /// id (the statement refuses).
 #[test]
+#[cfg(not(feature = "blake2b-320"))]
 fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
     // The closing child (route 2's), then a stacked one (its roots in the
     // roots block and on each group's prepared stack).
@@ -166,6 +167,7 @@ fn a_catalog_leg_verifies_its_entry_and_refuses_another() {
     catalog_leg_case(WlfmPrep::Stacked);
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 fn catalog_leg_case(prep: WlfmPrep) {
     use super::route2_catalog::{Catalog, Entry, leaf_of};
     use super::wlfm_leg::{LegCatalog, leg_catalog_arena, leg_entry_of, wlfm_leg_program_catalog};
@@ -360,6 +362,7 @@ fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_clos
 /// The honest proof under one changed word is refused too. The mutant: the leg without its bus
 /// closure (`Fault::SkipClosure`) ACCEPTS the forged word, so the closure is what refuses it. And
 /// the fixed chain proves on one card only, by name.
+#[cfg(not(feature = "blake2b-320"))]
 #[test]
 fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
     use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};

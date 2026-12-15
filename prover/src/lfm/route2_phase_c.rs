@@ -3393,7 +3393,7 @@ pub(crate) fn emit_typed_terms(
     Ok((terms, rebuilt, count))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use crypto::fiat_shamir::is_transcript::IsTranscript;
@@ -5656,7 +5656,7 @@ mod tests {
 /// M4 (reviews R-ROUTE2-BYPOS M4, R-ROUTE2-D10B M2): the per-slot preprocessed legs in data form,
 /// each against the per-table leg's own emitters at the same point (the reference program), with
 /// refusal tests and the mutants that show each barrier non-vacuous on the fixture it runs on.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod slot_leg_tests {
     use super::*;
     use crate::lfm::compiler::compile;

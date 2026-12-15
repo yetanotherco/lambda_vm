@@ -1203,8 +1203,10 @@ pub(crate) fn leg_catalog_arena(
     words
 }
 
-/// The child's catalog entry: its program id and every stack's roots in order.
+/// The child's catalog entry: its program id and every stack's roots in order. The catalog is
+/// BLAKE3's 32-byte prototype; it is not built under `blake2b-320`.
 #[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
+#[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
     super::route2_catalog::Entry {
         id: a.program_id,

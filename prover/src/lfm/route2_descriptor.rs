@@ -307,7 +307,7 @@ pub(crate) fn prefix_midstate(prefix: &[u8; 64]) -> [u32; 8] {
     core::array::from_fn(|i| out[i])
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
     use crate::lfm::compiler::compile;

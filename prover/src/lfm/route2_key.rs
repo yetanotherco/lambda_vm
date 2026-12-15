@@ -41,7 +41,29 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// programs and recorded identities move. 7: the fixed chain's levels from 3 on cut their lean
 /// tables with tail 2^16 (`levels::chain_lean_tail`): the last level's tables, identity and depth
 /// guard bound move, so every entry's last identity (and level 3's, at depth 4) moves.
+/// 8: the 160-bit suite's entries ([`KEY_SUITE`]): protocol nodes (the ELF digest, prepared and
+/// closing roots, S0's id, the level and last identities) at the suite's 40-byte width, and the
+/// suite's name after the version. The 128-bit suite's entries stay version 7 byte for byte.
+#[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_VERSION: u8 = 7;
+#[cfg(feature = "blake2b-320")]
+pub(crate) const KEY_VERSION: u8 = 8;
+/// The other suite's entry version: an entry of that version is refused by the suite's name, before
+/// anything else is parsed.
+#[cfg(not(feature = "blake2b-320"))]
+const OTHER_SUITE_VERSION: (u8, &str) = (8, "160-bit (BLAKE2b-320, quartic)");
+#[cfg(feature = "blake2b-320")]
+const OTHER_SUITE_VERSION: (u8, &str) = (7, "128-bit (BLAKE3, cubic)");
+/// The suite an entry belongs to, written after the version from version 8 on: the hash and its
+/// node width, the extension and the security target. A verifier constant, compared at parse.
+#[cfg(feature = "blake2b-320")]
+pub(crate) const KEY_SUITE: &[u8] =
+    b"lambda-vm/route2-fixed-key/suite/blake2b-320/ext4/security-160\0";
+
+/// A protocol node of the entry: the suite's commitment width ([`NODE_BYTES`]).
+pub(crate) type Node = multilinear::whir_commit::Commitment;
+/// [`Node`]'s width: 32 bytes under BLAKE3, 40 under `blake2b-320`.
+const NODE_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 /// The kinds digest's domain word.
 const KINDS_DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/kinds/v1\0";
 
@@ -84,8 +106,8 @@ pub(crate) struct KindRecord {
 /// One level of the chain: its id and its closing roots (D-f's provenance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LevelRecord {
-    pub id: [u8; 32],
-    pub roots: Vec<[u8; 32]>,
+    pub id: Node,
+    pub roots: Vec<Node>,
 }
 
 /// D-f's provenance record: the statement S0 the entry was built from, the builder, level 1's
@@ -94,13 +116,13 @@ pub(crate) struct LevelRecord {
 /// labels for people (any value loads; the verifier never reads them).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Provenance {
-    pub s0_id: [u8; 32],
+    pub s0_id: Node,
     /// Unauthenticated label: the block S0 came from, as the builder said.
     pub block: u64,
     /// Unauthenticated label: who built the entry, as the builder said.
     pub builder: Vec<u8>,
     /// Level 1's identity (`levels[0].id`), compared at load.
-    pub level1_program: [u8; 32],
+    pub level1_program: Node,
     pub levels: Vec<LevelRecord>,
 }
 
@@ -110,7 +132,7 @@ pub(crate) struct FixedKeyEntry {
     pub format_tag: Vec<u8>,
     pub format_full: Vec<u8>,
     pub options: Vec<u8>,
-    pub elf_digest: [u8; 32],
+    pub elf_digest: Node,
     pub compression: ProofCompression,
     pub tuple: [u8; 6],
     pub frame: ElfFrame,
@@ -122,11 +144,11 @@ pub(crate) struct FixedKeyEntry {
     /// v2 (piece 7's per-proof compare): the stack's digest over its shapes and page list, no page
     /// byte ([`statement_stacks_v2`]).
     pub stack_v2: [u8; 32],
-    pub prepared_roots: Vec<[u8; 32]>,
+    pub prepared_roots: Vec<Node>,
     pub carried_roots: Vec<u32>,
     pub provenance: Provenance,
     /// The last level's identity digest, recomputed after the re-derivation at load.
-    pub last_id: [u8; 32],
+    pub last_id: Node,
     /// The last level's program and levers (piece 6 writes and reads it).
     pub last_level: Vec<u8>,
 }
@@ -207,12 +229,17 @@ fn get_text(r: &mut Reader<'_>, max: usize, what: &str) -> Result<Vec<u8>, Strin
     Ok(r.take(n)?.to_vec())
 }
 
-fn get_roots(r: &mut Reader<'_>) -> Result<Vec<[u8; 32]>, String> {
-    let n = get_count(r, MAX_ROOTS, "roots")?;
-    (0..n).map(|_| get_32(r)).collect()
+/// One protocol node at the suite's width ([`NODE_BYTES`]).
+fn get_node(r: &mut Reader<'_>) -> Result<Node, String> {
+    Ok(r.take(NODE_BYTES)?.try_into().unwrap())
 }
 
-fn put_roots(out: &mut Vec<u8>, roots: &[[u8; 32]]) {
+fn get_roots(r: &mut Reader<'_>) -> Result<Vec<Node>, String> {
+    let n = get_count(r, MAX_ROOTS, "roots")?;
+    (0..n).map(|_| get_node(r)).collect()
+}
+
+fn put_roots(out: &mut Vec<u8>, roots: &[Node]) {
     put_u32(out, roots.len());
     roots.iter().for_each(|x| out.extend_from_slice(x));
 }
@@ -223,6 +250,8 @@ impl FixedKeyEntry {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = KEY_MAGIC.to_vec();
         out.push(KEY_VERSION);
+        #[cfg(feature = "blake2b-320")]
+        put_text(&mut out, KEY_SUITE);
         put_text(&mut out, &self.format_tag);
         put_text(&mut out, &self.format_full);
         put_text(&mut out, &self.options);
@@ -274,15 +303,26 @@ impl FixedKeyEntry {
             return Err("not a route-2 fixed-key entry (magic)".into());
         }
         let version = get_u8(&mut r)?;
+        if version == OTHER_SUITE_VERSION.0 {
+            return Err(format!(
+                "a {} fixed-key entry (version {version}) in this build, whose entries are \
+                 version {KEY_VERSION}",
+                OTHER_SUITE_VERSION.1
+            ));
+        }
         if version != KEY_VERSION {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
         }
+        #[cfg(feature = "blake2b-320")]
+        if get_text(&mut r, MAX_TEXT, "suite bytes")? != KEY_SUITE {
+            return Err("the entry's suite is not this build's".into());
+        }
         let format_tag = get_text(&mut r, MAX_TEXT, "format tag bytes")?;
         let format_full = get_text(&mut r, MAX_TEXT, "format text bytes")?;
         let options = get_text(&mut r, MAX_TEXT, "options bytes")?;
-        let elf_digest = get_32(&mut r)?;
+        let elf_digest = get_node(&mut r)?;
         let compression = ProofCompression::from_compression_code(get_u8(&mut r)?)?;
         let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
         let decode_log = get_u8(&mut r)?;
@@ -328,15 +368,15 @@ impl FixedKeyEntry {
         let prepared_roots = get_roots(&mut r)?;
         let n = get_count(&mut r, MAX_GROUPS, "groups")?;
         let carried_roots = (0..n).map(|_| get_u32(&mut r)).collect::<Result<_, _>>()?;
-        let s0_id = get_32(&mut r)?;
+        let s0_id = get_node(&mut r)?;
         let block = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let builder = get_text(&mut r, MAX_TEXT, "builder bytes")?;
-        let level1_program = get_32(&mut r)?;
+        let level1_program = get_node(&mut r)?;
         let n = get_count(&mut r, MAX_LEVELS, "levels")?;
         let mut levels = Vec::with_capacity(n);
         for _ in 0..n {
             levels.push(LevelRecord {
-                id: get_32(&mut r)?,
+                id: get_node(&mut r)?,
                 roots: get_roots(&mut r)?,
             });
         }
@@ -346,7 +386,7 @@ impl FixedKeyEntry {
                 levels.len()
             ));
         }
-        let last_id = get_32(&mut r)?;
+        let last_id = get_node(&mut r)?;
         let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
@@ -394,7 +434,7 @@ impl FixedKeyEntry {
         bytes: &[u8],
         format: &BlockFormat,
         options: &[u8],
-        elf_digest: &[u8; 32],
+        elf_digest: &Node,
         compression: ProofCompression,
     ) -> Result<Self, String> {
         let e = Self::from_bytes(bytes)?;
@@ -427,7 +467,7 @@ impl FixedKeyEntry {
 
     /// After the loader re-derives the last level's artifacts from [`Self::last_level`] with the
     /// verifier's own code: their identity must be the recorded one, or the entry is refused.
-    pub(crate) fn check_last_identity(&self, derived: &[u8; 32]) -> Result<(), String> {
+    pub(crate) fn check_last_identity(&self, derived: &Node) -> Result<(), String> {
         if derived != &self.last_id {
             return Err(
                 "the entry's re-derived last level is not its recorded identity (KEY MISMATCH)"
@@ -560,7 +600,7 @@ impl FixedKeyEntry {
         &self,
         stacks: &[StackV2],
         mutation: InputsMutation,
-    ) -> Result<&[[u8; 32]], String> {
+    ) -> Result<&[Node], String> {
         let [(_, digest, pages)] = stacks else {
             return Err(format!(
                 "route 2: the statement has {} prepared stacks, the entry one",
@@ -595,7 +635,7 @@ impl FixedKeyEntry {
         &self,
         digests: &[(usize, [u8; 32])],
         mutation: InputsMutation,
-    ) -> Result<&[[u8; 32]], String> {
+    ) -> Result<&[Node], String> {
         let [(_, digest)] = digests else {
             return Err(format!(
                 "route 2: the statement has {} prepared stacks, the entry one",
@@ -612,7 +652,7 @@ impl FixedKeyEntry {
 }
 
 /// Tests (the census oracle): an entry holding a statement's v1 digest, v2 digest and pages.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) fn tests_entry_for(
     v1: &[(usize, [u8; 32])],
     v2: &[StackV2],
@@ -643,7 +683,7 @@ pub(crate) mod tests {
             format_tag,
             format_full,
             options: b"opts".to_vec(),
-            elf_digest: [7; 32],
+            elf_digest: [7; NODE_BYTES],
             compression: ProofCompression::Four,
             tuple: [2, 1, 0, 0, 1, 1],
             frame: ElfFrame {
@@ -687,21 +727,21 @@ pub(crate) mod tests {
             level_count: 4,
             inputs_digest: [5; 32],
             stack_v2: [11; 32],
-            prepared_roots: vec![[6; 32], [8; 32]],
+            prepared_roots: vec![[6; NODE_BYTES], [8; NODE_BYTES]],
             carried_roots: vec![1, 0, 2],
             provenance: Provenance {
-                s0_id: [9; 32],
+                s0_id: [9; NODE_BYTES],
                 block: 25_481_021,
                 builder: b"916fcba16".to_vec(),
-                level1_program: [10; 32],
+                level1_program: [10; NODE_BYTES],
                 levels: (0..4u8)
                     .map(|i| LevelRecord {
-                        id: [20 + i; 32],
-                        roots: vec![[30 + i; 32]; usize::from(i)],
+                        id: [20 + i; NODE_BYTES],
+                        roots: vec![[30 + i; NODE_BYTES]; usize::from(i)],
                     })
                     .collect(),
             },
-            last_id: [40; 32],
+            last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
         }
     }
@@ -712,6 +752,7 @@ pub(crate) mod tests {
     /// only, no digest compare) takes the entry for the changed page: the compare is load-bearing.
     /// Prints the per-statement time (box gate: at or under 0.5 ms on one thread).
     #[test]
+    #[cfg(not(feature = "blake2b-320"))]
     fn the_entry_selects_its_roots_by_the_statements_inputs_digest() {
         // The fixture's genesis pages are small: force them dense, so the stack holds pages.
         crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(true));
@@ -802,6 +843,7 @@ pub(crate) mod tests {
         crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(false));
     }
 
+    #[cfg(not(feature = "blake2b-320"))]
     fn digests_with_a_page_changed(
         frame: &mut crate::block_whir::BlockFrame,
         groups: &[Vec<u32>],
@@ -833,7 +875,13 @@ pub(crate) mod tests {
     }
 
     fn load(bytes: &[u8], format: &BlockFormat) -> Result<FixedKeyEntry, String> {
-        FixedKeyEntry::load(bytes, format, b"opts", &[7; 32], ProofCompression::Four)
+        FixedKeyEntry::load(
+            bytes,
+            format,
+            b"opts",
+            &[7; NODE_BYTES],
+            ProofCompression::Four,
+        )
     }
 
     /// Piece 5: two writes are byte-identical, a read gives the entry back and its write the bytes
@@ -878,11 +926,29 @@ pub(crate) mod tests {
         };
         assert!(load(&bytes, &other_tag).unwrap_err().contains("format tag"));
         // Options, ELF, compression.
-        let r = FixedKeyEntry::load(&bytes, &format, b"other", &[7; 32], ProofCompression::Four);
+        let r = FixedKeyEntry::load(
+            &bytes,
+            &format,
+            b"other",
+            &[7; NODE_BYTES],
+            ProofCompression::Four,
+        );
         assert!(r.unwrap_err().contains("options"));
-        let r = FixedKeyEntry::load(&bytes, &format, b"opts", &[8; 32], ProofCompression::Four);
+        let r = FixedKeyEntry::load(
+            &bytes,
+            &format,
+            b"opts",
+            &[8; NODE_BYTES],
+            ProofCompression::Four,
+        );
         assert!(r.unwrap_err().contains("ELF"));
-        let r = FixedKeyEntry::load(&bytes, &format, b"opts", &[7; 32], ProofCompression::Three);
+        let r = FixedKeyEntry::load(
+            &bytes,
+            &format,
+            b"opts",
+            &[7; NODE_BYTES],
+            ProofCompression::Three,
+        );
         assert!(r.unwrap_err().contains("compression"));
 
         // The file: truncated at every length, overlong, another version, the kinds tampered.
@@ -901,7 +967,10 @@ pub(crate) mod tests {
         // levels' identities from the old layout) is refused by its version the same way.
         // Version 7 (the fixed chain's lean tail 2^16 from level 3 on): a version-6 entry (its last
         // level cut at tail 2^12) is refused by its version the same way.
-        assert_eq!(KEY_VERSION, 7);
+        assert_eq!(
+            KEY_VERSION,
+            if cfg!(feature = "blake2b-320") { 8 } else { 7 }
+        );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
             v[4] = other;
@@ -935,10 +1004,10 @@ pub(crate) mod tests {
 
         // The re-derived identity: the recorded one passes, one byte changed (one lever moved) is
         // refused by name.
-        read.check_last_identity(&[40; 32])
+        read.check_last_identity(&[40; NODE_BYTES])
             .expect("the recorded identity");
-        let mut moved = [40; 32];
-        moved[31] ^= 1;
+        let mut moved = [40; NODE_BYTES];
+        moved[NODE_BYTES - 1] ^= 1;
         let err = read.check_last_identity(&moved).unwrap_err();
         assert!(err.contains("KEY MISMATCH"), "{err}");
 
@@ -947,6 +1016,49 @@ pub(crate) mod tests {
         let accepted = load(&bytes, &other_ecdas);
         SKIP_FULL_FORMAT.with(|c| c.set(false));
         accepted.expect("a load that compares the tag alone takes another ECDAS form");
+    }
+
+    /// The suites' entries never cross: an entry of the other suite's version (a 128-bit key in a
+    /// 160-bit build, or the reverse) is refused by the suite's name before any field is read,
+    /// whatever follows its version byte; under the 160-bit suite, an entry whose suite word is not
+    /// the build's is refused too, and the build's own entry carries the word right after its
+    /// version.
+    #[test]
+    fn an_entry_of_the_other_suite_is_refused_by_name() {
+        let bytes = entry().to_bytes();
+        assert_eq!(bytes[4], KEY_VERSION);
+        let mut other = bytes.clone();
+        other[4] = OTHER_SUITE_VERSION.0;
+        let err = FixedKeyEntry::from_bytes(&other).unwrap_err();
+        assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
+        // The other suite's real header: its magic and version, then anything.
+        let mut foreign = KEY_MAGIC.to_vec();
+        foreign.push(OTHER_SUITE_VERSION.0);
+        foreign.extend_from_slice(&[0u8; 64]);
+        let err = FixedKeyEntry::from_bytes(&foreign).unwrap_err();
+        assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
+        #[cfg(feature = "blake2b-320")]
+        {
+            let at = 5 + 4;
+            assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
+            let mut renamed = bytes.clone();
+            renamed[at + KEY_SUITE.len() - 2] ^= 1;
+            let err = FixedKeyEntry::from_bytes(&renamed).unwrap_err();
+            assert!(err.contains("suite is not this build's"), "{err}");
+        }
+    }
+
+    /// Under the 160-bit suite route 2's fixed program is not built (its sponge, descriptor and
+    /// openings are BLAKE3 and cubic): governance's first rule refuses every format by name, so no
+    /// statement takes the fixed leaf and the fixed-key verifier refuses every file.
+    #[test]
+    #[cfg(feature = "blake2b-320")]
+    fn no_format_is_route_2s_under_the_160_bit_suite() {
+        let output = [0u8; crate::lfm::route2_front::FRONT_OUTPUT_LEN];
+        let err =
+            crate::lfm::whir_block::r2_rules_0_to_2(&BlockFormat::DEFAULT, &output, true, true)
+                .unwrap_err();
+        assert!(err.contains("not route 2's"), "{err}");
     }
 
     /// Lane 34 (final reviews L4 / L2, M3 / M2, L3): the load's cheap refusals come before the

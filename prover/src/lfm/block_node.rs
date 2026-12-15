@@ -271,7 +271,10 @@ mod layout_tests {
                 ] {
                     assert_eq!(layout.with_desc(0), layout);
                     assert_eq!(layout.desc_words, 0);
-                    assert_eq!(layout.total(), super::ID_WORDS + state + out + usize::from(sum));
+                    assert_eq!(
+                        layout.total(),
+                        super::ID_WORDS + state + out + usize::from(sum)
+                    );
                     assert_eq!(layout.state(0), super::ID_WORDS);
                     assert_eq!(layout.out_half(0), super::ID_WORDS + state);
                     if sum {
