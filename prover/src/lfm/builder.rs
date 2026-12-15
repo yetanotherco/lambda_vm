@@ -1007,8 +1007,16 @@ impl LfmBuilder {
         // A lean program's selects of which one output nothing reads become
         // one-output selects (`Instr::Mux`, the lean `LEAN_MUX` table): the
         // cap's and a slot's muxes keep one arm of each pair. Only in a
-        // program with lean compressions, whose lean tables carry it.
-        if self.b3_lean() && self.instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+        // program with lean compressions, whose lean tables carry it: BLAKE3
+        // or BLAKE2b ones, the same rule as the pieces' fold
+        // (`pieces::PiecesFrame::lean_selects`), so a level built whole and
+        // one a verifier folds from pieces agree on their `LEAN_MUX` rows.
+        if self.b3_lean()
+            && self
+                .instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)))
+        {
             let reads = &self.read_counts;
             one_output_selects(&mut self.instrs, |a| {
                 reads.get(a.0 as usize).is_none_or(|&n| n == 0)
