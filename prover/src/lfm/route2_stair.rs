@@ -10,8 +10,10 @@
 //! of the class list, the dropped ones absent); it proves on today's chain.
 //!
 //! DERIVED from the census of the 51 v0.3.1 statements (`route2_stair_tests::route2_stair_census`)
-//! where a cell holds 5 samples or more (3 and 4 F groups, 1 and 2 W groups), zero margin like the
-//! routing rectangle; every other cell keeps the whole class list.
+//! where a cell holds 5 samples or more (3 and 4 F groups, 1 and 2 W groups): the tables below are
+//! the census maxima; a kind keeps `ceil(1.25·max)` records, at most its run (the lead's margin, as
+//! D7's tight F column caps); every other cell keeps the whole class list. An F group keeps its
+//! whole LOCAL_BYTES run whatever the census (its speculative local argue needs a local unit).
 
 use crate::block_whir::slot_plan::class_list;
 
@@ -222,7 +224,12 @@ const W2_ANY: Caps = &[
     ("SHIFT", 2),
 ];
 
-/// The staircase's per-kind caps of the group at `rank` among the tuple's `n` groups of `class`;
+/// A census maximum with the staircase's margin: `ceil(1.25·max)`.
+pub(crate) fn margin(max: usize) -> usize {
+    (5 * max).div_ceil(4)
+}
+
+/// The staircase's per-kind census maxima of the group at `rank` among the tuple's `n` groups of `class`;
 /// `None`: the whole class list.
 pub(crate) fn body_caps(class: char, n: usize, rank: usize) -> Option<Caps> {
     match (class, n) {
@@ -262,10 +269,13 @@ pub(crate) fn stair_records(
     let mut out = Vec::new();
     let mut at = range.start;
     for (kind, slots) in list {
-        let keep = caps
-            .iter()
-            .find(|c| c.0 == kind)
-            .map_or(0, |c| c.1.min(slots));
+        let keep = if class == 'F' && kind == "LOCAL_BYTES" {
+            slots
+        } else {
+            caps.iter()
+                .find(|c| c.0 == kind)
+                .map_or(0, |c| margin(c.1).min(slots))
+        };
         out.extend(at..at + keep);
         at += slots;
     }

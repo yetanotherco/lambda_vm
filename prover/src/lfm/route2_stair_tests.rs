@@ -81,14 +81,91 @@ fn route2_stair_census() {
             .iter()
             .map(|(k, m)| kinds.get(*k).copied().unwrap_or(0).min(*m))
             .sum();
+        let kept_margin: usize = list
+            .iter()
+            .map(|(k, m)| super::route2_stair::margin(kinds.get(*k).copied().unwrap_or(0)).min(*m))
+            .sum();
         let over: Vec<String> = kinds
             .iter()
             .filter(|(k, v)| list.iter().find(|l| l.0 == k.as_str()).is_none_or(|l| **v > l.1))
             .map(|(k, v)| format!("{k}:{v}"))
             .collect();
         println!(
-            "R2STAIR CAP {c} n{count} r{r} samples {} slots kept {kept} of {full} over {over:?} kinds {kinds:?}",
+            "R2STAIR CAP {c} n{count} r{r} samples {} slots kept {kept} (+25 %: {kept_margin}) of {full} over {over:?} kinds {kinds:?}",
             samples[key]
         );
     }
+}
+
+/// Coverage of the staircase on fresh statements: for every file, its slot schedule's classes and
+/// member records checked by [`super::route2_stair::check_body_staircase`]. Run:
+/// `STAIR_ELF=<elf> STAIR_FILES=<a:b:...> cargo test ... route2_stair_coverage -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore = "plan probe: needs STAIR_ELF + STAIR_FILES"]
+fn route2_stair_coverage() {
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let elf = std::fs::read(std::env::var("STAIR_ELF").expect("STAIR_ELF")).expect("elf");
+    let files = std::env::var("STAIR_FILES").expect("STAIR_FILES");
+    let (mut fit, mut refused, mut other) = (0usize, 0usize, 0usize);
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    for path in files.split(':') {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let Ok(bytes) = std::fs::read(path) else {
+            other += 1;
+            println!("R2COV {name}: unreadable");
+            continue;
+        };
+        let version = bytes.get(8).copied().unwrap_or(0);
+        let st = match BlockLevelsFile::read_published(&bytes, None, version) {
+            Ok(f) => f.1.statement,
+            Err(e) => {
+                other += 1;
+                println!("R2COV {name}: decode {e}");
+                continue;
+            }
+        };
+        let frame = match crate::block_whir::block_frame_laps(
+            st.view(),
+            elf.as_slice().into(),
+            &opts,
+            &format,
+            None,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                other += 1;
+                println!("R2COV {name}: frame {e:?}");
+                continue;
+            }
+        };
+        let schedule = match crate::block_whir::slot_plan::slot_schedule(&frame) {
+            Ok(s) => s,
+            Err(e) => {
+                other += 1;
+                println!("R2COV {name}: no slot schedule ({e})");
+                continue;
+            }
+        };
+        match super::route2_stair::check_body_staircase(&schedule.classes, &schedule.member_slots)
+        {
+            Ok(()) => {
+                fit += 1;
+                println!("R2COV {name}: fits ({})", schedule.classes);
+            }
+            Err(e) => {
+                refused += 1;
+                println!("R2COV {name}: REFUSED ({}) {e}", schedule.classes);
+                let key = e
+                    .split("has a table")
+                    .next()
+                    .unwrap_or(&e)
+                    .replace("route 2 refuses the statement: ", "");
+                *reasons.entry(key).or_default() += 1;
+            }
+        }
+    }
+    println!("R2COV fit {fit} refused {refused} other {other} reasons {reasons:?}");
 }
