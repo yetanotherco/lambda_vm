@@ -792,3 +792,52 @@ fn b2l_narrow_fill_matches_the_wide_fill() {
     assert_eq!(narrow.1.len(), wide.1.len());
     assert!(narrow.2.counts == wide.2.counts, "byte-table counts differ");
 }
+
+/// The B2L tables in the W-LFM machine: a program hashing 300 bytes through `Instr::B2l` proves
+/// and verifies (round, head, byte and `B2L_SPREAD` tables balanced), and one spread
+/// multiplicity off by one is refused.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_tables_prove_and_verify_in_the_machine() {
+    use crate::lfm::b3l_tables::HeldTable;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::hash::HasherKind;
+    use crate::lfm::wlfm::{
+        WlfmRate, build_wlfm, execute_and_fill, prove_wlfm_filled, test_format, verify_wlfm,
+    };
+    let _fast = test_format::set(Some(2));
+    let msg: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    let o = emit_hash(&mut b, &msg, 32);
+    for c in &o.words {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    let build = build_wlfm(&program, HasherKind::Poseidon1W16, WlfmRate::Two).expect("builds");
+    let hasher = build.artifacts.hasher;
+    let filled = execute_and_fill(&program, &[], hasher).expect("fills");
+    let proof = prove_wlfm_filled(&build, filled).expect("proves");
+    verify_wlfm(&build.artifacts, &proof, &proof.public_words).expect("verifies");
+
+    let mut filled = execute_and_fill(&program, &[], hasher).expect("fills");
+    let t = filled.b3l_mut().expect("lean tables");
+    let spread = t.spread.as_ref().expect("the spread table");
+    let (rows, cols) = (spread.rows(), spread.cols());
+    let columns: Vec<Vec<FE>> = (0..cols).map(|c| spread.column(c)).collect();
+    let mut data: Vec<FE> = (0..rows)
+        .flat_map(|r| columns.iter().map(move |c| c[r]))
+        .collect();
+    data[3 * cols + spread::M] += FE::one();
+    t.spread = Some(HeldTable::Wide(Box::new(stark::trace::TraceTable::new_main(
+        data, cols, 1,
+    ))));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_wlfm_filled(&build, filled)
+            .and_then(|p| verify_wlfm(&build.artifacts, &p, &p.public_words).map(drop))
+    }));
+    match refused {
+        Ok(Ok(())) => panic!("a spread multiplicity off by one is accepted"),
+        Ok(Err(e)) => println!("B2L spread tamper refused: {e}"),
+        Err(_) => println!("B2L spread tamper refused: the prover panicked"),
+    }
+}

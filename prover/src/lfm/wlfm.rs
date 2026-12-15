@@ -2408,6 +2408,8 @@ pub(crate) enum TableSource {
     B2lRounds { from: usize, compressions: usize },
     /// The lean byte table's fixed columns.
     Bytes,
+    /// `B2L_SPREAD`'s fixed columns.
+    Spread,
 }
 
 /// [`program_prep_groups`] and [`b3l_prep_groups`]' tables from a program's
@@ -2531,6 +2533,13 @@ pub(crate) fn table_rows(
             width: super::blake3_lean::table::PREP_WIDTH,
             padded: super::blake3_lean::table::ROWS,
         });
+        if b3l.has_spread() {
+            tables.push(TableRows {
+                source: TableSource::Spread,
+                width: super::blake2b_lean::spread::PREP_WIDTH,
+                padded: super::blake2b_lean::spread::ROWS,
+            });
+        }
         chunked(chip::MUX, &b3l.muxes, &mut tables);
         chunked(chip::CAP, &b3l.caps, &mut tables);
         chunked(chip::CAP_READ, &b3l.cap_reads, &mut tables);
@@ -2819,7 +2828,10 @@ pub(crate) fn prepare_wlfm_built(
             (None, TableSource::Chip { real, .. }) => k >= lfm_tables && g.group.real_rows == real,
             (
                 None,
-                TableSource::Rounds { .. } | TableSource::B2lRounds { .. } | TableSource::Bytes,
+                TableSource::Rounds { .. }
+                | TableSource::B2lRounds { .. }
+                | TableSource::Bytes
+                | TableSource::Spread,
             ) => k >= lfm_tables,
             (None, TableSource::Range { .. }) => false,
         }

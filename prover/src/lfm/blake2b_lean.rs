@@ -747,6 +747,25 @@ fn eval_lin(l: &Lin, row: &[u64]) -> u64 {
         .fold(l.constant as u64, |acc, &(c, k)| acc + row[c] * k as u64)
 }
 
+/// The spread table's preprocessed columns, row-major (`[K, S]` a row).
+pub fn spread_prep_data() -> Vec<FE> {
+    (0..spread::ROWS)
+        .flat_map(|r| spread_prep(r).map(FE::from))
+        .collect()
+}
+
+/// One compression's round spread lookups counted into `hist`: its twelve rounds refilled
+/// natively from its instruction group `prep` and record `values`.
+pub fn count_compression_spread(prep: &[FE], values: &B2lValues, hist: &mut SpreadHist) {
+    let (tag, mut v, m) = compression_start(prep, values);
+    let mut row = [0u64; round::NUM_COLUMNS];
+    for r in 0..ROUNDS {
+        row.fill(0);
+        v = fill_round_row(&mut row, tag, r as u64, &v, &m);
+        hist.count_round_row(&row);
+    }
+}
+
 /// The spread table's rows from its counts.
 pub fn spread_rows(hist: &SpreadHist) -> Vec<[u64; spread::NUM_COLUMNS]> {
     (0..spread::ROWS)
