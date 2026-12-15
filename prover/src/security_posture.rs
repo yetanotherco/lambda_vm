@@ -761,6 +761,7 @@ mod tests {
             ProofCompression::Two,
             ProofCompression::Three,
             ProofCompression::Four,
+            ProofCompression::Five,
         ] {
             let mut relabelled = file.clone();
             relabelled.last_level[5] = level.code();
