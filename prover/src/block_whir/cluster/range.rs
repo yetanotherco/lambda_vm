@@ -29,6 +29,10 @@ pub(in crate::block_whir) struct Job<'a> {
     late: Option<(super::cut::LateSide, LateCut)>,
     /// A worker's counts sent at its finish ([`EarlyCounts`]), or `None`.
     counts_at_finish: Option<EarlyCounts>,
+    /// Route 2 on the two-machine pair (`prove --fixed` with a topology): the range packs its
+    /// tables by slot class and labels its groups by class, owner and rank
+    /// ([`crate::block_whir::slot_plan::OwnedLabeler`]); owner 0 the prefix range, 1 the terminal.
+    route2_pair: bool,
 }
 
 /// A cut the count pass sets while the range runs. Every cut is at least
@@ -242,7 +246,20 @@ impl<'a> Job<'a> {
             output: Mutex::new(Vec::new()),
             late: None,
             counts_at_finish: None,
+            route2_pair: false,
         }
+    }
+
+    /// Route 2's pair packing for this range ([`Self::route2_pair`]).
+    pub(in crate::block_whir) fn with_route2_pair(mut self) -> Self {
+        self.route2_pair = true;
+        self
+    }
+
+    /// Route 2's pair owner of this range: `Some(0)` the prefix range, `Some(1)` the terminal;
+    /// `None` off the pair's route-2 packing.
+    pub(in crate::block_whir) fn route2_pair_owner(&self) -> Option<usize> {
+        self.route2_pair.then(|| usize::from(self.terminal()))
     }
 
     /// The first range, its end set later by the count pass ([`LateCut`]).
@@ -738,6 +755,9 @@ pub(in crate::block_whir) struct Built<'a> {
     pub laid: Laid,
     pub groups: Vec<CommitAssignment<'a>>,
     pub committed: Owned<'a>,
+    /// Route 2 pair: each of this range's groups' class label (by local index), as its packer set
+    /// them ([`Job::route2_pair_owner`]); `None` off the pair's route-2 packing.
+    pub pair_labels: Option<Vec<Option<usize>>>,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

@@ -6171,6 +6171,9 @@ struct Packer<'a, 'p> {
 struct PackLabels<'a> {
     run_airs: &'a std::sync::OnceLock<VmAirs>,
     labeler: slot_plan::Labeler,
+    /// Route 2 on the pair: this range's owner's labeler (class, owner, rank), in place of
+    /// [`Self::labeler`].
+    owned: Option<slot_plan::OwnedLabeler>,
     table: multilinear_block::GroupLabels,
     /// A test's fault ([`Deviations::class_label_fault`]), until it fires.
     fault: bool,
@@ -6199,6 +6202,20 @@ impl PackLabels<'_> {
         witness: &[cluster::WitnessTable<'_>],
         cap: multilinear::whir_chain::StackVars,
     ) -> Option<char> {
+        // A group of witness tables (a range's, a replica's): their AIR names and shapes.
+        if tables.is_empty() && !witness.is_empty() {
+            let (kinds, shapes): (Vec<(String, usize)>, Vec<(usize, usize)>) = witness
+                .iter()
+                .map(|w| {
+                    let (name, shape) = w.air_shape();
+                    ((slot_plan::kind_of(name), shape.1), shape)
+                })
+                .unzip();
+            let polys = stark::multilinear_table::global_layout(&shapes, cap)
+                .ok()?
+                .num_polys();
+            return slot_plan::class_of(&kinds, polys);
+        }
         if !witness.is_empty() || keys.len() != tables.len() {
             return None;
         }
@@ -6305,6 +6322,9 @@ struct OwnGroups<'a, 'p> {
     shapes: Vec<(usize, usize)>,
     keys: Vec<Key>,
     places: Vec<Option<usize>>,
+    /// Route 2, the pair's prefix range: each open table's local counts, so a short last K
+    /// group can go to the finish class table by table ([`Packer::end_own`]).
+    each: Option<Vec<Option<LocalCounts>>>,
     bytes: usize,
     /// The other open group's tables' hand-out places.
     main_places: Vec<Option<usize>>,
@@ -6388,6 +6408,9 @@ impl<'a> Packer<'a, '_> {
                     bytes
                 });
                 own.bytes += bytes;
+                if let Some(each) = own.each.as_mut() {
+                    each.push(counts.clone());
+                }
                 // Its counts join the group it joins (after any close above).
                 if let (Some(counts), Some(local)) = (counts, self.local.as_mut()) {
                     local.add(true, counts)?;
@@ -6401,7 +6424,7 @@ impl<'a> Packer<'a, '_> {
             // The rest begins: KECCAK_RND's open group goes first, so every
             // streamed chunk is committed before the rest's first table.
             if matches!(key, Key::Air(_)) && !own.keys.is_empty() {
-                self.close_own()?;
+                self.end_own()?;
             }
         }
         if self.slot.is_some() {
@@ -6566,6 +6589,9 @@ impl<'a> Packer<'a, '_> {
         let mut bytes = std::mem::take(&mut own.bytes);
         let mut places = std::mem::take(&mut own.places);
         own.shapes.clear();
+        if let Some(each) = own.each.as_mut() {
+            each.clear();
+        }
         let counts = self.local.as_mut().and_then(|local| local.own.take());
         self.close_local(
             counts,
@@ -6576,6 +6602,63 @@ impl<'a> Packer<'a, '_> {
             Some(&mut places),
         )?;
         self.send(tables, witness, keys, bytes, Some(places))
+    }
+
+    /// KECCAK_RND's open group at the end of its stream: closed as a K group, except on the
+    /// pair's prefix range (route 2), where a short one (fewer than a full K group's tables)
+    /// goes to the slot machine table by table, so its tables land in finish (F) groups: only the
+    /// block's last K group by position may be short, and that is the terminal range's.
+    fn end_own(&mut self) -> Result<(), Error> {
+        let short = self.own.as_ref().is_some_and(|own| {
+            own.each.is_some()
+                && own.keys.len() < slot_plan::FULL[0].1
+                && !own.keys.is_empty()
+        });
+        if !short || self.slot.is_none() {
+            return self.close_own();
+        }
+        let own = self.own.as_mut().expect("packed apart");
+        if !own.open.is_empty() {
+            return Err(Error::Prover(
+                "route 2 pair: a prefix range's KECCAK_RND group holds host tables".into(),
+            ));
+        }
+        let witness = std::mem::take(&mut own.witness);
+        let keys = std::mem::take(&mut own.keys);
+        let places = std::mem::take(&mut own.places);
+        let shapes = std::mem::take(&mut own.shapes);
+        let each = own.each.as_mut().map(std::mem::take).unwrap_or_default();
+        let mut bytes = std::mem::take(&mut own.bytes);
+        // The summed counts are replaced by each table's own, carried by its slot item.
+        if let Some(local) = self.local.as_mut() {
+            local.own = None;
+        }
+        if witness.len() != keys.len() || each.len() != keys.len() || shapes.len() != keys.len()
+        {
+            return Err(Error::Prover(
+                "route 2 pair: a prefix range's KECCAK_RND group out of step".into(),
+            ));
+        }
+        let slot = self.slot.as_mut().expect("slot packing");
+        for ((((table, key), place), shape), counts) in witness
+            .into_iter()
+            .zip(keys)
+            .zip(places)
+            .zip(shapes)
+            .zip(each)
+        {
+            let id = slot.items.len();
+            slot.items.push(Some(SlotItem {
+                key,
+                shape,
+                table: HandoutTable::Witness(Box::new(table)),
+                counts,
+                place,
+                bytes: std::mem::take(&mut bytes),
+            }));
+            slot.pending.push(id);
+        }
+        self.drain_slots(false)
     }
 
     /// One group to phase A: its tables, keys and ledger bytes, and under
@@ -6644,7 +6727,10 @@ impl<'a> Packer<'a, '_> {
                 }
                 class => class,
             };
-            let label = labels.labeler.label(class);
+            let label = match labels.owned.as_mut() {
+                Some(owned) => owned.label(class).map_err(Error::Prover)?,
+                None => labels.labeler.label(class),
+            };
             labels.table.set(reached - 1, label);
         }
         self.group_keys.push(keys);
@@ -6667,7 +6753,7 @@ impl<'a> Packer<'a, '_> {
             return Ok(());
         };
         if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
-            self.close_own()?;
+            self.end_own()?;
         }
         if !self.open_keys.is_empty() {
             self.open_shapes.clear();
@@ -6802,10 +6888,21 @@ impl<'a> Packer<'a, '_> {
     /// waiting on phase A.
     fn finish(mut self) -> Result<Packed, Error> {
         if self.own.as_ref().is_some_and(|own| !own.keys.is_empty()) {
-            self.close_own()?;
+            self.end_own()?;
         }
         if !self.open_keys.is_empty() {
             self.close()?;
+        }
+        // Route 2 pair, the terminal range: the once-a-block tables join the slot machine's page
+        // group (class P, last); a prefix range's go out after its groups as today (its counts
+        // are sent, the tables drained, `cluster::range::Built::describe`).
+        let pair_terminal = self.labels.as_ref().and_then(|l| l.owned.as_ref()).is_some()
+            && self.slot.is_some()
+            && self.range.as_ref().is_some_and(|r| r.job.terminal());
+        if pair_terminal && let Some(range) = self.range.take() {
+            for (key, shape, table) in range.globals {
+                self.place(key, shape, table, None)?;
+            }
         }
         self.flush_slots()?;
         // A test's held class goes last, in its close order.
@@ -9077,6 +9174,8 @@ fn prove_streamed_on_host<'a>(
         _ => None,
     };
     let terminal = range.is_none_or(cluster::range::Job::terminal);
+    // Route 2 on the pair: this range's owner (0 the prefix, 1 the terminal), or `None`.
+    let pair_owner = range.and_then(cluster::range::Job::route2_pair_owner);
     let is_worker = matches!(pass, cluster::Pass::Worker { .. }) || range.is_some();
 
     let tcp_worker = range.and_then(|range| range.worker);
@@ -10653,6 +10752,7 @@ fn prove_streamed_on_host<'a>(
                         shapes: Vec::new(),
                         keys: Vec::new(),
                         places: Vec::new(),
+                        each: (pair_owner == Some(0)).then(Vec::new),
                         bytes: 0,
                         main_places: Vec::new(),
                         placed: 0,
@@ -10667,15 +10767,16 @@ fn prove_streamed_on_host<'a>(
                         made: 0,
                         places: local_places.clone(),
                     }),
-                    labels: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| PackLabels {
+                    labels: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some())).then(|| PackLabels {
                         run_airs,
                         labeler: slot_plan::Labeler::default(),
+                        owned: pair_owner.map(slot_plan::OwnedLabeler::new),
                         table: pack_labels,
                         fault: deviations.class_label_fault,
                         hold: deviations.hold_class,
                         held: Vec::new(),
                     }),
-                    slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
+                    slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some())).then(|| SlotBuf {
                         run_airs,
                         stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
                         items: Vec::new(),
@@ -11001,7 +11102,13 @@ fn prove_streamed_on_host<'a>(
                                     range.check_cancelled()?;
                                     // By owner: the range's leaf and the
                                     // group's index in it.
-                                    let index = range.streamed_label(group.index)?;
+                                    let index = match pair_owner {
+                                        // Route 2 pair: the packer's class label.
+                                        Some(_) => group_labels.get(group.index).ok_or_else(|| {
+                                            Error::Prover("route 2 pair: a group without its label".into())
+                                        })?,
+                                        None => range.streamed_label(group.index)?,
+                                    };
                                     #[cfg(test)]
                                     let index = if range.worker.is_some()
                                         && cluster::tcp::fault_is("wrong-stream-base")
@@ -11059,9 +11166,12 @@ fn prove_streamed_on_host<'a>(
                             && error.is_ok()
                             && group.witness.iter().any(cluster::WitnessTable::is_streamed)
                         {
-                            let index = range
-                                .check_cancelled()
-                                .and_then(|()| range.streamed_label(group.index));
+                            let index = range.check_cancelled().and_then(|()| match pair_owner {
+                                Some(_) => group_labels.get(group.index).ok_or_else(|| {
+                                    Error::Prover("route 2 pair: a group without its label".into())
+                                }),
+                                None => range.streamed_label(group.index),
+                            });
                             error = index.and_then(|index| {
                                 let payload = CommitAssignment {
                                     index: group.index,
@@ -11358,6 +11468,8 @@ fn prove_streamed_on_host<'a>(
                     laid,
                     groups,
                     committed,
+                    // Route 2 pair: each group's class label, as the packer set it.
+                    pair_labels: pair_owner.map(|_| group_labels.all()),
                 }));
             }
             StreamPhaseA::Local(block) => block.map_err(|e| Error::Prover(format!("{e:?}")))?,

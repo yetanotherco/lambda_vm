@@ -166,6 +166,11 @@ impl<'a> WitnessTable<'a> {
         matches!(self.key, Key::Streamed(..))
     }
 
+    /// The table's AIR name and its (width, log height): what route 2's class of its group reads.
+    pub fn air_shape(&self) -> (&str, (usize, usize)) {
+        (self.air.name(), self.shape)
+    }
+
     pub fn is_global(&self) -> bool {
         range::global(self.air.name())
     }

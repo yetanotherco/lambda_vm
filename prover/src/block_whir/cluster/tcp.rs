@@ -4449,10 +4449,21 @@ fn prove_ranges_with(
         let (global_tx, global_rx) = mpsc::sync_channel(1);
         // The coordinator's labelled finish groups can start committing
         // before the other ranges' descriptions and counts have arrived.
-        let labels = (0..terminal.groups.len())
-            .map(|k| job.owner_label(k))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(stop)?;
+        let labels = match &terminal.pair_labels {
+            // Route 2 pair: the packer's class labels (class, owner 1, rank).
+            Some(pair) => (0..terminal.groups.len())
+                .map(|k| {
+                    pair.get(k).copied().flatten().ok_or_else(|| {
+                        fail("route 2 pair: a terminal group without its class label")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(stop)?,
+            None => (0..terminal.groups.len())
+                .map(|k| job.owner_label(k))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(stop)?,
+        };
         let (chain, globals) = own_chain(&mut terminal, &labels, streamed).map_err(stop)?;
         clock.mark("own-commits-spawned");
         let config = &config;
