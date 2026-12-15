@@ -6217,6 +6217,7 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
+                fixed: FIXED_OFF,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket
@@ -6716,6 +6717,7 @@ mod tests {
                     input_len: 0,
                     elf_hash: [0; 32],
                     input_hash: hash(&[]),
+                    fixed: FIXED_OFF,
                 };
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
                 let error = if want == "input digests disagree" {
