@@ -30,6 +30,7 @@ test-faults = ["prover/test-faults"]
 diagnostics = ["prover/diagnostics"]
 # Build the CUDA backend for the WHIR base and recursion levels.
 cuda = ["prover/cuda"]
+ext4 = ["prover/ext4"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]
 # GPU profiling build (Nsight): CUDA prover + instruments spans + NVTX ranges.

@@ -128,6 +128,7 @@ fn compile_kernel(src: &str, out_name: &str, have_nvcc: bool, defines: &[&str]) 
     let mut cmd = Command::new(nvcc_path());
     cmd.args(["--cubin", "-O3", "-std=c++17", "-arch", &arch]);
     cmd.args(defines);
+    cmd.args(extension_defines());
     // SASS→source line mapping for Nsight Compute. Unlike -G this does not
     // change codegen, but keep it opt-in so production cubins stay byte-stable.
     if env::var("LAMBDA_VM_NVCC_LINEINFO").is_ok_and(|v| v != "0" && !v.is_empty()) {
@@ -142,6 +143,14 @@ fn compile_kernel(src: &str, out_name: &str, have_nvcc: bool, defines: &[&str]) 
 
     if !status.success() {
         panic!("nvcc failed compiling {}", src_path.display());
+    }
+}
+
+fn extension_defines() -> &'static [&'static str] {
+    if cfg!(feature = "ext4") {
+        &["-DLAMBDA_VM_EXT4"]
+    } else {
+        &[]
     }
 }
 
@@ -164,6 +173,10 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels/stack_parts.cuh");
     println!("cargo:rerun-if-changed=kernels/ext3.cuh");
     println!("cargo:rerun-if-changed=kernels/ext3_inv.cuh");
+    println!("cargo:rerun-if-changed=kernels/ext4.cuh");
+    println!("cargo:rerun-if-changed=kernels/ext4_inv.cuh");
+    println!("cargo:rerun-if-changed=kernels/extension.cuh");
+    println!("cargo:rerun-if-changed=kernels/extension_inv.cuh");
 
     // Probe for nvcc once. Workspace consumers (clippy, fmt, CPU-only test
     // runners) build math-cuda incidentally without using its kernels. Stub
@@ -256,6 +269,7 @@ fn compile_zc_units(have_nvcc: bool) {
                     let t = std::time::Instant::now();
                     let output = Command::new(nvcc_path())
                         .args(ZCC_NVCC_FLAGS)
+                        .args(extension_defines())
                         .args(["-arch", &arch, &include])
                         .arg("-o")
                         .arg(&unit.cubin)

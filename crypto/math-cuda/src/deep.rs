@@ -8,6 +8,8 @@
 //! `domain_size * 3` u64s, ext3 interleaved (ready to `transmute` to
 //! `FieldElement<Ext3>` when the caller promises layout compatibility).
 
+use crate::EXT_DEGREE;
+
 use std::sync::Arc;
 
 use cudarc::driver::{CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
@@ -19,20 +21,20 @@ use crate::lde::{GpuLdeBase, GpuLdeExt3};
 /// Compute deep-composition evaluations on device.
 ///
 /// `num_eval_points = trace_terms_gammas_interleaved.len() / ((num_main +
-/// num_aux) * 3)`. The caller is responsible for packing each Vec<ext3>
+/// num_aux) * EXT_DEGREE)`. The caller is responsible for packing each Vec<ext3>
 /// into interleaved u64 slices (`[a0, a1, a2, b0, b1, b2, ...]`).
 #[allow(clippy::too_many_arguments)]
 pub fn deep_composition_ext3(
     main_lde: &GpuLdeBase,
     aux_lde: Option<&GpuLdeExt3>,
     // Host-side inputs (H2D'd internally)
-    h_parts_deinterleaved: &[u64], // num_parts * 3 * lde_stride u64
-    h_ood: &[u64],                 // num_parts * 3
-    trace_ood: &[u64],             // num_total_cols * num_eval_points * 3
-    gammas_h: &[u64],              // num_parts * 3
-    gammas_tr: &[u64],             // num_total_cols * num_eval_points * 3
-    inv_h: &[u64],                 // domain_size * 3
-    inv_t: &[u64],                 // num_eval_points * domain_size * 3
+    h_parts_deinterleaved: &[u64], // num_parts * EXT_DEGREE * lde_stride u64
+    h_ood: &[u64],                 // num_parts * EXT_DEGREE
+    trace_ood: &[u64],             // num_total_cols * num_eval_points * EXT_DEGREE
+    gammas_h: &[u64],              // num_parts * EXT_DEGREE
+    gammas_tr: &[u64],             // num_total_cols * num_eval_points * EXT_DEGREE
+    inv_h: &[u64],                 // domain_size * EXT_DEGREE
+    inv_t: &[u64],                 // num_eval_points * domain_size * EXT_DEGREE
     // Shape params
     num_parts: usize,
     num_main: usize,
@@ -68,7 +70,7 @@ pub fn deep_composition_ext3(
 
 /// Same as [`deep_composition_ext3`] but reads the composition-parts LDE
 /// from a device handle (`GpuLdeExt3`) populated by the R2 fused path,
-/// skipping the `num_parts * 3 * lde_size * 8` byte H2D of
+/// skipping the `num_parts * EXT_DEGREE * lde_size * 8` byte H2D of
 /// `h_parts_deinterleaved`.
 #[allow(clippy::too_many_arguments)]
 pub fn deep_composition_ext3_with_dev_parts(
@@ -119,9 +121,9 @@ pub fn deep_composition_ext3_with_dev_parts(
 /// (`compute_and_invert_denoms_ext3_dev`) and this kernel run on the same
 /// stream (no cross-stream race). H2Ds only the small OOD/gamma scalars.
 ///
-/// `inv_denoms_dev` is `3 * (1 + num_eval_points) * domain_size` u64s:
-/// the first `3 * domain_size` u64s are `inv_h` (H-term denominators),
-/// followed by `num_eval_points` blocks of `3 * domain_size` for the
+/// `inv_denoms_dev` is `EXT_DEGREE * (1 + num_eval_points) * domain_size` u64s:
+/// the first `EXT_DEGREE * domain_size` u64s are `inv_h` (H-term denominators),
+/// followed by `num_eval_points` blocks of `EXT_DEGREE * domain_size` for the
 /// trace terms. Same layout `compute_and_invert_denoms_ext3_dev`
 /// produces when called with `z_scalars = [z_power, z_shifted[0..]]`.
 #[allow(clippy::too_many_arguments)]
@@ -156,15 +158,21 @@ fn deep_fully_resident_launch(
     } else {
         assert_eq!(num_aux, 0);
     }
-    assert_eq!(h_ood.len(), num_parts * 3);
+    assert_eq!(h_ood.len(), num_parts * EXT_DEGREE);
     let num_total_cols = num_main + num_aux;
-    assert_eq!(trace_ood.len(), num_total_cols * num_eval_points * 3);
-    assert_eq!(gammas_h.len(), num_parts * 3);
-    assert_eq!(gammas_tr.len(), num_total_cols * num_eval_points * 3);
+    assert_eq!(
+        trace_ood.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
+    assert_eq!(gammas_h.len(), num_parts * EXT_DEGREE);
+    assert_eq!(
+        gammas_tr.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
 
     let ext3_size = domain_size
-        .checked_mul(3)
-        .expect("deep composition: domain_size * 3 overflow");
+        .checked_mul(EXT_DEGREE)
+        .expect("deep composition: domain_size * EXT_DEGREE overflow");
     let expected_inv_denoms = ext3_size
         .checked_mul(1 + num_eval_points)
         .expect("deep composition: inv_denoms length overflow");
@@ -196,7 +204,7 @@ fn deep_fully_resident_launch(
     let inv_t_view = inv_denoms_dev.slice(ext3_size..expected_inv_denoms);
 
     // SAFETY: every output slot is written by the kernel.
-    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * 3) }?;
+    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * EXT_DEGREE) }?;
 
     let dummy_aux;
     let aux_slice = if let Some(a) = aux_lde {
@@ -286,17 +294,17 @@ pub fn deep_composition_ext3_with_dev_parts_and_inv_denoms(
         domain_size,
     )?;
     let be = backend()?;
-    // DEEP output (domain_size * 3 u64s, ~50 MB): async D2H through the
+    // DEEP output (domain_size * EXT_DEGREE u64s, ~50 MB): async D2H through the
     // per-worker pinned slab instead of a blocking pageable copy.
     let pending = crate::device::async_dtoh_via(
         stream,
         be.pinned_staging(),
         &be.ctx,
         &deep_out,
-        domain_size * 3,
+        domain_size * EXT_DEGREE,
     )?;
     stream.synchronize()?;
-    let mut out = vec![0u64; domain_size * 3];
+    let mut out = vec![0u64; domain_size * EXT_DEGREE];
     pending.wait_into_u64(&mut out)?;
     Ok(out)
 }
@@ -364,7 +372,7 @@ fn into_fri_order(
 ) -> Result<GpuDeepCodeword> {
     let be = backend()?;
     // SAFETY: every element is written by the permutation kernel below.
-    let mut reversed = unsafe { stream.alloc::<u64>(domain_size * 3) }?;
+    let mut reversed = unsafe { stream.alloc::<u64>(domain_size * EXT_DEGREE) }?;
     let log_n = domain_size.trailing_zeros();
     let n_u64 = domain_size as u64;
     let grid = (domain_size as u32).div_ceil(128).max(1);
@@ -412,16 +420,14 @@ pub fn hoisted_constants(
     num_cols: usize,
     num_eval_points: usize,
 ) -> Vec<u64> {
+    use crate::ExtensionField as Ext3;
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     type Fp3 = FieldElement<Ext3>;
     let at = |v: &[u64], i: usize| -> Fp3 {
-        Fp3::new([
-            FieldElement::<Gl>::from_raw(v[3 * i]),
-            FieldElement::<Gl>::from_raw(v[3 * i + 1]),
-            FieldElement::<Gl>::from_raw(v[3 * i + 2]),
-        ])
+        Fp3::new(std::array::from_fn(|limb| {
+            FieldElement::<Gl>::from_raw(v[EXT_DEGREE * i + limb])
+        }))
     };
     let mut sums =
         vec![(0..num_parts).fold(Fp3::zero(), |a, j| a + at(gammas_h, j) * at(h_ood, j))];
@@ -432,13 +438,7 @@ pub fn hoisted_constants(
         }));
     }
     sums.iter()
-        .flat_map(|e| {
-            [
-                *e.value()[0].value(),
-                *e.value()[1].value(),
-                *e.value()[2].value(),
-            ]
-        })
+        .flat_map(|e| e.value().map(|limb| limb.to_raw()))
         .collect()
 }
 
@@ -499,14 +499,20 @@ pub fn deep_composition_ext3_fused_keep(
     } else {
         assert_eq!(num_aux, 0);
     }
-    assert_eq!(h_ood.len(), num_parts * 3);
+    assert_eq!(h_ood.len(), num_parts * EXT_DEGREE);
     let num_total_cols = num_main + num_aux;
-    assert_eq!(trace_ood.len(), num_total_cols * num_eval_points * 3);
-    assert_eq!(gammas_h.len(), num_parts * 3);
-    assert_eq!(gammas_tr.len(), num_total_cols * num_eval_points * 3);
+    assert_eq!(
+        trace_ood.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
+    assert_eq!(gammas_h.len(), num_parts * EXT_DEGREE);
+    assert_eq!(
+        gammas_tr.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
     assert_eq!(
         z_scalars.len(),
-        (1 + num_eval_points) * 3,
+        (1 + num_eval_points) * EXT_DEGREE,
         "one pole per term"
     );
     assert!(coset_points_dev.len() >= domain_size, "one point per row");
@@ -526,7 +532,7 @@ pub fn deep_composition_ext3_fused_keep(
         stream.clone_htod(z_scalars)?,
     );
     // SAFETY: every output slot is written by the kernel.
-    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * 3) }?;
+    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * EXT_DEGREE) }?;
     let dummy_aux;
     let aux_slice = if let Some(a) = aux_lde {
         a.buf.as_ref()
@@ -633,15 +639,24 @@ fn deep_composition_ext3_impl(
         assert_eq!(h.m, num_parts);
         assert_eq!(h.lde_size, main_lde.lde_size);
     } else {
-        assert_eq!(h_parts_host.len(), num_parts * 3 * main_lde.lde_size);
+        assert_eq!(
+            h_parts_host.len(),
+            num_parts * EXT_DEGREE * main_lde.lde_size
+        );
     }
-    assert_eq!(h_ood.len(), num_parts * 3);
+    assert_eq!(h_ood.len(), num_parts * EXT_DEGREE);
     let num_total_cols = num_main + num_aux;
-    assert_eq!(trace_ood.len(), num_total_cols * num_eval_points * 3);
-    assert_eq!(gammas_h.len(), num_parts * 3);
-    assert_eq!(gammas_tr.len(), num_total_cols * num_eval_points * 3);
-    assert_eq!(inv_h.len(), domain_size * 3);
-    assert_eq!(inv_t.len(), num_eval_points * domain_size * 3);
+    assert_eq!(
+        trace_ood.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
+    assert_eq!(gammas_h.len(), num_parts * EXT_DEGREE);
+    assert_eq!(
+        gammas_tr.len(),
+        num_total_cols * num_eval_points * EXT_DEGREE
+    );
+    assert_eq!(inv_h.len(), domain_size * EXT_DEGREE);
+    assert_eq!(inv_t.len(), num_eval_points * domain_size * EXT_DEGREE);
 
     // Kernel reads `*_lde[c * lde_stride + i * row_stride]` for i in
     // 0..domain_size. Reject inputs that would walk past the LDE buffer.
@@ -672,7 +687,7 @@ fn deep_composition_ext3_impl(
 
     // SAFETY: the deep_composition kernel writes every output slot before
     // any read, so uninitialised contents are never observed.
-    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * 3) }?;
+    let mut deep_out = unsafe { stream.alloc::<u64>(domain_size * EXT_DEGREE) }?;
 
     let aux_slice = if let Some(a) = aux_lde {
         a.buf.as_ref()
@@ -725,7 +740,7 @@ fn deep_composition_ext3_impl(
             .launch(cfg)?;
     }
 
-    // DEEP output (domain_size * 3 u64s, ~50 MB): async D2H through the
+    // DEEP output (domain_size * EXT_DEGREE u64s, ~50 MB): async D2H through the
     // per-worker pinned slab instead of a blocking pageable copy. The
     // synchronize drains the kernels and the DMA so the pending wait below
     // is instant.
@@ -734,10 +749,10 @@ fn deep_composition_ext3_impl(
         be.pinned_staging(),
         &be.ctx,
         &deep_out,
-        domain_size * 3,
+        domain_size * EXT_DEGREE,
     )?;
     stream.synchronize()?;
-    let mut out = vec![0u64; domain_size * 3];
+    let mut out = vec![0u64; domain_size * EXT_DEGREE];
     pending.wait_into_u64(&mut out)?;
     Ok(out)
 }

@@ -14,7 +14,7 @@
 //   * The lowering assigns each step a slot with liveness reuse, so the
 //     per-thread scratch is the program's max live set, not its step count
 //     (25k steps on the precompile tables). Slots are strided by thread:
-//     slot `s` component `k` is `d_slots[(s*3 + k) * num_threads + tid]`.
+//     slot `s` component `k` is `d_slots[(s*EXT_DEGREE + k) * num_threads + tid]`.
 //   * The round sums over the whole cube, so each block reduces its threads in
 //     shared memory and writes one partial per interpolation node. Field
 //     addition is associative and Goldilocks compares canonically, so the
@@ -24,9 +24,17 @@
 // `crypto/multilinear/src/gpu.rs`.
 
 #include "goldilocks.cuh"
-#include "ext3.cuh"
+#include "extension.cuh"
 
-using ext3::Fe3;
+using extension::Fe;
+
+#ifdef LAMBDA_VM_EXT4
+#define EXT_PARAMS(x) uint64_t x##0, uint64_t x##1, uint64_t x##2, uint64_t x##3
+#define EXT_ARGS(x) x##0, x##1, x##2, x##3
+#else
+#define EXT_PARAMS(x) uint64_t x##0, uint64_t x##1, uint64_t x##2
+#define EXT_ARGS(x) x##0, x##1, x##2
+#endif
 
 #define OP_FIXED 0u
 #define OP_VAR 1u
@@ -54,21 +62,19 @@ __device__ __forceinline__ Node load_node(const uint64_t *d_nodes, uint64_t i) {
     return n;
 }
 
-__device__ __forceinline__ Fe3 load_ext(const uint64_t *p) {
-    return ext3::make(p[0], p[1], p[2]);
+__device__ __forceinline__ Fe load_ext(const uint64_t *p) {
+    return extension::load(p);
 }
 
-__device__ __forceinline__ Fe3 load_slot(const uint64_t *slots, uint64_t stride, uint32_t slot) {
-    const uint64_t *p = slots + (uint64_t)slot * 3 * stride;
-    return ext3::make(p[0], p[stride], p[2 * stride]);
+__device__ __forceinline__ Fe load_slot(const uint64_t *slots, uint64_t stride, uint32_t slot) {
+    const uint64_t *p = slots + (uint64_t)slot * EXT_DEGREE * stride;
+    return extension::load(p, stride);
 }
 
 __device__ __forceinline__ void store_slot(uint64_t *slots, uint64_t stride, uint32_t slot,
-                                           const Fe3 &v) {
-    uint64_t *p = slots + (uint64_t)slot * 3 * stride;
-    p[0] = v.a;
-    p[stride] = v.b;
-    p[2 * stride] = v.c;
+                                           const Fe &v) {
+    uint64_t *p = slots + (uint64_t)slot * EXT_DEGREE * stride;
+    extension::store(p, v, stride);
 }
 
 // The program's value at cube index `j`, with every factor extended to the
@@ -80,11 +86,11 @@ __device__ __forceinline__ void store_slot(uint64_t *slots, uint64_t stride, uin
 // spends nine. The same value; the host only takes this variant when every
 // node's upper limbs are zero.
 template <bool INT>
-__device__ __forceinline__ Fe3 eval_program_t(const uint64_t *__restrict__ d_nodes,
+__device__ __forceinline__ Fe eval_program_t(const uint64_t *__restrict__ d_nodes,
                                               uint64_t num_nodes,
                                               const uint64_t *__restrict__ d_consts,
                                               const uint64_t *const *__restrict__ d_factors,
-                                              uint64_t j, uint64_t half, const Fe3 &t,
+                                              uint64_t j, uint64_t half, const Fe &t,
                                               uint64_t *slots, uint64_t stride,
                                               uint32_t root_slot) {
     for (uint64_t i = 0; i < num_nodes; i++) {
@@ -92,30 +98,30 @@ __device__ __forceinline__ Fe3 eval_program_t(const uint64_t *__restrict__ d_nod
         switch (nd.op) {
         case OP_VAR: {
             const uint64_t *column = d_factors[nd.a];
-            Fe3 lo = load_ext(column + j * 3);
-            Fe3 hi = load_ext(column + (j + half) * 3);
-            Fe3 v = INT ? ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), t.a))
-                        : ext3::add(lo, ext3::mul(t, ext3::sub(hi, lo)));
+            Fe lo = load_ext(column + j * EXT_DEGREE);
+            Fe hi = load_ext(column + (j + half) * EXT_DEGREE);
+            Fe v = INT ? extension::add(lo, extension::mul_base(extension::sub(hi, lo), t[0]))
+                        : extension::add(lo, extension::mul(t, extension::sub(hi, lo)));
             store_slot(slots, stride, nd.res, v);
             break;
         }
         case OP_FIXED:
-            store_slot(slots, stride, nd.res, load_ext(d_consts + (uint64_t)nd.a * 3));
+            store_slot(slots, stride, nd.res, load_ext(d_consts + (uint64_t)nd.a * EXT_DEGREE));
             break;
         case OP_ADD:
             store_slot(slots, stride, nd.res,
-                       ext3::add(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
+                       extension::add(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
             break;
         case OP_SUB:
             store_slot(slots, stride, nd.res,
-                       ext3::sub(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
+                       extension::sub(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
             break;
         case OP_MUL:
             store_slot(slots, stride, nd.res,
-                       ext3::mul(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
+                       extension::mul(load_slot(slots, stride, nd.a), load_slot(slots, stride, nd.b)));
             break;
         case OP_NEG:
-            store_slot(slots, stride, nd.res, ext3::neg(load_slot(slots, stride, nd.a)));
+            store_slot(slots, stride, nd.res, extension::neg(load_slot(slots, stride, nd.a)));
             break;
         default:
             break;
@@ -124,11 +130,11 @@ __device__ __forceinline__ Fe3 eval_program_t(const uint64_t *__restrict__ d_nod
     return load_slot(slots, stride, root_slot);
 }
 
-__device__ __forceinline__ Fe3 eval_program(const uint64_t *__restrict__ d_nodes,
+__device__ __forceinline__ Fe eval_program(const uint64_t *__restrict__ d_nodes,
                                             uint64_t num_nodes,
                                             const uint64_t *__restrict__ d_consts,
                                             const uint64_t *const *__restrict__ d_factors,
-                                            uint64_t j, uint64_t half, const Fe3 &t,
+                                            uint64_t j, uint64_t half, const Fe &t,
                                             uint64_t *slots, uint64_t stride, uint32_t root_slot) {
     return eval_program_t<false>(d_nodes, num_nodes, d_consts, d_factors, j, half, t, slots,
                                  stride, root_slot);
@@ -146,7 +152,7 @@ __device__ __forceinline__ void sumcheck_round_body(
 
 extern "C" __global__ __launch_bounds__(256, 2) void sumcheck_round_ext3(
     // one device pointer per factor; factor `k` at cube index `j`, component
-    // `c`, is `d_factors[k][j*3 + c]`
+    // `c`, is `d_factors[k][j*EXT_DEGREE + c]`
     const uint64_t *const *__restrict__ d_factors,
     // cube indices this round: `lo` at `j`, `hi` at `j + half`
     uint64_t half,
@@ -192,17 +198,17 @@ __device__ __forceinline__ void sumcheck_round_body(
 
     // Each node belongs to exactly one `blockIdx.y`, so the partial it writes
     // below has one writer whatever the grid's second dimension is.
-    Fe3 acc[MAX_NODES];
+    Fe acc[MAX_NODES];
     for (uint32_t ti = blockIdx.y; ti < num_t; ti += gridDim.y) {
-        acc[ti] = ext3::make(0, 0, 0);
+        acc[ti] = extension::zero();
     }
 
     for (uint64_t j = index; j < half; j += index_stride) {
         for (uint32_t ti = blockIdx.y; ti < num_t; ti += gridDim.y) {
-            Fe3 t = load_ext(d_t + (uint64_t)ti * 3);
-            Fe3 v = eval_program_t<INT>(d_nodes, num_nodes, d_consts, d_factors, j, half, t,
+            Fe t = load_ext(d_t + (uint64_t)ti * EXT_DEGREE);
+            Fe v = eval_program_t<INT>(d_nodes, num_nodes, d_consts, d_factors, j, half, t,
                                         slots, num_threads, root_slot);
-            acc[ti] = ext3::add(acc[ti], v);
+            acc[ti] = extension::add(acc[ti], v);
         }
     }
 
@@ -210,26 +216,20 @@ __device__ __forceinline__ void sumcheck_round_body(
     // a handful, and a buffer per node would bound the block size instead.
     extern __shared__ uint64_t shared[];
     for (uint32_t ti = blockIdx.y; ti < num_t; ti += gridDim.y) {
-        shared[threadIdx.x * 3 + 0] = acc[ti].a;
-        shared[threadIdx.x * 3 + 1] = acc[ti].b;
-        shared[threadIdx.x * 3 + 2] = acc[ti].c;
+        extension::store(shared + threadIdx.x * EXT_DEGREE, acc[ti]);
         __syncthreads();
         for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
             if (threadIdx.x < width) {
-                Fe3 x = load_ext(shared + threadIdx.x * 3);
-                Fe3 y = load_ext(shared + (threadIdx.x + width) * 3);
-                Fe3 sum = ext3::add(x, y);
-                shared[threadIdx.x * 3 + 0] = sum.a;
-                shared[threadIdx.x * 3 + 1] = sum.b;
-                shared[threadIdx.x * 3 + 2] = sum.c;
+                Fe x = load_ext(shared + threadIdx.x * EXT_DEGREE);
+                Fe y = load_ext(shared + (threadIdx.x + width) * EXT_DEGREE);
+                Fe sum = extension::add(x, y);
+                extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
             }
             __syncthreads();
         }
         if (threadIdx.x == 0) {
-            uint64_t at = ((uint64_t)ti * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = shared[0];
-            d_partials[at + 1] = shared[1];
-            d_partials[at + 2] = shared[2];
+            uint64_t at = ((uint64_t)ti * gridDim.x + blockIdx.x) * EXT_DEGREE;
+            extension::store(d_partials + at, extension::load(shared));
         }
         __syncthreads();
     }
@@ -243,32 +243,26 @@ __device__ __forceinline__ void sumcheck_round_body(
 // and every round of every sumcheck waits for that copy.
 extern "C" __global__ void sum_partials_ext3(const uint64_t *__restrict__ d_partials,
                                              uint64_t blocks, uint64_t *__restrict__ out) {
-    const uint64_t *base = d_partials + (uint64_t)blockIdx.x * blocks * 3;
-    Fe3 acc = ext3::make(0, 0, 0);
+    const uint64_t *base = d_partials + (uint64_t)blockIdx.x * blocks * EXT_DEGREE;
+    Fe acc = extension::zero();
     for (uint64_t i = threadIdx.x; i < blocks; i += blockDim.x) {
-        acc = ext3::add(acc, load_ext(base + i * 3));
+        acc = extension::add(acc, load_ext(base + i * EXT_DEGREE));
     }
     extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = acc.a;
-    shared[threadIdx.x * 3 + 1] = acc.b;
-    shared[threadIdx.x * 3 + 2] = acc.c;
+    extension::store(shared + threadIdx.x * EXT_DEGREE, acc);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 x = load_ext(shared + threadIdx.x * 3);
-            Fe3 y = load_ext(shared + (threadIdx.x + width) * 3);
-            Fe3 sum = ext3::add(x, y);
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
+            Fe x = load_ext(shared + threadIdx.x * EXT_DEGREE);
+            Fe y = load_ext(shared + (threadIdx.x + width) * EXT_DEGREE);
+            Fe sum = extension::add(x, y);
+            extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        uint64_t *at = out + (uint64_t)blockIdx.x * 3;
-        at[0] = shared[0];
-        at[1] = shared[1];
-        at[2] = shared[2];
+        uint64_t *at = out + (uint64_t)blockIdx.x * EXT_DEGREE;
+        extension::store(at, extension::load(shared));
     }
 }
 
@@ -287,7 +281,7 @@ __device__ void slot_sums(const uint64_t *d_partials, uint32_t rows, unsigned in
                           uint64_t *d_slot, uint64_t seq) {
     extern __shared__ uint64_t shared[];
     const uint32_t lanes = 256;
-    uint64_t *last = shared + 3 * (blockDim.x > lanes ? blockDim.x : lanes);
+    uint64_t *last = shared + EXT_DEGREE * (blockDim.x > lanes ? blockDim.x : lanes);
     __syncthreads();
     if (threadIdx.x == 0) {
         // This block's partials, out before its ticket.
@@ -301,37 +295,31 @@ __device__ void slot_sums(const uint64_t *d_partials, uint32_t rows, unsigned in
     __threadfence();
     const uint64_t blocks = gridDim.x;
     for (uint32_t row = 0; row < rows; row++) {
-        const volatile uint64_t *base = d_partials + (uint64_t)row * blocks * 3;
+        const volatile uint64_t *base = d_partials + (uint64_t)row * blocks * EXT_DEGREE;
         for (uint32_t v = threadIdx.x; v < lanes; v += blockDim.x) {
-            Fe3 acc = ext3::make(0, 0, 0);
+            Fe acc = extension::zero();
             for (uint64_t i = v; i < blocks; i += lanes) {
-                acc = ext3::add(acc, ext3::make(base[i * 3], base[i * 3 + 1], base[i * 3 + 2]));
+                acc = extension::add(acc, extension::load(base + i * EXT_DEGREE));
             }
-            shared[v * 3 + 0] = acc.a;
-            shared[v * 3 + 1] = acc.b;
-            shared[v * 3 + 2] = acc.c;
+            extension::store(shared + v * EXT_DEGREE, acc);
         }
         __syncthreads();
         for (uint32_t width = lanes / 2; width > 0; width >>= 1) {
             for (uint32_t v = threadIdx.x; v < width; v += blockDim.x) {
-                Fe3 sum = ext3::add(load_ext(shared + v * 3), load_ext(shared + (v + width) * 3));
-                shared[v * 3 + 0] = sum.a;
-                shared[v * 3 + 1] = sum.b;
-                shared[v * 3 + 2] = sum.c;
+                Fe sum = extension::add(load_ext(shared + v * EXT_DEGREE), load_ext(shared + (v + width) * EXT_DEGREE));
+                extension::store(shared + v * EXT_DEGREE, sum);
             }
             __syncthreads();
         }
         if (threadIdx.x == 0) {
-            d_slot[row * 3 + 0] = shared[0];
-            d_slot[row * 3 + 1] = shared[1];
-            d_slot[row * 3 + 2] = shared[2];
+            extension::store(d_slot + row * EXT_DEGREE, extension::load(shared));
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
         *d_ticket = 0;
         __threadfence_system();
-        *(volatile uint64_t *)(d_slot + 96) = seq;
+        *(volatile uint64_t *)(d_slot + 32 * EXT_DEGREE) = seq;
     }
 }
 
@@ -350,15 +338,13 @@ extern "C" __global__ void program_map_ext3(const uint64_t *const *__restrict__ 
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t num_threads = (uint64_t)gridDim.x * blockDim.x;
     uint64_t *slots = d_slots + tid;
-    Fe3 zero = ext3::make(0, 0, 0);
+    Fe zero = extension::zero();
 
     for (uint64_t row = tid; row < num_rows; row += num_threads) {
-        Fe3 v = eval_program(d_nodes, num_nodes, d_consts, d_factors, row, 0, zero, slots,
+        Fe v = eval_program(d_nodes, num_nodes, d_consts, d_factors, row, 0, zero, slots,
                              num_threads, root_slot);
-        uint64_t *at = out + row * 3;
-        at[0] = v.a;
-        at[1] = v.b;
-        at[2] = v.c;
+        uint64_t *at = out + row * EXT_DEGREE;
+        extension::store(at, v);
     }
 }
 
@@ -387,10 +373,8 @@ extern "C" __global__ void factors_from_columns_ext3(const uint64_t *__restrict_
         uint64_t slot = d_plan[p * 3 + 2];
         uint64_t k = j + shift;
         if (k >= rows) k -= rows;
-        uint64_t *at = out + (slot * rows + j) * 3;
-        at[0] = d_columns[base + k];
-        at[1] = 0;
-        at[2] = 0;
+        uint64_t *at = out + (slot * rows + j) * EXT_DEGREE;
+        extension::store(at, extension::from_base(d_columns[base + k]));
     }
 }
 
@@ -400,10 +384,8 @@ extern "C" __global__ void fill_ext3(uint64_t *__restrict__ dst, uint64_t count,
                                      const uint64_t *__restrict__ value) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= count) return;
-    uint64_t *at = dst + j * 3;
-    at[0] = value[0];
-    at[1] = value[1];
-    at[2] = value[2];
+    uint64_t *at = dst + j * EXT_DEGREE;
+    extension::store(at, extension::load(value));
 }
 
 // Lifts a base-field table into the extension: `out[j] = {in[j], 0, 0}`.
@@ -411,10 +393,8 @@ extern "C" __global__ void mle_lift_base_ext3(const uint64_t *__restrict__ in, u
                                               uint64_t *__restrict__ out) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= count) return;
-    uint64_t *at = out + j * 3;
-    at[0] = in[j];
-    at[1] = 0;
-    at[2] = 0;
+    uint64_t *at = out + j * EXT_DEGREE;
+    extension::store(at, extension::from_base(in[j]));
 }
 
 // `dst[j] += scale · src[j]`, the shape a weight takes when a round adds the
@@ -424,12 +404,10 @@ extern "C" __global__ void add_scaled_ext3(uint64_t *__restrict__ dst,
                                            const uint64_t *__restrict__ scale) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= count) return;
-    Fe3 term = ext3::mul(load_ext(src + j * 3), load_ext(scale));
-    Fe3 sum = ext3::add(load_ext(dst + j * 3), term);
-    uint64_t *at = dst + j * 3;
-    at[0] = sum.a;
-    at[1] = sum.b;
-    at[2] = sum.c;
+    Fe term = extension::mul(load_ext(src + j * EXT_DEGREE), load_ext(scale));
+    Fe sum = extension::add(load_ext(dst + j * EXT_DEGREE), term);
+    uint64_t *at = dst + j * EXT_DEGREE;
+    extension::store(at, sum);
 }
 
 // `dst[x] += Σ_j hi[j][x >> lo_bits] · lo[j][x mod 2^lo_bits]`: a weight
@@ -448,16 +426,14 @@ extern "C" __global__ void add_eq_tensor_ext3(uint64_t *__restrict__ dst,
     uint64_t hi_len = count >> lo_bits;
     uint64_t x_hi = x >> lo_bits;
     uint64_t x_lo = x & (lo_len - 1);
-    Fe3 acc = load_ext(dst + x * 3);
+    Fe acc = load_ext(dst + x * EXT_DEGREE);
     for (uint64_t j = 0; j < points; ++j) {
-        Fe3 h = load_ext(hi + (j * hi_len + x_hi) * 3);
-        Fe3 l = load_ext(lo + (j * lo_len + x_lo) * 3);
-        acc = ext3::add(acc, ext3::mul(h, l));
+        Fe h = load_ext(hi + (j * hi_len + x_hi) * EXT_DEGREE);
+        Fe l = load_ext(lo + (j * lo_len + x_lo) * EXT_DEGREE);
+        acc = extension::add(acc, extension::mul(h, l));
     }
-    uint64_t *at = dst + x * 3;
-    at[0] = acc.a;
-    at[1] = acc.b;
-    at[2] = acc.c;
+    uint64_t *at = dst + x * EXT_DEGREE;
+    extension::store(at, acc);
 }
 
 // `add_eq_tensor_ext3` for base-field high halves, by row tiles: `dst[x] +=
@@ -480,18 +456,16 @@ extern "C" __global__ void add_eq_tensor_base_ext3(uint64_t *__restrict__ dst,
     uint64_t x_lo = t & (lo_len - 1);
     uint64_t row0 = (t >> lo_bits) * rows;
     uint32_t n = (uint32_t)((hi_len - row0) < rows ? (hi_len - row0) : rows);
-    Fe3 acc[EQ_TENSOR_MAX_ROWS];
-    for (uint32_t r = 0; r < n; ++r) acc[r] = load_ext(dst + (((row0 + r) << lo_bits) | x_lo) * 3);
+    Fe acc[EQ_TENSOR_MAX_ROWS];
+    for (uint32_t r = 0; r < n; ++r) acc[r] = load_ext(dst + (((row0 + r) << lo_bits) | x_lo) * EXT_DEGREE);
     for (uint64_t j = 0; j < points; ++j) {
-        Fe3 l = load_ext(lo + (j * lo_len + x_lo) * 3);
+        Fe l = load_ext(lo + (j * lo_len + x_lo) * EXT_DEGREE);
         const uint64_t *h = hi + j * hi_len + row0;
-        for (uint32_t r = 0; r < n; ++r) acc[r] = ext3::add(acc[r], ext3::mul_base(l, h[r]));
+        for (uint32_t r = 0; r < n; ++r) acc[r] = extension::add(acc[r], extension::mul_base(l, h[r]));
     }
     for (uint32_t r = 0; r < n; ++r) {
-        uint64_t *at = dst + (((row0 + r) << lo_bits) | x_lo) * 3;
-        at[0] = acc[r].a;
-        at[1] = acc[r].b;
-        at[2] = acc[r].c;
+        uint64_t *at = dst + (((row0 + r) << lo_bits) | x_lo) * EXT_DEGREE;
+        extension::store(at, acc[r]);
     }
 }
 
@@ -503,18 +477,14 @@ extern "C" __global__ void eq_expand_level_ext3(uint64_t *__restrict__ dst, uint
                                                 const uint64_t *__restrict__ r) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
-    Fe3 value = load_ext(dst + j * 3);
-    Fe3 challenge = load_ext(r);
-    Fe3 hi = ext3::mul(value, challenge);
-    Fe3 lo = ext3::sub(value, hi);
-    uint64_t *at = dst + j * 3;
-    at[0] = lo.a;
-    at[1] = lo.b;
-    at[2] = lo.c;
-    uint64_t *up = dst + (j + half) * 3;
-    up[0] = hi.a;
-    up[1] = hi.b;
-    up[2] = hi.c;
+    Fe value = load_ext(dst + j * EXT_DEGREE);
+    Fe challenge = load_ext(r);
+    Fe hi = extension::mul(value, challenge);
+    Fe lo = extension::sub(value, hi);
+    uint64_t *at = dst + j * EXT_DEGREE;
+    extension::store(at, lo);
+    uint64_t *up = dst + (j + half) * EXT_DEGREE;
+    extension::store(up, hi);
 }
 
 // A stacked polynomial's weight is one `eq` table per column, each in its own
@@ -535,10 +505,8 @@ extern "C" __global__ void eq_seed_shares_ext3(uint64_t *__restrict__ dst,
                                                uint64_t count) {
     uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
-    uint64_t *at = dst + d_shares[i * 3] * 3;
-    at[0] = d_scales[i * 3 + 0];
-    at[1] = d_scales[i * 3 + 1];
-    at[2] = d_scales[i * 3 + 2];
+    uint64_t *at = dst + d_shares[i * 3] * EXT_DEGREE;
+    extension::store(at, extension::load(d_scales + i * EXT_DEGREE));
 }
 
 // One level of the doubling, for every share still doubling at it. The body is
@@ -557,21 +525,17 @@ extern "C" __global__ void eq_expand_level_shares_ext3(uint64_t *__restrict__ ds
         uint64_t vars = d_shares[s * 3 + 1];
         uint64_t point_at = d_shares[s * 3 + 2];
 
-        uint64_t *cube = dst + offset * 3;
+        uint64_t *cube = dst + offset * EXT_DEGREE;
         // Variables go back to front, which is what leaves variable 0 in the
         // high bit.
-        Fe3 challenge = load_ext(d_points + (point_at + vars - 1 - level) * 3);
-        Fe3 value = load_ext(cube + j * 3);
-        Fe3 hi = ext3::mul(value, challenge);
-        Fe3 lo = ext3::sub(value, hi);
-        uint64_t *at = cube + j * 3;
-        at[0] = lo.a;
-        at[1] = lo.b;
-        at[2] = lo.c;
-        uint64_t *up = cube + (j + filled) * 3;
-        up[0] = hi.a;
-        up[1] = hi.b;
-        up[2] = hi.c;
+        Fe challenge = load_ext(d_points + (point_at + vars - 1 - level) * EXT_DEGREE);
+        Fe value = load_ext(cube + j * EXT_DEGREE);
+        Fe hi = extension::mul(value, challenge);
+        Fe lo = extension::sub(value, hi);
+        uint64_t *at = cube + j * EXT_DEGREE;
+        extension::store(at, lo);
+        uint64_t *up = cube + (j + filled) * EXT_DEGREE;
+        extension::store(up, hi);
     }
 }
 
@@ -584,20 +548,16 @@ extern "C" __global__ void fraction_fold_ext3(const uint64_t *__restrict__ p,
                                               uint64_t *__restrict__ q_out) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
-    Fe3 p_lo = load_ext(p + j * 3);
-    Fe3 p_hi = load_ext(p + (j + half) * 3);
-    Fe3 q_lo = load_ext(q + j * 3);
-    Fe3 q_hi = load_ext(q + (j + half) * 3);
-    Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
-    Fe3 denominator = ext3::mul(q_lo, q_hi);
-    uint64_t *at = p_out + j * 3;
-    at[0] = numerator.a;
-    at[1] = numerator.b;
-    at[2] = numerator.c;
-    uint64_t *down = q_out + j * 3;
-    down[0] = denominator.a;
-    down[1] = denominator.b;
-    down[2] = denominator.c;
+    Fe p_lo = load_ext(p + j * EXT_DEGREE);
+    Fe p_hi = load_ext(p + (j + half) * EXT_DEGREE);
+    Fe q_lo = load_ext(q + j * EXT_DEGREE);
+    Fe q_hi = load_ext(q + (j + half) * EXT_DEGREE);
+    Fe numerator = extension::add(extension::mul(p_lo, q_hi), extension::mul(p_hi, q_lo));
+    Fe denominator = extension::mul(q_lo, q_hi);
+    uint64_t *at = p_out + j * EXT_DEGREE;
+    extension::store(at, numerator);
+    uint64_t *down = q_out + j * EXT_DEGREE;
+    extension::store(down, denominator);
 }
 
 // Two levels of the fraction tree in one pass: the level above `p`/`q` (`half` cells, into
@@ -605,16 +565,14 @@ extern "C" __global__ void fraction_fold_ext3(const uint64_t *__restrict__ p,
 // the four cells `i`, `i + half/2`, `i + half` and `i + 3·half/2` below, writes the two middle
 // cells `i` and `i + half/2`, and folds them into cell `i` above — so the middle level is written
 // once and never read back. The same values as two `fraction_fold_ext3` launches.
-__device__ __forceinline__ void fraction_pair(const Fe3 &p_lo, const Fe3 &p_hi, const Fe3 &q_lo,
-                                              const Fe3 &q_hi, Fe3 &p_up, Fe3 &q_up) {
-    p_up = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
-    q_up = ext3::mul(q_lo, q_hi);
+__device__ __forceinline__ void fraction_pair(const Fe &p_lo, const Fe &p_hi, const Fe &q_lo,
+                                              const Fe &q_hi, Fe &p_up, Fe &q_up) {
+    p_up = extension::add(extension::mul(p_lo, q_hi), extension::mul(p_hi, q_lo));
+    q_up = extension::mul(q_lo, q_hi);
 }
 
-__device__ __forceinline__ void store_ext(uint64_t *at, const Fe3 &v) {
-    at[0] = v.a;
-    at[1] = v.b;
-    at[2] = v.c;
+__device__ __forceinline__ void store_ext(uint64_t *at, const Fe &v) {
+    extension::store(at, v);
 }
 
 extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
@@ -628,24 +586,24 @@ extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
     uint64_t hi_b = hi + quarter;
     bool live_a = !real || hi < real;
     bool live_b = !real || hi_b < real;
-    Fe3 pa, qa, pb, qb;
-    fraction_pair(load_ext(p + i * 3), live_a ? load_ext(p + hi * 3) : ext3::zero(),
-                  load_ext(q + i * 3), live_a ? load_ext(q + hi * 3) : ext3::one(), pa, qa);
-    fraction_pair(load_ext(p + (i + quarter) * 3), live_b ? load_ext(p + hi_b * 3) : ext3::zero(),
-                  load_ext(q + (i + quarter) * 3), live_b ? load_ext(q + hi_b * 3) : ext3::one(),
+    Fe pa, qa, pb, qb;
+    fraction_pair(load_ext(p + i * EXT_DEGREE), live_a ? load_ext(p + hi * EXT_DEGREE) : extension::zero(),
+                  load_ext(q + i * EXT_DEGREE), live_a ? load_ext(q + hi * EXT_DEGREE) : extension::one(), pa, qa);
+    fraction_pair(load_ext(p + (i + quarter) * EXT_DEGREE), live_b ? load_ext(p + hi_b * EXT_DEGREE) : extension::zero(),
+                  load_ext(q + (i + quarter) * EXT_DEGREE), live_b ? load_ext(q + hi_b * EXT_DEGREE) : extension::one(),
                   pb, qb);
     if (p_mid) {
-        store_ext(p_mid + i * 3, pa);
-        store_ext(q_mid + i * 3, qa);
-        store_ext(p_mid + (i + quarter) * 3, pb);
-        store_ext(q_mid + (i + quarter) * 3, qb);
+        store_ext(p_mid + i * EXT_DEGREE, pa);
+        store_ext(q_mid + i * EXT_DEGREE, qa);
+        store_ext(p_mid + (i + quarter) * EXT_DEGREE, pb);
+        store_ext(q_mid + (i + quarter) * EXT_DEGREE, qb);
     }
-    Fe3 pu, qu;
+    Fe pu, qu;
     fraction_pair(pa, pb, qa, qb, pu, qu);
     // ⛔ A negative control's fault only: the upper cell off by one.
-    if (fault) pu = ext3::add(pu, ext3::one());
-    store_ext(p_out + i * 3, pu);
-    store_ext(q_out + i * 3, qu);
+    if (fault) pu = extension::add(pu, extension::one());
+    store_ext(p_out + i * EXT_DEGREE, pu);
+    store_ext(q_out + i * EXT_DEGREE, qu);
 }
 
 // The same, for a layer whose upper half runs out: the interactions are padded
@@ -660,25 +618,21 @@ extern "C" __global__ void fraction_fold_padded_ext3(const uint64_t *__restrict_
                                                      uint64_t *__restrict__ q_out) {
     uint64_t j = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= half) return;
-    Fe3 p_lo = load_ext(p + j * 3);
-    Fe3 q_lo = load_ext(q + j * 3);
+    Fe p_lo = load_ext(p + j * EXT_DEGREE);
+    Fe q_lo = load_ext(q + j * EXT_DEGREE);
     uint64_t hi = j + half;
-    Fe3 p_hi = {0, 0, 0};
-    Fe3 q_hi = {1, 0, 0};
+    Fe p_hi = extension::zero();
+    Fe q_hi = extension::one();
     if (hi < real) {
-        p_hi = load_ext(p + hi * 3);
-        q_hi = load_ext(q + hi * 3);
+        p_hi = load_ext(p + hi * EXT_DEGREE);
+        q_hi = load_ext(q + hi * EXT_DEGREE);
     }
-    Fe3 numerator = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
-    Fe3 denominator = ext3::mul(q_lo, q_hi);
-    uint64_t *at = p_out + j * 3;
-    at[0] = numerator.a;
-    at[1] = numerator.b;
-    at[2] = numerator.c;
-    uint64_t *down = q_out + j * 3;
-    down[0] = denominator.a;
-    down[1] = denominator.b;
-    down[2] = denominator.c;
+    Fe numerator = extension::add(extension::mul(p_lo, q_hi), extension::mul(p_hi, q_lo));
+    Fe denominator = extension::mul(q_lo, q_hi);
+    uint64_t *at = p_out + j * EXT_DEGREE;
+    extension::store(at, numerator);
+    uint64_t *down = q_out + j * EXT_DEGREE;
+    extension::store(down, denominator);
 }
 
 // The first fold of a base-field table, which lifts it:
@@ -694,11 +648,9 @@ extern "C" __global__ void mle_fold_base_ext3(const uint64_t *__restrict__ in, u
     uint64_t delta = goldilocks::sub(in[j + half], lo);
     // `delta·r` with `delta` in the base field, then `lo +` it: the mixed-field
     // shortcuts, bit-identical to the full ext3 ops on the embedding.
-    Fe3 scaled = ext3::mul_base(ext3::make(r[0], r[1], r[2]), delta);
-    uint64_t *at = out + j * 3;
-    at[0] = goldilocks::add(lo, scaled.a);
-    at[1] = scaled.b;
-    at[2] = scaled.c;
+    Fe scaled = extension::mul_base(extension::load(r), delta);
+    uint64_t *at = out + j * EXT_DEGREE;
+    extension::store(at, extension::add_base(scaled, lo));
 }
 
 // The same for many base tables at once, laid out end to end: one thread per
@@ -717,11 +669,9 @@ extern "C" __global__ void mle_fold_base_ext3_many(const uint64_t *__restrict__ 
         const uint64_t *src = in + table * half * 2;
         uint64_t lo = src[j];
         uint64_t delta = goldilocks::sub(src[j + half], lo);
-        Fe3 scaled = ext3::mul_base(ext3::make(r[0], r[1], r[2]), delta);
-        uint64_t *at = out + task * 3;
-        at[0] = goldilocks::add(lo, scaled.a);
-        at[1] = scaled.b;
-        at[2] = scaled.c;
+        Fe scaled = extension::mul_base(extension::load(r), delta);
+        uint64_t *at = out + task * EXT_DEGREE;
+        extension::store(at, extension::add_base(scaled, lo));
     }
 }
 
@@ -749,35 +699,29 @@ extern "C" __global__ void eq_dot_base_ext3_many(const uint64_t *__restrict__ co
     const uint64_t *column = columns + (uint64_t)blockIdx.y * rows;
     uint64_t lo_len = (uint64_t)1 << lo_bits;
     uint64_t his = rows >> lo_bits;
-    Fe3 acc = ext3::zero();
+    Fe acc = extension::zero();
     for (uint64_t h = blockIdx.x; h < his; h += gridDim.x) {
         const uint64_t *row = column + (h << lo_bits);
-        Fe3 s = ext3::zero();
+        Fe s = extension::zero();
         for (uint64_t l = threadIdx.x; l < lo_len; l += blockDim.x) {
-            s = ext3::add(s, ext3::mul_base(load_ext(lo + l * 3), row[l]));
+            s = extension::add(s, extension::mul_base(load_ext(lo + l * EXT_DEGREE), row[l]));
         }
-        acc = ext3::add(acc, ext3::mul(s, load_ext(hi + h * 3)));
+        acc = extension::add(acc, extension::mul(s, load_ext(hi + h * EXT_DEGREE)));
     }
     extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = acc.a;
-    shared[threadIdx.x * 3 + 1] = acc.b;
-    shared[threadIdx.x * 3 + 2] = acc.c;
+    extension::store(shared + threadIdx.x * EXT_DEGREE, acc);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
+            Fe sum = extension::add(load_ext(shared + threadIdx.x * EXT_DEGREE),
+                                load_ext(shared + (threadIdx.x + width) * EXT_DEGREE));
+            extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        uint64_t *at = d_partials + ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
-        at[0] = shared[0];
-        at[1] = shared[1];
-        at[2] = shared[2];
+        uint64_t *at = d_partials + ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * EXT_DEGREE;
+        extension::store(at, extension::load(shared));
     }
 }
 
@@ -799,15 +743,13 @@ extern "C" __global__ void batched_column_ext3(const uint64_t *__restrict__ colu
                                                uint64_t *__restrict__ out) {
     for (uint64_t row = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; row < rows;
          row += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 acc = ext3::zero();
+        Fe acc = extension::zero();
         for (uint64_t m = 0; m < num_members; ++m) {
             uint64_t value = columns[members[m] * rows + row];
-            acc = ext3::add(acc, ext3::mul_base(load_ext(weights + m * 3), value));
+            acc = extension::add(acc, extension::mul_base(load_ext(weights + m * EXT_DEGREE), value));
         }
-        uint64_t *at = out + row * 3;
-        at[0] = acc.a;
-        at[1] = acc.b;
-        at[2] = acc.c;
+        uint64_t *at = out + row * EXT_DEGREE;
+        extension::store(at, acc);
     }
 }
 
@@ -818,7 +760,7 @@ extern "C" __global__ void batched_column_ext3(const uint64_t *__restrict__ colu
 extern "C" __global__ void gather_factor_heads_ext3(uint64_t *const *__restrict__ d_factors,
                                                     uint64_t width, uint64_t cells,
                                                     uint64_t *__restrict__ out) {
-    uint64_t span = cells * 3;
+    uint64_t span = cells * EXT_DEGREE;
     uint64_t total = width * span;
     for (uint64_t word = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; word < total;
          word += (uint64_t)gridDim.x * blockDim.x) {
@@ -833,18 +775,16 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
                                               uint64_t half, uint64_t width,
                                               const uint64_t *__restrict__ d_r) {
     uint64_t total = width * half;
-    Fe3 r = load_ext(d_r);
+    Fe r = load_ext(d_r);
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < total;
          task += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t k = task / half;
         uint64_t j = task - k * half;
         uint64_t *column = d_factors[k];
-        Fe3 lo = load_ext(column + j * 3);
-        Fe3 hi = load_ext(column + (j + half) * 3);
-        Fe3 v = ext3::add(lo, ext3::mul(r, ext3::sub(hi, lo)));
-        column[j * 3 + 0] = v.a;
-        column[j * 3 + 1] = v.b;
-        column[j * 3 + 2] = v.c;
+        Fe lo = load_ext(column + j * EXT_DEGREE);
+        Fe hi = load_ext(column + (j + half) * EXT_DEGREE);
+        Fe v = extension::add(lo, extension::mul(r, extension::sub(hi, lo)));
+        extension::store(column + j * EXT_DEGREE, v);
     }
 }
 
@@ -913,10 +853,10 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
     uint64_t b = point >> 32;
     bool corner = a < 2 && b < 2;
 
-    Fe3 t_acc = ext3::zero();
+    Fe t_acc = extension::zero();
     for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < q;
          x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 c = ext3::zero();
+        Fe c = extension::zero();
         for (uint64_t i = 0; i < num_nodes; i++) {
             Node nd = load_node(d_nodes, i);
             uint64_t *out = slots + (uint64_t)nd.res * num_threads;
@@ -947,7 +887,7 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
                 if (nd.b != NO_SELECTOR) {
                     v = goldilocks::mul(v, grid_value(d_factors[nd.b], x, q, a, b, stride));
                 }
-                c = ext3::add(c, ext3::mul_base(load_ext(d_betas + (uint64_t)nd.res * 3), v));
+                c = extension::add(c, extension::mul_base(load_ext(d_betas + (uint64_t)nd.res * EXT_DEGREE), v));
                 break;
             }
             default:
@@ -955,35 +895,29 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
             }
         }
         if (corner && !keep_corners) {
-            Fe3 k = ext3::canonical(c);
-            if (k.a | k.b | k.c) {
+            Fe k = extension::canonical(c);
+            if (extension::has_nonzero_limb(k)) {
                 atomicMin(d_violation, (unsigned long long)(a * 2 * q + b * q + x));
             }
             continue;
         }
-        t_acc = ext3::add(t_acc, ext3::mul(load_ext(d_eq_r + x * 3), c));
+        t_acc = extension::add(t_acc, extension::mul(load_ext(d_eq_r + x * EXT_DEGREE), c));
     }
 
     extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = t_acc.a;
-    shared[threadIdx.x * 3 + 1] = t_acc.b;
-    shared[threadIdx.x * 3 + 2] = t_acc.c;
+    extension::store(shared + threadIdx.x * EXT_DEGREE, t_acc);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
+            Fe sum = extension::add(load_ext(shared + threadIdx.x * EXT_DEGREE),
+                                load_ext(shared + (threadIdx.x + width) * EXT_DEGREE));
+            extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
-        d_partials[at + 0] = shared[0];
-        d_partials[at + 1] = shared[1];
-        d_partials[at + 2] = shared[2];
+        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * EXT_DEGREE;
+        extension::store(d_partials + at, extension::load(shared));
     }
 }
 
@@ -998,27 +932,23 @@ extern "C" __global__ __launch_bounds__(256) void zc_grid01(
 
 // Warp 0's lanes' sums `u[0..4]` added into the block's four partials at
 // `d_partials[(bc·gridDim.x + block)·3]`. `shared` holds `32·12` u64.
-__device__ __forceinline__ void bus_block_partials(const Fe3 u[4], uint64_t *shared,
+__device__ __forceinline__ void bus_block_partials(const Fe u[4], uint64_t *shared,
                                                    uint64_t *__restrict__ d_partials) {
     const uint32_t r = threadIdx.x % BUS_ROWS;
     if (threadIdx.x < BUS_ROWS) {
         for (uint32_t bc = 0; bc < 4; bc++) {
-            shared[r * 12 + bc * 3 + 0] = u[bc].a;
-            shared[r * 12 + bc * 3 + 1] = u[bc].b;
-            shared[r * 12 + bc * 3 + 2] = u[bc].c;
+            extension::store(shared + r * (4 * EXT_DEGREE) + bc * EXT_DEGREE, u[bc]);
         }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         for (uint32_t bc = 0; bc < 4; bc++) {
-            Fe3 sum = ext3::zero();
+            Fe sum = extension::zero();
             for (uint32_t row = 0; row < BUS_ROWS; row++) {
-                sum = ext3::add(sum, load_ext(shared + row * 12 + bc * 3));
+                sum = extension::add(sum, load_ext(shared + row * (4 * EXT_DEGREE) + bc * EXT_DEGREE));
             }
-            uint64_t at = ((uint64_t)bc * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = sum.a;
-            d_partials[at + 1] = sum.b;
-            d_partials[at + 2] = sum.c;
+            uint64_t at = ((uint64_t)bc * gridDim.x + blockIdx.x) * EXT_DEGREE;
+            extension::store(d_partials + at, sum);
         }
     }
 }
@@ -1038,46 +968,42 @@ __device__ __forceinline__ void bus_u_rows(
     const uint32_t r = threadIdx.x % BUS_ROWS;
     const uint32_t c = threadIdx.x / BUS_ROWS;
     const uint32_t chunks = blockDim.x / BUS_ROWS;
-    const Fe3 a0 = load_ext(d_constant);
-    Fe3 u[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
+    const Fe a0 = load_ext(d_constant);
+    Fe u[4] = {extension::zero(), extension::zero(), extension::zero(), extension::zero()};
     // `base` is the block's, so every thread takes every turn of the loop.
     for (uint64_t base = (uint64_t)blockIdx.x * BUS_ROWS; base < q;
          base += (uint64_t)gridDim.x * BUS_ROWS) {
         const uint64_t x = base + r;
-        Fe3 l[4] = {ext3::zero(), ext3::zero(), ext3::zero(), ext3::zero()};
+        Fe l[4] = {extension::zero(), extension::zero(), extension::zero(), extension::zero()};
         if (x < q) {
 #pragma unroll 4
             for (uint64_t k = c; k < num_terms; k += chunks) {
                 const uint64_t *column = d_factors[d_term_slots[k]];
-                Fe3 coeff = load_ext(d_term_coeffs + k * 3);
+                Fe coeff = load_ext(d_term_coeffs + k * EXT_DEGREE);
                 for (uint32_t bc = 0; bc < 4; bc++) {
-                    l[bc] = ext3::add(l[bc], ext3::mul_base(coeff, column[(x + bc * q) * stride]));
+                    l[bc] = extension::add(l[bc], extension::mul_base(coeff, column[(x + bc * q) * stride]));
                 }
             }
         }
-        uint64_t *mine = shared + (uint64_t)threadIdx.x * 12;
+        uint64_t *mine = shared + (uint64_t)threadIdx.x * (4 * EXT_DEGREE);
         for (uint32_t bc = 0; bc < 4; bc++) {
-            mine[bc * 3 + 0] = l[bc].a;
-            mine[bc * 3 + 1] = l[bc].b;
-            mine[bc * 3 + 2] = l[bc].c;
+            extension::store(mine + bc * EXT_DEGREE, l[bc]);
         }
         __syncthreads();
         if (c == 0 && x < q) {
-            Fe3 row[4] = {a0, a0, a0, a0};
+            Fe row[4] = {a0, a0, a0, a0};
             for (uint32_t cc = 0; cc < chunks; cc++) {
-                const uint64_t *theirs = shared + (uint64_t)(cc * BUS_ROWS + r) * 12;
+                const uint64_t *theirs = shared + (uint64_t)(cc * BUS_ROWS + r) * (4 * EXT_DEGREE);
                 for (uint32_t bc = 0; bc < 4; bc++) {
-                    row[bc] = ext3::add(row[bc], load_ext(theirs + bc * 3));
+                    row[bc] = extension::add(row[bc], load_ext(theirs + bc * EXT_DEGREE));
                 }
             }
-            Fe3 w = load_ext(d_eq_rho + x * 3);
+            Fe w = load_ext(d_eq_rho + x * EXT_DEGREE);
             for (uint32_t bc = 0; bc < 4; bc++) {
-                u[bc] = ext3::add(u[bc], ext3::mul(w, row[bc]));
+                u[bc] = extension::add(u[bc], extension::mul(w, row[bc]));
                 if (d_l0 != nullptr) {
-                    uint64_t *at = d_l0 + (x + bc * q) * 3;
-                    at[0] = row[bc].a;
-                    at[1] = row[bc].b;
-                    at[2] = row[bc].c;
+                    uint64_t *at = d_l0 + (x + bc * q) * EXT_DEGREE;
+                    extension::store(at, row[bc]);
                 }
             }
         }
@@ -1101,22 +1027,20 @@ extern "C" __global__ __launch_bounds__(256) void zc_bus_u(
 extern "C" __global__ void zc_fold2(const uint64_t *const *__restrict__ d_factors, uint64_t q,
                                     uint64_t width, const uint64_t *__restrict__ d_w,
                                     uint64_t *__restrict__ out, uint64_t stride) {
-    Fe3 w0 = load_ext(d_w), w1 = load_ext(d_w + 3), w2 = load_ext(d_w + 6),
-        w3 = load_ext(d_w + 9);
+    Fe w0 = load_ext(d_w), w1 = load_ext(d_w + EXT_DEGREE), w2 = load_ext(d_w + 2 * EXT_DEGREE),
+        w3 = load_ext(d_w + 3 * EXT_DEGREE);
     uint64_t total = width * q;
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < total;
          task += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t k = task / q;
         uint64_t x = task - k * q;
         const uint64_t *column = d_factors[k];
-        Fe3 v = ext3::mul_base(w0, column[x * stride]);
-        v = ext3::add(v, ext3::mul_base(w1, column[(x + q) * stride]));
-        v = ext3::add(v, ext3::mul_base(w2, column[(x + 2 * q) * stride]));
-        v = ext3::add(v, ext3::mul_base(w3, column[(x + 3 * q) * stride]));
-        uint64_t *at = out + task * 3;
-        at[0] = v.a;
-        at[1] = v.b;
-        at[2] = v.c;
+        Fe v = extension::mul_base(w0, column[x * stride]);
+        v = extension::add(v, extension::mul_base(w1, column[(x + q) * stride]));
+        v = extension::add(v, extension::mul_base(w2, column[(x + 2 * q) * stride]));
+        v = extension::add(v, extension::mul_base(w3, column[(x + 3 * q) * stride]));
+        uint64_t *at = out + task * EXT_DEGREE;
+        extension::store(at, v);
     }
 }
 
@@ -1130,31 +1054,27 @@ extern "C" __global__ __launch_bounds__(256) void zc_bus_column(
     const uint32_t r = threadIdx.x % BUS_ROWS;
     const uint32_t c = threadIdx.x / BUS_ROWS;
     const uint32_t chunks = blockDim.x / BUS_ROWS;
-    const Fe3 a0 = load_ext(d_constant);
+    const Fe a0 = load_ext(d_constant);
     for (uint64_t base = (uint64_t)blockIdx.x * BUS_ROWS; base < rows;
          base += (uint64_t)gridDim.x * BUS_ROWS) {
         const uint64_t x = base + r;
-        Fe3 acc = ext3::zero();
+        Fe acc = extension::zero();
         if (x < rows) {
 #pragma unroll 4
             for (uint64_t k = c; k < num_terms; k += chunks) {
-                acc = ext3::add(acc, ext3::mul(load_ext(d_term_coeffs + k * 3),
-                                               load_ext(d_factors[d_term_slots[k]] + x * 3)));
+                acc = extension::add(acc, extension::mul(load_ext(d_term_coeffs + k * EXT_DEGREE),
+                                               load_ext(d_factors[d_term_slots[k]] + x * EXT_DEGREE)));
             }
         }
-        shared[threadIdx.x * 3 + 0] = acc.a;
-        shared[threadIdx.x * 3 + 1] = acc.b;
-        shared[threadIdx.x * 3 + 2] = acc.c;
+        extension::store(shared + threadIdx.x * EXT_DEGREE, acc);
         __syncthreads();
         if (c == 0 && x < rows) {
-            Fe3 row = a0;
+            Fe row = a0;
             for (uint32_t cc = 0; cc < chunks; cc++) {
-                row = ext3::add(row, load_ext(shared + (uint64_t)(cc * BUS_ROWS + r) * 3));
+                row = extension::add(row, load_ext(shared + (uint64_t)(cc * BUS_ROWS + r) * EXT_DEGREE));
             }
-            uint64_t *at = out + x * 3;
-            at[0] = row.a;
-            at[1] = row.b;
-            at[2] = row.c;
+            uint64_t *at = out + x * EXT_DEGREE;
+            extension::store(at, row);
         }
         __syncthreads();
     }
@@ -1177,10 +1097,8 @@ extern "C" __global__ __launch_bounds__(256) void zc_bus_u_store(
 extern "C" __global__ void zc_halve(uint64_t *__restrict__ table, uint64_t half) {
     for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < half;
          x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 v = ext3::add(load_ext(table + x * 3), load_ext(table + (x + half) * 3));
-        table[x * 3 + 0] = v.a;
-        table[x * 3 + 1] = v.b;
-        table[x * 3 + 2] = v.c;
+        Fe v = extension::add(load_ext(table + x * EXT_DEGREE), load_ext(table + (x + half) * EXT_DEGREE));
+        extension::store(table + x * EXT_DEGREE, v);
     }
 }
 
@@ -1203,96 +1121,90 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     uint64_t start = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t step = (uint64_t)gridDim.x * blockDim.x;
 
-    Fe3 acc = ext3::zero();
+    Fe acc = extension::zero();
     if (blockIdx.y < num_a) {
         uint64_t k = d_node_ints[blockIdx.y];
         for (uint64_t j = start; j < half; j += step) {
-            Fe3 c = ext3::zero();
+            Fe c = extension::zero();
             for (uint64_t i = 0; i < num_nodes; i++) {
                 Node nd = load_node(d_nodes, i);
                 switch (nd.op) {
                 case OP_VAR: {
                     const uint64_t *column = d_factors[nd.a];
-                    Fe3 lo = load_ext(column + j * 3);
-                    Fe3 v = lo;
+                    Fe lo = load_ext(column + j * EXT_DEGREE);
+                    Fe v = lo;
                     if (k) {
-                        Fe3 hi = load_ext(column + (j + half) * 3);
-                        v = ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), k));
+                        Fe hi = load_ext(column + (j + half) * EXT_DEGREE);
+                        v = extension::add(lo, extension::mul_base(extension::sub(hi, lo), k));
                     }
                     store_slot(slots, num_threads, nd.res, v);
                     break;
                 }
                 case OP_FIXED:
-                    store_slot(slots, num_threads, nd.res, load_ext(d_consts + (uint64_t)nd.a * 3));
+                    store_slot(slots, num_threads, nd.res, load_ext(d_consts + (uint64_t)nd.a * EXT_DEGREE));
                     break;
                 case OP_ADD:
                     store_slot(slots, num_threads, nd.res,
-                               ext3::add(load_slot(slots, num_threads, nd.a),
+                               extension::add(load_slot(slots, num_threads, nd.a),
                                          load_slot(slots, num_threads, nd.b)));
                     break;
                 case OP_SUB:
                     store_slot(slots, num_threads, nd.res,
-                               ext3::sub(load_slot(slots, num_threads, nd.a),
+                               extension::sub(load_slot(slots, num_threads, nd.a),
                                          load_slot(slots, num_threads, nd.b)));
                     break;
                 case OP_MUL:
                     store_slot(slots, num_threads, nd.res,
-                               ext3::mul(load_slot(slots, num_threads, nd.a),
+                               extension::mul(load_slot(slots, num_threads, nd.a),
                                          load_slot(slots, num_threads, nd.b)));
                     break;
                 case OP_NEG:
                     store_slot(slots, num_threads, nd.res,
-                               ext3::neg(load_slot(slots, num_threads, nd.a)));
+                               extension::neg(load_slot(slots, num_threads, nd.a)));
                     break;
                 case OP_ACC: {
-                    Fe3 v = load_slot(slots, num_threads, nd.a);
+                    Fe v = load_slot(slots, num_threads, nd.a);
                     if (nd.b != NO_SELECTOR) {
                         const uint64_t *column = d_factors[nd.b];
-                        Fe3 lo = load_ext(column + j * 3);
-                        Fe3 s = lo;
+                        Fe lo = load_ext(column + j * EXT_DEGREE);
+                        Fe s = lo;
                         if (k) {
-                            Fe3 hi = load_ext(column + (j + half) * 3);
-                            s = ext3::add(lo, ext3::mul_base(ext3::sub(hi, lo), k));
+                            Fe hi = load_ext(column + (j + half) * EXT_DEGREE);
+                            s = extension::add(lo, extension::mul_base(extension::sub(hi, lo), k));
                         }
-                        v = ext3::mul(v, s);
+                        v = extension::mul(v, s);
                     }
-                    c = ext3::add(c, ext3::mul(load_ext(d_betas + (uint64_t)nd.res * 3), v));
+                    c = extension::add(c, extension::mul(load_ext(d_betas + (uint64_t)nd.res * EXT_DEGREE), v));
                     break;
                 }
                 default:
                     break;
                 }
             }
-            acc = ext3::add(acc, ext3::mul(load_ext(d_eq_r + j * 3), c));
+            acc = extension::add(acc, extension::mul(load_ext(d_eq_r + j * EXT_DEGREE), c));
         }
     } else {
         uint64_t b = blockIdx.y - num_a;
         for (uint64_t j = start; j < half; j += step) {
-            acc = ext3::add(acc, ext3::mul(load_ext(d_eq_rho + j * 3),
-                                           load_ext(d_l + (j + b * half) * 3)));
+            acc = extension::add(acc, extension::mul(load_ext(d_eq_rho + j * EXT_DEGREE),
+                                           load_ext(d_l + (j + b * half) * EXT_DEGREE)));
         }
     }
 
     extern __shared__ uint64_t shared[];
-    shared[threadIdx.x * 3 + 0] = acc.a;
-    shared[threadIdx.x * 3 + 1] = acc.b;
-    shared[threadIdx.x * 3 + 2] = acc.c;
+    extension::store(shared + threadIdx.x * EXT_DEGREE, acc);
     __syncthreads();
     for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
         if (threadIdx.x < width) {
-            Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                load_ext(shared + (threadIdx.x + width) * 3));
-            shared[threadIdx.x * 3 + 0] = sum.a;
-            shared[threadIdx.x * 3 + 1] = sum.b;
-            shared[threadIdx.x * 3 + 2] = sum.c;
+            Fe sum = extension::add(load_ext(shared + threadIdx.x * EXT_DEGREE),
+                                load_ext(shared + (threadIdx.x + width) * EXT_DEGREE));
+            extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
         }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
-        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * 3;
-        d_partials[at + 0] = shared[0];
-        d_partials[at + 1] = shared[1];
-        d_partials[at + 2] = shared[2];
+        uint64_t at = ((uint64_t)blockIdx.y * gridDim.x + blockIdx.x) * EXT_DEGREE;
+        extension::store(d_partials + at, extension::load(shared));
     }
 }
 
@@ -1332,24 +1244,22 @@ extern "C" __global__ void gkr_eq_levels_ext3(const uint64_t *__restrict__ point
             bits = rounds - 1 - j;
             index = r;
         }
-        Fe3 acc = ext3::one();
+        Fe acc = extension::one();
         for (uint32_t i = 0; i < bits; i++) {
-            Fe3 u = load_ext(point + (uint64_t)(first + i) * 3);
+            Fe u = load_ext(point + (uint64_t)(first + i) * EXT_DEGREE);
             bool set = (index >> (bits - 1 - i)) & 1;
-            acc = ext3::mul(acc, set ? u : ext3::sub(ext3::one(), u));
+            acc = extension::mul(acc, set ? u : extension::sub(extension::one(), u));
         }
-        uint64_t *at = out + t * 3;
-        at[0] = acc.a;
-        at[1] = acc.b;
-        at[2] = acc.c;
+        uint64_t *at = out + t * EXT_DEGREE;
+        extension::store(at, acc);
     }
 }
 
 // `h` at one node, from the four halves' values there.
-__device__ __forceinline__ Fe3 gkr_h(const Fe3 &a, const Fe3 &b, const Fe3 &c, const Fe3 &d,
-                                     const Fe3 &lambda) {
-    Fe3 cd = ext3::mul(c, d);
-    return ext3::add(ext3::add(ext3::mul(a, d), ext3::mul(b, c)), ext3::mul(lambda, cd));
+__device__ __forceinline__ Fe gkr_h(const Fe &a, const Fe &b, const Fe &c, const Fe &d,
+                                     const Fe &lambda) {
+    Fe cd = extension::mul(c, d);
+    return extension::add(extension::add(extension::mul(a, d), extension::mul(b, c)), extension::mul(lambda, cd));
 }
 
 // An input layer kept without its padding (`crate::gkr::DeviceFractionTree::from_truncated_input`):
@@ -1361,7 +1271,7 @@ __device__ __forceinline__ Fe3 gkr_h(const Fe3 &a, const Fe3 &b, const Fe3 &c, c
 // one before and the new half. `REAL` is false for a layer stored whole, and then every cell is
 // read and written as before.
 //
-// The constants are the limbs the padded layer is written with (`ext3::zero()`, `ext3::one()`,
+// The constants are the limbs the padded layer is written with (`extension::zero()`, `extension::one()`,
 // `gkr_input_from_columns`) and a fold of two of them writes the same limbs back, so a round over
 // the stored cells reads raw-identical values to one over the whole layer.
 template <bool REAL>
@@ -1370,9 +1280,9 @@ __device__ __forceinline__ bool gkr_stored(int k, uint64_t i, uint64_t stored) {
 }
 
 template <bool REAL>
-__device__ __forceinline__ Fe3 gkr_cell(const uint64_t *f, int k, uint64_t i, uint64_t stored) {
-    if (gkr_stored<REAL>(k, i, stored)) return load_ext(f + i * 3);
-    return k < 2 ? ext3::zero() : ext3::one();
+__device__ __forceinline__ Fe gkr_cell(const uint64_t *f, int k, uint64_t i, uint64_t stored) {
+    if (gkr_stored<REAL>(k, i, stored)) return load_ext(f + i * EXT_DEGREE);
+    return k < 2 ? extension::zero() : extension::one();
 }
 
 // One round over `quarter` cube indices. The four halves are `p`, `p + half`, `q`, `q + half`
@@ -1389,126 +1299,116 @@ __device__ __forceinline__ Fe3 gkr_cell(const uint64_t *f, int k, uint64_t i, ui
 template <bool REAL, bool SLOT>
 __device__ __forceinline__ void gkr_round_gruen_body(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t stored, uint64_t *__restrict__ d_partials, unsigned int *d_ticket,
     uint64_t *d_slot, uint64_t seq);
 
 extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t *__restrict__ d_partials) {
-    gkr_round_gruen_body<false, false>(p, q, half, quarter, fold, s0, s1, s2, l0, l1, l2, e_hi,
+    gkr_round_gruen_body<false, false>(p, q, half, quarter, fold, EXT_ARGS(s), EXT_ARGS(l), e_hi,
                                        e_lo, low, want_h0, 0, d_partials, nullptr, nullptr, 0);
 }
 
 extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_real(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t stored, uint64_t *__restrict__ d_partials) {
-    gkr_round_gruen_body<true, false>(p, q, half, quarter, fold, s0, s1, s2, l0, l1, l2, e_hi,
+    gkr_round_gruen_body<true, false>(p, q, half, quarter, fold, EXT_ARGS(s), EXT_ARGS(l), e_hi,
                                       e_lo, low, want_h0, stored, d_partials, nullptr, nullptr, 0);
 }
 
 // The two rounds again with their sums through a slot (`slot_sums`): no second launch.
 extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_slot(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t *__restrict__ d_partials, unsigned int *d_ticket, uint64_t *d_slot,
     uint64_t seq) {
-    gkr_round_gruen_body<false, true>(p, q, half, quarter, fold, s0, s1, s2, l0, l1, l2, e_hi,
+    gkr_round_gruen_body<false, true>(p, q, half, quarter, fold, EXT_ARGS(s), EXT_ARGS(l), e_hi,
                                       e_lo, low, want_h0, 0, d_partials, d_ticket, d_slot, seq);
 }
 
 extern "C" __global__ __launch_bounds__(256) void gkr_round_gruen_real_slot(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t stored, uint64_t *__restrict__ d_partials, unsigned int *d_ticket,
     uint64_t *d_slot, uint64_t seq) {
-    gkr_round_gruen_body<true, true>(p, q, half, quarter, fold, s0, s1, s2, l0, l1, l2, e_hi, e_lo,
+    gkr_round_gruen_body<true, true>(p, q, half, quarter, fold, EXT_ARGS(s), EXT_ARGS(l), e_hi, e_lo,
                                      low, want_h0, stored, d_partials, d_ticket, d_slot, seq);
 }
 
 template <bool REAL, bool SLOT>
 __device__ __forceinline__ void gkr_round_gruen_body(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(l),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint32_t want_h0, uint64_t stored, uint64_t *__restrict__ d_partials, unsigned int *d_ticket,
     uint64_t *d_slot, uint64_t seq) {
-    Fe3 s = ext3::make(s0, s1, s2);
-    Fe3 lambda = ext3::make(l0, l1, l2);
-    uint64_t *factors[4] = {p, p + half * 3, q, q + half * 3};
+    Fe s = extension::make(EXT_ARGS(s));
+    Fe lambda = extension::make(EXT_ARGS(l));
+    uint64_t *factors[4] = {p, p + half * EXT_DEGREE, q, q + half * EXT_DEGREE};
     uint64_t mask = ((uint64_t)1 << low) - 1;
-    Fe3 acc1 = ext3::zero(), acc2 = ext3::zero(), acc0 = ext3::zero();
+    Fe acc1 = extension::zero(), acc2 = extension::zero(), acc0 = extension::zero();
     for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < quarter;
          x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 lo[4], hi[4];
+        Fe lo[4], hi[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint64_t *f = factors[k];
             if (fold) {
-                Fe3 a = gkr_cell<REAL>(f, k, x, stored);
-                Fe3 b = gkr_cell<REAL>(f, k, x + quarter, stored);
-                Fe3 c = gkr_cell<REAL>(f, k, x + 2 * quarter, stored);
-                Fe3 d = gkr_cell<REAL>(f, k, x + 3 * quarter, stored);
-                lo[k] = ext3::add(a, ext3::mul(s, ext3::sub(c, a)));
-                hi[k] = ext3::add(b, ext3::mul(s, ext3::sub(d, b)));
+                Fe a = gkr_cell<REAL>(f, k, x, stored);
+                Fe b = gkr_cell<REAL>(f, k, x + quarter, stored);
+                Fe c = gkr_cell<REAL>(f, k, x + 2 * quarter, stored);
+                Fe d = gkr_cell<REAL>(f, k, x + 3 * quarter, stored);
+                lo[k] = extension::add(a, extension::mul(s, extension::sub(c, a)));
+                hi[k] = extension::add(b, extension::mul(s, extension::sub(d, b)));
                 if (gkr_stored<REAL>(k, x, stored)) {
-                    f[x * 3 + 0] = lo[k].a;
-                    f[x * 3 + 1] = lo[k].b;
-                    f[x * 3 + 2] = lo[k].c;
+                    extension::store(f + x * EXT_DEGREE, lo[k]);
                 }
                 if (gkr_stored<REAL>(k, x + quarter, stored)) {
-                    f[(x + quarter) * 3 + 0] = hi[k].a;
-                    f[(x + quarter) * 3 + 1] = hi[k].b;
-                    f[(x + quarter) * 3 + 2] = hi[k].c;
+                    extension::store(f + (x + quarter) * EXT_DEGREE, hi[k]);
                 }
             } else {
                 lo[k] = gkr_cell<REAL>(f, k, x, stored);
                 hi[k] = gkr_cell<REAL>(f, k, x + quarter, stored);
             }
         }
-        Fe3 w = ext3::mul(load_ext(e_hi + (x >> low) * 3), load_ext(e_lo + (x & mask) * 3));
-        acc1 = ext3::add(acc1, ext3::mul(w, gkr_h(hi[0], hi[1], hi[2], hi[3], lambda)));
-        Fe3 two[4];
+        Fe w = extension::mul(load_ext(e_hi + (x >> low) * EXT_DEGREE), load_ext(e_lo + (x & mask) * EXT_DEGREE));
+        acc1 = extension::add(acc1, extension::mul(w, gkr_h(hi[0], hi[1], hi[2], hi[3], lambda)));
+        Fe two[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
-            two[k] = ext3::sub(ext3::add(hi[k], hi[k]), lo[k]);
+            two[k] = extension::sub(extension::add(hi[k], hi[k]), lo[k]);
         }
-        acc2 = ext3::add(acc2, ext3::mul(w, gkr_h(two[0], two[1], two[2], two[3], lambda)));
+        acc2 = extension::add(acc2, extension::mul(w, gkr_h(two[0], two[1], two[2], two[3], lambda)));
         if (want_h0) {
-            acc0 = ext3::add(acc0, ext3::mul(w, gkr_h(lo[0], lo[1], lo[2], lo[3], lambda)));
+            acc0 = extension::add(acc0, extension::mul(w, gkr_h(lo[0], lo[1], lo[2], lo[3], lambda)));
         }
     }
 
     extern __shared__ uint64_t shared[];
     uint32_t rows = want_h0 ? 3 : 2;
     for (uint32_t row = 0; row < rows; row++) {
-        Fe3 mine = row == 0 ? acc1 : row == 1 ? acc2 : acc0;
-        shared[threadIdx.x * 3 + 0] = mine.a;
-        shared[threadIdx.x * 3 + 1] = mine.b;
-        shared[threadIdx.x * 3 + 2] = mine.c;
+        Fe mine = row == 0 ? acc1 : row == 1 ? acc2 : acc0;
+        extension::store(shared + threadIdx.x * EXT_DEGREE, mine);
         __syncthreads();
         for (uint32_t width = blockDim.x / 2; width > 0; width >>= 1) {
             if (threadIdx.x < width) {
-                Fe3 sum = ext3::add(load_ext(shared + threadIdx.x * 3),
-                                    load_ext(shared + (threadIdx.x + width) * 3));
-                shared[threadIdx.x * 3 + 0] = sum.a;
-                shared[threadIdx.x * 3 + 1] = sum.b;
-                shared[threadIdx.x * 3 + 2] = sum.c;
+                Fe sum = extension::add(load_ext(shared + threadIdx.x * EXT_DEGREE),
+                                    load_ext(shared + (threadIdx.x + width) * EXT_DEGREE));
+                extension::store(shared + threadIdx.x * EXT_DEGREE, sum);
             }
             __syncthreads();
         }
         if (threadIdx.x == 0) {
-            uint64_t at = ((uint64_t)row * gridDim.x + blockIdx.x) * 3;
-            d_partials[at + 0] = shared[0];
-            d_partials[at + 1] = shared[1];
-            d_partials[at + 2] = shared[2];
+            uint64_t at = ((uint64_t)row * gridDim.x + blockIdx.x) * EXT_DEGREE;
+            extension::store(d_partials + at, extension::load(shared));
         }
         __syncthreads();
     }
@@ -1525,52 +1425,45 @@ __device__ __forceinline__ void gkr_round_gruen_body(
 template <bool REAL>
 __device__ __forceinline__ void gkr_gruen_finish_body(uint64_t *__restrict__ p,
                                                       uint64_t *__restrict__ q, uint64_t half,
-                                                      uint64_t cells, uint32_t fold, uint64_t s0,
-                                                      uint64_t s1, uint64_t s2, uint64_t stored,
+                                                      uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t stored,
                                                       uint64_t *__restrict__ out);
 
 extern "C" __global__ void gkr_gruen_finish(uint64_t *__restrict__ p, uint64_t *__restrict__ q,
                                             uint64_t half, uint64_t cells, uint32_t fold,
-                                            uint64_t s0, uint64_t s1, uint64_t s2,
+                                            EXT_PARAMS(s),
                                             uint64_t *__restrict__ out) {
-    gkr_gruen_finish_body<false>(p, q, half, cells, fold, s0, s1, s2, 0, out);
+    gkr_gruen_finish_body<false>(p, q, half, cells, fold, EXT_ARGS(s), 0, out);
 }
 
 extern "C" __global__ void gkr_gruen_finish_real(uint64_t *__restrict__ p,
                                                  uint64_t *__restrict__ q, uint64_t half,
-                                                 uint64_t cells, uint32_t fold, uint64_t s0,
-                                                 uint64_t s1, uint64_t s2, uint64_t stored,
+                                                 uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t stored,
                                                  uint64_t *__restrict__ out) {
-    gkr_gruen_finish_body<true>(p, q, half, cells, fold, s0, s1, s2, stored, out);
+    gkr_gruen_finish_body<true>(p, q, half, cells, fold, EXT_ARGS(s), stored, out);
 }
 
 template <bool REAL>
 __device__ __forceinline__ void gkr_gruen_finish_body(uint64_t *__restrict__ p,
                                                       uint64_t *__restrict__ q, uint64_t half,
-                                                      uint64_t cells, uint32_t fold, uint64_t s0,
-                                                      uint64_t s1, uint64_t s2, uint64_t stored,
+                                                      uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t stored,
                                                       uint64_t *__restrict__ out) {
-    Fe3 s = ext3::make(s0, s1, s2);
+    Fe s = extension::make(EXT_ARGS(s));
     uint64_t total = 4 * cells;
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < total;
          task += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t k = task / cells;
         uint64_t y = task - k * cells;
-        uint64_t *f = (k < 2 ? p : q) + (k & 1) * half * 3;
-        Fe3 v = gkr_cell<REAL>(f, (int)k, y, stored);
+        uint64_t *f = (k < 2 ? p : q) + (k & 1) * half * EXT_DEGREE;
+        Fe v = gkr_cell<REAL>(f, (int)k, y, stored);
         if (fold) {
-            Fe3 hi = gkr_cell<REAL>(f, (int)k, y + cells, stored);
-            v = ext3::add(v, ext3::mul(s, ext3::sub(hi, v)));
+            Fe hi = gkr_cell<REAL>(f, (int)k, y + cells, stored);
+            v = extension::add(v, extension::mul(s, extension::sub(hi, v)));
             if (gkr_stored<REAL>((int)k, y, stored)) {
-                f[y * 3 + 0] = v.a;
-                f[y * 3 + 1] = v.b;
-                f[y * 3 + 2] = v.c;
+                extension::store(f + y * EXT_DEGREE, v);
             }
         }
-        uint64_t *at = out + task * 3;
-        at[0] = v.a;
-        at[1] = v.b;
-        at[2] = v.c;
+        uint64_t *at = out + task * EXT_DEGREE;
+        extension::store(at, v);
     }
 }
 
@@ -1611,11 +1504,11 @@ __device__ __forceinline__ void gkr_gruen_finish_body(uint64_t *__restrict__ p,
 // `0/1` and writes nothing, as `gkr_cell` does for today's halves. No address past a stored run is
 // formed.
 
-// The two-layer rounds' ext3 product: the same raw limbs as `ext3::mul`, its three u128 sums as
+// The two-layer rounds' ext3 product: the same raw limbs as `extension::mul`, its three u128 sums as
 // 32-bit carry chains and the reduction as `sub.cc`/`addc` (KAT'd bit-identical over 4.19 M
 // inputs including overflow count 2; the round tests compare it limb for limb). Round 0 of a
 // step is ALU-bound (0.86x with it); the folding rounds are memory-bound. Off the card (the host
-// KAT's shim) it is `ext3::mul` itself.
+// KAT's shim) it is `extension::mul` itself.
 namespace gkr2_ext3 {
 #ifdef __CUDA_ARCH__
 
@@ -1677,24 +1570,28 @@ __device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0, uint64_t a1, 
 
 #endif  // __CUDA_ARCH__
 
-__device__ __forceinline__ Fe3 mul(const Fe3 &x, const Fe3 &y) {
+__device__ __forceinline__ Fe mul(const Fe &x, const Fe &y) {
 #ifndef __CUDA_ARCH__
-    return ext3::mul(x, y);
+    return extension::mul(x, y);
+#else
+#ifdef LAMBDA_VM_EXT4
+    return extension::mul(x, y);
 #else
     uint64_t b1_2 = goldilocks::add(y.b, y.b);
     uint64_t b2_2 = goldilocks::add(y.c, y.c);
     uint64_t c0 = dot3(x.a, y.a, x.b, b2_2, x.c, b1_2);
     uint64_t c1 = dot3(x.a, y.b, x.b, y.a, x.c, b2_2);
     uint64_t c2 = dot3(x.a, y.c, x.b, y.b, x.c, y.a);
-    return ext3::make(c0, c1, c2);
+    return extension::make(c0, c1, c2);
+#endif
 #endif
 }
 
 }  // namespace gkr2_ext3
 
-__device__ __forceinline__ Fe3 gkr2_mul(const Fe3 &x, const Fe3 &y) { return gkr2_ext3::mul(x, y); }
+__device__ __forceinline__ Fe gkr2_mul(const Fe &x, const Fe &y) { return gkr2_ext3::mul(x, y); }
 
-// `gkr2_ext3::mul` beside `ext3::mul` over `n` pairs, for the raw-limb test
+// `gkr2_ext3::mul` beside `extension::mul` over `n` pairs, for the raw-limb test
 // (`gkr::gkr2_ext3_mul_check`).
 extern "C" __global__ void gkr2_ext3_mul_check(const uint64_t *__restrict__ a,
                                                const uint64_t *__restrict__ b, uint64_t n,
@@ -1702,14 +1599,10 @@ extern "C" __global__ void gkr2_ext3_mul_check(const uint64_t *__restrict__ a,
                                                uint64_t *__restrict__ want) {
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (uint64_t)gridDim.x * blockDim.x) {
-        const Fe3 x = load_ext(a + i * 3), y = load_ext(b + i * 3);
-        const Fe3 g = gkr2_ext3::mul(x, y), w = ext3::mul(x, y);
-        got[i * 3] = g.a;
-        got[i * 3 + 1] = g.b;
-        got[i * 3 + 2] = g.c;
-        want[i * 3] = w.a;
-        want[i * 3 + 1] = w.b;
-        want[i * 3 + 2] = w.c;
+        const Fe x = load_ext(a + i * EXT_DEGREE), y = load_ext(b + i * EXT_DEGREE);
+        const Fe g = gkr2_ext3::mul(x, y), w = extension::mul(x, y);
+        extension::store(got + i * EXT_DEGREE, g);
+        extension::store(want + i * EXT_DEGREE, w);
     }
 }
 
@@ -1720,16 +1613,14 @@ __device__ __forceinline__ bool gkr2_stored(bool upper, uint64_t i, uint64_t sto
 
 // Cell `i` of the quarter at cell offset `at` of `f`: stored, or the padding (`den`: `q`'s `1`).
 template <bool REAL>
-__device__ __forceinline__ Fe3 gkr2_cell(const uint64_t *f, uint64_t at, bool upper, bool den,
+__device__ __forceinline__ Fe gkr2_cell(const uint64_t *f, uint64_t at, bool upper, bool den,
                                          uint64_t i, uint64_t stored) {
-    if (gkr2_stored<REAL>(upper, i, stored)) return load_ext(f + (at + i) * 3);
-    return den ? ext3::one() : ext3::zero();
+    if (gkr2_stored<REAL>(upper, i, stored)) return load_ext(f + (at + i) * EXT_DEGREE);
+    return den ? extension::one() : extension::zero();
 }
 
-__device__ __forceinline__ void gkr2_store(uint64_t *f, uint64_t cell, const Fe3 &v) {
-    f[cell * 3 + 0] = v.a;
-    f[cell * 3 + 1] = v.b;
-    f[cell * 3 + 2] = v.c;
+__device__ __forceinline__ void gkr2_store(uint64_t *f, uint64_t cell, const Fe &v) {
+    extension::store(f + cell * EXT_DEGREE, v);
 }
 
 // One factor's values at `t = 0` (`lo`) and `t = 1` (`hi`) at cube index `x`: with `fold`, the
@@ -1738,14 +1629,14 @@ __device__ __forceinline__ void gkr2_store(uint64_t *f, uint64_t cell, const Fe3
 template <bool REAL>
 __device__ __forceinline__ void gkr2_factor(uint64_t *f, uint64_t at, bool upper, bool den,
                                             uint64_t x, uint64_t quarter, uint32_t fold,
-                                            const Fe3 &s, uint64_t stored, Fe3 &lo, Fe3 &hi) {
+                                            const Fe &s, uint64_t stored, Fe &lo, Fe &hi) {
     if (fold) {
-        Fe3 a = gkr2_cell<REAL>(f, at, upper, den, x, stored);
-        Fe3 b = gkr2_cell<REAL>(f, at, upper, den, x + quarter, stored);
-        Fe3 c = gkr2_cell<REAL>(f, at, upper, den, x + 2 * quarter, stored);
-        Fe3 d = gkr2_cell<REAL>(f, at, upper, den, x + 3 * quarter, stored);
-        lo = ext3::add(a, gkr2_mul(s, ext3::sub(c, a)));
-        hi = ext3::add(b, gkr2_mul(s, ext3::sub(d, b)));
+        Fe a = gkr2_cell<REAL>(f, at, upper, den, x, stored);
+        Fe b = gkr2_cell<REAL>(f, at, upper, den, x + quarter, stored);
+        Fe c = gkr2_cell<REAL>(f, at, upper, den, x + 2 * quarter, stored);
+        Fe d = gkr2_cell<REAL>(f, at, upper, den, x + 3 * quarter, stored);
+        lo = extension::add(a, gkr2_mul(s, extension::sub(c, a)));
+        hi = extension::add(b, gkr2_mul(s, extension::sub(d, b)));
         if (gkr2_stored<REAL>(upper, x, stored)) gkr2_store(f, at + x, lo);
         if (gkr2_stored<REAL>(upper, x + quarter, stored)) gkr2_store(f, at + x + quarter, hi);
     } else {
@@ -1756,54 +1647,58 @@ __device__ __forceinline__ void gkr2_factor(uint64_t *f, uint64_t at, bool upper
 
 // A quadratic in `t`: its values at 0 and 1 and its `t²` coefficient.
 struct Gkr2Quad {
-    Fe3 v0, v1, c2;
+    Fe v0, v1, c2;
 };
 
 // The product of two linear factors given at `t = 0` and `t = 1`.
-__device__ __forceinline__ Gkr2Quad gkr2_prod(const Fe3 &lo_a, const Fe3 &hi_a, const Fe3 &lo_b,
-                                              const Fe3 &hi_b) {
+__device__ __forceinline__ Gkr2Quad gkr2_prod(const Fe &lo_a, const Fe &hi_a, const Fe &lo_b,
+                                              const Fe &hi_b) {
     Gkr2Quad r;
     r.v0 = gkr2_mul(lo_a, lo_b);
     r.v1 = gkr2_mul(hi_a, hi_b);
-    r.c2 = gkr2_mul(ext3::sub(hi_a, lo_a), ext3::sub(hi_b, lo_b));
+    r.c2 = gkr2_mul(extension::sub(hi_a, lo_a), extension::sub(hi_b, lo_b));
     return r;
 }
 
 __device__ __forceinline__ Gkr2Quad gkr2_qadd(const Gkr2Quad &a, const Gkr2Quad &b) {
     Gkr2Quad r;
-    r.v0 = ext3::add(a.v0, b.v0);
-    r.v1 = ext3::add(a.v1, b.v1);
-    r.c2 = ext3::add(a.c2, b.c2);
+    r.v0 = extension::add(a.v0, b.v0);
+    r.v1 = extension::add(a.v1, b.v1);
+    r.c2 = extension::add(a.c2, b.c2);
     return r;
 }
 
-__device__ __forceinline__ Fe3 gkr2_shfl(const Fe3 &v, int src) {
-    return ext3::make(__shfl_sync(0xffffffffu, v.a, src), __shfl_sync(0xffffffffu, v.b, src),
-                      __shfl_sync(0xffffffffu, v.c, src));
+__device__ __forceinline__ Fe gkr2_shfl(const Fe &v, int src) {
+    Fe result;
+#pragma unroll
+    for (int limb = 0; limb < EXT_DEGREE; ++limb) {
+        result[limb] = __shfl_sync(0xffffffffu, v[limb], src);
+    }
+    return result;
 }
 
 // A block's `rows` sums (`acc`, one per lane) by warp shuffles: lane 0 of each warp puts its
 // warp's sums at `scratch` (`rows × warps` ext3) and thread 0 adds the warps' into `d_partials`
 // from row `first`. Every lane of the block must reach it.
 template <int ROWS>
-__device__ __forceinline__ void gkr2_block_rows(const Fe3 (&acc)[ROWS], int first,
+__device__ __forceinline__ void gkr2_block_rows(const Fe (&acc)[ROWS], int first,
                                                 uint64_t *scratch,
                                                 uint64_t *__restrict__ d_partials) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
 #pragma unroll
     for (int row = 0; row < ROWS; row++) {
-        Fe3 v = acc[row];
+        Fe v = acc[row];
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v = ext3::add(v, gkr2_shfl(v, (int)(lane ^ off)));
+        for (int off = 16; off > 0; off >>= 1) v = extension::add(v, gkr2_shfl(v, (int)(lane ^ off)));
         if (lane == 0) gkr2_store(scratch, (uint64_t)row * warps + warp, v);
     }
     __syncthreads();
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int row = 0; row < ROWS; row++) {
-            Fe3 sum = ext3::zero();
+            Fe sum = extension::zero();
             for (unsigned w = 0; w < warps; w++)
-                sum = ext3::add(sum, load_ext(scratch + ((uint64_t)row * warps + w) * 3));
+                sum = extension::add(sum, load_ext(scratch + ((uint64_t)row * warps + w) * EXT_DEGREE));
             gkr2_store(d_partials, (uint64_t)(first + row) * gridDim.x + blockIdx.x, sum);
         }
     }
@@ -1812,7 +1707,7 @@ __device__ __forceinline__ void gkr2_block_rows(const Fe3 (&acc)[ROWS], int firs
 template <bool REAL, bool SLOT>
 __device__ __forceinline__ void gkr2_round_body(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t stride, uint64_t quarter,
-    uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t h0, uint64_t h1, uint64_t h2,
+    uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(h),
     const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,
     uint64_t stored2, uint64_t stored3, uint64_t *__restrict__ d_partials,
     unsigned int *d_ticket, uint64_t *d_slot, uint64_t seq) {
@@ -1822,34 +1717,34 @@ __device__ __forceinline__ void gkr2_round_body(
     const unsigned lane = tid & 31u;
     const uint32_t r = lane & 1u;
     const int partner = (int)(lane ^ 1u);
-    const Fe3 s = ext3::make(s0, s1, s2);
-    const Fe3 h = ext3::make(h0, h1, h2);
+    const Fe s = extension::make(EXT_ARGS(s));
+    const Fe h = extension::make(EXT_ARGS(h));
     const uint64_t mask = ((uint64_t)1 << low) - 1;
     const uint64_t lanes = 2 * quarter;
     const uint64_t lo_at = (uint64_t)r * stride, hi_at = (uint64_t)(r + 2) * stride;
     const uint64_t stored = r == 0 ? stored2 : stored3;
 #pragma unroll
-    for (int k = 0; k < 12; k++) sacc[k * nb + tid] = 0;
+    for (int k = 0; k < 4 * EXT_DEGREE; k++) sacc[k * nb + tid] = 0;
     for (uint64_t base = (uint64_t)blockIdx.x * nb + (tid & ~31u); base < lanes;
          base += (uint64_t)gridDim.x * nb) {
         const uint64_t g = base + lane;
         const uint64_t x = g >> 1;
-        Fe3 pl_lo = ext3::zero(), pl_hi = ext3::zero(), ph_lo = ext3::zero(), ph_hi = ext3::zero();
-        Fe3 ql_lo = ext3::zero(), ql_hi = ext3::zero(), qh_lo = ext3::zero(), qh_hi = ext3::zero();
-        Fe3 w = ext3::zero();
+        Fe pl_lo = extension::zero(), pl_hi = extension::zero(), ph_lo = extension::zero(), ph_hi = extension::zero();
+        Fe ql_lo = extension::zero(), ql_hi = extension::zero(), qh_lo = extension::zero(), qh_hi = extension::zero();
+        Fe w = extension::zero();
         if (g < lanes) {
             gkr2_factor<REAL>(p, lo_at, false, false, x, quarter, fold, s, 0, pl_lo, pl_hi);
             gkr2_factor<REAL>(p, hi_at, true, false, x, quarter, fold, s, stored, ph_lo, ph_hi);
             gkr2_factor<REAL>(q, lo_at, false, true, x, quarter, fold, s, 0, ql_lo, ql_hi);
             gkr2_factor<REAL>(q, hi_at, true, true, x, quarter, fold, s, stored, qh_lo, qh_hi);
-            w = gkr2_mul(load_ext(e_hi + (x >> low) * 3), load_ext(e_lo + (x & mask) * 3));
+            w = gkr2_mul(load_ext(e_hi + (x >> low) * EXT_DEGREE), load_ext(e_lo + (x & mask) * EXT_DEGREE));
         }
         // Y'_r = (w·q_r)·q_{r+2}, the partner's.
         const Gkr2Quad y =
             gkr2_prod(gkr2_mul(w, ql_lo), gkr2_mul(w, ql_hi), qh_lo, qh_hi);
         // Z_r = q_{r+2}·(p_r + h·q_r) + p_{r+2}·q_r.
-        const Fe3 b_lo = ext3::add(pl_lo, gkr2_mul(h, ql_lo));
-        const Fe3 b_hi = ext3::add(pl_hi, gkr2_mul(h, ql_hi));
+        const Fe b_lo = extension::add(pl_lo, gkr2_mul(h, ql_lo));
+        const Fe b_hi = extension::add(pl_hi, gkr2_mul(h, ql_hi));
         const Gkr2Quad z = gkr2_qadd(gkr2_prod(qh_lo, qh_hi, b_lo, b_hi),
                                      gkr2_prod(ph_lo, ph_hi, ql_lo, ql_hi));
         Gkr2Quad u;
@@ -1857,41 +1752,37 @@ __device__ __forceinline__ void gkr2_round_body(
         u.v1 = gkr2_shfl(y.v1, partner);
         u.c2 = gkr2_shfl(y.c2, partner);
         // Walk both from t = 1: the value, its step to the next t, and the second difference.
-        Fe3 zv = z.v1, zdd = ext3::add(z.c2, z.c2);
-        Fe3 zd = ext3::add(ext3::sub(z.v1, z.v0), zdd);
-        Fe3 uv = u.v1, udd = ext3::add(u.c2, u.c2);
-        Fe3 ud = ext3::add(ext3::sub(u.v1, u.v0), udd);
+        Fe zv = z.v1, zdd = extension::add(z.c2, z.c2);
+        Fe zd = extension::add(extension::sub(z.v1, z.v0), zdd);
+        Fe uv = u.v1, udd = extension::add(u.c2, u.c2);
+        Fe ud = extension::add(extension::sub(u.v1, u.v0), udd);
 #pragma unroll
         for (int t = 0; t < 4; t++) {
             if (t > 0) {
-                zv = ext3::add(zv, zd);
-                zd = ext3::add(zd, zdd);
-                uv = ext3::add(uv, ud);
-                ud = ext3::add(ud, udd);
+                zv = extension::add(zv, zd);
+                zd = extension::add(zd, zdd);
+                uv = extension::add(uv, ud);
+                ud = extension::add(ud, udd);
             }
-            const Fe3 m = gkr2_mul(zv, uv);
-            volatile uint64_t *at = sacc + (uint64_t)(t * 3) * nb + tid;
-            at[0] = goldilocks::add(at[0], m.a);
-            at[nb] = goldilocks::add(at[nb], m.b);
-            at[2 * nb] = goldilocks::add(at[2 * nb], m.c);
+            const Fe m = gkr2_mul(zv, uv);
+            volatile uint64_t *at = sacc + (uint64_t)(t * EXT_DEGREE) * nb + tid;
+            extension::store(at, extension::add(extension::load(at, nb), m), nb);
         }
     }
-    Fe3 acc[4];
+    Fe acc[4];
 #pragma unroll
     for (int t = 0; t < 4; t++)
-        acc[t] = ext3::make(sacc[(t * 3) * nb + tid], sacc[(t * 3 + 1) * nb + tid],
-                            sacc[(t * 3 + 2) * nb + tid]);
-    gkr2_block_rows<4>(acc, 0, shared + 12 * (uint64_t)nb, d_partials);
+        acc[t] = extension::load(sacc + t * EXT_DEGREE * nb + tid, nb);
+    gkr2_block_rows<4>(acc, 0, shared + 4 * EXT_DEGREE * (uint64_t)nb, d_partials);
     if (SLOT) slot_sums(d_partials, 4, d_ticket, d_slot, seq);
 }
 
 #define GKR2_ROUND(NAME, REAL)                                                                    \
     extern "C" __global__ __launch_bounds__(256, 2) void NAME(                                    \
         uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t stride, uint64_t quarter,    \
-        uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t h0, uint64_t h1,           \
-        uint64_t h2, const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo,        \
+        uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(h), const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo,        \
         uint32_t low, uint64_t stored2, uint64_t stored3, uint64_t *__restrict__ d_partials) {    \
-        gkr2_round_body<REAL, false>(p, q, stride, quarter, fold, s0, s1, s2, h0, h1, h2, e_hi,  \
+        gkr2_round_body<REAL, false>(p, q, stride, quarter, fold, EXT_ARGS(s), EXT_ARGS(h), e_hi,  \
                                      e_lo, low, stored2, stored3, d_partials, nullptr, nullptr,  \
                                      0);                                                          \
     }
@@ -1902,11 +1793,10 @@ GKR2_ROUND(gkr2_round_real, true)
 #define GKR2_ROUND_SLOT(NAME, REAL)                                                               \
     extern "C" __global__ __launch_bounds__(256, 2) void NAME(                                    \
         uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t stride, uint64_t quarter,    \
-        uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t h0, uint64_t h1,           \
-        uint64_t h2, const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo,        \
+        uint32_t fold, EXT_PARAMS(s), EXT_PARAMS(h), const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo,        \
         uint32_t low, uint64_t stored2, uint64_t stored3, uint64_t *__restrict__ d_partials,      \
         unsigned int *d_ticket, uint64_t *d_slot, uint64_t seq) {                                 \
-        gkr2_round_body<REAL, true>(p, q, stride, quarter, fold, s0, s1, s2, h0, h1, h2, e_hi,   \
+        gkr2_round_body<REAL, true>(p, q, stride, quarter, fold, EXT_ARGS(s), EXT_ARGS(h), e_hi,   \
                                     e_lo, low, stored2, stored3, d_partials, d_ticket, d_slot,   \
                                     seq);                                                         \
     }
@@ -1922,32 +1812,32 @@ GKR2_ROUND_SLOT(gkr2_round_real_slot, true)
 template <bool REAL>
 __device__ __forceinline__ void gkr2_round_h0_body(
     const uint64_t *__restrict__ p, const uint64_t *__restrict__ q, uint64_t stride,
-    uint64_t quarter, uint64_t l0, uint64_t l1, uint64_t l2, const uint64_t *__restrict__ e_hi,
+    uint64_t quarter, EXT_PARAMS(l), const uint64_t *__restrict__ e_hi,
     const uint64_t *__restrict__ e_lo, uint32_t low, uint64_t stored2, uint64_t stored3,
     uint64_t *__restrict__ d_partials) {
     extern __shared__ uint64_t shared[];
-    const Fe3 lambda = ext3::make(l0, l1, l2);
+    const Fe lambda = extension::make(EXT_ARGS(l));
     const uint64_t mask = ((uint64_t)1 << low) - 1;
-    Fe3 acc[1] = {ext3::zero()};
+    Fe acc[1] = {extension::zero()};
     for (uint64_t x = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; x < quarter;
          x += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 n[2], d[2];
+        Fe n[2], d[2];
 #pragma unroll
         for (int r = 0; r < 2; r++) {
             const uint64_t lo_at = (uint64_t)r * stride, hi_at = (uint64_t)(r + 2) * stride;
             const uint64_t stored = r == 0 ? stored2 : stored3;
-            const Fe3 p_lo = gkr2_cell<REAL>(p, lo_at, false, false, x, 0);
-            const Fe3 p_hi = gkr2_cell<REAL>(p, hi_at, true, false, x, stored);
-            const Fe3 q_lo = gkr2_cell<REAL>(q, lo_at, false, true, x, 0);
-            const Fe3 q_hi = gkr2_cell<REAL>(q, hi_at, true, true, x, stored);
-            n[r] = ext3::add(ext3::mul(p_lo, q_hi), ext3::mul(p_hi, q_lo));
-            d[r] = ext3::mul(q_lo, q_hi);
+            const Fe p_lo = gkr2_cell<REAL>(p, lo_at, false, false, x, 0);
+            const Fe p_hi = gkr2_cell<REAL>(p, hi_at, true, false, x, stored);
+            const Fe q_lo = gkr2_cell<REAL>(q, lo_at, false, true, x, 0);
+            const Fe q_hi = gkr2_cell<REAL>(q, hi_at, true, true, x, stored);
+            n[r] = extension::add(extension::mul(p_lo, q_hi), extension::mul(p_hi, q_lo));
+            d[r] = extension::mul(q_lo, q_hi);
         }
-        const Fe3 dd = ext3::mul(d[0], d[1]);
-        const Fe3 v = ext3::add(ext3::add(ext3::mul(n[0], d[1]), ext3::mul(n[1], d[0])),
-                                ext3::mul(lambda, dd));
-        const Fe3 w = ext3::mul(load_ext(e_hi + (x >> low) * 3), load_ext(e_lo + (x & mask) * 3));
-        acc[0] = ext3::add(acc[0], ext3::mul(w, v));
+        const Fe dd = extension::mul(d[0], d[1]);
+        const Fe v = extension::add(extension::add(extension::mul(n[0], d[1]), extension::mul(n[1], d[0])),
+                                extension::mul(lambda, dd));
+        const Fe w = extension::mul(load_ext(e_hi + (x >> low) * EXT_DEGREE), load_ext(e_lo + (x & mask) * EXT_DEGREE));
+        acc[0] = extension::add(acc[0], extension::mul(w, v));
     }
     gkr2_block_rows<1>(acc, 4, shared, d_partials);
 }
@@ -1955,10 +1845,10 @@ __device__ __forceinline__ void gkr2_round_h0_body(
 #define GKR2_ROUND_H0(NAME, REAL)                                                                 \
     extern "C" __global__ __launch_bounds__(256) void NAME(                                       \
         const uint64_t *__restrict__ p, const uint64_t *__restrict__ q, uint64_t stride,          \
-        uint64_t quarter, uint64_t l0, uint64_t l1, uint64_t l2,                                  \
+        uint64_t quarter, EXT_PARAMS(l),                                  \
         const uint64_t *__restrict__ e_hi, const uint64_t *__restrict__ e_lo, uint32_t low,       \
         uint64_t stored2, uint64_t stored3, uint64_t *__restrict__ d_partials) {                  \
-        gkr2_round_h0_body<REAL>(p, q, stride, quarter, l0, l1, l2, e_hi, e_lo, low, stored2,    \
+        gkr2_round_h0_body<REAL>(p, q, stride, quarter, EXT_ARGS(l), e_hi, e_lo, low, stored2,    \
                                  stored3, d_partials);                                            \
     }
 GKR2_ROUND_H0(gkr2_round_h0, false)
@@ -1972,10 +1862,9 @@ GKR2_ROUND_H0(gkr2_round_h0_real, true)
 template <bool REAL>
 __device__ __forceinline__ void gkr2_finish_body(const uint64_t *__restrict__ p,
                                                  const uint64_t *__restrict__ q, uint64_t stride,
-                                                 uint64_t cells, uint32_t fold, uint64_t s0,
-                                                 uint64_t s1, uint64_t s2, uint64_t stored2,
+                                                 uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t stored2,
                                                  uint64_t stored3, uint64_t *__restrict__ out) {
-    const Fe3 s = ext3::make(s0, s1, s2);
+    const Fe s = extension::make(EXT_ARGS(s));
     const uint64_t total = 8 * cells;
     for (uint64_t task = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; task < total;
          task += (uint64_t)gridDim.x * blockDim.x) {
@@ -1987,10 +1876,10 @@ __device__ __forceinline__ void gkr2_finish_body(const uint64_t *__restrict__ p,
         const uint64_t stored = quarter == 2 ? stored2 : stored3;
         const uint64_t *base = den ? q : p;
         const uint64_t at = quarter * stride;
-        Fe3 v = gkr2_cell<REAL>(base, at, upper, den, y, stored);
+        Fe v = gkr2_cell<REAL>(base, at, upper, den, y, stored);
         if (fold) {
-            const Fe3 hi = gkr2_cell<REAL>(base, at, upper, den, y + cells, stored);
-            v = ext3::add(v, ext3::mul(s, ext3::sub(hi, v)));
+            const Fe hi = gkr2_cell<REAL>(base, at, upper, den, y + cells, stored);
+            v = extension::add(v, extension::mul(s, extension::sub(hi, v)));
         }
         gkr2_store(out, task, v);
     }
@@ -1998,17 +1887,15 @@ __device__ __forceinline__ void gkr2_finish_body(const uint64_t *__restrict__ p,
 
 extern "C" __global__ void gkr2_finish(const uint64_t *__restrict__ p,
                                        const uint64_t *__restrict__ q, uint64_t stride,
-                                       uint64_t cells, uint32_t fold, uint64_t s0, uint64_t s1,
-                                       uint64_t s2, uint64_t *__restrict__ out) {
-    gkr2_finish_body<false>(p, q, stride, cells, fold, s0, s1, s2, 0, 0, out);
+                                       uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t *__restrict__ out) {
+    gkr2_finish_body<false>(p, q, stride, cells, fold, EXT_ARGS(s), 0, 0, out);
 }
 
 extern "C" __global__ void gkr2_finish_real(const uint64_t *__restrict__ p,
                                             const uint64_t *__restrict__ q, uint64_t stride,
-                                            uint64_t cells, uint32_t fold, uint64_t s0,
-                                            uint64_t s1, uint64_t s2, uint64_t stored2,
+                                            uint64_t cells, uint32_t fold, EXT_PARAMS(s), uint64_t stored2,
                                             uint64_t stored3, uint64_t *__restrict__ out) {
-    gkr2_finish_body<true>(p, q, stride, cells, fold, s0, s1, s2, stored2, stored3, out);
+    gkr2_finish_body<true>(p, q, stride, cells, fold, EXT_ARGS(s), stored2, stored3, out);
 }
 
 // The fraction tree's input layer straight from the table's base columns
@@ -2032,32 +1919,28 @@ extern "C" __global__ void gkr_input_from_columns(
          task += (uint64_t)gridDim.x * blockDim.x) {
         uint64_t s = task / rows;
         uint64_t r = task - s * rows;
-        Fe3 side[2];
+        Fe side[2];
         if (s < interactions) {
 #pragma unroll
             for (int h = 0; h < 2; h++) {
                 uint64_t which = 2 * s + h;
-                Fe3 acc = load_ext(d_constants + which * 3);
+                Fe acc = load_ext(d_constants + which * EXT_DEGREE);
                 for (uint32_t t = d_side_start[which]; t < d_side_start[which + 1]; t++) {
                     uint64_t k = r + d_terms[2 * t + 1];
                     if (k >= rows) k -= rows;
                     uint64_t value = d_columns[d_terms[2 * t] + k];
-                    acc = ext3::add(acc, ext3::mul_base(load_ext(d_coeffs + (uint64_t)t * 3), value));
+                    acc = extension::add(acc, extension::mul_base(load_ext(d_coeffs + (uint64_t)t * EXT_DEGREE), value));
                 }
                 side[h] = acc;
             }
         } else {
-            side[0] = ext3::zero();
-            side[1] = ext3::one();
+            side[0] = extension::zero();
+            side[1] = extension::one();
         }
-        uint64_t *at = p + task * 3;
-        at[0] = side[0].a;
-        at[1] = side[0].b;
-        at[2] = side[0].c;
-        at = q + task * 3;
-        at[0] = side[1].a;
-        at[1] = side[1].b;
-        at[2] = side[1].c;
+        uint64_t *at = p + task * EXT_DEGREE;
+        extension::store(at, side[0]);
+        at = q + task * EXT_DEGREE;
+        extension::store(at, side[1]);
     }
 }
 
@@ -2067,22 +1950,22 @@ __device__ __forceinline__ void gkr_input_cell(
     const uint64_t *__restrict__ d_columns, uint64_t rows,
     const uint32_t *__restrict__ d_side_start, const uint64_t *__restrict__ d_terms,
     const uint64_t *__restrict__ d_coeffs, const uint64_t *__restrict__ d_constants,
-    uint64_t interactions, uint64_t s, uint64_t r, Fe3 &p_cell, Fe3 &q_cell) {
+    uint64_t interactions, uint64_t s, uint64_t r, Fe &p_cell, Fe &q_cell) {
     if (s >= interactions) {
-        p_cell = ext3::zero();
-        q_cell = ext3::one();
+        p_cell = extension::zero();
+        q_cell = extension::one();
         return;
     }
-    Fe3 side[2];
+    Fe side[2];
 #pragma unroll
     for (int h = 0; h < 2; h++) {
         uint64_t which = 2 * s + h;
-        Fe3 acc = load_ext(d_constants + which * 3);
+        Fe acc = load_ext(d_constants + which * EXT_DEGREE);
         for (uint32_t t = d_side_start[which]; t < d_side_start[which + 1]; t++) {
             uint64_t k = r + d_terms[2 * t + 1];
             if (k >= rows) k -= rows;
             uint64_t value = d_columns[d_terms[2 * t] + k];
-            acc = ext3::add(acc, ext3::mul_base(load_ext(d_coeffs + (uint64_t)t * 3), value));
+            acc = extension::add(acc, extension::mul_base(load_ext(d_coeffs + (uint64_t)t * EXT_DEGREE), value));
         }
         side[h] = acc;
     }
@@ -2108,7 +1991,7 @@ extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
     uint64_t stored = stored_slots * rows;
     for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < quarter;
          i += (uint64_t)gridDim.x * blockDim.x) {
-        Fe3 pc[4], qc[4];
+        Fe pc[4], qc[4];
 #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint64_t cell = i + (uint64_t)k * quarter;
@@ -2117,35 +2000,35 @@ extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
             gkr_input_cell(d_columns, rows, d_side_start, d_terms, d_coeffs, d_constants,
                            interactions, s, r, pc[k], qc[k]);
             if (cell < stored) {
-                store_ext(p + cell * 3, pc[k]);
-                store_ext(q + cell * 3, qc[k]);
+                store_ext(p + cell * EXT_DEGREE, pc[k]);
+                store_ext(q + cell * EXT_DEGREE, qc[k]);
             }
         }
-        Fe3 pa, qa, pb, qb;
+        Fe pa, qa, pb, qb;
         fraction_pair(pc[0], pc[2], qc[0], qc[2], pa, qa);
         fraction_pair(pc[1], pc[3], qc[1], qc[3], pb, qb);
         if (single) {
             if (fault) {
-                pa = ext3::add(pa, ext3::one());
-                pb = ext3::add(pb, ext3::one());
+                pa = extension::add(pa, extension::one());
+                pb = extension::add(pb, extension::one());
             }
-            store_ext(p_out + i * 3, pa);
-            store_ext(q_out + i * 3, qa);
-            store_ext(p_out + (i + quarter) * 3, pb);
-            store_ext(q_out + (i + quarter) * 3, qb);
+            store_ext(p_out + i * EXT_DEGREE, pa);
+            store_ext(q_out + i * EXT_DEGREE, qa);
+            store_ext(p_out + (i + quarter) * EXT_DEGREE, pb);
+            store_ext(q_out + (i + quarter) * EXT_DEGREE, qb);
             continue;
         }
         if (p_mid) {
-            store_ext(p_mid + i * 3, pa);
-            store_ext(q_mid + i * 3, qa);
-            store_ext(p_mid + (i + quarter) * 3, pb);
-            store_ext(q_mid + (i + quarter) * 3, qb);
+            store_ext(p_mid + i * EXT_DEGREE, pa);
+            store_ext(q_mid + i * EXT_DEGREE, qa);
+            store_ext(p_mid + (i + quarter) * EXT_DEGREE, pb);
+            store_ext(q_mid + (i + quarter) * EXT_DEGREE, qb);
         }
-        Fe3 pu, qu;
+        Fe pu, qu;
         fraction_pair(pa, pb, qa, qb, pu, qu);
         // ⛔ A negative control's fault only: the upper cell off by one.
-        if (fault) pu = ext3::add(pu, ext3::one());
-        store_ext(p_out + i * 3, pu);
-        store_ext(q_out + i * 3, qu);
+        if (fault) pu = extension::add(pu, extension::one());
+        store_ext(p_out + i * EXT_DEGREE, pu);
+        store_ext(q_out + i * EXT_DEGREE, qu);
     }
 }

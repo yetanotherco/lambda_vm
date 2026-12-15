@@ -46,6 +46,16 @@ macro_rules! test_setting {
     }};
 }
 
+#[cfg(not(feature = "ext4"))]
+pub use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as ExtensionField;
+#[cfg(feature = "ext4")]
+pub use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField as ExtensionField;
+
+/// Word width of an extension element in the loaded cubins.
+pub const EXT_DEGREE: usize = if cfg!(feature = "ext4") { 4 } else { 3 };
+/// Byte width of an extension element in the loaded cubins.
+pub const EXT_BYTES: usize = EXT_DEGREE * size_of::<u64>();
+
 pub mod argue_fused;
 pub mod argue_probe;
 pub mod barycentric;
@@ -184,12 +194,11 @@ pub fn gl_neg_u64(a: &[u64]) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Element-wise ext3 multiply. `a` and `b` are 3n u64s (interleaved
-/// [a0,a1,a2,b0,b1,b2,...]). Test helper for the `ext3.cuh` header.
+/// Element-wise extension multiplication over interleaved coordinates.
 pub fn ext3_mul_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     assert_eq!(a.len(), b.len());
-    assert_eq!(a.len() % 3, 0);
-    let n = a.len() / 3;
+    assert_eq!(a.len() % EXT_DEGREE, 0);
+    let n = a.len() / EXT_DEGREE;
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -197,7 +206,7 @@ pub fn ext3_mul_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     let stream = be.next_stream();
     let a_dev = stream.clone_htod(a)?;
     let b_dev = stream.clone_htod(b)?;
-    let mut c_dev = stream.alloc_zeros::<u64>(3 * n)?;
+    let mut c_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * n)?;
     let cfg = LaunchConfig::for_num_elems(n as u32);
     let n_u64 = n as u64;
     unsafe {
@@ -214,11 +223,11 @@ pub fn ext3_mul_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Element-wise ext3 subtract. Test helper for `ext3::sub` in `ext3.cuh`.
+/// Element-wise extension subtraction over interleaved coordinates.
 pub fn ext3_sub_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     assert_eq!(a.len(), b.len());
-    assert_eq!(a.len() % 3, 0);
-    let n = a.len() / 3;
+    assert_eq!(a.len() % EXT_DEGREE, 0);
+    let n = a.len() / EXT_DEGREE;
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -226,7 +235,7 @@ pub fn ext3_sub_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     let stream = be.next_stream();
     let a_dev = stream.clone_htod(a)?;
     let b_dev = stream.clone_htod(b)?;
-    let mut c_dev = stream.alloc_zeros::<u64>(3 * n)?;
+    let mut c_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * n)?;
     let cfg = LaunchConfig::for_num_elems(n as u32);
     let n_u64 = n as u64;
     unsafe {
@@ -243,11 +252,11 @@ pub fn ext3_sub_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Element-wise ext3 add.
+/// Element-wise extension addition over interleaved coordinates.
 pub fn ext3_add_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     assert_eq!(a.len(), b.len());
-    assert_eq!(a.len() % 3, 0);
-    let n = a.len() / 3;
+    assert_eq!(a.len() % EXT_DEGREE, 0);
+    let n = a.len() / EXT_DEGREE;
     if n == 0 {
         return Ok(Vec::new());
     }
@@ -255,7 +264,7 @@ pub fn ext3_add_u64(a: &[u64], b: &[u64]) -> Result<Vec<u64>> {
     let stream = be.next_stream();
     let a_dev = stream.clone_htod(a)?;
     let b_dev = stream.clone_htod(b)?;
-    let mut c_dev = stream.alloc_zeros::<u64>(3 * n)?;
+    let mut c_dev = stream.alloc_zeros::<u64>(EXT_DEGREE * n)?;
     let cfg = LaunchConfig::for_num_elems(n as u32);
     let n_u64 = n as u64;
     unsafe {
