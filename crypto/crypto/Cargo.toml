@@ -11,6 +11,11 @@ license.workspace = true
 math = { path = "../math", features = ["alloc"] }
 digest = "0.10.7"
 sha3 = { version = "0.10.8", default-features = false }
+# PoC (zf/blake2b-hash): BLAKE2b as the WHIR base proof's hash, behind the
+# `blake2b-256` / `blake2b-320` features. `more_lengths` gives the 40-byte
+# digest its `[u8; 40]` conversion.
+blake2 = { version = "0.10.6", default-features = false, optional = true }
+generic-array = { version = "0.14.7", features = ["more_lengths"], optional = true }
 # Optional
 serde = { version = "1.0", default-features = false, features = [
     "derive",
@@ -57,3 +62,9 @@ cuda = ["dep:math-cuda", "std"]
 # Host-only diagnostic: count keccak finalizes during verify (see `hash_metrics`).
 # Off by default → `PlatformKeccak256 = sha3::Keccak256`, provably unchanged.
 hash-metrics = []
+# PoC: the WHIR base proof's trees, sponge and grind on BLAKE2b-256 (32-byte
+# digests) instead of 7-round BLAKE3. Off = today's bytes.
+blake2b-256 = ["dep:blake2", "dep:generic-array"]
+# PoC: BLAKE2b-320 (40-byte digests, 160-bit collision resistance) for the
+# trees; the sponge stays 32 bytes wide (see hash/blake2b.rs).
+blake2b-320 = ["dep:blake2", "dep:generic-array"]

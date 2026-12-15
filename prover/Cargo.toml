@@ -5,6 +5,9 @@ edition = "2024"
 license.workspace = true
 
 [features]
+# PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
+blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
+blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]
 default = ["parallel"]
 parallel = [
     "stark/parallel",

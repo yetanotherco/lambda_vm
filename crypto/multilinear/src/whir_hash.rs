@@ -18,7 +18,10 @@
 //! serialized length.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::transcript_hash::{Blake3StdTranscriptHash, TranscriptHash};
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
+use crypto::fiat_shamir::transcript_hash::TranscriptHash;
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 use crypto::merkle_tree::backends::types::BatchBlake3StdBackend;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
 use math::field::{element::FieldElement, traits::IsField};
@@ -28,18 +31,42 @@ use crate::whir_commit::Commitment;
 
 /// The name a proof's roots may be called by: for banners, KATs and
 /// diagnostics. Never absorbed into a WHIR transcript.
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 pub const WHIR_HASH_NAME: &str = "blake3-std";
+/// PoC: BLAKE2b-256.
+#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+pub const WHIR_HASH_NAME: &str = "blake2b-256";
+/// PoC: BLAKE2b-320 (wins when both features are on).
+#[cfg(feature = "blake2b-320")]
+pub const WHIR_HASH_NAME: &str = "blake2b-320";
 
 /// The Fiat-Shamir hash: the sponge's, and the one the proof-of-work grind
 /// computes over.
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 pub type WhirTranscriptHash = Blake3StdTranscriptHash;
+#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+pub type WhirTranscriptHash = crypto::fiat_shamir::transcript_hash::Blake2b256TranscriptHash;
+#[cfg(feature = "blake2b-320")]
+pub type WhirTranscriptHash = crypto::fiat_shamir::transcript_hash::Blake2b320TranscriptHash;
+
+/// The bytes of one Merkle node (a [`crate::whir_commit::Commitment`]).
+#[cfg(not(feature = "blake2b-320"))]
+pub const WHIR_DIGEST_BYTES: usize = 32;
+/// PoC: BLAKE2b-320's 40-byte node.
+#[cfg(feature = "blake2b-320")]
+pub const WHIR_DIGEST_BYTES: usize = 40;
 
 /// The digest the grind runs over: the transcript's hash, because the
 /// grinding seed is `transcript.state()`.
 pub type GrindingDigest = <WhirTranscriptHash as TranscriptHash>::Digest;
 
 /// The Merkle backend: one leaf per fold block, 32-byte nodes.
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 pub type WhirBackend<F> = BatchBlake3StdBackend<F>;
+#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+pub type WhirBackend<F> = crypto::merkle_tree::backends::types::BatchBlake2b256Backend<F>;
+#[cfg(feature = "blake2b-320")]
+pub type WhirBackend<F> = crypto::merkle_tree::backends::types::BatchBlake2b320Backend<F>;
 
 /// The block's Fiat-Shamir sponge over the cubic extension (the only
 /// challenge field the block uses): the transcript a block proof's prover and
@@ -64,7 +91,34 @@ where
     F: IsField + 'static,
     FieldElement<F>: AsBytes + Sync + Send,
 {
-    crypto::merkle_tree::backends::blake3_joint::joint_leaf(values, blocks)
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    {
+        crypto::merkle_tree::backends::blake3_joint::joint_leaf(values, blocks)
+    }
+    // PoC: the same prefix and value bytes under the build's leaf digest (no
+    // midstate: there is no device kernel to share it with).
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+        if blocks == 0 || values.is_empty() || !values.len().is_multiple_of(blocks) {
+            return None;
+        }
+        let width = values[0].as_bytes().len();
+        let per_block = values.len() / blocks;
+        let mut bytes = Vec::with_capacity(64 + values.len() * width);
+        bytes.extend_from_slice(&joint_leaf_prefix(
+            blocks as u64,
+            per_block as u64,
+            width as u64,
+        ));
+        let mut same_width = true;
+        for value in values {
+            let start = bytes.len();
+            value.stream_bytes(&mut |b| bytes.extend_from_slice(b));
+            same_width &= bytes.len() - start == width;
+        }
+        same_width.then(|| WhirBackend::<F>::hash_bytes(&bytes))
+    }
 }
 
 /// ✓ The sponge's hash answers to the same name as the trees.
@@ -83,7 +137,7 @@ const _: () = {
         }
         true
     }
-    assert!(same(WHIR_HASH_NAME, Blake3StdTranscriptHash::NAME));
+    assert!(same(WHIR_HASH_NAME, WhirTranscriptHash::NAME));
 };
 
 #[cfg(test)]

@@ -51,6 +51,9 @@ rand_chacha = "0.3.1"
 sha3 = "0.10.8"
 
 [features]
+# PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
+blake2b-256 = ["multilinear/blake2b-256", "crypto/blake2b-256"]
+blake2b-320 = ["multilinear/blake2b-320", "crypto/blake2b-320"]
 test-utils = []
 test_fiat_shamir = []
 instruments = []                                                     # This enables timing prints in prover and verifier

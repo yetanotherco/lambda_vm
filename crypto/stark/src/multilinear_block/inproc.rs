@@ -204,18 +204,28 @@ impl<E: IsField + 'static> SealedPlan<E> {
         }
         hash.update((self.groups.len() as u64).to_le_bytes());
         for group in &self.groups {
-            for digests in [&group.roots, &group.prepared_roots, &group.local_digests] {
+            for digests in [&group.roots, &group.prepared_roots] {
                 hash.update((digests.len() as u64).to_le_bytes());
                 for digest in digests {
                     hash.update(digest);
                 }
+            }
+            hash.update((group.local_digests.len() as u64).to_le_bytes());
+            for digest in &group.local_digests {
+                hash.update(digest);
             }
             hash.update((group.answers.len() as u64).to_le_bytes());
             for answer in &group.answers {
                 answer.stream_bytes(&mut |bytes| hash.update(bytes));
             }
         }
-        hash.finalize_digest()
+        // PoC: a BLAKE2b-320 build widens `Commitment`; this in-process
+        // identity stays a 32-byte BLAKE3 digest, zero-padded (identical bytes
+        // at the default width).
+        let digest: [u8; 32] = hash.finalize_digest();
+        let mut out = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        out[..32].copy_from_slice(&digest);
+        out
     }
 }
 

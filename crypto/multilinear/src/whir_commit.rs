@@ -27,7 +27,7 @@ use crate::{Error, whir::Domain};
 /// ★ **The width is fixed** at the BLAKE3 digest's 32 bytes: every type below
 /// and above this one keeps its layout, its rkyv derives and its serialized
 /// length.
-pub type Commitment = [u8; 32];
+pub type Commitment = [u8; crate::whir_hash::WHIR_DIGEST_BYTES];
 type Backend<F> = crate::whir_hash::WhirBackend<F>;
 type Tree<F> = MerkleTree<Backend<F>>;
 
@@ -473,16 +473,13 @@ impl<F: IsField> Codeword<F> {
 }
 
 /// One opened block, with its authentication path.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+// PoC: serde has no impl for a 40-byte array; the proof travels by rkyv.
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct CosetOpening<F: IsField> {
     /// The `2^k` codeword values, in coset order.
     pub values: Vec<FieldElement<F>>,

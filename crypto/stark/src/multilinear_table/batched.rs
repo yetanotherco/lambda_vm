@@ -331,16 +331,8 @@ impl<E: IsField> LocalClaims<E> {
 /// keep their bytes: the byte gates serialize `MultiProof` through rkyv, which
 /// writes a discriminant for an enum. The openings are the same code and the
 /// same fields.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
-)]
-#[serde(bound = "")]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(not(feature = "blake2b-320"), derive(serde::Serialize, serde::Deserialize), serde(bound = ""))]
 pub struct BatchedMultiProof<F: IsField, E: IsField> {
     pub roots: Vec<Commitment>,
     pub argue: BatchedArgue<E>,

@@ -6559,3 +6559,50 @@ fn a_wrong_row_records_table_is_refused_by_the_verifier() {
         );
     }
 }
+
+/// PoC (zf/blake2b-hash): the basic program proved and verified as one block
+/// at the test posture, printing the build's WHIR hash, the rkyv proof bytes
+/// and the host prove / verify wall times. Run once per hash feature
+/// (default = BLAKE3, `blake2b-256`, `blake2b-320`).
+#[test]
+#[ignore = "PoC measurement; prints sizes and times"]
+fn blake2b_poc_basic_program_size_and_times() {
+    for name in ["basic_program", "all_instructions_64"] {
+        let elf = asm_elf_bytes(name);
+        let format = one_group();
+        let opts = options(MaxRowsConfig::default(), 16);
+        let t = std::time::Instant::now();
+        let proof = prove(&elf, &format, &opts);
+        let prove_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let ok = verify(&proof, &elf, &format);
+        let verify_s = t.elapsed().as_secs_f64();
+        assert!(ok, "{name}: the honest proof verifies");
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof).expect("serialize");
+        println!(
+            "B2H hash={} digest_bytes={} program={name} proof_bytes={} prove_s={prove_s:.3} verify_s={verify_s:.3} blake3={}",
+            multilinear::whir_hash::WHIR_HASH_NAME,
+            multilinear::whir_hash::WHIR_DIGEST_BYTES,
+            bytes.len(),
+            &blake3::hash(&bytes).to_hex()[..16]
+        );
+        // One tampered byte in a root is refused (the hash is load-bearing).
+        let mut bad = proof.clone();
+        let tampered = tamper_first_root(&mut bad);
+        if tampered {
+            assert!(!verify(&bad, &elf, &format), "{name}: a tampered root is refused");
+        }
+        println!("B2H program={name} tampered_root_refused={tampered}");
+    }
+}
+
+/// Flip one byte of the first root, if the proof has one.
+fn tamper_first_root(proof: &mut BlockWhirProof) -> bool {
+    match proof.proof.roots.first_mut() {
+        Some(root) => {
+            root[0] ^= 1;
+            true
+        }
+        None => false,
+    }
+}

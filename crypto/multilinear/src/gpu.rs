@@ -1080,7 +1080,7 @@ type GroupedRounds<E> = (
 const COMMIT_THRESHOLD: usize = 1 << 16;
 
 /// Per query an authentication path, and the tree's Merkle cap.
-pub(crate) type PathsAndCap = (Vec<Vec<[u8; 32]>>, Vec<[u8; 32]>);
+pub(crate) type PathsAndCap = (Vec<Vec<crate::whir_commit::Commitment>>, Vec<crate::whir_commit::Commitment>);
 
 /// Siblings on a full path of a tree over `leaves` leaves: one per level.
 #[cfg(feature = "cuda")]
@@ -1093,16 +1093,16 @@ fn path_len(leaves: usize) -> usize {
 /// A tree over a stacked polynomial is hundreds of megabytes; chunking it into
 /// arrays would copy all of it to change nothing but the type.
 #[cfg(feature = "cuda")]
-fn nodes_in_place(bytes: Vec<u8>) -> Option<Vec<[u8; 32]>> {
+fn nodes_in_place(bytes: Vec<u8>) -> Option<Vec<crate::whir_commit::Commitment>> {
     if !bytes.len().is_multiple_of(32) || !bytes.capacity().is_multiple_of(32) {
         return None;
     }
-    // SAFETY: `[u8; 32]` has the alignment of `u8` and 32 times its size, so
+    // SAFETY: `crate::whir_commit::Commitment` has the alignment of `u8` and 32 times its size, so
     // the allocation describes the same bytes either way.
     let mut bytes = core::mem::ManuallyDrop::new(bytes);
     Some(unsafe {
         Vec::from_raw_parts(
-            bytes.as_mut_ptr() as *mut [u8; 32],
+            bytes.as_mut_ptr() as *mut crate::whir_commit::Commitment,
             bytes.len() / 32,
             bytes.capacity() / 32,
         )
@@ -3469,7 +3469,7 @@ where
 pub(crate) fn commit_tree_ext3<F>(
     codeword: &[math::field::element::FieldElement<F>],
     log_folding: usize,
-) -> Option<Vec<[u8; 32]>>
+) -> Option<Vec<crate::whir_commit::Commitment>>
 where
     F: math::field::traits::IsField + 'static,
 {
@@ -3509,7 +3509,7 @@ where
 pub(crate) fn commit_tree_ext3<F>(
     _codeword: &[math::field::element::FieldElement<F>],
     _log_folding: usize,
-) -> Option<Vec<[u8; 32]>>
+) -> Option<Vec<crate::whir_commit::Commitment>>
 where
     F: math::field::traits::IsField + 'static,
 {
@@ -8939,7 +8939,7 @@ pub struct CosetSource(std::convert::Infallible);
 /// each block's node's position among the kept nodes, and per query its block,
 /// its slot in it and its raw values.
 pub(crate) struct SourceOpenings<F: math::field::traits::IsField> {
-    pub nodes: Vec<[u8; 32]>,
+    pub nodes: Vec<crate::whir_commit::Commitment>,
     pub leaves: usize,
     pub positions: Vec<usize>,
     pub slots: Vec<(usize, usize)>,
@@ -9372,7 +9372,7 @@ pub(crate) fn commit_parts<F>(
     log_folding: usize,
     transient: bool,
     leaves: crate::whir_commit::LeafOrder,
-) -> Option<(DeviceCodeword, [u8; 32])>
+) -> Option<(DeviceCodeword, crate::whir_commit::Commitment)>
 where
     F: math::field::traits::IsField + 'static,
 {
@@ -9447,7 +9447,7 @@ pub(crate) fn commit_resident(
     log_folding: usize,
     transient: bool,
     leaves: crate::whir_commit::LeafOrder,
-) -> Option<(DeviceCodeword, [u8; 32])> {
+) -> Option<(DeviceCodeword, crate::whir_commit::Commitment)> {
     store.here()?;
     if (1usize << log_evals) << log_blowup < COMMIT_THRESHOLD {
         return None;
@@ -9610,7 +9610,7 @@ pub(crate) fn commit_resident(
     _log_folding: usize,
     _transient: bool,
     _leaves: crate::whir_commit::LeafOrder,
-) -> Option<(DeviceCodeword, [u8; 32])> {
+) -> Option<(DeviceCodeword, crate::whir_commit::Commitment)> {
     None
 }
 
@@ -9623,7 +9623,7 @@ pub(crate) fn commit_parts<F>(
     _log_folding: usize,
     _transient: bool,
     _leaves: crate::whir_commit::LeafOrder,
-) -> Option<(DeviceCodeword, [u8; 32])>
+) -> Option<(DeviceCodeword, crate::whir_commit::Commitment)>
 where
     F: math::field::traits::IsField + 'static,
 {
@@ -9670,7 +9670,7 @@ impl DeviceCodeword {
     /// `whir::whole_trees` off — because the only other thing a proof wants
     /// from it is a path per query, which [`paths`](Self::paths) reads when the
     /// queries are known (see `math_cuda::whir::DeviceCodeword::commit`).
-    pub(crate) fn commit(&self, log_folding: usize) -> Option<[u8; 32]> {
+    pub(crate) fn commit(&self, log_folding: usize) -> Option<crate::whir_commit::Commitment> {
         let root = self
             .0
             .commit(log_folding, math_cuda::DeviceHash::Blake3)
@@ -9687,7 +9687,7 @@ impl DeviceCodeword {
 
     /// The tree's first `nodes` nodes (its top levels, root first), brought
     /// home — what a commitment that lets its codeword go keeps.
-    pub(crate) fn top_nodes(&self, log_folding: usize, nodes: usize) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, log_folding: usize, nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
         let bytes = self
             .0
             .top_nodes_to_host(log_folding, math_cuda::DeviceHash::Blake3, nodes)
@@ -9700,7 +9700,7 @@ impl DeviceCodeword {
         &self,
         log_folding: usize,
         indices: &[usize],
-    ) -> Option<Vec<Vec<[u8; 32]>>> {
+    ) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         let leaves = self.0.elements() >> log_folding;
         if indices.iter().any(|index| *index >= leaves) {
             return None;
@@ -9752,9 +9752,9 @@ impl DeviceCodeword {
         if cap_bytes.len() != 32 * len {
             return None;
         }
-        let cap: Vec<[u8; 32]> = cap_bytes
+        let cap: Vec<crate::whir_commit::Commitment> = cap_bytes
             .chunks_exact(32)
-            .map(|node| <[u8; 32]>::try_from(node).ok())
+            .map(|node| <crate::whir_commit::Commitment>::try_from(node).ok())
             .collect::<Option<_>>()?;
         if cap.len() != len {
             return None;
@@ -9795,7 +9795,7 @@ impl DeviceCodeword {
         blocks: &[usize],
         dropped: usize,
         leaves: crate::whir_commit::LeafOrder,
-    ) -> Option<Vec<[u8; 32]>> {
+    ) -> Option<Vec<crate::whir_commit::Commitment>> {
         let blocks: Vec<u64> = blocks.iter().map(|block| *block as u64).collect();
         let bytes = self
             .0
@@ -9913,7 +9913,7 @@ impl DeviceCodeword {
         match self.0 {}
     }
 
-    pub(crate) fn top_nodes(&self, _log_folding: usize, _nodes: usize) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, _log_folding: usize, _nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
         match self.0 {}
     }
 
@@ -9933,7 +9933,7 @@ impl DeviceCodeword {
         match self.0 {}
     }
 
-    pub(crate) fn commit(&self, _log_folding: usize) -> Option<[u8; 32]> {
+    pub(crate) fn commit(&self, _log_folding: usize) -> Option<crate::whir_commit::Commitment> {
         match self.0 {}
     }
 
@@ -9941,7 +9941,7 @@ impl DeviceCodeword {
         &self,
         _log_folding: usize,
         _indices: &[usize],
-    ) -> Option<Vec<Vec<[u8; 32]>>> {
+    ) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         match self.0 {}
     }
 
@@ -9972,7 +9972,7 @@ impl DeviceCodeword {
         _blocks: &[usize],
         _dropped: usize,
         _leaves: crate::whir_commit::LeafOrder,
-    ) -> Option<Vec<[u8; 32]>> {
+    ) -> Option<Vec<crate::whir_commit::Commitment>> {
         match self.0 {}
     }
 
@@ -10019,12 +10019,12 @@ impl JointTree {
     }
 
     /// The tree's first `nodes` nodes (whole top levels, root first), home.
-    pub(crate) fn top_nodes(&self, nodes: usize) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
         nodes_in_place(self.0.top_nodes_to_host(nodes).ok()?)
     }
 
     /// One authentication path per tree position.
-    pub(crate) fn paths(&self, indices: &[usize]) -> Option<Vec<Vec<[u8; 32]>>> {
+    pub(crate) fn paths(&self, indices: &[usize]) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         let leaves = self.0.num_leaves();
         if indices.iter().any(|index| *index >= leaves) {
             return None;
@@ -10057,9 +10057,9 @@ impl JointTree {
         if cap_bytes.len() != 32 * len {
             return None;
         }
-        let cap: Vec<[u8; 32]> = cap_bytes
+        let cap: Vec<crate::whir_commit::Commitment> = cap_bytes
             .chunks_exact(32)
-            .map(|node| <[u8; 32]>::try_from(node).ok())
+            .map(|node| <crate::whir_commit::Commitment>::try_from(node).ok())
             .collect::<Option<_>>()?;
         Some((
             nodes
@@ -10073,11 +10073,11 @@ impl JointTree {
 
 #[cfg(not(feature = "cuda"))]
 impl JointTree {
-    pub(crate) fn top_nodes(&self, _nodes: usize) -> Option<Vec<[u8; 32]>> {
+    pub(crate) fn top_nodes(&self, _nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
         match self.0 {}
     }
 
-    pub(crate) fn paths(&self, _indices: &[usize]) -> Option<Vec<Vec<[u8; 32]>>> {
+    pub(crate) fn paths(&self, _indices: &[usize]) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         match self.0 {}
     }
 
@@ -10098,7 +10098,7 @@ pub(crate) fn commit_joint(
     codewords: &[DeviceCodeword],
     log_folding: usize,
     leaves: crate::whir_commit::LeafOrder,
-) -> Option<(JointTree, [u8; 32])> {
+) -> Option<(JointTree, crate::whir_commit::Commitment)> {
     let held: Vec<&math_cuda::whir::DeviceCodeword> = codewords.iter().map(|c| &c.0).collect();
     match math_cuda::whir::commit_joint(
         &held,
@@ -10135,7 +10135,7 @@ pub(crate) fn commit_joint_streamed(
     log_folding: usize,
     leaves: crate::whir_commit::LeafOrder,
     mut encode: impl FnMut(usize, Option<CarriedRoom>) -> Option<DeviceCodeword>,
-) -> Option<(JointTree, [u8; 32])> {
+) -> Option<(JointTree, crate::whir_commit::Commitment)> {
     if log_folding < 3 {
         return None;
     }
@@ -10206,7 +10206,7 @@ pub(crate) fn commit_joint_streamed_stacks<F>(
     log_folding: usize,
     transient: bool,
     leaves: crate::whir_commit::LeafOrder,
-) -> Option<(JointTree, [u8; 32])>
+) -> Option<(JointTree, crate::whir_commit::Commitment)>
 where
     F: math::field::traits::IsField + 'static,
 {
@@ -10316,7 +10316,7 @@ pub(crate) fn commit_joint_streamed(
     _log_folding: usize,
     _leaves: crate::whir_commit::LeafOrder,
     _encode: impl FnMut(usize, Option<CarriedRoom>) -> Option<DeviceCodeword>,
-) -> Option<(JointTree, [u8; 32])> {
+) -> Option<(JointTree, crate::whir_commit::Commitment)> {
     None
 }
 
@@ -10848,7 +10848,7 @@ pub(crate) fn commit_joint(
     codewords: &[DeviceCodeword],
     _log_folding: usize,
     _leaves: crate::whir_commit::LeafOrder,
-) -> Option<(JointTree, [u8; 32])> {
+) -> Option<(JointTree, crate::whir_commit::Commitment)> {
     match codewords.first() {
         Some(codeword) => match codeword.0 {},
         None => None,
@@ -10866,7 +10866,7 @@ pub(crate) fn joint_block_subtrees(
     blocks: &[usize],
     dropped: usize,
     leaves: crate::whir_commit::LeafOrder,
-) -> Option<Vec<[u8; 32]>> {
+) -> Option<Vec<crate::whir_commit::Commitment>> {
     let held: Vec<&math_cuda::whir::DeviceCodeword> = devices.iter().map(|c| &c.0).collect();
     let blocks: Vec<u64> = blocks.iter().map(|block| *block as u64).collect();
     let bytes = math_cuda::whir::joint_block_subtrees(
@@ -10889,7 +10889,7 @@ static SHORT_SUBTREES_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "cuda")]
-fn short_subtrees_for_test(mut nodes: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
+fn short_subtrees_for_test(mut nodes: Vec<crate::whir_commit::Commitment>) -> Vec<crate::whir_commit::Commitment> {
     if test_setting!(SHORT_SUBTREES_FOR_TEST.load(Ordering::Relaxed), false) {
         nodes.pop();
     }
@@ -10928,7 +10928,7 @@ pub(crate) fn joint_block_subtrees(
     _blocks: &[usize],
     _dropped: usize,
     _leaves: crate::whir_commit::LeafOrder,
-) -> Option<Vec<[u8; 32]>> {
+) -> Option<Vec<crate::whir_commit::Commitment>> {
     match devices.first() {
         Some(device) => match device.0 {},
         None => None,

@@ -64,7 +64,7 @@ use math::field::{
 /// The block's sponge: the transcript `whir_hash`'s trees are proved under.
 type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
     E,
-    crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+    multilinear::whir_hash::WhirTranscriptHash,
 >;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
 use stark::multilinear_air::Uniforms;

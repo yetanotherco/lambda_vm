@@ -291,6 +291,18 @@ impl GrindDigest for crate::hash::blake3::chain::Blake3Std {
     const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Blake3Std);
 }
 
+/// PoC: no BLAKE2b grind kernel; the host searches.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl GrindDigest for crate::hash::blake2b::Blake2b256 {
+    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
+}
+
+/// PoC: no BLAKE2b grind kernel; the host searches.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+impl GrindDigest for crate::hash::blake2b::Blake2b320Sponge {
+    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
+}
+
 impl GrindDigest for crate::hash::blake3::chain::Blake3Chain {
     /// No BLAKE3 grind kernel exists. `math-cuda` ships BLAKE3 leaf and parent
     /// kernels, but not a nonce search, so this is `None` rather than an
