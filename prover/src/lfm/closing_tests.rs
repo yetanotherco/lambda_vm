@@ -634,17 +634,21 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     let cap = a.config.format.stack;
     let stacked_cut = block_groups(&stacked, cap, wlfm_group_polys()).expect("the stacked cut");
     let full_cut = block_groups(&full, cap, wlfm_group_polys()).expect("the full cut");
-    // Under the 160-bit suite the closing cut is the FULL shapes' (`wlfm::CLOSING_CUT_FULL`: a
-    // group's argue holds every column on the card); elsewhere the stacked shapes'.
-    let (want, other_cut) = if super::wlfm::CLOSING_CUT_FULL {
-        (&full_cut, &stacked_cut)
-    } else {
-        (&stacked_cut, &full_cut)
-    };
-    assert_eq!(&a.sizes, want, "the build cuts on the closing cut's shapes");
-    println!("F4 CUT: stacked {stacked_cut:?} full {full_cut:?}");
-    let other = if full_cut != stacked_cut {
-        other_cut.clone()
+    // Under the 160-bit suite the closing cut reads both shapes (`wlfm::CLOSING_CUT_FULL`: a
+    // group's argue holds every column on the card); elsewhere the stacked shapes' alone.
+    let want = super::wlfm::group_sizes(a.prep, &full, &a.counts, cap).expect("the cut");
+    if !super::wlfm::CLOSING_CUT_FULL {
+        assert_eq!(
+            want, stacked_cut,
+            "the default build cuts on the stacked shapes"
+        );
+    }
+    assert_eq!(a.sizes, want, "the build cuts by the closing rule");
+    println!("F4 CUT: stacked {stacked_cut:?} full {full_cut:?} rule {want:?}");
+    let other = if full_cut != want {
+        full_cut
+    } else if stacked_cut != want {
+        stacked_cut
     } else {
         // The fixture's two cuts agree: split the first group of two or more instead.
         let mut sizes = a.sizes.clone();
