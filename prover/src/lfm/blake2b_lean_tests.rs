@@ -1096,3 +1096,60 @@ fn a_320_cap_comparison_is_exact_on_every_lane() {
     }
     CAP_MUX_OVERRIDE.with(|m| m.set(None));
 }
+
+/// `edsl::blake2b_bytes` hashes the declared `len_bytes` bytes alone: a final partial `u32` lane
+/// with nonzero unused high bytes gives the digest of the clean lane (the `blake2` crate's over
+/// the byte prefix), at each of the three partial residues.
+#[test]
+fn b2l_bytes_ignores_a_final_lanes_unused_bytes() {
+    use crate::lfm::builder::LfmBuilder;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl;
+    use crate::lfm::executor::execute;
+    let outlen = edsl::B2_OUTLEN;
+    for len in [41usize, 130, 203] {
+        let msg: Vec<u8> = (0..len as u32).map(|i| (i * 17 + 3) as u8).collect();
+        let digest_of = |dirty: bool| -> Vec<u8> {
+            let mut b = LfmBuilder::new();
+            let n = msg.len().div_ceil(4);
+            let stream: Vec<_> = (0..n)
+                .map(|k| {
+                    let mut w = [0u8; 4];
+                    let c = &msg[4 * k..(4 * k + 4).min(msg.len())];
+                    w[..c.len()].copy_from_slice(c);
+                    if dirty && c.len() < 4 {
+                        for x in &mut w[c.len()..] {
+                            *x = 0xA5;
+                        }
+                    }
+                    b.felt_const(FE::from(u64::from(u32::from_le_bytes(w))))
+                })
+                .collect();
+            let o = edsl::blake2b_bytes(&mut b, outlen, &stream, len, false);
+            for c in o.words.iter().chain(o.tail.iter()) {
+                b.public(*c);
+            }
+            let program = compile(b.finish());
+            crate::lfm::validator::validate(&program).expect("admissible");
+            let exec = execute(&program, &[]).expect("executes");
+            let mut d: Vec<u8> = o
+                .words
+                .iter()
+                .chain(o.tail.iter())
+                .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+                .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+                .collect();
+            if outlen == 40 {
+                let tail = d[64..72].to_vec();
+                d.truncate(32);
+                d.extend_from_slice(&tail);
+            } else {
+                d.truncate(32);
+            }
+            d
+        };
+        let want = reference(&msg, usize::from(outlen));
+        assert_eq!(digest_of(false), want, "clean, {len} bytes");
+        assert_eq!(digest_of(true), want, "dirty final lane, {len} bytes");
+    }
+}
