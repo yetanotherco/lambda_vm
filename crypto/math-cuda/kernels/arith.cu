@@ -54,7 +54,7 @@ extern "C" __global__ void gl_neg_kernel(const uint64_t *a,
 // Input/output arrays are interleaved [a_0, b_0, c_0, a_1, b_1, c_1, ...].
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void ext3_mul_kernel(const uint64_t *a_int,
+extern "C" __global__ void __launch_bounds__(1024) ext3_mul_kernel(const uint64_t *a_int,
                                            const uint64_t *b_int,
                                            uint64_t *c_int,
                                            uint64_t n) {

@@ -416,7 +416,7 @@ extern "C" __global__ void add_scaled_ext3(uint64_t *__restrict__ dst,
 // are `points · 2^(n/2)` values against the weight's `2^n`, so they stay in
 // cache; one thread an index, its row's high values a broadcast, its low
 // values read in order. The sum per index runs over the points in order.
-extern "C" __global__ void add_eq_tensor_ext3(uint64_t *__restrict__ dst,
+extern "C" __global__ void __launch_bounds__(1024) add_eq_tensor_ext3(uint64_t *__restrict__ dst,
                                               const uint64_t *__restrict__ hi,
                                               const uint64_t *__restrict__ lo, uint64_t count,
                                               uint64_t points, uint32_t lo_bits) {
@@ -542,7 +542,7 @@ extern "C" __global__ void eq_expand_level_shares_ext3(uint64_t *__restrict__ ds
 // One level of the fraction tree: `p' = p_lo·q_hi + p_hi·q_lo`, `q' = q_lo·q_hi`
 // over the halves of the layer below. Out of place — the halves are read by
 // threads that write the level above.
-extern "C" __global__ void fraction_fold_ext3(const uint64_t *__restrict__ p,
+extern "C" __global__ void __launch_bounds__(1024) fraction_fold_ext3(const uint64_t *__restrict__ p,
                                               const uint64_t *__restrict__ q, uint64_t half,
                                               uint64_t *__restrict__ p_out,
                                               uint64_t *__restrict__ q_out) {
@@ -611,7 +611,7 @@ extern "C" __global__ __launch_bounds__(256) void fraction_fold2_ext3(
 // one nobody has to store. The lower half is always there — the padding is
 // less than half the cube, because the count is rounded *up* to the power of
 // two above it.
-extern "C" __global__ void fraction_fold_padded_ext3(const uint64_t *__restrict__ p,
+extern "C" __global__ void __launch_bounds__(1024) fraction_fold_padded_ext3(const uint64_t *__restrict__ p,
                                                      const uint64_t *__restrict__ q, uint64_t half,
                                                      uint64_t real,
                                                      uint64_t *__restrict__ p_out,
@@ -1980,7 +1980,7 @@ __device__ __forceinline__ void gkr_input_cell(
 // cells of the level above (`i`, `i + quarter`) and folds them into cell `i` of the level above
 // that. So the tree never reads the input layer back. The same cells and levels as
 // `gkr_input_from_columns` followed by `fraction_fold2_ext3`.
-extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_input_fold2_from_columns(
     const uint64_t *__restrict__ d_columns, uint64_t rows,
     const uint32_t *__restrict__ d_side_start, const uint64_t *__restrict__ d_terms,
     const uint64_t *__restrict__ d_coeffs, const uint64_t *__restrict__ d_constants,
