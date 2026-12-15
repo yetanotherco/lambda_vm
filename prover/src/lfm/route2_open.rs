@@ -9142,6 +9142,7 @@ mod site_path_tests {
                     &mut b,
                     &oh,
                     |h| lookup.iter().find(|&&(x, _)| x == h).and_then(|&(_, d)| d),
+                    SITE_CAP,
                     mutation,
                 );
                 from = b.instrs().len();
