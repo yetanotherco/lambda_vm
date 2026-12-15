@@ -1199,6 +1199,10 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
 /// census's positions the default cap. The staircase entry's (`stair-replace`); the default entry
 /// takes [`column_cap`]'s single 10,240.
 pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
+    // Route 2 pair (piece 5 PoC): a pair statement's F groups take the single F cap.
+    if super::route2_routing::pair_caps() {
+        return 10_240;
+    }
     const BY_POS: [usize; 9] = [7_169, 9_622, 7_365, 5_735, 2_588, 2_588, 13, 13, 1_944];
     match (n_f, pos) {
         (3, 0) => 5_690,

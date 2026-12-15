@@ -140,7 +140,7 @@ impl BlockStatement<'_> {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: self.call_tables.to_vec(),
-            split: None,
+            split: self.split,
         }
     }
 }
