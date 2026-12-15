@@ -171,14 +171,15 @@ fn route2_stair_coverage() {
 }
 
 /// Coverage on ORDINARY statements (cluster 5's 160 proofs: their groups are not the route-2
-/// packer's): each block's tables re-packed by the route-2 slot packer (`slot_pack`), every group's
+/// packer's): each block's tables re-packed by the batch model of the route-2 slot packer
+/// (`split` + `pack_rest`), every group's
 /// class (`class_of` at [`MAXP`] polynomials), the tuple in canonical class order, and each F / W
 /// group's kind counts against [`super::route2_stair::kind_keep`]. Run like
 /// [`route2_stair_coverage`].
 #[test]
 #[ignore = "plan probe: needs STAIR_ELF + STAIR_FILES"]
 fn route2_stair_coverage_repacked() {
-    use crate::block_whir::slot_plan::{CLASS_ORDER, MAXP, Tab, class_of, kind_of, slot_pack};
+    use crate::block_whir::slot_plan::{CAP, CLASS_ORDER, MAXP, Tab, class_of, kind_of, pack_rest, split};
     use crate::lfm::levels_file::BlockLevelsFile;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -224,7 +225,10 @@ fn route2_stair_coverage_repacked() {
                 vars: frame.shapes[air].1,
             })
             .collect();
-        let plan = match slot_pack(&tabs) {
+        // The batch model of the prover's packer (`split`, then `pack_rest`: a kind outside the
+        // slot list gets one slot a tail group); the streaming packer may group otherwise.
+        let (_, rest, full_groups) = split(&tabs);
+        let (tail, pages) = match pack_rest(&rest, CAP, MAXP) {
             Ok(p) => p,
             Err(e) => {
                 other += 1;
@@ -232,9 +236,9 @@ fn route2_stair_coverage_repacked() {
                 continue;
             }
         };
-        let mut groups: Vec<Vec<Tab>> = plan.full_groups.clone();
-        groups.extend(plan.tail.iter().cloned());
-        groups.push(plan.page.clone());
+        let mut groups: Vec<Vec<Tab>> = full_groups;
+        groups.extend(tail);
+        groups.extend(pages);
         let mut classed: Vec<(char, Vec<Tab>)> = Vec::new();
         let mut bad = None;
         for grp in groups {
