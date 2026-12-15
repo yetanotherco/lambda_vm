@@ -4357,7 +4357,10 @@ fn prove_split<'a>(
             None,
             &keep,
             None,
-            multilinear_block::PhaseBOverlap::Off,
+            // Each group's openings beside the next group's argue, as the
+            // one-process prove of a closing level runs them (no prepared
+            // stack in the pipeline); the same bytes either way.
+            phase_b_overlap(&[]),
         )
         .map_err(|e| format!("{e:?}"))?;
         let mut claims = claims_of.into_inner().unwrap_or_else(|e| e.into_inner());
