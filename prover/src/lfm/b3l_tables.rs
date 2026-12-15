@@ -213,14 +213,7 @@ impl B3lShape {
         greedy: bool,
     ) -> Self {
         let tail = if greedy { MIN_CHUNK_LOG } else { tail_log() };
-        Self::of_rows_at(
-            compressions,
-            b2l_compressions,
-            muxes,
-            caps,
-            cap_reads,
-            tail,
-        )
+        Self::of_rows_at(compressions, b2l_compressions, muxes, caps, cap_reads, tail)
     }
 
     fn of_rows_at(
@@ -843,7 +836,11 @@ pub(crate) fn round_prep(i: usize, n: usize) -> [u64; 3] {
 /// The digest length the B2L head's parameter block names: 40 bytes under
 /// BLAKE2b-320, else 32.
 pub(crate) fn b2l_outlen() -> usize {
-    if cfg!(feature = "blake2b-320") { 40 } else { 32 }
+    if cfg!(feature = "blake2b-320") {
+        40
+    } else {
+        32
+    }
 }
 
 /// The `B2L_ROUND` rows' instruction columns at round-table row `i` of `n`
@@ -860,7 +857,11 @@ pub(crate) fn b2l_round_prep(i: usize, n: usize) -> [u64; super::blake2b_lean::r
 
 /// Count every `B3L_XOR` lookup `interactions` (the B2L tables' byte-table
 /// sends) make from one filled `row` into `hist`.
-fn count_xor_sends(interactions: &[stark::lookup::BusInteraction], row: &[FE], hist: &mut TableHist) {
+fn count_xor_sends(
+    interactions: &[stark::lookup::BusInteraction],
+    row: &[FE],
+    hist: &mut TableHist,
+) {
     use math::field::traits::IsPrimeField;
     for i in interactions {
         let m = GoldilocksField::canonical(i.multiplicity.evaluate_with(|c| row[c]).value());
@@ -915,9 +916,14 @@ pub fn add_b2l_traces(
     let shape = B3lShape::of_program(program);
     let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
     let sends = |v: Vec<stark::lookup::BusInteraction>| -> Vec<stark::lookup::BusInteraction> {
-        v.into_iter().filter(|i| i.bus_id == lean::XOR_BUS).collect()
+        v.into_iter()
+            .filter(|i| i.bus_id == lean::XOR_BUS)
+            .collect()
     };
-    let (round_sends, head_sends) = (sends(b2::round_interactions()), sends(b2::head_interactions()));
+    let (round_sends, head_sends) = (
+        sends(b2::round_interactions()),
+        sends(b2::head_interactions()),
+    );
     let mut rounds_all = zeroed_fe_vec(b2::ROUNDS * n * rw);
     let mut heads_all = zeroed_fe_vec(n * hw);
     let fill = |k: usize, rrows: &mut [FE], hrow: &mut [FE], h: &mut TableHist| {
@@ -953,7 +959,11 @@ pub fn add_b2l_traces(
         }
         h
     };
-    let hold_b2 = if hold == B3lHold::Records { B3lHold::Narrow } else { hold };
+    let hold_b2 = if hold == B3lHold::Records {
+        B3lHold::Narrow
+    } else {
+        hold
+    };
     let chunked = |all: &[FE], width: usize, real: usize, chunks: &[usize]| -> Vec<HeldTable> {
         let mut start = 0usize;
         chunks
