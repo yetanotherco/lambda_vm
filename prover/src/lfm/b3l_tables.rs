@@ -38,6 +38,13 @@ pub const CHUNK_LOG: u32 = lean::MAX_CHUNK_LOG;
 /// The smallest chunk a remainder is padded up to.
 pub const MIN_CHUNK_LOG: u32 = lean::MIN_CHUNK_LOG;
 
+/// The `B2L_ROUND` chunk cap, 2^18 rows. A format constant (prover and
+/// verifier both cut through [`LeanFamily::chunk_log`]). The round's 482
+/// interactions pad to a 512-slot GKR tree whose quartic hand-back promise is
+/// 64 * rows * (482 + 256) bytes: 23.06 GiB at 2^19, over one 32 GB card's
+/// levels budget, 11.53 GiB at 2^18, so each full chunk fits its own bin.
+pub const B2L_ROUND_CHUNK_LOG: u32 = 18;
+
 pub const ROUND_NAME: &str = "B3L_ROUND";
 pub const HEAD_NAME: &str = "B3L_HEAD";
 pub const TABLE_NAME: &str = "B3L_XOR";
@@ -102,13 +109,12 @@ impl LeanFamily {
     ];
 
     /// The family's chunk cap, a log: [`CHUNK_LOG`] for the rounds and heads,
-    /// [`MUX_CHUNK_LOG`] for the selects and the cap tables and reads.
+    /// [`B2L_ROUND_CHUNK_LOG`] for the BLAKE2b rounds, [`MUX_CHUNK_LOG`] for
+    /// the selects and the cap tables and reads.
     pub const fn chunk_log(self) -> u32 {
         match self {
-            LeanFamily::Rounds
-            | LeanFamily::Heads
-            | LeanFamily::B2lRounds
-            | LeanFamily::B2lHeads => CHUNK_LOG,
+            LeanFamily::Rounds | LeanFamily::Heads | LeanFamily::B2lHeads => CHUNK_LOG,
+            LeanFamily::B2lRounds => B2L_ROUND_CHUNK_LOG,
             LeanFamily::Muxes | LeanFamily::Caps | LeanFamily::CapReads => MUX_CHUNK_LOG,
         }
     }

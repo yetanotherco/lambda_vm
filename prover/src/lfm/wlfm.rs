@@ -281,7 +281,7 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
         && within(&b3l.muxes, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.caps, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.cap_reads, super::b3l_tables::MUX_CHUNK_LOG)
-        && within(b3l.b2l_rounds(), super::b3l_tables::CHUNK_LOG)
+        && within(b3l.b2l_rounds(), super::b3l_tables::B2L_ROUND_CHUNK_LOG)
         && within(b3l.b2l_heads(), super::b3l_tables::CHUNK_LOG)
 }
 
