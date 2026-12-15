@@ -54,6 +54,28 @@ fn multiply_and_square() {
     let mut b: Vec<_> = (1001..=1513).map(element).collect();
     a[0] = Fp4E::new([u64::MAX, GOLDILOCKS_PRIME, u64::MAX - 1, u64::MAX].map(Base::from_raw));
     b[0] = Fp4E::new([u64::MAX; EXT_DEGREE].map(Base::from_raw));
+    // 121 pairs of raw limbs at 0, near 2^32, near p and near 2^64: they drive the 192-bit sums,
+    // their carries and the times-7 wrap to their extremes.
+    let p = GOLDILOCKS_PRIME;
+    let edges = [
+        0,
+        1,
+        7,
+        (1 << 32) - 1,
+        1 << 32,
+        p - 1,
+        p,
+        p + 1,
+        1 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    for i in 0..edges.len() * edges.len() {
+        let limbs =
+            |seed: usize| std::array::from_fn(|k| edges[(seed + 3 * k * (k + 1)) % edges.len()]);
+        a.push(Fp4E::new(limbs(i / edges.len()).map(Base::from_raw)));
+        b.push(Fp4E::new(limbs(i % edges.len() + 5).map(Base::from_raw)));
+    }
     let want: Vec<_> = a.iter().zip(&b).map(|(x, y)| x * y).collect();
     assert_eq!(
         decode(&math_cuda::ext3_mul_u64(&raw(&a), &raw(&b)).unwrap()),
