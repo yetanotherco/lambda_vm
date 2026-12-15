@@ -1700,7 +1700,7 @@ fn level1_program_fault_for_test(mut program: LfmProgram) -> LfmProgram {
 #[cfg(test)]
 pub(crate) mod test_hooks;
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "test-security")))]
 mod base_feed_tests;
 
 /// Tests only: the first cell of the first non-empty column of `columns`
@@ -6493,7 +6493,7 @@ pub(crate) struct BaseSinks<'a> {
     pub(crate) on_group: crate::block_whir::GroupObserver<'a>,
     /// What this process did not open ([`Level1Feed`]).
     // Read by a pair's coordinator's base and the tests; the one-machine base opens every group.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) feed: &'a Level1Feed,
 }
 
@@ -6505,7 +6505,7 @@ pub(crate) struct Level1Feed {
 }
 
 // A pair's coordinator's base and the tests feed it; the one-machine base opens every group.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 impl Level1Feed {
     /// Group `group`'s level-1 words ([`super::whir_block::group_arena_words`] over its opening),
     /// made elsewhere under the level-1 plan whose id is `plan` ([`WhirBlockPlan::id`]). Level 1
@@ -6579,7 +6579,7 @@ type OpenedGroup = (
 );
 
 /// One share of level 1's arena as a base hands it on ([`BaseSinks`]).
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 enum GroupShare {
     /// A group opened here: its words made from the plan on the words' thread.
     Opened(Box<OpenedGroup>),

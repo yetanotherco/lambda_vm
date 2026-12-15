@@ -2,9 +2,11 @@
 //! this process did not hand over (what a pair's coordinator does with its worker's groups) make
 //! the same fixed file as the one-machine run, and words made under another plan are refused.
 //!
-//! Box tier (`.config/cuda-identity-tests.txt`): it proves a real ethrex block on route 2's fixed
-//! chain three times in one process, under the identity runner's deterministic grind and trace
-//! hash. The guest is `LAMBDA_VM_TEST_CLUSTER_ETHREX_ELF` (default: the repository's built
+//! Box tier, at the PRODUCTION posture with a card (`--features cuda`, without `test-security`):
+//! route 2's fixed chain is built for the production base (at the test posture its level 1
+//! refuses the base's paths, "route 2 chain: round 0's path"), so no identity list that builds
+//! with `test-security` can run it. It proves a real ethrex block on the fixed chain three times
+//! in one process, under `LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1`. The guest is `LAMBDA_VM_TEST_CLUSTER_ETHREX_ELF` (default: the repository's built
 //! `executor/program_artifacts/rust/ethrex.elf`), the block `LAMBDA_VM_TEST_CLUSTER_ETHREX_INPUT`
 //! (default: `executor/tests/ethrex_10_transfers.bin`). It installs the process format, so it runs
 //! only in a process of its own (`DEFAULT_BLOCK_CHILD`, as the default prover's tests).
@@ -140,7 +142,7 @@ fn fixed_file(elf: &[u8], input: &[u8], feeding: Feeding) -> Result<Vec<u8>, Str
 /// groups' words fed in as a pair's worker's would be: the same bytes. Then words named under
 /// another plan: refused by name before level 1 is proved.
 #[test]
-#[ignore = "proves a real ethrex block on the fixed chain three times; box tier, deterministic grind"]
+#[ignore = "proves a real ethrex block on the fixed chain three times; box tier at production, deterministic grind"]
 fn words_fed_for_half_the_groups_make_the_one_machine_fixed_file() {
     assert!(
         std::env::var_os(super::DEFAULT_BLOCK_CHILD_ENV).is_some(),
