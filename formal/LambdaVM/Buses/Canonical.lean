@@ -67,11 +67,15 @@ theorem canonical_cons {c : RawChannel (F p)} {l : List (RawChannel (F p))}
 
 /-- Peel the channel list one entry at a time, closing each by evaluating `busOf` on a string
 literal; the `rfl` that follows then meets two syntactically equal channels, so no `Guarantees`
-closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions. -/
+closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions.
+If a channel is not the canonical one, the peeling stops there and the error names it as the
+head of the remaining list. -/
 macro "canonical_channels" : tactic =>
-  `(tactic| repeat first
-      | exact canonical_nil
-      | refine canonical_cons rfl ?_)
+  `(tactic| (
+    repeat (first | exact canonical_nil | refine canonical_cons rfl ?_)
+    first
+      | done
+      | fail "canonical_channels: the head of this list is not its bus's modelChannels entry"))
 
 /-! ## The six chips -/
 
