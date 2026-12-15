@@ -150,7 +150,7 @@ mod closing_tests;
 #[cfg(test)]
 mod level_split_probe;
 #[cfg(all(test, feature = "parallel"))]
-mod level_split_tests;
+pub(crate) mod level_split_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;

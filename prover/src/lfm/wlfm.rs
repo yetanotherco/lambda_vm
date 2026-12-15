@@ -4127,6 +4127,26 @@ pub(crate) trait GroupExchange {
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
 
+/// The worker's groups of a split level, as both processes derive them from
+/// the level they both built (never sent): the levels' two-card price
+/// assignment's card 1 ([`stark::phase_b_split::assign_cards`] of
+/// [`level_group_prices`]). None when the level has one group or the
+/// assignment leaves either side empty: the coordinator then proves the
+/// level alone, with no exchange.
+pub(crate) fn split_worker_groups(artifacts: &WlfmArtifacts) -> Vec<usize> {
+    let prices = level_group_prices(artifacts);
+    let worker: Vec<usize> = stark::phase_b_split::assign_cards(&prices, &[])
+        .iter()
+        .enumerate()
+        .filter(|&(_, &card)| card == 1)
+        .map(|(g, _)| g)
+        .collect();
+    if worker.is_empty() || worker.len() == prices.len() {
+        return Vec::new();
+    }
+    worker
+}
+
 /// One opened group as the exchange carries it: its canonical index, its
 /// parts and its per-column claims (what a closing level's closing opening
 /// reads; empty on other levels). The claims are prover data, never proof

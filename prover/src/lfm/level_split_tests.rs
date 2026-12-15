@@ -90,7 +90,7 @@ fn bytes(proof: &WlfmProof) -> Vec<u8> {
 
 /// The lean fixture under the fixed chain's level-1 levers (a closing level),
 /// one stacked polynomial a group so that it has several groups.
-fn closing_fixture() -> (super::compiler::LfmProgram, super::wlfm::WlfmBuild) {
+pub(crate) fn closing_fixture() -> (super::compiler::LfmProgram, super::wlfm::WlfmBuild) {
     use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, levers_bound};
     let program = super::b3l_wlfm_tests::honest();
     let levers: WlfmLevers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
@@ -100,11 +100,11 @@ fn closing_fixture() -> (super::compiler::LfmProgram, super::wlfm::WlfmBuild) {
     (program, build)
 }
 
-const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
+pub(crate) const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
 
 /// The tests' thread settings: few queries, no grind, one stacked polynomial
 /// a group. Thread-local, so each side's thread takes them.
-fn settings() -> (test_format::Override, test_format::GroupPolysOverride) {
+pub(crate) fn settings() -> (test_format::Override, test_format::GroupPolysOverride) {
     (
         test_format::set(Some(2)),
         test_format::set_group_polys(1),

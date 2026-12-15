@@ -212,12 +212,7 @@ fn split_level1(
     let groups = a.sizes.len();
     let prices = super::wlfm::level_group_prices(a);
     let worker = if worker.is_empty() {
-        stark::phase_b_split::assign_cards(&prices, &[])
-            .iter()
-            .enumerate()
-            .filter(|&(_, &card)| card == 1)
-            .map(|(g, _)| g)
-            .collect()
+        super::wlfm::split_worker_groups(a)
     } else {
         worker
     };

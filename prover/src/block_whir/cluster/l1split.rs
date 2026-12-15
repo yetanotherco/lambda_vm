@@ -1,0 +1,443 @@
+//! Route 2's pair, stage 2 (design D-ROUTE2-PAIR piece 9): the fixed chain's
+//! level 1 proved on both hosts. The worker fills the whole level 1 from the
+//! same arena the coordinator lands (its own base groups' words, the
+//! coordinator's through [`Kind::L1Piece`], the front from Bind), commits and
+//! opens its level-1 groups ([`crate::lfm::wlfm::split_worker_groups`], derived
+//! on both sides from the level they both built, never sent), and sends them;
+//! the coordinator assembles, opens the closing stack and checks the whole
+//! proof ([`crate::lfm::wlfm::prove_wlfm_traces_split`]).
+//!
+//! Wire: [`Kind::L1Receipts`] both ways once each side has committed its
+//! groups, then [`Kind::L1Parts`] (the worker's opened groups and their
+//! claims) under the front's seal. Each message names the fixed level-1
+//! plan. A worker that cannot prove its share sends what the coordinator
+//! waits for next, empty, and the coordinator proves the worker's groups
+//! itself; so does a coordinator whose wait ends or whose peer finished.
+
+use super::wire::{self, Attempt, Connection, Digest32, Kind};
+use crate::lfm::LfmWord;
+use crate::lfm::wlfm::{Committed, GroupExchange, GroupParts, OpenedGroups};
+use crate::tables::types::{GoldilocksExtension as E, GoldilocksField as F};
+use math::field::element::FieldElement;
+use multilinear::whir_commit::Commitment;
+use std::io;
+use std::time::{Duration, Instant};
+
+/// How long either side waits for the other's level-1 receipts or parts
+/// before the coordinator proves the worker's groups itself.
+pub(super) const L1_PEER_WAIT: Duration = Duration::from_secs(10);
+
+/// A piece of the coordinator's level-1 arena: its index (the front 0, base
+/// group `g` at `g + 1`) and its words, each lane canonical.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1PieceMsg {
+    pub plan: Digest32,
+    pub index: u32,
+    pub words: Vec<[u64; 4]>,
+}
+
+impl L1PieceMsg {
+    pub(super) fn new(plan: Digest32, index: usize, words: &[LfmWord]) -> Self {
+        Self {
+            plan,
+            index: index as u32,
+            words: words
+                .iter()
+                .map(|word| word.map(|lane| lane.canonical()))
+                .collect(),
+        }
+    }
+
+    /// The words, refused unless every lane is canonical.
+    pub(super) fn words(&self) -> io::Result<Vec<LfmWord>> {
+        self.words
+            .iter()
+            .map(|lanes| {
+                let word = lanes.map(crate::tables::types::FE::from);
+                if word
+                    .iter()
+                    .zip(lanes)
+                    .all(|(lane, &raw)| lane.canonical() == raw)
+                {
+                    Ok(word)
+                } else {
+                    Err(wire::invalid("a level-1 piece word is not canonical"))
+                }
+            })
+            .collect()
+    }
+}
+
+/// One side's level-1 receipts, by canonical group. A worker that cannot
+/// prove its share sends none.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1ReceiptsMsg {
+    pub plan: Digest32,
+    pub receipts: Vec<(u32, Committed<E>)>,
+}
+
+/// One opened level-1 group on the wire: its parts and its per-column
+/// claims (points, values).
+type WireGroup = (
+    u32,
+    GroupParts<F, E>,
+    Vec<Vec<FieldElement<E>>>,
+    Vec<FieldElement<E>>,
+);
+
+/// The worker's opened level-1 groups under the front's seal. A worker that
+/// cannot open its share sends none.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1PartsMsg {
+    pub plan: Digest32,
+    pub seal: Commitment,
+    pub parts: Vec<WireGroup>,
+}
+
+fn receipts_msg(plan: Digest32, own: &[(usize, Committed<E>)]) -> L1ReceiptsMsg {
+    L1ReceiptsMsg {
+        plan,
+        receipts: own.iter().map(|(g, r)| (*g as u32, r.clone())).collect(),
+    }
+}
+
+/// The receipts of `msg` for exactly the groups `want`, else an error (the
+/// coordinator then proves those groups itself).
+fn receipts_for(
+    plan: Digest32,
+    msg: L1ReceiptsMsg,
+    want: &[usize],
+    whose: &str,
+) -> Result<Vec<(usize, Committed<E>)>, String> {
+    if msg.plan != plan {
+        return Err(format!("the {whose}'s level-1 receipts are for another plan"));
+    }
+    let receipts: Vec<(usize, Committed<E>)> = msg
+        .receipts
+        .into_iter()
+        .map(|(g, r)| (g as usize, r))
+        .collect();
+    let groups: Vec<usize> = receipts.iter().map(|(g, _)| *g).collect();
+    if groups != want {
+        return Err(format!(
+            "the {whose}'s level-1 receipts are for groups {groups:?}, not {want:?}"
+        ));
+    }
+    Ok(receipts)
+}
+
+/// The coordinator's end: it reads the worker's frames itself.
+pub(super) struct CoordinatorL1Split<'a> {
+    pub peer: &'a Connection,
+    pub attempt: Attempt,
+    pub plan: Digest32,
+    /// The worker's groups ([`crate::lfm::wlfm::split_worker_groups`]).
+    pub worker: Vec<usize>,
+    pub wait: Duration,
+}
+
+impl CoordinatorL1Split<'_> {
+    fn read(&self, kind: Kind) -> Result<rkyv::util::AlignedVec, String> {
+        let deadline = Instant::now() + self.wait;
+        // A worker that does not share level 1 sends its Finish instead: read
+        // whole, so the session's stream stays in step.
+        let (_, got, bytes) = self
+            .peer
+            .reader()
+            .receive(deadline, Some(self.attempt), &[kind, Kind::Finish])
+            .map_err(|e| e.to_string())?;
+        if got == Kind::Finish {
+            return Err(format!("the worker finished without its level-1 {kind:?}"));
+        }
+        Ok(bytes)
+    }
+}
+
+impl GroupExchange for CoordinatorL1Split<'_> {
+    fn own(&self, groups: usize) -> Vec<usize> {
+        (0..groups).filter(|g| !self.worker.contains(g)).collect()
+    }
+
+    fn assembles(&self) -> bool {
+        true
+    }
+
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        self.peer
+            .send(
+                Instant::now() + self.wait,
+                self.attempt,
+                Kind::L1Receipts,
+                &receipts_msg(self.plan, own),
+            )
+            .map_err(|e| e.to_string())?;
+        let bytes = self.read(Kind::L1Receipts)?;
+        let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        receipts_for(self.plan, msg, &self.worker, "worker")
+    }
+
+    fn send_parts(&mut self, _seal: &Commitment, _own: OpenedGroups) -> Result<(), String> {
+        Err("the coordinator sends no parts".into())
+    }
+
+    fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String> {
+        let bytes = self.read(Kind::L1Parts)?;
+        eprintln!("L1 SPLIT: the worker's parts, {} bytes", bytes.len());
+        let msg: L1PartsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        if msg.plan != self.plan || msg.seal != *seal {
+            return Err("the worker's level-1 parts are under another plan or front".into());
+        }
+        Ok(msg
+            .parts
+            .into_iter()
+            .map(|(g, parts, points, values)| (g as usize, parts, (points, values)))
+            .collect())
+    }
+}
+
+/// The worker's end: it reads the coordinator's receipts itself.
+pub(super) struct WorkerL1Split<'a> {
+    pub socket: &'a Connection,
+    pub attempt: Attempt,
+    pub plan: Digest32,
+    /// This worker's groups ([`crate::lfm::wlfm::split_worker_groups`]).
+    pub worker: Vec<usize>,
+    pub wait: Duration,
+    pub receipts_sent: bool,
+    pub parts_sent: bool,
+}
+
+impl WorkerL1Split<'_> {
+    /// A share that failed sends what the coordinator waits for next, empty:
+    /// the coordinator then proves the worker's groups at once.
+    pub(super) fn abstain(&mut self) {
+        let deadline = Instant::now() + self.wait;
+        let sent = if !self.receipts_sent {
+            self.receipts_sent = true;
+            self.socket.send(
+                deadline,
+                self.attempt,
+                Kind::L1Receipts,
+                &receipts_msg(self.plan, &[]),
+            )
+        } else if !self.parts_sent {
+            self.parts_sent = true;
+            self.socket.send(
+                deadline,
+                self.attempt,
+                Kind::L1Parts,
+                &L1PartsMsg {
+                    plan: self.plan,
+                    seal: [0; 32],
+                    parts: Vec::new(),
+                },
+            )
+        } else {
+            return;
+        };
+        if let Err(error) = sent {
+            eprintln!("L1 SPLIT: the worker's abstention was not sent: {error}");
+        }
+    }
+}
+
+impl GroupExchange for WorkerL1Split<'_> {
+    fn own(&self, _groups: usize) -> Vec<usize> {
+        self.worker.clone()
+    }
+
+    fn assembles(&self) -> bool {
+        false
+    }
+
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        self.socket
+            .send(
+                Instant::now() + self.wait,
+                self.attempt,
+                Kind::L1Receipts,
+                &receipts_msg(self.plan, own),
+            )
+            .map_err(|e| e.to_string())?;
+        self.receipts_sent = true;
+        let (_, _, bytes) = self
+            .socket
+            .reader()
+            .receive(
+                Instant::now() + self.wait,
+                Some(self.attempt),
+                &[Kind::L1Receipts],
+            )
+            .map_err(|e| e.to_string())?;
+        let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        let mut theirs: Vec<usize> = msg.receipts.iter().map(|(g, _)| *g as usize).collect();
+        theirs.sort_unstable();
+        receipts_for(self.plan, msg, &theirs, "coordinator")
+    }
+
+    fn send_parts(&mut self, seal: &Commitment, own: OpenedGroups) -> Result<(), String> {
+        let msg = L1PartsMsg {
+            plan: self.plan,
+            seal: *seal,
+            parts: own
+                .into_iter()
+                .map(|(g, parts, (points, values))| (g as u32, parts, points, values))
+                .collect(),
+        };
+        let bytes = self
+            .socket
+            .send_sized(Instant::now() + self.wait, self.attempt, Kind::L1Parts, &msg)
+            .map_err(|e| e.to_string())?;
+        self.parts_sent = true;
+        eprintln!("L1 SPLIT: the worker's parts sent, {bytes} bytes");
+        Ok(())
+    }
+
+    fn peer_parts(&mut self, _seal: &Commitment) -> Result<OpenedGroups, String> {
+        Err("the worker assembles nothing".into())
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod tests {
+    use super::*;
+    use crate::lfm::level_split_tests::{HASHER, closing_fixture, settings};
+    use crate::lfm::wlfm::{
+        WlfmProof, WlfmProving, execute_and_fill, prove_wlfm_traces_observed,
+        prove_wlfm_traces_split, split_worker_groups,
+    };
+
+    fn bytes(proof: &WlfmProof) -> Vec<u8> {
+        rkyv::to_bytes::<rkyv::rancor::Error>(proof)
+            .unwrap()
+            .to_vec()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Worker {
+        Honest,
+        /// Commits, then abstains before its parts (as a failed opening does).
+        FailsAfterReceipts,
+        /// Abstains at once (as a failed fill does).
+        FailsAtOnce,
+        /// Sends its Finish instead of any level-1 frame.
+        Finishes,
+    }
+
+    /// The lean fixture's closing level proved whole, then split over an
+    /// authenticated loopback connection pair under each worker case: the
+    /// same bytes every time.
+    #[test]
+    fn a_closing_level_split_over_tcp_is_the_whole_level_byte_for_byte() {
+        let _settings = settings();
+        let (program, build) = closing_fixture();
+        let groups = build.artifacts.sizes.len();
+        let worker = split_worker_groups(&build.artifacts);
+        assert!(
+            !worker.is_empty() && worker.len() < groups,
+            "the fixture splits: {worker:?} of {groups}"
+        );
+        let fill = || execute_and_fill(&program, &[], HASHER).expect("executes");
+        let whole = prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
+            .expect("the whole level proves");
+        let plan = [7u8; 32];
+        let attempt = [9u8; 16];
+        for case in [
+            Worker::Honest,
+            Worker::FailsAfterReceipts,
+            Worker::FailsAtOnce,
+            Worker::Finishes,
+        ] {
+            let (c_conn, w_conn) = wire::tests::authenticated_pair();
+            let split = std::thread::scope(|scope| {
+                let share = scope.spawn(|| {
+                    let _settings = settings();
+                    let mut end = WorkerL1Split {
+                        socket: &w_conn,
+                        attempt,
+                        plan,
+                        worker: worker.clone(),
+                        wait: Duration::from_secs(5),
+                        receipts_sent: false,
+                        parts_sent: false,
+                    };
+                    match case {
+                        Worker::Honest => {
+                            prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {}).map(|_| ())
+                        }
+                        Worker::FailsAfterReceipts => {
+                            // Its receipts go; its opening "fails".
+                            struct Failing<'e, 'a>(&'e mut WorkerL1Split<'a>);
+                            impl GroupExchange for Failing<'_, '_> {
+                                fn own(&self, groups: usize) -> Vec<usize> {
+                                    self.0.own(groups)
+                                }
+                                fn assembles(&self) -> bool {
+                                    false
+                                }
+                                fn receipts(
+                                    &mut self,
+                                    own: &[(usize, Committed<E>)],
+                                ) -> Result<Vec<(usize, Committed<E>)>, String> {
+                                    self.0.receipts(own)
+                                }
+                                fn send_parts(
+                                    &mut self,
+                                    _seal: &Commitment,
+                                    _own: OpenedGroups,
+                                ) -> Result<(), String> {
+                                    Err("the worker's opening failed".into())
+                                }
+                                fn peer_parts(
+                                    &mut self,
+                                    seal: &Commitment,
+                                ) -> Result<OpenedGroups, String> {
+                                    self.0.peer_parts(seal)
+                                }
+                            }
+                            let r = prove_wlfm_traces_split(
+                                &build,
+                                fill(),
+                                &mut Failing(&mut end),
+                                &|_| {},
+                            );
+                            assert!(r.is_err(), "the failing share returned Ok");
+                            end.abstain();
+                            Ok(())
+                        }
+                        Worker::FailsAtOnce => {
+                            end.abstain();
+                            Ok(())
+                        }
+                        Worker::Finishes => w_conn
+                            .write_frame(Instant::now() + L1_PEER_WAIT, Kind::Finish, attempt, &[])
+                            .map_err(|e| e.to_string()),
+                    }
+                });
+                let mut end = CoordinatorL1Split {
+                    peer: &c_conn,
+                    attempt,
+                    plan,
+                    worker: worker.clone(),
+                    wait: Duration::from_secs(5),
+                };
+                let proof = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
+                share.join().unwrap().unwrap();
+                proof
+                    .unwrap_or_else(|e| panic!("{case:?}: {e}"))
+                    .expect("the coordinator assembles")
+            });
+            assert!(
+                bytes(&whole) == bytes(&split),
+                "{case:?}: the split level's proof differs from the whole level's"
+            );
+            println!("L1 SPLIT TCP TEST: {case:?} identical");
+        }
+    }
+}
