@@ -46,12 +46,15 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// suite's name after the version. The 128-bit suite's entries stay version 7 byte for byte.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_VERSION: u8 = 7;
+/// 9 (lane 125): the 160-bit suite's fixed chain's last level commits its instruction prefix on
+/// one closing stack (`WlfmPrep::ClosingHost`); the entry carries that level's shape record
+/// ([`LastShape`]) so the verifier loads with no re-derivation.
 #[cfg(feature = "blake2b-320")]
-pub(crate) const KEY_VERSION: u8 = 8;
+pub(crate) const KEY_VERSION: u8 = 9;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE_VERSION: (u8, &str) = (8, "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (9, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
 const OTHER_SUITE_VERSION: (u8, &str) = (7, "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version from version 8 on: the hash and its
@@ -151,6 +154,129 @@ pub(crate) struct FixedKeyEntry {
     pub last_id: Node,
     /// The last level's program and levers (piece 6 writes and reads it).
     pub last_level: Vec<u8>,
+    /// Lane 125 (key version 9, 160-bit suite only): the last level's stated shape, from which the
+    /// verifier rebuilds its artifacts with no re-derivation ([`LastShape::artifacts`]). `None` in
+    /// the 128-bit suite (its bytes are version 7's).
+    pub last_shape: Option<LastShape>,
+}
+
+/// ★ Lane 125: a host-verified closing last level's stated shape: each LFM chip's table rows, the
+/// lean tables' chunks (rounds, heads, muxes, caps, cap reads, B2L rounds, B2L heads) and its
+/// chains' round form. With the verifier's own levers and the provenance's last closing roots it
+/// gives the level's artifacts; their identity must be the entry's `last_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LastShape {
+    pub lfm_chunks: Vec<Vec<u32>>,
+    pub b3l: [Vec<u32>; 7],
+    pub rounds: Option<u8>,
+}
+
+impl LastShape {
+    /// The shape of `a` (a host-verified closing level's artifacts).
+    pub(crate) fn of(a: &crate::lfm::wlfm::WlfmArtifacts) -> Self {
+        let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+        let b = &a.b3l;
+        Self {
+            lfm_chunks: a.lfm_chunks.iter().map(|c| v(c)).collect(),
+            b3l: [
+                v(&b.rounds),
+                v(&b.heads),
+                v(&b.muxes),
+                v(&b.caps),
+                v(&b.cap_reads),
+                v(b.b2l_rounds()),
+                v(b.b2l_heads()),
+            ],
+            rounds: a.rounds,
+        }
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        let list = |out: &mut Vec<u8>, l: &[u32]| {
+            put_u32(out, l.len());
+            l.iter()
+                .for_each(|&n| out.extend_from_slice(&n.to_le_bytes()));
+        };
+        put_u32(out, self.lfm_chunks.len());
+        for c in &self.lfm_chunks {
+            list(out, c);
+        }
+        for l in &self.b3l {
+            list(out, l);
+        }
+        match self.rounds {
+            None => out.push(0),
+            Some(r) => out.extend_from_slice(&[1, r]),
+        }
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+        let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
+            let n = get_count(r, MAX_ROOTS, "last-level chunks")?;
+            (0..n).map(|_| get_u32(r)).collect()
+        };
+        let n = get_count(r, 64, "last-level chips")?;
+        let lfm_chunks = (0..n).map(|_| list(r)).collect::<Result<_, _>>()?;
+        let mut b3l: [Vec<u32>; 7] = Default::default();
+        for l in &mut b3l {
+            *l = list(r)?;
+        }
+        let rounds = match get_u8(r)? {
+            0 => None,
+            1 => Some(get_u8(r)?),
+            b => return Err(format!("a round-form flag byte {b}")),
+        };
+        Ok(Self {
+            lfm_chunks,
+            b3l,
+            rounds,
+        })
+    }
+
+    /// ★ The last level's artifacts: this shape under the verifier's OWN rate and levers for the
+    /// last level of a `level_count`-level fixed chain at `compression` (code constants, never the
+    /// entry's), and `roots`, the provenance's last closing roots. No program is derived.
+    pub(crate) fn artifacts(
+        &self,
+        compression: ProofCompression,
+        level_count: usize,
+        roots: Vec<Node>,
+    ) -> Result<crate::lfm::wlfm::WlfmArtifacts, String> {
+        use crate::lfm::levels::{ChainKind, levers_bound};
+        let last = compression.last();
+        let levers = levers_bound(last, ChainKind::FixedClosing, level_count, true);
+        let rate = last.rate;
+        let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+        #[cfg_attr(
+            not(any(feature = "blake2b-256", feature = "blake2b-320")),
+            allow(unused_mut)
+        )]
+        let mut b3l = crate::lfm::b3l_tables::B3lShape {
+            rounds: u(&self.b3l[0]),
+            heads: u(&self.b3l[1]),
+            muxes: u(&self.b3l[2]),
+            caps: u(&self.b3l[3]),
+            cap_reads: u(&self.b3l[4]),
+            ..Default::default()
+        };
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        {
+            b3l.b2l_rounds = u(&self.b3l[5]);
+            b3l.b2l_heads = u(&self.b3l[6]);
+        }
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        if !self.b3l[5].is_empty() || !self.b3l[6].is_empty() {
+            return Err("B2L chunks in a suite with no BLAKE2b tables".into());
+        }
+        crate::lfm::wlfm::closing_host_artifacts(
+            self.lfm_chunks.iter().map(|c| u(c)).collect(),
+            b3l,
+            rate,
+            levers,
+            self.rounds,
+            roots,
+        )
+    }
 }
 
 /// The verifier's own format words: the tag and the full text (N4-5).
@@ -289,6 +415,14 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
+        #[cfg(feature = "blake2b-320")]
+        match &self.last_shape {
+            Some(shape) => {
+                out.push(1);
+                shape.put(&mut out);
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
     }
@@ -390,6 +524,14 @@ impl FixedKeyEntry {
         let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
+        #[cfg(feature = "blake2b-320")]
+        let last_shape = match get_u8(&mut r)? {
+            0 => None,
+            1 => Some(LastShape::get(&mut r)?),
+            b => return Err(format!("a last-shape flag byte {b}")),
+        };
+        #[cfg(not(feature = "blake2b-320"))]
+        let last_shape = None;
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
             return Err(format!("{} bytes after the entry", r.left()));
@@ -424,6 +566,7 @@ impl FixedKeyEntry {
             },
             last_id,
             last_level,
+            last_shape,
         })
     }
 
@@ -743,6 +886,7 @@ pub(crate) mod tests {
             },
             last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
+            last_shape: None,
         }
     }
 

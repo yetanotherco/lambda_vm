@@ -428,6 +428,11 @@ pub(crate) fn fixed_level1_shape(plan: &WhirBlockPlan) -> Result<(Vec<u8>, Vec<u
     Ok((shape.table_num_vars, shape.sizes))
 }
 
+/// Lane 125: whether route 2's fixed chain's last level is a committed closing level
+/// ([`WlfmPrep::ClosingHost`]) rather than an evaluated one. A suite constant: the 160-bit suite's
+/// fixed chain only; the 128-bit suite's stays evaluated, byte for byte.
+pub(crate) const FIXED_LAST_COMMITTED: bool = cfg!(feature = "blake2b-320");
+
 /// [`levers_bound`] before its keyed cuts.
 fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLevers {
     match kind {
@@ -438,6 +443,13 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
         // The fixed chain's non-last levels on ONE closing stack each (the G2 form).
         ChainKind::FixedClosing if !is_last => WlfmLevers {
             prep: WlfmPrep::Closing,
+            ..levers_for(last, is_last)
+        },
+        // Lane 125 (160-bit suite): the fixed chain's LAST level commits its instruction prefix on
+        // one closing stack too, verified by the host against the key's closing roots
+        // ([`WlfmPrep::ClosingHost`]): the verifier holds no column and derives none.
+        ChainKind::FixedClosing if FIXED_LAST_COMMITTED => WlfmLevers {
+            prep: WlfmPrep::ClosingHost,
             ..levers_for(last, is_last)
         },
         _ => {
@@ -1173,7 +1185,7 @@ pub(super) fn stack_place(
         StackPlace::Host
     } else if let Some(place) = forced {
         place
-    } else if pre.artifacts().prep == WlfmPrep::Closing {
+    } else if pre.artifacts().prep.is_closing() {
         // PoC (G2): a closing stack is opened once, after every group: let go
         // at once and revived then over its narrow store (measured faster
         // than held: 0.08 vs 0.19 s on 250 M cells).
@@ -3470,7 +3482,7 @@ fn stamp_build(index: usize, build: &WlfmBuild, lap: &mut Lap) {
     let (prepare, commit) = build.secs();
     let [tables, columns, third] = build.prepare_split();
     let third_name = match build.artifacts.prep {
-        WlfmPrep::Stacked | WlfmPrep::Closing => "stacks",
+        WlfmPrep::Stacked | WlfmPrep::Closing | WlfmPrep::ClosingHost => "stacks",
         WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => "identity",
     };
     verify_stamps::stamp_part(&format!("level {index} tables"), tables);

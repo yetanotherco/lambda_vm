@@ -595,7 +595,13 @@ pub const LAST_FILE_VERSION_COMPRESSION_EARLIER: u8 = 5;
 /// compression header, ZERO group-point sets (its levels are closing levels: no level-1 points),
 /// then the tight last proof. Today's reader refuses it by version, and the fixed reader refuses
 /// today's file by version ([`fixed_file_body`], [`super::levels_file::BlockLevelsFile::from_fixed_published`]).
+#[cfg(not(feature = "blake2b-320"))]
 pub const FIXED_FILE_VERSION: u8 = 6;
+/// Lane 125 (160-bit suite): the fixed chain's last level is a host-verified closing level
+/// ([`super::wlfm::WlfmPrep::ClosingHost`]): the tight body carries its one closing opening. 8, not
+/// 7 ([`LAST_FILE_VERSION_COMPRESSION`]'s) or 8 (the pair's split file, lane 123).
+#[cfg(feature = "blake2b-320")]
+pub const FIXED_FILE_VERSION: u8 = 9;
 
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
