@@ -1415,7 +1415,13 @@ pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
 fn pair_order(
     metas: &[Metadata],
     format: &BlockFormat,
-) -> Result<(Vec<(usize, usize)>, Option<crate::block_whir::slot_plan::Split>), Error> {
+) -> Result<
+    (
+        Vec<(usize, usize)>,
+        Option<crate::block_whir::slot_plan::Split>,
+    ),
+    Error,
+> {
     use crate::block_whir::slot_plan;
     let cap = format.chain_config(&[]).format.stack;
     let mut labelled = Vec::new();
@@ -3592,7 +3598,11 @@ mod pair_order_tests {
         let format = BlockFormat::DEFAULT;
         let cpu = ("CPU", 42, 21);
         let mut prefix_tables = vec![cpu; 6];
-        prefix_tables.extend([("BRANCH", 20, 18), ("KECCAK_RND", 1480, 16), ("LOCAL_BYTES", 7, 16)]);
+        prefix_tables.extend([
+            ("BRANCH", 20, 18),
+            ("KECCAK_RND", 1480, 16),
+            ("LOCAL_BYTES", 7, 16),
+        ]);
         // Prefix: C, then F (BRANCH + a short KECCAK_RND + its closer).
         let prefix = meta(&prefix_tables, vec![(0..6).collect(), vec![6, 7, 8]]);
         let mut terminal_tables = vec![cpu; 12];
@@ -3606,7 +3616,14 @@ mod pair_order_tests {
         assert_eq!(order, vec![(0, 0), (1, 0), (1, 1), (0, 1), (1, 2), (1, 3)]);
         // K, C, W, E, F: two terminal C groups, one terminal F group.
         assert_eq!(split, Some([0, 2, 0, 0, 1]));
-        let classes = [Some('C'), Some('C'), Some('C'), Some('F'), Some('F'), Some('P')];
+        let classes = [
+            Some('C'),
+            Some('C'),
+            Some('C'),
+            Some('F'),
+            Some('F'),
+            Some('P'),
+        ];
         let labels = slot_plan::split_labels(&classes, split.as_ref()).expect("labels");
         assert_eq!(labels[5], slot_plan::class_label('P', 0).unwrap());
         assert_eq!(labels[1] >> slot_plan::OWNER_BIT & 1, 1);

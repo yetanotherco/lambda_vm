@@ -6610,9 +6610,7 @@ impl<'a> Packer<'a, '_> {
     /// block's last K group by position may be short, and that is the terminal range's.
     fn end_own(&mut self) -> Result<(), Error> {
         let short = self.own.as_ref().is_some_and(|own| {
-            own.each.is_some()
-                && own.keys.len() < slot_plan::FULL[0].1
-                && !own.keys.is_empty()
+            own.each.is_some() && own.keys.len() < slot_plan::FULL[0].1 && !own.keys.is_empty()
         });
         if !short || self.slot.is_none() {
             return self.close_own();
@@ -6633,8 +6631,7 @@ impl<'a> Packer<'a, '_> {
         if let Some(local) = self.local.as_mut() {
             local.own = None;
         }
-        if witness.len() != keys.len() || each.len() != keys.len() || shapes.len() != keys.len()
-        {
+        if witness.len() != keys.len() || each.len() != keys.len() || shapes.len() != keys.len() {
             return Err(Error::Prover(
                 "route 2 pair: a prefix range's KECCAK_RND group out of step".into(),
             ));
@@ -6896,7 +6893,11 @@ impl<'a> Packer<'a, '_> {
         // Route 2 pair, the terminal range: the once-a-block tables join the slot machine's page
         // group (class P, last); a prefix range's go out after its groups as today (its counts
         // are sent, the tables drained, `cluster::range::Built::describe`).
-        let pair_terminal = self.labels.as_ref().and_then(|l| l.owned.as_ref()).is_some()
+        let pair_terminal = self
+            .labels
+            .as_ref()
+            .and_then(|l| l.owned.as_ref())
+            .is_some()
             && self.slot.is_some()
             && self.range.as_ref().is_some_and(|r| r.job.terminal());
         if pair_terminal && let Some(range) = self.range.take() {
@@ -10727,67 +10728,70 @@ fn prove_streamed_on_host<'a>(
                 if let Some(ledger) = ledger {
                     ledger.thread("layout");
                 }
-                let packer = Packer {
-                    open: Vec::new(),
-                    witness: Vec::new(),
-                    open_shapes: Vec::new(),
-                    open_keys: Vec::new(),
-                    group_keys: Vec::new(),
-                    out: gtx,
-                    cap,
-                    max_polys: format.group_polys,
-                    max_groups: format.max_groups,
-                    start,
-                    closed_at: Vec::new(),
-                    blocked: 0.0,
-                    replicated,
-                    range: range.map(|job| RangePack {
-                        job,
-                        globals: Vec::new(),
-                        prepared: None,
-                    }),
-                    ledger,
-                    open_bytes: 0,
-                    own: own_groups.then(|| OwnGroups {
+                let packer =
+                    Packer {
                         open: Vec::new(),
                         witness: Vec::new(),
-                        shapes: Vec::new(),
-                        keys: Vec::new(),
-                        places: Vec::new(),
-                        each: (pair_owner == Some(0)).then(Vec::new),
-                        bytes: 0,
-                        main_places: Vec::new(),
-                        placed: 0,
-                        recorder,
-                    }),
-                    close_ahead: close_ahead.clone(),
-                    local: format.local_lookups().then(|| LocalPack {
-                        air: stream_airs.local_bytes.as_ref(),
-                        fault: deviations.local_bytes,
-                        open: None,
-                        own: None,
-                        made: 0,
-                        places: local_places.clone(),
-                    }),
-                    labels: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some())).then(|| PackLabels {
-                        run_airs,
-                        labeler: slot_plan::Labeler::default(),
-                        owned: pair_owner.map(slot_plan::OwnedLabeler::new),
-                        table: pack_labels,
-                        fault: deviations.class_label_fault,
-                        hold: deviations.hold_class,
-                        held: Vec::new(),
-                    }),
-                    slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some())).then(|| SlotBuf {
-                        run_airs,
-                        stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
-                        items: Vec::new(),
-                        pending: Vec::new(),
-                        last_close: 0.0,
-                        classes: String::new(),
-                        sent: 0,
-                    }),
-                };
+                        open_shapes: Vec::new(),
+                        open_keys: Vec::new(),
+                        group_keys: Vec::new(),
+                        out: gtx,
+                        cap,
+                        max_polys: format.group_polys,
+                        max_groups: format.max_groups,
+                        start,
+                        closed_at: Vec::new(),
+                        blocked: 0.0,
+                        replicated,
+                        range: range.map(|job| RangePack {
+                            job,
+                            globals: Vec::new(),
+                            prepared: None,
+                        }),
+                        ledger,
+                        open_bytes: 0,
+                        own: own_groups.then(|| OwnGroups {
+                            open: Vec::new(),
+                            witness: Vec::new(),
+                            shapes: Vec::new(),
+                            keys: Vec::new(),
+                            places: Vec::new(),
+                            each: (pair_owner == Some(0)).then(Vec::new),
+                            bytes: 0,
+                            main_places: Vec::new(),
+                            placed: 0,
+                            recorder,
+                        }),
+                        close_ahead: close_ahead.clone(),
+                        local: format.local_lookups().then(|| LocalPack {
+                            air: stream_airs.local_bytes.as_ref(),
+                            fault: deviations.local_bytes,
+                            open: None,
+                            own: None,
+                            made: 0,
+                            places: local_places.clone(),
+                        }),
+                        labels: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
+                            .then(|| PackLabels {
+                                run_airs,
+                                labeler: slot_plan::Labeler::default(),
+                                owned: pair_owner.map(slot_plan::OwnedLabeler::new),
+                                table: pack_labels,
+                                fault: deviations.class_label_fault,
+                                hold: deviations.hold_class,
+                                held: Vec::new(),
+                            }),
+                        slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
+                            .then(|| SlotBuf {
+                                run_airs,
+                                stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
+                                items: Vec::new(),
+                                pending: Vec::new(),
+                                last_close: 0.0,
+                                classes: String::new(),
+                                sent: 0,
+                            }),
+                    };
                 // Off the inline path, the prepared columns wait until the
                 // groups are sent.
                 let inline = options.layout_workers == 0;
@@ -11107,9 +11111,14 @@ fn prove_streamed_on_host<'a>(
                                     // group's index in it.
                                     let index = match pair_owner {
                                         // Route 2 pair: the packer's class label.
-                                        Some(_) => group_labels.get(group.index).ok_or_else(|| {
-                                            Error::Prover("route 2 pair: a group without its label".into())
-                                        })?,
+                                        Some(_) => {
+                                            group_labels.get(group.index).ok_or_else(|| {
+                                                Error::Prover(
+                                                    "route 2 pair: a group without its label"
+                                                        .into(),
+                                                )
+                                            })?
+                                        }
                                         None => range.streamed_label(group.index)?,
                                     };
                                     #[cfg(test)]

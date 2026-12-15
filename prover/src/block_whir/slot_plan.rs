@@ -7364,7 +7364,11 @@ mod pair_label_tests {
         let mut labels = Vec::new();
         for (x, (&k, &tk)) in SPLIT_CLASSES.iter().zip(n.iter().zip(t)) {
             for i in 0..k {
-                let l = if i < k - usize::from(tk) { &mut a } else { &mut b };
+                let l = if i < k - usize::from(tk) {
+                    &mut a
+                } else {
+                    &mut b
+                };
                 labels.push(l.label(Some(*x)).expect("label"));
             }
         }
@@ -7413,7 +7417,10 @@ mod pair_label_tests {
             for t in splits {
                 let t: Split = t.try_into().unwrap();
                 if t == [0; 5] {
-                    assert!(split_labels(&classes, Some(&t)).is_err(), "all-zero refused");
+                    assert!(
+                        split_labels(&classes, Some(&t)).is_err(),
+                        "all-zero refused"
+                    );
                     continue;
                 }
                 let labels = split_labels(&classes, Some(&t)).expect("labels");

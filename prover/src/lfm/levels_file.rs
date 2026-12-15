@@ -325,12 +325,12 @@ impl BlockLevelsFile {
         #[cfg(not(test))]
         let version = super::last_level::FIXED_FILE_VERSION;
         // A pair's fixed file names itself by its version; the reader takes either.
-        let version = if bytes.get(FILE_MAGIC.len()) == Some(&super::last_level::FIXED_PAIR_FILE_VERSION)
-        {
-            super::last_level::FIXED_PAIR_FILE_VERSION
-        } else {
-            version
-        };
+        let version =
+            if bytes.get(FILE_MAGIC.len()) == Some(&super::last_level::FIXED_PAIR_FILE_VERSION) {
+                super::last_level::FIXED_PAIR_FILE_VERSION
+            } else {
+                version
+            };
         let (compression, file) = Self::read_published(bytes, expected, version)?;
         super::last_level::fixed_file_body(&file.last_level, compression)?;
         Ok((compression, file))
@@ -706,8 +706,14 @@ mod tests {
         assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
         assert_eq!(read.to_fixed_published_bytes(c).unwrap(), bytes);
         let alone = super::statement_bytes(&pair.statement).unwrap();
-        assert_eq!(super::statement_from_bytes(&alone).unwrap().split, Some([1, 2, 0, 0, 1]));
-        assert_eq!(super::statement_bytes(&one.statement).unwrap().len() + 5, alone.len());
+        assert_eq!(
+            super::statement_from_bytes(&alone).unwrap().split,
+            Some([1, 2, 0, 0, 1])
+        );
+        assert_eq!(
+            super::statement_bytes(&one.statement).unwrap().len() + 5,
+            alone.len()
+        );
         // A version-6 header over the pair's statement: the split is read as the inner file.
         let mut relabelled = bytes.clone();
         relabelled[FILE_MAGIC.len()] = FIXED_FILE_VERSION;

@@ -8552,7 +8552,11 @@ mod label_cell_tests {
             let got = run(label, label);
             assert_eq!(got[..4], got[4..], "label {label:#x}: cell = constant");
             let other = run(label, label ^ (1 << 23));
-            assert_ne!(other[..4], other[4..], "label {label:#x}: the owner bit moves the draw");
+            assert_ne!(
+                other[..4],
+                other[4..],
+                "label {label:#x}: the owner bit moves the draw"
+            );
         }
     }
 }

@@ -998,7 +998,12 @@ impl Route2Leaf {
                     })
                     .ok_or("route 2 fault: no group of two heights")?;
                 let (g, c, hs, _) = &groups[k];
-                let at = arena.len() - R2_V5_TAIL_WORDS - self.classes.len() - members.len() - 2 * groups.len() + 2 * k;
+                let at = arena.len()
+                    - R2_V5_TAIL_WORDS
+                    - self.classes.len()
+                    - members.len()
+                    - 2 * groups.len()
+                    + 2 * k;
                 let h = arena[at] as usize;
                 if (h, arena[at + 1] as usize) != self.openings[*g] {
                     return Err(format!(
@@ -1032,7 +1037,12 @@ impl Route2Leaf {
                     })
                     .ok_or("route 2 fault: no group of two polynomial counts")?;
                 let (g, c, _, ts) = &groups[k];
-                let at = arena.len() - R2_V5_TAIL_WORDS - self.classes.len() - members.len() - 2 * groups.len() + 2 * k;
+                let at = arena.len()
+                    - R2_V5_TAIL_WORDS
+                    - self.classes.len()
+                    - members.len()
+                    - 2 * groups.len()
+                    + 2 * k;
                 let t = arena[at + 1] as usize;
                 if (arena[at] as usize, t) != self.openings[*g] {
                     return Err(format!(
@@ -4484,7 +4494,7 @@ fn group_commit_label(
             .map(super::route2_open::CommitLabel::Cell)
             .ok_or_else(|| format!("group {g}: no LABEL cell in the descriptor")),
         None => Ok(super::route2_open::CommitLabel::Const(
-            plan.commit_label(g) as u64,
+            plan.commit_label(g) as u64
         )),
     }
 }
@@ -4595,9 +4605,7 @@ fn emit_local_challenges(
     // Review R-ROUTE2-DESC-LEAF H1: a bounded local group's entry at the descriptor's (h, t)
     // cells (the same sponge, continued below).
     let (point, mut own) = match r2_entry {
-        Some(o) => {
-            emit_r2_commit_ood_entry(b, label, o, roots, config, plan.digest_words())?
-        }
+        Some(o) => emit_r2_commit_ood_entry(b, label, o, roots, config, plan.digest_words())?,
         None => emit_commit_ood_transcript_labelled(b, label, layout, config, roots),
     };
     if local_fault!(NoLocalRoots) {
@@ -4906,7 +4914,9 @@ fn emit_local_argue(
         mut own,
         z,
         alpha,
-    } = emit_local_challenges(b, plan, g, local, roots, answers, r2_entry, r2_digests, label)?;
+    } = emit_local_challenges(
+        b, plan, g, local, roots, answers, r2_entry, r2_digests, label,
+    )?;
     let store =
         super::whir_batch::hint_local_shaped(b, arena, at, &classes.local.plan, planning.ladder());
     let own_before = plan.route2_leaf.as_ref().map(|_| own.clone());
