@@ -110,11 +110,6 @@ fn length_one_hot(
     sel
 }
 
-/// [`length_one_hot`] for the replay's BLAKE2b tails (honest: `Σ s_c = 1` asserted).
-pub(crate) fn length_one_hot_pub(b: &mut LfmBuilder, len: Felt, reachable: &[usize]) -> Vec<Felt> {
-    length_one_hot(b, len, reachable, Mutation::Honest)
-}
-
 /// `Σ_{c ∈ group} s_c`: one indicator per group of cases. Each is boolean when the `s_c` are a
 /// one-hot and the groups are disjoint.
 fn group_sum(b: &mut LfmBuilder, sel: &[Felt], members: &[usize]) -> Felt {
@@ -1042,6 +1037,12 @@ impl B2CursorSponge {
     pub(crate) fn seeded(b: &mut LfmBuilder, seed: &B2SeedCells) -> Self {
         let cursors = B2_FRONT_CURSORS;
         let zero = b.felt_const(FE::zero());
+        // Review R-B2CTR F1: the head does not range-check a counter word's lanes, so the counter
+        // every compression's count is built on is held below 2^32 here (its canonical value's
+        // low 32 bits recompose to it); the descriptor digest binds it to the native count.
+        let bits = b.bit_dec(seed.counter, 32);
+        let low = edsl::bits_to_felt(b, &bits);
+        b.assert_eq(low, seed.counter);
         let sel = length_one_hot(b, seed.cursor, &cursors, Mutation::Honest);
         for (j, &half) in seed.pending.iter().enumerate() {
             let at_or_past: Vec<usize> = (0..cursors.len()).filter(|&i| cursors[i] <= j).collect();

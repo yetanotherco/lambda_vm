@@ -2235,6 +2235,11 @@ pub(crate) fn emit_stream_absorb(
 ) -> Ext {
     use super::builder::{B3Block, B3Cv, Cell};
     use crypto::hash::blake3::{BLAKE3_IV, chain};
+    // Under BLAKE2b: one final compression at the segment's length, a cell (the data-counter
+    // head); the test mutations are BLAKE3's.
+    if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+        return super::route2_b2::emit_stream_absorb_b2(b, tr, stream, count);
+    }
     let seed = tr
         .squeezed_halves()
         .expect("the stream absorb follows a draw");
