@@ -78,6 +78,17 @@ pub enum B2Half {
     Felts([Cell; 2]),
 }
 
+/// The byte counter of a [`LfmBuilder::b2_compress_at`].
+#[derive(Debug, Clone, Copy)]
+pub enum B2Count {
+    /// A program constant: the immediate mode.
+    Imm(u64),
+    /// The count held by a word `(base_lo, base_hi, 0, 0)` (`u32` lanes) plus a constant
+    /// transition `delta < 2^32`: the data-counter mode, for a counter the program computes
+    /// (a resumed stream's length).
+    Word { base: Cell, delta: u32 },
+}
+
 /// What a [`LfmBuilder::b2_compress`] writes: `h'` as four words, and when asked the tail word
 /// `(h'_8, h'_9, 0, 0)` and the first 32 digest bytes reversed as two words.
 #[derive(Debug, Clone, Copy)]
@@ -840,6 +851,30 @@ impl LfmBuilder {
         want_tail: bool,
         want_rev: bool,
     ) -> B2Out {
+        self.b2_compress_at(
+            outlen,
+            cv,
+            halves,
+            B2Count::Imm(t),
+            last,
+            want_tail,
+            want_rev,
+        )
+    }
+
+    /// [`Self::b2_compress`] with the byte counter as [`B2Count`]: a constant, or a counter
+    /// word's count plus a constant transition (the data-counter mode, which reads the word).
+    #[allow(clippy::too_many_arguments)]
+    pub fn b2_compress_at(
+        &mut self,
+        outlen: u8,
+        cv: B2Cv,
+        halves: [B2Half; 2],
+        count: B2Count,
+        last: bool,
+        want_tail: bool,
+        want_rev: bool,
+    ) -> B2Out {
         use super::instr::{B2lCv, B2lHalf, B2lOperands, B3lReversed};
         // `B2L_HEAD`'s IV constraint enforces the build's length alone and the compiled rows carry
         // none: an instruction naming the other would execute one IV and prove another.
@@ -856,11 +891,16 @@ impl LfmBuilder {
             B2Half::Lanes(w) => B2lHalf::Lanes(w.map(|c| c.0)),
             B2Half::Felts(w) => B2lHalf::Felts(w.map(|c| c.0)),
         });
+        let (t, ctr) = match count {
+            B2Count::Imm(t) => (t, None),
+            B2Count::Word { base, delta } => (u64::from(delta), Some(base.0)),
+        };
         let mut op = B2lOperands {
             outlen,
             cv,
             halves,
             t,
+            ctr,
             last,
             outs: [Addr(0); 4],
             mults: [0; 4],

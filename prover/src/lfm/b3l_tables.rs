@@ -1445,8 +1445,9 @@ fn b2l_round_widths() -> Vec<u8> {
 }
 
 /// The bytes each `B2L_HEAD` column's values need: addresses and the
-/// canonicity inverses eight, the tag, `v12`'s halves and the read counts
-/// four, everything else one (bytes, flags).
+/// canonicity inverses eight, the tag, `v12`'s halves, the read counts and
+/// the counter transition four, everything else one (bytes, flags, the
+/// counter carry).
 fn b2l_head_widths() -> Vec<u8> {
     use super::blake2b_lean::head as h;
     let mut w = vec![1u8; h::NUM_COLUMNS];
@@ -1469,6 +1470,8 @@ fn b2l_head_widths() -> Vec<u8> {
     for c in w.iter_mut().skip(h::CG).take(16) {
         *c = 8;
     }
+    w[h::CADDR] = 8;
+    w[h::DT] = 4;
     w
 }
 

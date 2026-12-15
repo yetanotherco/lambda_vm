@@ -52,6 +52,11 @@ pub enum LfmExecError {
     /// An `Instr::B2l` names a digest length other than the build's
     /// (`b3l_tables::b2l_outlen`), the one `B2L_HEAD`'s IV constraint enforces.
     B2lOffSuiteLength(u8),
+    /// An `Instr::B2l` counter word that is not `(base_lo, base_hi, 0, 0)` with `u32` lanes, or
+    /// whose count plus the transition (`< 2^32`) is not a `u64`: `B2L_HEAD` has no such row.
+    B2lBadCounter {
+        addr: u64,
+    },
     /// A cap read's index has no node in its table: the lookup has no row to
     /// match, so the program would be unprovable.
     CapIndexOutOfRange {
@@ -158,7 +163,7 @@ pub struct LfmRecords {
     /// tables in program order. The reads' counts are the fill's.
     pub cap: Vec<LfmWord>,
     pub cap_read: Vec<CapReadRow>,
-    /// One `B2L_HEAD` row: a BLAKE2b compression's chaining value and block.
+    /// One `B2L_HEAD` row: a BLAKE2b compression's chaining value, block and byte counter.
     pub b2l: Vec<super::blake2b_lean::B2lValues>,
 }
 
@@ -537,7 +542,24 @@ fn b2l_compute(
             }
         }
     }
-    Ok(super::blake2b_lean::B2lValues { h, block })
+    let t = match op.ctr {
+        None => op.t,
+        Some(cell) => {
+            let bad = LfmExecError::B2lBadCounter { addr: cell.0 };
+            let w = memory.read(cell)?;
+            if w[2] != FE::zero() || w[3] != FE::zero() || op.t >= 1 << 32 {
+                return Err(bad);
+            }
+            let (lo, hi) = (super::b3l::lane_u32(&w[0]), super::b3l::lane_u32(&w[1]));
+            let (Some(lo), Some(hi)) = (lo, hi) else {
+                return Err(bad);
+            };
+            (u64::from(lo) | (u64::from(hi) << 32))
+                .checked_add(op.t)
+                .ok_or(bad)?
+        }
+    };
+    Ok(super::blake2b_lean::B2lValues { h, block, t })
 }
 
 /// A lean BLAKE3 compression's writes: the digest's two words, and the
@@ -827,7 +849,7 @@ fn step(
             }
             Instr::B2l(op) => {
                 let values = b2l_compute(&m.memory, op)?;
-                let out = values.output(op);
+                let out = values.output(op.last);
                 for (cell, word) in op.outs.iter().zip(super::blake2b_lean::out_words(&out)) {
                     m.memory.write(*cell, word)?;
                 }

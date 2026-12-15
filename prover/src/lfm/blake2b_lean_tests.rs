@@ -115,6 +115,11 @@ fn check(b: &Built, outlen: usize) -> Result<(), String> {
             return Err(format!("head row {n}: constraint {k}"));
         }
     }
+    buses(b)
+}
+
+/// [`check`]'s bus relations alone: byte and spread lookups, the chain, memory.
+fn buses(b: &Built) -> Result<(), String> {
     let (ri, hi) = (round_interactions(), head_interactions());
     assert_eq!(ri.len(), round::NUM_INTERACTIONS);
     assert_eq!(hi.len(), HEAD_INTERACTIONS);
@@ -329,6 +334,184 @@ fn b2l_tampered_cells_are_refused() {
     assert!(check(&b, 40).is_err(), "the carried chaining value");
 }
 
+/// `ops` with every op in the data-counter mode: its counter word at `addr` holding `base(i)`
+/// (the op's own counter minus a transition below `2^32`).
+fn counted(mut ops: Vec<B2lOp>, addr: u64, base: impl Fn(usize, u64) -> u64) -> Vec<B2lOp> {
+    for (i, op) in ops.iter_mut().enumerate() {
+        let b = base(i, op.t);
+        assert!(b <= op.t && op.t - b < 1 << 32);
+        op.ctr = Some(B2lCounter {
+            addr: addr + i as u64,
+            base: b,
+        });
+    }
+    ops
+}
+
+/// The data-counter mode: the byte counter is the counter word's count plus the transition, at
+/// counts the immediate mode would need a separate program for. One compression at many absolute
+/// counts (a carry out of the low `u32` into a nonzero high one, the largest transition, a zero
+/// one, equal residues mod 128 at different counts, final and not) satisfies every relation and
+/// is the reference compression at that count; whole hashes in the data-counter mode are the
+/// `blake2` crate's digests; and the immediate rows of a data-mode build leave the counter
+/// columns zero.
+#[test]
+fn b2l_data_counter_matches_the_reference_at_any_count() {
+    let block: [u8; BLOCK_BYTES] = core::array::from_fn(|i| (i as u8).wrapping_mul(53) ^ 0x2c);
+    let cases: [(u64, u64); 8] = [
+        (0, 128),
+        (128, 72),
+        (1 << 20, 128),
+        (0x0000_0000_FFFF_FF80, 0x100),
+        (0x0000_0001_2345_6780, 128),
+        (0x0000_0007_FFFF_FFFF, 0xFFFF_FFFF),
+        (0x0123_4567_89AB_CDEF, 0),
+        (0x0123_4567_89AB_CDEF - 128, 128),
+    ];
+    let mut outputs = Vec::new();
+    for (base, delta) in cases {
+        for last in [false, true] {
+            let mut op = hash_ops(&block, 40, 100).remove(0);
+            op.t = base + delta;
+            op.last = last;
+            op.ctr = Some(B2lCounter { addr: 900, base });
+            let b = build(core::slice::from_ref(&op));
+            check(&b, 40).unwrap_or_else(|e| panic!("base {base:#x} + {delta:#x}: {e}"));
+            let mut h = param_iv(40);
+            executor::blake2::compress(12, &mut h, &op.message(), [op.t, 0], last);
+            assert_eq!(head_output(&b.heads[0]), h, "base {base:#x} + {delta:#x}");
+            let carry = ((base & 0xFFFF_FFFF) + delta) >> 32;
+            assert_eq!(b.heads[0][head::CY], FE::from(carry));
+            outputs.push(h);
+        }
+    }
+    // Equal residues (the same block and chaining value) at different counts differ.
+    outputs.sort_unstable();
+    outputs.dedup();
+    assert_eq!(outputs.len(), 2 * cases.len() - 2, "only the two equal counts agree");
+    // Whole hashes in the data-counter mode, from zero words and from nonzero ones.
+    let long: Vec<u8> = (0..700u32).map(|i| (i * 11 + 5) as u8).collect();
+    for len in [0usize, 3, 128, 129, 300, 700] {
+        for outlen in [32usize, 40] {
+            for ops in [
+                counted(hash_ops(&long[..len], outlen, 100), 900, |_, _| 0),
+                counted(hash_ops(&long[..len], outlen, 100), 900, |_, t| t / 3),
+            ] {
+                let b = build(&ops);
+                check(&b, outlen).unwrap_or_else(|e| panic!("{len} bytes: {e}"));
+                let last = head_output(b.heads.last().expect("a head"));
+                assert_eq!(digest_bytes(&last, outlen), reference(&long[..len], outlen));
+            }
+        }
+    }
+    let immediate = build(&hash_ops(&long, 40, 100));
+    for row in &immediate.heads {
+        assert!(row[head::CTR..head::PREP_WIDTH].iter().all(|x| *x == FE::zero()));
+        assert!(row[head::TB..].iter().all(|x| *x == FE::zero()));
+    }
+}
+
+/// A data-counter row's counter is the program's: an honest trace for another count (its
+/// bytes, `v12` and rounds all consistent) is refused by the counter word's read, and so are a
+/// counter byte, a `v12` byte, the carry, the word, the final flag and the transition moved
+/// alone. On an immediate row, nonzero `VB` bytes that turn the preprocessed `v12` into another
+/// count's (the rounds filled for that count) are refused by the `(1 − CTR)·VB` constraints
+/// alone. The executor refuses a counter word that is not two `u32` lanes and two zeros.
+#[test]
+fn b2l_data_counter_tampering_is_refused() {
+    let msg: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+    let ops = counted(hash_ops(&msg, 40, 100), 900, |_, t| t - 72);
+    let honest = build(&ops);
+    check(&honest, 40).expect("honest");
+    let one = FE::one();
+    // Another count's honest trace (the final block's, whose digest no later row reads) under
+    // this program's rows (`CADDR`, `DT`) and memory: only the counter word's read sees it.
+    let mut moved = ops.clone();
+    moved[2].t += 128;
+    moved[2].ctr = Some(B2lCounter {
+        addr: 902,
+        base: ops[2].t + 128 - 72,
+    });
+    let mut b = build(&moved);
+    assert_eq!(
+        b.heads[2][..head::PREP_WIDTH],
+        honest.heads[2][..head::PREP_WIDTH]
+    );
+    b.memory = honest.memory.clone();
+    let err = check(&b, 40).expect_err("another count");
+    assert!(err.contains("memory read"), "{err}");
+    let tamper = |what: &str, f: &dyn Fn(&mut Built)| {
+        let mut b = build(&ops);
+        f(&mut b);
+        assert!(check(&b, 40).is_err(), "{what}");
+    };
+    tamper("a counter byte", &|b| b.heads[1][head::TB] += one);
+    tamper("a high counter byte", &|b| b.heads[1][head::TB + 5] += one);
+    tamper("a v12 byte", &|b| b.heads[1][head::VB + 2] += one);
+    tamper("the carry", &|b| b.heads[1][head::CY] = one);
+    tamper("the transition", &|b| b.heads[1][head::DT] += one);
+    tamper("the final flag", &|b| b.heads[2][head::FINAL] = FE::zero());
+    tamper("the counter word", &|b| {
+        b.memory.get_mut(&902).expect("the word")[0] += 1;
+    });
+    // An immediate row (the final one) moved to another count through `VB`: the rounds are
+    // that count's, every bus balances, and only the constraints on `VB` see it.
+    let imm = hash_ops(&msg, 40, 100);
+    let mut other = imm.clone();
+    other[2].t += 128;
+    let mut b = build(&other);
+    let iv4 = executor::blake2::IV[4];
+    let (v_honest, v_other) = (iv4 ^ imm[2].t, iv4 ^ other[2].t);
+    for h in 0..2 {
+        let (a, c) = ((v_honest >> (32 * h)) as u32, (v_other >> (32 * h)) as u32);
+        b.heads[2][head::V12 + h] = FE::from(u64::from(a));
+        b.heads[2][head::VB + 4 * h] = FE::from(u64::from(c)) - FE::from(u64::from(a));
+    }
+    assert_eq!(
+        b.heads[2][..head::PREP_WIDTH],
+        build(&imm).heads[2][..head::PREP_WIDTH],
+        "the program's rows"
+    );
+    buses(&b).expect("the moved count balances every bus");
+    let err = check(&b, 40).expect_err("VB on an immediate row");
+    let first_vb = 64 + 48;
+    assert!(
+        (first_vb..first_vb + 8).any(|k| err == format!("head row 2: constraint {k}")),
+        "{err}"
+    );
+    // The executor: a counter word with a lane past `u32`, or a nonzero third lane.
+    for bad in [
+        [FE::from(1u64 << 32), FE::zero(), FE::zero(), FE::zero()],
+        [FE::from(7u64), FE::zero(), FE::one(), FE::zero()],
+    ] {
+        use crate::lfm::builder::{B2Count, B2Cv, B2Half};
+        let mut b = crate::lfm::builder::LfmBuilder::new();
+        let base = b.digest_const(bad).as_cell();
+        let w = lane_consts(&mut b, &[0u8; BLOCK_BYTES]);
+        let o = b.b2_compress_at(
+            crate::lfm::b3l_tables::b2l_outlen() as u8,
+            B2Cv::Iv,
+            [
+                B2Half::Lanes([w[0], w[1], w[2], w[3]]),
+                B2Half::Lanes([w[4], w[5], w[6], w[7]]),
+            ],
+            B2Count::Word { base, delta: 5 },
+            true,
+            false,
+            false,
+        );
+        for c in o.words {
+            b.public(c);
+        }
+        let program = crate::lfm::compiler::compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("admissible");
+        assert!(matches!(
+            crate::lfm::executor::execute(&program, &[]),
+            Err(crate::lfm::executor::LfmExecError::B2lBadCounter { .. })
+        ));
+    }
+}
+
 /// A joint leaf (`whir_hash::joint_leaf` under BLAKE2b: its 64-byte prefix, then each value's
 /// canonical big-endian bytes) with the prefix as a lanes half and the values as felts halves;
 /// a plain leaf (felts only); the reversed digest and the tail word read back.
@@ -446,8 +629,26 @@ fn emit_hash(
     msg: &[u8],
     outlen: u8,
 ) -> crate::lfm::builder::B2Out {
-    use crate::lfm::builder::{B2Cv, B2Half};
+    emit_hash_with(b, msg, outlen, |_| false)
+}
+
+/// [`emit_hash`] with block `i` in the data-counter mode when `data(i)`: every such block's
+/// counter is one shared counter word's count `B` plus its own transition (`B` half the first
+/// such block's count, so the word and every transition are nonzero but for a one-byte block).
+fn emit_hash_with(
+    b: &mut crate::lfm::builder::LfmBuilder,
+    msg: &[u8],
+    outlen: u8,
+    data: impl Fn(usize) -> bool,
+) -> crate::lfm::builder::B2Out {
+    use crate::lfm::builder::{B2Count, B2Cv, B2Half};
     let n = msg.len().div_ceil(BLOCK_BYTES).max(1);
+    let count = |i: usize| msg.len().min(BLOCK_BYTES * (i + 1)) as u64;
+    let base = (0..n).find(|&i| data(i)).map(|i| count(i) / 2);
+    let base_cell = base.map(|v| {
+        b.digest_const([FE::from(v & 0xFFFF_FFFF), FE::from(v >> 32), FE::zero(), FE::zero()])
+            .as_cell()
+    });
     let mut padded = msg.to_vec();
     padded.resize(n * BLOCK_BYTES, 0);
     let words = lane_consts(b, &padded);
@@ -456,14 +657,21 @@ fn emit_hash(
     for i in 0..n {
         let w = &words[8 * i..8 * i + 8];
         let last = i == n - 1;
-        let o = b.b2_compress(
+        let at = match (base, base_cell) {
+            (Some(v), Some(cell)) if data(i) => B2Count::Word {
+                base: cell,
+                delta: u32::try_from(count(i) - v).expect("a short test message"),
+            },
+            _ => B2Count::Imm(count(i)),
+        };
+        let o = b.b2_compress_at(
             outlen,
             cv,
             [
                 B2Half::Lanes([w[0], w[1], w[2], w[3]]),
                 B2Half::Lanes([w[4], w[5], w[6], w[7]]),
             ],
-            msg.len().min(BLOCK_BYTES * (i + 1)) as u64,
+            at,
             last,
             last,
             last,
@@ -484,11 +692,16 @@ fn b2l_instruction_executes_and_fills_the_tables() {
     use crate::lfm::executor::execute;
     let parent: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(29) ^ 0x33).collect();
     let long: Vec<u8> = (0..300u32).map(|i| (i * 13 + 1) as u8).collect();
+    // Every block immediate, every other block and every block in the data-counter mode.
+    let modes: [fn(usize) -> bool; 3] = [|_| false, |i| i % 2 == 1, |_| true];
     // The build's length alone: the builder refuses the other (the row tests cover both).
-    for outlen in [crate::lfm::b3l_tables::b2l_outlen() as u8] {
+    for (outlen, data) in modes
+        .into_iter()
+        .map(|d| (crate::lfm::b3l_tables::b2l_outlen() as u8, d))
+    {
         for msg in [&b"abc"[..], &parent[..64], &parent, &long] {
             let mut b = crate::lfm::builder::LfmBuilder::new();
-            let o = emit_hash(&mut b, msg, outlen);
+            let o = emit_hash_with(&mut b, msg, outlen, data);
             for c in o
                 .words
                 .iter()
@@ -558,7 +771,7 @@ fn b2l_instruction_executes_and_fills_the_tables() {
                 let cols = (head::HADDR..head::HADDR + 4)
                     .chain(head::MADDR..head::MADDR + 8)
                     .chain(head::OADDR..head::OADDR + 4)
-                    .chain([head::TADDR, head::RADDR, head::RADDR + 1]);
+                    .chain([head::TADDR, head::RADDR, head::RADDR + 1, head::CADDR]);
                 for c in cols {
                     let a = row[c].canonical();
                     if let Some(w) = exec.memory.get(crate::lfm::instr::Addr(a)) {
@@ -1241,9 +1454,10 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
     let _fast = test_format::set(Some(2));
     let msg: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
     let mut b = crate::lfm::builder::LfmBuilder::new();
-    // The head's AIR pins the build's digest length.
+    // The head's AIR pins the build's digest length. The first block immediate, the other two
+    // in the data-counter mode (one shared counter word).
     let outlen = crate::lfm::b3l_tables::b2l_outlen() as u8;
-    let o = emit_hash(&mut b, &msg, outlen);
+    let o = emit_hash_with(&mut b, &msg, outlen, |i| i >= 1);
     for c in &o.words {
         b.public(*c);
     }
@@ -1459,7 +1673,8 @@ pub(super) fn b2l_chain(
         .map(|i| ((i as u32 ^ seed).wrapping_mul(0x9E37_79B9) >> 24) as u8)
         .collect();
     let mut b = crate::lfm::builder::LfmBuilder::new();
-    let o = emit_hash(&mut b, &msg, outlen);
+    // Every other block in the data-counter mode: the fills and the card see both.
+    let o = emit_hash_with(&mut b, &msg, outlen, |i| i % 2 == 1);
     for c in &o.words {
         b.public(*c);
     }

@@ -15,12 +15,21 @@
 //! [`head`] is the native call row: the chaining value `h` (the parameter-block IV for an output of
 //! [`HeadConstraints::outlen`] bytes under `IVF`, else read from memory), the 128-byte block (16
 //! `u32`-pair lanes or 16 big-endian field elements), the counter folded into `v12` and the final
-//! flag into `v14` (both preprocessed: the program fixes every length), round 0 sent and round 12
-//! received on the chain, and `h' = h ⊕ v[0..8] ⊕ v[8..16]` by 128 XOR lookups. It writes `h'` as
-//! four memory words of four `u32` lanes (a non-final block's chaining value, a 32-byte digest's
-//! first two words), a tail word `(h'_lane8, h'_lane9, 0, 0)` that completes a 40-byte digest (and
-//! is the 320 sponge's carried 8 bytes), and the first 32 digest bytes reversed as two words (the
-//! transcript's `sample()`, free on the bus). Each 64-byte half of the block has its own mode
+//! flag into `v14`, round 0 sent and round 12 received on the chain, and
+//! `h' = h ⊕ v[0..8] ⊕ v[8..16]` by 128 XOR lookups. The final flag is preprocessed. The counter
+//! is preprocessed too (`V12`, the immediate mode: the program fixes the length), or, under the
+//! preprocessed `CTR` (the data-counter mode, for a stream whose length the program computes),
+//! `t = base + DT` for the counter word `(base_lo, base_hi, 0, 0)` read at `CADDR` and the
+//! preprocessed transition `DT < 2^32`: `t`'s bytes `TB` and `v12`'s bytes `VB = IV[4] ⊕ TB` are
+//! byte XOR lookups, the word's read is `(t_lo + 2^32·CY − DT, t_hi − CY, 0, 0)` with `CY` the
+//! carry bit, and `VB` is zero off `CTR` (so an immediate row's `v12` is its `V12`). For `T_lo`,
+//! `T_hi < 2^32` and `CY` a bit, `T_lo + 2^32·CY ≡ x0 + DT` (below `2^33 < p`) fixes `CY` and
+//! `T_lo` from the canonical `x0 + DT`, and `T_hi ≡ x1 + CY` fixes `T_hi`: one `t` a word.
+//!
+//! The head writes `h'` as four memory words of four `u32` lanes (a non-final block's chaining
+//! value, a 32-byte digest's first two words), a tail word `(h'_lane8, h'_lane9, 0, 0)` that
+//! completes a 40-byte digest (and is the 320 sponge's carried 8 bytes), and the first 32 digest
+//! bytes reversed as two words (the transcript's `sample()`, free on the bus). Each 64-byte half of the block has its own mode
 //! (lanes or felts), so a joint leaf's 64-byte prefix shares its first block with eight felts.
 //!
 //! Bounds: the message bytes are paired byte lookups; `h`'s bytes, the final state's bytes and the
@@ -928,7 +937,14 @@ pub mod head {
     /// The first 32 digest bytes reversed, two words, and their read counts.
     pub const RADDR: usize = 32;
     pub const RCNT: usize = 34;
-    pub const PREP_WIDTH: usize = 36;
+    /// The data-counter mode: the byte counter is `base + DT`, `base` the counter word at
+    /// `CADDR` (`(x0, x1, 0, 0)`, `base = x0 + 2^32·x1`), not the preprocessed `V12` (zero then).
+    pub const CTR: usize = 36;
+    /// The counter word's address (0 unless `CTR`).
+    pub const CADDR: usize = 37;
+    /// The byte-count transition `Δ < 2^32` added to the counter word (0 unless `CTR`).
+    pub const DT: usize = 38;
+    pub const PREP_WIDTH: usize = 39;
 
     /// The 128 block bytes, in message order.
     pub const MB: usize = PREP_WIDTH;
@@ -943,7 +959,13 @@ pub mod head {
     /// Per felt: the "high half is maximal" flag, then the inverse witness.
     pub const CZ: usize = OB + 64;
     pub const CG: usize = CZ + 16;
-    pub const NUM_COLUMNS: usize = CG + 16;
+    /// Under `CTR`: the counter `t`'s eight little-endian bytes (0 otherwise).
+    pub const TB: usize = CG + 16;
+    /// Under `CTR`: `v12 = IV[4] ⊕ t`'s eight bytes; 0 otherwise (constrained).
+    pub const VB: usize = TB + 8;
+    /// Under `CTR`: the carry of `x0 + DT` out of the low `u32`.
+    pub const CY: usize = VB + 8;
+    pub const NUM_COLUMNS: usize = CY + 1;
     pub const MAIN_COLUMNS: usize = NUM_COLUMNS - PREP_WIDTH;
 }
 
@@ -1021,12 +1043,13 @@ pub fn head_interactions() -> Vec<BusInteraction> {
     let mut out = Vec::with_capacity(220);
 
     let m: [Lin; 32] = core::array::from_fn(|j| half_at(head::MB, j));
-    // v before round 0: h, IV[0..4], IV[4] ⊕ t, IV[5], IV[6] (¬ when final), IV[7].
+    // v before round 0: h, IV[0..4], IV[4] ⊕ t, IV[5], IV[6] (¬ when final), IV[7]. `IV[4] ⊕ t`
+    // is the preprocessed `V12` plus the data-counter bytes `VB` (zero on an immediate row).
     let v0: [Lin; 32] = core::array::from_fn(|j| {
         let (lane, half) = (j / 2, j % 2);
         match lane {
             0..8 => half_at(head::HB, j),
-            12 => Lin::col(head::V12 + half),
+            12 => Lin::col(head::V12 + half).plus(&half_at(head::VB, half)),
             14 => {
                 let (iv, neg) = (konst_halves(IV[6]), konst_halves(!IV[6]));
                 let delta = neg[half].constant - iv[half].constant;
@@ -1146,13 +1169,46 @@ pub fn head_interactions() -> Vec<BusInteraction> {
             ),
         ));
     }
+    out.extend(counter_interactions());
     out
 }
 
-pub const HEAD_INTERACTIONS: usize = 2 + 64 + 128 + 4 + 8 + 4 + 4 + 1 + 2;
+/// The data-counter mode's nine interactions, at multiplicity `CTR`: `VB = IV[4] ⊕ TB` byte by
+/// byte (each lookup also range-checks its `TB` and `VB` byte), and the counter word's read
+/// `(CADDR, t_lo + 2^32·CY − DT, t_hi − CY, 0, 0)` with `t_lo`, `t_hi` the `u32`s of `TB`.
+fn counter_interactions() -> Vec<BusInteraction> {
+    let ctr = || Multiplicity::Column(head::CTR);
+    let mut out: Vec<BusInteraction> = (0..8)
+        .map(|k| {
+            let iv = ((IV[4] >> (8 * k)) & 0xFF) as i64;
+            BusInteraction::sender(
+                XOR_BUS,
+                ctr(),
+                xor_tuple(
+                    Lin::col(head::TB + k),
+                    Lin::konst(iv),
+                    Lin::col(head::VB + k),
+                ),
+            )
+        })
+        .collect();
+    let x0 = half_at(head::TB, 0)
+        .plus(&Lin::col(head::CY).scaled(1i64 << 32))
+        .plus(&Lin::col(head::DT).scaled(-1));
+    let x1 = half_at(head::TB, 1).plus(&Lin::col(head::CY).scaled(-1));
+    out.push(BusInteraction::receiver(
+        BusId::LfmMem,
+        ctr(),
+        mem_token(head::CADDR, [x0, x1, Lin::konst(0), Lin::konst(0)]),
+    ));
+    out
+}
 
-/// `B2L_HEAD`'s constraints: the parameter-block IV under `IVF` (64, degree 2) and felt
-/// canonicity under the felt mode (48, degree 3).
+pub const HEAD_INTERACTIONS: usize = 2 + 64 + 128 + 4 + 8 + 4 + 4 + 1 + 2 + 9;
+
+/// `B2L_HEAD`'s constraints: the parameter-block IV under `IVF` (64, degree 2), felt
+/// canonicity under the felt mode (48, degree 3), the data-counter bytes zero off `CTR` (8,
+/// degree 2) and the counter carry a bit (1, degree 2).
 #[derive(Clone, Copy, Debug)]
 pub struct HeadConstraints {
     /// The digest length the parameter block names: 32 or 40.
@@ -1171,7 +1227,7 @@ impl HeadConstraints {
     }
 }
 
-pub const HEAD_CONSTRAINTS: usize = 64 + 48;
+pub const HEAD_CONSTRAINTS: usize = 64 + 48 + 8 + 1;
 
 const MAX_HALF: i64 = 0xFFFF_FFFF;
 
@@ -1211,6 +1267,18 @@ impl ConstraintSet<F, E> for HeadConstraints {
             b.emit_base(idx + 2, mode * z * lo);
             idx += 3;
         }
+        // An immediate row's `v12` is its preprocessed `V12`: the data-counter bytes are zero
+        // unless `CTR` (they enter the round-0 token on every row).
+        for k in 0..8 {
+            let not_ctr = b.one() - b.main(0, head::CTR);
+            let e = not_ctr * b.main(0, head::VB + k);
+            b.emit_base(idx, e);
+            idx += 1;
+        }
+        let cy = b.main(0, head::CY);
+        let e = cy.clone() * (cy - b.one());
+        b.emit_base(idx, e);
+        idx += 1;
         debug_assert_eq!(idx, HEAD_CONSTRAINTS);
     }
 }
@@ -1228,6 +1296,21 @@ pub enum Half {
     Felts,
 }
 
+/// A data-counter compression's counter word: its address and the count it holds, the byte
+/// counter being `base + Δ` for the op's transition `Δ < 2^32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct B2lCounter {
+    pub addr: u64,
+    pub base: u64,
+}
+
+impl B2lCounter {
+    /// The counter word `(base_lo, base_hi, 0, 0)`.
+    pub fn word(&self) -> [u64; 4] {
+        [self.base & 0xFFFF_FFFF, self.base >> 32, 0, 0]
+    }
+}
+
 /// One compression as a program would issue it.
 #[derive(Clone, Debug)]
 pub struct B2lOp {
@@ -1240,6 +1323,9 @@ pub struct B2lOp {
     pub block: [u8; BLOCK_BYTES],
     /// The byte counter after this block.
     pub t: u64,
+    /// The data-counter mode: `t` is the word's count plus the immediate `t − base`; `None`
+    /// for the immediate mode (`t` a program constant).
+    pub ctr: Option<B2lCounter>,
     pub last: bool,
     pub halves: [Half; 2],
     pub h_addr: [u64; 4],
@@ -1295,9 +1381,20 @@ impl B2lOp {
             row[head::LANES + k] = FE::from(u64::from(self.halves[k] == Half::Lanes));
             row[head::FELTS + k] = FE::from(u64::from(self.halves[k] == Half::Felts));
         }
-        let v12 = IV[4] ^ self.t;
-        row[head::V12] = FE::from(v12 & 0xFFFF_FFFF);
-        row[head::V12 + 1] = FE::from(v12 >> 32);
+        match self.ctr {
+            None => {
+                let v12 = IV[4] ^ self.t;
+                row[head::V12] = FE::from(v12 & 0xFFFF_FFFF);
+                row[head::V12 + 1] = FE::from(v12 >> 32);
+            }
+            Some(c) => {
+                let delta = self.t - c.base;
+                assert!(delta < 1 << 32, "a counter transition below 2^32");
+                row[head::CTR] = FE::one();
+                row[head::CADDR] = FE::from(c.addr);
+                row[head::DT] = FE::from(delta);
+            }
+        }
         row[head::FINAL] = FE::from(u64::from(self.last));
         for w in 0..4 {
             row[head::HADDR + w] = FE::from(self.h_addr[w]);
@@ -1316,10 +1413,10 @@ impl B2lOp {
         row
     }
 
-    /// The memory words this op reads for its block, as `(address, lanes)`: what a program's
-    /// memory must hold there.
+    /// The memory words this op reads for its block and its counter, as `(address, lanes)`: what
+    /// a program's memory must hold there.
     pub fn block_reads(&self) -> Vec<(u64, [u64; 4])> {
-        let mut out = Vec::new();
+        let mut out: Vec<(u64, [u64; 4])> = self.ctr.iter().map(|c| (c.addr, c.word())).collect();
         for (k, half) in self.halves.iter().enumerate() {
             let bytes = &self.block[64 * k..64 * k + 64];
             match half {
@@ -1365,14 +1462,21 @@ pub fn fill_head(row: &mut [FE], prep: &[FE], op: &B2lOp, fs: &[u64; 16]) {
     let values = B2lValues {
         h: op.chaining_value(),
         block: op.block,
+        t: op.t,
     };
     fill_head_values(row, prep, &values, fs);
 }
 
-/// The counter and final flag a head row's instruction group names.
+/// The counter and final flag an immediate-mode head row's instruction group names (a
+/// data-counter row's counter is its record's, [`B2lValues::t`]).
 pub fn prep_t_last(prep: &[FE]) -> (u64, bool) {
     let v12 = prep[head::V12].canonical() | (prep[head::V12 + 1].canonical() << 32);
-    (v12 ^ IV[4], prep[head::FINAL] == FE::one())
+    (v12 ^ IV[4], prep_last(prep))
+}
+
+/// The final flag a head row's instruction group names.
+pub fn prep_last(prep: &[FE]) -> bool {
+    prep[head::FINAL] == FE::one()
 }
 
 /// One compression's head row and twelve round rows from its instruction group `prep` (a
@@ -1386,7 +1490,7 @@ pub fn fill_compression(head_row: &mut [FE], rounds: &mut [FE], prep: &[FE], val
 /// A compression's tag, its work vector before round 0 and its message words, from its
 /// instruction group `prep` and record `values`.
 fn compression_start(prep: &[FE], values: &B2lValues) -> (u64, [u64; 16], [u64; 16]) {
-    let (t, last) = prep_t_last(prep);
+    let (t, last) = (values.t, prep_last(prep));
     let tag = prep[head::TAG].canonical();
     let m: [u64; 16] = core::array::from_fn(|i| {
         u64::from_le_bytes(values.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
@@ -1397,7 +1501,7 @@ fn compression_start(prep: &[FE], values: &B2lValues) -> (u64, [u64; 16], [u64; 
 /// A compression's round record (`multilinear::records::B2lRoundOp`) from its instruction group
 /// `prep` and record `values`: what the card's `B2L_ROUND` and `B2L_SPREAD` fills read.
 pub fn round_op(prep: &[FE], values: &B2lValues) -> multilinear::records::B2lRoundOp {
-    let (t, last) = prep_t_last(prep);
+    let (t, last) = (values.t, prep_last(prep));
     multilinear::records::B2lRoundOp {
         h: values.h,
         m: core::array::from_fn(|i| {
@@ -1464,6 +1568,14 @@ pub fn fill_head_values(row: &mut [FE], prep: &[FE], values: &B2lValues, fs: &[u
             row[head::CG + f] = FE::from(g).inv().expect("nonzero");
         }
     }
+    if prep[head::CTR] == FE::one() {
+        // `t`, `IV[4] ⊕ t`, and the carry of `base_lo + Δ` (`base = t − Δ`).
+        let delta = prep[head::DT].canonical();
+        set_bytes8(row, head::TB, op.t);
+        set_bytes8(row, head::VB, IV[4] ^ op.t);
+        let base = op.t.wrapping_sub(delta);
+        row[head::CY] = FE::from(((base & 0xFFFF_FFFF) + delta) >> 32);
+    }
 }
 
 /// The compressions of an unkeyed sequential BLAKE2b of `msg` with an `outlen`-byte digest, as
@@ -1497,6 +1609,7 @@ pub fn hash_ops_with(
             outlen,
             block,
             t: end as u64,
+            ctr: None,
             last,
             halves: halves(i),
             h_addr: if i == 0 { [0; 4] } else { at(i as u64) },
@@ -1518,21 +1631,24 @@ pub fn hash_ops_with(
 }
 
 /// One `B2L_HEAD` row's values as the executor records them: the chaining value (the
-/// parameter-block IV on an IV row) and the block. Everything else is the program's.
+/// parameter-block IV on an IV row), the block and the byte counter (the program's constant on
+/// an immediate row, the counter word's count plus the transition on a data-counter row).
+/// Everything else is the program's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct B2lValues {
     pub h: [u64; 8],
     pub block: [u8; BLOCK_BYTES],
+    pub t: u64,
 }
 
 impl B2lValues {
-    /// `h'` under `op`'s counter and final flag.
-    pub fn output(&self, op: &crate::lfm::instr::B2lOperands) -> [u64; 8] {
+    /// `h'` under the recorded counter and the final flag `last`.
+    pub fn output(&self, last: bool) -> [u64; 8] {
         let mut h = self.h;
         let m: [u64; 16] = core::array::from_fn(|i| {
             u64::from_le_bytes(self.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
         });
-        executor::blake2::compress(ROUNDS as u32, &mut h, &m, [op.t, 0], op.last);
+        executor::blake2::compress(ROUNDS as u32, &mut h, &m, [self.t, 0], last);
         h
     }
 }

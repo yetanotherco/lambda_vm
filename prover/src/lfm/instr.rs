@@ -116,17 +116,22 @@ pub enum B2lHalf {
 }
 
 /// [`Instr::B2l`]: one RFC 7693 BLAKE2b compression (twelve rounds) on the lean tables
-/// (`lfm::blake2b_lean`). Program constants fix the output length, the byte counter and the
-/// final flag. It writes `h'` as four words, optionally the tail word `(h'_8, h'_9, 0, 0)` and
-/// the first 32 digest bytes reversed as two words.
+/// (`lfm::blake2b_lean`). Program constants fix the output length and the final flag; the byte
+/// counter is a constant too (the immediate mode) or a counter word's count plus a constant
+/// transition (the data-counter mode, `ctr`). It writes `h'` as four words, optionally the tail
+/// word `(h'_8, h'_9, 0, 0)` and the first 32 digest bytes reversed as two words.
 #[derive(Debug, Clone, PartialEq)]
 pub struct B2lOperands {
     /// The digest length the parameter block names: 32 or 40.
     pub outlen: u8,
     pub cv: B2lCv,
     pub halves: [B2lHalf; 2],
-    /// The byte counter after this block.
+    /// The byte counter after this block (the immediate mode), or the transition `Δ < 2^32`
+    /// added to the counter word's count (the data-counter mode).
     pub t: u64,
+    /// The data-counter mode's counter word `(base_lo, base_hi, 0, 0)` (`u32` lanes): the byte
+    /// counter is `base + t`. `None`: the immediate mode.
+    pub ctr: Option<Addr>,
     pub last: bool,
     pub outs: [Addr; 4],
     pub mults: [u64; 4],
@@ -136,7 +141,7 @@ pub struct B2lOperands {
 
 impl B2lOperands {
     /// The words this compression reads: the chaining value's (none under the IV), then the
-    /// block's, half by half.
+    /// block's, half by half, then the counter word (the data-counter mode only).
     pub fn read_words(&self) -> impl Iterator<Item = Addr> + '_ {
         let cv: &[Addr] = match &self.cv {
             B2lCv::Iv => &[],
@@ -152,6 +157,7 @@ impl B2lOperands {
             .copied()
             .chain(half(&self.halves[0]))
             .chain(half(&self.halves[1]))
+            .chain(self.ctr)
     }
 }
 
