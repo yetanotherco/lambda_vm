@@ -3723,6 +3723,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            split: None,
         }
     }
 

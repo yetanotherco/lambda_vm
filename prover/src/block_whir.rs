@@ -1566,6 +1566,11 @@ pub struct BlockWhirProof {
     /// format without local lookups. A verifier reads it under its own
     /// format, never the proof's: any other count is refused.
     pub local: LocalArgues,
+    /// Route 2 on the two-machine pair: per class K, C, W, E, F the count of
+    /// trailing groups the terminal owner committed ([`slot_plan::split_labels`]);
+    /// `None` for one machine (never all zero). Absorbed after the groups when
+    /// present.
+    pub split: Option<slot_plan::Split>,
 }
 
 /// Every group's local argue, in group order (empty for a group with no
@@ -3250,6 +3255,7 @@ pub(crate) fn absorb_block(
     table_num_vars: &[u8],
     config: &multilinear::whir_chain::ChainConfig,
     groups: &[Vec<u32>],
+    split: Option<&slot_plan::Split>,
 ) {
     absorb_block_with_digest(
         t,
@@ -3263,6 +3269,7 @@ pub(crate) fn absorb_block(
         table_num_vars,
         config,
         groups,
+        split,
     );
 }
 
@@ -3279,6 +3286,7 @@ fn absorb_block_with_digest(
     table_num_vars: &[u8],
     config: &multilinear::whir_chain::ChainConfig,
     groups: &[Vec<u32>],
+    split: Option<&slot_plan::Split>,
 ) {
     absorb_tagged(
         t,
@@ -3300,7 +3308,16 @@ fn absorb_block_with_digest(
             t.append_bytes(&u64::from(index).to_le_bytes());
         }
     }
+    // Route 2 pair: the split record, after the groups, only when present (one machine absorbs
+    // nothing new).
+    if let Some(split) = split {
+        t.append_bytes(PAIR_SPLIT_LABEL);
+        t.append_bytes(split);
+    }
 }
+
+/// The domain word before a pair statement's split record in the statement's absorb.
+const PAIR_SPLIT_LABEL: &[u8] = b"lambda-vm route2 pair split v1";
 
 /// A partition of `tables` tables into non-empty groups: every index below
 /// `tables`, each exactly once. Returns the indices in proof order.
@@ -5262,6 +5279,7 @@ fn prove_traces_with_cluster(
             fused_memory,
             word_memory,
             call_tables: &call_tables,
+            split: None,
         };
         let replay =
             block_phase_b_statement(inproc, &mut transcript, statement, &tag, elf_bytes, &config)?;
@@ -5461,6 +5479,7 @@ fn prove_traces_with_cluster(
         word_memory,
         call_tables,
         local: Vec::new(),
+        split: None,
     })
 }
 
@@ -7491,6 +7510,7 @@ fn early_statement(input: EarlyIn<'_>) -> EarlyOutcome {
             fused_memory: rest.fused_memory,
             word_memory: rest.word_memory,
             call_tables: rest.call_tables,
+            split: None,
         };
         let at = start.elapsed().as_secs_f64();
         observer(statement.view(), &roots);
@@ -8859,6 +8879,7 @@ impl Laid {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: &self.call_tables,
+            split: None,
         }
     }
 }
@@ -12231,6 +12252,7 @@ fn prove_streamed_on_host<'a>(
             word_memory: laid.word_memory,
             call_tables: laid.call_tables,
             local: local_argues,
+            split: None,
         }))
     }
 }
@@ -12325,6 +12347,7 @@ fn block_phase_b_statement(
         statement.table_num_vars,
         config,
         statement.groups,
+        statement.split.as_ref(),
     );
     Ok(None)
 }

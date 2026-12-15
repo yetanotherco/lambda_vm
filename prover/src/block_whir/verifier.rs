@@ -84,6 +84,9 @@ pub(crate) struct BlockFrame {
     /// The proof options the AIRs were built under (a verifier-side constant): route-2 admission
     /// builds D10's canonical bodies under the same ones (review R-ROUTE2-D10B M1 (a)).
     pub(crate) proof_options: ProofOptions,
+    /// The statement's pair split record ([`crate::block_whir::slot_plan::split_labels`]), or
+    /// `None` for one machine.
+    pub(crate) split: Option<crate::block_whir::slot_plan::Split>,
 }
 
 /// The statement's checks, and what they leave: the counts within bounds, the
@@ -113,6 +116,10 @@ pub(crate) fn admit_block_statement(
     let labels = if crate::block_whir::ROUTE2_SLOT_GROUPS {
         crate::block_whir::slot_plan::route2_admit(&frame, format)
             .map_err(Error::InvalidTableCounts)?
+    } else if frame.split.is_some() {
+        return Err(Error::InvalidTableCounts(
+            "a pair's split record without route 2's slot groups".into(),
+        ));
     } else {
         (0..frame.sizes.len()).collect()
     };
@@ -253,6 +260,7 @@ pub(crate) fn block_frame_laps(
         domains,
         local_base,
         proof_options: proof_options.clone(),
+        split: statement.split,
     })
 }
 
@@ -925,6 +933,7 @@ pub(crate) fn verify_block_whir_traced(
             &proof.table_num_vars,
             config,
             &proof.groups,
+            proof.split.as_ref(),
         );
         // The prepared commitments, derived here from the program: their roots
         // are the verifier's, never the proof's, and committed on the host, so

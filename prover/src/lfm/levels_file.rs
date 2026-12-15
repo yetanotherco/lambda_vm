@@ -60,7 +60,32 @@ fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     s.fused_memory.put(out);
     s.word_memory.put(out);
     s.call_tables.put(out);
+    // Route 2 pair: the split record last, only when present; a reader knows it is there from the
+    // file version ([`super::last_level::FIXED_PAIR_FILE_VERSION`]) or, for the statement alone,
+    // from its five bytes left.
+    if let Some(split) = &s.split {
+        check_split(split)?;
+        out.extend_from_slice(split);
+    }
     Ok(())
+}
+
+/// A present split record is never all zero (one encoding of a one-machine statement).
+fn check_split(split: &crate::block_whir::slot_plan::Split) -> Result<(), String> {
+    if *split == [0; 5] {
+        return Err("route 2 pair: a split record of all zeros".into());
+    }
+    Ok(())
+}
+
+/// The split record after a pair statement.
+fn take_split(r: &mut Reader<'_>) -> Result<crate::block_whir::slot_plan::Split, String> {
+    let split: crate::block_whir::slot_plan::Split = r
+        .take(5)?
+        .try_into()
+        .map_err(|_| "a truncated split record".to_string())?;
+    check_split(&split)?;
+    Ok(split)
 }
 
 /// D-ROUTE2-DEPTH3-GUARD: the most statement bytes route 2's fixed route admits, a rule of the
@@ -92,7 +117,10 @@ pub(crate) fn statement_bytes(s: &OwnedBlockStatement) -> Result<Vec<u8>, String
 /// [`statement_bytes`]' reader: refuses trailing bytes.
 pub(crate) fn statement_from_bytes(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
     let mut r = Reader::new(bytes);
-    let s = take_statement(&mut r)?;
+    let mut s = take_statement(&mut r)?;
+    if r.left() == 5 {
+        s.split = Some(take_split(&mut r)?);
+    }
     if r.left() != 0 {
         return Err(format!("{} bytes after the statement", r.left()));
     }
@@ -196,6 +224,7 @@ fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
         fused_memory: Wire::get(r)?,
         word_memory: Wire::get(r)?,
         call_tables: r.vec(crate::call_tables::CallTable::ALL.len())?,
+        split: None,
     })
 }
 
@@ -234,6 +263,12 @@ impl BlockLevelsFile {
         compression: ProofCompression,
         version: u8,
     ) -> Result<Vec<u8>, String> {
+        if statement.split.is_some() != (version == super::last_level::FIXED_PAIR_FILE_VERSION) {
+            return Err(format!(
+                "a block file of version {version:#x} with{} a pair's split record",
+                if statement.split.is_some() { "" } else { "out" }
+            ));
+        }
         let mut out = Out::new(false);
         out.extend_from_slice(FILE_MAGIC);
         out.extend_from_slice(&[version, compression.code()]);
@@ -264,7 +299,11 @@ impl BlockLevelsFile {
             &self.statement,
             &self.last_level,
             compression,
-            super::last_level::FIXED_FILE_VERSION,
+            if self.statement.split.is_some() {
+                super::last_level::FIXED_PAIR_FILE_VERSION
+            } else {
+                super::last_level::FIXED_FILE_VERSION
+            },
         )
     }
 
@@ -285,6 +324,13 @@ impl BlockLevelsFile {
         };
         #[cfg(not(test))]
         let version = super::last_level::FIXED_FILE_VERSION;
+        // A pair's fixed file names itself by its version; the reader takes either.
+        let version = if bytes.get(FILE_MAGIC.len()) == Some(&super::last_level::FIXED_PAIR_FILE_VERSION)
+        {
+            super::last_level::FIXED_PAIR_FILE_VERSION
+        } else {
+            version
+        };
         let (compression, file) = Self::read_published(bytes, expected, version)?;
         super::last_level::fixed_file_body(&file.last_level, compression)?;
         Ok((compression, file))
@@ -360,7 +406,10 @@ impl BlockLevelsFile {
                 "block proof compression level {compression}, expected {expected}"
             ));
         }
-        let statement = take_statement(&mut reader)?;
+        let mut statement = take_statement(&mut reader)?;
+        if version == super::last_level::FIXED_PAIR_FILE_VERSION {
+            statement.split = Some(take_split(&mut reader)?);
+        }
         let last_level = reader.rest().to_vec();
         Ok((
             compression,
@@ -524,6 +573,7 @@ mod tests {
             fused_memory: [0, 0],
             word_memory: [1, 1, 1, 1, 1, 1, 2],
             call_tables: vec![[1, 1], [4, 1]],
+            split: None,
         }
     }
 
@@ -632,6 +682,60 @@ mod tests {
     /// today's reader (outer and inner) refuses the fixed file and the fixed reader refuses today's
     /// file, and the PoC's file (today's version, zero point sets). The mutant: a fixed reader that
     /// ignores the version accepts the PoC's file, so the version check is load-bearing.
+    /// Route 2 pair: a statement with a split record round-trips in the pair's fixed file (version
+    /// 8) and alone; the one-machine file keeps version 6 and its bytes; an all-zero record, a
+    /// split in today's file and a version-6 header over a pair's statement are refused.
+    #[test]
+    fn a_pair_statement_round_trips_under_its_own_version() {
+        use super::super::last_level::{FIXED_FILE_VERSION, FIXED_PAIR_FILE_VERSION, fixed_file};
+        use super::{FILE_MAGIC, ProofCompression};
+        let c = ProofCompression::Two;
+        let body: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
+        let one = BlockLevelsFile {
+            statement: statement(),
+            last_level: fixed_file(c, &body).expect("inner"),
+        };
+        let one_bytes = one.to_fixed_published_bytes(c).expect("write");
+        assert_eq!(one_bytes[FILE_MAGIC.len()], FIXED_FILE_VERSION);
+        let mut pair = one.clone();
+        pair.statement.split = Some([1, 2, 0, 0, 1]);
+        let bytes = pair.to_fixed_published_bytes(c).expect("write");
+        assert_eq!(bytes[FILE_MAGIC.len()], FIXED_PAIR_FILE_VERSION);
+        assert_eq!(bytes.len(), one_bytes.len() + 5);
+        let (_, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(c)).expect("read");
+        assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
+        assert_eq!(read.to_fixed_published_bytes(c).unwrap(), bytes);
+        let alone = super::statement_bytes(&pair.statement).unwrap();
+        assert_eq!(super::statement_from_bytes(&alone).unwrap().split, Some([1, 2, 0, 0, 1]));
+        assert_eq!(super::statement_bytes(&one.statement).unwrap().len() + 5, alone.len());
+        // A version-6 header over the pair's statement: the split is read as the inner file.
+        let mut relabelled = bytes.clone();
+        relabelled[FILE_MAGIC.len()] = FIXED_FILE_VERSION;
+        assert!(BlockLevelsFile::from_fixed_published(&relabelled, Some(c)).is_err());
+        // An all-zero record is refused at write and at read.
+        let mut zero = pair.clone();
+        zero.statement.split = Some([0; 5]);
+        assert!(zero.to_fixed_published_bytes(c).is_err());
+        let mut zeroed = bytes.clone();
+        let at = FILE_MAGIC.len() + 2 + super::statement_bytes(&one.statement).unwrap().len();
+        zeroed[at..at + 5].fill(0);
+        assert!(
+            BlockLevelsFile::from_fixed_published(&zeroed, Some(c))
+                .unwrap_err()
+                .contains("all zeros")
+        );
+        // Today's file never carries a split.
+        assert!(
+            BlockLevelsFile::write_published(
+                &pair.statement,
+                &pair.last_level,
+                c,
+                super::super::last_level::LAST_FILE_VERSION_COMPRESSION
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn the_fixed_file_round_trips_and_the_two_readers_refuse_each_others_files() {
         use super::super::last_level::{

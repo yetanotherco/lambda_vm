@@ -1033,6 +1033,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: Vec::new(),
+            split: None,
         };
         let wrong = statement(entry.frame.decode_log + 1);
         let err = key
@@ -1122,6 +1123,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables,
+            split: None,
         };
         const RULE: &str = "has no slot in the fixed key; the block proves on today's chain";
         for stated in [vec![[calls, 1], [rounds, 1]], vec![[calls, 1]]] {

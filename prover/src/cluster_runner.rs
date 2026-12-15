@@ -1007,6 +1007,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: Vec::new(),
+            split: None,
         }
     }
 

@@ -2124,6 +2124,7 @@ pub(in crate::block_whir) fn prove_local(
             word_memory: laid.word_memory,
             call_tables: laid.call_tables,
             local,
+            split: None,
         };
         if !verify_base {
             return Ok(proof);

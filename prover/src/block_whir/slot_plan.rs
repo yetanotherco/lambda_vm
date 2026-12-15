@@ -1220,12 +1220,13 @@ pub(crate) fn frame_classes(frame: &crate::block_whir::BlockFrame) -> Vec<Option
 
 /// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
 /// among the earlier groups of that class in statement order.
+/// With a pair's split record the labels are [`split_labels`]'; a split it refuses gives today's
+/// labels here (which no proof under the split matches): [`route2_admit`] is the refusing entry.
 pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
-    let mut labeler = Labeler::default();
-    frame_classes(frame)
-        .into_iter()
-        .map(|class| labeler.label(class))
-        .collect()
+    let classes = frame_classes(frame);
+    split_labels(&classes, frame.split.as_ref())
+        .or_else(|_| split_labels(&classes, None))
+        .expect("labels without a split never fail")
 }
 
 /// One block's slot schedule: the class sequence, the records, their digest.
@@ -1384,9 +1385,13 @@ const _: () = assert!(multilinear::whir_chain::MAX_INDEX_POLYS >= MAXP);
 /// takes today's leaf, so the default verifier's accept set is main's.
 pub(crate) fn route2_admit(
     frame: &crate::block_whir::BlockFrame,
-    _format: &crate::block_whir::BlockFormat,
+    format: &crate::block_whir::BlockFormat,
 ) -> Result<Vec<usize>, String> {
-    Ok(frame_labels(frame))
+    // A pair's split record: only under a governed format, and then it must be one this rule takes.
+    if frame.split.is_some() && !route2_governs(format) {
+        return Err("a pair's split record under a format route 2 does not govern".into());
+    }
+    split_labels(&frame_classes(frame), frame.split.as_ref())
 }
 
 /// ★ Route 2's statement rules (governance, D14; they were route-2 admission's until then): under

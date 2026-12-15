@@ -501,6 +501,7 @@ fn frame_counts(
             fused_memory: [0, 0],
             word_memory: [0; 7],
             call_tables: &[],
+            split: None,
         },
         elf,
         &ProofOptions::default_test_options(),
@@ -801,5 +802,6 @@ fn median_statement(
         fused_memory: [0, 0],
         word_memory: [0; 7],
         call_tables: Vec::new(),
+        split: None,
     }
 }

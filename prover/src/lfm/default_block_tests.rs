@@ -544,6 +544,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
         fused_memory: [0, 0],
         word_memory: [0; 7],
         call_tables: Vec::new(),
+        split: None,
     };
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     DERIVATION_PANICS_FOR_TEST.with(|c| c.set(true));

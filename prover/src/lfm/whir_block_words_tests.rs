@@ -651,6 +651,7 @@ pub(in crate::lfm) fn mix_statement_with_groups(
         fused_memory: [0, 0],
         word_memory: words.map(|n| n as u64),
         call_tables: crate::call_tables::stated_pairs(calls),
+        split: None,
     }
 }
 

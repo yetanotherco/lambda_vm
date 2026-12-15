@@ -1544,7 +1544,11 @@ impl WhirBlockPlan {
                 Some(crate::block_whir::slot_plan::route2_admit(&frame, format)?)
             }
             LabelRegime::Block => None,
-            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
+            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]); a statement
+            // never has two label sources.
+            LabelRegime::RangeMap if frame.split.is_some() => {
+                return Err("a range map's statement with a pair's split record".into());
+            }
             LabelRegime::RangeMap => None,
         };
         // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the

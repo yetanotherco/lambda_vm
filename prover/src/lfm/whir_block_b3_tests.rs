@@ -624,6 +624,7 @@ fn a_round_form_leaf_refuses_a_table_taller_than_its_stack_bound() {
         fused_memory: [0; 2],
         word_memory: [0; 7],
         call_tables: &[],
+        split: None,
     };
     // No ELF: the refusal comes before anything reads one.
     let elf: Vec<u8> = Vec::new();
