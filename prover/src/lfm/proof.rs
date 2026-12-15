@@ -321,8 +321,7 @@ fn lfm_fill_parts_at_once(
                 let lean_prefilled = prefilled.is_some();
                 let b3l = prefilled.or_else(|| build_b3l_traces_held(program, &b3l_records, hold));
                 drop(b3l_records);
-                let b3l =
-                    super::b3l_tables::add_b2l_traces(b3l, program, &b2l_records, hold);
+                let b3l = super::b3l_tables::add_b2l_traces(b3l, program, &b2l_records, hold);
                 drop(b2l_records);
                 (b3l, lean_prefilled, t.elapsed().as_secs_f64())
             });

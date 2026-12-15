@@ -447,11 +447,7 @@ pub(crate) fn consume(
     #[cfg(test)]
     timing.lap(3);
     // Pass 2: the rows, from the piece's first row in each chip.
-    let rows = emit_rows(
-        &piece.instrs,
-        start.rows[chip::B3L],
-        start.rows[chip::B2L],
-    );
+    let rows = emit_rows(&piece.instrs, start.rows[chip::B3L], start.rows[chip::B2L]);
     #[cfg(not(test))]
     let groups = LfmColumnGroups::from_array(rows.into_array().map(|b| b.unpadded()));
     // A test's fault: one cell of this piece's rows changed.
@@ -659,8 +655,7 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                             );
                         } else {
                             data.extend(
-                                super::b3l_tables::round_prep(from + i, compressions)
-                                    .map(FE::from),
+                                super::b3l_tables::round_prep(from + i, compressions).map(FE::from),
                             );
                         }
                     }

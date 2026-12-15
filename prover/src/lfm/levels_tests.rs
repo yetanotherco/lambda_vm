@@ -327,12 +327,8 @@ fn b2h_m1_basic_program_levels() {
         };
         let refs = airs.air_refs();
         let shapes = super::wlfm::table_shapes(&refs, &a.table_num_vars);
-        let cells = |from: usize| -> u64 {
-            shapes[from..]
-                .iter()
-                .map(|&(w, nv)| (w as u64) << nv)
-                .sum()
-        };
+        let cells =
+            |from: usize| -> u64 { shapes[from..].iter().map(|&(w, nv)| (w as u64) << nv).sum() };
         let lean_from = refs.len() - a.b3l.num_tables();
         let hash_tables = a.b3l.rounds.len()
             + a.b3l.heads.len()
@@ -371,8 +367,14 @@ fn b2h_m1_basic_program_levels() {
     );
     let mut forged = last.clone();
     forged.public_words[0].1[0] += crate::tables::types::FE::one();
-    assert!(verify_levels(&plan, &forged).is_err(), "a changed word is refused");
-    println!("M1 hash={} verified", multilinear::whir_hash::WHIR_HASH_NAME);
+    assert!(
+        verify_levels(&plan, &forged).is_err(),
+        "a changed word is refused"
+    );
+    println!(
+        "M1 hash={} verified",
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
 }
 
 /// ★ THE BLAKE3 DRIVER: a small block's 7-round BLAKE3 base proved with level
