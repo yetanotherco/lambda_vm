@@ -968,6 +968,18 @@ impl JoinFormat {
             final_join: compression == ProofCompression::One,
         }
     }
+
+    /// Marks a join's build with this format's phase-B rule. Every join
+    /// build goes through here: the one-machine join
+    /// ([`build_join_program`]) and the cluster coordinator's early join
+    /// ([`build_early_join`]), so the pair's compression-1 join proves its
+    /// phase B serially as the one-card join does. Moves no byte.
+    pub(crate) fn mark_build(self, build: &mut super::wlfm::WlfmBuild, clock: Clock) {
+        build.serial_phase_b = self.final_join;
+        if self.final_join {
+            clock.mark("join-phase-b-serial");
+        }
+    }
 }
 
 /// A 0x83 file's plan, its leaf map's bounds and its leaves' point sets,
@@ -2223,7 +2235,8 @@ pub(crate) fn build_early_join(
         (rounds, 2, format, bound),
         clock,
         |pre| {
-            let build = pre.commit(StackPlace::Card)?;
+            let mut build = pre.commit(StackPlace::Card)?;
+            format.mark_build(&mut build, clock);
             clock.mark("join-build-end");
             Ok(build)
         },
@@ -2309,7 +2322,7 @@ fn build_join_program(
     clock.mark("join-build-start");
     let mut level =
         levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
-    level.build.serial_phase_b = format.final_join;
+    format.mark_build(&mut level.build, clock);
     clock.mark("join-build-end");
     Ok(level)
 }

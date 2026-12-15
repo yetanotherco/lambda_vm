@@ -31,6 +31,52 @@ fn verify_file(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> Result
 ///
 /// Mutation: the drop leaves the thread running (the dropped result's thread
 /// has not finished when the drop returns).
+/// The pair coordinator's compression-1 join (tcp.rs: `build_early_join`
+/// under `JoinFormat::compression(coordinator.compression)`) proves its phase
+/// B serially, as the one-machine join (`build_join_program`) does: only the
+/// compression-1 format marks a build serial, and every join build site
+/// marks its build with the format it was given (read from the source).
+#[test]
+fn the_pairs_compression_one_join_build_has_serial_phase_b() {
+    for compression in [
+        ProofCompression::One,
+        ProofCompression::Two,
+        ProofCompression::Three,
+        ProofCompression::Four,
+    ] {
+        assert_eq!(
+            JoinFormat::compression(compression).final_join,
+            compression == ProofCompression::One,
+            "{compression:?}"
+        );
+    }
+    assert!(!JoinFormat::leaf().final_join, "a leaf keeps the overlap");
+    let source = include_str!("cluster_levels.rs");
+    let body = |name: &str| -> &str {
+        let at = source
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("{name}"));
+        &source[at..at + source[at..].find("\n}\n").expect("its end")]
+    };
+    for site in ["build_early_join", "build_join_program"] {
+        let body = body(site);
+        let commit = body
+            .find("let mut build = pre.commit(StackPlace::Card)?;")
+            .or_else(|| body.find("let mut level ="))
+            .unwrap_or_else(|| panic!("{site} builds its level"));
+        assert!(
+            body[commit..].contains("format.mark_build(&mut "),
+            "{site} marks its build with the join format's phase-B rule"
+        );
+    }
+    let tcp = include_str!("../block_whir/cluster/tcp.rs");
+    assert!(
+        tcp.contains("cluster_levels::JoinFormat::compression(coordinator.compression)")
+            && tcp.contains("cluster_levels::build_early_join("),
+        "the pair's join is the early join under the published compression"
+    );
+}
+
 #[test]
 fn a_join_result_owns_its_leaf_points_thread() {
     use crate::tables::types::FEE;
