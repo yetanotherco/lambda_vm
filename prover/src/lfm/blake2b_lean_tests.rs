@@ -897,6 +897,225 @@ fn a_group_fork_absorbs_the_local_state_as_the_host_does() {
     );
 }
 
+/// The local challenges emitted as `whir_block::emit_local_challenges` does
+/// (the commit-time prefix and roots, `z0`, the answers, the label, then every
+/// table digest by `absorb_const_bytes`, whole), with `z_g`, `α_g` and the wide
+/// state published: the program and its outputs (`z_g`, `α_g`, the binding
+/// state's bytes).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn local_challenges_in_circuit(
+    prefix: &[u8],
+    roots: &[multilinear::whir_commit::Commitment],
+    answers: &[crate::tables::types::FEE],
+    digests: &[stark::multilinear_block::TableDigest],
+) -> (
+    crate::tables::types::FEE,
+    crate::tables::types::FEE,
+    Vec<u8>,
+) {
+    use crate::lfm::builder::LfmBuilder;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::whir_transcript::WhirTranscript;
+    use crate::lfm::word::word_as_ext;
+    let mut b = LfmBuilder::new();
+    let mut own = WhirTranscript::for_builder(&mut b);
+    own.absorb_const_bytes(prefix);
+    for root in roots {
+        own.absorb_const_bytes(root);
+    }
+    let _z0 = own.sample_ext(&mut b);
+    for answer in answers {
+        let cell = b.ext_const(answer);
+        own.absorb_ext(&mut b, cell);
+    }
+    own.absorb_const_bytes(stark::multilinear_block::LOCAL_LOGUP_LABEL);
+    for digest in digests {
+        own.absorb_const_bytes(digest);
+    }
+    let z = own.sample_ext(&mut b);
+    let alpha = own.sample_ext(&mut b);
+    let state = own.state_digest_wide(&mut b);
+    b.public(z.as_cell());
+    b.public(alpha.as_cell());
+    let program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible");
+    let exec = execute(&program, &[]).expect("executes");
+    let words: Vec<_> = exec.public_words.iter().map(|(_, w)| *w).collect();
+    let wide: Vec<u8> = state
+        .iter()
+        .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+        .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+        .collect();
+    (
+        word_as_ext(&words[0]).expect("z_g"),
+        word_as_ext(&words[1]).expect("alpha_g"),
+        wide,
+    )
+}
+
+/// ★ A local group's `(z_g, α_g)` and its binding state, in-circuit, are the
+/// host's (`multilinear_block::local_challenges`) on real table digests one
+/// node wide (40 bytes with hash-output tails under `blake2b-320`); a digest
+/// with its last byte flipped moves both sides alike, so the circuit absorbs
+/// every digest byte as the host does.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn local_challenges_absorb_every_table_digest_byte_as_the_host_does() {
+    use crate::tables::types::{FEE, GoldilocksExtension};
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    use multilinear::whir_chain::{ChainConfig, ChainFormat, GrindBits};
+    use multilinear::whir_hash::{WHIR_DIGEST_BYTES, WhirSponge};
+    use stark::multilinear_block::{commit_ood_prefix, local_challenges, table_digest};
+    use stark::multilinear_table::batched::LocalBinding;
+    let layout = multilinear::stacking::StackedLayout::build(&[4, 4, 4], 5).unwrap();
+    let config = ChainConfig {
+        log_blowup: 2,
+        log_folding: 2,
+        num_queries: 3,
+        grind: GrindBits::default(),
+        format: ChainFormat::DEFAULT,
+    }
+    .with_test_round_form(24);
+    let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), &config).len();
+    let roots: Vec<multilinear::whir_commit::Commitment> = (0..trees)
+        .map(|k| core::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(k as u8 + 1)))
+        .collect();
+    let answers: Vec<FEE> = (0..layout.num_polys())
+        .map(|k| FEE::from(3 + 2 * k as u64))
+        .collect();
+    let digests = vec![
+        table_digest::<GoldilocksExtension, WhirSponge>(4, 7, 0, &[]),
+        table_digest::<GoldilocksExtension, WhirSponge>(5, 9, 2, &[]),
+    ];
+    for digest in &digests {
+        assert_eq!(digest.len(), WHIR_DIGEST_BYTES);
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(
+            digest[32..],
+            [0u8; 8],
+            "a 40-byte digest's tail is hash output"
+        );
+    }
+    let prefix = commit_ood_prefix(2, &layout, &config);
+    let host = |digests: &[stark::multilinear_block::TableDigest]| {
+        let (z, alpha, own) = local_challenges::<GoldilocksExtension, WhirSponge>(
+            2,
+            &layout,
+            &roots,
+            &answers,
+            digests,
+            &config,
+            LocalBinding::ALL,
+        )
+        .expect("the host's local challenges");
+        (z, alpha, own.binding_state())
+    };
+    let check = |digests: &[stark::multilinear_block::TableDigest]| {
+        let (z, alpha, wide) = host(digests);
+        let (cz, calpha, cwide) = local_challenges_in_circuit(&prefix, &roots, &answers, digests);
+        assert_eq!((cz, calpha), (z, alpha), "the circuit's (z_g, alpha_g)");
+        assert_eq!(cwide[..wide.len()], wide[..], "the circuit's binding state");
+        (z, alpha)
+    };
+    let base = check(&digests);
+    let mut moved = digests.clone();
+    moved[1][WHIR_DIGEST_BYTES - 1] ^= 1;
+    let flipped = check(&moved);
+    assert_ne!(flipped.0, base.0, "the last digest byte moves z_g");
+    assert_ne!(flipped.1, base.1, "the last digest byte moves alpha_g");
+}
+
+/// ★ The combined suite (`blake2b-320` with `ext4`) in one host/circuit
+/// vector: a 40-byte BLAKE2b-320 leaf root absorbed from its three in-circuit
+/// words, an absorbed quartic value with a nonzero fourth coordinate, two
+/// ordered four-coordinate draws, a bounded draw, then the 40-byte binding
+/// state with its nonzero tail. Each matches the host's `whir_sponge()`.
+#[cfg(all(feature = "blake2b-320", feature = "ext4"))]
+#[test]
+fn the_quartic_320_replay_matches_the_host_sponge() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl::{NODE_WORDS, WrapHash};
+    use crate::lfm::executor::execute;
+    use crate::lfm::whir_transcript::WhirTranscript;
+    use crate::lfm::word::word_as_ext;
+    use crate::tables::types::{EXT_DEGREE, FEE};
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+    type Bk = multilinear::whir_hash::WhirBackend<GoldilocksField>;
+    assert_eq!(EXT_DEGREE, 4);
+    assert_eq!(NODE_WORDS, 3);
+    let vals: Vec<FE> = (0..7u64)
+        .map(|i| FE::from((i + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .collect();
+    let host_root = Bk::hash_data(&vals);
+    assert_eq!(host_root.len(), 40, "a BLAKE2b-320 node");
+    let value = FEE::new([
+        FE::from(0x1111_2222u64),
+        FE::from(0x3333_4444u64),
+        FE::from(0x5555_6666u64),
+        FE::from(0x7777_8888_9999u64),
+    ]);
+    let seed = b"quartic 320 vector";
+    const NBITS: usize = 13;
+
+    let mut h = multilinear::whir_hash::whir_sponge();
+    h.append_bytes(seed);
+    h.append_bytes(&host_root);
+    h.append_field_element(&value);
+    let c1: FEE = h.sample_field_element();
+    let c2: FEE = h.sample_field_element();
+    let q = h.sample_u64(1 << NBITS);
+    let wide = h.binding_state();
+    assert_eq!(wide.len(), 40);
+    assert_ne!(wide[32..], [0u8; 8], "the state's tail is hash output");
+    assert!(
+        [c1, c2]
+            .iter()
+            .any(|c| c.value()[EXT_DEGREE - 1] != FE::zero()),
+        "a draw reaches the fourth coordinate"
+    );
+
+    let mut b = LfmBuilder::new();
+    let felts: Vec<_> = vals.iter().map(|v| b.felt_const(*v)).collect();
+    let root = WrapHash::Blake3.leaf_hash(&mut b, &felts);
+    assert_eq!(root.cells().len(), NODE_WORDS, "three root words");
+    let mut t = WhirTranscript::for_builder(&mut b);
+    t.absorb_const_bytes(seed);
+    t.absorb_root(&mut b, root);
+    let x = b.ext_const(&value);
+    t.absorb_ext(&mut b, x);
+    let d1 = t.sample_ext(&mut b);
+    let d2 = t.sample_ext(&mut b);
+    let bits = t.sample_u64_pow2(&mut b, NBITS);
+    let state = t.state_digest_wide(&mut b);
+    b.public(d1.as_cell());
+    b.public(d2.as_cell());
+    for bit in &bits {
+        b.public(bit.as_cell());
+    }
+    let outs: Vec<Cell> = state.cells().to_vec();
+    let program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible");
+    let exec = execute(&program, &[]).expect("executes");
+    let words: Vec<_> = exec.public_words.iter().map(|(_, w)| *w).collect();
+    // The draws in order, every coordinate in order.
+    assert_eq!(word_as_ext(&words[0]), Some(c1), "first quartic draw");
+    assert_eq!(word_as_ext(&words[1]), Some(c2), "second quartic draw");
+    let got_q = (0..NBITS).fold(0u64, |acc, k| {
+        acc | (u64::from(words[2 + k][0] == FE::one()) << k)
+    });
+    assert_eq!(got_q, q, "the bounded draw");
+    let got: Vec<u8> = outs
+        .iter()
+        .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+        .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+        .collect();
+    assert_eq!(got[..40], wide[..], "the 40-byte binding state");
+    assert!(got[40..].iter().all(|&x| x == 0), "padding lanes");
+}
+
 /// A lean program whose only compressions are BLAKE2b ones turns a select
 /// with one unread output into a one-output select (`Instr::Mux`), the rule
 /// the pieces' fold applies (`lean_selects` counts B3L or B2L rows). Without
