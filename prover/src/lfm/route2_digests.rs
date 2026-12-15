@@ -147,7 +147,7 @@ where
     }
 }
 
-/// A digest's eight `u32` halves (four little-endian bytes each), as constants.
+/// A digest's [`DIGEST_HALVES`] `u32` halves (four little-endian bytes each), as constants.
 fn const_halves(
     b: &mut LfmBuilder,
     d: &stark::multilinear_block::TableDigest,
@@ -167,7 +167,7 @@ pub(crate) struct DigestSlotCells<'a> {
     pub ts: Option<Felt>,
 }
 
-/// ★ One slot position's table digest as eight `u32` halves (module header): by height, the
+/// ★ One slot position's table digest as [`DIGEST_HALVES`] `u32` halves (module header): by height, the
 /// one-hot selection of its kind's per-height constants with `Σ e_h = presence` asserted; CPU,
 /// the in-circuit hash of its template with the height and `ts_base` words from cells. An absent
 /// by-height slot gives zeros; an absent CPU slot gives the hash at height 0 (never read on a
@@ -264,10 +264,14 @@ pub(crate) fn emit_slot_digest(
                     halves[at + 1] = b.mul(first, ones);
                 }
             }
+            // The table digest is the fresh transcript's binding state over the template, one node
+            // wide (`stark::multilinear_block::node_digest`): 40 bytes under `blake2b-320`, its
+            // tail word's two padding lanes dropped.
             let mut t = WhirTranscript::for_builder(b);
             t.absorb_runtime_halves(&halves);
-            let digest = t.state_digest(b);
-            let lanes: Vec<Felt> = digest.iter().flat_map(|c| b.unpack(*c)).collect();
+            let digest = t.state_digest_wide(b);
+            let mut lanes: Vec<Felt> = digest.iter().flat_map(|c| b.unpack(*c)).collect();
+            lanes.truncate(DIGEST_HALVES);
             lanes.try_into().map_err(|l: Vec<Felt>| {
                 format!("route 2 D12.2: a CPU digest of {} halves", l.len())
             })
@@ -277,10 +281,12 @@ pub(crate) fn emit_slot_digest(
 
 /// ★ A local group's continuation `answers[..t] ‖ label ‖ D_0 ‖ … ‖ D_{S−1}` as ONE bounded tail
 /// of its local sponge's segment (module header). `by_pos` is each slot position's digest
-/// ([`emit_slot_digest`]); step `i` contributes `live_i · by_pos[walk[i]]` (eight cap tables over
-/// the positions, read at `walk[i]`: the caller binds `walk` and `live`, the partition walk's
-/// cells, `live` a prefix unary). The length `24·t + 32 + 32·Σ live_i` is muxed by `t`'s one-hot
-/// (`(t, bit)` pairs); the reachable lengths are every (t, n ≥ 1) pair, distinct (asserted).
+/// ([`emit_slot_digest`]); step `i` contributes `live_i · by_pos[walk[i]]` ([`DIGEST_HALVES`] cap
+/// tables over the positions, read at `walk[i]`: the caller binds `walk` and `live`, the partition
+/// walk's cells, `live` a prefix unary). The length `E·t + 32 + D·Σ live_i` (`E` an answer's
+/// bytes, `8·EXT_DEGREE`: 24, 32 on the quartic; `D` a digest's, 32, 40 under `blake2b-320`) is
+/// muxed by `t`'s one-hot (`(t, bit)` pairs); the reachable lengths are every (t, n ≥ 1) pair,
+/// distinct (asserted).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_local_digest_tail(
     b: &mut LfmBuilder,
@@ -293,7 +299,8 @@ pub(crate) fn emit_local_digest_tail(
     live: &[Felt],
 ) -> Result<(), String> {
     use super::transcript_replay::felt_be_halves;
-    const PER_EXT: usize = 24;
+    use crate::tables::types::EXT_DEGREE;
+    const PER_EXT: usize = 8 * EXT_DEGREE;
     let s = walk.len();
     if label.len() != LABEL_BYTES || live.len() != s || s == 0 || by_pos.len() < s {
         return Err(format!(
@@ -316,7 +323,7 @@ pub(crate) fn emit_local_digest_tail(
         .iter()
         .map(|a| {
             let lanes = b.unpack(a.as_cell());
-            lanes[..3]
+            lanes[..EXT_DEGREE]
                 .iter()
                 .flat_map(|&c| felt_be_halves(b, c))
                 .collect()
@@ -329,7 +336,7 @@ pub(crate) fn emit_local_digest_tail(
             b.felt_const(FE::from(u64::from(v)))
         })
         .collect();
-    // Step i's digest: eight tables over the positions, each read at walk[i], times live_i.
+    // Step i's digest: one table a half over the positions, each read at walk[i], times live_i.
     let tables: Vec<super::builder::CapHandle> = (0..DIGEST_HALVES)
         .map(|w| {
             let col: Vec<super::builder::Cell> = by_pos.iter().map(|d| d[w].as_cell()).collect();
@@ -375,6 +382,8 @@ pub(crate) fn emit_local_digest_tail(
         len = b.mul_add(l, per, len);
     }
     let halves: Vec<Felt> = out.into_iter().map(|h| h.unwrap_or(zero)).collect();
+    // B2CTR: the bounded tail's length is a cell; under BLAKE2b its final compression's counter is
+    // that length past the segment's fixed bytes (lane 118's data-counter head).
     own.absorb_halves_bounded(&halves, len, &reachable);
     Ok(())
 }
@@ -389,6 +398,7 @@ mod tests {
     use crate::tables::types::{FEE, GoldilocksExtension};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
     use multilinear::whir_hash::WhirSponge;
+    use stark::multilinear_block::TableDigest;
 
     fn builder() -> LfmBuilder {
         LfmBuilder::new()
@@ -423,7 +433,7 @@ mod tests {
         (presence, height, unary, ts)
     }
 
-    fn halves_of(d: &[u8; 32]) -> Vec<u64> {
+    fn halves_of(d: &[u8]) -> Vec<u64> {
         d.chunks_exact(4)
             .map(|c| u64::from(u32::from_le_bytes(c.try_into().unwrap())))
             .collect()
@@ -506,7 +516,7 @@ mod tests {
     /// `NoRangeSum` (the assert is the barrier).
     #[test]
     fn a_by_height_digest_is_the_slots_heights() {
-        let by: Vec<(usize, [u8; 32])> = (1..=5)
+        let by: Vec<(usize, TableDigest)> = (1..=5)
             .map(|h| (h, core::array::from_fn(|i| (h * 31 + i * 7) as u8)))
             .collect();
         let d = SlotDigest::ByHeight(by.clone());
@@ -537,14 +547,17 @@ mod tests {
             assert_eq!(run(true, h, DigestMutation::Honest).unwrap(), want);
             assert_ne!(run(true, h, DigestMutation::OtherHeight).unwrap(), want);
         }
-        assert_eq!(run(false, 0, DigestMutation::Honest).unwrap(), vec![0; 8]);
+        assert_eq!(
+            run(false, 0, DigestMutation::Honest).unwrap(),
+            vec![0; DIGEST_HALVES]
+        );
         assert!(
             run(true, 6, DigestMutation::Honest).is_err(),
             "past the capacity: no execution"
         );
         assert_eq!(
             run(true, 6, DigestMutation::NoRangeSum).unwrap(),
-            vec![0; 8],
+            vec![0; DIGEST_HALVES],
             "without the range sum it executes (the assert is the barrier)"
         );
     }
@@ -565,10 +578,10 @@ mod tests {
             ExtraLive,
             OtherHeight,
         }
-        let kind_a: Vec<(usize, [u8; 32])> = (1..=4)
+        let kind_a: Vec<(usize, TableDigest)> = (1..=4)
             .map(|h| (h, core::array::from_fn(|i| (h * 13 + i * 3 + 1) as u8)))
             .collect();
-        let kind_b: Vec<(usize, [u8; 32])> = (1..=6)
+        let kind_b: Vec<(usize, TableDigest)> = (1..=6)
             .map(|h| (h, core::array::from_fn(|i| (h * 17 + i * 5 + 2) as u8)))
             .collect();
         // Positions: (kind, present, height).
@@ -583,8 +596,13 @@ mod tests {
         let walk_honest = [3usize, 1, 2, 0, 4];
         let label: [u8; 32] = core::array::from_fn(|i| (200 - i) as u8);
         let lprefix = *b"local-prefix-16b";
-        let fee = |k: u64| FEE::new([FE::from(k), FE::from(k + 11), FE::from(5 * k + 3)]);
-        let digest_of = |p: usize| -> [u8; 32] {
+        // Every coordinate nonzero, the fourth too on the quartic.
+        let fee = |k: u64| {
+            FEE::new(core::array::from_fn(|i| {
+                FE::from([k, k + 11, 5 * k + 3, 7 * k + 5][i])
+            }))
+        };
+        let digest_of = |p: usize| -> TableDigest {
             let (k, _, h) = pos[p];
             let by = if k == 0 { &kind_a } else { &kind_b };
             by.iter().find(|x| x.0 == h).unwrap().1

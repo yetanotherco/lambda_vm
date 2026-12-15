@@ -211,7 +211,13 @@ impl CapCells {
             .iter()
             .zip(&fallback.cap)
             .map(|(l, f)| {
-                WrapDigest::from_pair(b.select(bit, f[0], l[0]).0, b.select(bit, f[1], l[1]).0)
+                // Every word of the node (three under `blake2b-320`), in order.
+                let cells: Vec<Cell> = f
+                    .iter()
+                    .zip(l.iter())
+                    .map(|(&x, &y)| b.select(bit, x, y).0)
+                    .collect();
+                WrapDigest::from_cells(&cells)
             })
             .collect();
         let packed = match (&live.packed, &fallback.packed) {
@@ -315,7 +321,10 @@ impl CapCells {
     /// [`Self::verify_walked`] at a cap index the caller COMPUTED (a base felt below `2^c`, e.g.
     /// a window of a query's bits selected by a data depth). Indexed: one `cap_read_at`; packed:
     /// the index's low `c` bits (one `BitDec`) into the same mux. With `gate`, a gate of zero
-    /// compares the node with itself (an inert site: no failure predicate); packed / indexed only.
+    /// compares the node with itself (an inert site: no failure predicate). Plain (a 40-byte node):
+    /// the gate selects lane by lane, so a live site compares every `u32` lane exactly, the tail
+    /// word's two padding lanes too (canonical zero), and an inert one compares the node with
+    /// itself.
     pub(crate) fn verify_walked_at(
         &self,
         b: &mut LfmBuilder,
@@ -329,11 +338,26 @@ impl CapCells {
             let bits = b.bit_dec(index, self.mux_bits);
             Self::select_words(b, packed.clone(), &bits)
         } else {
-            assert!(gate.is_none(), "a gated cap check is packed or indexed");
             let bits = b.bit_dec(index, self.mux_bits);
             let node = self.select(b, &bits);
-            for (x, y) in walked.iter().zip(node.iter()) {
-                edsl::assert_word_eq(b, *x, *y);
+            assert_eq!(walked.len(), node.len(), "a walked node of the cap's width");
+            match gate {
+                None => {
+                    for (x, y) in walked.iter().zip(node.iter()) {
+                        edsl::assert_word_eq(b, *x, *y);
+                    }
+                }
+                Some(g) => {
+                    // Lane-exact: `g ? walked : node` against `node`, every lane of every word.
+                    for (x, y) in walked.iter().zip(node.iter()) {
+                        let got = b.unpack(*x);
+                        let want = b.unpack(*y);
+                        for (gl, wl) in got.iter().zip(&want) {
+                            let (c, _) = b.select(g, wl.as_cell(), gl.as_cell());
+                            b.assert_eq(Felt(c.addr()), *wl);
+                        }
+                    }
+                }
             }
             return;
         };

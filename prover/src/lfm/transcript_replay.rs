@@ -693,6 +693,10 @@ impl TranscriptReplay {
         for w in rev {
             halves.extend_from_slice(&b.unpack(w));
         }
+        assert_eq!(
+            len, POST_SQUEEZE_LEN,
+            "a squeeze leaves the build's post-squeeze segment (the carry iff blake2b-320)"
+        );
         self.segment = vec![Append::Bytes { halves }];
         self.segment_len = len;
         // The native hasher is reset at the squeeze: the next segment does not continue the seed.
@@ -827,9 +831,10 @@ impl TranscriptReplay {
         edsl::wrap_hash_bytes_wide(b, &packed, self.segment_len)
     }
 
-    /// The eight halves of the segment when it is exactly one squeeze's reversed digest (the
-    /// post-squeeze state); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine
-    /// carries the sponge between rounds as these cells.
+    /// The [`POST_SQUEEZE_HALVES`] halves of the segment when it is exactly what a squeeze leaves
+    /// (the post-squeeze state: the carried two under `blake2b-320`, then the reversed digest's
+    /// eight); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine carries the
+    /// sponge between rounds as these cells.
     pub fn squeezed_halves(&self) -> Option<Vec<Felt>> {
         if self.bounded.is_some() {
             return None;
@@ -867,9 +872,10 @@ impl TranscriptReplay {
         }
     }
 
-    /// The whole post-squeeze replay state ([`SqueezedState`]): the segment's eight halves, its
-    /// true length (one squeeze, [`SQUEEZE_LEN`]), the output buffer's plain digest and the
-    /// candidate cursor. `None` unless the segment is exactly one squeeze's reversed digest.
+    /// The whole post-squeeze replay state ([`SqueezedState`]): the segment's
+    /// [`POST_SQUEEZE_HALVES`] halves (its true length [`POST_SQUEEZE_LEN`]), the output buffer's
+    /// plain digest and the candidate cursor. `None` unless the segment is exactly what a squeeze
+    /// leaves.
     pub fn squeezed_state(&self) -> Option<SqueezedState> {
         let halves = self.squeezed_halves()?;
         Some(SqueezedState {

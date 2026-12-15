@@ -4440,15 +4440,19 @@ pub(crate) enum LeafMutation {
 }
 
 /// The per-group part of [`emit_round0_leaf`] (once a group, not a query): `t`'s one-hot over
-/// 1..=4, the live bits `[t > p]`, the zero word and the joint midstate selected by `t` among the
-/// three constants.
+/// 1..=4, the live bits `[t > p]`, the zero word and the joint leaf's prefix selected by `t` among
+/// the three constants: its BLAKE3 midstate (two words), or under BLAKE2b its 64 bytes as four lane
+/// words (half the first block; the base hashes the prefix afresh).
 pub(crate) struct Round0Setup {
     /// `[t = 1..=4]`.
     pub(crate) oh: Vec<Felt>,
     /// `[t > p]` for `p < 4`.
     pub(crate) live: Vec<Felt>,
     zero_word: super::builder::Cell,
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
     joint_cv: [super::builder::Cell; 2],
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    joint_prefix: [super::builder::Cell; 4],
 }
 
 /// [`Round0Setup`] from `t`'s one-hot ([`OpeningCells::t_onehot`]).
@@ -4479,40 +4483,74 @@ pub(crate) fn emit_round0_setup(
         .collect();
     let zero = b.felt_const(FE::zero());
     let zero_word = b.pack_word([zero; 4]);
-    let mid: Vec<[Cell; 2]> = (2..=R0_MAX_POLYS)
-        .map(|t| {
-            let t = if mutation == LeafMutation::OneMidstate {
-                4
-            } else {
-                t
-            };
-            let cv = crypto::merkle_tree::backends::blake3_joint::joint_leaf_midstate(
-                t as u64,
-                R0_BLOCK as u64,
-                8,
-            );
-            core::array::from_fn(|w| {
-                b.digest_const(core::array::from_fn(|l| FE::from(u64::from(cv[4 * w + l]))))
-                    .as_cell()
+    let arm_t = |t: usize| {
+        if mutation == LeafMutation::OneMidstate {
+            4
+        } else {
+            t
+        }
+    };
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    {
+        let mid: Vec<[Cell; 2]> = (2..=R0_MAX_POLYS)
+            .map(|t| {
+                let cv = crypto::merkle_tree::backends::blake3_joint::joint_leaf_midstate(
+                    arm_t(t) as u64,
+                    R0_BLOCK as u64,
+                    8,
+                );
+                core::array::from_fn(|w| {
+                    b.digest_const(core::array::from_fn(|l| FE::from(u64::from(cv[4 * w + l]))))
+                        .as_cell()
+                })
             })
-        })
-        .collect();
-    let joint_cv = pick_arm(b, &mid, &oh[1..]);
-    Round0Setup {
-        oh,
-        live,
-        zero_word,
-        joint_cv,
+            .collect();
+        let joint_cv = pick_arm(b, &mid, &oh[1..]);
+        Round0Setup {
+            oh,
+            live,
+            zero_word,
+            joint_cv,
+        }
+    }
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        // The joint prefix's 64 bytes (`whir_hash::joint_leaf`) as four words of `u32` lanes.
+        let prefixes: Vec<[Cell; 4]> = (2..=R0_MAX_POLYS)
+            .map(|t| {
+                let p = crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix(
+                    arm_t(t) as u64,
+                    R0_BLOCK as u64,
+                    8,
+                );
+                core::array::from_fn(|w| {
+                    b.digest_const(core::array::from_fn(|l| {
+                        let at = 16 * w + 4 * l;
+                        FE::from(u64::from(u32::from_le_bytes(
+                            p[at..at + 4].try_into().expect("four bytes"),
+                        )))
+                    }))
+                    .as_cell()
+                })
+            })
+            .collect();
+        let joint_prefix = pick_arm(b, &prefixes, &oh[1..]);
+        Round0Setup {
+            oh,
+            live,
+            zero_word,
+            joint_prefix,
+        }
     }
 }
 
 /// `arms[j]` under the one-hot `bits[j]` (`bits[0]` unread: arm 0 is kept unless a later bit is
 /// set). One SELECT a word a later arm.
-fn pick_arm(
+fn pick_arm<const N: usize>(
     b: &mut LfmBuilder,
-    arms: &[[super::builder::Cell; 2]],
+    arms: &[[super::builder::Cell; N]],
     bits: &[Felt],
-) -> [super::builder::Cell; 2] {
+) -> [super::builder::Cell; N] {
     use super::builder::Bit;
     assert_eq!(arms.len(), bits.len(), "a bit an arm");
     let mut x = arms[0];
@@ -4542,19 +4580,13 @@ pub(crate) fn emit_round0_leaf(
     values: &[Felt],
     mutation: LeafMutation,
 ) -> (super::edsl::WrapDigest, Vec<Felt>) {
-    use super::builder::{B3Block, B3Cv, Bit, Cell};
-    use crypto::hash::blake3::chain::block_flags;
-    const START: u8 = block_flags(0, 2) as u8;
-    const INTERIOR: u8 = block_flags(1, 3) as u8;
-    const FINAL: u8 = block_flags(1, 2) as u8;
+    use super::builder::{Bit, Cell};
     assert_eq!(values.len(), R0_MAX_POLYS * R0_BLOCK, "four blocks of 64");
-    let Round0Setup {
-        oh,
-        live,
-        zero_word,
-        joint_cv,
-    } = setup;
-    let (oh, live, zero_word, joint_cv) = (oh.as_slice(), live.as_slice(), *zero_word, *joint_cv);
+    let (oh, live, zero_word) = (
+        setup.oh.as_slice(),
+        setup.live.as_slice(),
+        setup.zero_word,
+    );
     // Packed words, dead blocks selected to zero.
     let words: Vec<Cell> = values
         .chunks_exact(4)
@@ -4580,6 +4612,27 @@ pub(crate) fn emit_round0_leaf(
             }
         })
         .collect();
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    let digest = round0_leaf_b3(b, setup.joint_cv, oh, &words, mutation);
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    let digest = round0_leaf_b2(b, setup.joint_prefix, oh, &words, zero_word, mutation);
+    (digest, effective)
+}
+
+/// [`emit_round0_leaf`]'s BLAKE3 hash over the packed (dead-zeroed) `words`.
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+fn round0_leaf_b3(
+    b: &mut LfmBuilder,
+    joint_cv: [super::builder::Cell; 2],
+    oh: &[Felt],
+    words: &[super::builder::Cell],
+    mutation: LeafMutation,
+) -> super::edsl::WrapDigest {
+    use super::builder::{B3Block, B3Cv};
+    use crypto::hash::blake3::chain::block_flags;
+    const START: u8 = block_flags(0, 2) as u8;
+    const INTERIOR: u8 = block_flags(1, 3) as u8;
+    const FINAL: u8 = block_flags(1, 2) as u8;
     let block = |k: usize| B3Block::Felts([words[2 * k], words[2 * k + 1]]);
     let start = if mutation == LeafMutation::NoStart {
         INTERIOR
@@ -4605,7 +4658,105 @@ pub(crate) fn emit_round0_leaf(
         }
     }
     let d = pick_arm(b, &finals, oh);
-    (super::edsl::WrapDigest::from_pair(d[0], d[1]), effective)
+    super::edsl::WrapDigest::from_pair(d[0], d[1])
+}
+
+/// [`emit_round0_leaf`]'s BLAKE2b hash over the packed (dead-zeroed) `words` (64 words, four felts
+/// each), at the node width (`whir_hash`'s leaves under a BLAKE2b build):
+///
+/// - `t = 1`, the singleton `B2(values[..64])`: 512 bytes, four blocks from the IV (counters
+///   128 .. 512, the last final);
+/// - `t ≥ 2`, the joint `B2(prefix_t ‖ values[..64t])` (`whir_hash::joint_leaf`): the 64-byte
+///   prefix is the first half of block 0, so block `j` holds felts `16j − 8 .. 16j + 8`; blocks
+///   `0..16` chain with the interior counters `128(j + 1)` whatever `t` (the prefix's length is
+///   the same at every `t`), and `t`'s final is block `4t` from the state after `4t` blocks, counter
+///   `64 + 512t`: its live 64 bytes then felts of polynomial `t` (dead: zero, the message's
+///   padding). 16 interior + 3 final + 4 singleton = 23 compressions a leaf, every counter a
+///   program constant.
+///
+/// The digest is selected by `t`'s one-hot.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn round0_leaf_b2(
+    b: &mut LfmBuilder,
+    joint_prefix: [super::builder::Cell; 4],
+    oh: &[Felt],
+    words: &[super::builder::Cell],
+    zero_word: super::builder::Cell,
+    mutation: LeafMutation,
+) -> super::edsl::WrapDigest {
+    use super::builder::{B2Cv, B2Half, Cell};
+    use super::edsl::{B2_OUTLEN, NODE_WORDS, b2_digest};
+    const BLOCK: u64 = super::blake2b_lean::BLOCK_BYTES as u64;
+    let outlen = B2_OUTLEN;
+    let tail = outlen == 40;
+    let word = |i: usize| words.get(i).copied().unwrap_or(zero_word);
+    let felts = |i: usize| B2Half::Felts([word(i), word(i + 1)]);
+    let node = |d: super::edsl::WrapDigest| -> [Cell; NODE_WORDS] {
+        core::array::from_fn(|w| d.cells()[w])
+    };
+    let last = mutation != LeafMutation::InteriorFinal;
+    // The singleton: polynomial 0's 16 words, four blocks of four.
+    let mut cv = B2Cv::Iv;
+    let mut single = None;
+    for k in 0..4usize {
+        let fin = k == 3;
+        let o = b.b2_compress(
+            outlen,
+            cv,
+            [felts(4 * k), felts(4 * k + 2)],
+            BLOCK * (k as u64 + 1),
+            fin && last,
+            fin && tail,
+            false,
+        );
+        if fin {
+            single = Some(node(b2_digest(&o)));
+        } else {
+            cv = B2Cv::Words(o.words);
+        }
+    }
+    // The joint chain: the prefix, then the values.
+    let block = |j: usize| {
+        if j == 0 {
+            [B2Half::Lanes(joint_prefix), felts(0)]
+        } else {
+            [felts(4 * j - 2), felts(4 * j)]
+        }
+    };
+    let mut finals = vec![single.expect("the singleton's final")];
+    let mut cv = B2Cv::Iv;
+    let blocks = R0_MAX_POLYS * R0_BLOCK / 16;
+    for j in 0..=blocks {
+        if j >= 8 && j.is_multiple_of(4) {
+            // `t = j / 4`'s final: its 64 live bytes then the zero padding.
+            let t = (j / 4) as u64;
+            let o = b.b2_compress(
+                outlen,
+                cv,
+                block(j),
+                BLOCK / 2 + BLOCK * 4 * t,
+                last,
+                tail,
+                false,
+            );
+            finals.push(node(b2_digest(&o)));
+        }
+        if j < blocks {
+            let o = b.b2_compress(
+                outlen,
+                cv,
+                block(j),
+                BLOCK * (j as u64 + 1),
+                false,
+                false,
+                false,
+            );
+            cv = B2Cv::Words(o.words);
+        }
+    }
+    assert_eq!(finals.len(), R0_MAX_POLYS, "one digest a live count");
+    let d = pick_arm(b, &finals, oh);
+    super::edsl::WrapDigest::from_cells(&d)
 }
 
 /// Round 0's data messages (`k0`) and its most index messages.
@@ -4885,7 +5036,6 @@ pub(crate) fn emit_r0_path(
     mutation: PathMutation,
 ) {
     use super::builder::Bit;
-    use super::edsl::WrapDigest;
     assert_eq!(raw_bits.len(), R0_MAX_DEPTH, "22 raw bits");
     assert_eq!(siblings.len(), R0_PATH_SLOTS, "14 sibling slots");
     assert_eq!(cap.height(), R0_CAP, "round 0's cap of 2^8");
@@ -4899,18 +5049,12 @@ pub(crate) fn emit_r0_path(
         };
         let live = setup.live[s];
         let sib = match live {
-            Some(l) => WrapDigest::from_pair(
-                b.select(Bit(l.addr()), zero_word, sib[0]).0,
-                b.select(Bit(l.addr()), zero_word, sib[1]).0,
-            ),
+            Some(l) => select_digest(b, Bit(l.addr()), &vec![zero_word; sib.len()], sib),
             None => *sib,
         };
         let parent = super::edsl::wrap_merkle_walk(b, cur, &[bit], &[sib]);
         cur = match live {
-            Some(l) => WrapDigest::from_pair(
-                b.select(Bit(l.addr()), cur[0], parent[0]).0,
-                b.select(Bit(l.addr()), cur[1], parent[1]).0,
-            ),
+            Some(l) => select_digest(b, Bit(l.addr()), &cur, &parent),
             None => parent,
         };
     }
@@ -4918,9 +5062,47 @@ pub(crate) fn emit_r0_path(
     cap.verify_walked(b, cur, &top);
 }
 
-/// The cap height of every successor / final site of an admitted chain: `c = min(8, d, ⌈log₂ Q⌉)`
-/// with `Q` 57 / 46 / 39 (piece 1's oracle asserts it per site).
+/// The cap height of every successor / final site of an admitted chain at 128 bits:
+/// `c = min(8, d, ⌈log₂ Q⌉)` with `Q` 57 / 46 / 39 (piece 1's oracle asserts it per site). The
+/// program reads each site's height off the admitted cases ([`site_cap`]): at 160 bits round 1's
+/// is 7 (`Q₁ = 74`), so no emission reads this constant; the 128-bit tests do.
 pub(crate) const SITE_CAP: usize = 6;
+
+/// The cap height of a site's tree, the native `ChainShape::caps` at the round `round_of` names,
+/// over every admitted case where the site is live: one height a site, a program constant (caps
+/// `[8, 6, 6, 6]` at 128 bits, `[8, 7, 6, 6]` at 160 for `Q = [294, 74, 59, 49]`). Panics at
+/// emission when the admitted cases disagree (a site whose cap varies with `h` is not built).
+pub(crate) fn site_cap(
+    cases: &[(usize, ChainCase)],
+    round_of: impl Fn(&ChainCase) -> Option<usize>,
+) -> usize {
+    let mut caps = cases
+        .iter()
+        .filter_map(|(_, c)| round_of(c).and_then(|r| c.caps.get(r).copied()));
+    let cap = caps.next().expect("a site live at some admitted case");
+    assert!(
+        caps.all(|x| x == cap),
+        "route 2: a site's cap height varies with h"
+    );
+    cap
+}
+
+/// `bit ? y : x` on every cell of two digests of one width: one `Select` a word (two at 32-byte
+/// nodes, three under `blake2b-320`, the tail word's padding lanes with it).
+pub(crate) fn select_digest(
+    b: &mut LfmBuilder,
+    bit: super::builder::Bit,
+    x: &[super::builder::Cell],
+    y: &[super::builder::Cell],
+) -> super::edsl::WrapDigest {
+    assert_eq!(x.len(), y.len(), "two digests of one width");
+    let cells: Vec<super::builder::Cell> = x
+        .iter()
+        .zip(y)
+        .map(|(&l, &r)| b.select(bit, l, r).0)
+        .collect();
+    super::edsl::WrapDigest::from_cells(&cells)
+}
 
 /// A queried round after round 0 of a group's chain (D-ROUTE2-OPENINGS section 2: "two always-live
 /// successor bodies, one optional successor body, one shared final body").
@@ -4969,17 +5151,21 @@ pub(crate) struct SitePathSetup {
     coef: Vec<Option<Felt>>,
     active: Option<Felt>,
     zero_word: super::builder::Cell,
+    /// The site's cap height `c` ([`site_cap`]).
+    cap: usize,
 }
 
-/// [`SitePathSetup`] from `h`'s one-hot and the site's query depth at each admitted `h`
-/// (`depth_at(h)`, `None` where the site is inert). `sel_p = Σ_{h: d(h) = p + 6} [h]`; slot `s`
-/// is live iff `p > s` (`Σ_{p > s} sel_p`); bit `i`'s coefficient is `Σ_p sel_p·[p ≤ i < p + 6]·
-/// 2^(i − p)`, so `Σ_i q[i]·coef_i` is the native cap index `q[p..p + 6]` (low first) at the
-/// selected depth and is below `2^6` by construction.
+/// [`SitePathSetup`] from `h`'s one-hot, the site's query depth at each admitted `h`
+/// (`depth_at(h)`, `None` where the site is inert) and its cap height `c` ([`site_cap`]: 6 at
+/// 128 bits; round 1's 7 at 160). `sel_p = Σ_{h: d(h) = p + c} [h]`; slot `s` is live iff `p > s`
+/// (`Σ_{p > s} sel_p`); bit `i`'s coefficient is `Σ_p sel_p·[p ≤ i < p + c]·2^(i − p)`, so
+/// `Σ_i q[i]·coef_i` is the native cap index `q[p..p + c]` (low first) at the selected depth and
+/// is below `2^c` by construction.
 pub(crate) fn emit_site_path_setup(
     b: &mut LfmBuilder,
     h_onehot: &[(usize, Felt)],
     depth_at: impl Fn(usize) -> Option<usize>,
+    cap: usize,
     mutation: SitePathMutation,
 ) -> SitePathSetup {
     let zero = b.felt_const(FE::zero());
@@ -4988,7 +5174,7 @@ pub(crate) fn emit_site_path_setup(
     let mut always = true;
     for &(h, c) in h_onehot {
         match depth_at(h) {
-            Some(d) => by_p.entry(d - SITE_CAP).or_default().push(c),
+            Some(d) => by_p.entry(d - cap).or_default().push(c),
             None => always = false,
         }
     }
@@ -5016,7 +5202,7 @@ pub(crate) fn emit_site_path_setup(
         })
         .collect();
     let one = b.felt_const(FE::one());
-    let coef = (0..pmax + SITE_CAP)
+    let coef = (0..pmax + cap)
         .map(|i| {
             let mut acc: Option<Felt> = None;
             for &(p, sel) in &cases {
@@ -5028,7 +5214,7 @@ pub(crate) fn emit_site_path_setup(
                 } else {
                     sel
                 };
-                if (p..p + SITE_CAP).contains(&i) {
+                if (p..p + cap).contains(&i) {
                     let w = b.felt_const(FE::from(1u64 << (i - p)));
                     acc = Some(match acc {
                         None => b.mul(sel, w),
@@ -5050,6 +5236,7 @@ pub(crate) fn emit_site_path_setup(
         coef,
         active,
         zero_word,
+        cap,
     }
 }
 
@@ -5088,25 +5275,21 @@ pub(crate) fn emit_site_path_gated(
     mutation: SitePathMutation,
 ) {
     use super::builder::Bit;
-    use super::edsl::WrapDigest;
     let pmax = setup.live.len();
     assert_eq!(
         siblings.len(),
         pmax,
         "one slot a level up to the deepest path"
     );
-    assert_eq!(raw_bits.len(), pmax + SITE_CAP, "the deepest depth's bits");
-    assert_eq!(cap.height(), SITE_CAP, "a site's cap of 2^6");
+    assert_eq!(raw_bits.len(), pmax + setup.cap, "the deepest depth's bits");
+    assert_eq!(cap.height(), setup.cap, "the site's cap height");
     let zero_word = setup.zero_word;
     let mut prefix = Vec::with_capacity(pmax + 1);
     prefix.push(leaf);
     let mut cur = leaf;
     for (s, sib) in siblings.iter().enumerate() {
         let sib = match setup.live[s] {
-            Some(l) => WrapDigest::from_pair(
-                b.select(Bit(l.addr()), zero_word, sib[0]).0,
-                b.select(Bit(l.addr()), zero_word, sib[1]).0,
-            ),
+            Some(l) => select_digest(b, Bit(l.addr()), &vec![zero_word; sib.len()], sib),
             None => *sib,
         };
         cur = super::edsl::wrap_merkle_walk(b, cur, &[raw_bits[s]], &[sib]);
@@ -5117,10 +5300,7 @@ pub(crate) fn emit_site_path_gated(
     } else {
         let (p0, _) = setup.cases[0];
         setup.cases[1..].iter().fold(prefix[p0], |acc, &(p, sel)| {
-            WrapDigest::from_pair(
-                b.select(Bit(sel.addr()), acc[0], prefix[p][0]).0,
-                b.select(Bit(sel.addr()), acc[1], prefix[p][1]).0,
-            )
+            select_digest(b, Bit(sel.addr()), &acc, &prefix[p])
         })
     };
     let mut index: Option<Felt> = None;
@@ -5250,6 +5430,8 @@ pub(crate) struct SuccessorSetup {
     queries: usize,
     k: usize,
     grind: usize,
+    /// The successor tree's cap height (round `r + 1`'s, [`site_cap`]).
+    next_cap: usize,
 }
 
 /// A test-only deviation of [`emit_successor_body`].
@@ -5306,10 +5488,13 @@ pub(crate) fn emit_successor_setup(
             max_vars = max_vars.max(c.schedule[r + 1..].iter().sum());
         }
     }
+    let cap = site_cap(cases, |c| c.site_round(site));
+    let next_cap = site_cap(cases, |c| c.site_round(site).map(|r| r + 1));
     let path = emit_site_path_setup(
         b,
         h_onehot,
         |h| at(h).map(|(c, r)| c.depth(r)),
+        cap,
         SitePathMutation::Honest,
     );
     let fx = emit_site_factors(
@@ -5352,6 +5537,7 @@ pub(crate) fn emit_successor_setup(
         queries: queries.expect("a live site"),
         k: k.expect("a live site"),
         grind,
+        next_cap,
     }
 }
 
@@ -5443,13 +5629,12 @@ pub(crate) fn emit_successor_body(
         .iter()
         .map(|ev| ev.iter().map(|&e| live_ext(b, e)).collect())
         .collect();
-    let next_root =
-        WrapDigest::from_pair(live_cell(b, w.next_root[0]), live_cell(b, w.next_root[1]));
-    let next_cap_nodes: Vec<WrapDigest> = w
-        .next_cap
-        .iter()
-        .map(|n| WrapDigest::from_pair(live_cell(b, n[0]), live_cell(b, n[1])))
-        .collect();
+    let live_digest = |b: &mut LfmBuilder, d: &WrapDigest| {
+        let cells: Vec<super::builder::Cell> = d.iter().map(|&c| live_cell(b, c)).collect();
+        WrapDigest::from_cells(&cells)
+    };
+    let next_root = live_digest(b, &w.next_root);
+    let next_cap_nodes: Vec<WrapDigest> = w.next_cap.iter().map(|n| live_digest(b, n)).collect();
     let y0 = live_ext(b, w.y0);
     let nonce = match active {
         Some(a) => Felt(
@@ -5501,7 +5686,7 @@ pub(crate) fn emit_successor_body(
     let next_cap = super::merkle_cap::CapCells::authenticate_at_live(
         b,
         &next_cap_nodes,
-        SITE_CAP,
+        setup.next_cap,
         lanes.words(),
         gate(SuccessorMutation::UngatedCap).map(|a| Bit(a.addr())),
     );
@@ -5601,6 +5786,8 @@ pub(crate) struct Round0BodySetup {
     pub(crate) max_vars: usize,
     queries: usize,
     grind: usize,
+    /// Round 1's cap height ([`site_cap`]: 6 at 128 bits, 7 at 160).
+    next_cap: usize,
 }
 
 /// A test-only deviation of [`emit_round0_body`].
@@ -5673,6 +5860,7 @@ pub(crate) fn emit_round0_body_setup(
         max_vars,
         queries: queries.expect("an admitted h"),
         grind,
+        next_cap: site_cap(cases, |_| Some(1)),
     }
 }
 
@@ -5680,7 +5868,7 @@ pub(crate) fn emit_round0_body_setup(
 /// `whir_chain::emit_chain`'s round 0 after its sumcheck under the round form. Round 1's root
 /// absorbed, `z₀` drawn and its exclusion selected by `h` ([`emit_ood_exclusion`], `D_1`), its
 /// squarings to the widest OOD point; `y₀` absorbed, `γ_ood` drawn, `claim += γ_ood·y₀`; the query
-/// grind; round 1's cap authenticated against its root ([`SITE_CAP`]); `Q₀` positions, each ONE
+/// grind; round 1's cap authenticated against its root (its height [`site_cap`]); `Q₀` positions, each ONE
 /// draw at [`R0_MAX_DEPTH`] bits (its low `d₀` bits the native `q`); per query the joint leaf at `t`
 /// ([`emit_round0_leaf`]: dead blocks zeroed), its path at `d₀` ([`emit_r0_path`], tree bits
 /// reversed) into round 0's cap `current` (authenticated against the group's carried root by the
@@ -5724,7 +5912,7 @@ pub(crate) fn emit_round0_body(
     let next_cap = super::merkle_cap::CapCells::authenticate_at_live(
         b,
         w.next_cap,
-        SITE_CAP,
+        setup.next_cap,
         lanes.words(),
         None,
     );
@@ -6182,9 +6370,10 @@ impl DeadCells {
             }),
             Self::Hinted { .. } => self.hint(b, DeadKind::Word, slot).expect("a hinted word"),
         };
-        let w0 = word(b);
-        let w1 = word(b);
-        super::edsl::WrapDigest::from_pair(w0, w1)
+        // One word a node word (two; three under `blake2b-320`), in order.
+        let cells: Vec<super::builder::Cell> =
+            (0..super::edsl::NODE_WORDS).map(|_| word(b)).collect();
+        super::edsl::WrapDigest::from_cells(&cells)
     }
 }
 
@@ -6219,7 +6408,7 @@ fn site_dims(
 ) -> Option<(usize, usize)> {
     let live: Vec<(usize, usize)> = cases
         .iter()
-        .filter_map(|(_, c)| round_of(c).map(|r| (c.depth(r) - SITE_CAP, c.queries[r])))
+        .filter_map(|(_, c)| round_of(c).map(|r| (c.depth(r) - c.caps[r], c.queries[r])))
         .collect();
     let p = live.iter().map(|x| x.0).max()?;
     let q = live.iter().map(|x| x.1).max()?;
@@ -6389,7 +6578,10 @@ impl ChainWiresOwned {
                     .map(|_| vec![dead.ext(b, OPT), dead.ext(b, OPT)])
                     .collect(),
                 next_root: dead.digest(b, OPT),
-                next_cap: (0..1 << SITE_CAP).map(|_| dead.digest(b, OPT)).collect(),
+                next_cap: (0..1usize
+                    << site_cap(cases, |c| c.site_round(Site::Optional).map(|r| r + 1)))
+                    .map(|_| dead.digest(b, OPT))
+                    .collect(),
                 y0: dead.ext(b, OPT),
                 nonce: dead.felt(b, OPT),
                 blocks: (0..qmax)
@@ -7174,11 +7366,25 @@ pub(crate) fn emit_final_hash(
         };
         normalized.push(v);
         let lanes = b.unpack(v.as_cell());
-        for c in &lanes[..3] {
+        for c in &lanes[..crate::tables::types::EXT_DEGREE] {
             halves.extend(super::transcript_replay::felt_be_halves(b, *c));
         }
     }
     let lmax = l_onehot.iter().map(|&(l, _)| l).max().expect("an L");
+    let cases: Vec<(usize, Felt)> = if mutation == FinalMutation::FixedLength {
+        let one = b.felt_const(FE::one());
+        vec![(lmax, one)]
+    } else {
+        l_onehot.to_vec()
+    };
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        // The BLAKE3 chain's zero word below is not built under BLAKE2b.
+        let _ = zero;
+        let work_seed = final_hash_b2(b, tr, &halves, &cases, nonce, grind, mutation);
+        return (work_seed, normalized);
+    }
+    #[allow(unreachable_code)]
     let full = |l: usize| 3 * l / 8;
     let word = |b: &mut LfmBuilder, at: usize| {
         b.pack_word([halves[at], halves[at + 1], halves[at + 2], halves[at + 3]])
@@ -7201,12 +7407,6 @@ pub(crate) fn emit_final_hash(
         cv.push(Some(out));
     }
     // The selected prefix and last block's two live words.
-    let cases: Vec<(usize, Felt)> = if mutation == FinalMutation::FixedLength {
-        let one = b.felt_const(FE::one());
-        vec![(lmax, one)]
-    } else {
-        l_onehot.to_vec()
-    };
     let pick = |b: &mut LfmBuilder, cands: Vec<Cell>| -> Cell {
         cases[1..]
             .iter()
@@ -7269,6 +7469,144 @@ pub(crate) fn emit_final_hash(
     (work_seed, normalized)
 }
 
+/// [`emit_final_hash`] under BLAKE2b: `halves` is the segment (the post-squeeze state's
+/// [`super::transcript_replay::POST_SQUEEZE_HALVES`] halves, then every value slot's big-endian
+/// coordinates, dead slots zero), `cases` the live `L`'s one-hot. The segment's length at `L` is
+/// `S + 8·EXT_DEGREE·L` (`S` the post-squeeze bytes: 40 + 32L at 160 bits); its full 128-byte blocks
+/// are chained once to the widest `L` (interior counters `128(k + 1)` whatever `L`); per admitted
+/// `L` the last block (its live halves, zeros past them) is finalized twice at the program-constant
+/// counters `len(L)` (the work seed: `state()`'s 32 bytes) and `len(L) + 8` (the nonce's eight
+/// big-endian bytes appended: the query squeeze, its carried tail and its reversal), and each output
+/// is selected by `L` (the counter is a constant a case, so one final a case: four `L`s, eight
+/// compressions; a data counter would make it two). Leaves `tr` at the query squeeze (buffer full,
+/// cursor 0). Returns the work seed.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn final_hash_b2(
+    b: &mut LfmBuilder,
+    tr: &mut WhirTranscript,
+    halves: &[Felt],
+    cases: &[(usize, Felt)],
+    nonce: Felt,
+    grind: u8,
+    mutation: FinalMutation,
+) -> super::edsl::WrapDigest {
+    use super::builder::{B2Cv, B2Half, Bit, Cell};
+    use super::edsl::B2_OUTLEN;
+    use super::transcript_replay::POST_SQUEEZE_HALVES;
+    const BLOCK_HALVES: usize = super::blake2b_lean::BLOCK_BYTES / 4;
+    let per = 2 * crate::tables::types::EXT_DEGREE;
+    let len_halves = |l: usize| POST_SQUEEZE_HALVES + per * l;
+    // Full blocks before the last (a full last block stays pending: the final is never empty).
+    let full = |l: usize| (len_halves(l) - 1) / BLOCK_HALVES;
+    let zero = b.felt_const(FE::zero());
+    let pack = |b: &mut LfmBuilder, hs: &[Felt]| -> [B2Half; 2] {
+        let lane = |i: usize| hs.get(i).copied().unwrap_or(zero);
+        let w: [Cell; 8] = core::array::from_fn(|k| {
+            b.pack_word([lane(4 * k), lane(4 * k + 1), lane(4 * k + 2), lane(4 * k + 3)])
+        });
+        [
+            B2Half::Lanes([w[0], w[1], w[2], w[3]]),
+            B2Half::Lanes([w[4], w[5], w[6], w[7]]),
+        ]
+    };
+    let lmax = cases.iter().map(|&(l, _)| l).max().expect("an L");
+    let mut cvs: Vec<B2Cv> = vec![B2Cv::Iv];
+    for k in 0..full(lmax) {
+        let block = pack(b, &halves[BLOCK_HALVES * k..BLOCK_HALVES * (k + 1)]);
+        let o = b.b2_compress(
+            B2_OUTLEN,
+            cvs[k],
+            block,
+            (4 * BLOCK_HALVES * (k + 1)) as u64,
+            false,
+            false,
+            false,
+        );
+        cvs.push(B2Cv::Words(o.words));
+    }
+    let nb = super::transcript_replay::felt_be_halves(b, nonce);
+    let mut seeds = Vec::with_capacity(cases.len());
+    let mut squeezes = Vec::with_capacity(cases.len());
+    for &(l, _) in cases {
+        let (at, end) = (BLOCK_HALVES * full(l), len_halves(l));
+        let live = &halves[at..end];
+        let with_nonce: Vec<Felt> = live.iter().copied().chain(nb).collect();
+        let t = (4 * end) as u64;
+        let (seed_halves, seed_t) = if mutation == FinalMutation::NonceBeforeSeed {
+            (with_nonce.as_slice(), t + 8)
+        } else {
+            (live, t)
+        };
+        let block = pack(b, seed_halves);
+        let o = b.b2_compress(B2_OUTLEN, cvs[full(l)], block, seed_t, true, false, false);
+        seeds.push(super::edsl::b2_digest32(&o));
+        let (query_halves, query_t) = if mutation == FinalMutation::NoNonceInQueries {
+            (live, t)
+        } else {
+            (with_nonce.as_slice(), t + 8)
+        };
+        let block = pack(b, query_halves);
+        let o = b.b2_compress(
+            B2_OUTLEN,
+            cvs[full(l)],
+            block,
+            query_t,
+            true,
+            B2_OUTLEN == 40,
+            true,
+        );
+        squeezes.push(o);
+    }
+    // Each output selected by `L` (arm 0 kept unless a later case's bit is set).
+    let pick = |b: &mut LfmBuilder, cands: Vec<Cell>| -> Cell {
+        cases[1..]
+            .iter()
+            .zip(&cands[1..])
+            .fold(cands[0], |acc, (&(_, s), &c)| b.select(Bit(s.addr()), acc, c).0)
+    };
+    let pick_digest = |b: &mut LfmBuilder, ds: Vec<Vec<Cell>>| -> Vec<Cell> {
+        (0..ds[0].len())
+            .map(|w| pick(b, ds.iter().map(|d| d[w]).collect()))
+            .collect()
+    };
+    let work_seed = super::edsl::WrapDigest::from_cells(&pick_digest(
+        b,
+        seeds.iter().map(|d| d.cells().to_vec()).collect(),
+    ));
+    if mutation != FinalMutation::NoWork {
+        super::epoch::emit_grinding_check(b, work_seed, nonce, grind);
+    }
+    let plain = pick_digest(b, squeezes.iter().map(|o| o.words[..2].to_vec()).collect());
+    let rev = pick_digest(
+        b,
+        squeezes
+            .iter()
+            .map(|o| o.rev.expect("requested").to_vec())
+            .collect(),
+    );
+    // The post-squeeze segment: the carried tail's two lanes (`blake2b-320`), then the reversal.
+    let mut next = Vec::with_capacity(POST_SQUEEZE_HALVES);
+    if B2_OUTLEN == 40 {
+        let tail = pick(
+            b,
+            squeezes
+                .iter()
+                .map(|o| o.tail.expect("a 40-byte squeeze's tail"))
+                .collect(),
+        );
+        next.extend_from_slice(&b.unpack(tail)[..2]);
+    }
+    for w in rev {
+        next.extend_from_slice(&b.unpack(w));
+    }
+    *tr = WhirTranscript::from_squeezed_state(super::transcript_replay::SqueezedState {
+        halves: next,
+        buf: Some(super::edsl::WrapDigest::from_cells(&plain)),
+        out_pos: 0,
+    });
+    work_seed
+}
+
 /// D-ROUTE2-OPENINGS piece 6 (final draws): the final round's positions when `Q` is data (39 or
 /// 46 by `q_onehot`): the widest count is drawn (each one candidate, `width` low bits), and the
 /// transcript is left at the snapshot after the live count's last draw (its squeezed halves
@@ -7298,7 +7636,7 @@ pub(crate) fn emit_final_draws(
     let halves = if mutation == FinalMutation::LastSnapshot {
         last
     } else {
-        (0..8)
+        (0..super::transcript_replay::POST_SQUEEZE_HALVES)
             .map(|i| {
                 snapshots[1..]
                     .iter()
@@ -7382,13 +7720,14 @@ pub(crate) fn emit_final_setup(
             c.schedule[r] >= 1,
             "the final round absorbs at least one message"
         );
-        assert_eq!(c.caps[r], SITE_CAP);
         width = width.max(c.depth(r));
     }
+    let cap = site_cap(cases, |c| c.final_at.map(|(r, _)| r));
     let path = emit_site_path_setup(
         b,
         h_onehot,
         |h| at(h).map(|(c, r, _)| c.depth(r)),
+        cap,
         SitePathMutation::Honest,
     );
     let fx = emit_site_factors(
@@ -7528,9 +7867,11 @@ pub(crate) fn emit_final_body(
                 w.siblings[j]
                     .iter()
                     .map(|n| {
-                        WrapDigest::from_pair(
-                            b.select(Bit(l.addr()), setup.path.zero_word, n[0]).0,
-                            b.select(Bit(l.addr()), setup.path.zero_word, n[1]).0,
+                        select_digest(
+                            b,
+                            Bit(l.addr()),
+                            &vec![setup.path.zero_word; n.len()],
+                            n,
                         )
                     })
                     .collect(),
@@ -8797,6 +9138,7 @@ mod site_path_tests {
                     &mut b,
                     &oh,
                     |h| lookup.iter().find(|&&(x, _)| x == h).and_then(|&(_, d)| d),
+                    SITE_CAP,
                     mutation,
                 );
                 from = b.instrs().len();

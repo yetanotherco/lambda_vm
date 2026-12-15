@@ -56,7 +56,141 @@ pub(crate) const HEIGHT_CAP: usize = 27;
 pub(crate) struct Descriptor {
     pub classes: String,
     pub words: Vec<u64>,
-    pub digest: [u8; 32],
+    pub digest: DescDigest,
+}
+
+// ======================= the descriptor's hash, at the build's width =======================
+//
+// Every descriptor version (B1, v2..v5) and the statement identity hash under ONE pair of
+// functions, the host's [`desc_hash`] and level 1's [`emit_desc_hash`], so the two cannot part.
+// At 32-byte nodes the hash is `Blake3Std` with the 64-byte prefix compressed into a program
+// constant ([`prefix_midstate`]): today's digests and programs. Under a BLAKE2b build it is
+// RFC 7693 BLAKE2b at the node width (40 bytes under `blake2b-320`: a descriptor binds two freely
+// varying inputs, the statement and the program's cells, so a 32-byte digest would cap it at a
+// 2^128 collision): the prefix is the first half of the first 128-byte block, the words follow as
+// their eight big-endian bytes, and every counter is a program constant (a descriptor's length
+// is the tuple's).
+
+/// A descriptor digest, a statement identity: one node wide (32 bytes; 40 under `blake2b-320`).
+pub(crate) type DescDigest = multilinear::whir_commit::Commitment;
+
+/// The node-width BLAKE2b the descriptors hash under in a BLAKE2b build.
+#[cfg(feature = "blake2b-320")]
+pub(crate) type DescB2 = crypto::hash::blake2b::Blake2b320;
+#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+pub(crate) type DescB2 = crypto::hash::blake2b::Blake2b256;
+
+/// The host's descriptor hash: `H(prefix ‖ each word's eight big-endian bytes)`, `H` the build's
+/// (module section above).
+pub(crate) fn desc_hash(prefix: &[u8; 64], words: &[u64]) -> DescDigest {
+    let mut bytes = Vec::with_capacity(64 + 8 * words.len());
+    bytes.extend_from_slice(prefix);
+    for w in words {
+        bytes.extend_from_slice(&w.to_be_bytes());
+    }
+    desc_hash_bytes(&bytes)
+}
+
+/// The build's descriptor hash of a byte string (the statement identity's framed calls too).
+pub(crate) fn desc_hash_bytes(bytes: &[u8]) -> DescDigest {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        let mut h = <DescB2 as digest::Digest>::new();
+        digest::Digest::update(&mut h, bytes);
+        digest::Digest::finalize(h).into()
+    }
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    {
+        use crypto::hash::blake3::Blake3Std;
+        use digest::Update;
+        let mut h = Blake3Std::new();
+        h.update(bytes);
+        h.finalize_digest()
+    }
+}
+
+/// Level 1's [`desc_hash`] of `prefix` (a program constant) and the cells `values`, each value its
+/// canonical eight big-endian bytes: a node-width digest ([`super::edsl::NODE_WORDS`] words; under
+/// `blake2b-320` the third is the tail `(h8, h9, 0, 0)`).
+pub(crate) fn emit_desc_hash(
+    b: &mut LfmBuilder,
+    prefix: &[u8; 64],
+    values: &[Felt],
+) -> edsl::WrapDigest {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        let lanes: [super::builder::Cell; 4] = core::array::from_fn(|w| {
+            let word: [FE; 4] = core::array::from_fn(|l| {
+                let at = 16 * w + 4 * l;
+                let v = u32::from_le_bytes(prefix[at..at + 4].try_into().expect("four bytes"));
+                FE::from(u64::from(v))
+            });
+            b.digest_const(word).as_cell()
+        });
+        let o = edsl::blake2b_felts(b, edsl::B2_OUTLEN, Some(lanes), values);
+        edsl::b2_digest(&o)
+    }
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    {
+        edsl::blake3_felts_resumed(b, &prefix_midstate(prefix), 1, values)
+    }
+}
+
+/// A node-width digest's `u32` lanes as [`super::edsl::NODE_WORDS`] words of four, the bytes
+/// little-endian in each lane; a 40-byte digest's last word is `(h8, h9, 0, 0)`: its two spare
+/// lanes are zero, as the B2L head writes the tail word.
+pub(crate) fn desc_lanes(d: &DescDigest) -> [[u32; 4]; edsl::NODE_WORDS] {
+    core::array::from_fn(|w| {
+        core::array::from_fn(|l| {
+            let at = 4 * (4 * w + l);
+            d.get(at..at + 4)
+                .map_or(0, |c| u32::from_le_bytes(c.try_into().expect("four bytes")))
+        })
+    })
+}
+
+/// `u32` limbs of a node-width digest (8; 10 under `blake2b-320`): each its own word, so no limb
+/// can alias another value modulo `p` the way a `u64` chunk can.
+pub(crate) const DIGEST_LIMBS: usize = edsl::NODE_HALVES;
+
+/// A node-width digest as [`DIGEST_LIMBS`] little-endian `u32` limbs, one word each.
+pub(crate) fn digest_limbs(d: &DescDigest) -> [u64; DIGEST_LIMBS] {
+    core::array::from_fn(|i| {
+        u64::from(u32::from_le_bytes(
+            d[4 * i..4 * i + 4].try_into().expect("four bytes"),
+        ))
+    })
+}
+
+/// The identity words descriptors v2..v4 open with: the identity's four big-endian `u64` words at
+/// 32-byte nodes (today's encoding); its [`DIGEST_LIMBS`] limbs in a 40-byte build (a `u64` chunk
+/// of a digest can exceed `p`, and the circuit's cell would then not be the hashed word).
+pub(crate) fn identity_words(id: &DescDigest) -> Vec<u64> {
+    if cfg!(feature = "blake2b-320") {
+        digest_limbs(id).to_vec()
+    } else {
+        id.chunks_exact(8)
+            .map(|c| u64::from_be_bytes(c.try_into().expect("8 bytes")))
+            .collect()
+    }
+}
+
+/// [`identity_words`]' count: 4, or [`DIGEST_LIMBS`] in a 40-byte build.
+pub(crate) const IDENTITY_WORDS: usize = if cfg!(feature = "blake2b-320") {
+    DIGEST_LIMBS
+} else {
+    4
+};
+
+/// A descriptor version as the build's prefix carries it: today's number at 32-byte nodes; under
+/// `blake2b-320` the number in a 160-bit space (`0xA0_0000 | v`), so no 160 descriptor prefix
+/// equals a 128 one whatever the hash.
+pub(crate) const fn suite_version(v: u64) -> u64 {
+    if cfg!(feature = "blake2b-320") {
+        0x00A0_0000 | v
+    } else {
+        v
+    }
 }
 
 /// The tuple a class sequence states: its groups of each class in [`CLASS_ORDER`]. Refuses a
@@ -109,24 +243,17 @@ pub(crate) fn descriptor_prefix(classes: &str) -> Result<[u8; 64], String> {
     let mut prefix = [0u8; 64];
     prefix[..8].fill(0xFF);
     prefix[8..32].copy_from_slice(&DESCRIPTOR_DOMAIN);
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_VERSION.to_be_bytes());
+    prefix[32..40].copy_from_slice(&suite_version(DESCRIPTOR_VERSION).to_be_bytes());
     prefix[40..48].copy_from_slice(&records.to_be_bytes());
     prefix[48..54].copy_from_slice(&tuple);
     Ok(prefix)
 }
 
-/// `Blake3Std(prefix ‖ each word's eight big-endian bytes)`: what level 1 hashes. `Blake3Std`
-/// is the 7-round one-chunk chain (standard BLAKE3 up to 1,024 bytes, its own framing past one
-/// chunk), the hash level 1's compressions compute.
-pub(crate) fn descriptor_digest(classes: &str, words: &[u64]) -> Result<[u8; 32], String> {
-    use crypto::hash::blake3::Blake3Std;
-    use digest::Update;
-    let mut h = Blake3Std::new();
-    h.update(&descriptor_prefix(classes)?);
-    for w in words {
-        h.update(&w.to_be_bytes());
-    }
-    Ok(h.finalize_digest())
+/// [`desc_hash`]`(prefix, words)`: what level 1 hashes ([`emit_desc_hash`]). At 32-byte nodes
+/// `Blake3Std`, the 7-round one-chunk chain (standard BLAKE3 up to 1,024 bytes, its own framing
+/// past one chunk), the hash level 1's compressions compute.
+pub(crate) fn descriptor_digest(classes: &str, words: &[u64]) -> Result<DescDigest, String> {
+    Ok(desc_hash(&descriptor_prefix(classes)?, words))
 }
 
 /// The descriptor of an admitted statement's slot schedule.
@@ -159,20 +286,22 @@ pub(crate) fn descriptor_of(schedule: &slot_plan::SlotSchedule) -> Result<Descri
     })
 }
 
-/// The verifier's comparison: the digest level 1 published (its two words of four `u32` lanes)
-/// against the admitted statement's.
+/// The verifier's comparison: the digest level 1 published (its [`edsl::NODE_WORDS`] words of four
+/// `u32` lanes) against the admitted statement's, every lane: a 40-byte digest's two spare lanes
+/// must be zero.
 pub(crate) fn check_descriptor(
-    published: &[[u64; 4]; 2],
+    published: &[[u64; 4]; edsl::NODE_WORDS],
     expected: &Descriptor,
 ) -> Result<(), String> {
-    let mut bytes = [0u8; 32];
-    for (w, word) in published.iter().enumerate() {
-        for (l, &lane) in word.iter().enumerate() {
-            let lane = u32::try_from(lane).map_err(|_| "a digest lane past 32 bits".to_string())?;
-            bytes[16 * w + 4 * l..16 * w + 4 * l + 4].copy_from_slice(&lane.to_le_bytes());
+    let want = desc_lanes(&expected.digest);
+    let mut equal = true;
+    for (word, want) in published.iter().zip(&want) {
+        for (&lane, &want) in word.iter().zip(want) {
+            u32::try_from(lane).map_err(|_| "a digest lane past 32 bits".to_string())?;
+            equal &= lane == u64::from(want);
         }
     }
-    if bytes != expected.digest {
+    if !equal {
         return Err(format!(
             "the published slot descriptor is not the statement's ({} slots of {})",
             expected.words.len() / RECORD_WORDS,
@@ -219,8 +348,7 @@ pub(crate) fn emit_descriptor(
 ) -> Result<(Vec<SlotCells>, Blake3Digest), String> {
     let prefix = descriptor_prefix(classes)?;
     let (cells, hashed) = read_slot_cells(b, arena, base, classes)?;
-    let midstate = prefix_midstate(&prefix);
-    let digest = edsl::blake3_felts_resumed(b, &midstate, 1, &hashed);
+    let digest = emit_desc_hash(b, &prefix, &hashed);
     for &cell in digest.cells() {
         b.public(cell);
     }
@@ -376,7 +504,7 @@ mod tests {
 
     struct Run {
         program_digest: String,
-        digest: Option<[[u64; 4]; 2]>,
+        digest: Option<[[u64; 4]; edsl::NODE_WORDS]>,
         rows: Option<u64>,
     }
 
@@ -419,14 +547,22 @@ mod tests {
             },
             Ok(exec) => {
                 let pubs: Vec<_> = exec.public_words.iter().map(|(_, w)| *w).collect();
-                assert_eq!(pubs.len(), 3, "two digest words and the rows");
+                assert_eq!(
+                    pubs.len(),
+                    edsl::NODE_WORDS + 1,
+                    "the digest's words and the rows"
+                );
                 let lanes = |w: &crate::lfm::word::LfmWord| -> [u64; 4] {
                     core::array::from_fn(|l| w[l].canonical())
                 };
                 Run {
                     program_digest,
-                    digest: Some([lanes(&pubs[0]), lanes(&pubs[1])]),
-                    rows: Some(word_as_base(&pubs[2]).expect("a base word").canonical()),
+                    digest: Some(core::array::from_fn(|w| lanes(&pubs[w]))),
+                    rows: Some(
+                        word_as_base(&pubs[edsl::NODE_WORDS])
+                            .expect("a base word")
+                            .canonical(),
+                    ),
                 }
             }
         }
@@ -643,8 +779,9 @@ mod tests {
             let lanes = |w: &crate::lfm::word::LfmWord| -> [u64; 4] {
                 core::array::from_fn(|l| w[l].canonical())
             };
-            check_descriptor(&[lanes(&pubs[0]), lanes(&pubs[1])], &d)
-                .expect("the published descriptor is the statement's");
+            let published: [[u64; 4]; edsl::NODE_WORDS] =
+                core::array::from_fn(|w| lanes(&pubs[w]));
+            check_descriptor(&published, &d).expect("the published descriptor is the statement's");
             // A forged record (the first present slot's first cell moved): executes, refused.
             let mut forged = d.words.clone();
             let first = forged
@@ -658,7 +795,9 @@ mod tests {
                 .collect();
             let exec = execute(&program, &[words]).expect("a self-consistent forgery executes");
             let pubs: Vec<_> = exec.public_words.iter().map(|(_, w)| *w).collect();
-            assert!(check_descriptor(&[lanes(&pubs[0]), lanes(&pubs[1])], &d).is_err());
+            let published: [[u64; 4]; edsl::NODE_WORDS] =
+                core::array::from_fn(|w| lanes(&pubs[w]));
+            assert!(check_descriptor(&published, &d).is_err());
             println!(
                 "R2B1 {path}: classes {} tuple {:?} slots {} present {} arena {} words, \
                  {} instructions, emit+compile {:.3} s, digest {:02x?}",

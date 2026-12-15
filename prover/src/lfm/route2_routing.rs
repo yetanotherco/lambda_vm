@@ -42,6 +42,7 @@ use stark::multilinear_table::batched::ClassTables;
 use stark::multilinear_table::{ArgueShape, argue_plan_packed};
 
 use super::builder::{Ext, Felt, LfmBuilder};
+use super::route2_descriptor::DescDigest;
 use super::whir_transcript::WhirTranscript;
 use crate::block_whir::slot_plan;
 
@@ -1069,41 +1070,37 @@ pub(crate) fn route_arena_at(
 /// The descriptor v2 prefix: B1's, version 2, the profile byte at 54.
 pub(crate) fn descriptor_v2_prefix(classes: &str, profile: u8) -> Result<[u8; 64], String> {
     let mut prefix = super::route2_descriptor::descriptor_prefix(classes)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V2.to_be_bytes());
+    prefix[32..40].copy_from_slice(&super::route2_descriptor::suite_version(DESCRIPTOR_V2).to_be_bytes());
     prefix[54] = profile;
     Ok(prefix)
 }
 
-/// Descriptor v2: the version-2 prefix, then the admitted statement's identity (four big-endian
-/// words of its 32 bytes), B1's record words and every routed stream's hashed words
-/// ([`route_arena`]); its `Blake3Std` digest; and the arena level 1 reads
-/// ([`emit_descriptor_v2`]).
+/// Descriptor v2: the version-2 prefix, then the admitted statement's identity
+/// ([`super::route2_descriptor::identity_words`]: four big-endian words of its 32 bytes; its ten
+/// `u32` limbs in a 40-byte build), B1's record words and every routed stream's hashed words
+/// ([`route_arena`]); its digest ([`super::route2_descriptor::desc_hash`]); and the arena level 1
+/// reads ([`emit_descriptor_v2`]).
 pub(crate) fn descriptor_v2(
-    statement_id: &[u8; 32],
+    statement_id: &DescDigest,
     profile: u8,
     schedule: &slot_plan::SlotSchedule,
     routes: &[StreamRoute],
-) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
+) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
     descriptor_v2_with(statement_id, profile, schedule, routes, route_caps)
 }
 
 /// [`descriptor_v2`] under the caps `caps_of` (production: [`route_caps`]). `routes` must be the
 /// schedule's routed streams in group order, one for each group `caps_of` routes.
 pub(crate) fn descriptor_v2_with(
-    statement_id: &[u8; 32],
+    statement_id: &DescDigest,
     profile: u8,
     schedule: &slot_plan::SlotSchedule,
     routes: &[StreamRoute],
     caps_of: fn(char) -> Option<RouteCaps>,
-) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
-    use crypto::hash::blake3::Blake3Std;
-    use digest::Update;
+) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
     let b1 = super::route2_descriptor::descriptor_of(schedule)?;
     let prefix = descriptor_v2_prefix(&schedule.classes, profile)?;
-    let mut words: Vec<u64> = statement_id
-        .chunks_exact(8)
-        .map(|c| u64::from_be_bytes(c.try_into().expect("8 bytes")))
-        .collect();
+    let mut words: Vec<u64> = super::route2_descriptor::identity_words(statement_id);
     let mut arena = words.clone();
     arena.extend(super::route2_descriptor::descriptor_arena(&b1.words));
     words.extend_from_slice(&b1.words);
@@ -1122,12 +1119,8 @@ pub(crate) fn descriptor_v2_with(
         arena.extend(a);
         words.extend(h);
     }
-    let mut h = Blake3Std::new();
-    h.update(&prefix);
-    for w in &words {
-        h.update(&w.to_be_bytes());
-    }
-    Ok((words, h.finalize_digest(), arena))
+    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    Ok((words, digest, arena))
 }
 
 /// One routed stream's cells at level 1, from `arena` words `*at..` in [`route_arena`]'s order:
@@ -1311,12 +1304,7 @@ pub(crate) fn emit_descriptor_v2_with(
 ) -> Result<DescriptorV2Cells, String> {
     let prefix = descriptor_v2_prefix(classes, profile)?;
     let (hashed, body) = emit_descriptor_body(b, arena, base, classes, caps_of)?;
-    let digest = super::edsl::blake3_felts_resumed(
-        b,
-        &super::route2_descriptor::prefix_midstate(&prefix),
-        1,
-        &hashed,
-    );
+    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
     for &cell in digest.cells() {
         b.public(cell);
     }
@@ -1331,28 +1319,29 @@ pub(crate) const DESCRIPTOR_V3: u64 = 3;
 /// ([`emit_descriptor_v3_with`]). `openings` is every group's `(h, t)`
 /// ([`super::route2_open::check_opening_shapes`]).
 pub(crate) fn descriptor_v3_with(
-    statement_id: &[u8; 32],
+    statement_id: &DescDigest,
     profile: u8,
     schedule: &slot_plan::SlotSchedule,
     routes: &[StreamRoute],
     caps_of: fn(char) -> Option<RouteCaps>,
     openings: &[(usize, usize)],
-) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
-    use crypto::hash::blake3::Blake3Std;
-    use digest::Update;
+) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
     let (mut words, _, mut arena) =
         descriptor_v2_with(statement_id, profile, schedule, routes, caps_of)?;
     let record = super::route2_open::opening_record(&schedule.classes, openings)?;
     words.extend_from_slice(&record);
     arena.extend_from_slice(&record);
-    let mut prefix = descriptor_v2_prefix(&schedule.classes, profile)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V3.to_be_bytes());
-    let mut h = Blake3Std::new();
-    h.update(&prefix);
-    for w in &words {
-        h.update(&w.to_be_bytes());
-    }
-    Ok((words, h.finalize_digest(), arena))
+    let prefix = versioned_prefix(&schedule.classes, profile, DESCRIPTOR_V3)?;
+    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    Ok((words, digest, arena))
+}
+
+/// Descriptor v2's prefix under the version `v` (v3, v4, v5 share its layout), in the build's
+/// version space ([`super::route2_descriptor::suite_version`]).
+pub(crate) fn versioned_prefix(classes: &str, profile: u8, v: u64) -> Result<[u8; 64], String> {
+    let mut prefix = descriptor_v2_prefix(classes, profile)?;
+    prefix[32..40].copy_from_slice(&super::route2_descriptor::suite_version(v).to_be_bytes());
+    Ok(prefix)
 }
 
 /// The descriptor encoding with the member record (D-ROUTE2-OPENINGS piece 8b): v3 and every
@@ -1363,28 +1352,21 @@ pub(crate) const DESCRIPTOR_V4: u64 = 4;
 /// the admitted frame), hashed under the version-4 prefix; the arena level 1 reads
 /// ([`emit_descriptor_v4_with`]).
 pub(crate) fn descriptor_v4_with(
-    statement_id: &[u8; 32],
+    statement_id: &DescDigest,
     profile: u8,
     schedule: &slot_plan::SlotSchedule,
     routes: &[StreamRoute],
     caps_of: fn(char) -> Option<RouteCaps>,
     openings: &[(usize, usize)],
     members: &[u64],
-) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
-    use crypto::hash::blake3::Blake3Std;
-    use digest::Update;
+) -> Result<(Vec<u64>, DescDigest, Vec<u64>), String> {
     let (mut words, _, mut arena) =
         descriptor_v3_with(statement_id, profile, schedule, routes, caps_of, openings)?;
     words.extend_from_slice(members);
     arena.extend_from_slice(members);
-    let mut prefix = descriptor_v2_prefix(&schedule.classes, profile)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V4.to_be_bytes());
-    let mut h = Blake3Std::new();
-    h.update(&prefix);
-    for w in &words {
-        h.update(&w.to_be_bytes());
-    }
-    Ok((words, h.finalize_digest(), arena))
+    let prefix = versioned_prefix(&schedule.classes, profile, DESCRIPTOR_V4)?;
+    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
+    Ok((words, digest, arena))
 }
 
 /// Descriptor v4's level-1 cells: v3's and every slot's member record cells.
@@ -1418,7 +1400,7 @@ pub(crate) fn emit_descriptor_v4_with(
 pub(crate) fn bind_descriptor_v4(
     b: &mut LfmBuilder,
     digest: super::edsl::WrapDigest,
-    host: &[u8; 32],
+    host: &DescDigest,
 ) {
     use crate::tables::types::FE;
     // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): the bind dropped.
@@ -1427,8 +1409,10 @@ pub(crate) fn bind_descriptor_v4(
         eprintln!("R2FAULT descriptor bind dropped");
         return;
     }
-    let lanes = super::route2_catalog::digest_lanes(host);
-    let lanes: Vec<[Felt; 4]> = lanes[..digest.len()]
+    // Every lane of every word, a 40-byte digest's two spare lanes (zero) included.
+    let lanes = super::route2_descriptor::desc_lanes(host);
+    assert_eq!(digest.len(), lanes.len(), "a node-width digest");
+    let lanes: Vec<[Felt; 4]> = lanes
         .iter()
         .map(|w| w.map(|l| b.felt_const(FE::from(u64::from(l)))))
         .collect();
@@ -1445,20 +1429,21 @@ pub(crate) fn emit_descriptor_v4_cells(
     profile: u8,
     caps_of: fn(char) -> Option<RouteCaps>,
 ) -> Result<DescriptorV4Cells, String> {
-    let mut prefix = descriptor_v2_prefix(classes, profile)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V4.to_be_bytes());
-    let (hashed, records) = emit_v4_records(b, arena, base, classes, caps_of, 4)?;
-    let digest = super::edsl::blake3_felts_resumed(
+    let prefix = versioned_prefix(classes, profile, DESCRIPTOR_V4)?;
+    let (hashed, records) = emit_v4_records(
         b,
-        &super::route2_descriptor::prefix_midstate(&prefix),
-        1,
-        &hashed,
-    );
+        arena,
+        base,
+        classes,
+        caps_of,
+        super::route2_descriptor::IDENTITY_WORDS as u32,
+    )?;
+    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
     Ok(records.with_digest(digest))
 }
 
-/// Descriptor v4's records from arena words `base..`, after `identity` identity words (v4: four
-/// `u64` words; v5: eight `u32` limbs): the slot cells, the routed streams, the opening record and
+/// Descriptor v4's records from arena words `base..`, after `identity` identity words (v4:
+/// [`super::route2_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs): the slot cells, the routed streams, the opening record and
 /// the member record, with the cells to hash in that order. The caller hashes them under its
 /// prefix (v4's: [`emit_descriptor_v4_cells`]; v5's: `route2_front::emit_descriptor_v5_cells`).
 pub(crate) fn emit_v4_records(
@@ -1530,19 +1515,13 @@ pub(crate) fn emit_descriptor_v3_with(
     profile: u8,
     caps_of: fn(char) -> Option<RouteCaps>,
 ) -> Result<DescriptorV3Cells, String> {
-    let mut prefix = descriptor_v2_prefix(classes, profile)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V3.to_be_bytes());
+    let prefix = versioned_prefix(classes, profile, DESCRIPTOR_V3)?;
     let (mut hashed, mut body) = emit_descriptor_body(b, arena, base, classes, caps_of)?;
     let mut at = body.end;
     let (openings, words) = super::route2_open::emit_opening_cells(b, arena, &mut at, classes)?;
     hashed.extend(words);
     body.end = at;
-    let digest = super::edsl::blake3_felts_resumed(
-        b,
-        &super::route2_descriptor::prefix_midstate(&prefix),
-        1,
-        &hashed,
-    );
+    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
     for &cell in digest.cells() {
         b.public(cell);
     }
@@ -1585,11 +1564,18 @@ fn emit_descriptor_body(
     classes: &str,
     caps_of: fn(char) -> Option<RouteCaps>,
 ) -> Result<(Vec<Felt>, DescriptorBody), String> {
-    emit_descriptor_body_after(b, arena, base, classes, caps_of, 4)
+    emit_descriptor_body_after(
+        b,
+        arena,
+        base,
+        classes,
+        caps_of,
+        super::route2_descriptor::IDENTITY_WORDS as u32,
+    )
 }
 
-/// [`emit_descriptor_body`] after `identity` hinted identity words (v2-v4: four `u64` words;
-/// v5: eight `u32` limbs).
+/// [`emit_descriptor_body`] after `identity` hinted identity words (v2-v4:
+/// [`super::route2_descriptor::IDENTITY_WORDS`]; v5: the identity's `u32` limbs).
 fn emit_descriptor_body_after(
     b: &mut LfmBuilder,
     arena: super::instr::ArenaId,
@@ -1668,17 +1654,17 @@ pub(crate) fn descriptor_v4_rows(
     Ok(rows)
 }
 
-/// The admitted statement's identity: `Blake3Std` over its absorb calls, each framed by its
-/// length (eight big-endian bytes). The calls are `block_statement_calls`' (the verifier's own).
-pub(crate) fn statement_identity(calls: &[Vec<u8>]) -> [u8; 32] {
-    use crypto::hash::blake3::Blake3Std;
-    use digest::Update;
-    let mut h = Blake3Std::new();
+/// The admitted statement's identity: the descriptor hash
+/// ([`super::route2_descriptor::desc_hash_bytes`]: `Blake3Std`; BLAKE2b at the node width in a
+/// BLAKE2b build) over its absorb calls, each framed by its length (eight big-endian bytes). The
+/// calls are `block_statement_calls`' (the verifier's own).
+pub(crate) fn statement_identity(calls: &[Vec<u8>]) -> DescDigest {
+    let mut framed = Vec::with_capacity(calls.iter().map(|c| 8 + c.len()).sum());
     for c in calls {
-        h.update(&(c.len() as u64).to_be_bytes());
-        h.update(c);
+        framed.extend_from_slice(&(c.len() as u64).to_be_bytes());
+        framed.extend_from_slice(c);
     }
-    h.finalize_digest()
+    super::route2_descriptor::desc_hash_bytes(&framed)
 }
 
 /// A routed stream's bin position as level 1 reads it: the descriptor's live bit and unit id, and
@@ -1725,11 +1711,20 @@ pub(crate) struct MemberClaim {
     pub q: Ext,
 }
 
-/// The transcript after a routed stream's last bin: its combine draws leave the replay's output
-/// cursor at one of two places by the parity of their count (a draw reads 48 bytes, a squeeze
-/// gives 32), so the state is carried once at each: `even` (cursor at the buffer's end) and `odd`
-/// (16 bytes left), and `odd_bit` says which is real. An append forgets the cursor
-/// ([`DualState::collapse`]); a draw before it must be taken from both (the consumer's piece).
+/// Whether an extension draw leaves the replay's output cursor where it found it: its
+/// `2·EXT_DEGREE` candidates are whole squeezes (the quartic's 64 bytes; the cubic's 48 are not).
+pub(crate) const DRAW_KEEPS_CURSOR: bool =
+    (2 * crate::tables::types::EXT_DEGREE * 8).is_multiple_of(super::keccak_host::SQUEEZE_LEN);
+
+/// The transcript after a routed stream's last bin. On the cubic its combine draws leave the
+/// replay's output cursor at one of two places by the parity of their count (a draw reads 48
+/// bytes, a squeeze gives 32), so the state is carried once at each: `even` (cursor at the
+/// buffer's end) and `odd` (16 bytes left), and `odd_bit` says which is real. An append forgets
+/// the cursor ([`DualState::collapse`]); a draw before it must be taken from both (the consumer's
+/// piece). On the quartic ([`DRAW_KEEPS_CURSOR`]) every state after a bin's draws shares one
+/// cursor, so count parity selects nothing: the real state (the one after the live count) is
+/// selected outright and carried ONCE ([`DualState::single`]: `even` the state, `odd` its copy,
+/// `odd_bit` the constant zero), and a following draw is taken once.
 #[derive(Clone)]
 pub(crate) struct DualState {
     pub even: super::transcript_replay::SqueezedState,
@@ -1738,10 +1733,28 @@ pub(crate) struct DualState {
 }
 
 impl DualState {
+    /// The one real state when draws keep the cursor ([`DRAW_KEEPS_CURSOR`]).
+    pub(crate) fn single(b: &mut LfmBuilder, state: super::transcript_replay::SqueezedState) -> Self {
+        use crate::tables::types::FE;
+        assert!(DRAW_KEEPS_CURSOR, "one state only where a draw keeps the cursor");
+        Self {
+            even: state.clone(),
+            odd: state,
+            odd_bit: b.felt_const(FE::zero()),
+        }
+    }
+
     /// The transcript for a following append: the pending segment (the last squeeze's digest) of
     /// the real state; the cursor does not matter once bytes are appended.
     pub(crate) fn collapse(&self, b: &mut LfmBuilder) -> WhirTranscript {
         use super::builder::Bit;
+        if DRAW_KEEPS_CURSOR {
+            return WhirTranscript::from_squeezed_state(super::transcript_replay::SqueezedState {
+                halves: self.even.halves.clone(),
+                buf: None,
+                out_pos: super::keccak_host::SQUEEZE_LEN,
+            });
+        }
         let halves = self
             .even
             .halves
@@ -1784,6 +1797,13 @@ impl DualState {
             let r = t.sample_ext(b);
             (r, t.squeezed_state().expect("a draw squeezes"))
         };
+        if DRAW_KEEPS_CURSOR {
+            // One real state, one draw: it leaves the cursor where it was.
+            let (r, after) = draw(b, &self.even);
+            assert_eq!(after.out_pos, self.even.out_pos, "a quartic draw keeps the cursor");
+            *self = Self::single(b, after);
+            return r;
+        }
         let (re, after_even) = draw(b, &self.even);
         let (ro, after_odd) = draw(b, &self.odd);
         assert_eq!(
@@ -1811,6 +1831,10 @@ impl DualState {
     fn mux(b: &mut LfmBuilder, a: Felt, old: &Self, new: &Self) -> Self {
         use super::builder::Bit;
         use super::route2_counts::mux_squeezed_state;
+        if DRAW_KEEPS_CURSOR {
+            let state = mux_squeezed_state(b, Bit(a.addr()), &old.even, &new.even);
+            return Self::single(b, state);
+        }
         Self {
             even: mux_squeezed_state(b, Bit(a.addr()), &old.even, &new.even),
             odd: mux_squeezed_state(b, Bit(a.addr()), &old.odd, &new.odd),
@@ -1821,6 +1845,59 @@ impl DualState {
             ),
         }
     }
+}
+
+/// A bin's combine draws at their native site: `more.len()` (`D_cap`) draws in sequence from the
+/// transcript's post-squeeze state, and the state after the live count `D` (`more[d] = [D > d]`,
+/// unary). On the cubic the state is kept at its parity's cursor (states after an even count share
+/// one cursor, after an odd count the other: [`DualState`]); on the quartic every state shares the
+/// entry's cursor and the one after `D` draws is selected outright ([`DualState::single`]).
+/// Returns the `D_cap` draws (the first `D` live) and the state.
+pub(crate) fn emit_counted_draws(
+    b: &mut LfmBuilder,
+    transcript: &WhirTranscript,
+    more: &[Felt],
+) -> (Vec<Ext>, DualState) {
+    use super::builder::Bit;
+    use super::route2_counts::mux_squeezed_state;
+    assert!(!more.is_empty(), "a draw slot a bin at least");
+    let mut cur = transcript
+        .squeezed_state()
+        .expect("a bin ends post-squeeze");
+    let mut states = vec![cur.clone()];
+    let mut draws = Vec::with_capacity(more.len());
+    for _ in more {
+        let mut td = WhirTranscript::from_squeezed_state(cur);
+        draws.push(td.sample_ext(b));
+        cur = td.squeezed_state().expect("a draw squeezes");
+        states.push(cur.clone());
+    }
+    let after = if DRAW_KEEPS_CURSOR {
+        // `more[n − 1] = [D ≥ n]`, non-increasing: the chain ends at the state after `D` draws.
+        let mut real = states[0].clone();
+        for (n, state) in states.iter().enumerate().skip(1) {
+            real = mux_squeezed_state(b, Bit(more[n - 1].addr()), &real, state);
+        }
+        DualState::single(b, real)
+    } else {
+        let mut even = states[0].clone();
+        let mut odd = states[1].clone();
+        for (n, state) in states.iter().enumerate().skip(2) {
+            let slot = if n % 2 == 0 { &mut even } else { &mut odd };
+            *slot = mux_squeezed_state(b, Bit(more[n - 1].addr()), slot, state);
+        }
+        // D mod 2 from the unary cells: Σ (−1)^d [D > d].
+        let mut odd_bit = more[0];
+        for (d, &m) in more.iter().enumerate().skip(1) {
+            odd_bit = if d % 2 == 0 {
+                b.add(odd_bit, m)
+            } else {
+                b.sub(odd_bit, m)
+            };
+        }
+        DualState { even, odd, odd_bit }
+    };
+    (draws, after)
 }
 
 /// The record range of group `g`'s B1 slots in a class sequence's slot records
@@ -2278,7 +2355,7 @@ pub(crate) fn emit_routed_stream_entry(
     mutation: RouteMutation,
     entry: &StreamEntry,
 ) -> (Vec<MemberClaim>, DualState) {
-    use super::builder::{Bit, Cell};
+    use super::builder::Cell;
     use super::route2_bin::{BinMutation, emit_tuple_bin_gated};
     use crate::tables::types::{FE, FEE};
     let u_cap = outputs.len();
@@ -2339,12 +2416,15 @@ pub(crate) fn emit_routed_stream_entry(
         match entry.prefix.as_ref().filter(|_| beta == 0) {
             None => transcript.absorb_exts_bounded(b, &values, count, &reachable),
             Some((bit, pre)) => {
-                // D12.3b: `[pre if bit] ‖ values` as one bounded tail (StreamEntry).
-                const PER_EXT: usize = 24;
-                let mut vals = Vec::with_capacity(6 * values.len());
+                // D12.3b: `[pre if bit] ‖ values` as one bounded tail (StreamEntry). `pre` is the
+                // local state's node bytes (32; 40 under `blake2b-320`), a value its coordinates'
+                // big-endian bytes (24 on the cubic, 32 on the quartic).
+                use crate::tables::types::EXT_DEGREE;
+                const PER_EXT: usize = 8 * EXT_DEGREE;
+                let mut vals = Vec::with_capacity(2 * EXT_DEGREE * values.len());
                 for v in &values {
                     let lanes = b.unpack(v.as_cell());
-                    for c in &lanes[..3] {
+                    for c in &lanes[..EXT_DEGREE] {
                         vals.extend(super::transcript_replay::felt_be_halves(b, *c));
                     }
                 }
@@ -2371,6 +2451,7 @@ pub(crate) fn emit_routed_stream_entry(
                     .into_iter()
                     .flat_map(|a| reachable.iter().map(move |c| a + PER_EXT * c))
                     .collect();
+                // B2CTR: a bounded tail (its length a cell): lane 118's data-counter head.
                 transcript.absorb_halves_bounded(&halves, len, &bytes);
             }
         }
@@ -2384,19 +2465,6 @@ pub(crate) fn emit_routed_stream_entry(
             bin.live,
             BinMutation::Honest,
         );
-        // The combine draws: `D_cap` in sequence; the state after `D_β` kept at its parity's cursor
-        // (states after an even count share one cursor, after an odd count the other).
-        let mut cur = transcript
-            .squeezed_state()
-            .expect("a bin ends post-squeeze");
-        let mut states = vec![cur.clone()];
-        for _ in &bin.draws {
-            let mut td = WhirTranscript::from_squeezed_state(cur);
-            let r = td.sample_ext(b);
-            cur = td.squeezed_state().expect("a draw squeezes");
-            draw_nodes.push(r.as_cell());
-            states.push(cur.clone());
-        }
         let more: Vec<Felt> = bin
             .draws
             .iter()
@@ -2408,23 +2476,8 @@ pub(crate) fn emit_routed_stream_entry(
                 }
             })
             .collect();
-        let mut even = states[0].clone();
-        let mut odd = states[1].clone();
-        for (n, state) in states.iter().enumerate().skip(2) {
-            let slot = if n % 2 == 0 { &mut even } else { &mut odd };
-            *slot =
-                super::route2_counts::mux_squeezed_state(b, Bit(more[n - 1].addr()), slot, state);
-        }
-        // D mod 2 from the unary cells: Σ (−1)^d [D > d].
-        let mut odd_bit = more[0];
-        for (d, &m) in more.iter().enumerate().skip(1) {
-            odd_bit = if d % 2 == 0 {
-                b.add(odd_bit, m)
-            } else {
-                b.sub(odd_bit, m)
-            };
-        }
-        let after = DualState { even, odd, odd_bit };
+        let (draws, after) = emit_counted_draws(b, transcript, &more);
+        draw_nodes.extend(draws.iter().map(Ext::as_cell));
         dual = Some(match (&dual, beta) {
             (Some(before), _) if mutation != RouteMutation::DeadBinAdvances => {
                 DualState::mux(b, bin.live, before, &after)
