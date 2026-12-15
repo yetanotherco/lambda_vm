@@ -3949,6 +3949,185 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// ⛔ A test's split of the next W-LFM prove's groups (the join-split probe),
+/// taken by that prove: each subset is committed on its own under its groups'
+/// canonical labels ([`BlockCommitted::commit_replica_groups`]), every
+/// group's receipt forms the one front, and each subset is opened on its own
+/// fork ([`BlockCommitted::open_replica_groups`]); the parts are assembled in
+/// group order, as a coordinator holding remote groups would.
+#[cfg(test)]
+pub(crate) static JOIN_SUBSETS: std::sync::Mutex<Option<Vec<Vec<usize>>>> =
+    std::sync::Mutex::new(None);
+
+/// [`JOIN_SUBSETS`]'s prove: what each owner of a subset would compute, one
+/// subset after another on this card, then the assembly. The callbacks run
+/// on the assembled proof in group order (each with the whole front, which a
+/// replica's own callback lacks), as the coordinator would stream them.
+#[cfg(test)]
+fn prove_subsets(
+    tables: Vec<CommittedTable<'_, F, E>>,
+    sizes: &[usize],
+    config: &ChainConfig,
+    statement: Vec<Vec<u8>>,
+    transcript: &multilinear::whir_hash::WhirSponge,
+    on_group: WlfmObserver<'_>,
+    subsets: &[Vec<usize>],
+) -> Result<multilinear_block::BlockProved<F, E>, String> {
+    use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
+    type T = multilinear::whir_hash::WhirSponge;
+    let n = sizes.len();
+    let mut seen = vec![false; n];
+    for &g in subsets.iter().flatten() {
+        if g >= n || std::mem::replace(&mut seen[g], true) {
+            return Err(format!("split {subsets:?} is not a partition of {n} groups"));
+        }
+    }
+    if seen.iter().any(|s| !s) {
+        return Err(format!("split {subsets:?} is not a partition of {n} groups"));
+    }
+    let mut by_group: Vec<Option<Vec<CommittedTable<'_, F, E>>>> = Vec::with_capacity(n);
+    let mut rest = tables.into_iter();
+    for &size in sizes {
+        by_group.push(Some(rest.by_ref().take(size).collect()));
+    }
+    let tree_drop = crate::block_whir::tree_drop_for_chain(config);
+    let narrow = crate::block_whir::BlockOptions::production().narrow;
+    let mut committed: Vec<Option<BlockCommitted<'_, F, E>>> = (0..n).map(|_| None).collect();
+    for (k, subset) in subsets.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let groups = subset
+            .iter()
+            .map(|&g| (g, by_group[g].take().expect("partition")))
+            .collect::<Vec<_>>();
+        let out = BlockCommitted::commit_replica_groups::<T>(
+            groups.into_iter(),
+            config,
+            tree_drop,
+            narrow,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        eprintln!(
+            "JS SPLIT COMMIT subset={k} groups={subset:?} secs={:.6}",
+            t.elapsed().as_secs_f64()
+        );
+        for (g, block) in out {
+            committed[g] = Some(block);
+        }
+    }
+    let receipts: Vec<Committed<E>> = committed
+        .iter()
+        .map(|b| b.as_ref().expect("committed").replica_receipt(Vec::new()))
+        .collect();
+    for (g, r) in receipts.iter().enumerate() {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(r).map_err(|e| format!("{e:?}"))?;
+        eprintln!(
+            "JS SPLIT RECEIPT g={g} roots={} answers={} archived_bytes={}",
+            r.roots.len(),
+            r.answers.len(),
+            bytes.len()
+        );
+    }
+    let plan = SealedPlan {
+        statement,
+        groups: receipts,
+        derived: Vec::new(),
+    };
+    let plan_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).map_err(|e| format!("{e:?}"))?;
+    let mut post = T::default();
+    let challenges = plan.replay(&mut post);
+    let (roots, answers) = plan.front();
+    // The prover's own transcript after its statement gives the same draws.
+    let mut own = transcript.clone();
+    let own_challenges = multilinear_block::absorb_roots_answers_and_challenge::<E, T>(
+        &mut own,
+        &roots,
+        &[],
+        &answers,
+    );
+    if own_challenges != challenges {
+        return Err("the sealed plan's replay disagrees with the prover's transcript".into());
+    }
+    eprintln!(
+        "JS SPLIT FRONT roots={} answers={} plan_archived_bytes={}",
+        roots.len(),
+        answers.len(),
+        plan_bytes.len()
+    );
+    let mut parts: Vec<Option<GroupParts<F, E>>> = (0..n).map(|_| None).collect();
+    let mut stamps: Vec<Option<multilinear_block::GroupStamps>> = (0..n).map(|_| None).collect();
+    for (k, subset) in subsets.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let groups = subset
+            .iter()
+            .map(|&g| (g, committed[g].take().expect("committed")))
+            .collect();
+        let opened = BlockCommitted::open_replica_groups::<T>(
+            groups,
+            config,
+            &post,
+            challenges.clone(),
+            &[],
+            None,
+            &|_| {},
+            None,
+            multilinear_block::PhaseBOverlap::Off,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        eprintln!(
+            "JS SPLIT OPEN subset={k} groups={subset:?} secs={:.6}",
+            t.elapsed().as_secs_f64()
+        );
+        for (g, p, s) in opened {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&p).map_err(|e| format!("{e:?}"))?;
+            eprintln!(
+                "JS SPLIT PARTS g={g} subset={k} argue={:.6} open={:.6} archived_bytes={}",
+                s.argue,
+                s.open,
+                bytes.len()
+            );
+            parts[g] = Some(p);
+            stamps[g] = Some(s);
+        }
+    }
+    let mut proof_tables = Vec::new();
+    let mut table_ranges = Vec::with_capacity(n);
+    let mut columns = Vec::with_capacity(n);
+    let mut argues = Vec::with_capacity(n);
+    for p in parts {
+        let p = p.ok_or("a group was not opened")?;
+        if p.local.is_some() || p.prepared.is_some() {
+            return Err("the split probe's level has no local or prepared parts".into());
+        }
+        let start = proof_tables.len();
+        proof_tables.extend(p.tables);
+        table_ranges.push(start..proof_tables.len());
+        columns.push(p.opening);
+        argues.extend(p.argue);
+    }
+    let batched = argues.len() == n;
+    let proof = MultiProof {
+        roots,
+        tables: proof_tables,
+        columns,
+        preprocessed: None,
+    };
+    for g in 0..n {
+        on_group(multilinear_block::GroupOpened {
+            group: g,
+            roots: &proof.roots,
+            commit_ood: &answers,
+            argue: batched.then(|| &argues[g]),
+            local: None,
+            tables: &proof.tables[table_ranges[g].clone()],
+            opening: &proof.columns[g],
+            prepared: None,
+        });
+    }
+    let stamps = stamps.into_iter().map(|s| s.unwrap_or_default()).collect();
+    Ok((proof, argues, Vec::new(), stamps, answers, Vec::new()))
+}
+
 /// Take the most recent W-LFM prove's stamps ON THIS THREAD, clearing them;
 /// `None` when nothing proved here since the last take.
 pub fn take_wlfm_stamps() -> Option<WlfmStamps> {
@@ -4204,6 +4383,33 @@ fn prove_traces_under(
     let config = &artifacts.config;
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
+    #[cfg(test)]
+    let split = JOIN_SUBSETS.lock().unwrap().take();
+    #[cfg(test)]
+    if let Some(subsets) = split {
+        if !stacks.is_empty() {
+            return Err("the split probe proves a level without prepared stacks".into());
+        }
+        let mut statement: Vec<Vec<u8>> =
+            statement_head_for(&artifacts.program_id, public_words.len()).into();
+        statement.extend(public_words.iter().map(|(_, w)| word_bytes(w).to_vec()));
+        let (proof, argues, prepared, _, commit_ood, _) = prove_subsets(
+            tables,
+            &artifacts.sizes,
+            config,
+            statement,
+            &transcript,
+            on_group,
+            &subsets,
+        )?;
+        return Ok(WlfmProof {
+            proof,
+            argues,
+            prepared,
+            commit_ood,
+            public_words,
+        });
+    }
     let indexed = multilinear::gpu::indexed_cards()?;
     let _leases = indexed
         .as_deref()

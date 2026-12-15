@@ -2,7 +2,11 @@
 //! block's two-range reference at compression 1 on one process, with each
 //! final-join group's phase A and phase B seconds printed, the join's own
 //! verification timed against its artifacts, and the file's digest printed so
-//! two cards' runs can be compared byte for byte. Test builds only; the
+//! two cards' runs can be compared byte for byte. Then the same join again
+//! with its groups split into owner subsets (`ZF_JS_SPLIT`, default
+//! `0,2,3;1`): each subset committed and opened on its own at the replica
+//! boundary, the parts assembled in group order; the proof and the file must
+//! equal the whole join's byte for byte. Test builds only; the
 //! ignored test reads its block from `ZF_JS_ELF` / `ZF_JS_INPUT` and writes
 //! under `ZF_JS_OUT` (harness inputs, not prover settings).
 
@@ -109,59 +113,107 @@ fn join_split_probe() {
 
     let format_j = JoinFormat::compression(compression);
     let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
-    let t = Instant::now();
-    let level = build_join(
-        &children,
-        &plan.child_layout(),
-        level_rounds(&plan),
-        format_j,
-        Some(bounds.join),
-        clock,
-    )
-    .unwrap();
-    eprintln!("JS JOIN BUILD secs={:.3}", t.elapsed().as_secs_f64());
-    let t = Instant::now();
-    let (proof, points, streamed) =
-        prove_built_join(&level, &children, proofs, clock, format_j).unwrap();
-    eprintln!(
-        "JS JOIN PROVE secs={:.3} groups={} sizes={:?}",
-        t.elapsed().as_secs_f64(),
-        level.build.artifacts.sizes.len(),
-        level.build.artifacts.sizes
-    );
-    // C's check of the join against its own artifacts: every group's argue
-    // and opening and the public balance (the stock W-LFM verifier).
-    for r in 0..verifies {
+    // Mode A: the whole join on this card (the reference). Mode B: the join's
+    // groups split into owner subsets (`ZF_JS_SPLIT`, `;` between subsets),
+    // each committed and opened on its own, assembled in group order.
+    let split: Option<Vec<Vec<usize>>> = match std::env::var("ZF_JS_SPLIT")
+        .unwrap_or_else(|_| "0,2,3;1".into())
+        .as_str()
+    {
+        "none" => None,
+        spec => Some(
+            spec.split(';')
+                .map(|s| s.split(',').map(|g| g.trim().parse().unwrap()).collect())
+                .collect(),
+        ),
+    };
+    let modes: Vec<Option<Vec<Vec<usize>>>> = std::iter::once(None)
+        .chain(split.map(Some))
+        .collect();
+    let mut digests = Vec::new();
+    for mode in modes {
+        let tag = if mode.is_some() { "split" } else { "full" };
         let t = Instant::now();
-        verify_wlfm(&level.build.artifacts, &proof, &proof.public_words).unwrap();
-        eprintln!("JS JOIN VERIFY r={r} secs={:.6}", t.elapsed().as_secs_f64());
+        let level = build_join(
+            &children,
+            &plan.child_layout(),
+            level_rounds(&plan),
+            format_j,
+            Some(bounds.join),
+            clock,
+        )
+        .unwrap();
+        eprintln!("JS JOIN BUILD mode={tag} secs={:.3}", t.elapsed().as_secs_f64());
+        if let Some(subsets) = &mode {
+            *crate::lfm::wlfm::JOIN_SUBSETS.lock().unwrap() = Some(subsets.clone());
+        }
+        let t = Instant::now();
+        let (proof, points, streamed) =
+            prove_built_join(&level, &children, proofs.clone(), clock, format_j).unwrap();
+        assert!(
+            crate::lfm::wlfm::JOIN_SUBSETS.lock().unwrap().is_none(),
+            "the join took the split"
+        );
+        eprintln!(
+            "JS JOIN PROVE mode={tag} secs={:.3} groups={} sizes={:?}",
+            t.elapsed().as_secs_f64(),
+            level.build.artifacts.sizes.len(),
+            level.build.artifacts.sizes
+        );
+        let proof_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof).unwrap();
+        let proof_digest = hex(&sha2::Sha256::digest(&proof_bytes));
+        eprintln!(
+            "JS JOIN PROOF mode={tag} archived_bytes={} sha256={proof_digest}",
+            proof_bytes.len()
+        );
+        // C's check of the join against its own artifacts: every group's argue
+        // and opening and the public balance (the stock W-LFM verifier).
+        for r in 0..verifies {
+            let t = Instant::now();
+            verify_wlfm(&level.build.artifacts, &proof, &proof.public_words).unwrap();
+            eprintln!(
+                "JS JOIN VERIFY mode={tag} r={r} secs={:.6}",
+                t.elapsed().as_secs_f64()
+            );
+        }
+        let mut retained = None;
+        finish_join_level(level, clock, &mut retained, streamed);
+        let t = Instant::now();
+        let shipment = compressed_join_shipment(
+            program,
+            statement.to_owned(),
+            &plan,
+            map.clone(),
+            compression,
+            proof,
+            JoinPoints::ready(points),
+            retained,
+            clock,
+            cycles,
+        )
+        .unwrap();
+        eprintln!("JS SHIPMENT mode={tag} secs={:.3}", t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        let checked = check_shipment(shipment).unwrap();
+        eprintln!(
+            "JS FILE CHECK mode={tag} secs={:.6}",
+            t.elapsed().as_secs_f64()
+        );
+        let digest = hex(&sha2::Sha256::digest(&checked.file));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(format!("join-c1-{tag}.file")), &checked.file).unwrap();
+        eprintln!(
+            "JS FILE mode={tag} bytes={} sha256={digest}",
+            checked.file.len()
+        );
+        digests.push((proof_digest, digest));
     }
-    let mut retained = None;
-    finish_join_level(level, clock, &mut retained, streamed);
-    let t = Instant::now();
-    let shipment = compressed_join_shipment(
-        program,
-        statement.to_owned(),
-        &plan,
-        map,
-        compression,
-        proof,
-        JoinPoints::ready(points),
-        retained,
-        clock,
-        cycles,
-    )
-    .unwrap();
-    eprintln!("JS SHIPMENT secs={:.3}", t.elapsed().as_secs_f64());
-    let t = Instant::now();
-    let checked = check_shipment(shipment).unwrap();
-    eprintln!("JS FILE CHECK secs={:.6}", t.elapsed().as_secs_f64());
-    let digest = sha2::Sha256::digest(&checked.file);
-    std::fs::create_dir_all(&out).unwrap();
-    std::fs::write(out.join("join-c1.file"), &checked.file).unwrap();
-    eprintln!(
-        "JS FILE bytes={} sha256={}",
-        checked.file.len(),
-        hex(&digest)
-    );
+    if let [full, split] = digests.as_slice() {
+        eprintln!(
+            "JS SPLIT IDENTITY proof_equal={} file_equal={}",
+            full.0 == split.0,
+            full.1 == split.1
+        );
+        assert_eq!(full, split, "the split join's proof or file differs");
+    }
 }
