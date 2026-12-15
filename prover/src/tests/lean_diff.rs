@@ -1111,6 +1111,17 @@ fn lean_diff_keccak_rc() {
     // That invariant is what this checks, and `update_multiplicities` must not disturb it:
     // it writes only the real rows, so the padding stays silent however many keccak ops run.
     let mut trace = generate_keccak_rc_trace();
+    for (i, row) in rows_of(&trace, cols::NUM_COLUMNS)
+        .iter()
+        .enumerate()
+        .skip(NUM_REAL_ROWS)
+    {
+        assert_eq!(
+            row[cols::MU],
+            FE::zero(),
+            "[KECCAK_RC] padding row {i} answers before `update_multiplicities`"
+        );
+    }
     update_multiplicities(&mut trace, 7);
     let rows = rows_of(&trace, cols::NUM_COLUMNS);
     assert_eq!(rows.len(), NUM_ROWS, "[KECCAK_RC] trace height");

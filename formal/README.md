@@ -595,9 +595,10 @@ Scope limits, not bugs. Each is also noted where it applies.
   `branch.rs` sends. The model follows the branch.
 - `keccak_rc.toml` is the one file where the vendored copy and the branch agree,
   down to everything but a `code = "KCC"`. Its neighbour `keccak_round.toml` does
-  not: the branch drops the `["-", "μ"]` sign on the KECCAK interaction, adds
-  `IS_BIT` on the multiplicity — which is what makes a ROUND row pull KECCAK_RC
-  at most once — and types the state `Word` rather than `DWordWL`. Whoever models
+  not: the branch drops the `["-", "μ"]` sign on that chip's KECCAK_RC pull,
+  which is what makes the pair balance, adds `IS_BIT` on the multiplicity —
+  which is what makes a ROUND row pull KECCAK_RC at most once — and types the
+  `timestamp` `Word` rather than `DWordWL`. Whoever models
   that chip has to follow the branch; this table does not care either way.
 - `dvrm.toml` lags in the same way, in two readings the model takes from
   `dvrm.rs` and the newer spec instead: the multiplicities are bytes,

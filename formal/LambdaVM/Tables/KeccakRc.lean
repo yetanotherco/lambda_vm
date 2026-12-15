@@ -22,9 +22,10 @@ one, and that 24 rows fit in the export whole, so the differential check needs n
 
 The vendored `spec/src/keccak_rc.toml` and `spec/main` agree here, down to everything but a
 `code = "KCC"` the branch adds. That is unlike `keccak_round.toml`, which the two disagree
-about in substance -- the branch drops the `["-", "μ"]` sign, adds `IS_BIT` on the
-multiplicity, and types the state `Word` rather than `DWordWL`. The chip that pulls this
-channel has to follow the branch; this table does not care.
+about in substance -- the branch drops the `["-", "μ"]` sign on that chip's `KECCAK_RC` pull,
+which is what makes the pair balance, adds `IS_BIT` on the multiplicity, and types the
+`timestamp` `Word` rather than `DWordWL`. The chip that pulls this channel has to follow the
+branch; this table does not care.
 
 ## The multiplicity is unbounded, and that is the prover's problem, not this table's
 
@@ -37,7 +38,7 @@ to whoever pulls. See README, "Counted pulls".
 
 namespace LambdaVM.KeccakRc
 
-/-- The round constants of Keccak-f[1600], `executor/src/vm/instruction/execution.rs:1001`. -/
+/-- The round constants of Keccak-f[1600], `executor/src/vm/instruction/execution.rs:1297`. -/
 def rcConst : List ℕ :=
   [ 0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000
   , 0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009
