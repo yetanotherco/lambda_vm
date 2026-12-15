@@ -246,13 +246,25 @@ mod tests {
                 &[114, 57, 39, 29, 24],
                 &[147, 74, 49, 37, 30],
             ),
-            (
-                "Final compression 3",
-                final_level(ProofCompression::Three),
-                &[3, 5, 7, 9, 11],
-                &[76, 46, 33, 26, 22],
-                &[98, 59, 43, 33, 28],
-            ),
+            // Under `security-160` compression 3 takes compression 2's last
+            // level (`last_level::SEC160_WIDE_C3`): blowup 4, its counts.
+            if crate::lfm::last_level::SEC160_WIDE_C3 {
+                (
+                    "Final compression 3",
+                    final_level(ProofCompression::Three),
+                    &[2, 4, 6, 8, 10],
+                    &[114, 57, 39, 29, 24],
+                    &[147, 74, 49, 37, 30],
+                )
+            } else {
+                (
+                    "Final compression 3",
+                    final_level(ProofCompression::Three),
+                    &[3, 5, 7, 9, 11],
+                    &[76, 46, 33, 26, 22],
+                    &[98, 59, 43, 33, 28],
+                )
+            },
             (
                 "Final compression 4",
                 final_level(ProofCompression::Four),
