@@ -1,8 +1,9 @@
 //! PoC (zf/blake2b-hash): width adapters between the WHIR node
 //! ([`multilinear::whir_commit::Commitment`], 40 bytes under `blake2b-320`)
-//! and the recursion's 32-byte BLAKE3 words. At the default width both are
-//! the identity. Under `blake2b-320` the recursion does not verify a base
-//! proof (its in-circuit hash is BLAKE3); these only keep it compiling.
+//! and the recursion's 32-byte words. At the default width both are the
+//! identity. Under `blake2b-320` the recursion verifies the base and every
+//! level in circuit with BLAKE2b-320 (the lean B2L chip), and every binding
+//! digest is one 40-byte node; these adapters stay off the proof path.
 //!
 //! [`BindHash`] is the hash of the host's binding digests (a block's id, a
 //! cluster leaf's or join's bound, a level's program id and its column
