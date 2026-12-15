@@ -5439,7 +5439,7 @@ mod tests {
                     let setup = emit_chain_setup(&mut b, &h_oh_c, &t_oh, &cases, grind);
                     let (pt, mut tr) = emit_commit_ood_entry(
                         &mut b,
-                        *g as u64,
+                        crate::lfm::route2_open::CommitLabel::Const(*g as u64),
                         h_e,
                         &h_oh_e,
                         t_e,

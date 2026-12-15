@@ -4747,9 +4747,37 @@ pub(crate) fn emit_index_sumcheck(
 /// point is returned at `h_max` coordinates (`z₀^(2^j)`; entries past `h` unread by a consumer
 /// that masks by `h`). Returns the point and the sponge.
 #[allow(clippy::too_many_arguments)]
+/// A group's commit-time label in level 1: a program constant (today's chains and tests), or the
+/// descriptor's own LABEL cell (route 2's leaf: one program serves every split of a tuple; review
+/// R-ROUTE2-PAIR-FMT F1 / F7). Absorbed as the native prefix's `label.to_le_bytes()`: a cell as
+/// the runtime halves `[label, 0]` (the bound digest fixes it below 2^32).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CommitLabel {
+    Const(u64),
+    Cell(Felt),
+}
+
+impl CommitLabel {
+    /// `COMMIT_OOD_LABEL` then the label's eight bytes, into `tr`.
+    pub(crate) fn absorb(self, b: &mut LfmBuilder, tr: &mut WhirTranscript) {
+        match self {
+            CommitLabel::Const(label) => {
+                let mut head = stark::multilinear_block::COMMIT_OOD_LABEL.to_vec();
+                head.extend_from_slice(&label.to_le_bytes());
+                tr.absorb_const_bytes(&head);
+            }
+            CommitLabel::Cell(label) => {
+                let zero = b.felt_const(FE::zero());
+                tr.absorb_const_bytes(stark::multilinear_block::COMMIT_OOD_LABEL);
+                tr.absorb_runtime_halves(&[label, zero]);
+            }
+        }
+    }
+}
+
 pub(crate) fn emit_commit_ood_entry(
     b: &mut LfmBuilder,
-    label: u64,
+    label: CommitLabel,
     h: Felt,
     h_onehot: &[(usize, Felt)],
     t: Felt,
@@ -4760,9 +4788,7 @@ pub(crate) fn emit_commit_ood_entry(
     let h_max = h_onehot.iter().map(|&(v, _)| v).max().expect("an envelope");
     let zero = b.felt_const(FE::zero());
     let mut tr = WhirTranscript::for_builder(b);
-    let mut head = stark::multilinear_block::COMMIT_OOD_LABEL.to_vec();
-    head.extend_from_slice(&label.to_le_bytes());
-    tr.absorb_const_bytes(&head);
+    label.absorb(b, &mut tr);
     tr.absorb_runtime_halves(&[h, zero, t, zero]);
     let mut tail = (log_blowup as u64).to_le_bytes().to_vec();
     tail.extend_from_slice(&fold_word.to_le_bytes());
@@ -8331,7 +8357,7 @@ mod commit_entry_tests {
         let setup = emit_round0_setup(&mut b, &t_oh, LeafMutation::Honest);
         let (point, mut tr) = emit_commit_ood_entry(
             &mut b,
-            LABEL,
+            CommitLabel::Const(LABEL),
             h,
             &h_oh,
             t,
@@ -8441,6 +8467,93 @@ mod commit_entry_tests {
             }
         }
         assert_eq!(draws.len(), cases.len(), "each (h, t) its own next draw");
+    }
+}
+
+#[cfg(test)]
+mod label_cell_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::{base_word, word_as_ext};
+
+    /// ★ Route 2 pair (review R-ROUTE2-PAIR-FMT F1 / F7): a commit-time prefix whose label is a
+    /// runtime cell draws what the constant prefix of the same label draws, at a variable group's
+    /// bounded entry (27, 4) and at a pinned group's plain prefix; another label value is another
+    /// draw. Labels of both owners (bit 23) and the top class.
+    #[test]
+    fn a_label_cell_draws_what_the_constant_label_draws() {
+        let config = crate::block_whir::BlockFormat::DEFAULT.chain_config(&[(1, 27)]);
+        let layout = multilinear::stacking::StackedLayout::build(&[27; 4], 27).expect("layout");
+        let program = |label: u64| {
+            let mut b = LfmBuilder::new()
+                .with_wrap_hash(crate::lfm::edsl::WrapHash::Blake3)
+                .with_b3_lean(true);
+            let arena = b.declare_arena(5);
+            let cell = b.hint_felt(arena, 0);
+            let h = b.hint_felt(arena, 1);
+            let t = b.hint_felt(arena, 2);
+            let root = super::super::edsl::WrapDigest::from_pair(
+                b.hint_word(arena, 3),
+                b.hint_word(arena, 4),
+            );
+            let h_oh = emit_value_onehot(&mut b, h, &[27]);
+            for l in [CommitLabel::Cell(cell), CommitLabel::Const(label)] {
+                let (point, mut tr) = emit_commit_ood_entry(
+                    &mut b,
+                    l,
+                    h,
+                    &h_oh,
+                    t,
+                    config.log_blowup,
+                    config.fold_word(),
+                    root,
+                );
+                let next = tr.sample_ext(&mut b);
+                b.public(point[1].as_cell());
+                b.public(next.as_cell());
+                let (point, mut tr) = crate::lfm::whir_block::emit_commit_ood_transcript_labelled(
+                    &mut b,
+                    l,
+                    &layout,
+                    &config,
+                    root.cells(),
+                );
+                let next = tr.sample_ext(&mut b);
+                b.public(point[1].as_cell());
+                b.public(next.as_cell());
+            }
+            compile(b.finish())
+        };
+        let run = |label: u64, cell: u64| -> Vec<FEE> {
+            let lanes = |k: u64| -> crate::lfm::word::LfmWord {
+                core::array::from_fn(|l| FE::from(0x0102_0304 * (k + 1) + l as u64))
+            };
+            let words = vec![
+                base_word(FE::from(cell)),
+                base_word(FE::from(27u64)),
+                base_word(FE::from(4u64)),
+                lanes(0),
+                lanes(1),
+            ];
+            execute(&program(label), &[words])
+                .expect("executes")
+                .public_words
+                .iter()
+                .map(|(_, w)| word_as_ext(w).expect("ext"))
+                .collect()
+        };
+        for label in [
+            0x0300_0000u64,
+            0x0380_0002,
+            (6 << 24) | 5,
+            (5 << 24) | (1 << 23) | 7,
+        ] {
+            let got = run(label, label);
+            assert_eq!(got[..4], got[4..], "label {label:#x}: cell = constant");
+            let other = run(label, label ^ (1 << 23));
+            assert_ne!(other[..4], other[4..], "label {label:#x}: the owner bit moves the draw");
+        }
     }
 }
 

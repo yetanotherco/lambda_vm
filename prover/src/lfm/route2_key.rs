@@ -40,8 +40,11 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// the closing stack only (F4): its groups' stacks, cut and identity move, so every entry's level
 /// programs and recorded identities move. 7: the fixed chain's levels from 3 on cut their lean
 /// tables with tail 2^16 (`levels::chain_lean_tail`): the last level's tables, identity and depth
-/// guard bound move, so every entry's last identity (and level 3's, at depth 4) moves.
-pub(crate) const KEY_VERSION: u8 = 7;
+/// guard bound move, so every entry's last identity (and level 3's, at depth 4) moves. 8: the
+/// 160-bit suite's (another branch; never this one's). 9: level 1 absorbs every group's
+/// commit-time label from descriptor v5's LABEL record (descriptor version 7), so one program
+/// serves every two-machine split of a tuple: every level-1 program and identity moves.
+pub(crate) const KEY_VERSION: u8 = 9;
 /// The kinds digest's domain word.
 const KINDS_DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/kinds/v1\0";
 
@@ -901,7 +904,7 @@ pub(crate) mod tests {
         // levels' identities from the old layout) is refused by its version the same way.
         // Version 7 (the fixed chain's lean tail 2^16 from level 3 on): a version-6 entry (its last
         // level cut at tail 2^12) is refused by its version the same way.
-        assert_eq!(KEY_VERSION, 7);
+        assert_eq!(KEY_VERSION, 9);
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
             v[4] = other;
