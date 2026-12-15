@@ -907,8 +907,11 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
-        // Check 11: cap rows only beside lean compressions.
-        if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0) && self.rows[chip::B3L] == 0
+        // Check 11: cap rows only beside lean compressions, BLAKE3 or BLAKE2b ones (the frame's
+        // and the whole validator's rule).
+        if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0)
+            && self.rows[chip::B3L] == 0
+            && self.rows[chip::B2L] == 0
         {
             return Err(LfmViolation::CapWithoutLeanTables.into());
         }

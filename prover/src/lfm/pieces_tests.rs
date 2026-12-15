@@ -1798,7 +1798,7 @@ impl Hand {
             }
             instrs.extend(p.instrs.iter().cloned());
         }
-        if b3_lean && instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+        if b3_lean && instrs.iter().any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_))) {
             super::builder::one_output_selects(&mut instrs, |a| {
                 counts.get(a.0 as usize).is_none_or(|&n| n == 0)
             });
@@ -1831,7 +1831,11 @@ impl Hand {
         // own counts, the front's on every read of its cells): the frame
         // follows the pieces, so a decision of theirs that differs from the
         // whole program's is not hidden behind another start.
-        let lean = self.b3_lean && source.instrs.iter().any(|i| matches!(i, Instr::B3l(_)));
+        let lean = self.b3_lean
+            && source
+                .instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)));
         let mut front_counts = pieces.first().map(|p| p.reads.clone()).unwrap_or_default();
         for p in pieces.iter().skip(1) {
             for &(a, n) in &p.outside {
@@ -2996,4 +3000,84 @@ fn key_of(value: &super::LfmWord) -> [u64; 4] {
     core::array::from_fn(|i| {
         <GoldilocksField as math::field::traits::IsPrimeField>::canonical(value[i].value())
     })
+}
+
+/// One lean BLAKE2b compression at the build's digest length: a lean
+/// compression of the other family, which makes the select pass and the cap
+/// tables apply as a BLAKE3 one does.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn one_b2l_compression(b: &mut super::builder::LfmBuilder) {
+    use super::builder::{B2Cv, B2Half};
+    let w = b.digest_const([FE::from(5u64); 4]).as_cell();
+    b.b2_compress(
+        super::b3l_tables::b2l_outlen() as u8,
+        B2Cv::Iv,
+        [B2Half::Lanes([w; 4]), B2Half::Lanes([w; 4])],
+        128,
+        true,
+        false,
+        false,
+    );
+}
+
+/// ★ A lean program whose only compressions are BLAKE2b ones admits in
+/// pieces as whole, with one shape: cap tables beside it (the final join
+/// counts B3L or B2L rows as lean tables, as the frame and the whole
+/// validator do), and selects with one live output on opposite arms (each
+/// becomes a `LEAN_MUX` row on both paths). The pieces' rows are the whole
+/// program's, chip by chip.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn a_blake2b_only_lean_program_admits_in_pieces_as_whole() {
+    let mut b = lean_builder();
+    let arena = b.declare_arena(6);
+    let mut hand = Hand::new(&b);
+    let n: Vec<super::builder::Cell> = (0..4).map(|i| b.hint_word(arena, i)).collect();
+    let _ = b.cap_table(&n[..2]);
+    let l = b.hint_word(arena, 4);
+    let r = b.hint_word(arena, 5);
+    let bit = b.bit_const(true);
+    let (left_live, _) = b.select(bit, l, r);
+    let (_, right_live) = b.select(bit, l, r);
+    b.public(left_live);
+    b.public(right_live);
+    one_b2l_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let _ = b.cap_table(&n[2..]);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND a BLAKE2b-only lean program: whole {whole:?} · pieces {pieces:?}");
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let source = Hand::whole(&hand.pieces, hand.b3_lean, &hand.arena_lens);
+    let muxes = source
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::Mux { .. }))
+        .count();
+    assert_eq!(muxes, 2, "both one-live-output selects become LEAN_MUX rows");
+    let program = compile(source);
+    let mut rows = [0usize; NUM_CHIPS];
+    for p in &hand.pieces {
+        let mut instrs = p.instrs.clone();
+        super::builder::one_output_selects(&mut instrs, |a| {
+            a.0.checked_sub(p.first_addr)
+                .and_then(|j| p.reads.get(j as usize))
+                .is_none_or(|&n| n == 0)
+        });
+        for i in &instrs {
+            let (c, k) = chip_rows_of(i);
+            rows[c] += k;
+        }
+    }
+    let whole_rows: Vec<usize> = program
+        .groups
+        .as_array()
+        .iter()
+        .map(|g| g.real_rows)
+        .collect();
+    assert_eq!(rows.to_vec(), whole_rows, "the pieces' rows are the whole program's");
+    assert!(rows[chip::B2L] > 0 && rows[chip::B3L] == 0);
 }

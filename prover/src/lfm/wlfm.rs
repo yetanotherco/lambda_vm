@@ -930,12 +930,17 @@ impl LeafArtifacts {
             .chain(&self.b3l.heads)
             .chain(&self.b3l.muxes)
             .chain(&self.b3l.caps)
-            .chain(&self.b3l.cap_reads);
+            .chain(&self.b3l.cap_reads)
+            .chain(self.b3l.b2l_rounds())
+            .chain(self.b3l.b2l_heads());
         let rows = self.lfm_chunks.iter().flatten().chain(lean_rows);
         if self.lfm_chunks.len() != lfm.air_refs().len()
             || self.lfm_chunks.iter().any(Vec::is_empty)
             || self.b3l.is_empty()
-            || self.b3l.rounds.is_empty()
+            // Each compression family's heads come with its rounds: a frame of BLAKE2b
+            // compressions alone has no BLAKE3 rounds.
+            || self.b3l.heads.is_empty() != self.b3l.rounds.is_empty()
+            || self.b3l.b2l_heads().is_empty() != self.b3l.b2l_rounds().is_empty()
             || rows.clone().count() > 4096
             || rows.into_iter().any(|&n| {
                 !n.is_power_of_two()
