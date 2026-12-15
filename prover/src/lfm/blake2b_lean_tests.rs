@@ -982,3 +982,110 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
         Err(_) => println!("B2L spread tamper refused: the prover panicked"),
     }
 }
+
+/// A chain of `n` BLAKE2b blocks at an `outlen`-byte digest, compiled and executed: the program
+/// and its B2L records.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+fn b2l_chain(
+    n: usize,
+    outlen: u8,
+    seed: u32,
+) -> (crate::lfm::compiler::LfmProgram, Vec<B2lValues>) {
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    let msg: Vec<u8> = (0..n * BLOCK_BYTES)
+        .map(|i| ((i as u32 ^ seed).wrapping_mul(0x9E37_79B9) >> 24) as u8)
+        .collect();
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    let o = emit_hash(&mut b, &msg, outlen);
+    for c in &o.words {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    let mut exec = execute(&program, &[]).expect("executes");
+    let records = core::mem::take(&mut exec.records.b2l);
+    assert_eq!(records.len(), n);
+    (program, records)
+}
+
+/// The fills' counts without a heap allocation a row are the reference's, on a few hundred
+/// compressions at a 32- and a 40-byte digest: the spread counts from the words
+/// ([`count_compression_spread`]) equal every round row filled and read back through the AIR's
+/// wiring, and the compiled byte-table sends (`XorSends`) count each head and round row as the
+/// interactions' own evaluation does.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_counts_without_allocating_are_the_references() {
+    use crate::lfm::b3l_tables::{XorSends, count_xor_sends};
+    use crate::lfm::blake3_lean::TableHist;
+    for (outlen, n) in [(32u8, 300usize), (40, 257)] {
+        let (program, records) = b2l_chain(n, outlen, u32::from(outlen));
+        let g = &program.groups.b2l;
+        let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
+        let (mut fast, mut slow) = (SpreadHist::default(), SpreadHist::default());
+        for (k, r) in records.iter().enumerate() {
+            count_compression_spread(prep(k), r, &mut fast);
+            count_compression_spread_rows(prep(k), r, &mut slow);
+        }
+        assert!(
+            fast.counts == slow.counts,
+            "{outlen}-byte digest: the spread counts differ"
+        );
+        assert!(
+            slow.counts[1].iter().sum::<u64>() > 0,
+            "the residuals are counted"
+        );
+        let (head_sends, round_sends) = (
+            XorSends::of(head_interactions()),
+            XorSends::of(round_interactions()),
+        );
+        let xor = |v: Vec<BusInteraction>| -> Vec<BusInteraction> {
+            v.into_iter().filter(|i| i.bus_id == XOR_BUS).collect()
+        };
+        let (head_ref, round_ref) = (xor(head_interactions()), xor(round_interactions()));
+        assert!(
+            round_ref.is_empty(),
+            "the 461-column round sends nothing to the byte table"
+        );
+        let (mut fast, mut slow) = (TableHist::default(), TableHist::default());
+        let mut head = vec![FE::zero(); head::NUM_COLUMNS];
+        let mut rounds = vec![FE::zero(); ROUNDS * round::NUM_COLUMNS];
+        for (k, r) in records.iter().enumerate() {
+            head.fill(FE::zero());
+            fill_compression(&mut head, &mut rounds, prep(k), r);
+            head_sends.count(&head, &mut fast);
+            count_xor_sends(&head_ref, &head, &mut slow);
+            for row in rounds.chunks(round::NUM_COLUMNS) {
+                round_sends.count(row, &mut fast);
+                count_xor_sends(&round_ref, row, &mut slow);
+            }
+        }
+        assert!(
+            fast.counts == slow.counts,
+            "{outlen}-byte digest: the byte counts differ"
+        );
+        assert!(
+            slow.counts.iter().flatten().sum::<u64>() >= (192 * n) as u64,
+            "every head's byte sends are counted"
+        );
+    }
+}
+
+/// [`plane`]'s shift and mask is the digit-by-digit definition on every bit pattern class.
+#[test]
+fn plane_is_the_digit_fold() {
+    let fold = |x: u32, odd: u32| {
+        (0..16).fold(0u64, |acc, i| {
+            acc | (u64::from((x >> (2 * i + odd)) & 1) << (2 * i))
+        })
+    };
+    let mut x = 0x1234_5678u32;
+    for _ in 0..10_000 {
+        x = x.wrapping_mul(0x9E37_79B9).wrapping_add(0x7F4A_7C15);
+        for v in [x, !x, x & 0xFF, x | 0x8000_0001, 0, u32::MAX] {
+            for odd in 0..2 {
+                assert_eq!(plane(v, odd), fold(v, odd), "{v:#x} odd {odd}");
+            }
+        }
+    }
+}
