@@ -362,8 +362,9 @@ pub struct WhirBlockPlan {
     commit_labels: Option<Vec<usize>>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
-    /// A digest of the statement, published by each range leaf or closed level.
-    id: [u8; 32],
+    /// A digest of the statement, published by each range leaf or closed level:
+    /// one node wide ([`crate::b2h::bind_digest`]), 40 bytes under `blake2b-320`.
+    id: Commitment,
     /// Local lookups ([`BlockFormat::local_lookups`]), the deriver's own: the
     /// format's local buses and every table's digest, or `None` for a format
     /// without them. The leaf's format is the deriver's, never the proof's.
@@ -904,7 +905,7 @@ impl WhirBlockPlan {
         if let Some(local) = &mut local {
             local.classes = group_classes;
         }
-        let id = crate::statement::elf_digest(&statement_bytes);
+        let id = crate::b2h::bind_digest(&statement_bytes);
         // The partition comes after the rows are measured, over a plan whose
         // partition the measuring never reads.
         let partition = partition_groups(&costs, 1);
@@ -1098,7 +1099,7 @@ impl WhirBlockPlan {
     }
 
     /// The block's identity: a digest of the statement run.
-    pub fn id(&self) -> &[u8; 32] {
+    pub fn id(&self) -> &Commitment {
         &self.id
     }
 
@@ -1878,14 +1879,15 @@ pub fn out_halves(bytes: &[u8]) -> Vec<FE> {
     super::keccak_host::pack_stream(bytes)
 }
 
-/// The two published words of the block's id: its eight little-endian `u32`
-/// halves, four to a word.
-pub fn id_words(id: &[u8; 32]) -> [LfmWord; 2] {
+/// The published words of the block's id ([`super::block_node::ID_WORDS`]): its
+/// little-endian `u32` halves, four to a word, the last word zero-padded: two
+/// words of eight halves at 32-byte nodes, three under `blake2b-320` (ten
+/// halves, the third word `(h8, h9, 0, 0)`).
+pub fn id_words(id: &Commitment) -> [LfmWord; super::block_node::ID_WORDS] {
     let halves = super::keccak_host::pack_stream(id);
-    [
-        [halves[0], halves[1], halves[2], halves[3]],
-        [halves[4], halves[5], halves[6], halves[7]],
-    ]
+    core::array::from_fn(|w| {
+        core::array::from_fn(|l| halves.get(4 * w + l).copied().unwrap_or(FE::zero()))
+    })
 }
 
 fn finish(b: LfmBuilder) -> Result<LfmProgram, String> {
@@ -1935,7 +1937,18 @@ pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
 /// id and the public output, in the top layout. The state is bound across the
 /// children by the nodes.
 pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
-    let layout = plan.top_layout();
+    claims_block(&plan.top_layout(), &plan.id, &plan.public_output, words)
+}
+
+/// [`top_claims`] over its parts: whether `words`, in `layout`, publish the
+/// block id `id` (every one of its [`super::block_node::ID_WORDS`] words) and
+/// the output `output`.
+pub(crate) fn claims_block(
+    layout: &BlockLayout,
+    id: &Commitment,
+    output: &[u8],
+    words: &[(u32, LfmWord)],
+) -> bool {
     if words.len() != layout.total()
         || words
             .iter()
@@ -1944,9 +1957,9 @@ pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
     {
         return false;
     }
-    let id = id_words(&plan.id);
-    (0..2).all(|h| words[layout.id(h)].1 == id[h])
-        && out_halves(&plan.public_output)
+    let id = id_words(id);
+    (0..super::block_node::ID_WORDS).all(|h| words[layout.id(h)].1 == id[h])
+        && out_halves(output)
             .iter()
             .enumerate()
             .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
@@ -4242,7 +4255,7 @@ impl Hasher for Blake3Hasher {
 /// config goes in by its derived `Debug` text, which names every field, as
 /// [`super::verifier_key`]'s format digest already does for the block format.
 pub(super) fn stack_inputs_digest<'p>(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     shapes: &[(usize, usize)],

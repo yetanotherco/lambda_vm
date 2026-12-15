@@ -275,7 +275,7 @@ pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
     prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_format(last)?;
@@ -315,9 +315,7 @@ pub(crate) fn prepare_as_level_bound(
         prepare(want_rate, want_levers)?
     };
     if pre.artifacts().prep.is_bound() {
-        pre.bind(crate::b2h::from32(
-            bound.ok_or("a bound level is bound to a statement")?,
-        ))?;
+        pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
     }
     Ok(pre)
 }
@@ -1413,13 +1411,9 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(
-        stop,
-        index,
-        last,
-        crate::b2h::to32o(bound),
-        |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-    )?;
+    let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+        prepare_level_as(&program, rate, levers, rounds)
+    })?;
     Ok((program, pre, marks))
 }
 
@@ -2219,7 +2213,7 @@ pub(crate) fn build_level_bound(
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<Level, String> {
     let build = build_of_program(&program, rounds, on_host, at, last, bound)?;
     Ok(Level { program, build })
@@ -2232,7 +2226,7 @@ fn build_of_program(
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmBuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
@@ -2256,7 +2250,7 @@ pub(crate) fn build_level_admitting(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<Level, String> {
     let (build, admitted) = std::thread::scope(|scope| {
         let admitted = scope.spawn(|| {
@@ -2286,7 +2280,7 @@ pub(crate) fn build_level_shape(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmBuild, String> {
     let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
@@ -2302,7 +2296,7 @@ pub(super) fn prepare_level_program(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
@@ -2425,13 +2419,9 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(
-            stop,
-            index,
-            last,
-            crate::b2h::to32o(bound),
-            |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-        )
+        prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+            prepare_level_as(&program, rate, levers, rounds)
+        })
     };
     let (pre, streamed) = prepare_and_stream(&program, &marks, prepare, pieces, t0, opts, early)?;
     Ok((program, pre, streamed))
@@ -2736,7 +2726,7 @@ pub(crate) fn derive_levels_bound(
             on_host,
             (stop, levels.len() + 1),
             last,
-            crate::b2h::to32o(child.artifacts.bound),
+            child.artifacts.bound,
         )?);
     }
     Ok(levels)
@@ -3272,7 +3262,7 @@ fn verify_levels_with_points(
             name: "level 1",
             at: (stop, 1),
             last: last_level,
-            bound: crate::b2h::from32(*plan.id()),
+            bound: *plan.id(),
         },
         points[0],
         grouped,
@@ -3430,7 +3420,7 @@ fn upper_levels(
             child.artifacts.rounds,
             (stop, index),
             last_level,
-            crate::b2h::to32o(child.artifacts.bound),
+            child.artifacts.bound,
         )?;
         stamp_build(index, &level.build, lap);
         let Level { program, build } = level;
@@ -3552,7 +3542,7 @@ fn level1_with_points<'a>(
             name: "level 1",
             at: (stop, 1),
             last: last_level,
-            bound: crate::b2h::from32(*plan.id()),
+            bound: *plan.id(),
         },
         points,
         grouped,
@@ -3587,13 +3577,7 @@ fn pieces_level_shape(
         real: pieces.totals,
         width,
     };
-    let build = build_level_shape(
-        &rows,
-        level_rounds(plan),
-        at,
-        last,
-        Some(crate::b2h::to32(bound)),
-    )?;
+    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
     Ok((rows, build))
 }
 
@@ -3607,7 +3591,7 @@ pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>
         &pieces,
         (LevelStop::DEFAULT, 1),
         DEFAULT_BLOCK_LAST,
-        crate::b2h::from32(*plan.id()),
+        *plan.id(),
     )?;
     Ok(build
         .artifacts
@@ -4128,7 +4112,7 @@ pub(super) fn level1_on_one_builder(
             name: "level 1 on one builder",
             at: (LevelStop::DEFAULT, 1),
             last: DEFAULT_BLOCK_LAST,
-            bound: crate::b2h::from32(*plan.id()),
+            bound: *plan.id(),
         },
         points,
         false,

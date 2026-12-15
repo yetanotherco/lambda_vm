@@ -183,8 +183,9 @@ fn blake3_leaves_execute_and_close_the_bus() {
                 let mut sum = FEE::zero();
                 for w in &words {
                     assert_eq!(w.len(), layout.total(), "{label}");
-                    assert_eq!(w[layout.id(0)], id[0]);
-                    assert_eq!(w[layout.id(1)], id[1]);
+                    for h in 0..super::block_node::ID_WORDS {
+                        assert_eq!(w[layout.id(h)], id[h]);
+                    }
                     for s in 0..plan.digest_words() {
                         assert_eq!(
                             w[layout.state(s)],

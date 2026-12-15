@@ -3264,7 +3264,7 @@ pub(crate) fn absorb_block(
 fn absorb_block_with_digest(
     t: &mut impl IsTranscript<E>,
     tag: &[u8],
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     public_output: &[u8],
     table_counts: &TableCounts,
     more_counts: &[u64],
@@ -11681,7 +11681,7 @@ fn prove_streamed_on_host<'a>(
 pub(crate) fn block_statement_bytes(
     statement: BlockStatement<'_>,
     tag: &[u8],
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     config: &multilinear::whir_chain::ChainConfig,
 ) -> Vec<u8> {
     let mut bytes = Vec::new();

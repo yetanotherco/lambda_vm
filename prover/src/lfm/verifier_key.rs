@@ -113,7 +113,7 @@ fn canonical_stacks(
 /// One prepared stack: the dense pages in base order, then DECODE, in the
 /// one prepared group. Only the shapes and columns enter its column digest.
 fn prepared_stack(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     dense: &[&PageConfig],
@@ -488,7 +488,7 @@ mod tests {
     /// columns.
     #[test]
     fn the_stack_inputs_digest_reads_every_input() {
-        let elf = [5u8; 32];
+        let elf = [5u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let tag = block_format_tag(&BlockFormat::DEFAULT);
         let config = BlockFormat::DEFAULT.chain_config(&[]);
         let page = PageConfig::with_data(0x1000, vec![1, 2, 3]);
@@ -504,7 +504,7 @@ mod tests {
         );
         let mut changed = Vec::new();
         changed.push(stack_inputs_digest(
-            &[6u8; 32],
+            &[6u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
             &tag,
             &config,
             &shapes,
@@ -637,7 +637,7 @@ mod tests {
                     PageConfig::with_data(0x5_0000, bytes[..1000].to_vec()),
                 ];
                 let (inputs, digest, _) = prepared_stack(
-                    &[9; 32],
+                    &[9; multilinear::whir_hash::WHIR_DIGEST_BYTES],
                     b"pinned tag",
                     &config,
                     &[&pages[0], &pages[1]],

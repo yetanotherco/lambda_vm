@@ -366,8 +366,9 @@ fn whir_block_leaves_execute_and_close_the_bus() {
         let mut sum = FEE::zero();
         for w in &words {
             assert_eq!(w.len(), layout.total());
-            assert_eq!(w[layout.id(0)], id[0]);
-            assert_eq!(w[layout.id(1)], id[1]);
+            for h in 0..super::block_node::ID_WORDS {
+                assert_eq!(w[layout.id(h)], id[h]);
+            }
             assert_eq!(
                 w[layout.state(0)],
                 words[0][layout.state(0)],
@@ -796,8 +797,9 @@ fn batched_block_leaves_execute_and_close_the_bus() {
         let id = id_words(plan.id());
         let mut sum = FEE::zero();
         for w in &words {
-            assert_eq!(w[layout.id(0)], id[0]);
-            assert_eq!(w[layout.id(1)], id[1]);
+            for h in 0..super::block_node::ID_WORDS {
+                assert_eq!(w[layout.id(h)], id[h]);
+            }
             assert_eq!(w[layout.state(0)], words[0][layout.state(0)]);
             sum += ext_of(&w[layout.sum()]);
         }

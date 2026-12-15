@@ -49,7 +49,6 @@
 //! name the rate, and the identity folds the config it gives.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use digest::Digest;
 use math::field::element::FieldElement;
 use math::field::traits::IsPrimeField;
@@ -3401,6 +3400,83 @@ fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<()
     Ok(())
 }
 
+/// A program id is one node wide ([`crate::b2h::BindHash`]: 40 bytes under
+/// `blake2b-320`). Every byte of the statement a bound level is bound to, the
+/// tail included, moves it, as does every column digest's; the host refuses a
+/// stated id that is not the one its artifacts derive (`LeafArtifacts::into_artifacts`
+/// compares the whole id).
+#[cfg(test)]
+mod program_id_width_tests {
+    use super::*;
+    use multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn artifacts(prep: WlfmPrep, bound: Commitment) -> WlfmArtifacts {
+        let rate = WlfmRate::Two;
+        WlfmArtifacts {
+            rate,
+            hasher: HasherKind::default(),
+            table_num_vars: vec![4],
+            counts: vec![1],
+            sizes: vec![1],
+            config: wlfm_config(rate, &[(4, 1)]),
+            prep,
+            final_poly: FinalPoly::Off,
+            fold: None,
+            first_fold: None,
+            shrink: None,
+            argue_bin: None,
+            grind: None,
+            rounds: None,
+            lfm_chunks: Vec::new(),
+            b3l: B3lShape::default(),
+            stacks: Vec::new(),
+            evaluated: Vec::new(),
+            bound: Some(bound),
+            program_id: [0u8; WHIR_DIGEST_BYTES],
+        }
+    }
+
+    #[test]
+    fn a_program_id_binds_every_byte_of_its_statement() {
+        let bound: Commitment = core::array::from_fn(|i| i as u8 + 1);
+        for prep in [WlfmPrep::Digested, WlfmPrep::EvaluatedBound] {
+            let id = wlfm_program_id(&artifacts(prep, bound));
+            #[cfg(feature = "blake2b-320")]
+            assert_ne!(id[32..], [0u8; 8], "{prep:?}: the id's tail is hash output");
+            for k in 0..WHIR_DIGEST_BYTES {
+                let mut other = bound;
+                other[k] ^= 1;
+                let moved = wlfm_program_id(&artifacts(prep, other));
+                assert_ne!(moved, id, "{prep:?}: bound byte {k} moves the id");
+                #[cfg(feature = "blake2b-320")]
+                assert_ne!(
+                    moved[32..],
+                    id[32..],
+                    "{prep:?}: bound byte {k}, the id's tail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_digest_is_one_node_of_hash_output() {
+        let col = |v: u64| Mle::new(vec![FieldElement::<F>::from(v); 4]).expect("an MLE");
+        let one = column_digests(&[col(3)]);
+        let two = column_digests(&[col(4)]);
+        assert_eq!(one[0].len(), WHIR_DIGEST_BYTES);
+        assert_ne!(one[0], two[0]);
+        #[cfg(feature = "blake2b-320")]
+        {
+            assert_ne!(
+                one[0][32..],
+                [0u8; 8],
+                "a column digest's tail is hash output"
+            );
+            assert_ne!(one[0][32..], two[0][32..]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod columns_digest_width_tests {
     use super::*;
@@ -3530,7 +3606,8 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
         )
 }
 
-/// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
+/// ★ The identity a parent holds for a W-LFM child: [`crate::b2h::BindHash`]
+/// (Keccak-256; BLAKE2b-320 under `blake2b-320`, one node wide) over the tag, the
 /// machine version, the hasher and the chip set, the WHIR hash's name, the
 /// rate, every table's height and preprocessed count, the groups, every
 /// prepared stack (its group, its tables and its roots), the chain config's
@@ -3549,7 +3626,7 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
 ///   statement a verifier derives both programs from, the statement names the
 ///   programs for that verifier.
 pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
-    let mut h = Keccak256::new();
+    let mut h = crate::b2h::BindHash::new();
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
     h.update([a.hasher.as_tag(), WLFM_CHIP_TAG]);
@@ -3667,10 +3744,10 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
                 .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
         );
     }
-    crate::b2h::from32(h.finalize())
+    crate::b2h::bind_node(h)
 }
 
-/// Each column's Keccak-256 over its length and its values, eight
+/// Each column's [`crate::b2h::BindHash`] over its length and its values, eight
 /// little-endian canonical bytes each: the evaluated identity's leaves.
 fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
     let digest = |col: &Mle<F>| -> Commitment {
@@ -3680,9 +3757,7 @@ fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
         for v in evals {
             bytes.extend_from_slice(&F::canonical(v.value()).to_le_bytes());
         }
-        let mut h = Keccak256::new();
-        h.update(&bytes);
-        crate::b2h::from32(h.finalize())
+        crate::b2h::bind_digest(&bytes)
     };
     #[cfg(feature = "parallel")]
     {
