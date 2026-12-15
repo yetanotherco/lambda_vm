@@ -6243,7 +6243,7 @@ mod tests {
         let mut moved = plan();
         let mut coords = *moved.groups[0].answers[1].value();
         let last = coords.len() - 1;
-        coords[last] += FieldElement::one();
+        coords[last] += FieldElement::<math::field::goldilocks::GoldilocksField>::one();
         moved.groups[0].answers[1] = FieldElement::<E>::new(coords);
         assert_ne!(moved.digest(), seal, "an answer's last coordinate");
         let mut other = seal;
