@@ -498,6 +498,8 @@ fn prove_filled_level_observed(
         on_group,
     )?;
     if let Some(stamps) = super::wlfm::take_wlfm_stamps() {
+        #[cfg(test)]
+        join_split_probe::print_groups(stage, &stamps.groups);
         let pool_ready = multilinear::pinned::ready();
         let pool_requested = multilinear::pinned::stats().is_some();
         clock.mark_with(
@@ -3005,6 +3007,10 @@ pub(crate) mod pin_process {
 #[cfg(all(test, feature = "test-security"))]
 #[path = "cluster_levels_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "join_split_probe.rs"]
+mod join_split_probe;
 
 #[cfg(all(test, not(feature = "test-security")))]
 #[path = "cluster_levels_pin_tests.rs"]
