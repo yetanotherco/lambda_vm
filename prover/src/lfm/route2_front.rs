@@ -145,8 +145,8 @@ pub(crate) const DESCRIPTOR_V5: u64 = 6;
 /// `whir_block::route2_output_governed`, one rule of `whir_block::r2_leaf_governs`).
 pub(crate) const FRONT_OUTPUT_LEN: usize = 192;
 
-/// `u32` limbs of a 32-byte digest.
-pub(crate) const DIGEST_LIMBS: usize = 8;
+/// `u32` limbs of a node-width digest (8; 10 under `blake2b-320`).
+pub(crate) use super::route2_descriptor::DIGEST_LIMBS;
 
 /// `u32` limbs of the statement's flat id (the ID record): a node, 8 limbs under BLAKE3, 10 under
 /// `blake2b-320`.
@@ -167,31 +167,22 @@ pub(crate) fn node_limbs(d: &multilinear::whir_commit::Commitment) -> [u64; ID_L
     })
 }
 
-/// A 32-byte digest as eight little-endian `u32` limbs, one word each.
-pub(crate) fn digest_limbs(d: &[u8; 32]) -> [u64; DIGEST_LIMBS] {
-    core::array::from_fn(|i| {
-        u64::from(u32::from_le_bytes([
-            d[4 * i],
-            d[4 * i + 1],
-            d[4 * i + 2],
-            d[4 * i + 3],
-        ]))
-    })
-}
+/// A node-width digest as little-endian `u32` limbs, one word each.
+pub(crate) use super::route2_descriptor::digest_limbs;
 
-/// The descriptor v5 prefix: v2's (B1's with the profile byte), version 5.
+/// The descriptor v5 prefix: v2's (B1's with the profile byte), version 5 (in the build's
+/// version space).
 pub(crate) fn descriptor_v5_prefix(classes: &str, profile: u8) -> Result<[u8; 64], String> {
-    let mut prefix = super::route2_routing::descriptor_v2_prefix(classes, profile)?;
-    prefix[32..40].copy_from_slice(&DESCRIPTOR_V5.to_be_bytes());
-    Ok(prefix)
+    super::route2_routing::versioned_prefix(classes, profile, DESCRIPTOR_V5)
 }
 
-/// The FRONT, OUTPUT and ID records: the seed's 25 words, the output's 192 bytes one word each,
-/// `Keccak256(S)`'s eight limbs. Refuses an output that is not [`FRONT_OUTPUT_LEN`] bytes.
+/// The FRONT, OUTPUT and ID records: the seed's words, the output's 192 bytes one word each,
+/// the flat id's limbs (`crate::statement::elf_digest(S)`: `Keccak256(S)`, BLAKE2b-320 under
+/// `blake2b-320`). Refuses an output that is not [`FRONT_OUTPUT_LEN`] bytes.
 pub(crate) fn front_records(
     seed: &FrontSeed,
     output: &[u8],
-    legacy_id: &multilinear::whir_commit::Commitment,
+    legacy_id: &super::route2_descriptor::DescDigest,
 ) -> Result<Vec<u64>, String> {
     if output.len() != FRONT_OUTPUT_LEN {
         return Err(format!(
@@ -206,13 +197,14 @@ pub(crate) fn front_records(
     Ok(out)
 }
 
-/// Descriptor v5 of an admitted statement: the words, their `Blake3Std` digest under the v5
-/// prefix, and the arena level 1 reads ([`emit_descriptor_v5_cells`]). `statement_id` is
+/// Descriptor v5 of an admitted statement: the words, their digest under the v5 prefix
+/// ([`super::route2_descriptor::desc_hash`]: `Blake3Std`; BLAKE2b-320 under `blake2b-320`), and
+/// the arena level 1 reads ([`emit_descriptor_v5_cells`]). `statement_id` is
 /// `statement_identity(calls)`; `seed` is `front_seed(S)`, `output` the statement's public output,
-/// `legacy_id` `Keccak256(S)`, all from the one admitted `S`.
+/// `legacy_id` the flat id `crate::statement::elf_digest(S)`, all from the one admitted `S`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn descriptor_v5_with(
-    statement_id: &[u8; 32],
+    statement_id: &super::route2_descriptor::DescDigest,
     profile: u8,
     schedule: &crate::block_whir::slot_plan::SlotSchedule,
     routes: &[super::route2_routing::StreamRoute],
@@ -221,9 +213,16 @@ pub(crate) fn descriptor_v5_with(
     members: &[u64],
     seed: &FrontSeed,
     output: &[u8],
-    legacy_id: &multilinear::whir_commit::Commitment,
-) -> Result<(Vec<u64>, [u8; 32], Vec<u64>), String> {
-    use digest::Update;
+    legacy_id: &super::route2_descriptor::DescDigest,
+) -> Result<
+    (
+        Vec<u64>,
+        super::route2_descriptor::DescDigest,
+        Vec<u64>,
+    ),
+    String,
+> {
+    use super::route2_descriptor::{IDENTITY_WORDS, identity_words};
     let (v4_words, _, v4_arena) = super::route2_routing::descriptor_v4_with(
         statement_id,
         profile,
@@ -233,28 +232,26 @@ pub(crate) fn descriptor_v5_with(
         openings,
         members,
     )?;
-    // v4 opens with the identity's four big-endian words: v5 replaces exactly those.
-    let v4_identity: Vec<u64> = statement_id
-        .chunks_exact(8)
-        .map(|c| u64::from_be_bytes(c.try_into().expect("8 bytes")))
-        .collect();
-    if v4_words[..4] != v4_identity[..] || v4_arena[..4] != v4_identity[..] {
-        return Err("route 2: descriptor v4 does not open with the identity's four words".into());
+    // v4 opens with the identity's words (four big-endian `u64`s; its limbs in a 40-byte build):
+    // v5 replaces exactly those with the limbs.
+    let v4_identity = identity_words(statement_id);
+    if v4_words[..IDENTITY_WORDS] != v4_identity[..] || v4_arena[..IDENTITY_WORDS] != v4_identity[..]
+    {
+        return Err("route 2: descriptor v4 does not open with the identity's words".into());
     }
     let limbs = digest_limbs(statement_id);
     let records = front_records(seed, output, legacy_id)?;
     let mut words: Vec<u64> = limbs.to_vec();
-    words.extend_from_slice(&v4_words[4..]);
+    words.extend_from_slice(&v4_words[IDENTITY_WORDS..]);
     words.extend_from_slice(&records);
     let mut arena: Vec<u64> = limbs.to_vec();
-    arena.extend_from_slice(&v4_arena[4..]);
+    arena.extend_from_slice(&v4_arena[IDENTITY_WORDS..]);
     arena.extend_from_slice(&records);
-    let mut h = Blake3Std::new();
-    h.update(&descriptor_v5_prefix(&schedule.classes, profile)?);
-    for w in &words {
-        h.update(&w.to_be_bytes());
-    }
-    Ok((words, h.finalize_digest(), arena))
+    let digest = super::route2_descriptor::desc_hash(
+        &descriptor_v5_prefix(&schedule.classes, profile)?,
+        &words,
+    );
+    Ok((words, digest, arena))
 }
 
 /// A test-only deviation of [`emit_descriptor_v5_cells`].
@@ -326,6 +323,9 @@ pub(crate) fn emit_descriptor_v5_cells_with(
         at += 1;
         b.hint_felt(arena, at - 1)
     };
+    // B2CTR: the FRONT record is the BLAKE3 seed's (lane 118 replaces it with the BLAKE2b one:
+    // the chaining value, the counter, the pending block and the cursor); the record is hashed
+    // below in whatever order it hints.
     let cv: [Felt; 8] = core::array::from_fn(|_| hint(b));
     let pending: [Felt; FRONT_PENDING_HALVES] = core::array::from_fn(|_| hint(b));
     let cursor = hint(b);
@@ -346,12 +346,7 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     hashed.extend(front_words);
     hashed.extend_from_slice(&output);
     hashed.extend_from_slice(&legacy_id);
-    let digest = super::edsl::blake3_felts_resumed(
-        b,
-        &super::route2_descriptor::prefix_midstate(&prefix),
-        1,
-        &hashed,
-    );
+    let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
     Ok(DescriptorV5Cells {
         v4: records.with_digest(digest),
         identity,

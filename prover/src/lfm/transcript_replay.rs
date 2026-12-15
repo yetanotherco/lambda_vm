@@ -21,6 +21,18 @@ use super::layout::b3l::DIGEST_WORDS;
 /// `u32` halves in one 32-byte squeeze.
 const SQUEEZE_HALVES: usize = SQUEEZE_LEN / BYTES_PER_HALF;
 
+/// Bytes of the segment a squeeze leaves pending: its 32 reversed digest bytes, after the 8
+/// carried ones under `blake2b-320` (`Blake2b320Sponge` re-absorbs the digest's last 8 bytes
+/// first). The post-squeeze state a counted routine carries ([`SqueezedState`]) is this wide.
+pub const POST_SQUEEZE_LEN: usize = if cfg!(feature = "blake2b-320") {
+    SQUEEZE_LEN + 8
+} else {
+    SQUEEZE_LEN
+};
+
+/// `u32` halves of [`POST_SQUEEZE_LEN`]: 8, and 10 under `blake2b-320` (the carried two first).
+pub const POST_SQUEEZE_HALVES: usize = POST_SQUEEZE_LEN / BYTES_PER_HALF;
+
 /// Bytes in one 64-bit candidate.
 const CANDIDATE_BYTES: usize = 8;
 
@@ -89,8 +101,9 @@ struct SqueezeBuf {
 }
 
 /// The replay state at a squeeze boundary, everything a consumer resuming the transcript needs:
-/// the pending segment (one squeeze's reversed digest as eight `u32` halves; its true length is
-/// [`SQUEEZE_LEN`]), the output buffer (the plain digest's two words, `None` when empty) and the
+/// the pending segment (one squeeze's reversed digest as eight `u32` halves, after the two carried
+/// ones under `blake2b-320`; its true length is [`POST_SQUEEZE_LEN`]), the output buffer (the plain
+/// digest's two words, `None` when empty) and the
 /// candidate cursor (`out_pos`, an emit-time constant: a program position, not a cell). The cells
 /// are what a counted routine selects between; two states can be selected only at one cursor.
 #[derive(Clone, Debug)]
@@ -588,6 +601,10 @@ impl TranscriptReplay {
         for w in rev {
             halves.extend_from_slice(&b.unpack(w));
         }
+        assert_eq!(
+            len, POST_SQUEEZE_LEN,
+            "a squeeze leaves the build's post-squeeze segment (the carry iff blake2b-320)"
+        );
         self.segment = vec![Append::Bytes { halves }];
         self.segment_len = len;
         // The native hasher is reset at the squeeze: the next segment does not continue the seed.
@@ -707,9 +724,10 @@ impl TranscriptReplay {
         edsl::wrap_hash_bytes_wide(b, &packed, self.segment_len)
     }
 
-    /// The eight halves of the segment when it is exactly one squeeze's reversed digest (the
-    /// post-squeeze state); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine
-    /// carries the sponge between rounds as these cells.
+    /// The [`POST_SQUEEZE_HALVES`] halves of the segment when it is exactly what a squeeze leaves
+    /// (the post-squeeze state: the carried two under `blake2b-320`, then the reversed digest's
+    /// eight); `None` otherwise. With [`Self::from_squeezed_halves`] a counted routine carries the
+    /// sponge between rounds as these cells.
     pub fn squeezed_halves(&self) -> Option<Vec<Felt>> {
         if self.bounded.is_some() {
             return None;
@@ -723,7 +741,7 @@ impl TranscriptReplay {
         }
         match self.segment.as_slice() {
             [Append::Bytes { halves }]
-                if self.segment_len == SQUEEZE_LEN && halves.len() == SQUEEZE_HALVES =>
+                if self.segment_len == POST_SQUEEZE_LEN && halves.len() == POST_SQUEEZE_HALVES =>
             {
                 Some(halves.clone())
             }
@@ -735,10 +753,10 @@ impl TranscriptReplay {
     /// the next operation absorbs (an absorb drops the buffer); a draw straight after it would
     /// refill where the host reads its buffer.
     pub fn from_squeezed_halves(halves: Vec<Felt>) -> Self {
-        assert_eq!(halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        assert_eq!(halves.len(), POST_SQUEEZE_HALVES, "one squeeze's halves");
         Self {
             segment: vec![Append::Bytes { halves }],
-            segment_len: SQUEEZE_LEN,
+            segment_len: POST_SQUEEZE_LEN,
             buf: None,
             out_pos: SQUEEZE_LEN,
             bounded: None,
@@ -747,9 +765,10 @@ impl TranscriptReplay {
         }
     }
 
-    /// The whole post-squeeze replay state ([`SqueezedState`]): the segment's eight halves, its
-    /// true length (one squeeze, [`SQUEEZE_LEN`]), the output buffer's plain digest and the
-    /// candidate cursor. `None` unless the segment is exactly one squeeze's reversed digest.
+    /// The whole post-squeeze replay state ([`SqueezedState`]): the segment's
+    /// [`POST_SQUEEZE_HALVES`] halves (its true length [`POST_SQUEEZE_LEN`]), the output buffer's
+    /// plain digest and the candidate cursor. `None` unless the segment is exactly what a squeeze
+    /// leaves.
     pub fn squeezed_state(&self) -> Option<SqueezedState> {
         let halves = self.squeezed_halves()?;
         Some(SqueezedState {
@@ -762,7 +781,11 @@ impl TranscriptReplay {
     /// Resume replay at `state`: the next absorb, draw or state read is the host's at that point,
     /// a draw reading the carried buffer from the carried cursor.
     pub fn from_squeezed_state(state: SqueezedState) -> Self {
-        assert_eq!(state.halves.len(), SQUEEZE_HALVES, "one squeeze's halves");
+        assert_eq!(
+            state.halves.len(),
+            POST_SQUEEZE_HALVES,
+            "one squeeze's halves"
+        );
         assert!(
             state.buf.is_some() || state.out_pos == SQUEEZE_LEN,
             "a cursor inside the buffer needs the buffer"
@@ -771,7 +794,7 @@ impl TranscriptReplay {
             segment: vec![Append::Bytes {
                 halves: state.halves,
             }],
-            segment_len: SQUEEZE_LEN,
+            segment_len: POST_SQUEEZE_LEN,
             buf: state.buf.map(|words| SqueezeBuf {
                 words,
                 lanes: [None; DIGEST_WORDS],

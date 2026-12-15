@@ -188,6 +188,8 @@ mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
+#[cfg(test)]
+mod route2_160_tests;
 #[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) mod route2_kinds_tests;
 #[cfg(all(test, not(feature = "blake2b-320")))]

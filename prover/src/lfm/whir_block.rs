@@ -493,7 +493,7 @@ pub(crate) struct Route2Leaf {
     /// ([`super::route2_routing::descriptor_v4_with`]); set by [`Self::with_descriptor`] once the
     /// statement's calls exist. The leaf's front hints these words and binds their digest
     /// ([`super::route2_routing::bind_descriptor_v4`]).
-    descriptor: Option<(Vec<u64>, [u8; 32])>,
+    descriptor: Option<(Vec<u64>, super::route2_descriptor::DescDigest)>,
     /// Review R-ROUTE2-DESC-LEAF H1: per group, the opening `(h, t)` read back from the rebuilt
     /// descriptor's opening record (before any test fault; `None` for a pinned group): the
     /// emission check against the frame's layout.
@@ -860,9 +860,11 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// D13 piece 5: the descriptor digest's public words in the fixed mode (a 32-byte BLAKE3 digest:
-/// two words of four `u32` lanes).
-pub(crate) const R2_DESC_PUBLIC_WORDS: usize = 2;
+/// D13 piece 5: the descriptor digest's public words in the fixed mode: one node wide
+/// ([`super::route2_descriptor::DescDigest`]), two words of four `u32` lanes at 32-byte nodes,
+/// three under `blake2b-320` (the last `(h8, h9, 0, 0)`). A closed fixed block publishes
+/// `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS` words: 54 at 128 bits, 57 at 160.
+pub(crate) const R2_DESC_PUBLIC_WORDS: usize = super::edsl::NODE_WORDS;
 
 impl Route2Leaf {
     /// Tests only: the leaf mode a box test names for a prover-side deriver
@@ -2209,7 +2211,7 @@ impl WhirBlockPlan {
 
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
     /// modes; `None` otherwise).
-    pub(crate) fn r2_descriptor_digest(&self) -> Option<&[u8; 32]> {
+    pub(crate) fn r2_descriptor_digest(&self) -> Option<&super::route2_descriptor::DescDigest> {
         self.route2_leaf
             .as_ref()
             .and_then(|l| l.descriptor.as_ref())
@@ -3221,7 +3223,8 @@ fn r2_desc_claims(plan: &WhirBlockPlan, layout: &BlockLayout, words: &[(u32, Lfm
     let Some(digest) = plan.r2_descriptor_digest() else {
         return false;
     };
-    let lanes = super::route2_catalog::digest_lanes(digest);
+    // Every lane of every word: a 40-byte digest's last 8 bytes and its two spare (zero) lanes.
+    let lanes = super::route2_descriptor::desc_lanes(digest);
     layout.desc_words == R2_DESC_PUBLIC_WORDS
         && (0..layout.desc_words)
             .all(|h| words[layout.desc(h)].1 == lanes[h].map(|l| FE::from(u64::from(l))))
@@ -3237,7 +3240,7 @@ pub(crate) struct R2V5Host {
     pub(crate) routes: Vec<super::route2_routing::StreamRoute>,
     pub(crate) members: Vec<u64>,
     pub(crate) seed: super::route2_front::FrontSeed,
-    pub(crate) digest: [u8; 32],
+    pub(crate) digest: super::route2_descriptor::DescDigest,
     pub(crate) arena: Vec<u64>,
 }
 
@@ -3438,8 +3441,8 @@ fn fixed_words_of(
     let state = layout.state(0)..layout.state(layout.state_words);
     words.resize(state.end, base_word(FE::zero()));
     words.extend(halves.into_iter().map(base_word));
-    let lanes = super::route2_catalog::digest_lanes(&host.digest);
-    words.extend((0..R2_DESC_PUBLIC_WORDS).map(|h| lanes[h].map(|l| FE::from(u64::from(l)))));
+    let lanes = super::route2_descriptor::desc_lanes(&host.digest);
+    words.extend(lanes.map(|w| w.map(|l| FE::from(u64::from(l)))));
     (words, state)
 }
 
@@ -3460,7 +3463,7 @@ pub(crate) fn tight_public_words(
         let digest = plan
             .r2_descriptor_digest()
             .expect("route 2's fixed mode has its descriptor");
-        let lanes = super::route2_catalog::digest_lanes(digest);
+        let lanes = super::route2_descriptor::desc_lanes(digest);
         // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR):
         // `verify-desc-zero`: the verifier expects zero descriptor words (an honest proof must
         // then be refused: the published digest is part of the verified statement).
@@ -8095,8 +8098,10 @@ fn emit_r2_local_stream(
     if balance && !local_fault!(NoLocalBalance) {
         b.assert_eq_ext(sum, zero_e);
     }
+    // The local argue's binding state, one node wide, as the group's fork absorbs it
+    // (`own.binding_state()` on the host: 40 bytes under `blake2b-320`).
     let mut after = dual.collapse(b);
-    let state = after.state_digest(b);
+    let state = after.state_digest_wide(b);
     // D12.4: the local pairs BY LIST POSITION (no per-table map): unit u's claim at position
     // lslots[u], its interaction coordinates (the kind's bits) and its rows over the slot body's
     // capacity masked by the slot's height unary, every value times the unit's presence.
@@ -8753,7 +8758,8 @@ fn emit_r2_local_stream_diff(
         b.assert_eq_ext(c.q, *q);
     }
     let mut after = dual.collapse(b);
-    let got = after.state_digest(b);
+    let got = after.state_digest_wide(b);
+    assert_eq!(got.len(), local.state.len(), "two node-width states");
     for (x, y) in got.cells().iter().zip(local.state.cells()) {
         super::edsl::assert_word_eq(b, *x, *y);
     }
@@ -9047,8 +9053,10 @@ fn emit_leaf_group(
     let mut r2_prefix: Option<(crate::lfm::builder::Felt, Vec<crate::lfm::builder::Felt>)> =
         match (&r2_units, r2_state) {
             (Some(lu), Some(state)) => {
+                // The state's bytes as the host appends them (`binding_state()`): one node,
+                // a 40-byte state's tail word without its two padding lanes.
                 let halves: Vec<crate::lfm::builder::Felt> =
-                    state.iter().flat_map(|c| b.unpack(*c)).collect();
+                    super::edsl::node_halves(b, state.cells());
                 // TEST FAULT (D12.3b; must not exist in any PR): `local-absorb-always` /
                 // `local-absorb-never` replace `any_local` by one / zero.
                 #[cfg(feature = "r2-fault")]
@@ -10461,8 +10469,15 @@ fn emit_leaf_tail(
                     b.assert_eq(*cell, c);
                 }
             }
-            for h in 0..2 {
-                let word = b.pack_word([id[4 * h], id[4 * h + 1], id[4 * h + 2], id[4 * h + 3]]);
+            // The id's limbs as `ID_WORDS` words of four lanes; a 40-byte id's last word is
+            // `(l8, l9, 0, 0)`, its spare lanes the zero constant (as `id_words` lays it out).
+            for h in 0..super::block_node::ID_WORDS {
+                let lanes: [crate::lfm::builder::Felt; 4] =
+                    core::array::from_fn(|l| match id.get(4 * h + l) {
+                        Some(&c) => c,
+                        None => b.felt_const(FE::zero()),
+                    });
+                let word = b.pack_word(lanes);
                 b.public(word);
             }
             for cell in state.iter() {
@@ -10475,7 +10490,7 @@ fn emit_leaf_tail(
                 assert_eq!(
                     digest.len(),
                     R2_DESC_PUBLIC_WORDS,
-                    "a descriptor digest is two words"
+                    "a descriptor digest is one node wide"
                 );
                 for cell in digest.iter() {
                     b.public(*cell);
