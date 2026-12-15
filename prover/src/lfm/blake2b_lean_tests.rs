@@ -553,3 +553,84 @@ fn b2l_instruction_executes_and_fills_the_tables() {
         }
     }
 }
+
+/// The eDSL's BLAKE2b constructions (`edsl::blake2b_*`) execute to the `blake2` crate's digests:
+/// a byte stream (with its reversed digest), a felt leaf, a joint leaf after its 64-byte prefix,
+/// and a 256 parent.
+#[test]
+fn b2l_edsl_constructions_match_the_blake2_crate() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl;
+    use crate::lfm::executor::execute;
+    use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+    let vals: Vec<u64> = (0..21u64)
+        .map(|i| (i + 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) % 0xFFFF_FFFF_0000_0001)
+        .collect();
+    let be: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+    let bytes: Vec<u8> = (0..201u32).map(|i| (i * 11 + 5) as u8).collect();
+    for outlen in [32u8, 40] {
+        let mut b = LfmBuilder::new();
+        let felts: Vec<_> = vals.iter().map(|&v| b.felt_const(FE::from(v))).collect();
+        let stream: Vec<_> = bytes
+            .chunks(4)
+            .map(|c| {
+                let mut w = [0u8; 4];
+                w[..c.len()].copy_from_slice(c);
+                b.felt_const(FE::from(u64::from(u32::from_le_bytes(w))))
+            })
+            .collect();
+        let s = edsl::blake2b_bytes(&mut b, outlen, &stream, bytes.len(), true);
+        let leaf = edsl::blake2b_felts(&mut b, outlen, None, &felts);
+        let prefix_bytes = joint_leaf_prefix(3, 7, 8);
+        let pw = lane_consts(&mut b, &prefix_bytes);
+        let joint = edsl::blake2b_felts(&mut b, outlen, Some([pw[0], pw[1], pw[2], pw[3]]), &felts);
+        let mut outs: Vec<Cell> = Vec::new();
+        for o in [&s, &leaf, &joint] {
+            outs.extend(o.words);
+            outs.extend(o.tail);
+            outs.extend(o.rev.iter().flatten());
+        }
+        let pair = (outlen == 32).then(|| {
+            edsl::blake2b_pair(&mut b, &leaf.words[..2], &s.words[..2])
+        });
+        if let Some(p) = &pair {
+            outs.extend(p.iter().copied());
+        }
+        for c in &outs {
+            b.public(*c);
+        }
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("admissible");
+        let exec = execute(&program, &[]).expect("executes");
+        let le = |cells: &[Cell]| -> Vec<u8> {
+            cells
+                .iter()
+                .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+                .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+                .collect()
+        };
+        let digest = |o: &crate::lfm::builder::B2Out| -> Vec<u8> {
+            let mut d = le(&o.words);
+            d.truncate(32);
+            if outlen == 40 {
+                d.extend_from_slice(&le(&[o.tail.unwrap()])[..8]);
+            }
+            d
+        };
+        let n = usize::from(outlen);
+        assert_eq!(digest(&s), reference(&bytes, n), "bytes, {outlen}");
+        let mut rev = reference(&bytes, n)[..32].to_vec();
+        rev.reverse();
+        assert_eq!(le(&s.rev.unwrap()), rev, "reversed, {outlen}");
+        assert_eq!(digest(&leaf), reference(&be, n), "leaf, {outlen}");
+        let mut jm = prefix_bytes.to_vec();
+        jm.extend_from_slice(&be);
+        assert_eq!(digest(&joint), reference(&jm, n), "joint, {outlen}");
+        if let Some(p) = pair {
+            let mut pm = reference(&be, 32);
+            pm.extend_from_slice(&reference(&bytes, 32));
+            assert_eq!(le(&p), reference(&pm, 32), "parent");
+        }
+    }
+}
