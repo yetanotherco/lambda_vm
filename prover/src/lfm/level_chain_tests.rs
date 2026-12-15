@@ -887,7 +887,7 @@ fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
     };
     use super::wlfm::{ChipCuts, WlfmPrep, WlfmRate, build_wlfm_under, check_bound, test_format};
     let last = DEFAULT_BLOCK_LAST;
-    let id = [7u8; 32];
+    let id = [7u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
     assert_eq!(
         levers_for(last, true).prep,
         WlfmPrep::Evaluated,
@@ -975,7 +975,7 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
     };
     use super::wlfm::{WlfmRate, build_wlfm_under, prepare_wlfm_rounds};
     use super::wlfm_leg::WlfmChild;
-    let id = [7u8; 32];
+    let id = [7u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
     assert_eq!(ROUTE2_FIXED_UPPER_TAIL_LOG, 16);
     for index in 1..=5 {
         let old = level_lean_tail(index);
@@ -1034,27 +1034,35 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
         .0
         .with_lean_tail(None);
     // (a) the level-3 program's lean tables are its rows cut at 2^16.
+    // Both lean families' rows: under a BLAKE2b hash the leg's compressions are B2L rows.
     let rows = |p: &LfmProgram| {
         let g = &p.groups;
         (
             g.b3l.real_rows,
+            g.b2l.real_rows,
             g.mux.real_rows,
             g.cap.real_rows,
             g.cap_read.real_rows,
         )
     };
-    let (c, m, k, r) = rows(&p3);
+    let (c, b2, m, k, r) = rows(&p3);
     let (wide, narrow) = (B3lShape::of_program(&p3), B3lShape::of_program(&format));
     assert_eq!(
         wide,
-        B3lShape::of_rows_with_tail(c, 0, m, k, r, false, Some(16))
+        B3lShape::of_rows_with_tail(c, b2, m, k, r, false, Some(16))
     );
-    assert_eq!(narrow, B3lShape::of_rows_with_tail(c, 0, m, k, r, false, None));
+    assert_eq!(narrow, B3lShape::of_rows_with_tail(c, b2, m, k, r, false, None));
     let count = |s: &B3lShape| {
-        s.rounds.len() + s.heads.len() + s.muxes.len() + s.caps.len() + s.cap_reads.len()
+        s.rounds.len()
+            + s.heads.len()
+            + s.b2l_rounds().len()
+            + s.b2l_heads().len()
+            + s.muxes.len()
+            + s.caps.len()
+            + s.cap_reads.len()
     };
     println!(
-        "FIXED TAIL level 3 rows ({c}, {m}, {k}, {r}): tail 16 {wide:?} ({} tables), tail 12 {narrow:?} ({} tables)",
+        "FIXED TAIL level 3 rows ({c}, {b2}, {m}, {k}, {r}): tail 16 {wide:?} ({} tables), tail 12 {narrow:?} ({} tables)",
         count(&wide),
         count(&narrow)
     );
@@ -1094,7 +1102,7 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
 fn the_fixed_chain_wraps_no_earlier_than_level_3_under_the_guard() {
     use super::levels::{ChainKind, FIXED_DEPTH3_LEVEL, wrap_min_level};
     assert_eq!(
-        wrap_min_level(ChainKind::Bound([3; 32])),
+        wrap_min_level(ChainKind::Bound([3; multilinear::whir_hash::WHIR_DIGEST_BYTES])),
         2,
         "today's chain"
     );
