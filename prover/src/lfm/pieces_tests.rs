@@ -1798,7 +1798,11 @@ impl Hand {
             }
             instrs.extend(p.instrs.iter().cloned());
         }
-        if b3_lean && instrs.iter().any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_))) {
+        if b3_lean
+            && instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)))
+        {
             super::builder::one_output_selects(&mut instrs, |a| {
                 counts.get(a.0 as usize).is_none_or(|&n| n == 0)
             });
@@ -3057,7 +3061,10 @@ fn a_blake2b_only_lean_program_admits_in_pieces_as_whole() {
         .iter()
         .filter(|i| matches!(i, Instr::Mux { .. }))
         .count();
-    assert_eq!(muxes, 2, "both one-live-output selects become LEAN_MUX rows");
+    assert_eq!(
+        muxes, 2,
+        "both one-live-output selects become LEAN_MUX rows"
+    );
     let program = compile(source);
     let mut rows = [0usize; NUM_CHIPS];
     for p in &hand.pieces {
@@ -3078,6 +3085,10 @@ fn a_blake2b_only_lean_program_admits_in_pieces_as_whole() {
         .iter()
         .map(|g| g.real_rows)
         .collect();
-    assert_eq!(rows.to_vec(), whole_rows, "the pieces' rows are the whole program's");
+    assert_eq!(
+        rows.to_vec(),
+        whole_rows,
+        "the pieces' rows are the whole program's"
+    );
     assert!(rows[chip::B2L] > 0 && rows[chip::B3L] == 0);
 }

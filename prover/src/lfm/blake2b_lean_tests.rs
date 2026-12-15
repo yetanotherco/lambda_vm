@@ -1057,9 +1057,8 @@ fn a_320_cap_comparison_is_exact_on_every_lane() {
     use crate::lfm::edsl::{WrapDigest, WrapHash};
     use crate::lfm::executor::execute;
     use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapCells, CapMux};
-    let lanes = |b: &mut LfmBuilder, l: [u64; 4]| -> Cell {
-        b.digest_const(l.map(FE::from)).as_cell()
-    };
+    let lanes =
+        |b: &mut LfmBuilder, l: [u64; 4]| -> Cell { b.digest_const(l.map(FE::from)).as_cell() };
     for mode in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {
         CAP_MUX_OVERRIDE.with(|m| m.set(Some(mode)));
         for (lo, hi, agree) in [(0u64, 0u64, true), (1, 0xFFFF_FFFF, false)] {
