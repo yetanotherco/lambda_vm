@@ -742,7 +742,7 @@ mod tests {
                 FieldElement::from(20 + group as u64),
             ],
             prepared_roots: vec![[100 + group as u8; NODE]],
-            local_digests: vec![[200 + group as u8; 32]],
+            local_digests: vec![[200 + group as u8; NODE]],
         }
     }
 

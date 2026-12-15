@@ -6225,7 +6225,7 @@ mod tests {
                 roots: vec![[5; NODE]],
                 answers: vec![answer, answer],
                 prepared_roots: Vec::new(),
-                local_digests: vec![[6; 32]],
+                local_digests: vec![[6; NODE]],
             }],
             derived: Vec::new(),
         };
