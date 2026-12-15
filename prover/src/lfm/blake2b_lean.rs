@@ -1394,6 +1394,39 @@ fn compression_start(prep: &[FE], values: &B2lValues) -> (u64, [u64; 16], [u64; 
     (tag, executor::blake2::init(&values.h, [t, 0], last), m)
 }
 
+/// A compression's round record (`multilinear::records::B2lRoundOp`) from its instruction group
+/// `prep` and record `values`: what the card's `B2L_ROUND` and `B2L_SPREAD` fills read.
+pub fn round_op(prep: &[FE], values: &B2lValues) -> multilinear::records::B2lRoundOp {
+    let (t, last) = prep_t_last(prep);
+    multilinear::records::B2lRoundOp {
+        h: values.h,
+        m: core::array::from_fn(|i| {
+            u64::from_le_bytes(values.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
+        }),
+        t,
+        last: u64::from(last),
+        tag: prep[head::TAG].canonical(),
+    }
+}
+
+/// The work vector before round 0 of a round record.
+fn op_start(op: &multilinear::records::B2lRoundOp) -> [u64; 16] {
+    executor::blake2::init(&op.h, [op.t, 0], op.last != 0)
+}
+
+/// [`fill_compression_rounds`] from a round record.
+pub fn fill_op_rounds(rounds: &mut [FE], op: &multilinear::records::B2lRoundOp) {
+    fill_rounds(rounds, op.tag, &op_start(op), &op.m);
+}
+
+/// [`count_compression_spread`] from a round record.
+pub fn count_op_spread(op: &multilinear::records::B2lRoundOp, hist: &mut SpreadHist) {
+    let mut v = op_start(op);
+    for r in 0..ROUNDS {
+        v = count_round_words(hist, r as u64, &v, &op.m);
+    }
+}
+
 /// [`fill_compression`]'s twelve round rows alone.
 pub fn fill_compression_rounds(rounds: &mut [FE], prep: &[FE], values: &B2lValues) {
     let (tag, v0, m) = compression_start(prep, values);

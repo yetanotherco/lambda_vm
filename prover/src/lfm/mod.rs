@@ -124,6 +124,12 @@ pub use word::{LfmWord, base_word, ext_word};
 // The algebraic `StarkHash` configurations this differential drives the host
 // with are `#[cfg(not(feature = "cuda"))]` — inexpressible under cuda, by
 // design — so the gate follows them rather than failing to compile there.
+#[cfg(all(
+    test,
+    feature = "cuda",
+    any(feature = "blake2b-256", feature = "blake2b-320")
+))]
+mod b2l_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]

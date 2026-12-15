@@ -986,7 +986,7 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
 /// A chain of `n` BLAKE2b blocks at an `outlen`-byte digest, compiled and executed: the program
 /// and its B2L records.
 #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-fn b2l_chain(
+pub(super) fn b2l_chain(
     n: usize,
     outlen: u8,
     seed: u32,
@@ -1068,6 +1068,50 @@ fn b2l_counts_without_allocating_are_the_references() {
             slow.counts.iter().flatten().sum::<u64>() >= (192 * n) as u64,
             "every head's byte sends are counted"
         );
+    }
+}
+
+/// The card's B2L records (`b2l_fill_records`: the round chunks and `B2L_SPREAD` held as the
+/// compressions' round records) read on the host as the narrow path's columns, chunk by chunk,
+/// with the same byte-table counts and the same spread table, at a 32- and a 40-byte digest.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_records_read_as_the_narrow_fill() {
+    use crate::lfm::b3l_tables::{B3lHold, b2l_fill_narrow, b2l_fill_records, b2l_spread_table};
+    for (outlen, n) in [(32u8, 600usize), (40, 377)] {
+        let (program, records) = b2l_chain(n, outlen, 7 + u32::from(outlen));
+        let (rounds, heads, hist) =
+            b2l_fill_narrow(&program, &records).expect("every value fits its column");
+        let (c_rounds, c_heads, c_hist, c_spread) =
+            b2l_fill_records(&program, &records).expect("the records path takes it");
+        assert!(rounds.len() > 1, "several round chunks");
+        assert_eq!(rounds.len(), c_rounds.len());
+        assert_eq!(heads.len(), c_heads.len());
+        for (i, (a, b)) in rounds.iter().zip(&c_rounds).enumerate() {
+            assert!(b.is_records(), "round chunk {i} held as records");
+            assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
+            for c in 0..a.cols() {
+                assert!(a.column(c) == b.column(c), "{outlen}: chunk {i} column {c}");
+            }
+        }
+        for (a, b) in heads.iter().zip(&c_heads) {
+            for c in 0..a.cols() {
+                assert!(a.column(c) == b.column(c), "{outlen}: head column {c}");
+            }
+        }
+        assert!(hist.counts == c_hist.counts, "{outlen}: the byte counts");
+        let spread = b2l_spread_table(&program, &records, B3lHold::Narrow);
+        assert!(c_spread.is_records());
+        assert_eq!(
+            (spread.rows(), spread.cols()),
+            (c_spread.rows(), c_spread.cols())
+        );
+        for c in 0..spread.cols() {
+            assert!(
+                spread.column(c) == c_spread.column(c),
+                "{outlen}: spread column {c}"
+            );
+        }
     }
 }
 

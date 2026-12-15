@@ -668,6 +668,122 @@ impl multilinear::records::TableRecords for B3lRoundRecords {
     }
 }
 
+/// `LAMBDA_VM_B2L_RECORDS=1`: under the records hold ([`B3lHold::Records`]),
+/// the `B2L_ROUND` chunks and `B2L_SPREAD` held as their compressions' round
+/// records ([`B2lRoundRecords`], [`B2lSpreadRecords`]) and filled on the card.
+/// Off by default: an A/B word, removed once measured. A prover's choice,
+/// never the proof's (the card writes the host fill's words).
+pub const B2L_RECORDS_ENV: &str = "LAMBDA_VM_B2L_RECORDS";
+
+/// Whether the B2L tables take the card's fill ([`B2L_RECORDS_ENV`]). Read
+/// once a process.
+pub fn b2l_records_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| math::env_word::switch_or(B2L_RECORDS_ENV, false))
+}
+
+/// A `B2L_ROUND` chunk held as the compressions that reach into it: rows
+/// `[skip, skip + rows)` of the table they make, 12 rows a compression, rows
+/// past the last zero. The card fills its columns from them
+/// (`math_cuda::fill`, `fill_b2l_round`); a host reader gets the narrow fill
+/// of the same rows ([`b2l_fill_narrow`]'s).
+#[derive(Debug)]
+pub struct B2lRoundRecords {
+    /// The compressions `lo .. hi` of `ops` are this chunk's (every chunk
+    /// shares one list).
+    ops: std::sync::Arc<Vec<multilinear::records::B2lRoundOp>>,
+    lo: usize,
+    hi: usize,
+    skip: usize,
+    rows: usize,
+}
+
+impl B2lRoundRecords {
+    fn ops(&self) -> &[multilinear::records::B2lRoundOp] {
+        &self.ops[self.lo..self.hi]
+    }
+}
+
+impl multilinear::records::TableRecords for B2lRoundRecords {
+    fn rows(&self) -> usize {
+        self.rows
+    }
+
+    fn cols(&self) -> usize {
+        super::blake2b_lean::round::NUM_COLUMNS
+    }
+
+    fn fill(&self) -> multilinear::records::RecordsFill<'_> {
+        multilinear::records::RecordsFill::B2lRound {
+            ops: self.ops(),
+            skip: self.skip,
+        }
+    }
+
+    fn host_fill(&self) -> Option<multilinear::narrow::NarrowColumns> {
+        use super::blake2b_lean as b2;
+        let ops = self.ops();
+        let rw = b2::round::NUM_COLUMNS;
+        let total = b2::ROUNDS * ops.len();
+        let (packed, _) = fill_narrow(self.rows, &b2l_round_widths(), |first, len, scratch, _| {
+            let lo = self.skip + first;
+            let hi = (lo + len).min(total);
+            let written = (hi.saturating_sub(lo) * rw).min(scratch.len());
+            scratch[written..].iter_mut().for_each(|v| *v = FE::zero());
+            if lo >= hi {
+                return;
+            }
+            let mut rows = zeroed_fe_vec(b2::ROUNDS * rw);
+            for (k, op) in ops
+                .iter()
+                .enumerate()
+                .take(hi.div_ceil(b2::ROUNDS))
+                .skip(lo / b2::ROUNDS)
+            {
+                b2::fill_op_rounds(&mut rows, op);
+                for (r, row) in rows.chunks(rw).enumerate() {
+                    let global = b2::ROUNDS * k + r;
+                    if (lo..hi).contains(&global) {
+                        let at = (global - lo) * rw;
+                        scratch[at..at + rw].copy_from_slice(row);
+                    }
+                }
+            }
+        })?;
+        Some(packed)
+    }
+}
+
+/// `B2L_SPREAD` held as every compression's round records: the card writes
+/// its preprocessed `K`, `S` and counts every round row's spread lookups into
+/// `M`, `M2` (`fill_b2l_spread_prep`, `fill_b2l_spread_count`); a host reader
+/// gets [`b2l_spread_table`]'s columns.
+#[derive(Debug)]
+pub struct B2lSpreadRecords {
+    ops: std::sync::Arc<Vec<multilinear::records::B2lRoundOp>>,
+}
+
+impl multilinear::records::TableRecords for B2lSpreadRecords {
+    fn rows(&self) -> usize {
+        super::blake2b_lean::spread::ROWS
+    }
+
+    fn cols(&self) -> usize {
+        super::blake2b_lean::spread::NUM_COLUMNS
+    }
+
+    fn fill(&self) -> multilinear::records::RecordsFill<'_> {
+        multilinear::records::RecordsFill::B2lSpread { ops: &self.ops }
+    }
+
+    fn host_fill(&self) -> Option<multilinear::narrow::NarrowColumns> {
+        use super::blake2b_lean as b2;
+        let hist = spread_hist(self.ops.len(), |k, h| b2::count_op_spread(&self.ops[k], h));
+        let words: Vec<u64> = b2::spread_rows(&hist).into_iter().flatten().collect();
+        multilinear::narrow::NarrowColumns::pack_row_major(&words, b2::spread::NUM_COLUMNS)
+    }
+}
+
 /// The spread counts of `n` compressions, `count(k, hist)` counting
 /// compression `k`'s, in parallel.
 fn spread_hist(
@@ -1071,12 +1187,25 @@ pub fn add_b2l_traces(
     if n == 0 {
         return b3l;
     }
-    let narrow = match hold {
-        B3lHold::Wide => None,
-        B3lHold::Narrow | B3lHold::Records => b2l_fill_narrow(program, records),
+    // The card's path: the round chunks and the spread table held as their
+    // records, the heads narrow.
+    let card = if hold == B3lHold::Records && b2l_records_on() {
+        b2l_fill_records(program, records)
+    } else {
+        None
     };
-    let (b2l_rounds, b2l_heads, hist) =
-        narrow.unwrap_or_else(|| b2l_fill_wide(program, records, hold));
+    let (b2l_rounds, b2l_heads, hist, spread) = match card {
+        Some((rounds, heads, hist, spread)) => (rounds, heads, hist, Some(spread)),
+        None => {
+            let narrow = match hold {
+                B3lHold::Wide => None,
+                B3lHold::Narrow | B3lHold::Records => b2l_fill_narrow(program, records),
+            };
+            let (rounds, heads, hist) =
+                narrow.unwrap_or_else(|| b2l_fill_wide(program, records, hold));
+            (rounds, heads, hist, None)
+        }
+    };
     let (mut traces, hist) = match b3l {
         Some(t) => {
             let merged = hist_of(&t.table).merge(&hist);
@@ -1108,8 +1237,64 @@ pub fn add_b2l_traces(
     };
     traces.b2l_rounds = b2l_rounds;
     traces.b2l_heads = b2l_heads;
-    traces.spread = Some(b2l_spread_table(program, records, hold));
+    traces.spread = Some(spread.unwrap_or_else(|| b2l_spread_table(program, records, hold)));
     Some(traces)
+}
+
+/// [`add_b2l_traces`]' card path: the `B2L_ROUND` chunks and `B2L_SPREAD`
+/// held as the compressions' round records (one list every chunk shares), the
+/// head chunks filled narrow ([`b2l_heads_narrow`]) with the byte table's
+/// counts: the round rows send nothing to the byte table, so the counts are
+/// the narrow path's. `None` (the narrow path runs) if a round row ever did,
+/// or a head value outgrows its column.
+pub(crate) fn b2l_fill_records(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, Vec<HeldTable>, TableHist, HeldTable)> {
+    use super::blake2b_lean as b2;
+    use multilinear::records::{B2lRoundOp, Records};
+    use std::sync::Arc;
+    if !xor_sends(b2::round_interactions()).is_empty() {
+        return None;
+    }
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let op_of = |k: usize| b2::round_op(&g.data[k * g.width..(k + 1) * g.width], &records[k]);
+    #[cfg(feature = "parallel")]
+    let ops: Vec<B2lRoundOp> = {
+        use rayon::prelude::*;
+        (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .map(op_of)
+            .collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let ops: Vec<B2lRoundOp> = (0..n).map(op_of).collect();
+    let ops = Arc::new(ops);
+    let total = b2::ROUNDS * n;
+    let mut rounds = Vec::with_capacity(shape.b2l_rounds().len());
+    let mut start = 0usize;
+    for &size in shape.b2l_rounds() {
+        let end = (start + size).min(total);
+        let (lo, hi) = if start < end {
+            (start / b2::ROUNDS, end.div_ceil(b2::ROUNDS))
+        } else {
+            (n, n)
+        };
+        rounds.push(HeldTable::Records(Records(Arc::new(B2lRoundRecords {
+            ops: Arc::clone(&ops),
+            lo,
+            hi,
+            skip: start.saturating_sub(b2::ROUNDS * lo),
+            rows: size,
+        }))));
+        start += size;
+    }
+    let (heads, hist) = b2l_heads_narrow(program, records)?;
+    let spread = HeldTable::Records(Records(Arc::new(B2lSpreadRecords { ops })));
+    Some((rounds, heads, hist, spread))
 }
 
 /// The `B3L_XOR` sends of `interactions` (the B2L tables' byte-table lookups).

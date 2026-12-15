@@ -6159,6 +6159,8 @@ impl<'a> RecordsUp<'a> {
         match &fill {
             RecordsFill::KeccakRnd { .. }
             | RecordsFill::B3lRound { .. }
+            | RecordsFill::B2lRound { .. }
+            | RecordsFill::B2lSpread { .. }
             | RecordsFill::LfmChip { .. } => {}
             RecordsFill::Cpu {
                 logs,
@@ -6303,6 +6305,15 @@ fn records_input<'a>(up: &'a RecordsUp<'a>) -> Option<math_cuda::fill::RecordsIn
                 rows: up.rows,
             }
         }
+        RecordsFill::B2lRound { ops, skip } => RecordsInput::B2lRound {
+            ops: b2l_ops(ops),
+            skip: *skip,
+            rows: up.rows,
+        },
+        RecordsFill::B2lSpread { ops } => RecordsInput::B2lSpread {
+            ops: b2l_ops(ops),
+            rows: up.rows,
+        },
         RecordsFill::LfmChip {
             prefix,
             values,
@@ -6332,13 +6343,35 @@ fn records_input<'a>(up: &'a RecordsUp<'a>) -> Option<math_cuda::fill::RecordsIn
             }
         }
     };
-    // A KECCAK_RND table's records are ops, 24 rows each, cut at `skip`.
+    // A KECCAK_RND table's records are ops, 24 rows each, cut at `skip`
+    // (the lean rounds' alike); B2L_SPREAD's are every op, its rows 2^17.
     let fits = input.cols() == up.cols
-        && (matches!(
-            input,
-            RecordsInput::KeccakRnd { .. } | RecordsInput::B3lRound { .. }
-        ) || up.fill.len() <= up.rows);
+        && match input {
+            RecordsInput::B2lSpread { rows, .. } => rows == math_cuda::fill::B2L_SPREAD_ROWS,
+            RecordsInput::KeccakRnd { .. }
+            | RecordsInput::B3lRound { .. }
+            | RecordsInput::B2lRound { .. } => true,
+            _ => up.fill.len() <= up.rows,
+        };
     fits.then_some(input)
+}
+
+/// B2L's ops as the card's fill takes them.
+#[cfg(feature = "cuda")]
+fn b2l_ops(ops: &[crate::records::B2lRoundOp]) -> &[math_cuda::fill::B2lOpC] {
+    use crate::records::B2lRoundOp;
+    use math_cuda::fill::B2lOpC;
+    const _: () = {
+        assert!(std::mem::size_of::<B2lRoundOp>() == std::mem::size_of::<B2lOpC>());
+        assert!(std::mem::align_of::<B2lRoundOp>() == std::mem::align_of::<B2lOpC>());
+        assert!(std::mem::offset_of!(B2lRoundOp, m) == std::mem::offset_of!(B2lOpC, m));
+        assert!(std::mem::offset_of!(B2lRoundOp, t) == std::mem::offset_of!(B2lOpC, t));
+        assert!(std::mem::offset_of!(B2lRoundOp, last) == std::mem::offset_of!(B2lOpC, last));
+        assert!(std::mem::offset_of!(B2lRoundOp, tag) == std::mem::offset_of!(B2lOpC, tag));
+    };
+    // SAFETY: both are `#[repr(C)]` with the same fields in the same order
+    // (asserted above), so the same size, alignment and offsets.
+    unsafe { core::slice::from_raw_parts(ops.as_ptr() as *const B2lOpC, ops.len()) }
 }
 
 /// [`upload_columns`] of whole tables, each as it is held: a narrow one crosses

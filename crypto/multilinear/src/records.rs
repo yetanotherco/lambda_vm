@@ -84,6 +84,26 @@ const _: () = {
     assert!(std::mem::offset_of!(B3lRoundOp, tag) == 104);
 };
 
+/// One twelve-round BLAKE2b compression as the lean `B2L_ROUND` fill reads
+/// it: the 12 rows of its rounds (and their spread lookups) are a function of
+/// these alone. Round 0's work vector is `h ‖ IV` with the counter `[t, 0]`
+/// and the final flag (`last`, 0 or 1) folded in.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct B2lRoundOp {
+    pub h: [u64; 8],
+    pub m: [u64; 16],
+    pub t: u64,
+    pub last: u64,
+    pub tag: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<B2lRoundOp>() == 216);
+    assert!(std::mem::offset_of!(B2lRoundOp, t) == 192);
+    assert!(std::mem::offset_of!(B2lRoundOp, tag) == 208);
+};
+
 /// One cycle's executor log as CPU's fill reads it (the executor's `Log`,
 /// field for field): the pcs before and after, and the values it read and
 /// wrote.
@@ -318,6 +338,12 @@ pub enum RecordsFill<'a> {
     /// The lean BLAKE3 round table's rows `[skip, skip + rows)` of the table
     /// `ops` make, 7 rows an op; rows past the last op are zero.
     B3lRound { ops: &'a [B3lRoundOp], skip: usize },
+    /// `B2L_ROUND`'s rows `[skip, skip + rows)` of the table `ops` make, 12
+    /// rows an op; rows past the last op are zero.
+    B2lRound { ops: &'a [B2lRoundOp], skip: usize },
+    /// `B2L_SPREAD` (2^17 rows): its preprocessed `K`, `S`, then the counts
+    /// of every spread lookup of the round rows `ops` make, 12 an op.
+    B2lSpread { ops: &'a [B2lRoundOp] },
     /// An LFM recursion chip's table: its preprocessed prefix as the program
     /// commits it, packed narrow (its first columns, every row), then the
     /// columns `kind` writes from `values` (`real` rows of `kind`'s words a
@@ -392,6 +418,7 @@ impl RecordsFill<'_> {
             }
             Self::Shift { ops } => ops.iter().map(|p| std::mem::size_of_val(*p)).sum(),
             Self::B3lRound { ops, .. } => std::mem::size_of_val(*ops),
+            Self::B2lRound { ops, .. } | Self::B2lSpread { ops } => std::mem::size_of_val(*ops),
             Self::LfmChip { prefix, values, .. } => {
                 prefix.data().len()
                     + std::mem::size_of_val(prefix.offsets())
@@ -408,6 +435,7 @@ impl RecordsFill<'_> {
             Self::Cpu { logs, .. } => logs.iter().map(|p| p.len()).sum(),
             Self::Shift { ops } => ops.iter().map(|p| p.len()).sum(),
             Self::B3lRound { ops, .. } => ops.len(),
+            Self::B2lRound { ops, .. } | Self::B2lSpread { ops } => ops.len(),
             Self::LfmChip { real, .. } => *real,
         }
     }
@@ -483,6 +511,15 @@ impl RecordsFill<'_> {
                     each(op.tag);
                 }
             }
+            Self::B2lRound { ops, skip } => {
+                each(12);
+                each(*skip as u64);
+                b2l_words(ops, &mut each);
+            }
+            Self::B2lSpread { ops } => {
+                each(13);
+                b2l_words(ops, &mut each);
+            }
             Self::LfmChip {
                 prefix,
                 values,
@@ -503,6 +540,16 @@ impl RecordsFill<'_> {
                 values.iter().copied().for_each(&mut each);
             }
         }
+    }
+}
+
+/// Every field of `ops`, in order.
+fn b2l_words(ops: &[B2lRoundOp], each: &mut impl FnMut(u64)) {
+    for op in ops {
+        op.h.iter().chain(&op.m).copied().for_each(&mut *each);
+        each(op.t);
+        each(op.last);
+        each(op.tag);
     }
 }
 
