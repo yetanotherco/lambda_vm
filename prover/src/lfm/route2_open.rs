@@ -1212,6 +1212,24 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
     }
 }
 
+/// D-160-R2-COVERAGE piece 2: the overflow profile's floor on the first two F positions' carried
+/// caps (63 fresh blocks: rank 1 reached 7,541 and rank 0 7,186 against tight caps of 4,007-9,622).
+pub(crate) const OVF_F_FLOOR: usize = 8_192;
+
+/// An F position's carried cap at a profile: the tight cap ([`tight_f_column_cap`]); under the
+/// overflow profile the first two positions at least [`OVF_F_FLOOR`].
+pub(crate) fn f_column_cap(
+    profile: super::route2_routing::R2Profile,
+    n_f: usize,
+    pos: usize,
+) -> usize {
+    let tight = tight_f_column_cap(n_f, pos);
+    match profile {
+        super::route2_routing::R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
+        _ => tight,
+    }
+}
+
 /// D8 (lead, 2026-12-12): in the REPLACING mode the carried absorb replaces the native one only
 /// where a group's column count or member order is data: F, W, P, and a K group short of its
 /// class's five KECCAK_RND slots (the last K). A full K, C and E group (member order = slot order,
@@ -1257,6 +1275,21 @@ pub(crate) fn carried_caps(
     group_cols: &[Vec<usize>],
     stair: bool,
 ) -> Result<Vec<Option<usize>>, String> {
+    carried_caps_at(
+        classes,
+        group_cols,
+        stair,
+        super::route2_routing::R2Profile::Tight,
+    )
+}
+
+/// [`carried_caps`] at the entry profile `profile` (the staircase's F caps, [`f_column_cap`]).
+pub(crate) fn carried_caps_at(
+    classes: &[Option<char>],
+    group_cols: &[Vec<usize>],
+    stair: bool,
+    profile: super::route2_routing::R2Profile,
+) -> Result<Vec<Option<usize>>, String> {
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
     let last_k = crate::block_whir::slot_plan::last_k_of(classes);
     let mut f_rank = 0usize;
@@ -1264,7 +1297,7 @@ pub(crate) fn carried_caps(
     for (g, (class, cols)) in classes.iter().zip(group_cols).enumerate() {
         let class = class.unwrap_or('?');
         let f_cap = if stair {
-            tight_f_column_cap(n_f, f_rank)
+            f_column_cap(profile, n_f, f_rank)
         } else {
             column_cap('F').expect("the F cap")
         };

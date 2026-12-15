@@ -251,6 +251,9 @@ pub(crate) struct AdmitOut {
     pub bins: Vec<CountedBin>,
     pub caps: Vec<Option<usize>>,
     pub routes: Vec<StreamRoute>,
+    /// The statement's entry profile ([`route2_routing::R2Profile::select`]); rules 5, 6 and 9
+    /// are enforced at its caps.
+    pub profile: route2_routing::R2Profile,
 }
 
 /// Which rules the core enforces (tests' mutants leave rule 4 or 5 out, as governance's `skip`).
@@ -646,6 +649,9 @@ pub(crate) fn admit(
     }
     let last_k_s = slot_plan::last_k(&schedule.classes);
     let mut routes = Vec::new();
+    // Piece 2: the routed (not fixed) streams, every check but the caps passed; the profile is
+    // selected over them, then rule 5's caps are checked at it.
+    let mut routed = Vec::new();
     for (g, _) in groups.iter().enumerate() {
         let class = classes[g].ok_or_else(|| r5(format!("group {g}: no class")))?;
         let fixed = if class == 'K' && Some(g) != last_k_s {
@@ -669,6 +675,9 @@ pub(crate) fn admit(
             bin_log_cells,
         );
         if !enforce.rule5 {
+            if fixed.is_none() {
+                routed.push(route.clone());
+            }
             routes.push(route);
             continue;
         }
@@ -676,10 +685,30 @@ pub(crate) fn admit(
             route2_routing::check_fixed_route(&route, &f).map_err(r5)?;
             continue;
         }
-        let rcaps = rcaps.ok_or_else(|| r5("a routed class without caps".into()))?;
-        route2_routing::check_caps(&route, rcaps).map_err(r5)?;
+        rcaps.ok_or_else(|| r5("a routed class without caps".into()))?;
         route2_routing::check_route(&route).map_err(r5)?;
-        routes.push(route);
+        routed.push(route);
+    }
+    let group_cols: Vec<Vec<usize>> = {
+        let width = |air: usize| d.tmpls.get(air).map_or(0, |t| t.width);
+        let mut at = 0usize;
+        d.sizes
+            .iter()
+            .map(|&size| {
+                let cols = d.order[at..at + size].iter().map(|&t| width(t)).collect();
+                at += size;
+                cols
+            })
+            .collect()
+    };
+    let profile = route2_routing::R2Profile::select(&classes, &group_cols, &routed);
+    if enforce.rule5 {
+        for route in routed {
+            let rcaps = (profile.rect_caps())(route.class)
+                .ok_or_else(|| r5("a routed class without caps".into()))?;
+            route2_routing::check_caps(&route, rcaps).map_err(r5)?;
+            routes.push(route);
+        }
     }
     let t4 = std::time::Instant::now();
     if let Some(l) = laps {
@@ -697,6 +726,7 @@ pub(crate) fn admit(
         bins,
         caps,
         routes,
+        profile,
     })
 }
 
@@ -738,7 +768,7 @@ pub(crate) fn admit_late(
                 cols
             })
             .collect();
-        crate::lfm::route2_open::carried_caps(&out.classes, &group_cols, true)
+        crate::lfm::route2_open::carried_caps_at(&out.classes, &group_cols, true, out.profile)
             .map_err(|e| (6usize, e))?;
     }
     let shapes: Vec<(usize, usize)> = (0..d.vars.len()).map(|a| (width(a), d.vars[a])).collect();
@@ -756,7 +786,7 @@ pub(crate) fn admit_late(
     };
     if enforce.rule9 {
         for route in &out.routes {
-            let caps = route2_routing::route_caps_stair(route.class)
+            let caps = (out.profile.stair_caps())(route.class)
                 .ok_or_else(|| (9usize, format!("class {} has no caps", route.class)))?;
             route2_routing::route_arena_at(route, caps).map_err(|e| (9usize, e))?;
         }
@@ -1332,6 +1362,7 @@ pub(crate) mod tests {
             let shape = FixedWordsShape {
                 state_words: plan.top_layout().state_words,
                 stair: true,
+                profile: plan.r2_profile(),
             };
             let (want, want_state) = tight_public_words(&plan, &[]);
             let direct = |st: &crate::block_whir::OwnedBlockStatement| {

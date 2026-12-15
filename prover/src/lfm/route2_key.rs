@@ -44,14 +44,17 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// 8: the 160-bit suite's entries ([`KEY_SUITE`]): protocol nodes (the ELF digest, prepared and
 /// closing roots, S0's id, the level and last identities) at the suite's 40-byte width, and the
 /// suite's name after the version. The 128-bit suite's entries stay version 7 byte for byte.
+/// 9 (160-bit suite only): the entry's profile byte after the tuple (D-160-R2-COVERAGE piece 2:
+/// tight or overflow; [`crate::lfm::route2_routing::R2Profile`]), and PAGE_Z's 26 slots move every
+/// program.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_VERSION: u8 = 7;
 #[cfg(feature = "blake2b-320")]
-pub(crate) const KEY_VERSION: u8 = 8;
+pub(crate) const KEY_VERSION: u8 = 9;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE_VERSION: (u8, &str) = (8, "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (9, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
 const OTHER_SUITE_VERSION: (u8, &str) = (7, "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version from version 8 on: the hash and its
@@ -135,6 +138,9 @@ pub(crate) struct FixedKeyEntry {
     pub elf_digest: Node,
     pub compression: ProofCompression,
     pub tuple: [u8; 6],
+    /// Piece 2: the tuple's entry profile (written from version 9, the 160-bit suite; the 128-bit
+    /// suite's entries are tight and carry no byte).
+    pub profile: crate::lfm::route2_routing::R2Profile,
     pub frame: ElfFrame,
     /// Sorted by kind, unique.
     pub kinds: Vec<KindRecord>,
@@ -258,6 +264,8 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.elf_digest);
         out.push(self.compression.code());
         out.extend_from_slice(&self.tuple);
+        #[cfg(feature = "blake2b-320")]
+        out.push(self.profile.byte());
         out.push(self.frame.decode_log);
         put_u32(&mut out, self.frame.decode_prep as usize);
         put_u32(&mut out, self.frame.pages.len());
@@ -325,6 +333,10 @@ impl FixedKeyEntry {
         let elf_digest = get_node(&mut r)?;
         let compression = ProofCompression::from_compression_code(get_u8(&mut r)?)?;
         let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
+        #[cfg(feature = "blake2b-320")]
+        let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
+        #[cfg(not(feature = "blake2b-320"))]
+        let profile = crate::lfm::route2_routing::R2Profile::Tight;
         let decode_log = get_u8(&mut r)?;
         let decode_prep = get_u32(&mut r)?;
         let n = get_count(&mut r, MAX_PAGES, "pages")?;
@@ -404,6 +416,7 @@ impl FixedKeyEntry {
             elf_digest,
             compression,
             tuple,
+            profile,
             frame: ElfFrame {
                 decode_log,
                 decode_prep,
@@ -686,6 +699,7 @@ pub(crate) mod tests {
             elf_digest: [7; NODE_BYTES],
             compression: ProofCompression::Four,
             tuple: [2, 1, 0, 0, 1, 1],
+            profile: crate::lfm::route2_routing::R2Profile::Tight,
             frame: ElfFrame {
                 decode_log: 17,
                 decode_prep: 9,
@@ -890,6 +904,35 @@ pub(crate) mod tests {
     /// overlong, under another version, with a kinds digest that is not its kinds', with kinds out
     /// of order and with a level count that disagrees. The mutant: a load that skips the full
     /// format accepts an entry of another ECDAS form, so the full-format compare is load-bearing.
+    /// Piece 2: the 160-bit suite's entry carries its profile in ONE byte after the tuple. An
+    /// overflow entry round-trips; it differs from its tight twin in exactly that byte; a byte no
+    /// profile has is refused at parse. (The load's refusal of a tight byte on an overflow tuple,
+    /// a KEY MISMATCH against the re-derivation, needs a real S0: the box gate's tamper step.)
+    #[cfg(feature = "blake2b-320")]
+    #[test]
+    fn the_entry_profile_byte_round_trips_and_an_unknown_byte_is_refused() {
+        use crate::lfm::route2_routing::R2Profile;
+        let format = BlockFormat::DEFAULT;
+        let tight = entry();
+        let over = FixedKeyEntry {
+            profile: R2Profile::Overflow,
+            ..entry()
+        };
+        let (tb, ob) = (tight.to_bytes(), over.to_bytes());
+        assert_eq!(tb.len(), ob.len());
+        let diff: Vec<usize> = (0..tb.len()).filter(|&i| tb[i] != ob[i]).collect();
+        assert_eq!(diff.len(), 1, "one profile byte: {diff:?}");
+        let at = diff[0];
+        assert_eq!((tb[at], ob[at]), (0, 1));
+        let read = load(&ob, &format).expect("load the overflow entry");
+        assert_eq!(read.profile, R2Profile::Overflow);
+        assert_eq!(read, over);
+        let mut bad = ob.clone();
+        bad[at] = 2;
+        let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
+        assert!(err.contains("profile byte 2"), "{err}");
+    }
+
     #[test]
     fn the_fixed_key_entry_round_trips_and_load_refuses_another_verifier() {
         let format = BlockFormat::DEFAULT;

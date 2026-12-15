@@ -223,6 +223,14 @@ impl FixedRouteKey<'_> {
                 self.entry.tuple
             ));
         }
+        // Piece 2: the statement's profile (the core's selection: tight unless the tight caps
+        // refuse it) is the entry's.
+        if out.profile != self.entry.profile {
+            return Err(format!(
+                "route 2: the statement's profile {:?} is not the entry's {:?}",
+                out.profile, self.entry.profile
+            ));
+        }
         let stacks = keyed_stacks_v2(
             &frame,
             st.table_counts,
@@ -438,7 +446,8 @@ impl FixedVerifier {
                 pages,
                 genesis,
                 facts,
-                words: crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf(),
+                words: crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf()
+                    .with_profile(entry.profile),
                 entry,
             })
         })
@@ -1392,7 +1401,8 @@ mod tests {
                 pages,
                 genesis,
                 facts,
-                words: crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf(),
+                words: crate::lfm::whir_block::FixedWordsShape::of_fixed_leaf()
+                    .with_profile(entry.profile),
                 entry,
             };
             let body = crate::lfm::last_level::fixed_file_body(&file.last_level, compression)

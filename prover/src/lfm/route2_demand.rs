@@ -17,12 +17,13 @@ use crate::block_whir::slot_plan;
 use super::route2_admit::{Desc, class_shapes};
 use super::route2_routing::{self, StreamRoute};
 
-/// The candidate profile's F routing rectangle and carried floor, and PAGE_Z's slots.
-const PROFILE_F_UNITS: usize = 48;
+/// The overflow profile's F routing rectangle and carried floor, and PAGE_Z's slots (piece 2's
+/// constants; the line's violations are the tight profile's).
+const PROFILE_F_UNITS: usize = route2_routing::OVF_F_UNITS;
 const PROFILE_F_BINS: usize = 7;
-const PROFILE_F_TREES: usize = 24;
-const PROFILE_F_FLOOR: usize = 8192;
-const PROFILE_PAGE_Z: usize = 24;
+const PROFILE_F_TREES: usize = route2_routing::OVF_F_TREES;
+const PROFILE_F_FLOOR: usize = super::route2_open::OVF_F_FLOOR;
+const PROFILE_PAGE_Z: usize = slot_plan::PAGE_Z_SLOTS;
 
 /// One group's demand.
 struct GroupDemand {
@@ -314,8 +315,20 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
             gd.ladder.iter().max().copied().unwrap_or(0),
         ));
     }
+    // Piece 2: the admission core's own selection and verdict (rules 3-7, 9, 10).
+    let select = match super::route2_admit::admit(d, super::route2_admit::Enforce::ALL, None) {
+        Ok(o) => match super::route2_admit::admit_late(
+            d,
+            &o,
+            super::route2_admit::EnforceLate::ALL,
+        ) {
+            Ok(_) => format!("{:?}", o.profile),
+            Err((r, _)) => format!("refused-R{r}-{:?}", o.profile),
+        },
+        Err((r, _)) => format!("refused-R{r}"),
+    };
     line.push_str(&format!(
-        "| violations {} {:?} | profile {} remaining {:?}",
+        "| violations {} {:?} | profile {} remaining {:?} | select {select}",
         violations.len(),
         violations,
         if remaining.is_empty() {

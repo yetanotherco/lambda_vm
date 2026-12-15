@@ -90,10 +90,15 @@ pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) 
     tables.sort_by_key(|t| std::cmp::Reverse(vars(t)));
 }
 
+/// PAGE_Z's slots: the corpus maximum 22; the 160-bit suite takes 26 (D-160-R2-COVERAGE piece 2:
+/// 63 fresh blocks reached 23, and four slots cost about nothing in the fixed prove). Both profiles
+/// of the suite share it, so the ordinary path's class lists stay one list.
+pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") { 26 } else { 22 };
+
 /// The page-group slot list (corpus maxima): page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
     ("PAGE_W", 52),
-    ("PAGE_Z", 22),
+    ("PAGE_Z", PAGE_Z_SLOTS),
     ("PAGE_P", 5),
     ("DECODE", 1),
     ("BITWISE", 1),
@@ -1600,7 +1605,7 @@ mod tests {
         assert_eq!(layout(&k, None), (27, 4, 4 << 27));
         assert_eq!(kind_of("MEMW_W[2]:x"), "MEMW_W");
         assert_eq!(tail_slots_per_group(), 46);
-        assert_eq!(page_slots_total(), 85);
+        assert_eq!(page_slots_total(), 63 + PAGE_Z_SLOTS);
     }
 
     /// Piece 1: slot plan and fit over the corpus. Prints a line a block and the summary; checks the

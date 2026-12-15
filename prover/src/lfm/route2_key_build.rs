@@ -257,6 +257,7 @@ fn same(
                 && format!("{:?}", a.bins) == format!("{:?}", b.bins)
                 && a.caps == b.caps
                 && a.routes == b.routes
+                && a.profile == b.profile
         }
         (Err(a), Err(b)) => a.0 == b.0,
         _ => false,
@@ -384,6 +385,7 @@ pub(crate) fn options_text(format: &crate::block_whir::BlockFormat) -> Vec<u8> {
 struct Derived {
     kinds: Vec<KindRecord>,
     tuple: [u8; 6],
+    profile: crate::lfm::route2_routing::R2Profile,
     frame: crate::lfm::route2_key::ElfFrame,
     elf_digest: multilinear::whir_commit::Commitment,
     inputs: [u8; 32],
@@ -409,7 +411,7 @@ fn derive(
     check_walk_kinds_not_local(&kinds)?;
     check_s0_records(&kinds, &s0_kinds)?;
     leg_route_grid(elf, &frame, format, GridMutation::Honest)?;
-    admit_both(&frame, &kinds, BothMutation::Honest)?;
+    let profile = admit_both(&frame, &kinds, BothMutation::Honest)?.profile;
     let classes = slot_plan::slot_schedule(&frame)?.classes;
     let tuple = crate::lfm::route2_descriptor::tuple_of(&classes)?;
     let digests = crate::lfm::route2_key::statement_inputs_digests(&frame, &s0.groups, format)?;
@@ -445,6 +447,7 @@ fn derive(
         elf_digest: *frame.decoded.elf_digest(),
         kinds,
         tuple,
+        profile,
         inputs,
         stack_v2,
         roots: stack.roots.clone(),
@@ -490,6 +493,7 @@ pub(crate) fn build_entry(
         elf_digest: d.elf_digest,
         compression,
         tuple: d.tuple,
+        profile: d.profile,
         frame: d.frame,
         kinds: d.kinds,
         level_count: u8::try_from(levels.len()).map_err(|_| "too many levels")?,
@@ -551,6 +555,9 @@ pub(crate) fn load_entry(
     }
     if e.tuple != d.tuple || e.frame != d.frame {
         return Err(named("tuple or ELF frame"));
+    }
+    if e.profile != d.profile {
+        return Err(named("profile"));
     }
     if e.inputs_digest != d.inputs
         || e.stack_v2 != d.stack_v2

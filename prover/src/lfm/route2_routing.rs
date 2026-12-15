@@ -102,6 +102,128 @@ pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
     })
 }
 
+/// D-160-R2-COVERAGE piece 2: the OVERFLOW profile's F rectangle (48 units, 7 bins of 26 trees),
+/// for the blocks the tight entry refuses (63 fresh blocks: units 41, trees 24 at most). A verifier
+/// constant of the entry, never read from a proof.
+pub(crate) const OVF_F_UNITS: usize = 48;
+pub(crate) const OVF_F_TREES: usize = 26;
+
+/// [`route_caps`] with F at the overflow rectangle ([`OVF_F_UNITS`], [`OVF_F_TREES`]); every
+/// other class unchanged. The overflow profile's caps for both rule 5 and the leaf's arenas.
+pub(crate) fn route_caps_overflow(class: char) -> Option<RouteCaps> {
+    route_caps(class).map(|c| match class {
+        'F' => RouteCaps {
+            units: OVF_F_UNITS,
+            trees: OVF_F_TREES,
+            ..c
+        },
+        _ => c,
+    })
+}
+
+/// D-160-R2-COVERAGE piece 2: the fixed leaf's entry profile. TIGHT is the staircase entry (rule 5
+/// at [`route_caps`], rule 6 at D7's tight F caps, rule 9 at [`route_caps_stair`]); OVERFLOW the
+/// margin entry (F at [`route_caps_overflow`] for rules 5 and 9, the first two F positions' carried
+/// caps at least [`super::route2_open::OVF_F_FLOOR`]). A statement's profile is a function of its
+/// admitted frame ([`R2Profile::select`]): the first of [`R2_PROFILES`] whose rules 5, 6 and 9
+/// admit it. The profile is a key-entry field and the descriptor prefix's profile byte; it is
+/// never read from a proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum R2Profile {
+    #[default]
+    Tight,
+    Overflow,
+}
+
+/// The profiles in selection order. The 128-bit suite keeps the tight entry alone (its entries and
+/// programs stay byte for byte).
+#[cfg(feature = "blake2b-320")]
+pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight, R2Profile::Overflow];
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight];
+
+impl R2Profile {
+    /// The descriptor prefix's and the key entry's profile byte (tight 0: today's prefix).
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Self::Tight => 0,
+            Self::Overflow => 1,
+        }
+    }
+
+    /// The profile of a byte; a byte no profile of this suite has is refused.
+    pub(crate) fn from_byte(b: u8) -> Result<Self, String> {
+        R2_PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.byte() == b)
+            .ok_or_else(|| format!("route 2: profile byte {b} is not this suite's"))
+    }
+
+    /// Rule 5's caps (the rectangle).
+    pub(crate) fn rect_caps(self) -> fn(char) -> Option<RouteCaps> {
+        match self {
+            Self::Tight => route_caps,
+            Self::Overflow => route_caps_overflow,
+        }
+    }
+
+    /// The staircase leaf's caps: rule 9's arenas, the leaf's routed streams, the descriptor.
+    pub(crate) fn stair_caps(self) -> fn(char) -> Option<RouteCaps> {
+        match self {
+            Self::Tight => route_caps_stair,
+            Self::Overflow => route_caps_overflow,
+        }
+    }
+
+    /// A leaf geometry's caps (`stair` the fixed leaf's; the rectangle a test mode's).
+    pub(crate) fn caps(self, stair: bool) -> fn(char) -> Option<RouteCaps> {
+        if stair {
+            self.stair_caps()
+        } else {
+            self.rect_caps()
+        }
+    }
+
+    /// Rules 5, 6 and 9 at this profile: every routed stream within the rectangle and its arena
+    /// within the staircase caps, every replaced group within its carried cap. `routes` are the
+    /// routed (not fixed) streams; `group_cols` each group's member widths in member order.
+    pub(crate) fn admits(
+        self,
+        classes: &[Option<char>],
+        group_cols: &[Vec<usize>],
+        routes: &[StreamRoute],
+    ) -> Result<(), (usize, String)> {
+        for route in routes {
+            let rect = (self.rect_caps())(route.class)
+                .ok_or_else(|| (5usize, format!("class {} has no caps", route.class)))?;
+            check_caps(route, rect).map_err(|e| (5usize, e))?;
+        }
+        super::route2_open::carried_caps_at(classes, group_cols, true, self)
+            .map_err(|e| (6usize, e))?;
+        for route in routes {
+            let caps = (self.stair_caps())(route.class)
+                .ok_or_else(|| (9usize, format!("class {} has no caps", route.class)))?;
+            route_arena_at(route, caps).map_err(|e| (9usize, e))?;
+        }
+        Ok(())
+    }
+
+    /// The statement's profile: the first of [`R2_PROFILES`] that [`Self::admits`] it, else the
+    /// last (whose rules then refuse it by name). Never refuses: selection is not enforcement.
+    pub(crate) fn select(
+        classes: &[Option<char>],
+        group_cols: &[Vec<usize>],
+        routes: &[StreamRoute],
+    ) -> Self {
+        R2_PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.admits(classes, group_cols, routes).is_ok())
+            .unwrap_or(R2_PROFILES[R2_PROFILES.len() - 1])
+    }
+}
+
 /// The routed streams' caps: global F (40 units, 7 bins of 22) and W (20 units, 6 bins of 4), the
 /// v0.3.1 census maxima (`route2_b4_bin_routing_census`, 51 statements); P (D11) at B1's page slot
 /// list (85 units, one bin); the last K at structural caps (five units, one bin). C, E and a full
@@ -317,6 +439,59 @@ pub(crate) fn stream_routes_checked(
     schedule: &slot_plan::SlotSchedule,
     checked: bool,
 ) -> Result<Vec<StreamRoute>, String> {
+    stream_routes_at(frame, schedule, checked, Some(route_caps))
+}
+
+/// Each group's member widths in member order (rule 6's and [`R2Profile::select`]'s input).
+pub(crate) fn frame_group_cols(frame: &crate::block_whir::BlockFrame) -> Vec<Vec<usize>> {
+    let mut at = 0usize;
+    frame
+        .sizes
+        .iter()
+        .map(|&size| {
+            let cols = frame.order[at..at + size]
+                .iter()
+                .map(|&t| frame.shapes[t].0)
+                .collect();
+            at += size;
+            cols
+        })
+        .collect()
+}
+
+/// D-160-R2-COVERAGE piece 2: the routed streams of an admitted frame and its profile
+/// ([`R2Profile::select`]), every stream checked at that profile's rectangle.
+pub(crate) fn stream_routes_profiled(
+    frame: &crate::block_whir::BlockFrame,
+    schedule: &slot_plan::SlotSchedule,
+) -> Result<(Vec<StreamRoute>, R2Profile), String> {
+    let routes = stream_routes_at(frame, schedule, true, None)?;
+    let classes = slot_plan::frame_classes(frame);
+    let profile = R2Profile::select(&classes, &frame_group_cols(frame), &routes);
+    for route in &routes {
+        let caps = (profile.rect_caps())(route.class).ok_or("a routed class has caps")?;
+        check_caps(route, caps)?;
+    }
+    Ok((routes, profile))
+}
+
+/// [`stream_routes`] checked at `profile`'s rectangle (rule 5 at the statement's profile).
+pub(crate) fn stream_routes_of(
+    frame: &crate::block_whir::BlockFrame,
+    schedule: &slot_plan::SlotSchedule,
+    profile: R2Profile,
+) -> Result<Vec<StreamRoute>, String> {
+    stream_routes_at(frame, schedule, true, Some(profile.rect_caps()))
+}
+
+/// [`stream_routes_checked`] with the rectangle `rect` (`None`: no caps check; the caller checks
+/// them at the statement's profile).
+fn stream_routes_at(
+    frame: &crate::block_whir::BlockFrame,
+    schedule: &slot_plan::SlotSchedule,
+    checked: bool,
+    rect: Option<fn(char) -> Option<RouteCaps>>,
+) -> Result<Vec<StreamRoute>, String> {
     let multilinear::whir_chain::ArgueFormat::Batched {
         bin_log_cells,
         pack,
@@ -387,7 +562,9 @@ pub(crate) fn stream_routes_checked(
             continue;
         }
         let caps = caps.expect("a routed class");
-        check_caps(&route, caps)?;
+        if let Some(rect) = rect {
+            check_caps(&route, rect(class).unwrap_or(caps))?;
+        }
         check_route(&route)?;
         out.push(route);
     }
@@ -6687,5 +6864,77 @@ mod tests {
             by_tuple.len()
         );
         assert!(streams > 0, "routed streams");
+    }
+}
+
+/// D-160-R2-COVERAGE piece 2: the entry profiles' caps and selection.
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    /// Every suite profile's byte round-trips; a byte no profile of the suite has is refused; the
+    /// tight profile's byte is 0 (today's descriptor prefix).
+    #[test]
+    fn profile_bytes_round_trip() {
+        for &p in R2_PROFILES {
+            assert_eq!(R2Profile::from_byte(p.byte()), Ok(p));
+        }
+        assert_eq!(R2Profile::Tight.byte(), 0);
+        assert!(R2Profile::from_byte(7).is_err());
+        #[cfg(not(feature = "blake2b-320"))]
+        assert!(R2Profile::from_byte(1).is_err(), "the 128-bit suite has no overflow");
+    }
+
+    /// The overflow profile moves F only: the rectangle 48 x 7 x 26 for both rules; every other
+    /// class at the tight caps; the tight profile is today's rectangle and staircase.
+    #[test]
+    fn overflow_caps_move_f_only() {
+        let f = route_caps_overflow('F').expect("F");
+        assert_eq!((f.units, f.bins, f.trees, f.stair), (48, 7, 26, None));
+        for c in ['W', 'P', 'K'] {
+            assert_eq!(route_caps_overflow(c), route_caps(c), "{c}");
+        }
+        assert_eq!((R2Profile::Tight.rect_caps())('F'), route_caps('F'));
+        assert_eq!((R2Profile::Tight.stair_caps())('F'), route_caps_stair('F'));
+        assert_eq!((R2Profile::Overflow.stair_caps())('F'), route_caps_overflow('F'));
+        assert_eq!((R2Profile::Overflow.rect_caps())('F'), route_caps_overflow('F'));
+    }
+
+    /// The overflow floor lifts the first two F positions to 8,192 and nothing else.
+    #[test]
+    fn overflow_floor_lifts_the_first_two_f_positions() {
+        use super::super::route2_open::{f_column_cap, tight_f_column_cap};
+        for n_f in 1..=10 {
+            for pos in 0..n_f {
+                let t = tight_f_column_cap(n_f, pos);
+                assert_eq!(f_column_cap(R2Profile::Tight, n_f, pos), t);
+                let want = if pos <= 1 { t.max(8_192) } else { t };
+                assert_eq!(f_column_cap(R2Profile::Overflow, n_f, pos), want, "({n_f},{pos})");
+            }
+        }
+        assert_eq!(f_column_cap(R2Profile::Overflow, 4, 0), 8_192);
+        assert_eq!(f_column_cap(R2Profile::Overflow, 3, 1), 9_622);
+    }
+
+    /// Selection: a frame within the tight carried caps is tight; one over a tight F cap (rank 0
+    /// of four F at 7,186 columns, the tight cap 4,007, as block 26638221) is overflow in the
+    /// 160-bit suite (the 128-bit suite keeps tight, whose rule 6 then refuses it); one past the
+    /// overflow floor too is the last profile, whose rule refuses it.
+    #[test]
+    fn selection_takes_tight_first_then_overflow() {
+        use super::super::route2_open::carried_caps_at;
+        let classes = vec![Some('F'); 4];
+        let fits = vec![vec![3_000], vec![3_000], vec![3_000], vec![1_000]];
+        assert_eq!(R2Profile::select(&classes, &fits, &[]), R2Profile::Tight);
+        let wide = vec![vec![3_600, 3_586], vec![3_000], vec![3_000], vec![1_000]];
+        assert!(carried_caps_at(&classes, &wide, true, R2Profile::Tight).is_err());
+        assert!(carried_caps_at(&classes, &wide, true, R2Profile::Overflow).is_ok());
+        let last = *R2_PROFILES.last().expect("a profile");
+        assert_eq!(R2Profile::select(&classes, &wide, &[]), last);
+        #[cfg(feature = "blake2b-320")]
+        assert_eq!(last, R2Profile::Overflow);
+        let over = vec![vec![9_000], vec![3_000], vec![3_000], vec![1_000]];
+        assert_eq!(R2Profile::select(&classes, &over, &[]), last);
+        assert!(last.admits(&classes, &over, &[]).is_err());
     }
 }

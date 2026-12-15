@@ -483,8 +483,10 @@ pub(crate) struct Route2Leaf {
     /// member_slots`): phase C's typed bodies lay the members out as slots in this order.
     pub(crate) member_slots: Vec<Vec<usize>>,
     /// The entry's routing caps (`rect`: [`super::route2_routing::route_caps`], `stair`: the
-    /// staircase).
+    /// staircase at the statement's profile).
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    /// Piece 2: the statement's entry profile (the descriptor prefix's profile byte).
+    pub(crate) profile: super::route2_routing::R2Profile,
     /// The tuple's class sequence (B1's).
     classes: String,
     /// Every group's opening `(h, t)` (the admitted layout's).
@@ -913,17 +915,23 @@ impl Route2Leaf {
             Some(g) => (g, true),
             None => (mode.as_str(), false),
         };
-        let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = match geometry {
-            "rect" => super::route2_routing::route_caps,
-            "stair" => super::route2_routing::route_caps_stair,
-            other => {
-                return Err(format!(
-                    "ZF_R2_LEAF={other}: rect, stair, rect-replace or stair-replace (each optionally -chain)"
-                ));
-            }
-        };
+        if !matches!(geometry, "rect" | "stair") {
+            return Err(format!(
+                "ZF_R2_LEAF={geometry}: rect, stair, rect-replace or stair-replace (each optionally -chain)"
+            ));
+        }
         let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
-        let routes = super::route2_routing::stream_routes(frame, &schedule)?;
+        // Piece 2: the staircase leaf takes the statement's profile (the admission core's
+        // selection over the same routes); a rectangle test mode the tight one.
+        let (routes, profile) = if geometry == "stair" {
+            super::route2_routing::stream_routes_profiled(frame, &schedule)?
+        } else {
+            (
+                super::route2_routing::stream_routes(frame, &schedule)?,
+                super::route2_routing::R2Profile::Tight,
+            )
+        };
+        let caps_of = profile.caps(geometry == "stair");
         let mut groups = vec![None; frame.sizes.len()];
         for route in routes {
             let caps = caps_of(route.class).ok_or("a routed class has caps")?;
@@ -933,20 +941,13 @@ impl Route2Leaf {
         let openings = super::route2_open::check_opening_shapes(frame)?;
         let carried = if replace {
             let classes = crate::block_whir::slot_plan::frame_classes(frame);
-            let mut at = 0usize;
-            let group_cols: Vec<Vec<usize>> = frame
-                .sizes
-                .iter()
-                .map(|&size| {
-                    let cols = frame.order[at..at + size]
-                        .iter()
-                        .map(|&t| frame.shapes[t].0)
-                        .collect();
-                    at += size;
-                    cols
-                })
-                .collect();
-            super::route2_open::carried_caps(&classes, &group_cols, geometry == "stair")?
+            let group_cols = super::route2_routing::frame_group_cols(frame);
+            super::route2_open::carried_caps_at(
+                &classes,
+                &group_cols,
+                geometry == "stair",
+                profile,
+            )?
         } else {
             Vec::new()
         };
@@ -954,6 +955,7 @@ impl Route2Leaf {
             groups,
             replace,
             carried,
+            profile,
             chain,
             member_slots: schedule.member_slots,
             caps_of,
@@ -1010,6 +1012,7 @@ impl Route2Leaf {
             statement_calls,
             public_output,
             self.caps_of,
+            self.profile,
             &self.openings,
         )?;
         // The residues the gates cover (the reviewer's ask): L_S, the compressed blocks, the cursor.
@@ -1286,7 +1289,7 @@ impl Route2Leaf {
             arena,
             *at,
             &self.classes,
-            0,
+            self.profile.byte(),
             self.caps_of,
         )?;
         // TEST FAULT (`front-shadow-seed[-same]`): the host arena carries the shadow seed's words
@@ -2217,6 +2220,14 @@ impl WhirBlockPlan {
         self.route2_leaf
             .as_ref()
             .is_some_and(|r| r.chain && r.replace)
+    }
+
+    /// Piece 2: the route-2 leaf's entry profile (tight without a leaf).
+    pub(crate) fn r2_profile(&self) -> super::route2_routing::R2Profile {
+        self.route2_leaf
+            .as_ref()
+            .map(|r| r.profile)
+            .unwrap_or_default()
     }
 
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
@@ -3260,10 +3271,11 @@ pub(crate) fn r2_v5_host(
     statement_calls: &[Vec<u8>],
     public_output: &[u8],
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
 ) -> Result<R2V5Host, String> {
     let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
-    let routes = super::route2_routing::stream_routes(frame, &schedule)?;
+    let routes = super::route2_routing::stream_routes_of(frame, &schedule, profile)?;
     let members = super::route2_open::member_record(frame, &schedule)?;
     r2_v5_host_from(
         schedule,
@@ -3273,6 +3285,7 @@ pub(crate) fn r2_v5_host(
         statement_calls,
         public_output,
         caps_of,
+        profile,
         openings,
     )
 }
@@ -3288,6 +3301,7 @@ pub(crate) fn r2_v5_host_from(
     statement_calls: &[Vec<u8>],
     public_output: &[u8],
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
 ) -> Result<R2V5Host, String> {
     let id = super::route2_routing::statement_identity(statement_calls);
@@ -3314,7 +3328,7 @@ pub(crate) fn r2_v5_host_from(
     let legacy_id = crate::statement::elf_digest(statement_bytes);
     let (_, digest, arena) = super::route2_front::descriptor_v5_with(
         &id,
-        0,
+        profile.byte(),
         &schedule,
         &routes,
         caps_of,
@@ -3342,17 +3356,26 @@ pub(crate) struct FixedWordsShape {
     pub(crate) state_words: usize,
     /// The leaf geometry: the staircase (`stair-replace-chain`) or the rectangle.
     pub(crate) stair: bool,
+    /// Piece 2: the key entry's profile (the statement's must be it).
+    pub(crate) profile: super::route2_routing::R2Profile,
 }
 
 impl FixedWordsShape {
     /// The fixed chain's words' shape (final reviews L3): the BLAKE3 state words and the geometry
     /// of [`R2_FIXED_LEAF_MODE`], the one constant that names the fixed leaf (the load derives the
-    /// leaf from it, the words follow it here).
+    /// leaf from it, the words follow it here), at the tight profile ([`Self::with_profile`]
+    /// sets an entry's).
     pub(crate) fn of_fixed_leaf() -> Self {
         Self {
             state_words: super::proof_arena::words_per_root_for(super::edsl::WrapHash::Blake3),
             stair: leaf_geometry(R2_FIXED_LEAF_MODE) == "stair",
+            profile: super::route2_routing::R2Profile::Tight,
         }
+    }
+
+    /// This shape at the key entry's profile.
+    pub(crate) fn with_profile(self, profile: super::route2_routing::R2Profile) -> Self {
+        Self { profile, ..self }
     }
 }
 
@@ -3378,11 +3401,7 @@ pub(crate) fn fixed_public_words(
     let statement_bytes = block_statement_bytes(statement, &frame.tag, elf_digest, &frame.config);
     let statement_calls =
         block_statement_calls_with_digest(statement, &frame.tag, elf_digest, &frame.config)?;
-    let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = if shape.stair {
-        super::route2_routing::route_caps_stair
-    } else {
-        super::route2_routing::route_caps
-    };
+    let caps_of = shape.profile.caps(shape.stair);
     let openings = super::route2_open::check_opening_shapes(frame)?;
     let host = r2_v5_host(
         frame,
@@ -3390,6 +3409,7 @@ pub(crate) fn fixed_public_words(
         &statement_calls,
         statement.public_output,
         caps_of,
+        shape.profile,
         &openings,
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
@@ -3413,11 +3433,14 @@ pub(crate) fn fixed_public_words_direct(
 ) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
     let statement_bytes = block_statement_bytes(statement, tag, elf_digest, config);
     let statement_calls = block_statement_calls_with_digest(statement, tag, elf_digest, config)?;
-    let caps_of: fn(char) -> Option<super::route2_routing::RouteCaps> = if shape.stair {
-        super::route2_routing::route_caps_stair
-    } else {
-        super::route2_routing::route_caps
-    };
+    // Piece 2: the statement's profile (the admission core's selection) is the entry's.
+    if admitted.profile != shape.profile {
+        return Err(format!(
+            "route 2: the statement's profile {:?} is not the entry's {:?}",
+            admitted.profile, shape.profile
+        ));
+    }
+    let caps_of = shape.profile.caps(shape.stair);
     let openings: Vec<(usize, usize)> = admitted
         .layouts
         .iter()
@@ -3431,6 +3454,7 @@ pub(crate) fn fixed_public_words_direct(
         &statement_calls,
         statement.public_output,
         caps_of,
+        shape.profile,
         &openings,
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))

@@ -1127,6 +1127,7 @@ fn fixed_public_words_equal_the_plan_and_their_time() {
         let shape = FixedWordsShape {
             state_words: plan.top_layout().state_words,
             stair: true,
+            profile: plan.r2_profile(),
         };
         let (want, want_state) = tight_public_words(&plan, &[]);
         let (got, state) = fixed_public_words(st.view(), &plan.frame, shape).expect("the words");
