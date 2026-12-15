@@ -6210,6 +6210,49 @@ mod tests {
         assert_eq!(HOST_LANE_THREADS.load(Ordering::Relaxed), started);
     }
 
+    /// The plan seal Bind and every leaf reply carry is one node of the
+    /// build's hash (40 bytes under `blake2b-320`, its tail hash output) and
+    /// survives the wire whole: a seal that differs in its last byte, or a plan
+    /// whose root or answer differs in its last byte or coordinate, is another
+    /// plan, and a leaf reply under it is refused.
+    #[test]
+    fn a_plan_seal_is_one_node_and_its_last_byte_is_checked() {
+        const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let answer = FieldElement::<E>::from(7u64);
+        let plan = || SealedPlan::<E> {
+            statement: vec![vec![1, 2, 3]],
+            groups: vec![Committed {
+                roots: vec![[5; NODE]],
+                answers: vec![answer.clone(), answer.clone()],
+                prepared_roots: Vec::new(),
+                local_digests: vec![[6; 32]],
+            }],
+            derived: Vec::new(),
+        };
+        let seal: PlanSeal = plan().digest();
+        assert_eq!(seal.len(), NODE);
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(seal[32..], [0u8; 8], "the seal's tail is hash output");
+        let reply = LeafPieceReply::new(seal, 0, &[]);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&reply).unwrap();
+        let back: LeafPieceReply = wire::decode(&bytes).unwrap();
+        assert_eq!(back.plan, seal, "the whole seal crosses the wire");
+        let mut moved = plan();
+        moved.groups[0].roots[0][NODE - 1] ^= 1;
+        assert_ne!(moved.digest(), seal, "a root's last byte");
+        let mut moved = plan();
+        let mut coords = moved.groups[0].answers[1].value().clone();
+        let last = coords.len() - 1;
+        coords[last] = coords[last] + FieldElement::one();
+        moved.groups[0].answers[1] = FieldElement::<E>::new(coords);
+        assert_ne!(moved.digest(), seal, "an answer's last coordinate");
+        let mut other = seal;
+        other[NODE - 1] ^= 1;
+        let mut replies = vec![None; 1];
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, other, ()).is_err());
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, seal, ()).is_ok());
+    }
+
     #[test]
     fn a_worker_leaf_is_refused_unless_once_from_an_owner_for_the_bound_plan() {
         // Three workers and the coordinator (machine 3); worker 1 owns no leaf.
