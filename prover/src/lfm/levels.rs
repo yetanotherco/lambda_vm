@@ -389,6 +389,26 @@ pub(crate) fn level_lean_tail(index: usize) -> Option<u32> {
         .then_some(super::b3l_tables::ROUTE2_L1_TAIL_LOG)
 }
 
+/// ★ The lean tail log of level `index` (from 1) of a chain of `kind`, a verifier constant of the
+/// level: route 2's fixed chain ([`ChainKind::FixedClosing`]) cuts every level from
+/// [`FIXED_DEPTH3_LEVEL`] on at [`super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG`] (each lean
+/// family's remainder below 2^16 in one padded chunk: fewer tables in the final, 24 B a column of
+/// each); every other level takes [`level_lean_tail`] (today's chain and the fixed chain's levels 1
+/// and 2 unchanged). ONE function: [`next_program`] applies it to every level program above level
+/// 1, so the prover's chain driver, the key build and the key loader's re-derivation
+/// ([`fixed_chain`]) make the same program, and the depth-3 guard ([`fixed_depth3_fits`]) reads
+/// the level prepared from that program: the layout it bounds is the one the proof has.
+pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
+    match kind {
+        ChainKind::FixedClosing
+            if crate::block_whir::ROUTE2_SLOT_GROUPS && index >= FIXED_DEPTH3_LEVEL =>
+        {
+            Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
+        }
+        _ => level_lean_tail(index),
+    }
+}
+
 /// Closing chain piece 0 (plan only): level 1's table heights (variables) and group sizes under
 /// the fixed chain's levers ([`ChainKind::FixedClosing`]), from `plan`'s closed program alone (no
 /// column, no proof): the shape a level-2 class is keyed by.
@@ -468,7 +488,7 @@ fn poc_plan_chain(
     print(1, &level1.artifacts)?;
     let mut child = child_of_build(plan, level1, 1);
     for index in 2..=MAX_LEVELS {
-        let (program, _) = next_program(&child, greedy_lean_tail)?;
+        let (program, _) = next_program(&child, index, greedy_lean_tail)?;
         let rounds = child.artifacts.rounds;
         let bound = ChainKind::after(&child.artifacts);
         let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
@@ -549,7 +569,7 @@ pub(crate) fn fixed_chain(
     let mut levels = vec![record(&build)];
     for index in 2..=MAX_LEVELS {
         let child = child_of_build(&plan, &build, index - 1);
-        let (program, _) = next_program(&child, false)?;
+        let (program, _) = next_program(&child, index, false)?;
         let rounds = child.artifacts.rounds;
         let kind = ChainKind::after(&child.artifacts);
         if kind != ChainKind::FixedClosing {
@@ -685,6 +705,16 @@ pub(crate) fn fits_under(bound: usize, line: usize) -> bool {
     FIXED_FILE_FRAME + super::levels_file::FIXED_STATEMENT_CAP + bound <= line
 }
 
+/// The depth-3 guard's body bound ([`fixed_depth3_fits`]): [`super::wire::tight_bytes_max`] of
+/// `last`'s tight shape, its tables (and so its lean tail, [`chain_lean_tail`]) the prepared
+/// level's own. Shape only.
+pub(crate) fn fixed_depth3_body_bound(last: &WlfmArtifacts) -> Result<usize, String> {
+    let shape = super::wire::TightShape::of(last)?;
+    let zeros = super::wire::known_zero_factors(last)?;
+    let state = super::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
+    Ok(super::wire::tight_bytes_max(&shape, state, Some(&zeros))?.total())
+}
+
 /// ★ D-ROUTE2-DEPTH3-GUARD: whether route 2's fixed chain takes the wrap at level 3, given level
 /// 3's artifacts prepared as the last level. The file's most bytes, from the shape alone: the frame,
 /// the statement cap and [`super::wire::tight_bytes_max`] of the last level's tight shape (every
@@ -694,10 +724,7 @@ pub(crate) fn fits_under(bound: usize, line: usize) -> bool {
 /// and the loader's re-derivation ([`prepare_as_level_bound`]).
 pub(crate) fn fixed_depth3_fits(last: &WlfmArtifacts) -> Result<bool, String> {
     let t = std::time::Instant::now();
-    let shape = super::wire::TightShape::of(last)?;
-    let zeros = super::wire::known_zero_factors(last)?;
-    let state = super::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
-    let bound = super::wire::tight_bytes_max(&shape, state, Some(&zeros))?.total();
+    let bound = fixed_depth3_body_bound(last)?;
     let fits = fits_under(bound, FIXED_FILE_LINE);
     #[cfg(test)]
     let fits = fits != DEPTH3_GUARD_FLIPPED_FOR_TEST.with(std::cell::Cell::get);
@@ -2003,7 +2030,7 @@ fn prepare_next(
     last: LastLevel,
     greedy_lean_tail: bool,
 ) -> Result<PreparedNext, String> {
-    let (program, marks) = next_program(&child, greedy_lean_tail)?;
+    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts);
@@ -2013,9 +2040,11 @@ fn prepare_next(
     Ok((program, pre, marks))
 }
 
-/// The level after `child`'s: its program and where its arena's pieces end.
-fn next_program(
+/// The level after `child`'s, level `index`: its program and where its arena's pieces end. Its
+/// lean tail is the chain's ([`chain_lean_tail`] of the kind above `child`, [`ChainKind::after`]).
+pub(super) fn next_program(
     child: &WlfmChild,
+    index: usize,
     greedy_lean_tail: bool,
 ) -> Result<(LfmProgram, Vec<u32>), String> {
     let (program, marks) = levels_leg_program_marked(child)?;
@@ -2026,7 +2055,13 @@ fn next_program(
         Some(2) => forged_for_test(program),
         _ => program,
     };
-    Ok((program.with_greedy_lean_tail(greedy_lean_tail), marks))
+    let tail = chain_lean_tail(ChainKind::after(&child.artifacts), index);
+    Ok((
+        program
+            .with_greedy_lean_tail(greedy_lean_tail)
+            .with_lean_tail(tail),
+        marks,
+    ))
 }
 
 std::thread_local! {
@@ -3019,7 +3054,7 @@ pub(super) fn stream_next_level_beside(
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
     greedy_lean_tail: bool,
 ) -> Result<StreamedNext, String> {
-    let (program, marks) = next_program(&child, greedy_lean_tail)?;
+    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts);

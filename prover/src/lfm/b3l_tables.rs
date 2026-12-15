@@ -58,6 +58,11 @@ pub const TAIL_LOG: u32 = 12;
 /// kinds pricing in ROUTE2-PROTO-log).
 pub const ROUTE2_L1_TAIL_LOG: u32 = 16;
 
+/// Route 2's fixed chain's lean tail log from level 3 on ([`super::levels::chain_lean_tail`]):
+/// level 1's, so the final level's lean families take one padded chunk each below 2^16 (fewer
+/// tables, and the final file carries 1 + 24 B a column of each table).
+pub const ROUTE2_FIXED_UPPER_TAIL_LOG: u32 = ROUTE2_L1_TAIL_LOG;
+
 // The tail is a chunk under each family's cap, and above the smallest chunk
 // (at or under it the rule is the greedy cut).
 const _: () =

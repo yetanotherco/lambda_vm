@@ -958,6 +958,135 @@ fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
     assert!(e.contains("is bound to a statement"), "{e}");
 }
 
+/// The fixed chain's lean tail (key version 7): [`super::levels::chain_lean_tail`] gives route 2's
+/// fixed chain tail 2^16 from level 3 on and every other level what it had (today's chain, the fixed
+/// chain's levels 1 and 2, the unbound chain). (a) The level program `next_program` makes over a
+/// closing child is cut at tail 2^16 at level 3 (its lean tables' count and heights are the tail-16
+/// cut of its rows) and at the format's tail at level 2. (b) The depth-3 guard bounds that layout:
+/// its body bound, on the level prepared from the level-3 program as the fixed chain's last, is
+/// the tight bound of the tables that level proves. The mutant, a guard computed on the same
+/// program at the format's tail, bounds another table list (another count, another bound).
+#[test]
+fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout() {
+    use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
+    use super::levels::{
+        ChainKind, DEFAULT_BLOCK_LAST, chain_lean_tail, fixed_depth3_body_bound, level_lean_tail,
+        levers_bound, next_program,
+    };
+    use super::wlfm::{WlfmRate, build_wlfm_under, prepare_wlfm_rounds};
+    use super::wlfm_leg::WlfmChild;
+    let id = [7u8; 32];
+    assert_eq!(ROUTE2_FIXED_UPPER_TAIL_LOG, 16);
+    for index in 1..=5 {
+        let old = level_lean_tail(index);
+        assert_eq!(
+            chain_lean_tail(ChainKind::Bound(id), index),
+            old,
+            "today's level {index}"
+        );
+        assert_eq!(
+            chain_lean_tail(ChainKind::Unbound, index),
+            old,
+            "unbound level {index}"
+        );
+        let fixed = chain_lean_tail(ChainKind::FixedClosing, index);
+        if index >= 3 && crate::block_whir::ROUTE2_SLOT_GROUPS {
+            assert_eq!(fixed, Some(16), "the fixed chain's level {index}");
+        } else {
+            assert_eq!(fixed, old, "the fixed chain's level {index}");
+        }
+    }
+    if !crate::block_whir::ROUTE2_SLOT_GROUPS {
+        return;
+    }
+    // A closing child: the lean fixture under the fixed chain's level-1 levers (no proof: a leg
+    // program reads its child's shape and word count only).
+    let fast = test_format::set(Some(2));
+    let last = DEFAULT_BLOCK_LAST;
+    let fixture = super::b3l_wlfm_tests::honest();
+    let closing = build_wlfm_under(
+        &fixture,
+        HASHER,
+        WlfmRate::Two,
+        levers_bound(last, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("the lean fixture builds on a closing stack");
+    let child = WlfmChild {
+        artifacts: closing.artifacts.without_columns(),
+        num_public_words: fixture.public_len as usize,
+        cap_mux: None,
+    };
+    assert_eq!(ChainKind::after(&child.artifacts), ChainKind::FixedClosing);
+    let (p2, _) = next_program(&child, 2, false).expect("level 2 emits");
+    let (p3, _) = next_program(&child, 3, false).expect("level 3 emits");
+    assert_eq!(
+        p2.lean_tail, None,
+        "the fixed chain's level 2: the format's tail"
+    );
+    assert_eq!(
+        p3.lean_tail,
+        Some(16),
+        "the fixed chain's level 3: tail 2^16"
+    );
+    let format = next_program(&child, 3, false)
+        .expect("level 3 emits")
+        .0
+        .with_lean_tail(None);
+    // (a) the level-3 program's lean tables are its rows cut at 2^16.
+    let rows = |p: &LfmProgram| {
+        let g = &p.groups;
+        (
+            g.b3l.real_rows,
+            g.mux.real_rows,
+            g.cap.real_rows,
+            g.cap_read.real_rows,
+        )
+    };
+    let (c, m, k, r) = rows(&p3);
+    let (wide, narrow) = (B3lShape::of_program(&p3), B3lShape::of_program(&format));
+    assert_eq!(
+        wide,
+        B3lShape::of_rows_with_tail(c, m, k, r, false, Some(16))
+    );
+    assert_eq!(narrow, B3lShape::of_rows_with_tail(c, m, k, r, false, None));
+    let count = |s: &B3lShape| {
+        s.rounds.len() + s.heads.len() + s.muxes.len() + s.caps.len() + s.cap_reads.len()
+    };
+    println!(
+        "FIXED TAIL level 3 rows ({c}, {m}, {k}, {r}): tail 16 {wide:?} ({} tables), tail 12 {narrow:?} ({} tables)",
+        count(&wide),
+        count(&narrow)
+    );
+    assert!(
+        count(&wide) < count(&narrow),
+        "tail 2^16 takes fewer lean tables"
+    );
+    // (b) the guard's bound on the level the chain prepares from each program, as its last (at the
+    // format's query count: the WHIR round form refuses the fast format's).
+    drop(fast);
+    let level3 = |p: &LfmProgram| {
+        let levers = levers_bound(last, ChainKind::FixedClosing, 3, true);
+        prepare_wlfm_rounds(p, HASHER, last.rate, levers, Some(3))
+            .expect("level 3 prepares as the last")
+            .artifacts()
+            .clone()
+    };
+    let (proved, mutant) = (level3(&p3), level3(&format));
+    assert_eq!(proved.b3l, wide, "the level proves the tail-16 tables");
+    let bound = fixed_depth3_body_bound(&proved).expect("the guard's bound");
+    let other = fixed_depth3_body_bound(&mutant).expect("the mutant's bound");
+    println!(
+        "FIXED TAIL guard: {} tables bound {bound} B; at the format's tail {} tables bound {other} B",
+        proved.table_num_vars.len(),
+        mutant.table_num_vars.len()
+    );
+    assert!(
+        proved.table_num_vars.len() < mutant.table_num_vars.len() && bound < other,
+        "a guard at the format's tail bounds another layout (the test is load-bearing)"
+    );
+}
+
 /// N6 and D-ROUTE2-DEPTH3-GUARD: the wrap's first level is a constant of the chain kind: 2 for
 /// today's and the unbound chain (today's chain unchanged), 3 for route 2's fixed chain, which
 /// wraps there only under the depth-3 guard, at level 4 otherwise.
@@ -1018,6 +1147,8 @@ fn the_depth3_guard_and_the_wire_bound_read_no_environment_word() {
     let bodies = [
         body(levels, "pub(crate) fn fits_under(", "\n}\n"),
         body(levels, "pub(crate) fn fixed_depth3_fits(", "\n}\n"),
+        body(levels, "pub(crate) fn fixed_depth3_body_bound(", "\n}\n"),
+        body(levels, "pub(crate) fn chain_lean_tail(", "\n}\n"),
         body(wire, "impl TightShape {", "\n}\n"),
         body(wire, "fn tight_rounds(", "\n}\n"),
         body(wire, "fn reduce_proof_bytes(", "\n}\n"),

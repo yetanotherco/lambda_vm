@@ -38,8 +38,10 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// polynomials; W's caps unchanged), not F: the tuples and programs move. 5: the fixed chain's
 /// depth rule (D-ROUTE2-DEPTH3-GUARD). 6: a closing level commits its instruction prefix once, in
 /// the closing stack only (F4): its groups' stacks, cut and identity move, so every entry's level
-/// programs and recorded identities move.
-pub(crate) const KEY_VERSION: u8 = 6;
+/// programs and recorded identities move. 7: the fixed chain's levels from 3 on cut their lean
+/// tables with tail 2^16 (`levels::chain_lean_tail`): the last level's tables, identity and depth
+/// guard bound move, so every entry's last identity (and level 3's, at depth 4) moves.
+pub(crate) const KEY_VERSION: u8 = 7;
 /// The kinds digest's domain word.
 const KINDS_DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/kinds/v1\0";
 
@@ -897,7 +899,9 @@ pub(crate) mod tests {
         // built under version 4's rule is refused by its version, not 20-30 s into the load.
         // Version 6 (F4): a closing level's prefix is committed once, so a version-5 entry (its
         // levels' identities from the old layout) is refused by its version the same way.
-        assert_eq!(KEY_VERSION, 6);
+        // Version 7 (the fixed chain's lean tail 2^16 from level 3 on): a version-6 entry (its last
+        // level cut at tail 2^12) is refused by its version the same way.
+        assert_eq!(KEY_VERSION, 7);
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
             v[4] = other;
