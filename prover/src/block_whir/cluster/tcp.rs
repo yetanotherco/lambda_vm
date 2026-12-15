@@ -5327,9 +5327,11 @@ fn serve_assigned(
             .filter_map(|(group, &owner)| (owner == worker.id).then_some(group))
             .collect();
         let indices = match &pair_labels {
+            // The range's groups only: a worker's global groups went to its counts.
             Some(labels) => {
                 let labels = labels
                     .iter()
+                    .take(meta.groups.len())
                     .map(|label| {
                         label.ok_or_else(|| fail("route 2 pair: a group without its label"))
                     })
