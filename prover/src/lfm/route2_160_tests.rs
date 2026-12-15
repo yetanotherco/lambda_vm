@@ -65,7 +65,9 @@ fn replay(carry: Carry, nbits: usize) -> (FEE, FEE, Vec<u8>) {
         let _ = t.sample_u64_pow2(&mut b, nbits);
     }
     if carry != Carry::None {
-        let mut state = t.squeezed_state().expect("a draw leaves a post-squeeze state");
+        let mut state = t
+            .squeezed_state()
+            .expect("a draw leaves a post-squeeze state");
         assert_eq!(state.halves.len(), POST_SQUEEZE_HALVES);
         if carry == Carry::FirstHalfZeroed {
             state.halves[0] = b.felt_const(FE::zero());
@@ -97,7 +99,11 @@ fn replay(carry: Carry, nbits: usize) -> (FEE, FEE, Vec<u8>) {
 fn a_carried_post_squeeze_state_resumes_the_host_sponge() {
     assert_eq!(
         POST_SQUEEZE_LEN,
-        if cfg!(feature = "blake2b-320") { 40 } else { 32 }
+        if cfg!(feature = "blake2b-320") {
+            40
+        } else {
+            32
+        }
     );
     for nbits in [0usize, 13] {
         let mut h = multilinear::whir_hash::whir_sponge();
@@ -124,7 +130,9 @@ fn a_carried_post_squeeze_state_resumes_the_host_sponge() {
     if EXT_DEGREE == 4 {
         let (d1, d2, _) = replay(Carry::State, 0);
         assert!(
-            [d1, d2].iter().any(|d| d.value()[EXT_DEGREE - 1] != FE::zero()),
+            [d1, d2]
+                .iter()
+                .any(|d| d.value()[EXT_DEGREE - 1] != FE::zero()),
             "a draw reaches the fourth coordinate"
         );
     }
@@ -152,9 +160,7 @@ mod descriptor {
     fn published_lanes(words: &[LfmWord]) -> Vec<[u32; 4]> {
         words
             .iter()
-            .map(|w| {
-                core::array::from_fn(|l| u32::try_from(w[l].canonical()).expect("a u32 lane"))
-            })
+            .map(|w| core::array::from_fn(|l| u32::try_from(w[l].canonical()).expect("a u32 lane")))
             .collect()
     }
 
@@ -162,9 +168,7 @@ mod descriptor {
     fn circuit_hash(prefix: &[u8; 64], words: &[u64]) -> Vec<[u32; 4]> {
         let mut b = builder();
         let a = b.declare_arena(words.len() as u32);
-        let cells: Vec<_> = (0..words.len() as u32)
-            .map(|i| b.hint_felt(a, i))
-            .collect();
+        let cells: Vec<_> = (0..words.len() as u32).map(|i| b.hint_felt(a, i)).collect();
         let digest = emit_desc_hash(&mut b, prefix, &cells);
         assert_eq!(digest.len(), NODE_WORDS, "a node-width digest");
         for &c in digest.cells() {
@@ -301,8 +305,12 @@ mod descriptor {
     /// verifier's comparison refuses the other statement's words.
     #[test]
     fn descriptor_v5_binds_every_identity_byte_on_both_sides() {
-        let s1: Vec<u8> = (0..392u32).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
-        let s2: Vec<u8> = (0..464u32).map(|i| (i as u8).wrapping_mul(31) | 1).collect();
+        let s1: Vec<u8> = (0..392u32)
+            .map(|i| (i as u8).wrapping_mul(29) | 1)
+            .collect();
+        let s2: Vec<u8> = (0..464u32)
+            .map(|i| (i as u8).wrapping_mul(31) | 1)
+            .collect();
         let (d1, a1) = v5(&s1, &crate::statement::elf_digest(&s1));
         let (d2, a2) = v5(&s2, &crate::statement::elf_digest(&s2));
         assert_eq!(a1.len(), a2.len(), "one tuple, one arena shape");
@@ -317,7 +325,11 @@ mod descriptor {
         assert_ne!(dm, d1, "the flat id's last byte moves the descriptor");
         let published = v5_circuit(&am);
         assert_eq!(published, desc_lanes(&dm).to_vec());
-        assert_ne!(published, desc_lanes(&d1).to_vec(), "and the comparison refuses it");
+        assert_ne!(
+            published,
+            desc_lanes(&d1).to_vec(),
+            "and the comparison refuses it"
+        );
     }
 
     /// The fixed block's public words: `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS`, 54
@@ -326,7 +338,11 @@ mod descriptor {
     #[test]
     fn a_closed_fixed_block_publishes_one_node_of_descriptor() {
         let layout = BlockLayout::top(STATE_WORDS, 48).with_desc(R2_DESC_PUBLIC_WORDS);
-        let want = if cfg!(feature = "blake2b-320") { 57 } else { 54 };
+        let want = if cfg!(feature = "blake2b-320") {
+            57
+        } else {
+            54
+        };
         assert_eq!(layout.total(), want);
         assert_eq!(R2_DESC_PUBLIC_WORDS, NODE_WORDS);
         assert_eq!(ID_WORDS, NODE_WORDS);
@@ -334,7 +350,11 @@ mod descriptor {
         // The verifier's lanes of a digest: spare lanes zero, every byte in a lane.
         let d: DescDigest = core::array::from_fn(|i| (i as u8).wrapping_mul(37) | 1);
         let lanes = desc_lanes(&d);
-        let bytes: Vec<u8> = lanes.iter().flatten().flat_map(|l| l.to_le_bytes()).collect();
+        let bytes: Vec<u8> = lanes
+            .iter()
+            .flatten()
+            .flat_map(|l| l.to_le_bytes())
+            .collect();
         assert_eq!(bytes[..d.len()], d[..]);
         assert!(bytes[d.len()..].iter().all(|&x| x == 0));
     }
@@ -413,7 +433,8 @@ mod draws {
             assert_eq!(got[..d], want[..d], "D = {d}: the live draws");
             assert_eq!(got[D_CAP], want[d], "D = {d}: the draw before the append");
             assert_eq!(got[D_CAP + 1], want[d + 1], "D = {d}: the draw after it");
-            fourth |= EXT_DEGREE == 4 && got.iter().any(|e| e.value()[EXT_DEGREE - 1] != FE::zero());
+            fourth |=
+                EXT_DEGREE == 4 && got.iter().any(|e| e.value()[EXT_DEGREE - 1] != FE::zero());
         }
         assert!(EXT_DEGREE != 4 || fourth, "the fourth coordinate is drawn");
     }
@@ -437,14 +458,18 @@ mod openings {
     fn felts(seed: u64, n: usize) -> Vec<u64> {
         (0..n as u64)
             .map(|i| {
-                (seed.wrapping_add(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1) % 0xFFFF_FFFF_0000_0001
+                (seed.wrapping_add(i).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+                    % 0xFFFF_FFFF_0000_0001
             })
             .collect()
     }
 
     /// The native round-0 leaf of `t` live polynomials (the build's leaves: `whir_hash`).
     fn native(values: &[u64], t: usize) -> Vec<u8> {
-        let live: Vec<FE> = values[..t * R0_BLOCK].iter().map(|&v| FE::from(v)).collect();
+        let live: Vec<FE> = values[..t * R0_BLOCK]
+            .iter()
+            .map(|&v| FE::from(v))
+            .collect();
         if t == 1 {
             multilinear::whir_hash::WhirBackend::<GoldilocksField>::hash_data(&live).to_vec()
         } else {
@@ -500,11 +525,22 @@ mod openings {
             let want = native(&values, t);
             let got = leaf_run(&honest, t, &values);
             assert_eq!(got[..want.len()], want[..], "t {t}: the native leaf");
-            assert!(got[want.len()..].iter().all(|&x| x == 0), "t {t}: padding lanes");
+            assert!(
+                got[want.len()..].iter().all(|&x| x == 0),
+                "t {t}: padding lanes"
+            );
             let mut moved = values.clone();
             moved[t * R0_BLOCK - 1] ^= 2;
-            assert_ne!(leaf_run(&honest, t, &moved)[..want.len()], want[..], "t {t}: last value");
-            assert_ne!(leaf_run(&interior, t, &values)[..want.len()], want[..], "t {t}: finals");
+            assert_ne!(
+                leaf_run(&honest, t, &moved)[..want.len()],
+                want[..],
+                "t {t}: last value"
+            );
+            assert_ne!(
+                leaf_run(&interior, t, &values)[..want.len()],
+                want[..],
+                "t {t}: finals"
+            );
         }
     }
 
@@ -577,7 +613,8 @@ mod openings {
             let q: Vec<u64> = (0..2).map(|_| h.sample_u64(1 << WIDTH)).collect();
             let e: FEE = h.sample_field_element();
 
-            let mut words: Vec<LfmWord> = vec![base_word(FE::from(l as u64)), base_word(FE::from(nonce))];
+            let mut words: Vec<LfmWord> =
+                vec![base_word(FE::from(l as u64)), base_word(FE::from(nonce))];
             words.extend(values.iter().map(crate::lfm::word::ext_word));
             let exec = execute(&program, &[words]).unwrap_or_else(|err| panic!("L {l}: {err:?}"));
             let pubs: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
@@ -593,7 +630,11 @@ mod openings {
                 });
                 assert_eq!(got, *want, "L {l}: position {k}");
             }
-            assert_eq!(word_as_ext(&pubs[2 + 2 * WIDTH]), Some(e), "L {l}: the draw after");
+            assert_eq!(
+                word_as_ext(&pubs[2 + 2 * WIDTH]),
+                Some(e),
+                "L {l}: the draw after"
+            );
         }
     }
 
@@ -638,7 +679,9 @@ mod openings {
                 core::array::from_fn(|l| {
                     let i = 4 * w + l;
                     if i < NODE_HALVES {
-                        FE::from(seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64) & 0xFFFF_FFFF)
+                        FE::from(
+                            seed.wrapping_mul(0x9E37_79B9).wrapping_add(i as u64) & 0xFFFF_FFFF,
+                        )
                     } else {
                         FE::zero()
                     }

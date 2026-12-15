@@ -1070,7 +1070,8 @@ pub(crate) fn route_arena_at(
 /// The descriptor v2 prefix: B1's, version 2, the profile byte at 54.
 pub(crate) fn descriptor_v2_prefix(classes: &str, profile: u8) -> Result<[u8; 64], String> {
     let mut prefix = super::route2_descriptor::descriptor_prefix(classes)?;
-    prefix[32..40].copy_from_slice(&super::route2_descriptor::suite_version(DESCRIPTOR_V2).to_be_bytes());
+    prefix[32..40]
+        .copy_from_slice(&super::route2_descriptor::suite_version(DESCRIPTOR_V2).to_be_bytes());
     prefix[54] = profile;
     Ok(prefix)
 }
@@ -1734,9 +1735,15 @@ pub(crate) struct DualState {
 
 impl DualState {
     /// The one real state when draws keep the cursor ([`DRAW_KEEPS_CURSOR`]).
-    pub(crate) fn single(b: &mut LfmBuilder, state: super::transcript_replay::SqueezedState) -> Self {
+    pub(crate) fn single(
+        b: &mut LfmBuilder,
+        state: super::transcript_replay::SqueezedState,
+    ) -> Self {
         use crate::tables::types::FE;
-        assert!(DRAW_KEEPS_CURSOR, "one state only where a draw keeps the cursor");
+        assert!(
+            DRAW_KEEPS_CURSOR,
+            "one state only where a draw keeps the cursor"
+        );
         Self {
             even: state.clone(),
             odd: state,
@@ -1800,7 +1807,10 @@ impl DualState {
         if DRAW_KEEPS_CURSOR {
             // One real state, one draw: it leaves the cursor where it was.
             let (r, after) = draw(b, &self.even);
-            assert_eq!(after.out_pos, self.even.out_pos, "a quartic draw keeps the cursor");
+            assert_eq!(
+                after.out_pos, self.even.out_pos,
+                "a quartic draw keeps the cursor"
+            );
             *self = Self::single(b, after);
             return r;
         }

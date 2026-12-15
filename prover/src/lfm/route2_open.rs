@@ -4582,11 +4582,7 @@ pub(crate) fn emit_round0_leaf(
 ) -> (super::edsl::WrapDigest, Vec<Felt>) {
     use super::builder::{Bit, Cell};
     assert_eq!(values.len(), R0_MAX_POLYS * R0_BLOCK, "four blocks of 64");
-    let (oh, live, zero_word) = (
-        setup.oh.as_slice(),
-        setup.live.as_slice(),
-        setup.zero_word,
-    );
+    let (oh, live, zero_word) = (setup.oh.as_slice(), setup.live.as_slice(), setup.zero_word);
     // Packed words, dead blocks selected to zero.
     let words: Vec<Cell> = values
         .chunks_exact(4)
@@ -7502,7 +7498,12 @@ fn final_hash_b2(
     let pack = |b: &mut LfmBuilder, hs: &[Felt]| -> [B2Half; 2] {
         let lane = |i: usize| hs.get(i).copied().unwrap_or(zero);
         let w: [Cell; 8] = core::array::from_fn(|k| {
-            b.pack_word([lane(4 * k), lane(4 * k + 1), lane(4 * k + 2), lane(4 * k + 3)])
+            b.pack_word([
+                lane(4 * k),
+                lane(4 * k + 1),
+                lane(4 * k + 2),
+                lane(4 * k + 3),
+            ])
         });
         [
             B2Half::Lanes([w[0], w[1], w[2], w[3]]),
@@ -7562,7 +7563,9 @@ fn final_hash_b2(
         cases[1..]
             .iter()
             .zip(&cands[1..])
-            .fold(cands[0], |acc, (&(_, s), &c)| b.select(Bit(s.addr()), acc, c).0)
+            .fold(cands[0], |acc, (&(_, s), &c)| {
+                b.select(Bit(s.addr()), acc, c).0
+            })
     };
     let pick_digest = |b: &mut LfmBuilder, ds: Vec<Vec<Cell>>| -> Vec<Cell> {
         (0..ds[0].len())
@@ -7867,12 +7870,7 @@ pub(crate) fn emit_final_body(
                 w.siblings[j]
                     .iter()
                     .map(|n| {
-                        select_digest(
-                            b,
-                            Bit(l.addr()),
-                            &vec![setup.path.zero_word; n.len()],
-                            n,
-                        )
+                        select_digest(b, Bit(l.addr()), &vec![setup.path.zero_word; n.len()], n)
                     })
                     .collect(),
             ),

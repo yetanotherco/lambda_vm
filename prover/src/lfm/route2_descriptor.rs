@@ -779,8 +779,7 @@ mod tests {
             let lanes = |w: &crate::lfm::word::LfmWord| -> [u64; 4] {
                 core::array::from_fn(|l| w[l].canonical())
             };
-            let published: [[u64; 4]; edsl::NODE_WORDS] =
-                core::array::from_fn(|w| lanes(&pubs[w]));
+            let published: [[u64; 4]; edsl::NODE_WORDS] = core::array::from_fn(|w| lanes(&pubs[w]));
             check_descriptor(&published, &d).expect("the published descriptor is the statement's");
             // A forged record (the first present slot's first cell moved): executes, refused.
             let mut forged = d.words.clone();
@@ -795,8 +794,7 @@ mod tests {
                 .collect();
             let exec = execute(&program, &[words]).expect("a self-consistent forgery executes");
             let pubs: Vec<_> = exec.public_words.iter().map(|(_, w)| *w).collect();
-            let published: [[u64; 4]; edsl::NODE_WORDS] =
-                core::array::from_fn(|w| lanes(&pubs[w]));
+            let published: [[u64; 4]; edsl::NODE_WORDS] = core::array::from_fn(|w| lanes(&pubs[w]));
             assert!(check_descriptor(&published, &d).is_err());
             println!(
                 "R2B1 {path}: classes {} tuple {:?} slots {} present {} arena {} words, \

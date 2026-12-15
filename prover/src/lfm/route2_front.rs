@@ -299,14 +299,7 @@ pub(crate) fn descriptor_v5_with(
     seed: &FrontSeed,
     output: &[u8],
     legacy_id: &super::route2_descriptor::DescDigest,
-) -> Result<
-    (
-        Vec<u64>,
-        super::route2_descriptor::DescDigest,
-        Vec<u64>,
-    ),
-    String,
-> {
+) -> Result<(Vec<u64>, super::route2_descriptor::DescDigest, Vec<u64>), String> {
     use super::route2_descriptor::{IDENTITY_WORDS, identity_words};
     let (v4_words, _, v4_arena) = super::route2_routing::descriptor_v4_with(
         statement_id,
@@ -320,7 +313,8 @@ pub(crate) fn descriptor_v5_with(
     // v4 opens with the identity's words (four big-endian `u64`s; its limbs in a 40-byte build):
     // v5 replaces exactly those with the limbs.
     let v4_identity = identity_words(statement_id);
-    if v4_words[..IDENTITY_WORDS] != v4_identity[..] || v4_arena[..IDENTITY_WORDS] != v4_identity[..]
+    if v4_words[..IDENTITY_WORDS] != v4_identity[..]
+        || v4_arena[..IDENTITY_WORDS] != v4_identity[..]
     {
         return Err("route 2: descriptor v4 does not open with the identity's words".into());
     }
