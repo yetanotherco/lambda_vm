@@ -668,6 +668,35 @@ impl multilinear::records::TableRecords for B3lRoundRecords {
     }
 }
 
+/// The spread counts of `n` compressions, `count(k, hist)` counting
+/// compression `k`'s, in parallel.
+fn spread_hist(
+    n: usize,
+    count: impl Fn(usize, &mut super::blake2b_lean::SpreadHist) + Sync,
+) -> super::blake2b_lean::SpreadHist {
+    use super::blake2b_lean as b2;
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .fold(b2::SpreadHist::default, |mut h, k| {
+                count(k, &mut h);
+                h
+            })
+            .reduce(b2::SpreadHist::default, |a, b| a.merge(&b))
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let mut h = b2::SpreadHist::default();
+        for k in 0..n {
+            count(k, &mut h);
+        }
+        h
+    }
+}
+
 /// A record's chaining value and block, as the executor's values.
 fn op_values(op: &multilinear::records::B3lRoundOp) -> B3lValues {
     let mut block = [0u8; 64];
@@ -901,9 +930,91 @@ pub(crate) fn b2l_round_prep(i: usize, n: usize) -> [u64; super::blake2b_lean::r
     }
 }
 
+/// A linear form on a row's columns, compiled from a bus value.
+struct LinForm {
+    terms: Vec<(usize, FE)>,
+    constant: FE,
+}
+
+impl LinForm {
+    fn of(value: &stark::lookup::BusValue) -> Self {
+        use stark::lookup::{BusValue, LinearTerm};
+        let BusValue::Linear(terms) = value else {
+            panic!("a byte-table send's values are linear");
+        };
+        let mut form = LinForm {
+            terms: Vec::new(),
+            constant: FE::zero(),
+        };
+        for t in terms {
+            match *t {
+                LinearTerm::Column {
+                    coefficient,
+                    column,
+                } => form.terms.push((column, FE::from(coefficient))),
+                LinearTerm::ColumnUnsigned {
+                    coefficient,
+                    column,
+                } => form.terms.push((column, FE::from(coefficient))),
+                LinearTerm::Constant(c) => form.constant += FE::from(c),
+            }
+        }
+        form
+    }
+
+    #[inline]
+    fn eval(&self, row: &[FE]) -> FE {
+        self.terms
+            .iter()
+            .fold(self.constant, |acc, &(c, k)| acc + row[c] * k)
+    }
+}
+
+/// The `B3L_XOR` sends of a table's interactions (the B2L tables' byte-table
+/// lookups) compiled once: each send's multiplicity and its `(op, a, b)` as
+/// linear forms, so a row's count allocates nothing (`count_xor_sends`'s
+/// counts).
+pub(crate) struct XorSends(Vec<(stark::lookup::Multiplicity, [LinForm; 3])>);
+
+impl XorSends {
+    pub(crate) fn of(interactions: Vec<stark::lookup::BusInteraction>) -> Self {
+        XorSends(
+            xor_sends(interactions)
+                .into_iter()
+                .map(|i| {
+                    assert!(i.values.len() >= 3, "a byte-table send is (op, a, b, ...)");
+                    let vals = core::array::from_fn(|k| LinForm::of(&i.values[k]));
+                    (i.multiplicity, vals)
+                })
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Every send's lookup of one filled `row` counted into `hist`.
+    pub(crate) fn count(&self, row: &[FE], hist: &mut TableHist) {
+        use math::field::traits::IsPrimeField;
+        for (mult, [op, a, b]) in &self.0 {
+            let m = GoldilocksField::canonical(mult.evaluate_with(|c| row[c]).value());
+            if m == 0 {
+                continue;
+            }
+            let at = |f: &LinForm| GoldilocksField::canonical(f.eval(row).value()) as usize;
+            let (op, a, b) = (at(op), at(a), at(b));
+            debug_assert!(a < 256 && b < 256, "a byte-table operand out of range");
+            hist.counts[op][a | (b << 8)] += m;
+        }
+    }
+}
+
 /// Count every `B3L_XOR` lookup `interactions` (the B2L tables' byte-table
-/// sends) make from one filled `row` into `hist`.
-fn count_xor_sends(
+/// sends) make from one filled `row` into `hist`: the reference the compiled
+/// count ([`XorSends`]) is tested against.
+#[cfg(test)]
+pub(crate) fn count_xor_sends(
     interactions: &[stark::lookup::BusInteraction],
     row: &[FE],
     hist: &mut TableHist,
@@ -1022,18 +1133,20 @@ pub(crate) fn b2l_fill_wide(
     let shape = B3lShape::of_program(program);
     let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
     let (round_sends, head_sends) = (
-        xor_sends(b2::round_interactions()),
-        xor_sends(b2::head_interactions()),
+        XorSends::of(b2::round_interactions()),
+        XorSends::of(b2::head_interactions()),
     );
     let mut rounds_all = zeroed_fe_vec(b2::ROUNDS * n * rw);
     let mut heads_all = zeroed_fe_vec(n * hw);
     let fill = |k: usize, rrows: &mut [FE], hrow: &mut [FE], h: &mut TableHist| {
         let prep = &g.data[k * g.width..(k + 1) * g.width];
         b2::fill_compression(hrow, rrows, prep, &records[k]);
-        for r in rrows.chunks(rw) {
-            count_xor_sends(&round_sends, r, h);
+        if !round_sends.is_empty() {
+            for r in rrows.chunks(rw) {
+                round_sends.count(r, h);
+            }
         }
-        count_xor_sends(&head_sends, hrow, h);
+        head_sends.count(hrow, h);
     };
     #[cfg(feature = "parallel")]
     let hist = {
@@ -1154,11 +1267,8 @@ pub(crate) fn b2l_fill_narrow(
     let g = &program.groups.b2l;
     let n = g.real_rows;
     let shape = B3lShape::of_program(program);
-    let (rw, hw) = (b2::round::NUM_COLUMNS, b2::head::NUM_COLUMNS);
-    let (round_sends, head_sends) = (
-        xor_sends(b2::round_interactions()),
-        xor_sends(b2::head_interactions()),
-    );
+    let rw = b2::round::NUM_COLUMNS;
+    let round_sends = XorSends::of(b2::round_interactions());
     let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
     let total = b2::ROUNDS * n;
     let mut hist = TableHist::default();
@@ -1182,7 +1292,7 @@ pub(crate) fn b2l_fill_narrow(
                 for (r, row) in rows.chunks(rw).enumerate() {
                     let global = b2::ROUNDS * k + r;
                     if (lo..hi).contains(&global) {
-                        count_xor_sends(&round_sends, row, &mut hists.counted);
+                        round_sends.count(row, &mut hists.counted);
                         let at = (global - lo) * rw;
                         scratch[at..at + rw].copy_from_slice(row);
                     }
@@ -1193,6 +1303,26 @@ pub(crate) fn b2l_fill_narrow(
         rounds.push(HeldTable::Narrow(packed));
         start += size;
     }
+    let (heads, part) = b2l_heads_narrow(program, records)?;
+    Some((rounds, heads, hist.merge(&part)))
+}
+
+/// The B2L head chunks filled block by block straight into their narrow
+/// columns, blocks in parallel, each compression's final state computed
+/// natively, with their byte-table counts. `None` when a value does not fit
+/// its column's width.
+fn b2l_heads_narrow(
+    program: &LfmProgram,
+    records: &[super::blake2b_lean::B2lValues],
+) -> Option<(Vec<HeldTable>, TableHist)> {
+    use super::blake2b_lean as b2;
+    let g = &program.groups.b2l;
+    let n = g.real_rows;
+    let shape = B3lShape::of_program(program);
+    let hw = b2::head::NUM_COLUMNS;
+    let head_sends = XorSends::of(b2::head_interactions());
+    let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
+    let mut hist = TableHist::default();
     let widths = b2l_head_widths();
     let mut heads = Vec::with_capacity(shape.b2l_heads().len());
     let mut start = 0usize;
@@ -1207,49 +1337,29 @@ pub(crate) fn b2l_fill_narrow(
             for k in lo..hi {
                 let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
                 b2::fill_compression_head(row, prep(k), &records[k]);
-                count_xor_sends(&head_sends, row, &mut hists.counted);
+                head_sends.count(row, &mut hists.counted);
             }
         })?;
         hist = hist.merge(&part);
         heads.push(HeldTable::Narrow(packed));
         start += size;
     }
-    Some((rounds, heads, hist))
+    Some((heads, hist))
 }
 
 /// The `B2L_SPREAD` table of a program's B2L rounds: every round's spread
 /// lookups counted (each compression's rounds refilled natively, in
 /// parallel), held as `hold` says (records as narrow).
-fn b2l_spread_table(
+pub(crate) fn b2l_spread_table(
     program: &LfmProgram,
     records: &[super::blake2b_lean::B2lValues],
     hold: B3lHold,
 ) -> HeldTable {
     use super::blake2b_lean as b2;
     let g = &program.groups.b2l;
-    let count = |k: usize, h: &mut b2::SpreadHist| {
+    let hist = spread_hist(records.len(), |k, h| {
         b2::count_compression_spread(&g.data[k * g.width..(k + 1) * g.width], &records[k], h);
-    };
-    #[cfg(feature = "parallel")]
-    let hist = {
-        use rayon::prelude::*;
-        (0..records.len())
-            .into_par_iter()
-            .with_min_len(1 << 12)
-            .fold(b2::SpreadHist::default, |mut h, k| {
-                count(k, &mut h);
-                h
-            })
-            .reduce(b2::SpreadHist::default, |a, b| a.merge(&b))
-    };
-    #[cfg(not(feature = "parallel"))]
-    let hist = {
-        let mut h = b2::SpreadHist::default();
-        for k in 0..records.len() {
-            count(k, &mut h);
-        }
-        h
-    };
+    });
     let data: Vec<FE> = b2::spread_rows(&hist)
         .iter()
         .flat_map(|r| r.map(FE::from))

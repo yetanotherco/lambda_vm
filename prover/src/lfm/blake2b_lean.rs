@@ -139,9 +139,23 @@ pub const SPREAD_DBL: i64 = 32;
 
 /// `x`'s even bits (`ODD = 0`) or odd bits as base-four digits.
 pub fn plane(x: u32, odd: u32) -> u64 {
-    (0..16).fold(0u64, |acc, i| {
-        acc | (u64::from((x >> (2 * i + odd)) & 1) << (2 * i))
-    })
+    // Bit `2i + odd` lands at bit `2i`: one shift and a mask.
+    u64::from((x >> odd) & 0x5555_5555)
+}
+
+/// An honest plane's digits back as bits: the inverse of [`plane`] on bits `2i + odd`.
+fn compact(p: u64) -> usize {
+    let mut x = p & 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF;
+    x = (x | (x >> 8)) & 0x0000_FFFF;
+    x as usize
+}
+
+/// Bits `2i + odd` of `x`, packed: [`plane`]'s digits as an index.
+fn bits_of(x: u32, odd: u32) -> usize {
+    compact(plane(x, odd))
 }
 
 /// A word's planes `[E_lo, O_lo, E_hi, O_hi]` as linear forms.
@@ -749,6 +763,88 @@ fn round_spread_values(row: &[u64], mut f: impl FnMut(u64, u64)) {
     }
 }
 
+/// The spread table's row offsets of the `S16`, `S15`, `S12`, `S8` and `S4` blocks.
+const AT16: usize = spread::BLOCKS[0].1;
+const AT15: usize = spread::BLOCKS[1].1;
+const AT12: usize = spread::BLOCKS[2].1;
+const AT8: usize = spread::BLOCKS[3].1;
+const AT4: usize = spread::BLOCKS[4].1;
+
+/// A word's four planes counted as `S16` lookups.
+fn count16(single: &mut [u64], x: u64) {
+    for h in 0..2 {
+        let half = (x >> (32 * h)) as u32;
+        single[AT16 + bits_of(half, 0)] += 1;
+        single[AT16 + bits_of(half, 1)] += 1;
+    }
+}
+
+/// The XOR residual of words `x` and `y` counted as doubled lookups: `X + Y − Z = 2·(X ∧ Y)`
+/// plane by plane.
+fn count_residual(dbl: &mut [u64], x: u64, y: u64) {
+    let z = x & y;
+    for h in 0..2 {
+        let half = (z >> (32 * h)) as u32;
+        dbl[bits_of(half, 0)] += 1;
+        dbl[bits_of(half, 1)] += 1;
+    }
+}
+
+/// [`SpreadHist::count_round_row`]'s counts of round `index` straight from its words, no row
+/// filled: the work vector `v` before it and the message `m`. Returns the vector after it (as
+/// [`fill_round_row`]).
+fn count_round_words(hist: &mut SpreadHist, index: u64, v: &[u64; 16], m: &[u64; 16]) -> [u64; 16] {
+    let [single, dbl] = &mut hist.counts;
+    for i in 0..4 {
+        count16(single, v[4 + i]);
+        count16(single, v[12 + i]);
+    }
+    let s = &SIGMA[(index % 10) as usize];
+    let mut w = *v;
+    for g in 0..8 {
+        let [a, b, c, d] = executor::blake2::LANES[g];
+        let (x, y) = (m[s[2 * g]], m[s[2 * g + 1]]);
+        let (a1, _, _) = add3(w[a], w[b], x);
+        let d1x = w[d] ^ a1;
+        let d1 = d1x.rotate_right(32);
+        let c1 = w[c].wrapping_add(d1);
+        let b1x = w[b] ^ c1;
+        let b1 = b1x.rotate_right(24);
+        let (a2, _, _) = add3(a1, b1, y);
+        let d2x = d1 ^ a2;
+        let d2 = d2x.rotate_right(16);
+        let c2 = c1.wrapping_add(d2);
+        let zx = b1 ^ c2;
+        for word in [a1, c1, a2, c2, d1x] {
+            count16(single, word);
+        }
+        for h in 0..2 {
+            let bh = (b1x >> (32 * h)) as u32;
+            single[AT12 + bits_of(bh & 0x00FF_FFFF, 0)] += 1;
+            single[AT12 + bits_of(bh & 0x00FF_FFFF, 1)] += 1;
+            single[AT4 + bits_of(bh >> 24, 0)] += 1;
+            single[AT4 + bits_of(bh >> 24, 1)] += 1;
+            let dh = (d2x >> (32 * h)) as u32;
+            single[AT8 + bits_of(dh & 0xFFFF, 0)] += 1;
+            single[AT8 + bits_of(dh & 0xFFFF, 1)] += 1;
+            single[AT8 + bits_of(dh >> 16, 0)] += 1;
+            single[AT8 + bits_of(dh >> 16, 1)] += 1;
+            let zh = (zx >> (32 * h)) as u32;
+            single[AT16 + bits_of(zh, 0)] += 1;
+            single[AT15 + (bits_of(zh, 1) & 0x7FFF)] += 1;
+        }
+        count_residual(dbl, w[d], a1);
+        count_residual(dbl, w[b], c1);
+        count_residual(dbl, d1, a2);
+        count_residual(dbl, b1, c2);
+        w[a] = a2;
+        w[b] = zx.rotate_right(63);
+        w[c] = c2;
+        w[d] = d2;
+    }
+    w
+}
+
 /// A linear form on a row of small integers (every term here is nonnegative).
 fn eval_lin(l: &Lin, row: &[u64]) -> u64 {
     l.terms
@@ -766,6 +862,17 @@ pub fn spread_prep_data() -> Vec<FE> {
 /// One compression's round spread lookups counted into `hist`: its twelve rounds refilled
 /// natively from its instruction group `prep` and record `values`.
 pub fn count_compression_spread(prep: &[FE], values: &B2lValues, hist: &mut SpreadHist) {
+    let (_, mut v, m) = compression_start(prep, values);
+    for r in 0..ROUNDS {
+        v = count_round_words(hist, r as u64, &v, &m);
+    }
+}
+
+/// [`count_compression_spread`] the slow way, every round row filled and its lookups read back
+/// through the AIR's wiring ([`SpreadHist::count_round_row`]): the reference the word count is
+/// tested against.
+#[cfg(test)]
+pub fn count_compression_spread_rows(prep: &[FE], values: &B2lValues, hist: &mut SpreadHist) {
     let (tag, mut v, m) = compression_start(prep, values);
     let mut row = [0u64; round::NUM_COLUMNS];
     for r in 0..ROUNDS {
