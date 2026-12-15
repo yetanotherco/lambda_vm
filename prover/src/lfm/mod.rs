@@ -147,7 +147,6 @@ mod level_chain_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod levels_tests;
 
 #[cfg(test)]

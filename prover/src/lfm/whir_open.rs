@@ -35,12 +35,12 @@ impl RootLanes {
         let first = b.unpack(digest[0]);
         // An unused slot repeats the first word, as `WrapDigest::from_cell`'s
         // does: nothing reads past `len`.
-        let second = match digest.cells() {
-            [_, second] => b.unpack(*second),
-            _ => first,
-        };
+        let mut words = [first; MAX_DIGEST_CELLS];
+        for (k, cell) in digest.cells().iter().enumerate().skip(1) {
+            words[k] = b.unpack(*cell);
+        }
         Self {
-            words: [first, second],
+            words,
             len: digest.len() as u8,
         }
     }

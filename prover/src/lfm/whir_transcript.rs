@@ -21,9 +21,6 @@ pub const COORDINATES_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 /// Bytes one felt occupies in the sponge's stream.
 const BYTES_PER_FELT: usize = 8;
 
-/// Words a byte hash's 32-byte digest occupies: two of four `u32` lanes.
-const BYTE_DIGEST_WORDS: usize = super::layout::b3l::DIGEST_WORDS;
-
 /// The WHIR transcript, replayed: the byte sponge (`TranscriptReplay`) under
 /// the builder's byte hash. A clone is a fork: the host's
 /// `transcript.clone()`, as the block's per-group forks take it.
@@ -72,10 +69,11 @@ impl WhirTranscript {
     pub fn absorb_digest_lanes(&mut self, _b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         assert_eq!(
             lanes.len(),
-            BYTE_DIGEST_WORDS,
-            "a BLAKE3 digest is two words of u32 lanes"
+            super::edsl::NODE_WORDS,
+            "a node is two words of u32 lanes (three under blake2b-320)"
         );
-        let halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        halves.truncate(super::edsl::NODE_HALVES);
         append_runtime_halves(&mut self.t, &halves);
     }
 
@@ -139,8 +137,8 @@ pub const fn sample_ext_rows() -> usize {
     1
 }
 
-/// Felts a squeeze's digest occupies when it is re-absorbed: 32 bytes.
-pub const DIGEST_FELTS: usize = 4;
+/// Felts a root occupies when it is absorbed: 32 bytes (40 under `blake2b-320`).
+pub const DIGEST_FELTS: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES / 8;
 
 /// Start the cost schedule from the caller's transcript state. A nested verifier inherits the
 /// statement and earlier tables' absorbs.
@@ -161,8 +159,13 @@ pub struct ByteSpongeEntry {
     pub out_pos: usize,
 }
 
-/// Bytes a squeeze re-absorbs: its 32 reversed digest bytes.
-const SQUEEZE_BYTES: usize = 32;
+/// Bytes a squeeze re-absorbs: its 32 reversed digest bytes (after the carried 8 under
+/// `blake2b-320`: `Blake2b320Sponge`).
+const SQUEEZE_BYTES: usize = if cfg!(feature = "blake2b-320") {
+    40
+} else {
+    32
+};
 
 /// 64-bit candidates one BLAKE3 coordinate draws
 /// (`Blake3StdTranscriptHash::CANDIDATES_PER_COORDINATE`).

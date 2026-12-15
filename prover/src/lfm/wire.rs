@@ -244,15 +244,16 @@ impl Wire for u32 {
 }
 
 impl Wire for Commitment {
-    const MIN_BYTES: usize = 32;
+    const MIN_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
     fn put(&self, out: &mut Out) {
         out.extend_from_slice(self);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        let mut d = [0u8; 32];
-        d.copy_from_slice(r.take(32)?);
-        Ok(crate::b2h::from32(d))
+        // The node width: 32 bytes, 40 under `blake2b-320` (what `put` writes).
+        let mut d = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        d.copy_from_slice(r.take(multilinear::whir_hash::WHIR_DIGEST_BYTES)?);
+        Ok(d)
     }
 }
 

@@ -306,6 +306,40 @@ fn b2h_m1_basic_program_levels() {
     );
     let plan = b3_plan(&elf, &proof, &format);
     let levels = derive_levels(&plan, true).expect("the levels derive");
+    // The shapes before any level proves (the cells are the derived programs'; a prove that does
+    // not fit in memory still reports them).
+    for (k, level) in levels.iter().enumerate() {
+        let a = &level.build.artifacts;
+        let airs = super::wlfm::WlfmAirs {
+            lfm: super::wlfm::whir_lfm_airs(&super::wlfm::air_options()),
+            lfm_chunks: a.lfm_chunks.clone(),
+            b3l: super::b3l_tables::B3lAirs::new(&a.b3l, &super::wlfm::air_options()),
+        };
+        let refs = airs.air_refs();
+        let shapes = super::wlfm::table_shapes(&refs, &a.table_num_vars);
+        let cells: u64 = shapes.iter().map(|&(w, nv)| (w as u64) << nv).sum();
+        let lean_from = refs.len() - a.b3l.num_tables();
+        let hash_tables = a.b3l.rounds.len()
+            + a.b3l.heads.len()
+            + a.b3l.b2l_rounds().len()
+            + a.b3l.b2l_heads().len();
+        let hash_cells: u64 = shapes[lean_from..lean_from + hash_tables]
+            .iter()
+            .map(|&(w, nv)| (w as u64) << nv)
+            .sum();
+        println!(
+            "M1 hash={} derived level {}: {} instructions · B3L {} · B2L {} · tables {} · cells {} \
+             (hash tables {})",
+            multilinear::whir_hash::WHIR_HASH_NAME,
+            k + 1,
+            level.program.instrs.len(),
+            level.program.groups.b3l.real_rows,
+            level.program.groups.b2l.real_rows,
+            refs.len(),
+            cells,
+            hash_cells
+        );
+    }
     let (proofs, secs) = prove_levels(&plan, &levels, &proof).expect("every level proves");
     for (k, (level, p)) in levels.iter().zip(&proofs).enumerate() {
         let a = &level.build.artifacts;
@@ -2634,6 +2668,7 @@ fn level_1_lands_in_at_most_64_pieces_that_tile_its_arena() {
 /// there are several); `RTA_L1_STACKS` (`card`, `retired`, `host`, or unset:
 /// as the levels' prover places them) places its prepared stacks. `RTA_BESIDE`,
 /// `RTA_BUILD_BESIDE`, `RTA_LEVELS` and `RTA_RUNS` do not apply to it.
+#[cfg(not(feature = "blake2b-320"))] // PoC: default_block_tests is a 32-byte-node module
 #[test]
 #[ignore = "a real block and its levels: box only"]
 fn rta_a_real_block_through_its_levels() {
