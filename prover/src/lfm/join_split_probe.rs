@@ -157,7 +157,7 @@ fn join_split_probe() {
     .unwrap();
     eprintln!("JS SHIPMENT secs={:.3}", t.elapsed().as_secs_f64());
     let t = Instant::now();
-    let checked = check_before_return(shipment).unwrap();
+    let checked = check_shipment(shipment).unwrap();
     eprintln!("JS FILE CHECK secs={:.6}", t.elapsed().as_secs_f64());
     let digest = sha2::Sha256::digest(&checked.file);
     std::fs::create_dir_all(&out).unwrap();
