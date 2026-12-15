@@ -1732,9 +1732,7 @@ fn commit_under(
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
-        // Route 2 pair, piece 5: a cluster process names its ONE card; a closing level commits
-        // there as on one card.
-        if artifacts.prep == WlfmPrep::Closing && cards.len() != 1 {
+        if artifacts.prep == WlfmPrep::Closing {
             return Err("a closing level (PoC) is one card's, not indexed cards'".into());
         }
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
