@@ -442,16 +442,43 @@ impl FixedVerifier {
     /// byte names the fixed chain; its statement must take [`Self::fixed_route`] (a disagreement is
     /// a refusal); then the words from the statement and the direct outputs (N5), the tight decode
     /// and the last proof against the entry's artifacts. No fallback after a failed proof. A panic
-    /// anywhere on the way is a refusal ([`guarded`]).
+    /// anywhere on the way is a refusal ([`guarded`]). The tests' entry; a consumer goes through
+    /// [`LoadedFixedKey::verify`], which also checks the chain configuration.
+    #[cfg(test)]
     pub(crate) fn verify_file(&self, bytes: &[u8]) -> Result<(), String> {
         guarded("the fixed verify", || self.verify_file_unguarded(bytes))
     }
 
+    #[cfg(test)]
     fn verify_file_unguarded(&self, bytes: &[u8]) -> Result<(), String> {
-        let (compression, file) = crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(
+        let (compression, file) = self.decode(bytes)?;
+        self.verify_decoded(compression, &file)
+    }
+
+    /// The file decoded under the entry's compression (the version byte names the fixed chain).
+    fn decode(
+        &self,
+        bytes: &[u8],
+    ) -> Result<
+        (
+            crate::lfm::last_level::ProofCompression,
+            crate::lfm::levels_file::BlockLevelsFile,
+        ),
+        String,
+    > {
+        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(
             bytes,
             Some(self.entry.compression),
-        )?;
+        )
+    }
+
+    /// [`Self::verify_file`] after the decode: a caller that already decoded the file (to read
+    /// its public output) verifies it without a second decode.
+    fn verify_decoded(
+        &self,
+        compression: crate::lfm::last_level::ProofCompression,
+        file: &crate::lfm::levels_file::BlockLevelsFile,
+    ) -> Result<(), String> {
         let body = crate::lfm::last_level::fixed_file_body(&file.last_level, compression)?;
         let st = file.statement.view();
         let a = self
@@ -492,11 +519,59 @@ pub struct FixedAccepted {
     pub output: Vec<u8>,
 }
 
+/// A fixed-key entry loaded once for a long-running consumer: the load (the entry's checks and
+/// the re-derivation, 20-30 s on a pool) is paid once, and every file after it costs only its own
+/// verify. Each file's public output is decoded and its chain configuration checked before the
+/// proof, file by file. The entry is trusted like the verifier binary and the ELF.
+pub struct LoadedFixedKey {
+    verifier: FixedVerifier,
+}
+
+impl LoadedFixedKey {
+    /// Load `entry` (bytes) for `elf` under the default block format and the verifier's
+    /// `compression` (a verifier-side constant; [`fixed_entry_compression`] reads the entry's).
+    pub fn load(
+        entry: &[u8],
+        elf: &[u8],
+        compression: crate::lfm::last_level::ProofCompression,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            verifier: FixedVerifier::load(entry, elf, &BlockFormat::DEFAULT, compression)?,
+        })
+    }
+
+    /// The compression profile this key verifies.
+    pub fn compression(&self) -> crate::lfm::last_level::ProofCompression {
+        self.verifier.entry.compression
+    }
+
+    /// Verify one route-2 fixed-chain file: decoded once, its ethrex output decoded and its chain
+    /// configuration checked, then the proof. A panic anywhere is a refusal.
+    pub fn verify(
+        &self,
+        proof: &[u8],
+        chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
+    ) -> Result<FixedAccepted, String> {
+        let v = &self.verifier;
+        let (compression, file) = guarded("the fixed verify", || v.decode(proof))?;
+        let output = guarded("the fixed verify", || {
+            executor::ethrex_output::EthrexOutput::decode(&file.statement.public_output)
+        })?;
+        output.check_chain_config(chain_config_hash)?;
+        guarded("the fixed verify", || v.verify_decoded(compression, &file))?;
+        Ok(FixedAccepted {
+            chain_config_hash: output.chain_config_hash,
+            output: file.statement.public_output.clone(),
+        })
+    }
+}
+
 /// ★ Piece 9's public entry (`cli verify --fixed-key`): verify a route-2 fixed-chain file against
 /// a fixed-key entry for `elf`, under the default block format and the verifier's `compression`.
 /// The ethrex guest's public output is decoded and its chain configuration checked before the
 /// proof (as the levels verifier does). With `repeat > 0` the file is verified `repeat` more times
-/// in the same process (the entry stays loaded): the warm number.
+/// in the same process (the entry stays loaded): the warm number. A consumer verifying many
+/// files loads a [`LoadedFixedKey`] once instead.
 pub fn verify_fixed_ethrex(
     proof: &[u8],
     elf: &[u8],
@@ -505,41 +580,43 @@ pub fn verify_fixed_ethrex(
     chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
     repeat: usize,
 ) -> Result<(FixedVerifyTimes, FixedAccepted), String> {
-    let format = BlockFormat::DEFAULT;
     let t = std::time::Instant::now();
-    let verifier = FixedVerifier::load(entry, elf, &format, compression)?;
+    let key = LoadedFixedKey::load(entry, elf, compression)?;
     let load_s = t.elapsed().as_secs_f64();
-    let verify = || -> Result<FixedAccepted, String> {
-        let (_, file) = guarded("the fixed verify", || {
-            crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(proof, Some(compression))
-        })?;
-        let output = guarded("the fixed verify", || {
-            executor::ethrex_output::EthrexOutput::decode(&file.statement.public_output)
-        })?;
-        output.check_chain_config(chain_config_hash)?;
-        verifier.verify_file(proof)?;
-        Ok(FixedAccepted {
-            chain_config_hash: output.chain_config_hash,
-            output: file.statement.public_output.clone(),
-        })
-    };
-    let t = std::time::Instant::now();
-    let accepted = verify()?;
-    let first_s = t.elapsed().as_secs_f64();
-    let mut warm = Vec::with_capacity(repeat);
-    for _ in 0..repeat {
-        let t = std::time::Instant::now();
-        verify()?;
-        warm.push(t.elapsed().as_secs_f64());
-    }
-    warm.sort_by(f64::total_cmp);
+    let (first_s, warm_median_s, accepted) =
+        time_fixed_verify(&key, proof, chain_config_hash, repeat)?;
     Ok((
         FixedVerifyTimes {
             load_s,
             first_s,
-            warm_median_s: warm.get(warm.len() / 2).copied().unwrap_or(first_s),
+            warm_median_s,
             warm_runs: repeat,
         },
+        accepted,
+    ))
+}
+
+/// One file through a loaded key: the first verify's seconds, the median of `repeat` more (the
+/// first when `repeat` is 0), and what the first accepted.
+pub fn time_fixed_verify(
+    key: &LoadedFixedKey,
+    proof: &[u8],
+    chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
+    repeat: usize,
+) -> Result<(f64, f64, FixedAccepted), String> {
+    let t = std::time::Instant::now();
+    let accepted = key.verify(proof, chain_config_hash)?;
+    let first_s = t.elapsed().as_secs_f64();
+    let mut warm = Vec::with_capacity(repeat);
+    for _ in 0..repeat {
+        let t = std::time::Instant::now();
+        key.verify(proof, chain_config_hash)?;
+        warm.push(t.elapsed().as_secs_f64());
+    }
+    warm.sort_by(f64::total_cmp);
+    Ok((
+        first_s,
+        warm.get(warm.len() / 2).copied().unwrap_or(first_s),
         accepted,
     ))
 }
