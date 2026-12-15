@@ -916,17 +916,19 @@ mod tests {
     }
 
     /// The end-to-end inputs (box CPU): for each fixed-chain file of `FIXED_FILES` (version 6), the
-    /// entry of its own statement at compression 4, written to `ENTRY_OUT_DIR/<block>.entry`
-    /// (`<block>` the file name before `.fixed.bin`). Prints the bytes and the build seconds.
+    /// entry of its own statement at compression `ENTRY_C` (3 or 4; 4 when unset), written to
+    /// `ENTRY_OUT_DIR/<block>.entry` (`<block>` the file name before `.fixed.bin`). Prints the bytes
+    /// and the build seconds.
     #[test]
-    #[ignore = "needs CENSUS_ELF, FIXED_FILES and ENTRY_OUT_DIR; box CPU"]
+    #[ignore = "needs CENSUS_ELF, FIXED_FILES and ENTRY_OUT_DIR (ENTRY_C optional); box CPU"]
     fn write_the_fixed_key_entries_of_fixed_files() {
         use crate::lfm::last_level::ProofCompression;
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
         let files = std::env::var("FIXED_FILES").expect("FIXED_FILES");
         let out = std::path::PathBuf::from(std::env::var("ENTRY_OUT_DIR").expect("ENTRY_OUT_DIR"));
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        let c = ProofCompression::Four;
+        let code = std::env::var("ENTRY_C").map_or(4, |v| v.parse::<u8>().expect("ENTRY_C"));
+        let c = ProofCompression::from_compression_code(code).expect("ENTRY_C is 3 or 4");
         for path in files.split(':') {
             let bytes = std::fs::read(path).expect("fixed file");
             let (_, file) =
