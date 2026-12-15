@@ -77,35 +77,114 @@ impl FixedOutputReset for Blake2b320Sponge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle_tree::{
+        backends::types::{BatchBlake2b256Backend, BatchBlake2b320Backend},
+        traits::IsMerkleTreeBackend,
+    };
+    use alloc::format;
     use digest::Digest;
+    use math::field::goldilocks::GoldilocksField;
 
-    /// RFC 7693 Appendix A: BLAKE2b-512("abc") begins `ba80a53f981c4d0d`. The
-    /// parameterised digests differ from a truncation (the digest length is
-    /// in the parameter block), so pin that they are not truncations.
+    // RFC 7693 Appendix A, all 64 bytes.
     #[test]
-    fn blake2b_digests_are_parameterised_not_truncated() {
-        let full = blake2::Blake2b512::digest(b"abc");
-        assert_eq!(&full[..8], &[0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d]);
-        let d32 = Blake2b256::digest(b"abc");
-        let d40 = Blake2b320::digest(b"abc");
-        assert_ne!(&d32[..], &full[..32]);
-        assert_ne!(&d40[..32], &d32[..]);
+    fn blake2b_512_matches_rfc_7693() {
+        assert_eq!(
+            format!("{:x}", blake2::Blake2b512::digest(b"abc")),
+            concat!(
+                "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1",
+                "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+            ),
+        );
     }
 
-    /// The sponge's squeeze is the BLAKE2b-320 digest's first 32 bytes, and the
-    /// next absorption starts from the other 8.
+    // Python hashlib.blake2b(message, digest_size=32 or 40).hexdigest().
+    // Boundary inputs are bytes(range(n)). Each parent is two all-zero nodes.
+    #[test]
+    fn blake2b_digests_match_hashlib() {
+        const PARENT_256: &str = "0eb923b0cbd24df54401d998531feead35a47a99f4deed205de4af81120f9761";
+        const PARENT_320: &str =
+            "3bdb5b9b4e92e8f3f32fc35e9edd060c2052617d820e43e7b885d3df296b7eeea87afe87b9964baf";
+        let boundary: [u8; 129] = core::array::from_fn(|i| i as u8);
+        let vectors: [(&str, &[u8], &str, &str); 7] = [
+            (
+                "empty",
+                b"",
+                "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8",
+                "2e316d2c76c9760df1e604e4ffd1aa5ac6c6ac50aaa8071f7313ea931e205da084bbae9a2019f6aa",
+            ),
+            (
+                "abc",
+                b"abc",
+                "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319",
+                "8ad6d6166cdc8c2ffd5f25c5e7f957513b4a0e6661e998c3744a101363ac6e352858b0d412d5c322",
+            ),
+            (
+                "127 bytes",
+                &boundary[..127],
+                "f2fe67ff342e21b8f45e8f2e0bcd1d9243245d50ee6c78042e9c491388791c72",
+                "0d9e0d97c4e5c1f400e36c7c8963072c908dd72d9e68bf570eda4f8dbddf89a06d6bc6f2c92e49ec",
+            ),
+            (
+                "128 bytes",
+                &boundary[..128],
+                "c3582f71ebb2be66fa5dd750f80baae97554f3b015663c8be377cfcb2488c1d1",
+                "47e2250c0b72f64d8cc793d04bbc0f9df3d5e202920144e152a24e0d59f6af30e0fe3ac6f58db0a3",
+            ),
+            (
+                "129 bytes",
+                &boundary,
+                "f7f3c46ba2564ff4c4c162da1f5b605f9f1c4aa6a20652a9f9a337c1a2f5b9c9",
+                "512770d521e6b5e299b481f1db41f93bd56a8efe9fed9c8a6ad9c4aa55a1c7b2a10d4a6931972476",
+            ),
+            (
+                "64 zero bytes",
+                &[0; 64],
+                PARENT_256,
+                "b957dade638d55091c74634246b953d73f2007bcf8959e0dda5af08e6c52a7a20441d55a82259c8b",
+            ),
+            (
+                "80 zero bytes",
+                &[0; 80],
+                "143aa0da2b6a4ca39eee3ee50a6536d75eedff3b5ef0229a6d603afa7854d5b8",
+                PARENT_320,
+            ),
+        ];
+        for (name, input, expected256, expected320) in vectors {
+            assert_eq!(
+                format!("{:x}", Blake2b256::digest(input)),
+                expected256,
+                "256: {name}"
+            );
+            assert_eq!(
+                format!("{:x}", Blake2b320::digest(input)),
+                expected320,
+                "320: {name}"
+            );
+        }
+        let parent256: Output<Blake2b256> =
+            BatchBlake2b256Backend::<GoldilocksField>::hash_new_parent(&[0; 32], &[0; 32]).into();
+        let parent320: Output<Blake2b320> =
+            BatchBlake2b320Backend::<GoldilocksField>::hash_new_parent(&[0; 40], &[0; 40]).into();
+        assert_eq!(format!("{parent256:x}"), PARENT_256);
+        assert_eq!(format!("{parent320:x}"), PARENT_320);
+    }
+
+    // hashlib.blake2b(bytes.fromhex("2858b0d412d5c322") + b"x", digest_size=40).
+    // Those eight bytes are the suffix of the 40-byte "abc" known answer.
     #[test]
     fn the_sponge_carries_its_last_eight_bytes() {
         let mut s = Blake2b320Sponge::default();
         Update::update(&mut s, b"abc");
         let out = Digest::finalize_reset(&mut s);
-        let full = Blake2b320::digest(b"abc");
-        assert_eq!(&out[..], &full[..32]);
+        assert_eq!(
+            format!("{out:x}"),
+            "8ad6d6166cdc8c2ffd5f25c5e7f957513b4a0e6661e998c3744a101363ac6e35",
+        );
         Update::update(&mut s, b"x");
         let next = Digest::finalize(s);
-        let mut expect = Blake2b320::new();
-        Digest::update(&mut expect, &full[32..]);
-        Digest::update(&mut expect, b"x");
-        assert_eq!(&next[..], &expect.finalize()[..32]);
+        assert_eq!(
+            format!("{next:x}"),
+            "86aaf7e45ec26f13eebfc8db1803a6196e3e8b38e1baa58b26f9dae375cc5257",
+        );
     }
 }

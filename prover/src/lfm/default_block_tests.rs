@@ -286,10 +286,15 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 
     // The security target, and at production the base chain's round-0
     // queries and grind at its tallest stack.
-    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, 128);
+    let (target, queries) = if cfg!(feature = "security-160") {
+        (160, 294)
+    } else {
+        (128, 229)
+    };
+    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, target);
     if !crate::security_posture::TEST_POSTURE {
         let config = f.chain_config(&[(1, 27)]);
-        assert_eq!((config.num_queries, config.grind.query), (229, 18));
+        assert_eq!((config.num_queries, config.grind.query), (queries, 18));
     }
 
     // The levels' own chain, by name: every level's levers and the last
@@ -302,7 +307,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // At production, the three chains of the default block at a 2^27 stack
     // (the base's, level 1's, the last level's under the base's round form):
     // each one's fold word, every round's query count, its grind and its cap.
-    if !crate::security_posture::TEST_POSTURE {
+    if !crate::security_posture::TEST_POSTURE && !cfg!(feature = "security-160") {
         let shapes = [(1usize, 27usize)];
         let rounds = Some(3u8);
         let level = |levers: &super::wlfm::WlfmLevers| {

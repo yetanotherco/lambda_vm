@@ -4,7 +4,9 @@
 //!
 //! # Production security
 //!
-//! The production target is 128 bits. The weakest round has 129.06 bits under
+//! The default WHIR target is 128 bits. The `security-160` Cargo feature sizes
+//! WHIR queries for 160 with 18 query-grinding bits. The default posture's
+//! weakest round has 129.06 bits under
 //! [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 //! (mutual correlated agreement up to the Johnson radius), whose bound is
 //! proven in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked in
@@ -52,12 +54,11 @@
 //! both, so it prints the build's posture (`RTA POSTURE: …`) and refuses to
 //! run when `RTA_POSTURE` names another.
 //!
-//! # Production is unchanged
+//! # Default proof bytes
 //!
-//! Outside that one binary every function here is the identity (or returns
-//! today's constant), so every production proof keeps its bytes; the pins in
-//! the default lib-test binary (e.g. the production chain programs'
-//! digests in `lfm::whir_chain_tests`) say so.
+//! With both features off, each function here is the identity or returns a
+//! default constant. The default lib-test binary pins the production chain
+//! programs' digests in `lfm::whir_chain_tests`.
 
 use stark::proof::options::ProofOptions;
 
@@ -99,10 +100,11 @@ pub const fn whir_grind_bits(bits: u8) -> u8 {
 
 /// The query count a W-LFM chain at blowup 4 runs in this build, `derived`
 /// being the count the rule gives it: the pinned
-/// [`crate::lfm::wlfm::WLFM_B4_QUERIES`], or `derived` under the test posture.
+/// [`crate::lfm::wlfm::WLFM_B4_QUERIES`] by default, or `derived` under
+/// the test posture or with `security-160`.
 #[cfg(feature = "parallel")]
 pub const fn wlfm_b4_queries(derived: usize) -> usize {
-    if TEST_POSTURE {
+    if TEST_POSTURE || cfg!(feature = "security-160") {
         derived
     } else {
         crate::lfm::wlfm::WLFM_B4_QUERIES
@@ -175,24 +177,143 @@ mod tests {
         format!("{o:?}")
     }
 
-    /// The production chain at the block's tallest stack: Q 229 at 18
+    /// The default profile's chain at the block's tallest stack: Q 229 at 18
     /// query-grind bits (the default format), whatever this binary's posture.
-    fn production_q_at_25() -> (usize, u8) {
+    fn default_q_at_25() -> (usize, u8) {
         let c = multilinear::whir_chain::ChainConfig::with_security_folds(
             ZfFormat::DEFAULT.whir_log_blowup(),
             crate::zf_format::PRODUCTION_WHIR_LOG_FOLDING,
             ZfFormat::DEFAULT.whir_folds,
             25,
-            crate::multilinear_prove::CHAIN_SECURITY_BITS,
+            128,
             ZfFormat::DEFAULT.whir_grind_bits(),
         );
         (c.num_queries, c.grind.query)
     }
 
-    /// ★ Without the feature this binary is production: every function above
-    /// is the identity or today's constant, and the production sites build
-    /// today's parameters (Q 229 and 18 bits on the chains, Q 112 and 20 bits
-    /// on the LFM proofs, Q 110 and 20 bits on the STARK base).
+    /// D-160BIT-BLAKE2B-astra §1, at a 27-variable stack with a seven-round
+    /// union. Only include rounds that open positions before or at the cutoff.
+    #[cfg(all(feature = "parallel", not(feature = "test-security")))]
+    #[test]
+    fn whir_query_profiles_match_the_design_table() {
+        use crate::block_whir::BlockFormat;
+        use crate::lfm::{
+            last_level::ProofCompression,
+            levels::{LEVEL_RATE, level_levers},
+            wlfm::{WlfmLevers, WlfmRate, wlfm_config_levers},
+        };
+        use multilinear::{
+            query_count::num_queries,
+            whir_chain::{ChainConfig, RoundForm},
+        };
+
+        const VARS: usize = 27;
+        let shapes = [(1, VARS)];
+        let level = |rate, levers: WlfmLevers| {
+            wlfm_config_levers(rate, &levers, Some(3), &shapes).expect("level config")
+        };
+        let final_level = |compression: ProofCompression| {
+            let last = compression.last();
+            level(last.rate, last.levers())
+        };
+        let rows: [(&str, ChainConfig, &[usize], &[usize], &[usize]); 6] = [
+            (
+                "Base",
+                BlockFormat::DEFAULT.chain_config(&shapes),
+                &[1, 4, 5, 6],
+                &[229, 57, 46, 39],
+                &[294, 74, 59, 49],
+            ),
+            (
+                "Inner",
+                level(LEVEL_RATE, level_levers()),
+                &[1, 4, 5, 6, 7, 8, 9],
+                &[229, 57, 46, 39, 33, 29, 26],
+                &[294, 74, 59, 49, 43, 37, 33],
+            ),
+            (
+                "Final compression 1",
+                final_level(ProofCompression::One),
+                &[2, 4, 6, 8, 10],
+                &[114, 57, 39, 29, 24],
+                &[147, 74, 49, 37, 30],
+            ),
+            (
+                "Final compression 2",
+                final_level(ProofCompression::Two),
+                &[2, 4, 6, 8, 10],
+                &[114, 57, 39, 29, 24],
+                &[147, 74, 49, 37, 30],
+            ),
+            (
+                "Final compression 3",
+                final_level(ProofCompression::Three),
+                &[3, 5, 7, 9, 11],
+                &[76, 46, 33, 26, 22],
+                &[98, 59, 43, 33, 28],
+            ),
+            (
+                "Final compression 4",
+                final_level(ProofCompression::Four),
+                &[4, 6, 8, 10, 12],
+                &[57, 39, 29, 24, 20],
+                &[74, 49, 37, 30, 26],
+            ),
+        ];
+        let active_target = if cfg!(feature = "security-160") {
+            160
+        } else {
+            128
+        };
+        for (name, config, rates, q128, q160) in rows {
+            let RoundForm::Whir(rounds) = config.format.rounds else {
+                panic!("{name} has no round form");
+            };
+            assert_eq!(rounds.security_bits(), active_target, "{name} target");
+            assert_eq!(rounds.union_rounds(), 7, "{name} round union");
+            assert_eq!(config.grind.query, 18, "{name} query grind");
+            let openings = config
+                .final_round(VARS)
+                .map_or(config.rounds(VARS), |(r, _)| r + 1);
+            assert_eq!(
+                &config.round_log_blowups(VARS)[..openings],
+                rates,
+                "{name} rates"
+            );
+            for (target, expected) in [(128, q128), (160, q160)] {
+                let profile = if target == active_target {
+                    config
+                } else {
+                    let mut alternative = config
+                        .with_whir_rounds(rounds.shrink(), target, VARS)
+                        .expect("same round schedule");
+                    alternative.num_queries = num_queries(
+                        config.log_blowup,
+                        rounds.union_rounds(),
+                        target,
+                        config.grind.query,
+                    );
+                    alternative
+                };
+                let queries = profile.round_queries(VARS);
+                println!(
+                    "{name} · rates {rates:?} · T={target} · {:?}",
+                    &queries[..openings]
+                );
+                assert_eq!(&queries[..openings], expected, "{name} at T={target}");
+            }
+        }
+        // The legacy blowup-4 W-LFM entry has its own 128-bit-era pin.
+        let legacy = wlfm_config_levers(WlfmRate::Four, &level_levers(), None, &shapes)
+            .expect("legacy blowup-4 config");
+        assert_eq!(
+            legacy.num_queries,
+            if active_target == 160 { 147 } else { 141 }
+        );
+    }
+
+    /// Without the test feature this binary uses the selected WHIR profile
+    /// and the default STARK options.
     #[cfg(not(feature = "test-security"))]
     #[test]
     fn without_the_feature_the_posture_is_production() {
@@ -200,17 +321,25 @@ mod tests {
         assert!(!std::hint::black_box(TEST_POSTURE));
         assert_eq!(name(), "production");
         assert_eq!(banner(), None);
-        assert_eq!(chain_security_bits(), 128);
+        let security_160 = cfg!(feature = "security-160");
+        let (target, queries) = if security_160 { (160, 294) } else { (128, 229) };
+        assert_eq!(chain_security_bits(), target);
         assert_eq!(whir_grind_bits(18), 18);
         assert_eq!(whir_grind_bits(20), 20);
         #[cfg(feature = "parallel")]
-        assert_eq!(wlfm_b4_queries(7), 141);
+        assert_eq!(wlfm_b4_queries(7), if security_160 { 7 } else { 141 });
         let preset = crate::recursion::Preset::Blowup4.options();
         assert_eq!(debug(&stark_options(preset.clone())), debug(&preset));
 
-        assert_eq!(production_q_at_25(), (229, 18));
+        assert_eq!(default_q_at_25(), (229, 18));
         let chain = crate::multilinear_prove::chain_config_under(&ZfFormat::DEFAULT, &[(1, 25)]);
-        assert_eq!((chain.num_queries, chain.grind.query), (229, 18));
+        assert_eq!((chain.num_queries, chain.grind.query), (queries, 18));
+        let format = ZfFormat {
+            whir_grind_bits: 20,
+            ..ZfFormat::DEFAULT
+        };
+        let chain = crate::multilinear_prove::chain_config_under(&format, &[(1, 25)]);
+        assert_eq!(chain.grind.query, if security_160 { 18 } else { 20 });
         let wrap = crate::lfm::proof::aggregation_wrap_options_under(&ZfFormat::DEFAULT);
         assert_eq!(
             (wrap.fri_number_of_queries, wrap.grinding_factor),
@@ -240,7 +369,7 @@ mod tests {
         #[cfg(feature = "parallel")]
         assert_eq!(wlfm_b4_queries(7), 7);
 
-        assert_eq!(production_q_at_25(), (229, 18));
+        assert_eq!(default_q_at_25(), (229, 18));
         let chain = crate::multilinear_prove::chain_config_under(&ZfFormat::DEFAULT, &[(1, 25)]);
         assert_eq!((chain.num_queries, chain.grind.query), (54, 8));
         assert_eq!(

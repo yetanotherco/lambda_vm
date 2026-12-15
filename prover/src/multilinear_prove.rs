@@ -48,7 +48,8 @@ pub fn chain_config(shapes: &[Shape]) -> ChainConfig {
 /// height charged is the larger of the widest table's `one_stack` and the
 /// height all the shapes would stack to together under the format's cap, which
 /// bounds every group's from above ([`multilinear_table::stack_height`] is
-/// monotone). At the default format (first6, blowup 2, 18 query-grind bits) Q
+/// monotone). At the default 128-bit target (first6, blowup 2, 18
+/// query-grind bits) Q
 /// is 229 at every height of 23 or more, 228 from 15 to 22, 227 from 8 to 14,
 /// 226 at 7 and 224 at 6 (`the_query_count_by_tallest_stack_at_the_default`).
 /// On a block the charge does not move Q: BITWISE (21 columns of 2^20 rows)
@@ -64,23 +65,33 @@ pub fn chain_config_under(format: &crate::zf_format::ZfFormat, shapes: &[Shape])
     // to buy back the bits.
     // The rate is the format's (`LAMBDA_VM_ZF_WHIR_BLOWUP`, blowup 2 by
     // default), and Q follows from it by the same rule.
+    let mut grind = format
+        .whir_grind
+        .bits(crate::security_posture::whir_grind_bits(
+            format.whir_grind_bits,
+        ));
+    if cfg!(feature = "security-160") {
+        // The profile fixes the query cost even under a measuring format.
+        grind.query =
+            crate::security_posture::whir_grind_bits(crate::zf_format::PRODUCTION_WHIR_GRIND_BITS);
+    }
     let config = ChainConfig::with_security_folds(
         format.whir_log_blowup(),
         crate::zf_format::PRODUCTION_WHIR_LOG_FOLDING,
         format.whir_folds,
         tallest,
         crate::security_posture::chain_security_bits(),
-        format
-            .whir_grind
-            .bits(crate::security_posture::whir_grind_bits(
-                format.whir_grind_bits,
-            )),
+        grind,
     );
     format.chain(config)
 }
 
-/// The proven-bits target [`chain_config_under`] sizes the query count for.
-pub const CHAIN_SECURITY_BITS: u8 = 128;
+/// The WHIR query target for the default or opt-in `security-160` build.
+pub const CHAIN_SECURITY_BITS: u8 = if cfg!(feature = "security-160") {
+    160
+} else {
+    128
+};
 
 /// The stacked height [`chain_config_under`] charges `shapes` under `format`:
 /// the larger of the widest table's `one_stack` and the height all the shapes
