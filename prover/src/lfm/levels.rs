@@ -5697,6 +5697,9 @@ pub(super) fn prove_block_levels_routed(
                         FixedRequest::Off => derive(Some(roots).into())?,
                         FixedRequest::Prefer | FixedRequest::Require => {
                             let plan = derive(PreparedRootsFrom::GivenFixed(roots))?;
+                            if let Some(line) = plan.r2_plan_line() {
+                                eprintln!("{line}");
+                            }
                             match fixed_plan_decision(&plan, statement.view()) {
                                 Ok(()) => plan,
                                 Err(why) if fixed == FixedRequest::Require => {

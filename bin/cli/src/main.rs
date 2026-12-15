@@ -409,6 +409,30 @@ enum Commands {
         output: PathBuf,
     },
 
+    /// Build route 2's fixed-key entry of a fixed-chain file's statement (trusted like the ELF:
+    /// the verifier's own derivation from the ELF and that statement)
+    FixedKey {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// A fixed-chain file whose statement the entry is built from
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        proof: PathBuf,
+
+        /// The compression profile (the file's when omitted)
+        #[arg(long, value_parser = compression_parser())]
+        compression: Option<ProofCompression>,
+
+        /// A provenance label: the block number
+        #[arg(long, default_value_t = 0)]
+        block: u64,
+
+        /// Where to write the entry
+        #[arg(short, long, value_hint = ValueHint::FilePath)]
+        output: PathBuf,
+    },
+
     /// Prove a program's WHIR base and verify it on the host
     ///
     /// The base `prove` proves under its levels, in the same format (7-round
@@ -512,6 +536,7 @@ fn main() -> ExitCode {
         Commands::Prove { .. }
             | Commands::Verify { .. }
             | Commands::VerifierKey { .. }
+            | Commands::FixedKey { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
     ) {
@@ -707,6 +732,26 @@ fn main() -> ExitCode {
             compression,
             verifier_key.as_deref(),
         )),
+        Commands::FixedKey {
+            elf,
+            proof,
+            compression,
+            block,
+            output,
+        } => report_block_levels((|| -> Result<(), String> {
+            let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+            let file = read_block_proof(&proof)?;
+            let (bytes, line) = prover::lfm::route2_fixed::build_fixed_key_entry(
+                &elf,
+                &file,
+                compression,
+                block,
+            )?;
+            std::fs::write(&output, &bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
+            println!("{line} | {}", output.display());
+            Ok(())
+        })()),
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }

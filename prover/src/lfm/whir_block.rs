@@ -394,6 +394,53 @@ pub struct WhirBlockPlan {
 }
 
 impl WhirBlockPlan {
+    /// Route 2's slot plan in one line, for the 160-bit port (piece 2): the class sequence, each
+    /// group's class, opening `(h, t)`, polynomials, prepared stack roots and carried capacity, the
+    /// statement's absorbed bytes `S` (its `append_bytes` calls), the roots `r` absorbed before the
+    /// first draw and the FRONT counter's absolute range `S + W·r + 32·a` for the answer counts
+    /// `a` of the groups' opening envelopes (`W` the node width). `None` off route 2's leaf.
+    pub(crate) fn r2_plan_line(&self) -> Option<String> {
+        let l = self.route2_leaf.as_ref()?;
+        let w = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let s_bytes: usize = self.statement_calls.iter().map(Vec::len).sum();
+        let calls = self.statement_calls.len();
+        let classes: Vec<char> = l.classes.chars().collect();
+        let mut groups = String::new();
+        let mut roots = 0usize;
+        let (mut a_lo, mut a_hi) = (0usize, 0usize);
+        for g in 0..self.groups.len() {
+            let class = classes.get(g).copied().unwrap_or('?');
+            let (h, t) = l.openings.get(g).copied().unwrap_or((0, 0));
+            let polys = self.frame.stack_layouts.get(g).map_or(0, |x| x.num_polys());
+            let prepared: usize = self
+                .prepared
+                .iter()
+                .filter(|p| p.group == g)
+                .map(|p| p.roots.len())
+                .sum();
+            let carried = l.carried.get(g).copied().flatten();
+            roots += 1 + prepared;
+            // An opening envelope of `t` polynomials answers `t` values at the commit-time
+            // point; a variable group (F, W, the last K, P) answers between one and `t`.
+            let variable = matches!(class, 'F' | 'W' | 'P');
+            a_lo += if variable { 1 } else { polys };
+            a_hi += polys.max(t);
+            groups.push_str(&format!(
+                " {g}:{class}(h={h},t={t},polys={polys},prep={prepared},carried={carried:?})"
+            ));
+        }
+        Some(format!(
+            "R2PLAN160 node={w}B classes={} groups={} S={s_bytes}B calls={calls} r={roots} \
+             a={a_lo}..={a_hi} counter={}..={} replace={} chain={} |{groups}",
+            l.classes,
+            self.groups.len(),
+            s_bytes + w * roots + 32 * a_lo,
+            s_bytes + w * roots + 32 * a_hi,
+            l.replace,
+            l.chain,
+        ))
+    }
+
     /// Group `g`'s ladder step capacity under route 2's bounded form, `None` for straight.
     fn ladder_cap(&self, g: usize) -> Option<usize> {
         self.ladder_caps.get(g).copied().flatten()

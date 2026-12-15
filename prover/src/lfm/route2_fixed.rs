@@ -372,6 +372,38 @@ pub(crate) fn refuse_a_fault_build() -> Result<(), String> {
     Ok(())
 }
 
+/// The fixed-key entry of a fixed-chain file's statement (S0), built by the verifier's own
+/// derivation from the trusted `elf` at the file's compression (`expected` when given): the entry's
+/// bytes and one line with its size, level count and build seconds. `block` is a provenance label.
+pub fn build_fixed_key_entry(
+    elf: &[u8],
+    fixed_file: &[u8],
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    block: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let (c, file) =
+        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let t = std::time::Instant::now();
+    let (entry, _) = crate::lfm::route2_key_build::build_entry(
+        elf,
+        &format,
+        &file.statement,
+        c,
+        block,
+        b"cli fixed-key",
+    )?;
+    let secs = t.elapsed().as_secs_f64();
+    let bytes = entry.to_bytes();
+    let line = format!(
+        "FIXED KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s",
+        bytes.len(),
+        entry.level_count,
+        c.word()
+    );
+    Ok((bytes, line))
+}
+
 /// The compression a fixed-key entry was built for (its header byte, read with the entry's parse
 /// checks): `cli verify --fixed-key`'s profile when `--compression` is not given. Never the
 /// environment (final reviews M3 / M2, Opus L4).
