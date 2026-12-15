@@ -852,6 +852,7 @@ dependencies = [
 name = "lambda-vm-prover"
 version = "0.1.0"
 dependencies = [
+ "blake2",
  "blake3",
  "crypto",
  "digest",

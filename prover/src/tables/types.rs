@@ -474,6 +474,15 @@ pub enum BusId {
     /// The byte walk's lookups: `(state, byte, next, hit)`, sent by every
     /// JUMPDEST lane and received by JUMPDEST_STEP's fixed rows.
     JumpDestStep = 56,
+
+    // =========================================================================
+    // LFM — BLAKE2b on the lean tables (`lfm::blake2b_lean`)
+    // =========================================================================
+    /// The lean BLAKE2b round chain: `(tag, round, round mod 10, v, m)` as
+    /// 32-bit halves, from a compression's `B2L_HEAD` row through its twelve
+    /// `B2L_ROUND` rows and back. Its own id, apart from the guest's
+    /// [`BusId::Blake2bChain`].
+    B2lRound = 57,
 }
 
 impl BusId {
@@ -522,6 +531,7 @@ impl BusId {
             BusId::BnBit => "BnBit",
             BusId::JumpDestNext => "JumpDestNext",
             BusId::JumpDestStep => "JumpDestStep",
+            BusId::B2lRound => "B2lRound",
         }
     }
 }
@@ -573,6 +583,7 @@ impl TryFrom<u64> for BusId {
             54 => Ok(BusId::BnBit),
             55 => Ok(BusId::JumpDestNext),
             56 => Ok(BusId::JumpDestStep),
+            57 => Ok(BusId::B2lRound),
             other => Err(other),
         }
     }
