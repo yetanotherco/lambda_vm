@@ -118,6 +118,49 @@ impl GroupExchange for SilentParts {
     }
 }
 
+/// The probe's coordinator end on ONE card: the two owners' device phases
+/// in turn (coordinator commit, worker commit, coordinator opening, worker
+/// opening), as two hosts' cards would not need. The worker starts its
+/// commit at `go`, and the coordinator's receipts reach it only once the
+/// coordinator's own groups are opened. The bytes are the same in any order.
+struct OneCard {
+    end: PairExchange,
+    go: Option<mpsc::Sender<()>>,
+    held: Option<Receipts>,
+}
+
+impl GroupExchange for OneCard {
+    fn own(&self) -> &[usize] {
+        self.end.own()
+    }
+
+    fn assembles(&self) -> bool {
+        true
+    }
+
+    fn receipts(&mut self, own: &[Receipt]) -> Result<Receipts, String> {
+        self.held = Some(own.to_vec());
+        drop(self.go.take());
+        match self.end.rx.recv().map_err(|_| "the peer left")? {
+            PairMessage::Receipts(peer) => Ok(peer),
+            PairMessage::Parts(..) => Err("parts before receipts".into()),
+        }
+    }
+
+    fn send_parts(&mut self, _seal: &Commitment, _own: SplitParts) -> Result<(), String> {
+        Err("the coordinator sends no parts".into())
+    }
+
+    fn peer_parts(&mut self, seal: &Commitment) -> Result<SplitParts, String> {
+        let held = self.held.take().ok_or("no receipts held")?;
+        self.end
+            .tx
+            .send(PairMessage::Receipts(held))
+            .map_err(|_| "the peer left")?;
+        self.end.peer_parts(seal)
+    }
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -191,10 +234,17 @@ fn join_split_probe() {
         let groups = level.build.artifacts.sizes.len();
         let t = Instant::now();
         let (proof, points, streamed) = if split {
-            let (mut coordinator, mut worker) = PairExchange::pair(groups, &worker);
+            let (coordinator, mut worker) = PairExchange::pair(groups, &worker);
+            let (go, wait) = mpsc::channel::<()>();
+            let mut coordinator = OneCard {
+                end: coordinator,
+                go: Some(go),
+                held: None,
+            };
             let arenas = join_arenas(&children, &proofs, clock).unwrap();
             std::thread::scope(|scope| {
                 let share = scope.spawn(|| {
+                    let wait = wait;
                     let t = Instant::now();
                     let filled = super::super::wlfm::execute_and_fill(
                         &level.program,
@@ -202,6 +252,7 @@ fn join_split_probe() {
                         level.build.artifacts.hasher,
                     )?;
                     let fill = t.elapsed().as_secs_f64();
+                    let _ = wait.recv();
                     prove_join_share(&level, filled, Clock::default(), &mut worker)?;
                     eprintln!(
                         "JS WORKER fill={fill:.3} share={:.3}",

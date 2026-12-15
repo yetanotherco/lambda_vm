@@ -3932,18 +3932,20 @@ pub(crate) trait GroupExchange {
     ) -> Result<Vec<(usize, Committed<E>)>, String>;
     /// The contributor's opened groups, sent to the assembler under the
     /// front's seal ([`SealedPlan::digest`]).
-    fn send_parts(
-        &mut self,
-        seal: &Commitment,
-        own: Vec<(usize, GroupParts<F, E>)>,
-    ) -> Result<(), String>;
+    fn send_parts(&mut self, seal: &Commitment, own: OpenedGroups) -> Result<(), String>;
     /// The assembler's wait for the peer's opened groups under the front's
     /// seal. An error (late, refused or malformed) makes the assembler open
     /// the peer's groups itself ([`prove_split`]).
-    fn peer_parts(&mut self, seal: &Commitment) -> Result<Vec<(usize, GroupParts<F, E>)>, String>;
+    fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String>;
 }
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
+
+/// Opened groups by canonical index, as the exchange carries them.
+pub(crate) type OpenedGroups = Vec<(usize, GroupParts<F, E>)>;
+
+/// Committed groups by canonical index, held by their owner until opened.
+type CommittedGroups<'t> = Vec<(usize, BlockCommitted<'t, F, E>)>;
 
 /// `own` and `peer` placed by group: every group of `n` exactly once.
 fn place_groups<T>(
@@ -4017,7 +4019,7 @@ fn prove_split<'a>(
     fn commit<'t>(
         groups: Vec<(usize, Vec<CommittedTable<'t, F, E>>)>,
         config: &ChainConfig,
-    ) -> Result<Vec<(usize, BlockCommitted<'t, F, E>)>, String> {
+    ) -> Result<CommittedGroups<'t>, String> {
         let _card = super::device_permit::hold_labeled("multi_prove");
         BlockCommitted::commit_replica_groups::<T>(
             groups.into_iter(),
@@ -4061,13 +4063,13 @@ fn prove_split<'a>(
         &[],
         &answers,
     );
-    let open = |groups: Vec<(usize, BlockCommitted<'a, F, E>)>| {
+    let open = |groups: CommittedGroups<'a>| {
         let _card = super::device_permit::hold_labeled("multi_prove");
         BlockCommitted::open_replica_groups::<T>(
             groups,
             config,
             &post,
-            challenges.clone(),
+            challenges,
             &[],
             None,
             &|_| {},
