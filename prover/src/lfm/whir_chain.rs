@@ -967,6 +967,8 @@ fn emit_chain(
         shape.trees_at(0) * cap_words,
         "one cap a round-0 tree"
     );
+    #[cfg(test)]
+    onechain_steps::mark(b, onechain_steps::Step::RootCaps);
     let mut current_trees: Vec<TreeAuth> = roots
         .iter()
         .enumerate()
@@ -1362,6 +1364,12 @@ pub(crate) mod onechain_steps {
         Fold { round: usize, query: usize },
         /// The weight and the final check.
         Final,
+        /// Round 0's caps authenticated against the chain's roots (each tree's cap hashed to its
+        /// root and compared with the root the verifier holds).
+        RootCaps,
+        /// A closing child's closing opening begins (the W-leg's closing piece, after every
+        /// group): every step marked after it, to the leg's end, is the closing opening's.
+        Closing,
     }
 
     /// [`Step::Opening`].
@@ -1388,6 +1396,18 @@ pub(crate) mod onechain_steps {
         let out = f();
         let marks = MARKS.with(|m| m.replace(previous)).unwrap_or_default();
         (out, marks)
+    }
+
+    /// The instruction that wrote a `DivByZero`'s address (a failed `assert_eq`'s difference),
+    /// `None` for any other refusal.
+    pub(crate) fn failed_index(program: &LfmProgram, error: &LfmExecError) -> Option<usize> {
+        let LfmExecError::DivByZero { addr } = error else {
+            return None;
+        };
+        program.instrs.iter().position(|i| match i {
+            Instr::BaseAlu { out, .. } | Instr::ExtAlu { out, .. } => out.0 == *addr,
+            _ => false,
+        })
     }
 
     /// The chain (by its first polynomial) and the step whose assert failed:

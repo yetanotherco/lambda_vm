@@ -275,18 +275,46 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
     );
     let forged_child = WlfmChild {
         artifacts: forged,
-        ..child2
+        ..child2.clone()
     };
-    let r = next_program(&forged_child, 3, false).and_then(|(forged_leg, _)| {
-        super::executor::execute(&forged_leg, &[arena3])
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
-    });
-    println!("CLOSE160 level 3 leg over a closing root with its last byte changed: {r:?}");
-    assert!(
-        r.is_err(),
-        "a closing root's last byte is not bound in-guest"
+    // Named: the failed assert (an `assert_eq` lowers to its difference divided by the constant
+    // zero, and LFM_BALU / LFM_XALU's `sel·(b·out − a)` with b = 0 forces the difference to zero,
+    // a constraint, not a witness rule) lies in the closing opening's part of the leg, at its
+    // round-0 cap authentication against the key's root (`whir_chain::emit_chain`, `tree_auth`).
+    use super::whir_chain::onechain_steps::{Step, failed_at, failed_index, record};
+    let (forged_leg, marks) = record(|| next_program(&forged_child, 3, false));
+    let (forged_leg, _) = forged_leg.expect("the forged leg emits");
+    let e = super::executor::execute(&forged_leg, &[arena3.clone()])
+        .map(|_| ())
+        .expect_err("a closing root's last byte is not bound in-guest");
+    let at = failed_index(&forged_leg, &e).expect("a failed assert");
+    let closing_from = marks
+        .iter()
+        .find(|(s, _)| *s == Step::Closing)
+        .map(|&(_, i)| i)
+        .expect("the leg marks its closing piece");
+    let step = failed_at(&forged_leg, &marks, &e);
+    println!(
+        "CLOSE160 level 3 leg over a closing root with its last byte changed: {e:?} · instruction \
+         {at} (closing piece from {closing_from} of {}) · step {step:?}",
+        forged_leg.instrs.len()
     );
+    if let super::executor::LfmExecError::DivByZero { addr } = e {
+        print!("{}", super::executor::locate_addr(&forged_leg, addr));
+    }
+    assert!(
+        at >= closing_from,
+        "the flipped root is refused in the closing opening, not before it"
+    );
+    assert_eq!(
+        step,
+        Some((Some(0), Step::RootCaps)),
+        "the flipped root is refused where round 0's cap meets the root"
+    );
+    // The honest leg executes past that instruction: the refusal is the root's.
+    let (honest_leg, _) = next_program(&child2, 3, false).expect("level 3 emits");
+    assert_eq!(honest_leg.instrs.len(), forged_leg.instrs.len());
+    super::executor::execute(&honest_leg, &[arena3]).expect("the honest leg accepts");
 
     // One level-1 word changed under the last level.
     let mut changed = proofs[2].public_words.clone();
