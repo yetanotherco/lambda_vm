@@ -42,9 +42,6 @@ pub const EXT_DEGREE: usize = 3;
 #[cfg(feature = "ext4")]
 pub const EXT_DEGREE: usize = 4;
 
-#[cfg(all(feature = "ext4", feature = "cuda"))]
-compile_error!("ext4 is host-only: the CUDA kernels implement the cubic extension");
-
 /// Field element in the base Goldilocks field
 pub type FE = FieldElement<GoldilocksField>;
 

@@ -10,6 +10,19 @@
 //! `_GKR`, `_COLUMNS`, `_FACTORS`, `_WHIR_COMMIT`, `_OPEN`) exist only in a
 //! `diagnostics` build ([`crate::diagnostic_word`]). Each is read once per process.
 
+pub(crate) const EXT_BYTES: usize = EXT_DEGREE * size_of::<u64>();
+
+#[cfg(not(feature = "ext4"))]
+pub(crate) use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as DeviceExtension;
+#[cfg(feature = "ext4")]
+pub(crate) use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField as DeviceExtension;
+
+pub(crate) const EXT_DEGREE: usize =
+    size_of::<math::field::element::FieldElement<DeviceExtension>>() / size_of::<u64>();
+
+#[cfg(feature = "cuda")]
+const _: () = assert!(EXT_DEGREE == math_cuda::EXT_DEGREE);
+
 use core::sync::atomic::{AtomicU64, Ordering};
 
 /// A process-wide count kept apart by card: slot 0 for card 0's work, slot 1
@@ -1145,7 +1158,7 @@ pub struct Lowered {
 
 /// Slots the round kernel will hold per thread before the dispatch declines.
 ///
-/// The slot file is `slots * 24 * threads` bytes and the scratch budget is
+/// The slot file is `slots * EXT_BYTES * threads` bytes and the scratch budget is
 /// fixed, so a wider program buys fewer threads. This is where that stops
 /// being a trade: at 8192 live values a single block of 256 already wants
 /// 48 MiB, and a launch of one block is not a launch.
@@ -2103,8 +2116,6 @@ pub fn room_turns_for(
     config: &crate::whir_chain::ChainConfig,
     staged: bool,
 ) -> RoomTurns {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-
     let n = layout.n_stack();
     let schedule = config.schedule(n);
     let first_fold = schedule.first().copied().unwrap_or(0);
@@ -2135,7 +2146,7 @@ pub fn room_turns_for(
         let lo_bits = place.num_vars / 2;
         eq_values[place.poly] += (1usize << (place.num_vars - lo_bits)) + (1usize << lo_bits);
     }
-    let slots = crate::whir_chain::opening_program::<Ext3>()
+    let slots = crate::whir_chain::opening_program::<DeviceExtension>()
         .ok()
         .and_then(|program| lower(&program))
         .map_or(0, |lowered| lowered.num_slots);
@@ -2285,7 +2296,7 @@ pub fn carry_bytes(cells: usize) -> u64 {
     #[cfg(feature = "cuda")]
     return math_cuda::gkr::carried_bytes(cells);
     #[cfg(not(feature = "cuda"))]
-    return (4 * cells) as u64 * 24;
+    return (4 * cells) as u64 * EXT_BYTES as u64;
 }
 
 /// Applies the compact tree layout to bins whose double ladder skips the odd
@@ -2482,11 +2493,9 @@ where
     E: math::field::traits::IsField + 'static,
 {
     use crate::program::Op;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
 
-    // The blob is ext3: the kernel reads three limbs per value, whether or not
-    // this particular program happens to hold a constant that would say so.
-    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() {
+    // The program and the loaded cubins must agree on the field and its layout.
+    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<DeviceExtension>() {
         return None;
     }
     let steps = program.steps();
@@ -2515,8 +2524,8 @@ where
     for (i, step) in steps.iter().enumerate() {
         let (op, a, b, operands) = match *step {
             Op::Fixed(ref value) => {
-                let at = consts.len() / 3;
-                consts.extend_from_slice(&ext3_raw(value)?);
+                let at = consts.len() / EXT_DEGREE;
+                consts.extend_from_slice(&extension_raw(value)?);
                 (op::FIXED, at as u32, 0, [None, None])
             }
             Op::Var(slot) => (op::VAR, slot, 0, [None, None]),
@@ -2569,21 +2578,6 @@ where
     })
 }
 
-/// An ext3 element's three limbs, or `None` when `E` is not that field.
-pub fn ext3_raw<E>(value: &math::field::element::FieldElement<E>) -> Option<[u64; 3]>
-where
-    E: math::field::traits::IsField + 'static,
-{
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() {
-        return None;
-    }
-    // SAFETY: `E == Ext3`, whose `FieldElement` is a transparent wrapper over
-    // three Goldilocks limbs, each transparent over its `u64`.
-    let limbs = unsafe { *(value as *const _ as *const [u64; 3]) };
-    Some(limbs)
-}
-
 /// A Goldilocks limb as the card left it, reduced to `[0, p)`.
 ///
 /// ★ The card's arithmetic leaves values anywhere in `[0, 2^64)`, and a proof
@@ -2604,24 +2598,53 @@ pub(crate) fn canonical_limb(limb: u64) -> u64 {
     }
 }
 
-/// Rebuilds an ext3 element from its three limbs, canonical
-/// ([`canonical_limb`]).
-pub fn ext3_from_raw<E>(limbs: &[u64]) -> math::field::element::FieldElement<E>
-where
-    E: math::field::traits::IsField + 'static,
-{
-    use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-    use math::field::goldilocks::GoldilocksField as Gl;
+macro_rules! extension_conversion {
+    ($raw:ident, $from_raw:ident, $field:ty, $degree:literal) => {
+        pub fn $raw<E: math::field::traits::IsField + 'static>(
+            value: &math::field::element::FieldElement<E>,
+        ) -> Option<[u64; $degree]> {
+            let typed = (value as &dyn std::any::Any)
+                .downcast_ref::<math::field::element::FieldElement<$field>>()?;
+            Some(typed.value().map(|limb| limb.to_raw()))
+        }
 
-    let value = FieldElement::<Ext3>::new([
-        FieldElement::<Gl>::from_raw(canonical_limb(limbs[0])),
-        FieldElement::<Gl>::from_raw(canonical_limb(limbs[1])),
-        FieldElement::<Gl>::from_raw(canonical_limb(limbs[2])),
-    ]);
-    // SAFETY: only called under a TypeId check that `E == Ext3`.
-    unsafe { core::mem::transmute_copy::<FieldElement<Ext3>, FieldElement<E>>(&value) }
+        pub fn $from_raw<E: math::field::traits::IsField + 'static>(
+            limbs: &[u64],
+        ) -> math::field::element::FieldElement<E> {
+            use math::field::element::FieldElement;
+
+            assert_eq!(
+                std::any::TypeId::of::<E>(),
+                std::any::TypeId::of::<$field>()
+            );
+            let typed = FieldElement::<$field>::new(std::array::from_fn(|i| {
+                FieldElement::from_raw(canonical_limb(limbs[i]))
+            }));
+            (&typed as &dyn std::any::Any)
+                .downcast_ref::<FieldElement<E>>()
+                .expect("checked extension type")
+                .clone()
+        }
+    };
 }
+
+extension_conversion!(
+    ext3_raw,
+    ext3_from_raw,
+    math::field::extensions_goldilocks::Degree3GoldilocksExtensionField,
+    3
+);
+extension_conversion!(
+    ext4_raw,
+    ext4_from_raw,
+    math::field::extensions_goldilocks::Degree4GoldilocksExtensionField,
+    4
+);
+
+#[cfg(not(feature = "ext4"))]
+pub use {ext3_from_raw as extension_from_raw, ext3_raw as extension_raw};
+#[cfg(feature = "ext4")]
+pub use {ext4_from_raw as extension_from_raw, ext4_raw as extension_raw};
 
 /// Runs a batched sumcheck's rounds on device.
 ///
@@ -2651,9 +2674,7 @@ pub(crate) fn prove_sumcheck<E>(
 where
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-
-    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() {
+    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<DeviceExtension>() {
         return None;
     }
     let first = polys.first()?;
@@ -2681,12 +2702,12 @@ where
     }
     let lowered = lower(program)?;
 
-    // SAFETY: `E == Ext3` is established above, and its `FieldElement` is a
+    // SAFETY: `E == DeviceExtension` is established above, and its `FieldElement` is a
     // transparent wrapper over three `u64` limbs — the layout the kernel reads.
     let raw: Vec<&[u64]> = polys
         .iter()
         .map(|p| unsafe {
-            core::slice::from_raw_parts(p.evals().as_ptr() as *const u64, p.len() * 3)
+            core::slice::from_raw_parts(p.evals().as_ptr() as *const u64, p.len() * EXT_DEGREE)
         })
         .collect();
 
@@ -2715,7 +2736,12 @@ where
         let factors: Vec<crate::mle::Mle<E>> = tables
             .iter()
             .map(|table| {
-                crate::mle::Mle::new(table.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+                crate::mle::Mle::new(
+                    table
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
             })
             .collect::<Result<_, _>>()
             .expect("the device holds power-of-two tables");
@@ -2742,7 +2768,12 @@ where
     let folded: Result<Vec<crate::mle::Mle<E>>, crate::Error> = values
         .iter()
         .map(|factor| {
-            crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+            crate::mle::Mle::new(
+                factor
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect(),
+            )
         })
         .collect();
     let Ok(folded) = folded else {
@@ -2824,12 +2855,11 @@ struct ShadowRounds {
 #[cfg(feature = "cuda")]
 impl ShadowRounds {
     fn new(shadow: Option<math_cuda::sumcheck::SumcheckSession>, degree: usize) -> Option<Self> {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-        let mut t = Vec::with_capacity(degree * 3);
+        let mut t = Vec::with_capacity(degree * EXT_DEGREE);
         for node in 1..=degree as u64 {
-            t.extend_from_slice(&ext3_raw(
-                &math::field::element::FieldElement::<Ext3>::from(node),
-            )?);
+            t.extend_from_slice(&extension_raw(&math::field::element::FieldElement::<
+                DeviceExtension,
+            >::from(node))?);
         }
         Some(Self {
             shadow: std::cell::RefCell::new(shadow),
@@ -2865,11 +2895,11 @@ impl ShadowRounds {
         let Some(sums) = self.expected.borrow_mut().take() else {
             return;
         };
-        let same = sums.len() == evaluations.len() * 3
+        let same = sums.len() == evaluations.len() * EXT_DEGREE
             && sums
-                .chunks_exact(3)
+                .chunks_exact(EXT_DEGREE)
                 .zip(evaluations)
-                .all(|(sum, value)| ext3_from_raw::<E>(sum) == *value);
+                .all(|(sum, value)| extension_from_raw::<E>(sum) == *value);
         if !same && self.parted.get().is_none() {
             self.parted.set(Some(round));
         }
@@ -2902,9 +2932,9 @@ where
 
     // The interpolation nodes are `1..=degree`: `g(0)` is not sent, the claim
     // carried into the round fixes it.
-    let mut t = Vec::with_capacity(degree * 3);
+    let mut t = Vec::with_capacity(degree * EXT_DEGREE);
     for node in 1..=degree {
-        t.extend_from_slice(&ext3_raw(&FieldElement::<E>::from(node as u64)).ok_or(
+        t.extend_from_slice(&extension_raw(&FieldElement::<E>::from(node as u64)).ok_or(
             crate::Error::DeviceFailed {
                 stage: "interpolation node",
             },
@@ -2919,8 +2949,10 @@ where
         let half = session.len() / 2;
         let start = zerocheck.and_then(|_| crate::whir_split::tick());
         let sums = session.round(&t).map_err(|_| failed("round"))?;
-        let evaluations: Vec<FieldElement<E>> =
-            sums.chunks_exact(3).map(ext3_from_raw::<E>).collect();
+        let evaluations: Vec<FieldElement<E>> = sums
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect();
         if let Some(expected) = expected {
             assert_eq!(
                 evaluations, expected,
@@ -2928,7 +2960,7 @@ where
             );
         }
         let r = challenge(&evaluations);
-        let raw = ext3_raw(&r).ok_or_else(|| failed("challenge"))?;
+        let raw = extension_raw(&r).ok_or_else(|| failed("challenge"))?;
         session.fold(&raw).map_err(|_| failed("fold"))?;
         if let Some(zerocheck) = zerocheck {
             zerocheck.note(half, start);
@@ -2978,9 +3010,7 @@ pub(crate) fn prove_sumcheck_resident<E>(
 where
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-
-    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() {
+    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<DeviceExtension>() {
         return None;
     }
     let len = resident.0.len();
@@ -3030,11 +3060,14 @@ where
         .iter()
         .zip(&points)
         .map(|(weight, point)| match weight {
-            // SAFETY: `E == Ext3` is established above, and its `FieldElement`
+            // SAFETY: `E == DeviceExtension` is established above, and its `FieldElement`
             // is a transparent wrapper over three `u64` limbs — the layout the
             // kernel reads.
             WeightView::Table(table) => math_cuda::sumcheck::Extra::Table(unsafe {
-                core::slice::from_raw_parts(table.evals().as_ptr() as *const u64, table.len() * 3)
+                core::slice::from_raw_parts(
+                    table.evals().as_ptr() as *const u64,
+                    table.len() * EXT_DEGREE,
+                )
             }),
             WeightView::Eq(_) => math_cuda::sumcheck::Extra::Eq(point),
         })
@@ -3161,7 +3194,12 @@ where
     let factors: Result<Vec<crate::mle::Mle<E>>, crate::Error> = values
         .iter()
         .map(|factor| {
-            crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+            crate::mle::Mle::new(
+                factor
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect(),
+            )
         })
         .collect();
     let Ok(factors) = factors else {
@@ -3222,11 +3260,12 @@ where
     C: crate::narrow::HostColumns<F> + ?Sized,
 {
     let resident = resident.filter(|(store, _)| store.here().is_some());
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let (store, first) = resident?;
@@ -3268,7 +3307,7 @@ where
         for (source, weight) in sources.iter().zip(weights) {
             if source.offset == offset {
                 members.push(source.column as u64);
-                member_weights.extend_from_slice(&ext3_raw(weight)?);
+                member_weights.extend_from_slice(&extension_raw(weight)?);
             }
         }
         groups.push((offset, members, member_weights));
@@ -3339,7 +3378,14 @@ where
     };
     let folded: Result<Vec<crate::mle::Mle<E>>, crate::Error> = values
         .iter()
-        .map(|table| crate::mle::Mle::new(table.chunks_exact(3).map(ext3_from_raw::<E>).collect()))
+        .map(|table| {
+            crate::mle::Mle::new(
+                table
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect(),
+            )
+        })
         .collect();
     let Ok(folded) = folded else {
         return Some(Err(crate::Error::DeviceFailed {
@@ -3394,15 +3440,16 @@ where
     N: math::field::traits::IsField + 'static,
 {
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<N>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<N>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let base = TypeId::of::<C>() == TypeId::of::<Gl>();
-    if !base && TypeId::of::<C>() != TypeId::of::<Ext3>() {
+    if !base && TypeId::of::<C>() != TypeId::of::<DeviceExtension>() {
         return None;
     }
     if alphas.is_empty() || codeword.len() < FOLD_THRESHOLD {
@@ -3427,14 +3474,14 @@ where
         g_inv = g_inv.square();
     }
 
-    let mut raw_alphas = Vec::with_capacity(alphas.len() * 3);
+    let mut raw_alphas = Vec::with_capacity(alphas.len() * EXT_DEGREE);
     for alpha in alphas {
-        raw_alphas.extend_from_slice(&ext3_raw(alpha)?);
+        raw_alphas.extend_from_slice(&extension_raw(alpha)?);
     }
 
     // SAFETY: `C` is one of the two fields checked above, and both wrap their
     // limbs transparently — one `u64` per base element, three per ext3.
-    let limbs = if base { 1 } else { 3 };
+    let limbs = if base { 1 } else { EXT_DEGREE };
     let raw = unsafe {
         core::slice::from_raw_parts(codeword.as_ptr() as *const u64, codeword.len() * limbs)
     };
@@ -3448,14 +3495,14 @@ where
     for limb in folded.iter_mut() {
         *limb = canonical_limb(*limb);
     }
-    // SAFETY: `N == Ext3`, three limbs per element and no drop glue, so the
+    // SAFETY: `N == DeviceExtension`, three limbs per element and no drop glue, so the
     // allocation changes type in place instead of being copied.
     let mut folded = core::mem::ManuallyDrop::new(folded);
     Some(unsafe {
         Vec::from_raw_parts(
             folded.as_mut_ptr() as *mut FieldElement<N>,
-            folded.len() / 3,
-            folded.capacity() / 3,
+            folded.len() / EXT_DEGREE,
+            folded.capacity() / EXT_DEGREE,
         )
     })
 }
@@ -3485,9 +3532,7 @@ pub(crate) fn commit_tree_ext3<F>(
 where
     F: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-
-    if std::any::TypeId::of::<F>() != std::any::TypeId::of::<Ext3>() {
+    if std::any::TypeId::of::<F>() != std::any::TypeId::of::<DeviceExtension>() {
         return None;
     }
     if codeword.len() < COMMIT_THRESHOLD || codeword.len() >> log_folding < 2 {
@@ -3498,9 +3543,10 @@ where
     }
     // No device is a decline, not an error (see `commit_parts`).
     math_cuda::device::backend().ok()?;
-    // SAFETY: `F == Ext3`, three transparent `u64` limbs per element.
-    let raw =
-        unsafe { core::slice::from_raw_parts(codeword.as_ptr() as *const u64, codeword.len() * 3) };
+    // SAFETY: `F == DeviceExtension`, three transparent `u64` limbs per element.
+    let raw = unsafe {
+        core::slice::from_raw_parts(codeword.as_ptr() as *const u64, codeword.len() * EXT_DEGREE)
+    };
     let nodes = match math_cuda::whir::commit_codeword_ext3(
         raw,
         log_folding,
@@ -3847,7 +3893,7 @@ where
     let demand = {
         let mut demand = demand;
         if LEAN_PROGRAM_FAULT.load(Ordering::Relaxed) {
-            for constant in demand.consts.chunks_exact_mut(3) {
+            for constant in demand.consts.chunks_exact_mut(EXT_DEGREE) {
                 constant[0] = constant[0].wrapping_add(1);
             }
         }
@@ -3883,7 +3929,11 @@ static TABLE_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 /// but by a coincidence of one in 2^64.
 #[cfg(feature = "cuda")]
 #[cfg(any(test, feature = "test-faults"))]
-const FAULT_CELL: [u64; 3] = [12345, 0, 0];
+const FAULT_CELL: [u64; EXT_DEGREE] = {
+    let mut limbs = [0; EXT_DEGREE];
+    limbs[0] = 12345;
+    limbs
+};
 
 #[doc(hidden)]
 #[cfg(any(test, feature = "test-faults"))]
@@ -3951,12 +4001,12 @@ fn first_difference<E>(
 where
     E: math::field::traits::IsField + 'static,
 {
-    if card.len() != host.len() * 3 {
-        return Some(card.len().min(host.len() * 3) / 3);
+    if card.len() != host.len() * EXT_DEGREE {
+        return Some(card.len().min(host.len() * EXT_DEGREE) / EXT_DEGREE);
     }
-    card.chunks_exact(3)
+    card.chunks_exact(EXT_DEGREE)
         .zip(host)
-        .position(|(cell, value)| ext3_from_raw::<E>(cell) != *value)
+        .position(|(cell, value)| extension_from_raw::<E>(cell) != *value)
 }
 
 /// ⛔ A FAULT: while armed, the batched device evaluation hands back its first
@@ -4020,11 +4070,12 @@ where
     C: crate::narrow::HostColumns<F> + ?Sized,
 {
     let resident = resident.filter(|(store, _)| store.here().is_some());
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let (Some(rows), width) = (columns.rows(), columns.width()) else {
@@ -4051,9 +4102,9 @@ where
         return None;
     }
 
-    let mut raw_point = Vec::with_capacity(point.len() * 3);
+    let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
     for coordinate in point {
-        raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+        raw_point.extend_from_slice(&extension_raw(coordinate)?);
     }
     let values = with_columns_at(resident, columns, |at| {
         math_cuda::sumcheck::evaluate_many_base(at, &raw_point).ok()
@@ -4062,7 +4113,7 @@ where
     EVALUATE_CALLS.fetch_add(values.len() as u64, Ordering::Relaxed);
     crate::whir_split::bump_by(&crate::whir_split::COLUMNS_ON_CARD, values.len() as u64);
     let values: Vec<math::field::element::FieldElement<E>> =
-        values.iter().map(|v| ext3_from_raw::<E>(v)).collect();
+        values.iter().map(|v| extension_from_raw::<E>(v)).collect();
     #[cfg(any(test, feature = "test-faults"))]
     let mut values = values;
     #[cfg(any(test, feature = "test-faults"))]
@@ -4106,10 +4157,9 @@ where
     E: math::field::traits::IsField + 'static,
 {
     store.here()?;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use std::any::TypeId;
 
-    if TypeId::of::<E>() != TypeId::of::<Ext3>() || point.is_empty() || width == 0 {
+    if TypeId::of::<E>() != TypeId::of::<DeviceExtension>() || point.is_empty() || width == 0 {
         return None;
     }
     let rows = 1usize << point.len();
@@ -4128,9 +4178,9 @@ where
     let lo_bits = point.len().min(EQ_DOT_LO_BITS);
     let (high, low) = point.split_at(point.len() - lo_bits);
     let raw_table = |coordinates: &[math::field::element::FieldElement<E>]| -> Option<Vec<u64>> {
-        let mut raw = Vec::with_capacity(3 << coordinates.len());
+        let mut raw = Vec::with_capacity(EXT_DEGREE << coordinates.len());
         for value in crate::eq::eq_evals(coordinates) {
-            raw.extend_from_slice(&ext3_raw(&value)?);
+            raw.extend_from_slice(&extension_raw(&value)?);
         }
         Some(raw)
     };
@@ -4144,7 +4194,7 @@ where
     )
     .ok()?;
     EVALUATE_CALLS.fetch_add(values.len() as u64, Ordering::Relaxed);
-    Some(values.iter().map(|v| ext3_from_raw::<E>(v)).collect())
+    Some(values.iter().map(|v| extension_from_raw::<E>(v)).collect())
 }
 
 /// The low half of [`evaluate_resident_run`]'s `eq` table, in variables: 2^10
@@ -4179,15 +4229,14 @@ where
     C: math::field::traits::IsField + 'static,
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<E>() != TypeId::of::<DeviceExtension>() {
         return None;
     }
     let base = TypeId::of::<C>() == TypeId::of::<Gl>();
-    if !base && TypeId::of::<C>() != TypeId::of::<Ext3>() {
+    if !base && TypeId::of::<C>() != TypeId::of::<DeviceExtension>() {
         return None;
     }
     if point.is_empty() || evals.len() < EVALUATE_THRESHOLD || evals.len() != 1 << point.len() {
@@ -4198,13 +4247,13 @@ where
         return None;
     }
 
-    let mut raw_point = Vec::with_capacity(point.len() * 3);
+    let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
     for coordinate in point {
-        raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+        raw_point.extend_from_slice(&extension_raw(coordinate)?);
     }
     // SAFETY: `C` is one of the two fields checked above, and both wrap their
     // limbs transparently — one `u64` per base element, three per ext3.
-    let limbs = if base { 1 } else { 3 };
+    let limbs = if base { 1 } else { EXT_DEGREE };
     let raw =
         unsafe { core::slice::from_raw_parts(evals.as_ptr() as *const u64, evals.len() * limbs) };
     let value = if base {
@@ -4213,7 +4262,7 @@ where
         math_cuda::sumcheck::evaluate_mle_ext3(raw, &raw_point).ok()?
     };
     EVALUATE_CALLS.fetch_add(1, Ordering::Relaxed);
-    Some(ext3_from_raw::<E>(&value))
+    Some(extension_from_raw::<E>(&value))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -4266,7 +4315,7 @@ pub struct DeviceTree {
     /// kernels stay in flight and are not waited on here; [`Self::output`] then
     /// reads it from the retained tree on first access, at the consume site,
     /// which is before any level is spent.
-    output: std::sync::OnceLock<([u64; 3], [u64; 3])>,
+    output: std::sync::OnceLock<([u64; EXT_DEGREE], [u64; EXT_DEGREE])>,
     /// The room the whole thing promised itself, the handed-back layer
     /// included.
     _room: Option<math_cuda::device::DeviceReservation>,
@@ -4372,9 +4421,7 @@ pub(crate) fn build_tree<E>(p: &crate::mle::Mle<E>, q: &crate::mle::Mle<E>) -> O
 where
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
-
-    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<Ext3>() {
+    if std::any::TypeId::of::<E>() != std::any::TypeId::of::<DeviceExtension>() {
         return None;
     }
     if p.len() < TREE_THRESHOLD || p.len() != q.len() {
@@ -4384,9 +4431,12 @@ where
     if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_GKR")) {
         return None;
     }
-    // SAFETY: `E == Ext3`, three transparent `u64` limbs per element.
+    // SAFETY: `E == DeviceExtension`, three transparent `u64` limbs per element.
     let raw = |table: &crate::mle::Mle<E>| unsafe {
-        core::slice::from_raw_parts(table.evals().as_ptr() as *const u64, table.len() * 3)
+        core::slice::from_raw_parts(
+            table.evals().as_ptr() as *const u64,
+            table.len() * EXT_DEGREE,
+        )
     };
     let tree = math_cuda::gkr::DeviceFractionTree::build(raw(p), raw(q)).ok()?;
     let output = tree.output().ok()?;
@@ -4443,14 +4493,14 @@ impl DeviceTree {
         E: math::field::traits::IsField + 'static,
     {
         let (p, q) = self.materialized_output()?;
-        Ok((ext3_from_raw::<E>(&p), ext3_from_raw::<E>(&q)))
+        Ok((extension_from_raw::<E>(&p), extension_from_raw::<E>(&q)))
     }
 
     /// The output limbs, reading them off the device on first access for a tree
     /// the prefetch build left unread, then caching. `DeviceFailed` if the
     /// retained tree is gone or the device read fails — the caller falls back
     /// to a host build, and the transcript has not moved yet at this point.
-    fn materialized_output(&self) -> Result<([u64; 3], [u64; 3]), crate::Error> {
+    fn materialized_output(&self) -> Result<([u64; EXT_DEGREE], [u64; EXT_DEGREE]), crate::Error> {
         if let Some(v) = self.output.get() {
             return Ok(*v);
         }
@@ -4481,7 +4531,12 @@ impl DeviceTree {
         let held = self.tree.lock().ok()?;
         let (p, q) = held.as_ref()?.layer_to_host(layer).ok()?;
         let table = |raw: Vec<u64>| {
-            crate::mle::Mle::new(raw.chunks_exact(3).map(ext3_from_raw::<E>).collect()).ok()
+            crate::mle::Mle::new(
+                raw.chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect(),
+            )
+            .ok()
         };
         Some((table(p)?, table(q)?))
     }
@@ -4514,9 +4569,9 @@ impl DeviceTree {
 
         let t = tick();
         let lowered = lower(program)?;
-        let mut raw_point = Vec::with_capacity(point.len() * 3);
+        let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
         for coordinate in point {
-            raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+            raw_point.extend_from_slice(&extension_raw(coordinate)?);
         }
         add_tick(&whir_split::GKR_LOWER, t);
         let input_layer = layer + 1 == self.num_layers;
@@ -4527,7 +4582,7 @@ impl DeviceTree {
             // this session would read. Everything above it has been proved,
             // so the levels go first and the layer is written where they were.
             let num_vars = self.input_num_vars.checked_sub(1)?;
-            if num_vars * 3 != raw_point.len() {
+            if num_vars * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             drop(self.tree.lock().ok()?.take());
@@ -4545,7 +4600,7 @@ impl DeviceTree {
         } else {
             let held = self.tree.lock().ok()?;
             let tree = held.as_ref()?;
-            if tree.layer_num_vars(layer).checked_sub(1)? * 3 != raw_point.len() {
+            if tree.layer_num_vars(layer).checked_sub(1)? * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             tree.layer_sumcheck(
@@ -4602,7 +4657,12 @@ impl DeviceTree {
         let factors: Result<Vec<crate::mle::Mle<E>>, crate::Error> = values
             .iter()
             .map(|factor| {
-                crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+                crate::mle::Mle::new(
+                    factor
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
             })
             .collect();
         let Ok(factors) = factors else {
@@ -4647,11 +4707,11 @@ impl DeviceTree {
         use math::field::element::FieldElement;
 
         let t = tick();
-        let mut raw_point = Vec::with_capacity(point.len() * 3);
+        let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
         for coordinate in point {
-            raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+            raw_point.extend_from_slice(&extension_raw(coordinate)?);
         }
-        let raw_lambda: [u64; 3] = ext3_raw(lambda)?;
+        let raw_lambda: [u64; EXT_DEGREE] = extension_raw(lambda)?;
         let lowered = match today {
             Some(program) => Some(lower(program)?),
             None => None,
@@ -4665,7 +4725,7 @@ impl DeviceTree {
         let t = tick();
         let session = if rebuilds {
             let num_vars = self.input_num_vars.checked_sub(1)?;
-            if num_vars * 3 != raw_point.len() {
+            if num_vars * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             drop(self.tree.lock().ok()?.take());
@@ -4674,7 +4734,7 @@ impl DeviceTree {
         } else {
             let held = self.tree.lock().ok()?;
             let tree = held.as_ref()?;
-            if tree.layer_num_vars(layer).checked_sub(1)? * 3 != raw_point.len() {
+            if tree.layer_num_vars(layer).checked_sub(1)? * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             tree.layer_gruen(layer, &raw_point, low)
@@ -4715,7 +4775,7 @@ impl DeviceTree {
         let chain = Chain::new(claim);
         let mut nodes = Vec::with_capacity(9);
         for node in 1..=3u64 {
-            nodes.extend_from_slice(&ext3_raw(&FieldElement::<E>::from(node))?);
+            nodes.extend_from_slice(&extension_raw(&FieldElement::<E>::from(node))?);
         }
 
         // Past here the transcript moves: the host path is no longer an option.
@@ -4726,13 +4786,15 @@ impl DeviceTree {
             let mut chain = chain.ok_or(failed("gruen chain"))?;
             let mut rounds = Vec::with_capacity(rounds_here);
             let mut challenges: Vec<FieldElement<E>> = Vec::with_capacity(rounds_here);
-            let mut previous: Option<[u64; 3]> = None;
+            let mut previous: Option<[u64; EXT_DEGREE]> = None;
             for (j, left) in lefts.iter().enumerate() {
                 let want_h0 = left.is_none();
                 let sums = session
                     .round(previous.as_ref(), &raw_lambda, want_h0)
                     .map_err(|_| failed("gruen round"))?;
-                let sum = |k: usize| ext3_from_raw::<E>(&sums[k * 3..k * 3 + 3]);
+                let sum = |k: usize| {
+                    extension_from_raw::<E>(&sums[k * EXT_DEGREE..k * EXT_DEGREE + EXT_DEGREE])
+                };
                 let h0 = want_h0.then(|| sum(2));
                 if want_h0 {
                     gruen::note_direct_h0();
@@ -4754,8 +4816,8 @@ impl DeviceTree {
                     let want: Vec<FieldElement<E>> = shadow
                         .round(&nodes)
                         .map_err(|_| failed("gruen shadow"))?
-                        .chunks_exact(3)
-                        .map(ext3_from_raw::<E>)
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
                         .collect();
                     let parted = want != message.sent; // XCHECK-COMPARE
                     if parted {
@@ -4764,7 +4826,7 @@ impl DeviceTree {
                 }
                 let z = challenge(&message.sent);
                 chain.advance(&point[j], &message, &z);
-                previous = Some(ext3_raw(&z).ok_or(failed("challenge"))?);
+                previous = Some(extension_raw(&z).ok_or(failed("challenge"))?);
                 rounds.push(crate::sumcheck::RoundProof {
                     evaluations: message.sent,
                 });
@@ -4785,7 +4847,7 @@ impl DeviceTree {
         add_tick(&whir_split::GKR_VALUES, t);
         let t = tick();
         let cells = 1usize << session.low();
-        if values.len() != 4 * cells * 3 {
+        if values.len() != 4 * cells * EXT_DEGREE {
             return Some(Err(failed("layer factors")));
         }
         let e_lo = crate::eq::eq_evals(&point[rounds_here..]);
@@ -4795,10 +4857,12 @@ impl DeviceTree {
             return Some(Err(failed("layer factors")));
         };
         factors.push(eq);
-        for half in values.chunks_exact(cells * 3) {
-            let Ok(table) =
-                crate::mle::Mle::new(half.chunks_exact(3).map(ext3_from_raw::<E>).collect())
-            else {
+        for half in values.chunks_exact(cells * EXT_DEGREE) {
+            let Ok(table) = crate::mle::Mle::new(
+                half.chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect(),
+            ) else {
                 return Some(Err(failed("layer factors")));
             };
             factors.push(table);
@@ -4816,11 +4880,11 @@ impl DeviceTree {
                 };
                 let same = want.len() == 5
                     && want.iter().zip(&factors).all(|(raw, table)| {
-                        raw.len() == table.len() * 3
+                        raw.len() == table.len() * EXT_DEGREE
                             && raw
-                                .chunks_exact(3)
+                                .chunks_exact(EXT_DEGREE)
                                 .zip(table.evals())
-                                .all(|(cell, value)| ext3_from_raw::<E>(cell) == *value)
+                                .all(|(cell, value)| extension_from_raw::<E>(cell) == *value)
                     });
                 if !same {
                     return Some(Err(failed("gkr gruen xcheck")));
@@ -4875,22 +4939,22 @@ impl DeviceTree {
         E: math::field::traits::IsField + 'static,
     {
         let lowered = lower(program)?;
-        let mut raw_point = Vec::with_capacity(point.len() * 3);
+        let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
         for coordinate in point {
-            raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+            raw_point.extend_from_slice(&extension_raw(coordinate)?);
         }
-        let mut nodes = Vec::with_capacity(degree * 3);
+        let mut nodes = Vec::with_capacity(degree * EXT_DEGREE);
         for node in 1..=degree as u64 {
-            nodes.extend_from_slice(&ext3_raw(&math::field::element::FieldElement::<E>::from(
-                node,
-            ))?);
+            nodes.extend_from_slice(&extension_raw(
+                &math::field::element::FieldElement::<E>::from(node),
+            )?);
         }
         let input_layer = layer + 1 == self.num_layers;
         // A layer kept without its padding is written whole again too: this
         // session reads every cell.
         let session = if input_layer && self.rebuild.is_some() {
             let num_vars = self.input_num_vars.checked_sub(1)?;
-            if num_vars * 3 != raw_point.len() {
+            if num_vars * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             drop(self.tree.lock().ok()?.take());
@@ -4909,7 +4973,7 @@ impl DeviceTree {
         } else {
             let held = self.tree.lock().ok()?;
             let tree = held.as_ref()?;
-            if tree.layer_num_vars(layer).checked_sub(1)? * 3 != raw_point.len() {
+            if tree.layer_num_vars(layer).checked_sub(1)? * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             tree.layer_sumcheck(
@@ -4986,7 +5050,10 @@ impl LayerSession {
             .round_collect(num_t)
             .map_err(|_| crate::Error::DeviceFailed { stage: "round" })?;
         SUMCHECK_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        Ok(sums.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+        Ok(sums
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect())
     }
 
     /// Binds the round's variable to `r` in every factor.
@@ -4997,7 +5064,7 @@ impl LayerSession {
     where
         E: math::field::traits::IsField + 'static,
     {
-        let raw = ext3_raw(r).ok_or(crate::Error::DeviceFailed { stage: "challenge" })?;
+        let raw = extension_raw(r).ok_or(crate::Error::DeviceFailed { stage: "challenge" })?;
         self.session
             .fold(&raw)
             .map_err(|_| crate::Error::DeviceFailed { stage: "fold" })
@@ -5017,7 +5084,12 @@ impl LayerSession {
         values
             .iter()
             .map(|factor| {
-                crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+                crate::mle::Mle::new(
+                    factor
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
             })
             .collect()
     }
@@ -5069,7 +5141,7 @@ impl LayerSession {
 #[cfg(feature = "cuda")]
 pub struct GruenSession {
     layer: math_cuda::gkr::GruenLayer,
-    lambda: [u64; 3],
+    lambda: [u64; EXT_DEGREE],
     /// A round queued by [`Self::enqueue`] and not yet read back: its rows.
     pending: Option<u32>,
     /// Under `LAMBDA_VM_ARGUE_INPUT_REAL=check`, for an input layer kept
@@ -5106,17 +5178,17 @@ impl DeviceTree {
     where
         E: math::field::traits::IsField + 'static,
     {
-        let mut raw_point = Vec::with_capacity(point.len() * 3);
+        let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
         for coordinate in point {
-            raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+            raw_point.extend_from_slice(&extension_raw(coordinate)?);
         }
-        let lambda = ext3_raw(lambda)?;
+        let lambda = extension_raw(lambda)?;
         let low = tail.max(1).trailing_zeros() as usize;
         let input_layer = layer + 1 == self.num_layers;
         // A layer kept without its padding is opened where it lies.
         let session = if input_layer && self.rebuild.is_some() && !self.input_truncated {
             let num_vars = self.input_num_vars.checked_sub(1)?;
-            if num_vars * 3 != raw_point.len() {
+            if num_vars * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             drop(self.tree.lock().ok()?.take());
@@ -5126,7 +5198,7 @@ impl DeviceTree {
         } else {
             let held = self.tree.lock().ok()?;
             let tree = held.as_ref()?;
-            if tree.layer_num_vars(layer).checked_sub(1)? * 3 != raw_point.len() {
+            if tree.layer_num_vars(layer).checked_sub(1)? * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             tree.layer_gruen(layer, &raw_point, low)
@@ -5161,8 +5233,8 @@ impl DeviceTree {
         // The layer, and the session's `eq` levels and partials beside it.
         let m = self.input_num_vars.saturating_sub(1);
         let (low, rounds) = (low.min(m), m - low.min(m));
-        let bytes = (2u64 << self.input_num_vars) * 24
-            + ((1u64 << low) + (1u64 << rounds) + 3 * 2048 + 3) * 24;
+        let bytes = (2u64 << self.input_num_vars) * EXT_BYTES as u64
+            + ((1u64 << low) + (1u64 << rounds) + 3 * 2048 + 3) * EXT_BYTES as u64;
         let Some(room) = math_cuda::device::reserve(bytes) else {
             return skipped();
         };
@@ -5211,7 +5283,7 @@ impl GruenSession {
                 stage: "gruen round",
             };
             let fold_by = match previous {
-                Some(r) => Some(ext3_raw(r).ok_or_else(failed)?),
+                Some(r) => Some(extension_raw(r).ok_or_else(failed)?),
                 None => None,
             };
             let rows = self
@@ -5265,7 +5337,10 @@ impl GruenSession {
             }
         }
         SUMCHECK_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        Ok(sums.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+        Ok(sums
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect())
     }
 
     /// After the card's last round (challenge `previous`, `None` if it ran
@@ -5281,7 +5356,7 @@ impl GruenSession {
             stage: "layer values",
         };
         let fold_by = match previous {
-            Some(r) => Some(ext3_raw(r).ok_or_else(failed)?),
+            Some(r) => Some(extension_raw(r).ok_or_else(failed)?),
             None => None,
         };
         let mut values = self.layer.finish(fold_by.as_ref()).map_err(|_| failed())?;
@@ -5294,13 +5369,17 @@ impl GruenSession {
             }
         }
         let cells = 1usize << self.layer.low();
-        if values.len() != 4 * cells * 3 {
+        if values.len() != 4 * cells * EXT_DEGREE {
             return Err(failed());
         }
         values
-            .chunks_exact(cells * 3)
+            .chunks_exact(cells * EXT_DEGREE)
             .map(|half| {
-                crate::mle::Mle::new(half.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+                crate::mle::Mle::new(
+                    half.chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
             })
             .collect()
     }
@@ -5353,9 +5432,9 @@ impl GruenSession {
 #[cfg(feature = "cuda")]
 pub struct Gruen2Session {
     layer: math_cuda::gkr::Gruen2Layer,
-    lambda: [u64; 3],
+    lambda: [u64; EXT_DEGREE],
     /// `λ/2`, which the round kernel takes.
-    half_lambda: [u64; 3],
+    half_lambda: [u64; EXT_DEGREE],
     /// A round queued by [`Self::enqueue`] and not yet read back: its rows.
     pending: Option<u32>,
 }
@@ -5382,18 +5461,18 @@ impl DeviceTree {
     where
         E: math::field::traits::IsField + 'static,
     {
-        let mut raw_point = Vec::with_capacity(point.len() * 3);
+        let mut raw_point = Vec::with_capacity(point.len() * EXT_DEGREE);
         for coordinate in point {
-            raw_point.extend_from_slice(&ext3_raw(coordinate)?);
+            raw_point.extend_from_slice(&extension_raw(coordinate)?);
         }
         let two = math::field::element::FieldElement::<E>::from(2u64);
-        let half_lambda = ext3_raw(&(lambda * two.inv().ok()?))?;
-        let lambda = ext3_raw(lambda)?;
+        let half_lambda = extension_raw(&(lambda * two.inv().ok()?))?;
+        let lambda = extension_raw(lambda)?;
         let low = tail.max(1).trailing_zeros() as usize;
         let input_layer = layer + 1 == self.num_layers;
         let session = if input_layer && self.rebuild.is_some() && !self.input_truncated {
             let num_vars = self.input_num_vars.checked_sub(2)?;
-            if num_vars * 3 != raw_point.len() {
+            if num_vars * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             drop(self.tree.lock().ok()?.take());
@@ -5403,7 +5482,7 @@ impl DeviceTree {
         } else {
             let held = self.tree.lock().ok()?;
             let tree = held.as_ref()?;
-            if tree.layer_num_vars(layer).checked_sub(2)? * 3 != raw_point.len() {
+            if tree.layer_num_vars(layer).checked_sub(2)? * EXT_DEGREE != raw_point.len() {
                 return None;
             }
             tree.layer_gruen2(layer, &raw_point, low)
@@ -5457,7 +5536,7 @@ impl Gruen2Session {
                 stage: "two-layer round",
             };
             let fold_by = match previous {
-                Some(r) => Some(ext3_raw(r).ok_or_else(failed)?),
+                Some(r) => Some(extension_raw(r).ok_or_else(failed)?),
                 None => None,
             };
             let rows = self
@@ -5488,7 +5567,10 @@ impl Gruen2Session {
                 stage: "two-layer round",
             })?;
         SUMCHECK_ROUNDS.fetch_add(1, Ordering::Relaxed);
-        Ok(sums.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+        Ok(sums
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect())
     }
 
     /// After the card's last round (challenge `previous`, `None` if it ran
@@ -5505,18 +5587,23 @@ impl Gruen2Session {
             stage: "two-layer values",
         };
         let fold_by = match previous {
-            Some(r) => Some(ext3_raw(r).ok_or_else(failed)?),
+            Some(r) => Some(extension_raw(r).ok_or_else(failed)?),
             None => None,
         };
         let values = self.layer.finish(fold_by.as_ref()).map_err(|_| failed())?;
         let cells = 1usize << self.layer.low();
-        if values.len() != 8 * cells * 3 {
+        if values.len() != 8 * cells * EXT_DEGREE {
             return Err(failed());
         }
         values
-            .chunks_exact(cells * 3)
+            .chunks_exact(cells * EXT_DEGREE)
             .map(|factor| {
-                crate::mle::Mle::new(factor.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+                crate::mle::Mle::new(
+                    factor
+                        .chunks_exact(EXT_DEGREE)
+                        .map(extension_from_raw::<E>)
+                        .collect(),
+                )
             })
             .collect()
     }
@@ -6527,11 +6614,12 @@ where
     F: math::field::traits::IsField + 'static,
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let (store, first) = resident?;
@@ -6547,9 +6635,10 @@ where
     for table in public {
         let mut base = Vec::with_capacity(rows);
         for value in table.evals() {
-            let [lo, hi1, hi2] = ext3_raw(value)?;
-            let canonical = ext3_raw(&math::field::element::FieldElement::<E>::from(lo))?;
-            if [lo, hi1, hi2] != canonical {
+            let limbs = extension_raw(value)?;
+            let lo = limbs[0];
+            let canonical = extension_raw(&math::field::element::FieldElement::<E>::from(lo))?;
+            if limbs != canonical {
                 return None;
             }
             base.push(lo);
@@ -6619,11 +6708,12 @@ where
     C: crate::narrow::HostColumns<F> + ?Sized,
 {
     let resident = resident.filter(|(store, _)| store.here().is_some());
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let (Some(rows), width) = (columns.rows(), columns.width()) else {
@@ -6665,13 +6755,16 @@ where
         return None;
     }
 
-    // SAFETY: `E == Ext3`, wrapping its limbs transparently — three `u64` per
+    // SAFETY: `E == DeviceExtension`, wrapping its limbs transparently — three `u64` per
     // element.
     let raw_public: Vec<(usize, &[u64])> = public_slots
         .iter()
         .map(|(slot, table)| {
             (*slot, unsafe {
-                core::slice::from_raw_parts(table.evals().as_ptr() as *const u64, table.len() * 3)
+                core::slice::from_raw_parts(
+                    table.evals().as_ptr() as *const u64,
+                    table.len() * EXT_DEGREE,
+                )
             })
         })
         .collect();
@@ -6731,8 +6824,8 @@ where
         numerators.len() * rows
     };
     let stream = factors.0.stream().clone();
-    let mut p = math_cuda::device::alloc_zeros_or_trim::<u64>(&stream, cells * 3).ok()?;
-    let mut q = math_cuda::device::alloc_zeros_or_trim::<u64>(&stream, cells * 3).ok()?;
+    let mut p = math_cuda::device::alloc_zeros_or_trim::<u64>(&stream, cells * EXT_DEGREE).ok()?;
+    let mut q = math_cuda::device::alloc_zeros_or_trim::<u64>(&stream, cells * EXT_DEGREE).ok()?;
 
     for (i, (numerator, denominator)) in numerators.iter().zip(denominators).enumerate() {
         for (program, out) in [(numerator, &mut p), (denominator, &mut q)] {
@@ -6754,7 +6847,7 @@ where
     }
     if padding {
         // The padding interactions: numerator zero (already), denominator one.
-        let one = ext3_raw(&FieldElement::<E>::one())?;
+        let one = extension_raw(&FieldElement::<E>::one())?;
         let tail = (slots - numerators.len()) * rows;
         math_cuda::sumcheck::fill_ext3(&stream, &mut q, numerators.len() * rows, tail, &one)
             .ok()?;
@@ -7327,7 +7420,7 @@ pub struct OpeningFactors {
 /// The field a pending overlay is held in on the card's side: the cubic
 /// extension, which is the only one an opening runs on a card.
 #[cfg(feature = "cuda")]
-type OverlayField = math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
+type OverlayField = DeviceExtension;
 
 /// `value` read as an element of [`OverlayField`]; `E` must be that field.
 #[cfg(feature = "cuda")]
@@ -7337,7 +7430,7 @@ fn to_overlay_field<E>(
 where
     E: math::field::traits::IsField + 'static,
 {
-    Some(ext3_from_raw::<OverlayField>(&ext3_raw(value)?))
+    Some(extension_from_raw::<OverlayField>(&extension_raw(value)?))
 }
 
 /// An [`crate::commit_ood::Overlay`] in [`OverlayField`], pending: `None`
@@ -7394,7 +7487,8 @@ where
     let extra = overlay.round(&overlay_nodes(evaluations.len()))?;
     for (value, extra) in evaluations.iter_mut().zip(extra) {
         let sum = to_overlay_field(value).ok_or_else(|| failed("overlay round"))? + extra;
-        *value = ext3_from_raw::<E>(&ext3_raw(&sum).ok_or_else(|| failed("overlay round"))?);
+        *value =
+            extension_from_raw::<E>(&extension_raw(&sum).ok_or_else(|| failed("overlay round"))?);
     }
     Ok(())
 }
@@ -7430,7 +7524,7 @@ fn write_overlay(
         return Err(failed("overlay width"));
     }
     let raw = raw_point(point).ok_or_else(|| failed("overlay point"))?;
-    let scale = ext3_raw(&scale).ok_or_else(|| failed("overlay scale"))?;
+    let scale = extension_raw(&scale).ok_or_else(|| failed("overlay scale"))?;
     session
         .add_scaled_eq(&raw, &scale)
         .map_err(|_| failed("overlay weight"))
@@ -7765,11 +7859,12 @@ where
     F: math::field::traits::IsField + 'static,
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     if message.len() != weight.len() || message.len() < SUMCHECK_THRESHOLD {
@@ -7789,7 +7884,10 @@ where
     // SAFETY: the fields are the two checked above, each wrapping its limbs
     // transparently — one `u64` per base element, three per ext3.
     let raw_weight = unsafe {
-        core::slice::from_raw_parts(weight.evals().as_ptr() as *const u64, weight.len() * 3)
+        core::slice::from_raw_parts(
+            weight.evals().as_ptr() as *const u64,
+            weight.len() * EXT_DEGREE,
+        )
     };
     let raw_message = unsafe {
         core::slice::from_raw_parts(message.evals().as_ptr() as *const u64, message.len())
@@ -7870,10 +7968,10 @@ impl OpeningFactors {
         let failed = |stage| crate::Error::DeviceFailed { stage };
         let mut proofs = Vec::with_capacity(group);
         let mut challenges = Vec::with_capacity(group);
-        let mut t = Vec::with_capacity(degree * 3);
+        let mut t = Vec::with_capacity(degree * EXT_DEGREE);
         for node in 1..=degree {
             t.extend_from_slice(
-                &ext3_raw(&FieldElement::<E>::from(node as u64))
+                &extension_raw(&FieldElement::<E>::from(node as u64))
                     .ok_or_else(|| failed("interpolation node"))?,
             );
         }
@@ -7885,11 +7983,13 @@ impl OpeningFactors {
             }
             while proofs.len() < group && lean.bound() < *rounds && lean.num_vars() > 0 {
                 let sums = lean.round(&t).map_err(|_| failed("lean round"))?;
-                let mut evaluations: Vec<FieldElement<E>> =
-                    sums.chunks_exact(3).map(ext3_from_raw::<E>).collect();
+                let mut evaluations: Vec<FieldElement<E>> = sums
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect();
                 add_overlay_round(self.overlay.as_ref(), &mut evaluations)?;
                 let r = challenge(&evaluations);
-                let raw = ext3_raw(&r).ok_or_else(|| failed("challenge"))?;
+                let raw = extension_raw(&r).ok_or_else(|| failed("challenge"))?;
                 lean.bind(&raw);
                 bind_overlay(self.overlay.as_mut(), &r)?;
                 proofs.push(crate::sumcheck::RoundProof { evaluations });
@@ -7918,11 +8018,13 @@ impl OpeningFactors {
                 .map_err(|_| failed("opening session"))?;
             for _ in 0..shared {
                 let sums = rounds.round(&t).map_err(|_| failed("round"))?;
-                let mut evaluations: Vec<FieldElement<E>> =
-                    sums.chunks_exact(3).map(ext3_from_raw::<E>).collect();
+                let mut evaluations: Vec<FieldElement<E>> = sums
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect();
                 add_overlay_round(self.overlay.as_ref(), &mut evaluations)?;
                 let r = challenge(&evaluations);
-                let raw = ext3_raw(&r).ok_or_else(|| failed("challenge"))?;
+                let raw = extension_raw(&r).ok_or_else(|| failed("challenge"))?;
                 rounds.fold(&raw).map_err(|_| failed("fold"))?;
                 bind_overlay(self.overlay.as_mut(), &r)?;
                 proofs.push(crate::sumcheck::RoundProof { evaluations });
@@ -7972,7 +8074,7 @@ impl OpeningFactors {
             .materialize()?
             .evaluate_message(&raw)
             .map_err(|_| crate::Error::DeviceFailed { stage: "ood value" })?;
-        Ok(ext3_from_raw::<E>(&value))
+        Ok(extension_from_raw::<E>(&value))
     }
 
     /// The message the rounds so far have bound, read back in one copy: its
@@ -7991,7 +8093,10 @@ impl OpeningFactors {
                 .map_err(|_| crate::Error::DeviceFailed {
                     stage: "the message read back",
                 })?;
-        Ok(raw.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+        Ok(raw
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect())
     }
 
     /// `weight += gamma · eq(point, ·)`: the weight the next group carries.
@@ -8005,7 +8110,7 @@ impl OpeningFactors {
     {
         let failed = |stage| crate::Error::DeviceFailed { stage };
         let raw = raw_point(point).ok_or_else(|| failed("weight point"))?;
-        let scale = ext3_raw(gamma).ok_or_else(|| failed("weight scale"))?;
+        let scale = extension_raw(gamma).ok_or_else(|| failed("weight scale"))?;
         self.materialize()?
             .add_scaled_eq(&raw, &scale)
             .map_err(|_| failed("weight"))
@@ -8028,10 +8133,10 @@ impl OpeningFactors {
         let session = self.materialize()?;
         let (lo_bits, his, los) = crate::eq::eq_halves(points, scales, session.num_vars())?;
         let flatten = |tables: &[Vec<math::field::element::FieldElement<E>>]| {
-            let mut raw = Vec::with_capacity(tables.iter().map(|t| t.len() * 3).sum());
+            let mut raw = Vec::with_capacity(tables.iter().map(|t| t.len() * EXT_DEGREE).sum());
             for table in tables {
                 for value in table {
-                    raw.extend_from_slice(&ext3_raw(value)?);
+                    raw.extend_from_slice(&extension_raw(value)?);
                 }
             }
             Some(raw)
@@ -8045,11 +8150,11 @@ impl OpeningFactors {
             let mut raw = Vec::with_capacity(his.iter().map(Vec::len).sum());
             for table in &his {
                 for value in table {
-                    let [a, b, c] = ext3_raw(value)?;
-                    if canonical_limb(b) != 0 || canonical_limb(c) != 0 {
+                    let limbs = extension_raw(value)?;
+                    if limbs[1..].iter().any(|&limb| canonical_limb(limb) != 0) {
                         return None;
                     }
-                    raw.push(a);
+                    raw.push(limbs[0]);
                 }
             }
             Some(raw)
@@ -8100,7 +8205,10 @@ impl OpeningFactors {
                 .map_err(|_| crate::Error::DeviceFailed {
                     stage: "the weight read back",
                 })?;
-        Ok(weight.chunks_exact(3).map(ext3_from_raw::<E>).collect())
+        Ok(weight
+            .chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<E>)
+            .collect())
     }
 
     /// Device bytes the factors hold right now — the share-form working set
@@ -8209,9 +8317,9 @@ fn raw_point<E>(point: &[math::field::element::FieldElement<E>]) -> Option<Vec<u
 where
     E: math::field::traits::IsField + 'static,
 {
-    let mut raw = Vec::with_capacity(point.len() * 3);
+    let mut raw = Vec::with_capacity(point.len() * EXT_DEGREE);
     for coordinate in point {
-        raw.extend_from_slice(&ext3_raw(coordinate)?);
+        raw.extend_from_slice(&extension_raw(coordinate)?);
     }
     Some(raw)
 }
@@ -8424,10 +8532,10 @@ impl GroupedFactors {
         // The opening's rule is `w·f`: its rounds are degree two, sent at the
         // nodes 1 and 2, as every opening's are.
         let degree = 2;
-        let mut t = Vec::with_capacity(degree * 3);
+        let mut t = Vec::with_capacity(degree * EXT_DEGREE);
         for node in 1..=degree {
             t.extend_from_slice(
-                &ext3_raw(&FieldElement::<E>::from(node as u64))
+                &extension_raw(&FieldElement::<E>::from(node as u64))
                     .ok_or_else(|| failed("interpolation node"))?,
             );
         }
@@ -8484,15 +8592,17 @@ impl GroupedFactors {
                             .map_err(|_| failed("grouped round"))?
                     }
                 };
-                let mut part_sums: Vec<FieldElement<E>> =
-                    raw.chunks_exact(3).map(ext3_from_raw::<E>).collect();
+                let mut part_sums: Vec<FieldElement<E>> = raw
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<E>)
+                    .collect();
                 add_overlay_round(part.overlay.as_ref(), &mut part_sums)?;
                 for (sum, value) in sums.iter_mut().zip(part_sums) {
                     *sum += value;
                 }
             }
             let r = challenge(&sums);
-            let raw = ext3_raw(&r).ok_or_else(|| failed("challenge"))?;
+            let raw = extension_raw(&r).ok_or_else(|| failed("challenge"))?;
             for ((part, session), folds) in parts
                 .iter_mut()
                 .zip(sessions.iter_mut())
@@ -8573,7 +8683,7 @@ pub(crate) fn combine_codewords<E>(
 where
     E: math::field::traits::IsField + 'static,
 {
-    let raw: Vec<[u64; 3]> = scales.iter().map(ext3_raw).collect::<Option<_>>()?;
+    let raw: Vec<[u64; EXT_DEGREE]> = scales.iter().map(extension_raw).collect::<Option<_>>()?;
     let inner: Vec<&math_cuda::whir::DeviceCodeword> = parts.iter().map(|part| &part.0).collect();
     let combined = math_cuda::whir::combine_codewords(&inner, &raw).ok()?;
     GROUPED_COMBINES.fetch_add(1, Ordering::Relaxed);
@@ -8658,11 +8768,12 @@ where
     F: math::field::traits::IsField + 'static,
     E: math::field::traits::IsField + 'static,
 {
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<E>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<E>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     let len = 1usize << message.num_vars();
@@ -8676,13 +8787,13 @@ where
         return None;
     }
     let lowered = lower(program)?;
-    let shares: Vec<(usize, Vec<u64>, [u64; 3])> = shares
+    let shares: Vec<(usize, Vec<u64>, [u64; EXT_DEGREE])> = shares
         .iter()
         .map(|share| {
             Some((
                 share.offset,
                 raw_point(share.point)?,
-                ext3_raw(&share.scale)?,
+                extension_raw(&share.scale)?,
             ))
         })
         .collect::<Option<_>>()?;
@@ -8794,7 +8905,7 @@ fn materialize_state(
 /// `LAMBDA_VM_WHIR_LEAN_TILES=0` and for a stack the tile form does not take.
 #[cfg(feature = "cuda")]
 fn lean_opening<F>(
-    shares: &[(usize, Vec<u64>, [u64; 3])],
+    shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
     n_stack: usize,
     message: &crate::whir_chain::Stacked<'_, F>,
     host_parts: &[(&[u64], usize)],
@@ -8804,7 +8915,6 @@ where
     F: math::field::traits::IsField + 'static,
 {
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
 
     let source = || match &message.resident {
         Some((store, parts)) => math_cuda::whir_open::LeanMessage::Resident {
@@ -8886,21 +8996,23 @@ where
     let mut last: Option<(&[u64], usize, usize, usize)> = None;
     for &i in &order {
         let (offset, point, scale) = &shares[i];
-        let num_vars = point.len() / 3;
+        let num_vars = point.len() / EXT_DEGREE;
         let lo_bits = num_vars / 2;
         let (hi_at, lo_at) = match last {
             Some((p, lo, hi_at, lo_at)) if p == point.as_slice() && lo == lo_bits => (hi_at, lo_at),
             _ => {
-                let coordinates: Vec<FieldElement<Ext3>> =
-                    point.chunks_exact(3).map(ext3_from_raw::<Ext3>).collect();
+                let coordinates: Vec<FieldElement<DeviceExtension>> = point
+                    .chunks_exact(EXT_DEGREE)
+                    .map(extension_from_raw::<DeviceExtension>)
+                    .collect();
                 let (hi, lo) = coordinates.split_at(num_vars - lo_bits);
-                let hi_at = eq.len() / 3;
+                let hi_at = eq.len() / EXT_DEGREE;
                 for value in crate::eq::eq_evals(hi) {
-                    eq.extend_from_slice(&ext3_raw(&value)?);
+                    eq.extend_from_slice(&extension_raw(&value)?);
                 }
-                let lo_at = eq.len() / 3;
+                let lo_at = eq.len() / EXT_DEGREE;
                 for value in crate::eq::eq_evals(lo) {
-                    eq.extend_from_slice(&ext3_raw(&value)?);
+                    eq.extend_from_slice(&extension_raw(&value)?);
                 }
                 (hi_at, lo_at)
             }
@@ -9862,11 +9974,12 @@ where
     N: math::field::traits::IsField + 'static,
 {
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
-    if TypeId::of::<F>() != TypeId::of::<Gl>() || TypeId::of::<N>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<Gl>()
+        || TypeId::of::<N>() != TypeId::of::<DeviceExtension>()
+    {
         return None;
     }
     if alphas.is_empty() {
@@ -9882,9 +9995,9 @@ where
         g_invs.push(*g_inv.value());
         g_inv = g_inv.square();
     }
-    let mut raw = Vec::with_capacity(alphas.len() * 3);
+    let mut raw = Vec::with_capacity(alphas.len() * EXT_DEGREE);
     for alpha in alphas {
-        raw.extend_from_slice(&ext3_raw(alpha)?);
+        raw.extend_from_slice(&extension_raw(alpha)?);
     }
     Some((two_inv, g_invs, raw))
 }
@@ -9897,7 +10010,6 @@ where
     F: math::field::traits::IsField + 'static,
 {
     use math::field::element::FieldElement;
-    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
     use std::any::TypeId;
 
@@ -9917,10 +10029,14 @@ where
                 .collect(),
         );
     }
-    if TypeId::of::<F>() != TypeId::of::<Ext3>() {
+    if TypeId::of::<F>() != TypeId::of::<DeviceExtension>() {
         return None;
     }
-    Some(raw.chunks_exact(3).map(ext3_from_raw::<F>).collect())
+    Some(
+        raw.chunks_exact(EXT_DEGREE)
+            .map(extension_from_raw::<F>)
+            .collect(),
+    )
 }
 
 #[cfg(not(feature = "cuda"))]

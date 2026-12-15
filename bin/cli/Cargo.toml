@@ -33,6 +33,8 @@ cuda = ["prover/cuda"]
 # PoC: the WHIR base proof under BLAKE2b-256 / BLAKE2b-320 (40-byte nodes).
 blake2b-256 = ["prover/blake2b-256"]
 blake2b-320 = ["prover/blake2b-320"]
+# PoC: the quartic challenge extension.
+ext4 = ["prover/ext4"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]
 # GPU profiling build (Nsight): CUDA prover + instruments spans + NVTX ranges.

@@ -22,6 +22,15 @@ namespace ext3 {
 
 struct Fe3 {
     uint64_t a, b, c;
+    static constexpr int degree = 3;
+
+    __device__ __forceinline__ const uint64_t &operator[](int i) const {
+        return i == 0 ? a : i == 1 ? b : c;
+    }
+
+    __device__ __forceinline__ uint64_t &operator[](int i) {
+        return i == 0 ? a : i == 1 ? b : c;
+    }
 };
 
 __device__ __forceinline__ Fe3 make(uint64_t a, uint64_t b, uint64_t c) {

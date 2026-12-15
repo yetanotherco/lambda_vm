@@ -19,10 +19,13 @@
 //! This module is the host's part: which `u`, which classes, the tables, and
 //! whether the form fits. It reads no device and is built without one.
 
+use crate::gpu::{DeviceExtension, EXT_DEGREE};
+
+const EXT_BYTES: u64 = (EXT_DEGREE * size_of::<u64>()) as u64;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use math::field::element::FieldElement;
-use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
 
 /// The widest tile: `2^10` positions. A column of `2^20` or `2^21` rows splits
 /// its point's table there today (`num_vars / 2`), so for those the two halves
@@ -41,7 +44,7 @@ pub struct TileShare {
     pub num_vars: usize,
     pub hi_at: usize,
     pub lo_at: usize,
-    pub scale: [u64; 3],
+    pub scale: [u64; EXT_DEGREE],
 }
 
 /// A stacked opening's lean rounds, planned in tile form.
@@ -71,7 +74,7 @@ pub const fn device_bytes(
     slots: usize,
 ) -> u64 {
     write_bytes(n_stack, tile_bits, lean_rounds, slots)
-        + ((24 * slots as u64) << (n_stack - tile_bits))
+        + ((EXT_BYTES * slots as u64) << (n_stack - tile_bits))
 }
 
 /// What it keeps beside the bound tables while it writes them: all of the
@@ -85,7 +88,7 @@ pub const fn write_bytes(
     let tiles = 1u64 << (n_stack - tile_bits);
     let columns = tiles >> lean_rounds;
     let slots = slots as u64;
-    2 * tiles + 8 * slots * columns + 24 * slots * tiles + 24
+    2 * tiles + 8 * slots * columns + EXT_BYTES * slots * tiles + EXT_BYTES
 }
 
 /// Whether the form fits a stack of `2^n_stack`: the rounds bind tile
@@ -100,7 +103,8 @@ pub const fn fits(n_stack: usize, tile_bits: usize, lean_rounds: usize, slots: u
         && lean_rounds <= n_stack - tile_bits
         && slots >= 1
         && slots <= MAX_SLOTS
-        && device_bytes(n_stack, tile_bits, lean_rounds, slots) <= 48u64 << (n_stack - lean_rounds)
+        && device_bytes(n_stack, tile_bits, lean_rounds, slots)
+            <= (2 * EXT_BYTES) << (n_stack - lean_rounds)
         && write_bytes(n_stack, tile_bits, lean_rounds, slots) <= 2u64 << n_stack
 }
 
@@ -110,7 +114,7 @@ pub const fn fits(n_stack: usize, tile_bits: usize, lean_rounds: usize, slots: u
 /// alignment, or so small (or the classes so many) that the form would hold
 /// more than the tables written after it.
 pub fn plan(
-    shares: &[(usize, Vec<u64>, [u64; 3])],
+    shares: &[(usize, Vec<u64>, [u64; EXT_DEGREE])],
     n_stack: usize,
     lean_rounds: usize,
 ) -> Option<TilePlan> {
@@ -119,7 +123,7 @@ pub fn plan(
     }
     let tile_bits = shares
         .iter()
-        .map(|(_, point, _)| point.len() / 3)
+        .map(|(_, point, _)| point.len() / EXT_DEGREE)
         .min()?
         .min(TILE_BITS_CAP);
     let mut order: Vec<usize> = (0..shares.len()).collect();
@@ -129,14 +133,14 @@ pub fn plan(
     // fails the six-round fit is planned again for three.
     let mut classes = BTreeSet::new();
     for (offset, point, _) in shares {
-        let num_vars = point.len() / 3;
-        if !point.len().is_multiple_of(3)
+        let num_vars = point.len() / EXT_DEGREE;
+        if !point.len().is_multiple_of(EXT_DEGREE)
             || num_vars > n_stack
             || offset & ((1usize << num_vars) - 1) != 0
         {
             return None;
         }
-        classes.insert(&point[(num_vars - tile_bits) * 3..]);
+        classes.insert(&point[(num_vars - tile_bits) * EXT_DEGREE..]);
     }
     let classes = classes.len();
     let slots = classes.min(1usize.checked_shl(lean_rounds as u32)?);
@@ -146,14 +150,13 @@ pub fn plan(
 
     let mut eq: Vec<u64> = Vec::new();
     let mut table = |coordinates: &[u64]| -> usize {
-        let point: Vec<FieldElement<Ext3>> = coordinates
-            .chunks_exact(3)
-            .map(crate::gpu::ext3_from_raw::<Ext3>)
+        let point: Vec<FieldElement<DeviceExtension>> = coordinates
+            .chunks_exact(EXT_DEGREE)
+            .map(crate::gpu::extension_from_raw::<DeviceExtension>)
             .collect();
-        let at = eq.len() / 3;
+        let at = eq.len() / EXT_DEGREE;
         for value in crate::eq::eq_evals(&point) {
-            let [a, b, c] = value.value();
-            eq.extend_from_slice(&[*a.value(), *b.value(), *c.value()]);
+            eq.extend(value.value().iter().map(|limb| limb.to_raw()));
         }
         at
     };
@@ -164,8 +167,8 @@ pub fn plan(
     let mut planned = Vec::with_capacity(shares.len());
     for &i in &order {
         let (offset, point, scale) = &shares[i];
-        let num_vars = point.len() / 3;
-        let (head, tail) = point.split_at((num_vars - tile_bits) * 3);
+        let num_vars = point.len() / EXT_DEGREE;
+        let (head, tail) = point.split_at((num_vars - tile_bits) * EXT_DEGREE);
         let hi_at = match heads.get(head) {
             Some(at) => *at,
             None => {

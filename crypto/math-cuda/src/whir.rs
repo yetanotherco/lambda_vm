@@ -5,6 +5,8 @@
 //! one NTT onto the blown-up domain, then the strided-coset leaf hash and the
 //! Merkle tree. Parity against that pipeline is checked by `tests/whir_commit.rs`.
 
+use crate::EXT_DEGREE;
+
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, Once, Weak};
 
@@ -869,8 +871,8 @@ mod fold_transient_tests {
                 stepped as f64 / codeword as f64,
                 fused as f64 / codeword as f64
             );
-            assert_eq!(stepped * 4, codeword * 9);
-            assert_eq!(fused * 64, codeword * 3);
+            assert_eq!(stepped * 4, codeword * 3 * crate::EXT_DEGREE as u64);
+            assert_eq!(fused * 64, codeword * crate::EXT_DEGREE as u64);
             assert!(fused * 48 == stepped);
         }
         assert_eq!(
@@ -1072,14 +1074,18 @@ impl DeviceCodeword {
     }
 
     /// The first value, which is what the last fold leaves behind.
-    pub fn first(&self) -> Result<[u64; 3]> {
-        let limbs = if self.base { 1 } else { 3 };
+    pub fn first(&self) -> Result<[u64; EXT_DEGREE]> {
+        let limbs = if self.base { 1 } else { EXT_DEGREE };
         let head = crate::readback::clone_dtoh(&self.stream, &self.buffer.slice(0..limbs))?;
         self.stream.synchronize()?;
         Ok(if self.base {
-            [head[0], 0, 0]
+            {
+                let mut lifted = [0; EXT_DEGREE];
+                lifted[0] = head[0];
+                lifted
+            }
         } else {
-            [head[0], head[1], head[2]]
+            head[..EXT_DEGREE].try_into().unwrap()
         })
     }
 
@@ -1636,7 +1642,7 @@ impl DeviceCodeword {
     /// for a base codeword and three for an extension one.
     pub fn cosets(&self, indices: &[u64], num_leaves: usize, block: usize) -> Result<Vec<u64>> {
         assert!(!indices.is_empty(), "a round opens at least one block");
-        let limbs = if self.base { 1usize } else { 3 };
+        let limbs = if self.base { 1usize } else { EXT_DEGREE };
         let be = backend()?;
         let index_dev = self.stream.clone_htod(indices)?;
         let total = indices.len() * block;
@@ -1717,7 +1723,7 @@ impl DeviceCodeword {
         );
         let last = *indices.last().expect("at least one leaf");
         indices.resize(leaves, last);
-        let limbs = if self.base { 1u64 } else { 3 };
+        let limbs = if self.base { 1u64 } else { EXT_DEGREE as u64 };
         let block = 1u64 << log_folding;
         let be = backend()?;
         let index_dev = self.stream.clone_htod(&indices)?;
@@ -2400,7 +2406,10 @@ pub fn encode_successor_sized(
     len: usize,
 ) -> Result<DeviceCodeword> {
     assert!(len.is_power_of_two(), "the bound message spans a cube");
-    assert!(message.len() >= len * 3, "three u64 per ext3 value");
+    assert!(
+        message.len() >= len * EXT_DEGREE,
+        "three u64 per ext3 value"
+    );
     assert!(
         elements >> levels >= len && elements >> levels << levels == elements,
         "{levels} folds of {elements} elements do not cover a message of {len}"
@@ -2416,10 +2425,10 @@ pub fn encode_successor_sized(
 
     let be = backend()?;
     // SAFETY: the three scatters below write every limb of every element.
-    let mut out = unsafe { alloc_or_trim::<u64>(stream, n_out * 3) }?;
+    let mut out = unsafe { alloc_or_trim::<u64>(stream, n_out * EXT_DEGREE) }?;
     let len_arg = len as u64;
     let n_out_arg = n_out as u64;
-    for limb in 0..3u32 {
+    for limb in 0..EXT_DEGREE as u32 {
         // SAFETY: the gather writes every element.
         let mut plane = unsafe { alloc_or_trim::<u64>(stream, len) }?;
         unsafe {
@@ -2469,7 +2478,10 @@ pub fn encode_successor_sized(
 ///
 /// The same field values as the host's combination of the same folds; raw
 /// limbs agree wherever both are canonical.
-pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Result<DeviceCodeword> {
+pub fn combine_codewords(
+    parts: &[&DeviceCodeword],
+    scales: &[[u64; EXT_DEGREE]],
+) -> Result<DeviceCodeword> {
     ensure!(
         !parts.is_empty() && parts.len() == scales.len(),
         "one scale a part"
@@ -2485,7 +2497,7 @@ pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Resu
     for part in parts {
         part.stream.synchronize()?;
     }
-    let mut out = crate::device::alloc_zeros_or_trim::<u64>(&stream, n * 3)?;
+    let mut out = crate::device::alloc_zeros_or_trim::<u64>(&stream, n * EXT_DEGREE)?;
     let count = n as u64;
     for (part, scale) in parts.iter().zip(scales) {
         let scale_dev = crate::device::htod_or_trim(&stream, scale)?;
@@ -2521,7 +2533,7 @@ pub fn combine_codewords(parts: &[&DeviceCodeword], scales: &[[u64; 3]]) -> Resu
 /// `2^log_out` elements from a message of `2^log_evals`: the interleaved
 /// successor, one limb's plane and one limb's encoding.
 pub const fn encode_successor_transient_bytes(log_out: usize, log_evals: usize) -> u64 {
-    (24u64 << log_out) + (8u64 << log_out) + (8u64 << log_evals)
+    ((crate::EXT_BYTES as u64) << log_out) + (8u64 << log_out) + (8u64 << log_evals)
 }
 
 /// Whether a chain's first successor is encoded from its bound message
@@ -2986,7 +2998,7 @@ pub fn fold_codeword_base(
 ) -> Result<Vec<u64>> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.len().is_power_of_two(),
         "a codeword is a power of two"
@@ -3004,7 +3016,7 @@ pub fn fold_codeword_base(
     let alpha = stream.clone_htod(alphas)?;
 
     // SAFETY: the kernel writes every element of the half it produces.
-    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
     let half_arg = half as u64;
     let g_inv = g_invs[0];
     unsafe {
@@ -3014,7 +3026,7 @@ pub fn fold_codeword_base(
             .arg(&half_arg)
             .arg(&two_inv)
             .arg(&g_inv)
-            .arg(&alpha.slice(0..3))
+            .arg(&alpha.slice(0..EXT_DEGREE))
             .arg(&mut current)
             .launch(LaunchConfig::for_num_elems(half as u32))?;
     }
@@ -3023,7 +3035,7 @@ pub fn fold_codeword_base(
     for (level, g_inv) in g_invs.iter().enumerate().skip(1) {
         half /= 2;
         // SAFETY: as above.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -3032,7 +3044,7 @@ pub fn fold_codeword_base(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3056,7 +3068,7 @@ pub fn fold_resident(
 ) -> Result<DeviceCodeword> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.elements >> levels >= 1,
         "{levels} folds do not fit"
@@ -3068,7 +3080,7 @@ pub fn fold_resident(
     let mut half = codeword.elements / 2;
 
     // SAFETY: the kernel writes every element of the half it produces.
-    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+    let mut current = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
     let half_arg = half as u64;
     let kernel = if codeword.base {
         &be.whir_fold_base_ext3
@@ -3082,7 +3094,7 @@ pub fn fold_resident(
             .arg(&half_arg)
             .arg(&two_inv)
             .arg(&g_invs[0])
-            .arg(&alpha.slice(0..3))
+            .arg(&alpha.slice(0..EXT_DEGREE))
             .arg(&mut current)
             .launch(LaunchConfig::for_num_elems(half as u32))?;
     }
@@ -3090,7 +3102,7 @@ pub fn fold_resident(
     for (level, g_inv) in g_invs.iter().enumerate().skip(1) {
         half /= 2;
         // SAFETY: as above.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -3099,7 +3111,7 @@ pub fn fold_resident(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3137,9 +3149,10 @@ pub const FUSED_MAX_FOLD: usize = 6;
 /// fused, only the output (`3·8·2^(N−levels)`).
 pub const fn fold_transient_bytes(log_elements: usize, levels: usize, fused: bool) -> u64 {
     if fused || levels == 1 {
-        24u64 << (log_elements - levels)
+        (crate::EXT_BYTES as u64) << (log_elements - levels)
     } else {
-        (24u64 << (log_elements - 1)) + (24u64 << (log_elements - 2))
+        ((crate::EXT_BYTES as u64) << (log_elements - 1))
+            + ((crate::EXT_BYTES as u64) << (log_elements - 2))
     }
 }
 
@@ -3199,7 +3212,7 @@ pub fn fold_resident_fused(
         (1..=FUSED_MAX_FOLD).contains(&levels),
         "a fused fold takes 1..={FUSED_MAX_FOLD} levels, not {levels}"
     );
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
         codeword.elements >> levels >= 1,
         "{levels} folds do not fit"
@@ -3211,7 +3224,7 @@ pub fn fold_resident_fused(
     let alpha = crate::device::htod_or_trim(&stream, alphas)?;
     let n_out = codeword.elements >> levels;
     // SAFETY: the kernel writes every output element.
-    let mut out = unsafe { alloc_or_trim::<u64>(&stream, n_out * 3) }?;
+    let mut out = unsafe { alloc_or_trim::<u64>(&stream, n_out * EXT_DEGREE) }?;
     let n_out_arg = n_out as u64;
     let levels_arg = levels as u32;
     let kernel = if codeword.base {
@@ -3264,12 +3277,12 @@ pub fn fold_codeword_ext3(
 ) -> Result<Vec<u64>> {
     let levels = g_invs.len();
     assert!(levels > 0, "a fold needs a level");
-    assert_eq!(alphas.len(), levels * 3, "three u64 per challenge");
+    assert_eq!(alphas.len(), levels * EXT_DEGREE, "three u64 per challenge");
     assert!(
-        codeword.len().is_multiple_of(3),
+        codeword.len().is_multiple_of(EXT_DEGREE),
         "three u64 per ext3 element"
     );
-    let elements = codeword.len() / 3;
+    let elements = codeword.len() / EXT_DEGREE;
     assert!(elements.is_power_of_two(), "a codeword is a power of two");
     assert!(elements >> levels >= 1, "{levels} folds do not fit");
 
@@ -3281,7 +3294,7 @@ pub fn fold_codeword_ext3(
 
     for (level, g_inv) in g_invs.iter().enumerate() {
         // SAFETY: the kernel writes every element of the half it produces.
-        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * 3) }?;
+        let mut next = unsafe { alloc_or_trim::<u64>(&stream, half * EXT_DEGREE) }?;
         let half_arg = half as u64;
         unsafe {
             stream
@@ -3290,7 +3303,7 @@ pub fn fold_codeword_ext3(
                 .arg(&half_arg)
                 .arg(&two_inv)
                 .arg(g_inv)
-                .arg(&alpha.slice(level * 3..level * 3 + 3))
+                .arg(&alpha.slice(level * EXT_DEGREE..level * EXT_DEGREE + EXT_DEGREE))
                 .arg(&mut next)
                 .launch(LaunchConfig::for_num_elems(half as u32))?;
         }
@@ -3314,10 +3327,10 @@ pub fn commit_codeword_ext3(
     hash: crate::DeviceHash,
 ) -> Result<Vec<u8>> {
     assert!(
-        codeword.len().is_multiple_of(3),
+        codeword.len().is_multiple_of(EXT_DEGREE),
         "three u64 per ext3 element"
     );
-    let elements = codeword.len() / 3;
+    let elements = codeword.len() / EXT_DEGREE;
     assert!(elements.is_power_of_two(), "a codeword is a power of two");
     assert!(
         log_folding <= elements.trailing_zeros() as usize,

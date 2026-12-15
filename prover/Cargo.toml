@@ -13,7 +13,7 @@ security-160 = []
 # PoC: the challenge field is the quartic Goldilocks extension Fp[v]/(v^4 - 7)
 # (`Degree4GoldilocksExtensionField`) instead of the cubic. Base WHIR proof on
 # the host only; the recursion VM still speaks the cubic.
-ext4 = ["multilinear/ext4"]
+ext4 = ["multilinear/ext4", "stark/ext4"]
 default = ["parallel"]
 parallel = [
     "stark/parallel",
