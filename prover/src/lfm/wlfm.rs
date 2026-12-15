@@ -3444,7 +3444,11 @@ mod program_id_width_tests {
                 let moved = wlfm_program_id(&artifacts(prep, other));
                 assert_ne!(moved, id, "{prep:?}: bound byte {k} moves the id");
                 #[cfg(feature = "blake2b-320")]
-                assert_ne!(moved[32..], id[32..], "{prep:?}: bound byte {k}, the id's tail");
+                assert_ne!(
+                    moved[32..],
+                    id[32..],
+                    "{prep:?}: bound byte {k}, the id's tail"
+                );
             }
         }
     }
@@ -3458,7 +3462,11 @@ mod program_id_width_tests {
         assert_ne!(one[0], two[0]);
         #[cfg(feature = "blake2b-320")]
         {
-            assert_ne!(one[0][32..], [0u8; 8], "a column digest's tail is hash output");
+            assert_ne!(
+                one[0][32..],
+                [0u8; 8],
+                "a column digest's tail is hash output"
+            );
             assert_ne!(one[0][32..], two[0][32..]);
         }
     }

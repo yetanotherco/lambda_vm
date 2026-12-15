@@ -400,13 +400,7 @@ fn join_level(
             layout,
             |b, legs, layout| bind_and_publish(b, legs, layout, true),
         )?);
-        return levels::build_level_admitting(
-            program,
-            rounds,
-            (stop, 2),
-            last,
-            bound,
-        );
+        return levels::build_level_admitting(program, rounds, (stop, 2), last, bound);
     }
     levels::build_level_bound(
         join_program(children, layout)?,
@@ -545,13 +539,8 @@ impl LeafPrebuild {
         bound: Option<Commitment>,
         clock: Clock,
     ) -> Result<Self, String> {
-        let mut pre = levels::prepare_level_program(
-            &program,
-            rounds,
-            (LevelStop::DEFAULT, 1),
-            last,
-            bound,
-        )?;
+        let mut pre =
+            levels::prepare_level_program(&program, rounds, (LevelStop::DEFAULT, 1), last, bound)?;
         hold_prefixes_in_prebuild(&mut pre)?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
@@ -2307,14 +2296,8 @@ fn build_join_program(
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let level = levels::build_level_bound(
-        program,
-        rounds,
-        false,
-        (format.stop, 2),
-        format.last,
-        bound,
-    )?;
+    let level =
+        levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
     clock.mark("join-build-end");
     Ok(level)
 }

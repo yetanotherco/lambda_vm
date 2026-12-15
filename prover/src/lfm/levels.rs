@@ -1411,13 +1411,9 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(
-        stop,
-        index,
-        last,
-        bound,
-        |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-    )?;
+    let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+        prepare_level_as(&program, rate, levers, rounds)
+    })?;
     Ok((program, pre, marks))
 }
 
@@ -2423,13 +2419,9 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(
-            stop,
-            index,
-            last,
-            bound,
-            |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-        )
+        prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+            prepare_level_as(&program, rate, levers, rounds)
+        })
     };
     let (pre, streamed) = prepare_and_stream(&program, &marks, prepare, pieces, t0, opts, early)?;
     Ok((program, pre, streamed))
@@ -3585,13 +3577,7 @@ fn pieces_level_shape(
         real: pieces.totals,
         width,
     };
-    let build = build_level_shape(
-        &rows,
-        level_rounds(plan),
-        at,
-        last,
-        Some(bound),
-    )?;
+    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
     Ok((rows, build))
 }
 

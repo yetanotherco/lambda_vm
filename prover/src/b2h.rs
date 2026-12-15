@@ -146,7 +146,11 @@ mod tests {
             let moved = range_bound(b"tag", &other, 4, &map, Some(1));
             assert_ne!(moved, bound, "id byte {k} moves the bound");
             #[cfg(feature = "blake2b-320")]
-            assert_ne!(moved[32..], bound[32..], "id byte {k} moves the bound's tail");
+            assert_ne!(
+                moved[32..],
+                bound[32..],
+                "id byte {k} moves the bound's tail"
+            );
         }
     }
 
@@ -158,7 +162,11 @@ mod tests {
         let digest = crate::statement::elf_digest(b"an elf");
         assert_eq!(digest, bind_digest(b"an elf"));
         #[cfg(feature = "blake2b-320")]
-        assert_ne!(digest[32..], [0u8; 8], "the ELF digest's tail is hash output");
+        assert_ne!(
+            digest[32..],
+            [0u8; 8],
+            "the ELF digest's tail is hash output"
+        );
         let counts = crate::TableCounts {
             cpu: 1,
             lt: 1,
@@ -196,23 +204,35 @@ mod tests {
             word_memory: [0; 7],
             call_tables: &[],
         };
-        let config =
-            crate::lfm::wlfm::wlfm_config(crate::lfm::wlfm::WlfmRate::Two, &[(4, 1)]);
+        let config = crate::lfm::wlfm::wlfm_config(crate::lfm::wlfm::WlfmRate::Two, &[(4, 1)]);
         let tag = b"tag";
         let bytes =
             |d: &Commitment| crate::block_whir::block_statement_bytes(statement, tag, d, &config);
         let honest = bytes(&digest);
-        assert_eq!(&honest[tag.len()..tag.len() + WHIR_DIGEST_BYTES], &digest[..]);
+        assert_eq!(
+            &honest[tag.len()..tag.len() + WHIR_DIGEST_BYTES],
+            &digest[..]
+        );
         let id = bind_digest(&honest);
         let layout = BlockLayout::top(2, out_halves(&output).len());
-        assert!(claims_block(&layout, &id, &output, &top_words(&layout, &id, &output)));
+        assert!(claims_block(
+            &layout,
+            &id,
+            &output,
+            &top_words(&layout, &id, &output)
+        ));
         for k in 0..WHIR_DIGEST_BYTES {
             let mut other = digest;
             other[k] ^= 1;
             let other_id = bind_digest(&bytes(&other));
             assert_ne!(other_id, id, "ELF digest byte {k} moves the id");
             assert!(
-                !claims_block(&layout, &id, &output, &top_words(&layout, &other_id, &output)),
+                !claims_block(
+                    &layout,
+                    &id,
+                    &output,
+                    &top_words(&layout, &other_id, &output)
+                ),
                 "a top for ELF digest byte {k} changed is refused"
             );
         }
