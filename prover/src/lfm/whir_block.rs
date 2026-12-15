@@ -1613,6 +1613,16 @@ impl WhirBlockPlan {
         // ([`R2GovMode::of_deriver`]: never on the default verifier); in `Ladders` rules 0-4 alone
         // decide the ladder form and no route-2 leaf is selected.
         let gov_mode = R2GovMode::of_deriver(&prepared_roots);
+        // DIAGNOSTIC (coverage piece 1): the statement's full route-2 demand and every limit it
+        // would violate, before governance's first refusal.
+        if matches!(regime, LabelRegime::Block)
+            && crate::block_whir::slot_plan::route2_governs(format)
+            && let Ok(d) = super::route2_admit::Desc::of_frame(&frame)
+        {
+            let bytes = super::levels_file::statement_bytes(&statement.to_owned())
+                .map_or(0, |b| b.len());
+            eprintln!("{}", super::route2_demand::demand_line(&d, bytes));
+        }
         let governed = match regime {
             LabelRegime::Block => {
                 match r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options) {
