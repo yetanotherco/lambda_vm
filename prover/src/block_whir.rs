@@ -12425,6 +12425,12 @@ pub(crate) fn block_statement_bytes(
             bytes.extend_from_slice(&u64::from(index).to_le_bytes());
         }
     }
+    // Route 2 pair: the split record as the statement's absorb takes it
+    // ([`absorb_block_with_digest`]): one machine's bytes are unchanged.
+    if let Some(split) = statement.split.as_ref() {
+        bytes.extend_from_slice(PAIR_SPLIT_LABEL);
+        bytes.extend_from_slice(split);
+    }
     bytes
 }
 
