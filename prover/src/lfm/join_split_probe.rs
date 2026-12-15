@@ -134,10 +134,7 @@ fn join_split_probe() {
     for r in 0..verifies {
         let t = Instant::now();
         verify_wlfm(&level.build.artifacts, &proof, &proof.public_words).unwrap();
-        eprintln!(
-            "JS JOIN VERIFY r={r} secs={:.6}",
-            t.elapsed().as_secs_f64()
-        );
+        eprintln!("JS JOIN VERIFY r={r} secs={:.6}", t.elapsed().as_secs_f64());
     }
     let mut retained = None;
     finish_join_level(level, clock, &mut retained, streamed);
