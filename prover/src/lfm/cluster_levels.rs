@@ -461,9 +461,15 @@ fn prove_level_staged(
 
 fn mark_filled_level(filled: &LfmFilled, clock: Clock, stage: &str) {
     let (execute, fill) = filled.execute_and_fill_secs();
+    // The fill's parts, when this thread filled: the chips', the lean part's
+    // (its lean tables', its selects' and caps').
+    let (chips, lean) = super::proof::take_fill_split().unwrap_or_default();
+    let (tables, selects) = super::proof::take_lean_parts().unwrap_or_default();
     clock.mark_with(
         format_args!("{stage}-fill-done"),
-        format_args!(" execute={execute:.6} fill={fill:.6}"),
+        format_args!(
+            " execute={execute:.6} fill={fill:.6} chips={chips:.6} lean={lean:.6} tables={tables:.6} selects={selects:.6}"
+        ),
     );
 }
 

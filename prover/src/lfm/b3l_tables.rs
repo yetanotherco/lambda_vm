@@ -1533,7 +1533,7 @@ fn b2l_heads_narrow(
     let mut start = 0usize;
     for &size in shape.b2l_heads() {
         let chunk_start = start;
-        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
+        let (packed, part) = fill_narrow_turns(size, &widths, B2L_HEAD_BLOCKS_PER_TURN, |first, len, scratch, hists| {
             let lo = chunk_start + first;
             let hi = (lo + len).min(n);
             // Every row zeroed before its fill (a head fill leaves one of
@@ -2001,6 +2001,11 @@ const WRITE_TILE: usize = 8;
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const BLOCKS_PER_WORKER_TURN: usize = 32;
 
+/// [`BLOCKS_PER_WORKER_TURN`] for the B2L head chunks: a head row is one
+/// compression, so 32 blocks a turn left a 2^18-row chunk 16 turns, the fill
+/// on 16 of the pool's threads past the level's execution.
+const B2L_HEAD_BLOCKS_PER_TURN: usize = 4;
+
 /// The fewest compressions the records path counts in one turn, for the same
 /// reason.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -2055,6 +2060,21 @@ fn head_widths() -> Vec<u8> {
 fn fill_narrow<Fill>(
     rows: usize,
     widths: &[u8],
+    fill: Fill,
+) -> Option<(multilinear::narrow::NarrowColumns, TableHist)>
+where
+    Fill: Fn(usize, usize, &mut [FE], &mut FillHists) + Sync,
+{
+    fill_narrow_turns(rows, widths, BLOCKS_PER_WORKER_TURN, fill)
+}
+
+/// [`fill_narrow`] with `turn` blocks the fewest a worker fills in one turn.
+/// The columns are written by row and the counts summed, so any `turn` gives
+/// the same columns and counts.
+fn fill_narrow_turns<Fill>(
+    rows: usize,
+    widths: &[u8],
+    #[cfg_attr(not(feature = "parallel"), allow(unused_variables))] turn: usize,
     fill: Fill,
 ) -> Option<(multilinear::narrow::NarrowColumns, TableHist)>
 where
@@ -2146,7 +2166,7 @@ where
         by_block
             .into_par_iter()
             .enumerate()
-            .with_min_len(BLOCKS_PER_WORKER_TURN)
+            .with_min_len(turn)
             .try_fold(fresh, one)
             .map(|state| state.map(|(hists, _)| hists.counted))
             .try_reduce(TableHist::default, |a, b| Some(a.merge(&b)))?
