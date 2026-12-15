@@ -485,6 +485,9 @@ pub(crate) struct Route2Leaf {
     /// The entry's routing caps (`rect`: [`super::route2_routing::route_caps`], `stair`: the
     /// staircase).
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    /// Cut 2 (PoC): the staircase geometry's typed bodies are laid out on the per-position
+    /// staircase's records only ([`super::route2_stair::stair_records`]), not the whole class list.
+    body_stair: bool,
     /// The tuple's class sequence (B1's).
     classes: String,
     /// Every group's opening `(h, t)` (the admitted layout's).
@@ -923,6 +926,10 @@ impl Route2Leaf {
             }
         };
         let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
+        let body_stair = geometry == "stair";
+        if body_stair {
+            super::route2_stair::check_body_staircase(&schedule.classes, &schedule.member_slots)?;
+        }
         let routes = super::route2_routing::stream_routes(frame, &schedule)?;
         let mut groups = vec![None; frame.sizes.len()];
         for route in routes {
@@ -957,6 +964,7 @@ impl Route2Leaf {
             chain,
             member_slots: schedule.member_slots,
             caps_of,
+            body_stair,
             classes: schedule.classes,
             openings,
             descriptor: None,
@@ -5999,7 +6007,11 @@ fn r2_typed_parts_inner<'a>(
     let range = super::route2_routing::group_slots(&leaf.classes, g)?;
     // The list: every record of the class range, or the present tables' records sorted.
     let list: Vec<usize> = if r2_slot_iteration(plan, g) {
-        range.clone().collect()
+        if leaf.body_stair {
+            super::route2_stair::stair_records(&leaf.classes, g, range.clone())?
+        } else {
+            range.clone().collect()
+        }
     } else {
         let mut r = records.clone();
         r.sort_unstable();

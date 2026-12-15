@@ -216,6 +216,11 @@ impl FixedRouteKey<'_> {
         let out = admit(&desc, Enforce::ALL, None).map_err(|(r, e)| format!("rule {r}: {e}"))?;
         let members =
             admit_late(&desc, &out, EnforceLate::ALL).map_err(|(r, e)| format!("rule {r}: {e}"))?;
+        // Cut 2 (PoC): the fixed leaf's typed bodies sit on the per-position staircase only.
+        crate::lfm::route2_stair::check_body_staircase(
+            &out.schedule.classes,
+            &out.schedule.member_slots,
+        )?;
         let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
         if tuple != self.entry.tuple {
             return Err(format!(
