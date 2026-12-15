@@ -105,7 +105,6 @@ impl TightParts {
             + self.answers
     }
 
-    #[cfg(test)]
     pub(crate) fn named(&self) -> [(&'static str, usize); 15] {
         [
             ("state", self.state),

@@ -718,7 +718,21 @@ pub(crate) fn fixed_depth3_body_bound(last: &WlfmArtifacts) -> Result<usize, Str
     let shape = super::wire::TightShape::of(last)?;
     let zeros = super::wire::known_zero_factors(last)?;
     let state = super::whir_block::FixedWordsShape::of_fixed_leaf().state_words;
-    Ok(super::wire::tight_bytes_max(&shape, state, Some(&zeros))?.total())
+    let parts = super::wire::tight_bytes_max(&shape, state, Some(&zeros))?;
+    let named: Vec<String> = parts
+        .named()
+        .iter()
+        .filter(|(_, b)| *b != 0)
+        .map(|(n, b)| format!("{n} {b}"))
+        .collect();
+    eprintln!(
+        "R2 DEPTH3 BOUND parts: {} | tables {} groups {} tables/group {:?}",
+        named.join(" · "),
+        last.table_num_vars.len(),
+        last.sizes.len(),
+        last.sizes,
+    );
+    Ok(parts.total())
 }
 
 /// ★ D-ROUTE2-DEPTH3-GUARD: whether route 2's fixed chain takes the wrap at level 3, given level
