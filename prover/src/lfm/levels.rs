@@ -5994,11 +5994,7 @@ fn level1_points_checked(
 /// A level-1 refusal's message; a failed assert (`DivByZero`) also names the
 /// instruction that wrote its address and its neighbours on stderr, so a
 /// box log maps the refusal to the emitting check without a rebuild.
-fn level1_refusal(
-    program: &LfmProgram,
-    what: &str,
-    e: &super::executor::LfmExecError,
-) -> String {
+fn level1_refusal(program: &LfmProgram, what: &str, e: &super::executor::LfmExecError) -> String {
     if let super::executor::LfmExecError::DivByZero { addr } = e {
         eprintln!(
             "LEVEL1 REFUSAL {what}: {}",
