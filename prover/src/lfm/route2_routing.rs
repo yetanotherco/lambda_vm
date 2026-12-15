@@ -1740,10 +1740,9 @@ impl DualState {
         state: super::transcript_replay::SqueezedState,
     ) -> Self {
         use crate::tables::types::FE;
-        assert!(
-            DRAW_KEEPS_CURSOR,
-            "one state only where a draw keeps the cursor"
-        );
+        if !DRAW_KEEPS_CURSOR {
+            panic!("one state only where a draw keeps the cursor");
+        }
         Self {
             even: state.clone(),
             odd: state,

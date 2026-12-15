@@ -431,10 +431,9 @@ impl TranscriptReplay {
         b: &mut LfmBuilder,
         want_rev: bool,
     ) -> (edsl::WrapDigest, Option<[Cell; 2]>) {
-        assert!(
-            !cfg!(any(feature = "blake2b-256", feature = "blake2b-320")),
-            "route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only"
-        );
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            panic!("route 2's runtime-cursor and bounded-tail sponges hash BLAKE3 only");
+        }
         use super::route2_sponge::{CursorSponge, Flag};
         let mut sponge = match self.seed {
             Some(seed) if self.at_cursor() => {
