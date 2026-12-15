@@ -7383,6 +7383,8 @@ pub(crate) fn emit_final_hash(
     };
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
     {
+        // The BLAKE3 chain's zero word below is not built under BLAKE2b.
+        let _ = zero;
         let work_seed = final_hash_b2(b, tr, &halves, &cases, nonce, grind, mutation);
         return (work_seed, normalized);
     }
