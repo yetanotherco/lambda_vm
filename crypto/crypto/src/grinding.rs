@@ -443,6 +443,43 @@ fn digest_prefix_below_limit(digest: &[u8], limit: u64) -> bool {
     u64::from_be_bytes(digest[..8].try_into().unwrap()) < limit
 }
 
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
+#[test]
+fn blake2b_grinding_matches_hashlib() {
+    use crate::fiat_shamir::transcript_hash::{
+        Blake2b256TranscriptHash, Blake2b320TranscriptHash, TranscriptHash,
+    };
+    use alloc::format;
+
+    fn check<T: TranscriptHash>(expected_inner: &str, expected_nonce: u64) {
+        let seed = core::array::from_fn(|i| i as u8);
+        let factor = 8;
+        let inner: digest::Output<T::Digest> = get_inner_hash::<T::Digest>(&seed, factor).into();
+        assert_eq!(format!("{inner:x}"), expected_inner, "{}", T::NAME);
+        assert_eq!(
+            generate_nonce_smallest::<T::Digest>(&seed, factor),
+            Some(expected_nonce)
+        );
+        assert!(is_valid_nonce::<T::Digest>(&seed, expected_nonce, factor));
+        assert!(!is_valid_nonce::<T::Digest>(
+            &seed,
+            expected_nonce - 1,
+            factor
+        ));
+    }
+
+    // Python hashlib.blake2b(data, digest_size=32 or 40).digest()[:32].
+    // Seed bytes 0..31, factor 8, big-endian nonce, first outer byte zero.
+    check::<Blake2b256TranscriptHash>(
+        "4ec7e6cad1721402b6aa9a622cea502c1ce5aee08a677f3eb089fc4ea3cd564c",
+        94,
+    );
+    check::<Blake2b320TranscriptHash>(
+        "8febf6dd7afef7fd4a7330a7a8d93c05a2f33e0b50642d7cd9e41310800fb158",
+        647,
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn the_hash_prefix_limit_is_strict_at_the_first_and_last_factors() {
