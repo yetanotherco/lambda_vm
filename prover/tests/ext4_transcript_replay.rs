@@ -170,3 +170,116 @@ fn the_replay_matches_the_host_sponge_in_the_selected_extension() {
         "transcript replay: EXT_DEGREE {EXT_DEGREE}, {top_nonzero} challenges checked at a nonzero top coordinate"
     );
 }
+
+/// Review condition 3 (EXT4-MAP section 10): every consumer binds the top
+/// coordinate. Two extension values that differ only in coordinate
+/// `EXT_DEGREE - 1` each give the machine the host's challenge after an
+/// absorb, the host's WHIR leaf hash, and a public word carrying all four
+/// lanes; the two differ in all three. A leaf checked against the first
+/// value's root does not execute for the second.
+#[test]
+fn values_differing_only_in_the_top_coordinate_are_bound_by_every_consumer() {
+    use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+    use lambda_vm_prover::lfm::edsl::WrapDigest;
+    use lambda_vm_prover::lfm::whir_open::{BlockValues, emit_block_leaf};
+    use lambda_vm_prover::tables::types::GoldilocksExtension;
+
+    let v = ext_from(0x2222_2222);
+    let mut top = *v.value();
+    top[EXT_DEGREE - 1] = top[EXT_DEGREE - 1] + FE::one();
+    let w = FEE::new(top);
+
+    // Hinted value, then a hinted root (two words) the leaf must equal.
+    let leaf_program = |check_root: bool| {
+        let mut b = LfmBuilder::new()
+            .with_wrap_hash(WrapHash::Blake3)
+            .with_b3_lean(true);
+        let arena = b.declare_arena(3);
+        let x = b.hint_word(arena, 0).as_ext();
+        let mut t = WhirTranscript::for_builder(&mut b);
+        t.absorb_ext(&mut b, x);
+        let c = t.sample_ext(&mut b);
+        let leaf = emit_block_leaf(&mut b, BlockValues::Ext(&[x]));
+        if check_root {
+            let root = WrapDigest::from_pair(b.hint_word(arena, 1), b.hint_word(arena, 2));
+            for (l, r) in leaf.iter().zip(root.iter()) {
+                let (l, r) = (b.unpack(*l), b.unpack(*r));
+                for k in 0..4 {
+                    b.assert_eq(l[k], r[k]);
+                }
+            }
+        }
+        b.public(x.as_cell());
+        b.public(c.as_cell());
+        for cell in leaf.iter() {
+            b.public(*cell);
+        }
+        let program = compile(b.finish());
+        validate(&program).expect("admissible");
+        program
+    };
+    let host = |value: &FEE| {
+        let mut t = DefaultTranscript::<GoldilocksExtension, Blake3StdTranscriptHash>::new(&[]);
+        t.append_field_element(value);
+        let challenge = t.sample_field_element();
+        let leaf = <multilinear::whir_hash::WhirBackend<GoldilocksExtension> as IsMerkleTreeBackend>::hash_data(
+            &vec![*value],
+        );
+        (challenge, leaf)
+    };
+    let root_words = |leaf: &[u8]| -> Vec<LfmWord> {
+        (0..2)
+            .map(|w| {
+                core::array::from_fn(|h| {
+                    let at = 4 * (4 * w + h);
+                    FE::from(u64::from(u32::from_le_bytes(
+                        leaf[at..at + 4].try_into().expect("four bytes"),
+                    )))
+                })
+            })
+            .collect()
+    };
+    let plain = leaf_program(false);
+    let mut seen = Vec::new();
+    for value in [&v, &w] {
+        let (challenge, leaf) = host(value);
+        let mut arena = vec![ext_word(value)];
+        arena.extend(root_words(leaf.as_ref()));
+        let exec = execute(&plain, &[arena]).expect("executes");
+        let words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+        assert_eq!(
+            words[0],
+            ext_word(value),
+            "the public word carries every lane"
+        );
+        assert_eq!(
+            word_as_ext(&words[1]),
+            Some(challenge),
+            "the host's challenge"
+        );
+        assert_eq!(
+            digest_bytes(&words[2..4]).as_slice(),
+            leaf.as_ref(),
+            "the host's leaf"
+        );
+        seen.push((words[0], words[1], digest_bytes(&words[2..4])));
+    }
+    assert_ne!(seen[0].0, seen[1].0, "public words");
+    assert_ne!(seen[0].1, seen[1].1, "challenges");
+    assert_ne!(seen[0].2, seen[1].2, "leaf hashes");
+
+    // A leaf checked against v's root: v executes, w does not.
+    let checked = leaf_program(true);
+    let (_, v_leaf) = host(&v);
+    for (value, ok) in [(&v, true), (&w, false)] {
+        let mut arena = vec![ext_word(value)];
+        arena.extend(root_words(v_leaf.as_ref()));
+        assert_eq!(
+            execute(&checked, &[arena]).is_ok(),
+            ok,
+            "a value against the first value's root"
+        );
+    }
+}
