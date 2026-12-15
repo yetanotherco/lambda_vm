@@ -169,3 +169,118 @@ fn route2_stair_coverage() {
     }
     println!("R2COV fit {fit} refused {refused} other {other} reasons {reasons:?}");
 }
+
+/// Coverage on ORDINARY statements (cluster 5's 160 proofs: their groups are not the route-2
+/// packer's): each block's tables re-packed by the route-2 slot packer (`slot_pack`), every group's
+/// class (`class_of` at [`MAXP`] polynomials), the tuple in canonical class order, and each F / W
+/// group's kind counts against [`super::route2_stair::kind_keep`]. Run like
+/// [`route2_stair_coverage`].
+#[test]
+#[ignore = "plan probe: needs STAIR_ELF + STAIR_FILES"]
+fn route2_stair_coverage_repacked() {
+    use crate::block_whir::slot_plan::{CLASS_ORDER, MAXP, Tab, class_of, kind_of, slot_pack};
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let elf = std::fs::read(std::env::var("STAIR_ELF").expect("STAIR_ELF")).expect("elf");
+    let files = std::env::var("STAIR_FILES").expect("STAIR_FILES");
+    let (mut fit, mut refused, mut other) = (0usize, 0usize, 0usize);
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tuples: BTreeMap<String, usize> = BTreeMap::new();
+    for path in files.split(':') {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let bytes = std::fs::read(path).expect("file");
+        let version = bytes.get(8).copied().unwrap_or(0);
+        let st = match BlockLevelsFile::read_published(&bytes, None, version) {
+            Ok(f) => f.1.statement,
+            Err(e) => {
+                other += 1;
+                println!("R2COVR {name}: decode {e}");
+                continue;
+            }
+        };
+        let frame = match crate::block_whir::block_frame_laps(
+            st.view(),
+            elf.as_slice().into(),
+            &opts,
+            &format,
+            None,
+        ) {
+            Ok(f) => f,
+            Err(e) => {
+                other += 1;
+                println!("R2COVR {name}: frame {e:?}");
+                continue;
+            }
+        };
+        let refs = frame.airs.air_refs();
+        let tabs: Vec<Tab> = frame
+            .order
+            .iter()
+            .map(|&air| Tab {
+                air,
+                kind: kind_of(refs[air].name()),
+                width: frame.shapes[air].0,
+                vars: frame.shapes[air].1,
+            })
+            .collect();
+        let plan = match slot_pack(&tabs) {
+            Ok(p) => p,
+            Err(e) => {
+                other += 1;
+                println!("R2COVR {name}: no slot plan ({e})");
+                continue;
+            }
+        };
+        let mut groups: Vec<Vec<Tab>> = plan.full_groups.clone();
+        groups.extend(plan.tail.iter().cloned());
+        groups.push(plan.page.clone());
+        let mut classed: Vec<(char, Vec<Tab>)> = Vec::new();
+        let mut bad = None;
+        for grp in groups {
+            let kinds: Vec<(String, usize)> = grp.iter().map(|t| (t.kind.clone(), t.vars)).collect();
+            match class_of(&kinds, MAXP) {
+                Some(c) => classed.push((c, grp)),
+                None => bad = Some(format!("{kinds:?}")),
+            }
+        }
+        if let Some(b) = bad {
+            other += 1;
+            println!("R2COVR {name}: a group with no class {b}");
+            continue;
+        }
+        let rank_of = |c: char| CLASS_ORDER.iter().position(|&k| k == c).unwrap_or(9);
+        classed.sort_by_key(|(c, _)| rank_of(*c));
+        let tuple: String = classed.iter().map(|(c, _)| *c).collect();
+        *tuples.entry(tuple.clone()).or_default() += 1;
+        let mut why = None;
+        let mut seen: BTreeMap<char, usize> = BTreeMap::new();
+        for (c, grp) in &classed {
+            let n = tuple.chars().filter(|x| x == c).count();
+            let r = *seen.entry(*c).and_modify(|r| *r += 1).or_insert(0);
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for t in grp {
+                *counts.entry(t.kind.as_str()).or_default() += 1;
+            }
+            for (kind, slots) in class_list(*c) {
+                let have = counts.get(kind).copied().unwrap_or(0);
+                let keep = super::route2_stair::kind_keep(*c, n, r, kind, slots);
+                if have > keep && why.is_none() {
+                    why = Some(format!("{c} n{n} r{r} {kind} {have} > {keep}"));
+                }
+            }
+        }
+        match why {
+            None => {
+                fit += 1;
+                println!("R2COVR {name}: fits ({tuple})");
+            }
+            Some(w) => {
+                refused += 1;
+                println!("R2COVR {name}: REFUSED ({tuple}) {w}");
+                *reasons.entry(w).or_default() += 1;
+            }
+        }
+    }
+    println!("R2COVR fit {fit} refused {refused} other {other} reasons {reasons:?} tuples {tuples:?}");
+}

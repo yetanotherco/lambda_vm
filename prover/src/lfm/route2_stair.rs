@@ -242,6 +242,25 @@ pub(crate) fn body_caps(class: char, n: usize, rank: usize) -> Option<Caps> {
     }
 }
 
+/// How many of a kind's `slots` records the group at `rank` among the tuple's `n` groups of `class`
+/// keeps: `ceil(1.25·census max)`, at most `slots`; all of them off the staircase.
+pub(crate) fn kind_keep(class: char, n: usize, rank: usize, kind: &str, slots: usize) -> usize {
+    let Some(caps) = body_caps(class, n, rank) else {
+        return slots;
+    };
+    let census = caps
+        .iter()
+        .find(|c| c.0 == kind)
+        .map_or(0, |c| margin(c.1));
+    match (class, kind) {
+        // The speculative local argue's units (D12.3): KECCAK_RND x n (n >= 1) then the
+        // LOCAL_BYTES closer, in every local-capable (F) group.
+        ('F', "LOCAL_BYTES") => slots,
+        ('F', "KECCAK_RND") => census.max(1).min(slots),
+        _ => census.min(slots),
+    }
+}
+
 /// The records of group `g`'s class range (`range`, B1's kind-major records) that its typed bodies
 /// lay out: for each kind's run of the class list, its first `min(run, cap)` records (the whole
 /// range off the staircase). A function of the tuple's class string (`classes`) and `g`.
@@ -264,23 +283,10 @@ pub(crate) fn stair_records(
             range.len()
         ));
     }
-    let Some(caps) = body_caps(class, n, rank) else {
-        return Ok(range.collect());
-    };
     let mut out = Vec::new();
     let mut at = range.start;
     for (kind, slots) in list {
-        let census = caps
-            .iter()
-            .find(|c| c.0 == kind)
-            .map_or(0, |c| margin(c.1));
-        let keep = match (class, kind) {
-            // The speculative local argue's units (D12.3): KECCAK_RND x n (n >= 1) then the
-            // LOCAL_BYTES closer, in every local-capable (F) group.
-            ('F', "LOCAL_BYTES") => slots,
-            ('F', "KECCAK_RND") => census.max(1).min(slots),
-            _ => census.min(slots),
-        };
+        let keep = kind_keep(class, n, rank, kind, slots);
         out.extend(at..at + keep);
         at += slots;
     }
