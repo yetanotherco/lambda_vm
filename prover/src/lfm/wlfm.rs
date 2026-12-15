@@ -3878,7 +3878,314 @@ pub(crate) fn prove_wlfm_traces_observed(
         return Err("a build whose prover half was let go proves no more".into());
     }
     let stacks = &build.stacks;
-    prove_traces_under(build, stacks, filled, check_prefix, proving, on_group)
+    prove_traces_under(build, stacks, filled, check_prefix, proving, on_group, None)?
+        .ok_or_else(|| "a whole W-LFM prove returned no proof".into())
+}
+
+/// [`prove_wlfm_traces_observed`] with the level's groups split between this
+/// process and its peer ([`GroupExchange`]): `None` when this process only
+/// contributes its groups and the peer assembles the proof. The assembled
+/// proof is the one-process prove's byte for byte, and `on_group` sees the
+/// same groups in the same order, once every group is in.
+pub(crate) fn prove_wlfm_traces_split(
+    build: &WlfmBuild,
+    filled: LfmFilled,
+    exchange: &mut dyn GroupExchange,
+    on_group: WlfmObserver<'_>,
+) -> Result<Option<WlfmProof>, String> {
+    if build.released {
+        return Err("a build whose prover half was let go proves no more".into());
+    }
+    let stacks = &build.stacks;
+    prove_traces_under(
+        build,
+        stacks,
+        filled,
+        true,
+        WlfmProving::Streamed,
+        on_group,
+        Some(exchange),
+    )
+}
+
+/// One process's side of a W-LFM level whose groups two processes prove (the
+/// pair's final join split between its hosts, design D-160-JOIN-SPLIT). Each
+/// process fills the whole level, then commits and opens only its own groups
+/// under their canonical labels ([`BlockCommitted::commit_replica_groups`],
+/// [`BlockCommitted::open_replica_groups`]); the exchange carries each
+/// group's receipt (its roots and commit-time answers) and the opened parts.
+/// Every group's fork is drawn from the whole front and its own label, so the
+/// assembled proof is the one-process prove's byte for byte. The exchange
+/// only transports: [`prove_split`] places what it returns, each group once,
+/// and checks its own groups' receipts in the front.
+pub(crate) trait GroupExchange {
+    /// This process's groups, ascending, each once.
+    fn own(&self) -> &[usize];
+    /// Whether this process assembles the proof (the coordinator); the other
+    /// process sends its opened groups and proves nothing more.
+    fn assembles(&self) -> bool;
+    /// Hands over this process's receipts and returns the peer's: together
+    /// every group's, each once.
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String>;
+    /// The contributor's opened groups, sent to the assembler under the
+    /// front's seal ([`SealedPlan::digest`]).
+    fn send_parts(
+        &mut self,
+        seal: &Commitment,
+        own: Vec<(usize, GroupParts<F, E>)>,
+    ) -> Result<(), String>;
+    /// The assembler's wait for the peer's opened groups under the front's
+    /// seal. An error (late, refused or malformed) makes the assembler open
+    /// the peer's groups itself ([`prove_split`]).
+    fn peer_parts(&mut self, seal: &Commitment) -> Result<Vec<(usize, GroupParts<F, E>)>, String>;
+}
+
+pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
+
+/// `own` and `peer` placed by group: every group of `n` exactly once.
+fn place_groups<T>(
+    n: usize,
+    own: Vec<(usize, T)>,
+    peer: Vec<(usize, T)>,
+    what: &str,
+) -> Result<Vec<T>, String> {
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    for (g, item) in own.into_iter().chain(peer) {
+        let slot = slots
+            .get_mut(g)
+            .ok_or_else(|| format!("{what} for group {g} of {n}"))?;
+        if slot.replace(item).is_some() {
+            return Err(format!("two {what} for group {g}"));
+        }
+    }
+    slots
+        .into_iter()
+        .enumerate()
+        .map(|(g, slot)| slot.ok_or_else(|| format!("no {what} for group {g}")))
+        .collect()
+}
+
+/// The split prove's stamps: phase A, phase B, each group's (this process's
+/// groups; the peer's are left default), and whether the assembler opened
+/// any of the peer's groups itself.
+struct SplitStamps {
+    phase_a: f64,
+    phase_b: f64,
+    groups: Vec<multilinear_block::GroupStamps>,
+}
+
+/// [`GroupExchange`]'s prove of a level over its committed `tables`, after
+/// the statement went into `transcript`: this process's groups committed,
+/// the front exchanged and drawn, its groups opened, and (assembler) the
+/// proof assembled in group order and `on_group` called on it group by
+/// group, as the one-process prove calls it. A level with prepared stacks,
+/// local lookups or per-table argues is refused: the final join has none.
+#[allow(clippy::too_many_arguments)]
+fn prove_split<'a>(
+    tables: Vec<CommittedTable<'a, F, E>>,
+    sizes: &[usize],
+    config: &ChainConfig,
+    statement: Vec<Vec<u8>>,
+    transcript: &multilinear::whir_hash::WhirSponge,
+    exchange: &mut dyn GroupExchange,
+    on_group: WlfmObserver<'_>,
+) -> Result<(Option<multilinear_block::BlockProved<F, E>>, SplitStamps), String> {
+    type T = multilinear::whir_hash::WhirSponge;
+    let n = sizes.len();
+    let own: Vec<usize> = exchange.own().to_vec();
+    if own.is_empty() || own.windows(2).any(|w| w[0] >= w[1]) || own.iter().any(|&g| g >= n) {
+        return Err(format!(
+            "this process's groups {own:?} are not ascending groups of {n}"
+        ));
+    }
+    if config.format.argue == ArgueFormat::PerTable {
+        return Err("a split level argues batched".into());
+    }
+    let assembles = exchange.assembles();
+    let mut by_group: Vec<Option<Vec<CommittedTable<'a, F, E>>>> = Vec::with_capacity(n);
+    let mut rest = tables.into_iter();
+    for (g, &size) in sizes.iter().enumerate() {
+        let group: Vec<_> = rest.by_ref().take(size).collect();
+        // The contributor lets the peer's tables go; the assembler keeps them
+        // to open the peer's groups itself if the peer's parts fail.
+        let keep = assembles || own.binary_search(&g).is_ok();
+        by_group.push(keep.then_some(group));
+    }
+    fn commit<'t>(
+        groups: Vec<(usize, Vec<CommittedTable<'t, F, E>>)>,
+        config: &ChainConfig,
+    ) -> Result<Vec<(usize, BlockCommitted<'t, F, E>)>, String> {
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        BlockCommitted::commit_replica_groups::<T>(
+            groups.into_iter(),
+            config,
+            crate::block_whir::tree_drop_for_chain(config),
+            crate::block_whir::BlockOptions::production().narrow,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))
+    }
+    let t_a = std::time::Instant::now();
+    let mine = own
+        .iter()
+        .map(|&g| (g, by_group[g].take().expect("own group's tables")))
+        .collect();
+    let committed = commit(mine, config)?;
+    let receipts: Vec<(usize, Committed<E>)> = committed
+        .iter()
+        .map(|(g, block)| (*g, block.replica_receipt(Vec::new())))
+        .collect();
+    let phase_a = t_a.elapsed().as_secs_f64();
+    let peer = exchange.receipts(&receipts)?;
+    for (g, receipt) in &peer {
+        if !receipt.prepared_roots.is_empty() || !receipt.local_digests.is_empty() {
+            return Err(format!(
+                "the peer's receipt for group {g} carries prepared or local parts"
+            ));
+        }
+    }
+    let plan = SealedPlan {
+        statement,
+        groups: place_groups(n, receipts, peer, "receipts")?,
+        derived: Vec::new(),
+    };
+    let seal = plan.digest();
+    let (roots, answers) = plan.front();
+    let mut post = transcript.clone();
+    let challenges = multilinear_block::absorb_roots_answers_and_challenge::<E, T>(
+        &mut post,
+        &roots,
+        &[],
+        &answers,
+    );
+    let open = |groups: Vec<(usize, BlockCommitted<'a, F, E>)>| {
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        BlockCommitted::open_replica_groups::<T>(
+            groups,
+            config,
+            &post,
+            challenges.clone(),
+            &[],
+            None,
+            &|_| {},
+            None,
+            multilinear_block::PhaseBOverlap::Off,
+        )
+        .map_err(|e| format!("{e:?}"))
+    };
+    let t_b = std::time::Instant::now();
+    let opened = open(committed)?;
+    let mut stamps = vec![multilinear_block::GroupStamps::default(); n];
+    let mut parts = Vec::with_capacity(opened.len());
+    for (g, p, s) in opened {
+        stamps[g] = s;
+        parts.push((g, p));
+    }
+    if !assembles {
+        exchange.send_parts(&seal, parts)?;
+        let phase_b = t_b.elapsed().as_secs_f64();
+        return Ok((
+            None,
+            SplitStamps {
+                phase_a,
+                phase_b,
+                groups: stamps,
+            },
+        ));
+    }
+    let peer = match exchange.peer_parts(&seal) {
+        Ok(peer) => peer,
+        Err(error) => {
+            // The peer's groups opened here: committed again from the tables
+            // this process kept, each receipt held to the front's (a front
+            // that differs drew other challenges: no group of it is kept).
+            let missing: Vec<usize> = (0..n).filter(|g| own.binary_search(g).is_err()).collect();
+            eprintln!("JOIN SPLIT: the peer's groups {missing:?} are opened here ({error})");
+            let theirs = missing
+                .iter()
+                .map(|&g| {
+                    (
+                        g,
+                        by_group[g]
+                            .take()
+                            .ok_or("a peer group's tables were let go"),
+                    )
+                })
+                .map(|(g, t)| t.map(|t| (g, t)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let committed = commit(theirs, config)?;
+            for (g, block) in &committed {
+                if !block.replica_receipt(Vec::new()).matches(&plan.groups[*g]) {
+                    return Err(format!(
+                        "the peer's receipt for group {g} is not this host's commit of it"
+                    ));
+                }
+            }
+            open(committed)?
+                .into_iter()
+                .map(|(g, p, _)| (g, p))
+                .collect()
+        }
+    };
+    let parts = place_groups(n, parts, peer, "opened parts")?;
+    let phase_b = t_b.elapsed().as_secs_f64();
+    let mut proof_tables = Vec::new();
+    let mut table_ranges = Vec::with_capacity(n);
+    let mut columns = Vec::with_capacity(n);
+    let mut argues = Vec::with_capacity(n);
+    for (g, p) in parts.into_iter().enumerate() {
+        if p.local.is_some() || p.prepared.is_some() {
+            return Err(format!(
+                "group {g}'s parts carry a local argue ({}) or a prepared opening ({})",
+                p.local.is_some(),
+                p.prepared.is_some()
+            ));
+        }
+        let start = proof_tables.len();
+        proof_tables.extend(p.tables);
+        table_ranges.push(start..proof_tables.len());
+        columns.push(p.opening);
+        argues.push(
+            p.argue
+                .ok_or_else(|| format!("group {g} has no batched argue"))?,
+        );
+    }
+    let proof = MultiProof {
+        roots,
+        tables: proof_tables,
+        columns,
+        preprocessed: None,
+    };
+    for g in 0..n {
+        on_group(multilinear_block::GroupOpened {
+            group: g,
+            roots: &proof.roots,
+            commit_ood: &answers,
+            argue: Some(&argues[g]),
+            local: None,
+            tables: &proof.tables[table_ranges[g].clone()],
+            opening: &proof.columns[g],
+            prepared: None,
+        });
+    }
+    Ok((
+        Some((
+            proof,
+            argues,
+            Vec::new(),
+            stamps.clone(),
+            answers,
+            Vec::new(),
+        )),
+        SplitStamps {
+            phase_a,
+            phase_b,
+            groups: stamps,
+        },
+    ))
 }
 
 /// Phase B's overlap for a prove over `stacks`: each group's openings beside
@@ -3969,7 +4276,8 @@ fn prove_traces_under(
     check_prefix: bool,
     proving: WlfmProving,
     on_group: WlfmObserver<'_>,
-) -> Result<WlfmProof, String> {
+    split: Option<&mut dyn GroupExchange>,
+) -> Result<Option<WlfmProof>, String> {
     let artifacts = &build.artifacts;
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
@@ -4200,6 +4508,56 @@ fn prove_traces_under(
     parts[5] -= narrow.0;
     let prep_secs =
         t_prep.elapsed().as_secs_f64() - prefix_pack - if prep_parallel { 0.0 } else { narrow.0 };
+    if let Some(exchange) = split {
+        if !stacks.is_empty() {
+            return Err("a split level has no prepared stacks".into());
+        }
+        let mut transcript = multilinear::whir_hash::whir_sponge();
+        absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
+        let mut statement: Vec<Vec<u8>> =
+            statement_head_for(&artifacts.program_id, public_words.len()).into();
+        statement.extend(public_words.iter().map(|(_, w)| word_bytes(w).to_vec()));
+        let (proved, split) = prove_split(
+            tables,
+            &artifacts.sizes,
+            &artifacts.config,
+            statement,
+            &transcript,
+            exchange,
+            on_group,
+        )?;
+        LAST_WLFM_STAMPS.with(|c| {
+            *c.borrow_mut() = Some(WlfmStamps {
+                prep: prep_secs,
+                prep_parallel,
+                prep_parts: parts,
+                narrow_pack: narrow.0,
+                narrow_tables: narrow.1,
+                narrow_cells: narrow.2,
+                narrow_bytes: narrow.3,
+                records_tables: records_held.0,
+                records_cells: records_held.1,
+                records_bytes: records_held.2,
+                records_prefix_pack: prefix_pack,
+                host_tables: host.0,
+                host_bytes: host.1,
+                phase_a: split.phase_a,
+                phase_b: split.phase_b,
+                groups: split.groups,
+                card_budget: 0,
+                card_reserved_at_start: 0,
+            })
+        });
+        return Ok(
+            proved.map(|(proof, argues, prepared, _, commit_ood, _)| WlfmProof {
+                proof,
+                argues,
+                prepared,
+                commit_ood,
+                public_words,
+            }),
+        );
+    }
     let waited_before = super::device_permit::waited_secs();
     let t_held = std::time::Instant::now();
     // ⛔ THE CARD, for the prove's device phases: the permit the STARK prover
@@ -4421,13 +4779,13 @@ fn prove_traces_under(
         permit_wait,
         exec: exec_split,
     });
-    Ok(WlfmProof {
+    Ok(Some(WlfmProof {
         proof,
         argues,
         prepared,
         commit_ood,
         public_words,
-    })
+    }))
 }
 
 /// `program` executed over `arenas` and its traces filled for `hasher` with

@@ -1,3 +1,4 @@
+use super::join_split_probe::{PairExchange, SilentParts};
 use super::*;
 use crate::block_whir::{BlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
 use crate::lfm::{
@@ -4682,4 +4683,97 @@ fn the_claims_lane_is_one_pool_for_the_process() {
     });
     assert!(panicked.is_err());
     assert_eq!(lane(), first, "the same threads");
+}
+
+/// The pair's compression-1 final join split between its hosts (design
+/// D-160-JOIN-SPLIT), both in this process: the coordinator and the worker
+/// each fill the whole join, commit and open their own groups (the worker a
+/// nonzero group), exchange receipts and parts, and the coordinator assembles
+/// the proof in group order. Its bytes are the one-process join's, and the
+/// streamed wrap's observer sees the same groups in the same order. Then the
+/// worker's parts fail to arrive: the coordinator opens the worker's group
+/// itself, to the same bytes. Under the deterministic grind (the nonce enters
+/// the transcript; a re-run in a child sets it).
+#[test]
+fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
+    if deterministic_pin_process(
+        "lfm::cluster_levels::tests::a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte",
+    ) {
+        return;
+    }
+    let f = fixture();
+    let (children, proofs): (Vec<_>, Vec<_>) = leaves().iter().cloned().unzip();
+    let format = JoinFormat::compression(ProofCompression::One);
+    let bounds = cluster_bounds(&f.plan).unwrap();
+    let clock = Clock::default();
+    // One stacked polynomial a group: the fixture's join spans several.
+    let _groups = super::super::wlfm::test_format::set_group_polys(1);
+    let level = build_join(
+        &children,
+        &f.plan.child_layout(),
+        level_rounds(&f.plan),
+        format,
+        Some(bounds.join),
+        clock,
+    )
+    .unwrap();
+    let groups = level.build.artifacts.sizes.len();
+    assert!(groups >= 2, "the join needs two groups to split: {groups}");
+    let arenas = join_arenas(&children, &proofs, clock).unwrap();
+    let fill = || {
+        super::super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)
+            .unwrap()
+    };
+    let bytes = |proof: &WlfmProof| {
+        rkyv::to_bytes::<rkyv::rancor::Error>(proof)
+            .unwrap()
+            .to_vec()
+    };
+    let seen = std::sync::Mutex::new(Vec::new());
+    let whole = prove_filled_level_observed(&level, fill(), clock, "join", &|opened| {
+        seen.lock()
+            .unwrap()
+            .push((opened.group, opened.roots.len(), opened.commit_ood.len()));
+    })
+    .unwrap();
+    let whole_seen = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(whole_seen.len(), groups);
+    for late in [false, true] {
+        let (mut coordinator, mut worker) = PairExchange::pair(groups, &[1]);
+        let split = std::thread::scope(|scope| {
+            let share = scope.spawn(|| {
+                if late {
+                    // The worker's receipts go; its parts never do.
+                    prove_join_share(&level, fill(), clock, &mut SilentParts(worker))
+                } else {
+                    prove_join_share(&level, fill(), clock, &mut worker)
+                }
+            });
+            let proof = prove_filled_level_split(
+                &level,
+                fill(),
+                clock,
+                "join",
+                Some(&mut coordinator),
+                &|opened| {
+                    seen.lock().unwrap().push((
+                        opened.group,
+                        opened.roots.len(),
+                        opened.commit_ood.len(),
+                    ));
+                },
+            );
+            share.join().unwrap().unwrap();
+            proof.unwrap().expect("the coordinator assembles")
+        });
+        assert!(
+            bytes(&whole) == bytes(&split),
+            "late={late}: the split join's proof differs from the whole join's"
+        );
+        assert_eq!(
+            std::mem::take(&mut *seen.lock().unwrap()),
+            whole_seen,
+            "late={late}"
+        );
+    }
 }

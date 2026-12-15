@@ -27,9 +27,9 @@ use super::{
     },
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
-        StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        compress_group_points, derive_digest_words, digest_of_values, expand_group_points,
-        verify_wlfm,
+        GroupExchange, StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof,
+        WlfmProving, compress_group_points, derive_digest_words, digest_of_values,
+        expand_group_points, verify_wlfm,
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
@@ -489,14 +489,34 @@ fn prove_filled_level_observed(
     stage: &str,
     on_group: super::wlfm::WlfmObserver<'_>,
 ) -> Result<WlfmProof, String> {
+    prove_filled_level_split(level, filled, clock, stage, None, on_group)?
+        .ok_or_else(|| "a whole level prove returned no proof".into())
+}
+
+/// [`prove_filled_level_observed`], its groups split with a peer when
+/// `split` is given ([`super::wlfm::prove_wlfm_traces_split`]): `None` on
+/// the process that only contributes its groups.
+fn prove_filled_level_split(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    stage: &str,
+    split: Option<&mut dyn GroupExchange>,
+    on_group: super::wlfm::WlfmObserver<'_>,
+) -> Result<Option<WlfmProof>, String> {
     clock.mark(format_args!("{stage}-prove-start"));
-    let proof = super::wlfm::prove_wlfm_traces_observed(
-        &level.build,
-        filled,
-        true,
-        WlfmProving::Streamed,
-        on_group,
-    )?;
+    let proof = match split {
+        None => Some(super::wlfm::prove_wlfm_traces_observed(
+            &level.build,
+            filled,
+            true,
+            WlfmProving::Streamed,
+            on_group,
+        )?),
+        Some(exchange) => {
+            super::wlfm::prove_wlfm_traces_split(&level.build, filled, exchange, on_group)?
+        }
+    };
     if let Some(stamps) = super::wlfm::take_wlfm_stamps() {
         let pool_ready = multilinear::pinned::ready();
         let pool_requested = multilinear::pinned::stats().is_some();
@@ -1678,6 +1698,19 @@ fn prove_built_join(
     clock: Clock,
     format: JoinFormat,
 ) -> Result<ProvedJoin, String> {
+    prove_built_join_split(level, children, proofs, clock, format, None)
+}
+
+/// [`prove_built_join`], the join's groups split with the pair's worker when
+/// `split` is given ([`prove_filled_join_split`]): this process assembles.
+fn prove_built_join_split(
+    level: &Level,
+    children: &[WlfmChild],
+    proofs: Vec<WlfmProof>,
+    clock: Clock,
+    format: JoinFormat,
+    split: Option<&mut dyn GroupExchange>,
+) -> Result<ProvedJoin, String> {
     let arenas = join_arenas(children, &proofs, clock)?;
     let digested = joins_digested_leaves(children)?;
     let (proof, claims) = std::thread::scope(|scope| {
@@ -1695,7 +1728,7 @@ fn prove_built_join(
             super::wlfm::execute_and_fill(&level.program, &arenas, level.build.artifacts.hasher)
                 .and_then(|filled| {
                     mark_filled_level(&filled, clock, "join");
-                    prove_filled_join(level, filled, clock, format)
+                    prove_filled_join_split(level, filled, clock, format, split)
                 });
         let claims = claims
             .join()
@@ -1715,9 +1748,50 @@ fn prove_filled_join(
     clock: Clock,
     format: JoinFormat,
 ) -> Result<(WlfmProof, Option<levels::StreamedNext>), String> {
+    prove_filled_join_split(level, filled, clock, format, None)
+}
+
+/// The join's share a pair's worker proves when the final join's groups are
+/// split between the hosts ([`GroupExchange`], design D-160-JOIN-SPLIT): the
+/// worker fills the whole join, commits and opens its own groups and sends
+/// them; the coordinator assembles ([`prove_filled_join_split`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn prove_join_share(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    exchange: &mut dyn GroupExchange,
+) -> Result<(), String> {
+    if exchange.assembles() {
+        return Err("the join's share is the contributor's".into());
+    }
+    match prove_filled_level_split(level, filled, clock, "join-share", Some(exchange), &|_| {})? {
+        None => Ok(()),
+        Some(_) => Err("the join's contributor assembled a proof".into()),
+    }
+}
+
+/// [`prove_filled_join`], the join's groups split with the pair's worker when
+/// `split` is given: this process assembles the proof, and the streamed wrap
+/// reads its groups in order once every group is in.
+fn prove_filled_join_split(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    format: JoinFormat,
+    mut split: Option<&mut dyn GroupExchange>,
+) -> Result<(WlfmProof, Option<levels::StreamedNext>), String> {
+    if split
+        .as_deref()
+        .is_some_and(|exchange| !exchange.assembles())
+    {
+        return Err("the join's assembler is the coordinator".into());
+    }
+    let assembled = |proof: Option<WlfmProof>| proof.ok_or("the join's assembler has no proof");
     let a = &level.build.artifacts;
     if a.prep != WlfmPrep::Digested || !wrap_stream_setting()? {
-        return prove_filled_level(level, filled, clock, "join").map(|proof| (proof, None));
+        let proof = prove_filled_level_split(level, filled, clock, "join", split, &|_| {})?;
+        return Ok((assembled(proof)?, None));
     }
     let public = filled.public_words().to_vec();
     let child = WlfmChild {
@@ -1744,9 +1818,11 @@ fn prove_filled_join(
                 false,
             )
         });
-        let proof = prove_filled_level_observed(level, filled, clock, "join", &|opened| {
-            pieces.send(&child, &public, &tx, opened);
-        });
+        let proof =
+            prove_filled_level_split(level, filled, clock, "join", split.take(), &|opened| {
+                pieces.send(&child, &public, &tx, opened);
+            })
+            .and_then(|proof| Ok(assembled(proof)?));
         drop(tx);
         pieces.finish(3)?;
         let streamed = wrap
@@ -3020,6 +3096,10 @@ pub(crate) mod pin_process {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "join_split_probe.rs"]
+mod join_split_probe;
 
 #[cfg(all(test, feature = "test-security"))]
 #[path = "cluster_levels_tests.rs"]
