@@ -1044,3 +1044,55 @@ fn an_off_suite_b2l_length_is_refused_by_admission_and_execution() {
         "the executor refuses an off-suite B2L length"
     );
 }
+
+/// Under BLAKE2b-320 a path-to-cap comparison is exact on every `u32` lane: a walked node whose
+/// first lane pair `(1, 2^32 − 1)` packs to `p ≡ 0`, the packed value of the cap node's `(0, 0)`,
+/// is refused. All ten lanes else agree; the cap node is authenticated against its own root, so
+/// only the comparator decides. Every cap mode is checked (the comparison is the same under each).
+#[cfg(feature = "blake2b-320")]
+#[test]
+fn a_320_cap_comparison_is_exact_on_every_lane() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl::{WrapDigest, WrapHash};
+    use crate::lfm::executor::execute;
+    use crate::lfm::merkle_cap::{CAP_MUX_OVERRIDE, CapCells, CapMux};
+    let lanes = |b: &mut LfmBuilder, l: [u64; 4]| -> Cell {
+        b.digest_const(l.map(FE::from)).as_cell()
+    };
+    for mode in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {
+        CAP_MUX_OVERRIDE.with(|m| m.set(Some(mode)));
+        for (lo, hi, agree) in [(0u64, 0u64, true), (1, 0xFFFF_FFFF, false)] {
+            let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
+            let n0 = WrapDigest::from_cells(&[
+                lanes(&mut b, [0, 0, 5, 6]),
+                lanes(&mut b, [7, 8, 9, 10]),
+                lanes(&mut b, [11, 12, 0, 0]),
+            ]);
+            let n1 = WrapDigest::from_cells(&[
+                lanes(&mut b, [21, 22, 23, 24]),
+                lanes(&mut b, [25, 26, 27, 28]),
+                lanes(&mut b, [29, 30, 0, 0]),
+            ]);
+            let root = crate::lfm::edsl::wrap_merkle_tree_root(&mut b, &[n0, n1]);
+            let root_lanes: Vec<_> = root.iter().map(|w| b.unpack(*w)).collect();
+            let cap = CapCells::authenticate(&mut b, &[n0, n1], &root_lanes);
+            let leaf = WrapDigest::from_cells(&[
+                lanes(&mut b, [lo, hi, 5, 6]),
+                lanes(&mut b, [7, 8, 9, 10]),
+                lanes(&mut b, [11, 12, 0, 0]),
+            ]);
+            let zero = b.felt_const(FE::from(0u64));
+            let bit = b.bit_dec(zero, 1);
+            cap.verify_path(&mut b, leaf, &bit, &[]);
+            let program = compile(b.finish());
+            let ran = execute(&program, &[]);
+            assert_eq!(
+                ran.is_ok(),
+                agree,
+                "{mode:?}: lanes ({lo}, {hi:#x}) against the cap node's (0, 0)"
+            );
+        }
+    }
+    CAP_MUX_OVERRIDE.with(|m| m.set(None));
+}
