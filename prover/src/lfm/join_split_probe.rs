@@ -127,11 +127,29 @@ fn join_split_probe() {
                 .collect(),
         ),
     };
-    let modes: Vec<Option<Vec<Vec<usize>>>> =
-        std::iter::once(None).chain(split.map(Some)).collect();
+    // ZF_OVLP_SEQ (e.g. `on,off,off,on`): the whole join again and again,
+    // phase B's overlap on or off; each run's file must be the same.
+    let seq: Option<Vec<bool>> = std::env::var("ZF_OVLP_SEQ")
+        .ok()
+        .map(|s| s.split(',').map(|w| w.trim() == "on").collect());
+    let modes: Vec<(Option<Vec<Vec<usize>>>, Option<bool>)> = match &seq {
+        Some(seq) => seq.iter().map(|&on| (None, Some(on))).collect(),
+        None => std::iter::once((None, None))
+            .chain(split.map(|s| (Some(s), None)))
+            .collect(),
+    };
     let mut digests = Vec::new();
-    for mode in modes {
-        let tag = if mode.is_some() { "split" } else { "full" };
+    for (run, (mode, ovlp)) in modes.into_iter().enumerate() {
+        let tag = match ovlp {
+            Some(true) => format!("on{run}"),
+            Some(false) => format!("off{run}"),
+            None if mode.is_some() => "split".to_string(),
+            None => "full".to_string(),
+        };
+        crate::lfm::wlfm::PHASE_B_OVERLAP_OFF_FOR_TEST.store(
+            ovlp == Some(false),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let t = Instant::now();
         let level = build_join(
             &children,
@@ -212,6 +230,14 @@ fn join_split_probe() {
             checked.file.len()
         );
         digests.push((proof_digest, digest));
+    }
+    crate::lfm::wlfm::PHASE_B_OVERLAP_OFF_FOR_TEST
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    if seq.is_some() {
+        let same = digests.iter().all(|d| d == &digests[0]);
+        eprintln!("JS OVLP IDENTITY all_equal={same} runs={}", digests.len());
+        assert!(same, "a run's proof or file differs");
+        return;
     }
     if let [full, split] = digests.as_slice() {
         eprintln!(

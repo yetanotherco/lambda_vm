@@ -3882,6 +3882,10 @@ pub(crate) fn prove_wlfm_traces_observed(
 /// refused. Alone, a group's openings have the argue's room too. The same
 /// proof either way (the overlap moves no byte).
 fn phase_b_overlap(stacks: &[WlfmPrepared]) -> multilinear_block::PhaseBOverlap {
+    #[cfg(test)]
+    if PHASE_B_OVERLAP_OFF_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return multilinear_block::PhaseBOverlap::Off;
+    }
     if any_retired(stacks) {
         multilinear_block::PhaseBOverlap::Off
     } else {
@@ -3955,6 +3959,12 @@ thread_local! {
 /// group's receipt forms the one front, and each subset is opened on its own
 /// fork ([`BlockCommitted::open_replica_groups`]); the parts are assembled in
 /// group order, as a coordinator holding remote groups would.
+/// Temporary A/B switch (join overlap probe): phase B serial in every W-LFM
+/// prove while set. Deleted after the A/B.
+#[cfg(test)]
+pub(crate) static PHASE_B_OVERLAP_OFF_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 pub(crate) static JOIN_SUBSETS: std::sync::Mutex<Option<Vec<Vec<usize>>>> =
     std::sync::Mutex::new(None);
