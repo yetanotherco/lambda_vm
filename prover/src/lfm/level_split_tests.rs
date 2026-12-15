@@ -29,6 +29,13 @@ enum Worker {
     /// One claim value of its first group moved by one (the parts honest):
     /// the closing opening the coordinator builds from it is wrong.
     TamperedClaims,
+    /// One value of its EARLY claims moved by one (parts and their claims
+    /// honest): the early closing does not match the assembled claims and is
+    /// opened again.
+    TamperedEarlyClaims,
+    /// Sends no early claims (an older worker): the closing waits for the
+    /// parts.
+    NoEarlyClaims,
     /// No worker at all: no receipts, no parts.
     Absent,
 }
@@ -52,9 +59,28 @@ impl GroupExchange for Contributor {
         self.end.receipts(own)
     }
 
+    fn send_claims(
+        &mut self,
+        seal: &Commitment,
+        mut claims: Vec<(usize, super::wlfm::ColumnClaims)>,
+    ) -> Result<(), String> {
+        match self.case {
+            Worker::NoEarlyClaims => return Ok(()),
+            Worker::TamperedEarlyClaims => {
+                let value = claims[0].1.1.first_mut().ok_or("no claim value")?;
+                *value += FEE::one();
+            }
+            _ => {}
+        }
+        self.end.send_claims(seal, claims)
+    }
+
     fn send_parts(&mut self, seal: &Commitment, mut own: OpenedGroups) -> Result<(), String> {
         match self.case {
-            Worker::Honest | Worker::Absent => {}
+            Worker::Honest
+            | Worker::Absent
+            | Worker::TamperedEarlyClaims
+            | Worker::NoEarlyClaims => {}
             Worker::Lost => {
                 self.end.hang_up();
                 return Ok(());
@@ -112,14 +138,14 @@ pub(crate) fn settings() -> (test_format::Override, test_format::GroupPolysOverr
 }
 
 /// The level proved split under `case`, the worker on `worker_groups`; the
-/// coordinator's proof.
+/// coordinator's proof and whether its observer saw a refused one.
 fn split_prove(
     program: &super::compiler::LfmProgram,
     build: &super::wlfm::WlfmBuild,
     worker_groups: &[usize],
     case: Worker,
     observe: super::wlfm::WlfmObserver<'_>,
-) -> WlfmProof {
+) -> (WlfmProof, bool) {
     let groups = build.artifacts.sizes.len();
     let fill = || execute_and_fill(program, &[], HASHER).expect("executes");
     let (mut coordinator, worker) = PairExchange::pair(groups, worker_groups);
@@ -132,6 +158,7 @@ fn split_prove(
             }
             let mut worker = Contributor { end: worker, case };
             prove_wlfm_traces_split(build, fill(), &mut worker, &|_| {})
+                .map(|p| p.map(|p| p.proof))
         });
         let proof = prove_wlfm_traces_split(build, fill(), &mut coordinator, observe);
         let share = share.join().unwrap();
@@ -140,9 +167,10 @@ fn split_prove(
             "{case:?}: the worker's side returns no proof: {:?}",
             share.map(|p| p.is_some())
         );
-        proof
+        let proved = proof
             .unwrap_or_else(|e| panic!("{case:?}: the split prove: {e}"))
-            .expect("the coordinator assembles")
+            .expect("the coordinator assembles");
+        (proved.proof, proved.restream)
     })
 }
 
@@ -186,12 +214,21 @@ fn a_closing_level_split_between_two_owners_is_the_whole_level_byte_for_byte() {
         Worker::Lost,
         Worker::TamperedArgue,
         Worker::TamperedClaims,
+        Worker::TamperedEarlyClaims,
+        Worker::NoEarlyClaims,
         Worker::Absent,
     ] {
-        let split = split_prove(&program, &build, &worker_groups, case, &observe);
+        let (split, restream) = split_prove(&program, &build, &worker_groups, case, &observe);
         assert!(
             bytes(&whole) == bytes(&split),
             "{case:?}: the split level's proof differs from the whole level's"
+        );
+        // The check is speculative: only a well-formed wrong part reaches the
+        // observer before its refusal.
+        assert_eq!(
+            restream,
+            matches!(case, Worker::TamperedArgue | Worker::TamperedClaims),
+            "{case:?}: restream"
         );
         assert_eq!(
             std::mem::take(&mut *seen.lock().unwrap()),
@@ -213,10 +250,10 @@ fn without_the_coordinators_check_a_moved_part_or_claim_reaches_the_proof() {
     let a = &build.artifacts;
     let groups = a.sizes.len();
     let worker_groups: Vec<usize> = (0..groups).filter(|g| g % 2 == 1).collect();
-    let whole = split_prove(&program, &build, &worker_groups, Worker::Honest, &|_| {});
+    let (whole, _) = split_prove(&program, &build, &worker_groups, Worker::Honest, &|_| {});
     for case in [Worker::TamperedArgue, Worker::TamperedClaims] {
         super::wlfm::SPLIT_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(true));
-        let moved = split_prove(&program, &build, &worker_groups, case, &|_| {});
+        let (moved, _) = split_prove(&program, &build, &worker_groups, case, &|_| {});
         super::wlfm::SPLIT_CHECK_SKIPPED_FOR_TEST.with(|c| c.set(false));
         assert!(
             bytes(&moved) != bytes(&whole),

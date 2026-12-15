@@ -4059,7 +4059,19 @@ pub(crate) fn prove_wlfm_traces_observed(
     }
     let stacks = &build.stacks;
     prove_traces_under(build, stacks, filled, check_prefix, proving, on_group, None)?
+        .map(|(proof, _)| proof)
         .ok_or_else(|| "a whole W-LFM prove returned no proof".into())
+}
+
+/// The assembler's split prove: the proof, and whether the observer saw an
+/// assembled proof that the check then refused (the check runs beside the
+/// observer's consumers, speculatively). Under `restream` the proof returned
+/// is the repaired one (the peer's groups opened here), the pieces the
+/// observer saw are not it, and the caller must discard what it built from
+/// them (or fail the attempt) before anything is written.
+pub(crate) struct SplitProved {
+    pub proof: WlfmProof,
+    pub restream: bool,
 }
 
 /// [`prove_wlfm_traces_observed`] with the level's groups split between this
@@ -4073,12 +4085,12 @@ pub(crate) fn prove_wlfm_traces_split(
     filled: LfmFilled,
     exchange: &mut dyn GroupExchange,
     on_group: WlfmObserver<'_>,
-) -> Result<Option<WlfmProof>, String> {
+) -> Result<Option<SplitProved>, String> {
     if build.released {
         return Err("a build whose prover half was let go proves no more".into());
     }
     let stacks = &build.stacks;
-    prove_traces_under(
+    Ok(prove_traces_under(
         build,
         stacks,
         filled,
@@ -4086,7 +4098,8 @@ pub(crate) fn prove_wlfm_traces_split(
         WlfmProving::Streamed,
         on_group,
         Some(exchange),
-    )
+    )?
+    .map(|(proof, restream)| SplitProved { proof, restream }))
 }
 
 /// One process's side of a W-LFM level whose groups two processes prove
@@ -4104,7 +4117,7 @@ pub(crate) fn prove_wlfm_traces_split(
 /// does. The exchange only transports: [`prove_split`] places what it
 /// returns, each group once, and checks its own groups' receipts in the
 /// front.
-pub(crate) trait GroupExchange {
+pub(crate) trait GroupExchange: Send {
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
     /// Whether this process assembles the proof (the coordinator); the other
@@ -4123,6 +4136,24 @@ pub(crate) trait GroupExchange {
     /// seal. An error (late, refused or malformed) makes the assembler open
     /// the peer's groups itself ([`prove_split`]).
     fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String>;
+    /// A closing level: the contributor's claims of its groups, sent once
+    /// every one is argued, before its openings end, so that the assembler
+    /// opens the closing stack beside them. Called from a thread of the
+    /// prove's own while the openings run. The default sends none (the parts
+    /// carry the claims too).
+    fn send_claims(
+        &mut self,
+        _seal: &Commitment,
+        _claims: Vec<(usize, ColumnClaims)>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// A closing level: the assembler's wait for the contributor's early
+    /// claims, once its own groups are opened. An error (none, late or
+    /// malformed) leaves the closing opening for after the parts.
+    fn peer_claims(&mut self, _seal: &Commitment) -> Result<Vec<(usize, ColumnClaims)>, String> {
+        Err("no early claims".into())
+    }
 }
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
@@ -4201,6 +4232,8 @@ struct SplitStamps {
     phase_a: f64,
     phase_b: f64,
     groups: Vec<multilinear_block::GroupStamps>,
+    /// The observer saw an assembled proof the check refused ([`SplitProved`]).
+    restream: bool,
 }
 
 /// What [`prove_split`] needs of the level beyond its committed tables.
@@ -4355,7 +4388,16 @@ fn prove_split<'a>(
     );
     // Each opened group's per-column claims, kept as the replica opens it
     // (the one-process prove's observer keeps the same).
-    let open = |groups: CommittedGroups<'a>| -> Result<OpenedHere, String> {
+    let open = |groups: CommittedGroups<'a>,
+                hook: Option<multilinear_block::ArguedHook<E>>|
+     -> Result<OpenedHere, String> {
+        let groups: CommittedGroups<'a> = match hook {
+            Some(hook) => groups
+                .into_iter()
+                .map(|(g, block)| (g, block.with_argued_hook(hook.clone())))
+                .collect(),
+            None => groups,
+        };
         let _card = super::device_permit::hold_labeled("multi_prove");
         let claims_of: std::sync::Mutex<Vec<(usize, ColumnClaims)>> =
             std::sync::Mutex::new(Vec::new());
@@ -4396,7 +4438,43 @@ fn prove_split<'a>(
             .collect()
     };
     let t_b = std::time::Instant::now();
-    let opened = open(committed)?;
+    let opened = if closing && !assembles {
+        // The contributor's claims leave as its last group is argued, from a
+        // thread of their own, while its openings run here.
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, ColumnClaims)>();
+        let tx = std::sync::Mutex::new(tx);
+        let hook: multilinear_block::ArguedHook<E> =
+            std::sync::Arc::new(move |g, points: &[_], values: &[_]| {
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send((g, (points.to_vec(), values.to_vec())));
+            });
+        let want = own.len();
+        let exchange_ref = &mut *exchange;
+        std::thread::scope(|scope| {
+            let sender = scope.spawn(move || -> Result<(), String> {
+                let mut claims = Vec::with_capacity(want);
+                while claims.len() < want {
+                    let claim = rx
+                        .recv()
+                        .map_err(|_| "the openings ended before every claim")?;
+                    claims.push(claim);
+                }
+                claims.sort_by_key(|(g, _)| *g);
+                exchange_ref.send_claims(&seal, claims)
+            });
+            let opened = open(committed, Some(hook));
+            match sender.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("LEVEL SPLIT: the early claims were not sent ({error})"),
+                Err(_) => eprintln!("LEVEL SPLIT: the early claims' thread panicked"),
+            }
+            opened
+        })?
+    } else {
+        open(committed, None)?
+    };
     let mut stamps = vec![multilinear_block::GroupStamps::default(); n];
     let mut parts: OpenedGroups = Vec::with_capacity(opened.len());
     for (g, p, s, c) in opened {
@@ -4412,9 +4490,42 @@ fn prove_split<'a>(
                 phase_a,
                 phase_b,
                 groups: stamps,
+                restream: false,
             },
         ));
     }
+    // A closing level: the closing stack opened as soon as every group's
+    // claims are here (the contributor's early claims, sent beside its
+    // openings), so that on two cards it runs beside the peer's openings. A
+    // wrong early claim gives an opening the assembled claims do not match:
+    // it is opened again from those ([`close`]).
+    let early: Option<(Vec<ColumnClaims>, multilinear::stacked_eval::StackedProof<F, E>)> =
+        if closing && peer_present {
+            let t = std::time::Instant::now();
+            let made = exchange.peer_claims(&seal).and_then(|peer| {
+                let groups: Vec<usize> = peer.iter().map(|(g, _)| *g).collect();
+                if groups != theirs {
+                    return Err(format!("early claims for groups {groups:?}, not {theirs:?}"));
+                }
+                let mine: Vec<(usize, ColumnClaims)> =
+                    parts.iter().map(|(g, _, c)| (*g, c.clone())).collect();
+                let waited = t.elapsed().as_secs_f64();
+                let all = place_groups(n, mine, peer, "claims")?;
+                let held: Vec<Option<ColumnClaims>> = all.iter().cloned().map(Some).collect();
+                let t = std::time::Instant::now();
+                let _card = super::device_permit::hold_labeled("multi_prove");
+                let opened = prove_closing(artifacts, stacks, shapes, &held, &post)?;
+                eprintln!(
+                    "LEVEL SPLIT: early claims waited {waited:.6} s, the closing opened early in {:.6} s",
+                    t.elapsed().as_secs_f64()
+                );
+                Ok((all, opened))
+            });
+            made.map_err(|e| eprintln!("LEVEL SPLIT: no early closing ({e})"))
+                .ok()
+        } else {
+            None
+        };
     // The peer's groups opened here: committed again from the tables this
     // process kept, each receipt held to the front's (a front that differs
     // drew other challenges: no group of it is kept).
@@ -4427,7 +4538,7 @@ fn prove_split<'a>(
                 ));
             }
         }
-        Ok(open(committed)?
+        Ok(open(committed, None)?
             .into_iter()
             .map(|(g, p, _, c)| (g, p, c))
             .collect())
@@ -4483,9 +4594,47 @@ fn prove_split<'a>(
     // A closing level's closing stack opened from every group's claims, on
     // the post-roots transcript, as the one-process prove opens it.
     let close = |proof: &mut WlfmProof, claims: &[ColumnClaims]| -> Result<(), String> {
+        if !closing {
+            return Ok(());
+        }
+        if let Some((early_claims, opened)) = &early
+            && early_claims.as_slice() == claims
+        {
+            proof.prepared = vec![opened.clone()];
+            return Ok(());
+        }
+        let held: Vec<Option<ColumnClaims>> = claims.iter().cloned().map(Some).collect();
+        let _card = super::device_permit::hold_labeled("multi_prove");
+        proof.prepared = vec![prove_closing(artifacts, stacks, shapes, &held, &post)?];
+        Ok(())
+    };
+    // The proof to the observer, group by group, then a closing level's
+    // closing opening, as the one-process prove calls it.
+    let emit = |(proof, claims, ranges): &Assembled| -> Result<(), String> {
+        for (g, range) in ranges.iter().enumerate() {
+            on_group(multilinear_block::GroupOpened {
+                group: g,
+                roots: &proof.proof.roots,
+                commit_ood: &proof.commit_ood,
+                argue: Some(&proof.argues[g]),
+                local: None,
+                tables: &proof.proof.tables[range.clone()],
+                opening: &proof.proof.columns[g],
+                prepared: None,
+                claim_points: &claims[g].0,
+                claim_values: &claims[g].1,
+            });
+        }
         if closing {
-            let held: Vec<Option<ColumnClaims>> = claims.iter().cloned().map(Some).collect();
-            proof.prepared = vec![prove_closing(artifacts, stacks, shapes, &held, &post)?];
+            let [opened] = proof.prepared.as_slice() else {
+                return Err("a closing level's proof has one closing opening".into());
+            };
+            on_group(closing_view(
+                artifacts,
+                &proof.proof,
+                &proof.commit_ood,
+                opened,
+            ));
         }
         Ok(())
     };
@@ -4535,7 +4684,13 @@ fn prove_split<'a>(
         }
         Ok(())
     };
-    let (proof, claims, ranges) = if peer_present {
+    // Only parts from the peer need the check. It runs SPECULATIVELY: the
+    // observer sees the assembled proof first and the check runs beside its
+    // consumers (level 2's streamed execution); a refusal repairs the proof
+    // here (the peer's groups opened from the tables kept) and reports
+    // `restream`: the caller discards what it built from the refused pieces.
+    let mut restream = false;
+    let assembled = if peer_present {
         let peer = exchange
             .peer_parts(&seal)
             .and_then(|peer| well_formed(&peer).map(|()| peer));
@@ -4548,19 +4703,41 @@ fn prove_split<'a>(
                 // where a wrong part shows.
                 let (mut proof, claims, ranges) = assemble(all)?;
                 let t = std::time::Instant::now();
-                let checked = close(&mut proof, &claims).and_then(|()| check(&proof));
+                let closed = close(&mut proof, &claims);
+                let close_secs = t.elapsed().as_secs_f64();
+                let assembled = (proof, claims, ranges);
+                let t = std::time::Instant::now();
+                let mut emitted = false;
+                let checked = closed.and_then(|()| {
+                    emitted = true;
+                    emit(&assembled)?;
+                    check(&assembled.0)
+                });
                 eprintln!(
-                    "LEVEL SPLIT: the assembled proof (closing {closing}) closed and checked in {:.6} s: {}",
+                    "LEVEL SPLIT: the assembled proof (closing {closing}) closed in {close_secs:.6} s, emitted and checked in {:.6} s: {}",
                     t.elapsed().as_secs_f64(),
                     if checked.is_ok() { "ok" } else { "refused" }
                 );
                 match checked {
-                    Ok(()) => (proof, claims, ranges),
+                    Ok(()) => {
+                        let phase_b = t_b.elapsed().as_secs_f64();
+                        return Ok((
+                            Some(assembled.0),
+                            SplitStamps {
+                                phase_a,
+                                phase_b,
+                                groups: stamps,
+                                restream: false,
+                            },
+                        ));
+                    }
                     Err(error) => {
                         eprintln!(
                             "LEVEL SPLIT: the peer's groups {theirs:?} are opened here ({error})"
                         );
-                        let mut all = own_of((proof, claims, ranges));
+                        // Emitted unless the closing itself failed.
+                        restream = emitted;
+                        let mut all = own_of(assembled);
                         all.extend(open_theirs()?);
                         let (mut proof, claims, ranges) = assemble(all)?;
                         close(&mut proof, &claims)?;
@@ -4583,37 +4760,18 @@ fn prove_split<'a>(
         (proof, claims, ranges)
     };
     let phase_b = t_b.elapsed().as_secs_f64();
-    for (g, range) in ranges.iter().enumerate() {
-        on_group(multilinear_block::GroupOpened {
-            group: g,
-            roots: &proof.proof.roots,
-            commit_ood: &proof.commit_ood,
-            argue: Some(&proof.argues[g]),
-            local: None,
-            tables: &proof.proof.tables[range.clone()],
-            opening: &proof.proof.columns[g],
-            prepared: None,
-            claim_points: &claims[g].0,
-            claim_values: &claims[g].1,
-        });
-    }
-    if closing {
-        let [opened] = proof.prepared.as_slice() else {
-            return Err("a closing level's proof has one closing opening".into());
-        };
-        on_group(closing_view(
-            artifacts,
-            &proof.proof,
-            &proof.commit_ood,
-            opened,
-        ));
+    // A proof made here alone: emitted now, unless the observer already saw
+    // a refused one (the caller restreams from the proof returned).
+    if !restream {
+        emit(&assembled)?;
     }
     Ok((
-        Some(proof),
+        Some(assembled.0),
         SplitStamps {
             phase_a,
             phase_b,
             groups: stamps,
+            restream,
         },
     ))
 }
@@ -4707,7 +4865,7 @@ fn prove_traces_under(
     proving: WlfmProving,
     on_group: WlfmObserver<'_>,
     split: Option<&mut dyn GroupExchange>,
-) -> Result<Option<WlfmProof>, String> {
+) -> Result<Option<(WlfmProof, bool)>, String> {
     let artifacts = &build.artifacts;
     // PoC (G2): a closing level's one stack is opened after the last group,
     // so the group pipeline runs as with no prepared stack at all.
@@ -4993,12 +5151,13 @@ fn prove_traces_under(
             on_group,
         )?;
         eprintln!(
-            "LEVEL SPLIT PROVE prep {:?} groups {} phase_a {:.3} phase_b {:.3} assembled {}",
+            "LEVEL SPLIT PROVE prep {:?} groups {} phase_a {:.3} phase_b {:.3} assembled {} restream {}",
             artifacts.prep,
             artifacts.sizes.len(),
             split.phase_a,
             split.phase_b,
-            proved.is_some()
+            proved.is_some(),
+            split.restream
         );
         LAST_WLFM_STAMPS.with(|c| {
             *c.borrow_mut() = Some(WlfmStamps {
@@ -5022,7 +5181,7 @@ fn prove_traces_under(
                 card_reserved_at_start: 0,
             })
         });
-        return Ok(proved);
+        return Ok(proved.map(|proof| (proof, split.restream)));
     }
     let waited_before = super::device_permit::waited_secs();
     let t_held = std::time::Instant::now();
@@ -5301,13 +5460,16 @@ fn prove_traces_under(
         permit_wait,
         exec: exec_split,
     });
-    Ok(Some(WlfmProof {
-        proof,
-        argues,
-        prepared,
-        commit_ood,
-        public_words,
-    }))
+    Ok(Some((
+        WlfmProof {
+            proof,
+            argues,
+            prepared,
+            commit_ood,
+            public_words,
+        },
+        false,
+    )))
 }
 
 /// One group's per-column claims as its argue settled them: each committed

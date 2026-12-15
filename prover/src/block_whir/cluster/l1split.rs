@@ -16,7 +16,7 @@
 
 use super::wire::{self, Attempt, Connection, Digest32, Kind};
 use crate::lfm::LfmWord;
-use crate::lfm::wlfm::{Committed, GroupExchange, GroupParts, OpenedGroups};
+use crate::lfm::wlfm::{ColumnClaims, Committed, GroupExchange, GroupParts, OpenedGroups};
 use crate::tables::types::{GoldilocksExtension as E, GoldilocksField as F};
 use math::field::element::FieldElement;
 use multilinear::whir_commit::Commitment;
@@ -94,6 +94,15 @@ pub(super) struct L1PartsMsg {
     pub parts: Vec<WireGroup>,
 }
 
+/// The worker's level-1 claims, sent as its last group is argued, under the
+/// front's seal: by canonical group, each group's points and values.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1ClaimsMsg {
+    pub plan: Digest32,
+    pub seal: Commitment,
+    pub claims: Vec<(u32, Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)>,
+}
+
 fn receipts_msg(plan: Digest32, own: &[(usize, Committed<E>)]) -> L1ReceiptsMsg {
     L1ReceiptsMsg {
         plan,
@@ -134,22 +143,44 @@ pub(super) struct CoordinatorL1Split<'a> {
     /// The worker's groups ([`crate::lfm::wlfm::split_worker_groups`]).
     pub worker: Vec<usize>,
     pub wait: Duration,
+    /// The worker's parts, when they came where its early claims were
+    /// awaited.
+    pub stash: Option<rkyv::util::AlignedVec>,
 }
 
-impl CoordinatorL1Split<'_> {
-    fn read(&self, kind: Kind) -> Result<rkyv::util::AlignedVec, String> {
+impl<'a> CoordinatorL1Split<'a> {
+    pub(super) fn new(
+        peer: &'a Connection,
+        attempt: Attempt,
+        plan: Digest32,
+        worker: Vec<usize>,
+        wait: Duration,
+    ) -> Self {
+        Self {
+            peer,
+            attempt,
+            plan,
+            worker,
+            wait,
+            stash: None,
+        }
+    }
+
+    fn read(&self, kinds: &[Kind]) -> Result<(Kind, rkyv::util::AlignedVec), String> {
         let deadline = Instant::now() + self.wait;
+        let mut expected = kinds.to_vec();
+        expected.push(Kind::Finish);
         // A worker that does not share level 1 sends its Finish instead: read
         // whole, so the session's stream stays in step.
         let (_, got, bytes) = self
             .peer
             .reader()
-            .receive(deadline, Some(self.attempt), &[kind, Kind::Finish])
+            .receive(deadline, Some(self.attempt), &expected)
             .map_err(|e| e.to_string())?;
         if got == Kind::Finish {
-            return Err(format!("the worker finished without its level-1 {kind:?}"));
+            return Err(format!("the worker finished without its level-1 {kinds:?}"));
         }
-        Ok(bytes)
+        Ok((got, bytes))
     }
 }
 
@@ -174,7 +205,7 @@ impl GroupExchange for CoordinatorL1Split<'_> {
                 &receipts_msg(self.plan, own),
             )
             .map_err(|e| e.to_string())?;
-        let bytes = self.read(Kind::L1Receipts)?;
+        let (_, bytes) = self.read(&[Kind::L1Receipts])?;
         let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
         receipts_for(self.plan, msg, &self.worker, "worker")
     }
@@ -184,7 +215,10 @@ impl GroupExchange for CoordinatorL1Split<'_> {
     }
 
     fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String> {
-        let bytes = self.read(Kind::L1Parts)?;
+        let bytes = match self.stash.take() {
+            Some(bytes) => bytes,
+            None => self.read(&[Kind::L1Parts])?.1,
+        };
         eprintln!("L1 SPLIT: the worker's parts, {} bytes", bytes.len());
         let msg: L1PartsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
         if msg.plan != self.plan || msg.seal != *seal {
@@ -194,6 +228,23 @@ impl GroupExchange for CoordinatorL1Split<'_> {
             .parts
             .into_iter()
             .map(|(g, parts, points, values)| (g as usize, parts, (points, values)))
+            .collect())
+    }
+
+    fn peer_claims(&mut self, seal: &Commitment) -> Result<Vec<(usize, ColumnClaims)>, String> {
+        let (kind, bytes) = self.read(&[Kind::L1Claims, Kind::L1Parts])?;
+        if kind == Kind::L1Parts {
+            self.stash = Some(bytes);
+            return Err("the worker's parts came before its claims".into());
+        }
+        let msg: L1ClaimsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        if msg.plan != self.plan || msg.seal != *seal {
+            return Err("the worker's level-1 claims are under another plan or front".into());
+        }
+        Ok(msg
+            .claims
+            .into_iter()
+            .map(|(g, points, values)| (g as usize, (points, values)))
             .collect())
     }
 }
@@ -301,6 +352,24 @@ impl GroupExchange for WorkerL1Split<'_> {
 
     fn peer_parts(&mut self, _seal: &Commitment) -> Result<OpenedGroups, String> {
         Err("the worker assembles nothing".into())
+    }
+
+    fn send_claims(
+        &mut self,
+        seal: &Commitment,
+        claims: Vec<(usize, ColumnClaims)>,
+    ) -> Result<(), String> {
+        let msg = L1ClaimsMsg {
+            plan: self.plan,
+            seal: *seal,
+            claims: claims
+                .into_iter()
+                .map(|(g, (points, values))| (g as u32, points, values))
+                .collect(),
+        };
+        self.socket
+            .send(Instant::now() + self.wait, self.attempt, Kind::L1Claims, &msg)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -420,18 +489,20 @@ mod tests {
                             .map_err(|e| e.to_string()),
                     }
                 });
-                let mut end = CoordinatorL1Split {
-                    peer: &c_conn,
+                let mut end = CoordinatorL1Split::new(
+                    &c_conn,
                     attempt,
                     plan,
-                    worker: worker.clone(),
-                    wait: Duration::from_secs(5),
-                };
+                    worker.clone(),
+                    Duration::from_secs(5),
+                );
                 let proof = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
                 share.join().unwrap().unwrap();
-                proof
+                let proved = proof
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"))
-                    .expect("the coordinator assembles")
+                    .expect("the coordinator assembles");
+                assert!(!proved.restream, "{case:?}: no wrong part reached the observer");
+                proved.proof
             });
             assert!(
                 bytes(&whole) == bytes(&split),

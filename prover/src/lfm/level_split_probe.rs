@@ -12,8 +12,8 @@
 
 use super::whir_block::WhirBlockPlan;
 use super::wlfm::{
-    Committed, GroupExchange, OpenedGroups, WlfmBuild, WlfmProof, execute_and_fill,
-    prove_wlfm_traces_split,
+    ColumnClaims, Committed, GroupExchange, OpenedGroups, WlfmBuild, WlfmProof,
+    execute_and_fill, prove_wlfm_traces_split,
 };
 use super::word::LfmWord;
 use crate::tables::types::GoldilocksExtension;
@@ -25,8 +25,11 @@ use std::time::Instant;
 pub(super) type Receipt = (usize, Committed<GoldilocksExtension>);
 pub(super) type Receipts = Vec<Receipt>;
 
+pub(super) type Claims = Vec<(usize, ColumnClaims)>;
+
 enum PairMessage {
     Receipts(Receipts),
+    Claims(Commitment, Claims),
     Parts(Commitment, OpenedGroups),
 }
 
@@ -37,6 +40,8 @@ pub(super) struct PairExchange {
     assembles: bool,
     tx: mpsc::Sender<PairMessage>,
     rx: mpsc::Receiver<PairMessage>,
+    /// Parts that arrived where early claims were awaited.
+    stash: Option<PairMessage>,
 }
 
 impl PairExchange {
@@ -49,12 +54,14 @@ impl PairExchange {
             assembles: true,
             tx: to_worker,
             rx: from_worker,
+            stash: None,
         };
         let worker = Self {
             own: worker.to_vec(),
             assembles: false,
             tx: to_coordinator,
             rx: from_coordinator,
+            stash: None,
         };
         (coordinator, worker)
     }
@@ -81,7 +88,7 @@ impl GroupExchange for PairExchange {
             .map_err(|_| "the peer left")?;
         match self.rx.recv().map_err(|_| "the peer left")? {
             PairMessage::Receipts(peer) => Ok(peer),
-            PairMessage::Parts(..) => Err("parts before receipts".into()),
+            _ => Err("parts or claims before receipts".into()),
         }
     }
 
@@ -92,9 +99,31 @@ impl GroupExchange for PairExchange {
     }
 
     fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String> {
-        match self.rx.recv().map_err(|_| "the peer left")? {
+        let next = match self.stash.take() {
+            Some(message) => message,
+            None => self.rx.recv().map_err(|_| "the peer left")?,
+        };
+        match next {
             PairMessage::Parts(peer_seal, parts) if peer_seal == *seal => Ok(parts),
             PairMessage::Parts(..) => Err("the peer's parts are under another front".into()),
+            _ => Err("receipts or claims where the parts were awaited".into()),
+        }
+    }
+
+    fn send_claims(&mut self, seal: &Commitment, claims: Claims) -> Result<(), String> {
+        self.tx
+            .send(PairMessage::Claims(*seal, claims))
+            .map_err(|_| "the peer left".into())
+    }
+
+    fn peer_claims(&mut self, seal: &Commitment) -> Result<Claims, String> {
+        match self.rx.recv().map_err(|_| "the peer left")? {
+            PairMessage::Claims(peer_seal, claims) if peer_seal == *seal => Ok(claims),
+            PairMessage::Claims(..) => Err("the peer's claims are under another front".into()),
+            parts @ PairMessage::Parts(..) => {
+                self.stash = Some(parts);
+                Err("the peer's parts came before its claims".into())
+            }
             PairMessage::Receipts(_) => Err("receipts after the front".into()),
         }
     }
@@ -128,7 +157,7 @@ impl GroupExchange for OneCard {
         drop(self.go.take());
         let peer = match self.end.rx.recv().map_err(|_| "the peer left")? {
             PairMessage::Receipts(peer) => Ok(peer),
-            PairMessage::Parts(..) => Err("parts before receipts".into()),
+            _ => Err("parts or claims before receipts".into()),
         };
         self.stamps.push(("w-committed", Instant::now()));
         peer
@@ -139,15 +168,44 @@ impl GroupExchange for OneCard {
     }
 
     fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String> {
+        if self.held.is_none() {
+            // The early closing ended (peer_claims released the receipts).
+            self.stamps.push(("c-closed", Instant::now()));
+        }
+        if let Some(held) = self.held.take() {
+            self.stamps.push(("c-opened", Instant::now()));
+            self.end
+                .tx
+                .send(PairMessage::Receipts(held))
+                .map_err(|_| "the peer left")?;
+        }
+        let parts = self.end.peer_parts(seal);
+        if self.end.stash.is_none() && !self.stamps.iter().any(|(n, _)| *n == "w-opened") {
+            self.stamps.push(("w-opened", Instant::now()));
+        }
+        parts
+    }
+
+    /// On one card the coordinator's receipts reach the worker here (its own
+    /// groups are opened); the worker's claims are taken as they come, then
+    /// its parts are awaited too (stashed), so the early closing does not
+    /// share the card with the worker's openings. Two cards would overlap
+    /// them; the stamps let the probe say by how much.
+    fn peer_claims(&mut self, seal: &Commitment) -> Result<super::level_split_probe::Claims, String> {
         self.stamps.push(("c-opened", Instant::now()));
         let held = self.held.take().ok_or("no receipts held")?;
         self.end
             .tx
             .send(PairMessage::Receipts(held))
             .map_err(|_| "the peer left")?;
-        let parts = self.end.peer_parts(seal);
-        self.stamps.push(("w-opened", Instant::now()));
-        parts
+        let claims = self.end.peer_claims(seal);
+        self.stamps.push(("w-claims", Instant::now()));
+        if claims.is_ok() {
+            let parts = self.end.rx.recv().map_err(|_| "the peer left")?;
+            self.stamps.push(("w-opened", Instant::now()));
+            self.end.stash = Some(parts);
+        }
+        claims
     }
 }
 
@@ -249,7 +307,7 @@ fn split_level1(
             let (filled, w_fill) = fill()?;
             let _ = wait.recv();
             let start = Instant::now();
-            prove_wlfm_traces_split(build, filled, &mut worker_end, &|_| {})?;
+            let _ = prove_wlfm_traces_split(build, filled, &mut worker_end, &|_| {})?;
             let stamps = super::wlfm::take_wlfm_stamps().ok_or("no worker stamps")?;
             Ok((w_fill, stamps.phase_a, stamps.phase_b, start))
         });
@@ -259,7 +317,8 @@ fn split_level1(
         let w = share.join().map_err(|_| "the worker thread panicked".to_string());
         (proof, w, c_secs, t0)
     });
-    let proof = proof?.ok_or("the coordinator assembled no proof")?;
+    let proved = proof?.ok_or("the coordinator assembled no proof")?;
+    let (proof, restream) = (proved.proof, proved.restream);
     let (w_fill, w_a, w_b, _) = w_stamps??;
     let c = super::wlfm::take_wlfm_stamps().ok_or("no coordinator stamps")?;
     let at = |name: &str| {
@@ -269,24 +328,31 @@ fn split_level1(
             .find(|(n, _)| *n == name)
             .map_or(f64::NAN, |(_, i)| i.duration_since(t0).as_secs_f64())
     };
-    let (c_committed, w_committed, c_opened, w_opened) = (
+    let (c_committed, w_committed, c_opened, w_claims, w_opened, c_closed) = (
         at("c-committed"),
         at("w-committed"),
         at("c-opened"),
+        at("w-claims"),
         at("w-opened"),
+        at("c-closed"),
     );
     // On one card the phases run in turn; two cards overlap them: phase A
-    // takes the longer commit (each side's phase-A stamp: the worker's
-    // stamps between the coordinator's commit and its own include its fill),
-    // phase B the longer opening, then the coordinator's tail (closing and
-    // check).
+    // takes the longer commit (each side's phase-A stamp: the worker's span
+    // between the coordinator's commit and its own includes its fill); then
+    // the worker's openings beside the coordinator's openings and its early
+    // closing (started once both its openings and the worker's claims are
+    // in); then the coordinator's tail (assembly, observer, check).
     let c_open = c_opened - w_committed;
     let w_open = w_opened - c_opened;
-    let tail = c_secs - w_opened;
-    let two_cards = c.phase_a.max(w_a) + c_open.max(w_open) + tail;
+    let w_claims_at = w_claims - c_opened;
+    let early_close = c_closed - w_opened;
+    let tail = c_secs - c_closed;
+    let two_cards = c.phase_a.max(w_a)
+        + (c_open.max(w_claims_at) + early_close).max(w_open)
+        + tail;
     let d = digest(&proof);
     eprintln!(
-        "L1S SPLIT c_commit {c_committed:.3} w_commit {:.3} c_open {c_open:.3} w_open {w_open:.3} tail(close+check) {tail:.3} c_total {c_secs:.3} | stamps c_a {:.3} c_b {:.3} w_a {w_a:.3} w_b {w_b:.3} w_fill {w_fill:.3} | two-card estimate {two_cards:.3} | digest {d}",
+        "L1S SPLIT c_commit {c_committed:.3} w_commit {:.3} c_open {c_open:.3} w_open {w_open:.3} w_claims_at {w_claims_at:.3} early_close {early_close:.3} tail(assemble+emit+check) {tail:.3} c_total {c_secs:.3} restream {restream} | stamps c_a {:.3} c_b {:.3} w_a {w_a:.3} w_b {w_b:.3} w_fill {w_fill:.3} | two-card estimate {two_cards:.3} | digest {d}",
         w_committed - c_committed,
         c.phase_a,
         c.phase_b,

@@ -276,6 +276,7 @@ where
                     inproc: None,
                     owner_admission: false,
                     canon: None,
+                    argued_hook: None,
                 },
             ));
         }

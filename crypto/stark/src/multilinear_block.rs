@@ -2892,7 +2892,17 @@ where
     /// (its commit index) sits at `canon[g]` in the statement, the roots
     /// block and the proof; `None`, the commit order.
     canon: Option<Vec<usize>>,
+    /// Called once a group is argued, before its openings
+    /// ([`Self::with_argued_hook`]); `None`, nothing.
+    argued_hook: Option<ArguedHook<E>>,
 }
+
+/// A caller's hook on each group's argue ([`BlockCommitted::with_argued_hook`]):
+/// the group's fork and its per-column claims (points, values), as its
+/// observer later sees them in [`GroupOpened`]. It reads; the proof is the same
+/// with any hook.
+pub type ArguedHook<E> =
+    std::sync::Arc<dyn Fn(usize, &[Vec<FieldElement<E>>], &[FieldElement<E>]) + Send + Sync>;
 
 /// Which two-card knob lets a block's phase B split ([`BlockCommitted`]): the
 /// base's or the recursion levels'. Each prints its own line.
@@ -3914,6 +3924,7 @@ where
             inproc: None,
             owner_admission: false,
             canon: None,
+            argued_hook: None,
         };
         Ok((block, indexes))
     }
@@ -4034,6 +4045,16 @@ where
     /// the fork `canon[g]` and states the groups in that order.
     pub fn with_canonical_order(mut self, canon: Vec<usize>) -> Self {
         self.canon = Some(canon);
+        self
+    }
+
+    /// Calls `hook` once each group is argued, with its fork and its
+    /// per-column claims, before its openings (route 2 pair stage 2: a
+    /// worker's claims leave before its openings end). Kept by
+    /// [`Self::assemble_replica_groups`] from its first group. The proof is
+    /// the same with any hook.
+    pub fn with_argued_hook(mut self, hook: ArguedHook<E>) -> Self {
+        self.argued_hook = Some(hook);
         self
     }
 
@@ -6381,6 +6402,7 @@ where
         inproc,
         owner_admission,
         canon,
+        argued_hook,
     } = committed;
     let n = sizes.len();
     // Route 2's canonical order: a permutation of the groups, or none.
@@ -7445,6 +7467,9 @@ where
                 overlap_resident: priced_resident(upload_once, overlap_resident),
                 store_promise: None,
             };
+            if let Some(hook) = &argued_hook {
+                hook(forks[g], &argued.points, &argued.values);
+            }
             // Under the planned overlap (retired stacks, the overlap otherwise off),
             // each transition by its own plan.
             let planned_beside = !overlapping
