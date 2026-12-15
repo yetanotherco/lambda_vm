@@ -2126,13 +2126,38 @@ where
             };
             let rows = 1 << trace.num_vars();
             let slots = interactions.len();
-            let (mut on_card, mut refused) =
-                multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
+            // A refused attempt takes its own lift with it. The table's
+            // factors lifted for this tree (`reside_from_columns`, the whole
+            // table at 32 B a cell) are a cache the columns writer does not
+            // need; kept, they are charged against the retry after the
+            // opening's release, which then skips that writer, and against
+            // every later bin. A lift the table held before stays. The same
+            // trees, so the same proof.
+            let lifted_before = trace.device_factors().is_some();
+            let mut attempt = |hand_back: bool| {
+                let (tree, refused) =
+                    multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
+                if let Some(asked) = refused
+                    && tree.is_none()
+                    && !lifted_before
+                    && trace.device_factors().is_some()
+                {
+                    trace.release_device();
+                    let count = REFUSED_LIFTS_RELEASED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    eprintln!(
+                        "BATCHED ARGUE TREE LIFT RELEASED: bin {b} · table {t} · {rows} rows · \
+                         {slots} interactions · refused promise {asked} B · released lifts {count}",
+                    );
+                }
+                (tree, refused)
+            };
+            let (mut on_card, mut refused) = attempt(hand_back);
             if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
                 // The ledger can grow after the bin's initial estimate.
                 // Recheck this tree with the trim and lighter layout.
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                let (tree, refusal) = attempt(true);
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2145,8 +2170,7 @@ where
                 });
             }
             if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
-                let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
+                let (tree, refusal) = attempt(true);
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2833,6 +2857,16 @@ pub fn take_last_bin_secs() -> Vec<f64> {
 #[doc(hidden)]
 pub fn take_last_zc_secs() -> f64 {
     LAST_ZC_SECS.with(|cell| cell.replace(0.0))
+}
+
+/// Lifts a refused tree attempt made for itself and then released
+/// ([`prove_ladder_bin`]), process-wide. A report.
+static REFUSED_LIFTS_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`REFUSED_LIFTS_RELEASED`].
+#[doc(hidden)]
+pub fn refused_lifts_released() -> u64 {
+    REFUSED_LIFTS_RELEASED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
