@@ -4518,6 +4518,7 @@ fn prove_ranges_with(
                 .inspect_err(cancel)
         });
         let assembled = (|| {
+            let pair = job.route2_pair_owner().is_some();
             let (laid, plan) = range::assemble(
                 &metas,
                 cuts,
@@ -4527,8 +4528,17 @@ fn prove_ranges_with(
                 program,
                 opts,
                 format,
-                true,
+                !pair,
+                pair,
             )?;
+            if pair {
+                // Route 2 pair, piece 5: the worker's base openings to the coordinator's fixed
+                // chain. Until it lands, a pair attempt stops here by name.
+                return Err(fail(
+                    "route 2 pair: the coordinator's fixed chain over the merged statement is not \
+                     built yet",
+                ));
+            }
             if !plan
                 .owners
                 .iter()

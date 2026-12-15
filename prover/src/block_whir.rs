@@ -8953,6 +8953,8 @@ struct Laid {
     layout: LayoutStamps,
     /// Each streamed chunk's table and index, and its AIR index.
     streamed_air: Vec<(StreamTable, usize, usize)>,
+    /// Route 2 pair: the assembled statement's split record (`None` elsewhere).
+    split: Option<slot_plan::Split>,
 }
 
 impl Laid {
@@ -8976,7 +8978,7 @@ impl Laid {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: &self.call_tables,
-            split: None,
+            split: self.split,
         }
     }
 }
@@ -11062,6 +11064,7 @@ fn prove_streamed_on_host<'a>(
                         gpack: (false, [0; 4]),
                     },
                     streamed_air,
+                    split: None,
                 })
             });
 
