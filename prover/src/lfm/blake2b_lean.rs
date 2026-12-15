@@ -1037,7 +1037,8 @@ fn reversed_lane(w: usize, l: usize) -> Lin {
 }
 
 /// `B2L_HEAD`'s interactions: the chain's round-0 send and round-12 receive, 64 message byte
-/// pairs, 128 feed-forward XORs, and the memory reads and writes. 217 in all.
+/// pairs, 128 feed-forward XORs, the memory reads and writes, and the data-counter mode's nine
+/// ([`counter_interactions`]). 226 in all.
 pub fn head_interactions() -> Vec<BusInteraction> {
     let mu = || Multiplicity::Column(head::MU);
     let mut out = Vec::with_capacity(220);
@@ -1467,13 +1468,6 @@ pub fn fill_head(row: &mut [FE], prep: &[FE], op: &B2lOp, fs: &[u64; 16]) {
     fill_head_values(row, prep, &values, fs);
 }
 
-/// The counter and final flag an immediate-mode head row's instruction group names (a
-/// data-counter row's counter is its record's, [`B2lValues::t`]).
-pub fn prep_t_last(prep: &[FE]) -> (u64, bool) {
-    let v12 = prep[head::V12].canonical() | (prep[head::V12 + 1].canonical() << 32);
-    (v12 ^ IV[4], prep_last(prep))
-}
-
 /// The final flag a head row's instruction group names.
 pub fn prep_last(prep: &[FE]) -> bool {
     prep[head::FINAL] == FE::one()
@@ -1575,6 +1569,10 @@ pub fn fill_head_values(row: &mut [FE], prep: &[FE], values: &B2lValues, fs: &[u
         set_bytes8(row, head::VB, IV[4] ^ op.t);
         let base = op.t.wrapping_sub(delta);
         row[head::CY] = FE::from(((base & 0xFFFF_FFFF) + delta) >> 32);
+    } else {
+        // An immediate row's counter columns are zero (`VB` by constraint), whatever the row
+        // held before.
+        row[head::TB..=head::CY].fill(FE::zero());
     }
 }
 

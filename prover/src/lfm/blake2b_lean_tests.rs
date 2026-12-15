@@ -479,9 +479,11 @@ fn b2l_data_counter_tampering_is_refused() {
         (first_vb..first_vb + 8).any(|k| err == format!("head row 2: constraint {k}")),
         "{err}"
     );
-    // The executor: a counter word with a lane past `u32`, or a nonzero third lane.
+    // The executor: a counter word with a lane past `u32`, a field-wrapped count (`p − 3`, the
+    // field's `−3`), or a nonzero third lane.
     for bad in [
         [FE::from(1u64 << 32), FE::zero(), FE::zero(), FE::zero()],
+        [FE::zero() - FE::from(3u64), FE::zero(), FE::zero(), FE::zero()],
         [FE::from(7u64), FE::zero(), FE::one(), FE::zero()],
     ] {
         use crate::lfm::builder::{B2Count, B2Cv, B2Half};
