@@ -218,6 +218,7 @@ mod tests {
     use crate::stacked_eval::{WeightShare, weight_table};
     use crate::sumcheck;
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+    use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
 
     type FE = FieldElement<Gl>;
