@@ -10560,7 +10560,8 @@ pub fn block_leaf_groups(
 pub(crate) fn block_local_argues<'p>(
     plan: &WhirBlockPlan,
     proof: &'p BlockWhirProof,
-) -> Result<Option<&'p [stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>, String> {
+) -> Result<Option<&'p [stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>, String>
+{
     Ok(match (plan.local.is_some(), proof.local.as_slice()) {
         (true, argues) if argues.len() == plan.groups.len() => Some(argues),
         (false, []) => None,
@@ -10603,7 +10604,9 @@ pub(crate) fn block_group_words(
         plan,
         g,
         proof.argues.get(g),
-        local.map(|argues| argues.get(g).ok_or("the proof is short of local argues")).transpose()?,
+        local
+            .map(|argues| argues.get(g).ok_or("the proof is short of local argues"))
+            .transpose()?,
         opening,
         prepared,
     )
@@ -10611,7 +10614,10 @@ pub(crate) fn block_group_words(
 
 /// The proof's commit-time answers counted against the plan's stacked polynomials (what
 /// [`block_leaf_groups`] refuses after its groups).
-pub(crate) fn check_commit_answers(plan: &WhirBlockPlan, proof: &BlockWhirProof) -> Result<(), String> {
+pub(crate) fn check_commit_answers(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+) -> Result<(), String> {
     let polys: usize = plan
         .frame
         .stack_layouts

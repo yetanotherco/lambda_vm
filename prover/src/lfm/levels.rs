@@ -6475,9 +6475,7 @@ pub fn prove_fixed_levels_over_base(
                 .map(|(_, range)| -> Result<Vec<LfmWord>, String> {
                     let mut words = Vec::new();
                     for g in range.clone() {
-                        words.extend(super::whir_block::block_group_words(
-                            plan, base, local, g,
-                        )?);
+                        words.extend(super::whir_block::block_group_words(plan, base, local, g)?);
                     }
                     Ok(words)
                 })
@@ -6558,7 +6556,11 @@ pub fn prove_fixed_levels_over_base(
                     let (prefilled, stats) = fill
                         .join()
                         .map_err(|_| "level 1's lean fill thread panicked")?;
-                    Some((prefilled.map_err(|e| format!("level 1: {e}"))?, stats, now()))
+                    Some((
+                        prefilled.map_err(|e| format!("level 1: {e}"))?,
+                        stats,
+                        now(),
+                    ))
                 }
                 None => None,
             };
