@@ -65,6 +65,19 @@ mod tests {
     use crate::tables::types::FE;
     use multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
+    /// A top's published words for the block `id` and `output` in `layout`
+    /// (the state zero).
+    fn top_words(layout: &BlockLayout, id: &Commitment, output: &[u8]) -> Vec<(u32, LfmWord)> {
+        let mut words = id_words(id).to_vec();
+        words.resize(layout.state(layout.state_words), base_word(FE::zero()));
+        words.extend(out_halves(output).into_iter().map(base_word));
+        words
+            .into_iter()
+            .enumerate()
+            .map(|(i, w)| (i as u32, w))
+            .collect()
+    }
+
     #[test]
     fn a_binding_digest_is_keccak_at_32_bytes_and_blake2b_320_under_320() {
         let id = bind_digest(b"statement");
@@ -72,8 +85,11 @@ mod tests {
         assert_eq!(ID_WORDS, crate::lfm::edsl::NODE_WORDS);
         #[cfg(not(feature = "blake2b-320"))]
         {
-            // Today's id: Keccak-256 of the statement, two words.
-            assert_eq!(id, crate::statement::elf_digest(b"statement"));
+            // Today's bytes: Keccak-256, two id words.
+            use digest::Digest;
+            let want: [u8; 32] =
+                crypto::hash::platform_keccak::PlatformKeccak256::digest(b"statement").into();
+            assert_eq!(id, want);
             assert_eq!(ID_WORDS, 2);
         }
         #[cfg(feature = "blake2b-320")]
@@ -96,16 +112,7 @@ mod tests {
         let id = bind_digest(b"statement");
         let output = b"block output".to_vec();
         let layout = BlockLayout::top(2, out_halves(&output).len());
-        let words_of = |id: &Commitment| -> Vec<(u32, LfmWord)> {
-            let mut words = id_words(id).to_vec();
-            words.resize(layout.state(layout.state_words), base_word(FE::zero()));
-            words.extend(out_halves(&output).into_iter().map(base_word));
-            words
-                .into_iter()
-                .enumerate()
-                .map(|(i, w)| (i as u32, w))
-                .collect()
-        };
+        let words_of = |id: &Commitment| top_words(&layout, id, &output);
         assert!(claims_block(&layout, &id, &output, &words_of(&id)));
         #[cfg(feature = "blake2b-320")]
         assert_ne!(id_words(&id)[2], [FE::zero(); 4], "the third id word");
@@ -140,6 +147,74 @@ mod tests {
             assert_ne!(moved, bound, "id byte {k} moves the bound");
             #[cfg(feature = "blake2b-320")]
             assert_ne!(moved[32..], bound[32..], "id byte {k} moves the bound's tail");
+        }
+    }
+
+    /// The ELF digest: one node wide, whole in the statement bytes the block
+    /// id hashes, so an ELF digest with any byte changed (its BLAKE2b-320
+    /// tail included) gives another id, which `claims_block` refuses.
+    #[test]
+    fn an_elf_digest_binds_its_every_byte_into_the_block_id() {
+        let digest = crate::statement::elf_digest(b"an elf");
+        assert_eq!(digest, bind_digest(b"an elf"));
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(digest[32..], [0u8; 8], "the ELF digest's tail is hash output");
+        let counts = crate::TableCounts {
+            cpu: 1,
+            lt: 1,
+            memw: 0,
+            memw_aligned: 0,
+            load: 0,
+            mul: 0,
+            dvrm: 0,
+            shift: 0,
+            branch: 0,
+            memw_register: 0,
+            eq: 0,
+            bytewise: 0,
+            store: 0,
+            cpu32: 0,
+            keccak: 0,
+            keccak_rnd: 0,
+            ecsm: 0,
+            ecdas: 0,
+            hint: 0,
+            copy: 0,
+            blake3: 0,
+            is_wh: 0,
+            ecrec: 0,
+        };
+        let output = b"block output".to_vec();
+        let statement = crate::block_whir::BlockStatement {
+            table_num_vars: &[4],
+            runtime_page_ranges: &[],
+            table_counts: &counts,
+            public_output: &output,
+            num_private_input_pages: 0,
+            groups: &[],
+            fused_memory: [0; 2],
+            word_memory: [0; 7],
+            call_tables: &[],
+        };
+        let config =
+            crate::lfm::wlfm::wlfm_config(crate::lfm::wlfm::WlfmRate::Two, &[(4, 1)]);
+        let tag = b"tag";
+        let bytes =
+            |d: &Commitment| crate::block_whir::block_statement_bytes(statement, tag, d, &config);
+        let honest = bytes(&digest);
+        assert_eq!(&honest[tag.len()..tag.len() + WHIR_DIGEST_BYTES], &digest[..]);
+        let id = bind_digest(&honest);
+        let layout = BlockLayout::top(2, out_halves(&output).len());
+        assert!(claims_block(&layout, &id, &output, &top_words(&layout, &id, &output)));
+        for k in 0..WHIR_DIGEST_BYTES {
+            let mut other = digest;
+            other[k] ^= 1;
+            let other_id = bind_digest(&bytes(&other));
+            assert_ne!(other_id, id, "ELF digest byte {k} moves the id");
+            assert!(
+                !claims_block(&layout, &id, &output, &top_words(&layout, &other_id, &output)),
+                "a top for ELF digest byte {k} changed is refused"
+            );
         }
     }
 }

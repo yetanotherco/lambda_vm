@@ -122,7 +122,7 @@ pub fn tallest_stack(format: &crate::zf_format::ZfFormat, shapes: &[Shape]) -> u
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn absorb(
     t: &mut impl crypto::fiat_shamir::is_transcript::IsTranscript<E>,
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     public_output: &[u8],
     table_counts: &TableCounts,
     num_private_input_pages: usize,
@@ -153,7 +153,7 @@ pub(crate) fn absorb_tagged(
     t: &mut impl crypto::fiat_shamir::is_transcript::IsTranscript<E>,
     tag: &[u8],
     kind: &str,
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     public_output: &[u8],
     table_counts: &TableCounts,
     more_counts: &[u64],

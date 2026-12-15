@@ -4255,7 +4255,7 @@ impl Hasher for Blake3Hasher {
 /// config goes in by its derived `Debug` text, which names every field, as
 /// [`super::verifier_key`]'s format digest already does for the block format.
 pub(super) fn stack_inputs_digest<'p>(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     shapes: &[(usize, usize)],
