@@ -127,9 +127,8 @@ fn join_split_probe() {
                 .collect(),
         ),
     };
-    let modes: Vec<Option<Vec<Vec<usize>>>> = std::iter::once(None)
-        .chain(split.map(Some))
-        .collect();
+    let modes: Vec<Option<Vec<Vec<usize>>>> =
+        std::iter::once(None).chain(split.map(Some)).collect();
     let mut digests = Vec::new();
     for mode in modes {
         let tag = if mode.is_some() { "split" } else { "full" };
@@ -143,7 +142,10 @@ fn join_split_probe() {
             clock,
         )
         .unwrap();
-        eprintln!("JS JOIN BUILD mode={tag} secs={:.3}", t.elapsed().as_secs_f64());
+        eprintln!(
+            "JS JOIN BUILD mode={tag} secs={:.3}",
+            t.elapsed().as_secs_f64()
+        );
         if let Some(subsets) = &mode {
             *crate::lfm::wlfm::JOIN_SUBSETS.lock().unwrap() = Some(subsets.clone());
         }
@@ -192,7 +194,10 @@ fn join_split_probe() {
             cycles,
         )
         .unwrap();
-        eprintln!("JS SHIPMENT mode={tag} secs={:.3}", t.elapsed().as_secs_f64());
+        eprintln!(
+            "JS SHIPMENT mode={tag} secs={:.3}",
+            t.elapsed().as_secs_f64()
+        );
         let t = Instant::now();
         let checked = check_shipment(shipment).unwrap();
         eprintln!(

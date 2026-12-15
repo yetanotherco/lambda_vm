@@ -3979,11 +3979,15 @@ fn prove_subsets(
     let mut seen = vec![false; n];
     for &g in subsets.iter().flatten() {
         if g >= n || std::mem::replace(&mut seen[g], true) {
-            return Err(format!("split {subsets:?} is not a partition of {n} groups"));
+            return Err(format!(
+                "split {subsets:?} is not a partition of {n} groups"
+            ));
         }
     }
     if seen.iter().any(|s| !s) {
-        return Err(format!("split {subsets:?} is not a partition of {n} groups"));
+        return Err(format!(
+            "split {subsets:?} is not a partition of {n} groups"
+        ));
     }
     let mut by_group: Vec<Option<Vec<CommittedTable<'_, F, E>>>> = Vec::with_capacity(n);
     let mut rest = tables.into_iter();
