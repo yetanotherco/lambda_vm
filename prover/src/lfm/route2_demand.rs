@@ -135,11 +135,7 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
             }
         }
         let cols: usize = members.iter().map(|&a| d.tmpls[a].width).sum();
-        let widest_member = members
-            .iter()
-            .map(|&a| d.tmpls[a].width)
-            .max()
-            .unwrap_or(0);
+        let widest_member = members.iter().map(|&a| d.tmpls[a].width).max().unwrap_or(0);
         // Rule 4 / 5: the argued streams' bins and the global stream's route.
         let ms: Vec<(usize, super::route2_admit::KindTemplate)> =
             members.iter().map(|&a| (d.vars[a], d.tmpls[a])).collect();
@@ -157,9 +153,7 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
             for bin in &plan.bins {
                 let input_vars: Vec<usize> = bin
                     .iter()
-                    .flat_map(|&t| {
-                        std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count)
-                    })
+                    .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
                     .collect();
                 ladder_steps
                     .push(multilinear::gkr_lockstep::ladder_steps(&input_vars, ladder).len());
@@ -188,8 +182,7 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
             super::route2_open::column_cap('F').unwrap_or(0)
         };
         let widths: Vec<usize> = members.iter().map(|&a| d.tmpls[a].width).collect();
-        let carried_cap =
-            super::route2_open::replace_cap(class, Some(g) == last_k, &widths, f_cap);
+        let carried_cap = super::route2_open::replace_cap(class, Some(g) == last_k, &widths, f_cap);
         if let Some(nmax) = carried_cap {
             if cols > nmax {
                 violations.push(format!("R6:g{g} {class} r{rank} cols {cols}>{nmax}"));
@@ -245,8 +238,7 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
     for v in &violations {
         let resolved = if v.starts_with("R3:") && v.contains(" P PAGE_Z ") {
             out.iter().all(|gd| {
-                gd.class != 'P'
-                    || gd.kinds.get("PAGE_Z").copied().unwrap_or(0) <= PROFILE_PAGE_Z
+                gd.class != 'P' || gd.kinds.get("PAGE_Z").copied().unwrap_or(0) <= PROFILE_PAGE_Z
             })
         } else if (v.starts_with("R5:") || v.starts_with("R9:")) && v.contains(" F ") {
             out.iter().filter(|gd| gd.class == 'F').all(|gd| {
@@ -290,7 +282,11 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
                 .map(|u| u.tree_vars.div_ceil(2))
                 .max()
                 .unwrap_or(0);
-            format!("u{} b{} trees{trees:?} steps{steps}", r.units.len(), r.bins.len())
+            format!(
+                "u{} b{} trees{trees:?} steps{steps}",
+                r.units.len(),
+                r.bins.len()
+            )
         });
         let kinds: String = if gd.class == 'P' {
             gd.kinds
@@ -317,14 +313,12 @@ fn demand(d: &Desc, statement_bytes: usize) -> Result<String, String> {
     }
     // Piece 2: the admission core's own selection and verdict (rules 3-7, 9, 10).
     let select = match super::route2_admit::admit(d, super::route2_admit::Enforce::ALL, None) {
-        Ok(o) => match super::route2_admit::admit_late(
-            d,
-            &o,
-            super::route2_admit::EnforceLate::ALL,
-        ) {
-            Ok(_) => format!("{:?}", o.profile),
-            Err((r, _)) => format!("refused-R{r}-{:?}", o.profile),
-        },
+        Ok(o) => {
+            match super::route2_admit::admit_late(d, &o, super::route2_admit::EnforceLate::ALL) {
+                Ok(_) => format!("{:?}", o.profile),
+                Err((r, _)) => format!("refused-R{r}-{:?}", o.profile),
+            }
+        }
         Err((r, _)) => format!("refused-R{r}"),
     };
     line.push_str(&format!(

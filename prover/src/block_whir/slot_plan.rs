@@ -93,7 +93,11 @@ pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) 
 /// PAGE_Z's slots: the corpus maximum 22; the 160-bit suite takes 26 (D-160-R2-COVERAGE piece 2:
 /// 63 fresh blocks reached 23, and four slots cost about nothing in the fixed prove). Both profiles
 /// of the suite share it, so the ordinary path's class lists stay one list.
-pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") { 26 } else { 22 };
+pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") {
+    26
+} else {
+    22
+};
 
 /// The page-group slot list (corpus maxima): page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [

@@ -1009,10 +1009,11 @@ pub(crate) mod tests {
         // Version 6 (F4): a closing level's prefix is committed once, so a version-5 entry (its
         // levels' identities from the old layout) is refused by its version the same way.
         // Version 7 (the fixed chain's lean tail 2^16 from level 3 on): a version-6 entry (its last
-        // level cut at tail 2^12) is refused by its version the same way.
+        // level cut at tail 2^12) is refused by its version the same way. Version 9 (the 160-bit
+        // suite's profile byte): a version-8 entry (no profile byte) the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 8 } else { 7 }
+            if cfg!(feature = "blake2b-320") { 9 } else { 7 }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();

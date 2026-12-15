@@ -6882,7 +6882,10 @@ mod profile_tests {
         assert_eq!(R2Profile::Tight.byte(), 0);
         assert!(R2Profile::from_byte(7).is_err());
         #[cfg(not(feature = "blake2b-320"))]
-        assert!(R2Profile::from_byte(1).is_err(), "the 128-bit suite has no overflow");
+        assert!(
+            R2Profile::from_byte(1).is_err(),
+            "the 128-bit suite has no overflow"
+        );
     }
 
     /// The overflow profile moves F only: the rectangle 48 x 7 x 26 for both rules; every other
@@ -6896,8 +6899,14 @@ mod profile_tests {
         }
         assert_eq!((R2Profile::Tight.rect_caps())('F'), route_caps('F'));
         assert_eq!((R2Profile::Tight.stair_caps())('F'), route_caps_stair('F'));
-        assert_eq!((R2Profile::Overflow.stair_caps())('F'), route_caps_overflow('F'));
-        assert_eq!((R2Profile::Overflow.rect_caps())('F'), route_caps_overflow('F'));
+        assert_eq!(
+            (R2Profile::Overflow.stair_caps())('F'),
+            route_caps_overflow('F')
+        );
+        assert_eq!(
+            (R2Profile::Overflow.rect_caps())('F'),
+            route_caps_overflow('F')
+        );
     }
 
     /// The overflow floor lifts the first two F positions to 8,192 and nothing else.
@@ -6909,7 +6918,11 @@ mod profile_tests {
                 let t = tight_f_column_cap(n_f, pos);
                 assert_eq!(f_column_cap(R2Profile::Tight, n_f, pos), t);
                 let want = if pos <= 1 { t.max(8_192) } else { t };
-                assert_eq!(f_column_cap(R2Profile::Overflow, n_f, pos), want, "({n_f},{pos})");
+                assert_eq!(
+                    f_column_cap(R2Profile::Overflow, n_f, pos),
+                    want,
+                    "({n_f},{pos})"
+                );
             }
         }
         assert_eq!(f_column_cap(R2Profile::Overflow, 4, 0), 8_192);

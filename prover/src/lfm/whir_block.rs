@@ -1622,8 +1622,8 @@ impl WhirBlockPlan {
             && crate::block_whir::slot_plan::route2_governs(format)
             && let Ok(d) = super::route2_admit::Desc::of_frame(&frame)
         {
-            let bytes = super::levels_file::statement_bytes(&statement.to_owned())
-                .map_or(0, |b| b.len());
+            let bytes =
+                super::levels_file::statement_bytes(&statement.to_owned()).map_or(0, |b| b.len());
             eprintln!("{}", super::route2_demand::demand_line(&d, bytes));
         }
         let governed = match regime {
