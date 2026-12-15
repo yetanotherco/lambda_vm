@@ -1471,7 +1471,7 @@ pub(super) fn b2l_chain(
 }
 
 /// The fills' counts without a heap allocation a row are the reference's, on a few hundred
-/// compressions at a 32- and a 40-byte digest: the spread counts from the words
+/// compressions at the build's digest length (32 or 40 bytes): the spread counts from the words
 /// ([`count_compression_spread`]) equal every round row filled and read back through the AIR's
 /// wiring, and the compiled byte-table sends (`XorSends`) count each head and round row as the
 /// interactions' own evaluation does.
@@ -1480,7 +1480,11 @@ pub(super) fn b2l_chain(
 fn b2l_counts_without_allocating_are_the_references() {
     use crate::lfm::b3l_tables::{XorSends, count_xor_sends};
     use crate::lfm::blake3_lean::TableHist;
-    for (outlen, n) in [(32u8, 300usize), (40, 257)] {
+    // One digest length per build (`LfmBuilder::b2_compress` refuses the other).
+    for (outlen, n) in [(32u8, 300usize), (40, 257)]
+        .into_iter()
+        .filter(|&(l, _)| usize::from(l) == crate::lfm::b3l_tables::b2l_outlen())
+    {
         let (program, records) = b2l_chain(n, outlen, u32::from(outlen));
         let g = &program.groups.b2l;
         let prep = |k: usize| &g.data[k * g.width..(k + 1) * g.width];
@@ -1540,7 +1544,11 @@ fn b2l_counts_without_allocating_are_the_references() {
 #[test]
 fn b2l_records_read_as_the_narrow_fill() {
     use crate::lfm::b3l_tables::{B3lHold, b2l_fill_narrow, b2l_fill_records, b2l_spread_table};
-    for (outlen, n) in [(32u8, 600usize), (40, 377)] {
+    // One digest length per build (`LfmBuilder::b2_compress` refuses the other).
+    for (outlen, n) in [(32u8, 600usize), (40, 377)]
+        .into_iter()
+        .filter(|&(l, _)| usize::from(l) == crate::lfm::b3l_tables::b2l_outlen())
+    {
         let (program, records) = b2l_chain(n, outlen, 7 + u32::from(outlen));
         let (rounds, heads, hist) =
             b2l_fill_narrow(&program, &records).expect("every value fits its column");
