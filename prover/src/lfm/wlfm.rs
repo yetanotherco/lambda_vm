@@ -1121,10 +1121,9 @@ impl LeafArtifacts {
             levers.cuts = super::levels::level_cuts(1);
         }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
-        let stacked = stacked_shapes(levers.prep, &shapes, &counts)?;
-        let sizes =
-            multilinear_block::block_groups(&stacked, config.format.stack, wlfm_group_polys())
-                .map_err(|e| format!("worker leaf groups: {e:?}"))?;
+        let cut = cut_shapes(levers.prep, &shapes, &counts)?;
+        let sizes = multilinear_block::block_groups(&cut, config.format.stack, wlfm_group_polys())
+            .map_err(|e| format!("worker leaf groups: {e:?}"))?;
         let mut start = 0;
         let mut stacks = Vec::new();
         for (group, &size) in sizes.iter().enumerate() {
@@ -2931,8 +2930,8 @@ pub(crate) fn wlfm_shape(
     let shapes = table_shapes(&refs, &table_num_vars);
     // The config over the full shapes; the cut over what the groups stack.
     let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
-    let stacked = stacked_shapes(levers.prep, &shapes, &counts)?;
-    let sizes = multilinear_block::block_groups(&stacked, config.format.stack, wlfm_group_polys())
+    let cut = cut_shapes(levers.prep, &shapes, &counts)?;
+    let sizes = multilinear_block::block_groups(&cut, config.format.stack, wlfm_group_polys())
         .map_err(|e| format!("{e:?}"))?;
     let group_lists: Vec<Vec<u32>> = {
         let mut at = 0u32;
@@ -5088,13 +5087,10 @@ fn verifier_frame_as(
     }
     // The cut and the groups' layouts over what each group stacks; the
     // config above and the frame's returned shapes are the full ones.
-    let stacked = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts)?;
-    let sizes = multilinear_block::block_groups(
-        &stacked,
-        artifacts.config.format.stack,
-        wlfm_group_polys(),
-    )
-    .map_err(|e| format!("{e:?}"))?;
+    let cut = cut_shapes(artifacts.prep, &shapes, &artifacts.counts)?;
+    let sizes =
+        multilinear_block::block_groups(&cut, artifacts.config.format.stack, wlfm_group_polys())
+            .map_err(|e| format!("{e:?}"))?;
     if sizes != artifacts.sizes {
         return Err("the artifacts' groups are not their shapes'".into());
     }
@@ -5130,6 +5126,7 @@ fn verifier_frame_as(
             }
         }
     }
+    let stacked = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts)?;
     let (layouts, domains) =
         stacks(&stacked, &artifacts.sizes, &artifacts.config).map_err(|e| format!("{e:?}"))?;
     check_wlfm_round_form(artifacts, &layouts)?;
@@ -6358,6 +6355,30 @@ pub fn stacked_shapes(
             }
         })
         .collect()
+}
+
+/// ★ Under the 160-bit suite (`blake2b-320`), a closing level's groups are CUT over the FULL
+/// shapes, not the stacked ones (PoC, lane 121). A closing group stacks only its columns past
+/// the instruction prefix, but its argue holds every column on the card: cut on the stacked
+/// shapes, the 160 leaf's group 0 held twice its stacked cells (1.03 G of 0.50 G), and the B2L
+/// rounds' GKR trees beside it were refused and built on the host (26427147: level 1 in 40-72 s
+/// against 4 s). Elsewhere (and in the default build) the cut is [`stacked_shapes`]'.
+/// Every layout still reads [`stacked_shapes`]; only the cut moves.
+pub const CLOSING_CUT_FULL: bool = cfg!(feature = "blake2b-320");
+
+/// The shapes a level's groups are cut over ([`CLOSING_CUT_FULL`]): the prover's build, the
+/// worker leaf, the artifacts' check and so the verifier's frame all cut here.
+pub fn cut_shapes(
+    prep: WlfmPrep,
+    shapes: &[(usize, usize)],
+    counts: &[usize],
+) -> Result<Vec<(usize, usize)>, String> {
+    let stacked = stacked_shapes(prep, shapes, counts)?;
+    Ok(if CLOSING_CUT_FULL && prep == WlfmPrep::Closing {
+        shapes.to_vec()
+    } else {
+        stacked
+    })
 }
 
 /// Per table, the leading columns in no group's stack (the block path's
