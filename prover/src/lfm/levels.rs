@@ -5478,6 +5478,7 @@ pub(super) fn prove_block_levels_routed(
         stream_wrap,
         fixed,
         false,
+        None,
         prove_base,
     )
 }
@@ -5513,6 +5514,7 @@ pub(crate) fn prove_pair_fixed_levels(
     options: &crate::block_whir::BlockOptions,
     compression: ProofCompression,
     stream_wrap: bool,
+    split: Option<Level1Split<'_>>,
     prove_base: impl FnOnce(
         BaseHooks<'_>,
     ) -> Result<
@@ -5536,8 +5538,173 @@ pub(crate) fn prove_pair_fixed_levels(
         stream_wrap,
         FixedRequest::Require,
         true,
+        split,
         prove_base,
     )
+}
+
+/// Route 2 pair, stage 2: what a pair coordinator's driver needs to prove level 1 split with its
+/// worker ([`super::wlfm::prove_wlfm_traces_split`]).
+pub(crate) struct Level1Split<'s> {
+    /// Each of this machine's base groups' level-1 words, as the driver makes them: the worker
+    /// fills the whole level 1 from them and its own.
+    pub on_words: &'s (dyn Fn(usize, &[super::word::LfmWord]) + Sync),
+    /// The exchange with the worker for level 1's groups.
+    pub exchange: &'s mut dyn super::wlfm::GroupExchange,
+}
+
+/// Route 2 pair, stage 2: the host half of the worker's share of the fixed chain's level 1,
+/// made beside its base openings from the fixed level-1 plan ([`pair_fixed_plan`]): the program
+/// and the streamed execution's setup, and the level's prepared build. Level 1 is never the
+/// fixed chain's last level, so its build does not depend on the compression.
+pub(crate) struct Level1Share {
+    program: LfmProgram,
+    marks: Vec<u32>,
+    setup: Option<super::executor::PiecedSetup>,
+    pre: WlfmPrebuild,
+}
+
+/// [`Level1Share`] for `plan`.
+pub(crate) fn level1_share_prepare(plan: &WhirBlockPlan) -> Result<Level1Share, String> {
+    let ((program, marks, _), setup) = plan.closed_block_program_marked_beside(
+        true,
+        Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
+            super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
+        }),
+    )?;
+    let compression = ProofCompression::DEFAULT;
+    let rounds = level_rounds(plan);
+    let pre = prepare_as_level_bound(
+        compression.stop(),
+        1,
+        compression.last(),
+        level1_kind(plan),
+        |rate, levers| prepare_level_as(&program, rate, levers, rounds),
+    )?;
+    Ok(Level1Share {
+        program,
+        marks,
+        setup,
+        pre,
+    })
+}
+
+/// Route 2 pair, stage 2: the worker's share of level 1, once its base openings are done. The
+/// build committed on this card; level 1 executed as its arena lands (the front from Bind's
+/// roots and answers, then every base group's words, in any order: this worker's own and the
+/// coordinator's), filled, and this worker's level-1 groups
+/// ([`super::wlfm::split_worker_groups`]) proved through `exchange`, which the coordinator
+/// assembles. `Ok(false)`: the level does not split (one side would be empty); the coordinator
+/// proves it alone and nothing is exchanged.
+pub(crate) fn prove_level1_share(
+    plan: &WhirBlockPlan,
+    share: Level1Share,
+    roots: &[multilinear::whir_commit::Commitment],
+    answers: &[crate::tables::types::FEE],
+    words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
+    exchange: &mut dyn super::wlfm::GroupExchange,
+) -> Result<bool, String> {
+    use super::executor::StreamedExecution;
+    use super::word::LfmWord;
+    let Level1Share {
+        program,
+        marks,
+        setup,
+        pre,
+    } = share;
+    let t0 = std::time::Instant::now();
+    let build = commit_level(pre, 1)?;
+    let committed = t0.elapsed().as_secs_f64();
+    let worker = super::wlfm::split_worker_groups(&build.artifacts);
+    if worker.is_empty() {
+        return Ok(false);
+    }
+    exchange.assign(&worker);
+    let pieces = level1_pieces(&marks);
+    let npieces = pieces.len();
+    let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
+        (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
+    let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
+    let front = super::whir_block::leaf_arena_under(
+        roots,
+        &plan.r2_front_answers(answers)?,
+        plan.r2_descriptor_words(),
+        Vec::new(),
+        plan.wrap_hash(),
+    )
+    .into_iter()
+    .next()
+    .ok_or("no front")?;
+    let t = std::time::Instant::now();
+    let mut ex = StreamedExecution::new_pieced_in_order_beside(
+        &program,
+        level1_arena_pieces(&marks),
+        false,
+        true,
+        true,
+        waves_in_order(),
+        setup,
+    )
+    .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
+    held[0].set(front).map_err(|_| "the front landed twice")?;
+    ex.land_piece(0, held[0].get().ok_or("the front")?)
+        .map_err(|e| format!("level 1's front: {e:?}"))?;
+    let mut landed = vec![false; npieces];
+    landed[0] = true;
+    let mut first_word = None;
+    for item in words {
+        let (g, w) = item?;
+        first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
+        let slot = by_group
+            .get_mut(g)
+            .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
+        if slot.replace(w).is_some() {
+            return Err(format!("group {g}'s words landed twice"));
+        }
+        for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
+            if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
+                continue;
+            }
+            let words: Vec<LfmWord> = groups
+                .clone()
+                .flat_map(|h| by_group[h].take().unwrap_or_default())
+                .collect();
+            held[i].set(words).map_err(|_| "a piece landed twice")?;
+            ex.land_piece(i, held[i].get().ok_or("a piece")?)
+                .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
+            landed[i] = true;
+        }
+        if landed.iter().all(|&l| l) {
+            break;
+        }
+    }
+    if !landed.iter().all(|&l| l) {
+        return Err("the base ended before level 1 had every group".into());
+    }
+    let landed_at = t.elapsed().as_secs_f64();
+    let execution = ex
+        .finish()
+        .map_err(|e| format!("level 1's execution: {e:?}"))?;
+    let executed = t.elapsed().as_secs_f64();
+    let filled = super::proof::lfm_fill_executed_parts(
+        &program,
+        execution,
+        build.artifacts.hasher,
+        executed,
+        super::wlfm::chip_records(),
+        None,
+        fill_parts(),
+    );
+    let filled_at = t.elapsed().as_secs_f64();
+    drop(program);
+    super::wlfm::prove_wlfm_traces_split(&build, filled, exchange, &|_| {})?;
+    eprintln!(
+        "LEVEL1 SHARE worker {worker:?} of {} groups: commit {committed:.3} | first words {:.3} landed {landed_at:.3} executed {executed:.3} filled {filled_at:.3} proved {:.3}",
+        build.artifacts.sizes.len(),
+        first_word.unwrap_or(f64::NAN),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(true)
 }
 
 /// [`prove_block_levels_routed`]'s driver with its base as an argument (`prove_base`, handed the
@@ -5558,8 +5725,15 @@ fn prove_block_levels_core<B>(
     stream_wrap: bool,
     fixed: FixedRequest,
     pair: bool,
+    split: Option<Level1Split<'_>>,
     prove_base: impl FnOnce(BaseHooks<'_>) -> Result<(B, crate::block_whir::BlockStamps), String>,
 ) -> Result<LevelsRun<B>, String> {
+    // Route 2 pair, stage 2: this machine's level-1 words go to the worker as the driver makes
+    // them; level 1's groups are proved split through the exchange.
+    let (on_words, mut split_exchange) = match split {
+        Some(Level1Split { on_words, exchange }) => (Some(on_words), Some(exchange)),
+        None => (None, None),
+    };
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
 
@@ -5819,6 +5993,9 @@ fn prove_block_levels_core<B>(
                     prepared.as_ref(),
                 )
                 .map(|words| {
+                    if let Some(on_words) = on_words {
+                        on_words(g, &words);
+                    }
                     let secs = t.elapsed().as_secs_f64();
                     (g, roots, answers, words, secs, now(), arrived)
                 });
@@ -6615,13 +6792,35 @@ fn prove_block_levels_core<B>(
         super::level_split_probe::before_level1(&plan, &levels[0].build);
         let uploads = multilinear::pinned::upload_sources();
         let t = std::time::Instant::now();
-        let proved = super::wlfm::prove_wlfm_traces_observed(
-            &levels[0].build,
-            filled,
-            prefix_check(),
-            WlfmProving::Streamed,
-            &observe,
-        )
+        // Route 2 pair, stage 2: level 1's groups proved by both machines when the level splits
+        // (both derive the worker's groups from this build); a speculative check the worker's
+        // parts failed after level 2 saw them fails the attempt.
+        let split_worker = split_exchange
+            .as_ref()
+            .map(|_| super::wlfm::split_worker_groups(&levels[0].build.artifacts))
+            .filter(|worker| !worker.is_empty());
+        let proved = match (split_exchange.take(), split_worker) {
+            (Some(exchange), Some(worker)) => {
+                exchange.assign(&worker);
+                super::wlfm::prove_wlfm_traces_split(&levels[0].build, filled, exchange, &observe)
+                    .and_then(|proved| proved.ok_or_else(|| "no assembled proof".to_string()))
+                    .and_then(|proved| {
+                        if proved.restream {
+                            Err("the worker's level-1 parts were refused after level 2 read them"
+                                .to_string())
+                        } else {
+                            Ok(proved.proof)
+                        }
+                    })
+            }
+            _ => super::wlfm::prove_wlfm_traces_observed(
+                &levels[0].build,
+                filled,
+                prefix_check(),
+                WlfmProving::Streamed,
+                &observe,
+            ),
+        }
         .map_err(|e| format!("level 1: {e}"));
         let level1_proved = now();
         drop(piece_tx);

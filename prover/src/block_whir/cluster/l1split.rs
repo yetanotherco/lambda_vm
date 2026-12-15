@@ -139,7 +139,9 @@ fn receipts_for(
 pub(super) struct CoordinatorL1Split<'a> {
     pub peer: &'a Connection,
     pub attempt: Attempt,
-    pub plan: Digest32,
+    /// The Bind digest the pair's level-1 messages name, set once Bind is
+    /// out (the exchange is made before it).
+    pub plan: &'a std::sync::OnceLock<Digest32>,
     /// The worker's groups ([`crate::lfm::wlfm::split_worker_groups`]).
     pub worker: Vec<usize>,
     pub wait: Duration,
@@ -152,7 +154,7 @@ impl<'a> CoordinatorL1Split<'a> {
     pub(super) fn new(
         peer: &'a Connection,
         attempt: Attempt,
-        plan: Digest32,
+        plan: &'a std::sync::OnceLock<Digest32>,
         worker: Vec<usize>,
         wait: Duration,
     ) -> Self {
@@ -164,6 +166,13 @@ impl<'a> CoordinatorL1Split<'a> {
             wait,
             stash: None,
         }
+    }
+
+    fn plan(&self) -> Result<Digest32, String> {
+        self.plan
+            .get()
+            .copied()
+            .ok_or_else(|| "the level-1 split before Bind".to_string())
     }
 
     fn read(&self, kinds: &[Kind]) -> Result<(Kind, rkyv::util::AlignedVec), String> {
@@ -189,6 +198,10 @@ impl GroupExchange for CoordinatorL1Split<'_> {
         (0..groups).filter(|g| !self.worker.contains(g)).collect()
     }
 
+    fn assign(&mut self, worker: &[usize]) {
+        self.worker = worker.to_vec();
+    }
+
     fn assembles(&self) -> bool {
         true
     }
@@ -202,12 +215,12 @@ impl GroupExchange for CoordinatorL1Split<'_> {
                 Instant::now() + self.wait,
                 self.attempt,
                 Kind::L1Receipts,
-                &receipts_msg(self.plan, own),
+                &receipts_msg(self.plan()?, own),
             )
             .map_err(|e| e.to_string())?;
         let (_, bytes) = self.read(&[Kind::L1Receipts])?;
         let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
-        receipts_for(self.plan, msg, &self.worker, "worker")
+        receipts_for(self.plan()?, msg, &self.worker, "worker")
     }
 
     fn send_parts(&mut self, _seal: &Commitment, _own: OpenedGroups) -> Result<(), String> {
@@ -221,7 +234,7 @@ impl GroupExchange for CoordinatorL1Split<'_> {
         };
         eprintln!("L1 SPLIT: the worker's parts, {} bytes", bytes.len());
         let msg: L1PartsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
-        if msg.plan != self.plan || msg.seal != *seal {
+        if msg.plan != self.plan()? || msg.seal != *seal {
             return Err("the worker's level-1 parts are under another plan or front".into());
         }
         Ok(msg
@@ -238,7 +251,7 @@ impl GroupExchange for CoordinatorL1Split<'_> {
             return Err("the worker's parts came before its claims".into());
         }
         let msg: L1ClaimsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
-        if msg.plan != self.plan || msg.seal != *seal {
+        if msg.plan != self.plan()? || msg.seal != *seal {
             return Err("the worker's level-1 claims are under another plan or front".into());
         }
         Ok(msg
@@ -259,6 +272,9 @@ pub(super) struct WorkerL1Split<'a> {
     pub wait: Duration,
     pub receipts_sent: bool,
     pub parts_sent: bool,
+    /// The coordinator's receipts as the attempt's reader hands them over;
+    /// `None`: read from the socket here.
+    pub inbox: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
 }
 
 impl WorkerL1Split<'_> {
@@ -300,6 +316,10 @@ impl GroupExchange for WorkerL1Split<'_> {
         self.worker.clone()
     }
 
+    fn assign(&mut self, worker: &[usize]) {
+        self.worker = worker.to_vec();
+    }
+
     fn assembles(&self) -> bool {
         false
     }
@@ -317,15 +337,24 @@ impl GroupExchange for WorkerL1Split<'_> {
             )
             .map_err(|e| e.to_string())?;
         self.receipts_sent = true;
-        let (_, _, bytes) = self
-            .socket
-            .reader()
-            .receive(
-                Instant::now() + self.wait,
-                Some(self.attempt),
-                &[Kind::L1Receipts],
-            )
-            .map_err(|e| e.to_string())?;
+        let bytes = match self.inbox {
+            Some(inbox) => inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(self.wait)
+                .map_err(|_| "no level-1 receipts from the coordinator")?,
+            None => {
+                self.socket
+                    .reader()
+                    .receive(
+                        Instant::now() + self.wait,
+                        Some(self.attempt),
+                        &[Kind::L1Receipts],
+                    )
+                    .map_err(|e| e.to_string())?
+                    .2
+            }
+        };
         let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
         let mut theirs: Vec<usize> = msg.receipts.iter().map(|(g, _)| *g as usize).collect();
         theirs.sort_unstable();
@@ -416,6 +445,8 @@ mod tests {
         let whole = prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
             .expect("the whole level proves");
         let plan = [7u8; 32];
+        let named = std::sync::OnceLock::new();
+        named.set(plan).unwrap();
         let attempt = [9u8; 16];
         for case in [
             Worker::Honest,
@@ -435,6 +466,7 @@ mod tests {
                         wait: Duration::from_secs(5),
                         receipts_sent: false,
                         parts_sent: false,
+                        inbox: None,
                     };
                     match case {
                         Worker::Honest => {
@@ -492,7 +524,7 @@ mod tests {
                 let mut end = CoordinatorL1Split::new(
                     &c_conn,
                     attempt,
-                    plan,
+                    &named,
                     worker.clone(),
                     Duration::from_secs(5),
                 );

@@ -4120,6 +4120,9 @@ pub(crate) fn prove_wlfm_traces_split(
 pub(crate) trait GroupExchange: Send {
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
+    /// The worker's groups, when an end learns them from the level both
+    /// processes built ([`split_worker_groups`]) rather than holding its own.
+    fn assign(&mut self, _worker: &[usize]) {}
     /// Whether this process assembles the proof (the coordinator); the other
     /// process sends its opened groups and proves nothing more.
     fn assembles(&self) -> bool;
