@@ -251,7 +251,13 @@ fn the_blake3_levels_prove_a_small_block_to_its_last_level() {
         );
     }
     let last = proofs.last().expect("a last level");
+    let tv = std::time::Instant::now();
     verify_levels(&plan, last).expect("the block's verifier accepts");
+    println!(
+        "M1 hash={} block verify_levels {:.1}ms",
+        multilinear::whir_hash::WHIR_HASH_NAME,
+        tv.elapsed().as_secs_f64() * 1e3
+    );
     let mut forged = last.clone();
     forged.public_words[0].1[0] += crate::tables::types::FE::one();
     assert!(verify_levels(&plan, &forged).is_err());
@@ -281,15 +287,29 @@ fn b2h_m1_basic_program_levels() {
     let base_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
         .expect("serialize")
         .len();
+    let t = std::time::Instant::now();
+    assert!(
+        crate::block_whir::verify_block_whir(
+            &proof,
+            &elf,
+            &ProofOptions::default_test_options(),
+            &format
+        )
+        .expect("verify runs")
+    );
+    let base_verify_ms = t.elapsed().as_secs_f64() * 1e3;
     println!(
-        "M1 hash={} base: prove+verify {base_s:.3}s · {base_bytes} bytes",
-        multilinear::whir_hash::WHIR_HASH_NAME
+        "M1 hash={} ext_degree={} sec160={} base: prove+verify {base_s:.3}s · verify {base_verify_ms:.1}ms · {base_bytes} bytes",
+        multilinear::whir_hash::WHIR_HASH_NAME,
+        crate::tables::types::EXT_DEGREE,
+        cfg!(feature = "security-160")
     );
     let plan = b3_plan(&elf, &proof, &format);
     let levels = derive_levels(&plan, true).expect("the levels derive");
     let (proofs, secs) = prove_levels(&plan, &levels, &proof).expect("every level proves");
     for (k, (level, p)) in levels.iter().zip(&proofs).enumerate() {
         let a = &level.build.artifacts;
+        let tv = std::time::Instant::now();
         if k + 1 < levels.len() {
             verify_wlfm(a, p, &p.public_words)
                 .map(drop)
@@ -299,6 +319,7 @@ fn b2h_m1_basic_program_levels() {
             verify_wlfm(a, p, &p.public_words)
                 .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
         }
+        let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
         let airs = super::wlfm::WlfmAirs {
             lfm: super::wlfm::whir_lfm_airs(&super::wlfm::air_options()),
             lfm_chunks: a.lfm_chunks.clone(),
@@ -326,7 +347,7 @@ fn b2h_m1_basic_program_levels() {
             .len();
         println!(
             "M1 hash={} level {}: {} instructions · B3L {} · B2L {} · tables {} · cells {} \
-             (lean {} · hash tables {}) · proof {bytes} bytes · arena {:.3}s · prove {:.3}s",
+             (lean {} · hash tables {}) · proof {bytes} bytes · arena {:.3}s · prove {:.3}s · verify {verify_ms:.1}ms",
             multilinear::whir_hash::WHIR_HASH_NAME,
             k + 1,
             level.program.instrs.len(),
@@ -341,7 +362,13 @@ fn b2h_m1_basic_program_levels() {
         );
     }
     let last = proofs.last().expect("a last level");
+    let tv = std::time::Instant::now();
     verify_levels(&plan, last).expect("the block's verifier accepts");
+    println!(
+        "M1 hash={} block verify_levels {:.1}ms",
+        multilinear::whir_hash::WHIR_HASH_NAME,
+        tv.elapsed().as_secs_f64() * 1e3
+    );
     let mut forged = last.clone();
     forged.public_words[0].1[0] += crate::tables::types::FE::one();
     assert!(verify_levels(&plan, &forged).is_err(), "a changed word is refused");
