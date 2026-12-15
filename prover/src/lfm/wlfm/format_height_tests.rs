@@ -1,6 +1,11 @@
 use super::*;
 
 #[test]
+// The B2L fields exist only under a BLAKE2b hash.
+#[cfg_attr(
+    not(any(feature = "blake2b-256", feature = "blake2b-320")),
+    allow(clippy::needless_update)
+)]
 fn stated_heights_stop_at_the_format_chunk_caps() {
     use crate::lfm::b3l_tables::{CHUNK_LOG, MUX_CHUNK_LOG};
     assert_eq!((WLFM_CHUNK_LOG, CHUNK_LOG, MUX_CHUNK_LOG), (22, 19, 22));

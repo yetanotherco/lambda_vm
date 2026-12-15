@@ -2964,6 +2964,11 @@ fn a_group_of_several_tables_stays_under_the_one_table_maximum() {
 /// at random betas and factor values. A rewrite that changes a program's
 /// value changes prover and verifier together, so no round trip sees it.
 #[test]
+// The lean shape's B2L fields exist only under a BLAKE2b hash.
+#[cfg_attr(
+    not(any(feature = "blake2b-256", feature = "blake2b-320")),
+    allow(clippy::needless_update)
+)]
 fn every_air_program_is_its_unsimplified_walk() {
     use stark::multilinear_air::beta_powers;
     use stark::multilinear_table::weight_slots;

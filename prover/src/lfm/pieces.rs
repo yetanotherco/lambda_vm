@@ -635,6 +635,10 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                 }
                 out.push((t, fold(&data, cols.len())?));
             }
+            TableSource::Spread => {
+                let data = super::blake2b_lean::spread_prep_data();
+                out.push((t, fold(&data, super::blake2b_lean::spread::PREP_WIDTH)?));
+            }
             TableSource::Rounds { from, compressions }
             | TableSource::B2lRounds { from, compressions } => {
                 let b2 = matches!(table.source, TableSource::B2lRounds { .. });

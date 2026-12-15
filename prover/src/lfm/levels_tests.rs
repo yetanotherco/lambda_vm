@@ -266,6 +266,53 @@ fn the_blake3_levels_prove_a_small_block_to_its_last_level() {
     assert!(verify_levels(&plan2, last).is_err());
 }
 
+/// [`b2h_m1_basic_program_levels`]' per-level shape alone: the base proved, every level derived
+/// (programs emitted and built, nothing proved), each level's instructions, compressions and trace
+/// cells printed (all tables and the lean hash tables alone). Level `k + 1`'s program reads level
+/// `k`'s proof shape only, so these are the cells the proving run reports.
+#[test]
+#[ignore = "PoC measurement: proves the basic program's base and derives its levels"]
+fn b2h_m1_level_cells() {
+    let format = b3_format();
+    let (elf, proof) = b3_small_block("basic_program", &format);
+    let plan = b3_plan(&elf, &proof, &format);
+    let levels = derive_levels(&plan, true).expect("the levels derive");
+    for (k, level) in levels.iter().enumerate() {
+        let a = &level.build.artifacts;
+        let airs = super::wlfm::WlfmAirs {
+            lfm: super::wlfm::whir_lfm_airs(&super::wlfm::air_options()),
+            lfm_chunks: a.lfm_chunks.clone(),
+            b3l: super::b3l_tables::B3lAirs::new(&a.b3l, &super::wlfm::air_options()),
+        };
+        let refs = airs.air_refs();
+        let shapes = super::wlfm::table_shapes(&refs, &a.table_num_vars);
+        let cells =
+            |from: usize| -> u64 { shapes[from..].iter().map(|&(w, nv)| (w as u64) << nv).sum() };
+        let lean_from = refs.len() - a.b3l.num_tables();
+        let hash_tables = a.b3l.rounds.len()
+            + a.b3l.heads.len()
+            + a.b3l.b2l_rounds().len()
+            + a.b3l.b2l_heads().len();
+        let hash_cells: u64 = shapes[lean_from..lean_from + hash_tables]
+            .iter()
+            .map(|&(w, nv)| (w as u64) << nv)
+            .sum();
+        println!(
+            "M1 CELLS hash={} level {}: {} instructions · B3L {} · B2L {} · tables {} · cells {} \
+             (lean {} · hash tables {})",
+            multilinear::whir_hash::WHIR_HASH_NAME,
+            k + 1,
+            level.program.instrs.len(),
+            level.program.groups.b3l.real_rows,
+            level.program.groups.b2l.real_rows,
+            refs.len(),
+            cells(0),
+            cells(lean_from),
+            hash_cells,
+        );
+    }
+}
+
 /// PoC (zf/blake2b-hash, M1): the basic program's base proved under the
 /// build's WHIR hash (BLAKE3 by default, BLAKE2b-256 under `blake2b-256`),
 /// both levels over it proved, each level verified against its own artifacts,

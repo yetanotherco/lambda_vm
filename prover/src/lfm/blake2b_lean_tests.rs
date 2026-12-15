@@ -141,6 +141,15 @@ fn check(b: &Built, outlen: usize) -> Result<(), String> {
             }
             continue;
         }
+        if *bus == SPREAD_BUS {
+            if !*sender || *mult != FE::one() {
+                return Err(format!("spread lookup with count {mult:?}"));
+            }
+            if spread_row(values[0], values[1]).is_none() {
+                return Err(format!("not a spread-table row: {values:?}"));
+            }
+            continue;
+        }
         // Every memory read and write is of what memory holds there.
         if *bus == u64::from(BusId::LfmMem) {
             if b.memory.get(&values[0]).map(|w| &w[..]) != Some(&values[1..]) {
@@ -280,12 +289,26 @@ fn b2l_tampered_cells_are_refused() {
     let one = FE::one();
     // A round's carry.
     let mut b = build(&ops);
-    b.rounds[5][round::G0 + guest_k()] += one;
+    b.rounds[5][round::G0 + round::K] += one;
     assert!(check(&b, 40).is_err(), "a carry");
-    // A round's XOR output byte.
+    // A round's XOR output plane, in each stored form: whole, split, and ZX's pieces.
+    for off in [
+        round::D1X,
+        round::B1X + 2,
+        round::D2X + 5,
+        round::ZX + 1,
+        round::ZX + 4,
+    ] {
+        for g in [0, 6] {
+            let mut b = build(&ops);
+            b.rounds[3][round::g_base(g) + off] += one;
+            assert!(check(&b, 40).is_err(), "a XOR plane at G {g} offset {off}");
+        }
+    }
+    // An incoming b plane: the chain's half moves with it, so the received token differs.
     let mut b = build(&ops);
-    b.rounds[3][round::G0 + 8] += one;
-    assert!(check(&b, 40).is_err(), "a XOR byte");
+    b.rounds[2][round::BP + 1] += one;
+    assert!(check(&b, 40).is_err(), "an incoming plane");
     // The digest.
     let mut b = build(&ops);
     b.heads[1][head::OB + 3] += one;
@@ -394,11 +417,6 @@ fn b2l_non_canonical_felt_is_refused() {
     }
     let err = check(&b2, 32).expect_err("a non-canonical felt");
     assert!(err.contains("head row 0: constraint"), "{err}");
-}
-
-/// `K`'s offset inside a G (the guest round's).
-fn guest_k() -> usize {
-    crate::tables::blake2b_round::K
 }
 
 /// Words of four `u32` lanes holding `bytes` little-endian (zero past the end), as constants.
@@ -898,7 +916,12 @@ fn b2l_narrow_fill_matches_the_wide_fill() {
         (nw, run(true))
     };
     assert!(narrow.0.len() > 1, "several round chunks");
-    for (a, b) in narrow.0.iter().zip(&wide.0).chain(narrow.1.iter().zip(&wide.1)) {
+    for (a, b) in narrow
+        .0
+        .iter()
+        .zip(&wide.0)
+        .chain(narrow.1.iter().zip(&wide.1))
+    {
         assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
         for c in 0..a.cols() {
             assert!(a.column(c) == b.column(c), "column {c} differs");
@@ -907,4 +930,55 @@ fn b2l_narrow_fill_matches_the_wide_fill() {
     assert_eq!(narrow.0.len(), wide.0.len());
     assert_eq!(narrow.1.len(), wide.1.len());
     assert!(narrow.2.counts == wide.2.counts, "byte-table counts differ");
+}
+
+/// The B2L tables in the W-LFM machine: a program hashing 300 bytes through `Instr::B2l` proves
+/// and verifies (round, head, byte and `B2L_SPREAD` tables balanced), and one spread
+/// multiplicity off by one is refused.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_tables_prove_and_verify_in_the_machine() {
+    use crate::lfm::b3l_tables::HeldTable;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::hash::HasherKind;
+    use crate::lfm::wlfm::{
+        WlfmRate, build_wlfm, execute_and_fill, prove_wlfm_filled, test_format, verify_wlfm,
+    };
+    let _fast = test_format::set(Some(2));
+    let msg: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    // The head's AIR pins the build's digest length.
+    let outlen = crate::lfm::b3l_tables::b2l_outlen() as u8;
+    let o = emit_hash(&mut b, &msg, outlen);
+    for c in &o.words {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    let build = build_wlfm(&program, HasherKind::Poseidon1W16, WlfmRate::Two).expect("builds");
+    let hasher = build.artifacts.hasher;
+    let filled = execute_and_fill(&program, &[], hasher).expect("fills");
+    let proof = prove_wlfm_filled(&build, filled).expect("proves");
+    verify_wlfm(&build.artifacts, &proof, &proof.public_words).expect("verifies");
+
+    let mut filled = execute_and_fill(&program, &[], hasher).expect("fills");
+    let t = filled.b3l_mut().expect("lean tables");
+    let spread = t.spread.as_ref().expect("the spread table");
+    let (rows, cols) = (spread.rows(), spread.cols());
+    let columns: Vec<Vec<FE>> = (0..cols).map(|c| spread.column(c)).collect();
+    let mut data: Vec<FE> = (0..rows)
+        .flat_map(|r| columns.iter().map(move |c| c[r]))
+        .collect();
+    data[3 * cols + spread::M] += FE::one();
+    t.spread = Some(HeldTable::Wide(Box::new(
+        stark::trace::TraceTable::new_main(data, cols, 1),
+    )));
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prove_wlfm_filled(&build, filled)
+            .and_then(|p| verify_wlfm(&build.artifacts, &p, &p.public_words).map(drop))
+    }));
+    match refused {
+        Ok(Ok(())) => panic!("a spread multiplicity off by one is accepted"),
+        Ok(Err(e)) => println!("B2L spread tamper refused: {e}"),
+        Err(_) => println!("B2L spread tamper refused: the prover panicked"),
+    }
 }
