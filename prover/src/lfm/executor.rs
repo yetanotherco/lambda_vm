@@ -49,6 +49,9 @@ pub enum LfmExecError {
     },
     /// A cap read's handle names no cap table executed before it (`tag`).
     NoCapTable(u64),
+    /// An `Instr::B2l` names a digest length other than the build's
+    /// (`b3l_tables::b2l_outlen`), the one `B2L_HEAD`'s IV constraint enforces.
+    B2lOffSuiteLength(u8),
     /// A cap read's index has no node in its table: the lookup has no row to
     /// match, so the program would be unprovable.
     CapIndexOutOfRange {
@@ -493,6 +496,9 @@ fn b2l_compute(
     op: &super::instr::B2lOperands,
 ) -> Result<super::blake2b_lean::B2lValues, LfmExecError> {
     use super::instr::{B2lCv, B2lHalf};
+    if usize::from(op.outlen) != super::b3l_tables::b2l_outlen() {
+        return Err(LfmExecError::B2lOffSuiteLength(op.outlen));
+    }
     let u32_word = |cell: Addr| -> Result<[u32; 4], LfmExecError> {
         let w = memory.read(cell)?;
         let mut out = [0u32; 4];

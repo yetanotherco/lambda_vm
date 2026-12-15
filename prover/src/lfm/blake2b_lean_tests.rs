@@ -484,7 +484,8 @@ fn b2l_instruction_executes_and_fills_the_tables() {
     use crate::lfm::executor::execute;
     let parent: Vec<u8> = (0..80u8).map(|i| i.wrapping_mul(29) ^ 0x33).collect();
     let long: Vec<u8> = (0..300u32).map(|i| (i * 13 + 1) as u8).collect();
-    for outlen in [32u8, 40] {
+    // The build's length alone: the builder refuses the other (the row tests cover both).
+    for outlen in [crate::lfm::b3l_tables::b2l_outlen() as u8] {
         for msg in [&b"abc"[..], &parent[..64], &parent, &long] {
             let mut b = crate::lfm::builder::LfmBuilder::new();
             let o = emit_hash(&mut b, msg, outlen);
@@ -587,7 +588,8 @@ fn b2l_edsl_constructions_match_the_blake2_crate() {
         .collect();
     let be: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
     let bytes: Vec<u8> = (0..201u32).map(|i| (i * 11 + 5) as u8).collect();
-    for outlen in [32u8, 40] {
+    // The build's length alone: the builder refuses the other (the row tests cover both).
+    for outlen in [crate::lfm::b3l_tables::b2l_outlen() as u8] {
         let mut b = LfmBuilder::new();
         let felts: Vec<_> = vals.iter().map(|&v| b.felt_const(FE::from(v))).collect();
         let stream: Vec<_> = bytes
@@ -835,7 +837,7 @@ fn a_blake2b_only_lean_program_keeps_one_output_selects() {
     use crate::lfm::instr::Instr;
     let mut b = LfmBuilder::new().with_b3_lean(true);
     let felts: Vec<_> = (0..8u64).map(|v| b.felt_const(FE::from(v + 1))).collect();
-    let leaf = edsl::blake2b_felts(&mut b, 32, None, &felts);
+    let leaf = edsl::blake2b_felts(&mut b, edsl::B2_OUTLEN, None, &felts);
     let bit = b.bit_const(true);
     let (kept, _unread) = b.select(bit, leaf.words[0], leaf.words[1]);
     b.public(kept);
@@ -867,7 +869,7 @@ fn b2l_narrow_fill_matches_the_wide_fill() {
         .map(|i| ((i as u32).wrapping_mul(0x9E37_79B9) >> 24) as u8)
         .collect();
     let mut b = crate::lfm::builder::LfmBuilder::new();
-    let o = emit_hash(&mut b, &msg, 32);
+    let o = emit_hash(&mut b, &msg, crate::lfm::b3l_tables::b2l_outlen() as u8);
     for c in &o.words {
         b.public(*c);
     }
@@ -981,4 +983,64 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
         Ok(Err(e)) => println!("B2L spread tamper refused: {e}"),
         Err(_) => println!("B2L spread tamper refused: the prover panicked"),
     }
+}
+
+/// The other digest length than the build's (`b2l_outlen`): its parameter-block IV.
+fn off_suite_outlen() -> u8 {
+    if crate::lfm::b3l_tables::b2l_outlen() == 40 {
+        32
+    } else {
+        40
+    }
+}
+
+/// `B2L_HEAD`'s IV constraint enforces the build's digest length alone and the compiled rows
+/// carry no length, so an `Instr::B2l` naming the other length would hash one IV in the executor
+/// and prove another. The builder refuses to emit one.
+#[test]
+#[should_panic(expected = "the build's B2L digest length")]
+fn an_off_suite_b2l_length_is_refused_at_emission() {
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    emit_hash(&mut b, b"abc", off_suite_outlen());
+}
+
+/// An `Instr::B2l` whose length is not the build's, put in a compiled program past the builder,
+/// is refused by admission (`validate`) and by the executor: the prepared rows are the same at
+/// either length, so only these checks tie the instruction to the head's IV.
+#[test]
+fn an_off_suite_b2l_length_is_refused_by_admission_and_execution() {
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::instr::Instr;
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    let o = emit_hash(&mut b, b"abc", crate::lfm::b3l_tables::b2l_outlen() as u8);
+    for c in &o.words {
+        b.public(*c);
+    }
+    let mut program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible at the build's length");
+    execute(&program, &[]).expect("executes at the build's length");
+    let mut swapped = 0;
+    for i in &mut program.instrs {
+        if let Instr::B2l(k) = i {
+            k.outlen = off_suite_outlen();
+            swapped += 1;
+        }
+    }
+    assert_eq!(swapped, 1);
+    let off = off_suite_outlen();
+    assert!(
+        matches!(
+            crate::lfm::validator::validate(&program),
+            Err(crate::lfm::validator::LfmViolation::B2lOffSuiteLength { outlen }) if outlen == off
+        ),
+        "admission refuses an off-suite B2L length"
+    );
+    assert!(
+        matches!(
+            execute(&program, &[]),
+            Err(crate::lfm::executor::LfmExecError::B2lOffSuiteLength(o)) if o == off
+        ),
+        "the executor refuses an off-suite B2L length"
+    );
 }

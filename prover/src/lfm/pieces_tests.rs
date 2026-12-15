@@ -848,7 +848,8 @@ fn kind_of_violation(v: &LfmViolation) -> Kind {
         | V::GroupShapeMismatch { .. }
         | V::MalformedB3lRow { .. }
         | V::MalformedCapRow { .. }
-        | V::CapWithoutLeanTables => Kind::Rows,
+        | V::CapWithoutLeanTables
+        | V::B2lOffSuiteLength { .. } => Kind::Rows,
         V::MultOutOfRange { .. } => Kind::Bound,
         V::ArenaOutOfBounds { .. } => Kind::Arena,
     }

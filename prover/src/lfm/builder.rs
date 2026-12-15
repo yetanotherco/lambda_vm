@@ -841,7 +841,13 @@ impl LfmBuilder {
         want_rev: bool,
     ) -> B2Out {
         use super::instr::{B2lCv, B2lHalf, B2lOperands, B3lReversed};
-        assert!(outlen == 32 || outlen == 40, "a 32- or 40-byte BLAKE2b");
+        // `B2L_HEAD`'s IV constraint enforces the build's length alone and the compiled rows carry
+        // none: an instruction naming the other would execute one IV and prove another.
+        assert_eq!(
+            usize::from(outlen),
+            super::b3l_tables::b2l_outlen(),
+            "the build's B2L digest length"
+        );
         let cv = match cv {
             B2Cv::Iv => B2lCv::Iv,
             B2Cv::Words(w) => B2lCv::Words(w.map(|c| c.0)),
