@@ -1052,7 +1052,7 @@ pub(crate) mod tests {
     /// openings are BLAKE3 and cubic): governance's first rule refuses every format by name, so no
     /// statement takes the fixed leaf and the fixed-key verifier refuses every file.
     #[test]
-    #[cfg(feature = "blake2b-320")]
+    #[cfg(all(feature = "blake2b-320", not(feature = "route2-160")))]
     fn no_format_is_route_2s_under_the_160_bit_suite() {
         let output = [0u8; crate::lfm::route2_front::FRONT_OUTPUT_LEN];
         let err =

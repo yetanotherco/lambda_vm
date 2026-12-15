@@ -80,10 +80,12 @@ pub use verifier::*;
 /// plan ([`slot_plan`]): KECCAK_RND's own full groups as today, CPU at 2^21 six a group, every other
 /// table held to the finish and packed into slot tail groups and one page group.
 ///
-/// Off under `blake2b-320`: route 2's fixed program (its front sponge, descriptor and openings) is
-/// BLAKE3 and cubic, not yet the 160-bit suite's, so a 160-bit build keeps its own grouping and
-/// labels and no statement is route 2's (governance rule 0 refuses the format by name).
-pub(crate) const ROUTE2_SLOT_GROUPS: bool = !cfg!(feature = "blake2b-320");
+/// Off under `blake2b-320` unless `route2-160` (the 160-bit PoC) is on: until route 2's fixed
+/// program (its front sponge, descriptor and openings) is the 160-bit suite's, a 160-bit build keeps
+/// its own grouping and labels and no statement is route 2's (governance rule 0 refuses the format
+/// by name).
+pub(crate) const ROUTE2_SLOT_GROUPS: bool =
+    !cfg!(feature = "blake2b-320") || cfg!(feature = "route2-160");
 
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
