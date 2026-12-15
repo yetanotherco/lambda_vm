@@ -155,6 +155,11 @@ pub fn resident_worker(
 }
 
 fn require_cards(cards: &str) -> Result<(), RunError> {
+    // Route 2 pair, piece 5: a fixed series' coordinator runs on the process's default card with
+    // no card list (the fixed chain's closing levels are one card's, never indexed cards').
+    if cards.is_empty() {
+        return Ok(());
+    }
     if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards) {
         return Err(format!("set LAMBDA_VM_CARDS={cards} before CUDA initializes").into());
     }
