@@ -1980,7 +1980,7 @@ __device__ __forceinline__ void gkr_input_cell(
 // cells of the level above (`i`, `i + quarter`) and folds them into cell `i` of the level above
 // that. So the tree never reads the input layer back. The same cells and levels as
 // `gkr_input_from_columns` followed by `fraction_fold2_ext3`.
-extern "C" __global__ __launch_bounds__(256) void gkr_input_fold2_from_columns(
+extern "C" __global__ __launch_bounds__(256, 2) void gkr_input_fold2_from_columns(
     const uint64_t *__restrict__ d_columns, uint64_t rows,
     const uint32_t *__restrict__ d_side_start, const uint64_t *__restrict__ d_terms,
     const uint64_t *__restrict__ d_coeffs, const uint64_t *__restrict__ d_constants,
