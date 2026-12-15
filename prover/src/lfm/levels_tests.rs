@@ -260,6 +260,94 @@ fn the_blake3_levels_prove_a_small_block_to_its_last_level() {
     assert!(verify_levels(&plan2, last).is_err());
 }
 
+/// PoC (zf/blake2b-hash, M1): the basic program's base proved under the
+/// build's WHIR hash (BLAKE3 by default, BLAKE2b-256 under `blake2b-256`),
+/// both levels over it proved, each level verified against its own artifacts,
+/// and the block's verifier accepting the last. Prints each level's
+/// instructions, lean compressions (B3L / B2L), trace cells (all tables and
+/// the lean hash tables alone), proof bytes and prove time, so the two builds
+/// compare like for like. `B2H_QUERIES` sets the levels' query count (the
+/// test override; unset: the format's).
+#[test]
+#[ignore = "PoC measurement: proves the basic program's base and its levels"]
+fn b2h_m1_basic_program_levels() {
+    let _fast = std::env::var("B2H_QUERIES")
+        .ok()
+        .map(|q| super::wlfm::test_format::set(Some(q.parse().expect("a query count"))));
+    let format = b3_format();
+    let t = std::time::Instant::now();
+    let (elf, proof) = b3_small_block("basic_program", &format);
+    let base_s = t.elapsed().as_secs_f64();
+    let base_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
+        .expect("serialize")
+        .len();
+    println!(
+        "M1 hash={} base: prove+verify {base_s:.3}s · {base_bytes} bytes",
+        multilinear::whir_hash::WHIR_HASH_NAME
+    );
+    let plan = b3_plan(&elf, &proof, &format);
+    let levels = derive_levels(&plan, true).expect("the levels derive");
+    let (proofs, secs) = prove_levels(&plan, &levels, &proof).expect("every level proves");
+    for (k, (level, p)) in levels.iter().zip(&proofs).enumerate() {
+        let a = &level.build.artifacts;
+        if k + 1 < levels.len() {
+            verify_wlfm(a, p, &p.public_words)
+                .map(drop)
+                .or_else(|_| super::wlfm::wlfm_reduced_claims(a, p).map(drop))
+                .unwrap_or_else(|e| panic!("level {} checks: {e}", k + 1));
+        } else {
+            verify_wlfm(a, p, &p.public_words)
+                .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
+        }
+        let airs = super::wlfm::WlfmAirs {
+            lfm: super::wlfm::whir_lfm_airs(&super::wlfm::air_options()),
+            lfm_chunks: a.lfm_chunks.clone(),
+            b3l: super::b3l_tables::B3lAirs::new(&a.b3l, &super::wlfm::air_options()),
+        };
+        let refs = airs.air_refs();
+        let shapes = super::wlfm::table_shapes(&refs, &a.table_num_vars);
+        let cells = |from: usize| -> u64 {
+            shapes[from..]
+                .iter()
+                .map(|&(w, nv)| (w as u64) << nv)
+                .sum()
+        };
+        let lean_from = refs.len() - a.b3l.num_tables();
+        let hash_tables = a.b3l.rounds.len()
+            + a.b3l.heads.len()
+            + a.b3l.b2l_rounds().len()
+            + a.b3l.b2l_heads().len();
+        let hash_cells: u64 = shapes[lean_from..lean_from + hash_tables]
+            .iter()
+            .map(|&(w, nv)| (w as u64) << nv)
+            .sum();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(p)
+            .expect("serialize")
+            .len();
+        println!(
+            "M1 hash={} level {}: {} instructions · B3L {} · B2L {} · tables {} · cells {} \
+             (lean {} · hash tables {}) · proof {bytes} bytes · arena {:.3}s · prove {:.3}s",
+            multilinear::whir_hash::WHIR_HASH_NAME,
+            k + 1,
+            level.program.instrs.len(),
+            level.program.groups.b3l.real_rows,
+            level.program.groups.b2l.real_rows,
+            refs.len(),
+            cells(0),
+            cells(lean_from),
+            hash_cells,
+            secs[k].arena,
+            secs[k].prove
+        );
+    }
+    let last = proofs.last().expect("a last level");
+    verify_levels(&plan, last).expect("the block's verifier accepts");
+    let mut forged = last.clone();
+    forged.public_words[0].1[0] += crate::tables::types::FE::one();
+    assert!(verify_levels(&plan, &forged).is_err(), "a changed word is refused");
+    println!("M1 hash={} verified", multilinear::whir_hash::WHIR_HASH_NAME);
+}
+
 /// ★ THE BLAKE3 DRIVER: a small block's 7-round BLAKE3 base proved with level
 /// 1 executed and its prepared stacks' columns built beside its phase B (the
 /// stacks committed on the card once the base ends), then both levels proved

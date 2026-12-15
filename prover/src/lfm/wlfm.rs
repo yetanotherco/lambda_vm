@@ -719,7 +719,7 @@ pub fn check_wlfm_round_form(
 
 /// The AIR set's options: inert on the multilinear path (they reach only each
 /// AIR's STARK context), fixed so no caller's options move a layout.
-fn air_options() -> ProofOptions {
+pub(crate) fn air_options() -> ProofOptions {
     GoldilocksCubicProofOptions::with_blowup(2).expect("blowup 2 is valid")
 }
 
