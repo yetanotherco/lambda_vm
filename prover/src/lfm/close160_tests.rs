@@ -15,7 +15,6 @@ use super::wlfm::{
 };
 use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_closing};
 use crate::tables::types::FE;
-use stark::traits::AIR as _;
 
 const HASHER: super::hash::HasherKind = super::hash::HasherKind::Poseidon1W16;
 
@@ -151,6 +150,13 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
             chain_lean_tail(kind, index),
             "level {index}: the chain's lean tail"
         );
+        if index >= 3 {
+            assert_eq!(
+                leg.lean_tail,
+                Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG),
+                "level {index}: the fixed chain's tail 2^16"
+            );
+        }
         let arena = wlfm_leg_arena(&child, &proofs[index - 2]).expect("the arena builds");
         // The prover's stacks on the card in a cuda build (the key side's on the host).
         let build = build_wlfm_under(
@@ -285,9 +291,6 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
 #[test]
 fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
     use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
-    if !crate::block_whir::ROUTE2_SLOT_GROUPS {
-        return;
-    }
     let _fast = test_format::set(Some(2));
     let fixture = super::b3l_wlfm_tests::honest();
     let closing = build_wlfm_under(
@@ -328,4 +331,92 @@ fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
             "every B2L round row has a padded row"
         );
     }
+}
+
+/// Piece 6 (box CPU, shape only, no proof): the fixed chain over the lean fixture priced under
+/// compression 5's last level (blowup 8, at most two polynomials, the 2^30 argue bin) at the
+/// production query counts. For each level from 3 on, prepared as the last: its wrap fit, its tight
+/// bound by component and the file bound against [`super::levels::FIXED_FILE_LINE`]. The fixture's
+/// level 1 is tiny, so its upper levels are the floor of a real chain's (a real block's level 3 sits
+/// over a larger level 2): a level that misses the line here misses it on a real block too.
+#[test]
+#[ignore = "prices four leg levels at production queries; box CPU"]
+fn close160_c5_prices_the_fixed_chain_levels_on_the_fixture() {
+    use super::last_level::ProofCompression;
+    use super::levels::{FIXED_FILE_FRAME, FIXED_FILE_LINE, fits_wrap, fixed_depth3_body_bound};
+    use super::levels_file::FIXED_STATEMENT_CAP;
+    let c = ProofCompression::Five;
+    let last = c.last();
+    let polys = 2;
+    let fixture = super::b3l_wlfm_tests::honest();
+    let l1 = build_wlfm_under(
+        &fixture,
+        HASHER,
+        WlfmRate::Two,
+        levers_bound(last, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("level 1 builds on a closing stack");
+    let mut child = WlfmChild {
+        artifacts: l1.artifacts.without_columns(),
+        num_public_words: fixture.public_len as usize,
+        cap_mux: None,
+    };
+    let mut first_fit = None;
+    for index in 2..=5usize {
+        let (program, _) = next_program(&child, index, false).expect("the level program emits");
+        if index >= 3 {
+            let t = std::time::Instant::now();
+            let as_last = prepare_wlfm_rounds(
+                &program,
+                HASHER,
+                last.rate,
+                levers_bound(last, ChainKind::FixedClosing, index, true),
+                Some(3),
+            )
+            .unwrap_or_else(|e| panic!("level {index} prepares as the last: {e}"))
+            .artifacts()
+            .clone();
+            let fits = fits_wrap(&as_last, last.rate, polys).expect("the wrap fit");
+            let bound = fixed_depth3_body_bound(&as_last).expect("the bound");
+            let file = FIXED_FILE_FRAME + FIXED_STATEMENT_CAP + bound;
+            println!(
+                "CLOSE160 C5 level {index} as last: wrap fit {fits} · {} tables · groups {:?} · \
+                 heights {:?} · file bound {file} B vs line {FIXED_FILE_LINE}: {} ({:.1} s)",
+                as_last.table_num_vars.len(),
+                as_last.sizes,
+                as_last.table_num_vars,
+                if file <= FIXED_FILE_LINE {
+                    "UNDER"
+                } else {
+                    "OVER"
+                },
+                t.elapsed().as_secs_f64()
+            );
+            if fits && first_fit.is_none() {
+                first_fit = Some((index, file));
+            }
+        }
+        let build = build_wlfm_under(
+            &program,
+            HASHER,
+            WlfmRate::Two,
+            levers_bound(last, ChainKind::FixedClosing, index, false),
+            true,
+        )
+        .unwrap_or_else(|e| panic!("level {index} builds on a closing stack: {e}"));
+        println!(
+            "CLOSE160 C5 level {index} closing: {} tables · groups {:?} · rows b2l {} mux {}",
+            build.artifacts.table_num_vars.len(),
+            build.artifacts.sizes,
+            program.groups.b2l.real_rows,
+            program.groups.mux.real_rows,
+        );
+        child = WlfmChild {
+            artifacts: build.artifacts.without_columns(),
+            num_public_words: program.public_len as usize,
+            cap_mux: None,
+        };
+    }
+    println!("CLOSE160 C5 first wrap fit (level, file bound): {first_fit:?}");
 }

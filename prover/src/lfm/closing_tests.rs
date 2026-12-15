@@ -362,7 +362,6 @@ fn the_fixed_chains_closing_level_round_trips_and_the_block_check_needs_its_clos
 /// The honest proof under one changed word is refused too. The mutant: the leg without its bus
 /// closure (`Fault::SkipClosure`) ACCEPTS the forged word, so the closure is what refuses it. And
 /// the fixed chain proves on one card only, by name.
-#[cfg(not(feature = "blake2b-320"))]
 #[test]
 fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
     use super::levels::{ChainKind, DEFAULT_BLOCK_LAST, fixed_on_one_card, levers_bound};
@@ -693,8 +692,17 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
 /// `test-security`, whose query counts differ).
 #[test]
 fn f4_the_lean_closing_identity_is_pinned() {
+    #[cfg(not(feature = "blake2b-320"))]
     const PRODUCTION: &str = "102e16fb25f26ecea68e55650c8d2870e83a2aea05fa8d11107b1d70faef6369";
+    #[cfg(not(feature = "blake2b-320"))]
     const TEST: &str = "fd1cf27e09a62dd55077dde046a8f6e68d01ba8e68810370bf0f67b33dc109e9";
+    // The 160-bit suite (blake2b-320, ext4, security-160): a 40-byte identity.
+    #[cfg(feature = "blake2b-320")]
+    const PRODUCTION: &str =
+        "1f262a22f25dd2b4ef25bae2428c33daf5ab2d0f67055f68c124b372c45df3b1103dc613c3b79d04";
+    #[cfg(feature = "blake2b-320")]
+    const TEST: &str =
+        "4968c5bb7b3bcf7807514fb367bfe11a5086a8e4b9895241ec00435c741dee0bd3774bb420d68fd3";
     let program = super::b3l_wlfm_tests::honest();
     let build = fixed_closing_build(&program);
     let id: String = build
