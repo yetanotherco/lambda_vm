@@ -192,15 +192,17 @@ pub fn argue_plan(shapes: &[ArgueShape], bin_log_cells: u8) -> ArguePlan {
 ///
 /// Each table's trees are [`chunking`]'s under `pack`, one unit of
 /// `c·2^{n_T+b}` input cells (`2^{k_T}` under [`GkrPack::Off`]). Bins: units
-/// sorted by `(cells desc, index asc)`, first-fit-decreasing under
-/// `Σ cells ≤ 2^{bin_log_cells}`; a unit at or over the cap sits alone. Bins
-/// run in the order they open, each in table order.
+/// in table order (route 2's canonical first-fit: the group's table order is
+/// its slot order), first-fit under `Σ cells ≤ 2^{bin_log_cells}`; a unit at or
+/// over the cap sits alone. Bins run in the order they open, each in table
+/// order.
 pub fn argue_plan_packed(shapes: &[ArgueShape], bin_log_cells: u8, pack: GkrPack) -> ArguePlan {
     let cap = 1u128 << bin_log_cells.min(127);
     let chunks: Vec<Chunking> = shapes.iter().map(|shape| chunking(shape, pack)).collect();
     let unit = |t: usize| chunks[t].cells(&shapes[t]);
-    let mut order: Vec<usize> = (0..shapes.len()).collect();
-    order.sort_by(|&a, &b| unit(b).cmp(&unit(a)).then(a.cmp(&b)));
+    // Route-2 prototype: canonical first-fit, units in table order (no size sort), under the same cap
+    // (Run C measured it free). The group's table order is its slot order.
+    let order: Vec<usize> = (0..shapes.len()).collect();
     // (tables, cells used, open to more)
     let mut bins: Vec<(Vec<usize>, u128, bool)> = Vec::new();
     for t in order {
@@ -2132,11 +2134,17 @@ where
             // need; kept, they are charged against the retry after the
             // opening's release, which then skips that writer, and against
             // every later bin. A lift the table held before stays. The same
-            // trees, so the same proof.
+            // trees, so the same proof. The first attempt is in the bin's
+            // planned layout; a retry's drains stay unplanned.
             let lifted_before = trace.device_factors().is_some();
-            let mut attempt = |hand_back: bool| {
-                let (tree, refused) =
-                    multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
+            let mut attempt = |hand_back: bool, planned: bool| {
+                let (tree, refused) = if planned {
+                    multilinear::gpu::batched_tree_attempt_as_planned(hand_back, || {
+                        try_card(hand_back)
+                    })
+                } else {
+                    multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back))
+                };
                 if let Some(asked) = refused
                     && tree.is_none()
                     && !lifted_before
@@ -2153,11 +2161,11 @@ where
                 }
                 (tree, refused)
             };
-            let (mut on_card, mut refused) = attempt(hand_back);
+            let (mut on_card, mut refused) = attempt(hand_back, true);
             if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
                 // The ledger can grow after the bin's initial estimate.
                 // Recheck this tree with the trim and lighter layout.
-                let (tree, refusal) = attempt(true);
+                let (tree, refusal) = attempt(true, false);
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2170,7 +2178,7 @@ where
                 });
             }
             if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
-                let (tree, refusal) = attempt(true);
+                let (tree, refusal) = attempt(true, false);
                 on_card = tree;
                 refused = refusal.or(refused);
             }

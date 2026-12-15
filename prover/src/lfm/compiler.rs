@@ -279,12 +279,22 @@ pub struct LfmProgram {
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
+    /// The lean tables' tail log when not the format's ([`super::b3l_tables::TAIL_LOG`]): route
+    /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
+    /// sides; a proof never carries it.
+    pub(crate) lean_tail: Option<u32>,
 }
 
 impl LfmProgram {
     #[cfg(feature = "parallel")]
     pub(crate) fn with_greedy_lean_tail(mut self, greedy: bool) -> Self {
         self.greedy_lean_tail = greedy;
+        self
+    }
+
+    /// The program's lean tail log ([`Self::lean_tail`]).
+    pub(crate) fn with_lean_tail(mut self, tail: Option<u32>) -> Self {
+        self.lean_tail = tail;
         self
     }
 
@@ -442,6 +452,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 
     LfmProgram {
         greedy_lean_tail: false,
+        lean_tail: None,
         instrs,
         num_addrs,
         arena_schema,
@@ -507,6 +518,18 @@ pub fn take_compile_split() -> Option<[f64; 3]> {
 /// [`compile_parallel`] at `slice` instructions a slice.
 #[cfg(feature = "parallel")]
 pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) -> LfmProgram {
+    compile_parallel_beside(source, slice, None::<fn(&[Instr], u64)>).0
+}
+
+/// [`compile_parallel`] with `beside` run on a thread of its own over the instructions and the
+/// address count once the first pass has written the multiplicities (the last write to the
+/// instructions), beside the rows and the join: the same program, and what `beside` returned.
+#[cfg(feature = "parallel")]
+pub(crate) fn compile_parallel_beside<T: Send>(
+    source: LfmProgramSource,
+    slice: usize,
+    beside: Option<impl FnOnce(&[Instr], u64) -> T + Send>,
+) -> (LfmProgram, Option<T>) {
     use rayon::prelude::*;
     let t = std::time::Instant::now();
     let LfmProgramSource {
@@ -526,55 +549,69 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     });
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    // Pass 2: each slice's rows from where its ordinal-bound group starts.
-    let counts: Vec<(usize, usize)> = instrs
-        .par_chunks(slice)
-        .map(|c| {
-            let b3 = c.iter().filter(|i| matches!(i, Instr::B3l(_))).count();
-            let b2 = c.iter().filter(|i| matches!(i, Instr::B2l(_))).count();
-            (b3, b2)
-        })
-        .collect();
-    let mut at = (0usize, 0usize);
-    let starts: Vec<(usize, usize)> = counts
-        .iter()
-        .map(|&(b3, b2)| {
-            let start = at;
-            at.0 += b3;
-            at.1 += b2;
-            start
-        })
-        .collect();
-    let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
-        .par_chunks(slice)
-        .zip(starts.par_iter())
-        .map(|(c, &(b3, b2))| emit_rows(c, b3, b2).into_array())
-        .collect();
-    if parts.is_empty() {
-        parts.push(emit_rows(&[], 0, 0).into_array());
-    }
-    let rows = t.elapsed().as_secs_f64();
-    let t = std::time::Instant::now();
-    // Chip by chip, the slices' rows in order, padded: each cell copied once,
-    // in parallel, into the group's one buffer.
-    let mut by_chip: Vec<Vec<ColumnGroupBuilder>> = (0..NUM_CHIPS).map(|_| Vec::new()).collect();
-    for part in parts {
-        for (chip, builder) in part.into_iter().enumerate() {
-            by_chip[chip].push(builder);
+    let (groups, beside) = std::thread::scope(|scope| {
+        let instrs = &instrs;
+        let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
+        let t = std::time::Instant::now();
+        // Pass 2: each slice's rows from where its ordinal-bound group starts.
+        let counts: Vec<(usize, usize)> = instrs
+            .par_chunks(slice)
+            .map(|c| {
+                let b3 = c.iter().filter(|i| matches!(i, Instr::B3l(_))).count();
+                let b2 = c.iter().filter(|i| matches!(i, Instr::B2l(_))).count();
+                (b3, b2)
+            })
+            .collect();
+        let mut at = (0usize, 0usize);
+        let starts: Vec<(usize, usize)> = counts
+            .iter()
+            .map(|&(b3, b2)| {
+                let start = at;
+                at.0 += b3;
+                at.1 += b2;
+                start
+            })
+            .collect();
+        let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
+            .par_chunks(slice)
+            .zip(starts.par_iter())
+            .map(|(c, &(b3, b2))| emit_rows(c, b3, b2).into_array())
+            .collect();
+        if parts.is_empty() {
+            parts.push(emit_rows(&[], 0, 0).into_array());
         }
-    }
-    let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
-    let groups = GroupBuilders::groups_from(joined);
-    LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
-    LfmProgram {
-        greedy_lean_tail: false,
-        instrs,
-        num_addrs,
-        arena_schema,
-        public_len,
-        groups,
-    }
+        let rows = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        // Chip by chip, the slices' rows in order, padded: each cell copied once,
+        // in parallel, into the group's one buffer.
+        let mut by_chip: Vec<Vec<ColumnGroupBuilder>> =
+            (0..NUM_CHIPS).map(|_| Vec::new()).collect();
+        for part in parts {
+            for (chip, builder) in part.into_iter().enumerate() {
+                by_chip[chip].push(builder);
+            }
+        }
+        let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
+        let groups = GroupBuilders::groups_from(joined);
+        LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
+        let beside = beside.map(|h| {
+            h.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (groups, beside)
+    });
+    (
+        LfmProgram {
+            greedy_lean_tail: false,
+            lean_tail: None,
+            instrs,
+            num_addrs,
+            arena_schema,
+            public_len,
+            groups,
+        },
+        beside,
+    )
 }
 
 fn fe(v: u64) -> FE {

@@ -274,6 +274,7 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
             let streamed = leaf_arena_under(
                 &seen[0].roots,
                 &seen[0].commit_ood,
+                plan.r2_descriptor_words(),
                 plan.partition()
                     .leaf(k)
                     .iter()
@@ -1023,6 +1024,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
     let arena = leaf_arena_under(
         &proof.proof.roots,
         &proof.commit_ood,
+        plan.r2_descriptor_words(),
         Vec::new(),
         plan.wrap_hash(),
     )

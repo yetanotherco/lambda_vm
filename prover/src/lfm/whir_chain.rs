@@ -1238,7 +1238,7 @@ fn emit_chain(
 /// `y^bitrev(i)`. So each query is the position's power (one `Select` and one
 /// `Mul` a bit) and one Horner step a coefficient.
 #[allow(clippy::too_many_arguments)]
-fn emit_final_poly_phase(
+pub(crate) fn emit_final_poly_phase(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     round: &ChainRoundWires<'_>,
@@ -1687,7 +1687,7 @@ fn emit_query_phase(
 /// block is read: each `(position bits, fold value)` comes back, in query
 /// order, for [`emit_shift_claims`].
 #[allow(clippy::too_many_arguments)]
-fn emit_claim_queries(
+pub(crate) fn emit_claim_queries(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     round: &ChainRoundWires<'_>,
@@ -1757,7 +1757,7 @@ fn emit_claim_queries(
 /// `y_j` is a base felt: one `Select` and one `Mul` a position bit, then one
 /// `Mul` a squaring. `γ^{j+1}` is one `Mul` a query after the first.
 #[allow(clippy::too_many_arguments)]
-fn emit_shift_claims(
+pub(crate) fn emit_shift_claims(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
     shape: &ChainShape,

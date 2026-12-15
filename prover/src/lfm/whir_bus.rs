@@ -332,6 +332,22 @@ pub fn emit_claim_statements(
     shapes: &[Shape],
     inputs: &BusInputs<'_>,
 ) -> BusValues {
+    emit_claim_statements_with(b, shapes, inputs, None)
+}
+
+/// [`emit_claim_statements`]; with `extras` (route 2, D10: one cell an interaction) interaction
+/// `j`'s fingerprint gains `extras[j]` (its denominator `z − fingerprint` loses it): an instance
+/// constant the shape's canonical form leaves out, supplied as a cell (`θ·Σ_p α^{p+1}` over the
+/// elements whose constant moved by `θ`).
+pub fn emit_claim_statements_with(
+    b: &mut LfmBuilder,
+    shapes: &[Shape],
+    inputs: &BusInputs<'_>,
+    extras: Option<&[Ext]>,
+) -> BusValues {
+    if let Some(e) = extras {
+        assert_eq!(e.len(), shapes.len(), "one extra an interaction");
+    }
     let &BusInputs {
         claim_point,
         num_row_vars,
@@ -364,8 +380,12 @@ pub fn emit_claim_statements(
 
     let mut numerator: Option<Ext> = None;
     let mut denominator: Option<Ext> = None;
-    for (shape, w) in shapes.iter().zip(&weights) {
+    for (j, (shape, w)) in shapes.iter().zip(&weights).enumerate() {
         let (num, den) = emit_interaction(b, shape, z, alpha_powers, values);
+        let den = match extras {
+            Some(e) => b.esub(den, e[j]),
+            None => den,
+        };
         numerator = Some(match numerator {
             None => b.emul(*w, num),
             Some(acc) => b.emul_add(*w, num, acc),

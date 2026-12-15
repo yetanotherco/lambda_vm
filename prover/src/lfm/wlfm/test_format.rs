@@ -37,6 +37,10 @@ thread_local! {
     static LEAN_BESIDE: Cell<Option<bool>> = const { Cell::new(None) };
     static GROUP_POLYS: Cell<Option<usize>> = const { Cell::new(None) };
     static STACK_LOG: Cell<Option<usize>> = const { Cell::new(None) };
+    static CHIP_CUTS: Cell<[Option<u32>; crate::lfm::compiler::NUM_CHIPS]> =
+        const { Cell::new([None; crate::lfm::compiler::NUM_CHIPS]) };
+    static SPLIT_REMAINDERS: Cell<Option<bool>> = const { Cell::new(None) };
+    static SPLIT_MIN_SAVING: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// The levels driver builds on scoped threads. Tests that use these
@@ -114,6 +118,61 @@ pub(crate) fn set_chunk_log(log: u32) -> ChunkOverride {
 
 pub(super) fn chunk_log() -> Option<u32> {
     CHUNK_LOG.with(Cell::get)
+}
+
+/// Every W-LFM build on this thread cuts each named LFM chip at its own
+/// `2^log` rows (a keyed per-family cut, route-2 pricing) until the guard
+/// drops; the other chips keep the build's cut.
+pub(crate) struct ChipCuts([Option<u32>; crate::lfm::compiler::NUM_CHIPS]);
+
+impl Drop for ChipCuts {
+    fn drop(&mut self) {
+        CHIP_CUTS.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn set_chip_cuts(cuts: [Option<u32>; crate::lfm::compiler::NUM_CHIPS]) -> ChipCuts {
+    ChipCuts(CHIP_CUTS.with(|c| c.replace(cuts)))
+}
+
+pub(super) fn chip_cut(chip: usize) -> Option<u32> {
+    CHIP_CUTS.with(Cell::get).get(chip).copied().flatten()
+}
+
+/// Every W-LFM build on this thread splits (or keeps) its chips' remainders
+/// ([`super::chip_chunk_rows_split`]) until the guard drops (route-2 pricing).
+pub(crate) struct SplitRemainders(Option<bool>);
+
+impl Drop for SplitRemainders {
+    fn drop(&mut self) {
+        SPLIT_REMAINDERS.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn set_split_remainders(split: bool) -> SplitRemainders {
+    SplitRemainders(SPLIT_REMAINDERS.with(|c| c.replace(Some(split))))
+}
+
+pub(super) fn split_remainders() -> Option<bool> {
+    SPLIT_REMAINDERS.with(Cell::get)
+}
+
+/// Every split on this thread takes `rows` as its least saving (a fixture's small chips) until
+/// the guard drops.
+pub(crate) struct SplitMinSaving(Option<usize>);
+
+impl Drop for SplitMinSaving {
+    fn drop(&mut self) {
+        SPLIT_MIN_SAVING.with(|c| c.set(self.0));
+    }
+}
+
+pub(crate) fn set_split_min_saving(rows: usize) -> SplitMinSaving {
+    SplitMinSaving(SPLIT_MIN_SAVING.with(|c| c.replace(Some(rows))))
+}
+
+pub(super) fn split_min_saving() -> Option<usize> {
+    SPLIT_MIN_SAVING.with(Cell::get)
 }
 
 pub(crate) fn narrow_chips() -> Option<bool> {

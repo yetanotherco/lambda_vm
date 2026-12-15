@@ -2105,10 +2105,8 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
 /// word block's tables alone (no word chip, no local group of the word
 /// chips), two zero pages and a private page.
 pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let (elf, owned) = small_words_default_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -2122,15 +2120,8 @@ pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
 /// the small word block's tables with four CPU tables, each a group of its
 /// own.
 pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let (elf, owned) = several_groups_default_statement();
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
-    let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
-    mix.retain(|(family, _)| *family != "CPU");
-    mix.push(("CPU", cpus));
-    // Each CPU table a group of its own.
-    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]);
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -2140,10 +2131,113 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
     .expect("the default verifier's plan derives from the several-group statement")
 }
 
-/// [`default_level_1_fixture_plan`]'s ELF and statement.
-pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+/// [`small_words_default_plan`]'s ELF and statement (two CPU tables of one height).
+pub(crate) fn small_words_default_statement() -> (&'static [u8], OwnedBlockStatement) {
     let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    (elf, mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1))
+}
+
+/// [`several_groups_default_plan`]'s ELF and statement (four CPU tables of one height, each a
+/// group of its own).
+pub(crate) fn several_groups_default_statement() -> (&'static [u8], OwnedBlockStatement) {
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
+    mix.retain(|(family, _)| *family != "CPU");
+    mix.push(("CPU", cpus));
+    // Each CPU table a group of its own.
+    (
+        elf,
+        mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]),
+    )
+}
+
+/// A small statement route-2 admission takes under the governed DEFAULT verifier: the small word
+/// block's tables with `cpus` CPU tables at 2^12, every table that is not a page or fixed table in
+/// one F group (heights non-increasing) or, with `cpu_alone`, each CPU table an F group of its own
+/// after it, and the page and fixed tables in the one P group, last.
+pub(crate) fn route2_small_statement(
+    cpus: usize,
+    cpu_alone: bool,
+) -> (&'static [u8], OwnedBlockStatement) {
+    use crate::block_whir::slot_plan::{class_of, kind_of};
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let cpu_run = [(1usize << 12, cpus)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.retain(|(family, _)| *family != "CPU");
+    mix.push(("CPU", &cpu_run[..]));
+    let ranges = vec![crate::RuntimePageRange {
+        base: RUNTIME_PAGE_BASE,
+        count: 2,
+    }];
+    let st =
+        mix_statement_with_groups(elf, &opts, &format, &mix, ranges, 1, &[], |airs, shapes| {
+            let refs = airs.air_refs();
+            let kind = |i: usize| kind_of(refs[i].name());
+            let page = |i: usize| class_of(&[(kind(i), shapes[i].1)], 1) == Some('P');
+            let alone = |i: usize| cpu_alone && kind(i) == "CPU";
+            let mut rest: Vec<usize> = (0..refs.len()).filter(|&i| !page(i) && !alone(i)).collect();
+            rest.sort_by_key(|&i| std::cmp::Reverse(shapes[i].1));
+            let mut groups: Vec<Vec<u32>> = vec![rest.iter().map(|&i| i as u32).collect()];
+            groups.extend(
+                (0..refs.len())
+                    .filter(|&i| alone(i))
+                    .map(|i| vec![i as u32]),
+            );
+            let mut pages: Vec<usize> = (0..refs.len()).filter(|&i| page(i)).collect();
+            pages.sort_by_key(|&i| std::cmp::Reverse(shapes[i].1));
+            groups.push(pages.iter().map(|&i| i as u32).collect());
+            groups
+        });
+    (elf, st)
+}
+
+/// [`default_level_1_fixture_plan`]'s ELF and statement.
+pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+    level_1_fixture_statement_under(&crate::block_whir::BlockFormat::DEFAULT)
+}
+
+/// The level-1 fixture's format outside route-2 admission ([`crate::block_whir::slot_plan::route2_governs`]
+/// is false at three polynomials a group): the hand-built statement's groups are no slot classes,
+/// so a governed verifier refuses it. Level 1 still takes route 2's keyed cuts, split remainders
+/// and lean tail ([`super::super::levels::level_cuts`], [`super::super::levels::level_lean_tail`]).
+pub(crate) const UNGOVERNED_FIXTURE_FORMAT: crate::block_whir::BlockFormat =
+    crate::block_whir::BlockFormat {
+        group_polys: 3,
+        ..crate::block_whir::BlockFormat::DEFAULT
+    };
+
+/// The level-1 fixture's ELF and statement under [`UNGOVERNED_FIXTURE_FORMAT`].
+pub(crate) fn level_1_fixture_statement_ungoverned() -> (&'static [u8], OwnedBlockStatement) {
+    level_1_fixture_statement_under(&UNGOVERNED_FIXTURE_FORMAT)
+}
+
+/// The default verifier's level-1 plan over the level-1 fixture's statement under
+/// [`UNGOVERNED_FIXTURE_FORMAT`] (the pieces tests' plan).
+pub(crate) fn level_1_fixture_plan_ungoverned() -> WhirBlockPlan {
+    let format = UNGOVERNED_FIXTURE_FORMAT;
+    assert!(!crate::block_whir::slot_plan::route2_governs(&format));
+    let (elf, owned) = level_1_fixture_statement_under(&format);
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the verifier's plan derives from the hand-built statement, ungoverned")
+}
+
+fn level_1_fixture_statement_under(
+    format: &crate::block_whir::BlockFormat,
+) -> (&'static [u8], OwnedBlockStatement) {
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = *format;
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
     let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -2539,9 +2633,10 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
     // Last moved by the CPU's JAL/JALR link binding and its `word_instr·ALU` (constraints 38-40)
-    // and CPU32's `(1 − μ)·ALU` (its constraint 32), both builds.
-    const PIN_PRODUCTION: &str = "5031a937e3488264675d8f458cff324091bd21e2eeb48413baa8268b2b7deb07";
-    const PIN_TEST: &str = "0c13a18e3598f41f130325624fd36ffba7d1943f8c338fe2be95e85acc18c273";
+    // and CPU32's `(1 − μ)·ALU` (its constraint 32), both builds. Both builds' pins of this and
+    // the five statement tests below last moved by route 2's level 1.
+    const PIN_PRODUCTION: &str = "a7328d70cf5ff28d12851d97b657817def2e946adec58f2fec1592e6038c8b66";
+    const PIN_TEST: &str = "475a36f4c3d4c633de1bdc2a3349996c49d570e4704d5c13e96de5c5bd1d308c";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2655,8 +2750,8 @@ fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "bc621ade71b59e8ac523012c30144c278a6275a5b22f1ed889ad2a75e7d89034";
-    const PIN_TEST: &str = "dff77b37c1df9d43ea1a20c4ed71480780a8469d1b8674d40c1cff08702a27f5";
+    const PIN_PRODUCTION: &str = "97287716dbaba609ae7dce5e39e6950685338ea25c209cc5a95997b325afa298";
+    const PIN_TEST: &str = "bfe899139aae35ecffe05e71a958ff12c4123ed0d4bab5d99da315ec1b51588f";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2754,8 +2849,8 @@ fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "008e89da3aec97bd65b653e13973132de74ef0b4ae5c6bb976725739b7c7a62d";
-    const PIN_TEST: &str = "61fe362f8813314ef86d51b47bb82de16edbc6e3dad46cf666274a51c654dbec";
+    const PIN_PRODUCTION: &str = "a2f6ecaace33d5119b1549500bd11c8975e4b8e34a82d21aad257bbf53384d42";
+    const PIN_TEST: &str = "e34e30b027610dde19c104f4db408ab36f1bf1e2827f835e18db9096f304e1af";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2837,8 +2932,8 @@ fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "b65f64c96f24c159adbe0d9d4eb215da9c05e660718047de0f950ecf969b50ec";
-    const PIN_TEST: &str = "e207a84411871a1fafc105cea934a18f81152eb1fc5a8f4decefbb1f2321f30d";
+    const PIN_PRODUCTION: &str = "d5770ba8fb523a5be7e7f7685c8552a5ff18fd698fbb62cad60c33d42c6a285f";
+    const PIN_TEST: &str = "cfdc808cac94c17ea27525c34fe70594cb2f8d1c3d8cac6d700c2597853d5c98";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2920,8 +3015,8 @@ fn the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "900eb37ed825daaf4ef3e7fe191f5cf3e1964e0d2245e3c8e5dfaf391ef782b3";
-    const PIN_TEST: &str = "5b0b7bd551fb311f00acf07f6b963276c59412aa6707be96be8846d76aa391e3";
+    const PIN_PRODUCTION: &str = "fa49579d53aec259ef416759836699070dda30e2083afaf3ddf17439235d84e4";
+    const PIN_TEST: &str = "1a04908acefd595f01e32632d6bda7ff6939f677ac24b6dccee3635dd1382dfc";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -2954,8 +3049,8 @@ fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned(
         crate::security_posture::name(),
         names.len(),
     );
-    const PIN_PRODUCTION: &str = "d168ddbe26125048a6b36604d45d934ee72bd79ab38a59c45c7034948fc4e863";
-    const PIN_TEST: &str = "46027200205e705a0b8315eb80fd11a21c18c403b052f86ae8ae590f303b430b";
+    const PIN_PRODUCTION: &str = "8b5e01f5f63804fdc9537b0879253492d5a4d253a3cc5e351b1c6db2066166c6";
+    const PIN_TEST: &str = "82b87b3b434d68fe8ef1ac3c45db324cb25bee6ec90e0b4d8922b3ecbbb451cb";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3300,8 +3395,8 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "77faf41ed1885bc58a3c8188f9f976874a4edde1d4ecd1bc997ee88a8f71cc6c";
-    const PIN_TEST: &str = "48ba13273c6cf046ba1b42c12614db3996b3ea4d1c7c57ea02fa0383a73c70f0";
+    const PIN_PRODUCTION: &str = "bbd7734514e63dd95edf3e46639631aa7848719a8c4926fa3a8508a112c5ea27";
+    const PIN_TEST: &str = "ea3aaa4a73f9893c65c4e3befe9489832b2e2ee3f30709d8b2e0644250443ccc";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {
@@ -3313,4 +3408,60 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
     );
     let (_, _, without) = digest_of(&[], SMALL_WORDS);
     assert_ne!(without, honest, "the program sees the BLAKE2b tables");
+}
+
+/// T2 (D-ROUTE2-BLAKE2B 4.2): under the default format a statement that
+/// states BLAKE2B and BLAKE2B_ROUND (kinds 11 and 12, no slot class lists
+/// either) is not governed by route 2, by name: the group holding their
+/// tables has no class, so the statement checks refuse it with "no slot class
+/// admits it" and it takes today's leaf; the default verifier's plan still
+/// derives. Kinds outside the class lists are never governed.
+#[test]
+fn a_blake2b_statement_is_not_governed_by_route_2() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [(CallTable::Blake2b, 1), (CallTable::Blake2bRound, 1)];
+    let four: &[(usize, usize)] = &[(1 << 2, 1)];
+    let sixty_four: &[(usize, usize)] = &[(1 << 6, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((CallTable::Blake2b.name(), four));
+    mix.push((CallTable::Blake2bRound.name(), sixty_four));
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, None, &calls);
+    assert_eq!(owned.call_tables, vec![[11, 1], [12, 1]]);
+    let plan = super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives");
+    let frame = &plan.frame;
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let tables = crate::block_whir::slot_plan::frame_group_tables(frame);
+    let blake2b: Vec<usize> = (0..tables.len())
+        .filter(|&g| tables[g].iter().any(|t| t.0.starts_with("BLAKE2B")))
+        .collect();
+    assert!(!blake2b.is_empty(), "{tables:?}");
+    for &g in &blake2b {
+        assert_eq!(
+            classes[g], None,
+            "group {g} holds a BLAKE2B table: {tables:?}"
+        );
+    }
+    let first = classes
+        .iter()
+        .position(Option::is_none)
+        .expect("a group without a class");
+    assert!(
+        blake2b.contains(&first),
+        "the first group without a class holds BLAKE2B: {classes:?}"
+    );
+    let err = crate::block_whir::slot_plan::r2_statement_checks(frame, &format)
+        .expect_err("not governed");
+    assert!(
+        err.contains(&format!("group {first}: no slot class admits it")),
+        "{err}"
+    );
 }

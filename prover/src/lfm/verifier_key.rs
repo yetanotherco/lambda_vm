@@ -112,8 +112,10 @@ fn canonical_stacks(
         .collect()
 }
 
-/// One prepared stack: the dense pages in base order, then DECODE, in the
-/// one prepared group. Only the shapes and columns enter its column digest.
+/// One prepared stack: DECODE and the dense pages in the page group's order
+/// ([`crate::block_whir::slot_plan::page_group_order`]: tallest first, ties in AIR order, DECODE
+/// before the pages, the pages in base order), the order the verifier lists the statement's
+/// prepared group in (N1, the key miss). Only the shapes and columns enter its column digest.
 fn prepared_stack(
     elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
@@ -121,10 +123,22 @@ fn prepared_stack(
     dense: &[&PageConfig],
     instructions: &decode::Instructions,
 ) -> Result<(blake3::Hash, blake3::Hash, GroupStack), String> {
-    let prepared: Vec<_> = dense
-        .iter()
-        .map(|page| page_w::preprocessed_columns(page))
-        .chain(std::iter::once(decode::preprocessed_columns(instructions)))
+    let mut tables: Vec<(Option<&PageConfig>, Vec<Vec<crate::tables::types::FE>>)> =
+        std::iter::once((None, decode::preprocessed_columns(instructions)))
+            .chain(
+                dense
+                    .iter()
+                    .map(|&page| (Some(page), page_w::preprocessed_columns(page))),
+            )
+            .collect();
+    crate::block_whir::slot_plan::page_group_order(&mut tables, |(_, cols)| {
+        cols.first()
+            .map_or(0, |c| c.len().trailing_zeros() as usize)
+    });
+    let pages: Vec<Option<&PageConfig>> = tables.iter().map(|(page, _)| *page).collect();
+    let prepared: Vec<_> = tables
+        .into_iter()
+        .map(|(_, cols)| cols)
         .enumerate()
         .collect();
     let group = (0..prepared.len() as u32).collect();
@@ -133,16 +147,7 @@ fn prepared_stack(
     let stack = stacks.pop().expect("the canonical stack includes DECODE");
     let shapes = stack.shapes();
     let digest = stack_digest(config, &shapes, &stack.columns);
-    let inputs = stack_inputs_digest(
-        elf_digest,
-        tag,
-        config,
-        &shapes,
-        dense
-            .iter()
-            .map(|&page| Some(page))
-            .chain(std::iter::once(None)),
-    );
+    let inputs = stack_inputs_digest(elf_digest, tag, config, &shapes, pages);
     Ok((inputs, digest, stack))
 }
 
@@ -597,12 +602,12 @@ mod tests {
     /// stack with two dense pages beside a fixture's DECODE, under a fixed
     /// tag and config (so the pins do not depend on the security posture).
     const PINNED: [&str; 3] = [
-        "basic-program: e375118ecc582c913fc5ea701b164d9ffa335d4a7565e212044ac352fc2443f0 -> \
+        "basic-program: 7ddb741fe34963a8302a4a852c22ae336bc39df1139d89d99aba55241660a359 -> \
          1b1cf39291874d52395c1d3e7fac5d0dd629c39bf5f596ee0ed3d96f2548d613",
-        "poc_rodata_commit: 814a8ef90cb3f3f5aad994741e3a87741567cc1a5c42f58c6cd08710ee29d3ad -> \
+        "poc_rodata_commit: b89515366b1c60fbcf21e02d9f3a37c0ee7b70e35483de6e9443a326a0b5854b -> \
          89377acab95d7c712893f5301a2b14aec4983b66ca11d2186410692f019dcbae",
         "dense pages + basic-program DECODE: \
-         a05f5c1bc4ff61b87fd47e9b471043958697aab5a82f3113941ee0cb7ff8cac7 -> \
+         799ee47672bd1bc3e2cf70b7848fc2421b68f1b1c87aa9cbc7ef45220ed70276 -> \
          a272a2a70cd573ded0aef598fe0e2c3cc2cd90bb2bdd4d51876bb2bf01c2e41d",
     ];
 
@@ -691,5 +696,61 @@ mod tests {
             both.roots_by_inputs(&blake3::Hash::from_bytes([7; 32]))
                 .is_none()
         );
+    }
+
+    /// N1 (D-ROUTE2-FIXED-ADMISSION section 3, the key miss): a key built from the ELF ALONE
+    /// (`CENSUS_ELF`) holds one entry and finds each census proof's (`CENSUS_FILES`) prepared
+    /// stack by its inputs (no column built, no host commit), and the keyed verifier accepts. Prints
+    /// `N1KEY` with the warm median of the plan's `plan base fixed columns` part (`N1_ITERS` runs).
+    #[test]
+    #[ignore = "N1: needs CENSUS_ELF + CENSUS_FILES; verifies census proofs; box CPU"]
+    fn an_elf_only_key_finds_the_census_stacks_by_their_inputs() {
+        use super::super::verify_stamps::record_with_census;
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let iters: usize = std::env::var("N1_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let key = VerifierKey::from_elf(&elf).expect("the ELF key");
+        let key = VerifierKey::from_bytes(&key.to_bytes()).expect("the serialized key");
+        assert_eq!(key.stack_count(), 1, "one entry");
+        println!(
+            "N1KEY key: {} entries, {} inputs, {} B",
+            key.stack_count(),
+            key.inputs.len(),
+            key.to_bytes().len()
+        );
+        for path in std::env::var("CENSUS_FILES")
+            .expect("CENSUS_FILES")
+            .split(':')
+        {
+            let bytes = std::fs::read(path).expect("proof");
+            let (compression, file) =
+                BlockLevelsFile::from_published(&bytes, None).expect("a block proof");
+            let mut fixed = Vec::new();
+            for it in 0..iters {
+                let (verdict, stamps, census) =
+                    record_with_census(|| key.verify(&elf, &file, compression, false));
+                verdict.unwrap_or_else(|e| panic!("{path}: the keyed verifier accepts: {e}"));
+                assert!(
+                    census.contains(&"plan prepared stacks found by their inputs: 1".to_string()),
+                    "{path}: found by inputs: {census:?}"
+                );
+                let part = stamps
+                    .iter()
+                    .find(|s| s.step == "plan base fixed columns")
+                    .map(|s| s.secs)
+                    .expect("the plan's base fixed columns part");
+                if it > 0 || iters == 1 {
+                    fixed.push(part);
+                }
+            }
+            fixed.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "N1KEY {path}: found by inputs 1; plan base fixed columns warm median {:.4} s (n {})",
+                fixed[fixed.len() / 2],
+                fixed.len()
+            );
+        }
     }
 }

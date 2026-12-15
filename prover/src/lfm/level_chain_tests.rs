@@ -655,3 +655,516 @@ fn in_order_waves_tap_every_compression_once() {
         assert_eq!(level, in_order, "{order:?}: the level-order waves' taps");
     }
 }
+
+/// ★ Route 2's keyed per-family cuts ([`super::wlfm::ChipCuts`], S2): a level whose levers cut one
+/// chip (the base ALU) below the build's cut lays that chip out in several tables and every other
+/// chip as before; it proves and verifies natively, and its parent's leg executes over its proof
+/// (the parent reads the cut from the child's artifacts). The cut is a verifier constant: the
+/// uncut levers' artifacts (another shape, another identity) refuse the keyed proof, and the keyed
+/// artifacts refuse the uncut proof. Production's levels take theirs from
+/// [`super::levels::level_cuts`]: level 1 the base ALU at 2^20, level 2 the extension ALU at 2^19.
+/// A program's lean tail ([`LfmProgram::lean_tail`], route 2's level 1 at 2^16) cuts its lean
+/// tables at both sides: a tailed fixture level proves and verifies natively, its identity differs,
+/// and the untailed artifacts refuse its proof (and the tailed ones the untailed proof). The
+/// fixture's lean families are short, so the tail that moves them is the largest below the format's
+/// that changes the shape; [`super::b3l_tables::ROUTE2_L1_TAIL_LOG`] against the format's on rows
+/// in [2^12, 2^16) is the unit check after it.
+#[test]
+fn a_lean_tail_proves_verifies_and_binds_the_shape() {
+    use super::b3l_tables::{B3lShape, MIN_CHUNK_LOG, ROUTE2_L1_TAIL_LOG, TAIL_LOG};
+    use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, verify_wlfm};
+    let _fast = test_format::set(Some(2));
+    let fixture = |t: Option<u32>| super::b3l_wlfm_tests::honest().with_lean_tail(t);
+    let plain_program = fixture(None);
+    let shape_at = |t: Option<u32>| B3lShape::of_program(&fixture(t));
+    let tail = (MIN_CHUNK_LOG + 1..=ROUTE2_L1_TAIL_LOG)
+        .rev()
+        .find(|&t| shape_at(Some(t)) != shape_at(None))
+        .expect("some tail moves the fixture's lean shape");
+    let tailed_program = fixture(Some(tail));
+    let build = |p: &LfmProgram| {
+        build_wlfm_under(p, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+            .expect("the lean fixture builds")
+    };
+    let (plain, tailed) = (build(&plain_program), build(&tailed_program));
+    println!(
+        "LEAN TAIL 2^{tail}: {:?} (format {:?})",
+        tailed.artifacts.b3l, plain.artifacts.b3l
+    );
+    assert_ne!(
+        tailed.artifacts.b3l, plain.artifacts.b3l,
+        "the tail moves the lean shape"
+    );
+    assert_ne!(
+        tailed.artifacts.program_id, plain.artifacts.program_id,
+        "the identity folds the lean shape"
+    );
+    let proof = prove_wlfm(&tailed_program, &tailed, &[]).expect("the tailed level proves");
+    verify_wlfm(&tailed.artifacts, &proof, &proof.public_words).expect("and verifies natively");
+    assert!(
+        verify_wlfm(&plain.artifacts, &proof, &proof.public_words).is_err(),
+        "the untailed artifacts refuse the tailed proof"
+    );
+    let other = prove_wlfm(&plain_program, &plain, &[]).expect("the untailed level proves");
+    assert!(
+        verify_wlfm(&tailed.artifacts, &other, &other.public_words).is_err(),
+        "the tailed artifacts refuse the untailed proof"
+    );
+    // Route 2's tail against the format's where it matters: a family between 2^12 and 2^16 rows
+    // is greedy chunks under the format, one padded chunk under 2^16.
+    let n = 1500; // 10,500 round rows, 1,500 head rows
+    let format = B3lShape::of_rows_with_tail(n, 0, 5000, 4100, 9000, false, None);
+    let wide = B3lShape::of_rows_with_tail(n, 0, 5000, 4100, 9000, false, Some(ROUTE2_L1_TAIL_LOG));
+    assert_eq!(TAIL_LOG, 12);
+    assert_eq!(wide.rounds, vec![1 << 14]);
+    assert_eq!(wide.muxes, vec![1 << 13]);
+    assert_eq!(wide.cap_reads, vec![1 << 14]);
+    assert!(format.rounds.len() > 1 && format.muxes.len() > 1 && format.cap_reads.len() > 1);
+    assert_eq!(wide.heads, format.heads, "under 2^12 both take one chunk");
+}
+
+#[test]
+fn keyed_chip_cuts_prove_verify_and_bind_the_shape() {
+    use super::compiler::{NUM_CHIPS, chip};
+    use super::executor::execute;
+    use super::wlfm::{
+        ChipCuts, WlfmLevers, WlfmRate, build_wlfm_under, prove_wlfm, test_format, verify_wlfm,
+    };
+    use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_program};
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let build_under = |cuts: ChipCuts| {
+        build_wlfm_under(
+            &program,
+            HASHER,
+            WlfmRate::Two,
+            WlfmLevers {
+                cuts,
+                ..WlfmLevers::DEFAULT
+            },
+            true,
+        )
+        .expect("the lean fixture builds")
+    };
+    let plain = build_under(ChipCuts::NONE);
+    // The fixture's tallest LFM chip (the first eight entries are chips CONST..PUBLIC, in chip
+    // order; the ninth is the fixed range group), keyed at half its height.
+    let (big, rows) = (0..=chip::PUBLIC)
+        .map(|c| (c, plain.artifacts.lfm_chunks[c][0]))
+        .max_by_key(|&(c, n)| (n, std::cmp::Reverse(c)))
+        .expect("a chip");
+    assert!(rows >= 2, "a chip of two rows or more: {rows}");
+    let log = rows.trailing_zeros() - 1;
+    let mut keyed = [None; NUM_CHIPS];
+    keyed[big] = Some(log as u8);
+    let cut = build_under(ChipCuts(keyed, false));
+    let (a, b) = (&cut.artifacts, &plain.artifacts);
+    println!(
+        "KEYED CUT chip {big} at 2^{log}: {:?} (uncut {:?})",
+        a.lfm_chunks[big], b.lfm_chunks[big]
+    );
+    assert!(
+        a.lfm_chunks[big].len() > 1 && a.lfm_chunks[big].iter().all(|&n| n <= 1 << log),
+        "the keyed chip is cut at its own cut"
+    );
+    for c in 0..a.lfm_chunks.len() {
+        if c != big {
+            assert_eq!(
+                a.lfm_chunks[c], b.lfm_chunks[c],
+                "chip {c}: the build's cut"
+            );
+        }
+    }
+    assert_eq!(b.lfm_chunks[big].len(), 1, "uncut, one table");
+    assert_ne!(a.program_id, b.program_id, "the identity folds the shape");
+    assert_eq!(
+        a.levers().cuts,
+        ChipCuts(keyed, false),
+        "the artifacts keep the lever"
+    );
+
+    let proof = prove_wlfm(&program, &cut, &[]).expect("the keyed level proves");
+    verify_wlfm(a, &proof, &proof.public_words).expect("and verifies natively");
+    let other = prove_wlfm(&program, &plain, &[]).expect("the uncut level proves");
+    assert!(
+        verify_wlfm(b, &proof, &proof.public_words).is_err(),
+        "the uncut verifier accepted the keyed proof"
+    );
+    assert!(
+        verify_wlfm(a, &other, &other.public_words).is_err(),
+        "the keyed verifier accepted the uncut proof"
+    );
+
+    // The parent: the leg over the keyed child executes over its proof.
+    let child = WlfmChild {
+        artifacts: a.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = wlfm_leg_program(&child).expect("the leg emits");
+    let arena = wlfm_leg_arena(&child, &proof).expect("the arena builds");
+    execute(&leg, &[arena]).expect("the parent's leg accepts the keyed proof");
+
+    // Split remainders (any saving, the fixture's chips are small): some chip takes two tables
+    // where it took one, the level proves and verifies, and the unsplit artifacts refuse it.
+    {
+        let _min = test_format::set_split_min_saving(1);
+        let split = build_under(ChipCuts([None; NUM_CHIPS], true));
+        let (s, p) = (&split.artifacts, &plain.artifacts);
+        let moved: Vec<usize> = (0..=chip::PUBLIC)
+            .filter(|&c| s.lfm_chunks[c] != p.lfm_chunks[c])
+            .collect();
+        println!(
+            "SPLIT chips {moved:?}: {:?}",
+            moved
+                .iter()
+                .map(|&c| (&p.lfm_chunks[c], &s.lfm_chunks[c]))
+                .collect::<Vec<_>>()
+        );
+        assert!(!moved.is_empty(), "some chip splits its remainder");
+        for &c in &moved {
+            assert_eq!(
+                s.lfm_chunks[c].len(),
+                p.lfm_chunks[c].len() + 1,
+                "chip {c}: one more table"
+            );
+            assert!(
+                s.lfm_chunks[c].iter().sum::<usize>() < p.lfm_chunks[c].iter().sum::<usize>(),
+                "chip {c}: fewer padded rows"
+            );
+        }
+        assert_ne!(
+            s.program_id, p.program_id,
+            "the identity folds the split shape"
+        );
+        let proof = prove_wlfm(&program, &split, &[]).expect("the split level proves");
+        verify_wlfm(s, &proof, &proof.public_words).expect("and verifies natively");
+        assert!(
+            verify_wlfm(p, &proof, &proof.public_words).is_err(),
+            "the unsplit artifacts refuse the split proof"
+        );
+    }
+
+    // The production key: level 1 base and extension ALU and lanes 2^20 with split remainders,
+    // level 2 extension ALU 2^19, nothing else.
+    let l1 = super::levels::level_cuts(1);
+    let l2 = super::levels::level_cuts(2);
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        assert_eq!(l1.log_for(Some(chip::BALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::XALU), 22), 20);
+        assert_eq!(l1.log_for(Some(chip::LANES), 22), 20);
+        assert!(l1.1, "level 1 splits its remainders");
+        assert!(!l2.1, "level 2 does not");
+        assert_eq!(l2.log_for(Some(chip::XALU), 22), 19);
+        assert_eq!(l1.log_for(Some(chip::SELECT), 22), 22);
+        assert_eq!(l2.log_for(Some(chip::BALU), 22), 22);
+        assert_eq!(super::levels::level_cuts(3), ChipCuts::NONE);
+    }
+    assert_eq!(
+        super::levels::levers_bound(
+            super::levels::DEFAULT_BLOCK_LAST,
+            super::levels::ChainKind::Unbound,
+            1,
+            false
+        )
+        .cuts,
+        ChipCuts::NONE,
+        "an unbound chain takes no keyed cut"
+    );
+}
+
+/// ★ Closing chain piece 1 (design D-ROUTE2-CLOSING D-b): the chain's KIND, not "bound", decides
+/// the binding and the keyed cuts. Today's chain is unchanged (digested non-last levels, the last
+/// evaluated and bound, the keyed cuts); the fixed chain closes every non-last level
+/// (`Closing`), evaluates the last unbound and takes the SAME keyed cuts; the unbound chain takes
+/// none. The level above a closing level is the fixed chain's. A closing level refuses a
+/// statement (`check_bound`). The mutant (cuts keyed on a statement, today's rule) drops the fixed
+/// chain's cuts: the cut assertion is load-bearing.
+#[test]
+fn the_fixed_chain_kind_closes_its_levels_and_takes_the_keyed_cuts() {
+    use super::levels::{
+        CUTS_ON_STATEMENT_ONLY, ChainKind, DEFAULT_BLOCK_LAST, level_cuts, levers_bound, levers_for,
+    };
+    use super::wlfm::{ChipCuts, WlfmPrep, WlfmRate, build_wlfm_under, check_bound, test_format};
+    let last = DEFAULT_BLOCK_LAST;
+    let id = [7u8; 32];
+    assert_eq!(
+        levers_for(last, true).prep,
+        WlfmPrep::Evaluated,
+        "the default last level is host-evaluated"
+    );
+    for index in 1..=2 {
+        let b = levers_bound(last, ChainKind::Bound(id), index, false);
+        assert_eq!(b.prep, WlfmPrep::Digested, "today's level {index}");
+        assert_eq!(b.cuts, level_cuts(index), "today's level {index} cuts");
+        let f = levers_bound(last, ChainKind::FixedClosing, index, false);
+        assert_eq!(f.prep, WlfmPrep::Closing, "the fixed chain's level {index}");
+        assert_eq!(
+            f.cuts,
+            level_cuts(index),
+            "the fixed chain's level {index} cuts"
+        );
+    }
+    assert_eq!(
+        levers_bound(last, ChainKind::Bound(id), 3, true).prep,
+        WlfmPrep::EvaluatedBound
+    );
+    let fixed_last = levers_bound(last, ChainKind::FixedClosing, 3, true);
+    assert_eq!(
+        fixed_last.prep,
+        WlfmPrep::Evaluated,
+        "the fixed chain's last level is unbound"
+    );
+    assert_eq!(fixed_last.cuts, level_cuts(3));
+    assert_eq!(
+        levers_bound(last, ChainKind::Unbound, 1, false).cuts,
+        ChipCuts::NONE
+    );
+    assert_eq!(ChainKind::from(Some(id)), ChainKind::Bound(id));
+    assert_eq!(ChainKind::from(None), ChainKind::Unbound);
+    // The mutant: cuts keyed on a statement (today's rule) leave the fixed chain uncut.
+    if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        CUTS_ON_STATEMENT_ONLY.with(|c| c.set(true));
+        let m = levers_bound(last, ChainKind::FixedClosing, 1, false);
+        CUTS_ON_STATEMENT_ONLY.with(|c| c.set(false));
+        assert_ne!(
+            m.cuts,
+            level_cuts(1),
+            "the mutant's fixed level 1 takes no keyed cut (the assertion above is load-bearing)"
+        );
+        assert_eq!(m.cuts, ChipCuts::NONE);
+    }
+    // A closing level from the fixed chain's levers: the level above it is the fixed chain's, and
+    // it refuses a statement.
+    let _fast = test_format::set(Some(2));
+    let program = super::b3l_wlfm_tests::honest();
+    let closing = build_wlfm_under(
+        &program,
+        HASHER,
+        WlfmRate::Two,
+        levers_bound(last, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("the lean fixture builds on a closing stack");
+    assert_eq!(closing.artifacts.prep, WlfmPrep::Closing);
+    assert_eq!(
+        ChainKind::after(&closing.artifacts),
+        ChainKind::FixedClosing
+    );
+    check_bound(&closing.artifacts).expect("an unbound closing level");
+    let mut stated = closing.artifacts.without_columns();
+    stated.bound = Some(id);
+    let e = check_bound(&stated).expect_err("a closing level bound to a statement");
+    assert!(e.contains("is bound to a statement"), "{e}");
+}
+
+/// The fixed chain's lean tail (key version 7): [`super::levels::chain_lean_tail`] gives route 2's
+/// fixed chain tail 2^16 from level 3 on and every other level what it had (today's chain, the fixed
+/// chain's levels 1 and 2, the unbound chain). (a) The level program `next_program` makes over a
+/// closing child is cut at tail 2^16 at level 3 (its lean tables' count and heights are the tail-16
+/// cut of its rows) and at the format's tail at level 2. (b) The depth-3 guard bounds that layout:
+/// its body bound, on the level prepared from the level-3 program as the fixed chain's last, is
+/// the tight bound of the tables that level proves. The mutant, a guard computed on the same
+/// program at the format's tail, bounds another table list (another count, another bound).
+#[test]
+fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout() {
+    use super::b3l_tables::{B3lShape, ROUTE2_FIXED_UPPER_TAIL_LOG};
+    use super::levels::{
+        ChainKind, DEFAULT_BLOCK_LAST, chain_lean_tail, fixed_depth3_body_bound, level_lean_tail,
+        levers_bound, next_program,
+    };
+    use super::wlfm::{WlfmRate, build_wlfm_under, prepare_wlfm_rounds};
+    use super::wlfm_leg::WlfmChild;
+    let id = [7u8; 32];
+    assert_eq!(ROUTE2_FIXED_UPPER_TAIL_LOG, 16);
+    for index in 1..=5 {
+        let old = level_lean_tail(index);
+        assert_eq!(
+            chain_lean_tail(ChainKind::Bound(id), index),
+            old,
+            "today's level {index}"
+        );
+        assert_eq!(
+            chain_lean_tail(ChainKind::Unbound, index),
+            old,
+            "unbound level {index}"
+        );
+        let fixed = chain_lean_tail(ChainKind::FixedClosing, index);
+        if index >= 3 && crate::block_whir::ROUTE2_SLOT_GROUPS {
+            assert_eq!(fixed, Some(16), "the fixed chain's level {index}");
+        } else {
+            assert_eq!(fixed, old, "the fixed chain's level {index}");
+        }
+    }
+    if !crate::block_whir::ROUTE2_SLOT_GROUPS {
+        return;
+    }
+    // A closing child: the lean fixture under the fixed chain's level-1 levers (no proof: a leg
+    // program reads its child's shape and word count only).
+    let fast = test_format::set(Some(2));
+    let last = DEFAULT_BLOCK_LAST;
+    let fixture = super::b3l_wlfm_tests::honest();
+    let closing = build_wlfm_under(
+        &fixture,
+        HASHER,
+        WlfmRate::Two,
+        levers_bound(last, ChainKind::FixedClosing, 1, false),
+        true,
+    )
+    .expect("the lean fixture builds on a closing stack");
+    let child = WlfmChild {
+        artifacts: closing.artifacts.without_columns(),
+        num_public_words: fixture.public_len as usize,
+        cap_mux: None,
+    };
+    assert_eq!(ChainKind::after(&child.artifacts), ChainKind::FixedClosing);
+    let (p2, _) = next_program(&child, 2, false).expect("level 2 emits");
+    let (p3, _) = next_program(&child, 3, false).expect("level 3 emits");
+    assert_eq!(
+        p2.lean_tail, None,
+        "the fixed chain's level 2: the format's tail"
+    );
+    assert_eq!(
+        p3.lean_tail,
+        Some(16),
+        "the fixed chain's level 3: tail 2^16"
+    );
+    let format = next_program(&child, 3, false)
+        .expect("level 3 emits")
+        .0
+        .with_lean_tail(None);
+    // (a) the level-3 program's lean tables are its rows cut at 2^16.
+    let rows = |p: &LfmProgram| {
+        let g = &p.groups;
+        (
+            g.b3l.real_rows,
+            g.mux.real_rows,
+            g.cap.real_rows,
+            g.cap_read.real_rows,
+        )
+    };
+    let (c, m, k, r) = rows(&p3);
+    let (wide, narrow) = (B3lShape::of_program(&p3), B3lShape::of_program(&format));
+    assert_eq!(
+        wide,
+        B3lShape::of_rows_with_tail(c, 0, m, k, r, false, Some(16))
+    );
+    assert_eq!(narrow, B3lShape::of_rows_with_tail(c, 0, m, k, r, false, None));
+    let count = |s: &B3lShape| {
+        s.rounds.len() + s.heads.len() + s.muxes.len() + s.caps.len() + s.cap_reads.len()
+    };
+    println!(
+        "FIXED TAIL level 3 rows ({c}, {m}, {k}, {r}): tail 16 {wide:?} ({} tables), tail 12 {narrow:?} ({} tables)",
+        count(&wide),
+        count(&narrow)
+    );
+    assert!(
+        count(&wide) < count(&narrow),
+        "tail 2^16 takes fewer lean tables"
+    );
+    // (b) the guard's bound on the level the chain prepares from each program, as its last (at the
+    // format's query count: the WHIR round form refuses the fast format's).
+    drop(fast);
+    let level3 = |p: &LfmProgram| {
+        let levers = levers_bound(last, ChainKind::FixedClosing, 3, true);
+        prepare_wlfm_rounds(p, HASHER, last.rate, levers, Some(3))
+            .expect("level 3 prepares as the last")
+            .artifacts()
+            .clone()
+    };
+    let (proved, mutant) = (level3(&p3), level3(&format));
+    assert_eq!(proved.b3l, wide, "the level proves the tail-16 tables");
+    let bound = fixed_depth3_body_bound(&proved).expect("the guard's bound");
+    let other = fixed_depth3_body_bound(&mutant).expect("the mutant's bound");
+    println!(
+        "FIXED TAIL guard: {} tables bound {bound} B; at the format's tail {} tables bound {other} B",
+        proved.table_num_vars.len(),
+        mutant.table_num_vars.len()
+    );
+    assert!(
+        proved.table_num_vars.len() < mutant.table_num_vars.len() && bound < other,
+        "a guard at the format's tail bounds another layout (the test is load-bearing)"
+    );
+}
+
+/// N6 and D-ROUTE2-DEPTH3-GUARD: the wrap's first level is a constant of the chain kind: 2 for
+/// today's and the unbound chain (today's chain unchanged), 3 for route 2's fixed chain, which
+/// wraps there only under the depth-3 guard, at level 4 otherwise.
+#[test]
+fn the_fixed_chain_wraps_no_earlier_than_level_3_under_the_guard() {
+    use super::levels::{ChainKind, FIXED_DEPTH3_LEVEL, wrap_min_level};
+    assert_eq!(
+        wrap_min_level(ChainKind::Bound([3; 32])),
+        2,
+        "today's chain"
+    );
+    assert_eq!(wrap_min_level(ChainKind::Unbound), 2);
+    assert_eq!(FIXED_DEPTH3_LEVEL, 3);
+    assert_eq!(
+        wrap_min_level(ChainKind::FixedClosing),
+        FIXED_DEPTH3_LEVEL,
+        "the fixed chain"
+    );
+}
+
+/// D-ROUTE2-DEPTH3-GUARD test (f): the line's arithmetic. A body bound that puts the file exactly
+/// at the line wraps at level 3; one byte more goes to level 4. The constants are pinned: the frame
+/// is the two headers (18 B), the statement cap 1,280 B, the line 307,200 B.
+#[test]
+fn the_depth3_line_is_inclusive_and_one_byte_over_is_depth_4() {
+    use super::levels::{FIXED_FILE_FRAME, FIXED_FILE_LINE, fits_under};
+    use super::levels_file::FIXED_STATEMENT_CAP;
+    assert_eq!(
+        (FIXED_FILE_FRAME, FIXED_STATEMENT_CAP, FIXED_FILE_LINE),
+        (18, 1_280, 307_200)
+    );
+    let at = FIXED_FILE_LINE - FIXED_FILE_FRAME - FIXED_STATEMENT_CAP;
+    assert!(fits_under(at, FIXED_FILE_LINE), "at the line: depth 3");
+    assert!(
+        !fits_under(at + 1, FIXED_FILE_LINE),
+        "one byte over: depth 4"
+    );
+    assert!(fits_under(at - 1, FIXED_FILE_LINE));
+}
+
+/// D-ROUTE2-DEPTH3-GUARD test (l): the depth guard and the wire bound it calls read no
+/// environment word (the depth is a verifier constant of (ELF, S0)): a source scan of
+/// `fits_under`, `fixed_depth3_fits`, `TightShape`'s impl, `tight_rounds`, `reduce_proof_bytes`,
+/// `tight_bytes_max`, `bus_sides`, `idle_buses` and `known_zero_factors`.
+#[test]
+fn the_depth3_guard_and_the_wire_bound_read_no_environment_word() {
+    fn body<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
+        let at = src
+            .find(start)
+            .unwrap_or_else(|| panic!("{start} not found"));
+        let len = src[at..]
+            .find(end)
+            .unwrap_or_else(|| panic!("{start}: no end"));
+        &src[at..at + len]
+    }
+    let levels = include_str!("levels.rs");
+    let wire = include_str!("wire.rs");
+    let bodies = [
+        body(levels, "pub(crate) fn fits_under(", "\n}\n"),
+        body(levels, "pub(crate) fn fixed_depth3_fits(", "\n}\n"),
+        body(levels, "pub(crate) fn fixed_depth3_body_bound(", "\n}\n"),
+        body(levels, "pub(crate) fn chain_lean_tail(", "\n}\n"),
+        body(wire, "impl TightShape {", "\n}\n"),
+        body(wire, "fn tight_rounds(", "\n}\n"),
+        body(wire, "fn reduce_proof_bytes(", "\n}\n"),
+        body(wire, "pub(crate) fn tight_bytes_max(", "\n}\n"),
+        body(wire, "pub(crate) fn bus_sides(", "\n}\n"),
+        body(wire, "pub(crate) fn idle_buses(", "\n}\n"),
+        body(wire, "pub(crate) fn known_zero_factors(", "\n}\n"),
+    ];
+    for b in bodies {
+        assert!(b.len() > 40, "an empty body: {b}");
+        for word in ["env::var", "std::env", "var_os", "getenv", "poc_", "knob"] {
+            assert!(
+                !b.contains(word),
+                "{word} in {}",
+                b.lines().next().unwrap_or("")
+            );
+        }
+    }
+}

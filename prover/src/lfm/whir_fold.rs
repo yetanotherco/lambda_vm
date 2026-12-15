@@ -92,7 +92,23 @@ pub fn emit_fold_coset_lean(
     let factors: Vec<FE> = (0..index_bits.len())
         .map(|i| generator_inv.pow(1u64 << i))
         .collect();
-    let mut x_inv = pow_bits(b, index_bits, &factors, FE::one());
+    let x_inv = pow_bits(b, index_bits, &factors, FE::one());
+    emit_fold_coset_lean_at(b, values, domain, x_inv, prepared)
+}
+
+/// [`emit_fold_coset_lean`] from its point `x_0⁻¹` already computed (a cell): the levels'
+/// strides `η^(−t)` are `domain`'s `2^levels`-th roots, the same for every domain of at least
+/// `2^levels` points, so a caller whose domain is data (route 2) passes any such one.
+pub(crate) fn emit_fold_coset_lean_at(
+    b: &mut LfmBuilder,
+    values: &[Ext],
+    domain: &Domain<GoldilocksField>,
+    x_inv: super::builder::Felt,
+    prepared: &LeanAlphas,
+) -> Ext {
+    let levels = prepared.half_alphas.len();
+    assert_eq!(values.len(), 1usize << levels);
+    let mut x_inv = x_inv;
     let half = prepared.half.as_ext();
 
     let mut current: Vec<Ext> = values.to_vec();
@@ -216,5 +232,16 @@ impl RoundFold {
         index_bits: &[Bit],
     ) -> Ext {
         emit_fold_coset_lean(b, values, domain, index_bits, &self.0)
+    }
+
+    /// [`Self::fold`] at a point computed by the caller ([`emit_fold_coset_lean_at`]).
+    pub(crate) fn fold_at(
+        &self,
+        b: &mut LfmBuilder,
+        values: &[Ext],
+        domain: &Domain<GoldilocksField>,
+        x_inv: super::builder::Felt,
+    ) -> Ext {
+        emit_fold_coset_lean_at(b, values, domain, x_inv, &self.0)
     }
 }

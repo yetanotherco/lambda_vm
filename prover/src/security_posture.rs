@@ -605,14 +605,20 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
-    /// Generates (`prove`) or checks (`verify`) the shipped version-5 fixture
-    /// (`lfm/testdata/basic-program-levels-v5.wproof`) at test security, from
+    /// Generates (`prove`) or checks (`verify`) the shipped version-7 fixture
+    /// (`lfm/testdata/basic-program-levels-v7.wproof`) at test security, from
     /// the ELF kept beside it, which the proof binds. Run with
     /// `LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove`,
     /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
     /// only), and `LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1`
     /// for the shipped bytes, under `--features cuda,test-security --
-    /// --ignored --exact`.
+    /// --ignored --exact`. In full, on a card from the repository root:
+    /// `DEFAULT_BLOCK_CHILD=1 LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1
+    /// LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove cargo test
+    /// --release -p lambda-vm-prover --lib --features cuda,test-security -- --ignored --exact
+    /// security_posture::tests::generate_default_levels_v5_test_fixture`; then copy the file to
+    /// `lfm/testdata/` and move the SHA-256 pin in
+    /// `the_default_levels_v5_fixture_is_pinned_to_test_security`.
     #[cfg(all(feature = "parallel", feature = "cuda", feature = "test-security"))]
     #[test]
     #[ignore = "generates or verifies the levels fixture in a fresh test-security process"]
@@ -652,10 +658,10 @@ mod tests {
         use sha2::{Digest, Sha256};
 
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v7.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "cfb67d3e76bd33a002acd5a7bed76f75b67e911eaf357b4e730809709b691105"
+            "67e81aa0850af68699447e91b399664bdf3307bb068dc16dd5df9f1f59f48978"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");
@@ -676,11 +682,34 @@ mod tests {
         }
     }
 
+    /// Review feedback: the ordinary verifier reads no environment word. The pinned fixture's
+    /// test above, run again in a child process with the retired cap-check and level-3 wrap
+    /// words set, gives the same verdict (they once made the verifier derive another level-1
+    /// program and refuse its own fixture).
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_default_levels_v5_fixture_ignores_the_environment() {
+        let name =
+            "security_posture::tests::the_default_levels_v5_fixture_is_pinned_to_test_security";
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("ZF_CAP_MUX", "indexed")
+            .env("ZF_POC_WRAP_AT3", "1")
+            .output()
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the fixture's verdict moved with the environment:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     #[cfg(all(feature = "parallel", feature = "test-security"))]
     fn published_fixture() -> (&'static [u8], crate::lfm::levels_file::BlockLevelsFile) {
         use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
         let elf = include_bytes!("lfm/testdata/basic-program.elf");
-        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v7.wproof");
         let (_, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::One))
             .expect("the shipped profile-1 file");
         (elf, file)

@@ -766,6 +766,11 @@ fn step(
                     .and_then(|i| table.get(i))
                     .copied()
                     .ok_or(LfmExecError::CapIndexOutOfRange { tag: t, index: i })?;
+                #[cfg(test)]
+                let (tag, at, word) = match test_cap_answer::get(out.0) {
+                    Some(f) => (f.tag.unwrap_or(tag), f.index.unwrap_or(at), f.word),
+                    None => (tag, at, word),
+                };
                 m.write(*out, word)?;
                 sink.put(
                     &mut records.cap_read,
@@ -1361,7 +1366,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         lean_tap: bool,
         bucketed: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false)
+        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false, None)
     }
 
     /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
@@ -1373,7 +1378,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false)
+        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false, None)
     }
 
     /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
@@ -1386,7 +1391,27 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, in_order)
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, None,
+        )
+    }
+
+    /// [`Self::new_pieced_in_order`] with its setup (the need pass and the schedule) already made
+    /// beside the program's compile ([`pieced_setup`]): the same need and schedule, so the same
+    /// execution; made here as before when it is absent or was made for other pieces.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_pieced_in_order_beside(
+        program: &'p LfmProgram,
+        pieces: Vec<ArenaPiece>,
+        lean_tap: bool,
+        bucketed: bool,
+        setup_fast: bool,
+        in_order: bool,
+        beside: Option<PiecedSetup>,
+    ) -> Result<Self, LfmExecError> {
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, beside,
+        )
     }
 
     /// [`Self::new_pieced`] with, when `lean_tap`, a copy of every lean BLAKE3
@@ -1398,7 +1423,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         pieces: Vec<ArenaPiece>,
         lean_tap: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, false, false, false)
+        Self::pieced_with(program, pieces, lean_tap, false, false, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1409,6 +1434,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
         in_order: bool,
+        beside: Option<PiecedSetup>,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let mut sorted = pieces.clone();
@@ -1464,7 +1490,14 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 _ => 0,
             }
         };
-        let (need, need_pass, prebuilt) = if setup_fast {
+        let beside = beside.filter(|b| b.pieces == pieces && b.need.len() == program.instrs.len());
+        let (need, need_pass, prebuilt) = if let Some(b) = beside {
+            (
+                b.need,
+                b.need_pass,
+                Some((b.schedule.finish(program), b.schedule_secs)),
+            )
+        } else if setup_fast {
             // The schedule on a thread of its own, beside the need pass: both
             // read the program and nothing else.
             std::thread::scope(|scope| {
@@ -1530,10 +1563,78 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     }
 
     fn forward(program: &LfmProgram, hint: impl Fn(&Instr) -> u64) -> Vec<u64> {
-        let mut addr_need = vec![0u64; program.num_addrs as usize];
-        let mut need = vec![0u64; program.instrs.len()];
+        forward_on(&program.instrs, program.num_addrs, hint)
+    }
+}
+
+/// A pieced execution's setup made before its program's columns are compiled, from the
+/// instructions alone ([`pieced_setup`]): each instruction's groups (the need pass) and the level
+/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`].
+pub struct PiecedSetup {
+    pieces: Vec<ArenaPiece>,
+    need: Vec<u64>,
+    need_pass: f64,
+    schedule: exec_schedule::ScheduleBeside,
+    schedule_secs: f64,
+}
+
+/// [`StreamedExecution`]'s pieced setup (the schedule on a thread of its own beside the need
+/// pass, as `setup_fast` makes it) over `instrs` and `num_addrs`: what the compile leaves of
+/// them unchanged after its first pass (it writes multiplicities only).
+pub fn pieced_setup(instrs: &[Instr], num_addrs: u64, pieces: Vec<ArenaPiece>) -> PiecedSetup {
+    let mut sorted = pieces.clone();
+    sorted.sort_by_key(|p| (p.arena, p.start));
+    let arenas = sorted
+        .iter()
+        .map(|p| p.arena as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut by_arena: Vec<Vec<(u32, u32, usize)>> = vec![Vec::new(); arenas];
+    for p in &sorted {
+        by_arena[p.arena as usize].push((p.start, p.len, p.group));
+    }
+    let group_at = |arena: ArenaId, index: u32| -> u64 {
+        let Some(ps) = by_arena.get(arena as usize) else {
+            return 0;
+        };
+        let at = ps.partition_point(|&(start, _, _)| start <= index);
+        match at.checked_sub(1).and_then(|i| ps.get(i)) {
+            Some(&(start, len, g)) if index - start < len && g < 64 => 1u64 << g,
+            _ => 0,
+        }
+    };
+    std::thread::scope(|scope| {
+        let schedule = scope.spawn(|| {
+            let t = Instant::now();
+            let levels = exec_schedule::build_on(instrs, num_addrs, 1);
+            (levels, t.elapsed().as_secs_f64())
+        });
+        let t = Instant::now();
+        let need = forward_on(instrs, num_addrs, |instr| match instr {
+            Instr::Hint { arena, index, .. } => group_at(*arena, *index),
+            _ => 0,
+        });
+        let need_pass = t.elapsed().as_secs_f64();
+        let (schedule, schedule_secs) = schedule
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        PiecedSetup {
+            pieces,
+            need,
+            need_pass,
+            schedule,
+            schedule_secs,
+        }
+    })
+}
+
+/// [`StreamedExecution::forward`] over `instrs` and `num_addrs`.
+fn forward_on(instrs: &[Instr], num_addrs: u64, hint: impl Fn(&Instr) -> u64) -> Vec<u64> {
+    {
+        let mut addr_need = vec![0u64; num_addrs as usize];
+        let mut need = vec![0u64; instrs.len()];
         let mut scratch: Vec<Addr> = Vec::with_capacity(32);
-        for (i, instr) in program.instrs.iter().enumerate() {
+        for (i, instr) in instrs.iter().enumerate() {
             scratch.clear();
             instr.reads_into(&mut scratch);
             let n = scratch
@@ -1552,7 +1653,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         }
         need
     }
+}
 
+impl<'p, 'a> StreamedExecution<'p, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         program: &'p LfmProgram,
@@ -2261,6 +2364,46 @@ fn zero_over_zero() -> FE {
 /// A test's record of what each level's share of each wave ran, in the order
 /// it ran: `(hash rows, other instructions)` per non-empty level, across the
 /// waves of this thread while recording ([`wave_trace::record`]).
+/// A TEST-ONLY forged answer to a cap read: the read writing cell `out` writes `word` (and records
+/// `tag` / `index` when given) instead of the table's node, so everything downstream executes on the
+/// forged word and only the proof's cap lookup and memory buses stand between the forger and it.
+/// Per thread (cap reads run on the caller under every schedule); restored when the guard drops.
+#[cfg(test)]
+pub(crate) mod test_cap_answer {
+    use std::cell::RefCell;
+
+    use crate::lfm::word::LfmWord;
+    use crate::tables::types::FE;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Forged {
+        pub(crate) tag: Option<FE>,
+        pub(crate) index: Option<FE>,
+        pub(crate) word: LfmWord,
+    }
+
+    std::thread_local! {
+        static ANSWERS: RefCell<Vec<(u64, Forged)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) struct Override(Vec<(u64, Forged)>);
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            ANSWERS.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+
+    /// The reads writing these cells answered as given, until the guard drops.
+    pub(crate) fn set(answers: Vec<(u64, Forged)>) -> Override {
+        Override(ANSWERS.with(|a| a.replace(answers)))
+    }
+
+    pub(super) fn get(out: u64) -> Option<Forged> {
+        ANSWERS.with(|a| a.borrow().iter().find(|(o, _)| *o == out).map(|(_, f)| *f))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod wave_trace {
     use std::cell::RefCell;

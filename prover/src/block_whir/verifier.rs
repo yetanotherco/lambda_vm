@@ -1,6 +1,10 @@
 //! The block verifier: the frame a verifier derives from the program and a
 //! statement before any root, the local-table checks, and the verifying
 //! entries.
+#![allow(
+    clippy::type_complexity,
+    reason = "route-2 PoC: tuple shapes kept as written"
+)]
 
 use super::*;
 
@@ -77,6 +81,9 @@ pub(crate) struct BlockFrame {
     /// first LOCAL_BYTES table, after every other ([`check_local_groups`]):
     /// where the in-guest plan routes their fixed columns.
     pub(crate) local_base: Option<usize>,
+    /// The proof options the AIRs were built under (a verifier-side constant): route-2 admission
+    /// builds D10's canonical bodies under the same ones (review R-ROUTE2-D10B M1 (a)).
+    pub(crate) proof_options: ProofOptions,
 }
 
 /// The statement's checks, and what they leave: the counts within bounds, the
@@ -90,6 +97,26 @@ pub(crate) fn block_frame(
     format: &BlockFormat,
 ) -> Result<BlockFrame, Error> {
     block_frame_laps(statement, elf_bytes.into(), proof_options, format, None)
+}
+
+/// The host verifier's statement step: [`block_frame`], then route-2 admission
+/// ([`slot_plan::route2_admit`](crate::block_whir::slot_plan::route2_admit)) before anything is
+/// built from the groups. Returns the frame and each group's commit-time label, the verifier's own
+/// derivation from the admitted statement (class and rank; positional with route 2 off).
+pub(crate) fn admit_block_statement(
+    statement: BlockStatement<'_>,
+    elf_bytes: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+) -> Result<(BlockFrame, Vec<usize>), Error> {
+    let frame = block_frame(statement, elf_bytes, proof_options, format)?;
+    let labels = if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        crate::block_whir::slot_plan::route2_admit(&frame, format)
+            .map_err(Error::InvalidTableCounts)?
+    } else {
+        (0..frame.sizes.len()).collect()
+    };
+    Ok((frame, labels))
 }
 
 /// [`block_frame`], with the seconds of its parts pushed onto `laps` when
@@ -116,7 +143,169 @@ pub(crate) fn block_frame_laps(
     let parsed = program.parse()?;
     let program = parsed.as_ref();
     lap("elf");
+    // Steps 1-3 (statement structure, pages, heights): the one function route 2's AIR-free frame
+    // runs too.
+    let counts = frame_counts(
+        statement,
+        &mut || Traces::page_configs_from_elf(program),
+        format,
+        &mut lap,
+    )?;
+    let num_tables = statement.table_num_vars.len();
+    let tag = block_format_tag(format);
+    let inputs = BlockAirInputs::new(
+        proof_options,
+        program,
+        counts.cpu_heights.clone(),
+        statement.public_output,
+    )?
+    .decoded(program, elf_bytes, &tag)?;
+    // The page tables are built straight from the list.
+    let mut airs = block_airs(
+        program,
+        proof_options,
+        statement.table_counts,
+        &inputs,
+        format.keccak_rnd,
+        format.ecdas,
+    );
+    airs.with_word_memory_at(
+        proof_options,
+        counts.words,
+        &counts.page_configs,
+        format.page_run_log2,
+    )?;
+    airs.with_call_tables(proof_options, &counts.calls)?;
+    airs.with_local_bytes(proof_options, counts.local_count);
+    lap("airs");
+    // The CPU heights were read at `cpu_proof_start`: the tables must be there.
+    airs.check_cpu_position(statement.table_counts)?;
+    let air_refs = airs.air_refs();
+    if air_refs.len() != num_tables {
+        return Err(Error::InvalidTableCounts(format!(
+            "the layout has {} tables, the statement {num_tables}",
+            air_refs.len(),
+        )));
+    }
+    // Every table's name is the family order's (`table_names`): the names the AIR-free frame
+    // checks are these.
+    let names = crate::table_names(&counts.families(statement.table_counts));
+    if names.len() != air_refs.len() || air_refs.iter().zip(&names).any(|(a, n)| a.name() != n) {
+        return Err(Error::Prover(
+            "the AIR set's names are not the family order's".to_string(),
+        ));
+    }
+    let local_base = counts.local_base(format);
+    // Steps 4 and 5 from the AIRs; under the tests also through the AIR-free frame
+    // ([`keyed_frame_from`]) with each kind's facts read from these AIRs, which must refuse with
+    // the same reason or give the same shapes and stacks (design N3: every frame test is a
+    // differential test of the keyed frame).
+    let tail = (|| {
+        let receivers: Vec<bool> = if local_base.is_some() {
+            air_refs
+                .iter()
+                .map(|air| local_bytes::receives_local(air.bus_interactions()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Step 4's checks by name (and, under local lookups, by who receives a local bus).
+        check_named_tables(&names, &receivers, &counts, statement, format)?;
+        // The width is the AIR's, never the proof's; only the height is stated.
+        let shapes: Vec<(usize, usize)> = air_refs
+            .iter()
+            .zip(statement.table_num_vars)
+            .map(|(air, &num_vars)| (air.trace_layout().0, num_vars as usize))
+            .collect();
+        let stacks = frame_stacks(statement, &shapes, local_base, format, || {
+            air_refs
+                .iter()
+                .map(|air| local_bytes::sends_local(air.bus_interactions()))
+                .collect()
+        })?;
+        Ok::<_, Error>((shapes, stacks))
+    })();
+    #[cfg(test)]
+    keyed_frame_differential(&air_refs, &names, &counts, statement, format, &tail);
+    let (
+        shapes,
+        FrameStacks {
+            config,
+            order,
+            sizes,
+            stack_layouts,
+            domains,
+        },
+    ) = tail?;
+    drop(air_refs);
+    lap("stacks");
+    Ok(BlockFrame {
+        tag,
+        decoded: inputs.decoded.expect("the verifier decoded the ELF"),
+        page_configs: counts.page_configs,
+        page_tables: counts.page_tables,
+        airs,
+        shapes,
+        config,
+        order,
+        sizes,
+        stack_layouts,
+        domains,
+        local_base,
+        proof_options: proof_options.clone(),
+    })
+}
 
+/// Steps 1-3 of the frame (design D-ROUTE2-FIXED-ADMISSION 1.2): the statement's structure, its
+/// pages and its heights, and the CPU heights with the AIR inputs' own refusals
+/// ([`crate::check_air_inputs`], audit pin N4-1). ONE function: [`block_frame_laps`] and route 2's
+/// AIR-free frame ([`keyed_frame`]) both run it.
+#[derive(Clone)]
+pub(crate) struct FrameCounts {
+    pub(crate) words: [usize; 7],
+    pub(crate) calls: Vec<(crate::call_tables::CallTable, usize)>,
+    pub(crate) page_configs: Vec<crate::tables::page::PageConfig>,
+    pub(crate) page_tables: Vec<crate::tables::page_w::PageTable>,
+    /// Every table but the LOCAL_BYTES ones.
+    pub(crate) expected: usize,
+    pub(crate) local_count: usize,
+    pub(crate) cpu_heights: Vec<usize>,
+}
+
+impl FrameCounts {
+    /// The block's families' counts (HALT included, as `block_airs` builds it).
+    pub(crate) fn families<'a>(&'a self, table_counts: &'a TableCounts) -> crate::FamilyCounts<'a> {
+        crate::FamilyCounts {
+            table_counts,
+            include_halt: true,
+            words: self.words,
+            calls: &self.calls,
+            page_tables: &self.page_tables,
+            local: self.local_count,
+        }
+    }
+
+    /// Where the LOCAL_BYTES tables start, under local lookups.
+    pub(crate) fn local_base(&self, format: &BlockFormat) -> Option<usize> {
+        format.local_lookups().then_some(self.expected)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only (audit pin N4-1's mutant): [`frame_counts`] leaves out the AIR inputs' rule.
+    pub(crate) static SKIP_AIR_INPUT_CHECK_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// [`FrameCounts`] of `statement` over the parsed `program`; `lap` is called once the pages are
+/// cut.
+pub(crate) fn frame_counts(
+    statement: BlockStatement<'_>,
+    genesis: &mut dyn FnMut() -> Vec<crate::tables::page::PageConfig>,
+    format: &BlockFormat,
+    lap: &mut dyn FnMut(&'static str),
+) -> Result<FrameCounts, Error> {
     validate_block_counts(statement.table_counts)?;
     let max_pages = crate::tables::page::max_private_input_pages();
     if statement.num_private_input_pages > max_pages {
@@ -160,8 +349,8 @@ pub(crate) fn block_frame_laps(
     // page by page (and so before any page table, or any page's fixed
     // column, is built from them).
     check_runtime_pages(statement.runtime_page_ranges)?;
-    let page_configs = Traces::page_configs_from_elf_and_runtime(
-        program,
+    let page_configs = Traces::page_configs_with_runtime(
+        genesis(),
         statement.runtime_page_ranges,
         statement.num_private_input_pages,
         max_block_pages(page_room, format),
@@ -176,8 +365,8 @@ pub(crate) fn block_frame_laps(
         ));
     };
     // Under local lookups the LOCAL_BYTES tables come after every other: how
-    // many is the statement's, held below to one a group with a local
-    // sender.
+    // many is the statement's, held to one a group with a local sender by
+    // [`check_local_groups`] in [`frame_stacks`] (step 5).
     let local_count = if format.local_lookups() {
         num_tables.checked_sub(expected).ok_or_else(|| {
             Error::InvalidTableCounts(format!(
@@ -196,7 +385,7 @@ pub(crate) fn block_frame_laps(
     // their AIRs built.
     check_group_count(statement.groups.len(), format.max_groups)?;
     // A group holds at most one LOCAL_BYTES table ([`check_local_groups`],
-    // below, holds them to one a group with a local sender): more of them
+    // in [`frame_stacks`], holds them to one a group with a local sender): more of them
     // than groups is refused here, before any of their AIRs is built.
     if local_count > statement.groups.len() {
         return Err(Error::InvalidTableCounts(format!(
@@ -208,99 +397,104 @@ pub(crate) fn block_frame_laps(
     check_table_heights(statement.table_num_vars)?;
     check_bitwise_height(statement.table_num_vars)?;
     check_chunked_heights(statement.table_counts, statement.table_num_vars)?;
-
     let cpu_heights = block_cpu_heights(statement.table_counts, statement.table_num_vars)?;
-    let tag = block_format_tag(format);
-    let inputs = BlockAirInputs::new(proof_options, program, cpu_heights, statement.public_output)?
-        .decoded(program, elf_bytes, &tag)?;
-    // The page tables are built straight from the list.
-    let mut airs = block_airs(
-        program,
-        proof_options,
-        statement.table_counts,
-        &inputs,
-        format.keccak_rnd,
-        format.ecdas,
-    );
-    airs.with_word_memory_at(proof_options, words, &page_configs, format.page_run_log2)?;
-    airs.with_call_tables(proof_options, &calls)?;
-    airs.with_local_bytes(proof_options, local_count);
-    lap("airs");
-    // The CPU heights were read at `cpu_proof_start`: the tables must be there.
-    airs.check_cpu_position(statement.table_counts)?;
-    let air_refs = airs.air_refs();
-    if air_refs.len() != num_tables {
+    // The AIR inputs' refusals (CPU heights, the output), with or without the AIRs (N4-1).
+    #[cfg(test)]
+    let skip = SKIP_AIR_INPUT_CHECK_FOR_TEST.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skip = false;
+    if !skip {
+        crate::check_air_inputs(&cpu_heights, statement.public_output)?;
+    }
+    Ok(FrameCounts {
+        words,
+        calls,
+        page_configs,
+        page_tables,
+        expected,
+        local_count,
+        cpu_heights,
+    })
+}
+
+/// Step 4's checks by table NAME ([`crate::table_names`]: the AIR set's names, or the family
+/// order's without it): the word, call, PAGE_W, page-table and residual heights, and under local
+/// lookups the local receivers (`receivers[i]`: table `i` receives on a local bus) and the
+/// LOCAL_BYTES heights. One function for both frames.
+pub(crate) fn check_named_tables(
+    names: &[String],
+    receivers: &[bool],
+    counts: &FrameCounts,
+    statement: BlockStatement<'_>,
+    format: &BlockFormat,
+) -> Result<(), Error> {
+    let num_tables = statement.table_num_vars.len();
+    if names.len() != num_tables {
         return Err(Error::InvalidTableCounts(format!(
             "the layout has {} tables, the statement {num_tables}",
-            air_refs.len(),
+            names.len(),
         )));
     }
+    let named = || {
+        names
+            .iter()
+            .map(String::as_str)
+            .zip(statement.table_num_vars)
+            .map(|(name, &num_vars)| (name, num_vars))
+    };
     // Every word table at most the block's chunk.
-    check_word_heights(
-        air_refs
-            .iter()
-            .zip(statement.table_num_vars)
-            .map(|(air, &num_vars)| (air.name(), num_vars)),
-    )?;
+    check_word_heights(named())?;
     // Every call table at most its kind's cap.
-    check_call_heights(
-        &calls,
-        air_refs
-            .iter()
-            .zip(statement.table_num_vars)
-            .map(|(air, &num_vars)| (air.name(), num_vars)),
-    )?;
+    check_call_heights(&counts.calls, named())?;
     // Every PAGE_W table at its one height.
-    check_page_w_heights(
-        air_refs
-            .iter()
-            .zip(statement.table_num_vars)
-            .map(|(air, &num_vars)| (air.name(), num_vars)),
-    )?;
+    check_page_w_heights(named())?;
     // Every page table at its place, name and height, as the verifier cut
-    // them.
-    check_page_table_heights(
-        &page_tables,
-        first_page_index(&airs)?,
-        air_refs
-            .iter()
-            .zip(statement.table_num_vars)
-            .map(|(air, &num_vars)| (air.name(), num_vars)),
-    )?;
+    // them: the page family's start in the one family order (audit pin N4-2).
+    let first_page = if counts.page_tables.is_empty() {
+        names.len()
+    } else {
+        let families = counts.families(statement.table_counts);
+        crate::family_start(crate::AirFamily::Page, |f| families.count(f))
+    };
+    check_page_table_heights(&counts.page_tables, first_page, named())?;
     // MEMW_R's slots hold the residual register tables, their rows capped.
     check_residual_rows(
-        air_refs
-            .iter()
-            .zip(statement.table_num_vars)
-            .filter(|(air, _)| air.name().starts_with("MEMW_R["))
-            .map(|(_, &num_vars)| num_vars),
+        named()
+            .filter(|(name, _)| name.starts_with("MEMW_R["))
+            .map(|(_, num_vars)| num_vars),
     )?;
     // Under local lookups: every receiver of a local bus is a LOCAL_BYTES
     // table, and every LOCAL_BYTES table is 2^16 rows.
-    let local_base = format.local_lookups().then_some(expected);
-    if let Some(base) = local_base {
-        check_local_airs(&air_refs, statement.table_num_vars, base)?;
+    if let Some(base) = counts.local_base(format) {
+        check_local_tables(names, receivers, statement.table_num_vars, base)?;
     }
-    // The width is the AIR's, never the proof's; only the height is stated.
-    let shapes: Vec<(usize, usize)> = air_refs
-        .iter()
-        .zip(statement.table_num_vars)
-        .map(|(air, &num_vars)| (air.trace_layout().0, num_vars as usize))
-        .collect();
-    let config = format.chain_config(&shapes);
-    drop(air_refs);
-    lap("checks");
+    Ok(())
+}
 
+/// Step 5 of the frame: the chain config, the groups, their stacks and the polynomial budget.
+pub(crate) struct FrameStacks {
+    pub(crate) config: multilinear::whir_chain::ChainConfig,
+    pub(crate) order: Vec<usize>,
+    pub(crate) sizes: Vec<usize>,
+    pub(crate) stack_layouts: Vec<multilinear::stacking::StackedLayout>,
+    pub(crate) domains: Vec<multilinear::whir::Domain<F>>,
+}
+
+/// [`FrameStacks`] from every table's shape; `senders` (read only under local lookups) says which
+/// tables send on a local bus. One function for both frames.
+pub(crate) fn frame_stacks(
+    statement: BlockStatement<'_>,
+    shapes: &[(usize, usize)],
+    local_base: Option<usize>,
+    format: &BlockFormat,
+    senders: impl FnOnce() -> Vec<bool>,
+) -> Result<FrameStacks, Error> {
+    let config = format.chain_config(shapes);
     // The groups are the statement's; their stacks are built here, from the
     // shapes and the verifier's stack cap.
     let order = validate_groups(statement.groups, shapes.len())?;
     if let Some(base) = local_base {
-        let senders: Vec<bool> = airs
-            .air_refs()
-            .iter()
-            .map(|air| local_bytes::sends_local(air.bus_interactions()))
-            .collect();
-        check_local_groups(statement.groups, &senders, base)?;
+        check_local_groups(statement.groups, &senders(), base)?;
     }
     let sizes: Vec<usize> = statement.groups.iter().map(Vec::len).collect();
     let group_shapes: Vec<(usize, usize)> = order.iter().map(|&i| shapes[i]).collect();
@@ -330,21 +524,169 @@ pub(crate) fn block_frame_laps(
             )));
         }
     }
-    lap("stacks");
-    Ok(BlockFrame {
-        tag,
-        decoded: inputs.decoded.expect("the verifier decoded the ELF"),
-        page_configs,
-        page_tables,
-        airs,
-        shapes,
+    Ok(FrameStacks {
         config,
         order,
         sizes,
         stack_layouts,
         domains,
+    })
+}
+
+/// What route 2's AIR-free frame reads of a record kind (design N3; the fixed key's kind record):
+/// its width, whether it receives on a local bus and whether it sends on one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KindFacts {
+    pub(crate) width: usize,
+    pub(crate) receives_local: bool,
+    pub(crate) sends_local: bool,
+}
+
+/// Route 2's AIR-free frame (design N3, front end K): steps 1-5 of [`block_frame_laps`] with every
+/// AIR read replaced by a kind's facts (`facts`, by `slot_plan::kind_of` of the table's name).
+/// Steps 1-3 and the checks of 4 and 5 are the same functions; the table names come from the
+/// family order ([`crate::table_names`]).
+pub(crate) struct KeyedFrame {
+    pub(crate) counts: FrameCounts,
+    pub(crate) names: Vec<String>,
+    pub(crate) kinds: Vec<String>,
+    pub(crate) shapes: Vec<(usize, usize)>,
+    pub(crate) stacks: FrameStacks,
+    pub(crate) local_base: Option<usize>,
+}
+
+/// [`KeyedFrame`] of `statement` over the ELF's pages by kind (`genesis`, [`light_page_configs`]:
+/// the key's ELF frame; never the ELF's bytes, which the prepared stack binds).
+pub(crate) fn keyed_frame(
+    statement: BlockStatement<'_>,
+    genesis: &[crate::tables::page::PageConfig],
+    format: &BlockFormat,
+    facts: &dyn Fn(&str) -> Option<KindFacts>,
+) -> Result<KeyedFrame, Error> {
+    check_memory_format(format)?;
+    check_table_count(statement.table_num_vars.len())?;
+    let counts = frame_counts(statement, &mut || genesis.to_vec(), format, &mut |_| {})?;
+    keyed_frame_from(counts, statement, format, facts)
+}
+
+/// The ELF's page list as the AIR-free frame reads it: each page's base, private flag and kind
+/// (`page_w::page_kind`: a page with a nonzero byte is a PAGE_W page, any other a zero page), its
+/// bytes left out (one nonzero byte marks a PAGE_W page). The frame cuts the same page tables from
+/// it as from the full list; the pages' bytes are not a frame input (the prepared stack binds them).
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
+pub(crate) fn light_page_configs(
+    configs: &[crate::tables::page::PageConfig],
+) -> Vec<crate::tables::page::PageConfig> {
+    configs
+        .iter()
+        .map(|c| crate::tables::page::PageConfig {
+            page_base: c.page_base,
+            init_values: (crate::tables::page_w::page_kind(c)
+                == crate::tables::page_w::PageTableKind::Page)
+                .then(|| vec![1u8]),
+            is_private_input: c.is_private_input,
+        })
+        .collect()
+}
+
+/// [`keyed_frame`] past steps 1-3.
+pub(crate) fn keyed_frame_from(
+    counts: FrameCounts,
+    statement: BlockStatement<'_>,
+    format: &BlockFormat,
+    facts: &dyn Fn(&str) -> Option<KindFacts>,
+) -> Result<KeyedFrame, Error> {
+    let names = crate::table_names(&counts.families(statement.table_counts));
+    let num_tables = statement.table_num_vars.len();
+    if names.len() != num_tables {
+        return Err(Error::InvalidTableCounts(format!(
+            "the layout has {} tables, the statement {num_tables}",
+            names.len(),
+        )));
+    }
+    let kinds: Vec<String> = names.iter().map(|n| slot_plan::kind_of(n)).collect();
+    let table_facts: Vec<KindFacts> = kinds
+        .iter()
+        .map(|kind| {
+            facts(kind).ok_or_else(|| {
+                Error::InvalidTableCounts(format!("kind {kind} is not in the fixed key"))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let local_base = counts.local_base(format);
+    let receivers: Vec<bool> = table_facts.iter().map(|f| f.receives_local).collect();
+    check_named_tables(&names, &receivers, &counts, statement, format)?;
+    let shapes: Vec<(usize, usize)> = table_facts
+        .iter()
+        .zip(statement.table_num_vars)
+        .map(|(f, &num_vars)| (f.width, num_vars as usize))
+        .collect();
+    let stacks = frame_stacks(statement, &shapes, local_base, format, || {
+        table_facts.iter().map(|f| f.sends_local).collect()
+    })?;
+    Ok(KeyedFrame {
+        counts,
+        names,
+        kinds,
+        shapes,
+        stacks,
         local_base,
     })
+}
+
+/// Tests only: the keyed frame on the AIR frame's statement, each kind's facts read from the AIR
+/// set, against the AIR frame's steps 4-5 (`tail`): the same refusal or the same shapes, order,
+/// group sizes and stacks. A kind whose tables disagree on their facts skips the comparison (the
+/// key could not hold it; the census test counts such kinds).
+#[cfg(test)]
+fn keyed_frame_differential(
+    air_refs: &[AirRef<'_>],
+    names: &[String],
+    counts: &FrameCounts,
+    statement: BlockStatement<'_>,
+    format: &BlockFormat,
+    tail: &Result<(Vec<(usize, usize)>, FrameStacks), Error>,
+) {
+    let mut by_kind: std::collections::HashMap<String, KindFacts> = Default::default();
+    for (air, name) in air_refs.iter().zip(names) {
+        let f = KindFacts {
+            width: air.trace_layout().0,
+            receives_local: local_bytes::receives_local(air.bus_interactions()),
+            sends_local: local_bytes::sends_local(air.bus_interactions()),
+        };
+        match by_kind.entry(slot_plan::kind_of(name)) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(f);
+            }
+            std::collections::hash_map::Entry::Occupied(o) if *o.get() != f => return,
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
+    let keyed = keyed_frame_from(counts.clone(), statement, format, &|k| {
+        by_kind.get(k).copied()
+    });
+    match (tail, &keyed) {
+        (Err(a), Err(b)) => assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "the keyed frame refuses with another reason"
+        ),
+        (Ok((shapes, st)), Ok(k)) => {
+            assert_eq!(*shapes, k.shapes, "the keyed frame's shapes");
+            assert_eq!(st.order, k.stacks.order, "the keyed frame's order");
+            assert_eq!(st.sizes, k.stacks.sizes, "the keyed frame's group sizes");
+            assert_eq!(
+                format!("{:?}", st.stack_layouts),
+                format!("{:?}", k.stacks.stack_layouts),
+                "the keyed frame's stacks"
+            );
+        }
+        (a, b) => panic!(
+            "the AIR frame gives {:?}, the keyed frame {:?}",
+            a.as_ref().err(),
+            b.as_ref().err()
+        ),
+    }
 }
 
 /// The frame's static check of local lookups, over the verifier's own AIR
@@ -353,28 +695,40 @@ pub(crate) fn block_frame_laps(
 /// verifier's own check that every local receiver reads fixed columns only,
 /// this is what makes each group's local argue a lookup into a table the
 /// verifier fixes.
+#[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
 pub(crate) fn check_local_airs(
     air_refs: &[AirRef<'_>],
     table_num_vars: &[u8],
     base: usize,
 ) -> Result<(), Error> {
-    for (i, air) in air_refs.iter().enumerate() {
-        let local_receiver = air
-            .bus_interactions()
-            .iter()
-            .any(|b| !b.is_sender && local_bytes::LOCAL_BUSES.contains(&b.bus_id));
-        let is_local_bytes = air.name().starts_with("LOCAL_BYTES[");
+    let names: Vec<String> = air_refs.iter().map(|air| air.name().to_string()).collect();
+    let receivers: Vec<bool> = air_refs
+        .iter()
+        .map(|air| local_bytes::receives_local(air.bus_interactions()))
+        .collect();
+    check_local_tables(&names, &receivers, table_num_vars, base)
+}
+
+/// [`check_local_airs`] by table name and local receiver flag (`receivers[i]`: table `i` receives
+/// on a local bus): the check both frames run.
+pub(crate) fn check_local_tables(
+    names: &[String],
+    receivers: &[bool],
+    table_num_vars: &[u8],
+    base: usize,
+) -> Result<(), Error> {
+    for (i, name) in names.iter().enumerate() {
+        let local_receiver = receivers.get(i).copied().unwrap_or(false);
+        let is_local_bytes = name.starts_with("LOCAL_BYTES[");
         if i < base && (local_receiver || is_local_bytes) {
             return Err(Error::InvalidTableCounts(format!(
-                "{} (table {i}) receives a local bus: only LOCAL_BYTES does",
-                air.name()
+                "{name} (table {i}) receives a local bus: only LOCAL_BYTES does"
             )));
         }
         if i >= base {
             if !is_local_bytes {
                 return Err(Error::InvalidTableCounts(format!(
-                    "table {i} after the run's tables is {}, not LOCAL_BYTES",
-                    air.name()
+                    "table {i} after the run's tables is {name}, not LOCAL_BYTES"
                 )));
             }
             if usize::from(table_num_vars[i]) != local_bytes::LOG_ROWS {
@@ -517,7 +871,8 @@ pub(crate) fn verify_block_whir_traced(
             format.argue,
         )));
     }
-    let frame = block_frame(proof.statement(), elf_bytes, proof_options, format)?;
+    let (frame, labels) =
+        admit_block_statement(proof.statement(), elf_bytes, proof_options, format)?;
     let BlockFrame {
         airs,
         page_configs,
@@ -616,7 +971,7 @@ pub(crate) fn verify_block_whir_traced(
             buses: &local_bytes::LOCAL_BUSES,
             argues,
         });
-        multilinear_block::block_verify_with::<_, _, _>(
+        multilinear_block::block_verify_labeled::<_, _, _>(
             &proof.proof,
             &proof.commit_ood,
             &proof.argues,
@@ -631,6 +986,7 @@ pub(crate) fn verify_block_whir_traced(
             &mut transcript,
             argue_checks,
             local,
+            &labels,
         )
         .map_err(BlockRefusal::Proof)
     })

@@ -252,7 +252,11 @@ pub(crate) fn cluster_plan_from(
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
-    let plan = WhirBlockPlan::derive_blake3_with_share_from(
+    let regime = match map {
+        Some(_) => super::whir_block::LabelRegime::RangeMap,
+        None => super::whir_block::LabelRegime::Block,
+    };
+    let plan = WhirBlockPlan::derive_blake3_regime(
         program,
         options,
         format,
@@ -261,6 +265,7 @@ pub(crate) fn cluster_plan_from(
         prepared,
         false,
         Some(CapMux::Packed),
+        regime,
     )?;
     match map {
         Some(map) => plan.with_cluster_leaf_map(map),
@@ -935,7 +940,7 @@ pub(crate) fn prove_closed_leaf(
     )
 }
 
-/// Each leaf's group points in leaf order: what a 0x83 range file carries
+/// Each leaf's group points in leaf order: what a 0x84 range file carries
 /// (`last_level::CLUSTER_COMPRESSION_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
 
@@ -982,7 +987,7 @@ impl JoinFormat {
     }
 }
 
-/// A 0x83 file's plan, its leaf map's bounds and its leaves' point sets,
+/// A 0x84 file's plan, its leaf map's bounds and its leaves' point sets,
 /// as `check_range_compression` reads them (tests: the leaves in pieces
 /// against their whole builds).
 #[cfg(all(test, feature = "test-security"))]
@@ -1018,11 +1023,11 @@ fn range_file_leaves(
     (plan, bounds, points)
 }
 
-/// A test's edit of a 0x83 file's point sets ([`range_file_with_edited_points`]).
+/// A test's edit of a 0x84 file's point sets ([`range_file_with_edited_points`]).
 #[cfg(test)]
 type PointsEdit = Box<dyn Fn(&mut LeafPoints)>;
 
-/// A 0x83 file's leaf map, point sets and final body, after checking that it
+/// A 0x84 file's leaf map, point sets and final body, after checking that it
 /// verifies under `level`; then each point set in `sets`, one coordinate
 /// changed, verified again: the refusals in order.
 #[cfg(test)]
@@ -1048,7 +1053,7 @@ fn range_file_with_a_changed_point(
     (leaves, points.len(), refusals)
 }
 
-/// A 0x83 file's leaf count and point sets, after checking that it verifies
+/// A 0x84 file's leaf count and point sets, after checking that it verifies
 /// under `level`; then the file with each of `edits` applied to its point
 /// sets (its map and final body kept), verified again: the verdicts in order.
 #[cfg(test)]
@@ -1299,7 +1304,7 @@ fn beside_the_prove<T: Send>(work: impl FnOnce() -> Result<T, String> + Send) ->
 #[cfg(feature = "parallel")]
 const CLAIMS_LANE_THREADS: usize = 4;
 
-/// Test only: the 0x83 range file of `leaves` under `plan` and `map`, their
+/// Test only: the 0x84 range file of `leaves` under `plan` and `map`, their
 /// join proved at `compression`'s format, then its wrap, as the range
 /// reference ships it.
 #[cfg(all(test, feature = "test-security"))]
@@ -2446,8 +2451,8 @@ pub struct UncheckedClusterFile<'elf> {
     proved_at: Instant,
 }
 
-/// The published file a shipment's check reads: a 0x83 range file under
-/// `map`, or with no map (one range) a version-5 file.
+/// The published file a shipment's check reads: a 0x84 range file under
+/// `map`, or with no map (one range) a version-7 file.
 struct ShipmentCheck {
     map: Option<LeafMap>,
     compression: ProofCompression,
@@ -2562,7 +2567,7 @@ pub(crate) fn check_shipment(
     })
 }
 
-/// The coordinator's check of a 0x83 range file: the public verifier's
+/// The coordinator's check of a 0x84 range file: the public verifier's
 /// derivation on the host, under the coordinator's map, which the file must
 /// carry.
 pub(crate) fn check_range_shipment(

@@ -135,6 +135,19 @@ pub(super) fn emit_grinding_check(
     nonce: Felt,
     factor: u8,
 ) {
+    emit_grinding_check_live(b, seed, nonce, factor, None)
+}
+
+/// [`emit_grinding_check`] under a liveness cell (route 2's inert-capable body): each wanted
+/// zero bit is multiplied by `live` before its assertion, so an inert body's nonce is not a
+/// refusal; with `None` the emission is the native one.
+pub(super) fn emit_grinding_check_live(
+    b: &mut LfmBuilder,
+    seed: super::edsl::WrapDigest,
+    nonce: Felt,
+    factor: u8,
+    live: Option<Felt>,
+) {
     assert!(
         (1..=64).contains(&factor),
         "a grinding factor is in 1..=64 (grinding.rs:22-25), got {factor}"
@@ -184,6 +197,10 @@ pub(super) fn emit_grinding_check(
             }
         };
         let v = Felt(bits[8 * (byte % 4) + bit].addr());
+        let v = match live {
+            Some(l) => b.mul(v, l),
+            None => v,
+        };
         b.assert_eq(v, zero);
     }
 }
