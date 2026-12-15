@@ -252,7 +252,7 @@ impl Wire for Commitment {
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
         let mut d = [0u8; 32];
         d.copy_from_slice(r.take(32)?);
-        Ok(d)
+        Ok(crate::b2h::from32(d))
     }
 }
 
@@ -1506,7 +1506,7 @@ pub fn census(proof: &WlfmProof) -> Census {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 
@@ -1659,7 +1659,7 @@ mod tests {
 
         let a = [0u8; 32];
         let proof = Path {
-            merkle_path: vec![a, a],
+            merkle_path: vec![crate::b2h::from32(a), a],
         };
         let mut out = Out::new(true);
         out.tight = true;

@@ -105,6 +105,7 @@ pub mod mul_mu_carrier_poc;
 #[cfg(test)]
 pub mod mul_tests;
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub mod multilinear_table_tests;
 #[cfg(test)]
 pub mod ood_window_ir_tests;
@@ -155,6 +156,7 @@ pub mod windowed_builder_tests;
 pub mod word_chunks_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub mod word_memory_block_tests;
 
 pub mod shift_tests;

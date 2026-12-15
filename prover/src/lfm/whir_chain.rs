@@ -2350,7 +2350,7 @@ pub fn try_push_round_words(
                 .ood_value
                 .as_ref()
                 .ok_or_else(|| format!("round {r}: missing out-of-domain value"))?;
-            push_node(words, root, shape.digest_words);
+            push_node(words, &crate::b2h::to32(root), shape.digest_words);
             words.push(ext_word(ood));
             // The round form opens no successor: its round carries its cap.
             continue;
@@ -2472,7 +2472,7 @@ fn push_openings(
             .map_or(0, |o| o.proof.merkle_path.len().saturating_sub(owner_cap));
         if let Some(owner) = openings.first() {
             for node in &owner.proof.merkle_path[owner_split..] {
-                push_node(words, node, dw);
+                push_node(words, &crate::b2h::to32(node), dw);
             }
         }
         for (i, opening) in openings.iter().enumerate() {
@@ -2485,7 +2485,7 @@ fn push_openings(
                 &opening.proof.merkle_path[..]
             };
             for node in path {
-                push_node(words, node, dw);
+                push_node(words, &crate::b2h::to32(node), dw);
             }
         }
     }
@@ -2511,7 +2511,7 @@ fn push_openings(
                             let path = &owner.proof.merkle_path;
                             let split = path.len().saturating_sub(owner_cap);
                             for node in &path[split..] {
-                                push_node(words, node, dw);
+                                push_node(words, &crate::b2h::to32(node), dw);
                             }
                             split
                         })
@@ -2529,7 +2529,7 @@ fn push_openings(
                         _ => &path[..],
                     };
                     for node in path {
-                        push_node(words, node, dw);
+                        push_node(words, &crate::b2h::to32(node), dw);
                     }
                 }
             }

@@ -705,7 +705,7 @@ impl Joiner {
 
     /// Adds one piece's output, the piece checked from `start`.
     pub(crate) fn add(&mut self, out: PieceOut, start: &PieceStart) -> Result<(), Refusal> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         super::pieces_oracle_tests::record_piece(&out);
         let PieceOut {
             first_addr,

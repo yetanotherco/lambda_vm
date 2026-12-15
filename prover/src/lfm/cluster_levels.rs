@@ -209,7 +209,7 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
         if let Some(leaf) = leaf {
             h.update(leaf.to_le_bytes());
         }
-        h.finalize().into()
+        crate::b2h::from32(h.finalize())
     };
     Ok(ClusterBounds {
         leaves: (0..leaves as u32)
@@ -390,7 +390,7 @@ fn join_level(
             layout,
             |b, legs, layout| bind_and_publish(b, legs, layout, true),
         )?);
-        return levels::build_level_admitting(program, rounds, (stop, 2), last, bound);
+        return levels::build_level_admitting(program, rounds, (stop, 2), last, crate::b2h::to32o(bound));
     }
     levels::build_level_bound(
         join_program(children, layout)?,
@@ -398,7 +398,7 @@ fn join_level(
         on_host,
         (stop, 2),
         last,
-        bound,
+        crate::b2h::to32o(bound),
     )
 }
 
@@ -428,7 +428,7 @@ fn build_leaf_program(
         on_host,
         (LevelStop::DEFAULT, 1),
         LastLevel::pinned(),
-        bound,
+        crate::b2h::to32o(bound),
     )
 }
 
@@ -530,7 +530,7 @@ impl LeafPrebuild {
         clock: Clock,
     ) -> Result<Self, String> {
         let mut pre =
-            levels::prepare_level_program(&program, rounds, (LevelStop::DEFAULT, 1), last, bound)?;
+            levels::prepare_level_program(&program, rounds, (LevelStop::DEFAULT, 1), last, crate::b2h::to32o(bound))?;
         hold_prefixes_in_prebuild(&mut pre)?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
@@ -674,7 +674,7 @@ fn prepare_admitted<T, B: Send>(
                 rounds,
                 (format.stop, index),
                 format.last,
-                bound,
+                crate::b2h::to32o(bound),
             )
             .and_then(|mut pre| {
                 hold_prefixes_in_prebuild(&mut pre)?;
@@ -1183,7 +1183,7 @@ fn prove_range_wrap(
                         false,
                         (format.stop, index + 1),
                         format.last,
-                        child.artifacts.bound,
+                        crate::b2h::to32o(child.artifacts.bound),
                     )?;
                     (level, None)
                 };
@@ -1502,7 +1502,7 @@ fn check_range_compression(
                 on_host,
                 (stop, index + 1),
                 last,
-                child.artifacts.bound,
+                crate::b2h::to32o(child.artifacts.bound),
             )?
             .build
             .artifacts;
@@ -2287,7 +2287,7 @@ fn build_join_program(
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
     let level =
-        levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
+        levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, crate::b2h::to32o(bound))?;
     clock.mark("join-build-end");
     Ok(level)
 }

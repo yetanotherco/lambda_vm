@@ -315,7 +315,7 @@ pub(crate) fn prepare_as_level_bound(
         prepare(want_rate, want_levers)?
     };
     if pre.artifacts().prep.is_bound() {
-        pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
+        pre.bind(crate::b2h::from32(bound.ok_or("a bound level is bound to a statement")?))?;
     }
     Ok(pre)
 }
@@ -1411,7 +1411,7 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+    let pre = prepare_as_level_bound(stop, index, last, crate::b2h::to32o(bound), |rate, levers| {
         prepare_level_as(&program, rate, levers, rounds)
     })?;
     Ok((program, pre, marks))
@@ -2419,7 +2419,7 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
+        prepare_as_level_bound(stop, index, last, crate::b2h::to32o(bound), |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })
     };
@@ -2726,7 +2726,7 @@ pub(crate) fn derive_levels_bound(
             on_host,
             (stop, levels.len() + 1),
             last,
-            child.artifacts.bound,
+            crate::b2h::to32o(child.artifacts.bound),
         )?);
     }
     Ok(levels)
@@ -3262,7 +3262,7 @@ fn verify_levels_with_points(
             name: "level 1",
             at: (stop, 1),
             last: last_level,
-            bound: *plan.id(),
+            bound: crate::b2h::from32(*plan.id()),
         },
         points[0],
         grouped,
@@ -3420,7 +3420,7 @@ fn upper_levels(
             child.artifacts.rounds,
             (stop, index),
             last_level,
-            child.artifacts.bound,
+            crate::b2h::to32o(child.artifacts.bound),
         )?;
         stamp_build(index, &level.build, lap);
         let Level { program, build } = level;
@@ -3542,7 +3542,7 @@ fn level1_with_points<'a>(
             name: "level 1",
             at: (stop, 1),
             last: last_level,
-            bound: *plan.id(),
+            bound: crate::b2h::from32(*plan.id()),
         },
         points,
         grouped,
@@ -3577,7 +3577,7 @@ fn pieces_level_shape(
         real: pieces.totals,
         width,
     };
-    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
+    let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(crate::b2h::to32(bound)))?;
     Ok((rows, build))
 }
 
@@ -3591,7 +3591,7 @@ pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>
         &pieces,
         (LevelStop::DEFAULT, 1),
         DEFAULT_BLOCK_LAST,
-        *plan.id(),
+        crate::b2h::from32(*plan.id()),
     )?;
     Ok(build
         .artifacts
@@ -4112,7 +4112,7 @@ pub(super) fn level1_on_one_builder(
             name: "level 1 on one builder",
             at: (LevelStop::DEFAULT, 1),
             last: DEFAULT_BLOCK_LAST,
-            bound: *plan.id(),
+            bound: crate::b2h::from32(*plan.id()),
         },
         points,
         false,

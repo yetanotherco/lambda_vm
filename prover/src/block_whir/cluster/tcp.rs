@@ -1692,12 +1692,12 @@ fn prove_as<'a>(
         let challenges = sealed.replay(&mut post);
         let digest = sealed.digest();
         #[cfg(test)]
-        SEAL_DIGEST.with(|sealed| sealed.set(Some(digest)));
+        SEAL_DIGEST.with(|sealed| sealed.set(Some(crate::b2h::to32(digest))));
         (
             Bind {
                 leaf_statement: statement.to_owned(),
                 plan: sealed,
-                digest,
+                digest: crate::b2h::to32(digest),
                 challenges,
             },
             post,
@@ -2054,7 +2054,7 @@ fn worker_child(
         ));
     }
     let artifacts = artifacts
-        .into_artifacts(rounds, Some(bound))
+        .into_artifacts(rounds, Some(crate::b2h::from32(bound)))
         .map_err(fail)?;
     let tables = artifacts.table_num_vars.len();
     if !within_worker_leaf_cap(tables, groups) {
@@ -2124,7 +2124,7 @@ fn build_join_from_artifacts(
             groups[leaf],
             &layout,
             rounds,
-            bounds.leaves[leaf],
+            crate::b2h::to32(bounds.leaves[leaf]),
         )
     })?;
     clock.mark("leaf-artifacts-ready");
@@ -2874,7 +2874,7 @@ impl Worker<'_> {
         let mut post = multilinear::whir_hash::whir_sponge();
         if bind.plan.statement != plan.statement
             || bind.plan.groups.len() != plan.owners.len()
-            || bind.plan.digest() != bind.digest
+            || crate::b2h::to32(bind.plan.digest()) != bind.digest
             || !bind
                 .plan
                 .groups
@@ -3070,7 +3070,7 @@ impl Worker<'_> {
                         let artifacts = faulted_shapes(
                             LeafArtifacts::from_build(&child.artifacts),
                             level_rounds(&plan),
-                            child.artifacts.bound,
+                            crate::b2h::to32o(child.artifacts.bound),
                         )?;
                         #[cfg(all(test, feature = "test-security"))]
                         let artifacts = if fault_is("early-other-program") {

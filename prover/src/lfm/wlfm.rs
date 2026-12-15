@@ -2673,7 +2673,7 @@ pub(crate) fn prepare_wlfm_shape(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     let secs = t.elapsed().as_secs_f64();
     Ok(WlfmPrebuild {
@@ -2919,7 +2919,7 @@ pub(crate) fn prepare_wlfm_built(
             stacks: Vec::new(),
             evaluated,
             bound: None,
-            program_id: [0u8; 32],
+            program_id: crate::b2h::from32([0u8; 32]),
         };
         // ★ The identity here, not at the commit: with no prepared stack
         // every input to it is known now, and its column digests (a hash of
@@ -2967,7 +2967,7 @@ pub(crate) fn prepare_wlfm_built(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     Ok(WlfmPrebuild {
         artifacts,
@@ -3117,13 +3117,13 @@ pub fn digested_columns_digest(
             t.append_field_element(value);
         }
     }
-    Ok(t.state())
+    Ok(crate::b2h::from32(t.state()))
 }
 
 /// The words a parent publishes a 32-byte digest as: two words of `u32`
 /// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
 pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
-    super::proof_arena::commitment_words_for(digest, super::edsl::WrapHash::Blake3)
+    super::proof_arena::commitment_words_for(&crate::b2h::to32(digest), super::edsl::WrapHash::Blake3)
 }
 
 /// Each column's multilinear extension at `point`, `point[0]` its top
@@ -3586,16 +3586,16 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ([`check_bound`] refuses a digested level bound to none).
     if a.prep == WlfmPrep::Digested {
         h.update(b"DIGESTED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(a.bound.unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]));
     }
     // A last level the host evaluates whose level 1 is digested: no column
     // digest either (the host evaluates every column at its point), the
     // statement instead.
     if a.prep == WlfmPrep::EvaluatedBound {
         h.update(b"EVALUATED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(a.bound.unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]));
     }
-    h.finalize().into()
+    crate::b2h::from32(h.finalize())
 }
 
 /// Each column's Keccak-256 over its length and its values, eight
@@ -3610,7 +3610,7 @@ fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
         }
         let mut h = Keccak256::new();
         h.update(&bytes);
-        h.finalize().into()
+        crate::b2h::from32(h.finalize())
     };
     #[cfg(feature = "parallel")]
     {
