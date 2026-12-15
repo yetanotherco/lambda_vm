@@ -6927,7 +6927,7 @@ where
                                         }
                                         local_b = prover.bin_secs()[ran_before..].to_vec();
                                         let (local_proof, claims) = prover.finish()?;
-                                        fork.append_bytes(&own.state());
+                                        fork.append_bytes(&own.binding_state());
                                         local_argue = Some(local_proof);
                                         let global =
                                             ClassTables::split(&statements, &local.buses, false);
@@ -8139,7 +8139,7 @@ where
                         g,
                     )?;
                     if checks.local_state {
-                        fork.append_bytes(&own.state());
+                        fork.append_bytes(&own.binding_state());
                     }
                     let global = ClassTables::split(group_statements, buses, false);
                     batched::verify_argue_classed(

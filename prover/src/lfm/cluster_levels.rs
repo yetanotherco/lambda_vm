@@ -286,7 +286,7 @@ fn join_builder(
     ),
 ) -> Result<super::builder::LfmBuilder, String> {
     if !(2..=MAX_CLUSTER_LEAVES).contains(&children.len())
-        || layout.state_words != 2
+        || layout.state_words != super::whir_block::STATE_WORDS
         || !layout.has_sum
     {
         return Err("the join requires several BLAKE3 leaves with bus shares".into());

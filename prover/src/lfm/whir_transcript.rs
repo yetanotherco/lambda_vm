@@ -65,6 +65,23 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, &lanes);
     }
 
+    /// `append_bytes(&own.binding_state())` of a transcript's state (re-applies zf/sec160's
+    /// 111054770 at the widened state): the whole node-width state, 32 bytes (eight halves) at
+    /// 32-byte nodes and BLAKE2b-320's 40 (ten halves of three words) under `blake2b-320`, as the
+    /// host's group fork appends it (`IsTranscript::binding_state`). The state comes from
+    /// [`Self::state_digest_wide`].
+    pub fn absorb_state(&mut self, b: &mut LfmBuilder, digest: WrapDigest) {
+        let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
+        assert_eq!(
+            lanes.len(),
+            super::whir_block::STATE_WORDS,
+            "a published transcript state is one node wide"
+        );
+        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        halves.truncate(super::edsl::NODE_HALVES);
+        append_runtime_halves(&mut self.t, &halves);
+    }
+
     /// Absorb one 32-byte root: eight little-endian halves.
     pub fn absorb_digest_lanes(&mut self, _b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         assert_eq!(
@@ -106,6 +123,13 @@ impl WhirTranscript {
     /// finalizes a clone, with no reversal).
     pub fn state_digest(&mut self, b: &mut LfmBuilder) -> WrapDigest {
         self.t.state(b)
+    }
+
+    /// The state a statement publishes, at the node width
+    /// ([`TranscriptReplay::state_wide`]; `multilinear::whir_hash::sponge_state` on the host):
+    /// three words under `blake2b-320`, [`Self::state_digest`] otherwise.
+    pub fn state_digest_wide(&mut self, b: &mut LfmBuilder) -> WrapDigest {
+        self.t.state_wide(b)
     }
 
     /// Whether a runtime absorb here starts on a 4-byte boundary of the

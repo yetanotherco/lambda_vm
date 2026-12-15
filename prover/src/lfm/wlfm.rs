@@ -3129,10 +3129,11 @@ pub fn digested_table_head(table: usize, num_vars: u8, count: usize) -> [u8; DIG
 /// in table order ([`WlfmArtifacts::digested_tables`]), and the in-guest leg
 /// absorbs the same bytes in the same order. The BLAKE3 family's alone.
 ///
-/// ⛔ 256 bits, the whole state: the prover influences both sides of the
-/// comparison (the points in the file, and level 1's proof, hence the values
-/// the leg digests), so a wrong column is accepted only through a collision,
-/// and the digest is twice the 128-bit target.
+/// ⛔ The whole node-width state (`whir_hash::sponge_state`: 256 bits, 320
+/// under `blake2b-320`): the prover influences both sides of the comparison
+/// (the points in the file, and level 1's proof, hence the values the leg
+/// digests), so a wrong column is accepted only through a collision, and the
+/// digest is twice the security target.
 pub fn digested_columns_digest(
     program_id: &Commitment,
     tables: &[DigestedTable<'_>],
@@ -3152,16 +3153,14 @@ pub fn digested_columns_digest(
             t.append_field_element(value);
         }
     }
-    Ok(crate::b2h::from32(t.state()))
+    Ok(multilinear::whir_hash::sponge_state(&t))
 }
 
-/// The words a parent publishes a 32-byte digest as: two words of `u32`
-/// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
+/// The words a parent publishes a columns digest as: words of `u32` lanes at
+/// the node width ([`super::proof_arena::commitment_words_for`]), two for 32
+/// bytes and three for `blake2b-320`'s 40.
 pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
-    super::proof_arena::commitment_words_for(
-        &crate::b2h::to32(digest),
-        super::edsl::WrapHash::Blake3,
-    )
+    super::proof_arena::commitment_words_for(digest, super::edsl::WrapHash::Blake3)
 }
 
 /// Each column's multilinear extension at `point`, `point[0]` its top
@@ -3395,6 +3394,30 @@ fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<()
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod columns_digest_width_tests {
+    use super::*;
+
+    /// A columns digest is published whole at the node width
+    /// ([`super::super::wlfm_leg::DIGEST_PUBLIC_WORDS`] words: three, all 40
+    /// bytes, under `blake2b-320`), and a change in its last byte, in the
+    /// BLAKE2b-320 tail, is refused by the host's comparison.
+    #[test]
+    fn a_columns_digest_binds_its_last_byte() {
+        let program_id: Commitment = core::array::from_fn(|i| i as u8 + 3);
+        let digest = digested_columns_digest(&program_id, &[]).expect("digests");
+        let words = digest_words(&digest);
+        assert_eq!(words.len(), super::super::wlfm_leg::DIGEST_PUBLIC_WORDS);
+        assert!(compare_digest_words(&words, &words).is_ok());
+        let mut tampered = digest;
+        *tampered.last_mut().expect("a digest has bytes") ^= 1;
+        assert!(
+            compare_digest_words(&words, &digest_words(&tampered)).is_err(),
+            "a digest's last byte is bound"
+        );
+    }
 }
 
 /// ★ The prover's own check of a digested level's proof against its program:

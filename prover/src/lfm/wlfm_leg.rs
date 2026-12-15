@@ -661,7 +661,7 @@ fn emit_wlfm_leg_digesting(
             digested.len()
         ));
     }
-    let digest = digest.as_mut().map(|d| d.state_digest(b));
+    let digest = digest.as_mut().map(|d| d.state_digest_wide(b));
     b.set_arena_len(arena, at);
     #[cfg(test)]
     if let Some(fresh) = fresh_arena {
@@ -997,12 +997,13 @@ pub fn wlfm_leg_words(child: &WlfmChild) -> usize {
         }
 }
 
-/// The words a digested child's columns digest is published as: a BLAKE3
-/// digest's two words of four `u32` lanes, all 256 bits of the transcript's
-/// state. Not fewer: the prover influences both inputs the host compares, so
-/// the digest must resist collisions at twice the 128-bit target
+/// The words a digested child's columns digest is published as: the
+/// transcript's node-width state in words of four `u32` lanes, two (256 bits)
+/// at 32-byte nodes and three (the whole 320-bit BLAKE2b-320 state) under
+/// `blake2b-320`. Not fewer: the prover influences both inputs the host
+/// compares, so the digest must resist collisions at the security target
 /// (`wlfm::digested_columns_digest`).
-pub const DIGEST_PUBLIC_WORDS: usize = 2;
+pub const DIGEST_PUBLIC_WORDS: usize = super::edsl::NODE_WORDS;
 
 /// A W-LFM child's batched planning: its argue batched, its GKR ladder one
 /// tree layer a step. The W-LFM levels prove under the pinned block format's

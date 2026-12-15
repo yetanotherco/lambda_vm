@@ -83,8 +83,10 @@ use super::word::{LfmWord, base_word};
 pub const CARRIER: usize = 0;
 
 /// Words the transcript's state digest is published as ([`WhirBlockPlan::state_words`]):
-/// `edsl::wrap_hash_bytes`'s 32 bytes, as two words of four `u32` lanes.
-const STATE_WORDS: usize = 2;
+/// `edsl::wrap_hash_bytes_wide`'s node-width digest, words of four `u32` lanes. Two (32 bytes)
+/// at 32-byte nodes; three under `blake2b-320`, the whole 40-byte BLAKE2b-320 state (a 32-byte
+/// published state would cap collisions at 128 bits).
+pub(crate) const STATE_WORDS: usize = super::edsl::NODE_WORDS;
 
 /// One table's share `p/q` of the block's bus sum, as `p · ediv(1, q)`:
 /// `q · inv = 1` has no assignment for any `q = 0`, whatever `p` is — the
@@ -1062,10 +1064,11 @@ impl WhirBlockPlan {
         super::proof_arena::words_per_root_for(self.wrap_hash())
     }
 
-    /// Words the transcript's state digest publishes: its 32-byte squeeze,
-    /// two words under every byte hash. Not [`Self::digest_words`]: under
-    /// `blake2b-320` a root is a three-word (40-byte) node, but the state the
-    /// leaf publishes is `wrap_hash_bytes`'s 32 bytes (`b2_digest32`).
+    /// Words the transcript's state digest publishes: the node-width state
+    /// (`edsl::wrap_hash_bytes_wide`), two words at 32-byte nodes and three
+    /// under `blake2b-320`, as the local state a group's fork absorbs
+    /// (`IsTranscript::binding_state`). The grinding seed stays the 32-byte
+    /// `wrap_hash_bytes`.
     pub fn state_words(&self) -> usize {
         STATE_WORDS
     }
@@ -2783,7 +2786,7 @@ fn emit_front(
             transcript.absorb_ext(b, *answer);
         }
     }
-    let state = transcript.state_digest(b);
+    let state = transcript.state_digest_wide(b);
     Front {
         carried,
         answers,
@@ -3073,7 +3076,9 @@ fn emit_local_argue(
         let zero = b.ext_const(&FEE::zero());
         b.assert_eq_ext(sum, zero);
     }
-    let state = own.state_digest(b);
+    // The local argue's binding state, which the group's fork absorbs whole
+    // (`own.binding_state()` on the host: 40 bytes under `blake2b-320`).
+    let state = own.state_digest_wide(b);
     let mut claims: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; plan.groups[g].len()];
     for (&t, claim) in classes.local.members.iter().zip(member_claims) {
         claims[t] = Some(claim);
@@ -3477,7 +3482,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && state_first
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
     let argue_plan = owned.argue_plan(planning);
     let walk = match &local {
@@ -3553,7 +3558,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
 
     // The group's opening, against its own carried roots, its answers

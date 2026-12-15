@@ -374,6 +374,16 @@ pub fn wrap_hash_bytes(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) ->
     blake3_256(b, stream, len_bytes)
 }
 
+/// [`wrap_hash_bytes`] at the node width: the binding state a statement publishes
+/// (`multilinear::whir_hash::sponge_state`). Under a 40-byte BLAKE2b output the whole digest,
+/// three words (the third the tail `(h'8, h'9, 0, 0)`); otherwise [`wrap_hash_bytes`] itself.
+pub fn wrap_hash_bytes_wide(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    return b2_digest(&blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, false));
+    #[allow(unreachable_code)]
+    wrap_hash_bytes(b, stream, len_bytes)
+}
+
 /// [`wrap_hash_bytes`] returning BOTH the digest and its byte-REVERSED form —
 /// what `DefaultTranscript::sample()` returns and re-absorbs. Free on the bus:
 /// the lean head relabels the digest's bytes.
