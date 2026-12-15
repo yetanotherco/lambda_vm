@@ -148,6 +148,19 @@ pub(super) fn floor_windows(window: usize) -> usize {
     (FLOOR_CYCLES / window).max(1)
 }
 
+/// G0a (measurement only): the pair's cut on a multiple of 12 windows of 2^20 cycles (6 CPU
+/// tables of 2^21 rows), the grid the fixed chain's statement needs.
+const GRID_CYCLES: usize = 12 << 20;
+
+/// The grid in windows; 1 (no grid) when the window does not divide it.
+fn grid_windows(window: usize) -> usize {
+    if window > 0 && GRID_CYCLES % window == 0 {
+        GRID_CYCLES / window
+    } else {
+        1
+    }
+}
+
 /// The most cycles a count runs: the block's clock limit, past which no block
 /// proves (`HISTORY_MAX_CYCLES + 1`, the CPU rows a block may have).
 const MAX_COUNT_CYCLES: u64 = executor::vm::history::HISTORY_MAX_CYCLES + 1;
@@ -408,6 +421,15 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
     let cuts = if workers == 1 {
         let first = (lowest..cuts[0]).find(|&c| time(0, 0, c) <= hi && time(1, c, n) <= hi);
         vec![first.unwrap_or(cuts[0])]
+    } else {
+        cuts
+    };
+    let g = grid_windows(window);
+    let cuts = if workers == 1 && g > 1 {
+        (lowest..n)
+            .filter(|c| c % g == 0)
+            .min_by_key(|&c| time(0, 0, c).max(time(1, c, n)))
+            .map_or(cuts, |c| vec![c])
     } else {
         cuts
     };
@@ -805,7 +827,12 @@ pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &S
         return Placed { cuts, times };
     }
     let mut best: Option<(u64, Vec<usize>, Vec<u64>)> = None;
+    let g = grid_windows(window);
+    let on_grid = (lowest.max(workers)..n).any(|c| c % g == 0);
     for c in (lowest.max(workers))..n {
+        if on_grid && c % g != 0 {
+            continue;
+        }
         let cuts = if workers == 1 {
             vec![c]
         } else {
@@ -1121,7 +1148,9 @@ pub(super) fn place_late(
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),
         };
-        late.set_lower(bound);
+        // On the grid the best cut is the best grid cut at or above the bound's grid floor
+        // (below the bound the modelled join start falls with every window).
+        late.set_lower(bound - bound % grid_windows(window));
     });
     let placed = match counts {
         Ok(counts) => Ok(placed_cuts(
