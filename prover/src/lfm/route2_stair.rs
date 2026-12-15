@@ -13,7 +13,8 @@
 //! where a cell holds 5 samples or more (3 and 4 F groups, 1 and 2 W groups): the tables below are
 //! the census maxima; a kind keeps `ceil(1.25·max)` records, at most its run (the lead's margin, as
 //! D7's tight F column caps); every other cell keeps the whole class list. An F group keeps its
-//! whole LOCAL_BYTES run whatever the census (its speculative local argue needs a local unit).
+//! whole LOCAL_BYTES run and at least one KECCAK_RND record whatever the census (its speculative
+//! local argue's units are KECCAK_RND x n, n >= 1, then LOCAL_BYTES: D12.3).
 
 use crate::block_whir::slot_plan::class_list;
 
@@ -269,12 +270,16 @@ pub(crate) fn stair_records(
     let mut out = Vec::new();
     let mut at = range.start;
     for (kind, slots) in list {
-        let keep = if class == 'F' && kind == "LOCAL_BYTES" {
-            slots
-        } else {
-            caps.iter()
-                .find(|c| c.0 == kind)
-                .map_or(0, |c| margin(c.1).min(slots))
+        let census = caps
+            .iter()
+            .find(|c| c.0 == kind)
+            .map_or(0, |c| margin(c.1));
+        let keep = match (class, kind) {
+            // The speculative local argue's units (D12.3): KECCAK_RND x n (n >= 1) then the
+            // LOCAL_BYTES closer, in every local-capable (F) group.
+            ('F', "LOCAL_BYTES") => slots,
+            ('F', "KECCAK_RND") => census.max(1).min(slots),
+            _ => census.min(slots),
         };
         out.extend(at..at + keep);
         at += slots;
