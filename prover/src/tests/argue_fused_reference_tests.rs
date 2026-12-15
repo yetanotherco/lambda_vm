@@ -1606,7 +1606,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
             FusedBus {
                 slots: &[],
                 coeffs: &[],
-                constant: [0; 3],
+                constant: [0; crate::tables::types::EXT_DEGREE],
             },
             &weights,
             &weights,
