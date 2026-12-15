@@ -64,7 +64,7 @@ cuda = ["dep:math-cuda", "std"]
 hash-metrics = []
 # PoC: the WHIR base proof's trees, sponge and grind on BLAKE2b-256 (32-byte
 # digests) instead of 7-round BLAKE3. Off = today's bytes.
-blake2b-256 = ["dep:blake2", "dep:generic-array"]
+blake2b-256 = ["dep:blake2", "dep:generic-array", "math-cuda?/blake2b-256"]
 # PoC: BLAKE2b-320 (40-byte digests, 160-bit collision resistance) for the
 # trees; the sponge stays 32 bytes wide (see hash/blake2b.rs).
-blake2b-320 = ["dep:blake2", "dep:generic-array"]
+blake2b-320 = ["dep:blake2", "dep:generic-array", "math-cuda?/blake2b-320"]

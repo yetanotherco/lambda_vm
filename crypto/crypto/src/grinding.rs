@@ -288,19 +288,38 @@ impl GrindDigest for crate::hash::platform_keccak::PlatformKeccak256 {
 /// [`Blake3Chain`](crate::hash::blake3::chain::Blake3Chain) below does not:
 /// that kernel is compiled at 7 rounds only.
 impl GrindDigest for crate::hash::blake3::chain::Blake3Std {
-    const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Blake3Std);
+    /// PoC: under the blake2b-* features the card's WHIR grind arm is BLAKE2b,
+    /// so a BLAKE3 grind searches on the host.
+    const DEVICE_GRIND: Option<DeviceGrindKey> =
+        if cfg!(any(feature = "blake2b-256", feature = "blake2b-320")) {
+            None
+        } else {
+            Some(DeviceGrindKey::Blake3Std)
+        };
 }
 
-/// PoC: no BLAKE2b grind kernel; the host searches.
+/// PoC: the card's WHIR grind arm runs BLAKE2b under the blake2b-* features
+/// (`math_cuda::blake2b_whir`, `b2w_grind_search`): the 256 and the 320 sponge
+/// share the first eight digest bytes of their own length's BLAKE2b.
 #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
 impl GrindDigest for crate::hash::blake2b::Blake2b256 {
-    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
+    const DEVICE_GRIND: Option<DeviceGrindKey> = if cfg!(feature = "blake2b-320") {
+        None
+    } else {
+        Some(DeviceGrindKey::Blake3Std)
+    };
 }
 
-/// PoC: no BLAKE2b grind kernel; the host searches.
+/// PoC: the card's WHIR grind arm runs BLAKE2b under the blake2b-* features
+/// (`math_cuda::blake2b_whir`, `b2w_grind_search`): the 256 and the 320 sponge
+/// share the first eight digest bytes of their own length's BLAKE2b.
 #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
 impl GrindDigest for crate::hash::blake2b::Blake2b320Sponge {
-    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
+    const DEVICE_GRIND: Option<DeviceGrindKey> = if cfg!(feature = "blake2b-320") {
+        Some(DeviceGrindKey::Blake3Std)
+    } else {
+        None
+    };
 }
 
 impl GrindDigest for crate::hash::blake3::chain::Blake3Chain {

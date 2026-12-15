@@ -49,8 +49,19 @@ macro_rules! test_setting {
 pub mod argue_fused;
 pub mod argue_probe;
 pub mod barycentric;
+pub mod blake2b_whir;
 pub mod blake3;
 pub mod blake3_whir;
+
+/// The bytes of one WHIR Merkle node on the card: 32 (BLAKE3, BLAKE2b-256) or
+/// 40 (PoC BLAKE2b-320).
+#[cfg(not(feature = "blake2b-320"))]
+pub const NODE_BYTES: usize = 32;
+/// PoC: BLAKE2b-320's 40-byte node.
+#[cfg(feature = "blake2b-320")]
+pub const NODE_BYTES: usize = 40;
+/// Whether the WHIR arm hashes with BLAKE2b (PoC features).
+pub const WHIR_BLAKE2B: bool = cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
 pub mod card_rows;
 pub mod columns;
 pub mod deep;
