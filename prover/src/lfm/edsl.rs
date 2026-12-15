@@ -151,6 +151,12 @@ impl WrapHash {
     /// eight a `Felts` block on the lean tables.
     pub fn leaf_hash(self, b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
         assert!(!values.is_empty(), "a leaf covers at least one column");
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        {
+            let o = blake2b_felts(b, B2_OUTLEN, None, values);
+            return b2_digest(&o);
+        }
+        #[allow(unreachable_code)]
         b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
     }
 
@@ -164,6 +170,8 @@ impl WrapHash {
     /// emitted. Keeping the two callers on one primitive is what makes "the walk
     /// and the build hash the same way" a property of the code.
     pub fn hash_pair(self, b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        return blake2b_pair(b, &left, &right);
         // One block, the two digests' four words as they stand: no `Unpack`
         // or `Pack`, the head range-checks every lane.
         let (out, _) = b3_lean_compress(
@@ -339,6 +347,9 @@ pub fn fri_fold(b: &mut LfmBuilder, lo: Ext, hi: Ext, zeta: Ext, inv_x: Felt) ->
 /// felt, little-endian ([`super::keccak_host::pack_stream`]), 64-byte blocks
 /// with zero padding and an explicit `block_len` ([`blake3_256`]).
 pub fn wrap_hash_bytes(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    return b2_digest(&blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, false));
+    #[allow(unreachable_code)]
     blake3_256(b, stream, len_bytes)
 }
 
@@ -350,6 +361,12 @@ pub fn wrap_hash_bytes_with_rev(
     stream: &[Felt],
     len_bytes: usize,
 ) -> (WrapDigest, [Cell; 2]) {
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        let o = blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, true);
+        return (b2_digest(&o), o.rev.expect("requested"));
+    }
+    #[allow(unreachable_code)]
     blake3_256_with_rev(b, stream, len_bytes)
 }
 
@@ -691,6 +708,20 @@ fn blake3_chain_from(
 }
 
 // ============================== BLAKE2b (lean B2L) ==============================
+
+/// The build's BLAKE2b output length: the base proof's node width.
+pub const B2_OUTLEN: u8 = multilinear::whir_hash::WHIR_DIGEST_BYTES as u8;
+
+/// A BLAKE2b output's digest as the machine carries a node: its first two words (32 bytes).
+/// PoC: a 40-byte node (three words, the tail third) is step 2 of the plan; until then the
+/// 320 build's recursion is not sound and is refused here.
+pub fn b2_digest(o: &super::builder::B2Out) -> WrapDigest {
+    assert_eq!(
+        B2_OUTLEN, 32,
+        "PoC: the recursion carries 32-byte nodes; BLAKE2b-320 needs the 10-lane node (step 2)"
+    );
+    WrapDigest::from_pair(o.words[0], o.words[1])
+}
 //
 // PoC (160-bit plan, piece 3): the in-circuit BLAKE2b constructions on `Instr::B2l`, the
 // recursion's side of the base proof's `blake2b-256` / `blake2b-320` hashes. Each is RFC 7693
@@ -775,7 +806,11 @@ pub fn blake2b_bytes(
 ) -> super::builder::B2Out {
     use super::builder::B2Half;
     use super::keccak_host::num_stream_halves;
-    assert_eq!(stream.len(), num_stream_halves(len_bytes), "ceil(len / 4) halves");
+    assert_eq!(
+        stream.len(),
+        num_stream_halves(len_bytes),
+        "ceil(len / 4) halves"
+    );
     let zero = b.felt_const(FE::zero());
     let blocks = len_bytes.div_ceil(super::blake2b_lean::BLOCK_BYTES).max(1);
     let mut halves = Vec::with_capacity(blocks);
@@ -800,7 +835,10 @@ pub fn blake2b_bytes(
 /// bytes), the block's second half zero.
 pub fn blake2b_pair(b: &mut LfmBuilder, left: &[Cell], right: &[Cell]) -> WrapDigest {
     use super::builder::{B2Cv, B2Half};
-    assert!(left.len() == 2 && right.len() == 2, "a 32-byte node is two words");
+    assert!(
+        left.len() == 2 && right.len() == 2,
+        "a 32-byte node is two words"
+    );
     let zero = b.digest_const([FE::zero(); 4]).as_cell();
     let o = b.b2_compress(
         32,

@@ -243,6 +243,25 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
         felts.len()
     );
     let per_block = felts.len() / blocks;
+    // PoC: under BLAKE2b the base hashes the prefix afresh (`whir_hash::joint_leaf`, no midstate),
+    // so the leaf is the prefix's four lane words, then the values.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+        let prefix = joint_leaf_prefix(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
+        let words: [super::builder::Cell; 4] = core::array::from_fn(|w| {
+            let lanes = core::array::from_fn(|l| {
+                let at = 16 * w + 4 * l;
+                crate::tables::types::FE::from(u64::from(u32::from_le_bytes(
+                    prefix[at..at + 4].try_into().expect("4 bytes"),
+                )))
+            });
+            b.digest_const(lanes).as_cell()
+        });
+        let o = edsl::blake2b_felts(b, edsl::B2_OUTLEN, Some(words), felts);
+        return edsl::b2_digest(&o);
+    }
+    #[allow(unreachable_code)]
     let midstate = joint_leaf_midstate(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
     // The prefix is exactly the one block the midstate stands for.
     const _: () = assert!(JOINT_LEAF_PREFIX_LEN == super::blake3::chain::BLOCK_LEN);

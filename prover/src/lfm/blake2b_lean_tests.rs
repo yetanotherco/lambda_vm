@@ -591,9 +591,8 @@ fn b2l_edsl_constructions_match_the_blake2_crate() {
             outs.extend(o.tail);
             outs.extend(o.rev.iter().flatten());
         }
-        let pair = (outlen == 32).then(|| {
-            edsl::blake2b_pair(&mut b, &leaf.words[..2], &s.words[..2])
-        });
+        let pair =
+            (outlen == 32).then(|| edsl::blake2b_pair(&mut b, &leaf.words[..2], &s.words[..2]));
         if let Some(p) = &pair {
             outs.extend(p.iter().copied());
         }
@@ -633,4 +632,66 @@ fn b2l_edsl_constructions_match_the_blake2_crate() {
             assert_eq!(le(&p), reference(&pm, 32), "parent");
         }
     }
+}
+
+/// ★ Under `blake2b-256` the recursion's hash seam is the base proof's: an in-circuit leaf,
+/// parent, joint leaf and byte hash equal `WhirBackend`'s leaf and parent, `whir_hash::joint_leaf`
+/// and the transcript digest over the same bytes.
+#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+#[test]
+fn b2l_wrap_seam_is_the_base_backend() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl::{self, WrapHash};
+    use crate::lfm::executor::execute;
+    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+    use digest::Digest;
+    type Bk = multilinear::whir_hash::WhirBackend<GoldilocksField>;
+    type Th = <multilinear::whir_hash::WhirTranscriptHash as crypto::fiat_shamir::transcript_hash::TranscriptHash>::Digest;
+    let vals: Vec<FE> = (0..24u64)
+        .map(|i| FE::from((i + 9).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+        .collect();
+    let bytes: Vec<u8> = (0..150u32).map(|i| (i * 7 + 2) as u8).collect();
+    let host_leaf = Bk::hash_data(&vals);
+    let host_leaf2 = Bk::hash_data(&vals[..5].to_vec());
+    let host_parent = Bk::hash_new_parent(&host_leaf, &host_leaf2);
+    let host_joint = multilinear::whir_hash::joint_leaf(&vals, 3).expect("a joint leaf");
+    let host_bytes: Vec<u8> = Th::digest(&bytes).to_vec();
+
+    let mut b = LfmBuilder::new();
+    let felts: Vec<_> = vals.iter().map(|v| b.felt_const(*v)).collect();
+    let stream: Vec<_> = bytes
+        .chunks(4)
+        .map(|c| {
+            let mut w = [0u8; 4];
+            w[..c.len()].copy_from_slice(c);
+            b.felt_const(FE::from(u64::from(u32::from_le_bytes(w))))
+        })
+        .collect();
+    let leaf = WrapHash::Blake3.leaf_hash(&mut b, &felts);
+    let leaf2 = WrapHash::Blake3.leaf_hash(&mut b, &felts[..5]);
+    let parent = WrapHash::Blake3.hash_pair(&mut b, leaf, leaf2);
+    let joint = crate::lfm::whir_open::emit_blake3_joint_leaf(&mut b, &felts, 3);
+    let byte = edsl::wrap_hash_bytes(&mut b, &stream, bytes.len());
+    let all: Vec<Cell> = [leaf, leaf2, parent, joint, byte]
+        .iter()
+        .flat_map(|d| d.iter().copied().collect::<Vec<_>>())
+        .collect();
+    for c in &all {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible");
+    let exec = execute(&program, &[]).expect("executes");
+    let node = |d: &edsl::WrapDigest| -> Vec<u8> {
+        d.iter()
+            .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+            .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+            .collect()
+    };
+    assert_eq!(node(&leaf), host_leaf.to_vec(), "leaf");
+    assert_eq!(node(&leaf2), host_leaf2.to_vec(), "short leaf");
+    assert_eq!(node(&parent), host_parent.to_vec(), "parent");
+    assert_eq!(node(&joint), host_joint.to_vec(), "joint leaf");
+    assert_eq!(node(&byte), host_bytes, "transcript digest");
 }
