@@ -398,11 +398,13 @@ pub(crate) fn level_lean_tail(index: usize) -> Option<u32> {
 /// 1, so the prover's chain driver, the key build and the key loader's re-derivation
 /// ([`fixed_chain`]) make the same program, and the depth-3 guard ([`fixed_depth3_fits`]) reads
 /// the level prepared from that program: the layout it bounds is the one the proof has.
+///
+/// The fixed chain's rule does not read the slot grouping ([`crate::block_whir::ROUTE2_SLOT_GROUPS`],
+/// a level-1 matter, off under `blake2b-320` until the 160-bit leaf is ported): a closing chain's
+/// upper levels are leg programs, the same under either grouping.
 pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
     match kind {
-        ChainKind::FixedClosing
-            if crate::block_whir::ROUTE2_SLOT_GROUPS && index >= FIXED_DEPTH3_LEVEL =>
-        {
+        ChainKind::FixedClosing if index >= FIXED_DEPTH3_LEVEL => {
             Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
         }
         _ => level_lean_tail(index),
