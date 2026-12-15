@@ -241,7 +241,16 @@ fn route2_stair_coverage_repacked() {
         groups.extend(pages);
         let mut classed: Vec<(char, Vec<Tab>)> = Vec::new();
         let mut bad = None;
-        for grp in groups {
+        for mut grp in groups {
+            // The packer closes a group with KECCAK_RND by its LOCAL_BYTES table (`close_local`).
+            if grp.iter().any(|t| t.kind == "KECCAK_RND") {
+                grp.push(Tab {
+                    air: usize::MAX,
+                    kind: "LOCAL_BYTES".into(),
+                    width: 0,
+                    vars: 0,
+                });
+            }
             let kinds: Vec<(String, usize)> = grp.iter().map(|t| (t.kind.clone(), t.vars)).collect();
             match class_of(&kinds, MAXP) {
                 Some(c) => classed.push((c, grp)),
