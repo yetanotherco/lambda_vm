@@ -144,3 +144,41 @@ pub fn build_inner_levels(
         BLOCK_DIM,
     )
 }
+
+/// The authentication paths of `positions` in a resident tree of
+/// [`crate::NODE_BYTES`]-byte nodes: `depth` siblings a query, leaf first.
+pub fn gather_paths(
+    nodes: &cudarc::driver::CudaSlice<u8>,
+    num_leaves: usize,
+    positions: &[u32],
+    stream: &Arc<cudarc::driver::CudaStream>,
+) -> Result<Vec<u8>> {
+    let k = kernels()?;
+    let depth = num_leaves.trailing_zeros();
+    if positions.is_empty() || depth == 0 {
+        return Ok(Vec::new());
+    }
+    let d_pos = stream.clone_htod(positions)?;
+    let mut out = stream.alloc_zeros::<u8>(positions.len() * depth as usize * crate::NODE_BYTES)?;
+    let nq = positions.len() as u32;
+    let leaves = num_leaves as u64;
+    unsafe {
+        stream
+            .launch_builder(&k.gather_paths)
+            .arg(nodes)
+            .arg(&d_pos)
+            .arg(&nq)
+            .arg(&leaves)
+            .arg(&depth)
+            .arg(&mut out)
+            .launch(launch_cfg(nq as u64))?;
+    }
+    let host = crate::readback::clone_dtoh(stream, &out)?;
+    stream.synchronize()?;
+    Ok(host)
+}
+
+/// The grind kernel and its block size ([`crate::grinding`]).
+pub(crate) fn grind_kernel() -> Result<(&'static CudaFunction, u32)> {
+    Ok((&kernels()?.grind_search, BLOCK_DIM))
+}

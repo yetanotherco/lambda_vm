@@ -29,8 +29,8 @@ math-cuda = { path = "../math-cuda", optional = true }
 
 [features]
 # PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
-blake2b-256 = ["crypto/blake2b-256"]
-blake2b-320 = ["crypto/blake2b-320"]
+blake2b-256 = ["crypto/blake2b-256", "math-cuda?/blake2b-256"]
+blake2b-320 = ["crypto/blake2b-320", "math-cuda?/blake2b-320"]
 parallel = ["dep:rayon", "math/parallel", "crypto/parallel"]
 # The device path: the grind through `crypto`, the kernels through `math-cuda`.
 cuda = ["crypto/cuda", "dep:math-cuda"]

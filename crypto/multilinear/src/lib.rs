@@ -338,6 +338,8 @@ pub enum Error {
     SuccessorOpened { round: usize },
 }
 
-// PoC: the device kernels hash BLAKE3; a BLAKE2b build is CPU only.
-#[cfg(all(feature = "cuda", any(feature = "blake2b-256", feature = "blake2b-320")))]
-compile_error!("the blake2b-* PoC features are host-only: build without `cuda`");
+// PoC: under `cuda` the blake2b-* features run the WHIR trees, joint leaves
+// and grind on `math_cuda::blake2b_whir` (the `DeviceHash::Blake3` WHIR arm
+// loads it), with `math_cuda::NODE_BYTES` = `WHIR_DIGEST_BYTES`.
+#[cfg(feature = "cuda")]
+const _: () = assert!(math_cuda::NODE_BYTES == crate::whir_hash::WHIR_DIGEST_BYTES);
