@@ -105,17 +105,6 @@ pub fn pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
     b.pack_word(felts)
 }
 
-/// A node packed for the cap comparison: a 32-byte digest is one word ([`pack_digest`]); a
-/// 40-byte node (three words) is its first two words packed, then its tail word as it stands
-/// (`(h8, h9, 0, 0)`: two lanes, nothing to pack).
-pub fn pack_node(b: &mut LfmBuilder, d: WrapDigest) -> WrapDigest {
-    if d.len() == 3 {
-        let head = pack_digest(b, WrapDigest::from_pair(d[0], d[1]));
-        return WrapDigest::from_pair(head, d[2]);
-    }
-    WrapDigest::from_cell(pack_digest(b, d))
-}
-
 /// One tree's authenticated Merkle cap.
 pub struct CapCells {
     cap: Vec<WrapDigest>,
@@ -126,7 +115,8 @@ pub struct CapCells {
     /// The cap's nodes packed ([`pack_digest`]) when this cap's check is
     /// packed or indexed ([`mode`]): one word a node, the same nodes the root
     /// check read.
-    packed: Option<Vec<WrapDigest>>,
+    /// Never set for a 40-byte node: [`mode`] takes [`CapMux::Plain`] there.
+    packed: Option<Vec<Cell>>,
     /// The lookup table of those packed nodes under [`CapMux::Indexed`].
     table: Option<super::builder::CapHandle>,
 }
@@ -162,15 +152,12 @@ impl CapCells {
         let root = edsl::wrap_merkle_tree_root(b, cap);
         edsl::assert_digest_eq_lanes(b, root, root_lanes);
         let mode = mode(b);
-        let packed: Option<Vec<WrapDigest>> =
-            (mode != CapMux::Plain).then(|| cap.iter().map(|node| pack_node(b, *node)).collect());
+        let packed: Option<Vec<Cell>> =
+            (mode != CapMux::Plain).then(|| cap.iter().map(|node| pack_digest(b, *node)).collect());
         // The table holds the packed cells of the nodes the root check just
         // hashed, so every word it offers is an authenticated node.
         let table = match (&packed, mode) {
-            (Some(nodes), CapMux::Indexed) => {
-                let words: Vec<Cell> = nodes.iter().map(|n| n[0]).collect();
-                Some(b.cap_table(&words))
-            }
+            (Some(words), CapMux::Indexed) => Some(b.cap_table(words)),
             _ => None,
         };
         Self {
@@ -238,13 +225,11 @@ impl CapCells {
             return;
         }
         if let Some(packed) = &self.packed {
-            // The walked digest against the packed node: one word muxed (two for a 40-byte node).
-            let walked = pack_node(b, walked);
-            for k in 0..walked.len() {
-                let words: Vec<Cell> = packed.iter().map(|n| n[k]).collect();
-                let node = Self::select_words(b, words, top_bits);
-                edsl::assert_word_eq(b, walked[k], node);
-            }
+            // The walked digest against the packed node: one word muxed. The mux rows come
+            // before the walked node's pack; the default programs' pinned bytes hold that order.
+            let node = Self::select_words(b, packed.clone(), top_bits);
+            let walked = pack_digest(b, walked);
+            edsl::assert_word_eq(b, walked, node);
             return;
         }
         let node = self.select(b, top_bits);
