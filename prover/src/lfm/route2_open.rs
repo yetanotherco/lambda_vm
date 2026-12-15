@@ -4667,10 +4667,12 @@ fn round0_leaf_b3(
 ///   `0..16` chain with the interior counters `128(j + 1)` whatever `t` (the prefix's length is
 ///   the same at every `t`), and `t`'s final is block `4t` from the state after `4t` blocks, counter
 ///   `64 + 512t`: its live 64 bytes then felts of polynomial `t` (dead: zero, the message's
-///   padding). 16 interior + 3 final + 4 singleton = 23 compressions a leaf, every counter a
-///   program constant.
+///   padding). The three joint finals are ONE compression (the B2L head's data-counter mode): its
+///   chaining value and block selected by `t`, its counter `Σ_t [t]·(64 + 512t)` a cell (a sum of
+///   one-hot products of constants, at most 2,112: no wrap), its output dead at `t = 1`.
+///   16 interior + 1 final + 4 singleton = 21 compressions a leaf.
 ///
-/// The digest is selected by `t`'s one-hot.
+/// The digest is selected by `[t = 1]`.
 #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
 fn round0_leaf_b2(
     b: &mut LfmBuilder,
@@ -4719,39 +4721,66 @@ fn round0_leaf_b2(
             [felts(4 * j - 2), felts(4 * j)]
         }
     };
-    let mut finals = vec![single.expect("the singleton's final")];
-    let mut cv = B2Cv::Iv;
+    let single = single.expect("the singleton's final");
+    // The joint chain's interior blocks; `cvs[j]` the chaining value before block `j`.
     let blocks = R0_MAX_POLYS * R0_BLOCK / 16;
-    for j in 0..=blocks {
-        if j >= 8 && j.is_multiple_of(4) {
-            // `t = j / 4`'s final: its 64 live bytes then the zero padding.
-            let t = (j / 4) as u64;
-            let o = b.b2_compress(
-                outlen,
-                cv,
-                block(j),
-                BLOCK / 2 + BLOCK * 4 * t,
-                last,
-                tail,
-                false,
-            );
-            finals.push(node(b2_digest(&o)));
-        }
-        if j < blocks {
-            let o = b.b2_compress(
-                outlen,
-                cv,
-                block(j),
-                BLOCK * (j as u64 + 1),
-                false,
-                false,
-                false,
-            );
-            cv = B2Cv::Words(o.words);
-        }
+    let mut cvs: Vec<[Cell; 4]> = Vec::with_capacity(blocks + 1);
+    let mut cv = B2Cv::Iv;
+    for j in 0..blocks {
+        let o = b.b2_compress(
+            outlen,
+            cv,
+            block(j),
+            BLOCK * (j as u64 + 1),
+            false,
+            false,
+            false,
+        );
+        cvs.push(match cv {
+            B2Cv::Words(w) => w,
+            B2Cv::Iv => o.words, // never read: no final starts from block 0's input
+        });
+        cv = B2Cv::Words(o.words);
     }
-    assert_eq!(finals.len(), R0_MAX_POLYS, "one digest a live count");
-    let d = pick_arm(b, &finals, oh);
+    let B2Cv::Words(last_cv) = cv else {
+        unreachable!("a chain of blocks")
+    };
+    cvs.push(last_cv);
+    // `t ≥ 2`'s final, ONE compression: block `4t` from `cvs[4t]` at counter `64 + 512t`.
+    let ts: Vec<usize> = (2..=R0_MAX_POLYS).collect();
+    let bits: Vec<Felt> = ts.iter().map(|&t| oh[t - 1]).collect();
+    let cv_arms: Vec<[Cell; 4]> = ts.iter().map(|&t| cvs[4 * t]).collect();
+    let final_cv = pick_arm(b, &cv_arms, &bits);
+    let block_arms: Vec<[Cell; 4]> = ts
+        .iter()
+        .map(|&t| {
+            let j = 4 * t;
+            [word(4 * j - 2), word(4 * j - 1), word(4 * j), word(4 * j + 1)]
+        })
+        .collect();
+    let fw = pick_arm(b, &block_arms, &bits);
+    let mut counter = b.felt_const(FE::zero());
+    for (&t, &bit) in ts.iter().zip(&bits) {
+        let c = b.felt_const(FE::from(BLOCK / 2 + BLOCK * 4 * t as u64));
+        counter = b.mul_add(bit, c, counter);
+    }
+    let o = b.b2_compress_at(
+        outlen,
+        B2Cv::Words(final_cv),
+        [B2Half::Felts([fw[0], fw[1]]), B2Half::Felts([fw[2], fw[3]])],
+        super::builder::B2Count::Word {
+            base: counter.as_cell(),
+            delta: 0,
+        },
+        last,
+        tail,
+        false,
+    );
+    let joint = node(b2_digest(&o));
+    // `[t = 1]` keeps the singleton, else the joint (`1 − [t = 1]`, boolean).
+    let one = b.felt_const(FE::one());
+    let not_single = b.sub(one, oh[0]);
+    let d = pick_arm(b, &[single, joint], &[oh[0], not_single]);
     super::edsl::WrapDigest::from_cells(&d)
 }
 
