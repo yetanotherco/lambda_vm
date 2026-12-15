@@ -634,10 +634,12 @@ fn b2l_edsl_constructions_match_the_blake2_crate() {
     }
 }
 
-/// ★ Under `blake2b-256` the recursion's hash seam is the base proof's: an in-circuit leaf,
-/// parent, joint leaf and byte hash equal `WhirBackend`'s leaf and parent, `whir_hash::joint_leaf`
-/// and the transcript digest over the same bytes.
-#[cfg(all(feature = "blake2b-256", not(feature = "blake2b-320")))]
+/// ★ Under `blake2b-256` / `blake2b-320` the recursion's hash seam is the base proof's: an
+/// in-circuit leaf, parent, joint leaf and byte hash equal `WhirBackend`'s leaf and parent,
+/// `whir_hash::joint_leaf` and the transcript digest over the same bytes. Under 320 a node is
+/// three words whose ten halves are the 40 bytes and whose last two lanes are zero, and the
+/// parent hashes two such nodes (80 bytes).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
 #[test]
 fn b2l_wrap_seam_is_the_base_backend() {
     use crate::lfm::builder::{Cell, LfmBuilder};
@@ -648,6 +650,7 @@ fn b2l_wrap_seam_is_the_base_backend() {
     use digest::Digest;
     type Bk = multilinear::whir_hash::WhirBackend<GoldilocksField>;
     type Th = <multilinear::whir_hash::WhirTranscriptHash as crypto::fiat_shamir::transcript_hash::TranscriptHash>::Digest;
+    let nb = multilinear::whir_hash::WHIR_DIGEST_BYTES;
     let vals: Vec<FE> = (0..24u64)
         .map(|i| FE::from((i + 9).wrapping_mul(0x9E37_79B9_7F4A_7C15)))
         .collect();
@@ -655,8 +658,11 @@ fn b2l_wrap_seam_is_the_base_backend() {
     let host_leaf = Bk::hash_data(&vals);
     let host_leaf2 = Bk::hash_data(&vals[..5].to_vec());
     let host_parent = Bk::hash_new_parent(&host_leaf, &host_leaf2);
+    let host_grand = Bk::hash_new_parent(&host_parent, &host_leaf);
     let host_joint = multilinear::whir_hash::joint_leaf(&vals, 3).expect("a joint leaf");
     let host_bytes: Vec<u8> = Th::digest(&bytes).to_vec();
+    assert_eq!(host_leaf.len(), nb);
+    assert_eq!(host_bytes.len(), 32, "a transcript digest is 32 bytes");
 
     let mut b = LfmBuilder::new();
     let felts: Vec<_> = vals.iter().map(|v| b.felt_const(*v)).collect();
@@ -671,9 +677,14 @@ fn b2l_wrap_seam_is_the_base_backend() {
     let leaf = WrapHash::Blake3.leaf_hash(&mut b, &felts);
     let leaf2 = WrapHash::Blake3.leaf_hash(&mut b, &felts[..5]);
     let parent = WrapHash::Blake3.hash_pair(&mut b, leaf, leaf2);
+    let grand = WrapHash::Blake3.hash_pair(&mut b, parent, leaf);
     let joint = crate::lfm::whir_open::emit_blake3_joint_leaf(&mut b, &felts, 3);
     let byte = edsl::wrap_hash_bytes(&mut b, &stream, bytes.len());
-    let all: Vec<Cell> = [leaf, leaf2, parent, joint, byte]
+    for d in [leaf, leaf2, parent, grand, joint] {
+        assert_eq!(d.len(), edsl::NODE_WORDS, "a node's words");
+    }
+    assert_eq!(byte.len(), 2, "a transcript digest is two words");
+    let all: Vec<Cell> = [leaf, leaf2, parent, grand, joint, byte]
         .iter()
         .flat_map(|d| d.iter().copied().collect::<Vec<_>>())
         .collect();
@@ -683,15 +694,112 @@ fn b2l_wrap_seam_is_the_base_backend() {
     let program = compile(b.finish());
     crate::lfm::validator::validate(&program).expect("admissible");
     let exec = execute(&program, &[]).expect("executes");
-    let node = |d: &edsl::WrapDigest| -> Vec<u8> {
+    let words = |d: &edsl::WrapDigest| -> Vec<u8> {
         d.iter()
             .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
             .flat_map(|x| (x.canonical() as u32).to_le_bytes())
             .collect()
     };
+    // A node's bytes; past them (a 40-byte node's last two lanes) every byte is zero.
+    let node = |d: &edsl::WrapDigest| -> Vec<u8> {
+        let w = words(d);
+        assert!(
+            w[nb..].iter().all(|&x| x == 0),
+            "a node's padding lanes are zero"
+        );
+        w[..nb].to_vec()
+    };
     assert_eq!(node(&leaf), host_leaf.to_vec(), "leaf");
     assert_eq!(node(&leaf2), host_leaf2.to_vec(), "short leaf");
     assert_eq!(node(&parent), host_parent.to_vec(), "parent");
+    assert_eq!(node(&grand), host_grand.to_vec(), "parent of a parent");
     assert_eq!(node(&joint), host_joint.to_vec(), "joint leaf");
-    assert_eq!(node(&byte), host_bytes, "transcript digest");
+    assert_eq!(words(&byte), host_bytes, "transcript digest");
+    // The arena words the host writes a node as are the words the machine computes.
+    let arena: Vec<u8> =
+        crate::lfm::proof_arena::commitment_words_for(&host_parent[..], WrapHash::Blake3)
+            .iter()
+            .flatten()
+            .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+            .collect();
+    assert_eq!(
+        arena,
+        words(&parent),
+        "commitment_words_for is the machine's node layout"
+    );
+}
+
+/// ★ A transcript STEP under the build's BLAKE2b sponge equals the host's: seed, a node absorbed
+/// (40 bytes under 320: ten halves of three words), a squeeze, more bytes, a second squeeze, a
+/// candidate drawn off it, and the state. Under `blake2b-320` the second squeeze is over the
+/// carried 8 bytes, the reversed first squeeze and the new bytes (`Blake2b320Sponge`), so a
+/// replay that drops the carry differs from the host here.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_transcript_step_is_the_host_sponge() {
+    use crate::lfm::builder::{Cell, LfmBuilder};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl::{self, WrapHash};
+    use crate::lfm::executor::execute;
+    use crate::lfm::transcript_replay::TranscriptReplay;
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+    use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+    type Bk = multilinear::whir_hash::WhirBackend<GoldilocksField>;
+    let vals: Vec<FE> = (0..7u64)
+        .map(|i| FE::from((i + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)))
+        .collect();
+    let host_root = Bk::hash_data(&vals);
+    let extra: Vec<u8> = (0..24u32).map(|i| (i * 13 + 1) as u8).collect();
+    let seed = b"b2l seam";
+
+    let mut h = multilinear::whir_hash::whir_sponge();
+    h.append_bytes(seed);
+    h.append_bytes(&host_root);
+    let s1 = h.sample();
+    h.append_bytes(&extra);
+    let s2 = h.sample();
+    h.append_bytes(&extra[..8]);
+    let st = h.state();
+
+    let mut b = LfmBuilder::new();
+    let felts: Vec<_> = vals.iter().map(|v| b.felt_const(*v)).collect();
+    let extra_halves: Vec<_> = extra
+        .chunks(4)
+        .map(|c| {
+            b.felt_const(FE::from(u64::from(u32::from_le_bytes(
+                c.try_into().unwrap(),
+            ))))
+        })
+        .collect();
+    let root = WrapHash::Blake3.leaf_hash(&mut b, &felts);
+    let mut t = TranscriptReplay::new(seed);
+    t.append_root_cells(&mut b, root.cells());
+    let r1 = t.sample(&mut b);
+    t.append_halves(&extra_halves);
+    let r2 = t.sample(&mut b);
+    t.append_halves(&extra_halves[..2]);
+    let state = t.state(&mut b);
+    let outs: Vec<Cell> = [r1, r2, state]
+        .iter()
+        .flat_map(|d| d.cells().to_vec())
+        .collect();
+    for c in &outs {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    crate::lfm::validator::validate(&program).expect("admissible");
+    let exec = execute(&program, &[]).expect("executes");
+    let le = |d: &edsl::WrapDigest| -> Vec<u8> {
+        d.iter()
+            .flat_map(|c| exec.memory.get(c.addr()).expect("written"))
+            .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+            .collect()
+    };
+    assert_eq!(le(&r1), s1.to_vec(), "first squeeze");
+    assert_eq!(
+        le(&r2),
+        s2.to_vec(),
+        "second squeeze (over the carry under 320)"
+    );
+    assert_eq!(le(&state), st.to_vec(), "state");
 }

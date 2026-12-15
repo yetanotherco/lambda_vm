@@ -10,10 +10,31 @@ use crate::tables::types::FE;
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 
-/// Arena words one commitment DIGEST occupies: two, a byte hash's 32 bytes.
+/// Arena words one commitment DIGEST occupies: two, a byte hash's 32 bytes; three under
+/// `blake2b-320`, a 40-byte node (`h'0..3`, `h'4..7`, and the tail `(h'8, h'9, 0, 0)`).
 /// The single definition of that stride.
 pub fn digest_words(_b: &LfmBuilder) -> u32 {
-    2
+    NODE_WORDS as u32
+}
+
+/// Machine words one Merkle node / commitment occupies under this build's WHIR hash.
+pub const NODE_WORDS: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES.div_ceil(16);
+
+/// `u32` halves one node's bytes fill: 8 for 32 bytes, 10 for 40. A three-word node's last two
+/// lanes are padding and are never hashed or absorbed.
+pub const NODE_HALVES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES / 4;
+
+/// A node's byte halves, in stream order: every cell unpacked, then cut to the node's bytes when
+/// the digest is a three-word (40-byte) node. A two-word digest gives its eight halves as before.
+pub fn node_halves(b: &mut LfmBuilder, cells: &[Cell]) -> Vec<Felt> {
+    let mut halves = Vec::with_capacity(4 * cells.len());
+    for c in cells {
+        halves.extend_from_slice(&b.unpack(*c));
+    }
+    if cells.len() == 3 {
+        halves.truncate(10);
+    }
+    halves
 }
 
 /// Read one commitment digest out of an arena at `base`, consuming
@@ -33,7 +54,7 @@ pub fn hint_digest(b: &mut LfmBuilder, arena: super::instr::ArenaId, base: u32) 
 /// `j / 4`.
 /// The largest number of cells any wrap digest occupies — two, for the byte
 /// hashes' 32 bytes.
-pub const MAX_DIGEST_CELLS: usize = 2;
+pub const MAX_DIGEST_CELLS: usize = 3;
 
 /// A commitment digest as it lives in the machine, carrying its own WIDTH.
 ///
@@ -59,7 +80,7 @@ impl WrapDigest {
     /// A two-cell digest — the byte hashes' 32 bytes.
     pub fn from_pair(a: Cell, b: Cell) -> Self {
         WrapDigest {
-            cells: [a, b],
+            cells: [a, b, b],
             len: 2,
         }
     }
@@ -71,7 +92,7 @@ impl WrapDigest {
     /// second word the way a zero cell could.
     pub fn from_cell(c: Cell) -> Self {
         WrapDigest {
-            cells: [c, c],
+            cells: [c; MAX_DIGEST_CELLS],
             len: 1,
         }
     }
@@ -83,7 +104,7 @@ impl WrapDigest {
     pub fn from_cells(cells: &[Cell]) -> Self {
         assert!(
             (1..=MAX_DIGEST_CELLS).contains(&cells.len()),
-            "a digest is one or two cells, got {}",
+            "a digest is one to three cells, got {}",
             cells.len()
         );
         let mut out = [cells[0]; MAX_DIGEST_CELLS];
@@ -348,7 +369,7 @@ pub fn fri_fold(b: &mut LfmBuilder, lo: Ext, hi: Ext, zeta: Ext, inv_x: Felt) ->
 /// with zero padding and an explicit `block_len` ([`blake3_256`]).
 pub fn wrap_hash_bytes(b: &mut LfmBuilder, stream: &[Felt], len_bytes: usize) -> WrapDigest {
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-    return b2_digest(&blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, false));
+    return b2_digest32(&blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, false));
     #[allow(unreachable_code)]
     blake3_256(b, stream, len_bytes)
 }
@@ -361,13 +382,28 @@ pub fn wrap_hash_bytes_with_rev(
     stream: &[Felt],
     len_bytes: usize,
 ) -> (WrapDigest, [Cell; 2]) {
+    let (d, rev, _carry) = wrap_squeeze(b, stream, len_bytes);
+    (d, rev)
+}
+
+/// One transcript squeeze over a byte stream: the first 32 digest bytes (two words), their
+/// reversal, and under `blake2b-320` the carried tail word `(h'8, h'9, 0, 0)`: the 8 bytes
+/// `Blake2b320Sponge` opens the next absorption with.
+pub fn wrap_squeeze(
+    b: &mut LfmBuilder,
+    stream: &[Felt],
+    len_bytes: usize,
+) -> (WrapDigest, [Cell; 2], Option<Cell>) {
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
     {
         let o = blake2b_bytes(b, B2_OUTLEN, stream, len_bytes, true);
-        return (b2_digest(&o), o.rev.expect("requested"));
+        return (b2_digest32(&o), o.rev.expect("requested"), o.tail);
     }
     #[allow(unreachable_code)]
-    blake3_256_with_rev(b, stream, len_bytes)
+    {
+        let (d, rev) = blake3_256_with_rev(b, stream, len_bytes);
+        (d, rev, None)
+    }
 }
 
 /// [`WrapHash::leaf_hash`] under the builder's configured hash.
@@ -712,14 +748,21 @@ fn blake3_chain_from(
 /// The build's BLAKE2b output length: the base proof's node width.
 pub const B2_OUTLEN: u8 = multilinear::whir_hash::WHIR_DIGEST_BYTES as u8;
 
-/// A BLAKE2b output's digest as the machine carries a node: its first two words (32 bytes).
-/// PoC: a 40-byte node (three words, the tail third) is step 2 of the plan; until then the
-/// 320 build's recursion is not sound and is refused here.
+/// A BLAKE2b output's digest as the machine carries a node: its first two words (32 bytes), and
+/// under a 40-byte output the tail word `(h'8, h'9, 0, 0)` the head writes as the third.
 pub fn b2_digest(o: &super::builder::B2Out) -> WrapDigest {
-    assert_eq!(
-        B2_OUTLEN, 32,
-        "PoC: the recursion carries 32-byte nodes; BLAKE2b-320 needs the 10-lane node (step 2)"
-    );
+    if B2_OUTLEN == 40 {
+        let tail = o
+            .tail
+            .expect("a 40-byte output's last block writes its tail word");
+        return WrapDigest::from_cells(&[o.words[0], o.words[1], tail]);
+    }
+    WrapDigest::from_pair(o.words[0], o.words[1])
+}
+
+/// The transcript's 32-byte squeeze of a BLAKE2b output: its first two words, whatever the
+/// output length (`Blake2b320Sponge` squeezes the first 32 of its 40 bytes).
+pub fn b2_digest32(o: &super::builder::B2Out) -> WrapDigest {
     WrapDigest::from_pair(o.words[0], o.words[1])
 }
 //
@@ -835,6 +878,9 @@ pub fn blake2b_bytes(
 /// bytes), the block's second half zero.
 pub fn blake2b_pair(b: &mut LfmBuilder, left: &[Cell], right: &[Cell]) -> WrapDigest {
     use super::builder::{B2Cv, B2Half};
+    if left.len() == 3 && right.len() == 3 {
+        return blake2b_pair40(b, left, right);
+    }
     assert!(
         left.len() == 2 && right.len() == 2,
         "a 32-byte node is two words"
@@ -853,4 +899,41 @@ pub fn blake2b_pair(b: &mut LfmBuilder, left: &[Cell], right: &[Cell]) -> WrapDi
         false,
     );
     WrapDigest::from_pair(o.words[0], o.words[1])
+}
+
+/// The BLAKE2b-320 Merkle parent: one compression over `left ‖ right`, 80 bytes (each node's ten
+/// halves: two words and its tail word's first two lanes), the block's last 48 bytes zero.
+///
+/// The node words do not align with the block's 4-lane words past byte 32, so the tails and the
+/// right node are re-packed: `Unpack` of the left tail and the right node's three words, three
+/// `Pack`s. A tail's two padding lanes are never read, so the 40 bytes alone decide the parent.
+/// (A head "two nodes" block mode reading the six node words straight onto block lanes would save
+/// those seven rows; not built.)
+pub fn blake2b_pair40(b: &mut LfmBuilder, left: &[Cell], right: &[Cell]) -> WrapDigest {
+    use super::builder::{B2Cv, B2Half};
+    assert!(
+        left.len() == 3 && right.len() == 3,
+        "a 40-byte node is three words"
+    );
+    let lt = b.unpack(left[2]);
+    let r0 = b.unpack(right[0]);
+    let r1 = b.unpack(right[1]);
+    let rt = b.unpack(right[2]);
+    let w2 = b.pack_word([lt[0], lt[1], r0[0], r0[1]]);
+    let w3 = b.pack_word([r0[2], r0[3], r1[0], r1[1]]);
+    let w4 = b.pack_word([r1[2], r1[3], rt[0], rt[1]]);
+    let zero = b.digest_const([FE::zero(); 4]).as_cell();
+    let o = b.b2_compress(
+        40,
+        B2Cv::Iv,
+        [
+            B2Half::Lanes([left[0], left[1], w2, w3]),
+            B2Half::Lanes([w4, zero, zero, zero]),
+        ],
+        80,
+        true,
+        true,
+        false,
+    );
+    b2_digest(&o)
 }

@@ -130,20 +130,14 @@ impl TranscriptReplay {
 
     /// Absorb one 32-byte commitment: its words' `u32` halves.
     pub fn append_root_cells(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        let mut halves = Vec::with_capacity(4 * cells.len());
-        for c in cells {
-            halves.extend_from_slice(&b.unpack(*c));
-        }
+        let halves = edsl::node_halves(b, cells);
         self.append_halves(&halves);
     }
 
     /// [`Self::append_root_cells`] where the cursor is not 4-byte aligned — the
     /// statement leg's position.
     pub fn append_root_cells_misaligned(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        let mut halves = Vec::with_capacity(4 * cells.len());
-        for c in cells {
-            halves.extend_from_slice(&b.unpack(*c));
-        }
+        let halves = edsl::node_halves(b, cells);
         self.append_halves_misaligned(&halves);
     }
 
@@ -228,15 +222,23 @@ impl TranscriptReplay {
     /// what `sample()` returns.
     fn squeeze(&mut self, b: &mut LfmBuilder) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
         let packed = self.pack_segment(b);
-        let (plain, rev) = edsl::wrap_hash_bytes_with_rev(b, &packed, self.segment_len);
+        let (plain, rev, carry) = edsl::wrap_squeeze(b, &packed, self.segment_len);
         // The transcript absorbs the reversed bytes into a freshly reset hasher,
         // so they are the WHOLE of the next segment, not a suffix of this one.
-        let mut halves = Vec::with_capacity(SQUEEZE_HALVES);
+        // Under `blake2b-320` the sponge first re-absorbs the digest's last 8 bytes
+        // (`Blake2b320Sponge`): the tail word's two lanes open the next segment.
+        let mut halves = Vec::with_capacity(SQUEEZE_HALVES + 2);
+        let mut len = SQUEEZE_LEN;
+        if let Some(tail) = carry {
+            let lanes = b.unpack(tail);
+            halves.extend_from_slice(&lanes[..2]);
+            len += 8;
+        }
         for w in rev {
             halves.extend_from_slice(&b.unpack(w));
         }
         self.segment = vec![Append::Bytes { halves }];
-        self.segment_len = SQUEEZE_LEN;
+        self.segment_len = len;
         (plain, rev)
     }
 

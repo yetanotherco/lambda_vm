@@ -2738,7 +2738,7 @@ fn emit_front(
         .iter()
         .flat_map(|p| {
             p.roots.iter().flat_map(|root| {
-                super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash())
+                super::proof_arena::commitment_words_for(&root[..], plan.wrap_hash())
             })
         })
         .collect();
@@ -3637,9 +3637,7 @@ fn emit_leaf_group(
         let roots: Vec<Cell> = p
             .roots
             .iter()
-            .flat_map(|root| {
-                super::proof_arena::commitment_words_for(&crate::b2h::to32(root), plan.wrap_hash())
-            })
+            .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], plan.wrap_hash()))
             .map(|word| b.digest_const(word).as_cell())
             .collect();
         let openings: Vec<_> = held
@@ -3889,7 +3887,7 @@ pub fn leaf_arena_under(
 ) -> Vec<Vec<LfmWord>> {
     let mut words: Vec<LfmWord> = roots
         .iter()
-        .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), hash))
+        .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], hash))
         .collect();
     words.extend(answers.iter().map(super::word::ext_word));
     for group in groups {
