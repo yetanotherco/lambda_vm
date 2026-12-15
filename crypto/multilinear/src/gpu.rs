@@ -1094,17 +1094,26 @@ fn path_len(leaves: usize) -> usize {
 /// arrays would copy all of it to change nothing but the type.
 #[cfg(feature = "cuda")]
 fn nodes_in_place(bytes: Vec<u8>) -> Option<Vec<crate::whir_commit::Commitment>> {
-    if !bytes.len().is_multiple_of(32) || !bytes.capacity().is_multiple_of(32) {
+    const N: usize = crate::whir_hash::WHIR_DIGEST_BYTES;
+    if !bytes.len().is_multiple_of(N) {
         return None;
     }
-    // SAFETY: `crate::whir_commit::Commitment` has the alignment of `u8` and 32 times its size, so
+    if !bytes.capacity().is_multiple_of(N) {
+        // PoC (40-byte nodes): a capacity that is no whole number of nodes
+        // cannot be reinterpreted; copy.
+        return bytes
+            .chunks_exact(N)
+            .map(|node| <crate::whir_commit::Commitment>::try_from(node).ok())
+            .collect();
+    }
+    // SAFETY: `crate::whir_commit::Commitment` has the alignment of `u8` and N times its size, so
     // the allocation describes the same bytes either way.
     let mut bytes = core::mem::ManuallyDrop::new(bytes);
     Some(unsafe {
         Vec::from_raw_parts(
             bytes.as_mut_ptr() as *mut crate::whir_commit::Commitment,
-            bytes.len() / 32,
-            bytes.capacity() / 32,
+            bytes.len() / N,
+            bytes.capacity() / N,
         )
     })
 }
@@ -9749,11 +9758,11 @@ impl DeviceCodeword {
         // cap is a few hundred bytes and its allocation's capacity is not ours
         // to vouch for.
         let len = crypto::merkle_tree::cap::cap_len(depth, cap_height)?;
-        if cap_bytes.len() != 32 * len {
+        if cap_bytes.len() != crate::whir_hash::WHIR_DIGEST_BYTES * len {
             return None;
         }
         let cap: Vec<crate::whir_commit::Commitment> = cap_bytes
-            .chunks_exact(32)
+            .chunks_exact(crate::whir_hash::WHIR_DIGEST_BYTES)
             .map(|node| <crate::whir_commit::Commitment>::try_from(node).ok())
             .collect::<Option<_>>()?;
         if cap.len() != len {
@@ -10054,11 +10063,11 @@ impl JointTree {
         let (bytes, cap_bytes) = self.0.paths_and_cap(&positions, cap_height).ok()?;
         let nodes = nodes_in_place(bytes)?;
         let len = crypto::merkle_tree::cap::cap_len(depth, cap_height)?;
-        if cap_bytes.len() != 32 * len {
+        if cap_bytes.len() != crate::whir_hash::WHIR_DIGEST_BYTES * len {
             return None;
         }
         let cap: Vec<crate::whir_commit::Commitment> = cap_bytes
-            .chunks_exact(32)
+            .chunks_exact(crate::whir_hash::WHIR_DIGEST_BYTES)
             .map(|node| <crate::whir_commit::Commitment>::try_from(node).ok())
             .collect::<Option<_>>()?;
         Some((
