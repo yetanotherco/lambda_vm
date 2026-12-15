@@ -272,7 +272,7 @@ fn observe(script: &Script, emitted: &Emitted) -> Observed {
 #[test]
 fn the_blake3_arm_replays_the_blake3_std_transcript() {
     under_lean(|_lowering| {
-        for script in super::whir_transcript_kat_tests::scripts() {
+        for script in super::whir_transcript_kats::scripts() {
             let emitted = emit_script(script);
             let machine = observe(script, &emitted);
             let host = run_with::<Blake3StdTranscriptHash>(script);

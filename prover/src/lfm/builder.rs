@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, FE, FEE, GoldilocksField};
 
 use super::edsl::WrapHash;
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
@@ -683,11 +683,19 @@ impl LfmBuilder {
         Cell(out)
     }
 
-    /// Assemble an ext cell `(a0, a1, a2, 0)` from three base cells (lane 3
-    /// is the shared zero constant).
-    pub fn pack_ext(&mut self, a0: Felt, a1: Felt, a2: Felt) -> Ext {
-        let zero = self.felt_const(FE::zero());
-        Ext(self.pack_word([a0, a1, a2, zero]).0)
+    /// Assemble an ext cell from its `EXT_DEGREE` coordinates: `(a0, a1, a2,
+    /// 0)` on the cubic (lane 3 is the shared zero constant), `(a0..a3)` under
+    /// the PoC feature `ext4`.
+    pub fn pack_ext(&mut self, coords: [Felt; EXT_DEGREE]) -> Ext {
+        let zero = (EXT_DEGREE < 4).then(|| self.felt_const(FE::zero()));
+        let lanes: [Felt; 4] = core::array::from_fn(|i| {
+            if i < EXT_DEGREE {
+                coords[i]
+            } else {
+                zero.unwrap()
+            }
+        });
+        Ext(self.pack_word(lanes).0)
     }
 
     // ---- standard BLAKE3 on the lean tables (B3L) ----
