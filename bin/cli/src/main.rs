@@ -387,6 +387,11 @@ enum Commands {
         /// stays loaded) and print the warm median.
         #[arg(long, default_value_t = 0, requires = "fixed_key")]
         repeat: usize,
+
+        /// With `--fixed-key`: more fixed-chain files verified after the first under the same
+        /// loaded entry (one load, then each file's own verify and verdict).
+        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, requires = "fixed_key")]
+        more_proofs: Vec<PathBuf>,
     },
 
     /// Build a trusted verifier key from the guest ELF
@@ -672,10 +677,12 @@ fn main() -> ExitCode {
             compression,
             fixed_key: Some(fixed_key),
             repeat,
+            more_proofs,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_fixed(
             &proof,
+            &more_proofs,
             &elf,
             &fixed_key,
             time,
@@ -1406,10 +1413,13 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
     .transpose()
 }
 
-/// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). Prints `FIXED VERIFY ACCEPTED`;
-/// with `--time`, the read, the entry's load, the first verify and the warm median.
+/// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). The entry is loaded once; each
+/// file (the first, then `--more-proofs`) prints `FIXED VERIFY ACCEPTED`; with `--time`, the
+/// read, the entry's load, and each file's first verify and warm median.
+#[allow(clippy::too_many_arguments)]
 fn cmd_verify_fixed(
     proof: &Path,
+    more: &[PathBuf],
     elf: &Path,
     entry: &Path,
     time: bool,
@@ -1417,9 +1427,9 @@ fn cmd_verify_fixed(
     expected: Option<ProofCompression>,
     repeat: usize,
 ) -> Result<(), String> {
+    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
+
     let read = Instant::now();
-    // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
-    let bytes = read_block_proof(proof)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let entry = std::fs::read(entry).map_err(|e| format!("Failed to read the fixed key: {e}"))?;
     let read = read.elapsed().as_secs_f64();
@@ -1427,29 +1437,38 @@ fn cmd_verify_fixed(
     // M3 / M2, Opus L4).
     let level = match expected {
         Some(level) => level,
-        None => prover::lfm::route2_fixed::fixed_entry_compression(&entry)?,
+        None => fixed_entry_compression(&entry)?,
     };
-    let (times, accepted) = prover::lfm::route2_fixed::verify_fixed_ethrex(
-        &bytes,
-        &elf,
-        &entry,
-        level,
-        chain_config_hash,
-        repeat,
-    )?;
-    println!("FIXED VERIFY ACCEPTED ({} B)", bytes.len());
-    println!("Chain configuration hash: {}", accepted.chain_config_hash);
-    println!("Output: {}", hex(&accepted.output));
+    let load = Instant::now();
+    let key = LoadedFixedKey::load(&entry, &elf, level)?;
+    let load_s = load.elapsed().as_secs_f64();
     if time {
         println!(
-            "FIXED VERIFY TIME: read {:.4} s | entry load {:.3} s | first verify {:.2} ms | warm median {:.2} ms over {} | RAYON_NUM_THREADS {}",
-            read,
-            times.load_s,
-            times.first_s * 1e3,
-            times.warm_median_s * 1e3,
-            times.warm_runs,
+            "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | RAYON_NUM_THREADS {}",
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
         );
+    }
+    for path in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)) {
+        // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
+        let bytes = read_block_proof(path)?;
+        let (first_s, warm_s, accepted) =
+            time_fixed_verify(&key, &bytes, chain_config_hash, repeat)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        println!(
+            "FIXED VERIFY ACCEPTED ({} B) {}",
+            bytes.len(),
+            path.display()
+        );
+        println!("Chain configuration hash: {}", accepted.chain_config_hash);
+        println!("Output: {}", hex(&accepted.output));
+        if time {
+            println!(
+                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat}",
+                path.display(),
+                first_s * 1e3,
+                warm_s * 1e3,
+            );
+        }
     }
     Ok(())
 }
