@@ -57,28 +57,32 @@ __device__ __forceinline__ uint64_t mul_by_7(uint64_t x) {
     return goldilocks::sub(goldilocks::add(four, four), x);
 }
 
+// Add the full 128-bit product a * b into the 192-bit sum (lo, hi, overflow) by one carry chain.
+__device__ __forceinline__ void mac_wide(uint64_t &lo, uint64_t &hi, uint32_t &overflow, uint64_t a,
+                                         uint64_t b) {
+    asm("mad.lo.cc.u64 %0, %3, %4, %0;\n\t"
+        "madc.hi.cc.u64 %1, %3, %4, %1;\n\t"
+        "addc.u32 %2, %2, 0;"
+        : "+l"(lo), "+l"(hi), "+r"(overflow)
+        : "l"(a), "l"(b));
+}
+
 // Sum N full-width products and fold the carry count back with 2^128 = EPSILON^2 mod p.
+// The sum (lo, hi, overflow) is the exact integer, so the result does not depend on how it
+// is accumulated; the carry chain replaces per-product compares.
 template <int N>
 __device__ __forceinline__ uint64_t dot(const uint64_t (&x)[N], const uint64_t (&y)[N]) {
-    uint64_t lo = 0, hi = 0;
-    int overflow = 0;
+    uint64_t lo = x[0] * y[0];
+    uint64_t hi = __umul64hi(x[0], y[0]);
+    uint32_t overflow = 0;
 #pragma unroll
-    for (int i = 0; i < N; ++i) {
-        uint64_t prod_lo = x[i] * y[i];
-        uint64_t prod_hi = __umul64hi(x[i], y[i]);
-        uint64_t next_lo = lo + prod_lo;
-        uint64_t carry = next_lo < lo;
-        uint64_t next_hi = hi + prod_hi;
-        overflow += (next_hi < hi) | (next_hi + carry < next_hi);
-        lo = next_lo;
-        hi = next_hi + carry;
-    }
+    for (int i = 1; i < N; ++i) mac_wide(lo, hi, overflow, x[i], y[i]);
 
     uint64_t reduced = goldilocks::reduce128(lo, hi);
     constexpr uint64_t eps_sq = goldilocks::EPSILON * goldilocks::EPSILON;
 #pragma unroll
     for (int i = 0; i < N - 1; ++i) {
-        if (i < overflow) reduced = goldilocks::add_no_canonicalize(reduced, eps_sq);
+        if (i < static_cast<int>(overflow)) reduced = goldilocks::add_no_canonicalize(reduced, eps_sq);
     }
     return reduced;
 }
