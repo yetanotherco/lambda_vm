@@ -813,7 +813,9 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
     let _fast = test_format::set(Some(2));
     let msg: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
     let mut b = crate::lfm::builder::LfmBuilder::new();
-    let o = emit_hash(&mut b, &msg, 32);
+    // The head's AIR pins the build's digest length.
+    let outlen = crate::lfm::b3l_tables::b2l_outlen() as u8;
+    let o = emit_hash(&mut b, &msg, outlen);
     for c in &o.words {
         b.public(*c);
     }
