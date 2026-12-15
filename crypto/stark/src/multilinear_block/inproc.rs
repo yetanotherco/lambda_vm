@@ -1049,7 +1049,7 @@ mod tests {
             assert_ne!(p.digest(), seal, "derived root byte {k}");
         }
         let mut p = plan();
-        p.groups[0].answers[1] += FieldElement::one();
+        p.groups[0].answers[1] += FieldElement::<E>::one();
         assert_ne!(p.digest(), seal, "an answer");
         let mut p = plan();
         p.derived.swap(0, 1);

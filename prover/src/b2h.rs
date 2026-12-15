@@ -39,13 +39,6 @@ pub(crate) fn bind_digest(bytes: &[u8]) -> Commitment {
     bind_node(h)
 }
 
-/// The first 32 bytes of a node.
-pub(crate) fn to32(x: impl AsRef<[u8]>) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&x.as_ref()[..32]);
-    out
-}
-
 /// A 32-byte digest as a node, zero-padded.
 pub(crate) fn from32(x: impl AsRef<[u8]>) -> Commitment {
     let mut out = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];

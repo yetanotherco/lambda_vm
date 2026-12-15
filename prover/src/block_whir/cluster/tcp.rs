@@ -6223,7 +6223,7 @@ mod tests {
             statement: vec![vec![1, 2, 3]],
             groups: vec![Committed {
                 roots: vec![[5; NODE]],
-                answers: vec![answer.clone(), answer.clone()],
+                answers: vec![answer, answer],
                 prepared_roots: Vec::new(),
                 local_digests: vec![[6; 32]],
             }],
@@ -6241,9 +6241,9 @@ mod tests {
         moved.groups[0].roots[0][NODE - 1] ^= 1;
         assert_ne!(moved.digest(), seal, "a root's last byte");
         let mut moved = plan();
-        let mut coords = moved.groups[0].answers[1].value().clone();
+        let mut coords = *moved.groups[0].answers[1].value();
         let last = coords.len() - 1;
-        coords[last] = coords[last] + FieldElement::one();
+        coords[last] += FieldElement::one();
         moved.groups[0].answers[1] = FieldElement::<E>::new(coords);
         assert_ne!(moved.digest(), seal, "an answer's last coordinate");
         let mut other = seal;
