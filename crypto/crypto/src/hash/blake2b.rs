@@ -176,8 +176,8 @@ pub fn b2_compress(h: &mut [u64; 8], block: &[u8; B2_BLOCK], t: u64, last: bool)
             g(&mut v, *lanes, m[s[2 * k]], m[s[2 * k + 1]]);
         }
     }
-    for i in 0..8 {
-        h[i] ^= v[i] ^ v[8 + i];
+    for (i, hi) in h.iter_mut().enumerate() {
+        *hi ^= v[i] ^ v[8 + i];
     }
 }
 
@@ -591,8 +591,8 @@ mod tests {
             assert_eq!(a.state40(), b.state40(), "step {step}: state40");
             let resumed = Blake2b320ChainSponge::from_midstate(&b.midstate()).expect("reachable");
             assert_eq!(resumed, b, "step {step}: resumed");
-            let x: [u8; 32] = Digest::finalize_reset(&mut a).into();
-            assert_eq!(x, b.squeeze(), "step {step}: squeeze");
+            let x = Digest::finalize_reset(&mut a);
+            assert_eq!(&x[..], &b.squeeze()[..], "step {step}: squeeze");
         }
     }
 }
