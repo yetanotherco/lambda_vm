@@ -840,6 +840,10 @@ pub fn blake2b_felts(
 
 /// BLAKE2b of a byte stream supplied as `u32`-half felts (four bytes each, little-endian, as
 /// [`blake3_256`] takes it): 32 halves a block as eight lane words, the zero cell past the end.
+///
+/// The digest is of the first `len_bytes` bytes alone: a final partial half is replaced by its
+/// low `len_bytes mod 4` bytes (one `BitDec` and `8·r − 1` `MulAdd`s), so its unused high bytes
+/// cannot enter the block whatever the caller left there.
 pub fn blake2b_bytes(
     b: &mut LfmBuilder,
     outlen: u8,
@@ -855,6 +859,15 @@ pub fn blake2b_bytes(
         "ceil(len / 4) halves"
     );
     let zero = b.felt_const(FE::zero());
+    let mut stream = stream.to_vec();
+    let r = len_bytes % 4;
+    if r != 0 {
+        // `BitDec` decomposes the canonical value; the low `8·r` bits recomposed are the
+        // declared bytes, below `2^(8·r)`.
+        let last = stream.last_mut().expect("a partial half is a half");
+        let bits = b.bit_dec(*last, 8 * r);
+        *last = bits_to_felt(b, &bits);
+    }
     let blocks = len_bytes.div_ceil(super::blake2b_lean::BLOCK_BYTES).max(1);
     let mut halves = Vec::with_capacity(blocks);
     for block in 0..blocks {

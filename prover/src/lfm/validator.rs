@@ -83,6 +83,11 @@ pub enum LfmViolation {
     /// only the lean tables prove them, and a program without compressions
     /// has none.
     CapWithoutLeanTables,
+    /// Check 10 — an `Instr::B2l` naming a digest length other than the
+    /// build's: `B2L_HEAD`'s IV constraint enforces the build's alone and the
+    /// compiled rows carry no length, so the instruction and the proof would
+    /// name different hashes.
+    B2lOffSuiteLength { outlen: u8 },
 }
 
 pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
@@ -338,6 +343,13 @@ fn is_bool(v: &FE) -> bool {
 /// rows, all-zero padding beyond the program length — plus the shape
 /// cross-check against the instruction partition.
 fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
+    for i in &program.instrs {
+        if let Instr::B2l(k) = i
+            && usize::from(k.outlen) != super::b3l_tables::b2l_outlen()
+        {
+            return Err(LfmViolation::B2lOffSuiteLength { outlen: k.outlen });
+        }
+    }
     let g = &program.groups;
     check_group_shapes(g, &program.instrs)?;
     check_rows(

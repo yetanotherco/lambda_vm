@@ -68,6 +68,13 @@ thread_local! {
 
 /// The mode a cap authenticated on `b` checks its openings in: the one `b`'s
 /// deriver named (`LfmBuilder::with_cap_mux`), else [`CapMux::Packed`], and [`CapMux::Packed`] in place of [`CapMux::Indexed`] in a program that is not lean.
+///
+/// A 40-byte node (BLAKE2b-320) always takes [`CapMux::Plain`]: packing a lane pair as
+/// `lo + 2^32·hi` lets two different `u64`s that agree mod `p` compare equal, and the 160-bit
+/// build compares every `u32` lane exactly. Per opening that is `2^c − 2` rows more than the
+/// packed check (`3·(2^c − 1)` selects and three word compares against `2·(2^c − 1)` selects, a
+/// seven-row pack of the walked node and two word compares); per tree it saves the `7·2^c` rows
+/// that packed the cap's nodes.
 fn mode(b: &LfmBuilder) -> CapMux {
     let named = || b.cap_mux().unwrap_or(CapMux::Packed);
     #[cfg(test)]
@@ -77,9 +84,8 @@ fn mode(b: &LfmBuilder) -> CapMux {
     #[cfg(not(test))]
     let chosen = named();
     match chosen {
+        _ if edsl::NODE_WORDS == 3 => CapMux::Plain,
         CapMux::Indexed if !b.b3_lean() => CapMux::Packed,
-        // A 40-byte node packs to two words (see [`pack_node`]); the indexed table holds one.
-        CapMux::Indexed if edsl::NODE_WORDS == 3 => CapMux::Packed,
         other => other,
     }
 }
