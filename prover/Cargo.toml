@@ -8,6 +8,10 @@ license.workspace = true
 # PoC: the WHIR hash (see crypto/src/hash/blake2b.rs).
 blake2b-256 = ["stark/blake2b-256", "multilinear/blake2b-256", "crypto/blake2b-256"]
 blake2b-320 = ["stark/blake2b-320", "multilinear/blake2b-320", "crypto/blake2b-320"]
+# PoC: the challenge field is the quartic Goldilocks extension Fp[v]/(v^4 - 7)
+# (`Degree4GoldilocksExtensionField`) instead of the cubic. Base WHIR proof on
+# the host only; the recursion VM still speaks the cubic.
+ext4 = ["multilinear/ext4"]
 default = ["parallel"]
 parallel = [
     "stark/parallel",

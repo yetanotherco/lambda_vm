@@ -1,7 +1,7 @@
 //! A machine word holds four Goldilocks felts. Digests use all four lanes. Base words use lane 0
 //! and cubic extensions use lanes 0–2; typed memory bus tokens enforce zero in the other lanes.
 
-use crate::tables::types::{FE, FEE};
+use crate::tables::types::{EXT_DEGREE, FE, FEE};
 
 /// One machine word / memory cell: four Goldilocks elements.
 pub type LfmWord = [FE; 4];
@@ -14,10 +14,12 @@ pub fn base_word(v: FE) -> LfmWord {
     [v, FE::zero(), FE::zero(), FE::zero()]
 }
 
-/// An Fp3 extension value embedded as a word: `(a0, a1, a2, 0)`.
+/// An Fp3 extension value embedded as a word: `(a0, a1, a2, 0)` (under the
+/// PoC feature `ext4`, the quartic's four coordinates fill the word).
 pub fn ext_word(e: &FEE) -> LfmWord {
-    let [a0, a1, a2] = *e.value();
-    [a0, a1, a2, FE::zero()]
+    let mut w = [FE::zero(); WORD_LANES];
+    w[..EXT_DEGREE].copy_from_slice(e.value());
+    w
 }
 
 /// Reads a word as a base value. `None` unless lanes 1–3 are zero — mirrors
@@ -28,5 +30,8 @@ pub fn word_as_base(w: &LfmWord) -> Option<FE> {
 
 /// Reads a word as an Fp3 value. `None` unless lane 3 is zero.
 pub fn word_as_ext(w: &LfmWord) -> Option<FEE> {
-    (w[3] == FE::zero()).then(|| FEE::new([w[0], w[1], w[2]]))
+    w[EXT_DEGREE..]
+        .iter()
+        .all(|l| *l == FE::zero())
+        .then(|| FEE::new(core::array::from_fn(|i| w[i])))
 }

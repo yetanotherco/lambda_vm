@@ -275,7 +275,7 @@ impl Wire for FE {
 }
 
 impl Wire for FEE {
-    const MIN_BYTES: usize = 24;
+    const MIN_BYTES: usize = 8 * crate::tables::types::EXT_DEGREE;
 
     fn put(&self, out: &mut Out) {
         for c in self.value() {
@@ -283,11 +283,11 @@ impl Wire for FEE {
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        Ok(FieldElement::<E>::new([
-            FE::get(r)?,
-            FE::get(r)?,
-            FE::get(r)?,
-        ]))
+        let mut c = [FE::zero(); crate::tables::types::EXT_DEGREE];
+        for x in c.iter_mut() {
+            *x = FE::get(r)?;
+        }
+        Ok(FieldElement::<E>::new(c))
     }
 }
 
@@ -456,7 +456,7 @@ fn factor_mode(values: &[FEE]) -> u8 {
     let zeroes = values.iter().filter(|v| **v == FEE::zero()).count();
     if zeroes == values.len() {
         0
-    } else if 24 * zeroes > values.len().div_ceil(8) {
+    } else if 8 * crate::tables::types::EXT_DEGREE * zeroes > values.len().div_ceil(8) {
         1
     } else {
         2

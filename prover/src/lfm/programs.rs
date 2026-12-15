@@ -24,8 +24,8 @@ pub fn trivial_program_source() -> LfmProgramSource {
     b.assert_eq(q, x);
 
     // Fp3 leg: product, Horner step, base scaling.
-    let e1 = b.ext_const(&FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]));
-    let e2 = b.ext_const(&FEE::new([FE::from(4u64), FE::from(5u64), FE::from(6u64)]));
+    let e1 = b.ext_const(&FEE::new(core::array::from_fn(|i| FE::from(i as u64 + 1))));
+    let e2 = b.ext_const(&FEE::new(core::array::from_fn(|i| FE::from(i as u64 + 4))));
     let p = b.emul(e1, e2);
     let pm = b.emul_add(p, e1, e2);
     let _pb = b.emul_base(pm, q);

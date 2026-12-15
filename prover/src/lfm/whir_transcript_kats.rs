@@ -59,11 +59,14 @@ pub fn bytes_from(seed: u8, len: usize) -> Vec<u8> {
 }
 
 pub fn ext_from(seed: u64) -> FEE {
-    FEE::new([
-        FE::from(seed),
-        FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-        FE::from(seed.wrapping_add(0x1234_5678_9ABC_DEF0)),
-    ])
+    // The cubic's three coordinates; a quartic (`ext4`) adds a fourth.
+    let c = [
+        seed,
+        seed.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+        seed.wrapping_add(0x1234_5678_9ABC_DEF0),
+        seed ^ 0x5555_AAAA_5555_AAAA,
+    ];
+    FEE::new(core::array::from_fn(|i| FE::from(c[i])))
 }
 
 /// Runs a script against `DefaultTranscript` over the hash `T` names.
