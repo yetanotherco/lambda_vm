@@ -3312,12 +3312,21 @@ fn absorb_block_with_digest(
     // nothing new).
     if let Some(split) = split {
         t.append_bytes(PAIR_SPLIT_LABEL);
-        t.append_bytes(split);
+        t.append_bytes(&pair_split_word(split));
     }
 }
 
-/// The domain word before a pair statement's split record in the statement's absorb.
-const PAIR_SPLIT_LABEL: &[u8] = b"lambda-vm route2 pair split v1";
+/// The domain word before a pair statement's split record in the statement's absorb, 32 bytes: the
+/// statement's bytes stay a multiple of 8 (route 2's front seed reads them in 8-byte words).
+const PAIR_SPLIT_LABEL: &[u8; 32] = b"lambda-vm route2 pair split v1\0\0";
+
+/// A split record as the statement absorbs it: its five bytes and three zero bytes (one 8-byte
+/// word, the statement's alignment).
+fn pair_split_word(split: &slot_plan::Split) -> [u8; 8] {
+    let mut word = [0u8; 8];
+    word[..split.len()].copy_from_slice(split);
+    word
+}
 
 /// A partition of `tables` tables into non-empty groups: every index below
 /// `tables`, each exactly once. Returns the indices in proof order.
@@ -12429,7 +12438,7 @@ pub(crate) fn block_statement_bytes(
     // ([`absorb_block_with_digest`]): one machine's bytes are unchanged.
     if let Some(split) = statement.split.as_ref() {
         bytes.extend_from_slice(PAIR_SPLIT_LABEL);
-        bytes.extend_from_slice(split);
+        bytes.extend_from_slice(&pair_split_word(split));
     }
     bytes
 }
