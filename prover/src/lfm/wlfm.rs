@@ -883,7 +883,9 @@ impl LeafArtifacts {
             prepared: Vec::new(),
         }
         .shaped(rounds, bound, |count| {
-            let roots = (0..count).map(|i| [i as u8; 32]).collect::<Vec<_>>();
+            let roots = (0..count)
+                .map(|i| [i as u8; multilinear::whir_hash::WHIR_DIGEST_BYTES])
+                .collect::<Vec<_>>();
             prepared.push(roots.clone());
             Ok(roots)
         })?;

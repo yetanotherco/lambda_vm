@@ -24,10 +24,59 @@ pub(super) const MAX_WORKERS: usize = 8;
 pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
 pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
-/// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
-/// version before reading payloads, including on the initial handshake. Authentication includes
-/// the version so peers cannot negotiate different interpretations.
-const VERSION: u16 = 13;
+/// The frame layout's own version: the low byte of every header's version word.
+const FORMAT: u16 = 13;
+/// The proof suite this build proves (the high byte of the version word): its
+/// WHIR hash and digest width, its extension degree and its security posture,
+/// one bit per Cargo feature that changes them. Zero for the default suite, so
+/// the default's version word is [`FORMAT`] alone.
+pub(super) const SUITE: u8 = cfg!(feature = "blake2b-256") as u8
+    | (cfg!(feature = "blake2b-320") as u8) << 1
+    | (cfg!(feature = "ext4") as u8) << 2
+    | (cfg!(feature = "security-160") as u8) << 3;
+/// Frame version binds the layout, receipt ordering and count fields, and the
+/// proof suite whose digests and field elements the payloads carry. Reject a
+/// mismatched version before reading payloads, including on the initial
+/// handshake. Authentication includes the version so peers cannot negotiate
+/// different interpretations.
+const VERSION: u16 = FORMAT | (SUITE as u16) << 8;
+
+/// A suite's features by name.
+fn suite_name(suite: u8) -> String {
+    let names: Vec<&str> = [
+        (1, "blake2b-256"),
+        (2, "blake2b-320"),
+        (4, "ext4"),
+        (8, "security-160"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| suite & bit != 0)
+    .map(|(_, name)| name)
+    .collect();
+    if suite & 0xf0 != 0 {
+        format!("unknown suite {suite:#04x}")
+    } else if names.is_empty() {
+        "default".to_owned()
+    } else {
+        names.join(",")
+    }
+}
+
+/// The refusal of a header's version word, by name when only the proof suite
+/// differs.
+fn version_refusal(version: u16) -> io::Error {
+    if version & 0xff == FORMAT && version >> 8 != u16::from(SUITE) {
+        invalid(format!(
+            "peer proves the {} suite; this build proves the {} suite",
+            suite_name((version >> 8) as u8),
+            suite_name(SUITE)
+        ))
+    } else {
+        invalid(format!(
+            "unsupported frame version {version}; this build speaks {VERSION}"
+        ))
+    }
+}
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -286,9 +335,7 @@ impl Reader<'_> {
             }
             let version = u16::from_be_bytes(head[..2].try_into().unwrap());
             if version != VERSION {
-                return Err(invalid(format!(
-                    "unsupported frame version {version}; this build speaks {VERSION}"
-                )));
+                return Err(version_refusal(version));
             }
             let kind = Kind::parse(u16::from_be_bytes(head[2..4].try_into().unwrap()))?;
             let attempt = head[4..20].try_into().unwrap();
@@ -774,25 +821,70 @@ pub(super) mod tests {
     /// Both roles refuse the previous frame version before reading a payload.
     #[test]
     fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
-        assert_eq!(VERSION, 13);
+        assert_eq!(FORMAT, 13);
+        #[cfg(not(any(
+            feature = "blake2b-256",
+            feature = "blake2b-320",
+            feature = "ext4",
+            feature = "security-160"
+        )))]
+        assert_eq!(VERSION, 13, "the default suite's version word is today's");
         for (as_coordinator, kind, len) in
             [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
         {
             let (remote, local) = pair();
             let mut head = header(kind, [0; 16], len).unwrap();
-            head[..2].copy_from_slice(&12u16.to_be_bytes());
+            head[..2].copy_from_slice(&(12 | u16::from(SUITE) << 8).to_be_bytes());
             (&remote).write_all(&head).unwrap();
             remote.shutdown(Shutdown::Write).unwrap();
             let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
                 .err()
                 .expect("a version-12 handshake frame");
             assert!(
-                error
-                    .to_string()
-                    .contains("unsupported frame version 12; this build speaks 13"),
+                error.to_string().contains(&format!(
+                    "unsupported frame version {}; this build speaks {VERSION}",
+                    12 | u16::from(SUITE) << 8
+                )),
                 "{error}"
             );
         }
+    }
+
+    /// A peer built for another proof suite (another hash, digest width,
+    /// extension degree or security posture, the same frame layout) is
+    /// refused by name on the first handshake frame, in both roles, before
+    /// any payload: a coordinator and a worker of different suites never reach
+    /// Start or a resident Job.
+    #[test]
+    fn a_peer_of_another_proof_suite_is_refused_by_name_at_the_handshake() {
+        // Same digest width (BLAKE2b-256 against the default, or the reverse),
+        // the 160-bit suite against this one, and the extension degree alone.
+        for peer in [SUITE ^ 0b0001, SUITE ^ 0b1110, SUITE ^ 0b0100] {
+            assert_ne!(peer, SUITE);
+            for (as_coordinator, kind, len) in
+                [(false, Kind::Challenge, 32), (true, Kind::Authenticate, 64)]
+            {
+                let (remote, local) = pair();
+                let mut head = header(kind, [0; 16], len).unwrap();
+                head[..2].copy_from_slice(&(FORMAT | u16::from(peer) << 8).to_be_bytes());
+                (&remote).write_all(&head).unwrap();
+                (&remote).write_all(&vec![0; len]).unwrap();
+                remote.shutdown(Shutdown::Write).unwrap();
+                let error = authenticate(local, deadline(), &[1; 32], &[2; 32], as_coordinator)
+                    .err()
+                    .expect("a handshake frame of another suite");
+                let want = format!(
+                    "peer proves the {} suite; this build proves the {} suite",
+                    suite_name(peer),
+                    suite_name(SUITE)
+                );
+                assert!(error.to_string().contains(&want), "{error}");
+            }
+        }
+        assert_eq!(suite_name(0), "default");
+        assert_eq!(suite_name(0b1110), "blake2b-320,ext4,security-160");
+        #[cfg(all(feature = "blake2b-320", feature = "ext4", feature = "security-160"))]
+        assert_eq!(SUITE, 0b1110, "the 160-bit build's suite");
     }
 
     #[test]

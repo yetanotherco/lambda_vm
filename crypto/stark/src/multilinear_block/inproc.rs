@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, mpsc};
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
+#[cfg(not(feature = "blake2b-320"))]
 use crypto::hash::blake3::chain::Blake3Std;
 use digest::Digest;
 use math::{
@@ -188,11 +189,15 @@ impl<E: IsField + 'static> SealedPlan<E> {
         absorb_roots_answers_and_challenge(transcript, &roots, &self.derived, &answers)
     }
 
+    /// The plan's seal: one node of [`SealHash`] over the statement, the
+    /// derived prepared roots and every group's receipt, each list
+    /// length-prefixed. The seal names the plan in Bind and in every leaf
+    /// reply; each side recomputes it from the plan it holds.
     pub fn digest(&self) -> Commitment
     where
         FieldElement<E>: AsBytes,
     {
-        let mut hash = Blake3Std::new();
+        let mut hash = SealHash::new();
         hash.update((self.statement.len() as u64).to_le_bytes());
         for bytes in &self.statement {
             hash.update((bytes.len() as u64).to_le_bytes());
@@ -219,15 +224,29 @@ impl<E: IsField + 'static> SealedPlan<E> {
                 answer.stream_bytes(&mut |bytes| hash.update(bytes));
             }
         }
-        // PoC: a BLAKE2b-320 build widens `Commitment`; this in-process
-        // identity stays a 32-byte BLAKE3 digest, zero-padded (identical bytes
-        // at the default width).
-        let digest: [u8; 32] = hash.finalize_digest();
-        let mut out = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
-        out[..32].copy_from_slice(&digest);
-        out
+        #[cfg(not(feature = "blake2b-320"))]
+        let seal: Commitment = hash.finalize_digest();
+        #[cfg(feature = "blake2b-320")]
+        let seal: Commitment = Digest::finalize(hash).into();
+        seal
     }
 }
+
+/// The hash of a plan's seal ([`SealedPlan::digest`]), one node wide: BLAKE3
+/// at 32-byte nodes (the default and `blake2b-256`: today's bytes), and under
+/// `blake2b-320` the build's own BLAKE2b-320, so the seal is a 40-byte digest
+/// like every other identity of that build.
+#[cfg(not(feature = "blake2b-320"))]
+type SealHash = Blake3Std;
+/// See the default's docs.
+#[cfg(feature = "blake2b-320")]
+type SealHash = crypto::hash::blake2b::Blake2b320;
+
+// The seal fills a node exactly.
+const _: () = assert!(
+    <<SealHash as digest::OutputSizeUser>::OutputSize as digest::typenum::Unsigned>::USIZE
+        == multilinear::whir_hash::WHIR_DIGEST_BYTES
+);
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Bind<E: IsField> {
@@ -712,16 +731,17 @@ mod tests {
     };
 
     type T = multilinear::whir_hash::WhirSponge;
+    const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
     fn receipt(group: usize) -> Committed<E> {
         Committed {
-            roots: vec![[group as u8; 32]],
+            roots: vec![[group as u8; NODE]],
             // More answers than roots, as with a joint tree.
             answers: vec![
                 FieldElement::from(10 + group as u64),
                 FieldElement::from(20 + group as u64),
             ],
-            prepared_roots: vec![[100 + group as u8; 32]],
+            prepared_roots: vec![[100 + group as u8; NODE]],
             local_digests: vec![[200 + group as u8; 32]],
         }
     }
@@ -946,7 +966,7 @@ mod tests {
         let plan = SealedPlan {
             statement: vec![vec![42]],
             groups: vec![receipt(2)],
-            derived: vec![[102; 32]],
+            derived: vec![[102; NODE]],
         };
         let msg = Bind {
             attempt: h.attempt,
@@ -971,5 +991,68 @@ mod tests {
         assert_eq!(decoded.header, h);
         assert_eq!(decoded.payload.plan, msg.payload.plan);
         assert!(shape().check(&decoded.payload.parts));
+    }
+    /// The plan's seal is one node of the build's hash: today's BLAKE3 bytes at
+    /// 32-byte nodes, all 40 bytes of BLAKE2b-320 under `blake2b-320`. Every
+    /// byte of a root (its last included), every coordinate of an answer and
+    /// the prepared roots' order move it.
+    #[test]
+    fn a_plan_seal_is_one_node_of_the_builds_hash_and_binds_every_byte() {
+        let plan = || SealedPlan::<E> {
+            statement: vec![vec![42], vec![7, 8]],
+            groups: vec![receipt(0), receipt(1)],
+            derived: vec![[102; NODE], [103; NODE]],
+        };
+        let seal = plan().digest();
+        assert_eq!(seal.len(), NODE);
+        #[cfg(not(feature = "blake2b-320"))]
+        {
+            // Today's seal: BLAKE3 over the same length-prefixed stream.
+            let mut h = Blake3Std::new();
+            let p = plan();
+            h.update(2u64.to_le_bytes());
+            for bytes in &p.statement {
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(bytes);
+            }
+            h.update(2u64.to_le_bytes());
+            for root in &p.derived {
+                h.update(root);
+            }
+            h.update(2u64.to_le_bytes());
+            for g in &p.groups {
+                for digests in [&g.roots, &g.prepared_roots] {
+                    h.update((digests.len() as u64).to_le_bytes());
+                    for d in digests {
+                        h.update(d);
+                    }
+                }
+                h.update((g.local_digests.len() as u64).to_le_bytes());
+                for d in &g.local_digests {
+                    h.update(d);
+                }
+                h.update((g.answers.len() as u64).to_le_bytes());
+                for a in &g.answers {
+                    a.stream_bytes(&mut |bytes| h.update(bytes));
+                }
+            }
+            assert_eq!(seal, h.finalize_digest(), "today's seal bytes");
+        }
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(seal[32..], [0u8; 8], "the seal's tail is hash output");
+        for k in 0..NODE {
+            let mut p = plan();
+            p.groups[1].roots[0][k] ^= 1;
+            assert_ne!(p.digest(), seal, "root byte {k}");
+            let mut p = plan();
+            p.derived[0][k] ^= 1;
+            assert_ne!(p.digest(), seal, "derived root byte {k}");
+        }
+        let mut p = plan();
+        p.groups[0].answers[1] += FieldElement::one();
+        assert_ne!(p.digest(), seal, "an answer");
+        let mut p = plan();
+        p.derived.swap(0, 1);
+        assert_ne!(p.digest(), seal, "the prepared order");
     }
 }
