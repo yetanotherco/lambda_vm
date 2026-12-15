@@ -483,6 +483,10 @@ pub enum BusId {
     /// `B2L_ROUND` rows and back. Its own id, apart from the guest's
     /// [`BusId::Blake2bChain`].
     B2lRound = 57,
+    /// The lean BLAKE2b round's spread lookups: `(k, s)` with `s` a value
+    /// whose `k` base-four digits are each 0 or 1, or `(32, 2s)` for an XOR
+    /// residual; `B2L_SPREAD` provides them.
+    B2lSpread = 58,
 }
 
 impl BusId {
@@ -532,6 +536,7 @@ impl BusId {
             BusId::JumpDestNext => "JumpDestNext",
             BusId::JumpDestStep => "JumpDestStep",
             BusId::B2lRound => "B2lRound",
+            BusId::B2lSpread => "B2lSpread",
         }
     }
 }
@@ -584,6 +589,7 @@ impl TryFrom<u64> for BusId {
             55 => Ok(BusId::JumpDestNext),
             56 => Ok(BusId::JumpDestStep),
             57 => Ok(BusId::B2lRound),
+            58 => Ok(BusId::B2lSpread),
             other => Err(other),
         }
     }

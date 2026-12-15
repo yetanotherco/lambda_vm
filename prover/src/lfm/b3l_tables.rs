@@ -363,7 +363,7 @@ impl B3lAirs {
                         b2::round::NUM_COLUMNS,
                         b2::round_interactions(),
                         options,
-                        crate::tables::blake2b_round::Constraints,
+                        b2::RoundConstraints,
                         B2L_ROUND_NAME,
                         zero,
                         b2::round::PREP_WIDTH,
@@ -1034,19 +1034,32 @@ pub(crate) fn b2l_fill_wide(
     (b2l_rounds, b2l_heads, hist)
 }
 
-/// The bytes each `B2L_ROUND` column's values need: the tag and the half
-/// columns (`v0..3`, `v8..11`, the message) four, everything else one
-/// (bytes, `TOP` bits, carries, `MU`, `RND`, the one-hot `E`).
+/// The bytes each `B2L_ROUND` column's values need: the tag, the halves and
+/// the `S16`/`S15`/`S12` plane pieces four, the `S8` pieces two, the rest one
+/// (the `S4` pieces, `ZX`'s top bits, carries, `MU`, `RND`, the one-hot `E`).
 fn b2l_round_widths() -> Vec<u8> {
     use super::blake2b_lean::round as r;
     let mut w = vec![1u8; r::NUM_COLUMNS];
     w[r::TAG] = 4;
-    // `VA..VB`: `v0..3` then `v8..11`, sixteen halves.
-    for c in w.iter_mut().take(r::VB).skip(r::VA) {
+    // The incoming halves and planes and the message: `AI..G0`.
+    for c in w.iter_mut().take(r::G0).skip(r::AI) {
         *c = 4;
     }
-    for c in w.iter_mut().skip(r::M).take(32) {
-        *c = 4;
+    for g in 0..8 {
+        let base = r::g_base(g);
+        for c in w.iter_mut().skip(base).take(20) {
+            *c = 4; // A1, C1, A2, C2, D1X
+        }
+        for h in 0..2 {
+            w[base + r::B1X + 4 * h] = 4;
+            w[base + r::B1X + 4 * h + 1] = 4;
+        }
+        for c in w.iter_mut().skip(base + r::D2X).take(8) {
+            *c = 2;
+        }
+        for c in w.iter_mut().skip(base + r::ZX).take(4) {
+            *c = 4;
+        }
     }
     w
 }
