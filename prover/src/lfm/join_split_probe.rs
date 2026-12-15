@@ -56,8 +56,8 @@ impl PairExchange {
 }
 
 impl GroupExchange for PairExchange {
-    fn own(&self) -> &[usize] {
-        &self.own
+    fn own(&self, _groups: usize) -> Vec<usize> {
+        self.own.clone()
     }
 
     fn assembles(&self) -> bool {
@@ -95,8 +95,8 @@ impl GroupExchange for PairExchange {
 pub(super) struct SilentParts(pub(super) PairExchange);
 
 impl GroupExchange for SilentParts {
-    fn own(&self) -> &[usize] {
-        self.0.own()
+    fn own(&self, groups: usize) -> Vec<usize> {
+        self.0.own(groups)
     }
 
     fn assembles(&self) -> bool {
@@ -130,8 +130,8 @@ struct OneCard {
 }
 
 impl GroupExchange for OneCard {
-    fn own(&self) -> &[usize] {
-        self.end.own()
+    fn own(&self, groups: usize) -> Vec<usize> {
+        self.end.own(groups)
     }
 
     fn assembles(&self) -> bool {
@@ -158,6 +158,41 @@ impl GroupExchange for OneCard {
             .send(PairMessage::Receipts(held))
             .map_err(|_| "the peer left")?;
         self.end.peer_parts(seal)
+    }
+}
+
+/// A worker whose opened groups arrive well formed and wrong: one factor
+/// value of its first group's argue moved by one.
+#[cfg_attr(not(feature = "test-security"), allow(dead_code))]
+pub(super) struct TamperedParts(pub(super) PairExchange);
+
+impl GroupExchange for TamperedParts {
+    fn own(&self, groups: usize) -> Vec<usize> {
+        self.0.own(groups)
+    }
+
+    fn assembles(&self) -> bool {
+        false
+    }
+
+    fn receipts(&mut self, own: &[Receipt]) -> Result<Receipts, String> {
+        self.0.receipts(own)
+    }
+
+    fn send_parts(&mut self, seal: &Commitment, mut own: SplitParts) -> Result<(), String> {
+        let argue = own[0].1.argue.as_mut().ok_or("no argue")?;
+        let value = argue
+            .factor_values
+            .iter_mut()
+            .flatten()
+            .next()
+            .ok_or("no factor value")?;
+        *value += crate::tables::types::FEE::one();
+        self.0.send_parts(seal, own)
+    }
+
+    fn peer_parts(&mut self, _seal: &Commitment) -> Result<SplitParts, String> {
+        Err("a contributor waits for no parts".into())
     }
 }
 

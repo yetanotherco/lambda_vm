@@ -110,6 +110,15 @@ pub(super) enum Kind {
     BeginCommit,
     /// Start a job on a session that has already authenticated its fixed ELF.
     Job,
+    /// The coordinator's share of a split final join: the worker's groups,
+    /// the compression and the coordinator leaf's artifacts.
+    JoinStart,
+    /// A piece of the coordinator leaf's join arena, for the worker's fill.
+    JoinPiece,
+    /// One side's split-join receipts (roots and commit-time answers).
+    JoinReceipts,
+    /// The worker's opened split-join groups, under the front's seal.
+    JoinParts,
 }
 
 impl Kind {
@@ -142,6 +151,10 @@ impl Kind {
             InputsReady,
             BeginCommit,
             Job,
+            JoinStart,
+            JoinPiece,
+            JoinReceipts,
+            JoinParts,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -160,7 +173,9 @@ impl Kind {
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
-            Self::Result | Self::LeafPiece => 16 << 20,
+            Self::Result | Self::LeafPiece | Self::JoinPiece | Self::JoinParts => 16 << 20,
+            Self::JoinStart => 8 << 20,
+            Self::JoinReceipts => 64 << 10,
             Self::Leaf => 64 << 20,
             Self::CommittedAll
             | Self::OpenedAll
@@ -771,7 +786,7 @@ pub(super) mod tests {
     #[test]
     fn cluster_wire_refuses_an_unknown_kind_by_name() {
         let attempt = [7; 16];
-        let unknown = Kind::Job as u16 + 1;
+        let unknown = Kind::JoinParts as u16 + 1;
         let error = Kind::parse(unknown).unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
         let (sender, receiver) = authenticated_pair();

@@ -1742,20 +1742,10 @@ fn prove_built_join_split(
     Ok((proof, points, streamed))
 }
 
-fn prove_filled_join(
-    level: &Level,
-    filled: LfmFilled,
-    clock: Clock,
-    format: JoinFormat,
-) -> Result<(WlfmProof, Option<levels::StreamedNext>), String> {
-    prove_filled_join_split(level, filled, clock, format, None)
-}
-
 /// The join's share a pair's worker proves when the final join's groups are
 /// split between the hosts ([`GroupExchange`], design D-160-JOIN-SPLIT): the
 /// worker fills the whole join, commits and opens its own groups and sends
 /// them; the coordinator assembles ([`prove_filled_join_split`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prove_join_share(
     level: &Level,
     filled: LfmFilled,
@@ -1771,9 +1761,10 @@ pub(crate) fn prove_join_share(
     }
 }
 
-/// [`prove_filled_join`], the join's groups split with the pair's worker when
-/// `split` is given: this process assembles the proof, and the streamed wrap
-/// reads its groups in order once every group is in.
+/// The join proved over its filled execution, the streamed wrap beside it;
+/// its groups split with the pair's worker when `split` is given: this
+/// process assembles the proof, and the streamed wrap reads its groups in
+/// order once every group is in.
 fn prove_filled_join_split(
     level: &Level,
     filled: LfmFilled,
@@ -1965,14 +1956,23 @@ impl BuiltJoin {
     /// Proves the join now, on this thread, before its leaves' proofs are all
     /// in: the leaves landed in pieces, and their proofs are only read for
     /// their points and checked against their pieces afterwards.
-    pub(crate) fn prove_filled(&mut self, clock: Clock) -> Result<(), String> {
+    ///
+    /// The join's groups are split with the pair's worker when `split` is
+    /// given ([`prove_filled_join_split`]): this process assembles and checks
+    /// the join.
+    pub(crate) fn prove_filled_split(
+        &mut self,
+        clock: Clock,
+        split: Option<&mut dyn GroupExchange>,
+    ) -> Result<(), String> {
         let filled = self
             .filled
             .take()
             .ok_or("missing streamed join execution")?;
         // Read the outstanding leaf proofs beside the join's prove.
         let Some(rest) = self.rest.take() else {
-            let (proof, wrap) = prove_filled_join(&self.level, filled, clock, self.format)?;
+            let (proof, wrap) =
+                prove_filled_join_split(&self.level, filled, clock, self.format, split)?;
             self.proved = Some(proof);
             self.streamed_wrap = wrap;
             return Ok(());
@@ -1984,7 +1984,7 @@ impl BuiltJoin {
                 clock.mark("join-leaves-checked");
                 Ok::<_, String>(())
             });
-            let proved = prove_filled_join(level, filled, clock, self.format);
+            let proved = prove_filled_join_split(level, filled, clock, self.format, split);
             let checked = checks
                 .join()
                 .map_err(|_| "the join's leaf checks panicked".to_string())
@@ -2001,6 +2001,22 @@ impl BuiltJoin {
         self.proved = Some(proof);
         self.streamed_wrap = wrap;
         Ok(())
+    }
+
+    /// The worker's share of a split join built here from both leaves'
+    /// pieces ([`prove_join_share`]): the leaves' proofs are the
+    /// coordinator's to check, so none is read here.
+    pub(crate) fn prove_share(
+        mut self,
+        clock: Clock,
+        exchange: &mut dyn GroupExchange,
+    ) -> Result<(), String> {
+        let filled = self
+            .filled
+            .take()
+            .ok_or("the worker's join was not filled from its pieces")?;
+        drop(self.rest.take());
+        prove_join_share(&self.level, filled, clock, exchange)
     }
 
     pub(crate) fn prove_streamed(

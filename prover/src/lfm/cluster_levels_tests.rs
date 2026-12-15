@@ -1,4 +1,4 @@
-use super::join_split_probe::{PairExchange, SilentParts};
+use super::join_split_probe::{PairExchange, SilentParts, TamperedParts};
 use super::*;
 use crate::block_whir::{BlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
 use crate::lfm::{
@@ -4690,11 +4690,15 @@ fn the_claims_lane_is_one_pool_for_the_process() {
 /// each fill the whole join, commit and open their own groups (the worker a
 /// nonzero group), exchange receipts and parts, and the coordinator assembles
 /// the proof in group order. Its bytes are the one-process join's, and the
-/// streamed wrap's observer sees the same groups in the same order. Then the
-/// worker's parts fail to arrive: the coordinator opens the worker's group
-/// itself, to the same bytes. Under the deterministic grind (the nonce enters
-/// the transcript; a re-run in a child sets it).
+/// streamed wrap's observer sees the same groups in the same order. The same
+/// bytes when the worker's parts are lost, when they arrive well formed and
+/// wrong (the coordinator's check of the assembled proof refuses them: without
+/// it the moved value would be in the bytes), and when the worker sends
+/// nothing: the coordinator proves the worker's group itself. Under the
+/// deterministic grind (the nonce enters the transcript; a re-run in a child
+/// sets it). Box gate only (about 90 s on a laptop's CPU).
 #[test]
+#[ignore = "box gate: the split join's identity, about 90 s on a CPU"]
 fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
     if deterministic_pin_process(
         "lfm::cluster_levels::tests::a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte",
@@ -4730,23 +4734,27 @@ fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
             .to_vec()
     };
     let seen = std::sync::Mutex::new(Vec::new());
-    let whole = prove_filled_level_observed(&level, fill(), clock, "join", &|opened| {
+    let observe = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
         seen.lock()
             .unwrap()
             .push((opened.group, opened.roots.len(), opened.commit_ood.len()));
-    })
-    .unwrap();
+    };
+    let whole = prove_filled_level_observed(&level, fill(), clock, "join", &observe).unwrap();
     let whole_seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(whole_seen.len(), groups);
-    for late in [false, true] {
-        let (mut coordinator, mut worker) = PairExchange::pair(groups, &[1]);
+    for case in ["honest", "lost", "tampered", "absent"] {
+        let (mut coordinator, worker) = PairExchange::pair(groups, &[1]);
         let split = std::thread::scope(|scope| {
-            let share = scope.spawn(|| {
-                if late {
-                    // The worker's receipts go; its parts never do.
-                    prove_join_share(&level, fill(), clock, &mut SilentParts(worker))
-                } else {
+            let share = scope.spawn(|| match case {
+                "honest" => {
+                    let mut worker = worker;
                     prove_join_share(&level, fill(), clock, &mut worker)
+                }
+                "lost" => prove_join_share(&level, fill(), clock, &mut SilentParts(worker)),
+                "tampered" => prove_join_share(&level, fill(), clock, &mut TamperedParts(worker)),
+                _ => {
+                    drop(worker);
+                    Ok(())
                 }
             });
             let proof = prove_filled_level_split(
@@ -4755,25 +4763,19 @@ fn a_final_join_split_between_two_owners_is_the_whole_join_byte_for_byte() {
                 clock,
                 "join",
                 Some(&mut coordinator),
-                &|opened| {
-                    seen.lock().unwrap().push((
-                        opened.group,
-                        opened.roots.len(),
-                        opened.commit_ood.len(),
-                    ));
-                },
+                &observe,
             );
             share.join().unwrap().unwrap();
             proof.unwrap().expect("the coordinator assembles")
         });
         assert!(
             bytes(&whole) == bytes(&split),
-            "late={late}: the split join's proof differs from the whole join's"
+            "{case}: the split join's proof differs from the whole join's"
         );
         assert_eq!(
             std::mem::take(&mut *seen.lock().unwrap()),
             whole_seen,
-            "late={late}"
+            "{case}"
         );
     }
 }

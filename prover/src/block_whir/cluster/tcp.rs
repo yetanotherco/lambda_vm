@@ -511,6 +511,7 @@ pub(crate) const BUILD_SETTINGS: &[&str] = &[
     "LAMBDA_VM_EXEC_SHADOW",
     "LAMBDA_VM_FINISH_BITWISE_DIRECT",
     "LAMBDA_VM_FINISH_KECCAK_W_SPLIT",
+    JOIN_SPLIT_ENV,
 ];
 
 thread_local! {
@@ -764,6 +765,291 @@ impl LeafPieceReply {
                 }
             })
             .collect()
+    }
+}
+
+/// The pair's split final join (design D-160-JOIN-SPLIT): the join groups the
+/// worker proves, from `LAMBDA_VM_JOIN_SPLIT` on the coordinator (`1`, or
+/// `1,3`); unset, the coordinator proves the whole join. Only the pair's
+/// compression-1 join splits. An A/B word: it goes once the A/B is decided.
+const JOIN_SPLIT_ENV: &str = "LAMBDA_VM_JOIN_SPLIT";
+
+/// How long either side of a split join waits for the other's receipts or
+/// parts before the coordinator proves the worker's groups itself.
+const JOIN_PEER_WAIT: Duration = Duration::from_secs(10);
+
+fn join_split_groups() -> Option<Vec<usize>> {
+    let value = std::env::var(JOIN_SPLIT_ENV).ok()?;
+    let groups: Result<Vec<usize>, _> = value.split(',').map(|g| g.trim().parse()).collect();
+    match groups {
+        Ok(groups) if !groups.is_empty() && groups.windows(2).all(|w| w[0] < w[1]) => Some(groups),
+        _ => {
+            eprintln!(
+                "CLUSTER TCP: {JOIN_SPLIT_ENV}={value:?} is not ascending join groups; the join is proved whole"
+            );
+            None
+        }
+    }
+}
+
+/// The coordinator's start of a split join: the worker's join groups, the
+/// final compression, and the coordinator leaf's artifacts (the worker builds
+/// the whole join from both leaves and proves its groups).
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JoinStartMsg {
+    plan: PlanSeal,
+    compression: u8,
+    groups: Vec<u32>,
+    artifacts: LeafArtifacts,
+}
+
+/// One side's receipts of a split join, by canonical group. A worker that
+/// cannot prove its share sends none.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JoinReceiptsMsg {
+    plan: PlanSeal,
+    receipts: Vec<(u32, Committed<E>)>,
+}
+
+/// The worker's opened groups of a split join, under the front's seal. A
+/// worker that cannot open its share sends none.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct JoinPartsMsg {
+    plan: PlanSeal,
+    seal: PlanSeal,
+    parts: Vec<(u32, Parts)>,
+}
+
+/// What the coordinator's leaf hands the worker for a split join, in the
+/// order produced.
+enum JoinOut {
+    Start(JoinStartMsg),
+    Piece(usize, Vec<crate::lfm::LfmWord>),
+}
+
+/// The coordinator's end of a split join: it reads the worker's frames only
+/// once the leaf relay and Finish are done (`go`), and assembles.
+struct CoordinatorSplit<'a> {
+    peer: &'a Connection,
+    attempt: Attempt,
+    plan: PlanSeal,
+    worker: Vec<usize>,
+    go: mpsc::Receiver<()>,
+    clock: Clock,
+}
+
+impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
+    fn own(&self, groups: usize) -> Vec<usize> {
+        (0..groups).filter(|g| !self.worker.contains(g)).collect()
+    }
+
+    fn assembles(&self) -> bool {
+        true
+    }
+
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        self.go
+            .recv()
+            .map_err(|_| "the leaf relay ended without Finish")?;
+        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let msg = JoinReceiptsMsg {
+            plan: self.plan,
+            receipts: own.iter().map(|(g, r)| (*g as u32, r.clone())).collect(),
+        };
+        self.peer
+            .send_sized_marked(
+                deadline,
+                self.attempt,
+                Kind::JoinReceipts,
+                &msg,
+                Some((self.clock, &"join-receipts")),
+            )
+            .map_err(|e| e.to_string())?;
+        let (_, _, bytes) = self
+            .peer
+            .reader()
+            .receive(deadline, Some(self.attempt), &[Kind::JoinReceipts])
+            .map_err(|e| e.to_string())?;
+        self.clock.mark("join-receipts-received-W0");
+        let reply: JoinReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        let groups: Vec<usize> = reply.receipts.iter().map(|(g, _)| *g as usize).collect();
+        if reply.plan != self.plan || groups != self.worker {
+            return Err(format!(
+                "the worker's receipts are for groups {groups:?} (another plan: {}), not {:?}",
+                reply.plan != self.plan,
+                self.worker
+            ));
+        }
+        Ok(reply
+            .receipts
+            .into_iter()
+            .map(|(g, r)| (g as usize, r))
+            .collect())
+    }
+
+    fn send_parts(
+        &mut self,
+        _seal: &multilinear::whir_commit::Commitment,
+        _own: crate::lfm::wlfm::OpenedGroups,
+    ) -> Result<(), String> {
+        Err("the coordinator sends no parts".into())
+    }
+
+    fn peer_parts(
+        &mut self,
+        seal: &multilinear::whir_commit::Commitment,
+    ) -> Result<crate::lfm::wlfm::OpenedGroups, String> {
+        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let (_, _, bytes) = self
+            .peer
+            .reader()
+            .receive(deadline, Some(self.attempt), &[Kind::JoinParts])
+            .map_err(|e| e.to_string())?;
+        self.clock.mark_with(
+            "join-parts-received-W0",
+            format_args!(" bytes={}", bytes.len()),
+        );
+        let reply: JoinPartsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        if reply.plan != self.plan || reply.seal != *seal {
+            return Err("the worker's parts are under another plan or front".into());
+        }
+        Ok(reply
+            .parts
+            .into_iter()
+            .map(|(g, p)| (g as usize, p))
+            .collect())
+    }
+}
+
+/// The worker's end of a split join: its receipts go once its OpenedAll has
+/// (`opened_all`), the coordinator's arrive through the attempt's reader.
+struct WorkerSplit<'a> {
+    socket: &'a Connection,
+    attempt: Attempt,
+    plan: PlanSeal,
+    own: Vec<usize>,
+    opened_all: mpsc::Receiver<()>,
+    peer: mpsc::Receiver<JoinReceiptsMsg>,
+    clock: Clock,
+    receipts_sent: bool,
+    parts_sent: bool,
+}
+
+impl WorkerSplit<'_> {
+    /// A share that failed sends what the coordinator waits for next, empty:
+    /// the coordinator then proves the worker's groups at once.
+    fn abstain(&mut self) {
+        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let sent = if !self.receipts_sent {
+            if self.opened_all.recv_timeout(JOIN_PEER_WAIT).is_err() {
+                return;
+            }
+            self.socket.send(
+                deadline,
+                self.attempt,
+                Kind::JoinReceipts,
+                &JoinReceiptsMsg {
+                    plan: self.plan,
+                    receipts: Vec::new(),
+                },
+            )
+        } else if !self.parts_sent {
+            self.socket.send(
+                deadline,
+                self.attempt,
+                Kind::JoinParts,
+                &JoinPartsMsg {
+                    plan: self.plan,
+                    seal: self.plan,
+                    parts: Vec::new(),
+                },
+            )
+        } else {
+            return;
+        };
+        if let Err(error) = sent {
+            eprintln!("CLUSTER TCP: the split join's abstention was not sent: {error}");
+        }
+    }
+}
+
+impl crate::lfm::wlfm::GroupExchange for WorkerSplit<'_> {
+    fn own(&self, _groups: usize) -> Vec<usize> {
+        self.own.clone()
+    }
+
+    fn assembles(&self) -> bool {
+        false
+    }
+
+    fn receipts(
+        &mut self,
+        own: &[(usize, Committed<E>)],
+    ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        self.opened_all
+            .recv_timeout(JOIN_PEER_WAIT)
+            .map_err(|_| "the leaf's OpenedAll was not sent")?;
+        let deadline = Instant::now() + JOIN_PEER_WAIT;
+        let msg = JoinReceiptsMsg {
+            plan: self.plan,
+            receipts: own.iter().map(|(g, r)| (*g as u32, r.clone())).collect(),
+        };
+        self.socket
+            .send_sized_marked(
+                deadline,
+                self.attempt,
+                Kind::JoinReceipts,
+                &msg,
+                Some((self.clock, &"join-receipts")),
+            )
+            .map_err(|e| e.to_string())?;
+        self.receipts_sent = true;
+        let reply = self
+            .peer
+            .recv_timeout(JOIN_PEER_WAIT)
+            .map_err(|_| "no receipts from the coordinator")?;
+        self.clock.mark("join-receipts-received-C");
+        if reply.plan != self.plan {
+            return Err("the coordinator's receipts are for another plan".into());
+        }
+        Ok(reply
+            .receipts
+            .into_iter()
+            .map(|(g, r)| (g as usize, r))
+            .collect())
+    }
+
+    fn send_parts(
+        &mut self,
+        seal: &multilinear::whir_commit::Commitment,
+        own: crate::lfm::wlfm::OpenedGroups,
+    ) -> Result<(), String> {
+        let msg = JoinPartsMsg {
+            plan: self.plan,
+            seal: *seal,
+            parts: own.into_iter().map(|(g, p)| (g as u32, p)).collect(),
+        };
+        self.socket
+            .send_sized_marked(
+                Instant::now() + JOIN_PEER_WAIT,
+                self.attempt,
+                Kind::JoinParts,
+                &msg,
+                Some((self.clock, &"join-parts")),
+            )
+            .map_err(|e| e.to_string())?;
+        self.parts_sent = true;
+        Ok(())
+    }
+
+    fn peer_parts(
+        &mut self,
+        _seal: &multilinear::whir_commit::Commitment,
+    ) -> Result<crate::lfm::wlfm::OpenedGroups, String> {
+        Err("the worker assembles nothing".into())
     }
 }
 
@@ -1820,7 +2106,9 @@ fn prove_as<'a>(
     ))
 }
 
-fn finish_peers(coordinator: &Coordinator<'_>) {
+/// `split`: the pair's join is split with its worker, whose Finish then comes
+/// after its share of the join; it is not waited for here.
+fn finish_peers(coordinator: &Coordinator<'_>, split: bool) {
     let limit = if coordinator.resident {
         SESSION_CONTROL_TIMEOUT
     } else {
@@ -1836,8 +2124,13 @@ fn finish_peers(coordinator: &Coordinator<'_>) {
                 let result = peer.write_frame(finish_deadline, Kind::Finish, attempt, &[])
                     .and_then(|()| {
                         clock.mark(format_args!("finish-sent-W{id}"));
+                        if split {
+                            return Ok(());
+                        }
                         clock.mark(format_args!("wait-finish-W{id}"));
-                        peer.reader().receive(finish_deadline, Some(attempt), &[Kind::Finish])
+                        peer.reader()
+                            .receive(finish_deadline, Some(attempt), &[Kind::Finish])
+                            .map(|_| ())
                     });
                 match result {
                     Ok(_) => clock.mark(format_args!("finish-received-W{id}")),
@@ -2105,6 +2398,7 @@ fn build_join_from_artifacts(
     clock: Clock,
     proofs: mpsc::Receiver<cluster_levels::JoinInput>,
     local_free: mpsc::Receiver<()>,
+    mut split: Option<CoordinatorSplit<'_>>,
 ) -> Result<BuiltJoin, Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
@@ -2156,7 +2450,14 @@ fn build_join_from_artifacts(
         .recv()
         .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
     clock.mark("join-local-card-free");
-    level.prove_filled(clock).map_err(fail)?;
+    level
+        .prove_filled_split(
+            clock,
+            split
+                .as_mut()
+                .map(|split| split as &mut dyn crate::lfm::wlfm::GroupExchange),
+        )
+        .map_err(fail)?;
     Ok(level)
 }
 
@@ -2198,16 +2499,64 @@ fn open_levels(
         attempt: coordinator.attempt,
     };
     let closed = owners.len() == 1;
+    let worker_groups = (!closed
+        && owners.len() == 2
+        && coordinator.peers.len() == 1
+        && coordinator.compression == ProofCompression::One)
+        .then(join_split_groups)
+        .flatten();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let split = worker_groups.clone().map(|worker| CoordinatorSplit {
+        peer: &coordinator.peers[0],
+        attempt: coordinator.attempt,
+        plan: bind.digest,
+        worker,
+        go: go_rx,
+        clock,
+    });
     let (free_tx, free_rx) = mpsc::channel();
     let mut piece_bytes = vec![0usize; coordinator.peers.len()];
     let mut streamed_proofs = vec![None; coordinator.peers.len()];
     let (plan, closed_proof, built_join) = std::thread::scope(|scope| {
+        // Dropped before the join thread is joined on an error path: the
+        // split join's exchange waits for it.
+        let go_tx = go_tx;
         let (artifacts_tx, artifacts_rx) = mpsc::channel();
         let artifacts_tx = (!closed).then_some(artifacts_tx);
         let local_artifacts = artifacts_tx.clone();
         let (proof_tx, proof_rx) = mpsc::channel();
         let proof_tx = (!closed).then_some(proof_tx);
         let local_proofs = proof_tx.clone();
+        // The split join's coordinator leaf, to the worker as it is made.
+        let (join_out, join_out_rx) = mpsc::channel::<JoinOut>();
+        let join_out = worker_groups.is_some().then_some(join_out);
+        let join_sender = worker_groups.is_some().then(|| {
+            let (peer, attempt, plan) = (&coordinator.peers[0], coordinator.attempt, bind.digest);
+            scope.spawn(move || -> Result<usize, Error> {
+                let mut bytes = 0;
+                for out in join_out_rx {
+                    bytes += match out {
+                        JoinOut::Start(msg) => peer.send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::JoinStart,
+                            &msg,
+                            Some((clock, &"join-start")),
+                        ),
+                        JoinOut::Piece(index, words) => peer.send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::JoinPiece,
+                            &LeafPieceReply::new(plan, index, &words),
+                            Some((clock, &format_args!("join-piece-{index}"))),
+                        ),
+                    }
+                    .map_err(fail)?;
+                }
+                Ok(bytes)
+            })
+        });
+        let worker_groups = &worker_groups;
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
         let join = (!closed).then(|| {
@@ -2222,6 +2571,7 @@ fn open_levels(
                         clock,
                         proof_rx,
                         free_rx,
+                        split,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
@@ -2240,6 +2590,9 @@ fn open_levels(
             } else {
                 let tx = local_proofs.expect("the join's proof sender");
                 let own_sink = |index, words: Vec<_>| {
+                    if let Some(out) = join_out.as_ref() {
+                        let _ = out.send(JoinOut::Piece(index, words.clone()));
+                    }
                     let bytes = std::mem::size_of_val(words.as_slice());
                     clock.mark_with(
                         format_args!("leaf-piece-handoff-local-{index}"),
@@ -2254,6 +2607,14 @@ fn open_levels(
                     arena,
                     clock,
                     |child| {
+                        if let (Some(out), Some(groups)) = (join_out.as_ref(), worker_groups) {
+                            let _ = out.send(JoinOut::Start(JoinStartMsg {
+                                plan: bind.digest,
+                                compression: coordinator.compression as u8,
+                                groups: groups.iter().map(|&g| g as u32).collect(),
+                                artifacts: LeafArtifacts::from_build(&child.artifacts),
+                            }));
+                        }
                         if let Some(tx) = local_artifacts.as_ref() {
                             clock.mark("leaf-artifacts-local");
                             let artifact = JoinArtifact::Local(
@@ -2407,6 +2768,7 @@ fn open_levels(
         let (plan, local) = match relayed.and(local) {
             Ok(local) => local,
             Err(error) => {
+                drop(go_tx);
                 if let Some(join) = join {
                     let _ = join.join();
                 }
@@ -2414,9 +2776,22 @@ fn open_levels(
             }
         };
         clock.mark("leaf-relay-done");
+        // The split join's coordinator leaf is all with the worker before
+        // Finish: the worker reads its frames in order.
+        if let Some(sender) = join_sender {
+            match sender.join() {
+                Ok(Ok(bytes)) => clock.mark_with("join-out-sent", format_args!(" bytes={bytes}")),
+                Ok(Err(error)) => {
+                    eprintln!("CLUSTER TCP: the split join's leaf to the worker failed: {error}")
+                }
+                Err(_) => eprintln!("CLUSTER TCP: the split join's leaf sender panicked"),
+            }
+        }
         // Acknowledge the completed leaves while the join build can still be
         // running, and before proving the join or checking the file.
-        finish_peers(coordinator);
+        finish_peers(coordinator, worker_groups.is_some());
+        let _ = go_tx.send(());
+        drop(go_tx);
         let join = join
             .map(|join| {
                 join.join()
@@ -2635,6 +3010,8 @@ pub(in crate::block_whir) struct Worker<'a> {
     startup: Duration,
     bind: Mutex<mpsc::Receiver<WireResult<AlignedVec>>>,
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
+    /// A split join's frames from the coordinator, in arrival order.
+    join: Mutex<mpsc::Receiver<(Kind, AlignedVec)>>,
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
@@ -2997,188 +3374,381 @@ impl Worker<'_> {
                 crate::lfm::whir_block::PreparedRootsFrom::Given(&roots),
             )
         };
-        if has_leaf {
-            let (plan, leaf, pre, arena) =
-                range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
-            // Test faults exercise the order and validation of artifact and proof frames.
-            let send_artifacts = |plan: PlanSeal, artifacts: LeafArtifacts, stage: &str| {
-                self.socket
-                    .send_sized_marked(
-                        deadline,
-                        self.attempt,
-                        Kind::LeafArtifacts,
-                        &LeafArtifactsReply { plan, artifacts },
-                        Some((self.clock, &stage)),
-                    )
-                    .map(|_| ())
-            };
-            #[cfg(test)]
-            let skip_proof = fault_is("early-artifacts-only");
-            #[cfg(not(test))]
-            let skip_proof = false;
-            // Pieces stream as groups open. Join their writer before sending
-            // the complete proof, after the leaf level and its card are released.
-            let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
-            let plan_digest = bind.digest;
-            let (_child, proof, (pieces, piece_bytes)) = std::thread::scope(|scope| {
-                let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
-                let sender = scope.spawn(move || -> Result<_, Error> {
-                    let (mut pieces, mut piece_bytes) = (0usize, 0usize);
-                    for (index, words) in out_rx {
-                        #[allow(unused_mut)]
-                        let mut reply = LeafPieceReply::new(plan_digest, index, &words);
-                        #[cfg(test)]
-                        if fault_is("leaf-piece-altered") && index == 1 {
-                            reply.words[0][0] ^= 1;
-                        }
-                        piece_bytes += socket
-                            .send_sized_marked(
-                                deadline,
-                                attempt,
-                                Kind::LeafPiece,
-                                &reply,
-                                Some((clock, &format_args!("leaf-piece-{index}"))),
-                            )
-                            .map_err(fail)?;
-                        pieces += 1;
-                        if index == 0 {
-                            clock.mark("leaf-front-sent");
-                        }
-                    }
-                    Ok((pieces, piece_bytes))
-                });
-                let sink = |index, words: Vec<_>| {
-                    #[cfg(test)]
-                    if fault_is("early-proof-first") {
-                        return;
-                    }
-                    let _ = out_tx.send((index, words));
+        // The worker's share of a split join (design D-160-JOIN-SPLIT): a
+        // pair's worker builds the whole join from both leaves' pieces once
+        // the coordinator's JoinStart arrives, and proves its groups after its
+        // leaf has the card back and its OpenedAll is sent.
+        let pair = has_leaf && plan.owners.len() == 2 && self.machines == 2;
+        let coordinator_leaf = plan.owners.iter().position(|&id| id == self.machines - 1);
+        let (opened_tx, opened_rx) = mpsc::channel::<()>();
+        let (card_tx, card_rx) = mpsc::channel::<()>();
+        let (child_tx, child_rx) = mpsc::channel::<WlfmChild>();
+        let (inputs_tx, inputs_rx) = mpsc::channel::<cluster_levels::JoinInput>();
+        let pair = pair && setting(JOIN_SPLIT_ENV).is_some();
+        let share_inputs = pair.then_some(inputs_tx);
+        let mut share_ends = Some((opened_rx, card_rx, child_rx, inputs_rx));
+        std::thread::scope(|outer| -> Result<(), Error> {
+            // Dropped on every return: the share's waits end with them.
+            let (opened_tx, card_tx, child_tx) = (opened_tx, card_tx, child_tx);
+            let mut share_inputs = share_inputs;
+            let mut share = None;
+            if has_leaf {
+                let (plan, leaf, pre, arena) =
+                    range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
+                if let (true, Some(coordinator_leaf), Some(ends)) =
+                    (pair, coordinator_leaf, share_ends.take())
+                {
+                    let shape = (
+                        plan.child_layout(),
+                        level_rounds(&plan),
+                        leaf_group_counts(&plan, 2),
+                        cluster_levels::cluster_bounds(&plan).map_err(fail)?,
+                    );
+                    let forward = share_inputs.clone();
+                    let plan_digest = bind.digest;
+                    share = Some(outer.spawn(move || {
+                        self.join_share(plan_digest, (leaf, coordinator_leaf), shape, ends, forward)
+                    }));
+                }
+                // Test faults exercise the order and validation of artifact and proof frames.
+                let send_artifacts = |plan: PlanSeal, artifacts: LeafArtifacts, stage: &str| {
+                    self.socket
+                        .send_sized_marked(
+                            deadline,
+                            self.attempt,
+                            Kind::LeafArtifacts,
+                            &LeafArtifactsReply { plan, artifacts },
+                            Some((self.clock, &stage)),
+                        )
+                        .map(|_| ())
                 };
-                let proved = cluster_levels::prove_leaf_with_artifacts(
-                    &plan,
-                    leaf,
-                    pre,
-                    arena,
-                    self.clock,
-                    |child| {
+                #[cfg(test)]
+                let skip_proof = fault_is("early-artifacts-only");
+                #[cfg(not(test))]
+                let skip_proof = false;
+                // Pieces stream as groups open. Join their writer before sending
+                // the complete proof, after the leaf level and its card are released.
+                let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
+                let plan_digest = bind.digest;
+                let (_child, proof, (pieces, piece_bytes)) = std::thread::scope(|scope| {
+                    let (out_tx, out_rx) = mpsc::channel::<(usize, Vec<crate::lfm::LfmWord>)>();
+                    let sender = scope.spawn(move || -> Result<_, Error> {
+                        let (mut pieces, mut piece_bytes) = (0usize, 0usize);
+                        for (index, words) in out_rx {
+                            #[allow(unused_mut)]
+                            let mut reply = LeafPieceReply::new(plan_digest, index, &words);
+                            #[cfg(test)]
+                            if fault_is("leaf-piece-altered") && index == 1 {
+                                reply.words[0][0] ^= 1;
+                            }
+                            piece_bytes += socket
+                                .send_sized_marked(
+                                    deadline,
+                                    attempt,
+                                    Kind::LeafPiece,
+                                    &reply,
+                                    Some((clock, &format_args!("leaf-piece-{index}"))),
+                                )
+                                .map_err(fail)?;
+                            pieces += 1;
+                            if index == 0 {
+                                clock.mark("leaf-front-sent");
+                            }
+                        }
+                        Ok((pieces, piece_bytes))
+                    });
+                    let sink = |index, words: Vec<_>| {
                         #[cfg(test)]
                         if fault_is("early-proof-first") {
-                            return Ok(());
+                            return;
                         }
-                        #[allow(unused_mut)]
-                        let mut bound = bind.digest;
-                        #[cfg(test)]
-                        if fault_is("early-other-plan") {
-                            bound[0] ^= 1;
+                        if let Some(tx) = share_inputs.as_ref() {
+                            let _ = tx.send(cluster_levels::JoinInput::Piece(
+                                leaf,
+                                index,
+                                Vec::clone(&words),
+                            ));
                         }
-                        let artifacts = faulted_shapes(
-                            LeafArtifacts::from_build(&child.artifacts),
-                            level_rounds(&plan),
-                            child.artifacts.bound,
-                        )?;
-                        #[cfg(all(test, feature = "test-security"))]
-                        let artifacts = if fault_is("early-other-program") {
-                            // A leaf bound by evaluation has no prepared root:
-                            // another program is another shape (its first
-                            // chip table halved or doubled), self-consistent.
-                            artifacts.self_consistent(
+                        let _ = out_tx.send((index, words));
+                    };
+                    let proved = cluster_levels::prove_leaf_with_artifacts(
+                        &plan,
+                        leaf,
+                        pre,
+                        arena,
+                        self.clock,
+                        |child| {
+                            if pair {
+                                let _ = child_tx.send(child.clone());
+                            }
+                            #[cfg(test)]
+                            if fault_is("early-proof-first") {
+                                return Ok(());
+                            }
+                            #[allow(unused_mut)]
+                            let mut bound = bind.digest;
+                            #[cfg(test)]
+                            if fault_is("early-other-plan") {
+                                bound[0] ^= 1;
+                            }
+                            let artifacts = faulted_shapes(
+                                LeafArtifacts::from_build(&child.artifacts),
                                 level_rounds(&plan),
                                 child.artifacts.bound,
-                                |_, _, chunks, _| {
-                                    let rows = &mut chunks[0][0];
-                                    *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
-                                },
-                            )?
-                        } else {
-                            artifacts
-                        };
-                        send_artifacts(bound, artifacts, "leaf-artifacts")
-                            .map_err(|e| e.to_string())?;
-                        self.clock.mark("leaf-artifacts-sent");
-                        #[cfg(test)]
-                        if fault_is("early-duplicate") {
-                            send_artifacts(
-                                bound,
-                                LeafArtifacts::from_build(&child.artifacts),
-                                "leaf-artifacts-duplicate",
-                            )
-                            .map_err(|e| e.to_string())?;
-                        }
-                        #[cfg(test)]
-                        if fault_is("early-artifacts-exit") {
-                            eprintln!("CLUSTER TEST: worker exits after its early artifacts");
-                            std::process::exit(0);
-                        }
-                        Ok(())
-                    },
-                    &sink,
-                )
-                .map_err(fail);
-                drop(out_tx);
-                let stats = sender
-                    .join()
-                    .map_err(|_| fail("leaf piece sender panicked"))??;
-                let (child, proof) = proved?;
-                Ok::<_, Error>((child, proof, stats))
-            })?;
-            if !skip_proof {
-                #[cfg(any(test, feature = "test-faults"))]
-                let proof = {
-                    let mut proof = proof;
-                    if fault_is("leaf-proof-altered") {
-                        proof.commit_ood[0] += crate::tables::types::FEE::one();
-                    }
-                    proof
-                };
-                clock.mark("leaf-send-start");
-                let proof_bytes = socket
-                    .send_sized_marked(
-                        deadline,
-                        attempt,
-                        Kind::Leaf,
-                        &LeafProofReply {
-                            plan: plan_digest,
-                            proof,
+                            )?;
+                            #[cfg(all(test, feature = "test-security"))]
+                            let artifacts = if fault_is("early-other-program") {
+                                // A leaf bound by evaluation has no prepared root:
+                                // another program is another shape (its first
+                                // chip table halved or doubled), self-consistent.
+                                artifacts.self_consistent(
+                                    level_rounds(&plan),
+                                    child.artifacts.bound,
+                                    |_, _, chunks, _| {
+                                        let rows = &mut chunks[0][0];
+                                        *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
+                                    },
+                                )?
+                            } else {
+                                artifacts
+                            };
+                            send_artifacts(bound, artifacts, "leaf-artifacts")
+                                .map_err(|e| e.to_string())?;
+                            self.clock.mark("leaf-artifacts-sent");
+                            #[cfg(test)]
+                            if fault_is("early-duplicate") {
+                                send_artifacts(
+                                    bound,
+                                    LeafArtifacts::from_build(&child.artifacts),
+                                    "leaf-artifacts-duplicate",
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            #[cfg(test)]
+                            if fault_is("early-artifacts-exit") {
+                                eprintln!("CLUSTER TEST: worker exits after its early artifacts");
+                                std::process::exit(0);
+                            }
+                            Ok(())
                         },
-                        Some((clock, &"leaf-proof")),
+                        &sink,
+                    )
+                    .map_err(fail);
+                    drop(out_tx);
+                    let stats = sender
+                        .join()
+                        .map_err(|_| fail("leaf piece sender panicked"))??;
+                    let (child, proof) = proved?;
+                    Ok::<_, Error>((child, proof, stats))
+                })?;
+                // The leaf is proved: the card and the worker's own pieces
+                // are the split join's.
+                let _ = card_tx.send(());
+                drop(share_inputs.take());
+                if !skip_proof {
+                    #[cfg(any(test, feature = "test-faults"))]
+                    let proof = {
+                        let mut proof = proof;
+                        if fault_is("leaf-proof-altered") {
+                            proof.commit_ood[0] += crate::tables::types::FEE::one();
+                        }
+                        proof
+                    };
+                    clock.mark("leaf-send-start");
+                    let proof_bytes = socket
+                        .send_sized_marked(
+                            deadline,
+                            attempt,
+                            Kind::Leaf,
+                            &LeafProofReply {
+                                plan: plan_digest,
+                                proof,
+                            },
+                            Some((clock, &"leaf-proof")),
+                        )
+                        .map_err(fail)?;
+                    clock.mark("leaf-sent");
+                    eprintln!(
+                        "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
+                    );
+                }
+                #[cfg(test)]
+                if fault_is("early-proof-first") {
+                    send_artifacts(
+                        bind.digest,
+                        LeafArtifacts::from_build(&_child.artifacts),
+                        "leaf-artifacts",
                     )
                     .map_err(fail)?;
-                clock.mark("leaf-sent");
-                eprintln!(
-                    "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
-                );
+                }
             }
-            #[cfg(test)]
-            if fault_is("early-proof-first") {
-                send_artifacts(
-                    bind.digest,
-                    LeafArtifacts::from_build(&_child.artifacts),
-                    "leaf-artifacts",
+            self.socket
+                .write_frame_marked(
+                    deadline,
+                    Kind::OpenedAll,
+                    self.attempt,
+                    &[],
+                    Some((self.clock, &"leaf-opened-all")),
                 )
                 .map_err(fail)?;
+            self.clock.mark("opened-all-sent");
+            let _ = opened_tx.send(());
+            let finish_deadline = deadline + self.startup;
+            let _ = self.watchdog.send(("finish", finish_deadline));
+            self.clock.mark("wait-finish");
+            self.finished
+                .lock()
+                .unwrap()
+                .recv_timeout(wire::remaining(finish_deadline).map_err(fail)?)
+                .map_err(fail)?
+                .map_err(fail)?;
+            self.clock.mark("finish-received");
+            if let Some(share) = share {
+                match share.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        eprintln!("CLUSTER TCP: worker {} split-join share: {error}", self.id)
+                    }
+                    Err(_) => {
+                        eprintln!("CLUSTER TCP: worker {} split-join share panicked", self.id)
+                    }
+                }
             }
-        }
-        self.socket
-            .write_frame_marked(
-                deadline,
-                Kind::OpenedAll,
-                self.attempt,
-                &[],
-                Some((self.clock, &"leaf-opened-all")),
-            )
-            .map_err(fail)?;
-        self.clock.mark("opened-all-sent");
-        let finish_deadline = deadline + self.startup;
-        let _ = self.watchdog.send(("finish", finish_deadline));
-        self.clock.mark("wait-finish");
-        self.finished
-            .lock()
-            .unwrap()
-            .recv_timeout(wire::remaining(finish_deadline).map_err(fail)?)
-            .map_err(fail)?
-            .map_err(fail)?;
-        self.clock.mark("finish-received");
-        Ok(())
+            Ok(())
+        })
+    }
+}
+
+impl Worker<'_> {
+    /// The worker's share of a split join (design D-160-JOIN-SPLIT): the
+    /// coordinator's JoinStart and leaf pieces (from the attempt's reader),
+    /// this worker's own child and pieces, the join built over both leaves in
+    /// leaf order, then this worker's groups committed and opened once its
+    /// leaf has the card back ([`BuiltJoin::prove_share`]). A share that fails
+    /// tells the coordinator (an empty reply), which then proves the worker's
+    /// groups itself. Without a JoinStart (the coordinator did not split this
+    /// join) there is nothing to do.
+    #[allow(clippy::type_complexity)]
+    fn join_share(
+        &self,
+        plan: PlanSeal,
+        (own_leaf, coordinator_leaf): (usize, usize),
+        (layout, rounds, groups, bounds): (
+            BlockLayout,
+            Option<u8>,
+            Vec<usize>,
+            cluster_levels::ClusterBounds,
+        ),
+        (opened_all, card_free, child, inputs): (
+            mpsc::Receiver<()>,
+            mpsc::Receiver<()>,
+            mpsc::Receiver<WlfmChild>,
+            mpsc::Receiver<cluster_levels::JoinInput>,
+        ),
+        forward: Option<mpsc::Sender<cluster_levels::JoinInput>>,
+    ) -> Result<(), Error> {
+        let (start_tx, start_rx) = mpsc::channel::<JoinStartMsg>();
+        let (receipts_tx, receipts_rx) = mpsc::channel::<JoinReceiptsMsg>();
+        std::thread::scope(|scope| {
+            // The coordinator's frames, as the reader hands them over.
+            scope.spawn(move || {
+                let frames = self.join.lock().unwrap();
+                let forward = forward;
+                for (kind, bytes) in frames.iter() {
+                    let handled = match kind {
+                        Kind::JoinStart => wire::decode::<JoinStartMsg>(&bytes).map(|start| {
+                            let _ = start_tx.send(start);
+                        }),
+                        Kind::JoinPiece => {
+                            wire::decode::<LeafPieceReply>(&bytes).and_then(|piece| {
+                                if piece.plan != plan {
+                                    return Err(wire::invalid("a join piece for another plan"));
+                                }
+                                let words = piece.words()?;
+                                if let Some(tx) = forward.as_ref() {
+                                    let _ = tx.send(cluster_levels::JoinInput::Piece(
+                                        coordinator_leaf,
+                                        piece.index as usize,
+                                        words,
+                                    ));
+                                }
+                                Ok(())
+                            })
+                        }
+                        Kind::JoinReceipts => {
+                            wire::decode::<JoinReceiptsMsg>(&bytes).map(|receipts| {
+                                let _ = receipts_tx.send(receipts);
+                            })
+                        }
+                        _ => Err(wire::invalid("an unexpected split-join frame")),
+                    };
+                    if let Err(error) = handled {
+                        eprintln!("CLUSTER TCP: split-join frame {kind:?} refused: {error}");
+                        break;
+                    }
+                }
+            });
+            let Ok(start) = start_rx.recv() else {
+                return Ok(());
+            };
+            self.clock.mark("join-start-received");
+            let mut exchange = WorkerSplit {
+                socket: self.socket,
+                attempt: self.attempt,
+                plan,
+                own: start.groups.iter().map(|&g| g as usize).collect(),
+                opened_all,
+                peer: receipts_rx,
+                clock: self.clock,
+                receipts_sent: false,
+                parts_sent: false,
+            };
+            let proved = (|| -> Result<(), Error> {
+                if start.plan != plan {
+                    return Err(fail("a JoinStart for another plan"));
+                }
+                let compression =
+                    ProofCompression::from_compression_code(start.compression).map_err(fail)?;
+                let own_child = child
+                    .recv()
+                    .map_err(|_| fail("the worker's leaf artifacts never came"))?;
+                let coordinator_child = worker_child(
+                    start.artifacts,
+                    groups[coordinator_leaf],
+                    &layout,
+                    rounds,
+                    bounds.leaves[coordinator_leaf],
+                )?;
+                let mut children = [None, None];
+                children[own_leaf] = Some(own_child);
+                children[coordinator_leaf] = Some(coordinator_child);
+                let children = children
+                    .into_iter()
+                    .map(|child| child.ok_or_else(|| fail("the join's leaves are not a pair")))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let built = cluster_levels::build_early_join(
+                    &children,
+                    &layout,
+                    rounds,
+                    cluster_levels::JoinFormat::compression(compression),
+                    Some(bounds.join),
+                    self.clock,
+                    inputs,
+                )
+                .map_err(fail)?;
+                card_free
+                    .recv()
+                    .map_err(|_| fail("the worker's leaf ended unproved"))?;
+                self.clock.mark("join-share-card-free");
+                built.prove_share(self.clock, &mut exchange).map_err(fail)?;
+                self.clock.mark("join-share-sent");
+                Ok(())
+            })();
+            if proved.is_err() {
+                exchange.abstain();
+            }
+            proved
+        })
     }
 }
 
@@ -3754,6 +4324,7 @@ fn serve_attempt(
         let (atx, assign) = mpsc::sync_channel(1);
         let (btx, bind) = mpsc::sync_channel(1);
         let (ftx, finished) = mpsc::sync_channel(1);
+        let (jtx, join) = mpsc::channel();
         let cancelled = &cancelled;
         scope.spawn(move || {
             let message = reader
@@ -3780,17 +4351,46 @@ fn serve_attempt(
             if btx.send(message).is_err() {
                 return;
             }
-            let finish = reader
-                .receive(
-                    Instant::now() + topology.open + topology.startup,
-                    Some(attempt),
-                    &[Kind::Finish],
-                )
-                .map(|_| ());
-            if finish.is_err() {
-                cancelled.store(true, Ordering::Relaxed);
+            // A split join's frames (the coordinator's leaf before Finish, its
+            // receipts after) go to the worker's share of the join; without
+            // a JoinStart, Finish ends the reads as before.
+            let open_deadline = Instant::now() + topology.open + topology.startup;
+            let mut split = false;
+            loop {
+                let kinds: &[Kind] = &[Kind::Finish, Kind::JoinStart, Kind::JoinPiece];
+                match reader.receive(open_deadline, Some(attempt), kinds) {
+                    Ok((_, Kind::Finish, _)) => {
+                        let _ = ftx.send(Ok(()));
+                        break;
+                    }
+                    Ok((_, kind, bytes)) => {
+                        split |= kind == Kind::JoinStart;
+                        let _ = jtx.send((kind, bytes));
+                    }
+                    Err(error) => {
+                        cancelled.store(true, Ordering::Relaxed);
+                        let _ = ftx.send(Err(error));
+                        return;
+                    }
+                }
             }
-            let _ = ftx.send(finish);
+            if split {
+                let receipts = reader.receive(
+                    Instant::now() + JOIN_PEER_WAIT,
+                    Some(attempt),
+                    &[Kind::JoinReceipts],
+                );
+                match receipts {
+                    Ok((_, kind, bytes)) => {
+                        let _ = jtx.send((kind, bytes));
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "CLUSTER TCP: no split-join receipts from the coordinator: {error}"
+                        );
+                    }
+                }
+            }
         });
         let run = || {
             let cards = multilinear::gpu::indexed_cards()
@@ -3807,6 +4407,7 @@ fn serve_attempt(
                 startup: topology.startup,
                 bind: Mutex::new(bind),
                 finished: Mutex::new(finished),
+                join: Mutex::new(join),
                 cancelled,
                 watchdog,
                 clock,
