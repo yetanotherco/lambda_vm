@@ -72,6 +72,19 @@ struct Entry {
     slot: Slot,
     level1_id: Option<Vec<u8>>,
     hits: u64,
+    /// Other per-key artifacts (the seam: lane 121's closing stack), one a type, shared.
+    extras: HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl Entry {
+    fn empty() -> Self {
+        Self {
+            slot: Slot::Out,
+            level1_id: None,
+            hits: 0,
+            extras: HashMap::new(),
+        }
+    }
 }
 
 fn cache() -> &'static Mutex<HashMap<ProgramKey, Entry>> {
@@ -127,13 +140,37 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
         return;
     }
     if let Ok(mut map) = cache().lock() {
-        let entry = map.entry(key).or_insert(Entry {
-            slot: Slot::Out,
-            level1_id: None,
-            hits: 0,
-        });
+        let entry = map.entry(key).or_insert_with(Entry::empty);
         entry.slot = Slot::In(cached);
     }
+}
+
+/// THE SEAM for other per-key artifacts: `value` kept with `key`'s entry (one a type `T`, e.g. an
+/// `Arc` of a closing stack's prepared columns), evicted with it. Works whether or not the program
+/// itself is cached yet (the entry is made).
+pub(crate) fn put_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey, value: T) {
+    if !on() {
+        return;
+    }
+    if let Ok(mut map) = cache().lock() {
+        map.entry(*key)
+            .or_insert_with(Entry::empty)
+            .extras
+            .insert(std::any::TypeId::of::<T>(), Box::new(value));
+    }
+}
+
+/// The artifact of type `T` kept with `key` ([`put_extra`]), cloned out (an `Arc` is cheap).
+pub(crate) fn get_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey) -> Option<T> {
+    if !on() {
+        return None;
+    }
+    let map = cache().lock().ok()?;
+    map.get(key)?
+        .extras
+        .get(&std::any::TypeId::of::<T>())?
+        .downcast_ref::<T>()
+        .cloned()
 }
 
 /// How many proofs took `key`'s program from the cache.
@@ -222,8 +259,18 @@ mod tests {
         assert_eq!(hits(&key), 2);
         record_level1_id(&key, &[7; 40]);
         check_level1_id(&key, &[7; 40]).expect("the same id");
+        put_extra(&key, std::sync::Arc::new(5u32));
+        assert_eq!(get_extra::<std::sync::Arc<u32>>(&key).as_deref(), Some(&5));
+        assert!(
+            get_extra::<std::sync::Arc<u64>>(&key).is_none(),
+            "one a type"
+        );
         assert!(check_level1_id(&key, &[8; 40]).is_err(), "another id");
         assert!(check_out(&key).is_none(), "evicted");
+        assert!(
+            get_extra::<std::sync::Arc<u32>>(&key).is_none(),
+            "with its extras"
+        );
         enable_for_test(false);
     }
 }
