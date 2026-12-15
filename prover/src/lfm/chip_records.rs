@@ -85,7 +85,7 @@ impl ChipKind {
     pub(crate) fn values(self) -> LfmValues {
         match self {
             ChipKind::Balu => LfmValues::Words(4),
-            ChipKind::Xalu => LfmValues::Words(12),
+            ChipKind::Xalu => LfmValues::Words(4 * crate::tables::types::EXT_DEGREE),
             ChipKind::Select => LfmValues::Words(17),
             ChipKind::Lanes | ChipKind::Hint | ChipKind::Public => LfmValues::Words(4),
             ChipKind::Bitdec => LfmValues::Bits,
