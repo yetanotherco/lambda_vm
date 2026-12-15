@@ -38,9 +38,11 @@ pub(crate) enum KeyMode<'a> {
 /// from a proof file. A key entry is found by its stack's inputs (the ELF,
 /// tag, config, shapes and page configs, [`stack_inputs_digest`]) without
 /// building any column, or else by the digest of the full stack (config,
-/// shapes and columns). Both rely on BLAKE3 collision resistance; the inputs
-/// lookup also relies on this build's column builders being the ones that
-/// wrote the key, which the inputs digest's bump rule keeps.
+/// shapes and columns). Both rely on BLAKE3 second-preimage resistance
+/// against the key's trusted entries: a proof can only lead the verifier to
+/// a digest of verifier-built data, never choose an entry. The inputs lookup
+/// also relies on this build's column builders being the ones that wrote the
+/// key, which the inputs digest's bump rule keeps.
 #[derive(Debug)]
 pub struct VerifierKey {
     format: blake3::Hash,

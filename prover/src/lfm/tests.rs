@@ -76,6 +76,43 @@ fn assert_lowering_pass_and_fail() {
     assert!(matches!(err, LfmExecError::DivByZero { .. }));
 }
 
+/// Check 12: an extension quotient that `0/0` leaves free is refused when it
+/// is read; the inverse form `ediv(1, b)` and the assertion's unread
+/// quotient are admitted.
+#[test]
+fn a_read_quotient_of_a_free_division_is_refused() {
+    use crate::tables::types::FEE;
+    let program = |form: u8| {
+        let mut b = LfmBuilder::new();
+        let arena = b.declare_arena(2);
+        let x = b.hint_word(arena, 0).as_ext();
+        let y = b.hint_word(arena, 1).as_ext();
+        match form {
+            0 => {
+                let q = b.ediv(x, y);
+                b.public(q.as_cell());
+            }
+            1 => {
+                let one = b.ext_const(&FEE::one());
+                let inv = b.ediv(one, y);
+                let share = b.emul(x, inv);
+                b.public(share.as_cell());
+            }
+            _ => b.assert_eq_ext(x, y),
+        }
+        compile(b.finish())
+    };
+    assert!(
+        matches!(
+            validate(&program(0)),
+            Err(LfmViolation::FreeQuotientRead { .. })
+        ),
+        "a read quotient x / y with x free must be refused"
+    );
+    validate(&program(1)).expect("the inverse form is admitted");
+    validate(&program(2)).expect("the assertion's unread quotient is admitted");
+}
+
 // ---- Fp3 ALU ----
 
 // ---- select / bitdec ----

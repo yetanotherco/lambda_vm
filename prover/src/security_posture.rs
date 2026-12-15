@@ -325,6 +325,166 @@ mod tests {
         );
     }
 
+    /// ★ A published block file carries one host-checked proof, the last
+    /// level's W-LFM (`levels::verify_levels_with_points` → `wlfm::verify_wlfm`);
+    /// the levels below it and the base WHIR proof are checked inside the
+    /// programs the verifier derives. None is a FRI proof: no FRI prover or
+    /// verifier is linked, so the STARK presets' counts and grinds
+    /// ([`crate::lfm::proof::block_base_options_under`]'s 110 / 20, the
+    /// test-only wrap's 112 / 20), which `security-160` leaves at their
+    /// 128-bit values, size nothing a file contains.
+    ///
+    /// The census: no FRI proof type or entry point in the crates a prover or
+    /// verifier links, and the FRI option fields named only at the pinned
+    /// sites (the presets, the AIR cache key, the test posture, test-only
+    /// code). A new read is a FRI component: resize it under `security-160`
+    /// before re-pinning. Under `security-160`, every WHIR chain kind a file
+    /// holds (the base, the inner levels, the last level of every
+    /// compression) is then checked at T = 160 with the 18-bit query grind,
+    /// its round-0 count the rule's.
+    #[cfg(all(feature = "parallel", not(feature = "test-security")))]
+    #[test]
+    fn a_published_file_has_no_fri_component() {
+        use std::collections::BTreeMap;
+        use std::path::{Path, PathBuf};
+
+        // Spelled apart, so this file's count is its sites', not this test's.
+        let fields = [
+            concat!("fri_", "number_of_queries"),
+            concat!("fri_", "final_poly_log_degree"),
+        ];
+        let entries = [
+            concat!("Stark", "Proof"),
+            concat!("Fri", "Decommitment"),
+            concat!("Fri", "CommitState"),
+            concat!("fri_", "layers"),
+            concat!("fri", "::"),
+            concat!("mod ", "fri"),
+        ];
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("a source directory") {
+                let path = entry.expect("a directory entry").path();
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if path.is_dir() {
+                    if name != "tests" {
+                        walk(&path, out);
+                    }
+                } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut counts = BTreeMap::new();
+        for src in [
+            "prover/src",
+            "crypto/stark/src",
+            "crypto/multilinear/src",
+            "bin/cli/src",
+        ] {
+            let mut files = Vec::new();
+            walk(&root.join(src), &mut files);
+            for path in files {
+                let text = std::fs::read_to_string(&path).expect("a source file");
+                let rel = path
+                    .strip_prefix(&root)
+                    .expect("under the workspace")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mut n = 0;
+                for line in text.lines() {
+                    let code = line.split("//").next().unwrap_or_default();
+                    for entry in entries {
+                        assert!(
+                            !code.contains(entry),
+                            "{rel}: `{entry}` is a FRI proof component: {line}"
+                        );
+                    }
+                    n += fields
+                        .iter()
+                        .map(|f| code.matches(f).count())
+                        .sum::<usize>();
+                }
+                if n > 0 {
+                    counts.insert(rel, n);
+                }
+            }
+        }
+        let pinned: BTreeMap<String, usize> = [
+            ("crypto/stark/src/multilinear_table.rs", 1),
+            ("crypto/stark/src/proof/options.rs", 7),
+            ("prover/src/lfm/proof.rs", 2),
+            ("prover/src/lfm/wlfm/test_format.rs", 1),
+            ("prover/src/recursion.rs", 2),
+            ("prover/src/security_posture.rs", 10),
+            ("prover/src/statement.rs", 4),
+            ("prover/src/table_airs.rs", 4),
+            ("prover/src/zf_format.rs", 14),
+        ]
+        .into_iter()
+        .map(|(file, n)| (file.to_string(), n))
+        .collect();
+        assert_eq!(
+            counts, pinned,
+            "a FRI option field is named at a new site: if it sizes a proof, resize it under \
+             security-160, then re-pin"
+        );
+
+        #[cfg(feature = "security-160")]
+        {
+            use crate::block_whir::BlockFormat;
+            use crate::lfm::{
+                last_level::ProofCompression,
+                levels::{LEVEL_RATE, levers_for},
+                wlfm::wlfm_config_levers,
+            };
+            use multilinear::{query_count::num_queries, whir_chain::RoundForm};
+
+            assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, 160);
+            for vars in [20, 25, 30] {
+                let shapes = [(1, vars)];
+                let base = BlockFormat::DEFAULT.chain_config(&shapes);
+                // The levels' round form, as `levels::level_rounds` reads it.
+                let RoundForm::Whir(form) = base.format.rounds else {
+                    panic!("the base has no round form at {vars}");
+                };
+                let rounds = u8::try_from(form.shrink()).ok();
+                let mut chains = vec![("base".to_string(), base)];
+                for compression in ProofCompression::ALL {
+                    let last = compression.last();
+                    let inner = levers_for(last, false);
+                    let own = levers_for(last, true);
+                    chains.push((
+                        format!("inner c{}", compression as u8),
+                        wlfm_config_levers(LEVEL_RATE, &inner, rounds, &shapes)
+                            .expect("an inner level's config"),
+                    ));
+                    chains.push((
+                        format!("last c{}", compression as u8),
+                        wlfm_config_levers(last.rate, &own, rounds, &shapes)
+                            .expect("the last level's config"),
+                    ));
+                }
+                for (name, chain) in chains {
+                    let RoundForm::Whir(w) = chain.format.rounds else {
+                        panic!("{name} at {vars} has no round form");
+                    };
+                    assert_eq!(w.security_bits(), 160, "{name} at {vars}: target");
+                    assert_eq!(chain.grind.query, 18, "{name} at {vars}: query grind");
+                    assert_eq!(
+                        chain.num_queries,
+                        num_queries(chain.log_blowup, w.union_rounds(), 160, chain.grind.query),
+                        "{name} at {vars}: round-0 count"
+                    );
+                }
+            }
+        }
+    }
+
     /// Without the test feature this binary uses the selected WHIR profile
     /// and the default STARK options.
     #[cfg(not(feature = "test-security"))]

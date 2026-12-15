@@ -17,14 +17,14 @@
 //! The compiler's invariant panics are tripwires; this validator is the gate.
 //! There is no off-switch, and there must never be one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
 
 use crate::tables::types::{FE, GoldilocksField};
 
 use super::compiler::{ColumnGroup, LfmColumnGroups, LfmProgram};
-use super::instr::{Addr, Instr};
+use super::instr::{Addr, ExtOp, Instr};
 use super::layout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +88,13 @@ pub enum LfmViolation {
     /// compiled rows carry no length, so the instruction and the proof would
     /// name different hashes.
     B2lOffSuiteLength { outlen: u8 },
+    /// Check 12 — an extension `Div` whose quotient is read while its
+    /// numerator is not a nonzero constant. XALU constrains `b · out = a`, so
+    /// at `a = b = 0` every `out` satisfies the row: the quotient is the
+    /// prover's choice. A divisor that can be 0 takes `a · ediv(1, b)`
+    /// (`whir_block::emit_share`), where `b = 0` has no assignment, and an
+    /// assertion (`assert_eq_ext`) never reads its quotient.
+    FreeQuotientRead { instr: usize },
 }
 
 pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
@@ -95,20 +102,22 @@ pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
     check_multiplicities(program)?;
     check_arenas(program)?;
     check_groups(program)?;
+    check_quotients(program)?;
     Ok(())
 }
 
-/// [`validate`]'s four checks at once, each on a thread of its own: the same
+/// [`validate`]'s five checks at once, each on a thread of its own: the same
 /// checks over the same program, so the same verdict. Of several failures,
 /// the one [`validate`] reports, the earliest check's in its order, is the
 /// answer (every check runs to its end; none is skipped).
 pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
     type Check = fn(&LfmProgram) -> Result<(), LfmViolation>;
-    const CHECKS: [Check; 4] = [
+    const CHECKS: [Check; 5] = [
         check_writes_and_reads,
         check_multiplicities,
         check_arenas,
         check_groups,
+        check_quotients,
     ];
     let verdicts: Vec<Result<(), LfmViolation>> = std::thread::scope(|scope| {
         let others: Vec<_> = CHECKS[1..]
@@ -330,6 +339,38 @@ fn check_arenas(program: &LfmProgram) -> Result<(), LfmViolation> {
                 arena: *arena,
                 index: *index,
             });
+        }
+    }
+    Ok(())
+}
+
+/// Check 12: no extension quotient that 0/0 leaves free is read
+/// ([`LfmViolation::FreeQuotientRead`]). A `Div` passes when nothing reads
+/// its output (`mult` 0, held to the read count by check 4) or when its
+/// numerator is a nonzero constant, where `b · out = a ≠ 0` forces `b ≠ 0`
+/// and so `out = a / b`.
+fn check_quotients(program: &LfmProgram) -> Result<(), LfmViolation> {
+    let nonzero: HashSet<u64> = program
+        .instrs
+        .iter()
+        .filter_map(|instr| match instr {
+            Instr::Const { out, value, .. } if value.iter().any(|v| *v != FE::zero()) => {
+                Some(out.0)
+            }
+            _ => None,
+        })
+        .collect();
+    for (idx, instr) in program.instrs.iter().enumerate() {
+        if let Instr::ExtAlu {
+            op: ExtOp::Div,
+            a,
+            mult,
+            ..
+        } = instr
+            && *mult != 0
+            && !nonzero.contains(&a.0)
+        {
+            return Err(LfmViolation::FreeQuotientRead { instr: idx });
         }
     }
     Ok(())
