@@ -216,7 +216,8 @@ mod tests {
             let last = compression.last();
             level(last.rate, last.levers())
         };
-        let rows: [(&str, ChainConfig, &[usize], &[usize], &[usize]); 6] = [
+        type Row<'a> = (&'a str, ChainConfig, &'a [usize], &'a [usize], &'a [usize]);
+        let rows: [Row; 6] = [
             (
                 "Base",
                 BlockFormat::DEFAULT.chain_config(&shapes),
