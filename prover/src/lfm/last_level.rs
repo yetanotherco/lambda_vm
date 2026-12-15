@@ -99,11 +99,16 @@ pub enum ProofCompression {
     Three = 3,
     /// Wrap at blowup 16.
     Four = 4,
+    /// Wrap of at most two polynomials at blowup 8 with the 2^30 argue bin
+    /// in every build: the 160-bit build's small-file profile, compression
+    /// 3's geometry before [`SEC160_WIDE_C3`] (and still in the 128-bit
+    /// build).
+    Five = 5,
 }
 
 impl ProofCompression {
     /// All file formats, in their wire order.
-    pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
+    pub const ALL: [Self; 5] = [Self::One, Self::Two, Self::Three, Self::Four, Self::Five];
     /// The default when neither the flag nor the environment selects a level.
     pub const DEFAULT: Self = Self::One;
 
@@ -114,7 +119,7 @@ impl ProofCompression {
 
     /// The word shared by CLI help, parsing and format diagnostics.
     pub const fn word(self) -> &'static str {
-        ["1", "2", "3", "4"][self.code() as usize - 1]
+        ["1", "2", "3", "4", "5"][self.code() as usize - 1]
     }
 
     /// The profile named by a file header.
@@ -122,7 +127,7 @@ impl ProofCompression {
         code.checked_sub(1)
             .and_then(|index| Self::ALL.get(usize::from(index)))
             .copied()
-            .ok_or_else(|| format!("unknown proof compression level {code}; expected 1 through 4"))
+            .ok_or_else(|| format!("unknown proof compression level {code}; expected 1 through 5"))
     }
 
     /// The recursion stopping rule for this profile.
@@ -145,6 +150,8 @@ impl ProofCompression {
     /// The profile's fixed final-level parameters. Under `security-160`,
     /// compression 3's are compression 2's (blowup 4, the default argue bin):
     /// three stacked polynomials at blowup 8 would not fit a 32 GB card.
+    /// Compression 5's are the 128-bit build's compression 3's in every build
+    /// (two polynomials at blowup 8, the 2^30 argue bin).
     pub fn last(self) -> LastLevel {
         if SEC160_WIDE_C3 && self == Self::Three {
             return Self::Two.last();
@@ -152,11 +159,11 @@ impl ProofCompression {
         LastLevel {
             rate: match self {
                 Self::One | Self::Two => WlfmRate::Four,
-                Self::Three => WlfmRate::Eight,
+                Self::Three | Self::Five => WlfmRate::Eight,
                 Self::Four => WlfmRate::Sixteen,
             },
             shrink: Some(2),
-            argue_bin: matches!(self, Self::Three | Self::Four).then_some(30),
+            argue_bin: matches!(self, Self::Three | Self::Four | Self::Five).then_some(30),
             ..LastLevel::ON
         }
     }
@@ -179,6 +186,9 @@ impl ProofCompression {
             Self::Four => {
                 "Near-constant size, wrap at blowup 16. About 266 KB median and 294 KB large. Adds 0.46 s median and 0.53 s large."
             }
+            Self::Five => {
+                "Near-constant size, wrap of up to two polynomials at blowup 8 (compression 3 of the 128-bit build; the 160-bit build's smallest file)."
+            }
         }
     }
 }
@@ -191,7 +201,7 @@ impl std::str::FromStr for ProofCompression {
             .into_iter()
             .find(|mode| mode.word() == word)
             .ok_or_else(|| {
-                format!("unknown proof compression level {word:?}; expected 1 through 4")
+                format!("unknown proof compression level {word:?}; expected 1 through 5")
             })
     }
 }

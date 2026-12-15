@@ -43,6 +43,7 @@ fn the_pairs_compression_one_join_build_has_serial_phase_b() {
         ProofCompression::Two,
         ProofCompression::Three,
         ProofCompression::Four,
+        ProofCompression::Five,
     ] {
         assert_eq!(
             JoinFormat::compression(compression).final_join,
@@ -200,10 +201,10 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
         let error = BlockLevelsFile::from_range_published(&retired[..10], None).unwrap_err();
         assert!(error.contains("0x82"), "{error}");
         let mut unknown = bytes.clone();
-        unknown[9] = 5;
+        unknown[9] = 6;
         let error = BlockLevelsFile::from_range_published(&unknown[..10], None).unwrap_err();
         assert!(
-            error.contains("unknown proof compression level 5"),
+            error.contains("unknown proof compression level 6"),
             "{error}"
         );
         let rest =

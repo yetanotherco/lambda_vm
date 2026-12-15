@@ -420,6 +420,72 @@ fn compression_three_wraps_by_the_build_rule() {
     );
 }
 
+/// ★ Compression 5 is the narrow blowup-8 wrap in every build: a stop of at
+/// most two polynomials, blowup 8, shrink 2 and the 2^30 argue bin, the
+/// 128-bit build's compression 3 (so under `security-160` it is not
+/// compression 3, which wraps three at blowup 4). The prover's chain and the
+/// verifier's derivation both read [`ProofCompression::stop`] and
+/// [`ProofCompression::last`]; the file header names it by code 5 and the
+/// round-0 count is the query rule's at blowup 8 and the build's target.
+#[test]
+fn compression_five_is_the_narrow_blowup_eight_wrap() {
+    use super::last_level::{ProofCompression, SEC160_WIDE_C3};
+
+    let c5 = ProofCompression::Five;
+    assert_eq!(c5.code(), 5);
+    assert_eq!(ProofCompression::from_compression_code(5), Ok(c5));
+    assert_eq!("5".parse::<ProofCompression>(), Ok(c5));
+    assert!(ProofCompression::from_compression_code(6).is_err());
+    assert_eq!(c5.stop(), LevelStop::Wrap { polys: 2 });
+    let last = c5.last();
+    assert_eq!(last.rate, WlfmRate::Eight);
+    assert_eq!(last.shrink, Some(2));
+    assert_eq!(last.argue_bin, Some(30));
+    assert_eq!(
+        (last.evaluated, last.first_fold, last.final_poly),
+        (
+            LastLevel::ON.evaluated,
+            LastLevel::ON.first_fold,
+            LastLevel::ON.final_poly
+        )
+    );
+    assert!(last.is_tested(), "{last}");
+    let c3 = ProofCompression::Three;
+    if SEC160_WIDE_C3 {
+        assert_ne!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    } else {
+        assert_eq!((c5.stop(), c5.last()), (c3.stop(), c3.last()));
+    }
+    let config = wlfm_config_levers(last.rate, &last.levers(), Some(SHRINK), &PRODUCTION_SHAPES)
+        .expect("compression 5's last level config");
+    assert_eq!(config.log_blowup, 3);
+    let RoundForm::Whir(w) = config.format.rounds else {
+        panic!("the last level is under the round form")
+    };
+    assert_eq!(
+        w.security_bits(),
+        crate::security_posture::chain_security_bits()
+    );
+    assert_eq!(
+        config.num_queries,
+        multilinear::query_count::num_queries(
+            3,
+            w.union_rounds(),
+            w.security_bits(),
+            config.grind.query
+        ),
+    );
+    // The design table's round-0 counts at blowup 8 (D-160BIT-BLAKE2B-astra §1).
+    let pinned = match (w.security_bits(), config.grind.query) {
+        (160, 18) => Some(98),
+        (128, 18) => Some(76),
+        _ => None,
+    };
+    if let Some(pinned) = pinned {
+        assert_eq!(config.num_queries, pinned, "round-0 count at blowup 8");
+    }
+}
+
 // =============================================================================
 // The chain config
 // =============================================================================

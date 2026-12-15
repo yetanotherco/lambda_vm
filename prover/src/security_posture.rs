@@ -217,7 +217,7 @@ mod tests {
             level(last.rate, last.levers())
         };
         type Row<'a> = (&'a str, ChainConfig, &'a [usize], &'a [usize], &'a [usize]);
-        let rows: [Row; 6] = [
+        let rows: [Row; 7] = [
             (
                 "Base",
                 BlockFormat::DEFAULT.chain_config(&shapes),
@@ -271,6 +271,15 @@ mod tests {
                 &[4, 6, 8, 10, 12],
                 &[57, 39, 29, 24, 20],
                 &[74, 49, 37, 30, 26],
+            ),
+            // The narrow blowup-8 wrap in every build: the 128-bit build's
+            // compression 3 counts.
+            (
+                "Final compression 5",
+                final_level(ProofCompression::Five),
+                &[3, 5, 7, 9, 11],
+                &[76, 46, 33, 26, 22],
+                &[98, 59, 43, 33, 28],
             ),
         ];
         let active_target = if cfg!(feature = "security-160") {
