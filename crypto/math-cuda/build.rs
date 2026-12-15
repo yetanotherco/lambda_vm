@@ -207,6 +207,20 @@ fn main() {
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
+    // PoC: the WHIR BLAKE2b kernels (`src/blake2b_whir.rs`), once per digest
+    // length. Loaded on first use, never by the backend.
+    compile_kernel(
+        "blake2b_whir.cu",
+        "blake2b_whir_32.cubin",
+        have_nvcc,
+        &["-DB2_OUTLEN=32"],
+    );
+    compile_kernel(
+        "blake2b_whir.cu",
+        "blake2b_whir_40.cubin",
+        have_nvcc,
+        &["-DB2_OUTLEN=40"],
+    );
     compile_kernel("sumcheck.cu", "sumcheck.cubin", have_nvcc, &[]);
     compile_zc_units(have_nvcc);
     compile_kernel("whir_fold.cu", "whir_fold.cubin", have_nvcc, &[]);
