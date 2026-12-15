@@ -3947,6 +3947,9 @@ pub(crate) type OpenedGroups = Vec<(usize, GroupParts<F, E>)>;
 /// Committed groups by canonical index, held by their owner until opened.
 type CommittedGroups<'t> = Vec<(usize, BlockCommitted<'t, F, E>)>;
 
+/// Groups' committed tables by canonical index, before their commit.
+type GroupTables<'t> = Vec<(usize, Vec<CommittedTable<'t, F, E>>)>;
+
 /// `own` and `peer` placed by group: every group of `n` exactly once.
 fn place_groups<T>(
     n: usize,
@@ -4055,7 +4058,7 @@ fn prove_split<'a>(
         by_group.push(keep.then_some(group));
     }
     fn commit<'t>(
-        groups: Vec<(usize, Vec<CommittedTable<'t, F, E>>)>,
+        groups: GroupTables<'t>,
         config: &ChainConfig,
     ) -> Result<CommittedGroups<'t>, String> {
         let _card = super::device_permit::hold_labeled("multi_prove");
@@ -4074,7 +4077,7 @@ fn prove_split<'a>(
         .map(|&g| (g, by_group[g].take().expect("own group's tables")))
         .collect();
     // The peer's groups' tables, taken once: to commit them here.
-    let mut take_theirs = || -> Result<Vec<(usize, Vec<CommittedTable<'a, F, E>>)>, String> {
+    let mut take_theirs = || -> Result<GroupTables<'a>, String> {
         theirs
             .iter()
             .map(|&g| {

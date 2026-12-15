@@ -823,7 +823,7 @@ struct JoinPartsMsg {
 /// What the coordinator's leaf hands the worker for a split join, in the
 /// order produced.
 enum JoinOut {
-    Start(JoinStartMsg),
+    Start(Box<JoinStartMsg>),
     Piece(usize, Vec<crate::lfm::LfmWord>),
 }
 
@@ -868,11 +868,20 @@ impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
                 Some((self.clock, &"join-receipts")),
             )
             .map_err(|e| e.to_string())?;
-        let (_, _, bytes) = self
+        // A worker that does not share the join sends its Finish instead:
+        // read whole, so the session's stream stays in step.
+        let (_, kind, bytes) = self
             .peer
             .reader()
-            .receive(deadline, Some(self.attempt), &[Kind::JoinReceipts])
+            .receive(
+                deadline,
+                Some(self.attempt),
+                &[Kind::JoinReceipts, Kind::Finish],
+            )
             .map_err(|e| e.to_string())?;
+        if kind == Kind::Finish {
+            return Err("the worker finished without its share of the join".into());
+        }
         self.clock.mark("join-receipts-received-W0");
         let reply: JoinReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
         let groups: Vec<usize> = reply.receipts.iter().map(|(g, _)| *g as usize).collect();
@@ -903,11 +912,18 @@ impl crate::lfm::wlfm::GroupExchange for CoordinatorSplit<'_> {
         seal: &multilinear::whir_commit::Commitment,
     ) -> Result<crate::lfm::wlfm::OpenedGroups, String> {
         let deadline = Instant::now() + JOIN_PEER_WAIT;
-        let (_, _, bytes) = self
+        let (_, kind, bytes) = self
             .peer
             .reader()
-            .receive(deadline, Some(self.attempt), &[Kind::JoinParts])
+            .receive(
+                deadline,
+                Some(self.attempt),
+                &[Kind::JoinParts, Kind::Finish],
+            )
             .map_err(|e| e.to_string())?;
+        if kind == Kind::Finish {
+            return Err("the worker finished without its opened groups".into());
+        }
         self.clock.mark_with(
             "join-parts-received-W0",
             format_args!(" bytes={}", bytes.len()),
@@ -2540,7 +2556,7 @@ fn open_levels(
                             deadline,
                             attempt,
                             Kind::JoinStart,
-                            &msg,
+                            &*msg,
                             Some((clock, &"join-start")),
                         ),
                         JoinOut::Piece(index, words) => peer.send_sized_marked(
@@ -2608,12 +2624,12 @@ fn open_levels(
                     clock,
                     |child| {
                         if let (Some(out), Some(groups)) = (join_out.as_ref(), worker_groups) {
-                            let _ = out.send(JoinOut::Start(JoinStartMsg {
+                            let _ = out.send(JoinOut::Start(Box::new(JoinStartMsg {
                                 plan: bind.digest,
                                 compression: coordinator.compression as u8,
                                 groups: groups.iter().map(|&g| g as u32).collect(),
                                 artifacts: LeafArtifacts::from_build(&child.artifacts),
-                            }));
+                            })));
                         }
                         if let Some(tx) = local_artifacts.as_ref() {
                             clock.mark("leaf-artifacts-local");
@@ -3012,6 +3028,9 @@ pub(in crate::block_whir) struct Worker<'a> {
     finished: Mutex<mpsc::Receiver<WireResult<()>>>,
     /// A split join's frames from the coordinator, in arrival order.
     join: Mutex<mpsc::Receiver<(Kind, AlignedVec)>>,
+    /// The coordinator's forwarded [`JOIN_SPLIT_ENV`] is set: this worker
+    /// takes a share of the join when the coordinator splits it.
+    join_split: bool,
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
@@ -3378,13 +3397,12 @@ impl Worker<'_> {
         // pair's worker builds the whole join from both leaves' pieces once
         // the coordinator's JoinStart arrives, and proves its groups after its
         // leaf has the card back and its OpenedAll is sent.
-        let pair = has_leaf && plan.owners.len() == 2 && self.machines == 2;
-        let coordinator_leaf = plan.owners.iter().position(|&id| id == self.machines - 1);
+        let pair = has_leaf && self.machines == 2;
         let (opened_tx, opened_rx) = mpsc::channel::<()>();
         let (card_tx, card_rx) = mpsc::channel::<()>();
         let (child_tx, child_rx) = mpsc::channel::<WlfmChild>();
         let (inputs_tx, inputs_rx) = mpsc::channel::<cluster_levels::JoinInput>();
-        let pair = pair && setting(JOIN_SPLIT_ENV).is_some();
+        let pair = pair && self.join_split;
         let share_inputs = pair.then_some(inputs_tx);
         let mut share_ends = Some((opened_rx, card_rx, child_rx, inputs_rx));
         std::thread::scope(|outer| -> Result<(), Error> {
@@ -3395,6 +3413,9 @@ impl Worker<'_> {
             if has_leaf {
                 let (plan, leaf, pre, arena) =
                     range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
+                // Two leaves, this worker's and the coordinator's.
+                let coordinator_leaf =
+                    (plan.partition().num_leaves() == 2 && leaf < 2).then(|| 1 - leaf);
                 if let (true, Some(coordinator_leaf), Some(ends)) =
                     (pair, coordinator_leaf, share_ends.take())
                 {
@@ -4408,6 +4429,8 @@ fn serve_attempt(
                 bind: Mutex::new(bind),
                 finished: Mutex::new(finished),
                 join: Mutex::new(join),
+                // Read here, where the forwarded settings are installed.
+                join_split: setting(JOIN_SPLIT_ENV).is_some(),
                 cancelled,
                 watchdog,
                 clock,
