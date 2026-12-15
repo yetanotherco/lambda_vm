@@ -554,9 +554,11 @@ fn b2l_joint_leaf_and_sample_words() {
         let row = b.heads.last().unwrap();
         let d = digest_bytes(&head_output(row), outlen);
         assert_eq!(d, reference(&be, outlen), "plain {outlen}");
-        // The reversed first 32 bytes and the tail word, as the bus carries them.
+        // The reversed first 32 bytes and the tail word, as the bus carries them (the three
+        // sends before the data-counter mode's nine interactions, which close the list).
         let hi = head_interactions();
-        let words: Vec<Vec<u64>> = hi[hi.len() - 3..]
+        let end = hi.len() - 9;
+        let words: Vec<Vec<u64>> = hi[end - 3..end]
             .iter()
             .map(|i| {
                 i.values
