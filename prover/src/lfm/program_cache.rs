@@ -173,6 +173,36 @@ pub(crate) fn get_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey) -> O
         .cloned()
 }
 
+/// The heap a cached program holds, in bytes (an accounting, not the allocator's): its
+/// instructions (capacity), their boxed operands and cap tables' node lists, its column groups'
+/// data (capacity), its arena schema, plus the marks.
+pub(crate) fn held_bytes(cached: &CachedProgram) -> usize {
+    use super::instr::Instr;
+    use std::mem::size_of;
+    let p = &cached.program;
+    let instrs = p.instrs.capacity() * size_of::<Instr>();
+    let boxed: usize = p
+        .instrs
+        .iter()
+        .map(|i| match i {
+            Instr::B2l(op) => size_of_val(&**op),
+            Instr::B3l(op) => size_of_val(&**op),
+            Instr::CapTable(t) => {
+                size_of_val(&**t) + t.nodes.capacity() * size_of::<super::instr::Addr>()
+            }
+            _ => 0,
+        })
+        .sum();
+    let columns: usize = p
+        .groups
+        .as_array()
+        .iter()
+        .map(|g| g.data.capacity() * size_of::<crate::tables::types::FE>())
+        .sum();
+    let arenas = p.arena_schema.lens.capacity() * size_of::<u32>();
+    instrs + boxed + columns + arenas + cached.marks.capacity() * size_of::<u32>()
+}
+
 /// How many proofs took `key`'s program from the cache.
 pub(crate) fn hits(key: &ProgramKey) -> u64 {
     cache()

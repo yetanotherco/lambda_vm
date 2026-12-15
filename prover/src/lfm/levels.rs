@@ -6516,10 +6516,17 @@ pub(super) fn prove_block_levels_routed(
                         .collect::<String>()
                 );
                 let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
-                super::program_cache::check_in(
-                    key,
-                    super::program_cache::CachedProgram { program, marks },
+                let cached = super::program_cache::CachedProgram { program, marks };
+                let p = &cached.program;
+                let cols: usize = p.groups.as_array().iter().map(|g| g.data.len()).sum();
+                eprintln!(
+                    "L1CACHE entry {} instrs {} column felts {} held {:.3} GiB",
+                    key.short(),
+                    p.instrs.len(),
+                    cols,
+                    super::program_cache::held_bytes(&cached) as f64 / (1u64 << 30) as f64
                 );
+                super::program_cache::check_in(key, cached);
                 TakenProgram {
                     _instrs: Vec::new(),
                     _columns: Vec::new(),
