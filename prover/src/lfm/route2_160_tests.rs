@@ -124,7 +124,7 @@ fn a_carried_post_squeeze_state_resumes_the_host_sponge() {
     if EXT_DEGREE == 4 {
         let (d1, d2, _) = replay(Carry::State, 0);
         assert!(
-            [d1, d2].iter().any(|d| d.value()[3] != FE::zero()),
+            [d1, d2].iter().any(|d| d.value()[EXT_DEGREE - 1] != FE::zero()),
             "a draw reaches the fourth coordinate"
         );
     }
