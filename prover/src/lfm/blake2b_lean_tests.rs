@@ -782,7 +782,12 @@ fn b2l_narrow_fill_matches_the_wide_fill() {
         (nw, run(true))
     };
     assert!(narrow.0.len() > 1, "several round chunks");
-    for (a, b) in narrow.0.iter().zip(&wide.0).chain(narrow.1.iter().zip(&wide.1)) {
+    for (a, b) in narrow
+        .0
+        .iter()
+        .zip(&wide.0)
+        .chain(narrow.1.iter().zip(&wide.1))
+    {
         assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
         for c in 0..a.cols() {
             assert!(a.column(c) == b.column(c), "column {c} differs");
@@ -828,9 +833,9 @@ fn b2l_tables_prove_and_verify_in_the_machine() {
         .flat_map(|r| columns.iter().map(move |c| c[r]))
         .collect();
     data[3 * cols + spread::M] += FE::one();
-    t.spread = Some(HeldTable::Wide(Box::new(stark::trace::TraceTable::new_main(
-        data, cols, 1,
-    ))));
+    t.spread = Some(HeldTable::Wide(Box::new(
+        stark::trace::TraceTable::new_main(data, cols, 1),
+    )));
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         prove_wlfm_filled(&build, filled)
             .and_then(|p| verify_wlfm(&build.artifacts, &p, &p.public_words).map(drop))

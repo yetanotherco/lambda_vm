@@ -339,7 +339,10 @@ pub fn round_interactions() -> Vec<BusInteraction> {
         let halves = match lane {
             0..4 => [Lin::col(AI + 2 * lane), Lin::col(AI + 2 * lane + 1)],
             4..8 => halves_of(&planes_at(BP + 4 * (lane - 4))),
-            8..12 => [Lin::col(CI + 2 * (lane - 8)), Lin::col(CI + 2 * (lane - 8) + 1)],
+            8..12 => [
+                Lin::col(CI + 2 * (lane - 8)),
+                Lin::col(CI + 2 * (lane - 8) + 1),
+            ],
             _ => halves_of(&planes_at(DP + 4 * (lane - 12))),
         };
         input.extend(halves.iter().map(Lin::bus));
@@ -502,7 +505,13 @@ fn add3(a: u64, b: u64, x: u64) -> (u64, u64, u64) {
 
 /// One round's cells (`r`, zeroed, [`round::NUM_COLUMNS`] wide): `v` before it, round `index`,
 /// message `m`, compression tag `tag`; returns the vector after the round.
-pub fn fill_round_row(r: &mut [u64], tag: u64, index: u64, v: &[u64; 16], m: &[u64; 16]) -> [u64; 16] {
+pub fn fill_round_row(
+    r: &mut [u64],
+    tag: u64,
+    index: u64,
+    v: &[u64; 16],
+    m: &[u64; 16],
+) -> [u64; 16] {
     use round::*;
     let sigma = (index % 10) as usize;
     r[MU] = 1;
