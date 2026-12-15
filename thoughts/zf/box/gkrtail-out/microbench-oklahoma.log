@@ -1,0 +1,14 @@
+quarter grid block | launches_us/round | loop1block_us/round | loop1block+poll_us/round | loopNblk_us/round
+     16    1    32 |    24.01 |    25.46 |    26.01 | body-no-slot    17.66 | slot-only     6.97
+     64    1   128 |    22.65 |    24.93 |    25.49 | body-no-slot    19.59 | slot-only     5.18
+    128    1   256 |    25.25 |    25.02 |    25.69 | body-no-slot    19.70 | slot-only     5.12
+    512    4   256 |    25.72 |    73.95 |    74.69 | body-no-slot    67.86 | slot-only     5.12
+   1024    8   256 |    25.82 |   139.76 |   140.33 | body-no-slot   132.59 | slot-only     5.14
+   2048   16   256 |    26.06 |   271.14 |   271.70 | body-no-slot   261.65 | slot-only     5.14
+isolated launch+sync quarter 16: 25.45 us (event to event)
+isolated launch+sync quarter 64: 24.65 us (event to event)
+isolated launch+sync quarter 128: 27.18 us (event to event)
+isolated launch+sync quarter 512: 27.26 us (event to event)
+isolated launch+sync quarter 1024: 27.25 us (event to event)
+isolated launch+sync quarter 2048: 27.34 us (event to event)
+DONE

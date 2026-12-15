@@ -1,0 +1,55 @@
+kernels matching gkr/zc_round:
+  gkr2_round_slot                                    n   24086 tot 2.713s
+  gkr_round_gruen_slot                               n   12878 tot 1.325s
+  gkr_eq_levels_ext3                                 n    3923 tot 0.068s
+  zc_round_gruen                                     n    2936 tot 1.432s
+  gkr2_finish                                        n    2597 tot 0.011s
+  gkr2_round_real_slot                               n    1500 tot 0.753s
+  gkr_gruen_finish                                   n    1209 tot 0.002s
+  gkr_input_fold2_from_columns                       n     550 tot 1.054s
+  gkr_round_gruen_real_slot                          n     212 tot 0.515s
+  gkr2_finish_real                                   n     117 tot 0.000s
+  gkr_input_from_columns                             n       8 tot 0.018s
+gkr2_round_slot
+  grid       1 block  128: n   2596 ktime 0.102s avg 39.2us gap 0.276s | cum n 2596 ktime 0.102 gap 0.276
+  grid       1 block  256: n   2596 ktime 0.109s avg 42.0us gap 0.091s | cum n 5192 ktime 0.211 gap 0.368
+  grid       2 block  256: n   2594 ktime 0.109s avg 42.1us gap 0.089s | cum n 7786 ktime 0.320 gap 0.456
+  grid       4 block  256: n   2594 ktime 0.116s avg 44.7us gap 0.108s | cum n 10380 ktime 0.436 gap 0.564
+  grid       8 block  256: n   2137 ktime 0.095s avg 44.2us gap 0.090s | cum n 12517 ktime 0.530 gap 0.655
+  grid      16 block  256: n   2137 ktime 0.097s avg 45.4us gap 0.076s | cum n 14654 ktime 0.628 gap 0.731
+  grid      32 block  256: n   1680 ktime 0.082s avg 48.8us gap 0.053s | cum n 16334 ktime 0.710 gap 0.784
+  grid      64 block  256: n   1680 ktime 0.088s avg 52.7us gap 0.132s | cum n 18014 ktime 0.798 gap 0.916
+  grid     128 block  256: n   1225 ktime 0.079s avg 64.6us gap 0.081s | cum n 19239 ktime 0.877 gap 0.997
+  grid     256 block  256: n   1225 ktime 0.107s avg 87.4us gap 0.084s | cum n 20464 ktime 0.984 gap 1.081
+  grid     512 block  256: n    905 ktime 0.124s avg 136.6us gap 0.130s | cum n 21369 ktime 1.108 gap 1.211
+  grid    1024 block  256: n    905 ktime 0.172s avg 189.7us gap 0.204s | cum n 22274 ktime 1.280 gap 1.414
+  grid    2048 block  256: n   1812 ktime 1.434s avg 791.3us gap 1.528s | cum n 24086 ktime 2.713 gap 2.942
+gkr_round_gruen_slot
+  grid       1 block   64: n   1205 ktime 0.017s avg 13.9us gap 0.065s | cum n 1205 ktime 0.017 gap 0.065
+  grid       1 block  128: n   1205 ktime 0.017s avg 14.0us gap 0.022s | cum n 2410 ktime 0.034 gap 0.087
+  grid       1 block  256: n   1204 ktime 0.021s avg 17.6us gap 0.022s | cum n 3614 ktime 0.055 gap 0.109
+  grid       2 block  256: n   1204 ktime 0.022s avg 18.0us gap 0.023s | cum n 4818 ktime 0.077 gap 0.133
+  grid       4 block  256: n   1117 ktime 0.020s avg 17.7us gap 0.020s | cum n 5935 ktime 0.096 gap 0.153
+  grid       8 block  256: n   1030 ktime 0.018s avg 17.8us gap 0.017s | cum n 6965 ktime 0.115 gap 0.169
+  grid      16 block  256: n    944 ktime 0.017s avg 18.0us gap 0.015s | cum n 7909 ktime 0.132 gap 0.185
+  grid      32 block  256: n    858 ktime 0.016s avg 18.6us gap 0.015s | cum n 8767 ktime 0.148 gap 0.200
+  grid      64 block  256: n    774 ktime 0.016s avg 20.5us gap 0.015s | cum n 9541 ktime 0.163 gap 0.214
+  grid     128 block  256: n    691 ktime 0.018s avg 25.8us gap 0.020s | cum n 10232 ktime 0.181 gap 0.234
+  grid     256 block  256: n    606 ktime 0.025s avg 41.8us gap 0.030s | cum n 10838 ktime 0.207 gap 0.265
+  grid     512 block  256: n    518 ktime 0.037s avg 70.9us gap 0.041s | cum n 11356 ktime 0.243 gap 0.305
+  grid    1024 block  256: n    429 ktime 0.059s avg 138.3us gap 0.050s | cum n 11785 ktime 0.303 gap 0.356
+  grid    2048 block  256: n   1093 ktime 1.022s avg 935.4us gap 0.359s | cum n 12878 ktime 1.325 gap 0.714
+zc_round_gruen
+  grid       1 block   32: n    589 ktime 0.274s avg 465.2us gap 0.004s | cum n 589 ktime 0.274 gap 0.004
+  grid       2 block   32: n    268 ktime 0.083s avg 308.5us gap 0.001s | cum n 857 ktime 0.357 gap 0.005
+  grid       4 block   32: n    267 ktime 0.090s avg 337.8us gap 0.005s | cum n 1124 ktime 0.447 gap 0.009
+  grid       8 block   32: n    266 ktime 0.068s avg 253.9us gap 0.015s | cum n 1390 ktime 0.514 gap 0.025
+  grid      16 block   32: n    265 ktime 0.074s avg 279.0us gap 0.016s | cum n 1655 ktime 0.588 gap 0.041
+  grid      32 block   32: n    257 ktime 0.073s avg 284.5us gap 0.010s | cum n 1912 ktime 0.661 gap 0.050
+  grid      64 block   32: n    254 ktime 0.079s avg 309.8us gap 0.015s | cum n 2166 ktime 0.740 gap 0.065
+  grid     128 block   32: n    251 ktime 0.094s avg 376.1us gap 0.024s | cum n 2417 ktime 0.835 gap 0.089
+  grid     256 block   32: n    190 ktime 0.130s avg 684.3us gap 0.031s | cum n 2607 ktime 0.965 gap 0.120
+  grid     512 block   32: n    109 ktime 0.175s avg 1601.0us gap 0.063s | cum n 2716 ktime 1.139 gap 0.183
+  grid     512 block   64: n    112 ktime 0.014s avg 124.7us gap 0.237s | cum n 2828 ktime 1.153 gap 0.420
+  grid     682 block   64: n     27 ktime 0.001s avg 52.5us gap 0.020s | cum n 2855 ktime 1.154 gap 0.441
+  grid     819 block   32: n     81 ktime 0.277s avg 3424.1us gap 0.079s | cum n 2936 ktime 1.432 gap 0.520

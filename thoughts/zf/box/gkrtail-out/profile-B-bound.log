@@ -1,0 +1,21 @@
+boundaries 2248, total span 0.360s, avg 160.1us, CUDA API time inside 0.094s
+API calls (count, total s):
+  cuMemcpyDtoHAsync_v2                             1937 0.038
+  cuMemAllocAsync                                 11095 0.021
+  cuLaunchKernel                                   3756 0.010
+  cuStreamSynchronize                              3712 0.008
+  cuMemFreeAsync                                  11243 0.006
+  cuMemsetD8Async                                  3620 0.006
+  cuMemcpyHtoDAsync_v2                             1846 0.004
+  cuMemPoolGetAttribute                              36 0.000
+  cuDeviceGetDefaultMemPool                          36 0.000
+kernels launched inside (count):
+  gkr2_finish                                      1813
+  gkr_eq_levels_ext3                               1810
+  fraction_fold2_ext3                                72
+  gkr_round_gruen_slot                               15
+  gkr2_round_real_slot                               14
+  gkr_input_fold2_from_columns                        9
+  gkr_gruen_finish                                    8
+  gkr2_finish_real                                    8
+  gkr_round_gruen_real_slot                           7

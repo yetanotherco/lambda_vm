@@ -1,0 +1,15 @@
+main-thread launches 22294 bursts 8853
+burst sizes: [(1, 3713), (2, 517), (3, 3099), (4, 1106), (5, 262), (6, 30), (7, 12), (8, 10), (9, 12), (10, 18), (11, 16), (12, 12), (16, 10), (37, 18), (41, 18)]
+by max grid in burst: rounds, avg trees, avg period us, avg launch->last card end us, avg card end->next launch us, total period s
+  grid     1: rounds  1607 trees   2.6 period   264.1 card    59.5 host-after   204.8 total 0.424s cum 0.424s
+  grid     2: rounds   891 trees   2.7 period    69.4 card    64.0 host-after     5.7 total 0.062s cum 0.486s
+  grid     4: rounds   888 trees   2.7 period    80.9 card    73.8 host-after     7.4 total 0.072s cum 0.558s
+  grid     8: rounds   755 trees   2.6 period    68.5 card    63.3 host-after     5.5 total 0.052s cum 0.610s
+  grid    16: rounds   756 trees   2.6 period    72.7 card    67.3 host-after     5.8 total 0.055s cum 0.665s
+  grid    32: rounds   621 trees   2.5 period    72.2 card    67.1 host-after     5.5 total 0.045s cum 0.710s
+  grid    64: rounds   620 trees   2.5 period    93.0 card    87.5 host-after     5.8 total 0.058s cum 0.767s
+  grid   128: rounds   486 trees   2.3 period   107.4 card   101.4 host-after     6.2 total 0.052s cum 0.819s
+  grid   256: rounds   486 trees   2.3 period   155.8 card   149.0 host-after     7.1 total 0.076s cum 0.895s
+  grid   512: rounds   371 trees   2.2 period   256.2 card   245.2 host-after    11.4 total 0.095s cum 0.990s
+  grid  1024: rounds   371 trees   2.2 period   387.3 card   371.4 host-after    16.2 total 0.144s cum 1.134s
+  grid  2048: rounds   615 trees   1.8 period   926.5 card   905.4 host-after    22.4 total 0.570s cum 1.704s

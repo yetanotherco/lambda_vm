@@ -1,0 +1,8 @@
+all 24086 small 14654
+streams (small): [(38, 584), (39, 548), (37, 520), (36, 514), (41, 506), (13, 498), (14, 482), (16, 464), (15, 462), (40, 450), (17, 446), (32, 446)]
+host threads (small): 2 [(318716170591972, 13670), (318716170592052, 984)]
+launch-call-end -> kernel-start us p10/p50/p90: 1.336 2.458 14.062
+small kernel dur us p10/p50/p90: 25.184 30.144 60.064
+interval between successive small launch calls on one thread us p10/p50/p90: 1.963 3.216 115.035
+other-stream kernels overlapping a small gkr2 launch p10/p50/p90: 0 3 12 their grid blocks p50/p90: 4100 65600
+fraction with zero overlap: 0.10368349249658936

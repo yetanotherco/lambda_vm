@@ -1,0 +1,12 @@
+gkr2_round_slot
+  grid   1: idle-card n/p50/p10 (1762, 24.992, 22.688)  contended n/p50/p10 (3430, 33.024, 25.664)
+  grid   2: idle-card n/p50/p10 (883, 25.856, 25.472)  contended n/p50/p10 (1711, 35.488, 26.496)
+  grid   4: idle-card n/p50/p10 (872, 26.208, 25.632)  contended n/p50/p10 (1722, 36.608, 28.096)
+  grid   8: idle-card n/p50/p10 (705, 26.4, 25.952)  contended n/p50/p10 (1432, 36.256, 27.36)
+  grid  16: idle-card n/p50/p10 (693, 26.4, 22.368)  contended n/p50/p10 (1444, 37.856, 27.36)
+gkr_round_gruen_slot
+  grid   1: idle-card n/p50/p10 (3517, 13.376, 12.768)  contended n/p50/p10 (97, 17.888, 15.68)
+  grid   2: idle-card n/p50/p10 (1170, 17.12, 16.832)  contended n/p50/p10 (34, 19.136, 17.504)
+  grid   4: idle-card n/p50/p10 (1082, 17.28, 16.896)  contended n/p50/p10 (35, 18.688, 17.792)
+  grid   8: idle-card n/p50/p10 (994, 17.44, 16.992)  contended n/p50/p10 (36, 19.456, 17.088)
+  grid  16: idle-card n/p50/p10 (911, 17.568, 17.024)  contended n/p50/p10 (33, 20.832, 18.048)
