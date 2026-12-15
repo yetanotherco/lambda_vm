@@ -156,7 +156,7 @@ pub struct TranscriptReplay {
 /// A front seed and the test-only deviations of its sponge and of this replay's rules.
 #[derive(Clone, Copy, Debug)]
 struct FrontSeed {
-    cells: super::route2_sponge::SeedCells,
+    cells: super::route2_sponge::FrontSeedCells,
     sponge: super::route2_sponge::CursorMutation,
     rule: SeedRule,
 }
@@ -200,7 +200,7 @@ impl TranscriptReplay {
     /// block statement), nothing appended yet. The first segment is hashed by
     /// [`super::route2_sponge::CursorSponge::seeded`] whatever is appended to it; the caller binds
     /// the cells (the descriptor's FRONT record).
-    pub(crate) fn seeded(cells: super::route2_sponge::SeedCells) -> Self {
+    pub(crate) fn seeded(cells: super::route2_sponge::FrontSeedCells) -> Self {
         Self::seeded_with(
             cells,
             super::route2_sponge::CursorMutation::Honest,
@@ -209,7 +209,7 @@ impl TranscriptReplay {
     }
 
     pub(crate) fn seeded_with(
-        cells: super::route2_sponge::SeedCells,
+        cells: super::route2_sponge::FrontSeedCells,
         sponge: super::route2_sponge::CursorMutation,
         rule: SeedRule,
     ) -> Self {
@@ -413,6 +413,7 @@ impl TranscriptReplay {
             .any(|a| matches!(a, Append::Cond { .. }))
     }
 
+    #[cfg(not(feature = "blake2b-320"))]
     /// The pending segment through the runtime-cursor sponge: fixed runs packed as today (each a
     /// whole number of halves), conditional pieces absorbed where present.
     fn cursor_hash(
@@ -465,6 +466,7 @@ impl TranscriptReplay {
         sponge.finish(b, want_rev)
     }
 
+    #[cfg(not(feature = "blake2b-320"))]
     /// The bounded segment's digest: the fixed prefix's packed halves, then the tail's, hashed at
     /// the tail's length (a cell over its reachable set, or one of two counts by a bit).
     fn tail_hash(
@@ -510,6 +512,112 @@ impl TranscriptReplay {
                 *mutation,
             ),
         }
+    }
+
+    /// Under `blake2b-320`: the pending segment through the BLAKE2b-320 cursor sponge
+    /// ([`super::route2_sponge::B2CursorSponge`]), resumed from the front seed when seeded: fixed
+    /// runs packed (whole halves), conditional pieces where present, then a bounded tail as pieces
+    /// each present iff the live length reaches its end (a cell's reachable lengths, or two counts
+    /// by a bit). The final compression's output (`h'`, its tail word, the reversed digest).
+    #[cfg(feature = "blake2b-320")]
+    fn b2_segment(
+        &self,
+        b: &mut LfmBuilder,
+        tail: Option<&BoundedTail>,
+        want_rev: bool,
+    ) -> super::builder::B2Out {
+        use super::route2_sponge::{B2CursorSponge, Flag};
+        let mut sponge = match self.seed {
+            Some(seed) if self.at_cursor() => B2CursorSponge::seeded(b, &seed.cells),
+            _ => B2CursorSponge::new(b),
+        };
+        let mut run: Vec<SegPiece> = Vec::new();
+        let flush = |b: &mut LfmBuilder, run: &mut Vec<SegPiece>, sponge: &mut B2CursorSponge| {
+            if run.is_empty() {
+                return;
+            }
+            let bytes: usize = run
+                .iter()
+                .map(|p| match p {
+                    SegPiece::Const(c) => c.len(),
+                    SegPiece::Halves(h) => BYTES_PER_HALF * h.len(),
+                })
+                .sum();
+            assert_eq!(
+                bytes % BYTES_PER_HALF,
+                0,
+                "a fixed run beside a conditional piece or a tail is whole halves"
+            );
+            let halves = pack_pieces(run, b);
+            sponge.absorb(b, &halves, Flag::Const(true));
+            run.clear();
+        };
+        for append in &self.segment {
+            match append {
+                Append::Cond { halves, present } => {
+                    flush(b, &mut run, &mut sponge);
+                    sponge.absorb(b, halves, Flag::Cell(*present));
+                }
+                other => other.push_pieces(&mut run),
+            }
+        }
+        flush(b, &mut run, &mut sponge);
+        if let Some(tail) = tail {
+            // (end in halves, presence) per piece, in order.
+            let pieces: Vec<(usize, Flag)> = match &tail.len {
+                TailLen::Cell { len, reachable } => {
+                    let mut lens: Vec<(usize, usize)> =
+                        reachable.iter().copied().enumerate().map(|(i, l)| (l, i)).collect();
+                    lens.sort_unstable();
+                    let sel = super::route2_sponge::length_one_hot_pub(b, *len, reachable);
+                    let mut out = Vec::with_capacity(lens.len());
+                    for (k, &(l, _)) in lens.iter().enumerate() {
+                        assert_eq!(l % BYTES_PER_HALF, 0, "a tail length is whole halves");
+                        // Present iff the live length is at least `l`.
+                        let mut acc: Option<Felt> = None;
+                        for &(_, i) in &lens[k..] {
+                            acc = Some(match acc {
+                                None => sel[i],
+                                Some(x) => b.add(x, sel[i]),
+                            });
+                        }
+                        let p = acc.expect("a length");
+                        // Every reachable length reaches the shortest: its piece is always there
+                        // (the one-hot's sum is asserted one).
+                        let flag = if k == 0 {
+                            Flag::Const(true)
+                        } else {
+                            Flag::Cell(p)
+                        };
+                        out.push((l / BYTES_PER_HALF, flag));
+                    }
+                    out
+                }
+                TailLen::TwoCase {
+                    long,
+                    short_len,
+                    long_len,
+                    ..
+                } => {
+                    assert!(
+                        short_len % BYTES_PER_HALF == 0 && long_len % BYTES_PER_HALF == 0,
+                        "two whole-half counts"
+                    );
+                    vec![
+                        (short_len / BYTES_PER_HALF, Flag::Const(true)),
+                        (long_len / BYTES_PER_HALF, Flag::Cell(*long)),
+                    ]
+                }
+            };
+            let mut from = 0usize;
+            for (end, flag) in pieces {
+                if end > from {
+                    sponge.absorb(b, &tail.halves[from..end], flag);
+                }
+                from = end;
+            }
+        }
+        sponge.finish(b, want_rev)
     }
 
     fn assert_appendable(&self) {
@@ -560,6 +668,16 @@ impl TranscriptReplay {
     /// one because candidates are read off it, the reversed one because it is
     /// what `sample()` returns.
     fn squeeze(&mut self, b: &mut LfmBuilder) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
+        #[cfg(feature = "blake2b-320")]
+        let (plain, rev, carry) = if self.bounded.is_some() || self.at_cursor() {
+            let tail = self.bounded.take();
+            let o = self.b2_segment(b, tail.as_ref(), true);
+            (edsl::b2_digest32(&o), o.rev.expect("requested"), o.tail)
+        } else {
+            let packed = self.pack_segment(b);
+            edsl::wrap_squeeze(b, &packed, self.segment_len)
+        };
+        #[cfg(not(feature = "blake2b-320"))]
         let (plain, rev, carry) = match self.bounded.take() {
             None if self.at_cursor() => {
                 let (d, rev) = self.cursor_hash(b, true);
@@ -686,9 +804,16 @@ impl TranscriptReplay {
     /// Read the digest without advancing the segment or output cursor. Grinding reads this state
     /// before absorbing the nonce.
     pub fn state(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
+        #[cfg(feature = "blake2b-320")]
+        if self.bounded.is_some() || self.at_cursor() {
+            let tail = self.bounded.clone();
+            return edsl::b2_digest32(&self.b2_segment(b, tail.as_ref(), false));
+        }
+        #[cfg(not(feature = "blake2b-320"))]
         if let Some(tail) = self.bounded.clone() {
             return self.tail_hash(b, &tail, false).0;
         }
+        #[cfg(not(feature = "blake2b-320"))]
         if self.at_cursor() {
             return self.cursor_hash(b, false).0;
         }
@@ -699,6 +824,11 @@ impl TranscriptReplay {
     /// [`Self::state`] at the node width ([`edsl::wrap_hash_bytes_wide`]): the binding state a
     /// statement publishes. 40 bytes under `blake2b-320`, [`Self::state`] otherwise.
     pub fn state_wide(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
+        #[cfg(feature = "blake2b-320")]
+        if self.bounded.is_some() || self.at_cursor() {
+            let tail = self.bounded.clone();
+            return edsl::b2_digest(&self.b2_segment(b, tail.as_ref(), false));
+        }
         assert!(
             self.bounded.is_none() && !self.at_cursor(),
             "a wide state read over a bounded tail or a runtime cursor is not built"

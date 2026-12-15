@@ -37,7 +37,89 @@ use crypto::hash::blake3::chain::{BLOCK_LEN, ChainMidstate};
 use super::keccak_host::BYTES_PER_HALF;
 
 /// The seed's cells: the chaining value (8), the pending block (16), the cursor (1).
+#[cfg(not(feature = "blake2b-320"))]
 pub(crate) const FRONT_SEED_WORDS: usize = 25;
+/// Under `blake2b-320` ([`b2::FrontSeed`]): the chaining value (16 `u32` lanes), the bytes
+/// compressed (1), the pending block (32 halves), the cursor (1).
+#[cfg(feature = "blake2b-320")]
+pub(crate) const FRONT_SEED_WORDS: usize = 50;
+#[cfg(feature = "blake2b-320")]
+pub(crate) use b2::{FrontSeed, front_seed};
+
+/// The 160-bit suite's FRONT: the BLAKE2b-320 transcript's state after the statement.
+#[cfg(feature = "blake2b-320")]
+pub(crate) mod b2 {
+    use super::{BYTES_PER_HALF, FRONT_SEED_WORDS, STATEMENT_ALIGN};
+    use crypto::hash::blake2b::{B2_BLOCK, Blake2b320ChainSponge};
+
+    /// The transcript's state after the statement ([`crypto::hash::blake2b::B2Midstate`]).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct FrontSeed {
+        /// The chaining value after the compressed blocks, sixteen little-endian `u32` lanes.
+        pub cv: [u32; 16],
+        /// The bytes compressed (a multiple of 128).
+        pub counter: u32,
+        /// The pending block as thirty-two little-endian halves, zero at and past the cursor.
+        pub pending: [u32; 32],
+        /// The pending halves, one of [`super::super::route2_sponge::B2_FRONT_CURSORS`].
+        pub cursor: u32,
+    }
+
+    impl FrontSeed {
+        /// The record's words in descriptor order: `cv[0..16]`, `counter`, `pending[0..32]`,
+        /// `cursor`.
+        pub(crate) fn words(&self) -> [u32; FRONT_SEED_WORDS] {
+            let mut out = [0u32; FRONT_SEED_WORDS];
+            out[..16].copy_from_slice(&self.cv);
+            out[16] = self.counter;
+            out[17..49].copy_from_slice(&self.pending);
+            out[49] = self.cursor;
+            out
+        }
+    }
+
+    /// The BLAKE2b-320 sponge's state after absorbing the statement bytes `s` (a fresh WHIR
+    /// sponge, then the statement's calls, which concatenate to `s`). Refuses a statement of at
+    /// most one block or not a multiple of eight bytes, and a state not of that shape.
+    pub(crate) fn front_seed(s: &[u8]) -> Result<FrontSeed, String> {
+        if s.len() <= B2_BLOCK || !s.len().is_multiple_of(STATEMENT_ALIGN) {
+            return Err(format!(
+                "a front seed needs a statement longer than {B2_BLOCK} bytes and a multiple of \
+                 {STATEMENT_ALIGN}, not {} bytes",
+                s.len()
+            ));
+        }
+        let mut h = Blake2b320ChainSponge::default();
+        h.absorb(s);
+        let m = h.midstate();
+        let q = (s.len() - 1) / B2_BLOCK;
+        let live = s.len() - B2_BLOCK * q;
+        if m.counter != (B2_BLOCK * q) as u64
+            || m.block_len != live
+            || !m.block_len.is_multiple_of(2 * BYTES_PER_HALF)
+            || m.counter >= 1 << 32
+        {
+            return Err(format!(
+                "the transcript's state after {} bytes is not one compressed prefix and {live} \
+                 pending bytes",
+                s.len()
+            ));
+        }
+        let lanes: Vec<u32> = m
+            .h
+            .iter()
+            .flat_map(|w| [*w as u32, (*w >> 32) as u32])
+            .collect();
+        Ok(FrontSeed {
+            cv: core::array::from_fn(|i| lanes[i]),
+            counter: m.counter as u32,
+            pending: core::array::from_fn(|i| {
+                u32::from_le_bytes(m.block[4 * i..4 * i + 4].try_into().expect("four bytes"))
+            }),
+            cursor: (m.block_len / BYTES_PER_HALF) as u32,
+        })
+    }
+}
 
 /// `u32` halves in a 64-byte block.
 pub(crate) const FRONT_PENDING_HALVES: usize = BLOCK_LEN / BYTES_PER_HALF;
@@ -50,6 +132,7 @@ pub(crate) const FRONT_CURSORS: [usize; 8] = [2, 4, 6, 8, 10, 12, 14, 16];
 const STATEMENT_ALIGN: usize = crate::statement::FELT_BYTES;
 
 /// The transcript's state after the statement: what the descriptor's FRONT record carries.
+#[cfg(not(feature = "blake2b-320"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrontSeed {
     /// The chaining value after `q = (L_S − 1) / 64` blocks.
@@ -60,6 +143,7 @@ pub(crate) struct FrontSeed {
     pub cursor: u32,
 }
 
+#[cfg(not(feature = "blake2b-320"))]
 impl FrontSeed {
     /// The record's words in descriptor order: `cv[0..8]`, `pending[0..16]`, `cursor`.
     pub(crate) fn words(&self) -> [u32; FRONT_SEED_WORDS] {
@@ -85,6 +169,7 @@ impl FrontSeed {
 /// (`whir_sponge()` then `absorb_block`, whose calls concatenate to `s`). Refuses a statement of at
 /// most one block or of a length that is not a multiple of eight: no admitted statement has one,
 /// and the seed's shape (a block compressed, an even cursor) rests on both.
+#[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn front_seed(s: &[u8]) -> Result<FrontSeed, String> {
     if s.len() <= BLOCK_LEN || !s.len().is_multiple_of(STATEMENT_ALIGN) {
         return Err(format!(
@@ -271,7 +356,7 @@ pub(crate) enum V5Mutation {
 pub(crate) struct DescriptorV5Cells {
     pub v4: super::route2_routing::DescriptorV4Cells,
     pub identity: [super::builder::Felt; DIGEST_LIMBS],
-    pub front: super::route2_sponge::SeedCells,
+    pub front: super::route2_sponge::FrontSeedCells,
     pub output: Vec<super::builder::Felt>,
     pub legacy_id: [super::builder::Felt; ID_LIMBS],
     /// The arena word after the descriptor's.
@@ -326,20 +411,48 @@ pub(crate) fn emit_descriptor_v5_cells_with(
         at += 1;
         b.hint_felt(arena, at - 1)
     };
-    let cv: [Felt; 8] = core::array::from_fn(|_| hint(b));
-    let pending: [Felt; FRONT_PENDING_HALVES] = core::array::from_fn(|_| hint(b));
-    let cursor = hint(b);
+    #[cfg(not(feature = "blake2b-320"))]
+    let (front, mut front_words) = {
+        let cv: [Felt; 8] = core::array::from_fn(|_| hint(b));
+        let pending: [Felt; FRONT_PENDING_HALVES] = core::array::from_fn(|_| hint(b));
+        let cursor = hint(b);
+        let mut front_words: Vec<Felt> = Vec::with_capacity(FRONT_SEED_WORDS);
+        front_words.extend_from_slice(&cv);
+        front_words.extend_from_slice(&pending);
+        front_words.push(cursor);
+        (
+            super::route2_sponge::SeedCells {
+                cv,
+                pending,
+                cursor,
+            },
+            front_words,
+        )
+    };
+    // The 160-bit suite's FRONT record ([`b2::FrontSeed::words`]' order).
+    #[cfg(feature = "blake2b-320")]
+    let (front, mut front_words) = {
+        let cv: [Felt; 16] = core::array::from_fn(|_| hint(b));
+        let counter = hint(b);
+        let pending: [Felt; 32] = core::array::from_fn(|_| hint(b));
+        let cursor = hint(b);
+        let mut front_words: Vec<Felt> = Vec::with_capacity(FRONT_SEED_WORDS);
+        front_words.extend_from_slice(&cv);
+        front_words.push(counter);
+        front_words.extend_from_slice(&pending);
+        front_words.push(cursor);
+        (
+            super::route2_sponge::B2SeedCells {
+                cv,
+                counter,
+                pending,
+                cursor,
+            },
+            front_words,
+        )
+    };
     let output: Vec<Felt> = (0..FRONT_OUTPUT_LEN).map(|_| hint(b)).collect();
     let legacy_id: [Felt; ID_LIMBS] = core::array::from_fn(|_| hint(b));
-    let front = super::route2_sponge::SeedCells {
-        cv,
-        pending,
-        cursor,
-    };
-    let mut front_words: Vec<Felt> = Vec::with_capacity(FRONT_SEED_WORDS);
-    front_words.extend_from_slice(&cv);
-    front_words.extend_from_slice(&pending);
-    front_words.push(cursor);
     if mutation == V5Mutation::FrontRecordNotHashed {
         front_words = (0..FRONT_SEED_WORDS).map(|_| hint(b)).collect();
     }

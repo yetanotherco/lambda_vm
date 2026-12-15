@@ -110,6 +110,11 @@ fn length_one_hot(
     sel
 }
 
+/// [`length_one_hot`] for the replay's BLAKE2b tails (honest: `Σ s_c = 1` asserted).
+pub(crate) fn length_one_hot_pub(b: &mut LfmBuilder, len: Felt, reachable: &[usize]) -> Vec<Felt> {
+    length_one_hot(b, len, reachable, Mutation::Honest)
+}
+
 /// `Σ_{c ∈ group} s_c`: one indicator per group of cases. Each is boolean when the `s_c` are a
 /// one-hot and the groups are disjoint.
 fn group_sum(b: &mut LfmBuilder, sel: &[Felt], members: &[usize]) -> Felt {
@@ -562,6 +567,13 @@ pub(crate) struct SeedCells {
     pub cursor: Felt,
 }
 
+/// The front seed's cells of the build's sponge: [`SeedCells`] (BLAKE3), [`B2SeedCells`] under
+/// `blake2b-320`.
+#[cfg(feature = "blake2b-320")]
+pub(crate) type FrontSeedCells = B2SeedCells;
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) type FrontSeedCells = SeedCells;
+
 /// One BLAKE3 segment absorbed as a sequence of pieces, each present or not by a cell, at a
 /// cursor that is therefore a runtime value (route 2, B2c; D-ROUTE2-T2-astra "carry CV/pending
 /// bytes and true length", realized without compaction: every piece is absorbed from its own
@@ -947,6 +959,334 @@ impl CursorSponge {
 
     fn started_is_const(&self) -> bool {
         matches!(self.started, Flag::Const(_))
+    }
+}
+
+// ======================= the 160-bit suite: BLAKE2b-320 at a runtime cursor =======================
+
+/// `u32` halves in one 128-byte BLAKE2b block.
+#[cfg(feature = "blake2b-320")]
+pub(crate) const B2_HALVES_PER_BLOCK: usize = crypto::hash::blake2b::B2_BLOCK / BYTES_PER_HALF;
+
+/// The front seed's reachable cursors under BLAKE2b (in halves): the statement's absorbed bytes are
+/// whole eight-byte words, and a compressed prefix leaves 8..=128 bytes pending.
+#[cfg(feature = "blake2b-320")]
+pub(crate) const B2_FRONT_CURSORS: [usize; 16] = {
+    let mut c = [0usize; 16];
+    let mut i = 0;
+    while i < 16 {
+        c[i] = 2 * (i + 1);
+        i += 1;
+    }
+    c
+};
+
+/// The front seed's cells under BLAKE2b-320 (the transcript's state after the block statement, as
+/// the descriptor's FRONT record holds it, [`crypto::hash::blake2b::B2Midstate`]): the chaining
+/// value as sixteen `u32` lanes, the bytes compressed so far (`counter`, below `2^32`), the
+/// pending block as thirty-two halves and the cursor in halves. The caller binds every cell.
+#[cfg(feature = "blake2b-320")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct B2SeedCells {
+    pub cv: [Felt; 16],
+    pub counter: Felt,
+    pub pending: [Felt; 32],
+    pub cursor: Felt,
+}
+
+/// [`CursorSponge`] for the 160-bit suite: one BLAKE2b-320 segment absorbed as pieces, each present
+/// or not by a cell, at a runtime cursor. State: the chaining value (four words, the parameter
+/// block's IV as constants until a block is compressed: BLAKE2b has no start flag), the bytes
+/// compressed so far (a cell, every compression's counter is it plus a constant through the B2L
+/// head's data-counter mode; an emit-time constant while known), the pending block (32 halves,
+/// zero at and past the cursor) and the cursor's one-hot (`1..=32` halves once anything is
+/// absorbed: a full last block stays pending until more data follows).
+#[cfg(feature = "blake2b-320")]
+#[derive(Clone)]
+pub(crate) struct B2CursorSponge {
+    cv: [Cell; 4],
+    counter: Felt,
+    counter_const: Option<u64>,
+    pending: [Felt; 32],
+    cursor: Vec<(usize, Felt)>,
+}
+
+#[cfg(feature = "blake2b-320")]
+impl B2CursorSponge {
+    const OUTLEN: u8 = 40;
+
+    /// The empty segment.
+    pub(crate) fn new(b: &mut LfmBuilder) -> Self {
+        let zero = b.felt_const(FE::zero());
+        let one = b.felt_const(FE::one());
+        let iv = crypto::hash::blake2b::b2_param_iv(usize::from(Self::OUTLEN));
+        let lanes: Vec<u64> = iv
+            .iter()
+            .flat_map(|w| [w & 0xffff_ffff, w >> 32])
+            .collect();
+        let cv = core::array::from_fn(|w| {
+            b.digest_const(core::array::from_fn(|l| FE::from(lanes[4 * w + l])))
+                .as_cell()
+        });
+        B2CursorSponge {
+            cv,
+            counter: zero,
+            counter_const: Some(0),
+            pending: [zero; 32],
+            cursor: vec![(0, one)],
+        }
+    }
+
+    /// The segment resumed from the front seed: the cursor's one-hot over [`B2_FRONT_CURSORS`]
+    /// with its sum asserted one, every pending half at or past the cursor asserted zero.
+    pub(crate) fn seeded(b: &mut LfmBuilder, seed: &B2SeedCells) -> Self {
+        let cursors = B2_FRONT_CURSORS;
+        let zero = b.felt_const(FE::zero());
+        let sel = length_one_hot(b, seed.cursor, &cursors, Mutation::Honest);
+        for (j, &half) in seed.pending.iter().enumerate() {
+            let at_or_past: Vec<usize> = (0..cursors.len()).filter(|&i| cursors[i] <= j).collect();
+            if at_or_past.is_empty() {
+                continue;
+            }
+            let dead = group_sum(b, &sel, &at_or_past);
+            let junk = b.mul(half, dead);
+            b.assert_eq(junk, zero);
+        }
+        let cv = core::array::from_fn(|w| {
+            b.pack_word([
+                seed.cv[4 * w],
+                seed.cv[4 * w + 1],
+                seed.cv[4 * w + 2],
+                seed.cv[4 * w + 3],
+            ])
+        });
+        B2CursorSponge {
+            cv,
+            counter: seed.counter,
+            counter_const: None,
+            pending: seed.pending,
+            cursor: cursors.iter().copied().zip(sel).collect(),
+        }
+    }
+
+    /// The counter `counter + delta` for a compression: an immediate while the counter is an
+    /// emit-time constant, else the data-counter mode over the counter's word.
+    fn count(&self, b: &mut LfmBuilder, delta: usize) -> super::builder::B2Count {
+        use super::builder::B2Count;
+        match self.counter_const {
+            Some(c) => B2Count::Imm(c + delta as u64),
+            None => {
+                let zero = b.felt_const(FE::zero());
+                let base = b.pack_word([self.counter, zero, zero, zero]);
+                B2Count::Word {
+                    base,
+                    delta: u32::try_from(delta).expect("a delta below 2^32"),
+                }
+            }
+        }
+    }
+
+    fn block_halves(b: &mut LfmBuilder, halves: &[Felt]) -> [super::builder::B2Half; 2] {
+        use super::builder::B2Half;
+        let w: [Cell; 8] = core::array::from_fn(|w| {
+            b.pack_word([
+                halves[4 * w],
+                halves[4 * w + 1],
+                halves[4 * w + 2],
+                halves[4 * w + 3],
+            ])
+        });
+        [
+            B2Half::Lanes([w[0], w[1], w[2], w[3]]),
+            B2Half::Lanes([w[4], w[5], w[6], w[7]]),
+        ]
+    }
+
+    /// Absorb `piece` (whole halves) if `present`.
+    pub(crate) fn absorb(&mut self, b: &mut LfmBuilder, piece: &[Felt], present: Flag) {
+        use super::builder::B2Cv;
+        let k = piece.len();
+        if k == 0 || matches!(present, Flag::Const(false)) {
+            return;
+        }
+        let hpb = B2_HALVES_PER_BLOCK;
+        let zero = b.felt_const(FE::zero());
+        let one = b.felt_const(FE::one());
+        if let Flag::Cell(p) = present {
+            let sq = b.mul(p, p);
+            b.assert_eq(sq, p);
+        }
+        let max_c = self.cursor.iter().map(|&(c, _)| c).max().expect("a cursor");
+        let blocks = (max_c + k).div_ceil(hpb);
+        let mut merged: Vec<Felt> = Vec::with_capacity(blocks * hpb);
+        for j in 0..blocks * hpb {
+            let mut acc = if j < hpb { self.pending[j] } else { zero };
+            for &(c, ind) in &self.cursor {
+                if j >= c && j - c < k {
+                    acc = if self.cursor.len() == 1 && acc.addr() == zero.addr() {
+                        piece[j - c]
+                    } else if self.cursor.len() == 1 {
+                        b.add(acc, piece[j - c])
+                    } else {
+                        b.mul_add(ind, piece[j - c], acc)
+                    };
+                }
+            }
+            merged.push(acc);
+        }
+        let shape = |c: usize| {
+            let n = (c + k - 1) / hpb;
+            (n, c + k - hpb * n)
+        };
+        let n_max = self
+            .cursor
+            .iter()
+            .map(|&(c, _)| shape(c).0)
+            .max()
+            .expect("a cursor");
+        let mut cv_after: Vec<[Cell; 4]> = vec![self.cv];
+        for q in 0..n_max {
+            let halves = Self::block_halves(b, &merged[q * hpb..(q + 1) * hpb]);
+            let count = self.count(b, crypto::hash::blake2b::B2_BLOCK * (q + 1));
+            let out = b.b2_compress_at(
+                Self::OUTLEN,
+                B2Cv::Words(cv_after[q]),
+                halves,
+                count,
+                false,
+                false,
+                false,
+            );
+            cv_after.push(out.words);
+        }
+        let mut by_n: Vec<(usize, Vec<Felt>)> = Vec::new();
+        for &(c, ind) in &self.cursor {
+            let n = shape(c).0;
+            match by_n.iter_mut().find(|(m, _)| *m == n) {
+                Some((_, v)) => v.push(ind),
+                None => by_n.push((n, vec![ind])),
+            }
+        }
+        let t: Vec<Felt> = by_n
+            .iter()
+            .map(|(_, v)| {
+                let mut acc = v[0];
+                for &x in &v[1..] {
+                    acc = b.add(acc, x);
+                }
+                acc
+            })
+            .collect();
+        let new_cv: [Cell; 4] = core::array::from_fn(|w| {
+            let cands: Vec<Cell> = by_n.iter().map(|(n, _)| cv_after[*n][w]).collect();
+            select_one_hot(b, &t, &cands)
+        });
+        let new_pending: [Felt; 32] = core::array::from_fn(|j| {
+            let cands: Vec<Cell> = by_n
+                .iter()
+                .map(|(n, _)| merged[n * hpb + j].as_cell())
+                .collect();
+            Felt(select_one_hot(b, &t, &cands).addr())
+        });
+        // The counter after: counter + 128·n by the one-hot (a constant when one case).
+        let (new_counter, new_const) = if by_n.len() == 1 {
+            let add = (crypto::hash::blake2b::B2_BLOCK * by_n[0].0) as u64;
+            let c = b.felt_const(FE::from(add));
+            (b.add(self.counter, c), self.counter_const.map(|x| x + add))
+        } else {
+            let mut acc = self.counter;
+            for ((n, _), &ind) in by_n.iter().zip(&t) {
+                let add = b.felt_const(FE::from((crypto::hash::blake2b::B2_BLOCK * n) as u64));
+                acc = b.mul_add(ind, add, acc);
+            }
+            (acc, None)
+        };
+        let mut new_cursor: Vec<(usize, Felt)> = Vec::new();
+        for &(c, ind) in &self.cursor {
+            let d = shape(c).1;
+            match new_cursor.iter_mut().find(|(e, _)| *e == d) {
+                Some((_, acc)) => *acc = b.add(*acc, ind),
+                None => new_cursor.push((d, ind)),
+            }
+        }
+        match present {
+            Flag::Const(false) => unreachable!("returned above"),
+            Flag::Const(true) => {
+                self.cv = new_cv;
+                self.pending = new_pending;
+                self.cursor = new_cursor;
+                self.counter = new_counter;
+                self.counter_const = new_const;
+            }
+            Flag::Cell(p) => {
+                let bit = super::builder::Bit(p.addr());
+                self.cv = core::array::from_fn(|w| b.select(bit, self.cv[w], new_cv[w]).0);
+                self.pending = core::array::from_fn(|j| {
+                    Felt(
+                        b.select(bit, self.pending[j].as_cell(), new_pending[j].as_cell())
+                            .0
+                            .addr(),
+                    )
+                });
+                let diff = b.sub(new_counter, self.counter);
+                self.counter = b.mul_add(p, diff, self.counter);
+                if self.counter_const != new_const {
+                    self.counter_const = None;
+                }
+                let not_p = b.sub(one, p);
+                let mut merged_cursor: Vec<(usize, Felt)> = Vec::new();
+                for &(c, ind) in &self.cursor {
+                    merged_cursor.push((c, b.mul(not_p, ind)));
+                }
+                for (d, ind) in new_cursor {
+                    let w = b.mul(p, ind);
+                    match merged_cursor.iter_mut().find(|(e, _)| *e == d) {
+                        Some((_, acc)) => *acc = b.add(*acc, w),
+                        None => merged_cursor.push((d, w)),
+                    }
+                }
+                merged_cursor.sort_by_key(|&(c, _)| c);
+                self.cursor = merged_cursor;
+            }
+        }
+    }
+
+    /// The segment's final compression's output, selected by the cursor: `h'` (four words), the
+    /// tail word `(h'8, h'9, 0, 0)` and, if `want_rev`, the first 32 bytes reversed.
+    pub(crate) fn finish(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
+        use super::builder::B2Cv;
+        let halves = Self::block_halves(b, &self.pending);
+        let mut outs = Vec::with_capacity(self.cursor.len());
+        for &(c, _) in &self.cursor {
+            let count = self.count(b, BYTES_PER_HALF * c);
+            outs.push(b.b2_compress_at(
+                Self::OUTLEN,
+                B2Cv::Words(self.cv),
+                halves,
+                count,
+                true,
+                true,
+                want_rev,
+            ));
+        }
+        let ind: Vec<Felt> = self.cursor.iter().map(|&(_, i)| i).collect();
+        let words = core::array::from_fn(|w| {
+            let cands: Vec<Cell> = outs.iter().map(|o| o.words[w]).collect();
+            select_one_hot(b, &ind, &cands)
+        });
+        let tails: Vec<Cell> = outs.iter().map(|o| o.tail.expect("asked")).collect();
+        let tail = select_one_hot(b, &ind, &tails);
+        let rev = want_rev.then(|| {
+            core::array::from_fn(|w| {
+                let cands: Vec<Cell> = outs.iter().map(|o| o.rev.expect("asked")[w]).collect();
+                select_one_hot(b, &ind, &cands)
+            })
+        });
+        super::builder::B2Out {
+            words,
+            tail: Some(tail),
+            rev,
+        }
     }
 }
 
@@ -2194,6 +2534,133 @@ mod tests {
             eprintln!(
                 "D2 price {name} stream (U {u}, positions {positions}): (i) indexed [CAP, CAP_READ, BALU, XALU, LANES, BITDEC, B3L, SEL] {i:?}; (ii) product {ii:?}"
             );
+        }
+    }
+}
+
+/// The BLAKE2b-320 cursor sponge against the native resumable sponge: fresh and seeded (every
+/// eight-byte residue of the statement's last block), a conditional piece present and absent, a
+/// tail crossing blocks.
+#[cfg(all(test, feature = "blake2b-320"))]
+mod b2_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::{LfmWord, base_word};
+    use crypto::hash::blake2b::Blake2b320ChainSponge;
+
+    fn bytes(seed: u8, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| seed.wrapping_mul(37).wrapping_add(i as u8).wrapping_add(1) | 1)
+            .collect()
+    }
+
+    fn halves_of(data: &[u8]) -> Vec<u64> {
+        data.chunks(4)
+            .map(|c| {
+                let mut q = [0u8; 4];
+                q[..c.len()].copy_from_slice(c);
+                u64::from(u32::from_le_bytes(q))
+            })
+            .collect()
+    }
+
+    /// The program: an optional seed (50 cells), a present bit, then pieces A (fixed), B (if the
+    /// bit), C (fixed); publishes `h'`'s words and the tail word.
+    fn run(seed: Option<&[u8]>, a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
+        let mut b = LfmBuilder::new();
+        let total = 50 + 1 + (a.len() + bb.len() + c.len()) / 4;
+        let arena = b.declare_arena(total as u32);
+        let mut at = 0u32;
+        let mut hint = |b: &mut LfmBuilder| {
+            at += 1;
+            b.hint_felt(arena, at - 1)
+        };
+        let cv: [Felt; 16] = core::array::from_fn(|_| hint(&mut b));
+        let counter = hint(&mut b);
+        let pending: [Felt; 32] = core::array::from_fn(|_| hint(&mut b));
+        let cursor = hint(&mut b);
+        let p = hint(&mut b);
+        let mut piece = |b: &mut LfmBuilder, n: usize| -> Vec<Felt> { (0..n / 4).map(|_| hint(b)).collect() };
+        let pa = piece(&mut b, a.len());
+        let pb = piece(&mut b, bb.len());
+        let pc = piece(&mut b, c.len());
+        let mut sponge = match seed {
+            Some(_) => B2CursorSponge::seeded(
+                &mut b,
+                &B2SeedCells {
+                    cv,
+                    counter,
+                    pending,
+                    cursor,
+                },
+            ),
+            None => B2CursorSponge::new(&mut b),
+        };
+        sponge.absorb(&mut b, &pa, Flag::Const(true));
+        sponge.absorb(&mut b, &pb, Flag::Cell(p));
+        sponge.absorb(&mut b, &pc, Flag::Const(true));
+        let o = sponge.finish(&mut b, true);
+        for w in o.words {
+            b.public(w);
+        }
+        b.public(o.tail.unwrap());
+        let program = compile(b.finish());
+        // The arena.
+        let mut words: Vec<LfmWord> = Vec::new();
+        let w = |v: u64| base_word(FE::from(v));
+        match seed {
+            Some(s) => {
+                let f = crate::lfm::route2_front::front_seed(s).expect("seed");
+                words.extend(f.words().iter().map(|&x| w(u64::from(x))));
+            }
+            None => words.extend((0..50).map(|_| w(0))),
+        }
+        words.push(w(u64::from(present)));
+        for d in [a, bb, c] {
+            words.extend(halves_of(d).into_iter().map(w));
+        }
+        let e = execute(&program, &[words]).expect("executes");
+        let pubs: Vec<LfmWord> = e.public_words.iter().map(|(_, w)| *w).collect();
+        let mut out = [0u8; 40];
+        for (k, lane) in pubs[..2].iter().flat_map(|w| w.iter()).enumerate() {
+            let v = u32::try_from(lane.canonical()).unwrap();
+            out[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let tail = pubs[4];
+        for k in 0..2 {
+            let v = u32::try_from(tail[k].canonical()).unwrap();
+            out[32 + 4 * k..36 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn native(seed: Option<&[u8]>, a: &[u8], bb: &[u8], c: &[u8], present: bool) -> [u8; 40] {
+        let mut h = Blake2b320ChainSponge::default();
+        if let Some(s) = seed {
+            h.absorb(s);
+        }
+        h.absorb(a);
+        if present {
+            h.absorb(bb);
+        }
+        h.absorb(c);
+        h.state40()
+    }
+
+    #[test]
+    fn the_b2_cursor_sponge_is_the_native_sponge() {
+        let (a, bb, c) = (bytes(1, 200), bytes(2, 48), bytes(3, 136));
+        for present in [false, true] {
+            assert_eq!(run(None, &a, &bb, &c, present), native(None, &a, &bb, &c, present));
+            for s_len in [136usize, 168, 248, 256, 264, 1000, 2688] {
+                let s = bytes(9, s_len);
+                assert_eq!(
+                    run(Some(&s), &a, &bb, &c, present),
+                    native(Some(&s), &a, &bb, &c, present),
+                    "seed {s_len} present {present}"
+                );
+            }
         }
     }
 }

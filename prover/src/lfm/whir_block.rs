@@ -4323,7 +4323,7 @@ fn front_transcript(
     carried: Vec<Cell>,
     answers: Vec<Ext>,
     live: Option<&[Option<super::builder::Felt>]>,
-    seed: Option<super::route2_sponge::SeedCells>,
+    seed: Option<super::route2_sponge::FrontSeedCells>,
 ) -> Front {
     let seeded = seed.is_some();
     let mut transcript = match seed {
