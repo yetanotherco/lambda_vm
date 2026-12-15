@@ -382,8 +382,8 @@ pub(crate) fn emit_local_digest_tail(
         len = b.mul_add(l, per, len);
     }
     let halves: Vec<Felt> = out.into_iter().map(|h| h.unwrap_or(zero)).collect();
-    // B2CTR: the bounded tail's length is a cell; under BLAKE2b its final compression's counter is
-    // that length past the segment's fixed bytes (lane 118's data-counter head).
+    // The bounded tail's length is a cell; under BLAKE2b its final compression's counter is that
+    // length past the segment's fixed bytes (`tail_hash`'s data-counter path).
     own.absorb_halves_bounded(&halves, len, &reachable);
     Ok(())
 }

@@ -2460,7 +2460,7 @@ pub(crate) fn emit_routed_stream_entry(
                     .into_iter()
                     .flat_map(|a| reachable.iter().map(move |c| a + PER_EXT * c))
                     .collect();
-                // B2CTR: a bounded tail (its length a cell): lane 118's data-counter head.
+                // A bounded tail (its length a cell): under BLAKE2b `tail_hash`'s data-counter path.
                 transcript.absorb_halves_bounded(&halves, len, &bytes);
             }
         }
