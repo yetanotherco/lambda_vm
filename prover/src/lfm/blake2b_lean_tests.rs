@@ -41,6 +41,8 @@ struct Built {
     heads: Vec<Vec<FE>>,
     rounds: Vec<Vec<FE>>,
     outputs: Vec<[u64; 8]>,
+    /// What memory holds at each block word the ops read.
+    memory: HashMap<u64, [u64; 4]>,
 }
 
 fn build(ops: &[B2lOp]) -> Built {
@@ -48,6 +50,7 @@ fn build(ops: &[B2lOp]) -> Built {
         heads: vec![],
         rounds: vec![],
         outputs: vec![],
+        memory: HashMap::new(),
     };
     for (i, op) in ops.iter().enumerate() {
         let tag = 1 + i as u64;
@@ -65,6 +68,7 @@ fn build(ops: &[B2lOp]) -> Built {
         fill_head(&mut head_row, &op.prep(tag), op, &fs);
         out.heads.push(head_row);
         out.outputs.push(op.output());
+        out.memory.extend(op.block_reads());
     }
     out
 }
@@ -131,13 +135,23 @@ fn check(b: &Built, outlen: usize) -> Result<(), String> {
         }
         let message_read = *bus == u64::from(BusId::LfmMem) && !*sender && values[0] >= 1_000_000;
         if message_read {
+            if *mult != FE::one() || b.memory.get(&values[0]).map(|w| &w[..]) != Some(&values[1..])
+            {
+                return Err(format!(
+                    "a block read of {values:?} that memory does not hold"
+                ));
+            }
             continue;
         }
         let e = balance.entry((*bus, values.clone())).or_insert(FE::zero());
         *e = if *sender { *e + *mult } else { *e - *mult };
     }
     if let Some((t, m)) = balance.iter().find(|(_, m)| **m != FE::zero()) {
-        return Err(format!("unbalanced on bus {}: {:?} by {m:?}", t.0, &t.1[..3]));
+        return Err(format!(
+            "unbalanced on bus {}: {:?} by {m:?}",
+            t.0,
+            &t.1[..3]
+        ));
     }
     Ok(())
 }
@@ -165,7 +179,11 @@ fn proved_digest(msg: &[u8], outlen: usize) -> Vec<u8> {
     let b = build(&ops);
     check(&b, outlen).unwrap_or_else(|e| panic!("{} bytes, outlen {outlen}: {e}", msg.len()));
     let last = head_output(b.heads.last().expect("one head"));
-    assert_eq!(&last, b.outputs.last().unwrap(), "the head's h' is the compression's");
+    assert_eq!(
+        &last,
+        b.outputs.last().unwrap(),
+        "the head's h' is the compression's"
+    );
     digest_bytes(&last, outlen)
 }
 
@@ -278,6 +296,96 @@ fn b2l_tampered_cells_are_refused() {
     let mut b = build(&ops);
     b.heads[1][head::HB + 9] += one;
     assert!(check(&b, 40).is_err(), "the carried chaining value");
+}
+
+/// A joint leaf (`whir_hash::joint_leaf` under BLAKE2b: its 64-byte prefix, then each value's
+/// canonical big-endian bytes) with the prefix as a lanes half and the values as felts halves;
+/// a plain leaf (felts only); the reversed digest and the tail word read back.
+#[test]
+fn b2l_joint_leaf_and_sample_words() {
+    use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+    let vals: Vec<u64> = (0..40u64)
+        .map(|i| {
+            if i % 7 == 3 {
+                0xFFFF_FFFF_0000_0000 - i
+            } else {
+                i.wrapping_mul(0x9E37_79B9_7F4A_7C15) % 0xFFFF_FFFF_0000_0001
+            }
+        })
+        .collect();
+    let be: Vec<u8> = vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+    for outlen in [32usize, 40] {
+        // Joint: 5 blocks of 8 felts, 8 bytes each.
+        let mut msg = joint_leaf_prefix(5, 8, 8).to_vec();
+        msg.extend_from_slice(&be);
+        let ops = hash_ops_with(&msg, outlen, 100, |i| {
+            if i == 0 {
+                [Half::Lanes, Half::Felts]
+            } else {
+                [Half::Felts; 2]
+            }
+        });
+        let b = build(&ops);
+        check(&b, outlen).unwrap_or_else(|e| panic!("joint, {outlen}: {e}"));
+        let last = head_output(b.heads.last().unwrap());
+        assert_eq!(
+            digest_bytes(&last, outlen),
+            reference(&msg, outlen),
+            "joint {outlen}"
+        );
+        // Plain: the values alone, every half felts.
+        let ops = hash_ops_with(&be, outlen, 100, |_| [Half::Felts; 2]);
+        let b = build(&ops);
+        check(&b, outlen).unwrap_or_else(|e| panic!("plain, {outlen}: {e}"));
+        let row = b.heads.last().unwrap();
+        let d = digest_bytes(&head_output(row), outlen);
+        assert_eq!(d, reference(&be, outlen), "plain {outlen}");
+        // The reversed first 32 bytes and the tail word, as the bus carries them.
+        let hi = head_interactions();
+        let words: Vec<Vec<u64>> = hi[hi.len() - 3..]
+            .iter()
+            .map(|i| {
+                i.values
+                    .iter()
+                    .flat_map(|v| v.combine_from(|c| row[c]))
+                    .map(|x| x.canonical())
+                    .collect()
+            })
+            .collect();
+        let lanes = |bytes: &[u8]| -> Vec<u64> {
+            bytes
+                .chunks(4)
+                .map(|c| u64::from(u32::from_le_bytes(c.try_into().unwrap())))
+                .collect()
+        };
+        let mut rev = d[..32].to_vec();
+        rev.reverse();
+        assert_eq!(&words[1][1..], &lanes(&rev[..16])[..], "reversed word 0");
+        assert_eq!(&words[2][1..], &lanes(&rev[16..])[..], "reversed word 1");
+        if outlen == 40 {
+            assert_eq!(&words[0][1..3], &lanes(&d[32..40])[..], "the tail");
+        }
+    }
+}
+
+/// A felt whose bytes encode `v + p` is refused by the canonicity triple.
+#[test]
+fn b2l_non_canonical_felt_is_refused() {
+    let p = 0xFFFF_FFFF_0000_0001u64;
+    let v = 5u64;
+    let mut be = vec![0u8; 128];
+    be[8..16].copy_from_slice(&(v + p).to_be_bytes());
+    let ops = hash_ops_with(&be, 32, 100, |_| [Half::Felts; 2]);
+    let b = build(&ops);
+    // The block's memory word holds the felt `v`: the head's linear form reads `v + p = v`.
+    let mut b2 = b;
+    for w in b2.memory.values_mut() {
+        for x in w.iter_mut() {
+            *x %= p;
+        }
+    }
+    let err = check(&b2, 32).expect_err("a non-canonical felt");
+    assert!(err.contains("head row 0: constraint"), "{err}");
 }
 
 /// `K`'s offset inside a G (the guest round's).

@@ -14,7 +14,10 @@
 //! flag into `v14` (both preprocessed: the program fixes every length), round 0 sent and round 12
 //! received on the chain, and `h' = h ⊕ v[0..8] ⊕ v[8..16]` by 128 XOR lookups. It writes `h'` as
 //! four memory words of four `u32` lanes (a non-final block's chaining value, a 32-byte digest's
-//! first two words) and a tail word `(h'_lane8, h'_lane9, 0, 0)` that completes a 40-byte digest.
+//! first two words), a tail word `(h'_lane8, h'_lane9, 0, 0)` that completes a 40-byte digest (and
+//! is the 320 sponge's carried 8 bytes), and the first 32 digest bytes reversed as two words (the
+//! transcript's `sample()`, free on the bus). Each 64-byte half of the block has its own mode
+//! (lanes or felts), so a joint leaf's 64-byte prefix shares its first block with eight felts.
 //!
 //! Bounds: the message bytes are paired byte lookups; `h`'s bytes, the final state's bytes and the
 //! feed-forward's bytes are XOR operands; the chain's halves are built from checked bytes (or from
@@ -124,26 +127,31 @@ pub mod head {
     pub const TAG: usize = 1;
     /// The chaining value is the parameter-block IV (no `h` read).
     pub const IVF: usize = 2;
-    /// The block is 32 `u32` lanes in eight words.
-    pub const MLANES: usize = 3;
-    /// The block is 16 field elements in four words, each its canonical value's eight big-endian
-    /// bytes.
-    pub const MFELTS: usize = 4;
+    /// Half `k` (bytes `64k..64k + 64`) of the block is 16 `u32` lanes in four words
+    /// (`MADDR + 4k ..`): `LANES + k`.
+    pub const LANES: usize = 3;
+    /// Half `k` of the block is 8 field elements in two words (`MADDR + 4k ..`), each its
+    /// canonical value's eight big-endian bytes: `FELTS + k`.
+    pub const FELTS: usize = 5;
     /// `v12 = IV[4] ⊕ t` as two halves: the program fixes the byte counter `t`.
-    pub const V12: usize = 5;
+    pub const V12: usize = 7;
     /// The final-block flag: `v14 = ¬IV[6]` when set.
-    pub const FINAL: usize = 7;
+    pub const FINAL: usize = 9;
     /// The chaining value's four words; 0 under `IVF`.
-    pub const HADDR: usize = 8;
-    /// The block's words: eight under `MLANES`, the first four under `MFELTS`.
-    pub const MADDR: usize = 12;
+    pub const HADDR: usize = 10;
+    /// The block's words: four a half under its lanes mode, the first two of the half's four
+    /// under its felts mode.
+    pub const MADDR: usize = 14;
     /// `h'`'s four words and their read counts.
-    pub const OADDR: usize = 20;
-    pub const OCNT: usize = 24;
+    pub const OADDR: usize = 22;
+    pub const OCNT: usize = 26;
     /// The tail word `(h'_8, h'_9, 0, 0)` (a 40-byte digest's third) and its read count.
-    pub const TADDR: usize = 28;
-    pub const TCNT: usize = 29;
-    pub const PREP_WIDTH: usize = 30;
+    pub const TADDR: usize = 30;
+    pub const TCNT: usize = 31;
+    /// The first 32 digest bytes reversed, two words, and their read counts.
+    pub const RADDR: usize = 32;
+    pub const RCNT: usize = 34;
+    pub const PREP_WIDTH: usize = 36;
 
     /// The 128 block bytes, in message order.
     pub const MB: usize = PREP_WIDTH;
@@ -221,8 +229,16 @@ fn xor_tuple(a: Lin, b: Lin, c: Lin) -> Vec<BusValue> {
     vec![Lin::konst(OP_XOR).bus(), a.bus(), b.bus(), c.bus()]
 }
 
+/// Lane `l` of reversed-digest word `w`: digest bytes `31 − (16w + 4l + k)`, `k = 0..4`,
+/// little-endian.
+fn reversed_lane(w: usize, l: usize) -> Lin {
+    (0..4).fold(Lin::default(), |acc, k| {
+        acc.plus(&Lin::col(head::OB + 31 - (16 * w + 4 * l + k)).scaled(1 << (8 * k)))
+    })
+}
+
 /// `B2L_HEAD`'s interactions: the chain's round-0 send and round-12 receive, 64 message byte
-/// pairs, 128 feed-forward XORs, and the memory reads and writes. 215 in all.
+/// pairs, 128 feed-forward XORs, and the memory reads and writes. 217 in all.
 pub fn head_interactions() -> Vec<BusInteraction> {
     let mu = || Multiplicity::Column(head::MU);
     let mut out = Vec::with_capacity(220);
@@ -302,20 +318,21 @@ pub fn head_interactions() -> Vec<BusInteraction> {
     for w in 0..8 {
         out.push(BusInteraction::receiver(
             BusId::LfmMem,
-            Multiplicity::Column(head::MLANES),
+            Multiplicity::Column(head::LANES + w / 4),
             mem_token(
                 head::MADDR + w,
                 core::array::from_fn(|l| half_at(head::MB, 4 * w + l)),
             ),
         ));
     }
-    for w in 0..4 {
+    for j in 0..4 {
+        let (k, w) = (j / 2, j % 2);
         out.push(BusInteraction::receiver(
             BusId::LfmMem,
-            Multiplicity::Column(head::MFELTS),
+            Multiplicity::Column(head::FELTS + k),
             mem_token(
-                head::MADDR + w,
-                core::array::from_fn(|l| felt_value(4 * w + l)),
+                head::MADDR + 4 * k + w,
+                core::array::from_fn(|l| felt_value(4 * j + l)),
             ),
         ));
     }
@@ -342,10 +359,20 @@ pub fn head_interactions() -> Vec<BusInteraction> {
             ],
         ),
     ));
+    for w in 0..2 {
+        out.push(BusInteraction::sender(
+            BusId::LfmMem,
+            Multiplicity::Column(head::RCNT + w),
+            mem_token(
+                head::RADDR + w,
+                core::array::from_fn(|l| reversed_lane(w, l)),
+            ),
+        ));
+    }
     out
 }
 
-pub const HEAD_INTERACTIONS: usize = 2 + 64 + 128 + 4 + 8 + 4 + 4 + 1;
+pub const HEAD_INTERACTIONS: usize = 2 + 64 + 128 + 4 + 8 + 4 + 4 + 1 + 2;
 
 /// `B2L_HEAD`'s constraints: the parameter-block IV under `IVF` (64, degree 2) and felt
 /// canonicity under the felt mode (48, degree 3).
@@ -394,7 +421,7 @@ impl ConstraintSet<F, E> for HeadConstraints {
         }
         // `v < p ⟺ ¬(hi = 2³²−1 ∧ lo ≠ 0)` for halves known `u32` (B3L's idiom).
         for f in 0..16 {
-            let mode = b.main(0, head::MFELTS);
+            let mode = b.main(0, head::FELTS + f / 8);
             let z = b.main(0, head::CZ + f);
             let ginv = b.main(0, head::CG + f);
             let g = Lin::konst(MAX_HALF)
@@ -415,6 +442,15 @@ impl ConstraintSet<F, E> for HeadConstraints {
 // Operations and the witness
 // =========================================================================
 
+/// How a 64-byte half of the block is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    /// 16 `u32` lanes in four words.
+    Lanes,
+    /// 8 field elements in two words, each its canonical value's eight big-endian bytes.
+    Felts,
+}
+
 /// One compression as a program would issue it.
 #[derive(Clone, Debug)]
 pub struct B2lOp {
@@ -428,13 +464,15 @@ pub struct B2lOp {
     /// The byte counter after this block.
     pub t: u64,
     pub last: bool,
-    pub felt_mode: bool,
+    pub halves: [Half; 2],
     pub h_addr: [u64; 4],
     pub m_addr: [u64; 8],
     pub out_addr: [u64; 4],
     pub out_cnt: [u64; 4],
     pub tail_addr: u64,
     pub tail_cnt: u64,
+    pub rev_addr: [u64; 2],
+    pub rev_cnt: [u64; 2],
 }
 
 impl B2lOp {
@@ -460,7 +498,13 @@ impl B2lOp {
     /// `h'`, the compression's output.
     pub fn output(&self) -> [u64; 8] {
         let mut h = self.chaining_value();
-        executor::blake2::compress(ROUNDS as u32, &mut h, &self.message(), [self.t, 0], self.last);
+        executor::blake2::compress(
+            ROUNDS as u32,
+            &mut h,
+            &self.message(),
+            [self.t, 0],
+            self.last,
+        );
         h
     }
 
@@ -470,8 +514,10 @@ impl B2lOp {
         row[head::MU] = FE::one();
         row[head::TAG] = FE::from(tag);
         row[head::IVF] = FE::from(u64::from(self.iv));
-        row[head::MLANES] = FE::from(u64::from(!self.felt_mode));
-        row[head::MFELTS] = FE::from(u64::from(self.felt_mode));
+        for k in 0..2 {
+            row[head::LANES + k] = FE::from(u64::from(self.halves[k] == Half::Lanes));
+            row[head::FELTS + k] = FE::from(u64::from(self.halves[k] == Half::Felts));
+        }
         let v12 = IV[4] ^ self.t;
         row[head::V12] = FE::from(v12 & 0xFFFF_FFFF);
         row[head::V12 + 1] = FE::from(v12 >> 32);
@@ -486,7 +532,47 @@ impl B2lOp {
         }
         row[head::TADDR] = FE::from(self.tail_addr);
         row[head::TCNT] = FE::from(self.tail_cnt);
+        for w in 0..2 {
+            row[head::RADDR + w] = FE::from(self.rev_addr[w]);
+            row[head::RCNT + w] = FE::from(self.rev_cnt[w]);
+        }
         row
+    }
+
+    /// The memory words this op reads for its block, as `(address, lanes)`: what a program's
+    /// memory must hold there.
+    pub fn block_reads(&self) -> Vec<(u64, [u64; 4])> {
+        let mut out = Vec::new();
+        for (k, half) in self.halves.iter().enumerate() {
+            let bytes = &self.block[64 * k..64 * k + 64];
+            match half {
+                Half::Lanes => {
+                    for w in 0..4 {
+                        out.push((
+                            self.m_addr[4 * k + w],
+                            core::array::from_fn(|l| {
+                                let at = 16 * w + 4 * l;
+                                u64::from(u32::from_le_bytes(
+                                    bytes[at..at + 4].try_into().expect("4 bytes"),
+                                ))
+                            }),
+                        ));
+                    }
+                }
+                Half::Felts => {
+                    for w in 0..2 {
+                        out.push((
+                            self.m_addr[4 * k + w],
+                            core::array::from_fn(|l| {
+                                let at = 32 * w + 8 * l;
+                                u64::from_be_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
+                            }),
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -527,6 +613,16 @@ pub fn fill_head(row: &mut [FE], prep: &[FE], op: &B2lOp, fs: &[u64; 16]) {
 /// `h'` at `base + 16(i + 1) ..` (read once unless last); the last writes its digest's words and
 /// tail with zero read counts. An empty message is one zero block at counter 0.
 pub fn hash_ops(msg: &[u8], outlen: usize, base: u64) -> Vec<B2lOp> {
+    hash_ops_with(msg, outlen, base, |_| [Half::Lanes; 2])
+}
+
+/// [`hash_ops`] with block `i`'s half modes `halves(i)`.
+pub fn hash_ops_with(
+    msg: &[u8],
+    outlen: usize,
+    base: u64,
+    halves: impl Fn(usize) -> [Half; 2],
+) -> Vec<B2lOp> {
     let n = msg.len().div_ceil(BLOCK_BYTES).max(1);
     let mut ops: Vec<B2lOp> = Vec::with_capacity(n);
     let mut h = param_iv(outlen);
@@ -544,13 +640,18 @@ pub fn hash_ops(msg: &[u8], outlen: usize, base: u64) -> Vec<B2lOp> {
             block,
             t: end as u64,
             last,
-            felt_mode: false,
+            halves: halves(i),
             h_addr: if i == 0 { [0; 4] } else { at(i as u64) },
             m_addr: core::array::from_fn(|w| 1_000_000 + 8 * i as u64 + w as u64),
             out_addr: at(i as u64 + 1),
             out_cnt: [u64::from(!last); 4],
             tail_addr: base + 16 * (i as u64 + 1) + 4,
             tail_cnt: 0,
+            rev_addr: [
+                base + 16 * (i as u64 + 1) + 5,
+                base + 16 * (i as u64 + 1) + 6,
+            ],
+            rev_cnt: [0; 2],
         };
         h = op.output();
         ops.push(op);
