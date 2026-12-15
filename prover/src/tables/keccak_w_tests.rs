@@ -647,9 +647,18 @@ fn program_digest(
         PublicInputs = (),
     >,
 ) -> String {
-    let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
-    let bytes = artifact.to_bytes().expect("the artifact serializes");
-    blake3::hash(&bytes).to_hex().to_string()
+    // The constraint artifact is cubic-only (`ConstraintArtifact::capture`).
+    #[cfg(feature = "ext4")]
+    {
+        let _ = air;
+        unreachable!("ext4: constraint artifacts capture the cubic only")
+    }
+    #[cfg(not(feature = "ext4"))]
+    {
+        let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
+        let bytes = artifact.to_bytes().expect("the artifact serializes");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
 }
 
 /// ★ The word chips' constraint programs, byte for byte: a change to the

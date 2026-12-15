@@ -1547,7 +1547,7 @@ mod tests {
         let x = FE::from(0x1234_5678_9abc_def0u64);
         assert_eq!(get::<FE>(&put(&x)), Ok(x));
         assert_eq!(put(&x).len(), 8);
-        let e = FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
+        let e = crate::tables::types::fee3([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
         assert_eq!(get::<FEE>(&put(&e)), Ok(e));
         assert_eq!(put(&e).len(), 24);
         assert!(get::<FE>(&GOLDILOCKS.to_le_bytes()).is_err());

@@ -47,9 +47,18 @@ const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 fn program_digest(
     air: &dyn AIR<Field = GoldilocksField, FieldExtension = GoldilocksExtension, PublicInputs = ()>,
 ) -> String {
-    let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
-    let bytes = artifact.to_bytes().expect("the artifact serializes");
-    blake3::hash(&bytes).to_hex().to_string()
+    // The constraint artifact is cubic-only (`ConstraintArtifact::capture`).
+    #[cfg(feature = "ext4")]
+    {
+        let _ = air;
+        unreachable!("ext4: constraint artifacts capture the cubic only")
+    }
+    #[cfg(not(feature = "ext4"))]
+    {
+        let artifact = stark::constraint_ir::ConstraintArtifact::capture(air);
+        let bytes = artifact.to_bytes().expect("the artifact serializes");
+        blake3::hash(&bytes).to_hex().to_string()
+    }
 }
 
 /// ★ The byte form's AIR — its constraint program and its interactions — is

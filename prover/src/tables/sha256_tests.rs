@@ -2685,6 +2685,7 @@ fn the_declared_bitwise_lookups_are_the_sent_ones() {
 /// random frames (the parity oracle the card's constraint kernel is checked
 /// by).
 #[test]
+#[cfg(not(feature = "ext4"))] // the device program lowering is cubic-only
 fn sha256_table_programs_lower_and_match_folders() {
     use math::field::element::FieldElement;
     use stark::constraint_ir::{DeviceProgram, eval_device_program};
@@ -2716,7 +2717,7 @@ fn sha256_table_programs_lower_and_match_folders() {
             z ^ (z >> 31)
         }
         fn fp3(&mut self) -> Fp3 {
-            Fp3::new([
+            crate::tables::types::fee3([
                 FE::from(self.next()),
                 FE::from(self.next()),
                 FE::from(self.next()),

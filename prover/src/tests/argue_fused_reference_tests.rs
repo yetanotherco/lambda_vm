@@ -59,7 +59,7 @@ impl Rng {
     }
 
     fn ext(&mut self) -> EE {
-        EE::new([self.base(), self.base(), self.base()])
+        crate::tables::types::fee3([self.base(), self.base(), self.base()])
     }
 
     fn exts(&mut self, n: usize) -> Vec<EE> {

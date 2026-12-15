@@ -136,7 +136,11 @@ fn points_for(num_vars: &[u8], counts: &[usize], seed: u64) -> Vec<Vec<FEE>> {
         .iter()
         .zip(counts)
         .filter(|(_, c)| **c > 0)
-        .map(|(&n, _)| (0..n).map(|_| FEE::new([next(), next(), next()])).collect())
+        .map(|(&n, _)| {
+            (0..n)
+                .map(|_| crate::tables::types::fee3([next(), next(), next()]))
+                .collect()
+        })
         .collect()
 }
 

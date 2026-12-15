@@ -2976,7 +2976,7 @@ fn every_air_program_is_its_unsimplified_walk() {
         state
     };
     let mut ext = || {
-        EE::new([
+        crate::tables::types::fee3([
             FieldElement::from(next()),
             FieldElement::from(next()),
             FieldElement::from(next()),
@@ -6590,7 +6590,10 @@ fn blake2b_poc_basic_program_size_and_times() {
         let mut bad = proof.clone();
         let tampered = tamper_first_root(&mut bad);
         if tampered {
-            assert!(!verify(&bad, &elf, &format), "{name}: a tampered root is refused");
+            assert!(
+                !verify(&bad, &elf, &format),
+                "{name}: a tampered root is refused"
+            );
         }
         println!("B2H program={name} tampered_root_refused={tampered}");
     }

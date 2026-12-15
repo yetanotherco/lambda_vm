@@ -46,7 +46,7 @@ fn pseudo(seed: u64, count: usize) -> Vec<FEE> {
         FE::from(state >> 2)
     };
     (0..count)
-        .map(|_| FEE::new([next(), next(), next()]))
+        .map(|_| crate::tables::types::fee3([next(), next(), next()]))
         .collect()
 }
 

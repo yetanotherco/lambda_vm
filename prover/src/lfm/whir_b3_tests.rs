@@ -736,7 +736,7 @@ mod chain {
     fn point(num_vars: usize) -> Vec<FEE> {
         (0..num_vars)
             .map(|i| {
-                FEE::new([
+                crate::tables::types::fee3([
                     FE::from(101 + i as u64),
                     FE::from(7 * i as u64 + 3),
                     FE::from(i as u64 + 1),
@@ -1224,7 +1224,7 @@ mod kats {
                 let values: Vec<FEE> = (0..n)
                     .map(|i| {
                         let f = felts(3, 100 + i as u64);
-                        FEE::new([f[0], f[1], f[2]])
+                        crate::tables::types::fee3([f[0], f[1], f[2]])
                     })
                     .collect();
                 let want =
@@ -1316,14 +1316,14 @@ mod kats {
             let values: Vec<FEE> = (0..1u64 << n)
                 .map(|i| {
                     let f = felts(3, 31 * i + n as u64);
-                    FEE::new([f[0], f[1], f[2]])
+                    crate::tables::types::fee3([f[0], f[1], f[2]])
                 })
                 .collect();
             let y = FE::from(0x1234_5678_9abc_u64 + n as u64);
             let point: Vec<FEE> = (0..n)
                 .map(|j| {
                     let f = felts(3, 900 + j as u64);
-                    FEE::new([f[0], f[1], f[2]])
+                    crate::tables::types::fee3([f[0], f[1], f[2]])
                 })
                 .collect();
             let host = Mle::<GoldilocksExtension>::new(values.clone()).expect("a cube");
@@ -1474,7 +1474,7 @@ mod stacked {
     }
 
     fn fee(v: u64) -> FEE {
-        FEE::new([
+        crate::tables::types::fee3([
             FE::from(v.wrapping_mul(6364136223846793005) >> 11),
             FE::from(v ^ 0xA5A5),
             FE::from(v.wrapping_add(7)),

@@ -37,7 +37,7 @@ fn base(v: u64) -> FE {
 }
 
 fn ext(v: u64) -> FEE {
-    FEE::new([base(v), base(v ^ 0x5151), base(v.wrapping_add(7))])
+    crate::tables::types::fee3([base(v), base(v ^ 0x5151), base(v.wrapping_add(7))])
 }
 
 /// A base word `(v, 0, 0, 0)` — what a hinted base opening value must be, and
