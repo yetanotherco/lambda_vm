@@ -105,7 +105,6 @@ impl TightParts {
             + self.answers
     }
 
-    #[cfg(test)]
     pub(crate) fn named(&self) -> [(&'static str, usize); 15] {
         [
             ("state", self.state),
@@ -140,14 +139,21 @@ fn varint_len(v: u64) -> usize {
     (64 - v.leading_zeros() as usize).div_ceil(7).max(1)
 }
 
+/// A digest (a root or a Merkle node) on the tight wire: 32 bytes, 40 under `blake2b-320`
+/// ([`Commitment`]'s [`Wire`]).
+const NODE_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+/// An extension element on the wire: 24 bytes (cubic), 32 under `ext4` ([`FEE`]'s [`Wire`]).
+const EXT_BYTES: usize = 8 * crate::tables::types::EXT_DEGREE;
+
 /// A claim reduction's bytes on the wire (`ReduceProof`'s generic [`Wire`]) for a table of
 /// `num_vars` variables and `columns` committed columns: a degree-2 sumcheck of `num_vars` rounds
 /// (`claim_reduce::verify` checks two evaluations a round) and one value per column.
 fn reduce_proof_bytes(num_vars: usize, columns: usize) -> usize {
     varint_len(num_vars as u64)
-        + num_vars * (varint_len(2) + 2 * 24)
+        + num_vars * (varint_len(2) + 2 * EXT_BYTES)
         + varint_len(columns as u64)
-        + 24 * columns
+        + EXT_BYTES * columns
 }
 
 impl Out {
@@ -1428,7 +1434,7 @@ pub(crate) fn encode_tight_parts(
 
 /// Depth-3 guard probe (D-ROUTE2-DEPTH3-GUARD piece 1): the most bytes a tight body of `shape`
 /// can take, part by part, from the shape alone. Merkle siblings: per tree at most
-/// `C + sum_h min(Q, 2^(depth-h))` new digests (32 B), every other slot a reference of at most
+/// `C + sum_h min(Q, 2^(depth-h))` new digests ([`NODE_BYTES`]), every other slot a reference of at most
 /// `varint_len(new_total - 1)` B. Nonces 10 B; sparse values and factor vectors all nonzero / dense.
 /// `state_words` is the tight state range's length; the claim reductions are charged at the
 /// layouts' sizes ([`reduce_proof_bytes`]), which an honest proof meets exactly.
@@ -1440,9 +1446,9 @@ pub(crate) fn tight_bytes_max(
     use multilinear::whir_chain::Round0Trees;
     let mut p = TightParts {
         state: state_words * 16,
-        roots: 32 * shape.roots,
+        roots: NODE_BYTES * shape.roots,
         reduces: shape.argues.iter().map(|a| a.reduce_bytes).sum(),
-        answers: 24 * shape.answers,
+        answers: EXT_BYTES * shape.answers,
         ..TightParts::default()
     };
     let joint = shape.config.format.round0 == Round0Trees::One;
@@ -1450,9 +1456,9 @@ pub(crate) fn tight_bytes_max(
         for &(vars, width) in group {
             p.chains += 1;
             for (r, round) in tight_rounds(&shape.config, vars, width)?.iter().enumerate() {
-                p.whir_msgs += 48 * round.messages;
+                p.whir_msgs += 2 * EXT_BYTES * round.messages;
                 if round.successor {
-                    p.successor += 32 + 24;
+                    p.successor += NODE_BYTES + EXT_BYTES;
                 }
                 let nonces = [round.folding_nonce, round.ood_nonce, round.query_nonce]
                     .iter()
@@ -1468,11 +1474,11 @@ pub(crate) fn tight_bytes_max(
                         (width, round.block * 8)
                     }
                 } else {
-                    (1, round.block * 24)
+                    (1, round.block * EXT_BYTES)
                 };
                 p.open_values += trees * q * values_per_open;
                 if round.final_poly != 0 {
-                    p.open_values += 24 * round.final_poly;
+                    p.open_values += EXT_BYTES * round.final_poly;
                 }
                 if q > 0 {
                     let s = round.siblings;
@@ -1495,11 +1501,11 @@ pub(crate) fn tight_bytes_max(
                     p.merkle_new += trees * new.min(slots);
                 }
             }
-            p.final_value += 24;
+            p.final_value += EXT_BYTES;
         }
     }
     let idx = varint_len(p.merkle_new.saturating_sub(1) as u64);
-    p.merkle = 32 * p.merkle_new + idx * (p.merkle_slots - p.merkle_new);
+    p.merkle = NODE_BYTES * p.merkle_new + idx * (p.merkle_slots - p.merkle_new);
     for (a, argue) in shape.argues.iter().enumerate() {
         let zero_tree = |tree: usize| {
             known_zero
@@ -1510,10 +1516,10 @@ pub(crate) fn tight_bytes_max(
         };
         let n = 2 * argue.trees;
         let pinned = (0..argue.trees).filter(|&t| zero_tree(t)).count();
-        p.bus_sparse += n.div_ceil(8) + 24 * (n - pinned);
+        p.bus_sparse += n.div_ceil(8) + EXT_BYTES * (n - pinned);
         for (bin, trees) in argue.bins.iter().zip(&argue.bin_trees) {
             for step in bin {
-                p.sumchecks += 24 * step.parent * step.degree;
+                p.sumchecks += EXT_BYTES * step.parent * step.degree;
                 let n = 4 * step.halves();
                 let pinned: usize = step
                     .relations
@@ -1521,10 +1527,10 @@ pub(crate) fn tight_bytes_max(
                     .filter(|&&(u, _)| trees.get(u).is_some_and(|&tree| zero_tree(tree)))
                     .map(|&(_, rel)| 2 * rel.halves())
                     .sum();
-                p.gkr_sparse += n.div_ceil(8) + 24 * (n - pinned);
+                p.gkr_sparse += n.div_ceil(8) + EXT_BYTES * (n - pinned);
             }
         }
-        p.sumchecks += 24 * argue.rounds * argue.degree;
+        p.sumchecks += EXT_BYTES * argue.rounds * argue.degree;
         for (j, &(width, _)) in argue.factors.iter().enumerate() {
             // Values the verifier pins to zero (an all-zero held program column) cost nothing;
             // every other value is charged nonzero, the most expensive case (more zeros only
@@ -1535,10 +1541,10 @@ pub(crate) fn tight_bytes_max(
                 .map_or(0, |m| m.iter().filter(|&&b| b).count());
             p.factors += if k == width {
                 1
-            } else if 24 * k > width.div_ceil(8) {
-                1 + width.div_ceil(8) + 24 * (width - k)
+            } else if EXT_BYTES * k > width.div_ceil(8) {
+                1 + width.div_ceil(8) + EXT_BYTES * (width - k)
             } else {
-                1 + 24 * width
+                1 + EXT_BYTES * width
             };
         }
     }
@@ -1568,10 +1574,10 @@ pub(crate) fn factor_vector_bytes(n: usize, nonzero: usize) -> usize {
     let zeroes = n - nonzero;
     if zeroes == n {
         1
-    } else if 24 * zeroes > n.div_ceil(8) {
-        1 + n.div_ceil(8) + 24 * nonzero
+    } else if EXT_BYTES * zeroes > n.div_ceil(8) {
+        1 + n.div_ceil(8) + EXT_BYTES * nonzero
     } else {
-        1 + 24 * n
+        1 + EXT_BYTES * n
     }
 }
 

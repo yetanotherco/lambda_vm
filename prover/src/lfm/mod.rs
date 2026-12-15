@@ -157,6 +157,8 @@ mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
 #[cfg(all(test, feature = "parallel"))]
+mod close160_tests;
+#[cfg(all(test, feature = "parallel"))]
 mod closing_tests;
 
 #[cfg(all(test, feature = "parallel"))]
