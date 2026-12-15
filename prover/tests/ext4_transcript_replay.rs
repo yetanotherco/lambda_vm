@@ -188,7 +188,7 @@ fn values_differing_only_in_the_top_coordinate_are_bound_by_every_consumer() {
 
     let v = ext_from(0x2222_2222);
     let mut top = *v.value();
-    top[EXT_DEGREE - 1] = top[EXT_DEGREE - 1] + FE::one();
+    top[EXT_DEGREE - 1] += FE::one();
     let w = FEE::new(top);
 
     // Hinted value, then a hinted root (two words) the leaf must equal.

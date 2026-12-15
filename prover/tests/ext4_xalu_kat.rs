@@ -176,7 +176,7 @@ fn xalu_rows_hold_for_host_arithmetic() {
 fn xalu_refuses_a_wrong_top_coordinate() {
     for op in OPS {
         let mut r = row(op, 7);
-        r[cols::OUT0 + D - 1] = r[cols::OUT0 + D - 1] + FE::one();
+        r[cols::OUT0 + D - 1] += FE::one();
         assert!(
             eval(&r).iter().any(|v| *v != FE::zero()),
             "{op:?}: a changed top output lane was accepted"
@@ -184,7 +184,7 @@ fn xalu_refuses_a_wrong_top_coordinate() {
     }
     // Mul-add's `c` reaches the top lane too.
     let mut r = row(Op::MulAdd, 7);
-    r[cols::C0 + D - 1] = r[cols::C0 + D - 1] + FE::one();
+    r[cols::C0 + D - 1] += FE::one();
     assert!(eval(&r).iter().any(|v| *v != FE::zero()));
     // MulBase's operand must be a base word: a nonzero high B lane is refused.
     for j in 1..D {
@@ -273,7 +273,7 @@ fn xalu_division_by_zero_and_the_equality_gadget() {
     // Equal values execute; values differing only in the top coordinate do not.
     let v = ext(21);
     let mut w = *v.value();
-    w[D - 1] = w[D - 1] + FE::one();
+    w[D - 1] += FE::one();
     let w = FEE::new(w);
     execute(&program, &[vec![ext_word(&v), ext_word(&v)]]).expect("equal values");
     assert!(
