@@ -281,12 +281,14 @@ fn split_level1(
         at("w-opened"),
     );
     // On one card the phases run in turn; two cards overlap them: phase A
-    // takes the longer commit, phase B the longer opening, then the
-    // coordinator's tail (closing and check).
+    // takes the longer commit (each side's phase-A stamp: the worker's
+    // stamps between the coordinator's commit and its own include its fill),
+    // phase B the longer opening, then the coordinator's tail (closing and
+    // check).
     let c_open = c_opened - w_committed;
     let w_open = w_opened - c_opened;
     let tail = c_secs - w_opened;
-    let two_cards = c_committed.max(w_committed - c_committed) + c_open.max(w_open) + tail;
+    let two_cards = c.phase_a.max(w_a) + c_open.max(w_open) + tail;
     let d = digest(&proof);
     eprintln!(
         "L1S SPLIT c_commit {c_committed:.3} w_commit {:.3} c_open {c_open:.3} w_open {w_open:.3} tail(close+check) {tail:.3} c_total {c_secs:.3} | stamps c_a {:.3} c_b {:.3} w_a {w_a:.3} w_b {w_b:.3} w_fill {w_fill:.3} | two-card estimate {two_cards:.3} | digest {d}",
