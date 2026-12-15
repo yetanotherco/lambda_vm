@@ -2976,7 +2976,7 @@ fn every_air_program_is_its_unsimplified_walk() {
         state
     };
     let mut ext = || {
-        EE::new([
+        crate::tables::types::fee3([
             FieldElement::from(next()),
             FieldElement::from(next()),
             FieldElement::from(next()),

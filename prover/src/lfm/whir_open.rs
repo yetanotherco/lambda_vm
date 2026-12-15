@@ -70,8 +70,8 @@ impl From<&RootLanes> for RootLanes {
     }
 }
 
-/// Base felts a cubic extension element decomposes to.
-const FELTS_PER_EXT: usize = 3;
+/// Base felts an extension element decomposes to (3 on the cubic, 4 under `ext4`).
+const FELTS_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 
 /// A rate block, in felts: eight (64 bytes, one BLAKE3 block).
 const RATE_FELTS: usize = 8;

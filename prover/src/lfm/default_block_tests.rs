@@ -2927,7 +2927,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
                         crate::tables::types::FE::from(s.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     };
                     let base = (k as u64) << 32 | j as u64;
-                    crate::tables::types::FEE::new([v(base + 1), v(base + 2), v(base + 3)])
+                    crate::tables::types::fee3([v(base + 1), v(base + 2), v(base + 3)])
                 })
                 .collect()
         })
@@ -3209,7 +3209,7 @@ fn level_1_in_pieces_costs_on_the_fixture() {
             (0..n)
                 .map(|j| {
                     let v = crate::tables::types::FE::from(j as u64 + 3);
-                    crate::tables::types::FEE::new([v, v + v, v * v])
+                    crate::tables::types::fee3([v, v + v, v * v])
                 })
                 .collect()
         })

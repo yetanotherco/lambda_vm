@@ -483,10 +483,14 @@ impl ChainShape {
     }
 
     /// Felts in round `r`'s current block: one per value in round 0, where the
-    /// codeword is still base-field, and three after.
+    /// codeword is still base-field, and `EXT_DEGREE` (3, or 4 under `ext4`) after.
     pub fn current_felts(&self, r: usize) -> usize {
         let values = self.current_block(r);
-        if r == 0 { values } else { 3 * values }
+        if r == 0 {
+            values
+        } else {
+            crate::tables::types::EXT_DEGREE * values
+        }
     }
 
     /// Variables bound after round `r`, the index ones included (round 0 binds

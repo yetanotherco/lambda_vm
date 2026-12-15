@@ -608,7 +608,7 @@ pub(crate) type GroupPointSets = Vec<Vec<Vec<FEE>>>;
 /// A prefix node remembers the first earlier point that reaches it.
 #[derive(Default)]
 struct PointPrefixes {
-    edges: std::collections::HashMap<(usize, [u64; 3]), usize>,
+    edges: std::collections::HashMap<(usize, [u64; crate::tables::types::EXT_DEGREE]), usize>,
     first: Vec<usize>,
 }
 

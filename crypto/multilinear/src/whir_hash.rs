@@ -23,7 +23,10 @@ use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use crypto::fiat_shamir::transcript_hash::TranscriptHash;
 #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 use crypto::merkle_tree::backends::types::BatchBlake3StdBackend;
-use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
+#[cfg(not(feature = "ext4"))]
+use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as WhirExtension;
+#[cfg(feature = "ext4")]
+use math::field::extensions_goldilocks::Degree4GoldilocksExtensionField as WhirExtension;
 use math::field::{element::FieldElement, traits::IsField};
 use math::traits::AsBytes;
 
@@ -73,7 +76,8 @@ pub type WhirBackend<F> = crypto::merkle_tree::backends::types::BatchBlake2b320B
 /// verifier start from ([`whir_sponge`]). Its `Default` is a fresh one: a
 /// block's group draws its commit-time out-of-domain point from it
 /// (`stark::multilinear_block::commit_ood_point`).
-pub type WhirSponge = DefaultTranscript<Degree3GoldilocksExtensionField, WhirTranscriptHash>;
+/// Under the PoC feature `ext4` the challenge field is the quartic.
+pub type WhirSponge = DefaultTranscript<WhirExtension, WhirTranscriptHash>;
 
 /// A fresh sponge: what a block proof's statement is absorbed into.
 pub fn whir_sponge() -> WhirSponge {

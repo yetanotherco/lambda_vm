@@ -686,7 +686,7 @@ fn the_local_bytes_closed_form_is_its_columns_extension() {
                 let x = seed
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                     .wrapping_add(i * 7919 + 3);
-                FEE::new([FE::from(x), FE::from(x >> 7), FE::from(i + 1)])
+                crate::tables::types::fee3([FE::from(x), FE::from(x >> 7), FE::from(i + 1)])
             })
             .collect()
     };

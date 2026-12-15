@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, FE, FEE, GoldilocksField};
 
 use super::b3l::B3lValues;
 use super::compiler::{LfmColumnGroups, LfmProgram};
@@ -73,10 +73,10 @@ pub struct BaluRow {
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct XaluRow {
-    pub a: [FE; 3],
-    pub b: [FE; 3],
-    pub c: [FE; 3],
-    pub out: [FE; 3],
+    pub a: [FE; EXT_DEGREE],
+    pub b: [FE; EXT_DEGREE],
+    pub c: [FE; EXT_DEGREE],
+    pub out: [FE; EXT_DEGREE],
 }
 
 #[repr(C)]
@@ -97,10 +97,10 @@ const _: () = {
     assert!(offset_of!(BaluRow, b) == 8);
     assert!(offset_of!(BaluRow, c) == 16);
     assert!(offset_of!(BaluRow, out) == 24);
-    assert!(size_of::<XaluRow>() == 12 * 8 && align_of::<XaluRow>() == 8);
-    assert!(offset_of!(XaluRow, b) == 3 * 8);
-    assert!(offset_of!(XaluRow, c) == 6 * 8);
-    assert!(offset_of!(XaluRow, out) == 9 * 8);
+    assert!(size_of::<XaluRow>() == 4 * EXT_DEGREE * 8 && align_of::<XaluRow>() == 8);
+    assert!(offset_of!(XaluRow, b) == EXT_DEGREE * 8);
+    assert!(offset_of!(XaluRow, c) == 2 * EXT_DEGREE * 8);
+    assert!(offset_of!(XaluRow, out) == 3 * EXT_DEGREE * 8);
     assert!(size_of::<SelectRow>() == 17 * 8 && align_of::<SelectRow>() == 8);
     assert!(offset_of!(SelectRow, in_l) == 8);
     assert!(offset_of!(SelectRow, in_r) == 5 * 8);
@@ -644,17 +644,19 @@ fn step(
                     ExtOp::MulAdd => &ae * &be + &ce,
                     ExtOp::MulBase => {
                         let bb = bv_base.ok_or(LfmExecError::Internal("mulbase"))?;
-                        let [a0, a1, a2] = *ae.value();
-                        FEE::new([&a0 * &bb, &a1 * &bb, &a2 * &bb])
+                        FEE::new(ae.value().map(|a| a * bb))
                     }
                 };
                 m.write(*out, ext_word(&oe))?;
-                let lanes = |e: &FEE| -> [FE; 3] { *e.value() };
+                let lanes = |e: &FEE| -> [FE; EXT_DEGREE] { *e.value() };
                 sink.put(
                     &mut records.xalu,
                     XaluRow {
                         a: lanes(&ae),
-                        b: bv_base.map_or_else(|| lanes(&be), |bb| [bb, FE::zero(), FE::zero()]),
+                        b: bv_base.map_or_else(
+                            || lanes(&be),
+                            |bb| core::array::from_fn(|i| if i == 0 { bb } else { FE::zero() }),
+                        ),
                         c: lanes(&ce),
                         out: lanes(&oe),
                     },

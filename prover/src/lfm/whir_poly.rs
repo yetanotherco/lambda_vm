@@ -127,12 +127,8 @@ fn newton_step_constants(j: usize) -> [FEE; 2] {
         .inv()
         .expect("j + 1 is a small nonzero Goldilocks element");
     [
-        FEE::new([inv, FE::zero(), FE::zero()]),
-        FEE::new([
-            FE::zero() - FE::from(j as u64) * inv,
-            FE::zero(),
-            FE::zero(),
-        ]),
+        inv.to_extension(),
+        (FE::zero() - FE::from(j as u64) * inv).to_extension(),
     ]
 }
 

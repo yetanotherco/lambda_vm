@@ -11,7 +11,7 @@
 //! The program fixes candidate consumption. If all candidates for a coordinate miss, the host
 //! redraws and the machine has no witness.
 
-use crate::tables::types::FE;
+use crate::tables::types::{EXT_DEGREE, FE};
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, WrapHash};
@@ -162,9 +162,9 @@ impl TranscriptReplay {
         self.append_halves(&halves);
     }
 
-    /// Absorb the three coordinates in order 0, 1, 2 as one host call. Each streams eight
-    /// big-endian bytes.
-    pub fn append_ext(&mut self, b: &mut LfmBuilder, coords: [Felt; 3]) {
+    /// Absorb the `EXT_DEGREE` coordinates in order 0, 1, .. as one host call. Each streams
+    /// eight big-endian bytes.
+    pub fn append_ext(&mut self, b: &mut LfmBuilder, coords: [Felt; EXT_DEGREE]) {
         for c in coords {
             self.append_felt(b, c);
         }
@@ -300,12 +300,11 @@ impl TranscriptReplay {
         felt_of_candidates(b, &candidates)
     }
 
-    /// Draw a cubic extension in the host's coordinate order 0, 1, 2.
+    /// Draw an extension element in the host's coordinate order 0, 1, .. (`from_fn` calls in
+    /// index order).
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        let a0 = self.sample_felt(b);
-        let a1 = self.sample_felt(b);
-        let a2 = self.sample_felt(b);
-        b.pack_ext(a0, a1, a2)
+        let coords: [Felt; EXT_DEGREE] = core::array::from_fn(|_| self.sample_felt(b));
+        b.pack_ext(coords)
     }
 
     /// Take the low `nbits ≤ 32` of one candidate. At a power-of-two bound the host rejection
@@ -548,7 +547,8 @@ pub fn reject_probability_per_candidate() -> f64 {
     ((1u64 << 32) - 1) as f64 / 2f64.powi(64)
 }
 
-/// Union bound for a one-candidate schedule. Count three base draws per cubic-extension challenge.
+/// Union bound for a one-candidate schedule. Count `EXT_DEGREE` base draws per extension challenge
+/// (three on the cubic, four under `ext4`).
 pub fn reject_probability_per_proof(base_draws: usize) -> f64 {
     base_draws as f64 * reject_probability_per_candidate()
 }

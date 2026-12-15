@@ -24,7 +24,7 @@ use super::whir_stacked::{ColumnClaim, emit_weight_at, weight_at_consts, weight_
 use super::word::{LfmWord, ext_word, word_as_ext};
 
 fn fee(v: u64) -> FEE {
-    FEE::new([
+    crate::tables::types::fee3([
         FE::from(v.wrapping_mul(6364136223846793005) >> 11),
         FE::from(v ^ 0xA5A5),
         FE::from(v.wrapping_add(7)),
@@ -239,9 +239,8 @@ fn the_weight_leg_computes_what_the_host_computes() {
 #[test]
 fn challenge_powers_is_reachable_and_starts_at_one() {
     let gamma = fee(0x51);
-    let powers = multilinear::challenge_powers::<
-        math::field::extensions_goldilocks::Degree3GoldilocksExtensionField,
-    >(&gamma, 4);
+    let powers =
+        multilinear::challenge_powers::<crate::tables::types::GoldilocksExtension>(&gamma, 4);
     let want = [FEE::one(), gamma, gamma * gamma, gamma * gamma * gamma];
     assert_eq!(powers.len(), want.len(), "one weight per source");
     for (i, (got, expected)) in powers.iter().zip(&want).enumerate() {

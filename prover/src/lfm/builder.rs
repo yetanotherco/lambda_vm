@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, FE, FEE, GoldilocksField};
 
 use super::edsl::WrapHash;
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
@@ -123,9 +123,11 @@ impl Cell {
         DigestVal(self.0)
     }
 
-    /// Reinterpret as an ext value. Sound by construction: every ext-typed
-    /// bus receive carries a constant zero in lane 3, so a word whose lane 3
-    /// is nonzero makes the program unprovable (and the executor errors).
+    /// Reinterpret as an ext value. Sound by construction: on the cubic every
+    /// ext-typed bus receive carries a constant zero in lane 3, so a word whose
+    /// lane 3 is nonzero makes the program unprovable (and the executor
+    /// errors). Under the PoC feature `ext4` the quartic uses all four lanes:
+    /// every word is an ext value and no lane is left free (EXT4-MAP section 10).
     pub fn as_ext(&self) -> Ext {
         Ext(self.0)
     }
@@ -711,11 +713,19 @@ impl LfmBuilder {
         Cell(out)
     }
 
-    /// Assemble an ext cell `(a0, a1, a2, 0)` from three base cells (lane 3
-    /// is the shared zero constant).
-    pub fn pack_ext(&mut self, a0: Felt, a1: Felt, a2: Felt) -> Ext {
-        let zero = self.felt_const(FE::zero());
-        Ext(self.pack_word([a0, a1, a2, zero]).0)
+    /// Assemble an ext cell from its `EXT_DEGREE` coordinates: `(a0, a1, a2,
+    /// 0)` on the cubic (lane 3 is the shared zero constant), `(a0..a3)` under
+    /// the PoC feature `ext4`.
+    pub fn pack_ext(&mut self, coords: [Felt; EXT_DEGREE]) -> Ext {
+        let zero = (EXT_DEGREE < 4).then(|| self.felt_const(FE::zero()));
+        let lanes: [Felt; 4] = core::array::from_fn(|i| {
+            if i < EXT_DEGREE {
+                coords[i]
+            } else {
+                zero.unwrap()
+            }
+        });
+        Ext(self.pack_word(lanes).0)
     }
 
     // ---- standard BLAKE3 on the lean tables (B3L) ----
