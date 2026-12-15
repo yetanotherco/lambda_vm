@@ -200,3 +200,84 @@ fn xalu_refuses_a_wrong_top_coordinate() {
     r[cols::SEL_ADD + 1] = FE::one();
     assert_ne!(eval(&r)[NUM_CONSTRAINTS - 1], FE::zero());
 }
+
+/// Division is reversed multiplication (`B·OUT = A`): a nonzero divisor has
+/// the host's one quotient (`xalu_rows_hold_for_host_arithmetic`, and a
+/// changed top lane is refused above); `x / 0` with `x != 0` has no quotient;
+/// `0 / 0` leaves every quotient free. So the equality gadget (`assert_eq_ext`
+/// = `(a − b) / 0`) must never have its quotient read, and two values that
+/// differ only in the top coordinate must not pass it.
+#[test]
+fn xalu_division_by_zero_and_the_equality_gadget() {
+    use lambda_vm_prover::lfm::builder::LfmBuilder;
+    use lambda_vm_prover::lfm::compiler::compile;
+    use lambda_vm_prover::lfm::edsl::WrapHash;
+    use lambda_vm_prover::lfm::executor::execute;
+    use lambda_vm_prover::lfm::instr::{ExtOp, Instr};
+    use lambda_vm_prover::lfm::validator::validate;
+    use lambda_vm_prover::lfm::word::ext_word;
+
+    let div_row = |a: &FEE, out: &FEE| {
+        let mut r = vec![FE::zero(); cols::NUM_COLUMNS];
+        r[cols::SEL_ADD + Op::Div as usize] = FE::one();
+        r[cols::A0..cols::A0 + D].copy_from_slice(a.value());
+        r[cols::OUT0..cols::OUT0 + D].copy_from_slice(out.value());
+        r
+    };
+    // Nonzero / 0: no quotient satisfies the row.
+    for seed in [5u64, 9, 13] {
+        for q in [FEE::zero(), FEE::one(), ext(seed + 100)] {
+            let r = div_row(&ext(seed), &q);
+            assert!(
+                eval(&r).iter().any(|v| *v != FE::zero()),
+                "a nonzero numerator over a zero divisor was accepted"
+            );
+        }
+    }
+    // A numerator nonzero only in its top coordinate is refused too.
+    let mut top = [FE::zero(); D];
+    top[D - 1] = FE::one();
+    assert!(
+        eval(&div_row(&FEE::new(top), &ext(3)))
+            .iter()
+            .any(|v| *v != FE::zero())
+    );
+    // 0 / 0: every quotient satisfies (the freedom the gadget discards).
+    assert!(
+        eval(&div_row(&FEE::zero(), &ext(77)))
+            .iter()
+            .all(|v| *v == FE::zero())
+    );
+
+    // The equality gadget's quotient is never read.
+    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
+    let arena = b.declare_arena(2);
+    let x = b.hint_word(arena, 0).as_ext();
+    let y = b.hint_word(arena, 1).as_ext();
+    b.assert_eq_ext(x, y);
+    let program = compile(b.finish());
+    validate(&program).expect("admissible");
+    let div_mults: Vec<u64> = program
+        .instrs
+        .iter()
+        .filter_map(|i| match i {
+            Instr::ExtAlu {
+                op: ExtOp::Div,
+                mult,
+                ..
+            } => Some(*mult),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(div_mults, vec![0], "the gadget's quotient has no reader");
+    // Equal values execute; values differing only in the top coordinate do not.
+    let v = ext(21);
+    let mut w = *v.value();
+    w[D - 1] = w[D - 1] + FE::one();
+    let w = FEE::new(w);
+    execute(&program, &[vec![ext_word(&v), ext_word(&v)]]).expect("equal values");
+    assert!(
+        execute(&program, &[vec![ext_word(&v), ext_word(&w)]]).is_err(),
+        "values differing in the top coordinate passed assert_eq_ext"
+    );
+}

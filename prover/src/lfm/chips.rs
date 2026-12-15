@@ -208,7 +208,8 @@ pub mod balu {
 }
 
 // =========================================================================
-// LFM_XALU — Fp3 ALU on word lanes 0–2 (w³ = 2)
+// LFM_XALU — extension ALU: Fp3 on word lanes 0–2 (w³ = 2), or Fp4 on all four
+// lanes (v⁴ = 7) under the PoC feature `ext4`
 // =========================================================================
 
 pub mod xalu {

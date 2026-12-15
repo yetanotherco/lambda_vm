@@ -95,9 +95,11 @@ impl Cell {
         DigestVal(self.0)
     }
 
-    /// Reinterpret as an ext value. Sound by construction: every ext-typed
-    /// bus receive carries a constant zero in lane 3, so a word whose lane 3
-    /// is nonzero makes the program unprovable (and the executor errors).
+    /// Reinterpret as an ext value. Sound by construction: on the cubic every
+    /// ext-typed bus receive carries a constant zero in lane 3, so a word whose
+    /// lane 3 is nonzero makes the program unprovable (and the executor
+    /// errors). Under the PoC feature `ext4` the quartic uses all four lanes:
+    /// every word is an ext value and no lane is left free (EXT4-MAP section 10).
     pub fn as_ext(&self) -> Ext {
         Ext(self.0)
     }
