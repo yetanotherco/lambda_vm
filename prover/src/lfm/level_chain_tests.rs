@@ -1102,7 +1102,9 @@ fn the_fixed_chains_levels_from_3_take_tail_16_and_the_guard_bounds_that_layout(
 fn the_fixed_chain_wraps_no_earlier_than_level_3_under_the_guard() {
     use super::levels::{ChainKind, FIXED_DEPTH3_LEVEL, wrap_min_level};
     assert_eq!(
-        wrap_min_level(ChainKind::Bound([3; multilinear::whir_hash::WHIR_DIGEST_BYTES])),
+        wrap_min_level(ChainKind::Bound(
+            [3; multilinear::whir_hash::WHIR_DIGEST_BYTES]
+        )),
         2,
         "today's chain"
     );
@@ -1125,7 +1127,15 @@ fn the_depth3_line_is_inclusive_and_one_byte_over_is_depth_4() {
     use super::levels_file::FIXED_STATEMENT_CAP;
     assert_eq!(
         (FIXED_FILE_FRAME, FIXED_STATEMENT_CAP, FIXED_FILE_LINE),
-        (18, 1_280, if cfg!(feature = "security-160") { 614_400 } else { 307_200 })
+        (
+            18,
+            1_280,
+            if cfg!(feature = "security-160") {
+                614_400
+            } else {
+                307_200
+            }
+        )
     );
     let at = FIXED_FILE_LINE - FIXED_FILE_FRAME - FIXED_STATEMENT_CAP;
     assert!(fits_under(at, FIXED_FILE_LINE), "at the line: depth 3");

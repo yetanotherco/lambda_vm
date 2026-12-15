@@ -143,7 +143,11 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
         let is_last = index == 3;
         let child = child_of(&builds[index - 2], &proofs[index - 2]);
         let kind = ChainKind::after(&child.artifacts);
-        assert_eq!(kind, ChainKind::FixedClosing, "level {index}: above a closing level");
+        assert_eq!(
+            kind,
+            ChainKind::FixedClosing,
+            "level {index}: above a closing level"
+        );
         let (leg, _) = next_program(&child, index, false).expect("the level program emits");
         assert_eq!(
             leg.lean_tail,
@@ -214,7 +218,12 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
     #[cfg(feature = "blake2b-320")]
     for (k, b) in builds.iter().enumerate() {
         let a = &b.artifacts;
-        assert_ne!(a.program_id[32..], [0u8; 8], "level {}: the id's tail", k + 1);
+        assert_ne!(
+            a.program_id[32..],
+            [0u8; 8],
+            "level {}: the id's tail",
+            k + 1
+        );
         for r in roots(a) {
             assert_ne!(r[32..], [0u8; 8], "level {}: a root's tail", k + 1);
         }
@@ -274,7 +283,10 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
             .map_err(|e| format!("{e:?}"))
     });
     println!("CLOSE160 level 3 leg over a closing root with its last byte changed: {r:?}");
-    assert!(r.is_err(), "a closing root's last byte is not bound in-guest");
+    assert!(
+        r.is_err(),
+        "a closing root's last byte is not bound in-guest"
+    );
 
     // One level-1 word changed under the last level.
     let mut changed = proofs[2].public_words.clone();
@@ -325,7 +337,10 @@ fn close160_level3_shape_cuts_b3l_and_b2l_rows_at_tail_16() {
     #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
     {
         assert!(b2 > 0, "the leg hashes with the B2L instruction");
-        assert!(!shape.b2l_heads().is_empty(), "the B2L rows are in the shape");
+        assert!(
+            !shape.b2l_heads().is_empty(),
+            "the B2L rows are in the shape"
+        );
         assert!(
             shape.b2l_rounds().iter().sum::<usize>() >= super::blake2b_lean::ROUNDS * b2,
             "every B2L round row has a padded row"

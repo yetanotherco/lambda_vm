@@ -423,7 +423,12 @@ fn the_fixed_chains_leg_refuses_a_forged_word_and_only_its_closure_does() {
         let e = fixed_on_one_card(ChainKind::FixedClosing, indexed, split)
             .expect_err("the fixed chain on two cards");
         assert!(e.contains("one card only"), "{e}");
-        fixed_on_one_card(ChainKind::Bound([1; multilinear::whir_hash::WHIR_DIGEST_BYTES]), indexed, split).expect("today's chain");
+        fixed_on_one_card(
+            ChainKind::Bound([1; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+            indexed,
+            split,
+        )
+        .expect("today's chain");
     }
 }
 
