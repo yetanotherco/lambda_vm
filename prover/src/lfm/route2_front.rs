@@ -105,11 +105,10 @@ pub(crate) mod b2 {
                 s.len()
             ));
         }
-        let lanes: Vec<u32> = m
-            .h
-            .iter()
-            .flat_map(|w| [*w as u32, (*w >> 32) as u32])
-            .collect();
+        let lanes: Vec<u32> =
+            m.h.iter()
+                .flat_map(|w| [*w as u32, (*w >> 32) as u32])
+                .collect();
         Ok(FrontSeed {
             cv: core::array::from_fn(|i| lanes[i]),
             counter: m.counter as u32,
@@ -299,14 +298,7 @@ pub(crate) fn descriptor_v5_with(
     seed: &FrontSeed,
     output: &[u8],
     legacy_id: &super::route2_descriptor::DescDigest,
-) -> Result<
-    (
-        Vec<u64>,
-        super::route2_descriptor::DescDigest,
-        Vec<u64>,
-    ),
-    String,
-> {
+) -> Result<(Vec<u64>, super::route2_descriptor::DescDigest, Vec<u64>), String> {
     use super::route2_descriptor::{IDENTITY_WORDS, identity_words};
     let (v4_words, _, v4_arena) = super::route2_routing::descriptor_v4_with(
         statement_id,
@@ -320,7 +312,8 @@ pub(crate) fn descriptor_v5_with(
     // v4 opens with the identity's words (four big-endian `u64`s; its limbs in a 40-byte build):
     // v5 replaces exactly those with the limbs.
     let v4_identity = identity_words(statement_id);
-    if v4_words[..IDENTITY_WORDS] != v4_identity[..] || v4_arena[..IDENTITY_WORDS] != v4_identity[..]
+    if v4_words[..IDENTITY_WORDS] != v4_identity[..]
+        || v4_arena[..IDENTITY_WORDS] != v4_identity[..]
     {
         return Err("route 2: descriptor v4 does not open with the identity's words".into());
     }
@@ -480,15 +473,27 @@ mod tests {
     /// layout, so their versions must be pairwise distinct (or two prefixes coincide).
     #[test]
     fn every_descriptor_version_is_distinct() {
-        use super::super::route2_descriptor::DESCRIPTOR_VERSION;
+        use super::super::route2_descriptor::{DESCRIPTOR_VERSION, suite_version};
         use super::super::route2_routing::{DESCRIPTOR_V2, DESCRIPTOR_V3, DESCRIPTOR_V4};
-        let v = [
+        let base = [
             DESCRIPTOR_VERSION,
             DESCRIPTOR_V2,
             DESCRIPTOR_V3,
             DESCRIPTOR_V4,
             DESCRIPTOR_V5,
         ];
+        // Both suites' version spaces: the 128-bit numbers and the 160-bit `0xA0_0000 | v`; the
+        // build's prefixes carry its own space's.
+        let mut v = base.to_vec();
+        v.extend(base.iter().map(|&x| 0x00A0_0000 | x));
+        for &x in &base {
+            let want = if cfg!(feature = "blake2b-320") {
+                0x00A0_0000 | x
+            } else {
+                x
+            };
+            assert_eq!(suite_version(x), want, "the build's version space");
+        }
         for i in 0..v.len() {
             for j in i + 1..v.len() {
                 assert_ne!(v[i], v[j], "descriptor versions {i} and {j}");
