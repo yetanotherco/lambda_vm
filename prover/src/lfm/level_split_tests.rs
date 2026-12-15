@@ -9,86 +9,14 @@
 //! claims arrive wrong (the closing opening built from them is refused by the
 //! coordinator's check), and when the worker sends nothing.
 
+use super::level_split_probe::{PairExchange, Receipt, Receipts};
 use super::wlfm::{
-    Committed, GroupExchange, OpenedGroups, WlfmLevers, WlfmPrep, WlfmProof, WlfmProving,
-    WlfmRate, build_wlfm_under, execute_and_fill, prove_wlfm, prove_wlfm_traces_observed,
+    GroupExchange, OpenedGroups, WlfmLevers, WlfmPrep, WlfmProof, WlfmProving, WlfmRate,
+    build_wlfm_under, execute_and_fill, prove_wlfm, prove_wlfm_traces_observed,
     prove_wlfm_traces_split, test_format, verify_wlfm,
 };
-use crate::tables::types::{FEE, GoldilocksExtension};
+use crate::tables::types::FEE;
 use multilinear::whir_commit::Commitment;
-use std::sync::mpsc;
-
-type Receipt = (usize, Committed<GoldilocksExtension>);
-type Receipts = Vec<Receipt>;
-
-enum PairMessage {
-    Receipts(Receipts),
-    Parts(Commitment, OpenedGroups),
-}
-
-/// One side of a split level in one process: the peer is the other end of
-/// two channels.
-pub(super) struct PairExchange {
-    own: Vec<usize>,
-    assembles: bool,
-    tx: mpsc::Sender<PairMessage>,
-    rx: mpsc::Receiver<PairMessage>,
-}
-
-impl PairExchange {
-    /// The coordinator's end (every group not in `worker`) and the worker's.
-    pub(super) fn pair(groups: usize, worker: &[usize]) -> (Self, Self) {
-        let (to_worker, from_coordinator) = mpsc::channel();
-        let (to_coordinator, from_worker) = mpsc::channel();
-        let coordinator = Self {
-            own: (0..groups).filter(|g| !worker.contains(g)).collect(),
-            assembles: true,
-            tx: to_worker,
-            rx: from_worker,
-        };
-        let worker = Self {
-            own: worker.to_vec(),
-            assembles: false,
-            tx: to_coordinator,
-            rx: from_coordinator,
-        };
-        (coordinator, worker)
-    }
-}
-
-impl GroupExchange for PairExchange {
-    fn own(&self, _groups: usize) -> Vec<usize> {
-        self.own.clone()
-    }
-
-    fn assembles(&self) -> bool {
-        self.assembles
-    }
-
-    fn receipts(&mut self, own: &[Receipt]) -> Result<Receipts, String> {
-        self.tx
-            .send(PairMessage::Receipts(own.to_vec()))
-            .map_err(|_| "the peer left")?;
-        match self.rx.recv().map_err(|_| "the peer left")? {
-            PairMessage::Receipts(peer) => Ok(peer),
-            PairMessage::Parts(..) => Err("parts before receipts".into()),
-        }
-    }
-
-    fn send_parts(&mut self, seal: &Commitment, own: OpenedGroups) -> Result<(), String> {
-        self.tx
-            .send(PairMessage::Parts(*seal, own))
-            .map_err(|_| "the peer left".into())
-    }
-
-    fn peer_parts(&mut self, seal: &Commitment) -> Result<OpenedGroups, String> {
-        match self.rx.recv().map_err(|_| "the peer left")? {
-            PairMessage::Parts(peer_seal, parts) if peer_seal == *seal => Ok(parts),
-            PairMessage::Parts(..) => Err("the peer's parts are under another front".into()),
-            PairMessage::Receipts(_) => Err("receipts after the front".into()),
-        }
-    }
-}
 
 /// How the worker's side misbehaves in a case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +56,7 @@ impl GroupExchange for Contributor {
         match self.case {
             Worker::Honest | Worker::Absent => {}
             Worker::Lost => {
-                let (tx, _) = mpsc::channel();
-                drop(std::mem::replace(&mut self.end.tx, tx));
+                self.end.hang_up();
                 return Ok(());
             }
             Worker::TamperedArgue => {

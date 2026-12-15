@@ -147,6 +147,8 @@ mod chip_records_card_tests;
 mod chip_records_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod closing_tests;
+#[cfg(test)]
+mod level_split_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod level_split_tests;
 

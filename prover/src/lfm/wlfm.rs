@@ -1807,7 +1807,7 @@ fn commit_one(
     })
 }
 
-fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
+pub(crate) fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
     let shapes = artifacts.shapes(&artifacts.airs());
     artifacts
         .groups()

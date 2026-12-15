@@ -6144,6 +6144,13 @@ fn prove_block_levels_core<B>(
             if !landed.iter().all(|&l| l) {
                 return Err("phase B ended before level 1 had every group".into());
             }
+            // Tests only (route 2 pair stage 2 probe): level 1's arena kept whole.
+            #[cfg(test)]
+            super::level_split_probe::keep_arena(|| {
+                held.iter()
+                    .flat_map(|piece| piece.get().into_iter().flatten().copied())
+                    .collect()
+            });
             let execution = ex
                 .finish()
                 .map_err(|e| format!("level 1's execution: {e:?}"))?;
@@ -6602,6 +6609,10 @@ fn prove_block_levels_core<B>(
             .chips()
             .map(|chips| chips.upload_values())
             .unwrap_or_default();
+        // Tests only (route 2 pair stage 2 probe): level 1 proved split
+        // between two owners on this card before the whole prove.
+        #[cfg(test)]
+        super::level_split_probe::before_level1(&plan, &levels[0].build);
         let uploads = multilinear::pinned::upload_sources();
         let t = std::time::Instant::now();
         let proved = super::wlfm::prove_wlfm_traces_observed(
@@ -6615,6 +6626,8 @@ fn prove_block_levels_core<B>(
         let level1_proved = now();
         drop(piece_tx);
         let proved = proved?;
+        #[cfg(test)]
+        super::level_split_probe::after_level1(&proved, t.elapsed().as_secs_f64());
         // The points the file carries: level 1's proof replayed against its
         // shape, then its claims against the prover's own level-1 columns at
         // their points, on a thread of its own beside level 2. The columns
