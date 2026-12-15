@@ -142,7 +142,7 @@ pub struct Committed<E: IsField> {
     pub roots: Vec<Commitment>,
     pub answers: Vec<FieldElement<E>>,
     pub prepared_roots: Vec<Commitment>,
-    pub local_digests: Vec<[u8; 32]>,
+    pub local_digests: Vec<super::TableDigest>,
 }
 
 impl<E: IsField> Committed<E> {

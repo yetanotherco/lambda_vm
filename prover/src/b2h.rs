@@ -237,4 +237,121 @@ mod tests {
             );
         }
     }
+
+    /// A small local group for the table-digest tests: its layout, its
+    /// round-0 roots (40 bytes with nonzero tails under `blake2b-320`), its
+    /// answers and a chain config.
+    fn local_group() -> (
+        multilinear::stacking::StackedLayout,
+        Vec<Commitment>,
+        Vec<crate::tables::types::FEE>,
+        multilinear::whir_chain::ChainConfig,
+    ) {
+        use crate::tables::types::FEE;
+        use multilinear::whir_chain::{ChainConfig, ChainFormat, GrindBits};
+        let layout = multilinear::stacking::StackedLayout::build(&[4, 4, 4], 5).unwrap();
+        let config = ChainConfig {
+            log_blowup: 2,
+            log_folding: 2,
+            num_queries: 3,
+            grind: GrindBits::default(),
+            format: ChainFormat::DEFAULT,
+        }
+        .with_test_round_form(24);
+        let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), &config).len();
+        let roots: Vec<Commitment> = (0..trees).map(|k| bind_digest(&[b'r', k as u8])).collect();
+        let answers: Vec<FEE> = (0..layout.num_polys())
+            .map(|k| FEE::from(3 + 2 * k as u64))
+            .collect();
+        (layout, roots, answers, config)
+    }
+
+    /// Two real table digests ([`stark::multilinear_block::table_digest`]).
+    fn table_digests() -> Vec<stark::multilinear_block::TableDigest> {
+        use stark::multilinear_block::table_digest;
+        type T = multilinear::whir_hash::WhirSponge;
+        vec![
+            table_digest::<crate::tables::types::GoldilocksExtension, T>(4, 7, 0, &[]),
+            table_digest::<crate::tables::types::GoldilocksExtension, T>(5, 9, 2, &[]),
+        ]
+    }
+
+    /// ★ A table's digest is the block transcript hash's binding state over
+    /// [`stark::multilinear_block::TABLE_DIGEST_LABEL`] and its words,
+    /// serialized here by hand: one node wide. At 32-byte nodes (the default
+    /// and `blake2b-256`) it is `state()`, today's (03aee4d98's) digest byte
+    /// for byte, so a class key and every local transcript keep their bytes;
+    /// under `blake2b-320` it is the whole BLAKE2b-320 output, whose first
+    /// 32 bytes are the old digest and whose 8-byte tail is hash output.
+    #[test]
+    fn a_table_digest_is_the_binding_state_one_node_wide() {
+        use crypto::fiat_shamir::is_transcript::IsTranscript;
+        use stark::multilinear_block::{TABLE_DIGEST_LABEL, table_digest};
+        type T = multilinear::whir_hash::WhirSponge;
+        let digest = table_digest::<crate::tables::types::GoldilocksExtension, T>(4, 7, 2, &[]);
+        assert_eq!(digest.len(), WHIR_DIGEST_BYTES);
+        // The words by hand: height, width, preprocessed count, no interaction.
+        let mut bytes = TABLE_DIGEST_LABEL.to_vec();
+        for word in [4u64, 7, 2, 0] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let mut by_hand = multilinear::whir_hash::whir_sponge();
+        by_hand.append_bytes(&bytes);
+        assert_eq!(
+            digest.to_vec(),
+            by_hand.binding_state(),
+            "the binding state"
+        );
+        assert_eq!(digest[..32], by_hand.state(), "the squeeze is its head");
+        #[cfg(not(feature = "blake2b-320"))]
+        assert_eq!(
+            digest.to_vec(),
+            by_hand.state().to_vec(),
+            "at 32-byte nodes the digest is today's `state()`"
+        );
+        #[cfg(feature = "blake2b-320")]
+        {
+            use digest::Digest;
+            assert_eq!(WHIR_DIGEST_BYTES, 40);
+            assert_ne!(digest[32..], [0u8; 8], "the tail is hash output");
+            // An independent BLAKE2b-320 of the same bytes.
+            let want: [u8; 40] = crypto::hash::blake2b::Blake2b320::digest(&bytes).into();
+            assert_eq!(digest, want, "BLAKE2b-320 of the label and the words");
+        }
+    }
+
+    /// ★ Every byte of every table digest, its BLAKE2b-320 tail (bytes 32..40)
+    /// included, moves a local group's `(z_g, α_g)`
+    /// ([`stark::multilinear_block::local_challenges`]).
+    #[test]
+    fn every_byte_of_a_table_digest_moves_the_local_challenges() {
+        use stark::multilinear_block::local_challenges;
+        use stark::multilinear_table::batched::LocalBinding;
+        type T = multilinear::whir_hash::WhirSponge;
+        let (layout, roots, answers, config) = local_group();
+        let digests = table_digests();
+        let at = |digests: &[stark::multilinear_block::TableDigest]| {
+            let (z, alpha, _) = local_challenges::<crate::tables::types::GoldilocksExtension, T>(
+                2,
+                &layout,
+                &roots,
+                &answers,
+                digests,
+                &config,
+                LocalBinding::ALL,
+            )
+            .expect("the local challenges");
+            (z, alpha)
+        };
+        let base = at(&digests);
+        for t in 0..digests.len() {
+            for k in 0..WHIR_DIGEST_BYTES {
+                let mut moved = digests.clone();
+                moved[t][k] ^= 1;
+                let (z, alpha) = at(&moved);
+                assert_ne!(z, base.0, "digest {t} byte {k} moves z_g");
+                assert_ne!(alpha, base.1, "digest {t} byte {k} moves alpha_g");
+            }
+        }
+    }
 }

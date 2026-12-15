@@ -409,7 +409,7 @@ fn local_state_first() -> bool {
 /// commit-time prefix.
 struct PlanLocal {
     buses: Vec<u64>,
-    digests: Vec<[u8; 32]>,
+    digests: Vec<stark::multilinear_block::TableDigest>,
     /// Each group's two LogUp classes ([`Shapes::classes`]), `None` for a
     /// group that argues no local lookup: split once at derive, shared by
     /// groups of one definition, and read by the cost, the emission and the
@@ -427,7 +427,7 @@ struct PlanLocal {
 /// keeps groups of one family list at different heights apart; it is real
 /// (not zero) for every local group because the frame admits LOCAL_BYTES
 /// only in a group with a local sender.
-type ClassKey = Vec<([u8; 32], String, usize, usize)>;
+type ClassKey = Vec<(stark::multilinear_block::TableDigest, String, usize, usize)>;
 
 /// A marked level program and the seconds of its walk and its compile
 /// ([`WhirBlockPlan::closed_block_program_marked_timed`]).
@@ -2275,7 +2275,7 @@ fn class_key(
     list: &[usize],
     refs: &[&DynAir<'_>],
     owned: &Shapes<'_>,
-    digests: &[[u8; 32]],
+    digests: &[stark::multilinear_block::TableDigest],
 ) -> ClassKey {
     list.iter()
         .zip(&owned.layouts)
@@ -2284,7 +2284,7 @@ fn class_key(
             let name = refs[t].name();
             let family = name.split('[').next().unwrap_or(name).to_string();
             let digest = if local_fault!(KeyWithoutDigest) {
-                [0; 32]
+                [0; multilinear::whir_hash::WHIR_DIGEST_BYTES]
             } else {
                 *digest
             };

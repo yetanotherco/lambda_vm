@@ -5572,7 +5572,7 @@ pub(crate) fn local_digests<'r, T>(
     groups: &[Vec<u32>],
     shapes: &[(usize, usize)],
     air_of: impl Fn(usize) -> Option<AirRef<'r>>,
-) -> Result<Vec<[u8; 32]>, Error>
+) -> Result<Vec<multilinear_block::TableDigest>, Error>
 where
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
 {
@@ -5583,7 +5583,7 @@ where
     // the height, the width and the preprocessed count — so two tables
     // share a digest only when their digests are the same.
     type Key = (usize, usize, usize, usize, usize);
-    let mut seen: Vec<(Key, [u8; 32])> = Vec::new();
+    let mut seen: Vec<(Key, multilinear_block::TableDigest)> = Vec::new();
     for group in groups {
         let airs: Vec<AirRef<'r>> = group
             .iter()
@@ -5596,7 +5596,7 @@ where
             .any(|air| local_bytes::sends_local(air.bus_interactions()));
         for (&i, air) in group.iter().zip(&airs) {
             if !local {
-                digests.push([0u8; 32]);
+                digests.push([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]);
                 continue;
             }
             let &(width, num_vars) = shapes
