@@ -5227,7 +5227,15 @@ fn emit_leaf_over(
     mut marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
     let mut at = 0u32;
+    let _ = r2prof::take();
+    let f0 = b.instrs().len();
     let front = emit_leaf_front(b, plan, &mut at)?;
+    #[cfg(feature = "parallel")]
+    if marks.is_some() {
+        r2prof_line(b, "front", f0, b.instrs().len());
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = f0;
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
         m.arena_ends.push(at);
@@ -5241,6 +5249,8 @@ fn emit_leaf_over(
         let i0 = b.instrs().len();
         outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
         if stamping {
+            #[cfg(feature = "parallel")]
+            r2prof_line(b, &format!("g={g}"), i0, b.instrs().len());
             let p1 = r2t_probe();
             eprintln!(
                 "R2T WALK g={g} class={} secs={:.4} instrs={} in(typed,local,env)=[{:.4}, {:.4}, {:.4}]",
@@ -5261,9 +5271,16 @@ fn emit_leaf_over(
         }
         super::verify_stamps::mark_part_end(b.emitted());
     }
+    let t0 = b.instrs().len();
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
     );
+    #[cfg(feature = "parallel")]
+    if stamping && b.instrs().len() >= t0 {
+        r2prof_line(b, "tail", t0, b.instrs().len());
+    }
+    #[cfg(not(feature = "parallel"))]
+    let _ = t0;
     Ok(())
 }
 
@@ -5375,8 +5392,11 @@ fn emit_leaf_front(
     let (front, r2_desc, r2_out, r2_digest) = match &plan.route2_leaf {
         Some(l) if plan.r2_front() => {
             let (carried, answers) = hint_front(b, plan, arena, at);
+            r2prof::mark("front-hints", b.instrs().len());
             let desc = l.emit_descriptor(b, arena, at)?;
+            r2prof::mark("descriptor", b.instrs().len());
             let live = r2_front_live(b, plan, &desc.v4)?;
+            r2prof::mark("front-live", b.instrs().len());
             #[cfg(feature = "r2-fault")]
             let seed = match super::route2_open::r2_fault_front_shadow() {
                 Some(_) => {
@@ -8930,6 +8950,7 @@ fn emit_leaf_group(
     };
     #[cfg(test)]
     stage_marks::mark("routed-cells", b.emitted());
+    r2prof::mark("routed-cells", b.instrs().len());
     // A group under local lookups argues its local class first, on its
     // own transcript: its commit-time one, continued.
     let planning = batched_cap(config)?;
@@ -9063,6 +9084,7 @@ fn emit_leaf_group(
     };
     #[cfg(test)]
     stage_marks::mark("local-argue", b.emitted());
+    r2prof::mark("local-argue", b.instrs().len());
     let mut fork = front.front.transcript.clone();
     fork.absorb_const_bytes(&(g as u64).to_le_bytes());
     // The local argue's state, before anything else on the fork: it binds
@@ -9771,6 +9793,7 @@ fn emit_leaf_group(
     }
     #[cfg(test)]
     stage_marks::mark("walk", b.emitted());
+    r2prof::mark("walk", b.instrs().len());
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
@@ -9864,6 +9887,7 @@ fn emit_leaf_group(
     let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
     #[cfg(test)]
     stage_marks::mark("ood-point", b.emitted());
+    r2prof::mark("ood-point", b.instrs().len());
     let chain = plan.chain_shape(layout.n_stack());
     // Packer / arena layout (review R-ROUTE2-H1-CLOSING M2): the replacing `-chain` leaf hints a
     // variable group's chain at its class envelope's fixed offsets (`at` advances by the class
@@ -10122,6 +10146,7 @@ fn emit_leaf_group(
 
     #[cfg(test)]
     stage_marks::mark("opening", b.emitted());
+    r2prof::mark("opening", b.instrs().len());
     // Route 2 (B7a mode): the fork the carried chain left, for the prepared handoff's
     // differential below.
     let pre_prepared = plan.route2_leaf.as_ref().map(|_| fork.clone());
@@ -10253,6 +10278,7 @@ fn emit_leaf_group(
     }
     #[cfg(test)]
     stage_marks::mark("prepared", b.emitted());
+    r2prof::mark("prepared", b.instrs().len());
     // Route 2, piece 10's first slice (B7a mode, a routed group): the carried opening's entry on
     // the column stream from the fork phase C's last constraint round left, asserted equal to the
     // native opening's `γ` on the same proof.
@@ -10405,6 +10431,7 @@ fn emit_leaf_group(
     }
     #[cfg(test)]
     stage_marks::mark("carried-entry", b.emitted());
+    r2prof::mark("carried-entry", b.instrs().len());
     Ok(walk.outputs.to_vec())
 }
 
@@ -13249,6 +13276,70 @@ pub(crate) enum LabelRegime {
 #[cfg(test)]
 #[path = "route2_cache_tests.rs"]
 mod route2_cache_tests;
+
+/// R2PROF (diagnostic, PoC): where the leaf's stages end, by index into the builder's current
+/// instructions; [`r2prof_line`] prints a part's rows by chip between its marks.
+pub(crate) mod r2prof {
+    use std::cell::RefCell;
+    thread_local! {
+        static MARKS: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    pub(crate) fn mark(stage: &'static str, at: usize) {
+        MARKS.with(|m| m.borrow_mut().push((stage, at)));
+    }
+    pub(crate) fn take() -> Vec<(&'static str, usize)> {
+        MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()))
+    }
+}
+
+/// R2PROF: one part's instructions `from..to` cut at its marks, each segment's instructions and
+/// rows by chip (B2L / B3L compressions, extension and base ALU, selects, lanes, bit decompositions,
+/// caps).
+#[cfg(feature = "parallel")]
+fn r2prof_line(b: &LfmBuilder, label: &str, from: usize, to: usize) {
+    use super::compiler::{NUM_CHIPS, chip, chip_rows_of};
+    let marks = r2prof::take();
+    let instrs = b.instrs();
+    let mut start = from;
+    let mut parts = Vec::new();
+    let mut total = [0usize; NUM_CHIPS];
+    for (name, at) in marks
+        .into_iter()
+        .filter(|&(_, at)| at >= from && at <= to)
+        .chain(std::iter::once(("end", to)))
+    {
+        let mut rows = [0usize; NUM_CHIPS];
+        for i in &instrs[start..at] {
+            let (c, n) = chip_rows_of(i);
+            rows[c] += n;
+        }
+        for c in 0..NUM_CHIPS {
+            total[c] += rows[c];
+        }
+        parts.push(format!(
+            "{name}:i={} b2={} b3={} x={} ba={} sel={} ln={} bd={} cap={} h={}",
+            at - start,
+            rows[chip::B2L],
+            rows[chip::B3L],
+            rows[chip::XALU],
+            rows[chip::BALU],
+            rows[chip::SELECT] + rows[chip::MUX],
+            rows[chip::LANES],
+            rows[chip::BITDEC],
+            rows[chip::CAP] + rows[chip::CAP_READ],
+            rows[chip::HINT],
+        ));
+        start = at;
+    }
+    eprintln!(
+        "R2PROF {label} i={} rows={} b2={} b3={} | {}",
+        to - from,
+        total.iter().sum::<usize>(),
+        total[chip::B2L],
+        total[chip::B3L],
+        parts.join(" | ")
+    );
+}
 
 /// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
 #[cfg(test)]
