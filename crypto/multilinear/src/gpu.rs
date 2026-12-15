@@ -7551,16 +7551,65 @@ fn write_overlay(
     session: &math_cuda::whir_open::OpeningSession,
     overlay: &crate::commit_ood::PendingOverlay<OverlayField>,
 ) -> Result<(), crate::Error> {
-    let failed = |stage| crate::Error::DeviceFailed { stage };
     let (point, scale) = overlay.residual();
     if point.len() != session.num_vars() {
-        return Err(failed("overlay width"));
+        return Err(crate::Error::DeviceFailed {
+            stage: "overlay width",
+        });
     }
-    let raw = raw_point(point).ok_or_else(|| failed("overlay point"))?;
-    let scale = extension_raw(&scale).ok_or_else(|| failed("overlay scale"))?;
-    session
-        .add_scaled_eq(&raw, &scale)
-        .map_err(|_| failed("overlay weight"))
+    add_scaled_eq_by_halves(session, point, &scale, "overlay weight")
+}
+
+/// `weight += scale · eq(point, ·)` from `eq`'s two half tables
+/// ([`crate::eq::eq_halves`], `2·2^(n/2)` values built on the host) in one
+/// kernel, not a full `2^n` `eq` table on the card: at a level-1 stack that
+/// table is 4 GiB (ext4), allocated outside every reservation while a
+/// batched tree may hold the card, and its refusal failed the proof. The
+/// same weight, value for value. A failure prints the card's error.
+#[cfg(feature = "cuda")]
+fn add_scaled_eq_by_halves<E>(
+    session: &math_cuda::whir_open::OpeningSession,
+    point: &[math::field::element::FieldElement<E>],
+    scale: &math::field::element::FieldElement<E>,
+    stage: &'static str,
+) -> Result<(), crate::Error>
+where
+    E: math::field::traits::IsField + 'static,
+{
+    let failed = |stage| crate::Error::DeviceFailed { stage };
+    // In the card's extension, whatever `E` names it as.
+    let point: Vec<_> = point
+        .iter()
+        .map(to_overlay_field)
+        .collect::<Option<_>>()
+        .ok_or_else(|| failed(stage))?;
+    let scale = to_overlay_field(scale).ok_or_else(|| failed(stage))?;
+    let (lo_bits, his, los) = crate::eq::eq_halves(
+        core::slice::from_ref(&point),
+        core::slice::from_ref(&scale),
+        session.num_vars(),
+    )?;
+    let flatten = |tables: &[Vec<math::field::element::FieldElement<OverlayField>>]| {
+        let mut raw = Vec::with_capacity(tables.iter().map(|t| t.len() * EXT_DEGREE).sum());
+        for table in tables {
+            for value in table {
+                raw.extend_from_slice(&extension_raw(value)?);
+            }
+        }
+        Some(raw)
+    };
+    let hi = flatten(&his).ok_or_else(|| failed(stage))?;
+    let lo = flatten(&los).ok_or_else(|| failed(stage))?;
+    session.add_eq_tensor(&hi, &lo, 1, lo_bits).map_err(|e| {
+        eprintln!(
+            "[whir] {stage}: the card refused the weight update: {e:?} · {} variables · free {:?}",
+            session.num_vars(),
+            math_cuda::device::backend()
+                .ok()
+                .and_then(|be| be.device_mem_info()),
+        );
+        failed(stage)
+    })
 }
 
 /// Where the factors are: still in share form for the first rounds, or
@@ -8141,12 +8190,7 @@ impl OpeningFactors {
     where
         E: math::field::traits::IsField + 'static,
     {
-        let failed = |stage| crate::Error::DeviceFailed { stage };
-        let raw = raw_point(point).ok_or_else(|| failed("weight point"))?;
-        let scale = extension_raw(gamma).ok_or_else(|| failed("weight scale"))?;
-        self.materialize()?
-            .add_scaled_eq(&raw, &scale)
-            .map_err(|_| failed("weight"))
+        add_scaled_eq_by_halves(self.materialize()?, point, gamma, "weight")
     }
 
     /// `weight += Σ_j scales[j]·eq(points[j], ·)`: the round form's shift
