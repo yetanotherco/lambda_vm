@@ -695,3 +695,29 @@ fn b2l_wrap_seam_is_the_base_backend() {
     assert_eq!(node(&joint), host_joint.to_vec(), "joint leaf");
     assert_eq!(node(&byte), host_bytes, "transcript digest");
 }
+
+/// A lean program whose only compressions are BLAKE2b ones turns a select
+/// with one unread output into a one-output select (`Instr::Mux`), the rule
+/// the pieces' fold applies (`lean_selects` counts B3L or B2L rows). Without
+/// it a level built whole has no `LEAN_MUX` rows while the verifier's fold of
+/// the same level has them, the next level's programs differ, and the
+/// published file's last level decodes against the wrong shape.
+#[test]
+fn a_blake2b_only_lean_program_keeps_one_output_selects() {
+    use crate::lfm::builder::LfmBuilder;
+    use crate::lfm::edsl;
+    use crate::lfm::instr::Instr;
+    let mut b = LfmBuilder::new().with_b3_lean(true);
+    let felts: Vec<_> = (0..8u64).map(|v| b.felt_const(FE::from(v + 1))).collect();
+    let leaf = edsl::blake2b_felts(&mut b, 32, None, &felts);
+    let bit = b.bit_const(true);
+    let (kept, _unread) = b.select(bit, leaf.words[0], leaf.words[1]);
+    b.public(kept);
+    let source = b.finish();
+    assert!(source.instrs.iter().any(|i| matches!(i, Instr::B2l(_))));
+    assert!(!source.instrs.iter().any(|i| matches!(i, Instr::B3l(_))));
+    assert!(
+        source.instrs.iter().any(|i| matches!(i, Instr::Mux { .. })),
+        "the select with one unread output stays two-output"
+    );
+}
