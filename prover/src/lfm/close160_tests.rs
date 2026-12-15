@@ -517,3 +517,25 @@ fn close160_a_b2_only_shape_at_each_threshold() {
     }
     assert!(shape(0).is_empty(), "no compression, no lean table");
 }
+
+/// Lane 121 (box CPU; `CENSUS_ELF`, `CENSUS_FILES` a colon list of fixed files): the fixed chain's
+/// level-2 program census per file (rows by chip, front / groups / closing piece).
+#[test]
+#[ignore = "needs CENSUS_ELF and CENSUS_FILES; box CPU"]
+fn close160_fixed_level2_census() {
+    use super::last_level::ProofCompression;
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k}"));
+    let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let c = ProofCompression::Five;
+    for path in env("CENSUS_FILES").split(':') {
+        let bytes = std::fs::read(path).expect("fixed file");
+        let (_, file) = super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+            .expect("a fixed file");
+        let lines = super::levels::fixed_level2_census(&elf, &format, file.statement.view(), c)
+            .expect("the census");
+        for l in lines {
+            println!("L2CENSUS {path}: {l}");
+        }
+    }
+}

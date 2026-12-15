@@ -625,6 +625,55 @@ pub(crate) fn fixed_level1_artifacts(
     Ok(pre.commit(StackPlace::Host)?.artifacts)
 }
 
+/// Tests only (lane 121, the level-2 overhead): the fixed chain's level-2 program census for
+/// `statement`, built as [`fixed_chain`] builds it (level 1 committed on the host, no proof): the
+/// leg's rows by chip and its parts (front, each of level 1's groups, the closing piece).
+#[cfg(test)]
+pub(crate) fn fixed_level2_census(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    compression: ProofCompression,
+) -> Result<Vec<String>, String> {
+    let options = super::proof::block_base_options_under(&format.zf);
+    let plan = level_plan_with(
+        elf.into(),
+        &options,
+        format,
+        statement,
+        PreparedRootsFrom::KeyBuild,
+        None,
+        false,
+    )?;
+    let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
+    let (stop, last) = (compression.stop(), compression.last());
+    let rounds = level_rounds(&plan);
+    let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
+        prepare_level_packs_as(&program, rate, levers, rounds, false, false)
+    })?;
+    let build = pre.commit(StackPlace::Host)?;
+    let child = child_of_build(&plan, &build, 1);
+    let (out, _, census) = verify_stamps::record_with_census(|| {
+        let _ = verify_stamps::take_part_ends();
+        let program = super::wlfm_leg::levels_leg_program_unadmitted(&child)?;
+        verify_stamps::census_program(2, &program);
+        Ok::<_, String>(())
+    });
+    out?;
+    let mut lines = vec![format!(
+        "level 1: {} groups {:?} · closing stack polys {}",
+        build.artifacts.sizes.len(),
+        build.artifacts.sizes,
+        build
+            .artifacts
+            .stacks
+            .first()
+            .map_or(0, |s| s.layout.num_polys())
+    )];
+    lines.extend(census);
+    Ok(lines)
+}
+
 /// Route 2's fixed chain, final reviews M1 (Fable): level 1's program through the admission
 /// validator (write-once, read-after-write, acyclicity, bounded multiplicities, arenas, groups), as
 /// today's verifier validates every level. Levels 2 on are validated where they are emitted
