@@ -35,6 +35,8 @@ blake2b-256 = ["prover/blake2b-256"]
 blake2b-320 = ["prover/blake2b-320"]
 # PoC: the quartic challenge extension.
 ext4 = ["prover/ext4"]
+# PoC: WHIR queries for a 160-bit target.
+security-160 = ["prover/security-160"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]
 # GPU profiling build (Nsight): CUDA prover + instruments spans + NVTX ranges.
