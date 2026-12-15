@@ -71,6 +71,7 @@ pub mod pinned_poc;
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
+pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;

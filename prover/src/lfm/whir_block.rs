@@ -2209,6 +2209,29 @@ impl WhirBlockPlan {
             .is_some_and(|r| r.chain && r.replace)
     }
 
+    /// Route 2's fixed mode: the tuple words of the level-1 program's cache key
+    /// ([`super::program_cache`]): the class sequence, the leaf's geometry and modes, the carried
+    /// capacities (entry data of the tuple), the frame's ELF digest and the plan's lean tail rule.
+    /// The caller adds the format, options and compression. `None` outside the fixed mode (one
+    /// program a block).
+    pub(crate) fn r2_fixed_program_words(&self) -> Option<Vec<u8>> {
+        let l = self.route2_leaf.as_ref().filter(|_| self.r2_fixed())?;
+        let stair = l.caps_of as usize == super::route2_routing::route_caps_stair as usize;
+        let mut w = format!(
+            "classes={}|stair={stair}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}",
+            l.classes,
+            l.chain,
+            l.replace,
+            l.carried,
+            self.greedy_lean_tail,
+            super::levels::level_lean_tail(1),
+            self.wrap_hash(),
+        )
+        .into_bytes();
+        w.extend_from_slice(self.frame.decoded.elf_digest());
+        Some(w)
+    }
+
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
     /// modes; `None` otherwise).
     pub(crate) fn r2_descriptor_digest(&self) -> Option<&super::route2_descriptor::DescDigest> {
