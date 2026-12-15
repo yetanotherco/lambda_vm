@@ -601,13 +601,32 @@ pub fn prep_t_last(prep: &[FE]) -> (u64, bool) {
 /// One compression's head row and twelve round rows from its instruction group `prep` (a
 /// compiled program's `B2L_HEAD` row) and the executor's record `values`.
 pub fn fill_compression(head_row: &mut [FE], rounds: &mut [FE], prep: &[FE], values: &B2lValues) {
+    let (tag, v0, m) = compression_start(prep, values);
+    let fs = fill_rounds(rounds, tag, &v0, &m);
+    fill_head_values(head_row, prep, values, &fs);
+}
+
+/// A compression's tag, its work vector before round 0 and its message words, from its
+/// instruction group `prep` and record `values`.
+fn compression_start(prep: &[FE], values: &B2lValues) -> (u64, [u64; 16], [u64; 16]) {
     let (t, last) = prep_t_last(prep);
     let tag = prep[head::TAG].canonical();
     let m: [u64; 16] = core::array::from_fn(|i| {
         u64::from_le_bytes(values.block[8 * i..8 * i + 8].try_into().expect("8 bytes"))
     });
-    let v0 = executor::blake2::init(&values.h, [t, 0], last);
-    let fs = fill_rounds(rounds, tag, &v0, &m);
+    (tag, executor::blake2::init(&values.h, [t, 0], last), m)
+}
+
+/// [`fill_compression`]'s twelve round rows alone.
+pub fn fill_compression_rounds(rounds: &mut [FE], prep: &[FE], values: &B2lValues) {
+    let (tag, v0, m) = compression_start(prep, values);
+    fill_rounds(rounds, tag, &v0, &m);
+}
+
+/// [`fill_compression`]'s head row alone: the final state computed natively, no round rows.
+pub fn fill_compression_head(head_row: &mut [FE], prep: &[FE], values: &B2lValues) {
+    let (_, v0, m) = compression_start(prep, values);
+    let fs = executor::blake2::rounds_from(v0, &m, 0, ROUNDS as u64);
     fill_head_values(head_row, prep, values, &fs);
 }
 

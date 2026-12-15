@@ -829,3 +829,82 @@ fn a_blake2b_only_lean_program_keeps_one_output_selects() {
         "the select with one unread output stays two-output"
     );
 }
+
+/// The B2L chunks filled narrow block by block (`b2l_fill_narrow`, the production path) hold the
+/// same cells and byte-table counts as the wide fill (`b2l_fill_wide`), on a chain of blocks cut
+/// into several chunks (`B2L_FILL_N` blocks, 600 by default). Each fill prints the process's
+/// peak-RSS growth over it and its held narrow bytes; the first fill's growth is its own peak
+/// (`B2L_FILL_FIRST=wide` runs the wide fill first).
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+#[test]
+fn b2l_narrow_fill_matches_the_wide_fill() {
+    use crate::lfm::b3l_tables::{B3lHold, HeldTable, b2l_fill_narrow, b2l_fill_wide};
+    use crate::lfm::compiler::compile;
+    use crate::lfm::executor::execute;
+    let n: usize = std::env::var("B2L_FILL_N")
+        .ok()
+        .map(|v| v.parse().expect("a block count"))
+        .unwrap_or(600);
+    let msg: Vec<u8> = (0..n * BLOCK_BYTES)
+        .map(|i| ((i as u32).wrapping_mul(0x9E37_79B9) >> 24) as u8)
+        .collect();
+    let mut b = crate::lfm::builder::LfmBuilder::new();
+    let o = emit_hash(&mut b, &msg, 32);
+    for c in &o.words {
+        b.public(*c);
+    }
+    let program = compile(b.finish());
+    let exec = execute(&program, &[]).expect("executes");
+    let records = &exec.records.b2l;
+    assert_eq!(records.len(), n);
+    let max_rss = || {
+        let mut u: libc::rusage = unsafe { core::mem::zeroed() };
+        // SAFETY: `u` is a valid out-pointer for `getrusage`.
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        let scale = if cfg!(target_os = "macos") { 1 } else { 1024 };
+        u.ru_maxrss as u64 * scale
+    };
+    let held = |t: &[HeldTable]| -> usize {
+        t.iter()
+            .map(|h| match h {
+                HeldTable::Narrow(p) => p.data().len(),
+                _ => panic!("held narrow"),
+            })
+            .sum()
+    };
+    let run = |wide: bool| {
+        let before = max_rss();
+        let t = std::time::Instant::now();
+        let out = if wide {
+            b2l_fill_wide(&program, records, B3lHold::Narrow)
+        } else {
+            b2l_fill_narrow(&program, records).expect("every value fits its column")
+        };
+        println!(
+            "B2L fill {} n={n}: peak RSS growth {} bytes · held {} + {} narrow bytes · {:.3}s",
+            if wide { "wide" } else { "narrow" },
+            max_rss().saturating_sub(before),
+            held(&out.0),
+            held(&out.1),
+            t.elapsed().as_secs_f64()
+        );
+        out
+    };
+    let (narrow, wide) = if std::env::var("B2L_FILL_FIRST").as_deref() == Ok("wide") {
+        let w = run(true);
+        (run(false), w)
+    } else {
+        let nw = run(false);
+        (nw, run(true))
+    };
+    assert!(narrow.0.len() > 1, "several round chunks");
+    for (a, b) in narrow.0.iter().zip(&wide.0).chain(narrow.1.iter().zip(&wide.1)) {
+        assert_eq!((a.rows(), a.cols()), (b.rows(), b.cols()));
+        for c in 0..a.cols() {
+            assert!(a.column(c) == b.column(c), "column {c} differs");
+        }
+    }
+    assert_eq!(narrow.0.len(), wide.0.len());
+    assert_eq!(narrow.1.len(), wide.1.len());
+    assert!(narrow.2.counts == wide.2.counts, "byte-table counts differ");
+}
