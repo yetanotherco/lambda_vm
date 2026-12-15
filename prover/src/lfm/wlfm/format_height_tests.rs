@@ -13,6 +13,7 @@ fn stated_heights_stop_at_the_format_chunk_caps() {
                 muxes: vec![8],
                 caps: vec![8],
                 cap_reads: vec![8],
+                ..B3lShape::default()
             },
         )
     };

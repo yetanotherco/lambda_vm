@@ -281,6 +281,8 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
         && within(&b3l.muxes, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.caps, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.cap_reads, super::b3l_tables::MUX_CHUNK_LOG)
+        && within(b3l.b2l_rounds(), super::b3l_tables::CHUNK_LOG)
+        && within(b3l.b2l_heads(), super::b3l_tables::CHUNK_LOG)
 }
 
 #[cfg(test)]
@@ -2401,6 +2403,9 @@ pub(crate) enum TableSource {
     /// The lean round rows `[from, from + padded)` of a program of
     /// `compressions` compressions (each row a function of the two).
     Rounds { from: usize, compressions: usize },
+    /// The `B2L_ROUND` rows `[from, from + padded)` of a program of
+    /// `compressions` BLAKE2b compressions (each row a function of the two).
+    B2lRounds { from: usize, compressions: usize },
     /// The lean byte table's fixed columns.
     Bytes,
 }
@@ -2470,6 +2475,7 @@ pub(crate) fn table_rows(
     }
     let b3l = B3lShape::of_rows_with_tail(
         rows.real[chip::B3L],
+        rows.real[chip::B2L],
         rows.real[chip::MUX],
         rows.real[chip::CAP],
         rows.real[chip::CAP_READ],
@@ -2506,6 +2512,20 @@ pub(crate) fn table_rows(
             }
         };
         chunked(chip::B3L, &b3l.heads, &mut tables);
+        let b2l_compressions = rows.real[chip::B2L];
+        let mut start = 0usize;
+        for &padded_rows in b3l.b2l_rounds() {
+            tables.push(TableRows {
+                source: TableSource::B2lRounds {
+                    from: start,
+                    compressions: b2l_compressions,
+                },
+                width: super::blake2b_lean::round::PREP_WIDTH,
+                padded: padded_rows,
+            });
+            start += padded_rows;
+        }
+        chunked(chip::B2L, b3l.b2l_heads(), &mut tables);
         tables.push(TableRows {
             source: TableSource::Bytes,
             width: super::blake3_lean::table::PREP_WIDTH,
@@ -2797,7 +2817,10 @@ pub(crate) fn prepare_wlfm_built(
             }
             (Some(_), _) => false,
             (None, TableSource::Chip { real, .. }) => k >= lfm_tables && g.group.real_rows == real,
-            (None, TableSource::Rounds { .. } | TableSource::Bytes) => k >= lfm_tables,
+            (
+                None,
+                TableSource::Rounds { .. } | TableSource::B2lRounds { .. } | TableSource::Bytes,
+            ) => k >= lfm_tables,
             (None, TableSource::Range { .. }) => false,
         }
     };

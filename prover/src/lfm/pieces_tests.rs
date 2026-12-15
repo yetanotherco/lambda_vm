@@ -482,7 +482,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let b3_lean = plan.closed_block_builder().b3_lean();
         let pieces = plan_pieces(&counts, b3_lean).expect("the pieces plan");
         let seats = const_seats(&counts, &pieces).expect("the seats");
-        let widths = super::compiler::emit_rows(&[], 0)
+        let widths = super::compiler::emit_rows(&[], 0, 0)
             .into_array()
             .map(|b| b.width);
         let rows = ProgramRows {
@@ -737,7 +737,7 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
     let hand_rows = ProgramRows {
         greedy_lean_tail: false,
         real: rows,
-        width: super::compiler::emit_rows(&[], 0)
+        width: super::compiler::emit_rows(&[], 0, 0)
             .into_array()
             .map(|b| b.width),
     };
@@ -1863,7 +1863,7 @@ impl Hand {
         let rows = ProgramRows {
             greedy_lean_tail: false,
             real: totals,
-            width: super::compiler::emit_rows(&[], 0)
+            width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()
                 .map(|b| b.width),
         };

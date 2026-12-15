@@ -168,8 +168,17 @@ const BYTE_CANDIDATES_PER_COORDINATE: usize = 2;
 
 /// BLAKE3 compressions a `Blake3Std` hash of `len` bytes costs: one a 64-byte
 /// block, and one for the empty message (`chain::num_blocks`).
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 const fn byte_hash_compressions(len: usize) -> usize {
     crypto::hash::blake3::chain::num_blocks(len)
+}
+
+/// BLAKE2b compressions a byte hash of `len` bytes costs under a BLAKE2b
+/// hash: one a 128-byte block, and one for the empty message.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+const fn byte_hash_compressions(len: usize) -> usize {
+    let n = len.div_ceil(super::blake2b_lean::BLOCK_BYTES);
+    if n == 0 { 1 } else { n }
 }
 
 impl SpongeEntry {

@@ -340,7 +340,11 @@ fn is_bool(v: &FE) -> bool {
 fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
     let g = &program.groups;
     check_group_shapes(g, &program.instrs)?;
-    check_rows(g, RowStarts::WHOLE, g.b3l.real_rows > 0)?;
+    check_rows(
+        g,
+        RowStarts::WHOLE,
+        g.b3l.real_rows > 0 || g.b2l.real_rows > 0,
+    )?;
 
     // Padding: everything beyond the real rows is zero.
     for (chip, group) in [
@@ -407,6 +411,8 @@ pub(crate) fn check_group_shapes(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RowStarts {
     pub(crate) b3l: usize,
+    /// The ordinal of the part's first `B2L_HEAD` row.
+    pub(crate) b2l: usize,
     pub(crate) cap_row: usize,
     pub(crate) cap_tag: u64,
 }
@@ -415,6 +421,7 @@ impl RowStarts {
     /// A whole program's: every row from the first.
     pub(crate) const WHOLE: Self = Self {
         b3l: 0,
+        b2l: 0,
         cap_row: 0,
         cap_tag: 0,
     };
@@ -449,6 +456,7 @@ pub(crate) fn check_rows(
     flag_is_one(&g.cap, "LEAN_CAP", layout::cap::IS_REAL)?;
     flag_is_one(&g.cap_read, "LEAN_CAP_READ", layout::cap_read::IS_REAL)?;
     check_b3l_rows(&g.b3l, starts.b3l)?;
+    check_b2l_rows(&g.b2l, starts.b2l)?;
     check_cap_rows(g, starts, lean_tables)?;
     Ok(())
 }
@@ -554,6 +562,44 @@ pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGro
                 .collect()
         }),
     ]
+}
+
+/// Check 10 for `B2L_HEAD`'s instruction rows: real, tagged by ordinal (the
+/// tag binds a head row to its twelve round rows), exactly one block mode per
+/// 64-byte half (the memory reads that bind the block are gated by those
+/// flags: a half with no mode would hash bytes no read binds), boolean `IVF`
+/// and `FINAL`, no chaining-value words under the IV, and no third or fourth
+/// word under a felt half. `group` holds the rows from the program's row
+/// `first` on.
+fn check_b2l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation> {
+    use super::blake2b_lean::head as h;
+    const CHIP: &str = "B2L_HEAD";
+    let at = |row: usize, col: usize| GoldilocksField::canonical(group.at(row, col).value());
+    flag_is_one(group, CHIP, h::MU)?;
+    for local in 0..group.real_rows {
+        let row = first + local;
+        let bad = || LfmViolation::MalformedB3lRow { row };
+        if at(local, h::TAG) != layout::b3l::tag_for_row(row) {
+            return Err(bad());
+        }
+        let iv = at(local, h::IVF);
+        if iv > 1 || at(local, h::FINAL) > 1 {
+            return Err(bad());
+        }
+        if iv == 1 && (0..4).any(|w| at(local, h::HADDR + w) != 0) {
+            return Err(bad());
+        }
+        for k in 0..2 {
+            let (lanes, felts) = (at(local, h::LANES + k), at(local, h::FELTS + k));
+            if lanes > 1 || felts > 1 || lanes + felts != 1 {
+                return Err(bad());
+            }
+            if felts == 1 && (2..4).any(|w| at(local, h::MADDR + 4 * k + w) != 0) {
+                return Err(bad());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check 10 — `B3L_HEAD`'s instruction rows: real, tagged by ordinal, one

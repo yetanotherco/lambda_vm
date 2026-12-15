@@ -2996,6 +2996,7 @@ fn every_air_program_is_its_unsimplified_walk() {
         muxes: vec![1 << 4],
         caps: vec![1 << 4],
         cap_reads: vec![1 << 4],
+        ..Default::default()
     };
     let lean = crate::lfm::b3l_tables::B3lAirs::new(&lean_shape, &opts);
     type DynAir<'a> = &'a dyn stark::traits::AIR<

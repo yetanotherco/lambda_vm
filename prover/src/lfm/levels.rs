@@ -3579,7 +3579,7 @@ fn pieces_level_shape(
     last: LastLevel,
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
-    let width = super::compiler::emit_rows(&[], 0)
+    let width = super::compiler::emit_rows(&[], 0, 0)
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {

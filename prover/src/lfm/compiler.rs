@@ -528,26 +528,31 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     let multiplicities = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
     // Pass 2: each slice's rows from where its ordinal-bound group starts.
-    let counts: Vec<usize> = instrs
+    let counts: Vec<(usize, usize)> = instrs
         .par_chunks(slice)
-        .map(|c| c.iter().filter(|i| matches!(i, Instr::B3l(_))).count())
+        .map(|c| {
+            let b3 = c.iter().filter(|i| matches!(i, Instr::B3l(_))).count();
+            let b2 = c.iter().filter(|i| matches!(i, Instr::B2l(_))).count();
+            (b3, b2)
+        })
         .collect();
-    let mut at = 0usize;
-    let starts: Vec<usize> = counts
+    let mut at = (0usize, 0usize);
+    let starts: Vec<(usize, usize)> = counts
         .iter()
-        .map(|&b| {
+        .map(|&(b3, b2)| {
             let start = at;
-            at += b;
+            at.0 += b3;
+            at.1 += b2;
             start
         })
         .collect();
     let mut parts: Vec<[ColumnGroupBuilder; NUM_CHIPS]> = instrs
         .par_chunks(slice)
         .zip(starts.par_iter())
-        .map(|(c, &b)| emit_rows(c, b).into_array())
+        .map(|(c, &(b3, b2))| emit_rows(c, b3, b2).into_array())
         .collect();
     if parts.is_empty() {
-        parts.push(emit_rows(&[], 0).into_array());
+        parts.push(emit_rows(&[], 0, 0).into_array());
     }
     let rows = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
@@ -658,20 +663,21 @@ impl GroupBuilders {
 /// Pass 2: partition instructions per chip (program order preserved) and lay
 /// out each chip's instruction fields per [`super::layout`].
 fn emit_column_groups(instrs: &[Instr], _public_len: u32) -> LfmColumnGroups {
-    emit_rows(instrs, 0).finish()
+    emit_rows(instrs, 0, 0).finish()
 }
 
 /// Pass 2 over a slice of a program whose lean head rows start at the group's
-/// row `b3l_first` (the one group whose rows bind their ordinal).
-pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize) -> GroupBuilders {
-    let mut groups = GroupBuilders::new(b3l_first);
+/// row `b3l_first` and whose `B2L_HEAD` rows start at `b2l_first` (the groups whose rows bind
+/// their ordinal).
+pub(crate) fn emit_rows(instrs: &[Instr], b3l_first: usize, b2l_first: usize) -> GroupBuilders {
+    let mut groups = GroupBuilders::new(b3l_first, b2l_first);
     emit_rows_into(&mut groups, instrs);
     groups
 }
 
 impl GroupBuilders {
     /// Every chip's builder, empty, the lean heads' rows from `b3l_first`.
-    pub(crate) fn new(b3l_first: usize) -> Self {
+    pub(crate) fn new(b3l_first: usize, b2l_first: usize) -> Self {
         GroupBuilders {
             const_: ColumnGroupBuilder::new(layout::const_::PREP_WIDTH),
             balu: ColumnGroupBuilder::new(layout::balu::PREP_WIDTH),
@@ -685,7 +691,7 @@ impl GroupBuilders {
             mux: ColumnGroupBuilder::new(layout::mux::PREP_WIDTH),
             cap: ColumnGroupBuilder::new(layout::cap::PREP_WIDTH),
             cap_read: ColumnGroupBuilder::new(layout::cap_read::PREP_WIDTH),
-            b2l: ColumnGroupBuilder::new(super::blake2b_lean::head::PREP_WIDTH),
+            b2l: ColumnGroupBuilder::starting_at(super::blake2b_lean::head::PREP_WIDTH, b2l_first),
         }
     }
 
@@ -726,7 +732,7 @@ impl GroupBuilders {
     /// [`Self::take_groups`]) for their capacity, the lean heads' rows from
     /// `b3l_first`.
     #[cfg(feature = "parallel")]
-    pub(crate) fn restore(&mut self, groups: LfmColumnGroups, b3l_first: usize) {
+    pub(crate) fn restore(&mut self, groups: LfmColumnGroups, b3l_first: usize, b2l_first: usize) {
         let LfmColumnGroups {
             const_,
             balu,
@@ -751,6 +757,7 @@ impl GroupBuilders {
             b.real_rows = 0;
         }
         self.b3l.first = b3l_first;
+        self.b2l.first = b2l_first;
     }
 }
 
@@ -963,11 +970,12 @@ pub(crate) fn emit_rows_into(groups: &mut GroupBuilders, instrs: &[Instr]) {
             Instr::B2l(op) => {
                 use super::blake2b_lean::head as l;
                 use super::instr::{B2lCv, B2lHalf};
-                // The tag is the first output word's address + 1: unique (each address is
-                // written once) and the program's.
+                // The tag is the row ordinal + 1, as B3L's: uniqueness is structural and the
+                // round rows' preprocessed cells follow from the row number alone.
+                let tag = layout::b3l::tag_for_row(b2l.next_row());
                 let r = b2l.open_row();
                 b2l.set(r, l::MU, FE::one());
-                b2l.set(r, l::TAG, fe(op.outs[0].0 + 1));
+                b2l.set(r, l::TAG, fe(tag));
                 match &op.cv {
                     B2lCv::Iv => b2l.set(r, l::IVF, FE::one()),
                     B2lCv::Words(w) => {
