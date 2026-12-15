@@ -684,8 +684,14 @@ pub(crate) fn wrap_min_level(kind: ChainKind) -> usize {
 pub(crate) const FIXED_DEPTH3_LEVEL: usize = 3;
 
 /// D-ROUTE2-DEPTH3-GUARD: the fixed file's size line (300 KiB), a prover-side target that decides
-/// the depth; the verifier refuses only past [`super::levels_file::MAX_PUBLISHED_BYTES`].
+/// the depth; the verifier refuses only past [`super::levels_file::MAX_PUBLISHED_BYTES`]. Under
+/// `security-160` (PoC, D-160-FASTVERIFY section 3): the c5 candidate line, 600 KiB, priced beside
+/// the actual files before it is pinned (160-bit ordinary c5 files are 540-569 kB, so the 128 line
+/// would send every 160 chain to level 4).
+#[cfg(not(feature = "security-160"))]
 pub(crate) const FIXED_FILE_LINE: usize = 307_200;
+#[cfg(feature = "security-160")]
+pub(crate) const FIXED_FILE_LINE: usize = 614_400;
 
 /// The fixed file's bytes outside the statement and the tight body: the outer header (`LVBLOCK3`
 /// magic 8, version 1, compression 1) and the last level's (`LVLF` magic 4, version, compression and
