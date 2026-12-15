@@ -4636,7 +4636,10 @@ fn prove_ranges_with(
                         let bytes = next(&mut reader, Kind::RangeReady)?;
                         clock.mark(format_args!("range-ready-received-W{id}"));
                         let metadata: range::Metadata = wire::decode(&bytes).map_err(fail)?;
-                        if metadata.streamed != streamed {
+                        // Route 2 pair: the stream closes before the slot packer's last streamed
+                        // groups do, so its early count is not the range's (the receipts check
+                        // the committed groups against the range's own labels).
+                        if metadata.streamed != streamed && !pair_fixed {
                             return Err(fail("streamed group count disagrees with range receipt"));
                         }
                         let end = metadata.end;
