@@ -634,10 +634,17 @@ fn f4_the_closing_level_cuts_on_stacked_shapes_and_sizes_its_config_on_full_ones
     let cap = a.config.format.stack;
     let stacked_cut = block_groups(&stacked, cap, wlfm_group_polys()).expect("the stacked cut");
     let full_cut = block_groups(&full, cap, wlfm_group_polys()).expect("the full cut");
-    assert_eq!(a.sizes, stacked_cut, "the build cuts on the stacked shapes");
+    // Under the 160-bit suite the closing cut is the FULL shapes' (`wlfm::CLOSING_CUT_FULL`: a
+    // group's argue holds every column on the card); elsewhere the stacked shapes'.
+    let (want, other_cut) = if super::wlfm::CLOSING_CUT_FULL {
+        (&full_cut, &stacked_cut)
+    } else {
+        (&stacked_cut, &full_cut)
+    };
+    assert_eq!(&a.sizes, want, "the build cuts on the closing cut's shapes");
     println!("F4 CUT: stacked {stacked_cut:?} full {full_cut:?}");
     let other = if full_cut != stacked_cut {
-        full_cut
+        other_cut.clone()
     } else {
         // The fixture's two cuts agree: split the first group of two or more instead.
         let mut sizes = a.sizes.clone();
@@ -853,6 +860,7 @@ fn f4_the_closing_fork_tag_is_v2() {
 /// (full widths) against the new key is refused: the verifier frame refuses those artifacts by
 /// name, and their identity is not the key's. Under M3 (the old cut in `wlfm_shape`) the build's
 /// cut is the full one and this test turns red.
+#[cfg(not(feature = "blake2b-320"))] // the 128 suite's file and cut (`wlfm::CLOSING_CUT_FULL`)
 #[test]
 #[ignore = "needs CENSUS_ELF and F4_FIXED_FILE; box CPU"]
 fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
