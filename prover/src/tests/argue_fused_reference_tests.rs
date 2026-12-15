@@ -1534,15 +1534,17 @@ fn the_lowered_grid_parts_sum_to_the_whole_on_random_rows() {
 #[test]
 #[ignore = "one card"]
 fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
+    use crate::tables::types::EXT_DEGREE;
     use math_cuda::argue_fused::{FusedBus, FusedZerocheck};
     use math_cuda::columns::DeviceColumns;
     use math_cuda::sumcheck::{ColumnFactors, ColumnSlot};
-    use multilinear::gpu::{ext3_from_raw, ext3_raw};
     use multilinear::gpu_fused::{
         LOW_GRID_POINTS, add_low_grid, lower_fused, lower_fused_grid_split, run_lowered_host,
     };
 
     let _permit = crate::lfm::device_permit::serial_for_test();
+    let raw = |value: &EE| value.value().map(|limb| *limb.value());
+    let from_raw = |limbs: &[u64]| EE::new(std::array::from_fn(|i| FB::from_raw(limbs[i])));
     let n = 6;
     let rows = 1 << n;
     let quarter = rows / 4;
@@ -1559,16 +1561,12 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         }
         let whole = lower_fused(&table.constraints).expect(label);
         let [low, high] = lower_fused_grid_split(&table.constraints).expect(label);
-        let betas: Vec<_> = table
-            .betas
-            .iter()
-            .flat_map(|b| ext3_raw(b).unwrap())
-            .collect();
+        let betas: Vec<_> = table.betas.iter().flat_map(raw).collect();
         // Each corner varies in a distinct suffix bit. Choose its weight so
         // its weighted quadratic sum is zero while its rows can vary freely.
         // This exercises all the production root walks on nontrivial grids.
         let mut corner_rows = Vec::with_capacity(4);
-        let mut weights = Vec::with_capacity(12);
+        let mut weights = Vec::with_capacity(4 * EXT_DEGREE);
         for _ in 0..4 {
             let pair =
                 std::array::from_fn(|_| (0..table.width()).map(|_| rng.base()).collect::<Vec<_>>());
@@ -1581,7 +1579,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
                     .unwrap_or_else(|_| panic!("{label}: constant corner"));
             assert_eq!(l0 + r * (l1 - l0), EE::zero());
             corner_rows.push(pair);
-            weights.extend(ext3_raw(&r).unwrap());
+            weights.extend(raw(&r));
         }
         let factors: Vec<Vec<u64>> = (0..table.width())
             .map(|slot| {
@@ -1606,7 +1604,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
             FusedBus {
                 slots: &[],
                 coeffs: &[],
-                constant: [0; crate::tables::types::EXT_DEGREE],
+                constant: [0; EXT_DEGREE],
             },
             &weights,
             &weights,
@@ -1627,19 +1625,19 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
             .grid_constraints(&points, false, Some(&LOW_GRID_POINTS))
             .unwrap();
         let mut grid = [[EE::zero(); 4]; 4];
-        for (&(a, b), limbs) in points.iter().zip(split.chunks_exact(3)) {
-            grid[a as usize][b as usize] = ext3_from_raw(limbs);
+        for (&(a, b), limbs) in points.iter().zip(split.chunks_exact(EXT_DEGREE)) {
+            grid[a as usize][b as usize] = from_raw(limbs);
         }
         let low_at_five = std::array::from_fn(|i| {
-            let at = (points.len() + i) * 3;
-            ext3_from_raw(&split[at..at + 3])
+            let at = (points.len() + i) * EXT_DEGREE;
+            from_raw(&split[at..at + EXT_DEGREE])
         });
         assert!(low_at_five.iter().any(|x| *x != EE::zero()), "{label}");
         add_low_grid(&mut grid, &low_at_five);
-        for (&(a, b), limbs) in points.iter().zip(whole.chunks_exact(3)) {
+        for (&(a, b), limbs) in points.iter().zip(whole.chunks_exact(EXT_DEGREE)) {
             assert_eq!(
                 grid[a as usize][b as usize],
-                ext3_from_raw(limbs),
+                from_raw(limbs),
                 "{label} ({a},{b})"
             );
         }
