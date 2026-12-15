@@ -6672,6 +6672,9 @@ struct UpperOpts {
     spilled: (u64, u64),
 }
 
+/// Every level, every level's proof and the digested levels' points ([`prove_levels_from_level1`]).
+type UpperProved = (Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>);
+
 /// ★ Level 1 proved, then each level above it, from level 1 executed, filled and built
 /// (`levels` holds level 1 alone), whatever base level 1 was landed from
 /// ([`prove_levels_with_base`]: one machine's own, or a pair's merged base). Level 2 streams
@@ -6687,7 +6690,7 @@ fn prove_levels_from_level1(
     t0: std::time::Instant,
     upper: UpperOpts,
     #[cfg(test)] carried: test_hooks::Carried,
-) -> Result<(Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>), String> {
+) -> Result<UpperProved, String> {
     let UpperOpts {
         stop,
         last,
@@ -6723,7 +6726,7 @@ fn prove_levels_from_level1(
         );
     };
     if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
-        poc_plan_chain(&plan, &levels[0].build, stop, last, greedy_lean_tail)?;
+        poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
         return Err("ZF_POC_PLAN: plan only, nothing proved".into());
     }
 
@@ -6738,7 +6741,7 @@ fn prove_levels_from_level1(
     // Read on the driver's thread (a test's override is that thread's).
     std::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
-            let child = child_of_build(&plan, build, count);
+            let child = child_of_build(plan, build, count);
             level_more(stop, count, build).then(|| {
                 scope.spawn(move || {
                     #[cfg(test)]
@@ -6782,7 +6785,7 @@ fn prove_levels_from_level1(
         // preparation run here and its stream waits for both.
         let beside = next_beside_on && level_more(stop, 1, &levels[0].build);
         let mut next = if beside {
-            let child = child_of_build(&plan, &levels[0].build, 1);
+            let child = child_of_build(plan, &levels[0].build, 1);
             let early_tx = early_channel();
             let rx = piece_rx.take().ok_or("level 2's pieces")?;
             streamed = Some(scope.spawn(move || {
@@ -6843,7 +6846,7 @@ fn prove_levels_from_level1(
             }
         }
         let streaming = streamed.is_some();
-        let child = child_of(&plan, &levels[0]);
+        let child = child_of(plan, &levels[0]);
         let public = filled.public_words().to_vec();
         let pieces = LevelPieces::default();
         let observe = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
@@ -7007,7 +7010,7 @@ fn prove_levels_from_level1(
                     (filled, stream.executed, stream.fill)
                 }
                 None => {
-                    let child = child_of_build(&plan, &levels[k - 1].build, k);
+                    let child = child_of_build(plan, &levels[k - 1].build, k);
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
                     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
                     let filled = super::wlfm::execute_and_fill(&program, &[arena], hasher)?;
@@ -7047,7 +7050,7 @@ fn prove_levels_from_level1(
                 committed,
             });
             let (stream, sender) = if k == 1 && stream_wrap && level_more(stop, k + 1, &build) {
-                let child = child_of_build(&plan, &build, k + 1);
+                let child = child_of_build(plan, &build, k + 1);
                 let (tx, rx) = mpsc::channel();
                 let task = scope.spawn(move || {
                     #[cfg(test)]
@@ -7076,7 +7079,7 @@ fn prove_levels_from_level1(
             let uploads = multilinear::pinned::upload_sources();
             let t = std::time::Instant::now();
             let proof = if let Some(tx) = sender {
-                let child = child_of_build(&plan, &build, k + 1);
+                let child = child_of_build(plan, &build, k + 1);
                 let public = filled.public_words().to_vec();
                 let pieces = LevelPieces::default();
                 let proof = super::wlfm::prove_wlfm_traces_observed(
