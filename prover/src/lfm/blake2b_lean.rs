@@ -642,7 +642,7 @@ pub fn spread_prep(r: usize) -> [u64; spread::PREP_WIDTH] {
 /// The row of a spread lookup `(k, value)`: `(row, doubled)`; `None` for no table row.
 pub fn spread_row(k: u64, value: u64) -> Option<(usize, bool)> {
     if k == SPREAD_DBL as u64 {
-        if value % 2 != 0 {
+        if !value.is_multiple_of(2) {
             return None;
         }
         let i = unspread(value / 2)?;
@@ -744,8 +744,8 @@ fn round_spread_values(row: &[u64], mut f: impl FnMut(u64, u64)) {
             }
         }
     }
-    for c in BP..M {
-        f(16, row[c]);
+    for &plane in &row[BP..M] {
+        f(16, plane);
     }
 }
 

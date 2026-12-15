@@ -168,6 +168,11 @@ impl B3lShape {
     }
 
     /// The shape of `compressions` compressions and no one-output select.
+    // The B2L fields exist only under a BLAKE2b hash.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
     pub fn of(compressions: usize) -> Self {
         if compressions == 0 {
             return Self::default();
@@ -1165,8 +1170,9 @@ pub(crate) fn b2l_fill_narrow(
                 return;
             }
             let mut rows = zeroed_fe_vec(b2::ROUNDS * rw);
-            for k in lo / b2::ROUNDS..hi.div_ceil(b2::ROUNDS) {
-                b2::fill_compression_rounds(&mut rows, prep(k), &records[k]);
+            let (k_lo, k_hi) = (lo / b2::ROUNDS, hi.div_ceil(b2::ROUNDS));
+            for (k, record) in records.iter().enumerate().take(k_hi).skip(k_lo) {
+                b2::fill_compression_rounds(&mut rows, prep(k), record);
                 for (r, row) in rows.chunks(rw).enumerate() {
                     let global = b2::ROUNDS * k + r;
                     if (lo..hi).contains(&global) {
