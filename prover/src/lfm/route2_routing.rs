@@ -93,6 +93,10 @@ pub(crate) const F_STAIR: [usize; 7] = [15, 14, 20, 22, 18, 8, 3];
 /// [`route_caps`] with F at the staircase [`F_STAIR`] (W unchanged: every census W stream fills
 /// its rectangle). The same builder at another entry parameter; production passes [`route_caps`].
 pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
+    // SCRATCH: the overflow profile's F rectangle replaces the staircase.
+    if class == 'F' {
+        return route_caps(class);
+    }
     route_caps(class).map(|c| match class {
         'F' => RouteCaps {
             stair: Some(&F_STAIR),
@@ -106,12 +110,17 @@ pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
 /// v0.3.1 census maxima (`route2_b4_bin_routing_census`, 51 statements); P (D11) at B1's page slot
 /// list (85 units, one bin); the last K at structural caps (five units, one bin). C, E and a full
 /// K sit at fixed positions (B4a's dead slots) and are not routed.
+/// SCRATCH (lane 118 cost measurement, not for merge): the overflow profile's F rectangle as the
+/// only F caps.
+pub(crate) const OVF_F_UNITS: usize = 48;
+pub(crate) const OVF_F_TREES: usize = 26;
+
 pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
     match class {
         'F' => Some(RouteCaps {
-            units: 40,
+            units: OVF_F_UNITS,
             bins: 7,
-            trees: 22,
+            trees: OVF_F_TREES,
             draws: 4,
             coords: 3,
             chunks: 8,

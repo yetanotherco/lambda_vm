@@ -1199,6 +1199,12 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
 /// census's positions the default cap. The staircase entry's (`stair-replace`); the default entry
 /// takes [`column_cap`]'s single 10,240.
 pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
+    // SCRATCH (lane 118 cost measurement): the overflow profile's floor at F ranks 0 and 1.
+    let t = tight_f_column_cap_inner(n_f, pos);
+    if pos <= 1 { t.max(8192) } else { t }
+}
+
+fn tight_f_column_cap_inner(n_f: usize, pos: usize) -> usize {
     const BY_POS: [usize; 9] = [7_169, 9_622, 7_365, 5_735, 2_588, 2_588, 13, 13, 1_944];
     match (n_f, pos) {
         (3, 0) => 5_690,
