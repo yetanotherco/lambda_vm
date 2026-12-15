@@ -7,7 +7,8 @@ use crate::field::{
     element::FieldElement,
     errors::FieldError,
     goldilocks::{
-        GOLDILOCKS_PRIME, GoldilocksField, dot_product_2, dot_product_3, dot_product_4, mul_by_7_raw,
+        GOLDILOCKS_PRIME, GoldilocksField, dot_product_2, dot_product_3, dot_product_4,
+        mul_by_7_raw,
     },
     traits::{HasDefaultTranscript, IsField, IsSubFieldOf},
 };
@@ -603,18 +604,8 @@ impl IsField for Degree4GoldilocksExtensionField {
     /// 16 raw products and 4 reductions (cubic: 9 and 3).
     #[inline(always)]
     fn mul(a: &Self::BaseType, b: &Self::BaseType) -> Self::BaseType {
-        let (a0, a1, a2, a3) = (
-            *a[0].value(),
-            *a[1].value(),
-            *a[2].value(),
-            *a[3].value(),
-        );
-        let (b0, b1, b2, b3) = (
-            *b[0].value(),
-            *b[1].value(),
-            *b[2].value(),
-            *b[3].value(),
-        );
+        let (a0, a1, a2, a3) = (*a[0].value(), *a[1].value(), *a[2].value(), *a[3].value());
+        let (b0, b1, b2, b3) = (*b[0].value(), *b[1].value(), *b[2].value(), *b[3].value());
         let b1_7 = mul_by_7_raw(b1);
         let b2_7 = mul_by_7_raw(b2);
         let b3_7 = mul_by_7_raw(b3);
@@ -639,12 +630,7 @@ impl IsField for Degree4GoldilocksExtensionField {
     ///   c3 = 2*a0*a3 + 2*a1*a2
     #[inline(always)]
     fn square(a: &Self::BaseType) -> Self::BaseType {
-        let (a0, a1, a2, a3) = (
-            *a[0].value(),
-            *a[1].value(),
-            *a[2].value(),
-            *a[3].value(),
-        );
+        let (a0, a1, a2, a3) = (*a[0].value(), *a[1].value(), *a[2].value(), *a[3].value());
         let a0_2 = GoldilocksField::double(&a0);
         let a1_2 = GoldilocksField::double(&a1);
         let a2_7 = mul_by_7_raw(a2);
@@ -680,12 +666,7 @@ impl IsField for Degree4GoldilocksExtensionField {
     ///   N0 = a0^2 + 7 a2^2 - 14 a1 a3,   N1 = 2 a0 a2 - a1^2 - 7 a3^2
     /// and N^{-1} = (N0 - N1 u) / (N0^2 - 7 N1^2): one base inversion.
     fn inv(a: &Self::BaseType) -> Result<Self::BaseType, FieldError> {
-        let (a0, a1, a2, a3) = (
-            *a[0].value(),
-            *a[1].value(),
-            *a[2].value(),
-            *a[3].value(),
-        );
+        let (a0, a1, a2, a3) = (*a[0].value(), *a[1].value(), *a[2].value(), *a[3].value());
         let a2_7 = mul_by_7_raw(a2);
         let a3_7 = mul_by_7_raw(a3);
         let a3_14 = GoldilocksField::double(&a3_7);
@@ -693,8 +674,10 @@ impl IsField for Degree4GoldilocksExtensionField {
         let n0 = FpE::from_raw(dot_product_2(a0, a0, a2, a2_7))
             - FpE::from_raw(<GoldilocksField as IsField>::mul(&a1, &a3_14));
         // N1 = (2 a0)*a2 - (a1*a1 + a3*(7 a3))
-        let n1 = FpE::from_raw(<GoldilocksField as IsField>::mul(&GoldilocksField::double(&a0), &a2))
-            - FpE::from_raw(dot_product_2(a1, a1, a3, a3_7));
+        let n1 = FpE::from_raw(<GoldilocksField as IsField>::mul(
+            &GoldilocksField::double(&a0),
+            &a2,
+        )) - FpE::from_raw(dot_product_2(a1, a1, a3, a3_7));
         // d = N0^2 - 7 N1^2
         let d = n0.square() - mul_by_7(&n1.square());
         let d_inv = d.inv()?;

@@ -118,7 +118,10 @@ fn add_sub_neg_match_reference() {
         let a = rand_elem(&mut rng);
         let b = rand_elem(&mut rng);
         let (ca, cb) = (canon(&a), canon(&b));
-        assert_eq!(canon(&(a + b)), core::array::from_fn(|i| addmod(ca[i], cb[i])));
+        assert_eq!(
+            canon(&(a + b)),
+            core::array::from_fn(|i| addmod(ca[i], cb[i]))
+        );
         assert_eq!(
             canon(&(a - b)),
             core::array::from_fn(|i| addmod(ca[i], P - cb[i]))
@@ -140,7 +143,13 @@ fn inverse_is_correct() {
         assert_eq!(canon(&(a * ai)), [1, 0, 0, 0]);
         // A nonzero fourth coordinate alone.
     }
-    for c in [[0, 0, 0, 1], [0, 0, 1, 0], [0, 1, 0, 0], [5, 0, 0, 0], [1, 2, 3, 4]] {
+    for c in [
+        [0, 0, 0, 1],
+        [0, 0, 1, 0],
+        [0, 1, 0, 0],
+        [5, 0, 0, 0],
+        [1, 2, 3, 4],
+    ] {
         let a = from_u64s(c);
         assert_eq!(canon(&(a * a.inv().unwrap())), [1, 0, 0, 0]);
     }
@@ -180,7 +189,12 @@ fn serialization_round_trips_and_is_pinned() {
     // A truncated fourth coordinate is refused.
     assert!(Fp4E::from_bytes_be(&be[..31]).is_err());
     assert!(Fp4E::from_bytes_le(&be[..24]).is_err());
-    let arr = [FpE::from(1u64), FpE::from(2u64), FpE::from(3u64), FpE::from(4u64)];
+    let arr = [
+        FpE::from(1u64),
+        FpE::from(2u64),
+        FpE::from(3u64),
+        FpE::from(4u64),
+    ];
     assert_eq!(
         <[FpE; 4]>::from_bytes_be(&ByteConversion::to_bytes_be(&arr)).unwrap(),
         arr

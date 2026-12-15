@@ -37,7 +37,11 @@ fn time_ns<F: FnMut() -> usize>(mut f: F) -> f64 {
     )
 }
 
-fn run<E>(name: &str, rng: &mut rand_chacha::ChaCha20Rng, mk: fn(&mut rand_chacha::ChaCha20Rng) -> E::BaseType) -> [f64; 5]
+fn run<E>(
+    name: &str,
+    rng: &mut rand_chacha::ChaCha20Rng,
+    mk: fn(&mut rand_chacha::ChaCha20Rng) -> E::BaseType,
+) -> [f64; 5]
 where
     E: IsField,
     GoldilocksField: IsSubFieldOf<E>,
@@ -58,8 +62,8 @@ where
     });
     let mul_lat = time_ns(|| {
         let mut x = a[0].clone();
-        for i in 0..N {
-            x = &x * &b[i];
+        for bi in &b {
+            x = &x * bi;
         }
         black_box(x);
         N
