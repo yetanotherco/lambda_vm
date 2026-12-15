@@ -374,7 +374,8 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `dvrm_canonical` check the six chips against it. A chip that
+uses; `lt_canonical` through `dvrm_canonical` check the six chips against it, and four more
+checks do the same for the two ensembles and the stand-alone `SIGN` and `NEG` templates. A chip that
 moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
 not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
 spelling decided rather than defaulted.

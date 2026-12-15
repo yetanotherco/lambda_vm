@@ -6,6 +6,8 @@ public import LambdaVM.Tables.Shift
 public import LambdaVM.Tables.Bytewise
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
+public import LambdaVM.Ensembles.EqLookup
+public import LambdaVM.Ensembles.LtStaged
 
 @[expose] public section
 
@@ -79,6 +81,18 @@ theorem shift_canonical    : Canonical SHIFT.circuit.channels    := by canonical
 theorem bytewise_canonical : Canonical BYTEWISE.circuit.channels := by canonical_channels
 theorem mul_canonical      : Canonical MUL.circuit.channels      := by canonical_channels
 theorem dvrm_canonical     : Canonical DVRM.circuit.channels     := by canonical_channels
+
+/-! ## The ensembles and the stand-alone templates
+
+The ensembles bring providers and a consumer that are not chips, and they have to spell a bus
+the way the chips do. -/
+
+theorem ltStaged_canonical : Canonical Ensembles.LtStaged.ensemble.channels := by
+  canonical_channels
+theorem eqLookup_canonical : Canonical Ensembles.eqLookup.ensemble.channels := by
+  canonical_channels
+theorem signCheck_canonical : Canonical SignCheck.circuit.channels := by canonical_channels
+theorem negCheck_canonical  : Canonical NegCheck.circuit.channels  := by canonical_channels
 
 /-! ## What the six checks buy -/
 
