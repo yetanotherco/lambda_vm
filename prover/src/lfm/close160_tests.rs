@@ -177,7 +177,7 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
             WlfmPrep::Closing
         };
         assert_eq!(build.artifacts.prep, want, "level {index}'s binding");
-        let proof = prove_wlfm(&leg, &build, &[arena.clone()])
+        let proof = prove_wlfm(&leg, &build, std::slice::from_ref(&arena))
             .unwrap_or_else(|e| panic!("level {index} proves: {e}"));
         verify_wlfm(&build.artifacts, &proof, &proof.public_words)
             .unwrap_or_else(|e| panic!("level {index} verifies: {e}"));
@@ -253,7 +253,8 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
     let child2 = child_of(&builds[1], p2);
     let (leg3, _) = next_program(&child2, 3, false).expect("level 3 emits");
     let arena3 = arenas[2].clone();
-    super::executor::execute(&leg3, &[arena3.clone()]).expect("the leg accepts the honest proof");
+    super::executor::execute(&leg3, std::slice::from_ref(&arena3))
+        .expect("the leg accepts the honest proof");
     let closing = wlfm_leg_closing(&child2, &p2.prepared[0]).expect("closing words");
     let at = arena3.len() - closing.len() + closing.len() / 2;
     let mut bad = arena3.clone();
@@ -284,7 +285,7 @@ fn close160_fixed_chain_through_next_program_agrees_with_the_key_and_refuses_tam
     use super::whir_chain::onechain_steps::{Step, failed_at, failed_index, record};
     let (forged_leg, marks) = record(|| next_program(&forged_child, 3, false));
     let (forged_leg, _) = forged_leg.expect("the forged leg emits");
-    let e = super::executor::execute(&forged_leg, &[arena3.clone()])
+    let e = super::executor::execute(&forged_leg, std::slice::from_ref(&arena3))
         .map(|_| ())
         .expect_err("a closing root's last byte is not bound in-guest");
     let at = failed_index(&forged_leg, &e).expect("a failed assert");
