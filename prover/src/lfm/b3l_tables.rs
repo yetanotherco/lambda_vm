@@ -668,20 +668,6 @@ impl multilinear::records::TableRecords for B3lRoundRecords {
     }
 }
 
-/// `LAMBDA_VM_B2L_RECORDS=1`: under the records hold ([`B3lHold::Records`]),
-/// the `B2L_ROUND` chunks and `B2L_SPREAD` held as their compressions' round
-/// records ([`B2lRoundRecords`], [`B2lSpreadRecords`]) and filled on the card.
-/// Off by default: an A/B word, removed once measured. A prover's choice,
-/// never the proof's (the card writes the host fill's words).
-pub const B2L_RECORDS_ENV: &str = "LAMBDA_VM_B2L_RECORDS";
-
-/// Whether the B2L tables take the card's fill ([`B2L_RECORDS_ENV`]). Read
-/// once a process.
-pub fn b2l_records_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| math::env_word::switch_or(B2L_RECORDS_ENV, false))
-}
-
 /// A `B2L_ROUND` chunk held as the compressions that reach into it: rows
 /// `[skip, skip + rows)` of the table they make, 12 rows a compression, rows
 /// past the last zero. The card fills its columns from them
@@ -1168,9 +1154,11 @@ fn hist_of(table: &HeldTable) -> TableHist {
 /// Add a program's `B2L_ROUND` and `B2L_HEAD` chunks to its lean tables
 /// (`b3l`, `None` for a program with no BLAKE3 compression) from the
 /// executor's B2L records, their byte lookups counted into the byte table.
-/// The B2L tables are held as `hold` says, the records hold as narrow: a
-/// narrow hold fills every chunk block by block straight into its narrow
-/// columns ([`b2l_fill_narrow`]), falling back to the wide fill
+/// The B2L tables are held as `hold` says: under the records hold in a cuda
+/// build, the round chunks and `B2L_SPREAD` as their round records, filled on
+/// the card ([`b2l_fill_records`]); otherwise a narrow hold (and the records
+/// hold without the card) fills every chunk block by block straight into its
+/// narrow columns ([`b2l_fill_narrow`]), falling back to the wide fill
 /// ([`b2l_fill_wide`]) if a value outgrows its column (never on an honest fill).
 pub fn add_b2l_traces(
     b3l: Option<B3lTraces>,
@@ -1188,9 +1176,10 @@ pub fn add_b2l_traces(
         return b3l;
     }
     let t_all = std::time::Instant::now();
-    // The card's path: the round chunks and the spread table held as their
-    // records, the heads narrow.
-    let card = if hold == B3lHold::Records && b2l_records_on() {
+    // The card's path (a cuda build under the records hold): the round chunks
+    // and the spread table held as their records, the heads narrow. A build
+    // without the card fills them narrow on the host.
+    let card = if hold == B3lHold::Records && cfg!(feature = "cuda") {
         b2l_fill_records(program, records)
     } else {
         None
