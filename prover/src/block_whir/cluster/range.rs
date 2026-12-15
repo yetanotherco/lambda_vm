@@ -1457,6 +1457,29 @@ fn pair_order(
     Ok((labelled.into_iter().map(|(_, at, _)| at).collect(), split))
 }
 
+/// Route 2 pair: each range's groups' places in the pair's plan, by range and then by the group's
+/// index in its range ([`pair_order`]'s order).
+pub(super) fn pair_places(
+    metas: &[Metadata],
+    format: &BlockFormat,
+) -> Result<Vec<Vec<usize>>, Error> {
+    let (order, _) = pair_order(metas, format)?;
+    let mut places: Vec<Vec<usize>> = metas
+        .iter()
+        .map(|m| vec![usize::MAX; m.groups.len()])
+        .collect();
+    for (position, &(id, k)) in order.iter().enumerate() {
+        *places
+            .get_mut(id)
+            .and_then(|range| range.get_mut(k))
+            .ok_or_else(|| invalid("route 2 pair: a group past its range"))? = position;
+    }
+    if places.iter().flatten().any(|&p| p == usize::MAX) {
+        return Err(invalid("route 2 pair: a range group with no place"));
+    }
+    Ok(places)
+}
+
 /// Sort LOCAL_BYTES tables by their groups' final block order ([`order`]). `check_local_groups`
 /// pairs the j-th group with local sends to the j-th LOCAL_BYTES table. Range order would put
 /// finish tables before some streamed groups under index labels.

@@ -584,6 +584,27 @@ struct Start {
     input_len: usize,
     elf_hash: Digest32,
     input_hash: Digest32,
+    /// Route 2 pair, piece 5: the coordinator's fixed request ([`FIXED_OFF`], [`FIXED_PREFER`],
+    /// [`FIXED_REQUIRE`]). On, the pair packs by slot class, cuts on the 12-window grid, and the
+    /// worker ships its groups' level-1 words under the fixed plan instead of a range leaf.
+    fixed: u8,
+}
+
+/// [`Start::fixed`]: today's range leaves and join.
+pub(crate) const FIXED_OFF: u8 = 0;
+/// [`Start::fixed`]: the fixed chain (stage 1 has no fallback: as [`FIXED_REQUIRE`]).
+pub(crate) const FIXED_PREFER: u8 = 1;
+/// [`Start::fixed`]: the fixed chain, or the attempt fails.
+pub(crate) const FIXED_REQUIRE: u8 = 2;
+
+/// [`Start::fixed`]'s byte of a fixed request.
+pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> u8 {
+    use crate::lfm::levels::FixedRequest;
+    match fixed {
+        FixedRequest::Off => FIXED_OFF,
+        FixedRequest::Prefer => FIXED_PREFER,
+        FixedRequest::Require => FIXED_REQUIRE,
+    }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -594,6 +615,7 @@ struct JobStart {
     settings: Vec<Option<String>>,
     input_len: usize,
     input_hash: Digest32,
+    fixed: u8,
 }
 
 impl JobStart {
@@ -607,6 +629,7 @@ impl JobStart {
             input_len: self.input_len,
             elf_hash: guest.digest,
             input_hash: self.input_hash,
+            fixed: self.fixed,
         }
     }
 }
@@ -919,6 +942,7 @@ fn start_peers(
         settings: start.settings.clone(),
         input_len: start.input_len,
         input_hash: start.input_hash,
+        fixed: start.fixed,
     });
     let job = job.as_ref();
     std::thread::scope(|scope| {
@@ -1014,7 +1038,15 @@ impl<'a> Coordinator<'a> {
         compression: ProofCompression,
         on_checked: &mut dyn FnMut(Clock),
         defer_inputs: bool,
+        fixed: u8,
     ) -> Result<Self, Error> {
+        if fixed != FIXED_OFF && topology.workers() != 1 {
+            return Err(fail(
+                "route 2 pair: the fixed chain takes one worker and the coordinator",
+            ));
+        }
+        // The pair's cut on the 12-window grid, set before the count pass starts.
+        super::cut::set_pair_grid(fixed != FIXED_OFF);
         let elf = guest.program().elf;
         let session = guest.session();
         let attempt = wire::random().map_err(fail)?;
@@ -1053,6 +1085,7 @@ impl<'a> Coordinator<'a> {
             input_len: input.len(),
             elf_hash: session.map_or_else(|| hash(elf), |session| session.guest.digest),
             input_hash: hash(input),
+            fixed,
         };
         let peers = start_peers(
             topology,
@@ -1251,6 +1284,13 @@ type RangeLevels = (
     Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
+/// What a range attempt proved: today's range levels, or (route 2 pair, piece 5) the
+/// coordinator's fixed file (outer version 8).
+pub(crate) enum RangeOutcome {
+    Levels(RangeLevels),
+    Fixed(Vec<u8>),
+}
+
 type OpenedLevels = (
     WlfmProof,
     cluster_levels::JoinPoints,
@@ -1430,6 +1470,19 @@ fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Route 2 pair, piece 5: what [`prove_as`] needs for a pair's fixed chain: the levels driver's
+/// hooks ([`crate::lfm::levels::BaseHooks`]) and each range's groups' places in the plan
+/// ([`range::pair_places`]).
+struct PairOpen<'p, 'h> {
+    hooks: &'p crate::lfm::levels::BaseHooks<'h>,
+    places: Vec<Vec<usize>>,
+}
+
+/// The seal and the openings. Under a pair's fixed chain (`pair`) the merged statement is stated
+/// to the levels driver as soon as its prepared roots exist, the coordinator's openings and the
+/// worker's words land in level 1 ([`open_pair_fixed`]), and nothing is returned: the driver
+/// proves the levels.
+#[allow(clippy::too_many_arguments)]
 fn prove_as<'a>(
     coordinator: &Coordinator<'_>,
     plan: Plan,
@@ -1439,7 +1492,8 @@ fn prove_as<'a>(
     format: &BlockFormat,
     stamps: &mut BlockStamps,
     own_commits: impl FnOnce() -> Result<Owned<'a>, Error>,
-) -> Result<RangeLevels, Error> {
+    pair: Option<PairOpen<'_, '_>>,
+) -> Result<Option<RangeLevels>, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
     let Coordinator {
@@ -1499,6 +1553,12 @@ fn prove_as<'a>(
                 .map_err(|_| fail("prepared commit thread panicked"))?;
             Ok::<_, Error>((committed?, prelude?))
         })?;
+    // Route 2 pair: the merged statement and its prepared roots, final here: the driver derives
+    // level 1's fixed plan and emits its program beside the receipts, the seal and the openings.
+    if let Some(pair) = &pair {
+        (pair.hooks.observe)(statement, &prepared_roots);
+        clock.mark("pair-statement-stated");
+    }
     let mut settled = Vec::with_capacity(prepared.len());
     for p in &prepared {
         settled.push(multilinear_block::BlockPreparedCheck {
@@ -1568,6 +1628,11 @@ fn prove_as<'a>(
             owned.push(group);
         }
     }
+    // Route 2 pair: the plan is in label order; each range's groups placed by label.
+    let places = match &pair {
+        Some(pair) => pair.places.clone(),
+        None => places,
+    };
     let place = |id: usize, group: usize| -> WireResult<usize> {
         places
             .get(id)
@@ -1762,7 +1827,6 @@ fn prove_as<'a>(
         );
         Ok(())
     };
-    let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
     let deadline = Instant::now() + topology.open;
     std::thread::scope(|scope| {
         let sealed = &sealed;
@@ -1783,6 +1847,18 @@ fn prove_as<'a>(
         }
         Ok::<_, Error>(())
     })?;
+    if let Some(pair) = &pair {
+        open_pair_fixed(
+            coordinator,
+            &plan.owners,
+            &bind,
+            deadline,
+            open_local,
+            pair.hooks,
+        )?;
+        return Ok(None);
+    }
+    let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
     let derive_plan = || {
         let plan = cluster_levels::cluster_plan_from(
             program,
@@ -1806,14 +1882,94 @@ fn prove_as<'a>(
         open_local,
         &mut join_level,
     )?;
-    Ok((
+    Ok(Some((
         statement.to_owned(),
         map,
         proof,
         points,
         join_level,
         wrap_plan,
-    ))
+    )))
+}
+
+/// Route 2 pair, piece 5: the coordinator's openings and the worker's words, into the levels
+/// driver's level 1 ([`crate::lfm::levels::BaseHooks`]): each own group as it opens
+/// (`on_group`, its parts viewed with every group's roots and answers from the seal), each worker
+/// group's words as its LeafPiece lands (`land_words`; one frame a group of that worker, index
+/// the group + 1, under this Bind), until every worker's OpenedAll; then every group must be in.
+fn open_pair_fixed(
+    coordinator: &Coordinator<'_>,
+    owners: &[usize],
+    bind: &Bind,
+    deadline: Instant,
+    open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
+    hooks: &crate::lfm::levels::BaseHooks<'_>,
+) -> Result<(), Error> {
+    let clock = coordinator.clock;
+    let (roots, answers) = bind.plan.front();
+    let mut seen = vec![false; owners.len()];
+    let local_id = coordinator.peers.len();
+    let phase = Phase {
+        name: "pair pieces",
+        reply: Kind::LeafPiece,
+        end: Kind::OpenedAll,
+        duration: coordinator.topology.open,
+        peers: &coordinator.peers,
+        attempt: coordinator.attempt,
+    };
+    let (roots, answers) = (&roots, &answers);
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(usize, Parts)>();
+        let forward = scope.spawn(move || {
+            for (group, parts) in rx {
+                (hooks.on_group)(parts.view(group, roots, answers));
+            }
+        });
+        let local = scope.spawn(move || open_local(LeafGroups { tx, clock }));
+        let relayed = phase
+            .run_until(
+                deadline,
+                clock,
+                |_, _, _| Ok(()),
+                |id, _, _, bytes| {
+                    let reply: LeafPieceReply = wire::decode(bytes)?;
+                    if reply.plan != bind.digest {
+                        return Err(wire::invalid("a pair piece for another plan"));
+                    }
+                    let group = (reply.index as usize)
+                        .checked_sub(1)
+                        .filter(|&g| owners.get(g) == Some(&id))
+                        .ok_or_else(|| {
+                            wire::invalid("a pair piece of a group not this worker's")
+                        })?;
+                    if std::mem::replace(&mut seen[group], true) {
+                        return Err(wire::invalid("a pair piece landed twice"));
+                    }
+                    clock.mark(format_args!("pair-piece-received-W{id}-{group}"));
+                    (hooks.land_words)(group, roots.clone(), answers.clone(), reply.words()?);
+                    Ok(())
+                },
+            )
+            .map_err(peer_io);
+        let local = local
+            .join()
+            .map_err(|_| fail("coordinator openings panicked"))
+            .and_then(|local| local);
+        let forwarded = forward
+            .join()
+            .map_err(|_| fail("coordinator group forwarder panicked"));
+        relayed.and(local).and(forwarded)
+    })?;
+    if owners
+        .iter()
+        .zip(&seen)
+        .any(|(&owner, &seen)| owner != local_id && !seen)
+    {
+        return Err(fail("route 2 pair: a worker group's words never landed"));
+    }
+    clock.mark("pair-pieces-done");
+    finish_peers(coordinator);
+    Ok(())
 }
 
 fn finish_peers(coordinator: &Coordinator<'_>) {
@@ -2650,6 +2806,8 @@ pub(in crate::block_whir) struct Worker<'a> {
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
+    /// Route 2 pair, piece 5: this attempt proves the fixed chain ([`Start::fixed`]).
+    fixed: bool,
 }
 
 impl Worker<'_> {
@@ -3009,7 +3167,72 @@ impl Worker<'_> {
                 crate::lfm::whir_block::PreparedRootsFrom::Given(&roots),
             )
         };
-        if has_leaf {
+        if self.fixed && has_leaf {
+            // Route 2 pair, piece 5: no range leaf. The FIXED level-1 plan of Bind's statement
+            // (the sealed prepared roots, as the coordinator derives it), then each opened
+            // group's words under it, one LeafPiece a group (index: the statement's group + 1).
+            let roots: Vec<_> = bind
+                .plan
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| !group.prepared_roots.is_empty())
+                .map(|(index, group)| (index, group.prepared_roots.clone()))
+                .collect();
+            let (socket, attempt, clock) = (self.socket, self.attempt, self.clock);
+            let plan_digest = bind.digest;
+            let settings = witness_settings();
+            let (tx, rx) = mpsc::channel::<(usize, Parts)>();
+            let (pieces, piece_bytes) = std::thread::scope(|scope| {
+                let sender = scope.spawn(move || -> Result<(usize, usize), Error> {
+                    let plan = with_settings(settings, || {
+                        crate::lfm::levels::pair_fixed_plan(
+                            program,
+                            opts,
+                            format,
+                            leaf_statement.view(),
+                            &roots,
+                        )
+                    })
+                    .map_err(fail)?;
+                    clock.mark("fixed-plan-done");
+                    let (mut pieces, mut bytes) = (0usize, 0usize);
+                    for (group, parts) in rx {
+                        let words = crate::lfm::whir_block::group_arena_words(
+                            &plan,
+                            group,
+                            parts.argue.as_ref(),
+                            parts.local.as_ref(),
+                            &parts.opening,
+                            parts.prepared.as_ref(),
+                        )
+                        .map_err(fail)?;
+                        let reply = LeafPieceReply::new(plan_digest, group + 1, &words);
+                        bytes += socket
+                            .send_sized_marked(
+                                deadline,
+                                attempt,
+                                Kind::LeafPiece,
+                                &reply,
+                                Some((clock, &format_args!("pair-piece-{group}"))),
+                            )
+                            .map_err(fail)?;
+                        pieces += 1;
+                    }
+                    Ok((pieces, bytes))
+                });
+                let opened = open_groups(LeafGroups { tx, clock });
+                let sent = sender
+                    .join()
+                    .map_err(|_| fail("pair piece sender panicked"))?;
+                opened?;
+                sent
+            })?;
+            eprintln!(
+                "CLUSTER TCP: worker {} pair pieces: {pieces} groups {piece_bytes} bytes",
+                self.id
+            );
+        } else if has_leaf {
             let (plan, leaf, pre, arena) =
                 range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
             // Test faults exercise the order and validation of artifact and proof frames.
@@ -3698,6 +3921,8 @@ fn serve_attempt(
     .map_err(fail)
     .inspect_err(report_refusal)?;
     let window = validate_start(&start, topology, format).inspect_err(report_refusal)?;
+    // The pair's cut on the 12-window grid, set before the count pass starts.
+    super::cut::set_pair_grid(start.fixed != FIXED_OFF);
     let (elf, inputs) = receive_inputs(
         socket,
         &mut reader,
@@ -3822,6 +4047,7 @@ fn serve_attempt(
                 cancelled,
                 watchdog,
                 clock,
+                fixed: start.fixed != FIXED_OFF,
             };
             let trace_seed = start.trace_seed;
             #[cfg(test)]
@@ -3963,7 +4189,8 @@ pub(crate) fn prove_range_levels(
     format: &BlockFormat,
     options: &BlockOptions,
     compression: ProofCompression,
-) -> Result<(RangeLevels, Clock, u64), Error> {
+    fixed: crate::lfm::levels::FixedRequest,
+) -> Result<(RangeOutcome, Clock, u64), Error> {
     let elf = guest.program().elf;
     let session = guest.session();
     let cuts: &[usize] = topology.range_cuts();
@@ -4014,6 +4241,7 @@ pub(crate) fn prove_range_levels(
                 }
             },
             true,
+            fixed_byte(fixed),
         )?;
         let mut close = CloseOnDrop(&coordinator.peers);
         let (result, cycles) = prove_ranges_as(
@@ -4054,7 +4282,7 @@ fn prove_ranges_as(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<(RangeLevels, u64), Error> {
+) -> Result<(RangeOutcome, u64), Error> {
     crate::block_whir::checked_base(&format.zf.base)?;
     prove_ranges_with(
         coordinator,
@@ -4266,8 +4494,10 @@ fn prove_ranges_with(
     options: &BlockOptions,
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
-) -> Result<(RangeLevels, u64), Error> {
+) -> Result<(RangeOutcome, u64), Error> {
     let start = Instant::now();
+    // Route 2 pair, piece 5: the fixed chain over the merged statement.
+    let pair_fixed = coordinator.start.fixed != FIXED_OFF;
     let clock = coordinator.clock;
     let guest = BlockProgram::loaded(elf, program);
     set_up_card();
@@ -4306,6 +4536,12 @@ fn prove_ranges_with(
     .with_clock(clock)
     .with_owner_labels(cuts, window)
     .with_own_commits(&failure);
+    // Route 2 pair: the range packs by slot class (owner 1, the terminal range).
+    let job = if pair_fixed {
+        job.with_route2_pair()
+    } else {
+        job
+    };
     let airs = range::airs(
         &job,
         window,
@@ -4532,12 +4768,23 @@ fn prove_ranges_with(
                 pair,
             )?;
             if pair {
-                // Route 2 pair, piece 5: the worker's base openings to the coordinator's fixed
-                // chain. Until it lands, a pair attempt stops here by name.
-                return Err(fail(
-                    "route 2 pair: the coordinator's fixed chain over the merged statement is not \
-                     built yet",
-                ));
+                // Route 2 pair, piece 5: the plan is in label order; each range's groups placed
+                // by label, the coordinator's as its own labels place them.
+                let places = range::pair_places(&metas, format)?;
+                let owned: Vec<usize> = plan
+                    .owners
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(group, &owner)| (owner == id).then_some(group))
+                    .collect();
+                if places.get(id) != Some(&places_by_label(&labels, &owned)?) {
+                    return Err(fail(
+                        "route 2 pair: the coordinator's labels disagree with the plan",
+                    ));
+                }
+                let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+                let leaf_statement = laid.statement(&heights).to_owned();
+                return Ok::<_, Error>((laid, plan, leaf_statement, Some(places)));
             }
             if !plan
                 .owners
@@ -4557,9 +4804,14 @@ fn prove_ranges_with(
             }
             let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
             let leaf_statement = laid.statement(&heights).to_owned();
-            Ok::<_, Error>((laid, plan, leaf_statement))
+            Ok::<_, Error>((laid, plan, leaf_statement, None))
         })();
-        let (laid, plan, leaf_statement) = assembled.map_err(stop)?;
+        let (laid, plan, leaf_statement, pair_places) = assembled.map_err(stop)?;
+        let indices = match &pair_places {
+            Some(places) => places[id].clone(),
+            None => indices,
+        };
+        let merged = leaf_statement.clone();
         clock.mark("plan-assembled");
         #[cfg(test)]
         let hold = HOLD_ASSIGN.with(std::cell::Cell::get);
@@ -4614,6 +4866,62 @@ fn prove_ranges_with(
             to_places(local, &labels, &indices)
         };
         stamps.phase_a = start.elapsed().as_secs_f64();
+        if let Some(places) = pair_places {
+            // Route 2 pair, piece 5: one machine's fixed driver over the merged statement, its
+            // base the rest of this attempt.
+            let stream_wrap = crate::lfm::last_level::wrap_stream_setting().map_err(fail)?;
+            let compression = coordinator.compression;
+            let run = crate::lfm::levels::prove_pair_fixed_levels(
+                guest,
+                opts,
+                format,
+                options,
+                compression,
+                stream_wrap,
+                |hooks| {
+                    prove_as(
+                        coordinator,
+                        plan,
+                        laid,
+                        guest,
+                        opts,
+                        format,
+                        stamps,
+                        join_commits,
+                        Some(PairOpen {
+                            hooks: &hooks,
+                            places,
+                        }),
+                    )
+                    .map(|_| (merged, BlockStamps::default()))
+                    .map_err(|e| e.to_string())
+                },
+            )
+            .map_err(|e| stop(fail(e)))?;
+            for (k, level) in run.levels.iter().enumerate() {
+                let a = &level.build.artifacts;
+                let clock = run.times.levels.get(k);
+                eprintln!(
+                    "R2 PAIR LEVEL {}: prep {:?} tables {} prove {:.3} end {:.3}",
+                    k + 1,
+                    a.prep,
+                    a.table_num_vars.len(),
+                    clock.map_or(0.0, |c| c.prove),
+                    clock.map_or(0.0, |c| c.end),
+                );
+            }
+            let bytes = crate::lfm::pinned_poc::pair_fixed_file(&run, compression).map_err(fail)?;
+            clock.mark_with(
+                "pair-fixed-file",
+                format_args!(
+                    " levels={} proving={:.3} bytes={}",
+                    run.levels.len(),
+                    run.proving_seconds(),
+                    bytes.len()
+                ),
+            );
+            return Ok((RangeOutcome::Fixed(bytes), cycles));
+        }
         prove_as(
             coordinator,
             plan,
@@ -4623,10 +4931,31 @@ fn prove_ranges_with(
             format,
             stamps,
             join_commits,
+            None,
         )
-        .map(|proof| (proof, cycles))
+        .and_then(|proof| proof.ok_or_else(|| fail("range levels: no proof")))
+        .map(|proof| (RangeOutcome::Levels(proof), cycles))
         .map_err(stop)
     })
+}
+
+/// Route 2 pair: each of an owner's groups' place in the plan, which is sorted by label: the
+/// owner's `owned` plan positions (ascending) taken in its labels' rank order.
+fn places_by_label(labels: &[usize], owned: &[usize]) -> Result<Vec<usize>, Error> {
+    if labels.len() != owned.len() {
+        return Err(fail(
+            "route 2 pair: the plan's groups of a range disagree with its labels",
+        ));
+    }
+    let mut sorted = labels.to_vec();
+    sorted.sort_unstable();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(fail("route 2 pair: two groups of a range share a label"));
+    }
+    Ok(labels
+        .iter()
+        .map(|label| owned[sorted.binary_search(label).expect("a label of the list")])
+        .collect())
 }
 
 fn group_count(bytes: &[u8], max: usize) -> WireResult<usize> {
@@ -4713,6 +5042,12 @@ fn serve_range(
         }
     };
     let job = job.with_clock(clock).with_counts_at_finish();
+    // Route 2 pair: the range packs by slot class (owner 0, the prefix range).
+    let job = if worker.fixed {
+        job.with_route2_pair()
+    } else {
+        job
+    };
     let airs = range::airs(&job, window, trace_seed, opts, format, options);
     let build = || {
         range::build(
@@ -4846,7 +5181,16 @@ fn owner_receipts<'a>(
     if fault_is("slow-final-commits") {
         std::thread::sleep(Duration::from_millis(500));
     }
-    let label = |k: usize| job.owner_label(k);
+    // Route 2 pair: the packer's class labels, as the build committed the streamed groups.
+    let pair_labels = built.pair_labels.clone();
+    let label = |k: usize| match &pair_labels {
+        Some(labels) => labels
+            .get(k)
+            .copied()
+            .flatten()
+            .ok_or_else(|| fail("route 2 pair: a range group without its class label")),
+        None => job.owner_label(k),
+    };
     let mut owned = std::mem::take(&mut built.committed);
     if owned.len() != meta.streamed
         || owned
@@ -4954,6 +5298,8 @@ fn serve_assigned(
     // Set when this thread fails while Assign is still awaited beside it.
     let abandon = AtomicBool::new(false);
     let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
+    // Route 2 pair: the plan is in label order, each group placed by its label.
+    let pair_labels = built.pair_labels.clone();
     // Assign read and checked against this range; what the rest needs.
     let take_assign = |assign: &mpsc::Receiver<WireResult<AlignedVec>>| {
         clock.mark("wait-assign");
@@ -4977,6 +5323,18 @@ fn serve_assigned(
             .enumerate()
             .filter_map(|(group, &owner)| (owner == worker.id).then_some(group))
             .collect();
+        let indices = match &pair_labels {
+            Some(labels) => {
+                let labels = labels
+                    .iter()
+                    .map(|label| {
+                        label.ok_or_else(|| fail("route 2 pair: a group without its label"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                places_by_label(&labels, &indices)?
+            }
+            None => indices,
+        };
         if indices.len() != meta.groups.len()
             || !indices.iter().zip(&meta.groups).all(|(&index, group)| {
                 let assigned = &plan.groups[index];
@@ -4992,8 +5350,8 @@ fn serve_assigned(
             return Err(fail("index base assignment disagrees with range receipt"));
         }
         // Every receipt sent by its owner: the plan's map numbers this worker
-        // as its labels did.
-        if !indices.is_empty() {
+        // as its labels did (a pair's plan has no map).
+        if !indices.is_empty() && pair_labels.is_none() {
             let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
             if leaves.iter().position(|&id| id == worker.id)
                 != Some(owner_leaf.clone().map_err(fail)?)
@@ -5130,6 +5488,11 @@ fn validate_start(
     range::validate_cuts(&start.cuts, window, options.max_rows.cpu)?;
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
+    }
+    if start.fixed > FIXED_REQUIRE || start.fixed != FIXED_OFF && topology.workers() != 1 {
+        return Err(fail(
+            "route 2 pair: the fixed chain takes one worker and the coordinator",
+        ));
     }
     Ok(window)
 }
@@ -5285,6 +5648,7 @@ mod input_tests {
             input_len: input.len(),
             elf_hash: hash(elf),
             input_hash: hash(input),
+            fixed: FIXED_OFF,
         }
     }
 
@@ -5535,6 +5899,7 @@ windows 2",
                     ProofCompression::DEFAULT,
                     &mut |_| {},
                     false,
+                    FIXED_OFF,
                 )
                 .map(|coordinator| coordinator.commit_deadline)
             });
@@ -5897,6 +6262,9 @@ mod repeat_tests {
                 None,
             )
             .unwrap();
+            let RangeOutcome::Levels(proof) = proof else {
+                panic!("range levels");
+            };
             assert!(proof.1.is_some(), "two leaves");
         };
         std::thread::scope(|scope| {
@@ -5912,6 +6280,7 @@ mod repeat_tests {
                 ProofCompression::DEFAULT,
                 &mut |_| {},
                 true,
+                FIXED_OFF,
             )
             .unwrap();
             prove(&first);

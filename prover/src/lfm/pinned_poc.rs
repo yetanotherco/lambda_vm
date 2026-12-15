@@ -179,6 +179,40 @@ fn ms(s: f64) -> String {
 /// The pinned chain's published bytes for `run`, the per-block key built
 /// from it, the verifier timed on one thread and on the global pool, and the
 /// two refusal probes. Prints `POC PINNED ...` lines; returns the file bytes.
+/// Route 2 pair, piece 5: the pair coordinator's fixed file (outer version 8, the statement carries
+/// its split) from its run, as [`pinned_poc_report`] writes the one-machine fixed file. Read back
+/// before it is returned.
+pub(crate) fn pair_fixed_file(
+    run: &LevelsRun<OwnedBlockStatement>,
+    compression: super::last_level::ProofCompression,
+) -> Result<Vec<u8>, String> {
+    use super::wlfm::WlfmPrep;
+    let (last, below) = run.levels.split_last().ok_or("no last level")?;
+    if below.is_empty()
+        || below
+            .iter()
+            .any(|l| l.build.artifacts.prep != WlfmPrep::Closing)
+    {
+        return Err("the pair's fixed chain: a level below the last is not closing".into());
+    }
+    let final_proof = run.proofs.last().ok_or("no last proof")?;
+    let top = run.plan.top_layout().total();
+    if final_proof.public_words.len() != top {
+        return Err(format!(
+            "the last proof publishes {} words, the block's are {top}",
+            final_proof.public_words.len()
+        ));
+    }
+    let body = super::last_level::encode_wrap(&run.plan, &last.build.artifacts, final_proof, &[])?;
+    let file = super::levels_file::BlockLevelsFile {
+        statement: run.base_proof.clone(),
+        last_level: super::last_level::fixed_file(compression, &body)?,
+    };
+    let bytes = file.to_fixed_published_bytes(compression)?;
+    super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(compression))?;
+    Ok(bytes)
+}
+
 pub fn pinned_poc_report(
     elf: &[u8],
     run: &LevelsRun,

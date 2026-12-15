@@ -2627,7 +2627,14 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             &format,
             options,
             compression,
+            super::levels::FixedRequest::Off,
         )
+        .and_then(|(outcome, clock, cycles)| match outcome {
+            cluster_tcp::RangeOutcome::Levels(levels) => Ok((levels, clock, cycles)),
+            cluster_tcp::RangeOutcome::Fixed(_) => Err(crate::Error::Prover(
+                "a range attempt took the fixed chain unasked".into(),
+            )),
+        })
     };
     let ((statement, map, proof, points, join_level, plan), clock, cycles) =
         match retry_disconnected(resident, run) {
@@ -2662,6 +2669,44 @@ pub(crate) fn prove_cluster_attempt<'elf>(
         clock,
         cycles,
     )
+}
+
+/// Route 2 pair, piece 5: one pair attempt on the fixed chain (`fixed`, not off): the published
+/// fixed file's bytes (outer version 8), the attempt's clock and the guest's cycles. No local
+/// fallback and no retry yet (piece 6).
+pub(crate) fn prove_cluster_fixed_attempt(
+    guest: ClusterGuest<'_>,
+    input: &[u8],
+    options: &BlockOptions,
+    topology: &Topology,
+    compression: ProofCompression,
+    fixed: super::levels::FixedRequest,
+) -> Result<(Vec<u8>, Clock, u64), String> {
+    if fixed == super::levels::FixedRequest::Off {
+        return Err("a fixed pair attempt without the fixed request".into());
+    }
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    #[cfg(not(test))]
+    crate::zf_format::ZfFormat::install(format.zf)?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    crate::base_only::refuse_recursion()?;
+    let (outcome, clock, cycles) = cluster_tcp::prove_range_levels(
+        topology,
+        guest,
+        input,
+        &opts,
+        &format,
+        options,
+        compression,
+        fixed,
+    )
+    .map_err(|e| e.to_string())?;
+    match outcome {
+        cluster_tcp::RangeOutcome::Fixed(bytes) => Ok((bytes, clock, cycles)),
+        cluster_tcp::RangeOutcome::Levels(_) => {
+            Err("route 2 pair: the attempt proved range levels, not the fixed chain".into())
+        }
+    }
 }
 
 fn retry_disconnected<T>(

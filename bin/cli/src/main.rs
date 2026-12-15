@@ -271,9 +271,10 @@ enum Commands {
         /// is within the 1,280-byte statement cap and its output is 192 bytes);
         /// otherwise prove today's chain and file, with one line saying why.
         /// `--fixed=require` refuses an ineligible statement before level 1.
+        /// With `--topology` (one worker): the pair's fixed chain (route 2 pair,
+        /// stage 1; no fallback yet, so prefer is require) and its file (version 8).
         #[arg(
             long,
-            conflicts_with = "topology",
             num_args = 0..=1,
             default_missing_value = "prefer",
             value_parser = ["prefer", "require"]
@@ -565,6 +566,7 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             runs,
+            fixed,
             ..
         } => report_runner(cluster_runner::prove(
             &topology,
@@ -573,6 +575,7 @@ fn main() -> ExitCode {
             &output,
             runs,
             compression,
+            fixed_request(fixed.as_deref()),
         )),
         Commands::Prove {
             elf,
@@ -580,6 +583,7 @@ fn main() -> ExitCode {
             output_dir: Some(output_dir),
             compression,
             topology: Some(topology),
+            fixed,
             ..
         } => report_block_levels(cmd_prove_cluster_series(
             &elf,
@@ -587,6 +591,7 @@ fn main() -> ExitCode {
             &output_dir,
             &topology,
             compression,
+            fixed_request(fixed.as_deref()),
         )),
         Commands::Prove {
             elf,
@@ -970,6 +975,7 @@ fn cmd_prove_cluster_series(
     output_dir: &Path,
     topology: &Path,
     compression: Option<ProofCompression>,
+    fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -1004,7 +1010,12 @@ fn cmd_prove_cluster_series(
         let size = std::fs::metadata(&input).map_or(0, |m| m.len());
         let pair = estimated_mcycles(size) >= PAIR_ALONE_BELOW_MCYCLES;
         let mode = if pair { "pair" } else { "alone" };
-        let proved = if pair {
+        let proved = if pair && fixed != prover::lfm::levels::FixedRequest::Off {
+            // Route 2 pair, piece 5: the pair's fixed chain and its file (version 8).
+            coordinator
+                .prove_fixed_file_to(&input, &output, fixed)
+                .map_err(|e| e.to_string())
+        } else if pair {
             coordinator
                 .prove_file_unchecked_to(&input, &output)
                 .map_err(|e| e.to_string())
@@ -1020,7 +1031,7 @@ fn cmd_prove_cluster_series(
                         false,
                         level,
                         stream_wrap,
-                        prover::lfm::levels::FixedRequest::Off,
+                        fixed,
                     )
                 })
         };
@@ -2307,7 +2318,7 @@ mod tests {
             "cli", "worker", "t", "0", "--guest", "g.elf", "--runs", "2"
         ]));
         assert!(ok(&["cli", "prove", "g.elf", "-o", "p"]));
-        // `--fixed`: prefer by default, `require` on request, no other word, not with a topology.
+        // `--fixed`: prefer by default, `require` on request, no other word.
         for (args, want) in [
             (&["cli", "prove", "g.elf", "-o", "p"][..], FixedRequest::Off),
             (
@@ -2327,7 +2338,8 @@ mod tests {
             }
         }
         assert!(!ok(&["cli", "prove", "g.elf", "-o", "p", "--fixed=always"]));
-        assert!(!ok(&[
+        // Route 2 pair, piece 5: a topology takes `--fixed` (the pair's fixed chain).
+        assert!(ok(&[
             "cli",
             "prove",
             "g.elf",
