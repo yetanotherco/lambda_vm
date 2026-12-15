@@ -5073,7 +5073,7 @@ pub(super) fn prove_block_levels_program(
                     let at = now();
                     let words = held[0].get().ok_or("the front")?;
                     on_program_pool(pool, || ex.land_piece(0, words))
-                        .map_err(|e| format!("level 1's front: {e:?}"))?;
+                        .map_err(|e| level1_refusal(program, "front", &e))?;
                     landing.front = (at, now() - at);
                     hand_on_lean(&mut ex, lean_tx.as_ref());
                     landed[0] = true;
@@ -5108,7 +5108,7 @@ pub(super) fn prove_block_levels_program(
                     let t = std::time::Instant::now();
                     let words = held[i].get().ok_or("a piece")?;
                     on_program_pool(pool, || ex.land_piece(i, words))
-                        .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
+                        .map_err(|e| level1_refusal(program, &format!("piece {i}"), &e))?;
                     hand_on_lean(&mut ex, lean_tx.as_ref());
                     if base_end_ref.get().is_none() {
                         waves_before += 1;
@@ -5989,4 +5989,17 @@ fn level1_points_checked(
         );
     }
     Ok(claims.into_iter().map(|(point, _)| point).collect())
+}
+
+/// A level-1 refusal's message; a failed assert (`DivByZero`) also names the
+/// instruction that wrote its address and its neighbours on stderr, so a
+/// box log maps the refusal to the emitting check without a rebuild.
+fn level1_refusal(program: &LfmProgram, what: &str, e: &super::executor::LfmExecError) -> String {
+    if let super::executor::LfmExecError::DivByZero { addr } = e {
+        eprintln!(
+            "LEVEL1 REFUSAL {what}: {}",
+            super::executor::locate_addr(program, *addr)
+        );
+    }
+    format!("level 1's {what}: {e:?}")
 }
