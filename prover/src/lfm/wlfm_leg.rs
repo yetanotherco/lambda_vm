@@ -584,7 +584,9 @@ fn emit_wlfm_leg_digesting(
             let roots: Vec<Cell> = stack
                 .roots
                 .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap))
+                .flat_map(|root| {
+                    super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap)
+                })
                 .map(|word| b.digest_const(word).as_cell())
                 .collect();
             let openings: Vec<_> = held
@@ -712,11 +714,9 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
     let mut words: Vec<LfmWord> = proof.public_words.iter().map(|(_, w)| *w).collect();
     let wrap = wlfm_wrap_hash();
     words.extend(
-        proof
-            .proof
-            .roots
-            .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap)),
+        proof.proof.roots.iter().flat_map(|root| {
+            super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap)
+        }),
     );
     words.extend(proof.commit_ood.iter().map(ext_word));
     for (g, tables) in a.groups().iter().enumerate() {
@@ -786,9 +786,9 @@ pub fn wlfm_leg_front(
     let mut words: Vec<LfmWord> = public_words.iter().map(|(_, w)| *w).collect();
     let wrap = wlfm_wrap_hash();
     words.extend(
-        roots
-            .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap)),
+        roots.iter().flat_map(|root| {
+            super::proof_arena::commitment_words_for(&crate::b2h::to32(root), wrap)
+        }),
     );
     words.extend(answers.iter().map(ext_word));
     Ok(words)

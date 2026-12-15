@@ -85,7 +85,10 @@ mod tests {
     #[test]
     fn blake2b_digests_are_parameterised_not_truncated() {
         let full = blake2::Blake2b512::digest(b"abc");
-        assert_eq!(&full[..8], &[0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d]);
+        assert_eq!(
+            &full[..8],
+            &[0xba, 0x80, 0xa5, 0x3f, 0x98, 0x1c, 0x4d, 0x0d]
+        );
         let d32 = Blake2b256::digest(b"abc");
         let d40 = Blake2b320::digest(b"abc");
         assert_ne!(&d32[..], &full[..32]);

@@ -339,5 +339,8 @@ pub enum Error {
 }
 
 // PoC: the device kernels hash BLAKE3; a BLAKE2b build is CPU only.
-#[cfg(all(feature = "cuda", any(feature = "blake2b-256", feature = "blake2b-320")))]
+#[cfg(all(
+    feature = "cuda",
+    any(feature = "blake2b-256", feature = "blake2b-320")
+))]
 compile_error!("the blake2b-* PoC features are host-only: build without `cuda`");

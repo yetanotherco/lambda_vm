@@ -1080,7 +1080,10 @@ type GroupedRounds<E> = (
 const COMMIT_THRESHOLD: usize = 1 << 16;
 
 /// Per query an authentication path, and the tree's Merkle cap.
-pub(crate) type PathsAndCap = (Vec<Vec<crate::whir_commit::Commitment>>, Vec<crate::whir_commit::Commitment>);
+pub(crate) type PathsAndCap = (
+    Vec<Vec<crate::whir_commit::Commitment>>,
+    Vec<crate::whir_commit::Commitment>,
+);
 
 /// Siblings on a full path of a tree over `leaves` leaves: one per level.
 #[cfg(feature = "cuda")]
@@ -9687,7 +9690,11 @@ impl DeviceCodeword {
 
     /// The tree's first `nodes` nodes (its top levels, root first), brought
     /// home — what a commitment that lets its codeword go keeps.
-    pub(crate) fn top_nodes(&self, log_folding: usize, nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
+    pub(crate) fn top_nodes(
+        &self,
+        log_folding: usize,
+        nodes: usize,
+    ) -> Option<Vec<crate::whir_commit::Commitment>> {
         let bytes = self
             .0
             .top_nodes_to_host(log_folding, math_cuda::DeviceHash::Blake3, nodes)
@@ -9913,7 +9920,11 @@ impl DeviceCodeword {
         match self.0 {}
     }
 
-    pub(crate) fn top_nodes(&self, _log_folding: usize, _nodes: usize) -> Option<Vec<crate::whir_commit::Commitment>> {
+    pub(crate) fn top_nodes(
+        &self,
+        _log_folding: usize,
+        _nodes: usize,
+    ) -> Option<Vec<crate::whir_commit::Commitment>> {
         match self.0 {}
     }
 
@@ -10024,7 +10035,10 @@ impl JointTree {
     }
 
     /// One authentication path per tree position.
-    pub(crate) fn paths(&self, indices: &[usize]) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
+    pub(crate) fn paths(
+        &self,
+        indices: &[usize],
+    ) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         let leaves = self.0.num_leaves();
         if indices.iter().any(|index| *index >= leaves) {
             return None;
@@ -10077,7 +10091,10 @@ impl JointTree {
         match self.0 {}
     }
 
-    pub(crate) fn paths(&self, _indices: &[usize]) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
+    pub(crate) fn paths(
+        &self,
+        _indices: &[usize],
+    ) -> Option<Vec<Vec<crate::whir_commit::Commitment>>> {
         match self.0 {}
     }
 
@@ -10889,7 +10906,9 @@ static SHORT_SUBTREES_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "cuda")]
-fn short_subtrees_for_test(mut nodes: Vec<crate::whir_commit::Commitment>) -> Vec<crate::whir_commit::Commitment> {
+fn short_subtrees_for_test(
+    mut nodes: Vec<crate::whir_commit::Commitment>,
+) -> Vec<crate::whir_commit::Commitment> {
     if test_setting!(SHORT_SUBTREES_FOR_TEST.load(Ordering::Relaxed), false) {
         nodes.pop();
     }

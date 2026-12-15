@@ -1270,7 +1270,11 @@ where
 
 /// Every table's argument, and the **one** opening that settles all of them.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-#[cfg_attr(not(feature = "blake2b-320"), derive(serde::Serialize, serde::Deserialize), serde(bound = ""))]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
+)]
 pub struct MultiProof<F: IsField, E: IsField> {
     /// One per stacked polynomial. The verifier absorbs these before any
     /// challenge is drawn, so a prover cannot choose a commitment after seeing
