@@ -417,9 +417,7 @@ mod tests {
     use super::*;
     use crate::lfm::compiler::{LfmProgram, compile};
     use crate::lfm::executor::execute;
-    use crate::lfm::transcript_replay::TranscriptReplay;
     use crate::lfm::word::{LfmWord, base_word, ext_word};
-    use crypto::fiat_shamir::is_transcript::IsTranscript;
     use crate::tables::types::FEE;
     use blake2::Digest;
 
@@ -587,6 +585,43 @@ mod tests {
         }
         println!("B2 STREAM: equal to blake2b-320");
     }
+}
+#[cfg(all(test, feature = "blake2b-320"))]
+mod replay_tests {
+    use super::*;
+    use crate::lfm::compiler::{LfmProgram, compile};
+    use crate::lfm::executor::execute;
+    use crate::lfm::transcript_replay::TranscriptReplay;
+    use crate::lfm::whir_transcript::WhirTranscript;
+    use crate::lfm::word::{LfmWord, base_word, ext_word, word_as_ext};
+    use crate::tables::types::FEE;
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+
+    fn builder() -> LfmBuilder {
+        LfmBuilder::new()
+            .with_wrap_hash(crate::lfm::edsl::WrapHash::Blake3)
+            .with_b3_lean(true)
+    }
+
+    fn ext(seed: u64) -> FEE {
+        let f = |k: u64| FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(k) >> 3);
+        FEE::new(core::array::from_fn(|k| f(k as u64 + 1)))
+    }
+
+    fn publics(p: &LfmProgram, a: &[LfmWord]) -> Result<Vec<LfmWord>, String> {
+        execute(p, &[a.to_vec()])
+            .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// Words' `u32` lanes as little-endian bytes.
+    fn le(words: &[LfmWord]) -> Vec<u8> {
+        words
+            .iter()
+            .flatten()
+            .flat_map(|x| (x.canonical() as u32).to_le_bytes())
+            .collect()
+    }
 
     /// ★ A bounded tail under BLAKE2b-320 is the host transcript: ONE program (the length and the
     /// tail's halves from the arena) after a post-squeeze prefix (40 bytes: the carry and the
@@ -654,5 +689,55 @@ mod tests {
         a[0] = base_word(FE::from(12u64));
         assert!(publics(&program, &a).is_err(), "a length outside the set");
         println!("B2 BOUNDED: {} lengths equal to the host", reachable.len());
+    }
+
+    /// ★ The carried column stream under BLAKE2b-320 is the host transcript: ONE program (the
+    /// count and 40 extensions from the arena) after a post-squeeze prefix appends the first
+    /// `count` and draws twice, for counts covering every residue mod 4 (the final block's live
+    /// length 40 / 72 / 104 / 8 bytes) at several absolute lengths; the draws equal the host's.
+    /// A count below 2 or above the capacity has no execution.
+    #[test]
+    fn a_stream_absorb_is_the_host_transcript() {
+        const CAP: usize = 40;
+        let mut b = builder();
+        let arena = b.declare_arena((1 + CAP) as u32);
+        let count = b.hint_felt(arena, 0);
+        let stream: Vec<super::super::builder::Ext> = (0..CAP)
+            .map(|i| b.hint_word(arena, 1 + i as u32).as_ext())
+            .collect();
+        let mut tr = WhirTranscript::for_builder(&mut b);
+        let x = b.ext_const(&ext(0xFEED));
+        tr.absorb_ext(&mut b, x);
+        let _ = tr.sample_ext(&mut b);
+        let gamma = emit_stream_absorb_b2(&mut b, &mut tr, &stream, count);
+        let next = tr.sample_ext(&mut b);
+        b.public(gamma.as_cell());
+        b.public(next.as_cell());
+        let program = compile(b.finish());
+        let values: Vec<FEE> = (0..CAP as u64).map(|i| ext(31 + i)).collect();
+        let arena_of = |n: usize| -> Vec<LfmWord> {
+            let mut a = vec![base_word(FE::from(n as u64))];
+            a.extend(values.iter().map(ext_word));
+            a
+        };
+        for n in [2usize, 3, 4, 5, 6, 7, 8, 13, 18, 31, 39, CAP] {
+            let mut host = multilinear::whir_hash::whir_sponge();
+            host.append_field_element(&ext(0xFEED));
+            let _ = host.sample_field_element();
+            for v in &values[..n] {
+                host.append_field_element(v);
+            }
+            let want = [host.sample_field_element(), host.sample_field_element()];
+            let got: Vec<FEE> = publics(&program, &arena_of(n))
+                .unwrap_or_else(|e| panic!("n {n}: {e}"))
+                .iter()
+                .map(|w| word_as_ext(w).expect("ext"))
+                .collect();
+            assert_eq!(got, want, "n {n} ({} bytes): the host transcript", 40 + 32 * n);
+        }
+        for n in [0usize, 1, CAP + 1] {
+            assert!(publics(&program, &arena_of(n)).is_err(), "count {n}");
+        }
+        println!("B2 STREAM: equal to the host");
     }
 }
