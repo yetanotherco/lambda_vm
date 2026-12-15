@@ -2266,6 +2266,57 @@ pub const CARD_BUDGET_ENV: &str = "LAMBDA_VM_LEVELS_CARD_BUDGET_PCT";
 /// The levels' share of the card when [`CARD_BUDGET_ENV`] says nothing.
 pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 
+/// The last level's share of the card while it proves, when the levels' share is the default
+/// (PoC, lane 121): 88 % under the 160-bit suite (`blake2b-320`), none elsewhere. The 160 fixed
+/// chain's last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
+/// 0.6 GB more than 85 % gave them, and one was built on the host (+0.7 s a proof). Only the last
+/// level: 88 % for every level made level 1 about 1 s slower on the two large blocks (Box E).
+/// A prover's choice, never the proof's.
+pub const LAST_LEVEL_CARD_BUDGET_PCT: Option<u64> = if cfg!(feature = "blake2b-320") {
+    Some(88)
+} else {
+    None
+};
+
+/// [`LAST_LEVEL_CARD_BUDGET_PCT`] in force while a last level proves; the levels' budget back when
+/// dropped. Nothing under a set [`CARD_BUDGET_ENV`], the levels' split or a host build.
+struct LastLevelBudget(Option<u64>);
+
+impl LastLevelBudget {
+    fn raise(prep: WlfmPrep) -> Self {
+        let Some(last_pct) = LAST_LEVEL_CARD_BUDGET_PCT else {
+            return Self(None);
+        };
+        if !matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound)
+            || levels_split_acts()
+            || card_budget_pct() != Ok(Some(LEVELS_CARD_BUDGET_DEFAULT_PCT))
+            || std::env::var(CARD_BUDGET_ENV).is_ok_and(|w| !w.trim().is_empty())
+        {
+            return Self(None);
+        }
+        let now = multilinear::gpu::reserve_budget();
+        if now == 0 || now == u64::MAX {
+            return Self(None);
+        }
+        let raised = now / LEVELS_CARD_BUDGET_DEFAULT_PCT * last_pct;
+        let before = multilinear::gpu::set_reserve_budget(raised);
+        eprintln!(
+            "LEVELS CARD last level budget: {:.2} GiB ({last_pct} %), {:.2} GiB back after its prove",
+            raised as f64 / (1u64 << 30) as f64,
+            before as f64 / (1u64 << 30) as f64
+        );
+        Self(Some(before))
+    }
+}
+
+impl Drop for LastLevelBudget {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            multilinear::gpu::set_reserve_budget(before);
+        }
+    }
+}
+
 /// What [`CARD_BUDGET_ENV`] says: the percent ([`LEVELS_CARD_BUDGET_DEFAULT_PCT`]
 /// when unset or empty).
 pub fn parse_card_budget(value: Option<&str>) -> Result<Option<u64>, String> {
@@ -6701,6 +6752,7 @@ pub(super) fn prove_block_levels_routed(
                 .map(|chips| chips.upload_values())
                 .unwrap_or_default();
             let uploads = multilinear::pinned::upload_sources();
+            let last_budget = LastLevelBudget::raise(build.artifacts.prep);
             let t = std::time::Instant::now();
             let proof = if let Some(tx) = sender {
                 let child = child_of_build(&plan, &build, k + 1);
@@ -6724,6 +6776,7 @@ pub(super) fn prove_block_levels_routed(
                     WlfmProving::Streamed,
                 )
             };
+            drop(last_budget);
             proofs.push(proof.map_err(|e| format!("level {}: {e}", k + 1))?);
             times.levels.push(LevelClock {
                 execute_from,
