@@ -49,8 +49,8 @@ macro_rules! test_setting {
 pub mod argue_fused;
 pub mod argue_probe;
 pub mod barycentric;
-pub mod blake3;
 pub mod blake2b_whir;
+pub mod blake3;
 pub mod blake3_whir;
 
 /// The bytes of one WHIR Merkle node on the card: 32 (BLAKE3, BLAKE2b-256) or

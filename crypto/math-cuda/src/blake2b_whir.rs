@@ -58,11 +58,14 @@ pub fn kernels_for(outlen: usize) -> Result<&'static Kernels> {
         let stream = be.next_stream();
         let mut out = stream.alloc_zeros::<u32>(1)?;
         unsafe {
-            stream.launch_builder(&probe).arg(&mut out).launch(LaunchConfig {
-                grid_dim: (1, 1, 1),
-                block_dim: (1, 1, 1),
-                shared_mem_bytes: 0,
-            })?;
+            stream
+                .launch_builder(&probe)
+                .arg(&mut out)
+                .launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (1, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
         }
         let host = crate::readback::clone_dtoh(&stream, &out)?;
         stream.synchronize()?;
@@ -105,7 +108,11 @@ pub(crate) fn launch_cfg(threads: u64) -> LaunchConfig {
 pub fn hash_bytes(outlen: usize, data: &[u8]) -> Result<Vec<u8>> {
     let k = kernels_for(outlen)?;
     let stream = backend()?.next_stream();
-    let src = stream.clone_htod(&if data.is_empty() { vec![0u8] } else { data.to_vec() })?;
+    let src = stream.clone_htod(&if data.is_empty() {
+        vec![0u8]
+    } else {
+        data.to_vec()
+    })?;
     let mut out = stream.alloc_zeros::<u8>(outlen)?;
     let len = data.len() as u64;
     unsafe {

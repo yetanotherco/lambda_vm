@@ -38,7 +38,9 @@ fn rng_vals(n: usize, seed: u64) -> Vec<u64> {
 }
 
 fn stream() -> std::sync::Arc<cudarc::driver::CudaStream> {
-    math_cuda::device::backend().expect("needs a GPU").next_stream()
+    math_cuda::device::backend()
+        .expect("needs a GPU")
+        .next_stream()
 }
 
 /// Known answers: RFC 7693's "abc" (BLAKE2b-512 is not built here, so the
@@ -53,14 +55,22 @@ fn b2_bytes_match_the_host_at_both_lengths() {
         }
         for data in cases {
             let dev = blake2b_whir::hash_bytes(outlen, &data).expect("needs a GPU");
-            assert_eq!(dev, host(outlen, &data), "outlen {outlen}, {} bytes", data.len());
+            assert_eq!(
+                dev,
+                host(outlen, &data),
+                "outlen {outlen}, {} bytes",
+                data.len()
+            );
         }
     }
     // Pin the 256 "abc" digest itself (from the reference crate, cross-checked
     // with Python's hashlib.blake2b(b"abc", digest_size=32)).
     let abc = blake2b_whir::hash_bytes(32, b"abc").unwrap();
     println!("b2-256(abc) = {}", hex(&abc));
-    println!("b2-320(abc) = {}", hex(&blake2b_whir::hash_bytes(40, b"abc").unwrap()));
+    println!(
+        "b2-320(abc) = {}",
+        hex(&blake2b_whir::hash_bytes(40, b"abc").unwrap())
+    );
 }
 
 fn hex(b: &[u8]) -> String {
@@ -112,9 +122,21 @@ fn b2_leaves_match_the_host() {
                     .map(|t| cw[j + t * num_leaves as usize])
                     .collect();
                 let want = host(outlen, &felt_bytes(&vals));
-                assert_eq!(&got[j * outlen..(j + 1) * outlen], &want[..], "base leaf {j}");
-                let at = if bits == 0 { j } else { (j.reverse_bits() >> (64 - bits)) as usize };
-                assert_eq!(&got_rev[at * outlen..(at + 1) * outlen], &want[..], "rev leaf {j}");
+                assert_eq!(
+                    &got[j * outlen..(j + 1) * outlen],
+                    &want[..],
+                    "base leaf {j}"
+                );
+                let at = if bits == 0 {
+                    j
+                } else {
+                    (j.reverse_bits() >> (64 - bits)) as usize
+                };
+                assert_eq!(
+                    &got_rev[at * outlen..(at + 1) * outlen],
+                    &want[..],
+                    "rev leaf {j}"
+                );
             }
             // ext3
             let cw3 = rng_vals((num_leaves * block * 3) as usize, 7 + block);
@@ -137,7 +159,11 @@ fn b2_leaves_match_the_host() {
                     vals.extend_from_slice(&cw3[at..at + 3]);
                 }
                 let want = host(outlen, &felt_bytes(&vals));
-                assert_eq!(&got3[j * outlen..(j + 1) * outlen], &want[..], "ext3 leaf {j}");
+                assert_eq!(
+                    &got3[j * outlen..(j + 1) * outlen],
+                    &want[..],
+                    "ext3 leaf {j}"
+                );
             }
         }
     }
@@ -195,17 +221,25 @@ fn b2_joint_leaves_match_the_host() {
                 }
                 let got = s.clone_dtoh(&out).unwrap();
                 let got_step = s.clone_dtoh(&out_step).unwrap();
-                assert_eq!(got, got_step, "stepped == one launch ({blocks} x 2^{log_block})");
+                assert_eq!(
+                    got, got_step,
+                    "stepped == one launch ({blocks} x 2^{log_block})"
+                );
                 for j in 0..num_leaves as usize {
                     let mut bytes = joint_leaf_prefix(blocks, per, 8).to_vec();
                     for c in &cws {
-                        let vals: Vec<u64> =
-                            (0..per as usize).map(|t| c[j + t * num_leaves as usize]).collect();
+                        let vals: Vec<u64> = (0..per as usize)
+                            .map(|t| c[j + t * num_leaves as usize])
+                            .collect();
                         bytes.extend(felt_bytes(&vals));
                     }
                     let want = host(outlen, &bytes);
                     let at = (j.reverse_bits() >> (64 - bits)) as usize;
-                    assert_eq!(&got[at * outlen..(at + 1) * outlen], &want[..], "joint leaf {j}");
+                    assert_eq!(
+                        &got[at * outlen..(at + 1) * outlen],
+                        &want[..],
+                        "joint leaf {j}"
+                    );
                 }
             }
         }
@@ -231,19 +265,31 @@ fn b2_tree_root_and_paths_match_the_host() {
                 heap[i] = host(outlen, &m);
             }
             let flat: Vec<u8> = (0..total)
-                .flat_map(|i| if i >= leaves - 1 { heap[i].clone() } else { vec![0u8; outlen] })
+                .flat_map(|i| {
+                    if i >= leaves - 1 {
+                        heap[i].clone()
+                    } else {
+                        vec![0u8; outlen]
+                    }
+                })
                 .collect();
             let mut d = s.clone_htod(&flat).unwrap();
             blake2b_whir::build_inner_levels(outlen, &s, &mut d, leaves).unwrap();
             let got = s.clone_dtoh(&d).unwrap();
             let want: Vec<u8> = heap.concat();
-            assert_eq!(&got[..outlen], &want[..outlen], "root, {leaves} leaves, {outlen}");
+            assert_eq!(
+                &got[..outlen],
+                &want[..outlen],
+                "root, {leaves} leaves, {outlen}"
+            );
             assert_eq!(got, want, "nodes, {leaves} leaves, {outlen}");
             // Paths.
             let depth = leaves.trailing_zeros();
             let positions: Vec<u32> = vec![0, (leaves - 1) as u32, (leaves / 2) as u32];
             let d_pos = s.clone_htod(&positions).unwrap();
-            let mut out = s.alloc_zeros::<u8>(positions.len() * depth as usize * outlen).unwrap();
+            let mut out = s
+                .alloc_zeros::<u8>(positions.len() * depth as usize * outlen)
+                .unwrap();
             let nq = positions.len() as u32;
             let leaves_u = leaves as u64;
             unsafe {
@@ -263,8 +309,16 @@ fn b2_tree_root_and_paths_match_the_host() {
                 for level in 0..depth as usize {
                     let sib = if node % 2 == 1 { node + 1 } else { node - 1 };
                     let at = (q * depth as usize + level) * outlen;
-                    assert_eq!(&paths[at..at + outlen], &heap[sib][..], "path q{q} l{level}");
-                    node = if node % 2 == 1 { node / 2 } else { (node - 1) / 2 };
+                    assert_eq!(
+                        &paths[at..at + outlen],
+                        &heap[sib][..],
+                        "path q{q} l{level}"
+                    );
+                    node = if node % 2 == 1 {
+                        node / 2
+                    } else {
+                        (node - 1) / 2
+                    };
                 }
             }
         }

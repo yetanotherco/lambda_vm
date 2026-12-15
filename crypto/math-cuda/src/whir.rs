@@ -912,12 +912,14 @@ pub(crate) fn build_inner_tree_levels(
     hash: crate::DeviceHash,
 ) -> Result<()> {
     match hash {
-        crate::DeviceHash::Blake3 if crate::WHIR_BLAKE2B => crate::blake2b_whir::build_inner_levels(
-            crate::NODE_BYTES,
-            stream,
-            nodes_dev,
-            leaves_len,
-        ),
+        crate::DeviceHash::Blake3 if crate::WHIR_BLAKE2B => {
+            crate::blake2b_whir::build_inner_levels(
+                crate::NODE_BYTES,
+                stream,
+                nodes_dev,
+                leaves_len,
+            )
+        }
         crate::DeviceHash::Blake3 => {
             crate::blake3_whir::build_inner_tree_levels(stream, nodes_dev, leaves_len)
         }
@@ -1097,8 +1099,9 @@ impl DeviceCodeword {
         let total_nodes = crate::tree_nodes(hash, num_leaves);
         // SAFETY: every byte is written before it is read — the leaves by the
         // kernel below, the inner nodes by the level loop after it.
-        let mut nodes =
-            unsafe { crate::device::alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES) }?;
+        let mut nodes = unsafe {
+            crate::device::alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES)
+        }?;
         let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
         // ★ THE ONE BRANCH THIS CHANGE ADDS. A matching layer means the leaf
         // pass is a device-to-device copy instead of a hash of every element;
@@ -1109,7 +1112,8 @@ impl DeviceCodeword {
             self.serve_retained_leaves(&mut nodes, leaves_offset, num_leaves, log_folding, hash)?;
         if !served {
             {
-                let mut leaves = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
+                let mut leaves =
+                    nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
                 let num_leaves_u64 = num_leaves as u64;
                 let block = 1u64 << log_folding;
                 // ★ The hash is chosen HERE, not by the host backend that will
@@ -1209,7 +1213,8 @@ impl DeviceCodeword {
         ) {
             return Ok(false);
         }
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
+        let mut region =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         if kept.whole {
             // A whole tree's leaves sit at the same offset in its own buffer.
             let leaves = kept
@@ -1340,7 +1345,9 @@ impl DeviceCodeword {
         RETAIN_BYTES_ASKED.fetch_add(bytes, Ordering::Relaxed);
         // SAFETY: every byte is written by the copy below before anything reads
         // it, and the slice is dropped on every path that does not copy.
-        let Ok(copy) = (unsafe { alloc_or_trim::<u8>(&self.stream, num_leaves * crate::NODE_BYTES) }) else {
+        let Ok(copy) =
+            (unsafe { alloc_or_trim::<u8>(&self.stream, num_leaves * crate::NODE_BYTES) })
+        else {
             Self::note_refusal();
             return;
         };
@@ -1521,9 +1528,14 @@ impl DeviceCodeword {
     /// by default, or its leaf layer — because the other thing anyone wants
     /// from it is a path per query, and building it again then would cost a
     /// second leaf-hash pass over the whole codeword ([`with_tree`](Self::with_tree)).
-    pub fn commit(&self, log_folding: usize, hash: crate::DeviceHash) -> Result<[u8; crate::NODE_BYTES]> {
+    pub fn commit(
+        &self,
+        log_folding: usize,
+        hash: crate::DeviceHash,
+    ) -> Result<[u8; crate::NODE_BYTES]> {
         self.with_tree(log_folding, hash, |nodes, _| {
-            let head = crate::readback::clone_dtoh(&self.stream, &nodes.slice(0..crate::NODE_BYTES))?;
+            let head =
+                crate::readback::clone_dtoh(&self.stream, &nodes.slice(0..crate::NODE_BYTES))?;
             self.stream.synchronize()?;
             let mut root = [0u8; crate::NODE_BYTES];
             root.copy_from_slice(&head);
@@ -1558,7 +1570,10 @@ impl DeviceCodeword {
             );
             #[cfg(feature = "test-faults")]
             check_top_readback_fault()?;
-            let out = crate::readback::clone_dtoh(&self.stream, &tree.slice(0..nodes * crate::NODE_BYTES))?;
+            let out = crate::readback::clone_dtoh(
+                &self.stream,
+                &tree.slice(0..nodes * crate::NODE_BYTES),
+            )?;
             self.stream.synchronize()?;
             Ok(out)
         })
@@ -1726,10 +1741,12 @@ impl DeviceCodeword {
         let total_nodes = crate::tree_nodes(hash, leaves);
         // SAFETY: every byte is written before it is read — the leaves by the
         // kernel below, the inner nodes by the level loop after it.
-        let mut nodes = unsafe { alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES) }?;
+        let mut nodes =
+            unsafe { alloc_or_trim::<u8>(&self.stream, total_nodes * crate::NODE_BYTES) }?;
         let leaves_offset = crate::leaves_offset(hash, leaves) * crate::NODE_BYTES;
         {
-            let mut out = nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
+            let mut out =
+                nodes.slice_mut(leaves_offset..leaves_offset + leaves * crate::NODE_BYTES);
             let (kernel, cfg) = coset_leaf_kernel(be, hash, self.base, leaves_u64)?;
             unsafe {
                 self.stream
@@ -3319,7 +3336,8 @@ pub fn commit_codeword_ext3(
     let mut nodes = unsafe { alloc_or_trim::<u8>(&stream, total_nodes * crate::NODE_BYTES) }?;
     {
         let leaves_offset = crate::leaves_offset(hash, num_leaves) * crate::NODE_BYTES;
-        let mut leaves = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
+        let mut leaves =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         let num_leaves_u64 = num_leaves as u64;
         let block = 1u64 << log_folding;
         let (kernel, cfg) = coset_leaf_kernel(be, hash, false, num_leaves_u64)?;
@@ -3440,7 +3458,10 @@ impl JointTree {
         );
         #[cfg(feature = "test-faults")]
         check_top_readback_fault()?;
-        let out = crate::readback::clone_dtoh(&self.stream, &self.nodes.slice(0..nodes * crate::NODE_BYTES))?;
+        let out = crate::readback::clone_dtoh(
+            &self.stream,
+            &self.nodes.slice(0..nodes * crate::NODE_BYTES),
+        )?;
         self.stream.synchronize()?;
         Ok(out)
     }
@@ -3520,7 +3541,8 @@ pub fn commit_joint(
         LeafPlacement::Reversed => num_leaves.trailing_zeros(),
     };
     {
-        let mut region = nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
+        let mut region =
+            nodes.slice_mut(leaves_offset..leaves_offset + num_leaves * crate::NODE_BYTES);
         let buffers: Vec<&CudaSlice<u64>> = codewords.iter().map(|c| c.buffer.as_ref()).collect();
         launch_joint_leaves(
             &stream,
@@ -3958,9 +3980,9 @@ impl StreamedJointStep<'_> {
         }
         let kernel = &crate::blake3_whir::kernels()?.leaves_base_coset_joint_step;
         let cfg = crate::blake3_whir::launch_cfg(num_leaves);
-        let mut region = self
-            .nodes
-            .slice_mut(self.leaves_offset..self.leaves_offset + num_leaves as usize * crate::NODE_BYTES);
+        let mut region = self.nodes.slice_mut(
+            self.leaves_offset..self.leaves_offset + num_leaves as usize * crate::NODE_BYTES,
+        );
         unsafe {
             self.stream
                 .launch_builder(kernel)
