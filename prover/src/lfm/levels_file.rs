@@ -91,7 +91,10 @@ fn take_split(r: &mut Reader<'_>) -> Result<crate::block_whir::slot_plan::Split,
 /// D-ROUTE2-DEPTH3-GUARD: the most statement bytes route 2's fixed route admits, a rule of the
 /// fixed route (the depth guard charges the statement at this cap). A statement over it is not
 /// fixed: it proves on today's chain. Costs completeness of route 2 only, never soundness.
+#[cfg(not(feature = "route2-160"))]
 pub(crate) const FIXED_STATEMENT_CAP: usize = 1_280;
+#[cfg(feature = "route2-160")]
+pub(crate) const FIXED_STATEMENT_CAP: usize = 2_048;
 
 /// [`FIXED_STATEMENT_CAP`]'s check: ONE function for the fixed route's admission (the verifier and
 /// the key build, `route2_fixed::FixedRouteKey::fixed_route`) and the fixed file's writer.
@@ -760,6 +763,24 @@ mod tests {
             output.table_num_vars.truncate(10);
             refused(&output, true, "the fixed route's is 192");
         }
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_admits_a_two_kib_statement_with_the_fixed_output() {
+        use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};
+
+        let mut s = statement();
+        s.public_output = vec![7; FIXED_OUTPUT_BYTES];
+        let len = super::statement_bytes(&s).expect("statement bytes").len();
+        // Adding heights increases their count prefix from one byte to two.
+        s.table_num_vars
+            .extend(std::iter::repeat_n(1, 2_048 - len - 1));
+        assert_eq!(
+            super::statement_bytes(&s).expect("statement bytes").len(),
+            2_048
+        );
+        fixed_statement_decision(true, s.view()).expect("the fixed route admits a 2 KiB statement");
     }
 
     /// D-ROUTE2-DEPTH3-GUARD test (i): a statement of exactly the fixed route's cap is admitted;
