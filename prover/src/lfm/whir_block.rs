@@ -2213,6 +2213,11 @@ impl WhirBlockPlan {
             .is_some_and(|r| r.chain && r.replace)
     }
 
+    /// The route-2 leaf's group classes (its entry tuple's source), `None` without a leaf.
+    pub(crate) fn r2_classes(&self) -> Option<&str> {
+        self.route2_leaf.as_ref().map(|r| r.classes.as_str())
+    }
+
     /// Piece 2: the route-2 leaf's entry profile (tight without a leaf).
     pub(crate) fn r2_profile(&self) -> super::route2_routing::R2Profile {
         self.route2_leaf

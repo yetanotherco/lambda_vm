@@ -5356,6 +5356,149 @@ pub fn prove_blake3_block_compression_fixed(
     )
 }
 
+/// Shape probe (a census tool; no proof is made): the fixed route's ONE decision on a block as
+/// `prove --fixed` makes it ([`fixed_plan_decision`] on the plan derived for the fixed leaf), from
+/// the statement the prover predicts once its trace is built
+/// ([`crate::block_whir::trace_statement_host_only`]: the trace built on the host and drained,
+/// nothing committed but the prepared stacks). Returns one `R2PROBE` line: the verdict
+/// (`ADMITTED` with the entry tuple `K-C-W-E-F-P` and the profile, or `REFUSED` with the reason),
+/// the statement's group classes and tuple, and every table's height by record kind.
+pub fn fixed_shape_probe(elf: &[u8], input: &[u8]) -> Result<String, String> {
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    ZfFormat::install(format.zf)?;
+    crate::base_only::refuse_recursion()?;
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let options = crate::block_whir::BlockOptions::production();
+    let line = std::sync::Mutex::new(None::<String>);
+    let start = std::time::Instant::now();
+    let observe = |statement: crate::block_whir::BlockStatement<'_>,
+                   roots: &[crate::block_whir::PreparedRoots]| {
+        let at = start.elapsed().as_secs_f64();
+        let probed = probe_statement(elf, &opts, &format, statement, roots);
+        let done = start.elapsed().as_secs_f64();
+        if let Ok(mut l) = line.lock() {
+            *l = Some(format!(
+                "{probed} statement_s={at:.3} probe_s={:.3}",
+                done - at
+            ));
+        }
+    };
+    crate::block_whir::trace_statement_host_only(
+        elf.into(),
+        input,
+        &opts,
+        &format,
+        &options,
+        &observe,
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    let line = line.into_inner().map_err(|_| "the probe panicked")?;
+    line.ok_or_else(|| "the trace predicted no statement (its reason is above)".to_string())
+}
+
+/// [`fixed_shape_probe`]'s line for one statement.
+fn probe_statement(
+    elf: &[u8],
+    opts: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    roots: &[crate::block_whir::PreparedRoots],
+) -> String {
+    use crate::block_whir::slot_plan;
+    let tuple_word = |classes: &str| match super::route2_descriptor::tuple_of(classes) {
+        Ok(t) => t.map(|n| n.to_string()).join("-"),
+        Err(_) => "none".to_string(),
+    };
+    let calls: Vec<String> = statement
+        .call_tables
+        .iter()
+        .map(|[id, n]| format!("{id}:{n}"))
+        .collect();
+    let common = format!(
+        "out={}B calls=[{}] pages={}",
+        statement.public_output.len(),
+        calls.join(","),
+        statement.runtime_page_ranges.len()
+    );
+    let frame = match crate::block_whir::admit_block_statement(statement, elf, opts, format) {
+        Ok((frame, _)) => frame,
+        Err(e) => {
+            return format!(
+                "R2PROBE verdict=REFUSED reason=[statement not admitted: {e:?}] {common}"
+            );
+        }
+    };
+    let classes: String = slot_plan::frame_classes(&frame)
+        .iter()
+        .map(|c| c.unwrap_or('?'))
+        .collect();
+    let polys: Vec<String> = frame
+        .stack_layouts
+        .iter()
+        .map(|l| l.num_polys().to_string())
+        .collect();
+    // Every table's height (log2 rows) by record kind, in AIR order.
+    let refs = frame.airs.air_refs();
+    let mut kinds: Vec<(String, Vec<usize>)> = Vec::new();
+    for (air, &(_, v)) in frame.shapes.iter().enumerate() {
+        let kind = refs
+            .get(air)
+            .map_or("LOCAL_BYTES".to_string(), |a| slot_plan::kind_of(a.name()));
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, vs)) => vs.push(v),
+            None => kinds.push((kind, vec![v])),
+        }
+    }
+    let heights: Vec<String> = kinds
+        .iter()
+        .map(|(k, vs)| {
+            let vs: Vec<String> = vs.iter().map(usize::to_string).collect();
+            format!("{k}:{}", vs.join(","))
+        })
+        .collect();
+    let shape = format!(
+        "classes={classes} frame_tuple={} polys={} {common} heights={}",
+        tuple_word(&classes),
+        polys.join(","),
+        heights.join(";")
+    );
+    let governed = super::whir_block::r2_leaf_governs(elf.into(), &frame, &statement, format, opts);
+    let plan = level_plan_with(
+        elf.into(),
+        opts,
+        format,
+        statement,
+        PreparedRootsFrom::GivenFixed(roots),
+        None,
+        false,
+    );
+    match plan {
+        Err(e) => format!("R2PROBE verdict=REFUSED reason=[plan: {e}] {shape}"),
+        Ok(plan) => {
+            if let Some(line) = plan.r2_plan_line() {
+                eprintln!("{line}");
+            }
+            match fixed_plan_decision(&plan, statement) {
+                Ok(()) => {
+                    let leaf = plan.r2_classes().unwrap_or("");
+                    format!(
+                        "R2PROBE verdict=ADMITTED tuple={} profile={:?} {shape}",
+                        tuple_word(leaf),
+                        plan.r2_profile()
+                    )
+                }
+                Err(why) => {
+                    let gov = match governed {
+                        Ok(_) => "governed".to_string(),
+                        Err(reason) => reason,
+                    };
+                    format!("R2PROBE verdict=REFUSED reason=[{why}; governance: {gov}] {shape}")
+                }
+            }
+        }
+    }
+}
+
 /// The default block's base as `cli prove` proves it, for `cli prove-base`,
 /// which times that base alone: the default format
 /// ([`crate::block_whir::BlockFormat::DEFAULT`], installed as the process
