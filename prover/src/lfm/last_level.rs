@@ -143,6 +143,9 @@ impl ProofCompression {
             Self::Three if SEC160_WIDE_C3 => super::levels::LevelStop::Wrap {
                 polys: SEC160_C3_WRAP_POLYS,
             },
+            // SCRATCH (lane 118, price only, not for merge): under security-160 compression 4 is
+            // compression 5 with a three-polynomial wrap (blowup 8, the 2^30 argue bin).
+            Self::Four if SEC160_WIDE_C3 => super::levels::LevelStop::Wrap { polys: 3 },
             _ => super::levels::LevelStop::Wrap { polys: 2 },
         }
     }
@@ -160,6 +163,8 @@ impl ProofCompression {
             rate: match self {
                 Self::One | Self::Two => WlfmRate::Four,
                 Self::Three | Self::Five => WlfmRate::Eight,
+                // SCRATCH (lane 118): compression 4 at blowup 8 under security-160.
+                Self::Four if SEC160_WIDE_C3 => WlfmRate::Eight,
                 Self::Four => WlfmRate::Sixteen,
             },
             shrink: Some(2),
