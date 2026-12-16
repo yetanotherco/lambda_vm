@@ -592,6 +592,11 @@ impl LfmBuilder {
     /// where `0/0` could be read.
     pub fn div(&mut self, a: Felt, b: Felt) -> Felt {
         if let Some((p, omp, _)) = self.gate {
+            if self.const_addrs.contains(&a.0.0) && !self.is_const(a.0, [0; 4]) {
+                let bp = self.balu(BaseOp::Mul, b, p, None);
+                let b = self.balu(BaseOp::Add, bp, omp, None);
+                return self.balu(BaseOp::Div, a, b, None);
+            }
             let a = self.balu(BaseOp::Mul, a, p, None);
             let b = if self.is_const(b.0, [0; 4]) {
                 omp
@@ -686,6 +691,15 @@ impl LfmBuilder {
     /// `a · ediv(1, b)` instead (`whir_block::emit_share`).
     pub fn ediv(&mut self, a: Ext, b: Ext) -> Ext {
         if let Some((p, _, eomp)) = self.gate {
+            // A nonzero constant numerator (`a · ediv(1, b)`: the only extension quotient a
+            // program reads, validator check 12) keeps its numerator and takes the divisor
+            // `b·p + 1 − p`: `a / b` at `p = 1`, `a / 1` at `p = 0`. Any other quotient is never
+            // read: `(a·p) / (b + 1 − p)`, `0 / (b + 1)` at `p = 0` (0/0 proves).
+            if self.const_addrs.contains(&a.0.0) && !self.is_const(a.0, [0; 4]) {
+                let bp = self.xalu(ExtOp::MulBase, b.0, p.0, None);
+                let b = self.xalu(ExtOp::Add, bp.0, eomp.0, None);
+                return self.xalu(ExtOp::Div, a.0, b.0, None);
+            }
             let a = self.xalu(ExtOp::MulBase, a.0, p.0, None);
             let b = if self.is_const(b.0, [0; 4]) {
                 eomp

@@ -561,7 +561,9 @@ mod ceiling_gate {
         let seven = b.ext_const(&FEE::from(7u64));
         b.assert_eq_ext(y, seven);
         b.set_gate(None);
-        compile(b.finish())
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("a gated program is admissible");
+        program
     }
 
     fn run(p: u64, a: u64, x: u64, y: u64) -> bool {
