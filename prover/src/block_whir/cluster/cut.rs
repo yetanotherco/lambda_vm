@@ -107,6 +107,14 @@ impl Weights {
         coordinator: 419_000,
         prefix: 0,
     };
+
+    /// Route 2 pair (the fixed chain, a grid-cut attempt): the worker proves no leaf (its
+    /// level-1 words stream beside its openings), so its fixed term (a leaf's transfer) is
+    /// gone; the coordinator keeps its global tables' term. The model then picks the grid cut
+    /// (36 or 48 on 26427147) that balances the machines' openings, not their leaves.
+    pub(super) const fn pair_fixed(self) -> Self {
+        Self { worker: 0, ..self }
+    }
 }
 
 /// A block's counts, a window each.
@@ -979,10 +987,17 @@ fn placed_cuts(
     g: usize,
 ) -> Vec<usize> {
     let placed = match rule.placement() {
+        // A grid cut is a route-2 pair-fixed attempt's: its worker sends no leaf.
+        Placement::Sum(w) if g > 1 => place_on(counts, workers, window, &w.pair_fixed(), g),
         Placement::Sum(w) => place_on(counts, workers, window, w, g),
         Placement::Staged(m) => place_staged_on(counts, workers, window, m, g),
     };
-    eprintln!("{}", describe(counts, &placed, seconds, rule.id()));
+    let weights = if g > 1 {
+        format!("{} (pair-fixed grid of {g} windows)", rule.id())
+    } else {
+        rule.id().to_string()
+    };
+    eprintln!("{}", describe(counts, &placed, seconds, &weights));
     placed.cuts
 }
 
@@ -1251,6 +1266,22 @@ mod tests {
             cycles: vec![window as u64; n],
             calls: vec![EcallCounts::default(); n],
         }
+    }
+
+    /// Route 2 pair: on the 12-window grid the pair-fixed weights (no worker leaf term) give the
+    /// worker more of a flat block than the leaf-balancing weights do (60 against 48 of 102
+    /// windows), and both cuts lie on the grid; off the grid the weights are today's.
+    #[test]
+    fn the_pair_fixed_grid_cut_balances_openings() {
+        let counts = flat(102, 1 << 20);
+        let w = Weights::FITTED;
+        assert_eq!(place_on(&counts, 1, 1 << 20, &w, 12).cuts, vec![48]);
+        assert_eq!(
+            place_on(&counts, 1, 1 << 20, &w.pair_fixed(), 12).cuts,
+            vec![60]
+        );
+        assert_eq!(w.pair_fixed().worker, 0);
+        assert_eq!(w.pair_fixed().coordinator, w.coordinator);
     }
 
     /// The word memory format's call classes weigh in the cut, each call of
