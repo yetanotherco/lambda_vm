@@ -556,11 +556,7 @@ impl TranscriptReplay {
     /// runs packed (whole halves), conditional pieces where present. The final compression's
     /// output (`h'`, its tail word, the reversed digest). A bounded tail is [`Self::tail_hash`]'s.
     #[cfg(feature = "blake2b-320")]
-    fn b2_segment(
-        &self,
-        b: &mut LfmBuilder,
-        want_rev: bool,
-    ) -> super::builder::B2Out {
+    fn b2_segment(&self, b: &mut LfmBuilder, want_rev: bool) -> super::builder::B2Out {
         use super::route2_sponge::{B2CursorSponge, Flag};
         let mut sponge = match self.seed {
             Some(seed) if self.at_cursor() => B2CursorSponge::seeded(b, &seed.cells),
@@ -887,7 +883,11 @@ impl TranscriptReplay {
     /// Resume replay at `state`: the next absorb, draw or state read is the host's at that point,
     /// a draw reading the carried buffer from the carried cursor.
     pub fn from_squeezed_state(state: SqueezedState) -> Self {
-        assert_eq!(state.halves.len(), POST_SQUEEZE_HALVES, "one squeeze's halves");
+        assert_eq!(
+            state.halves.len(),
+            POST_SQUEEZE_HALVES,
+            "one squeeze's halves"
+        );
         assert!(
             state.buf.is_some() || state.out_pos == SQUEEZE_LEN,
             "a cursor inside the buffer needs the buffer"

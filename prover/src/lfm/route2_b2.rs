@@ -160,15 +160,26 @@ pub(crate) fn b2_bounded_hash(
     reachable: &[usize],
     want_rev: bool,
 ) -> B2Out {
-    assert!(!reachable.is_empty(), "a bounded segment has a reachable length");
+    assert!(
+        !reachable.is_empty(),
+        "a bounded segment has a reachable length"
+    );
     {
         let mut sorted = reachable.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), reachable.len(), "reachable lengths are distinct");
+        assert_eq!(
+            sorted.len(),
+            reachable.len(),
+            "reachable lengths are distinct"
+        );
     }
     let max_len = *reachable.iter().max().expect("nonempty");
-    let max_blocks = reachable.iter().map(|&l| num_blocks(l)).max().expect("nonempty");
+    let max_blocks = reachable
+        .iter()
+        .map(|&l| num_blocks(l))
+        .max()
+        .expect("nonempty");
     assert!(
         max_len <= BYTES_PER_HALF * stream.len() && stream.len() <= HALVES_PER_BLOCK * max_blocks,
         "the stream holds the longest reachable length and no block past it ({} halves, {max_len} \
@@ -264,7 +275,10 @@ pub(crate) fn b2_stream_absorb(
 ) -> B2Out {
     let seed_len = BYTES_PER_HALF * seed.len();
     let per_halves = per / BYTES_PER_HALF;
-    assert!(per.is_multiple_of(BYTES_PER_HALF) && per > 0, "whole halves a value");
+    assert!(
+        per.is_multiple_of(BYTES_PER_HALF) && per > 0,
+        "whole halves a value"
+    );
     assert!(values.len().is_multiple_of(per_halves), "whole values");
     let nmax = values.len() / per_halves;
     assert!(nmax >= 2, "a stream of at least two values");
@@ -524,10 +538,19 @@ mod tests {
                 );
             }
         }
-        assert!(publics(&program, &arena_of(FE::from(44u64), 44, None)).is_err(), "L 44");
+        assert!(
+            publics(&program, &arena_of(FE::from(44u64), 44, None)).is_err(),
+            "L 44"
+        );
         let wrapped = FE::zero() - FE::from(3u64);
-        assert!(publics(&program, &arena_of(wrapped, 0, None)).is_err(), "L = p - 3");
-        println!("B2 BOUNDED: {} lengths equal to blake2b-320", reachable.len());
+        assert!(
+            publics(&program, &arena_of(wrapped, 0, None)).is_err(),
+            "L = p - 3"
+        );
+        println!(
+            "B2 BOUNDED: {} lengths equal to blake2b-320",
+            reachable.len()
+        );
     }
 
     /// ★ The carried stream ([`b2_stream_absorb`]) is BLAKE2b-320 of the seed then the first
@@ -580,7 +603,12 @@ mod tests {
             m.extend_from_slice(&bytes[..per * n]);
             assert_eq!(read(&got), host(&m), "n {n} ({} bytes)", 40 + per * n);
         }
-        for n in [FE::zero(), FE::one(), FE::from((CAP + 1) as u64), FE::zero() - FE::from(3u64)] {
+        for n in [
+            FE::zero(),
+            FE::one(),
+            FE::from((CAP + 1) as u64),
+            FE::zero() - FE::from(3u64),
+        ] {
             assert!(publics(&program, &arena_of(n)).is_err(), "count {n:?}");
         }
         println!("B2 STREAM: equal to blake2b-320");
@@ -676,13 +704,22 @@ mod replay_tests {
             let want1 = host.sample();
             host.append_bytes(b"next");
             let want2 = host.sample();
-            let got = publics(&program, &arena_of(l, None)).unwrap_or_else(|e| panic!("L {l}: {e}"));
-            assert_eq!(le(&got[..2]), want1.to_vec(), "L {l} (segment {}): the squeeze", 40 + l);
+            let got =
+                publics(&program, &arena_of(l, None)).unwrap_or_else(|e| panic!("L {l}: {e}"));
+            assert_eq!(
+                le(&got[..2]),
+                want1.to_vec(),
+                "L {l} (segment {}): the squeeze",
+                40 + l
+            );
             assert_eq!(le(&got[2..4]), want2.to_vec(), "L {l}: the next squeeze");
             // A nonzero byte past L in the final block (when the block has one).
             let end = (40 + l).div_ceil(128).max(1) * 128 - 40;
             if l < end && l < MAX {
-                assert!(publics(&program, &arena_of(l, Some(l))).is_err(), "L {l}: dirty tail");
+                assert!(
+                    publics(&program, &arena_of(l, Some(l))).is_err(),
+                    "L {l}: dirty tail"
+                );
             }
         }
         let mut a = arena_of(16, None);
@@ -733,7 +770,12 @@ mod replay_tests {
                 .iter()
                 .map(|w| word_as_ext(w).expect("ext"))
                 .collect();
-            assert_eq!(got, want, "n {n} ({} bytes): the host transcript", 40 + 32 * n);
+            assert_eq!(
+                got,
+                want,
+                "n {n} ({} bytes): the host transcript",
+                40 + 32 * n
+            );
         }
         for n in [0usize, 1, CAP + 1] {
             assert!(publics(&program, &arena_of(n)).is_err(), "count {n}");

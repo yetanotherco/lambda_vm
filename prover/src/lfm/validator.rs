@@ -656,9 +656,7 @@ fn check_b2l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation>
         }
         let ctr_ok = match at(local, h::CTR) {
             0 => at(local, h::CADDR) == 0 && at(local, h::DT) == 0,
-            1 => {
-                at(local, h::V12) == 0 && at(local, h::V12 + 1) == 0 && at(local, h::DT) < 1 << 32
-            }
+            1 => at(local, h::V12) == 0 && at(local, h::V12 + 1) == 0 && at(local, h::DT) < 1 << 32,
             _ => false,
         };
         if !ctr_ok {
