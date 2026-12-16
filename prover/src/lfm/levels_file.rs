@@ -398,8 +398,9 @@ impl BlockLevelsFile {
                 header[0]
             ));
         }
-        // Only the fixed chain's file (its version) may name c5w3 (review R-160-C5W3 F1).
-        let compression = if version == super::last_level::FIXED_FILE_VERSION {
+        // Only the fixed chain's files (one machine or a pair, by version) may name c5w3 (review
+        // R-160-C5W3 F1); ordinary and range files never do.
+        let compression = if super::last_level::is_fixed_file_version(version) {
             ProofCompression::from_fixed_compression_code(header[1])?
         } else {
             ProofCompression::from_compression_code(header[1])?
@@ -568,6 +569,59 @@ mod tests {
                 !e.contains("compression level 6") || !SEC160_WIDE_C3,
                 "fixed: {e}"
             ),
+        }
+    }
+
+    /// The pair's fixed file (outer version 8) is a fixed file: in the 160-bit build it carries
+    /// c5w3's code and the fixed reader takes it (a two-host fixed chain closing on c5w3 was
+    /// refused at the coordinator's read-back before the reader checked both fixed versions). The
+    /// same bytes relabelled as an ordinary or range file are still refused by name.
+    #[test]
+    fn the_pair_fixed_file_carries_the_c5w3_code() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, FIXED_PAIR_FILE_VERSION,
+            LAST_FILE_VERSION_COMPRESSION, ProofCompression, fixed_file, fixed_file_body,
+        };
+        let Some(wide) = ProofCompression::WIDE else {
+            // No c5w3 outside the 160-bit build: the pair's fixed file refuses code 6 there.
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[FIXED_PAIR_FILE_VERSION, 6]);
+            b.extend_from_slice(&[0u8; 64]);
+            let e = BlockLevelsFile::from_fixed_published(&b, None).unwrap_err();
+            assert!(e.contains("unknown proof compression level 6"), "{e}");
+            return;
+        };
+        let body: Vec<u8> = (0..200u32).map(|i| (i * 11 + 2) as u8).collect();
+        let mut pair = BlockLevelsFile {
+            statement: statement(),
+            last_level: fixed_file(wide, &body).expect("inner"),
+        };
+        pair.statement.split = Some([1, 2, 0, 0, 1]);
+        let bytes = pair.to_fixed_published_bytes(wide).expect("write");
+        assert_eq!(bytes[super::FILE_MAGIC.len()], FIXED_PAIR_FILE_VERSION);
+        assert_eq!(bytes[super::FILE_MAGIC.len() + 1], wide.code());
+        let (c, read) = BlockLevelsFile::from_fixed_published(&bytes, Some(wide))
+            .expect("the fixed reader takes the pair's c5w3 file");
+        assert_eq!(c, wide);
+        assert_eq!(read.statement.split, Some([1, 2, 0, 0, 1]));
+        assert_eq!(fixed_file_body(&read.last_level, wide).unwrap(), &body[..]);
+        assert_eq!(read.to_fixed_published_bytes(wide).unwrap(), bytes);
+        // The same bytes under an ordinary or range version: refused, by the c5w3 name.
+        for (version, reader) in [
+            (
+                LAST_FILE_VERSION_COMPRESSION,
+                BlockLevelsFile::from_published
+                    as fn(&[u8], Option<ProofCompression>) -> Result<_, String>,
+            ),
+            (
+                CLUSTER_COMPRESSION_FILE_VERSION,
+                BlockLevelsFile::from_range_published,
+            ),
+        ] {
+            let mut relabelled = bytes.clone();
+            relabelled[super::FILE_MAGIC.len()] = version;
+            let e = reader(&relabelled, None).unwrap_err();
+            assert!(e.contains("fixed route's own"), "version {version}: {e}");
         }
     }
 

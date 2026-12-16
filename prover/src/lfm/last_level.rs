@@ -680,6 +680,13 @@ pub const FIXED_FILE_VERSION: u8 = 6;
 /// level keeps [`FIXED_FILE_VERSION`]'s header.
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
+/// Whether an outer file version is one of route 2's fixed-chain files ([`FIXED_FILE_VERSION`] or
+/// [`FIXED_PAIR_FILE_VERSION`]): the only outer headers that may name c5w3's code (review
+/// R-160-C5W3 F1). Ordinary and range versions are not.
+pub(crate) const fn is_fixed_file_version(version: u8) -> bool {
+    version == FIXED_FILE_VERSION || version == FIXED_PAIR_FILE_VERSION
+}
+
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions (the programs before the nonzero test). No reader reads
