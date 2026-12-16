@@ -6453,7 +6453,21 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             };
             // Which groups' words came: each group's words come once.
             let mut came = vec![false; marks.len() - 1];
-            for worded in parts {
+            // The late waves (once the base has ended, the host free): whatever words have come
+            // land together, in one level-order wave whose hashes run in parallel.
+            let mut late = false;
+            for first in parts {
+                let mut batch = vec![first];
+                if beside && base_end_ref.get().is_some() {
+                    if !late {
+                        late = on_program_pool(pool, || ex.set_level_waves(true));
+                        eprintln!("R2T LATE level waves {late} at {:.4}", now());
+                    }
+                    while let Ok(more) = wrx.try_recv() {
+                        batch.push(more);
+                    }
+                }
+                for worded in batch {
                 let Worded {
                     group,
                     front,
@@ -6504,8 +6518,50 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         .get_mut(g)
                         .ok_or("a group the plan does not hold")? = Some(words);
                 }
+                }
                 // A group's piece lands only after the front.
                 if !landed[0] {
+                    continue;
+                }
+                if late {
+                    // Every piece now complete, landed in one wave.
+                    let ready: Vec<usize> = pieces
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .filter(|(i, (_, groups))| {
+                            !landed[*i] && groups.clone().all(|h| by_group[h].is_some())
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if ready.is_empty() {
+                        continue;
+                    }
+                    for &i in &ready {
+                        let words: Vec<LfmWord> = pieces[i]
+                            .1
+                            .clone()
+                            .flat_map(|h| by_group[h].take().unwrap_or_default())
+                            .collect();
+                        held[i].set(words).map_err(|_| "a piece landed twice")?;
+                    }
+                    let landing_now: Vec<(usize, &[LfmWord])> = ready
+                        .iter()
+                        .map(|&i| held[i].get().map(|w| (i, w.as_slice())).ok_or("a piece"))
+                        .collect::<Result<_, _>>()?;
+                    let t = std::time::Instant::now();
+                    on_program_pool(pool, || ex.land_pieces(&landing_now))
+                        .map_err(|e| format!("level 1's pieces {ready:?}: {e:?}"))?;
+                    hand_on_lean(&mut ex, lean_tx.as_ref());
+                    let secs = t.elapsed().as_secs_f64();
+                    for &i in &ready {
+                        landing.landed.push((i, now() - secs, secs));
+                        landed[i] = true;
+                    }
+                    eprintln!(
+                        "R2T WAVES pieces={ready:?} start={:.4} secs={secs:.4}",
+                        now() - secs
+                    );
                     continue;
                 }
                 for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {

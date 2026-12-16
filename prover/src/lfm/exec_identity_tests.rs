@@ -964,6 +964,55 @@ fn in_order_waves_are_the_pieced_execution_in_any_landing_order() {
     }
 }
 
+/// The late waves (route 2's level 1 after the base): an in-order execution whose first pieces
+/// land one at a time in program order, then switches to level-order waves
+/// (`set_level_waves`) and lands the rest of the pieces TOGETHER in one wave (`land_pieces`), is
+/// the serial reference's execution word for word, on the leaf case in every landing order and on
+/// every identity case, for every switch point.
+#[test]
+fn late_level_waves_landing_together_are_the_pieced_execution() {
+    use super::executor::StreamedExecution;
+    let (leaf, halves) = one_arena_case();
+    let cases = cases();
+    for (case, pieces, order) in in_order_runs(&leaf, halves, &cases) {
+        let reference = reference(case);
+        for switch in 0..=order.len() {
+            let mut ex = StreamedExecution::new_pieced_in_order(
+                &case.program,
+                pieces.clone(),
+                false,
+                true,
+                true,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{}: starts: {e:?}", case.name));
+            let words_of = |i: usize| {
+                let p = pieces[i];
+                (
+                    p.group,
+                    &case.arenas[p.arena as usize][p.start as usize..(p.start + p.len) as usize],
+                )
+            };
+            for &i in &order[..switch] {
+                let (g, w) = words_of(i);
+                ex.land_piece(g, w)
+                    .unwrap_or_else(|e| panic!("{}: piece {i}: {e:?}", case.name));
+            }
+            assert!(ex.set_level_waves(true), "{}: level buckets kept beside", case.name);
+            let rest: Vec<(usize, &[super::word::LfmWord])> =
+                order[switch..].iter().map(|&i| words_of(i)).collect();
+            if !rest.is_empty() {
+                ex.land_pieces(&rest)
+                    .unwrap_or_else(|e| panic!("{}: the rest together: {e:?}", case.name));
+            }
+            let got = ex
+                .finish()
+                .unwrap_or_else(|e| panic!("{}: {order:?} switch {switch}: {e:?}", case.name));
+            assert_executions_identical(case.name, case.program.num_addrs, &reference, &got);
+        }
+    }
+}
+
 /// An in-order wave runs its instructions in ascending program index, and
 /// every instruction runs exactly once over the execution, never before its
 /// last group landed (the wave counts match the filtering waves').

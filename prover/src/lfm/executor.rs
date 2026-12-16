@@ -1095,6 +1095,12 @@ pub struct StreamedExecution<'p, 'a> {
     /// landing completes, not the whole program. `None`: every wave filters
     /// every instruction.
     buckets: Option<WaveBuckets>,
+    /// Beside in-order buckets, the same instructions bucketed for level-order waves
+    /// ([`WaveBuckets::build`]): once [`Self::set_level_waves`] turns them on (the late waves, after
+    /// the base, when the host is free), each wave hashes its levels in parallel. The same
+    /// instructions run exactly once either way, in an order that respects every dependency.
+    level_buckets: Option<WaveBuckets>,
+    level_waves: bool,
 }
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
@@ -1612,6 +1618,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 WaveBuckets::build(&levels, &need, cached_buckets)
             }
         });
+        // In-order waves keep level-order buckets beside them, for the late waves.
+        let level_buckets =
+            (bucketed && in_order).then(|| WaveBuckets::build(&levels, &need, cached_buckets));
         let bucket_build = t_buckets.elapsed().as_secs_f64();
         // Bucketed, the waves read the buckets' sets, never `need` again.
         let need = if bucketed { Vec::new() } else { need };
@@ -1646,6 +1655,8 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             split,
             lean_tap: lean_tap.then(Vec::new),
             buckets,
+            level_buckets,
+            level_waves: false,
         };
         streamed.split.bucket_build = bucket_build;
         let t = Instant::now();
@@ -1684,6 +1695,50 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         let before = self.landed;
         self.landed |= 1u64 << group;
         self.wave(Some(before))
+    }
+
+    /// Several groups' pieces landed at once ([`Self::land_piece`]'s, each): one wave runs every
+    /// instruction whose last group is among them. Under level waves
+    /// ([`Self::set_level_waves`]), their hashes run level by level in parallel across all of
+    /// them.
+    pub fn land_pieces(&mut self, landing: &[(usize, &'a [LfmWord])]) -> Result<(), LfmExecError> {
+        let before = self.landed;
+        for &(group, words) in landing {
+            if group >= 64 || self.landed & (1u64 << group) != 0 {
+                return Err(LfmExecError::Internal(
+                    "a group landed twice, or is out of range",
+                ));
+            }
+            let piece = *self
+                .pieces
+                .iter()
+                .find(|p| p.group == group)
+                .ok_or(LfmExecError::Internal("a group with no piece"))?;
+            if words.len() != piece.len as usize {
+                return Err(LfmExecError::ArenaLenMismatch {
+                    arena: piece.arena,
+                    expected: piece.len,
+                    found: words.len(),
+                });
+            }
+            let slot = self
+                .m
+                .pieces
+                .get_mut(piece.arena as usize)
+                .and_then(|ps| ps.iter_mut().find(|p| p.0 == piece.start))
+                .ok_or(LfmExecError::Internal("a piece the machine does not hold"))?;
+            slot.2 = words;
+            self.landed |= 1u64 << group;
+        }
+        self.wave(Some(before))
+    }
+
+    /// From now on, waves run in level order with their hashes in parallel (when the in-order
+    /// waves kept level-order buckets beside them): for the late waves, once the base has ended.
+    /// Returns whether level waves are on.
+    pub fn set_level_waves(&mut self, on: bool) -> bool {
+        self.level_waves = on && self.level_buckets.is_some();
+        self.level_waves
     }
 
     /// Group `group` has landed with `arenas` (its arenas, in arena order): runs
@@ -1727,6 +1782,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// Runs the instructions whose groups have all landed and had not all
     /// landed `before` (every instruction that reads no arena, at `None`).
     fn wave(&mut self, before: Option<u64>) -> Result<(), LfmExecError> {
+        if self.level_waves && self.level_buckets.is_some() {
+            return self.wave_bucketed_from(before, true);
+        }
         if self.buckets.as_ref().is_some_and(WaveBuckets::in_order) {
             return self.wave_in_order(before);
         }
@@ -1756,7 +1814,18 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// rows and instructions merged back, level by level, into each level's
     /// own order, then run as `run_levels` runs a level.
     fn wave_bucketed(&mut self, before: Option<u64>) -> Result<(), LfmExecError> {
-        let Some(b) = self.buckets.as_ref() else {
+        self.wave_bucketed_from(before, false)
+    }
+
+    /// [`Self::wave_bucketed`] over the level-order buckets kept beside in-order ones (`level`)
+    /// or over the execution's own buckets.
+    fn wave_bucketed_from(&mut self, before: Option<u64>, level: bool) -> Result<(), LfmExecError> {
+        let buckets = if level {
+            self.level_buckets.as_ref()
+        } else {
+            self.buckets.as_ref()
+        };
+        let Some(b) = buckets else {
             return Err(LfmExecError::Internal("a bucketed wave without buckets"));
         };
         let picked = b.picked(self.landed, before);
