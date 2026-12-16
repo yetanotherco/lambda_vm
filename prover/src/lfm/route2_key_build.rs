@@ -516,7 +516,15 @@ pub(crate) fn build_entry(
     ),
     String,
 > {
-    build_entry_for(elf, format, s0, compression, Some(compression), block, builder)
+    build_entry_for(
+        elf,
+        format,
+        s0,
+        compression,
+        Some(compression),
+        block,
+        builder,
+    )
 }
 
 pub(super) fn build_entry_for(

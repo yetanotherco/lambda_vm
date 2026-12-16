@@ -140,7 +140,10 @@ fn representative(
     let mut page_group = Vec::new();
     for (index, name) in names.iter().enumerate() {
         let kind = slot_plan::kind_of(name);
-        if let Some(page) = index.checked_sub(first_page).and_then(|i| page_tables.get(i)) {
+        if let Some(page) = index
+            .checked_sub(first_page)
+            .and_then(|i| page_tables.get(i))
+        {
             table_num_vars[index] = page.num_vars() as u8;
             page_group.push(index as u32);
         } else if slot_plan::is_page_or_fixed(&kind) {
@@ -171,7 +174,9 @@ fn representative(
         groups.push(group);
     }
 
-    slot_plan::page_group_order(&mut page_group, |&index| table_num_vars[index as usize] as usize);
+    slot_plan::page_group_order(&mut page_group, |&index| {
+        table_num_vars[index as usize] as usize
+    });
     groups.push(page_group);
 
     // Use one terminal F group. The remaining non-page groups belong to the prefix.
