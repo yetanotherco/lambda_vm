@@ -2299,7 +2299,10 @@ impl LastLevelBudget {
         let Some(last_pct) = LAST_LEVEL_CARD_BUDGET_PCT else {
             return Self(None);
         };
-        if !matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound)
+        if !matches!(
+            prep,
+            WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound | WlfmPrep::ClosingHost
+        )
             || levels_split_acts()
             || card_budget_pct() != Ok(Some(LEVELS_CARD_BUDGET_DEFAULT_PCT))
             || std::env::var(CARD_BUDGET_ENV).is_ok_and(|w| !w.trim().is_empty())
