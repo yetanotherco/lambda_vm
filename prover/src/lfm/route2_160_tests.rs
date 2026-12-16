@@ -337,6 +337,106 @@ mod descriptor {
         );
     }
 
+    /// Lane 134: a ceiling descriptor of `classes` with `presence`, every slot absent but the
+    /// first slot of each group named in `live` (height 5).
+    fn ceiling_v5(classes: &str, presence: &[bool], live: &[usize]) -> (DescDigest, Vec<u64>) {
+        let s: Vec<u8> = (0..392u32).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
+        let identity = statement_identity(&[s.clone()]);
+        let seed = front_seed(&s).expect("admissible");
+        let output: Vec<u8> = (0..FRONT_OUTPUT_LEN).map(|i| (i as u8) ^ 0x5A).collect();
+        let mut schedule = absent_schedule(classes);
+        let mut first = 0usize;
+        for (g, c) in classes.chars().enumerate() {
+            if live.contains(&g) {
+                let r = &mut schedule.records[first * 12..first * 12 + 12];
+                r[1] = 1;
+                r[2] = 5;
+            }
+            first += slot_plan::class_list(c).iter().map(|(_, n)| n).sum::<usize>();
+        }
+        let labels = crate::block_whir::slot_plan::split_labels(
+            &classes.chars().map(Some).collect::<Vec<_>>(),
+            None,
+        )
+        .expect("labels");
+        let (_, digest, arena) = crate::lfm::route2_front::descriptor_v5_with_presence(
+            &identity,
+            0,
+            &schedule,
+            &[],
+            no_routes,
+            &openings_of(classes),
+            &members_of(classes),
+            &seed,
+            &output,
+            &crate::statement::elf_digest(&s),
+            &labels,
+            Some(presence),
+        )
+        .expect("ceiling v5");
+        (digest, arena)
+    }
+
+    /// Level 1's ceiling descriptor over `arena`: its published digest, or the execution's refusal.
+    fn ceiling_circuit(classes: &str, arena: &[u64]) -> Result<Vec<[u32; 4]>, String> {
+        let mut b = builder();
+        let a = b.declare_arena(arena.len() as u32);
+        let cells = crate::lfm::route2_front::emit_descriptor_v5_cells_ceiling(
+            &mut b,
+            a,
+            0,
+            classes,
+            0,
+            no_routes,
+            V5Mutation::Honest,
+            true,
+        )
+        .expect("ceiling cells");
+        assert_eq!(cells.end as usize, arena.len(), "the arena's end");
+        for &c in cells.v4.v3.v2.digest.cells() {
+            b.public(c);
+        }
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("admissible");
+        let words: Vec<LfmWord> = arena.iter().map(|&w| base_word(FE::from(w))).collect();
+        let exec = execute(&program, &[words]).map_err(|e| format!("{e:?}"))?;
+        let words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+        Ok(published_lanes(&words))
+    }
+
+    /// ★ Lane 134, site 1: the ceiling descriptor's PRESENCE record on both sides. `KKKP`: the
+    /// two non-last K are maskable. An honest presence (group 1 absent) publishes the host's
+    /// digest, and the digest differs from the all-present one (the verifier's comparison refuses
+    /// a presence the host did not derive). Level 1 refuses a present slot in an absent group (a
+    /// real group claimed absent), an absent page group or last K, and a non-boolean cell.
+    #[test]
+    fn a_ceiling_descriptor_binds_presence_on_both_sides() {
+        const T: &str = "KKKP";
+        let honest = [true, false, true, true];
+        let (d, a) = ceiling_v5(T, &honest, &[0, 2, 3]);
+        assert_eq!(ceiling_circuit(T, &a), Ok(desc_lanes(&d).to_vec()), "honest");
+        // An absent group claimed present (its slots empty): the program runs, the digest moves.
+        let (d1, a1) = ceiling_v5(T, &[true; 4], &[0, 2, 3]);
+        assert_ne!(d1, d, "presence is hashed");
+        assert_eq!(ceiling_circuit(T, &a1), Ok(desc_lanes(&d1).to_vec()));
+        // A real group claimed absent (its slot present): refused in level 1.
+        let (_, a2) = ceiling_v5(T, &honest, &[0, 1, 2, 3]);
+        assert!(ceiling_circuit(T, &a2).is_err(), "a present slot in an absent group");
+        // The last K or the page group absent: refused.
+        for g in [2usize, 3] {
+            let mut p = [true; 4];
+            p[g] = false;
+            let (_, a3) = ceiling_v5(T, &p, &[0, 2, 3]);
+            assert!(ceiling_circuit(T, &a3).is_err(), "group {g} absent");
+        }
+        // A presence cell of 2: refused.
+        let mut a4 = a.clone();
+        let at = a4.len() - crate::lfm::route2_front::FRONT_RECORD_WORDS - T.len() + 1;
+        assert_eq!(a4[at], 0, "group 1's presence word");
+        a4[at] = 2;
+        assert!(ceiling_circuit(T, &a4).is_err(), "a non-boolean presence");
+    }
+
     /// The fixed block's public words: `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS`, 54
     /// at 32-byte nodes and 57 under `blake2b-320`; the descriptor words sit after the output
     /// halves and the comparison reads every lane of them.
