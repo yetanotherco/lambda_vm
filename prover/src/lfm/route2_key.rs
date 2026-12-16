@@ -1213,6 +1213,68 @@ pub(crate) mod tests {
         )
     }
 
+    /// c5w3: an entry of the selected compression ([`ProofCompression::FiveWide`], code 6)
+    /// round-trips and loads under it; a verifier expecting compression 5 refuses it (and a c5
+    /// entry under c5w3); a compression byte no profile has (7) is refused at parse. The entry's
+    /// layout is unchanged (version 10): one byte value more.
+    #[cfg(feature = "security-160")]
+    #[test]
+    fn a_c5w3_entry_round_trips_and_its_compression_is_bound() {
+        let format = BlockFormat::DEFAULT;
+        let wide = FixedKeyEntry {
+            compression: ProofCompression::FiveWide,
+            ..entry()
+        };
+        let five = FixedKeyEntry {
+            compression: ProofCompression::Five,
+            ..entry()
+        };
+        let (wb, fb) = (wide.to_bytes(), five.to_bytes());
+        let diff: Vec<usize> = (0..wb.len()).filter(|&i| wb[i] != fb[i]).collect();
+        assert_eq!(diff.len(), 1, "one compression byte: {diff:?}");
+        let at = diff[0];
+        assert_eq!((wb[at], fb[at]), (6, 5));
+        let load_as = |b: &[u8], c: ProofCompression| {
+            FixedKeyEntry::load(b, &format, b"opts", &[7; NODE_BYTES], c)
+        };
+        assert_eq!(
+            load_as(&wb, ProofCompression::FiveWide)
+                .expect("c5w3")
+                .compression,
+            ProofCompression::FiveWide
+        );
+        assert!(
+            load_as(&wb, ProofCompression::Five).is_err(),
+            "c5w3 entry under c5"
+        );
+        assert!(
+            load_as(&fb, ProofCompression::FiveWide).is_err(),
+            "c5 entry under c5w3"
+        );
+        let mut bad = wb.clone();
+        bad[at] = 7;
+        let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
+        assert!(err.contains("compression level 7"), "{err}");
+        assert_eq!(
+            ProofCompression::FiveWide.requested(),
+            ProofCompression::Five
+        );
+        assert_eq!(ProofCompression::FiveWide.word(), "c5w3");
+        assert_eq!(
+            ProofCompression::FiveWide.stop(),
+            crate::lfm::levels::LevelStop::Wrap { polys: 3 }
+        );
+        let last = ProofCompression::FiveWide.last();
+        assert_eq!(
+            (last.rate, last.argue_bin),
+            (ProofCompression::Five.last().rate, None)
+        );
+        assert!(
+            !ProofCompression::ALL.contains(&ProofCompression::FiveWide),
+            "never asked for"
+        );
+    }
+
     /// Piece 5: two writes are byte-identical, a read gives the entry back and its write the bytes
     /// read; load refuses another format tag, another full format (N4-5: a KECCAK_RND or ECDAS
     /// form the tag does not name), options, ELF or compression; the file is refused truncated,
