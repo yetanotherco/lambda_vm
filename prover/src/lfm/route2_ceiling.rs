@@ -268,3 +268,225 @@ mod tests {
         assert!(placement("KKCKP", t).is_err(), "not canonical");
     }
 }
+
+/// Lane 134, box test: real blocks under ONE ceiling level-1 program (CUDA box; env
+/// `CENSUS_ELF`, `CEILING_FILE` = a fixed-chain file whose statement is the ceiling tuple's,
+/// `CEILING_INPUTS` = colon list of block inputs). Per block: the base proof (production options),
+/// its own fixed plan, its descriptor lifted onto the ceiling, the ceiling arena (absent positions
+/// all zero words), the ceiling program EXECUTED on it, its public words compared with the
+/// verifier's (the lifted host's). Then the refusals: a real group claimed absent, an absent group
+/// claimed present, one word of a present group flipped. `CEIL` lines.
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+    use crate::lfm::word::LfmWord;
+
+    fn env(k: &str) -> String {
+        std::env::var(k).unwrap_or_else(|_| panic!("{k}"))
+    }
+
+    /// The ceiling arena of B (`plan_b`, `base`) on `plan_t`'s positions: the front (roots,
+    /// answers: B's at present positions, zeros elsewhere), the descriptor `desc`, then each
+    /// position's words (B's group's, or zeros of the position's length).
+    fn ceiling_arena(
+        plan_t: &crate::lfm::whir_block::WhirBlockPlan,
+        marks: &[u32],
+        plan_b: &crate::lfm::whir_block::WhirBlockPlan,
+        base: &crate::block_whir::BlockWhirProof,
+        placement: &Placement,
+        desc: &[u64],
+    ) -> Result<Vec<Vec<LfmWord>>, String> {
+        let nb = placement.pos_of.len();
+        let nt = placement.presence.len();
+        let answers_b = plan_b.r2_front_answers(&base.commit_ood)?;
+        let (mut root_at, mut ans_at) = (vec![0usize; nb + 1], vec![0usize; nb + 1]);
+        for g in 0..nb {
+            let (r, a) = plan_b.ceiling_front_shape(g);
+            root_at[g + 1] = root_at[g] + r;
+            ans_at[g + 1] = ans_at[g] + a;
+        }
+        if root_at[nb] != base.proof.roots.len() || ans_at[nb] != answers_b.len() {
+            return Err("B's front shapes are not its proof's".into());
+        }
+        let groups_b = crate::lfm::whir_block::block_leaf_groups(plan_b, base, 0)?;
+        if groups_b.len() != nb {
+            return Err(format!("{} groups' words for {nb} groups", groups_b.len()));
+        }
+        let mut roots = Vec::new();
+        let mut answers = Vec::new();
+        let mut groups = Vec::with_capacity(nt);
+        let zero_root: multilinear::whir_commit::Commitment = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        for p in 0..nt {
+            let (rt, at) = plan_t.ceiling_front_shape(p);
+            let len = (marks[p + 1] - marks[p]) as usize;
+            match placement.group_at[p] {
+                Some(g) => {
+                    let (rb, ab) = plan_b.ceiling_front_shape(g);
+                    if (rb, ab) != (rt, at) {
+                        return Err(format!("position {p}: front shape {:?} vs B's {:?}", (rt, at), (rb, ab)));
+                    }
+                    roots.extend_from_slice(&base.proof.roots[root_at[g]..root_at[g + 1]]);
+                    answers.extend_from_slice(&answers_b[ans_at[g]..ans_at[g + 1]]);
+                    if groups_b[g].len() != len {
+                        return Err(format!(
+                            "position {p}: {len} words, B's group {g} has {}",
+                            groups_b[g].len()
+                        ));
+                    }
+                    groups.push(groups_b[g].clone());
+                }
+                None => {
+                    roots.extend(std::iter::repeat_n(zero_root, rt));
+                    answers.extend(std::iter::repeat_n(crate::tables::types::FEE::zero(), at));
+                    groups.push(vec![crate::lfm::word::base_word(crate::tables::types::FE::zero()); len]);
+                }
+            }
+        }
+        let arena = crate::lfm::whir_block::leaf_arena_under(&roots, &answers, desc, groups, plan_t.wrap_hash());
+        if arena[0].len() != *marks.last().expect("marks") as usize {
+            return Err(format!(
+                "the ceiling arena has {} words, the program {}",
+                arena[0].len(),
+                marks.last().expect("marks")
+            ));
+        }
+        Ok(arena)
+    }
+
+    #[test]
+    #[ignore = "CUDA box: proves real blocks' bases; CENSUS_ELF, CEILING_FILE, CEILING_INPUTS"]
+    fn ceiling_masks_execute_on_real_blocks() {
+        use crate::lfm::levels::level_plan_with;
+        use crate::lfm::whir_block::{PreparedRootsFrom, with_ceiling};
+        let elf = std::fs::read(env("CENSUS_ELF")).expect("elf");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let s0_bytes = std::fs::read(env("CEILING_FILE")).expect("ceiling file");
+        let (_, s0) = crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&s0_bytes, None)
+            .expect("a fixed file");
+        let t = std::time::Instant::now();
+        let plan_t = with_ceiling(|| {
+            level_plan_with(
+                elf.as_slice().into(),
+                &opts,
+                &format,
+                s0.statement.view(),
+                PreparedRootsFrom::KeyBuild,
+                None,
+                false,
+            )
+        })
+        .expect("the ceiling plan");
+        let classes_t = plan_t.r2_classes().expect("a route-2 leaf").to_string();
+        let (program_t, marks, _) = plan_t
+            .closed_block_program_marked_timed(true)
+            .expect("the ceiling program");
+        println!(
+            "CEIL plan T {} ({}) program {} instrs, arena {} words, {} groups, {:.1} s",
+            crate::lfm::route2_key::tuple_name(
+                &crate::lfm::route2_descriptor::tuple_of(&classes_t).expect("tuple")
+            ),
+            classes_t,
+            program_t.instrs.len(),
+            marks.last().expect("marks"),
+            marks.len() - 1,
+            t.elapsed().as_secs_f64()
+        );
+        let options = crate::block_whir::BlockOptions::production();
+        for input_path in env("CEILING_INPUTS").split(':') {
+            let input = std::fs::read(input_path).expect("input");
+            let t = std::time::Instant::now();
+            let (base, _) = crate::block_whir::prove_block_whir(&elf, &input, &opts, &format, &options)
+                .expect("the base proves");
+            let base_s = t.elapsed().as_secs_f64();
+            let plan_b = level_plan_with(
+                elf.as_slice().into(),
+                &opts,
+                &format,
+                base.statement(),
+                PreparedRootsFrom::KeyBuild,
+                None,
+                false,
+            )
+            .expect("B's fixed plan");
+            let classes_b = plan_b.r2_classes().expect("B governed").to_string();
+            let name = input_path.rsplit('/').next().unwrap_or(input_path);
+            let (host, placement) = plan_b.ceiling_host(&classes_t, None).expect("B lifts");
+            let absent: Vec<usize> = (0..placement.presence.len()).filter(|&p| !placement.presence[p]).collect();
+            println!(
+                "CEIL {name} B {classes_b} base {base_s:.1} s, absent positions {absent:?}"
+            );
+            let arena = ceiling_arena(&plan_t, &marks, &plan_b, &base, &placement, &host.arena)
+                .expect("the ceiling arena");
+            let t = std::time::Instant::now();
+            let exec = crate::lfm::executor::execute(&program_t, &arena);
+            let exec_s = t.elapsed().as_secs_f64();
+            let exec = match exec {
+                Ok(e) => e,
+                Err(e) => panic!("CEIL {name} the ceiling program REFUSED the honest arena: {e:?}"),
+            };
+            // The verifier's words: the statement's own, under the lifted host's digest.
+            let (want, state) = plan_b
+                .ceiling_fixed_words(base.statement(), &host)
+                .expect("the verifier's words");
+            let got: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+            let mut same = got.len() == want.len();
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                if !state.contains(&i) && g != w {
+                    println!("CEIL {name} public word {i} differs");
+                    same = false;
+                }
+            }
+            println!("CEIL {name} HONEST executes in {exec_s:.1} s; public words match the verifier's: {same}");
+            assert!(same, "CEIL {name}: the published words are the verifier's");
+            // The exact program of B (today's key), executed on its own arena: the comparison.
+            let t = std::time::Instant::now();
+            let (program_b, _, _) = plan_b.closed_block_program_marked_timed(true).expect("B's program");
+            let emit_b = t.elapsed().as_secs_f64();
+            let arena_b = crate::lfm::whir_block::block_leaf_arena(&plan_b, &base, 0).expect("B's arena");
+            let t = std::time::Instant::now();
+            crate::lfm::executor::execute(&program_b, &arena_b).expect("B's exact program");
+            println!(
+                "CEIL {name} exact: {} instrs (ceiling {}), emit {emit_b:.1} s, executes in {:.1} s",
+                program_b.instrs.len(),
+                program_t.instrs.len(),
+                t.elapsed().as_secs_f64()
+            );
+            // Refusal 1: a real group claimed absent (the prover's presence, its own digest).
+            let real = placement.pos_of[0];
+            let mut forged = placement.presence.clone();
+            forged[real] = false;
+            let (fh, _) = plan_b.ceiling_host(&classes_t, Some(forged)).expect("forged host");
+            let fa = ceiling_arena(&plan_t, &marks, &plan_b, &base, &placement, &fh.arena).expect("arena");
+            let r1 = crate::lfm::executor::execute(&program_t, &fa).map(|_| ());
+            println!("CEIL {name} REFUSAL real-claimed-absent (position {real}): executes={}", r1.is_ok());
+            assert!(r1.is_err(), "a real group claimed absent");
+            // Refusal 2: an absent group claimed present.
+            if let Some(&p) = absent.first() {
+                let mut forged = placement.presence.clone();
+                forged[p] = true;
+                let (fh, _) = plan_b.ceiling_host(&classes_t, Some(forged)).expect("forged host");
+                let fa = ceiling_arena(&plan_t, &marks, &plan_b, &base, &placement, &fh.arena).expect("arena");
+                let r2 = crate::lfm::executor::execute(&program_t, &fa).map(|_| ());
+                println!(
+                    "CEIL {name} REFUSAL absent-claimed-present (position {p}): executes={}, digest is the verifier's={}",
+                    r2.is_ok(),
+                    fh.digest == host.digest
+                );
+                assert!(r2.is_err() || fh.digest != host.digest, "an absent group claimed present");
+            }
+            // Refusal 3: one word of a present group flipped.
+            let mut fa = arena.clone();
+            let p = placement.pos_of[0];
+            let at = marks[p] as usize + (marks[p + 1] - marks[p]) as usize / 2;
+            fa[0][at][0] += crate::tables::types::FE::one();
+            let r3 = crate::lfm::executor::execute(&program_t, &fa).map(|_| ());
+            println!("CEIL {name} REFUSAL flipped word {at}: executes={}", r3.is_ok());
+            assert!(r3.is_err(), "a flipped word");
+        }
+        // Refusal 4: over the ceiling.
+        let over = format!("K{classes_t}");
+        let e = placement(&over, &classes_t).expect_err("over the ceiling");
+        println!("CEIL REFUSAL over-the-ceiling: {e}");
+    }
+}

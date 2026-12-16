@@ -3609,6 +3609,68 @@ pub(crate) fn fixed_public_words_direct(
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
 
+impl WhirBlockPlan {
+    /// ★ Lane 134: this (governed, fixed-mode) plan's statement lifted onto the ceiling class
+    /// sequence `classes_t` ([`super::route2_ceiling::lift`]) and its ceiling descriptor host
+    /// (presence from the placement; `forged`: a prover's other presence, tests only). The host's
+    /// derivation, the same for the prover's arena and the verifier's digest.
+    pub(crate) fn ceiling_host(
+        &self,
+        classes_t: &str,
+        forged: Option<Vec<bool>>,
+    ) -> Result<(R2V5Host, super::route2_ceiling::Placement), String> {
+        let l = self
+            .route2_leaf
+            .as_ref()
+            .ok_or("route 2 ceiling: the statement's plan has no route-2 leaf")?;
+        let frame = &self.frame;
+        let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
+        let routes = super::route2_routing::stream_routes_of(frame, &schedule, l.profile)?;
+        let members = super::route2_open::member_record(frame, &schedule)?;
+        let labels = crate::block_whir::slot_plan::split_labels(
+            &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+            frame.split.as_ref(),
+        )?;
+        let lifted = super::route2_ceiling::lift(
+            classes_t, &schedule, &routes, &members, &l.openings, &labels,
+        )?;
+        let presence = forged.unwrap_or_else(|| lifted.placement.presence.clone());
+        let bytes = self.statement_calls.concat();
+        let host = r2_v5_host_from_presence(
+            lifted.schedule,
+            lifted.routes,
+            lifted.members,
+            &bytes,
+            &self.statement_calls,
+            &self.public_output,
+            l.caps_of,
+            l.profile,
+            &lifted.openings,
+            None,
+            Some(&presence),
+            Some(lifted.labels),
+        )?;
+        Ok((host, lifted.placement))
+    }
+
+    /// Lane 134: the fixed words a verifier expects of `statement` under `host` (a ceiling
+    /// descriptor), at this plan's profile: [`fixed_public_words_direct`]'s words.
+    pub(crate) fn ceiling_fixed_words(
+        &self,
+        statement: BlockStatement<'_>,
+        host: &R2V5Host,
+    ) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+        let l = self.route2_leaf.as_ref().ok_or("no route-2 leaf")?;
+        let shape = FixedWordsShape::of_fixed_leaf().with_profile(l.profile);
+        Ok(fixed_words_of(
+            statement,
+            &self.statement_calls.concat(),
+            host,
+            shape,
+        ))
+    }
+}
+
 /// The words of [`fixed_public_words`] from the statement bytes and the descriptor host.
 fn fixed_words_of(
     statement: BlockStatement<'_>,
