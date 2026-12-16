@@ -168,7 +168,13 @@ impl ProofCompression {
                 Self::Four => WlfmRate::Sixteen,
             },
             shrink: Some(2),
-            argue_bin: matches!(self, Self::Three | Self::Four | Self::Five).then_some(30),
+            // SCRATCH (lane 118): the 3-poly x8 compression 4 under security-160 argues in the
+            // default bin (2^26), not one 2^30 bin, so fewer GKR trees are resident at once.
+            argue_bin: if SEC160_WIDE_C3 && self == Self::Four {
+                None
+            } else {
+                matches!(self, Self::Three | Self::Four | Self::Five).then_some(30)
+            },
             ..LastLevel::ON
         }
     }
