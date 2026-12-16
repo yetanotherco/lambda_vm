@@ -466,8 +466,29 @@ pub fn read_fixed_key_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// ★ Lane 125 (review R-160-FV-FINAL, Fable M1): the entry file is the one `manifest` publishes
-/// for its tuple ([`crate::lfm::route2_key::check_key_manifest`]); checked before any load.
+/// ★ Lane 125 (review R-160-C5W3 K5): a key manifest file read whole only when it is at most
+/// [`crate::lfm::route2_key::MAX_KEY_MANIFEST_BYTES`], and only as UTF-8.
+pub fn read_key_manifest_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let cap = crate::lfm::route2_key::MAX_KEY_MANIFEST_BYTES;
+    let f = std::fs::File::open(path)
+        .map_err(|e| format!("the key manifest {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the key manifest {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "the key manifest {} is over {cap} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("the key manifest {} is not UTF-8", path.display()))
+}
+
+/// ★ Lane 125 (reviews R-160-FV-FINAL Fable M1, R-160-C5W3 K1): the entry file's sha256 is one the
+/// manifest lists ([`crate::lfm::route2_key::check_key_manifest`]); checked before any load.
 pub fn check_fixed_key_manifest(entry: &[u8], manifest: &str) -> Result<(), String> {
     crate::lfm::route2_key::check_key_manifest(entry, manifest)
 }
