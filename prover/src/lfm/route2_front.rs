@@ -228,6 +228,23 @@ pub(crate) fn resume(seed: &FrontSeed) -> Result<multilinear::whir_hash::WhirSpo
 /// every group's commit-time prefix (the pair's format, review R-ROUTE2-PAIR-FMT F1 / F2).
 pub(crate) const DESCRIPTOR_V5: u64 = 7;
 
+/// Lane 134 (whole-group masks): a CEILING descriptor, v5 plus a PRESENCE record (one word a
+/// group of the ceiling's class sequence, after LABEL and before FRONT). Its own version, so a
+/// ceiling digest never equals an exact one. A verifier constant.
+pub(crate) const DESCRIPTOR_V5_CEILING: u64 = 8;
+
+/// Lane 134: the positions of a ceiling class sequence that may be absent: every group but the
+/// page group and the true-last K (both present in every governed statement).
+pub(crate) fn maskable_groups(classes: &str) -> Vec<bool> {
+    let cs: Vec<Option<char>> = classes.chars().map(Some).collect();
+    let last_k = crate::block_whir::slot_plan::last_k_of(&cs);
+    classes
+        .chars()
+        .enumerate()
+        .map(|(g, c)| c != 'P' && Some(g) != last_k)
+        .collect()
+}
+
 /// The public output's length, pinned per catalog entry by governance (192 bytes, the ethrex
 /// guest's): the OUTPUT record is this many byte words and carries no length cell. A statement
 /// whose output is another length is not governed by route 2 (piece 6 pins it in
@@ -305,6 +322,52 @@ pub(crate) fn descriptor_v5_with(
     legacy_id: &super::route2_descriptor::DescDigest,
     labels: &[usize],
 ) -> Result<(Vec<u64>, super::route2_descriptor::DescDigest, Vec<u64>), String> {
+    descriptor_v5_with_presence(
+        statement_id,
+        profile,
+        schedule,
+        routes,
+        caps_of,
+        openings,
+        members,
+        seed,
+        output,
+        legacy_id,
+        labels,
+        None,
+    )
+}
+
+/// [`descriptor_v5_with`]; lane 134: with `presence` (a ceiling descriptor, one bit a group of
+/// `schedule`'s class sequence, derived by the host from the admitted statement's placement) the
+/// PRESENCE record follows LABEL and the prefix is [`DESCRIPTOR_V5_CEILING`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn descriptor_v5_with_presence(
+    statement_id: &super::route2_descriptor::DescDigest,
+    profile: u8,
+    schedule: &crate::block_whir::slot_plan::SlotSchedule,
+    routes: &[super::route2_routing::StreamRoute],
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    openings: &[(usize, usize)],
+    members: &[u64],
+    seed: &FrontSeed,
+    output: &[u8],
+    legacy_id: &super::route2_descriptor::DescDigest,
+    labels: &[usize],
+    presence: Option<&[bool]>,
+) -> Result<(Vec<u64>, super::route2_descriptor::DescDigest, Vec<u64>), String> {
+    if let Some(p) = presence
+        && p.len() != schedule.classes.len()
+    {
+        return Err(format!(
+            "route 2: {} presence bits for {} groups",
+            p.len(),
+            schedule.classes.len()
+        ));
+    }
+    let presence: Vec<u64> = presence
+        .map(|p| p.iter().map(|&x| u64::from(x)).collect())
+        .unwrap_or_default();
     use super::route2_descriptor::{IDENTITY_WORDS, identity_words};
     if labels.len() != schedule.classes.len() {
         return Err(format!(
@@ -336,15 +399,19 @@ pub(crate) fn descriptor_v5_with(
     let mut words: Vec<u64> = limbs.to_vec();
     words.extend_from_slice(&v4_words[IDENTITY_WORDS..]);
     words.extend_from_slice(&labels);
+    words.extend_from_slice(&presence);
     words.extend_from_slice(&records);
     let mut arena: Vec<u64> = limbs.to_vec();
     arena.extend_from_slice(&v4_arena[IDENTITY_WORDS..]);
     arena.extend_from_slice(&labels);
+    arena.extend_from_slice(&presence);
     arena.extend_from_slice(&records);
-    let digest = super::route2_descriptor::desc_hash(
-        &descriptor_v5_prefix(&schedule.classes, profile)?,
-        &words,
-    );
+    let prefix = if presence.is_empty() {
+        descriptor_v5_prefix(&schedule.classes, profile)?
+    } else {
+        super::route2_routing::versioned_prefix(&schedule.classes, profile, DESCRIPTOR_V5_CEILING)?
+    };
+    let digest = super::route2_descriptor::desc_hash(&prefix, &words);
     Ok((words, digest, arena))
 }
 
@@ -365,6 +432,8 @@ pub(crate) struct DescriptorV5Cells {
     pub front: super::route2_sponge::FrontSeedCells,
     /// The LABEL record: each group's commit-time label cell, in statement order (hashed).
     pub labels: Vec<super::builder::Felt>,
+    /// Lane 134: a ceiling descriptor's PRESENCE cells, one a group (hashed).
+    pub presence: Option<Vec<super::builder::Felt>>,
     pub output: Vec<super::builder::Felt>,
     pub legacy_id: [super::builder::Felt; ID_LIMBS],
     /// The arena word after the descriptor's.
@@ -403,8 +472,31 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
     mutation: V5Mutation,
 ) -> Result<DescriptorV5Cells, String> {
+    emit_descriptor_v5_cells_ceiling(b, arena, base, classes, profile, caps_of, mutation, false)
+}
+
+/// [`emit_descriptor_v5_cells_with`]; lane 134: with `ceiling` the PRESENCE record (one cell a
+/// group, after LABEL) is hinted and hashed under [`DESCRIPTOR_V5_CEILING`]'s prefix. Each cell
+/// is held boolean; a position [`maskable_groups`] does not name is held at one; every slot of a
+/// group is present only if its group is (`p_slot · (1 − p_group) = 0`: an active member implies
+/// an active parent).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_descriptor_v5_cells_ceiling(
+    b: &mut super::builder::LfmBuilder,
+    arena: super::instr::ArenaId,
+    base: u32,
+    classes: &str,
+    profile: u8,
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    mutation: V5Mutation,
+    ceiling: bool,
+) -> Result<DescriptorV5Cells, String> {
     use super::builder::Felt;
-    let prefix = descriptor_v5_prefix(classes, profile)?;
+    let prefix = if ceiling {
+        super::route2_routing::versioned_prefix(classes, profile, DESCRIPTOR_V5_CEILING)?
+    } else {
+        descriptor_v5_prefix(classes, profile)?
+    };
     let (mut hashed, records) = super::route2_routing::emit_v4_records(
         b,
         arena,
@@ -421,6 +513,12 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     };
     // The LABEL record first (the arena's order: after v4's records, before the FRONT record).
     let labels: Vec<Felt> = classes.chars().map(|_| hint(b)).collect();
+    // Lane 134: the PRESENCE record (a ceiling descriptor only).
+    let presence: Vec<Felt> = if ceiling {
+        classes.chars().map(|_| hint(b)).collect()
+    } else {
+        Vec::new()
+    };
     #[cfg(not(feature = "blake2b-320"))]
     let (front, mut front_words) = {
         let cv: [Felt; 8] = core::array::from_fn(|_| hint(b));
@@ -467,19 +565,64 @@ pub(crate) fn emit_descriptor_v5_cells_with(
         front_words = (0..FRONT_SEED_WORDS).map(|_| hint(b)).collect();
     }
     hashed.extend_from_slice(&labels);
+    hashed.extend_from_slice(&presence);
     hashed.extend(front_words);
     hashed.extend_from_slice(&output);
     hashed.extend_from_slice(&legacy_id);
     let digest = super::route2_descriptor::emit_desc_hash(b, &prefix, &hashed);
+    let v4 = records.with_digest(digest);
+    if ceiling {
+        emit_presence_checks(b, classes, &presence, &v4.v3.v2.slots)?;
+    }
     Ok(DescriptorV5Cells {
-        v4: records.with_digest(digest),
+        v4,
         identity,
         front,
         labels,
+        presence: ceiling.then_some(presence),
         output,
         legacy_id,
         end: at,
     })
+}
+
+/// Lane 134: the PRESENCE record's checks (see [`emit_descriptor_v5_cells_ceiling`]).
+fn emit_presence_checks(
+    b: &mut super::builder::LfmBuilder,
+    classes: &str,
+    presence: &[super::builder::Felt],
+    slots: &[super::route2_descriptor::SlotCells],
+) -> Result<(), String> {
+    use crate::tables::types::FE;
+    let maskable = maskable_groups(classes);
+    let one = b.felt_const(FE::one());
+    let zero = b.felt_const(FE::zero());
+    let mut s = 0usize;
+    for (g, c) in classes.chars().enumerate() {
+        let p = presence[g];
+        let sq = b.mul(p, p);
+        b.assert_eq(sq, p);
+        if !maskable[g] {
+            b.assert_eq(p, one);
+        }
+        let absent = b.sub(one, p);
+        let n: usize = crate::block_whir::slot_plan::class_list(c)
+            .iter()
+            .map(|(_, n)| n)
+            .sum();
+        for slot in slots
+            .get(s..s + n)
+            .ok_or("route 2 ceiling: the slots end before the groups")?
+        {
+            let bad = b.mul(slot.presence, absent);
+            b.assert_eq(bad, zero);
+        }
+        s += n;
+    }
+    if s != slots.len() {
+        return Err("route 2 ceiling: slots past the groups".into());
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]

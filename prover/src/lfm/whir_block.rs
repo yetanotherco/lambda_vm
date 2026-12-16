@@ -518,6 +518,24 @@ pub(crate) struct Route2Leaf {
     /// Route 2 piece A: every record kind's canonical AIR ([`canonical_kind_airs`]), each present
     /// table checked equal to its kind's ([`r2_check_kind_airs`]) when the leaf is derived.
     pub(crate) kinds: Option<Arc<KindAirs>>,
+    /// Lane 134: a ceiling leaf ([`R2_CEILING`] at derivation).
+    pub(crate) ceiling: bool,
+}
+
+thread_local! {
+    /// Lane 134 (whole-group masks, PoC): a route-2 leaf derived on this thread while set is a
+    /// CEILING leaf: its descriptor carries the PRESENCE record and every maskable position's
+    /// verifier is gated by its presence cell. Set only by [`with_ceiling`] (the ceiling key
+    /// build and the masked prover); never from the environment.
+    static R2_CEILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane 134: run `f` with [`R2_CEILING`] set on this thread (restored after).
+pub(crate) fn with_ceiling<T>(f: impl FnOnce() -> T) -> T {
+    let prev = R2_CEILING.with(|c| c.replace(true));
+    let out = f();
+    R2_CEILING.with(|c| c.set(prev));
+    out
 }
 
 /// One routed group of [`Route2Leaf`]: its map and its caps (its routing cells are descriptor
@@ -975,6 +993,7 @@ impl Route2Leaf {
             register_d10: None,
             page_d10: None,
             kinds: None,
+            ceiling: R2_CEILING.with(std::cell::Cell::get),
         })
     }
 
@@ -1022,6 +1041,7 @@ impl Route2Leaf {
             self.caps_of,
             self.profile,
             &self.openings,
+            self.ceiling,
         )?;
         // The residues the gates cover (the reviewer's ask): L_S, the compressed blocks, the cursor.
         eprintln!(
@@ -1037,7 +1057,12 @@ impl Route2Leaf {
         let groups = super::route2_open::opening_groups(&self.classes);
         let at0 = arena
             .len()
-            .checked_sub(members.len() + 2 * groups.len() + self.classes.len() + R2_V5_TAIL_WORDS)
+            .checked_sub(
+                members.len()
+                    + 2 * groups.len()
+                    + self.classes.len() * (1 + usize::from(self.ceiling))
+                    + R2_V5_TAIL_WORDS,
+            )
             .ok_or("route 2: the descriptor is shorter than its records")?;
         let mut rebuilt = vec![None; frame.sizes.len()];
         for (k, (g, ..)) in groups.iter().enumerate() {
@@ -1303,13 +1328,15 @@ impl Route2Leaf {
             .descriptor
             .as_ref()
             .ok_or("route 2: the leaf's descriptor v5 is not derived")?;
-        let cells = super::route2_front::emit_descriptor_v5_cells(
+        let cells = super::route2_front::emit_descriptor_v5_cells_ceiling(
             b,
             arena,
             *at,
             &self.classes,
             self.profile.byte(),
             self.caps_of,
+            super::route2_front::V5Mutation::Honest,
+            self.ceiling,
         )?;
         // TEST FAULT (`front-shadow-seed[-same]`): the host arena carries the shadow seed's words
         // after the descriptor's; the front hints them.
@@ -3329,12 +3356,15 @@ pub(crate) fn r2_v5_host(
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
+    ceiling: bool,
 ) -> Result<R2V5Host, String> {
     let split = frame.split;
     let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
     let routes = super::route2_routing::stream_routes_of(frame, &schedule, profile)?;
     let members = super::route2_open::member_record(frame, &schedule)?;
-    r2_v5_host_from(
+    // Lane 134: a ceiling leaf's own statement is a full one: every position present.
+    let presence = ceiling.then(|| vec![true; schedule.classes.len()]);
+    r2_v5_host_from_presence(
         schedule,
         routes,
         members,
@@ -3345,6 +3375,8 @@ pub(crate) fn r2_v5_host(
         profile,
         openings,
         split.as_ref(),
+        presence.as_deref(),
+        None,
     )
 }
 
@@ -3362,6 +3394,39 @@ pub(crate) fn r2_v5_host_from(
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
     split: Option<&crate::block_whir::slot_plan::Split>,
+) -> Result<R2V5Host, String> {
+    r2_v5_host_from_presence(
+        schedule,
+        routes,
+        members,
+        statement_bytes,
+        statement_calls,
+        public_output,
+        caps_of,
+        profile,
+        openings,
+        split,
+        None,
+        None,
+    )
+}
+
+/// [`r2_v5_host_from`]; lane 134: `presence` (a ceiling descriptor's PRESENCE record) and
+/// `labels` (the present groups' native labels, given by the lift; `None`: the schedule's own).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn r2_v5_host_from_presence(
+    schedule: crate::block_whir::slot_plan::SlotSchedule,
+    routes: Vec<super::route2_routing::StreamRoute>,
+    members: Vec<u64>,
+    statement_bytes: &[u8],
+    statement_calls: &[Vec<u8>],
+    public_output: &[u8],
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    profile: super::route2_routing::R2Profile,
+    openings: &[(usize, usize)],
+    split: Option<&crate::block_whir::slot_plan::Split>,
+    presence: Option<&[bool]>,
+    labels: Option<Vec<usize>>,
 ) -> Result<R2V5Host, String> {
     let id = super::route2_routing::statement_identity(statement_calls);
     if statement_calls.concat() != statement_bytes {
@@ -3386,11 +3451,14 @@ pub(crate) fn r2_v5_host_from(
     };
     let legacy_id = crate::statement::elf_digest(statement_bytes);
     // The LABEL record: every group's commit-time label, the one split-aware derivation.
-    let labels = crate::block_whir::slot_plan::split_labels(
-        &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
-        split,
-    )?;
-    let (_, digest, arena) = super::route2_front::descriptor_v5_with(
+    let labels = match labels {
+        Some(l) => l,
+        None => crate::block_whir::slot_plan::split_labels(
+            &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+            split,
+        )?,
+    };
+    let (_, digest, arena) = super::route2_front::descriptor_v5_with_presence(
         &id,
         profile.byte(),
         &schedule,
@@ -3402,6 +3470,7 @@ pub(crate) fn r2_v5_host_from(
         public_output,
         &legacy_id,
         &labels,
+        presence,
     )?;
     Ok(R2V5Host {
         schedule,
@@ -3476,6 +3545,7 @@ pub(crate) fn fixed_public_words(
         caps_of,
         shape.profile,
         &openings,
+        false,
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
