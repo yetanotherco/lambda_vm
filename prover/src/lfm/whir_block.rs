@@ -3653,6 +3653,19 @@ impl WhirBlockPlan {
         Ok((host, lifted.placement))
     }
 
+    /// Lane 134 (the prover under a ceiling target): this plan's descriptor replaced by its
+    /// ceiling lift onto `classes_t`, so the words the prover derives and checks its final
+    /// against are the ceiling verifier's.
+    pub(crate) fn set_ceiling_descriptor(&mut self, classes_t: &str) -> Result<(), String> {
+        let (host, _) = self.ceiling_host(classes_t, None)?;
+        let l = self
+            .route2_leaf
+            .as_mut()
+            .ok_or("route 2 ceiling: no route-2 leaf")?;
+        l.descriptor = Some((host.arena, host.digest));
+        Ok(())
+    }
+
     /// Lane 134: the fixed words a verifier expects of `statement` under `host` (a ceiling
     /// descriptor), at this plan's profile: [`fixed_public_words_direct`]'s words.
     pub(crate) fn ceiling_fixed_words(

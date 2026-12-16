@@ -6427,6 +6427,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         fixed,
                     )?;
                     plan.greedy_lean_tail = greedy_lean_tail;
+                    // Lane 134: under a ceiling target the plan's descriptor is its ceiling lift
+                    // (the words the final is checked against are the ceiling verifier's).
+                    if let Some(t) = super::route2_ceiling::target() {
+                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
+                        let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
+                        plan.set_ceiling_descriptor(classes_t)?;
+                    }
                     let planned = now();
                     Ok((plan, planned, super::whir_block::take_plan_split()))
                 })
@@ -6716,7 +6723,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             roots,
                             &plan.r2_front_answers(answers)?,
                             placement,
-                            &host.arena,
+                            {
+                                if plan.r2_descriptor_words() != host.arena.as_slice() {
+                                    return Err("route 2 ceiling: the plan's descriptor is not the lift".into());
+                                }
+                                &host.arena
+                            },
                         )?,
                         None => super::whir_block::leaf_arena_under(
                             roots,
