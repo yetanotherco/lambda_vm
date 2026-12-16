@@ -221,6 +221,9 @@ pub struct LfmBuilder {
     /// (`assert_eq` is `diff / 0`), so an absent position's checks are vacuous. Holds `p`, `1 − p`
     /// and `1 − p` as an extension element.
     gate: Option<(Felt, Felt, Ext)>,
+    /// Lane 134: under a gate, the cells known boolean whatever the witness (bit decompositions'
+    /// bits): a select or cap read on them needs no gating.
+    gate_bits: std::collections::HashSet<u64>,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -606,6 +609,7 @@ impl LfmBuilder {
     /// outputs must be masked by the caller.
     pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
         self.gate = None;
+        self.gate_bits.clear();
         self.gate = p.map(|p| {
             let one = self.felt_const(FE::one());
             let omp = self.balu(BaseOp::Sub, one, p, None);
@@ -613,6 +617,25 @@ impl LfmBuilder {
             let eomp = self.xalu(ExtOp::MulBase, ext_one.0, omp.0, None);
             (p, omp, eomp)
         });
+    }
+
+    /// Lane 134: whether `bit` is boolean whatever the witness (a decomposition's bit, or the
+    /// constant zero or one).
+    fn known_bool(&self, bit: Bit) -> bool {
+        self.gate_bits.contains(&bit.0.0)
+            || self.is_const(bit.0, [0; 4])
+            || self.is_const(bit.0, [1, 0, 0, 0])
+    }
+
+    /// Lane 134: under a gate, a select's or cap read's bit that is not known boolean is taken
+    /// as `bit · p`: the same bit at `p = 1`, zero (a boolean) at `p = 0`.
+    fn gated_bit(&mut self, bit: Bit) -> Bit {
+        match self.gate {
+            Some((p, _, _)) if !self.known_bool(bit) => {
+                Bit(self.balu(BaseOp::Mul, bit.as_felt(), p, None).0)
+            }
+            _ => bit,
+        }
     }
 
     /// Lane 134: the gate's presence cell, when one is set.
@@ -697,6 +720,7 @@ impl LfmBuilder {
 
     /// Conditional swap: `bit = 0 ⇒ (l, r)`; `bit = 1 ⇒ (r, l)`.
     pub fn select(&mut self, bit: Bit, l: Cell, r: Cell) -> (Cell, Cell) {
+        let bit = self.gated_bit(bit);
         self.read(bit.0);
         self.read(l.0);
         self.read(r.0);
@@ -721,6 +745,9 @@ impl LfmBuilder {
         assert!(nbits <= 64, "bit_dec: at most 64 bits");
         self.read(x.0);
         let bits: Vec<(Addr, u64)> = (0..nbits).map(|_| (self.alloc(), 0)).collect();
+        if self.gate.is_some() {
+            self.gate_bits.extend(bits.iter().map(|(a, _)| a.0));
+        }
         let handles = bits.iter().map(|(a, _)| Bit(*a)).collect();
         self.push_instr(Instr::BitDec {
             input: x.0,
@@ -1061,6 +1088,7 @@ impl LfmBuilder {
             bits.len(),
             handle.nodes
         );
+        let bits: Vec<Bit> = bits.iter().map(|&b| self.gated_bit(b)).collect();
         let index = match bits.split_last() {
             None => self.felt_const(FE::zero()),
             Some((top, rest)) => {
@@ -1070,12 +1098,21 @@ impl LfmBuilder {
                 })
             }
         };
-        self.cap_read_at(handle, index)
+        self.cap_read_raw(handle, index)
     }
 
     /// [`Self::cap_read`] at an index cell the caller built (a base felt). An
     /// index with no node makes the program unexecutable, and unprovable.
+    /// Lane 134: under a gate the index is `index · p` (node 0 when absent).
     pub fn cap_read_at(&mut self, handle: CapHandle, index: Felt) -> Cell {
+        let index = match self.gate {
+            Some((p, _, _)) => self.balu(BaseOp::Mul, index, p, None),
+            None => index,
+        };
+        self.cap_read_raw(handle, index)
+    }
+
+    fn cap_read_raw(&mut self, handle: CapHandle, index: Felt) -> Cell {
         self.read(handle.cell.0);
         self.read(index.0);
         let out = self.alloc();
