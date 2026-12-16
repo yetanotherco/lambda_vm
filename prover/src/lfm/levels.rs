@@ -6192,6 +6192,46 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let peak_reset = reset_peak_rss();
     // What an earlier block left in the card's pool goes back too.
     let at_start = if keep { None } else { card_settle("start") };
+    // Lane 134, step 1: a ceiling target's level-1 program is prebuilt with its key, before any
+    // block's clock (a resident prover loads it once), and cached under the key the program step
+    // reads. `--ceiling-uncached` (an A/B control) leaves it to each block.
+    if let Some(t) = super::route2_ceiling::target()
+        && !super::route2_ceiling::uncached()
+    {
+        let tp = std::time::Instant::now();
+        let plan_t = t.plan(program, base_options, format)?;
+        let plan_s = tp.elapsed().as_secs_f64();
+        if let Some(key) = plan_t.r2_fixed_program_key(
+            "route2-fixed-level1",
+            &[
+                format!("{format:?}").as_bytes(),
+                format!("{base_options:?}").as_bytes(),
+                format!("{last:?}").as_bytes(),
+            ],
+        ) {
+            match super::program_cache::check_out(&key) {
+                Some(cached) => super::program_cache::check_in(key, cached),
+                None => {
+                    let te = std::time::Instant::now();
+                    let (program, marks, _, _, _, setup) = level1_program(plan_t)?;
+                    eprintln!(
+                        "CEILING PREBUILT level 1 {}: {} instrs | plan {plan_s:.2} s | emit {:.2} s (outside the block clock)",
+                        key.short(),
+                        program.instrs.len(),
+                        te.elapsed().as_secs_f64()
+                    );
+                    super::program_cache::check_in(
+                        key,
+                        super::program_cache::CachedProgram {
+                            program,
+                            marks,
+                            setup,
+                        },
+                    );
+                }
+            }
+        }
+    }
     let t0 = std::time::Instant::now();
     let now = || t0.elapsed().as_secs_f64();
     let (stx, srx) = mpsc::channel::<Stated>();
@@ -6454,14 +6494,19 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     }
                     None => plan,
                 };
-                let key = plan.r2_fixed_program_key(
-                    "route2-fixed-level1",
-                    &[
-                        format!("{format_ref:?}").as_bytes(),
-                        format!("{opts_ref:?}").as_bytes(),
-                        format!("{last:?}").as_bytes(),
-                    ],
-                );
+                let key = plan
+                    .r2_fixed_program_key(
+                        "route2-fixed-level1",
+                        &[
+                            format!("{format_ref:?}").as_bytes(),
+                            format!("{opts_ref:?}").as_bytes(),
+                            format!("{last:?}").as_bytes(),
+                        ],
+                    )
+                    // Lane 134 A/B control: an uncached ceiling emits per block.
+                    .filter(|_| {
+                        ceiling_target.is_none() || !super::route2_ceiling::uncached()
+                    });
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this

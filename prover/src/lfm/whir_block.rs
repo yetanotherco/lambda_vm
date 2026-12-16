@@ -9269,7 +9269,9 @@ fn emit_leaf_group(
     // Nothing computed at a gated position reaches acceptance but its masked shares: it
     // publishes no word (an emission-time guard).
     if b.public_count() != publics {
-        return Err(format!("route 2 ceiling: gated position {g} published a word"));
+        return Err(format!(
+            "route 2 ceiling: gated position {g} published a word"
+        ));
     }
     let one = b.felt_const(FE::one());
     let omp = b.sub(one, p);

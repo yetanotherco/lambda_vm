@@ -285,6 +285,18 @@ pub fn set_ceiling_key(entry: &[u8]) -> Result<String, String> {
     Ok(crate::lfm::route2_key::tuple_name(&e.tuple))
 }
 
+static UNCACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lane 134 A/B control (`cli prove --ceiling-uncached`, scratch, to be deleted after the A/B):
+/// the ceiling's level-1 program is neither prebuilt nor cached, so each block emits it.
+pub fn set_ceiling_uncached(on: bool) {
+    UNCACHED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn uncached() -> bool {
+    UNCACHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The prover's ceiling target, when set.
 pub(crate) fn target() -> Option<std::sync::Arc<CeilingTarget>> {
     TARGET.lock().unwrap_or_else(|p| p.into_inner()).clone()

@@ -847,6 +847,22 @@ pub fn time_fixed_verify(
     chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
     repeat: usize,
 ) -> Result<(f64, f64, FixedAccepted), String> {
+    let (first_s, warm, accepted) =
+        time_fixed_verify_samples(key, proof, chain_config_hash, repeat)?;
+    Ok((
+        first_s,
+        warm.get(warm.len() / 2).copied().unwrap_or(first_s),
+        accepted,
+    ))
+}
+
+/// [`time_fixed_verify`] with every warm sample, sorted ascending (the last is the slowest).
+pub fn time_fixed_verify_samples(
+    key: &LoadedFixedKey,
+    proof: &[u8],
+    chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
+    repeat: usize,
+) -> Result<(f64, Vec<f64>, FixedAccepted), String> {
     let t = std::time::Instant::now();
     let accepted = key.verify(proof, chain_config_hash)?;
     let first_s = t.elapsed().as_secs_f64();
@@ -857,11 +873,7 @@ pub fn time_fixed_verify(
         warm.push(t.elapsed().as_secs_f64());
     }
     warm.sort_by(f64::total_cmp);
-    Ok((
-        first_s,
-        warm.get(warm.len() / 2).copied().unwrap_or(first_s),
-        accepted,
-    ))
+    Ok((first_s, warm, accepted))
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]

@@ -287,6 +287,11 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath)]
         ceiling_key: Option<PathBuf>,
 
+        /// Lane 134 A/B control (scratch, deleted after the A/B): the ceiling's level-1 program
+        /// is not prebuilt or cached; each block emits it
+        #[arg(long, requires = "ceiling_key")]
+        ceiling_uncached: bool,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -562,9 +567,11 @@ fn main() -> ExitCode {
     // Lane 134 (PoC): a ceiling entry for every fixed-chain prove of this process.
     if let Commands::Prove {
         ceiling_key: Some(path),
+        ceiling_uncached,
         ..
     } = &cli.command
     {
+        prover::lfm::route2_ceiling::set_ceiling_uncached(*ceiling_uncached);
         match std::fs::read(path)
             .map_err(|e| format!("{}: {e}", path.display()))
             .and_then(|b| prover::lfm::route2_ceiling::set_ceiling_key(&b))
@@ -1544,7 +1551,7 @@ fn cmd_verify_fixed(
     check_key: bool,
     key_manifest: Option<&Path>,
 ) -> Result<(), String> {
-    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
+    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -1576,9 +1583,15 @@ fn cmd_verify_fixed(
     for path in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)) {
         // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
         let bytes = read_block_proof(path)?;
-        let (first_s, warm_s, accepted) =
-            time_fixed_verify(&key, &bytes, chain_config_hash, repeat)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (first_s, warm, accepted) = prover::lfm::route2_fixed::time_fixed_verify_samples(
+            &key,
+            &bytes,
+            chain_config_hash,
+            repeat,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let warm_s = warm.get(warm.len() / 2).copied().unwrap_or(first_s);
+        let warm_max = warm.last().copied().unwrap_or(first_s);
         println!(
             "FIXED VERIFY ACCEPTED ({} B) {}",
             bytes.len(),
@@ -1588,10 +1601,11 @@ fn cmd_verify_fixed(
         println!("Output: {}", hex(&accepted.output));
         if time {
             println!(
-                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat}",
+                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat} | warm max {:.2} ms",
                 path.display(),
                 first_s * 1e3,
                 warm_s * 1e3,
+                warm_max * 1e3,
             );
         }
     }
