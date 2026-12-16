@@ -114,8 +114,9 @@ pub(super) struct L1FlagMsg {
 }
 
 /// How long the coordinator waits for the worker's readiness at its level-1
-/// prove: a worker that is not ready by then costs the coordinator no more,
-/// it proves the level alone.
+/// prove before it commits its own groups: a worker not ready by then is
+/// awaited again after that commit, for a wait scaled by it
+/// ([`L1_WAIT_SCALE`]), before the coordinator proves the level alone.
 pub(super) const L1_READY_POLL: Duration = Duration::from_millis(100);
 
 fn receipts_msg(plan: Digest32, own: &[(usize, Committed<E>)]) -> L1ReceiptsMsg {
@@ -175,6 +176,12 @@ pub(super) struct CoordinatorL1Split<'a> {
     /// The worker's readiness was not read at the decision: [`Self::drain`]
     /// reads it (the worker sends it once an attempt).
     pub ready_pending: bool,
+    /// When [`GroupExchange::go`] returned: the time to [`GroupExchange::receipts`]
+    /// is this coordinator's own group commit, which scales the waits below.
+    pub go_at: Option<Instant>,
+    /// The worker was not ready at the go: the decision waits past this
+    /// coordinator's own commit ([`GroupExchange::receipts`]), no L1Go sent yet.
+    pub deferred: bool,
 }
 
 /// How long the coordinator waits for a worker's level-1 receipts once its
@@ -182,6 +189,24 @@ pub(super) struct CoordinatorL1Split<'a> {
 /// level from the same pieces); a worker whose level 1 was not ready costs
 /// the coordinator no more than this before it proves the level alone.
 pub(super) const L1_LATE: Duration = Duration::from_millis(250);
+
+/// The worker's lag is its own commits, which scale with the level as the
+/// coordinator's own do (at the 160-bit posture the worker's group commit ran
+/// 1.2-2x the coordinator's, its level commit 0.4-0.46 s): each wait past the
+/// coordinator's own commit is this many times that commit, at least the
+/// fixed floor, at most [`L1_WAIT_CAP`].
+const L1_WAIT_SCALE: u32 = 3;
+
+/// The longest the coordinator waits for the worker at either point.
+const L1_WAIT_CAP: Duration = Duration::from_secs(2);
+
+/// `floor`, or [`L1_WAIT_SCALE`] times the coordinator's own commit (`own`)
+/// when longer, capped.
+fn scaled_wait(floor: Duration, own: Option<Duration>) -> Duration {
+    own.map_or(floor, |own| {
+        (own * L1_WAIT_SCALE).clamp(floor, L1_WAIT_CAP.max(floor))
+    })
+}
 
 impl<'a> CoordinatorL1Split<'a> {
     pub(super) fn new(
@@ -201,6 +226,8 @@ impl<'a> CoordinatorL1Split<'a> {
             late: L1_LATE,
             gave_up: false,
             ready_pending: false,
+            go_at: None,
+            deferred: false,
         }
     }
 
@@ -209,6 +236,19 @@ impl<'a> CoordinatorL1Split<'a> {
     /// parts, or a Finish), so that the session's stream is in step for the
     /// Finish exchange. Bounded by the exchange's wait.
     pub(super) fn drain(&mut self) {
+        // A decision the go deferred and no receipts call made (the prove
+        // failed first): the worker told no, its readiness read below.
+        if std::mem::take(&mut self.deferred) {
+            if let Ok(plan) = self.plan() {
+                let _ = self.peer.send(
+                    Instant::now() + self.wait,
+                    self.attempt,
+                    Kind::L1Go,
+                    &L1FlagMsg { plan, yes: false },
+                );
+            }
+            self.ready_pending = true;
+        }
         if self.ready_pending {
             self.ready_pending = false;
             let t = Instant::now();
@@ -307,15 +347,38 @@ impl GroupExchange for CoordinatorL1Split<'_> {
         };
         // The worker's readiness, if in: its level 1 filled and its build committed.
         let t = Instant::now();
-        let ready = match self.read_within(&[Kind::L1Ready], L1_READY_POLL) {
-            Ok((_, bytes)) => wire::decode::<L1FlagMsg>(&bytes)
-                .map(|msg| msg.plan == plan && msg.yes)
-                .unwrap_or(false),
-            Err(_) => {
-                self.ready_pending = true;
-                false
+        let answer = match self.read_within(&[Kind::L1Ready], L1_READY_POLL) {
+            Ok((_, bytes)) => Some(
+                wire::decode::<L1FlagMsg>(&bytes)
+                    .map(|msg| msg.plan == plan && msg.yes)
+                    .unwrap_or(false),
+            ),
+            Err(error) => {
+                if error.contains("finished without") {
+                    // A worker that finished shares nothing more this attempt.
+                    Some(false)
+                } else {
+                    None
+                }
             }
         };
+        // Not answered yet, with groups to share: the decision waits past this
+        // coordinator's own commit (which it makes either way), so the
+        // worker's lag overlaps it ([`GroupExchange::receipts`]).
+        if answer.is_none() && !worker.is_empty() {
+            self.deferred = true;
+            self.go_at = Some(Instant::now());
+            eprintln!(
+                "L1 SPLIT: worker ready not yet (looked {:.3} s), worker groups {worker:?}: \
+                 decided after the own commit",
+                t.elapsed().as_secs_f64()
+            );
+            return true;
+        }
+        let ready = answer == Some(true);
+        if answer.is_none() {
+            self.ready_pending = true;
+        }
         let go = ready && !worker.is_empty();
         let sent = self.peer.send(
             Instant::now() + self.wait,
@@ -328,6 +391,7 @@ impl GroupExchange for CoordinatorL1Split<'_> {
             t.elapsed().as_secs_f64(),
             if go { "split" } else { "proved here alone" }
         );
+        self.go_at = Some(Instant::now());
         go && sent.is_ok()
     }
 
@@ -339,6 +403,43 @@ impl GroupExchange for CoordinatorL1Split<'_> {
         &mut self,
         own: &[(usize, Committed<E>)],
     ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        let own_commit = self.go_at.map(|at| at.elapsed());
+        if std::mem::take(&mut self.deferred) {
+            // The decision the go deferred: the worker's readiness within a
+            // wait scaled by this coordinator's own commit, then the go.
+            let plan = self.plan()?;
+            let wait = scaled_wait(L1_LATE, own_commit);
+            let t = Instant::now();
+            let ready = match self.read_within(&[Kind::L1Ready], wait) {
+                Ok((_, bytes)) => wire::decode::<L1FlagMsg>(&bytes)
+                    .map(|msg| msg.plan == plan && msg.yes)
+                    .unwrap_or(false),
+                Err(error) => {
+                    // Not in: read before its Finish ([`Self::drain`]).
+                    self.ready_pending = !error.contains("finished without");
+                    false
+                }
+            };
+            let sent = self.peer.send(
+                Instant::now() + self.wait,
+                self.attempt,
+                Kind::L1Go,
+                &L1FlagMsg { plan, yes: ready },
+            );
+            eprintln!(
+                "L1 SPLIT: worker ready {ready} after the own commit ({:.3} s) and {:.3} s more \
+                 (waited up to {:.3} s): {}",
+                own_commit.unwrap_or_default().as_secs_f64(),
+                t.elapsed().as_secs_f64(),
+                wait.as_secs_f64(),
+                if ready { "split" } else { "proved here alone" }
+            );
+            if !ready {
+                return Err("the worker's level 1 was not ready after the own commit".into());
+            }
+            sent.map_err(|e| e.to_string())?;
+        }
+        self.late = scaled_wait(L1_LATE, own_commit);
         self.peer
             .send(
                 Instant::now() + self.wait,
@@ -705,6 +806,93 @@ mod tests {
                 "{case:?}: the split level's proof differs from the whole level's"
             );
             println!("L1 SPLIT TCP TEST: {case:?} identical");
+        }
+    }
+
+    /// The coordinator's go as the levels driver makes it, with the worker's
+    /// readiness at three times: before the go (a split at once), after the
+    /// go's poll but within the wait past the coordinator's own commit (a
+    /// split, decided late), and after that wait (proved alone, the worker
+    /// told no). The same bytes every time; no frame is left in the stream.
+    #[test]
+    fn a_worker_ready_after_the_go_poll_still_splits() {
+        let _settings = settings();
+        let (program, build) = closing_fixture();
+        let worker = split_worker_groups(&build.artifacts);
+        assert!(!worker.is_empty(), "the fixture splits");
+        let fill = || execute_and_fill(&program, &[], HASHER).expect("executes");
+        let whole =
+            prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
+                .expect("the whole level proves");
+        let plan = [7u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        let named = std::sync::OnceLock::new();
+        named.set(plan).unwrap();
+        let attempt = [9u8; 16];
+        // (the worker's delay before its readiness, whether the level splits)
+        for (delay, splits) in [(0u64, true), (200, true), (3000, false)] {
+            let (c_conn, w_conn) = wire::tests::authenticated_pair();
+            let (split, told) = std::thread::scope(|scope| {
+                let share = scope.spawn(|| {
+                    let _settings = settings();
+                    std::thread::sleep(Duration::from_millis(delay));
+                    w_conn
+                        .send(
+                            Instant::now() + L1_PEER_WAIT,
+                            attempt,
+                            Kind::L1Ready,
+                            &L1FlagMsg { plan, yes: true },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let (_, _, bytes) = w_conn
+                        .reader()
+                        .receive(Instant::now() + L1_PEER_WAIT, Some(attempt), &[Kind::L1Go])
+                        .map_err(|e| e.to_string())?;
+                    let go = wire::decode::<L1FlagMsg>(&bytes)
+                        .map(|msg| msg.plan == plan && msg.yes)
+                        .unwrap_or(false);
+                    if go {
+                        let mut end = WorkerL1Split {
+                            socket: &w_conn,
+                            attempt,
+                            plan,
+                            worker: worker.clone(),
+                            wait: Duration::from_secs(5),
+                            receipts_sent: false,
+                            parts_sent: false,
+                            inbox: None,
+                        };
+                        prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {})?;
+                    }
+                    Ok::<bool, String>(go)
+                });
+                let mut end = CoordinatorL1Split::new(
+                    &c_conn,
+                    attempt,
+                    &named,
+                    worker.clone(),
+                    Duration::from_secs(5),
+                );
+                assert!(end.go(&worker), "{delay} ms: the go splits or defers");
+                end.assign(&worker);
+                let proof = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
+                assert!(!end.gave_up, "{delay} ms: no receipts were given up on");
+                end.drain();
+                let told = share.join().unwrap().unwrap();
+                let proved = proof
+                    .unwrap_or_else(|e| panic!("{delay} ms: {e}"))
+                    .expect("the coordinator assembles");
+                assert!(
+                    !proved.restream,
+                    "{delay} ms: no wrong part reached the observer"
+                );
+                (proved.proof, told)
+            });
+            assert_eq!(told, splits, "{delay} ms: the worker's go");
+            assert!(
+                bytes(&whole) == bytes(&split),
+                "{delay} ms: the level's proof differs from the whole level's"
+            );
+            println!("L1 SPLIT GO TEST: ready after {delay} ms, split {told}, identical");
         }
     }
 }
