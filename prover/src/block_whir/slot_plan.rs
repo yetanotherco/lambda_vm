@@ -99,11 +99,14 @@ pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") {
     22
 };
 
-/// The page-group slot list (corpus maxima): page kinds hold base and size as data.
+/// The 160-bit fixed verifier reserves one private-page slot above the observed maximum of eight.
+pub(crate) const PAGE_P_SLOTS: usize = if cfg!(feature = "route2-160") { 9 } else { 5 };
+
+/// The page-group slot list: page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
     ("PAGE_W", 52),
     ("PAGE_Z", PAGE_Z_SLOTS),
-    ("PAGE_P", 5),
+    ("PAGE_P", PAGE_P_SLOTS),
     ("DECODE", 1),
     ("BITWISE", 1),
     ("REGISTER", 1),
@@ -1797,7 +1800,7 @@ mod tests {
         assert_eq!(layout(&k, None), (27, 4, 4 << 27));
         assert_eq!(kind_of("MEMW_W[2]:x"), "MEMW_W");
         assert_eq!(tail_slots_per_group(), 46);
-        assert_eq!(page_slots_total(), 63 + PAGE_Z_SLOTS);
+        assert_eq!(page_slots_total(), 58 + PAGE_Z_SLOTS + PAGE_P_SLOTS);
     }
 
     /// Piece 1: slot plan and fit over the corpus. Prints a line a block and the summary; checks the
@@ -7031,6 +7034,57 @@ mod tests {
             "the closer off log 16"
         );
         assert!(gate, "the F certificate exceeds the note's bounds");
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_refusal_regression_nine_private_pages_fit_p() {
+        use crate::lfm::route2_open::{carried_caps, opening_envelope};
+        use crate::tables::{bitwise, decode, halt, keccak_rc, page_w, register, sha256_k};
+        use stark::multilinear_table::global_layout;
+
+        let kinds = [
+            ("PAGE_W", 52, page_w::cols::NUM_COLUMNS, 15),
+            // Keep the full column count while fitting the P group's single opening.
+            ("PAGE_Z", 26, page_w::zero_cols::NUM_COLUMNS, 18),
+            ("PAGE_P", 9, page_w::cols::NUM_COLUMNS, 19),
+            ("DECODE", 1, decode::cols::NUM_COLUMNS, 21),
+            ("BITWISE", 1, bitwise::cols::NUM_COLUMNS, 20),
+            ("REGISTER", 1, register::inrow::cols::NUM_COLUMNS, 6),
+            ("HALT", 1, halt::cols::NUM_COLUMNS, 0),
+            ("KECCAK_RC", 1, keccak_rc::cols::NUM_COLUMNS, 5),
+            ("SHA256_K", 1, sha256_k::WIDTH, 6),
+        ];
+        let mut tables: Vec<_> = kinds
+            .into_iter()
+            .flat_map(|(kind, count, width, vars)| std::iter::repeat_n((kind, width, vars), count))
+            .enumerate()
+            .map(|(air, (kind, width, vars))| Tab {
+                air,
+                kind: kind.to_string(),
+                width,
+                vars,
+            })
+            .collect();
+        let plan = slot_pack(&tables).expect("nine private page tables fit the P slot list");
+        let shapes: Vec<_> = plan.page.iter().map(|t| (t.width, t.vars)).collect();
+        let cap = multilinear::whir_chain::StackVars::new(CAP).unwrap();
+        let stack = global_layout(&shapes, cap).expect("a native P stack");
+        let (heights, polys) = opening_envelope('P', false).unwrap();
+        assert!(heights.contains(&stack.n_stack()) && polys.contains(&stack.num_polys()));
+
+        let cols: Vec<_> = shapes.iter().map(|(width, _)| *width).collect();
+        assert_eq!(cols.iter().sum::<usize>(), 643);
+        assert_eq!(
+            carried_caps(&[Some('P')], &[cols], true),
+            Ok(vec![Some(643)])
+        );
+
+        let mut extra = tables.iter().find(|t| t.kind == "PAGE_P").unwrap().clone();
+        extra.air = tables.len();
+        tables.push(extra);
+        let err = slot_pack(&tables).expect_err("ten private page tables exceed the slot list");
+        assert!(err.contains("page slot PAGE_P"), "{err}");
     }
 
     #[cfg(feature = "route2-160")]

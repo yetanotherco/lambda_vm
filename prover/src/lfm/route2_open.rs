@@ -1179,13 +1179,18 @@ pub(crate) fn stream_final_block(count: usize) -> usize {
 
 /// The default entry's column capacity `nmax` of a routed class's carried stream (D7: the
 /// rectangle with the single F column cap; the staircase's tight per-position caps are entry
-/// parameters): F 10,240, W 340, P 595 (the census maxima 7,697 / 231 / 579 fit). A verifier
-/// constant of the entry.
+/// parameters). A verifier constant of the entry.
 pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
         'F' => Some(10_240),
         'W' => Some(340),
-        'P' => Some(595),
+        // The 160-bit P slot list holds 52 eight-column ordinary pages, 26 four-column
+        // zero pages and nine eight-column private pages, plus 51 fixed-table columns.
+        'P' => Some(if cfg!(feature = "route2-160") {
+            643
+        } else {
+            595
+        }),
         _ => None,
     }
 }
@@ -12570,7 +12575,7 @@ mod carried_tests {
         assert_eq!(replace_cap('F', false, &[3, 4], 10_240), Some(10_240));
         assert_eq!(replace_cap('F', false, &[3, 4], 334), Some(334));
         assert_eq!(replace_cap('W', false, &[3; 9], 0), Some(340));
-        assert_eq!(replace_cap('P', false, &[6; 4], 0), Some(595));
+        assert_eq!(replace_cap('P', false, &[6; 4], 0), column_cap('P'));
         for r in 1..=5usize {
             let cols: Vec<usize> = std::iter::repeat_n(1_480, r).chain([7]).collect();
             assert_eq!(
@@ -12686,7 +12691,7 @@ mod carried_tests {
                 Some(10_240),
                 Some(10_240),
                 Some(10_240),
-                Some(595)
+                column_cap('P')
             ]
         );
         let err = carried_caps(&classes, &cols, true).expect_err("the staircase entry refuses it");
@@ -12707,7 +12712,7 @@ mod carried_tests {
                 Some(7_133),
                 Some(7_365),
                 Some(5_735),
-                Some(595)
+                column_cap('P')
             ]
         );
         let mut wide = fits;
