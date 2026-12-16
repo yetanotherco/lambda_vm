@@ -1303,6 +1303,21 @@ fn program_pool() -> Result<Option<rayon::ThreadPool>, String> {
         .map_err(|e| format!("{PROGRAM_POOL_ENV}={threads}: {e}"))
 }
 
+/// Route 2 pair: the level-1 column builder's own pool, as many threads as the program pool
+/// ([`program_pool`]); `None` when that pool is off.
+fn builder_pool() -> Result<Option<rayon::ThreadPool>, String> {
+    let threads = knob_word(PROGRAM_POOL_ENV, parse_program_pool)?;
+    if threads == 0 {
+        return Ok(None);
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("levels-builder-{i}"))
+        .build()
+        .map(Some)
+        .map_err(|e| format!("the level-1 builder's pool ({threads} threads): {e}"))
+}
+
 fn on_program_pool<R: Send>(
     pool: Option<&rayon::ThreadPool>,
     work: impl FnOnce() -> R + Send,
@@ -5607,6 +5622,11 @@ fn prove_block_levels_core<B>(
     }
     let pool = program_pool()?;
     let pool = pool.as_ref();
+    // Route 2 pair (fix 2 of the hit's tail): level 1's column builder on a pool of its own, so
+    // its prepare does not hold the program pool the execution's waves land on (one machine
+    // keeps the one pool). The same columns either way.
+    let builder_pool = if pair { builder_pool()? } else { None };
+    let builder_pool = builder_pool.as_ref().or(pool);
     // What the process freed before this block (an earlier block, its
     // verification) goes back to the OS first, so the peak this block's base
     // reads starts from what is live, not from pages the allocator keeps.
@@ -5820,7 +5840,7 @@ fn prove_block_levels_core<B>(
                             levers,
                             rounds,
                             base_returned_ref.clone(),
-                            pool,
+                            builder_pool,
                         )?;
                         note.set(n);
                         Ok(pre)
