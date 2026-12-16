@@ -393,15 +393,8 @@ pub fn build_fixed_key_entry(
 ) -> Result<(Vec<u8>, String), String> {
     let (c, file) =
         crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
-    let format = crate::block_whir::BlockFormat::DEFAULT;
-    // Lane 125 (review R-160-FV-FINAL, Fable L1): a key is built under no chain environment word.
-    let env = crate::lfm::route2_key::chain_env_words();
-    if cfg!(feature = "blake2b-320") && !env.is_empty() {
-        return Err(format!(
-            "a fixed key is built with no chain environment word set ({})",
-            env.join(", ")
-        ));
-    }
+    let format = BlockFormat::DEFAULT;
+    check_key_build_environment()?;
     let t = std::time::Instant::now();
     // The entry's compression is the c5w3 selector's, recomputed from S0's chain asked for the
     // requested profile (`build_entry`: a disagreement with the file's claim `c` is refused); the
@@ -415,15 +408,73 @@ pub fn build_fixed_key_entry(
         b"cli fixed-key",
     )?;
     crate::lfm::last_level::fixed_file_body(&file.last_level, entry.compression)?;
-    let secs = t.elapsed().as_secs_f64();
+    Ok(finished_key(entry, t))
+}
+
+/// Build a fixed-key entry from an ELF and the route 2 shape, without a proof file.
+pub fn build_fixed_shape_key_entry(
+    elf: &[u8],
+    tuple: [u8; 6],
+    profile: &str,
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    block: u64,
+) -> Result<(Vec<u8>, String), String> {
+    use crate::lfm::{last_level::ProofCompression, route2_routing::R2Profile};
+
+    if !cfg!(feature = "route2-160") {
+        return Err("shape keys require the route2-160 build".into());
+    }
+    refuse_a_fault_build()?;
+    check_key_build_environment()?;
+    let profile = match profile.to_ascii_lowercase().as_str() {
+        "tight" => R2Profile::Tight,
+        "overflow" => R2Profile::Overflow,
+        "pair" => R2Profile::Pair,
+        _ => return Err("shape key profile must be Tight, Overflow, or Pair".into()),
+    };
+    let start = std::time::Instant::now();
+    let format = BlockFormat::DEFAULT;
+    let statement = super::route2_shape_key::statement_for_shape(elf, &format, tuple, profile)?;
+    let (entry, _) = super::route2_key_build::build_entry_for(
+        elf,
+        &format,
+        &statement,
+        expected.unwrap_or(ProofCompression::Five),
+        expected,
+        block,
+        b"cli fixed-key --tuple",
+    )?;
+    if entry.tuple != tuple || entry.profile != profile {
+        return Err("the built key does not match the requested shape".into());
+    }
+    Ok(finished_key(entry, start))
+}
+
+fn check_key_build_environment() -> Result<(), String> {
+    // Lane 125 (review R-160-FV-FINAL, Fable L1): build with no chain environment word.
+    let env = crate::lfm::route2_key::chain_env_words();
+    if cfg!(feature = "blake2b-320") && !env.is_empty() {
+        return Err(format!(
+            "a fixed key is built with no chain environment word set ({})",
+            env.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn finished_key(
+    entry: crate::lfm::route2_key::FixedKeyEntry,
+    start: std::time::Instant,
+) -> (Vec<u8>, String) {
+    let secs = start.elapsed().as_secs_f64();
     let bytes = entry.to_bytes();
     let line = format!(
         "FIXED KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s",
         bytes.len(),
         entry.level_count,
-        c.word()
+        entry.compression.word()
     );
-    Ok((bytes, line))
+    (bytes, line)
 }
 
 /// ★ Lane 125 (review R-160-FV-FINAL, Astra F5): a fixed-key entry file read whole only when it is

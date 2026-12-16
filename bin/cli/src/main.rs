@@ -386,22 +386,34 @@ enum Commands {
         /// re-derived from the ELF and the entry's statement and every field compared. The entry
         /// is loaded once; with `--time` its load is printed apart from the verify. Without
         /// `--compression` the verify takes the compression profile the entry names.
-        #[arg(long, value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key"])]
+        #[arg(long, group = "fixed_verification", value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key", "fixed_catalog_root"])]
         fixed_key: Option<PathBuf>,
 
-        /// With `--fixed-key`: verify the file this many more times in the process (the entry
+        /// Trust this 40-byte catalog root and authenticate --entry with --path before loading it
+        #[arg(long, group = "fixed_verification", value_name = "HEX", value_parser = fixed_catalog_root, requires_all = ["entry", "path"], conflicts_with_all = ["statement", "verifier_key"])]
+        fixed_catalog_root: Option<[u8; 40]>,
+
+        /// Fixed-key entry to authenticate under the trusted catalog root
+        #[arg(long, requires = "fixed_catalog_root", value_hint = ValueHint::FilePath)]
+        entry: Option<PathBuf>,
+
+        /// Membership path for --entry
+        #[arg(long, requires = "fixed_catalog_root", value_hint = ValueHint::FilePath)]
+        path: Option<PathBuf>,
+
+        /// With fixed verification: verify the file this many more times in the process (the entry
         /// stays loaded) and print the warm median.
-        #[arg(long, default_value_t = 0, requires = "fixed_key")]
+        #[arg(long, default_value_t = 0, requires = "fixed_verification")]
         repeat: usize,
 
-        /// With `--fixed-key`: more fixed-chain files verified after the first under the same
+        /// With fixed verification: more fixed-chain files verified after the first under the same
         /// loaded entry (one load, then each file's own verify and verdict).
-        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, requires = "fixed_key")]
+        #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, requires = "fixed_verification")]
         more_proofs: Vec<PathBuf>,
 
-        /// With `--fixed-key`: audit the entry: re-derive the chain from the ELF and the entry's
+        /// With fixed verification: audit the entry: re-derive the chain from the ELF and the entry's
         /// statement and compare every recorded field (slow), instead of the keyed load.
-        #[arg(long, requires = "fixed_key")]
+        #[arg(long, requires = "fixed_verification")]
         check_key: bool,
 
         /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry,
@@ -428,18 +440,25 @@ enum Commands {
         output: PathBuf,
     },
 
-    /// Build route 2's fixed-key entry of a fixed-chain file's statement (trusted like the ELF:
-    /// the verifier's own derivation from the ELF and that statement)
+    /// Build a route 2 fixed key from a trusted ELF and a proof statement or a shape
     FixedKey {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
         /// A fixed-chain file whose statement the entry is built from
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        proof: PathBuf,
+        #[arg(long, value_hint = ValueHint::FilePath, required_unless_present = "tuple", conflicts_with = "tuple")]
+        proof: Option<PathBuf>,
 
-        /// The compression profile (the file's when omitted)
+        /// Group counts in K-C-W-E-F-P order
+        #[arg(long, value_parser = fixed_key_tuple, requires = "profile")]
+        tuple: Option<[u8; 6]>,
+
+        /// Capacity profile for a shape (Tight, Overflow, Pair)
+        #[arg(long, requires = "tuple")]
+        profile: Option<String>,
+
+        /// The proof's compression when omitted, or automatic c5/c5w3 for a shape
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
@@ -450,6 +469,17 @@ enum Commands {
         /// Where to write the entry
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
+    },
+
+    /// Build a trusted fixed-key catalog and write one authentication path per input entry
+    FixedCatalog {
+        /// Fixed-key entries to enroll. Paths are numbered in input order, starting at zero
+        #[arg(required = true, value_hint = ValueHint::FilePath)]
+        entries: Vec<PathBuf>,
+
+        /// New directory for the authentication paths and the root
+        #[arg(short, long, value_hint = ValueHint::DirPath)]
+        output_dir: PathBuf,
     },
 
     /// Prove a program's WHIR base and verify it on the host
@@ -723,24 +753,32 @@ fn main() -> ExitCode {
             chain_config_hash,
             time,
             compression,
-            fixed_key: Some(fixed_key),
+            fixed_key,
+            fixed_catalog_root,
+            entry,
+            path,
             repeat,
             more_proofs,
             check_key,
             key_manifest,
             statement: None,
             ..
-        } => report_block_levels(cmd_verify_fixed(
-            &proof,
-            &more_proofs,
-            &elf,
-            &fixed_key,
-            time,
-            chain_config_hash,
-            compression,
-            repeat,
-            check_key,
-            key_manifest.as_deref(),
+        } if fixed_key.is_some() || fixed_catalog_root.is_some() => report_block_levels((|| {
+            let entry = fixed_key.or(entry).ok_or("missing fixed-key entry")?;
+            cmd_verify_fixed(
+                &proof,
+                &more_proofs,
+                &elf,
+                &entry,
+                time,
+                chain_config_hash,
+                compression,
+                repeat,
+                check_key,
+                key_manifest.as_deref(),
+                fixed_catalog_root.as_ref().zip(path.as_deref()),
+            )
+        })(
         )),
         Commands::Verify {
             proof,
@@ -762,19 +800,33 @@ fn main() -> ExitCode {
         Commands::FixedKey {
             elf,
             proof,
+            tuple,
+            profile,
             compression,
             block,
             output,
         } => report_block_levels((|| -> Result<(), String> {
             let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-            let file = read_block_proof(&proof)?;
-            let (bytes, line) =
-                prover::lfm::route2_fixed::build_fixed_key_entry(&elf, &file, compression, block)?;
+            use prover::lfm::route2_fixed::{build_fixed_key_entry, build_fixed_shape_key_entry};
+            let (bytes, line) = match (proof, tuple, profile) {
+                (Some(proof), None, None) => {
+                    let file = read_block_proof(&proof)?;
+                    build_fixed_key_entry(&elf, &file, compression, block)?
+                }
+                (None, Some(tuple), Some(profile)) => {
+                    build_fixed_shape_key_entry(&elf, tuple, &profile, compression, block)?
+                }
+                _ => return Err("provide either --proof or --tuple with --profile".into()),
+            };
             std::fs::write(&output, &bytes)
                 .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
             println!("{line} | {}", output.display());
             Ok(())
         })()),
+        Commands::FixedCatalog {
+            entries,
+            output_dir,
+        } => report_block_levels(cmd_fixed_catalog(&entries, &output_dir)),
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }
@@ -1496,6 +1548,77 @@ fn read_verifier_key(path: Option<&Path>) -> Result<Option<VerifierKey>, String>
     .transpose()
 }
 
+fn fixed_key_tuple(word: &str) -> Result<[u8; 6], String> {
+    let error = || "expected six counts (0–255) in K-C-W-E-F-P order".to_owned();
+    word.split('-')
+        .map(str::parse::<u8>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| error())?
+        .try_into()
+        .map_err(|_| error())
+}
+
+fn fixed_catalog_root(word: &str) -> Result<[u8; 40], String> {
+    let error = || "expected an 80-digit hexadecimal fixed catalog root".to_owned();
+    if word.len() != 80 || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(error());
+    }
+    let mut root = [0; 40];
+    for (i, byte) in root.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&word[2 * i..2 * i + 2], 16).map_err(|_| error())?;
+    }
+    Ok(root)
+}
+
+fn cmd_fixed_catalog(entries: &[PathBuf], output: &Path) -> Result<(), String> {
+    #[cfg(feature = "route2-160")]
+    {
+        use prover::lfm::route2_fixed::read_fixed_key_file;
+        use prover::lfm::route2_key_catalog::FixedCatalog;
+
+        let start = Instant::now();
+        let bytes = entries
+            .iter()
+            .map(|path| read_fixed_key_file(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let catalog = FixedCatalog::build(&bytes)?;
+        let build_ms = start.elapsed().as_secs_f64() * 1e3;
+        std::fs::create_dir(output)
+            .map_err(|e| format!("fixed catalog directory {}: {e}", output.display()))?;
+        for (i, path) in catalog.paths.iter().enumerate() {
+            let file = output.join(format!("{i}.r2cp"));
+            std::fs::write(&file, path)
+                .map_err(|e| format!("fixed catalog path {}: {e}", file.display()))?;
+        }
+        let root = hex(&catalog.root);
+        std::fs::write(output.join("root"), format!("{root}\n"))
+            .map_err(|e| format!("fixed catalog root: {e}"))?;
+        println!(
+            "FIXED CATALOG ROOT: {root} | {} entries | build {build_ms:.3} ms",
+            entries.len()
+        );
+        Ok(())
+    }
+    #[cfg(not(feature = "route2-160"))]
+    {
+        let _ = (entries, output);
+        Err("fixed catalogs require the route2-160 build".into())
+    }
+}
+
+fn check_fixed_catalog(root: &[u8; 40], entry: &[u8], path: &Path) -> Result<(), String> {
+    #[cfg(feature = "route2-160")]
+    {
+        use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
+        authenticate_entry(root, entry, &read_path(path)?)
+    }
+    #[cfg(not(feature = "route2-160"))]
+    {
+        let _ = (root, entry, path);
+        Err("fixed catalogs require the route2-160 build".into())
+    }
+}
+
 /// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). The entry is loaded once; each
 /// file (the first, then `--more-proofs`) prints `FIXED VERIFY ACCEPTED`; with `--time`, the
 /// read, the entry's load, and each file's first verify and warm median.
@@ -1511,12 +1634,21 @@ fn cmd_verify_fixed(
     repeat: usize,
     check_key: bool,
     key_manifest: Option<&Path>,
+    catalog: Option<(&[u8; 40], &Path)>,
 ) -> Result<(), String> {
     use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
+    if let Some((root, path)) = catalog {
+        let start = Instant::now();
+        check_fixed_catalog(root, &entry, path)?;
+        if time {
+            let ms = start.elapsed().as_secs_f64() * 1e3;
+            println!("FIXED CATALOG AUTH: {ms:.3} ms");
+        }
+    }
     if let Some(m) = key_manifest {
         let manifest = prover::lfm::route2_fixed::read_key_manifest_file(m)?;
         prover::lfm::route2_fixed::check_fixed_key_manifest(&entry, &manifest)?;
