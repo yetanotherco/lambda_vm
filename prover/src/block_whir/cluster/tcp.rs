@@ -1289,7 +1289,7 @@ type RangeLevels = (
 /// What a range attempt proved: today's range levels, or (route 2 pair, piece 5) the
 /// coordinator's fixed file (outer version 8).
 pub(crate) enum RangeOutcome {
-    Levels(RangeLevels),
+    Levels(Box<RangeLevels>),
     Fixed(Vec<u8>),
 }
 
@@ -5372,7 +5372,7 @@ fn prove_ranges_with(
             None,
         )
         .and_then(|proof| proof.ok_or_else(|| fail("range levels: no proof")))
-        .map(|proof| (RangeOutcome::Levels(proof), cycles))
+        .map(|proof| (RangeOutcome::Levels(Box::new(proof)), cycles))
         .map_err(stop)
     })
 }

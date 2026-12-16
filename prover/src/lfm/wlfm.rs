@@ -4728,7 +4728,7 @@ fn prove_split<'a>(
             groups,
             config,
             &post,
-            challenges.clone(),
+            challenges,
             &[],
             None,
             &keep,

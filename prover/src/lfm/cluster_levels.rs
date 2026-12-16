@@ -2665,7 +2665,7 @@ pub(crate) fn prove_cluster_attempt<'elf>(
             super::levels::FixedRequest::Off,
         )
         .and_then(|(outcome, clock, cycles)| match outcome {
-            cluster_tcp::RangeOutcome::Levels(levels) => Ok((levels, clock, cycles)),
+            cluster_tcp::RangeOutcome::Levels(levels) => Ok((*levels, clock, cycles)),
             cluster_tcp::RangeOutcome::Fixed(_) => Err(crate::Error::Prover(
                 "a range attempt took the fixed chain unasked".into(),
             )),

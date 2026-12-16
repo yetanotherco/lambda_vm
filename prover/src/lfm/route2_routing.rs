@@ -263,7 +263,7 @@ impl R2Profile {
         let one_machine = || R2_PROFILES.iter().copied().filter(|&p| p != Self::Pair);
         one_machine()
             .find(|p| p.admits(classes, group_cols, routes).is_ok())
-            .or_else(|| one_machine().last())
+            .or_else(|| one_machine().next_back())
             .unwrap_or(Self::Tight)
     }
 }

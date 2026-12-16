@@ -2251,7 +2251,8 @@ impl WhirBlockPlan {
     /// compression. `None` outside the fixed mode (one program a block).
     pub(crate) fn r2_fixed_program_words(&self) -> Option<Vec<u8>> {
         let l = self.route2_leaf.as_ref().filter(|_| self.r2_fixed())?;
-        let stair = l.caps_of as usize == super::route2_routing::route_caps_stair as usize;
+        let stair =
+            l.caps_of as usize == super::route2_routing::route_caps_stair as *const () as usize;
         let mut w = format!(
             "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}",
             l.classes,

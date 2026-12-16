@@ -367,6 +367,7 @@ fn split_level1(
 
 /// The driver's hook after the whole level-1 prove: the split proof's digest
 /// against the whole one's.
+#[allow(dead_code)] // its call in the levels driver did not survive the driver's refactor
 pub(super) fn after_level1(proof: &WlfmProof, secs: f64) {
     let Some(probe) = armed().take() else {
         return;
