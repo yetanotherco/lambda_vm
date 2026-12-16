@@ -1136,6 +1136,50 @@ pub(crate) fn split_labels(
         .collect()
 }
 
+/// Route 2 pair, owner-aligned level 1 (D-PAIR-OWNER-L1): each statement group's machine from its class
+/// and the split record, as [`split_labels`] derives the owner bit: `1` the terminal owner (the
+/// coordinator), `0` the prefix owner (the worker); the P group (no owner byte) is the coordinator's.
+/// `None` without a split record (one machine). Refused as [`split_labels`] refuses.
+pub(crate) fn split_sides(
+    classes: &[Option<char>],
+    split: Option<&Split>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(split) = split else {
+        return Ok(None);
+    };
+    if *split == [0; 5] {
+        return Err("route 2 pair: a split record of all zeros".into());
+    }
+    let count = |x: char| classes.iter().filter(|&&c| c == Some(x)).count();
+    let mut seen = [0usize; CLASS_ORDER.len()];
+    classes
+        .iter()
+        .map(|&class| {
+            let class = class.ok_or("route 2 pair: a group no class admits")?;
+            let c = CLASS_ORDER
+                .iter()
+                .position(|&k| k == class)
+                .ok_or("route 2 pair: an unknown class")?;
+            let i = seen[c];
+            seen[c] += 1;
+            Ok(match SPLIT_CLASSES.iter().position(|&k| k == class) {
+                Some(x) => {
+                    let t = usize::from(split[x]);
+                    let n = count(class);
+                    if t > n {
+                        return Err(format!(
+                            "route 2 pair: the split record names {t} owner-1 groups of class {class}, of {n}"
+                        ));
+                    }
+                    u8::from(i >= n - t)
+                }
+                None => 1,
+            })
+        })
+        .collect::<Result<Vec<u8>, String>>()
+        .map(Some)
+}
+
 /// Route 2's canonical order from each group's label (by commit index): `canon[g]` is group `g`'s place,
 /// the groups sorted by label (class, then close order within the class).
 pub(crate) fn canonical_order(labels: &[usize]) -> Vec<usize> {
@@ -7433,6 +7477,42 @@ mod pair_label_tests {
             }
         }
         assert!(cases > 1000, "{cases}");
+    }
+
+    /// Owner-aligned level 1: each group's machine ([`split_sides`]) is its label's owner bit, the P
+    /// group the coordinator's (1); none without a split record; the same refusals as the labels.
+    #[test]
+    fn pair_sides_are_the_labels_owner_bits() {
+        for (n, t) in [
+            ([2usize, 3, 1, 0, 1], [0u8, 1, 0, 0, 0]),
+            ([5, 6, 2, 1, 3], [2, 3, 1, 0, 2]),
+            ([1, 0, 1, 1, 1], [1, 0, 1, 1, 1]),
+        ] {
+            let classes = classes_of(&n);
+            assert_eq!(split_sides(&classes, None).unwrap(), None);
+            let labels = split_labels(&classes, Some(&t)).unwrap();
+            let sides = split_sides(&classes, Some(&t)).unwrap().unwrap();
+            assert_eq!(sides.len(), labels.len());
+            for ((&side, &label), &class) in sides.iter().zip(&labels).zip(&classes) {
+                if class == Some('P') {
+                    assert_eq!(side, 1, "P is the coordinator's");
+                } else {
+                    assert_eq!(usize::from(side), (label >> OWNER_BIT) & 1, "{n:?} {t:?}");
+                }
+            }
+            // Per class, exactly the split's count on the coordinator.
+            for (x, &k) in SPLIT_CLASSES.iter().zip(&t) {
+                let on_c = classes
+                    .iter()
+                    .zip(&sides)
+                    .filter(|&(&c, &s)| c == Some(*x) && s == 1)
+                    .count();
+                assert_eq!(on_c, usize::from(k), "class {x}");
+            }
+        }
+        let classes = classes_of(&[2, 3, 1, 0, 1]);
+        assert!(split_sides(&classes, Some(&[0; 5])).is_err());
+        assert!(split_sides(&classes, Some(&[0, 4, 0, 0, 0])).is_err());
     }
 
     /// F3: a count past the class's groups is refused by name; F5: owner 2 and rank 2^23 have no label.

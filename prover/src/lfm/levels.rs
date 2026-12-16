@@ -5766,6 +5766,7 @@ pub(crate) fn level1_share_fill(
     let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
         (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
     let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
+    let positions = plan.level1_positions();
     let front = super::whir_block::leaf_arena_under(
         roots,
         &plan.r2_front_answers(answers)?,
@@ -5799,8 +5800,9 @@ pub(crate) fn level1_share_fill(
         }
         let (g, w) = item?;
         first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
-        let slot = by_group
-            .get_mut(g)
+        let slot = positions
+            .get(g)
+            .and_then(|&position| by_group.get_mut(position))
             .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
         if slot.replace(w).is_some() {
             return Err(format!("group {g}'s words landed twice"));
@@ -6381,6 +6383,9 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let arena_pieces = level1_arena_pieces(&marks);
             let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
                 (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
+            // Level 1's pieces are in its verification order ([`WhirBlockPlan::level1_order`]):
+            // a group's words land at its position.
+            let positions = plan.level1_positions();
             let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
             let placing = super::placement::placement();
             let usage_from = placing.then(|| {
@@ -6500,8 +6505,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     if std::mem::replace(seen, true) {
                         return Err(format!("group {g}'s level-1 words came twice"));
                     }
+                    let position = positions
+                        .get(g)
+                        .copied()
+                        .ok_or("a group the plan does not hold")?;
                     *by_group
-                        .get_mut(g)
+                        .get_mut(position)
                         .ok_or("a group the plan does not hold")? = Some(words);
                 }
                 // A group's piece lands only after the front.

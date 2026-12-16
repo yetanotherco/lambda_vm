@@ -2891,6 +2891,46 @@ impl WhirBlockPlan {
         self
     }
 
+    /// Route 2 pair, owner-aligned level 1 (D-PAIR-OWNER-L1): the order in which the closed block
+    /// program verifies leaf 0's groups. A pair statement on the fixed route
+    /// ([`crate::block_whir::slot_plan::split_sides`]): the coordinator's groups, then the worker's, each
+    /// in statement order; else leaf 0's groups as listed. A function of the statement alone: the
+    /// emitter, the levels driver's landing and the worker's share read the same order.
+    pub(crate) fn level1_order(&self) -> Vec<usize> {
+        let groups = self.partition.leaf(0).to_vec();
+        match self.level1_sides() {
+            Some(sides) => {
+                let mut order: Vec<usize> = groups.iter().copied().filter(|&g| sides[g] == 1).collect();
+                order.extend(groups.iter().copied().filter(|&g| sides[g] == 0));
+                order
+            }
+            None => groups,
+        }
+    }
+
+    /// Each group's machine on a pair statement on the fixed route (`1` the coordinator, `0` the
+    /// worker), `None` otherwise or for a record the split refuses (the labels refuse it first).
+    pub(crate) fn level1_sides(&self) -> Option<Vec<u8>> {
+        if !self.r2_fixed() || self.partition.num_leaves() != 1 {
+            return None;
+        }
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        crate::block_whir::slot_plan::split_sides(&classes, self.frame.split.as_ref())
+            .ok()
+            .flatten()
+            .filter(|sides| sides.len() == self.groups.len())
+    }
+
+    /// [`Self::level1_order`]'s inverse: each group's position among level 1's pieces.
+    pub(crate) fn level1_positions(&self) -> Vec<usize> {
+        let order = self.level1_order();
+        let mut at = vec![usize::MAX; self.groups.len()];
+        for (position, &g) in order.iter().enumerate() {
+            at[g] = position;
+        }
+        at
+    }
+
     /// Replace the range partition for a verifier refusal test.
     #[cfg(all(test, feature = "test-security"))]
     pub(crate) fn with_partition(mut self, partition: BlockPartition) -> Self {
@@ -5243,6 +5283,15 @@ fn emit_leaf_over(
     super::verify_stamps::mark_part_end(b.emitted());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     let stamping = marks.is_some();
+    // Route 2 pair, owner-aligned level 1: the closed program verifies the coordinator's groups,
+    // then the worker's ([`WhirBlockPlan::level1_order`]); every other leaf as listed.
+    let ordered;
+    let groups = if carrier && closed && groups == plan.partition.leaf(0) {
+        ordered = plan.level1_order();
+        ordered.as_slice()
+    } else {
+        groups
+    };
     for &g in groups {
         let t_g = std::time::Instant::now();
         let p0 = r2t_probe();
