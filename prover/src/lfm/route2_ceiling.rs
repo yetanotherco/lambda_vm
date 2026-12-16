@@ -582,7 +582,32 @@ mod box_tests {
             let exec_s = t.elapsed().as_secs_f64();
             let exec = match exec {
                 Ok(e) => e,
-                Err(e) => panic!("CEIL {name} the ceiling program REFUSED the honest arena: {e:?}"),
+                Err(e) => {
+                    let addr = match &e {
+                        crate::lfm::executor::LfmExecError::NonBooleanBit(a) => Some(*a),
+                        crate::lfm::executor::LfmExecError::DivByZero { addr } => Some(*addr),
+                        _ => None,
+                    };
+                    if let Some(a) = addr {
+                        // The instruction touching `a`, and the group whose hints precede it.
+                        let mut last_hint = 0u32;
+                        for (i, ins) in program_t.instrs.iter().enumerate() {
+                            if let crate::lfm::instr::Instr::Hint { index, .. } = ins {
+                                last_hint = *index;
+                            }
+                            if ins.reads().iter().chain(ins.writes().iter()).any(|x| x.0 == a) {
+                                let p = marks.iter().position(|&m| m > last_hint).map(|k| k as i64 - 1);
+                                println!(
+                                    "CEIL {name} FAIL at instr {i} ({:?}) last hint {last_hint} position {p:?} classes {classes_t}",
+                                    std::mem::discriminant(ins)
+                                );
+                                println!("CEIL {name} FAIL instr {ins:?}");
+                                break;
+                            }
+                        }
+                    }
+                    panic!("CEIL {name} the ceiling program REFUSED the honest arena: {e:?}")
+                }
             };
             // The verifier's words: the statement's own, under the lifted host's digest.
             let (want, state) = plan_b
