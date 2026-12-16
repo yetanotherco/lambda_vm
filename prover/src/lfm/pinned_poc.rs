@@ -218,6 +218,9 @@ pub fn pinned_poc_report(
         .iter()
         .all(|l| l.build.artifacts.prep == WlfmPrep::Closing)
     {
+        // The c5w3 selector's final, when the chain took it at level 4 (the file and the key
+        // record it).
+        let compression = super::levels::chain_compression(compression, final_level);
         let file = super::levels_file::BlockLevelsFile {
             statement: run.base_proof.statement().to_owned(),
             last_level: super::last_level::fixed_file(compression, &body)?,
