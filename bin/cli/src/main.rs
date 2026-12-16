@@ -455,24 +455,6 @@ enum Commands {
         output: PathBuf,
     },
 
-    /// Probe blocks' route-2 shapes without proving (a census tool)
-    ///
-    /// For each input: the trace built on the host and drained, nothing
-    /// committed but the prepared stacks, then the fixed route's decision as
-    /// `prove --fixed` makes it on the statement the prover predicts. Prints
-    /// one `R2PROBE` line per input: ADMITTED with the entry tuple
-    /// (K-C-W-E-F-P) and profile, or REFUSED with the reason; the group
-    /// classes and every table's height.
-    ShapeProbe {
-        /// Path to the guest ELF
-        #[arg(value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// The private inputs, one probe each
-        #[arg(num_args = 1.., required = true, value_hint = ValueHint::FilePath)]
-        inputs: Vec<PathBuf>,
-    },
-
     /// Prove a program's WHIR base and verify it on the host
     ///
     /// The base `prove` proves under its levels, in the same format (7-round
@@ -577,7 +559,6 @@ fn main() -> ExitCode {
             | Commands::Verify { .. }
             | Commands::VerifierKey { .. }
             | Commands::FixedKey { .. }
-            | Commands::ShapeProbe { .. }
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
     ) {
@@ -796,24 +777,6 @@ fn main() -> ExitCode {
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }
-        Commands::ShapeProbe { elf, inputs } => report_block_levels((|| -> Result<(), String> {
-            let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-            for path in &inputs {
-                let t = std::time::Instant::now();
-                let line = std::fs::read(path)
-                    .map_err(|e| format!("Failed to read {}: {e}", path.display()))
-                    .and_then(|input| prover::lfm::levels::fixed_shape_probe(&elf, &input));
-                let wall = t.elapsed().as_secs_f64();
-                match line {
-                    Ok(line) => println!("{line} wall_s={wall:.3} file={}", path.display()),
-                    Err(e) => println!(
-                        "R2PROBE verdict=ERROR reason=[{e}] wall_s={wall:.3} file={}",
-                        path.display()
-                    ),
-                }
-            }
-            Ok(())
-        })()),
         Commands::ProveBase {
             elf, input, output, ..
         } => cmd_prove_block_base(elf, input, output),

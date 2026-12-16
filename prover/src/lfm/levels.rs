@@ -5361,69 +5361,6 @@ pub fn prove_blake3_block_compression_fixed(
     )
 }
 
-/// Shape probe (a census tool; no proof is made): the fixed route's ONE decision on a block as
-/// `prove --fixed` makes it ([`fixed_plan_decision`] on the plan derived for the fixed leaf), from
-/// the statement the prover predicts once its trace is built
-/// ([`crate::block_whir::trace_statement_host_only`]: the trace built on the host and drained,
-/// nothing committed but the prepared stacks). Returns one `R2PROBE` line: the verdict
-/// (`ADMITTED` with the entry tuple `K-C-W-E-F-P` and the profile, or `REFUSED` with the reason),
-/// the statement's group classes and tuple, and every table's height by record kind.
-pub fn fixed_shape_probe(elf: &[u8], input: &[u8]) -> Result<String, String> {
-    let format = crate::block_whir::BlockFormat::DEFAULT;
-    ZfFormat::install(format.zf)?;
-    crate::base_only::refuse_recursion()?;
-    let opts = super::proof::block_base_options_under(&format.zf);
-    let options = crate::block_whir::BlockOptions::production();
-    let line = std::sync::Mutex::new(None::<String>);
-    let start = std::time::Instant::now();
-    let observe = |statement: crate::block_whir::BlockStatement<'_>,
-                   roots: &[crate::block_whir::PreparedRoots]| {
-        let at = start.elapsed().as_secs_f64();
-        let probed = probe_statement(elf, &opts, &format, statement, roots);
-        let done = start.elapsed().as_secs_f64();
-        if let Ok(mut l) = line.lock() {
-            *l = Some(format!(
-                "{probed} statement_s={at:.3} probe_s={:.3}",
-                done - at
-            ));
-        }
-    };
-    crate::block_whir::trace_statement_host_only(
-        elf.into(),
-        input,
-        &opts,
-        &format,
-        &options,
-        &observe,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let line = line.into_inner().map_err(|_| "the probe panicked")?;
-    line.ok_or_else(|| "the trace predicted no statement (its reason is above)".to_string())
-}
-
-/// [`fixed_shape_probe`]'s line for one statement: the plan derived for the fixed leaf, then
-/// [`probe_line`].
-fn probe_statement(
-    elf: &[u8],
-    opts: &crate::ProofOptions,
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    roots: &[crate::block_whir::PreparedRoots],
-) -> String {
-    match level_plan_with(
-        elf.into(),
-        opts,
-        format,
-        statement,
-        PreparedRootsFrom::GivenFixed(roots),
-        None,
-        false,
-    ) {
-        Err(e) => format!("R2PROBE verdict=REFUSED reason=[plan: {e}]"),
-        Ok(plan) => probe_line(elf.into(), opts, format, statement, &plan),
-    }
-}
-
 /// [`FixedRequest::Probe`]'s line: the fixed route's decision on `plan` (derived for the fixed
 /// leaf, [`PreparedRootsFrom::GivenFixed`]) as [`fixed_plan_decision`] makes it, the entry tuple
 /// and profile when admitted, governance's reason when not; the admitted frame's group classes and

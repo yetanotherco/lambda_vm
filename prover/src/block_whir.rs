@@ -4787,43 +4787,6 @@ pub(crate) fn trace_block_host_only(
     }
 }
 
-/// Shape probe (a census tool; no proof is made): the block's trace built on
-/// the host and drained as [`trace_block_host_only`] builds it, nothing
-/// committed but the prepared stacks, and `early` handed the statement the
-/// prover predicts once the trace is laid out ([`early_statement`]), with its
-/// prepared roots. Returns once the trace is drained; `early` has been called
-/// unless the prediction failed (it then says why on stderr).
-pub(crate) fn trace_statement_host_only(
-    program: BlockProgram<'_>,
-    private_inputs: &[u8],
-    proof_options: &ProofOptions,
-    format: &BlockFormat,
-    options: &BlockOptions,
-    early: StatementObserver<'_>,
-) -> Result<(), Error> {
-    let deviations = Deviations {
-        host_only: true,
-        ..Default::default()
-    };
-    match prove_block_whir_inner(
-        program,
-        private_inputs,
-        proof_options,
-        format,
-        options,
-        &deviations,
-        &|_, _| {},
-        Some(early),
-        &|_| {},
-    ) {
-        Err(Error::Prover(line)) if line.starts_with(HOST_ONLY) => Ok(()),
-        Err(e) => Err(e),
-        Ok(_) => Err(Error::Prover(
-            "a host-only build committed its groups".into(),
-        )),
-    }
-}
-
 /// [`prove_block_whir_observed_groups`] with a test's deviations and no group
 /// observer.
 #[cfg(test)]
