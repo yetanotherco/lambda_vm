@@ -285,6 +285,11 @@ pub enum FixedRequest {
     Prefer,
     /// The fixed chain and file, or an error before level 1 when the statement is not eligible.
     Require,
+    /// A census tool, no proof: the fixed route's decision made as [`Self::Prefer`] makes it, one
+    /// `R2PROBE` line printed on stdout ([`probe_line`]: the verdict, the entry tuple and profile,
+    /// the group classes and every table's height), then the process exits (status 0) without
+    /// proving anything further.
+    Probe,
 }
 
 /// The fixed route's eligibility of a plan derived for it ([`PreparedRootsFrom::GivenFixed`]):
@@ -5396,13 +5401,39 @@ pub fn fixed_shape_probe(elf: &[u8], input: &[u8]) -> Result<String, String> {
     line.ok_or_else(|| "the trace predicted no statement (its reason is above)".to_string())
 }
 
-/// [`fixed_shape_probe`]'s line for one statement.
+/// [`fixed_shape_probe`]'s line for one statement: the plan derived for the fixed leaf, then
+/// [`probe_line`].
 fn probe_statement(
     elf: &[u8],
     opts: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     roots: &[crate::block_whir::PreparedRoots],
+) -> String {
+    match level_plan_with(
+        elf.into(),
+        opts,
+        format,
+        statement,
+        PreparedRootsFrom::GivenFixed(roots),
+        None,
+        false,
+    ) {
+        Err(e) => format!("R2PROBE verdict=REFUSED reason=[plan: {e}]"),
+        Ok(plan) => probe_line(elf.into(), opts, format, statement, &plan),
+    }
+}
+
+/// [`FixedRequest::Probe`]'s line: the fixed route's decision on `plan` (derived for the fixed
+/// leaf, [`PreparedRootsFrom::GivenFixed`]) as [`fixed_plan_decision`] makes it, the entry tuple
+/// and profile when admitted, governance's reason when not; the admitted frame's group classes and
+/// tuple, and every table's height (log2 rows) by record kind.
+pub(crate) fn probe_line(
+    program: crate::block_whir::BlockProgram<'_>,
+    opts: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    plan: &WhirBlockPlan,
 ) -> String {
     use crate::block_whir::slot_plan;
     let tuple_word = |classes: &str| match super::route2_descriptor::tuple_of(classes) {
@@ -5420,7 +5451,8 @@ fn probe_statement(
         calls.join(","),
         statement.runtime_page_ranges.len()
     );
-    let frame = match crate::block_whir::admit_block_statement(statement, elf, opts, format) {
+    let frame = match crate::block_whir::admit_block_statement(statement, program.elf, opts, format)
+    {
         Ok((frame, _)) => frame,
         Err(e) => {
             return format!(
@@ -5462,23 +5494,10 @@ fn probe_statement(
         polys.join(","),
         heights.join(";")
     );
-    let governed = super::whir_block::r2_leaf_governs(elf.into(), &frame, &statement, format, opts);
-    let plan = level_plan_with(
-        elf.into(),
-        opts,
-        format,
-        statement,
-        PreparedRootsFrom::GivenFixed(roots),
-        None,
-        false,
-    );
-    match plan {
-        Err(e) => format!("R2PROBE verdict=REFUSED reason=[plan: {e}] {shape}"),
-        Ok(plan) => {
-            if let Some(line) = plan.r2_plan_line() {
-                eprintln!("{line}");
-            }
-            match fixed_plan_decision(&plan, statement) {
+    let governed = super::whir_block::r2_leaf_governs(program, &frame, &statement, format, opts);
+    {
+        {
+            match fixed_plan_decision(plan, statement) {
                 Ok(()) => {
                     let leaf = plan.r2_classes().unwrap_or("");
                     format!(
@@ -6034,10 +6053,24 @@ pub(super) fn prove_block_levels_routed(
                     // chain ([`level1_kind`]) and the file ([`LevelsRun::is_fixed`]) together.
                     let mut plan = match fixed {
                         FixedRequest::Off => derive(Some(roots).into())?,
-                        FixedRequest::Prefer | FixedRequest::Require => {
+                        FixedRequest::Prefer | FixedRequest::Require | FixedRequest::Probe => {
                             let plan = derive(PreparedRootsFrom::GivenFixed(roots))?;
                             if let Some(line) = plan.r2_plan_line() {
                                 eprintln!("{line}");
+                            }
+                            if fixed == FixedRequest::Probe {
+                                let line = probe_line(
+                                    elf_ref,
+                                    opts_ref,
+                                    format_ref,
+                                    statement.view(),
+                                    &plan,
+                                );
+                                println!("{line} at_s={:.3}", now());
+                                use std::io::Write;
+                                let _ = std::io::stdout().flush();
+                                let _ = std::io::stderr().flush();
+                                std::process::exit(0);
                             }
                             match fixed_plan_decision(&plan, statement.view()) {
                                 Ok(()) => plan,

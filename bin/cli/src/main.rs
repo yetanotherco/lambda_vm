@@ -271,12 +271,16 @@ enum Commands {
         /// is within the 1,280-byte statement cap and its output is 192 bytes);
         /// otherwise prove today's chain and file, with one line saying why.
         /// `--fixed=require` refuses an ineligible statement before level 1.
+        /// `--fixed=probe` (a census tool) proves nothing: it prints the fixed
+        /// route's decision on the block as one `R2PROBE` line (the verdict, the
+        /// entry tuple and profile, the group classes, every table's height),
+        /// then exits.
         #[arg(
             long,
             conflicts_with = "topology",
             num_args = 0..=1,
             default_missing_value = "prefer",
-            value_parser = ["prefer", "require"]
+            value_parser = ["prefer", "require", "probe"]
         )]
         fixed: Option<String>,
 
@@ -847,6 +851,7 @@ fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
     match word {
         None => FixedRequest::Off,
         Some("require") => FixedRequest::Require,
+        Some("probe") => FixedRequest::Probe,
         Some(_) => FixedRequest::Prefer,
     }
 }
