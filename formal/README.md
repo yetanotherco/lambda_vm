@@ -6,8 +6,8 @@ Lean 4 project that models the Lambda VM arithmetization in
 What it covers: the AIR tables, the LogUp buses (Clean "channels"), the
 semantic specification of each table, and some of the verifier's checks (see
 `LambdaVM/Verifier/`, which includes the sumcheck, the zerocheck and GKR in
-their plain form). What it does not cover: the batched forms the block
-verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
+their plain form and in the batched forms the block verifier runs). What it
+does not cover: WHIR, Fiat-Shamir, the executor, GPU code.
 
 ## Layout
 
@@ -101,9 +101,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   the true roots is the LogUp check on the leaves of `Witness.lean`, or the
   COMMIT check of `Commit.lean` for the global trees. Each of the three also proves
   completeness: the honest prover is always accepted. These three model the plain
-  protocols (`crypto/multilinear/src/{sumcheck,zerocheck,gkr}.rs`), not the
-  batched ones of the block verifier (lockstep GKR, one constraint sumcheck
-  per group).
+  protocols (`crypto/multilinear/src/{sumcheck,zerocheck,gkr}.rs`). The batched
+  ones the block verifier runs are `Batch.lean`, `FrontLoaded.lean`,
+  `GkrLockstep.lean`, `Argue.lean` and `Chunks.lean` (see "The batched
+  verifier").
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in
@@ -418,6 +419,71 @@ ensemble over all six chips, and `modelChannels_unique_names` is its `unique_cha
 
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.
+
+## The batched verifier
+
+`verify_block_whir` does not run one zerocheck and one GKR per table. For each
+group it draws `z, α, β`, runs the LogUp trees of each bin in lockstep, checks
+the balance across the tables, draws `ξ` and `λ`, and closes everything with
+one sumcheck (`crypto/stark/src/multilinear_table/batched.rs`). Five files
+model it: `Batch.lean` holds the counting lemma the others share, and the
+other four prove soundness and completeness:
+
+- `Batch.lean`: a combination `Σᵢ λ^{e i}·vᵢ` with one `vᵢ ≠ 0` and distinct
+  exponents `≤ D` vanishes for at most `D` values of `λ`. The ladder's form
+  (`μ^{2a}, μ^{2a+1}`, two values per tree) gives `2A − 1`; the group's
+  (`λ^{st+j}`, `s` rules per table) gives `sT − 1`.
+- `FrontLoaded.lean`: the front-loaded sumcheck (`front_loaded.rs`, SWIRL
+  2.7.3). A table of `n_t < N` variables is padded by `Π_{j ≥ n_t} x_j`, which
+  keeps its sum (`cubeSum_pad`), and is evaluated at the prefix `r_{<n_t}`.
+  Both are what the Rust does. A false claim passes with probability at most
+  `(D + N·d)/|K|`.
+- `GkrLockstep.lean`: lockstep GKR (`gkr_lockstep.rs`). A step batches the
+  active trees with `μ`, one sumcheck at the common point, each tree descending
+  one layer (degree 3) or two (`GkrLadder::Double`, degree 5, `c₁` and `c₂`,
+  the line through each half then the line through the two). A false claim
+  survives a step with probability at most `((2A − 1) + ℓ·deg + lay)/|K|`,
+  `lay` 1 or 2 the most layers a tree descends in the step (with one tree and
+  one layer, `Gkr.layer_sound`'s `1 + 3ℓ + 1`), and the ladder adds the steps
+  up. A tree that reaches its leaves leaves at the
+  point the ladder is at, which later steps extend at the front: its leaf
+  claim is on a suffix of the final point. The schedule (which trees are
+  active, how each descends) and how one step's claims feed the next are
+  hypotheses of `ladder_sound`, not derived from the heights.
+- `Argue.lean`: the group's sumcheck. Each table has `k` bus pairs (`k = 1`
+  the global bus; `k = 2` with local lookups, the default
+  `B3_BASE_LOCAL_DEFAULT`), and the sumcheck is
+  `Σ_t λ^{(2k+1)t}·[eq(ξ_{<n_t},·)·C_t + Σ_i (λ^{1+2i}·eq(ρ_{t,i},·)·N_{t,i} +
+  λ^{2+2i}·eq(ρ_{t,i},·)·D_{t,i})]`: stride 3 (`[C, N, D]`) or 5
+  (`[C, N, D, N^L, D^L]`). `ρ_{t,i}` is the row part (suffix) of pair `i`'s
+  leaf point and `N_{t,i}, D_{t,i}` its interaction sides weighted by
+  `eq(s_{t,i}, j)`, `s_{t,i}` the slot part (prefix); a table with no
+  interaction in a class has zero sides and the claim `(0, 0)`. A leaf claim
+  is the sum of `eq(ρ,·)·N` over the rows (`mle_leaves`), so a false leaf
+  claim or a row that breaks a constraint passes with probability at most
+  `(N + ((2k+1)T − 1) + N·(d+1))/|K|`, plus `m/|K|` for `β` in
+  `sound_witness`, which concludes `witness.Constraints` and true leaf claims.
+  That is the check `Gkr.lean` took as a hypothesis ("the claim on the leaves
+  is checked").
+- `Chunks.lean`: `GkrPack::Chunks`, the default (`GkrPack::PRODUCTION`). A
+  table cut into `c ≤ 2^ℓ` chunks leaves one claim per chunk at a common point
+  `P`; `combine_chunk_claims` combines them with `s'` into the whole tree's
+  claim at `s' ‖ P`, the missing chunks counted as padding (`p ≡ 0`,
+  `q ≡ 1`). It is `mle_append` (`combine_holds`), and a false chunk claim
+  survives for at most `ℓ/|K|` of the `s'` (`sound`).
+
+Hypotheses and gaps: WHIR (the column values at `r` are the committed
+columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
+(shifted factors and `claim_reduce`) are not modelled, since Clean's
+constraints are per row; nor are the in-guest emitter or the recursion of
+#1096. #1096 changes the order of the ladder's challenges in the transcript,
+not the relations, and the theorems count challenges without modelling the
+transcript, so they hold for both routes. The model always draws `c₂`; Rust
+draws it only in a step with a two-layer relation. A one-layer relation does
+not read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
+interactions of `Witness.lean`, split into the global and local classes, and
+the step from `ladder_sound` and `Argue.sound` to the bus balance, are left
+for the end-to-end theorem.
 
 ## What is intentionally not proven
 
