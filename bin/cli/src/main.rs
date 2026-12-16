@@ -281,6 +281,13 @@ enum Commands {
         )]
         fixed: Option<String>,
 
+        /// With `--fixed`: the directory of enrolled fixed-key entries, each named by
+        /// `<tuple>-<profile>.r2fk` (the `Fixed entry:` line). The fixed chain is taken only when
+        /// the run's entry is there; otherwise today's chain, with one line saying why
+        /// (`--fixed=require`: refused before level 1).
+        #[arg(long, requires = "fixed", value_hint = ValueHint::DirPath)]
+        fixed_entries: Option<PathBuf>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -643,16 +650,19 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
+            fixed_entries,
             ..
-        } => report_block_levels(cmd_prove_block_series(
-            &elf,
-            &inputs,
-            &output_dir,
-            time,
-            digest,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
+            cmd_prove_block_series(
+                &elf,
+                &inputs,
+                &output_dir,
+                time,
+                digest,
+                compression,
+                fixed_request(fixed.as_deref()),
+            )
+        })),
         Commands::Prove {
             elf,
             input,
@@ -662,16 +672,19 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
+            fixed_entries,
             ..
-        } => report_block_levels(cmd_prove_block_levels(
-            &elf,
-            input.as_ref(),
-            &output,
-            time,
-            digest,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
+            cmd_prove_block_levels(
+                &elf,
+                input.as_ref(),
+                &output,
+                time,
+                digest,
+                compression,
+                fixed_request(fixed.as_deref()),
+            )
+        })),
         // Clap requires `--output` unless `--inputs` is given, `--inputs`
         // requires `--output-dir` and conflicts with `--topology`.
         Commands::Prove { .. } => {
@@ -805,6 +818,18 @@ fn report_block_levels(result: Result<(), String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `prove --fixed-entries`: the enrolled entries the fixed route needs (none: eligibility alone).
+fn set_fixed_entries(dir: Option<PathBuf>) -> Result<(), String> {
+    let Some(dir) = dir else { return Ok(()) };
+    if !dir.is_dir() {
+        return Err(format!(
+            "--fixed-entries {} is not a directory",
+            dir.display()
+        ));
+    }
+    prover::lfm::levels::set_fixed_entries(dir)
 }
 
 /// `prove --fixed`'s word as the prover's request (none: today's chain).
@@ -1287,6 +1312,11 @@ fn prove_block_to(
     // The file follows the run's chain (one decision with its leaf and chain): route 2's fixed
     // file (version 6) for a fixed run, today's otherwise.
     let pinned = run.is_fixed();
+    // A fixed file verifies under the fixed-key entry of its tuple and profile: its catalog name,
+    // for the publisher that picks the entry (a name selects; the verify checks).
+    if let Some(name) = run.fixed_entry_name() {
+        println!("Fixed entry: {name}");
+    }
     let (bytes, file) = if pinned {
         (
             prover::lfm::pinned_poc::pinned_poc_report(elf, &run, level)?,

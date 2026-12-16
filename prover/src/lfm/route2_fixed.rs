@@ -382,6 +382,25 @@ pub(crate) fn refuse_a_fault_build() -> Result<(), String> {
     Ok(())
 }
 
+/// The catalog name of a fixed-key entry: its tuple's six group counts (K, C, W, E, F, P) and its
+/// profile, e.g. `6-8-2-1-5-1-tight`. One entry serves one (tuple, profile): an entry refuses a
+/// statement of another tuple or profile ([`FixedRouteKey::fixed_route`]). `cli prove --fixed`
+/// prints the name of the entry its fixed file verifies under and `cli fixed-key` the name of the
+/// entry it built, so a publisher keeps its enrolled entries under these names. A name only selects
+/// an entry; the entry's load and the verify check the tuple and profile themselves.
+pub(crate) fn entry_name(
+    tuple: &[u8; 6],
+    profile: crate::lfm::route2_routing::R2Profile,
+) -> String {
+    use crate::lfm::route2_routing::R2Profile;
+    let counts: Vec<String> = tuple.iter().map(u8::to_string).collect();
+    let profile = match profile {
+        R2Profile::Tight => "tight",
+        R2Profile::Overflow => "overflow",
+    };
+    format!("{}-{profile}", counts.join("-"))
+}
+
 /// The fixed-key entry of a fixed-chain file's statement (S0), built by the verifier's own
 /// derivation from the trusted `elf` at the file's compression (`expected` when given): the entry's
 /// bytes and one line with its size, level count and build seconds. `block` is a provenance label.
@@ -418,10 +437,11 @@ pub fn build_fixed_key_entry(
     let secs = t.elapsed().as_secs_f64();
     let bytes = entry.to_bytes();
     let line = format!(
-        "FIXED KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s",
+        "FIXED KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s | entry {}",
         bytes.len(),
         entry.level_count,
-        c.word()
+        c.word(),
+        entry_name(&entry.tuple, entry.profile)
     );
     Ok((bytes, line))
 }

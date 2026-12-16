@@ -39,7 +39,17 @@ pub struct Tools {
     pub converter: PathBuf,
     /// `ethrex-replay` (only for [`Witness::Rpc`]).
     pub replay: Option<PathBuf>,
+    /// One machine only: the enrolled fixed-key entries, `<name>.r2fk` each
+    /// (the name `cli prove --fixed` prints). With it the cli proves with
+    /// `--fixed --fixed-entries DIR`: a block whose entry is here proves on
+    /// route 2's fixed chain, any other on the ordinary chain. A fixed file is
+    /// verified under its entry before it is posted.
+    pub fixed_entries: Option<PathBuf>,
 }
+
+/// The most bytes a fixed-key entry may have: the enrolled entries are about
+/// 7 KB; a larger file is refused before it is read whole.
+const MAX_FIXED_ENTRY_BYTES: u64 = 1 << 20;
 
 /// Where the block's witness comes from.
 #[derive(Clone, Debug)]
@@ -957,9 +967,12 @@ fn finish(
         cycles,
         wall_ms: prove_wall_ms,
         pool_lock_ms,
+        fixed_entry,
     } = proof;
     let proof = std::fs::read(&proof_path)
         .map_err(|e| format!("cannot read the proof {}: {e}", proof_path.display()))?;
+    let kind = parse::file_kind(&proof)
+        .ok_or("the proof's LVBLOCK3 header names no version this client publishes")?;
 
     // The proof's own header must name the configured profile and the
     // selected block, or nothing is posted.
@@ -986,11 +999,41 @@ fn finish(
 
     let cycles = Some(cycles);
 
-    // The range archive is identified by the LVBLOCK3 magic and version 0x83.
-    let verifier_id = if proof.starts_with(b"LVBLOCK3\x83") {
-        format!("{}:range", verifier.id)
-    } else {
-        verifier.id.clone()
+    // A fixed-chain file is verified under its enrolled entry BEFORE the
+    // post: its verified output must name this block on mainnet.
+    let fixed = match kind {
+        parse::FileKind::Fixed => {
+            let verify_start = Instant::now();
+            let fixed = verify_fixed(
+                job,
+                tools,
+                &proof_path,
+                fixed_entry.as_deref(),
+                expected_hash,
+            )
+            .map_err(|e| format!("ETHPROOFS FIXED VERIFY FAILED block {n}: {e}"))?;
+            timeline.mark(Event::VerifyEnd);
+            let _ = writeln!(
+                log,
+                "ETHPROOFS FIXED VERIFIED block {n}: entry {} ({}) in {} ms",
+                fixed.name,
+                fixed.entry_blake3,
+                verify_start.elapsed().as_millis()
+            );
+            Some((fixed, verify_start.elapsed().as_millis() as u64))
+        }
+        parse::FileKind::Block | parse::FileKind::Range => None,
+    };
+
+    // The range archive by its kind (0x83 or 0x84); the fixed file by its
+    // entry: its catalog name and the BLAKE3 of the entry's bytes.
+    let verifier_id = match (kind, &fixed) {
+        (_, Some((fixed, _))) => format!(
+            "{}:fixed:{}:entry-blake3:{}",
+            verifier.id, fixed.name, fixed.entry_blake3
+        ),
+        (parse::FileKind::Range, None) => format!("{}:range", verifier.id),
+        _ => verifier.id.clone(),
     };
     let proved = Proved::new(
         job.block_ref(),
@@ -1047,7 +1090,10 @@ fn finish(
 
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
-    let verification = if verifier.cluster {
+    let verification = if let Some((_, ms)) = fixed {
+        // Verified before the post.
+        Ok(ms)
+    } else if verifier.cluster {
         // A cluster run's file, a range archive or a one-card file: the
         // verifier reads the kind from its header and checks the proof, then
         // the statement's chain configuration must be mainnet's.
@@ -1077,6 +1123,7 @@ fn finish(
                 Err("the proof's statement is not mainnet's chain configuration".into())
             }
         })
+        .map(|ran| ran.ms)
     } else {
         run_side(
             &tools.cli,
@@ -1094,10 +1141,13 @@ fn finish(
             &at(format!("verify_{n}.log")),
             VERIFY_TIMEOUT,
         )
+        .map(|ran| ran.ms)
     };
-    timeline.mark(Event::VerifyEnd);
+    if fixed.is_none() {
+        timeline.mark(Event::VerifyEnd);
+    }
     let verify_ms = match verification {
-        Ok(ran) => ran.ms,
+        Ok(ms) => ms,
         Err(reason) => {
             let proof_id = match outcomes.last() {
                 Some((Stage::Proved, PostOutcome::Accepted { proof_id: Some(id) })) => {
@@ -1140,6 +1190,86 @@ fn finish(
     }))
 }
 
+/// A fixed-chain file verified under its enrolled entry.
+struct FixedVerified {
+    /// The entry's catalog name (`cli prove --fixed`'s `Fixed entry:`).
+    name: String,
+    /// The BLAKE3 of the entry's bytes, in hex: the published id names it.
+    entry_blake3: String,
+}
+
+/// `cli verify --fixed-key`: the entry the prover named, read once from the
+/// enrolled directory, copied into the block's directory (the verifier reads
+/// the very bytes that were hashed) and checked by the fixed verifier, which
+/// prints the output only after the proof verified. The output must name the
+/// selected block and the chain configuration mainnet's.
+fn verify_fixed(
+    job: &BlockJob,
+    tools: &Tools,
+    proof_path: &Path,
+    name: Option<&str>,
+    expected_hash: BlockHash,
+) -> Result<FixedVerified, String> {
+    let n = job.block_number;
+    let dir = tools
+        .fixed_entries
+        .as_deref()
+        .ok_or("a fixed-chain file (version 6), and this client has no fixed entries")?;
+    let name = name.ok_or("the prover named no fixed entry for its fixed-chain file")?;
+    let enrolled = dir.join(format!("{name}.r2fk"));
+    let size = fs::metadata(&enrolled)
+        .map_err(|e| format!("no enrolled entry {name}: {}: {e}", enrolled.display()))?
+        .len();
+    if size > MAX_FIXED_ENTRY_BYTES {
+        return Err(format!(
+            "the entry {} has {size} B, over the {MAX_FIXED_ENTRY_BYTES} B cap",
+            enrolled.display()
+        ));
+    }
+    let bytes = fs::read(&enrolled)
+        .map_err(|e| format!("cannot read the entry {}: {e}", enrolled.display()))?;
+    let entry_blake3 = blake3::hash(&bytes).to_hex().to_string();
+    let entry = job.work_dir.join(format!("fixed-entry_{n}.r2fk"));
+    fs::write(&entry, &bytes).map_err(|e| format!("cannot write {}: {e}", entry.display()))?;
+    let compression = job.compression.to_string();
+    let ran = run_side(
+        &tools.cli,
+        &[
+            "verify".as_ref(),
+            proof_path.as_os_str(),
+            job.elf.as_os_str(),
+            "--fixed-key".as_ref(),
+            entry.as_os_str(),
+            "--compression".as_ref(),
+            compression.as_ref(),
+            "--chain-config-hash".as_ref(),
+            MAINNET_CONFIG_HASH.as_ref(),
+        ],
+        &job.work_dir.join(format!("verify_{n}.log")),
+        VERIFY_TIMEOUT,
+    )?;
+    if !ran.stdout.contains("FIXED VERIFY ACCEPTED") {
+        return Err("the fixed verifier did not accept the file".into());
+    }
+    let chain = format!("Chain configuration hash: {MAINNET_CONFIG_HASH}");
+    if !ran.stdout.lines().any(|line| line.trim() == chain) {
+        return Err("the verified statement is not mainnet's chain configuration".into());
+    }
+    let verified =
+        parse::verified_hash(&ran.stdout).ok_or("the fixed verifier printed no output")?;
+    if verified != expected_hash {
+        return Err(format!(
+            "the verified output names block {}, not {}",
+            parse::hex(&verified),
+            parse::hex(&expected_hash)
+        ));
+    }
+    Ok(FixedVerified {
+        name: name.to_owned(),
+        entry_blake3,
+    })
+}
+
 fn prove_input(
     job: &BlockJob,
     tools: &Tools,
@@ -1174,19 +1304,23 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     let n = job.block_number;
     let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
+    let mut command = Command::new(&tools.cli);
+    command.env("LAMBDA_VM_CARDS", "0").args([
+        "prove".as_ref(),
+        job.elf.as_os_str(),
+        "--input".as_ref(),
+        input.as_os_str(),
+        "--output".as_ref(),
+        proof_path.as_os_str(),
+        "--compression".as_ref(),
+        compression.as_ref(),
+        "--time".as_ref(),
+    ] as [&std::ffi::OsStr; 9]);
+    if let Some(dir) = &tools.fixed_entries {
+        command.arg("--fixed").arg("--fixed-entries").arg(dir);
+    }
     let ran = run_command(
-        affinity::prover(Command::new(&tools.cli).env("LAMBDA_VM_CARDS", "0").args([
-            "prove".as_ref(),
-            job.elf.as_os_str(),
-            "--input".as_ref(),
-            input.as_os_str(),
-            "--output".as_ref(),
-            proof_path.as_os_str(),
-            "--compression".as_ref(),
-            compression.as_ref(),
-            "--time".as_ref(),
-        ]
-            as [&std::ffi::OsStr; 9])),
+        affinity::prover(&mut command),
         &job.work_dir.join(format!("prove_{n}.log")),
         job.prove_timeout,
         &[],
@@ -1200,6 +1334,7 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
             .ok_or("`cli prove --time` printed no cycle count; see the prove log")?,
         wall_ms: ran.ms,
         pool_lock_ms: None,
+        fixed_entry: parse::fixed_entry(&ran.stdout),
     })
 }
 

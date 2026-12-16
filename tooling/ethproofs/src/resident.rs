@@ -16,6 +16,8 @@ pub struct ResidentProver {
     compression: u8,
     /// Two-machine mode: the `cli` coordinates this topology's workers.
     topology: Option<PathBuf>,
+    /// One machine, fixed keys: `prove --fixed --fixed-entries DIR`.
+    fixed_entries: Option<PathBuf>,
     /// One capped log for every session of the run: the prover's stderr and
     /// its result lines. A dead session's stderr reader may still drain into
     /// it while the next session starts; one instance rotates it once.
@@ -30,6 +32,8 @@ pub(crate) struct Proof {
     pub cycles: u64,
     pub wall_ms: u64,
     pub pool_lock_ms: Option<u64>,
+    /// The `Fixed entry:` line's name, for a fixed-chain file.
+    pub fixed_entry: Option<String>,
 }
 
 impl ResidentProver {
@@ -39,7 +43,11 @@ impl ResidentProver {
         work_dir: &Path,
         compression: u8,
         topology: Option<&Path>,
+        fixed_entries: Option<&Path>,
     ) -> Result<Self, String> {
+        if topology.is_some() && fixed_entries.is_some() {
+            return Err("fixed keys are a one-machine mode: not with a topology".into());
+        }
         let output_dir = std::path::absolute(work_dir.join("proofs"))
             .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
         std::fs::create_dir_all(&output_dir)
@@ -56,6 +64,7 @@ impl ResidentProver {
             output_dir,
             compression,
             topology: topology.map(Path::to_owned),
+            fixed_entries: fixed_entries.map(Path::to_owned),
             log: Arc::new(Mutex::new(log)),
             log_path,
             session: None,
@@ -104,7 +113,7 @@ impl ResidentProver {
 struct Session {
     child: Child,
     requests: Option<Sender<String>>,
-    replies: Receiver<Result<String, String>>,
+    replies: Receiver<Result<(String, Option<String>), String>>,
     io: Option<JoinHandle<()>>,
     log_path: PathBuf,
     position: usize,
@@ -129,6 +138,9 @@ impl Session {
                 .arg(topology),
             None => command.args(["--time", "--compression", &prover.compression.to_string()]),
         };
+        if let Some(dir) = &prover.fixed_entries {
+            command.arg("--fixed").arg("--fixed-entries").arg(dir);
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -199,7 +211,7 @@ impl Session {
             .unwrap()
             .send(input.to_owned())
             .map_err(|_| "resident prover stopped accepting inputs")?;
-        let line = self.replies.recv_timeout(timeout).map_err(|e| match e {
+        let (line, fixed_entry) = self.replies.recv_timeout(timeout).map_err(|e| match e {
             mpsc::RecvTimeoutError::Timeout => {
                 format!("resident prover exceeded its {timeout:?} timeout")
             }
@@ -241,6 +253,7 @@ impl Session {
             cycles,
             wall_ms: start.elapsed().as_millis() as u64,
             pool_lock_ms,
+            fixed_entry,
         }))
     }
 }
@@ -260,8 +273,10 @@ fn read_result(
     stdout: &mut impl BufRead,
     log: &Mutex<CappedLog>,
     prefix: &str,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let mut line = Vec::new();
+    // This block's lines come before its result line.
+    let mut fixed_entry = None;
     loop {
         line.clear();
         if stdout
@@ -275,11 +290,13 @@ fn read_result(
             .unwrap_or_else(PoisonError::into_inner)
             .write(&line)
             .map_err(|e| format!("cannot write resident prover log: {e}"))?;
-        if let Some(result) = String::from_utf8_lossy(&line)
-            .trim_end_matches('\n')
-            .strip_prefix(prefix)
-        {
-            return Ok(result.to_owned());
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches('\n');
+        if let Some(result) = text.strip_prefix(prefix) {
+            return Ok((result.to_owned(), fixed_entry));
+        }
+        if let Some(name) = crate::parse::fixed_entry(text) {
+            fixed_entry = Some(name);
         }
     }
 }
@@ -318,7 +335,7 @@ done
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut prover =
-            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None).unwrap();
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, None).unwrap();
         let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
         let first = pid(&prover);
         let timeout = Duration::from_secs(5);
@@ -379,7 +396,7 @@ done
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut prover =
-            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None).unwrap();
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, None).unwrap();
         let input = work.path().join("block-7/input_7.bin");
         let timeout = Duration::from_secs(5);
         let error = prover.prove(&input, timeout).err().unwrap();

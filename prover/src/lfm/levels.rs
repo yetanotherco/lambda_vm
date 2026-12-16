@@ -287,6 +287,45 @@ pub enum FixedRequest {
     Require,
 }
 
+/// The directory of enrolled fixed-key entries (`cli prove --fixed --fixed-entries DIR`), set once
+/// per process by the caller: with it, the fixed route also needs the run's entry
+/// (`DIR/<name>.r2fk`, [`super::route2_fixed::entry_name`]) to exist, so a publisher never makes a
+/// fixed file it has no entry to verify and publish under. Unset: eligibility alone, as before.
+/// A completeness rule of the prover's choice only: the verifier never reads it.
+static FIXED_ENTRIES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Set the enrolled entries' directory for this process ([`FIXED_ENTRIES`]); a second, different
+/// directory is refused.
+pub fn set_fixed_entries(dir: std::path::PathBuf) -> Result<(), String> {
+    let set = FIXED_ENTRIES.get_or_init(|| dir.clone());
+    if *set != dir {
+        return Err(format!(
+            "the fixed entries' directory is already {}",
+            set.display()
+        ));
+    }
+    Ok(())
+}
+
+/// [`FIXED_ENTRIES`]'s rule for a fixed plan: `Err` names the missing entry.
+fn fixed_entry_enrolled(plan: &WhirBlockPlan) -> Result<(), String> {
+    let Some(dir) = FIXED_ENTRIES.get() else {
+        return Ok(());
+    };
+    let name = plan
+        .r2_fixed_entry_name()
+        .ok_or("the plan names no fixed-key entry")?;
+    let path = dir.join(format!("{name}.r2fk"));
+    if path.is_file() {
+        Ok(())
+    } else {
+        Err(format!(
+            "no enrolled fixed-key entry {name} ({})",
+            path.display()
+        ))
+    }
+}
+
 /// The fixed route's eligibility of a plan derived for it ([`PreparedRootsFrom::GivenFixed`]):
 /// route 2 governs the statement in the fixed leaf mode (its rules, the output pin and the call
 /// kinds among them), the statement is within the fixed file's cap and its output is the fixed
@@ -5331,6 +5370,12 @@ impl<B> LevelsRun<B> {
         self.plan.r2_fixed()
     }
 
+    /// The catalog name of the fixed-key entry a fixed run's file verifies under (its tuple and
+    /// profile, [`super::route2_fixed::entry_name`]); `None` for today's chain.
+    pub fn fixed_entry_name(&self) -> Option<String> {
+        self.plan.r2_fixed_entry_name()
+    }
+
     /// The levels clock when the final proof is in memory.
     pub fn proving_seconds(&self) -> f64 {
         self.times
@@ -5497,7 +5542,7 @@ pub(crate) fn fixed_level_plan(
             if let Some(line) = plan.r2_plan_line() {
                 eprintln!("{line}");
             }
-            match fixed_plan_decision(&plan, statement) {
+            match fixed_plan_decision(&plan, statement).and_then(|()| fixed_entry_enrolled(&plan)) {
                 Ok(()) => plan,
                 Err(why) if fixed == FixedRequest::Require => {
                     return Err(format!("the fixed route was required: {why}"));
