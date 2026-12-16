@@ -4964,6 +4964,7 @@ impl CommitLabel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_commit_ood_entry(
     b: &mut LfmBuilder,
     label: CommitLabel,

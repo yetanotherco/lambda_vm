@@ -6223,7 +6223,8 @@ impl PackLabels<'_> {
     ) -> Option<char> {
         // A group of witness tables (a range's, a replica's): their AIR names and shapes.
         if tables.is_empty() && !witness.is_empty() {
-            let (kinds, shapes): (Vec<(String, usize)>, Vec<(usize, usize)>) = witness
+            type KindsShapes = (Vec<(String, usize)>, Vec<(usize, usize)>);
+            let (kinds, shapes): KindsShapes = witness
                 .iter()
                 .map(|w| {
                     let (name, shape) = w.air_shape();

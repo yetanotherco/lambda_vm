@@ -479,7 +479,9 @@ mod tests {
     }
 
     fn message(n: usize) -> alloc::vec::Vec<u8> {
-        (0..n as u32).map(|i| (i.wrapping_mul(131) ^ (i >> 3)) as u8).collect()
+        (0..n as u32)
+            .map(|i| (i.wrapping_mul(131) ^ (i >> 3)) as u8)
+            .collect()
     }
 
     /// The written-out chain is the crate's hash at every length through four
@@ -565,10 +567,7 @@ mod tests {
                     block_len: 0,
                     ..m
                 },
-                B2Midstate {
-                    counter: 0,
-                    ..m
-                },
+                B2Midstate { counter: 0, ..m },
             ];
             for (i, b) in bad.iter().enumerate() {
                 assert!(Blake2bChain::from_midstate(b, outlen).is_none(), "case {i}");

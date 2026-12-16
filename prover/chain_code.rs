@@ -20,12 +20,12 @@ pub fn path_deps(manifest: &str) -> Vec<String> {
             let after = rest[at + 4..].trim_start();
             if let Some(after) = after.strip_prefix('=') {
                 let after = after.trim_start();
-                if let Some(after) = after.strip_prefix('"') {
-                    if let Some(end) = after.find('"') {
-                        out.push(after[..end].to_string());
-                        rest = &after[end + 1..];
-                        continue;
-                    }
+                if let Some(after) = after.strip_prefix('"')
+                    && let Some(end) = after.find('"')
+                {
+                    out.push(after[..end].to_string());
+                    rest = &after[end + 1..];
+                    continue;
                 }
             }
             rest = &rest[at + 4..];

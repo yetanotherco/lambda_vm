@@ -1420,6 +1420,12 @@ pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
     windows.chain(finish).collect()
 }
 
+/// [`pair_order`]'s answer: the stated groups' (owner, group) order and the pair's split.
+type PairOrder = (
+    Vec<(usize, usize)>,
+    Option<crate::block_whir::slot_plan::Split>,
+);
+
 /// Route 2 pair: (range, local group index) in the statement's canonical order, and the split
 /// record. Each range's groups are labelled as its packer labelled them (class from the group's
 /// tables, owner 0 the prefix range and 1 the terminal, rank in close order:
@@ -1427,16 +1433,7 @@ pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
 /// split counts the terminal's groups of each class. The verifier's
 /// [`crate::block_whir::slot_plan::split_labels`] over the stated groups gives back the same labels
 /// (checked here).
-fn pair_order(
-    metas: &[Metadata],
-    format: &BlockFormat,
-) -> Result<
-    (
-        Vec<(usize, usize)>,
-        Option<crate::block_whir::slot_plan::Split>,
-    ),
-    Error,
-> {
+fn pair_order(metas: &[Metadata], format: &BlockFormat) -> Result<PairOrder, Error> {
     use crate::block_whir::slot_plan;
     let cap = format.chain_config(&[]).format.stack;
     let mut labelled = Vec::new();

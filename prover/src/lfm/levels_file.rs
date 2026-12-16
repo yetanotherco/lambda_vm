@@ -533,14 +533,16 @@ mod tests {
                 e.contains("unknown proof compression level 6")
             }
         };
-        let e = BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION), None)
-            .err()
-            .expect("the ordinary reader");
+        let Err(e) = BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION), None)
+        else {
+            panic!("the ordinary reader takes code 6");
+        };
         assert!(named(&e), "ordinary: {e}");
-        let e =
+        let Err(e) =
             BlockLevelsFile::from_range_published(&outer(CLUSTER_COMPRESSION_FILE_VERSION), None)
-                .err()
-                .expect("the range reader");
+        else {
+            panic!("the range reader takes code 6");
+        };
         assert!(named(&e), "range: {e}");
         let inner = |version: u8| {
             let mut b = LAST_FILE_MAGIC.to_vec();
@@ -553,8 +555,7 @@ mod tests {
             CLUSTER_COMPRESSION_FILE_VERSION,
         ] {
             let e = compression_file_parts(&inner(version), ProofCompression::Five, version)
-                .err()
-                .expect("an ordinary or range inner final");
+                .expect_err("an ordinary or range inner final");
             assert!(named(&e), "inner {version}: {e}");
         }
         // The fixed reader's outer header reads code 6 in the 160-bit build (it fails later, on

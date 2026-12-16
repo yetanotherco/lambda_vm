@@ -25,10 +25,6 @@ use multilinear::whir_commit::Commitment;
 use std::io;
 use std::time::{Duration, Instant};
 
-/// How long either side waits for the other's level-1 receipts or parts
-/// before the coordinator proves the worker's groups itself.
-pub(super) const L1_PEER_WAIT: Duration = Duration::from_secs(10);
-
 /// A piece of the coordinator's level-1 arena: its index (the front 0, base
 /// group `g` at `g + 1`) and its words, each lane canonical.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -96,13 +92,15 @@ pub(super) struct L1PartsMsg {
     pub parts: Vec<WireGroup>,
 }
 
+type WireClaims = (u32, Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
+
 /// The worker's level-1 claims, sent as its last group is argued, under the
 /// front's seal: by canonical group, each group's points and values.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(super) struct L1ClaimsMsg {
     pub plan: Digest32,
     pub seal: Commitment,
-    pub claims: Vec<(u32, Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)>,
+    pub claims: Vec<WireClaims>,
 }
 
 /// The worker's readiness ([`Kind::L1Ready`]) and the coordinator's decision
@@ -660,6 +658,9 @@ mod tests {
         WlfmProof, WlfmProving, execute_and_fill, prove_wlfm_traces_observed,
         prove_wlfm_traces_split, split_worker_groups,
     };
+
+    /// How long either side waits for the other's level-1 receipts or parts.
+    const L1_PEER_WAIT: Duration = Duration::from_secs(10);
 
     fn bytes(proof: &WlfmProof) -> Vec<u8> {
         rkyv::to_bytes::<rkyv::rancor::Error>(proof)

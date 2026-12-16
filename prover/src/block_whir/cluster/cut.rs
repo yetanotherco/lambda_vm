@@ -167,7 +167,7 @@ const GRID_CYCLES: usize = 12 << 20;
 /// The grid in windows: 1 (no grid) off a route-2 pair attempt (`grid` false: the attempt's
 /// [`super::range::LateCut::grid`]), or when the window does not divide it.
 fn grid_windows(window: usize, grid: bool) -> usize {
-    if grid && window > 0 && GRID_CYCLES % window == 0 {
+    if grid && window > 0 && GRID_CYCLES.is_multiple_of(window) {
         GRID_CYCLES / window
     } else {
         1
@@ -368,6 +368,7 @@ fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usiz
 /// whose largest modelled time is smallest; the first on a tie. A block of
 /// fewer windows than machines takes [`short_block`]'s cuts. Integer
 /// arithmetic only: the same counts give the same cut on every machine.
+#[cfg(test)]
 pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights) -> Placed {
     place_on(counts, workers, window, w, 1)
 }
@@ -832,6 +833,7 @@ fn staged_time(m: &Staged, sums: &StagedSums, bounds: &[usize]) -> (u64, Vec<u64
 /// and after Bind summed), then the model times the whole. A block of fewer
 /// windows than machines takes [`short_block`]'s cuts. Integer arithmetic
 /// only.
+#[cfg(test)]
 pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &Staged) -> Placed {
     place_staged_on(counts, workers, window, m, 1)
 }

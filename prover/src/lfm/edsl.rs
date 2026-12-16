@@ -192,18 +192,23 @@ impl WrapHash {
     /// and the build hash the same way" a property of the code.
     pub fn hash_pair(self, b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
         #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-        return blake2b_pair(b, &left, &right);
+        {
+            blake2b_pair(b, &left, &right)
+        }
         // One block, the two digests' four words as they stand: no `Unpack`
         // or `Pack`, the head range-checks every lane.
-        let (out, _) = b3_lean_compress(
-            b,
-            ChainStart::Iv,
-            super::builder::B3Block::Lanes([left[0], left[1], right[0], right[1]]),
-            (2 * COMMITMENT_BYTES) as u32,
-            super::blake3::chain::FLAGS_ONE_BLOCK,
-            false,
-        );
-        WrapDigest::from_pair(out[0], out[1])
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        {
+            let (out, _) = b3_lean_compress(
+                b,
+                ChainStart::Iv,
+                super::builder::B3Block::Lanes([left[0], left[1], right[0], right[1]]),
+                (2 * COMMITMENT_BYTES) as u32,
+                super::blake3::chain::FLAGS_ONE_BLOCK,
+                false,
+            );
+            WrapDigest::from_pair(out[0], out[1])
+        }
     }
 
     /// Walk one Merkle authentication path under the production hash.

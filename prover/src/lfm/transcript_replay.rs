@@ -167,6 +167,8 @@ pub struct TranscriptReplay {
 #[derive(Clone, Copy, Debug)]
 struct FrontSeed {
     cells: super::route2_sponge::FrontSeedCells,
+    // Read by the BLAKE3 cursor sponge only; the 160-bit suite's front resumes BLAKE2b.
+    #[cfg_attr(feature = "blake2b-320", allow(dead_code))]
     sponge: super::route2_sponge::CursorMutation,
     rule: SeedRule,
 }

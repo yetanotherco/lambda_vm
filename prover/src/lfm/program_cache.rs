@@ -44,6 +44,7 @@ impl ProgramKey {
     }
 
     /// The key's bytes: what another per-key cache keys by.
+    #[allow(dead_code)] // the seam's callers (lane 121's closing stack) are not landed yet
     pub(crate) fn bytes(&self) -> [u8; 32] {
         self.0
     }
@@ -66,7 +67,7 @@ pub(crate) struct CachedProgram {
 
 enum Slot {
     /// In the cache, ready to check out.
-    In(CachedProgram),
+    In(Box<CachedProgram>),
     /// Checked out by a proof.
     Out,
 }
@@ -79,6 +80,8 @@ struct Entry {
     /// cached program is evicted past [`MAX_CACHED`].
     used: u64,
     /// Other per-key artifacts (the seam: lane 121's closing stack), one a type, shared.
+    #[cfg_attr(not(test), allow(dead_code))]
+    // the seam's callers (lane 121's closing stack) are not landed yet
     extras: HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -146,7 +149,7 @@ pub(crate) fn check_out(key: &ProgramKey) -> Option<CachedProgram> {
         Slot::In(cached) => {
             entry.hits += 1;
             entry.used = tick();
-            Some(cached)
+            Some(*cached)
         }
         Slot::Out => None,
     }
@@ -159,7 +162,7 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     }
     if let Ok(mut map) = cache().lock() {
         let entry = map.entry(key).or_insert_with(Entry::empty);
-        entry.slot = Slot::In(cached);
+        entry.slot = Slot::In(Box::new(cached));
         entry.used = tick();
         // Past the bound, the least recently used cached program goes (never the one just in).
         while map
@@ -184,6 +187,7 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
 /// THE SEAM for other per-key artifacts: `value` kept with `key`'s entry (one a type `T`, e.g. an
 /// `Arc` of a closing stack's prepared columns), evicted with it. Works whether or not the program
 /// itself is cached yet (the entry is made).
+#[cfg_attr(not(test), allow(dead_code))] // the seam's callers (lane 121's closing stack) are not landed yet
 pub(crate) fn put_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey, value: T) {
     if !on() {
         return;
@@ -197,6 +201,7 @@ pub(crate) fn put_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey, valu
 }
 
 /// The artifact of type `T` kept with `key` ([`put_extra`]), cloned out (an `Arc` is cheap).
+#[cfg_attr(not(test), allow(dead_code))] // the seam's callers (lane 121's closing stack) are not landed yet
 pub(crate) fn get_extra<T: Clone + Send + Sync + 'static>(key: &ProgramKey) -> Option<T> {
     if !on() {
         return None;
@@ -230,6 +235,7 @@ pub(crate) fn record_level1_id(key: &ProgramKey, id: &[u8]) {
 
 /// A fixed key entry's level-1 id against the one recorded for `key`: `Err` (and the program
 /// evicted) when they differ; `Ok` when equal or none is recorded yet.
+#[cfg_attr(not(test), allow(dead_code))] // the seam's callers (lane 121's closing stack) are not landed yet
 pub(crate) fn check_level1_id(key: &ProgramKey, expected: &[u8]) -> Result<(), String> {
     let mut map = cache()
         .lock()

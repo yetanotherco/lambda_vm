@@ -31,8 +31,11 @@
 
 // Wired into the fixed leaf by piece 4; until then only the tests read it.
 
+#[cfg(not(feature = "blake2b-320"))]
 use crypto::hash::blake3::Blake3Std;
-use crypto::hash::blake3::chain::{BLOCK_LEN, ChainMidstate};
+use crypto::hash::blake3::chain::BLOCK_LEN;
+#[cfg(not(feature = "blake2b-320"))]
+use crypto::hash::blake3::chain::ChainMidstate;
 
 use super::keccak_host::BYTES_PER_HALF;
 
