@@ -1083,14 +1083,22 @@ fn lean_diff_register() {
     // A register never accessed takes `TS = 1`; give most of them a timestamp and leave a few
     // without, so both branches of the `final_ts` lookup appear in the trace.
     let final_ts = |reg: u64| -> Option<u64> {
-        if reg % 5 == 0 { None } else { Some(reg * 977 + 3) }
+        if reg % 5 == 0 {
+            None
+        } else {
+            Some(reg * 977 + 3)
+        }
     };
     let trace = generate_trace(&init, &fini, &final_ts);
     let lean = load_lean("register");
     let interactions = bus_interactions(FINAL_PC_TS);
     assert_eq!(interactions.len(), 3, "[REGISTER] three REG interactions");
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert_eq!(honest.len(), NUM_ROWS, "[REGISTER] 34 registers padded to 64");
+    assert_eq!(
+        honest.len(),
+        NUM_ROWS,
+        "[REGISTER] 34 registers padded to 64"
+    );
     let report = compare(
         "REGISTER",
         &lean,
