@@ -6453,16 +6453,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             };
             // Which groups' words came: each group's words come once.
             let mut came = vec![false; marks.len() - 1];
-            // The late waves (once the base has ended, the host free): whatever words have come
-            // land together, in one level-order wave whose hashes run in parallel.
+            // The late waves: once the base has ended (the host free), or whenever words have
+            // queued behind a late program (a cache miss), whatever has come lands together, in
+            // one level-order wave whose hashes run in parallel.
             let mut late = false;
             for first in parts {
                 let mut batch = vec![first];
-                if beside && base_end_ref.get().is_some() {
-                    if !late {
-                        late = on_program_pool(pool, || ex.set_level_waves(true));
-                        eprintln!("R2T LATE level waves {late} at {:.4}", now());
-                    }
+                if beside {
                     while let Ok(more) = wrx.try_recv() {
                         batch.push(more);
                     }
@@ -6523,17 +6520,30 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 if !landed[0] {
                     continue;
                 }
+                // Every piece now complete: landed in one wave once the base has ended or when
+                // a queue has formed (switching the execution to level waves once); otherwise one
+                // at a time, in program order, as beside the base.
+                let ready: Vec<usize> = pieces
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(i, (_, groups))| {
+                        !landed[*i] && groups.clone().all(|h| by_group[h].is_some())
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                // A queue (three or more pieces at once: a program that came after the words,
+                // as on a cache miss) or the base's end.
+                if !late && beside && (ready.len() >= 3 || base_end_ref.get().is_some()) {
+                    late = ex.set_level_waves(true);
+                    eprintln!(
+                        "R2T LATE level waves {late} at {:.4} ({} pieces ready, base ended {})",
+                        now(),
+                        ready.len(),
+                        base_end_ref.get().is_some()
+                    );
+                }
                 if late {
-                    // Every piece now complete, landed in one wave.
-                    let ready: Vec<usize> = pieces
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .filter(|(i, (_, groups))| {
-                            !landed[*i] && groups.clone().all(|h| by_group[h].is_some())
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
                     if ready.is_empty() {
                         continue;
                     }
