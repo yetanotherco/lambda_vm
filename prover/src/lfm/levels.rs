@@ -5788,8 +5788,14 @@ fn prove_block_levels_core<B>(
     // Route 2's fixed level 1 (stage 2a): the program cache's key and the program's marks, set by
     // the program step (the last one made is the one used), read where level 1 lets its program
     // go: the program is checked back into the cache there ([`super::program_cache`]).
-    let l1_cache: std::sync::Mutex<Option<(super::program_cache::ProgramKey, Vec<u32>)>> =
-        std::sync::Mutex::new(None);
+    #[allow(clippy::type_complexity)]
+    let l1_cache: std::sync::Mutex<
+        Option<(
+            super::program_cache::ProgramKey,
+            Vec<u32>,
+            Option<super::executor::PiecedSetup>,
+        )>,
+    > = std::sync::Mutex::new(None);
     let l1_cache_ref = &l1_cache;
     let (btx, brx) = mpsc::channel::<()>();
     let result = std::thread::scope(|scope| {
@@ -5917,15 +5923,22 @@ fn prove_block_levels_core<B>(
                 });
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
+                        // The executor's setup with it (fix 1 of the hit's tail): a copy for this
+                        // proof, the cached one kept for the check-in.
+                        let t = std::time::Instant::now();
+                        let setup = cached.setup.clone();
                         eprintln!(
-                            "L1CACHE hit {} (hits {}): level 1's program from the cache",
+                            "L1CACHE hit {} (hits {}): level 1's program from the cache, setup {} \
+                             (copied in {:.3}s)",
                             key.short(),
-                            super::program_cache::hits(&key)
+                            super::program_cache::hits(&key),
+                            if setup.is_some() { "cached" } else { "absent" },
+                            t.elapsed().as_secs_f64()
                         );
                         if let Ok(mut c) = l1_cache_ref.lock() {
-                            *c = Some((key, cached.marks.clone()));
+                            *c = Some((key, cached.marks.clone(), cached.setup));
                         }
-                        return Ok((cached.program, cached.marks, 0.0, 0.0, None, None));
+                        return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
                     eprintln!("L1CACHE miss {}: level 1's program emitted", key.short());
                 }
@@ -5953,7 +5966,7 @@ fn prove_block_levels_core<B>(
                     ))
                 })?;
                 if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
-                    *c = Some((key, made.1.clone()));
+                    *c = Some((key, made.1.clone(), made.5.clone()));
                 }
                 Ok(made)
             };
@@ -6623,7 +6636,7 @@ fn prove_block_levels_core<B>(
         // freed).
         let cached = l1_cache.lock().ok().and_then(|mut c| c.take());
         let taken = match cached {
-            Some((key, marks)) => {
+            Some((key, marks, setup)) => {
                 let id = levels[0].build.artifacts.program_id;
                 super::program_cache::record_level1_id(&key, &id);
                 let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
@@ -6635,7 +6648,11 @@ fn prove_block_levels_core<B>(
                 );
                 super::program_cache::check_in(
                     key,
-                    super::program_cache::CachedProgram { program, marks },
+                    super::program_cache::CachedProgram {
+                        program,
+                        marks,
+                        setup,
+                    },
                 );
                 TakenProgram {
                     _instrs: Vec::new(),

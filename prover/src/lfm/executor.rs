@@ -1492,7 +1492,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
 
 /// A pieced execution's setup made before its program's columns are compiled, from the
 /// instructions alone ([`pieced_setup`]): each instruction's groups (the need pass) and the level
-/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`].
+/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`]. Cloned for route 2's level-1
+/// program cache (one setup a tuple, [`super::program_cache`]).
+#[derive(Clone)]
 pub struct PiecedSetup {
     pieces: Vec<ArenaPiece>,
     need: Vec<u64>,

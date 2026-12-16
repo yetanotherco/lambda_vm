@@ -59,6 +59,9 @@ impl ProgramKey {
 pub(crate) struct CachedProgram {
     pub(crate) program: LfmProgram,
     pub(crate) marks: Vec<u32>,
+    /// The executor's pieced setup of the program (need pass and schedule: a function of its
+    /// instructions and marks), so a hit does not make it again before its first wave.
+    pub(crate) setup: Option<super::executor::PiecedSetup>,
 }
 
 enum Slot {
@@ -277,6 +280,7 @@ mod tests {
             CachedProgram {
                 program: program(),
                 marks: vec![0, 1],
+                setup: None,
             },
         );
         assert!(check_out(&key).is_none(), "off on this thread");
@@ -286,6 +290,7 @@ mod tests {
             CachedProgram {
                 program: program(),
                 marks: vec![0, 1],
+                setup: None,
             },
         );
         let c = check_out(&key).expect("cached");
@@ -325,6 +330,7 @@ mod tests {
                 CachedProgram {
                     program: program(),
                     marks: vec![0],
+                    setup: None,
                 },
             );
         }
@@ -336,6 +342,7 @@ mod tests {
             CachedProgram {
                 program: program(),
                 marks: vec![0],
+                setup: None,
             },
         );
         assert!(check_out(&keys[1]).is_none(), "the least recent is evicted");
