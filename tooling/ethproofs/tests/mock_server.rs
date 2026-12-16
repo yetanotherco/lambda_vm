@@ -1494,3 +1494,132 @@ fn the_dry_run_pipeline_prints_three_stages() {
     let text = String::from_utf8(out).unwrap();
     assert_eq!(text.lines().count(), 3, "{text}");
 }
+
+// ---- Route 2's fixed chain: verified under its enrolled entry before the post ----
+
+const FIXED_ENTRY: &str = "6-8-2-1-5-1-tight";
+const MAINNET: &str = "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
+
+/// [`fake_tools`] with fixed entries: `prove` must be asked for `--fixed
+/// --fixed-entries DIR` and writes a version-6 file naming [`HASH`]; `verify
+/// --fixed-key` must get a copy of the enrolled entry and prints
+/// `verified_hash` as the output's block hash.
+fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
+    let mut tools = fake_tools(dir, BLOCK, "mainnet", 0);
+    let mut fixed = proof();
+    fixed[8] = 6;
+    let fixture = dir.join("fixed-fixture.bin");
+    std::fs::write(&fixture, fixed).unwrap();
+    let entries = dir.join("entries");
+    std::fs::create_dir_all(&entries).unwrap();
+    if enrolled {
+        std::fs::write(entries.join(format!("{FIXED_ENTRY}.r2fk")), b"entry bytes").unwrap();
+    }
+    let mut output = [0u8; 192];
+    output[64..96].copy_from_slice(&verified_hash);
+    let output: String = output.iter().map(|b| format!("{b:02x}")).collect();
+    tools.cli = script(
+        dir,
+        "cli",
+        &format!(
+            r#"case "$1" in
+  prove) out=""; fixed=""; dir=""
+         while [ $# -gt 0 ]; do
+           [ "$1" = "--output" ] && out="$2"; [ "$1" = "--fixed" ] && fixed=1
+           [ "$1" = "--fixed-entries" ] && dir="$2"; shift
+         done
+         [ "$fixed" = 1 ]; [ "$dir" = '{entries}' ]
+         cp '{fixture}' "$out"; echo "Fixed entry: {FIXED_ENTRY}"
+         echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
+  verifier-key) [ "$3" = "-o" ]; printf key > "$4";;
+  verify) [ "$4" = "--fixed-key" ]; [ "$(cat "$5")" = "entry bytes" ]; [ "$5" != '{entries}/{FIXED_ENTRY}.r2fk' ]
+          [ "$6" = "--compression" ]; [ "$7" = "2" ]
+          [ "$8" = "--chain-config-hash" ]; [ "$9" = "{MAINNET}" ]
+          echo "FIXED VERIFY ACCEPTED (10 B) $2"
+          echo "Chain configuration hash: {MAINNET}"
+          echo "Output: {output}";;
+  *) exit 64;;
+esac"#,
+            entries = entries.display(),
+            fixture = fixture.display()
+        ),
+    );
+    tools.fixed_entries = Some(entries);
+    tools
+}
+
+#[test]
+fn a_fixed_file_is_verified_under_its_entry_and_published_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, true);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    let mut log = Vec::new();
+    let report = run_block(&job, &tools, &mut http(&mock.url), &mut log)
+        .unwrap()
+        .unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(
+        log.contains(&format!(
+            "ETHPROOFS FIXED VERIFIED block {BLOCK}: entry {FIXED_ENTRY}"
+        )),
+        "{log}"
+    );
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 3);
+    let want = format!(
+        "{}:fixed:{FIXED_ENTRY}:entry-blake3:{}",
+        verifier_id(b"\x7fELF fake", 2),
+        blake3::hash(b"entry bytes").to_hex()
+    );
+    assert_eq!(seen[2].body["verifier_id"], want.as_str());
+    assert_eq!(report.verifier_id, want);
+}
+
+/// The verified output names another block: nothing is posted as proved.
+#[test]
+fn a_fixed_file_whose_verified_output_is_another_block_is_not_posted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), [0x22; 32], true);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 2]);
+    let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
+    assert!(error.contains("ETHPROOFS FIXED VERIFY FAILED"), "{error}");
+    assert!(
+        error.contains("the verified output names block 0x2222"),
+        "{error}"
+    );
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/api/v0/proofs/queued", "/api/v0/proofs/proving"]);
+}
+
+/// A fixed file with no enrolled entry, or with no fixed entries at all:
+/// nothing is posted as proved.
+#[test]
+fn a_fixed_file_without_its_entry_is_not_posted() {
+    for (enrolled, configured, why) in [
+        (false, true, "no enrolled entry 6-8-2-1-5-1-tight"),
+        (true, false, "this client has no fixed entries"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = fixed_tools(dir.path(), HASH, enrolled);
+        let mut job = job(dir.path());
+        let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+        if !configured {
+            // The prover still writes a fixed file (a stand-in for a cli
+            // that was asked for one by hand): the client refuses it.
+            let cli = std::fs::read_to_string(&tools.cli)
+                .unwrap()
+                .replace("[ \"$fixed\" = 1 ]; [ \"$dir\" = ", "true || [ \"$dir\" = ");
+            std::fs::write(&tools.cli, cli).unwrap();
+            tools.fixed_entries = None;
+        }
+        let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 2]);
+        let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+        assert_eq!(paths, ["/api/v0/proofs/queued", "/api/v0/proofs/proving"]);
+    }
+}
