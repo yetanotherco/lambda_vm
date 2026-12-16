@@ -407,6 +407,11 @@ impl PrevShape {
             not(any(feature = "blake2b-256", feature = "blake2b-320")),
             allow(unused_mut)
         )]
+        // The BLAKE2b suites' shape has two more fields, set below.
+        #[cfg_attr(
+            not(any(feature = "blake2b-256", feature = "blake2b-320")),
+            allow(clippy::needless_update)
+        )]
         let mut b3l = crate::lfm::b3l_tables::B3lShape {
             rounds: u(&self.b3l[0]),
             heads: u(&self.b3l[1]),

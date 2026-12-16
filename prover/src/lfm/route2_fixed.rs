@@ -484,7 +484,9 @@ pub fn fixed_entry_compression(
 
 impl FixedVerifier {
     /// Load `entry` (bytes) for `elf` under the verifier's `format` and `compression`. Refused in
-    /// an `r2-fault` build ([`refuse_a_fault_build`]); a panic is a refusal ([`guarded`]).
+    /// an `r2-fault` build ([`refuse_a_fault_build`]); a panic is a refusal ([`guarded`]). The
+    /// tests' form; the consumer loads through [`Self::load_as`].
+    #[cfg(test)]
     pub(crate) fn load(
         entry: &[u8],
         elf: &[u8],
