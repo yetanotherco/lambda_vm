@@ -6,6 +6,8 @@ public import LambdaVM.Tables.Shift
 public import LambdaVM.Tables.Bytewise
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
+public import LambdaVM.Ensembles.EqLookup
+public import LambdaVM.Ensembles.LtStaged
 
 @[expose] public section
 
@@ -65,11 +67,15 @@ theorem canonical_cons {c : RawChannel (F p)} {l : List (RawChannel (F p))}
 
 /-- Peel the channel list one entry at a time, closing each by evaluating `busOf` on a string
 literal; the `rfl` that follows then meets two syntactically equal channels, so no `Guarantees`
-closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions. -/
+closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions.
+If a channel is not the canonical one, the peeling stops there and the error names it as the
+head of the remaining list. -/
 macro "canonical_channels" : tactic =>
-  `(tactic| repeat first
-      | exact canonical_nil
-      | refine canonical_cons rfl ?_)
+  `(tactic| (
+    repeat (first | exact canonical_nil | refine canonical_cons rfl ?_)
+    first
+      | done
+      | fail "canonical_channels: the head of this list is not its bus's modelChannels entry"))
 
 /-! ## The six chips -/
 
@@ -79,6 +85,18 @@ theorem shift_canonical    : Canonical SHIFT.circuit.channels    := by canonical
 theorem bytewise_canonical : Canonical BYTEWISE.circuit.channels := by canonical_channels
 theorem mul_canonical      : Canonical MUL.circuit.channels      := by canonical_channels
 theorem dvrm_canonical     : Canonical DVRM.circuit.channels     := by canonical_channels
+
+/-! ## The ensembles and the stand-alone templates
+
+The ensembles bring providers and a consumer that are not chips, and they have to spell a bus
+the way the chips do. -/
+
+theorem ltStaged_canonical : Canonical Ensembles.LtStaged.ensemble.channels := by
+  canonical_channels
+theorem eqLookup_canonical : Canonical Ensembles.eqLookup.ensemble.channels := by
+  canonical_channels
+theorem signCheck_canonical : Canonical SignCheck.circuit.channels := by canonical_channels
+theorem negCheck_canonical  : Canonical NegCheck.circuit.channels  := by canonical_channels
 
 /-! ## What the six checks buy -/
 
