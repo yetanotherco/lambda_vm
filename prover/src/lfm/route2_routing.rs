@@ -268,10 +268,10 @@ impl R2Profile {
     }
 }
 
-/// The routed streams' caps: global F (40 units, 7 bins of 22) and W (20 units, 6 bins of 4), the
-/// v0.3.1 census maxima (`route2_b4_bin_routing_census`, 51 statements); P (D11) at B1's page slot
-/// list (85 units, one bin); the last K at structural caps (five units, one bin). C, E and a full
-/// K sit at fixed positions (B4a's dead slots) and are not routed.
+/// The routed streams' caps: global F (40 units, 7 bins of 22), W (21 units, 7 bins of 4 in the
+/// 160-bit fixed verifier and 20 units, 6 bins of 4 otherwise), P (D11) at B1's page slot list in
+/// one bin, and the last K at structural caps (five units, one bin). C, E and a full K have fixed
+/// routes.
 pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
     match class {
         'F' => Some(RouteCaps {
@@ -285,8 +285,9 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
             stair: None,
         }),
         'W' => Some(RouteCaps {
-            units: 20,
-            bins: 6,
+            // Block 26535194 needs 21 units in seven bins, with at most four trees per bin.
+            units: if cfg!(feature = "route2-160") { 21 } else { 20 },
+            bins: if cfg!(feature = "route2-160") { 7 } else { 6 },
             trees: 4,
             draws: 4,
             coords: 3,
@@ -300,8 +301,8 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
         // (chunks 1, coords 0, draws 0), ladder steps 12; units / trees below. `draws` is 1,
         // not 0: the routed stream needs one draw slot a bin (`emit_routed_stream`; a bin of zero
         // combine draws keeps the state before it through the parity mux, as native).
-        // Review R-ROUTE2-PAGE M1: units and trees are B1's page slot list (`page_slots_total`,
-        // 85; one source), not the census maximum, so the routed stream takes every P group
+        // Review R-ROUTE2-PAGE M1: units and trees come from B1's page slot list (`page_slots_total`),
+        // so the routed stream takes every P group
         // admission takes (a page kind past its own list is refused there, `slot_schedule`). The
         // lists themselves are census maxima. `slots` is the ladder STEP cap, not B1 slots.
         'P' => {
@@ -6953,6 +6954,37 @@ mod profile_tests {
             (R2Profile::Overflow.rect_caps())('F'),
             route_caps_overflow('F')
         );
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_refusal_regression_seventh_walk_bin_fits() {
+        let route = StreamRoute {
+            group: 10,
+            class: 'W',
+            units: (0..21)
+                .map(|m| Unit {
+                    member: m,
+                    slot: m,
+                    chunk: 0,
+                    chunks: 1,
+                    tree_vars: 22,
+                    row_vars: 21,
+                })
+                .collect(),
+            bins: [0..4, 4..8, 8..12, 12..16, 16..18, 18..20, 20..21]
+                .into_iter()
+                .map(|bin| bin.collect())
+                .collect(),
+            closed: vec![false; 7],
+        };
+        for profile in R2_PROFILES {
+            profile
+                .admits(&[Some('W')], &[vec![1; 21]], std::slice::from_ref(&route))
+                .expect("the sampled W dimensions fit both route rules");
+        }
+        let caps = route_caps('W').unwrap();
+        assert_eq!((caps.units, caps.bins, caps.trees), (21, 7, 4));
     }
 
     /// The legacy overflow floor lifts the first two F positions to 8,192.
