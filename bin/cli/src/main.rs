@@ -415,7 +415,8 @@ enum Commands {
 
     /// A resident route-2 fixed-chain verifier: every enrolled entry is loaded once, then each
     /// stdin line `<entry name>\t<proof path>` is verified under that entry, one result line each:
-    /// `FIXED VERIFY ACCEPTED <ms> ms <name> chain <hash> output <hex>` or `FIXED VERIFY REFUSED
+    /// `FIXED VERIFY ACCEPTED <ms> ms <name> chain <hash> blake3 <proof bytes' BLAKE3> entry <entry
+    /// bytes' BLAKE3> compression <code> output <hex>` or `FIXED VERIFY REFUSED
     /// <name>: <why>`. An entry is loaded only when its sha256 is in the key manifest and its file
     /// is named by its own catalog name (`<tuple>-<profile>.r2fk`); any other is skipped with a line.
     /// A line `+<name>` loads that entry, added since the start, the manifest read again.
@@ -1630,7 +1631,9 @@ fn cmd_fixed_verifier(
     let mut keys = BTreeMap::new();
     let mut out = io::stdout().lock();
     // One entry file: listed in the manifest, named by its own catalog name, loaded keyed.
-    let load = |path: &Path, manifest: &str| -> Result<(String, LoadedFixedKey), String> {
+    // Each loaded key keeps the BLAKE3 of its entry's bytes: an accepted verify echoes it.
+    type Loaded = (String, (LoadedFixedKey, blake3::Hash));
+    let load = |path: &Path, manifest: &str| -> Result<Loaded, String> {
         let entry = read_fixed_key_file(path)?;
         check_fixed_key_manifest(&entry, manifest)?;
         let key = LoadedFixedKey::load(&entry, &elf, fixed_entry_compression(&entry)?)?;
@@ -1638,16 +1641,16 @@ fn cmd_fixed_verifier(
         if path.file_name() != Some(std::ffi::OsStr::new(&format!("{name}.r2fk"))) {
             return Err(format!("the entry's own name is {name}"));
         }
-        Ok((name, key))
+        Ok((name, (key, blake3::hash(&entry))))
     };
     let report = |out: &mut io::StdoutLock<'_>,
                   path: &Path,
                   t: Instant,
-                  loaded: Result<(String, LoadedFixedKey), String>,
-                  keys: &mut BTreeMap<String, LoadedFixedKey>|
+                  loaded: Result<Loaded, String>,
+                  keys: &mut BTreeMap<String, (LoadedFixedKey, blake3::Hash)>|
      -> Result<(), String> {
         match loaded {
-            Ok((name, key)) => {
+            Ok((name, (key, digest))) => {
                 writeln!(
                     out,
                     "FIXED VERIFIER LOADED {name} | {} | keyed {} | {:.3} s",
@@ -1656,7 +1659,7 @@ fn cmd_fixed_verifier(
                     t.elapsed().as_secs_f64()
                 )
                 .map_err(|e| e.to_string())?;
-                keys.insert(name, key);
+                keys.insert(name, (key, digest));
             }
             Err(why) => writeln!(
                 out,
@@ -1691,16 +1694,27 @@ fn cmd_fixed_verifier(
         let result = keys
             .get(name)
             .ok_or_else(|| format!("no loaded entry {name}"))
-            .and_then(|key| {
+            .and_then(|(key, entry)| {
                 let bytes = read_block_proof(Path::new(path))?;
-                key.verify(&bytes, chain_config_hash)
+                let accepted = key.verify(&bytes, chain_config_hash)?;
+                Ok((
+                    accepted,
+                    blake3::hash(&bytes),
+                    entry,
+                    key.compression().code(),
+                ))
             });
+        // An accepted line names the bytes it verified, the entry's bytes and its compression code.
         match result {
-            Ok(accepted) => writeln!(
+            Ok((accepted, proof, entry, compression)) => writeln!(
                 out,
-                "FIXED VERIFY ACCEPTED {:.2} ms {name} chain {} output {}",
+                "FIXED VERIFY ACCEPTED {:.2} ms {name} chain {} blake3 {} entry {} compression {} \
+                 output {}",
                 t.elapsed().as_secs_f64() * 1e3,
                 accepted.chain_config_hash,
+                proof.to_hex(),
+                entry.to_hex(),
+                compression,
                 hex(&accepted.output)
             ),
             Err(why) => writeln!(
