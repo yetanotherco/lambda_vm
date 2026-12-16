@@ -1878,26 +1878,9 @@ fn commit_under(
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
-        // A closing level's one stack sits on the closing fork (no group's), so it has no price
-        // lane among several cards; a process that names exactly one card (a pair worker's
-        // level-1 share) commits it there.
-        let one_closing = artifacts.prep == WlfmPrep::Closing && cards.len() == 1;
-        if artifacts.prep == WlfmPrep::Closing && !one_closing {
-            return Err("a closing level (PoC) is one card's, not indexed cards'".into());
-        }
+        let assignment = indexed_level_assignment(artifacts, &[], &cards)?;
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
-        let stack_lanes: Vec<usize> = if one_closing {
-            vec![0; stacks.len()]
-        } else {
-            let prices = level_group_prices(artifacts);
-            let assignment = stark::phase_b_split::assign_indexed(
-                &prices,
-                &vec![None; prices.len()],
-                cards.len(),
-            )
-            .ok_or_else(|| "cannot place prepared level stacks".to_string())?;
-            stacks.iter().map(|stack| assignment[stack.group]).collect()
-        };
+        let stack_lanes: Vec<usize> = stacks.iter().map(|stack| assignment[stack.group]).collect();
         return stark::phase_b_split::commit_indexed(
             stacks,
             &cards,
@@ -1980,6 +1963,51 @@ pub(crate) fn level_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
             stark::phase_b_split::split_price(cells, group.len())
         })
         .collect()
+}
+
+fn indexed_level_assignment(
+    artifacts: &WlfmArtifacts,
+    pipeline: &[WlfmPrepared],
+    cards: &[usize],
+) -> Result<Vec<usize>, String> {
+    if artifacts.prep == WlfmPrep::Closing {
+        if cards.len() != 1 {
+            return Err("a closing level (PoC) is one card's, not indexed cards'".into());
+        }
+        // The closing fork has its own slot after all trace groups.
+        return Ok(vec![0; artifacts.sizes.len() + 1]);
+    }
+    let prices = level_group_prices(artifacts);
+    let mut pins = vec![None; artifacts.sizes.len()];
+    for stack in pipeline {
+        let Some(owner) = stack.card else { continue };
+        let lane = cards.iter().position(|&card| card == owner);
+        if lane.is_none() && matches!(&stack.hold, PreparedHold::Held(_)) {
+            return Err(format!("prepared stack owner {owner} unavailable"));
+        }
+        pins[stack.group] = lane;
+    }
+    stark::phase_b_split::assign_indexed(&prices, &pins, cards.len())
+        .ok_or_else(|| "cannot place level commitments".to_string())
+}
+
+#[cfg(all(test, feature = "parallel"))]
+#[test]
+fn fixed_pair_closing_group_is_pinned_to_the_coordinator_card() {
+    let _settings = super::level_split_tests::settings();
+    let (_, build) = super::level_split_tests::closing_fixture();
+    let artifacts = &build.artifacts;
+    let closing_group = artifacts.stacks[0].group;
+    assert_eq!(closing_group, artifacts.sizes.len());
+    // LAMBDA_VM_CARDS=0 yields one logical card. Supply that topology
+    // directly so the plan can be tested without initializing CUDA.
+    let cards = [0];
+    let assignment = indexed_level_assignment(artifacts, &[], &cards).unwrap();
+    assert_eq!(
+        assignment.get(closing_group).map(|&lane| cards[lane]),
+        Some(0),
+        "the closing fork must have a coordinator card"
+    );
 }
 
 /// What a build keeps of each prepared commitment, under any hash.
@@ -4832,7 +4860,7 @@ fn prove_split<'a>(
                 let held: Vec<Option<ColumnClaims>> = all.iter().cloned().map(Some).collect();
                 let t = std::time::Instant::now();
                 let _card = super::device_permit::hold_labeled("multi_prove");
-                let opened = prove_closing(artifacts, stacks, shapes, &held, &post)?;
+                let opened = prove_closing(artifacts, stacks, shapes, &held, &post, None)?;
                 eprintln!(
                     "LEVEL SPLIT: early claims waited {waited:.6} s, the closing opened early in {:.6} s",
                     t.elapsed().as_secs_f64()
@@ -4923,7 +4951,9 @@ fn prove_split<'a>(
         }
         let held: Vec<Option<ColumnClaims>> = claims.iter().cloned().map(Some).collect();
         let _card = super::device_permit::hold_labeled("multi_prove");
-        proof.prepared = vec![prove_closing(artifacts, stacks, shapes, &held, &post)?];
+        proof.prepared = vec![prove_closing(
+            artifacts, stacks, shapes, &held, &post, None,
+        )?];
         Ok(())
     };
     // The proof to the observer, group by group, then a closing level's
@@ -5563,18 +5593,7 @@ fn prove_traces_under(
     };
     let mut owners = None;
     let block = if let Some(cards) = &indexed {
-        let prices = level_group_prices(artifacts);
-        let mut pins = vec![None; artifacts.sizes.len()];
-        for stack in pipeline {
-            let Some(owner) = stack.card else { continue };
-            let lane = cards.iter().position(|&card| card == owner);
-            if lane.is_none() && matches!(&stack.hold, PreparedHold::Held(_)) {
-                return Err(format!("prepared stack owner {owner} unavailable"));
-            }
-            pins[stack.group] = lane;
-        }
-        let assignment = stark::phase_b_split::assign_indexed(&prices, &pins, cards.len())
-            .ok_or_else(|| "cannot place level commitments".to_string())?;
+        let assignment = indexed_level_assignment(artifacts, pipeline, cards)?;
         owners = Some(
             assignment
                 .iter()
@@ -5588,7 +5607,7 @@ fn prove_traces_under(
             tree_drop,
             commit_narrow,
             cards,
-            &assignment,
+            &assignment[..artifacts.sizes.len()],
         )
     } else if let Some(lanes) = &lanes {
         // Legacy levels use the same phase-A lanes as their prepared stacks
@@ -5716,7 +5735,10 @@ fn prove_traces_under(
     .map_err(|e| format!("{e:?}"))?;
     let prepared = if closing {
         let claims = std::mem::take(&mut *claims_of.lock().unwrap_or_else(|e| e.into_inner()));
-        let opened = prove_closing(artifacts, stacks, &shapes, &claims, &transcript)?;
+        let card = owners
+            .as_ref()
+            .and_then(|cards| cards.get(artifacts.sizes.len()).copied());
+        let opened = prove_closing(artifacts, stacks, &shapes, &claims, &transcript, card)?;
         // The closing opening reaches a streamed parent as one more piece.
         on_group(closing_view(artifacts, &proof, &commit_ood, &opened));
         vec![opened]
@@ -5805,14 +5827,31 @@ fn prove_closing(
     shapes: &[(usize, usize)],
     claims: &[Option<ColumnClaims>],
     post: &WlfmTranscript,
+    card: Option<usize>,
 ) -> Result<multilinear::stacked_eval::StackedProof<F, E>, String> {
-    let t = std::time::Instant::now();
     let [stack] = stacks else {
         return Err(format!(
             "a closing level has one prepared stack, not {}",
             stacks.len()
         ));
     };
+    let open = || prove_closing_stack(artifacts, stack, shapes, claims, post);
+    // On the split path the prepared commitment already carries its card.
+    let card = card.or_else(|| stack.card.filter(|_| multilinear::gpu::has_indexed_cards()));
+    match card {
+        Some(card) => multilinear::gpu::in_indexed_card(card, open),
+        None => open(),
+    }
+}
+
+fn prove_closing_stack(
+    artifacts: &WlfmArtifacts,
+    stack: &WlfmPrepared,
+    shapes: &[(usize, usize)],
+    claims: &[Option<ColumnClaims>],
+    post: &WlfmTranscript,
+) -> Result<multilinear::stacked_eval::StackedProof<F, E>, String> {
+    let t = std::time::Instant::now();
     let mut per_table: Vec<Option<(&[FieldElement<E>], &[FieldElement<E>])>> =
         vec![None; artifacts.counts.len()];
     for (g, group) in artifacts.groups().iter().enumerate() {
