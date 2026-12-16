@@ -2267,13 +2267,15 @@ pub const CARD_BUDGET_ENV: &str = "LAMBDA_VM_LEVELS_CARD_BUDGET_PCT";
 pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 
 /// The last level's share of the card while it proves, when the levels' share is the default
-/// (PoC, lane 121): 88 % under the 160-bit suite (`blake2b-320`), none elsewhere. The 160 fixed
+/// (PoC, lane 121): 90 % under the 160-bit suite (`blake2b-320`), none elsewhere. The 160 fixed
 /// chain's last level argues every table in one c5 2^30-cells bin, whose GKR trees needed about
-/// 0.6 GB more than 85 % gave them, and one was built on the host (+0.7 s a proof). Only the last
-/// level: 88 % for every level made level 1 about 1 s slower on the two large blocks (Box E).
-/// A prover's choice, never the proof's.
+/// 0.6 GB more than 85 % gave them, and one was built on the host (+0.7 s a proof). At 88 % the
+/// fixed chain's Evaluated last level still built its last one or two small trees (25 MB promises,
+/// 11-17 MB left in the ledger) on the host, about 0.05 s each; at 90 % none, the pool's peak
+/// 0.04 GiB higher (Box C, lane 118). Only the last level: 88 % for every level made level 1 about
+/// 1 s slower on the two large blocks (Box E). A prover's choice, never the proof's.
 pub const LAST_LEVEL_CARD_BUDGET_PCT: Option<u64> = if cfg!(feature = "blake2b-320") {
-    Some(88)
+    Some(90)
 } else {
     None
 };
