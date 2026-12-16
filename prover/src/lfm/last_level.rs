@@ -87,6 +87,10 @@ pub const SEC160_WIDE_C3: bool = cfg!(feature = "security-160");
 /// [`SEC160_WIDE_C3`]: one group of at most three 2^27 polynomials.
 pub const SEC160_C3_WRAP_POLYS: usize = 3;
 
+/// The polynomials [`ProofCompression::FiveWide`]'s last level may stack: one group of at most
+/// three 2^27 polynomials at blowup 8.
+pub const FIVE_WIDE_WRAP_POLYS: usize = 3;
+
 /// The fixed block proof compression profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -104,11 +108,24 @@ pub enum ProofCompression {
     /// 3's geometry before [`SEC160_WIDE_C3`] (and still in the 128-bit
     /// build).
     Five = 5,
+    /// "c5w3", the 160-bit build only: compression 5's final with a THREE-polynomial wrap in the
+    /// default argue bin (2^26), taken by route 2's fixed chain at level 4 where compression 5's
+    /// two-polynomial final does not fit there (the chain would need a fifth level;
+    /// [`super::levels::fixed_wide_final`]). Never asked for: a chain asked for compression 5
+    /// selects it, and the file and the fixed key's entry record it.
+    FiveWide = 6,
 }
 
 impl ProofCompression {
-    /// All file formats, in their wire order.
+    /// The formats a prover can be asked for, in their wire order ([`Self::FiveWide`] is selected,
+    /// never asked for).
     pub const ALL: [Self; 5] = [Self::One, Self::Two, Self::Three, Self::Four, Self::Five];
+    /// The selected final of the 160-bit build ([`Self::FiveWide`]); none elsewhere.
+    pub const WIDE: Option<Self> = if SEC160_WIDE_C3 {
+        Some(Self::FiveWide)
+    } else {
+        None
+    };
     /// The default when neither the flag nor the environment selects a level.
     pub const DEFAULT: Self = Self::One;
 
@@ -119,14 +136,32 @@ impl ProofCompression {
 
     /// The word shared by CLI help, parsing and format diagnostics.
     pub const fn word(self) -> &'static str {
-        ["1", "2", "3", "4", "5"][self.code() as usize - 1]
+        match self {
+            Self::One => "1",
+            Self::Two => "2",
+            Self::Three => "3",
+            Self::Four => "4",
+            Self::Five => "5",
+            Self::FiveWide => "c5w3",
+        }
     }
 
-    /// The profile named by a file header.
+    /// The compression a chain is asked for to end in this profile: compression 5 for
+    /// [`Self::FiveWide`] (selected inside the chain), itself otherwise.
+    pub const fn requested(self) -> Self {
+        match self {
+            Self::FiveWide => Self::Five,
+            other => other,
+        }
+    }
+
+    /// The profile named by a file header (or a fixed key's entry): the asked-for formats and, in
+    /// the 160-bit build, [`Self::FiveWide`]; any other code is refused.
     pub fn from_compression_code(code: u8) -> Result<Self, String> {
         code.checked_sub(1)
             .and_then(|index| Self::ALL.get(usize::from(index)))
             .copied()
+            .or(Self::WIDE.filter(|w| w.code() == code))
             .ok_or_else(|| format!("unknown proof compression level {code}; expected 1 through 5"))
     }
 
@@ -142,6 +177,10 @@ impl ProofCompression {
             Self::One => super::levels::LevelStop::DEFAULT,
             Self::Three if SEC160_WIDE_C3 => super::levels::LevelStop::Wrap {
                 polys: SEC160_C3_WRAP_POLYS,
+            },
+            // Its wrap from level 4 on ([`super::levels::FIXED_WIDE_LEVEL`]).
+            Self::FiveWide => super::levels::LevelStop::Wrap {
+                polys: FIVE_WIDE_WRAP_POLYS,
             },
             _ => super::levels::LevelStop::Wrap { polys: 2 },
         }
@@ -159,10 +198,13 @@ impl ProofCompression {
         LastLevel {
             rate: match self {
                 Self::One | Self::Two => WlfmRate::Four,
-                Self::Three | Self::Five => WlfmRate::Eight,
+                Self::Three | Self::Five | Self::FiveWide => WlfmRate::Eight,
                 Self::Four => WlfmRate::Sixteen,
             },
             shrink: Some(2),
+            // c5w3 argues in the default bin: three x8 codewords and every table's GKR tree in
+            // one 2^30 bin do not fit a 32 GB card (one 3.1 GB tree went to the host, +1.6 to
+            // +7.3 s; lane 118, Box C).
             argue_bin: matches!(self, Self::Three | Self::Four | Self::Five).then_some(30),
             ..LastLevel::ON
         }
@@ -188,6 +230,9 @@ impl ProofCompression {
             }
             Self::Five => {
                 "Near-constant size, wrap of up to two polynomials at blowup 8 (compression 3 of the 128-bit build; the 160-bit build's smallest file)."
+            }
+            Self::FiveWide => {
+                "Selected, never asked for: compression 5 with a three-polynomial wrap in the default argue bin, route 2's fixed chain's final where compression 5 would need a fifth level (the 160-bit build)."
             }
         }
     }

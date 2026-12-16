@@ -535,6 +535,9 @@ fn poc_plan_chain(
 /// level's stacks committed on the host, each next level emitted over the one below to the wrap
 /// of `compression`'s stop. No proof.
 pub(crate) struct FixedChain {
+    /// The compression the chain ended in ([`chain_compression`]: compression 5 or, selected at
+    /// level 4, [`ProofCompression::FiveWide`]).
+    pub compression: ProofCompression,
     pub plan: WhirBlockPlan,
     /// Each level's identity and its closing (prepared) roots, from level 1.
     pub levels: Vec<(
@@ -648,6 +651,7 @@ pub(crate) fn fixed_chain(
         levels.push(record(&build));
         if !level_more(stop, index, &build) {
             return Ok(FixedChain {
+                compression: chain_compression(compression, &build.artifacts),
                 plan,
                 levels,
                 last: build.artifacts,
@@ -746,6 +750,64 @@ pub(crate) fn wrap_min_level(kind: ChainKind) -> usize {
 /// D-ROUTE2-DEPTH3-GUARD: the guarded level of route 2's fixed chain (a wrap there must pass
 /// [`fixed_depth3_fits`]; a wrap at a later level is not guarded).
 pub(crate) const FIXED_DEPTH3_LEVEL: usize = 3;
+
+/// The level at which route 2's fixed chain may take [`ProofCompression::FiveWide`]'s final
+/// (the 160-bit build): where compression 5's two-polynomial final does not fit and a fifth level
+/// would follow.
+pub(crate) const FIXED_WIDE_LEVEL: usize = 4;
+
+/// ★ The c5w3 selector, ONE rule for the prover's chain, the key build and `--check-key`: a
+/// fixed chain asked for compression 5 (`stop`, `last` its) whose level-4 candidate `a` misses
+/// compression 5's two-polynomial final takes [`ProofCompression::FiveWide`]'s there when it fits
+/// that final's three polynomials. `Some(FiveWide)` then; `None` keeps compression 5 (and the
+/// chain goes on). A function of the candidate's shapes and verifier constants; a fixed tuple's
+/// chain is one program per level, so the choice is the tuple's (the key records it).
+pub(crate) fn fixed_wide_final(
+    stop: LevelStop,
+    last: LastLevel,
+    kind: ChainKind,
+    index: usize,
+    a: &WlfmArtifacts,
+) -> Result<Option<ProofCompression>, String> {
+    let Some(wide) = ProofCompression::WIDE else {
+        return Ok(None);
+    };
+    let five = ProofCompression::Five;
+    let LevelStop::Wrap { polys: five_polys } = five.stop() else {
+        return Ok(None);
+    };
+    if kind != ChainKind::FixedClosing
+        || index != FIXED_WIDE_LEVEL
+        || stop != five.stop()
+        || last != five.last()
+        || fits_wrap(a, last.rate, five_polys)?
+    {
+        return Ok(None);
+    }
+    let LevelStop::Wrap { polys } = wide.stop() else {
+        return Ok(None);
+    };
+    Ok(fits_wrap(a, wide.last().rate, polys)?.then_some(wide))
+}
+
+/// The compression a chain asked for `requested` ended in, from its last level's artifacts:
+/// [`ProofCompression::FiveWide`] when compression 5's chain took that final (its last level
+/// argues in the default bin, compression 5's in one 2^30 bin), `requested` otherwise.
+pub(crate) fn chain_compression(
+    requested: ProofCompression,
+    last: &WlfmArtifacts,
+) -> ProofCompression {
+    match ProofCompression::WIDE {
+        Some(wide)
+            if requested == ProofCompression::Five
+                && last.levers().argue_bin == wide.last().argue_bin
+                && last.levers().argue_bin != ProofCompression::Five.last().argue_bin =>
+        {
+            wide
+        }
+        _ => requested,
+    }
+}
 
 /// D-ROUTE2-DEPTH3-GUARD: the fixed file's size line (300 KiB), a prover-side target that decides
 /// the depth; the verifier refuses only past [`super::levels_file::MAX_PUBLISHED_BYTES`]. Under
@@ -894,7 +956,7 @@ pub(crate) fn prepare_as_level_bound(
     let bound = kind.statement();
     fixed_on_one_card(kind, several_explicit_cards(), levels_split_acts())?;
     check_last_level_format(last)?;
-    let format_at = |is_last: bool| {
+    let format_at = |last: LastLevel, is_last: bool| {
         let levers = levers_bound(last, kind, index, is_last);
         let rate = if is_last && last.rate != LEVEL_RATE {
             last.rate
@@ -903,11 +965,13 @@ pub(crate) fn prepare_as_level_bound(
         };
         (rate, levers)
     };
-    let (rate, levers) = format_at(known_last(stop, index));
+    let (rate, levers) = format_at(last, known_last(stop, index));
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
     // The polynomial bound a wrap was taken under (the stop's).
     let mut wrap_polys = None;
+    // The final this level takes when it is the last: the chain's, or the c5w3 selector's.
+    let mut final_last = last;
     let is_last = match stop {
         LevelStop::Wrap { polys } => {
             if kind == ChainKind::Unbound || !last.evaluated {
@@ -915,10 +979,23 @@ pub(crate) fn prepare_as_level_bound(
                     "a wrap needs evaluated binding and a host-evaluated last level".into(),
                 );
             }
-            let min = wrap_min_level(kind);
-            let fits = index >= min && fits_wrap(a, last.rate, polys)?;
+            // c5w3's own wrap is taken from level 4 on only (where the selector takes it).
+            let wide_own = ProofCompression::WIDE.is_some_and(|w| last == w.last());
+            let min = if wide_own {
+                wrap_min_level(kind).max(FIXED_WIDE_LEVEL)
+            } else {
+                wrap_min_level(kind)
+            };
+            let mut fits = index >= min && fits_wrap(a, last.rate, polys)?;
             if fits {
                 wrap_polys = Some(polys);
+            } else if let Some(wide) = fixed_wide_final(stop, last, kind, index, a)? {
+                fits = true;
+                final_last = wide.last();
+                wrap_polys = Some(match wide.stop() {
+                    LevelStop::Wrap { polys } => polys,
+                    _ => polys,
+                });
             }
             if !fits && index >= MAX_LEVELS {
                 return Err(format!(
@@ -929,7 +1006,10 @@ pub(crate) fn prepare_as_level_bound(
         }
         _ => is_last_level(stop, index, a.sizes.len()),
     };
-    let (want_rate, want_levers) = format_at(is_last);
+    if final_last != last {
+        check_last_level_format(final_last)?;
+    }
+    let (want_rate, want_levers) = format_at(final_last, is_last);
     let finish = |mut pre: WlfmPrebuild| -> Result<WlfmPrebuild, String> {
         if pre.artifacts().prep.is_bound() {
             pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
@@ -6987,6 +7067,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             commit_next_early: commit_next_early_on,
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
+            purge_at_end: !pair,
         },
         #[cfg(test)]
         carried,
@@ -7197,6 +7278,10 @@ struct UpperOpts {
     next_beside: bool,
     /// Pinned bytes spilled at the base's phase A and at its end (the uploads' log line).
     spilled: (u64, u64),
+    /// Whether the levels' freed pages go back to the OS before returning. A pair's coordinator
+    /// does not wait for it: its file is not out yet, and its resident series purges after the
+    /// block anyway.
+    purge_at_end: bool,
 }
 
 /// Every level, every level's proof and the digested levels' points ([`prove_levels_from_level1`]).
@@ -7237,6 +7322,7 @@ fn prove_levels_from_level1(
         commit_next_early: commit_next_early_on,
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
+        purge_at_end,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
     let stamp_uploads = |level, before: Vec<(&str, u64, u64)>, values| {
@@ -7820,8 +7906,11 @@ fn prove_levels_from_level1(
             .map(|l| l.build.artifacts.rounds)
             .collect::<Vec<_>>()
     );
-    // What the levels freed, back to the OS before the next block's base.
-    times.purges[1] = crate::alloc_purge::purge_now();
+    // What the levels freed, back to the OS before the next block's base (a pair's coordinator:
+    // after its file is out, by its series).
+    if purge_at_end {
+        times.purges[1] = crate::alloc_purge::purge_now();
+    }
     Ok((levels, proofs, digested_points))
 }
 

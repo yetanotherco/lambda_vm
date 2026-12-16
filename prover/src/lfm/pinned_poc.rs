@@ -204,6 +204,8 @@ pub(crate) fn pair_fixed_file(
         ));
     }
     let body = super::last_level::encode_wrap(&run.plan, &last.build.artifacts, final_proof, &[])?;
+    // The c5w3 selector's final, when the chain took it at level 4 (the file records it).
+    let compression = super::levels::chain_compression(compression, &last.build.artifacts);
     let file = super::levels_file::BlockLevelsFile {
         statement: run.base_proof.clone(),
         last_level: super::last_level::fixed_file(compression, &body)?,
@@ -252,6 +254,9 @@ pub fn pinned_poc_report(
         .iter()
         .all(|l| l.build.artifacts.prep == WlfmPrep::Closing)
     {
+        // The c5w3 selector's final, when the chain took it at level 4 (the file and the key
+        // record it).
+        let compression = super::levels::chain_compression(compression, final_level);
         let bytes = super::levels::fixed_file_of(
             &run.plan,
             &run.base_proof.statement().to_owned(),

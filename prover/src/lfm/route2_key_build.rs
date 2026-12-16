@@ -449,7 +449,15 @@ fn derive(
     };
     let pages = elf_frame_pages(elf)?;
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
-    let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression)?;
+    // The chain is asked for the compression the entry's final is selected from (c5w3's: 5), so
+    // the c5w3 selector decides again here (the key build and `--check-key` alike).
+    let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression.requested())?;
+    if chain.compression != compression {
+        return Err(format!(
+            "the key build: S0's fixed chain ends in compression {}, not {} (the c5w3 selector)",
+            chain.compression, compression
+        ));
+    }
     // Review R-160-OVERFLOW L2: the entry's profile (the admission's) is its program's (the
     // leaf's own selection): two computations of one rule, compared so a disagreement is a named
     // refusal here, not an entry under which every proof fails its digest compare.

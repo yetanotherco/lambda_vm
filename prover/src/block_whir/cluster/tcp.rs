@@ -5306,15 +5306,18 @@ fn prove_ranges_with(
                         .map_err(|e| e.to_string())
                     },
                 );
+                clock.mark("pair-levels-returned");
                 drop(
                     words_tx
                         .lock()
                         .map(|mut tx| std::mem::replace(&mut *tx, mpsc::channel().0)),
                 );
                 let _ = sender.join();
+                clock.mark("pair-words-sender-joined");
                 run
             });
             exchange.drain();
+            clock.mark("pair-exchange-drained");
             finish_peers(coordinator);
             let run = run.map_err(|e| stop(fail(e)))?;
             for (k, level) in run.levels.iter().enumerate() {
