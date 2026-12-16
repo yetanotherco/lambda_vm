@@ -1190,7 +1190,7 @@ fn lean_diff_register() {
     // A register never accessed takes `TS = 1`; give most of them a timestamp and leave a few
     // without, so both branches of the `final_ts` lookup appear in the trace.
     let final_ts = |reg: u64| -> Option<u64> {
-        if reg % 5 == 0 {
+        if reg.is_multiple_of(5) {
             None
         } else {
             Some(reg * 977 + 3)
