@@ -75,20 +75,32 @@ struct Cli {
     /// The directory of fixed-key entries (route 2's fixed chain; one
     /// machine's, or the pair's with `--prover.topology`),
     /// `<tuple>-<profile>.r2fk` each. Only entries whose sha256 the
-    /// key manifest lists are enrolled. A block whose entry is enrolled proves
-    /// on the fixed chain and is verified under the entry before it is
-    /// posted; any other block proves on the ordinary chain, as without this
-    /// flag
-    #[arg(long = "prover.fixed-entries", requires = "fixed_manifest")]
+    /// key manifest lists and the verifier loads are READY. An eligible block
+    /// proves on the fixed chain; a file of a ready entry is verified before
+    /// it is posted, any other is posted at once, its entry derived on
+    /// `--prover.derive-host`, then verified. A block the fixed chain does not
+    /// admit proves ordinary
+    #[arg(
+        long = "prover.fixed-entries",
+        requires_all = ["fixed_manifest", "verifier_cli", "derive_host"]
+    )]
     fixed_entries: Option<PathBuf>,
     /// The key manifest (`sha256sum` output: a set of entry digests) the
     /// fixed entries are checked against, here and in every fixed verify
     #[arg(long = "prover.fixed-manifest", requires = "fixed_entries")]
     fixed_manifest: Option<PathBuf>,
-    /// The cuda-less cli that verifies fixed files (the entries must be built
-    /// by the same build). The prover's cli when omitted
+    /// The cuda-less cli that verifies fixed files (the verifier is CPU-only;
+    /// the entries must be built by the same build). Required with fixed
+    /// entries
     #[arg(long = "verifier.cli", requires = "fixed_entries")]
     verifier_cli: Option<PathBuf>,
+    /// Where an entry missing from the catalog is derived: an ssh destination
+    /// (`[user@]host` or `ssh://[user@]host:port`), never a proving host
+    #[arg(long = "prover.derive-host", requires_all = ["fixed_entries", "derive_cli"])]
+    derive_host: Option<String>,
+    /// The cuda-less cli on the derive host, of the verifier's build
+    #[arg(long = "prover.derive-cli", requires = "derive_host")]
+    derive_cli: Option<String>,
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
@@ -300,6 +312,10 @@ fn run(args: Cli) -> Result<(), String> {
         replay: Some(args.replay),
         fixed,
         verifier_cli,
+        derive: args
+            .derive_host
+            .zip(args.derive_cli)
+            .map(|(host, cli)| ethproofs_client::fixed::DeriveHost::new(host, cli)),
     };
     let _ = run.keep();
     affinity::initialize();
@@ -308,16 +324,7 @@ fn run(args: Cli) -> Result<(), String> {
         Some(_) => verifier.for_cluster(),
         None => verifier,
     };
-    let verifier = match &tools.fixed {
-        Some(catalog) => verifier.with_fixed(ethproofs_client::fixed::ResidentVerifier::start(
-            tools.verifier_cli.as_ref().unwrap_or(&tools.cli),
-            &elf,
-            catalog.clone(),
-            pipeline::MAINNET_CONFIG_HASH,
-            &run_dir.join("fixed-verifier.log"),
-        )?),
-        None => verifier,
-    };
+    let verifier = verifier.with_fixed(&tools, &elf, &run_dir)?;
     let resident = if args.one_shot {
         None
     } else {
@@ -327,7 +334,7 @@ fn run(args: Cli) -> Result<(), String> {
             &run_dir,
             args.compression,
             args.topology.as_deref(),
-            tools.fixed.as_ref().map(|c| c.entries.as_path()),
+            tools.fixed.is_some(),
         )?)
     };
     let job = |block, head_hash| BlockJob {
@@ -515,6 +522,30 @@ mod tests {
             let error = rpc_fallback(Ok(refused.into())).unwrap_err();
             assert_eq!(error, "invalid URL for ETHPROOFS_RPC_URL_FALLBACK");
         }
+    }
+
+    /// Fixed entries need the cuda-less verifier cli (the verifier is
+    /// CPU-only; the prover's cuda cli is never the default) and a derive
+    /// host with its cli.
+    #[test]
+    fn fixed_entries_need_the_verifier_cli_and_a_derive_host() {
+        let parse = |extra: &[&str]| {
+            let args = ["lambda-ethproofs", "--guest", "e", "--cli", "c"];
+            Cli::command().try_get_matches_from(args.iter().chain(extra))
+        };
+        let fixed = [
+            "--prover.fixed-entries",
+            "d",
+            "--prover.fixed-manifest",
+            "m",
+        ];
+        let verifier = ["--verifier.cli", "v"];
+        let derive = ["--prover.derive-host", "h", "--prover.derive-cli", "x"];
+        assert!(parse(&fixed).is_err());
+        assert!(parse(&[&fixed[..], &verifier[..]].concat()).is_err());
+        assert!(parse(&[&fixed[..], &derive[..]].concat()).is_err());
+        assert!(parse(&[&fixed[..], &verifier[..], &derive[..]].concat()).is_ok());
+        assert!(parse(&[&fixed[..], &verifier[..], &derive[..1]].concat()).is_err());
     }
 
     /// Invariant 6: no credential on argv. The API key has no flag, and an

@@ -422,6 +422,7 @@ esac"#,
         replay: None,
         fixed: None,
         verifier_cli: None,
+        derive: None,
     }
 }
 
@@ -763,6 +764,7 @@ printf '%s\nfast\n%s\n' "$2" "$(sed -n "${{k}}p" '{dir}/hashes')" > "$7/cache_ma
         replay: Some(replay),
         fixed: None,
         verifier_cli: None,
+        derive: None,
     };
     (tools, release)
 }
@@ -1502,14 +1504,17 @@ fn the_dry_run_pipeline_prints_three_stages() {
 const FIXED_ENTRY: &str = "6-8-2-1-5-1-tight";
 const MAINNET: &str = "0xde8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586";
 
-/// [`fake_tools`] with fixed entries: `prove` must be asked for `--fixed
-/// --fixed-entries DIR` and writes a version-6 file naming [`HASH`]; `verify
-/// --fixed-key` must get a copy of the enrolled entry and prints
-/// `verified_hash` as the output's block hash.
+/// [`fake_tools`] with fixed entries: `prove` must be asked for `--fixed`
+/// (no entry directory) and writes a version-6 file naming [`HASH`]; `cli
+/// fixed-verifier` loads every pinned entry and accepts a file with
+/// `verified_hash` as its output's block hash, echoing the file's digest and
+/// the entry's; `cli fixed-key` (run through a stand-in `ssh` on the derive
+/// host "derive") builds the entry `derived entry`.
 fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
     let mut tools = fake_tools(dir, BLOCK, "mainnet", 0);
     let mut fixed = proof();
     fixed[8] = 6;
+    let proof_b3 = blake3::hash(&fixed).to_hex().to_string();
     let fixture = dir.join("fixed-fixture.bin");
     std::fs::write(&fixture, fixed).unwrap();
     let entries = dir.join("entries");
@@ -1522,46 +1527,62 @@ fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
     let mut output = [0u8; 192];
     output[64..96].copy_from_slice(&verified_hash);
     let output: String = output.iter().map(|b| format!("{b:02x}")).collect();
+    let entry_b3 = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
     tools.cli = script(
         dir,
         "cli",
         &format!(
             r#"case "$1" in
-  prove) out=""; fixed=""; dir=""
+  prove) out=""; fixed=""
          while [ $# -gt 0 ]; do
            [ "$1" = "--output" ] && out="$2"; [ "$1" = "--fixed" ] && fixed=1
-           [ "$1" = "--fixed-entries" ] && dir="$2"; shift
+           [ "$1" = "--fixed-entries" ] && exit 65; shift
          done
-         [ "$fixed" = 1 ]; [ "$dir" = '{entries}' ]
+         [ "$fixed" = 1 ]
          cp '{fixture}' "$out"; echo "Fixed entry: {FIXED_ENTRY}"
          echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
   verifier-key) [ "$3" = "-o" ]; printf key > "$4";;
-  verify) [ "$4" = "--fixed-key" ]; [ "$(cat "$5")" = "entry bytes" ]
-          [ "$6" = "--key-manifest" ]; [ "$7" = '{manifest}' ]
-          [ "$8" = "--chain-config-hash" ]; [ "$9" = "{MAINNET}" ]
-          echo "FIXED VERIFY ACCEPTED (10 B) $2"
-          echo "Chain configuration hash: {MAINNET}"
-          echo "Output: {output}";;
+  fixed-verifier) [ "$3 $5 $#" = "--entries --key-manifest 6" ]
+         b3() {{ case "$(cat "$1")" in "entry bytes") echo {enrolled_b3};; "derived entry") echo {derived_b3};; *) echo 0;; esac; }}
+         for f in "$4"/*.r2fk; do [ -e "$f" ] || continue
+           echo "FIXED VERIFIER LOADED $(basename "$f" .r2fk) | 2 | keyed true | 0.1 s"; done
+         echo "FIXED VERIFIER READY"
+         while IFS= read -r line; do case "$line" in
+           +*) echo "FIXED VERIFIER LOADED ${{line#+}} | 2 | keyed true | 0.1 s";;
+           *) n="${{line%%	*}}"; p="${{line#*	}}"; [ -e "$p" ]
+              echo "FIXED VERIFY ACCEPTED 1.00 ms $n chain {MAINNET} blake3 {proof_b3} entry $(b3 "$4/$n.r2fk") compression 2 output {output}";;
+         esac; done;;
+  fixed-key) [ "$3 $5 $7" = "--proof --block -o" ]; [ "$6" = {BLOCK} ]; [ -e "$4" ]
+         printf 'derived entry' > "$8"
+         echo "FIXED KEY BUILT: 13 B | levels 3 | compression 2 | build 0.01 s | entry {FIXED_ENTRY} | $8";;
   *) exit 64;;
 esac"#,
-            entries = entries.display(),
-            manifest = manifest.display(),
-            fixture = fixture.display()
+            fixture = fixture.display(),
+            enrolled_b3 = entry_b3(b"entry bytes"),
+            derived_b3 = entry_b3(b"derived entry"),
         ),
     );
-    let mut blake3 = std::collections::BTreeMap::new();
-    if enrolled {
-        blake3.insert(
-            FIXED_ENTRY.to_owned(),
-            blake3::hash(b"entry bytes").to_hex().to_string(),
-        );
-    }
-    tools.fixed = Some(ethproofs_client::fixed::Catalog {
-        entries,
-        manifest,
-        blake3,
-    });
+    tools.verifier_cli = Some(tools.cli.clone());
+    let mut derive =
+        ethproofs_client::fixed::DeriveHost::new("derive".into(), tools.cli.display().to_string());
+    // `ssh -o .. -o .. derive CMD` runs CMD here; `scp` copies with the
+    // `derive:` prefix dropped.
+    derive.ssh = script(dir, "ssh", r#"shift 5; exec sh -c "$*""#);
+    derive.scp = script(
+        dir,
+        "scp",
+        r#"shift 3; args=""; for a in "$@"; do args="$args '${a#derive:}'"; done; eval "cp $args""#,
+    );
+    tools.derive = Some(derive);
+    tools.fixed = Some(
+        ethproofs_client::fixed::Catalog::enroll(&entries, &manifest, &dir.join("run")).unwrap(),
+    );
     tools
+}
+
+/// The deriver's log of a one-shot run (complete once `run_block` returns).
+fn derive_log(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("work/fixed-derive/derive.log")).unwrap_or_default()
 }
 
 #[test]
@@ -1611,31 +1632,113 @@ fn a_fixed_file_whose_verified_output_is_another_block_is_not_posted() {
     assert_eq!(paths, ["/api/v0/proofs/queued", "/api/v0/proofs/proving"]);
 }
 
-/// A fixed file with no enrolled entry, or with no fixed entries at all:
-/// nothing is posted as proved.
+/// A fixed file and no fixed entries configured: nothing is posted as
+/// proved.
 #[test]
-fn a_fixed_file_without_its_entry_is_not_posted() {
-    for (enrolled, configured, why) in [
-        (false, true, "no enrolled entry 6-8-2-1-5-1-tight"),
-        (true, false, "this client has no fixed entries"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut tools = fixed_tools(dir.path(), HASH, enrolled);
-        let mut job = job(dir.path());
-        let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
-        if !configured {
-            // The prover still writes a fixed file (a stand-in for a cli
-            // that was asked for one by hand): the client refuses it.
-            let cli = std::fs::read_to_string(&tools.cli)
-                .unwrap()
-                .replace("[ \"$fixed\" = 1 ]; [ \"$dir\" = ", "true || [ \"$dir\" = ");
-            std::fs::write(&tools.cli, cli).unwrap();
-            tools.fixed = None;
-        }
-        let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 2]);
-        let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
-        assert!(error.contains(why), "{error}");
-        let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
-        assert_eq!(paths, ["/api/v0/proofs/queued", "/api/v0/proofs/proving"]);
-    }
+fn a_fixed_file_without_fixed_entries_is_not_posted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, true);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    // The prover still writes a fixed file (a stand-in for a cli that was
+    // asked for one by hand): the client refuses it.
+    let cli = std::fs::read_to_string(&tools.cli)
+        .unwrap()
+        .replace("[ \"$fixed\" = 1 ]", "true");
+    std::fs::write(&tools.cli, cli).unwrap();
+    tools.fixed = None;
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 2]);
+    let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
+    assert!(
+        error.contains("this client has no fixed entries"),
+        "{error}"
+    );
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, ["/api/v0/proofs/queued", "/api/v0/proofs/proving"]);
+}
+
+/// A fixed file whose entry is not ready is posted at once (its id names the
+/// entry only), then the entry is derived on the derive host, pinned in the
+/// run's manifest, loaded, and the posted bytes verified.
+#[test]
+fn a_fixed_file_of_a_missing_entry_is_posted_then_derived_and_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    let mut log = Vec::new();
+    let report = run_block(&job, &tools, &mut http(&mock.url), &mut log)
+        .unwrap()
+        .unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert!(log.contains("ETHPROOFS FIXED POSTED BEFORE CHECK"), "{log}");
+    let seen = mock.requests();
+    assert_eq!(seen.len(), 3);
+    let want = format!("{}:fixed:{FIXED_ENTRY}", verifier_id(b"\x7fELF fake", 2));
+    assert_eq!(seen[2].body["verifier_id"], want.as_str());
+    assert_eq!(report.verifier_id, want);
+    let derived = derive_log(dir.path());
+    assert!(
+        derived.contains(&format!(
+            "ETHPROOFS FIXED VERIFIED AFTER POST block {BLOCK} proof_id 5: entry {FIXED_ENTRY} ({})",
+            blake3::hash(b"derived entry").to_hex()
+        )) && derived.contains("entry derived and loaded"),
+        "{derived}"
+    );
+    let catalog = tools.fixed.as_ref().unwrap();
+    assert_eq!(
+        catalog.digest(FIXED_ENTRY),
+        Some(blake3::hash(b"derived entry").to_hex().to_string())
+    );
+    let manifest = std::fs::read_to_string(&catalog.manifest).unwrap();
+    assert!(
+        manifest.contains(&format!("  {FIXED_ENTRY}.r2fk")),
+        "{manifest}"
+    );
+}
+
+/// The posted file of a missing entry fails its check after the derivation:
+/// one VERIFY FAILED AFTER POST line, as on the ordinary path.
+#[test]
+fn a_posted_fixed_file_that_fails_after_derivation_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), [0x22; 32], false);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(mock.requests().len(), 3, "posted at once");
+    let derived = derive_log(dir.path());
+    assert!(
+        derived.contains(&format!(
+            "ETHPROOFS VERIFY FAILED AFTER POST block {BLOCK} proof_id 5: the verified output names block 0x2222"
+        )),
+        "{derived}"
+    );
+}
+
+/// A derive host that fails: the file is posted, the failure logged.
+#[test]
+fn a_failed_derivation_is_logged_after_the_post() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    tools.derive.as_mut().unwrap().ssh = script(dir.path(), "ssh-down", "exit 255");
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(mock.requests().len(), 3, "posted at once");
+    let derived = derive_log(dir.path());
+    assert!(
+        derived.contains(&format!(
+            "ETHPROOFS VERIFY FAILED AFTER POST block {BLOCK} proof_id 5: derive: mktemp failed"
+        )),
+        "{derived}"
+    );
+    assert!(tools.fixed.as_ref().unwrap().digest(FIXED_ENTRY).is_none());
 }

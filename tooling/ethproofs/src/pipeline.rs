@@ -39,21 +39,19 @@ pub struct Tools {
     pub converter: PathBuf,
     /// `ethrex-replay` (only for [`Witness::Rpc`]).
     pub replay: Option<PathBuf>,
-    /// The run's enrolled fixed-key entries (each listed
-    /// in the key manifest). With it the cli proves with `--fixed
-    /// --fixed-entries DIR`: a block whose entry is enrolled proves on route
-    /// 2's fixed chain, any other on the ordinary chain. A fixed file is
-    /// verified under its entry, with the manifest, before it is posted.
+    /// The run's fixed-key entries. With it the cli proves with `--fixed`:
+    /// an eligible block proves on route 2's fixed chain. A fixed file of a
+    /// READY entry (loaded by the verifier) is verified before it is posted;
+    /// any other is posted at once, its entry derived on [`Self::derive`],
+    /// then verified ([`Deriver`]).
     pub fixed: Option<crate::fixed::Catalog>,
-    /// The cuda-less `cli` the fixed verifier runs (the entries are built
-    /// by it: the chain-code stamp names its features). `cli` when unset.
+    /// The cuda-less `cli` the fixed verifier runs (the verifier is CPU-only;
+    /// the entries are built by it: the chain-code stamp names its features).
+    /// Required with fixed entries.
     pub verifier_cli: Option<PathBuf>,
-}
-
-impl Tools {
-    fn fixed_entries(&self) -> Option<&Path> {
-        self.fixed.as_ref().map(|c| c.entries.as_path())
-    }
+    /// Where a missing entry is derived (`cli fixed-key`), off the proving
+    /// hosts. Required with fixed entries.
+    pub derive: Option<crate::fixed::DeriveHost>,
 }
 
 /// A compression code as the prover names it: 1 to 5, and 6, c5w3 (the
@@ -530,7 +528,11 @@ pub fn run_block(
         .inspect_err(|error| {
             let _ = writeln!(log, "Block {} failed: {error}", job.block_number);
         })?;
-    let verifier = Verifier::build(tools, &job.elf, &job.work_dir, job.compression)?;
+    let verifier = Verifier::build(tools, &job.elf, &job.work_dir, job.compression)?.with_fixed(
+        tools,
+        &job.elf,
+        &job.work_dir,
+    )?;
     if announce(job, Stage::Proving, sink, log, &mut statuses.outcomes)? {
         return Ok(None);
     }
@@ -891,7 +893,9 @@ pub struct Verifier {
     /// The guest's part of the id, before the compression.
     elf_id: String,
     /// The resident fixed verifier, with fixed entries.
-    fixed: Option<Mutex<crate::fixed::ResidentVerifier>>,
+    fixed: Option<Arc<Mutex<crate::fixed::ResidentVerifier>>>,
+    /// Derives and verifies the posted fixed files of missing entries.
+    deriver: Option<Deriver>,
     /// The cluster CLI path verifies the embedded statement with `--statement -`.
     cluster: bool,
 }
@@ -925,16 +929,43 @@ impl Verifier {
                 .map_or_else(String::new, |(elf, _)| elf.to_owned()),
             id,
             fixed: None,
+            deriver: None,
             cluster: false,
         })
     }
 
-    /// Verify fixed files with this resident verifier.
-    pub fn with_fixed(self, resident: crate::fixed::ResidentVerifier) -> Self {
-        Self {
-            fixed: Some(Mutex::new(resident)),
+    /// With fixed entries: the resident fixed verifier (the cuda-less
+    /// `verifier_cli`) over the run's pinned entries, and the deriver of
+    /// missing entries on the derive host. Unchanged without fixed entries.
+    pub fn with_fixed(self, tools: &Tools, elf: &Path, run_dir: &Path) -> Result<Self, String> {
+        let Some(catalog) = &tools.fixed else {
+            return Ok(self);
+        };
+        let cli = tools
+            .verifier_cli
+            .as_ref()
+            .ok_or("fixed entries need the cuda-less verifier cli")?;
+        let derive = tools
+            .derive
+            .clone()
+            .ok_or("fixed entries need a derive host")?;
+        let resident = Arc::new(Mutex::new(crate::fixed::ResidentVerifier::start(
+            cli,
+            elf,
+            catalog.clone(),
+            &run_dir.join("fixed-verifier.log"),
+        )?));
+        let deriver = Deriver::start(
+            Arc::clone(&resident),
+            catalog.clone(),
+            derive,
+            run_dir.join("fixed-derive"),
+        )?;
+        Ok(Self {
+            fixed: Some(resident),
+            deriver: Some(deriver),
             ..self
-        }
+        })
     }
 
     /// Use the cluster CLI verifier for both range and one-card files.
@@ -1032,29 +1063,53 @@ fn finish(
 
     let cycles = Some(cycles);
 
-    // A fixed-chain file is verified under its enrolled entry BEFORE the
-    // post: its verified output must name this block on mainnet.
+    // A fixed-chain file of a READY entry (loaded by the verifier) is
+    // verified BEFORE the post: its verified output must name this block on
+    // mainnet. Any other fixed file is posted at once; its entry is derived
+    // and the file verified after the post ([`Deriver`]).
+    let proof_blake3 = blake3::hash(&proof).to_hex().to_string();
+    let mut miss = None;
     let fixed = match kind {
         parse::FileKind::Fixed => {
-            let verify_start = Instant::now();
-            let fixed = verify_fixed(
-                job,
-                tools,
-                verifier,
-                &proof_path,
-                fixed_entry.as_deref(),
-                expected_hash,
-            )
-            .map_err(|e| format!("ETHPROOFS FIXED VERIFY FAILED block {n}: {e}"))?;
-            timeline.mark(Event::VerifyEnd);
-            let _ = writeln!(
-                log,
-                "ETHPROOFS FIXED VERIFIED block {n}: entry {} ({}) in {} ms",
-                fixed.name,
-                fixed.entry_blake3,
-                verify_start.elapsed().as_millis()
-            );
-            Some((fixed, verify_start.elapsed().as_millis() as u64))
+            let (resident, catalog) = match (&verifier.fixed, &tools.fixed) {
+                (Some(resident), Some(catalog)) => (resident, catalog),
+                _ => {
+                    return Err(format!(
+                        "ETHPROOFS FIXED VERIFY FAILED block {n}: a fixed-chain file, and this \
+                         client has no fixed entries"
+                    ));
+                }
+            };
+            let name = fixed_entry.clone().ok_or_else(|| {
+                format!(
+                    "ETHPROOFS FIXED VERIFY FAILED block {n}: the prover named no fixed entry \
+                     for its fixed-chain file"
+                )
+            })?;
+            if catalog.digest(&name).is_none() {
+                miss = Some(name);
+                None
+            } else {
+                let verify_start = Instant::now();
+                let fixed = verify_fixed(
+                    resident,
+                    &name,
+                    &proof_path,
+                    &proof_blake3,
+                    profile,
+                    expected_hash,
+                )
+                .map_err(|e| format!("ETHPROOFS FIXED VERIFY FAILED block {n}: {e}"))?;
+                timeline.mark(Event::VerifyEnd);
+                let _ = writeln!(
+                    log,
+                    "ETHPROOFS FIXED VERIFIED block {n}: entry {} ({}) in {} ms",
+                    fixed.name,
+                    fixed.entry_blake3,
+                    verify_start.elapsed().as_millis()
+                );
+                Some((fixed, verify_start.elapsed().as_millis() as u64))
+            }
         }
         parse::FileKind::Block | parse::FileKind::Range => None,
     };
@@ -1069,6 +1124,13 @@ fn finish(
             compression_word(profile),
             fixed.name,
             fixed.entry_blake3
+        ),
+        // Posted before its entry is ready: the name only.
+        (parse::FileKind::Fixed, None) => format!(
+            "{}:{}:fixed:{}",
+            verifier.elf_id,
+            compression_word(profile),
+            miss.as_deref().unwrap_or("unnamed")
         ),
         (parse::FileKind::Range, None) => format!("{}:range", verifier.id),
         _ => verifier.id.clone(),
@@ -1131,6 +1193,33 @@ fn finish(
     let verification = if let Some((_, ms)) = fixed {
         // Verified before the post.
         Ok(ms)
+    } else if let Some(name) = miss {
+        // Posted: the entry is derived and the posted bytes verified in the
+        // background, one derivation at a time.
+        let proof_id = match outcomes.last() {
+            Some((Stage::Proved, PostOutcome::Accepted { proof_id: Some(id) })) => id.to_string(),
+            _ => "n/a".into(),
+        };
+        let deriver = verifier
+            .deriver
+            .as_ref()
+            .ok_or("a fixed file of a missing entry, and no deriver")?;
+        deriver.queue(DeriveTask {
+            block: n,
+            elf: job.elf.clone(),
+            proof: proof.clone(),
+            name: name.clone(),
+            proof_blake3: proof_blake3.clone(),
+            compression: profile,
+            expected_hash,
+            proof_id,
+        })?;
+        let _ = writeln!(
+            log,
+            "ETHPROOFS FIXED POSTED BEFORE CHECK block {n}: entry {name} not ready; derive and \
+             verify queued"
+        );
+        Ok(0)
     } else if verifier.cluster {
         // A cluster run's file, a range archive or a one-card file: the
         // verifier reads the kind from its header and checks the proof, then
@@ -1228,7 +1317,7 @@ fn finish(
     }))
 }
 
-/// A fixed-chain file verified under its enrolled entry.
+/// A fixed-chain file verified under its ready entry.
 struct FixedVerified {
     /// The entry's catalog name (`cli prove --fixed`'s `Fixed entry:`).
     name: String,
@@ -1236,84 +1325,172 @@ struct FixedVerified {
     entry_blake3: String,
 }
 
-/// The fixed verify of the entry the prover named: the resident verifier
-/// (every enrolled entry loaded once) when the run has one, else one `cli
-/// verify --fixed-key --key-manifest` process. Either prints the output only
-/// after the proof verified; it must name the selected block and mainnet's
-/// chain configuration.
+/// The fixed verify of the ready entry `name` by the resident verifier: the
+/// reply echoes the BLAKE3 of the posted bytes (`proof_blake3`), the entry's
+/// and the file's `compression`; the verified output must name the selected
+/// block and mainnet's chain configuration.
 fn verify_fixed(
-    job: &BlockJob,
-    tools: &Tools,
-    verifier: &Verifier,
+    resident: &Mutex<crate::fixed::ResidentVerifier>,
+    name: &str,
     proof_path: &Path,
-    name: Option<&str>,
+    proof_blake3: &str,
+    compression: u8,
     expected_hash: BlockHash,
 ) -> Result<FixedVerified, String> {
-    let n = job.block_number;
-    let catalog = tools
-        .fixed
-        .as_ref()
-        .ok_or("a fixed-chain file (version 6), and this client has no fixed entries")?;
-    let name = name.ok_or("the prover named no fixed entry for its fixed-chain file")?;
-    let entry_blake3 = catalog
-        .blake3
-        .get(name)
-        .ok_or_else(|| format!("no enrolled entry {name}"))?
-        .clone();
-    let (chain, verified) = match &verifier.fixed {
-        Some(resident) => {
-            let accepted = resident
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .verify(name, proof_path, VERIFY_TIMEOUT)?;
-            (accepted.chain_config_hash, accepted.block_hash)
-        }
-        None => {
-            let entry = catalog.entries.join(format!("{name}.r2fk"));
-            let ran = run_side(
-                tools.verifier_cli.as_ref().unwrap_or(&tools.cli),
-                &[
-                    "verify".as_ref(),
-                    proof_path.as_os_str(),
-                    job.elf.as_os_str(),
-                    "--fixed-key".as_ref(),
-                    entry.as_os_str(),
-                    "--key-manifest".as_ref(),
-                    catalog.manifest.as_os_str(),
-                    "--chain-config-hash".as_ref(),
-                    MAINNET_CONFIG_HASH.as_ref(),
-                ],
-                &job.work_dir.join(format!("verify_{n}.log")),
-                VERIFY_TIMEOUT,
-            )?;
-            if !ran.stdout.contains("FIXED VERIFY ACCEPTED") {
-                return Err("the fixed verifier did not accept the file".into());
-            }
-            let chain = ran
-                .stdout
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("Chain configuration hash: "))
-                .unwrap_or_default()
-                .to_owned();
-            let verified =
-                parse::verified_hash(&ran.stdout).ok_or("the fixed verifier printed no output")?;
-            (chain, verified)
-        }
-    };
-    if chain != MAINNET_CONFIG_HASH {
+    let mut resident = resident.lock().unwrap_or_else(PoisonError::into_inner);
+    let accepted = resident.verify(name, proof_path, proof_blake3, compression, VERIFY_TIMEOUT)?;
+    if accepted.chain_config_hash != MAINNET_CONFIG_HASH {
         return Err("the verified statement is not mainnet's chain configuration".into());
     }
-    if verified != expected_hash {
+    if accepted.block_hash != expected_hash {
         return Err(format!(
             "the verified output names block {}, not {}",
-            parse::hex(&verified),
+            parse::hex(&accepted.block_hash),
             parse::hex(&expected_hash)
         ));
     }
+    let entry_blake3 = resident
+        .catalog()
+        .digest(name)
+        .ok_or_else(|| format!("no ready entry {name}"))?;
     Ok(FixedVerified {
         name: name.to_owned(),
         entry_blake3,
     })
+}
+
+/// A posted fixed file whose entry was not ready.
+pub(crate) struct DeriveTask {
+    block: u64,
+    elf: PathBuf,
+    /// The posted bytes.
+    proof: Vec<u8>,
+    name: String,
+    proof_blake3: String,
+    compression: u8,
+    expected_hash: BlockHash,
+    proof_id: String,
+}
+
+/// One thread that derives missing entries on the derive host, one at a time
+/// in posting order, and verifies each posted file: a task whose entry is
+/// ready by its turn (an earlier task of the tuple derived it) is only
+/// verified, so a tuple is derived once. Each outcome is one line on stderr
+/// and in `<dir>/derive.log`; a failed check is `ETHPROOFS VERIFY FAILED
+/// AFTER POST`, as on the ordinary path. Dropping it finishes the queue.
+pub(crate) struct Deriver {
+    tx: Option<Sender<DeriveTask>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Deriver {
+    fn start(
+        resident: Arc<Mutex<crate::fixed::ResidentVerifier>>,
+        catalog: crate::fixed::Catalog,
+        host: crate::fixed::DeriveHost,
+        dir: PathBuf,
+    ) -> Result<Self, String> {
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let (tx, rx) = mpsc::channel::<DeriveTask>();
+        let worker = thread::Builder::new()
+            .name("fixed-deriver".into())
+            .spawn(move || {
+                for task in rx {
+                    let line = derive_and_verify(&resident, &catalog, &host, &dir, &task);
+                    eprintln!("{line}");
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dir.join("derive.log"))
+                    {
+                        let _ = writeln!(f, "{line}");
+                    }
+                }
+            })
+            .map_err(|e| format!("cannot start the deriver: {e}"))?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+
+    fn queue(&self, task: DeriveTask) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .and_then(|tx| tx.send(task).ok())
+            .ok_or_else(|| "the deriver has stopped".to_string())
+    }
+}
+
+impl Drop for Deriver {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// One [`DeriveTask`]: the entry derived (unless ready by now), pinned,
+/// loaded, then the posted bytes verified under it. The outcome's line.
+fn derive_and_verify(
+    resident: &Mutex<crate::fixed::ResidentVerifier>,
+    catalog: &crate::fixed::Catalog,
+    host: &crate::fixed::DeriveHost,
+    dir: &Path,
+    task: &DeriveTask,
+) -> String {
+    let n = task.block;
+    let name = &task.name;
+    let start = Instant::now();
+    let proof_path = dir.join(format!("proof_{n}.bin"));
+    let mut derived = String::new();
+    let result = (|| {
+        fs::write(&proof_path, &task.proof)
+            .map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
+        if catalog.digest(name).is_none() {
+            let t = Instant::now();
+            let bytes = host.derive(
+                &task.elf,
+                &proof_path,
+                n,
+                name,
+                &dir.join(format!("derive_{n}.log")),
+            )?;
+            let digest = catalog.pin(name, &bytes)?;
+            resident
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .load(name, &digest, VERIFY_TIMEOUT)?;
+            derived = format!(
+                "; entry derived and loaded in {:.1} s",
+                t.elapsed().as_secs_f64()
+            );
+        }
+        verify_fixed(
+            resident,
+            name,
+            &proof_path,
+            &task.proof_blake3,
+            task.compression,
+            task.expected_hash,
+        )
+    })();
+    let _ = fs::remove_file(&proof_path);
+    match result {
+        Ok(fixed) => format!(
+            "ETHPROOFS FIXED VERIFIED AFTER POST block {n} proof_id {}: entry {} ({}) in {} ms{derived}",
+            task.proof_id,
+            fixed.name,
+            fixed.entry_blake3,
+            start.elapsed().as_millis()
+        ),
+        Err(reason) => format!(
+            "ETHPROOFS VERIFY FAILED AFTER POST block {n} proof_id {}: {}{derived}",
+            task.proof_id,
+            reason.replace(['\r', '\n'], " ")
+        ),
+    }
 }
 
 fn prove_input(
@@ -1351,11 +1528,13 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
     let mut command = Command::new(&tools.cli);
-    // Route 2's fixed chain proves on one card in the default card mode: the
-    // card list (indexed cards) refuses it by name, so it is left unset with
-    // fixed entries and the host exposes the one card.
+    // Route 2's fixed chain proves on one card in the default card mode: a
+    // card list (indexed cards) is not taken by the fixed decision, so an
+    // inherited one is removed with fixed entries.
     if tools.fixed.is_none() {
         command.env("LAMBDA_VM_CARDS", "0");
+    } else {
+        command.env_remove("LAMBDA_VM_CARDS");
     }
     command.args([
         "prove".as_ref(),
@@ -1368,8 +1547,8 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
         compression.as_ref(),
         "--time".as_ref(),
     ] as [&std::ffi::OsStr; 9]);
-    if let Some(dir) = tools.fixed_entries() {
-        command.arg("--fixed").arg("--fixed-entries").arg(dir);
+    if tools.fixed.is_some() {
+        command.arg("--fixed");
     }
     let ran = run_command(
         affinity::prover(&mut command),

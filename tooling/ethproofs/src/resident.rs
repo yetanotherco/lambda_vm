@@ -16,9 +16,9 @@ pub struct ResidentProver {
     compression: u8,
     /// Two-machine mode: the `cli` coordinates this topology's workers.
     topology: Option<PathBuf>,
-    /// Fixed keys: `prove --fixed --fixed-entries DIR` (one machine, or the
-    /// pair's coordinator, whose closing levels are one card's).
-    fixed_entries: Option<PathBuf>,
+    /// Fixed keys: `prove --fixed` (one machine, or the pair's coordinator,
+    /// whose closing levels are one card's).
+    fixed: bool,
     /// One capped log for every session of the run: the prover's stderr and
     /// its result lines. A dead session's stderr reader may still drain into
     /// it while the next session starts; one instance rotates it once.
@@ -44,7 +44,7 @@ impl ResidentProver {
         work_dir: &Path,
         compression: u8,
         topology: Option<&Path>,
-        fixed_entries: Option<&Path>,
+        fixed: bool,
     ) -> Result<Self, String> {
         let output_dir = std::path::absolute(work_dir.join("proofs"))
             .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
@@ -62,7 +62,7 @@ impl ResidentProver {
             output_dir,
             compression,
             topology: topology.map(Path::to_owned),
-            fixed_entries: fixed_entries.map(Path::to_owned),
+            fixed,
             log: Arc::new(Mutex::new(log)),
             log_path,
             session: None,
@@ -123,10 +123,13 @@ impl Session {
         let log_path = prover.log_path.clone();
         let mut command = Command::new(&prover.cli);
         // Route 2's fixed chain proves on one card in the default card mode:
-        // the card list (indexed cards) refuses it by name, so it is left
-        // unset with fixed entries and the host exposes the one card.
-        if prover.fixed_entries.is_none() {
+        // a card list (indexed cards) is not taken by the fixed decision, so
+        // one machine's prover with fixed entries runs with none, even an
+        // inherited one. The pair's coordinator keeps its environment.
+        if !prover.fixed {
             command.env("LAMBDA_VM_CARDS", "0");
+        } else if prover.topology.is_none() {
+            command.env_remove("LAMBDA_VM_CARDS");
         }
         without_secrets(affinity::prover(&mut command))
             .arg("prove")
@@ -141,8 +144,8 @@ impl Session {
                 .arg(topology),
             None => command.args(["--time", "--compression", &prover.compression.to_string()]),
         };
-        if let Some(dir) = &prover.fixed_entries {
-            command.arg("--fixed").arg("--fixed-entries").arg(dir);
+        if prover.fixed {
+            command.arg("--fixed");
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -338,7 +341,7 @@ done
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut prover =
-            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, None).unwrap();
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, false).unwrap();
         let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
         let first = pid(&prover);
         let timeout = Duration::from_secs(5);
@@ -399,7 +402,7 @@ done
         .unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut prover =
-            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, None).unwrap();
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 4, None, false).unwrap();
         let input = work.path().join("block-7/input_7.bin");
         let timeout = Duration::from_secs(5);
         let error = prover.prove(&input, timeout).err().unwrap();
