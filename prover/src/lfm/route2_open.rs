@@ -1230,6 +1230,8 @@ pub(crate) fn f_column_cap(
     let tight = tight_f_column_cap(n_f, pos);
     match profile {
         super::route2_routing::R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
+        // A pair statement's F groups: the single F cap at every position.
+        super::route2_routing::R2Profile::Pair => column_cap('F').expect("the F cap"),
         _ => tight,
     }
 }

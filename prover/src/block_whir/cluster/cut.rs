@@ -156,22 +156,10 @@ pub(super) fn floor_windows(window: usize) -> usize {
 /// of 2^20 cycles (6 CPU tables of 2^21 rows), so the prefix range closes only full CPU groups.
 const GRID_CYCLES: usize = 12 << 20;
 
-/// Whether this process's current attempt is a route-2 pair (set from the request on the
-/// coordinator and from Start on the worker, before the count pass; one attempt at a time).
-static PAIR_GRID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Set the pair's grid for the attempt about to start ([`PAIR_GRID`]).
-pub(super) fn set_pair_grid(on: bool) {
-    PAIR_GRID.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The grid in windows: 1 (no grid) off a route-2 pair attempt, or when the window does not
-/// divide it.
-fn grid_windows(window: usize) -> usize {
-    if PAIR_GRID.load(std::sync::atomic::Ordering::Relaxed)
-        && window > 0
-        && GRID_CYCLES % window == 0
-    {
+/// The grid in windows: 1 (no grid) off a route-2 pair attempt (`grid` false: the attempt's
+/// [`super::range::LateCut::grid`]), or when the window does not divide it.
+fn grid_windows(window: usize, grid: bool) -> usize {
+    if grid && window > 0 && GRID_CYCLES % window == 0 {
         GRID_CYCLES / window
     } else {
         1
@@ -373,6 +361,11 @@ fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usiz
 /// fewer windows than machines takes [`short_block`]'s cuts. Integer
 /// arithmetic only: the same counts give the same cut on every machine.
 pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights) -> Placed {
+    place_on(counts, workers, window, w, 1)
+}
+
+/// [`place`] on a grid of `g` windows (1: no grid): two machines' cut is the best grid cut.
+fn place_on(counts: &Counts, workers: usize, window: usize, w: &Weights, g: usize) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
     let cost: Vec<u64> = (0..n).map(|i| counts.cost(i, window, w)).collect();
@@ -441,7 +434,6 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
     } else {
         cuts
     };
-    let g = grid_windows(window);
     let cuts = if workers == 1 && g > 1 {
         (lowest..n)
             .filter(|c| c % g == 0)
@@ -833,6 +825,11 @@ fn staged_time(m: &Staged, sums: &StagedSums, bounds: &[usize]) -> (u64, Vec<u64
 /// windows than machines takes [`short_block`]'s cuts. Integer arithmetic
 /// only.
 pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &Staged) -> Placed {
+    place_staged_on(counts, workers, window, m, 1)
+}
+
+/// [`place_staged`] on a grid of `g` windows (1: no grid).
+fn place_staged_on(counts: &Counts, workers: usize, window: usize, m: &Staged, g: usize) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
     let sums = StagedSums::new(counts, window, m);
@@ -844,7 +841,6 @@ pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &S
         return Placed { cuts, times };
     }
     let mut best: Option<(u64, Vec<usize>, Vec<u64>)> = None;
-    let g = grid_windows(window);
     let on_grid = (lowest.max(workers)..n).any(|c| c % g == 0);
     for c in (lowest.max(workers))..n {
         if on_grid && c % g != 0 {
@@ -980,10 +976,11 @@ fn placed_cuts(
     window: usize,
     rule: &CutRule,
     seconds: f64,
+    g: usize,
 ) -> Vec<usize> {
     let placed = match rule.placement() {
-        Placement::Sum(w) => place(counts, workers, window, w),
-        Placement::Staged(m) => place_staged(counts, workers, window, m),
+        Placement::Sum(w) => place_on(counts, workers, window, w, g),
+        Placement::Staged(m) => place_staged_on(counts, workers, window, m, g),
     };
     eprintln!("{}", describe(counts, &placed, seconds, rule.id()));
     placed.cuts
@@ -1008,6 +1005,7 @@ pub(crate) fn rule_cuts(
             window,
             rule,
             t.elapsed().as_secs_f64(),
+            1,
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)
@@ -1167,7 +1165,7 @@ pub(super) fn place_late(
         };
         // On the grid the best cut is the best grid cut at or above the bound's grid floor
         // (below the bound the modelled join start falls with every window).
-        late.set_lower(bound - bound % grid_windows(window));
+        late.set_lower(bound - bound % grid_windows(window, late.grid()));
     });
     let placed = match counts {
         Ok(counts) => Ok(placed_cuts(
@@ -1176,6 +1174,7 @@ pub(super) fn place_late(
             window,
             rule,
             t.elapsed().as_secs_f64(),
+            grid_windows(window, late.grid()),
         )),
         Err(CountEnd::Refused(refused)) => {
             even_cuts(program, input, window, workers, &refused, stop)

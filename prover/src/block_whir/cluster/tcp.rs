@@ -1049,8 +1049,6 @@ impl<'a> Coordinator<'a> {
                 "route 2 pair: the fixed chain takes one worker and the coordinator",
             ));
         }
-        // The pair's cut on the 12-window grid, set before the count pass starts.
-        super::cut::set_pair_grid(fixed != FIXED_OFF);
         let elf = guest.program().elf;
         let session = guest.session();
         let attempt = wire::random().map_err(fail)?;
@@ -4251,8 +4249,6 @@ fn serve_attempt(
     .map_err(fail)
     .inspect_err(report_refusal)?;
     let window = validate_start(&start, topology, format).inspect_err(report_refusal)?;
-    // The pair's cut on the 12-window grid, set before the count pass starts.
-    super::cut::set_pair_grid(start.fixed != FIXED_OFF);
     let (elf, inputs) = receive_inputs(
         socket,
         &mut reader,
@@ -4290,7 +4286,8 @@ fn serve_attempt(
     let cancelled = AtomicBool::new(false);
     // Automatic cuts start once the job's private input has been checked.
     let auto = start.cuts.is_empty();
-    let early_late = range::LateCut::new(commit_deadline);
+    // A pair-fixed attempt's cut lies on the 12-window grid (a parameter of its placement).
+    let early_late = range::LateCut::new(commit_deadline).with_grid(start.fixed != FIXED_OFF);
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
             let (inputs, early_late, cancelled) = (&inputs, &early_late, &cancelled);
@@ -4562,7 +4559,9 @@ pub(crate) fn prove_range_levels(
     };
     // `windows auto` / `windows staged`: the count pass starts at
     // `input-checked`, while the workers connect ([`EarlyPass`]).
-    let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit);
+    // A pair-fixed attempt's cut lies on the 12-window grid (a parameter of its placement).
+    let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit)
+        .with_grid(fixed != crate::lfm::levels::FixedRequest::Off);
     std::thread::scope(|outer| {
         let early_late = &early_late;
         let mut early = None;
@@ -4881,7 +4880,7 @@ fn prove_ranges_with(
     // Range levels label each group by owner: the coordinator commits its
     // streamed groups as they close, with no base to wait for.
     let job = if auto {
-        range::Job::last_late(id, range::LateCut::new(deadline))
+        range::Job::last_late(id, range::LateCut::new(deadline).with_grid(pair_fixed))
     } else {
         range::Job::new(cuts, id, None)
     }
@@ -5447,7 +5446,7 @@ fn serve_range(
             // Every first cut is at least one window in (`validate_cuts`
             // refuses 0, and every placement starts at 1): window 0 is this
             // range's before the pass has a bound.
-            let end = range::LateCut::new(worker.commit_deadline);
+            let end = range::LateCut::new(worker.commit_deadline).with_grid(worker.fixed);
             end.set_lower(1);
             (
                 range::Job::first_late(Some(worker), end).with_owner_labels(&[], window),

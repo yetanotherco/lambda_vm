@@ -388,7 +388,11 @@ fn b2l_data_counter_matches_the_reference_at_any_count() {
     // Equal residues (the same block and chaining value) at different counts differ.
     outputs.sort_unstable();
     outputs.dedup();
-    assert_eq!(outputs.len(), 2 * cases.len() - 2, "only the two equal counts agree");
+    assert_eq!(
+        outputs.len(),
+        2 * cases.len() - 2,
+        "only the two equal counts agree"
+    );
     // Whole hashes in the data-counter mode, from zero words and from nonzero ones.
     let long: Vec<u8> = (0..700u32).map(|i| (i * 11 + 5) as u8).collect();
     for len in [0usize, 3, 128, 129, 300, 700] {
@@ -406,7 +410,11 @@ fn b2l_data_counter_matches_the_reference_at_any_count() {
     }
     let immediate = build(&hash_ops(&long, 40, 100));
     for row in &immediate.heads {
-        assert!(row[head::CTR..head::PREP_WIDTH].iter().all(|x| *x == FE::zero()));
+        assert!(
+            row[head::CTR..head::PREP_WIDTH]
+                .iter()
+                .all(|x| *x == FE::zero())
+        );
         assert!(row[head::TB..].iter().all(|x| *x == FE::zero()));
     }
 }
@@ -483,7 +491,12 @@ fn b2l_data_counter_tampering_is_refused() {
     // field's `−3`), or a nonzero third lane.
     for bad in [
         [FE::from(1u64 << 32), FE::zero(), FE::zero(), FE::zero()],
-        [FE::zero() - FE::from(3u64), FE::zero(), FE::zero(), FE::zero()],
+        [
+            FE::zero() - FE::from(3u64),
+            FE::zero(),
+            FE::zero(),
+            FE::zero(),
+        ],
         [FE::from(7u64), FE::zero(), FE::one(), FE::zero()],
     ] {
         use crate::lfm::builder::{B2Count, B2Cv, B2Half};
@@ -650,8 +663,13 @@ fn emit_hash_with(
     let count = |i: usize| msg.len().min(BLOCK_BYTES * (i + 1)) as u64;
     let base = (0..n).find(|&i| data(i)).map(|i| count(i) / 2);
     let base_cell = base.map(|v| {
-        b.digest_const([FE::from(v & 0xFFFF_FFFF), FE::from(v >> 32), FE::zero(), FE::zero()])
-            .as_cell()
+        b.digest_const([
+            FE::from(v & 0xFFFF_FFFF),
+            FE::from(v >> 32),
+            FE::zero(),
+            FE::zero(),
+        ])
+        .as_cell()
     });
     let mut padded = msg.to_vec();
     padded.resize(n * BLOCK_BYTES, 0);

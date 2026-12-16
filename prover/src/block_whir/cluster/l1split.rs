@@ -597,7 +597,7 @@ mod tests {
         let whole =
             prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
                 .expect("the whole level proves");
-        let plan = [7u8; 32];
+        let plan = [7u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let named = std::sync::OnceLock::new();
         named.set(plan).unwrap();
         let attempt = [9u8; 16];

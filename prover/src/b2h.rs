@@ -197,6 +197,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: &[],
+            split: None,
         };
         let config = crate::lfm::wlfm::wlfm_config(crate::lfm::wlfm::WlfmRate::Two, &[(4, 1)]);
         let tag = b"tag";

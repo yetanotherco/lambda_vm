@@ -48,6 +48,9 @@ pub(in crate::block_whir) struct LateCut {
     deadline: Instant,
     /// Set by [`Self::cancel`].
     cancelled: AtomicBool,
+    /// Route 2 pair: the attempt's cut lies on the 12-window grid ([`Self::with_grid`]), a
+    /// parameter of this attempt's placement.
+    grid: bool,
 }
 
 /// How often [`LateCut::follow`] looks for its own cancellation.
@@ -61,7 +64,19 @@ impl LateCut {
             changed: std::sync::Condvar::new(),
             deadline,
             cancelled: AtomicBool::new(false),
+            grid: false,
         }
+    }
+
+    /// Route 2 pair: this attempt's cut on the 12-window grid (`on`: a pair-fixed attempt).
+    pub fn with_grid(mut self, on: bool) -> Self {
+        self.grid = on;
+        self
+    }
+
+    /// Whether this attempt's cut lies on the 12-window grid.
+    pub fn grid(&self) -> bool {
+        self.grid
     }
 
     /// The attempt's deadline for this cut.

@@ -125,6 +125,8 @@ pub(crate) struct Desc {
     pub local: bool,
     pub argue: ArgueFormat,
     pub stack: StackVars,
+    /// Route 2 pair: the statement states a split record (its profile is [`R2Profile::Pair`]).
+    pub pair: bool,
 }
 
 impl Desc {
@@ -142,6 +144,7 @@ impl Desc {
             local: frame.local_base.is_some(),
             argue: frame.config.format.argue,
             stack: frame.config.format.stack,
+            pair: frame.split.is_some(),
         })
     }
 
@@ -235,6 +238,7 @@ impl Desc {
             local: kf.local_base.is_some(),
             argue: kf.stacks.config.format.argue,
             stack: kf.stacks.config.format.stack,
+            pair: statement.split.is_some(),
         };
         Ok((kf, desc))
     }
@@ -701,7 +705,7 @@ pub(crate) fn admit(
             })
             .collect()
     };
-    let profile = route2_routing::R2Profile::select(&classes, &group_cols, &routed);
+    let profile = route2_routing::R2Profile::select(&classes, &group_cols, &routed, d.pair);
     if enforce.rule5 {
         for route in routed {
             let rcaps = (profile.rect_caps())(route.class)
@@ -862,6 +866,7 @@ pub(crate) mod tests {
             local: true,
             argue: config.format.argue,
             stack: config.format.stack,
+            pair: false,
         };
         let named = "group 0: class W with a local sender";
         match admit(&desc(0), Enforce::ALL, None) {
@@ -1706,7 +1711,7 @@ pub(crate) mod census {
         let pages = crate::lfm::route2_key_build::elf_frame_pages(&elf).expect("pages");
         let other = |p: R2Profile| match p {
             R2Profile::Tight => R2Profile::Overflow,
-            R2Profile::Overflow => R2Profile::Tight,
+            R2Profile::Overflow | R2Profile::Pair => R2Profile::Tight,
         };
         let mut seen = [0usize; 2];
         for (name, st) in &sts {

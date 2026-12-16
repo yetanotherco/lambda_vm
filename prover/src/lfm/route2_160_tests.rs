@@ -272,6 +272,11 @@ mod descriptor {
             &seed,
             &output,
             legacy,
+            &crate::block_whir::slot_plan::split_labels(
+                &CLASSES.chars().map(Some).collect::<Vec<_>>(),
+                None,
+            )
+            .expect("labels"),
         )
         .expect("v5");
         (digest, arena)

@@ -1015,10 +1015,7 @@ impl B2CursorSponge {
         let zero = b.felt_const(FE::zero());
         let one = b.felt_const(FE::one());
         let iv = crypto::hash::blake2b::b2_param_iv(usize::from(Self::OUTLEN));
-        let lanes: Vec<u64> = iv
-            .iter()
-            .flat_map(|w| [w & 0xffff_ffff, w >> 32])
-            .collect();
+        let lanes: Vec<u64> = iv.iter().flat_map(|w| [w & 0xffff_ffff, w >> 32]).collect();
         let cv = core::array::from_fn(|w| {
             b.digest_const(core::array::from_fn(|l| FE::from(lanes[4 * w + l])))
                 .as_cell()
@@ -2582,7 +2579,8 @@ mod b2_tests {
         let pending: [Felt; 32] = core::array::from_fn(|_| hint(&mut b));
         let cursor = hint(&mut b);
         let p = hint(&mut b);
-        let mut piece = |b: &mut LfmBuilder, n: usize| -> Vec<Felt> { (0..n / 4).map(|_| hint(b)).collect() };
+        let mut piece =
+            |b: &mut LfmBuilder, n: usize| -> Vec<Felt> { (0..n / 4).map(|_| hint(b)).collect() };
         let pa = piece(&mut b, a.len());
         let pb = piece(&mut b, bb.len());
         let pc = piece(&mut b, c.len());
@@ -2653,7 +2651,10 @@ mod b2_tests {
     fn the_b2_cursor_sponge_is_the_native_sponge() {
         let (a, bb, c) = (bytes(1, 200), bytes(2, 48), bytes(3, 136));
         for present in [false, true] {
-            assert_eq!(run(None, &a, &bb, &c, present), native(None, &a, &bb, &c, present));
+            assert_eq!(
+                run(None, &a, &bb, &c, present),
+                native(None, &a, &bb, &c, present)
+            );
             for s_len in [136usize, 168, 248, 256, 264, 1000, 2688] {
                 let s = bytes(9, s_len);
                 assert_eq!(
