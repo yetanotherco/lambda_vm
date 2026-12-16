@@ -2879,6 +2879,7 @@ impl Worker<'_> {
         roots: &[multilinear::whir_commit::Commitment],
         answers: &[crate::tables::types::FEE],
         digest: Digest32,
+        key_context: &str,
     ) -> Result<bool, String> {
         let wait = self.open;
         let ready_sent = AtomicBool::new(false);
@@ -2914,12 +2915,35 @@ impl Worker<'_> {
                 .map_err(|_| "the fixed plan was never derived")?;
             let plan = plan.get().ok_or("the fixed plan")?;
             let t = Instant::now();
+            // Stage 2a on the worker: its level-1 program from its process cache when this tuple
+            // was proved before (the program is one a tuple), else compiled and checked in.
+            use crate::lfm::program_cache;
+            let key = plan.r2_fixed_program_words().map(|words| {
+                program_cache::ProgramKey::of(
+                    "route2-fixed-level1-pair-worker",
+                    &[&words, key_context.as_bytes()],
+                )
+            });
+            let cached = key.as_ref().and_then(program_cache::check_out);
+            let hit = cached.is_some();
             let crate::lfm::levels::Level1Program {
                 program,
                 marks,
                 setup,
-            } = crate::lfm::levels::level1_share_program(plan)?;
+            } = match cached {
+                Some(cached) => crate::lfm::levels::Level1Program {
+                    program: cached.program,
+                    marks: cached.marks,
+                    setup: None,
+                },
+                None => crate::lfm::levels::level1_share_program(plan)?,
+            };
             let programmed = t.elapsed().as_secs_f64();
+            eprintln!(
+                "LEVEL1 SHARE program {} {} in {programmed:.3} s",
+                if hit { "hit" } else { "miss" },
+                key.as_ref().map_or_else(|| "-".to_string(), |k| k.short())
+            );
             let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
             let abort = || decided().is_some();
             // The prepared build beside the execution, as the coordinator's driver makes it.
@@ -2946,7 +2970,14 @@ impl Worker<'_> {
             if pre.artifacts().hasher != hasher {
                 return Err("level 1's build and fill disagree on the hasher".into());
             }
-            drop(program);
+            // The program back into the cache, whole, for the tuple's next block.
+            match key {
+                Some(key) => program_cache::check_in(
+                    key,
+                    program_cache::CachedProgram { program, marks },
+                ),
+                None => drop(program),
+            }
             let Some((filled, at)) = filled?
             else {
                 eprintln!("LEVEL1 SHARE: the coordinator went on alone while level 1 landed");
@@ -3405,6 +3436,9 @@ impl Worker<'_> {
             let (done_tx, done_rx) = mpsc::channel::<()>();
             let own_tx = words_tx.clone();
             let share_settings = witness_settings();
+            // The worker's own process cache of level-1 programs, keyed by the tuple's words, the
+            // format and the options (its level 1 does not depend on the compression).
+            let key_context = format!("{format:?}|{opts:?}");
             let (front_roots, front_answers) = bind.plan.front();
             let owners = &plan.owners;
             let (pieces, piece_bytes) = std::thread::scope(|scope| {
@@ -3422,6 +3456,7 @@ impl Worker<'_> {
                             &front_roots,
                             &front_answers,
                             plan_digest,
+                            &key_context,
                         )
                     });
                     match shared {
