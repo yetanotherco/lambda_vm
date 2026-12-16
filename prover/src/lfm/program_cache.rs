@@ -72,6 +72,9 @@ struct Entry {
     slot: Slot,
     level1_id: Option<Vec<u8>>,
     hits: u64,
+    /// When the entry was last checked in or out (the cache's own counter): the least recent
+    /// cached program is evicted past [`MAX_CACHED`].
+    used: u64,
     /// Other per-key artifacts (the seam: lane 121's closing stack), one a type, shared.
     extras: HashMap<std::any::TypeId, Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -82,9 +85,20 @@ impl Entry {
             slot: Slot::Out,
             level1_id: None,
             hits: 0,
+            used: 0,
             extras: HashMap::new(),
         }
     }
+}
+
+/// The most programs held at once: a route-2 fixed level-1 program holds 6.7-11 GiB (lane 119,
+/// 61d437237), so a resident prover keeps the few most recent tuples.
+pub(crate) const MAX_CACHED: usize = 4;
+
+/// The cache's use counter ([`Entry::used`]).
+fn tick() -> u64 {
+    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 fn cache() -> &'static Mutex<HashMap<ProgramKey, Entry>> {
@@ -128,6 +142,7 @@ pub(crate) fn check_out(key: &ProgramKey) -> Option<CachedProgram> {
     match std::mem::replace(&mut entry.slot, Slot::Out) {
         Slot::In(cached) => {
             entry.hits += 1;
+            entry.used = tick();
             Some(cached)
         }
         Slot::Out => None,
@@ -142,6 +157,24 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     if let Ok(mut map) = cache().lock() {
         let entry = map.entry(key).or_insert_with(Entry::empty);
         entry.slot = Slot::In(cached);
+        entry.used = tick();
+        // Past the bound, the least recently used cached program goes (never the one just in).
+        while map
+            .values()
+            .filter(|e| matches!(e.slot, Slot::In(_)))
+            .count()
+            > MAX_CACHED
+        {
+            let Some(old) = map
+                .iter()
+                .filter(|(k, e)| **k != key && matches!(e.slot, Slot::In(_)))
+                .min_by_key(|(_, e)| e.used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            map.remove(&old);
+        }
     }
 }
 
@@ -214,6 +247,9 @@ pub(crate) fn check_level1_id(key: &ProgramKey, expected: &[u8]) -> Result<(), S
 mod tests {
     use super::*;
 
+    /// The cache is process-wide: its tests take turns.
+    static TURNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn program() -> LfmProgram {
         let mut b = super::super::builder::LfmBuilder::new();
         let one = b.felt_const(crate::tables::types::FE::from(1u64));
@@ -234,6 +270,7 @@ mod tests {
     /// cache is off on a thread that did not ask; a recorded level-1 id refuses another and evicts.
     #[test]
     fn check_out_and_in() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
         let key = ProgramKey::of("test", &[b"check_out_and_in"]);
         check_in(
             key,
@@ -271,6 +308,41 @@ mod tests {
             get_extra::<std::sync::Arc<u32>>(&key).is_none(),
             "with its extras"
         );
+        enable_for_test(false);
+    }
+
+    /// Past [`MAX_CACHED`] programs the least recently used one is evicted, never the newest.
+    #[test]
+    fn the_least_recent_program_goes_past_the_bound() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        enable_for_test(true);
+        let keys: Vec<_> = (0..=MAX_CACHED as u8)
+            .map(|i| ProgramKey::of("bound", &[&[i]]))
+            .collect();
+        for &key in &keys[..MAX_CACHED] {
+            check_in(
+                key,
+                CachedProgram {
+                    program: program(),
+                    marks: vec![0],
+                },
+            );
+        }
+        // Key 0 used again: key 1 is now the least recent.
+        let c = check_out(&keys[0]).expect("cached");
+        check_in(keys[0], c);
+        check_in(
+            keys[MAX_CACHED],
+            CachedProgram {
+                program: program(),
+                marks: vec![0],
+            },
+        );
+        assert!(check_out(&keys[1]).is_none(), "the least recent is evicted");
+        for &key in [keys[0], keys[2], keys[MAX_CACHED]].iter() {
+            let c = check_out(&key).expect("kept");
+            check_in(key, c);
+        }
         enable_for_test(false);
     }
 }

@@ -6627,12 +6627,7 @@ fn prove_block_levels_core<B>(
                 let id = levels[0].build.artifacts.program_id;
                 super::program_cache::record_level1_id(&key, &id);
                 let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
-                let cols: usize = program
-                    .groups
-                    .as_array()
-                    .iter()
-                    .map(|g| g.data.len())
-                    .sum();
+                let cols: usize = program.groups.as_array().iter().map(|g| g.data.len()).sum();
                 eprintln!(
                     "L1CACHE check-in {} instrs {} column felts {cols}",
                     key.short(),
