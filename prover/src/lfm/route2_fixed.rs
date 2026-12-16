@@ -177,6 +177,8 @@ pub(crate) fn keyed_stacks_v2(
 /// shape, and the per-proof inputs taken from the entry: the ELF's pages, the kind facts and
 /// templates, the format's tag.
 pub(crate) struct FixedVerifier {
+    /// Lane 125: whether the entry was loaded keyed (no derivation).
+    pub(crate) keyed: bool,
     pub(crate) entry: crate::lfm::route2_key::FixedKeyEntry,
     pub(crate) artifacts: crate::lfm::wlfm::WlfmArtifacts,
     pub(crate) shape: crate::lfm::wire::TightShape,
@@ -430,15 +432,47 @@ impl FixedVerifier {
         format: &BlockFormat,
         compression: crate::lfm::last_level::ProofCompression,
     ) -> Result<Self, String> {
+        Self::load_as(entry, elf, format, compression, true)
+    }
+
+    /// [`Self::load`]; `check` false (lane 125): an entry that states the level below its last is
+    /// loaded with no derivation of the chain ([`crate::lfm::route2_key_build::load_entry_keyed`]);
+    /// an entry with none is re-derived as before.
+    pub(crate) fn load_as(
+        entry: &[u8],
+        elf: &[u8],
+        format: &BlockFormat,
+        compression: crate::lfm::last_level::ProofCompression,
+        check: bool,
+    ) -> Result<Self, String> {
         refuse_a_fault_build()?;
+        // The keyed load only for an entry that states the level below its last AND was written by
+        // a build of this verifier's own chain code (review F1): any other entry is re-derived.
+        let (stated, stamp) = match crate::lfm::route2_key::FixedKeyEntry::from_bytes(entry) {
+            Ok(e) => (
+                e.prev_shape.is_some(),
+                e.chain_code == crate::lfm::route2_key::chain_code(),
+            ),
+            Err(_) => (false, false),
+        };
+        let keyed = !check && stated && stamp;
+        if !check && stated && !stamp {
+            eprintln!(
+                "FIXED KEY: the entry's chain-code stamp is not this verifier's: the derived load"
+            );
+        }
         guarded("the fixed key's load", || {
-            let (entry, artifacts) =
-                crate::lfm::route2_key_build::load_entry(entry, elf, format, compression)?;
+            let (entry, artifacts) = if !keyed {
+                crate::lfm::route2_key_build::load_entry(entry, elf, format, compression)?
+            } else {
+                crate::lfm::route2_key_build::load_entry_keyed(entry, elf, format, compression)?
+            };
             let shape = crate::lfm::wire::TightShape::of(&artifacts)?;
             let pages = genesis_pages(&entry.frame.pages);
             let genesis = genesis_configs(&pages);
             let facts = crate::lfm::route2_admit::kind_facts(&entry.kinds);
             Ok(Self {
+                keyed,
                 artifacts,
                 shape,
                 format: *format,
@@ -543,7 +577,8 @@ impl FixedVerifier {
 }
 
 /// Piece 9's timings in one process (`cli verify --fixed-key --time`): the entry's load (its file
-/// read and checked, the re-derivation), the first verify, and the warm median over `repeat` more.
+/// read and checked, then the keyed build of the last level or the re-derivation, see
+/// [`LoadedFixedKey`]), the first verify, and the warm median over `repeat` more.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FixedVerifyTimes {
     pub load_s: f64,
@@ -560,10 +595,18 @@ pub struct FixedAccepted {
     pub output: Vec<u8>,
 }
 
-/// A fixed-key entry loaded once for a long-running consumer: the load (the entry's checks and
-/// the re-derivation, 20-30 s on a pool) is paid once, and every file after it costs only its own
-/// verify. Each file's public output is decoded and its chain configuration checked before the
-/// proof, file by file. The entry is trusted like the verifier binary and the ELF.
+/// A fixed-key entry loaded once for a long-running consumer: the load is paid once, and every
+/// file after it costs only its own verify. Each file's public output is decoded and its chain
+/// configuration checked before the proof, file by file.
+///
+/// The load (lane 125): a 160-bit entry that states the level below its last and carries this
+/// build's chain-code stamp is loaded KEYED (about 0.5 s): the last level is built from the stated
+/// level alone, and every other field (the frame, kinds, tuple, prepared roots, level records) is
+/// read as published. The entry is then a full verifying key, trusted like the verifier binary and
+/// the ELF: a consumer that cannot authenticate it (a signed manifest of key digests) loads it with
+/// `check` (`cli verify --fixed-key --check-key`), the derivation from the ELF and the entry's
+/// statement with every field compared (60-110 s, 30-47 GB on the named blocks). Any other entry
+/// (128-bit, no stated level, another stamp) takes the derivation.
 pub struct LoadedFixedKey {
     verifier: FixedVerifier,
 }
@@ -576,9 +619,31 @@ impl LoadedFixedKey {
         elf: &[u8],
         compression: crate::lfm::last_level::ProofCompression,
     ) -> Result<Self, String> {
+        Self::load_as(entry, elf, compression, false)
+    }
+
+    /// [`Self::load`]; `check` (`--check-key`, lane 125): re-derive the whole entry from the ELF
+    /// and its statement and compare (the audit), instead of the keyed load.
+    pub fn load_as(
+        entry: &[u8],
+        elf: &[u8],
+        compression: crate::lfm::last_level::ProofCompression,
+        check: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
-            verifier: FixedVerifier::load(entry, elf, &BlockFormat::DEFAULT, compression)?,
+            verifier: FixedVerifier::load_as(
+                entry,
+                elf,
+                &BlockFormat::DEFAULT,
+                compression,
+                check,
+            )?,
         })
+    }
+
+    /// Whether the entry was loaded keyed, with no derivation (lane 125).
+    pub fn keyed(&self) -> bool {
+        self.verifier.keyed
     }
 
     /// The compression profile this key verifies.
@@ -1394,6 +1459,7 @@ mod tests {
             let genesis = genesis_configs(&pages);
             let facts = crate::lfm::route2_admit::kind_facts(&entry.kinds);
             let v = FixedVerifier {
+                keyed: false,
                 artifacts: chain.last,
                 shape,
                 format,

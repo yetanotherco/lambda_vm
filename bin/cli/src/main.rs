@@ -392,6 +392,11 @@ enum Commands {
         /// loaded entry (one load, then each file's own verify and verdict).
         #[arg(long, num_args = 1.., value_hint = ValueHint::FilePath, requires = "fixed_key")]
         more_proofs: Vec<PathBuf>,
+
+        /// With `--fixed-key`: audit the entry: re-derive the chain from the ELF and the entry's
+        /// statement and compare every recorded field (slow), instead of the keyed load.
+        #[arg(long, requires = "fixed_key")]
+        check_key: bool,
     },
 
     /// Build a trusted verifier key from the guest ELF
@@ -703,6 +708,7 @@ fn main() -> ExitCode {
             fixed_key: Some(fixed_key),
             repeat,
             more_proofs,
+            check_key,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_fixed(
@@ -714,6 +720,7 @@ fn main() -> ExitCode {
             chain_config_hash,
             compression,
             repeat,
+            check_key,
         )),
         Commands::Verify {
             proof,
@@ -741,12 +748,8 @@ fn main() -> ExitCode {
         } => report_block_levels((|| -> Result<(), String> {
             let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
             let file = read_block_proof(&proof)?;
-            let (bytes, line) = prover::lfm::route2_fixed::build_fixed_key_entry(
-                &elf,
-                &file,
-                compression,
-                block,
-            )?;
+            let (bytes, line) =
+                prover::lfm::route2_fixed::build_fixed_key_entry(&elf, &file, compression, block)?;
             std::fs::write(&output, &bytes)
                 .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
             println!("{line} | {}", output.display());
@@ -1472,6 +1475,7 @@ fn cmd_verify_fixed(
     chain_config_hash: Option<ChainConfigHash>,
     expected: Option<ProofCompression>,
     repeat: usize,
+    check_key: bool,
 ) -> Result<(), String> {
     use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
 
@@ -1486,11 +1490,14 @@ fn cmd_verify_fixed(
         None => fixed_entry_compression(&entry)?,
     };
     let load = Instant::now();
-    let key = LoadedFixedKey::load(&entry, &elf, level)?;
+    let key = LoadedFixedKey::load_as(&entry, &elf, level, check_key)?;
     let load_s = load.elapsed().as_secs_f64();
     if time {
         println!(
-            "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | RAYON_NUM_THREADS {}",
+            "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | check-key {check_key} \
+             | keyed {} | entry {} B | RAYON_NUM_THREADS {}",
+            key.keyed(),
+            entry.len(),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
         );
     }

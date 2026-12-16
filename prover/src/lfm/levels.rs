@@ -522,6 +522,45 @@ pub(crate) struct FixedChain {
     )>,
     /// The last level's artifacts (its columns held: the host evaluates them).
     pub last: WlfmArtifacts,
+    /// Lane 125: the level below the last, shape only ([`WlfmArtifacts::without_columns`]): what
+    /// the last level's program is emitted over ([`fixed_last_from_prev`]).
+    pub prev: Option<WlfmArtifacts>,
+}
+
+/// ★ Lane 125: the fixed chain's LAST level (level `index`) from the level below it alone, as
+/// [`fixed_chain`] builds it: the W-leg over `prev` (a closing level's shape-only artifacts, its
+/// stated public word count and cap check), prepared under the chain's own stop and levers at
+/// `compression`. No lower level is derived. `Err` when the level so built is not the chain's last.
+pub(crate) fn fixed_last_from_prev(
+    prev: WlfmArtifacts,
+    num_public_words: usize,
+    cap_mux: Option<super::merkle_cap::CapMux>,
+    index: usize,
+    compression: ProofCompression,
+) -> Result<WlfmArtifacts, String> {
+    if prev.prep != WlfmPrep::Closing || ChainKind::after(&prev) != ChainKind::FixedClosing {
+        return Err("the fixed chain's last level is emitted over a closing level".into());
+    }
+    let (stop, last) = (compression.stop(), compression.last());
+    let rounds = prev.rounds;
+    let child = WlfmChild {
+        artifacts: prev,
+        num_public_words,
+        cap_mux,
+    };
+    let (program, _) = next_program(&child, index, false)?;
+    let pre = prepare_as_level_bound(
+        stop,
+        index,
+        last,
+        ChainKind::FixedClosing,
+        |rate, levers| prepare_level_packs_as(&program, rate, levers, rounds, false, false),
+    )?;
+    let build = pre.commit(StackPlace::Host)?;
+    if level_more(stop, index, &build) {
+        return Err(format!("the fixed chain's level {index} is not its last"));
+    }
+    Ok(build.artifacts)
 }
 
 pub(crate) fn fixed_chain(
@@ -583,6 +622,7 @@ pub(crate) fn fixed_chain(
         let pre = prepare_as_level_bound(stop, index, last, kind, |rate, levers| {
             prepare_level_packs_as(&program, rate, levers, rounds, false, false)
         })?;
+        let prev = child.artifacts;
         build = pre.commit(StackPlace::Host)?;
         levels.push(record(&build));
         if !level_more(stop, index, &build) {
@@ -590,6 +630,7 @@ pub(crate) fn fixed_chain(
                 plan,
                 levels,
                 last: build.artifacts,
+                prev: Some(prev),
             });
         }
     }

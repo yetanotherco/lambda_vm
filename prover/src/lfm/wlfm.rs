@@ -1179,6 +1179,140 @@ impl LeafArtifacts {
     }
 }
 
+/// Lane 125: a closing level's one stack from its shape alone: `(table, prefix)` for every table
+/// with instruction columns, in table order, and their layout under the level's cap.
+pub(crate) fn closing_stack_layout(
+    counts: &[usize],
+    table_num_vars: &[u8],
+    config: &ChainConfig,
+) -> Result<(Vec<(usize, usize)>, StackedLayout), String> {
+    let tables: Vec<(usize, usize)> = counts
+        .iter()
+        .enumerate()
+        .filter_map(|(t, &n)| (n != 0).then_some((t, n)))
+        .collect();
+    let prefix: Vec<_> = tables
+        .iter()
+        .map(|&(t, n)| (n, table_num_vars[t] as usize))
+        .collect();
+    let layout = stark::multilinear_table::global_layout(&prefix, config.format.stack)
+        .map_err(|e| format!("the closing stack's layout: {e:?}"))?;
+    Ok((tables, layout))
+}
+
+/// ★ Lane 125: a closing level's ([`WlfmPrep::Closing`]) shape-only artifacts from its STATED
+/// shape (each LFM chip's chunks and the lean tables' shape, from a fixed key) under the verifier's
+/// own `rate`, `levers` and round form, and the closing stack's `roots` (a key constant): what a
+/// parent's program is emitted over. Every derived quantity (heights, counts, config, groups, the
+/// closing stack's tables, layout and domain) is computed here, never read; the identity folds
+/// the shape and the roots ([`wlfm_program_id`]), and the caller compares it with the key's record.
+pub(crate) fn closing_artifacts_from_shape(
+    lfm_chunks: Vec<Vec<usize>>,
+    b3l: B3lShape,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+    rounds: Option<u8>,
+    roots: Vec<Commitment>,
+) -> Result<WlfmArtifacts, String> {
+    if levers.prep != WlfmPrep::Closing {
+        return Err("a stated level shape is a closing level's".into());
+    }
+    if !stated_heights_within_format(&lfm_chunks, &b3l) {
+        return Err("a stated table is taller than the format's cut".into());
+    }
+    // Review R-160-KEYLOAD F3 / F4: a bounded table count, and every lean chunk a nonzero power of
+    // two (the LFM chunks are checked below), so the stated shape is the canonical one.
+    let lean = [
+        &b3l.rounds,
+        &b3l.heads,
+        &b3l.muxes,
+        &b3l.caps,
+        &b3l.cap_reads,
+    ];
+    let lean_rows = lean
+        .iter()
+        .flat_map(|l| l.iter())
+        .chain(b3l.b2l_rounds())
+        .chain(b3l.b2l_heads());
+    if lean_rows.clone().any(|&n| !n.is_power_of_two()) {
+        return Err("a stated lean chunk is not a power of two".into());
+    }
+    let tables = lfm_chunks.iter().map(Vec::len).sum::<usize>() + lean_rows.count();
+    if tables > super::route2_key::MAX_STATED_TABLES {
+        return Err(format!("the stated level has {tables} tables"));
+    }
+    let lfm = whir_lfm_airs(&air_options());
+    if lfm_chunks.len() != lfm.air_refs().len() || lfm_chunks.iter().any(Vec::is_empty) {
+        return Err("the stated level's chip chunks are not one list a chip".into());
+    }
+    let airs = WlfmAirs {
+        lfm,
+        lfm_chunks: lfm_chunks.clone(),
+        b3l: B3lAirs::new(&b3l, &air_options()),
+    };
+    let refs = airs.air_refs();
+    let table_num_vars: Vec<u8> = lfm_chunks
+        .iter()
+        .flatten()
+        .map(|&n| {
+            if n.is_power_of_two() {
+                Ok(n.trailing_zeros() as u8)
+            } else {
+                Err(format!("a stated chunk of {n} rows"))
+            }
+        })
+        .chain(b3l.table_num_vars().into_iter().map(Ok))
+        .collect::<Result<_, String>>()?;
+    if refs.len() != table_num_vars.len() {
+        return Err("the stated level's AIRs disagree with its table shapes".into());
+    }
+    let counts: Vec<_> = refs.iter().map(|a| a.num_precomputed_columns()).collect();
+    let shapes = table_shapes(&refs, &table_num_vars);
+    let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
+    let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)?;
+    let (tables, layout) = closing_stack_layout(&counts, &table_num_vars, &config)?;
+    let domain = Domain::new(layout.n_stack() + config.log_blowup)
+        .map_err(|e| format!("the closing stack's domain: {e:?}"))?;
+    let want = multilinear::stacked_eval::round0_trees(layout.num_polys(), &config).len();
+    if roots.len() != want {
+        return Err(format!(
+            "the key states {} closing roots; the closing stack has {want}",
+            roots.len()
+        ));
+    }
+    let mut a = WlfmArtifacts {
+        rate,
+        hasher: crate::hash_pin::LEVELS_HASH_SOCKET,
+        table_num_vars,
+        counts,
+        sizes: sizes.clone(),
+        config,
+        prep: levers.prep,
+        final_poly: levers.final_poly,
+        fold: levers.fold,
+        first_fold: levers.first_fold,
+        shrink: levers.shrink,
+        argue_bin: levers.argue_bin,
+        grind: levers.grind,
+        cuts: levers.cuts,
+        rounds,
+        lfm_chunks,
+        b3l,
+        stacks: vec![WlfmStack {
+            group: sizes.len(),
+            tables,
+            roots,
+            layout,
+            domain,
+        }],
+        evaluated: Vec::new(),
+        bound: None,
+        program_id: crate::b2h::from32([0u8; 32]),
+    };
+    a.program_id = wlfm_program_id(&a);
+    Ok(a)
+}
+
 impl WlfmArtifacts {
     /// The levers these artifacts were built under, as the verifier re-derives
     /// the config from them ([`wlfm_config_levers`]).
