@@ -184,6 +184,16 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, &lanes);
     }
 
+    /// Lane 134: [`Self::absorb_root`] if `present` (a boolean cell the caller binds), else
+    /// nothing ([`TranscriptReplay::append_halves_if`]).
+    pub(crate) fn absorb_root_if(&mut self, b: &mut LfmBuilder, present: Felt, digest: WrapDigest) {
+        let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
+        assert_eq!(lanes.len(), super::edsl::NODE_WORDS, "a node");
+        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        halves.truncate(super::edsl::NODE_HALVES);
+        self.t.append_halves_if(present, &halves);
+    }
+
     /// `append_bytes(&own.binding_state())` of a transcript's state (re-applies zf/sec160's
     /// 111054770 at the widened state): the whole node-width state, 32 bytes (eight halves) at
     /// 32-byte nodes and BLAKE2b-320's 40 (ten halves of three words) under `blake2b-320`, as the

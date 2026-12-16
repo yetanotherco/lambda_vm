@@ -4439,7 +4439,7 @@ fn emit_front(
     at: &mut u32,
 ) -> Front {
     let (carried, answers) = hint_front(b, plan, arena, at);
-    front_transcript(b, plan, carried, answers, None, None)
+    front_transcript(b, plan, carried, answers, None, None, None)
 }
 
 /// The front's hinted cells: every round-0 root, then the commit-time answers
@@ -4497,6 +4497,7 @@ fn front_transcript(
     answers: Vec<Ext>,
     live: Option<&[Option<super::builder::Felt>]>,
     seed: Option<super::route2_sponge::FrontSeedCells>,
+    presence: Option<&[super::builder::Felt]>,
 ) -> Front {
     let seeded = seed.is_some();
     let mut transcript = match seed {
@@ -4519,7 +4520,37 @@ fn front_transcript(
             })
         })
         .collect();
-    emit_absorb_roots(b, &mut transcript, &carried, &derived);
+    match presence {
+        // Lane 134: a ceiling front absorbs a maskable group's roots only when it is present
+        // (`append_halves_if` under its presence cell): projected onto the present groups, the
+        // byte stream is the statement's native one. The prepared roots (the page group's)
+        // follow, always.
+        Some(presence) => {
+            assert!(seeded, "a ceiling front is the seeded one");
+            let maskable = super::route2_front::maskable_groups(
+                &plan
+                    .route2_leaf
+                    .as_ref()
+                    .expect("a ceiling leaf")
+                    .classes,
+            );
+            let dw = super::edsl::digest_words(b) as usize;
+            for (g, layout) in plan.frame.stack_layouts.iter().enumerate() {
+                let at = plan.root_start(g);
+                for r in 0..plan.trees(layout).len() {
+                    let root = &carried[dw * (at + r)..dw * (at + r + 1)];
+                    let digest = super::edsl::WrapDigest::from_cells(root);
+                    if maskable[g] {
+                        transcript.absorb_root_if(b, presence[g], digest);
+                    } else {
+                        transcript.absorb_root(b, digest);
+                    }
+                }
+            }
+            emit_absorb_roots(b, &mut transcript, &[], &derived);
+        }
+        None => emit_absorb_roots(b, &mut transcript, &carried, &derived),
+    }
     #[cfg(test)]
     let late = ood_faults::get() == ood_faults::Fault::AnswersAfterDraws;
     #[cfg(not(test))]
@@ -5420,6 +5451,8 @@ pub(crate) struct LeafFront {
     /// Route 2: descriptor v5's LABEL cells, one a group (statement order), which every group's
     /// commit-time prefix absorbs ([`group_commit_label`]).
     r2_labels: Option<Vec<crate::lfm::builder::Felt>>,
+    /// Lane 134: a ceiling leaf's PRESENCE cells, one a group (descriptor-bound).
+    r2_presence: Option<Vec<crate::lfm::builder::Felt>>,
 }
 
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
@@ -5566,6 +5599,35 @@ fn r2_front_live(
     Ok(live)
 }
 
+/// Lane 134: a ceiling front's answer live bits: a maskable group's slot is live only when the
+/// group is present (`p_g`, or `p_g · [t > p]` for a variable slot); the page group and the
+/// true-last K keep their bits.
+fn r2_ceiling_live(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    classes: &str,
+    presence: &[super::builder::Felt],
+    live: Vec<Option<super::builder::Felt>>,
+) -> Result<Vec<Option<super::builder::Felt>>, String> {
+    let maskable = super::route2_front::maskable_groups(classes);
+    let mut out = Vec::with_capacity(live.len());
+    let mut it = live.into_iter();
+    for g in 0..plan.frame.stack_layouts.len() {
+        for _ in 0..plan.answer_slots(g) {
+            let bit = it.next().ok_or("route 2 ceiling: fewer live bits than answer slots")?;
+            out.push(match (maskable[g], bit) {
+                (false, bit) => bit,
+                (true, None) => Some(presence[g]),
+                (true, Some(l)) => Some(b.mul(l, presence[g])),
+            });
+        }
+    }
+    if it.next().is_some() {
+        return Err("route 2 ceiling: more live bits than answer slots".into());
+    }
+    Ok(out)
+}
+
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
 fn emit_leaf_front(
     b: &mut LfmBuilder,
@@ -5581,7 +5643,7 @@ fn emit_leaf_front(
     // after the statement, hashed into the bound digest); no byte of the statement is emitted. The
     // differential (`-chain` without `-replace`) also runs today's constant-statement front and
     // asserts `z, α, β` and the state equal.
-    let (front, r2_desc, r2_out, r2_digest, r2_labels) = match &plan.route2_leaf {
+    let (front, r2_desc, r2_out, r2_digest, r2_labels, r2_presence) = match &plan.route2_leaf {
         Some(l) if plan.r2_front() => {
             let (carried, answers) = hint_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
@@ -5609,6 +5671,11 @@ fn emit_leaf_front(
             };
             #[cfg(not(feature = "r2-fault"))]
             let seed = desc.front;
+            // Lane 134: a ceiling front's answer slots are live only in a present group.
+            let live = match &desc.presence {
+                Some(presence) => r2_ceiling_live(b, plan, &l.classes, presence, live)?,
+                None => live,
+            };
             let front = front_transcript(
                 b,
                 plan,
@@ -5616,9 +5683,11 @@ fn emit_leaf_front(
                 answers.clone(),
                 Some(&live),
                 Some(seed),
+                desc.presence.as_deref(),
             );
             if !l.replace {
-                let native = front_transcript(b, plan, carried, answers, Some(&live), None);
+                let native =
+                    front_transcript(b, plan, carried, answers, Some(&live), None, None);
                 b.assert_eq_ext(front.z, native.z);
                 b.assert_eq_ext(front.alpha, native.alpha);
                 b.assert_eq_ext(front.beta, native.beta);
@@ -5634,20 +5703,25 @@ fn emit_leaf_front(
                 Some((desc.output, desc.legacy_id)),
                 digest,
                 Some(desc.labels),
+                desc.presence,
             )
         }
         Some(l) => {
             let front = emit_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
+            if desc.presence.is_some() {
+                return Err("route 2: a ceiling leaf is the seeded fixed one".into());
+            }
             (
                 front,
                 Some(desc.v4),
                 Some((desc.output, desc.legacy_id)),
                 None,
                 Some(desc.labels),
+                None,
             )
         }
-        None => (emit_front(b, plan, arena, at), None, None, None, None),
+        None => (emit_front(b, plan, arena, at), None, None, None, None, None),
     };
     let r2_ts = match (&plan.route2_leaf, &r2_desc) {
         (Some(l), Some(d)) => Some(super::route2_phase_c::emit_cpu_ts_bases(
@@ -5688,6 +5762,7 @@ fn emit_leaf_front(
         r2_ts,
         r2_page,
         r2_labels,
+        r2_presence,
     })
 }
 

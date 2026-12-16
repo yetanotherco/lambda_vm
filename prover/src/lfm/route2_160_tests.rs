@@ -465,6 +465,75 @@ mod descriptor {
     }
 }
 
+// ============================ lane 134: the ceiling front ============================
+
+mod ceiling_front {
+    use super::*;
+    use crate::lfm::word::{LfmWord, base_word};
+
+    const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn root(salt: u8) -> Vec<u8> {
+        (0..NODE as u8).map(|i| i.wrapping_mul(37) ^ salt).collect()
+    }
+
+    /// ONE program over three hinted roots: the first and last absorbed always, the middle one
+    /// under a hinted presence cell, then a draw (published).
+    fn program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let dw = crate::lfm::edsl::NODE_WORDS;
+        let a = b.declare_arena((3 * dw + 1) as u32);
+        let mut t = WhirTranscript::for_builder(&mut b);
+        t.absorb_const_bytes(b"lane 134 front!!");
+        let roots: Vec<Vec<Cell>> = (0..3)
+            .map(|r| (0..dw).map(|w| b.hint_word(a, (r * dw + w) as u32)).collect())
+            .collect();
+        let p = b.hint_felt(a, (3 * dw) as u32);
+        t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[0]));
+        t.absorb_root_if(&mut b, p, crate::lfm::edsl::WrapDigest::from_cells(&roots[1]));
+        t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[2]));
+        let z = t.sample_ext(&mut b);
+        b.public(z.as_cell());
+        compile(b.finish())
+    }
+
+    fn host(roots: &[Vec<u8>]) -> FEE {
+        let mut h = multilinear::whir_hash::whir_sponge();
+        h.append_bytes(b"lane 134 front!!");
+        for r in roots {
+            h.append_bytes(r);
+        }
+        h.sample_field_element()
+    }
+
+    /// ★ Lane 134, site 2: a maskable group's root absorbed under its presence cell. Absent, the
+    /// draw is the host's over the present roots alone (the native transcript of the smaller
+    /// statement); present, the host's over all three. One program for both.
+    #[test]
+    fn an_absent_roots_absorb_is_the_native_transcript() {
+        let program = program();
+        let rs = [root(1), root(2), root(3)];
+        for present in [false, true] {
+            let mut arena: Vec<LfmWord> = Vec::new();
+            for r in &rs {
+                arena.extend(crate::lfm::proof_arena::commitment_words_for(
+                    r,
+                    crate::lfm::edsl::WrapHash::default(),
+                ));
+            }
+            arena.push(base_word(FE::from(u64::from(present))));
+            let exec = execute(&program, &[arena]).expect("executes");
+            let z = word_as_ext(&exec.public_words[0].1).expect("an ext");
+            let want = if present {
+                host(&rs)
+            } else {
+                host(&[rs[0].clone(), rs[2].clone()])
+            };
+            assert_eq!(z, want, "present {present}");
+        }
+    }
+}
+
 // ============================ step 3: the quartic draw ============================
 
 mod draws {
