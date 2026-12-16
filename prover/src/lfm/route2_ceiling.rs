@@ -586,6 +586,7 @@ mod box_tests {
                     let addr = match &e {
                         crate::lfm::executor::LfmExecError::NonBooleanBit(a) => Some(*a),
                         crate::lfm::executor::LfmExecError::DivByZero { addr } => Some(*addr),
+                        crate::lfm::executor::LfmExecError::NotU32Half { addr, .. } => Some(*addr),
                         _ => None,
                     };
                     if let Some(a) = addr {
@@ -602,6 +603,10 @@ mod box_tests {
                                     std::mem::discriminant(ins)
                                 );
                                 println!("CEIL {name} FAIL instr {ins:?}");
+                                // The writer of the failing cell, when another instruction wrote it.
+                                if let Some(w) = program_t.instrs.iter().position(|x| x.writes().iter().any(|y| y.0 == a)) {
+                                    println!("CEIL {name} FAIL writer {w}: {:?}", program_t.instrs[w]);
+                                }
                                 break;
                             }
                         }
