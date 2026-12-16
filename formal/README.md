@@ -267,7 +267,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   multiplicities `is_pc` and `1 − is_pc` are complementary by construction.
   `padding_cancels` is what makes the padding sound: past the 34 registers the
   row pushes the very token it pulls, so it adds nothing to the `REG` balance —
-  `register.rs:177` says so in prose, and here it is the two messages proven
+  `register.rs:177` says so in prose, and here it is proven whole: `is_pc` is
+  zero there, so push and `T` pull both count once, and the two messages are
   equal. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
   the *count* of addresses rather than their span: `x0`-`x31` take 0-63 and
   `x254`, `x255` take 508-511, with a gap between, so a reader who takes that
