@@ -6693,6 +6693,15 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     if std::mem::replace(seen, true) {
                         return Err(format!("group {g}'s level-1 words came twice"));
                     }
+                    // Lane 133 PoC: each masked position re-verifying `g` takes a copy of its words.
+                    for (pos, &e) in plan.partition().leaf(0).iter().enumerate() {
+                        if super::whir_block::gm_is_shadow(e)
+                            && super::whir_block::gm_real(e) == g
+                            && let Some(slot) = by_group.get_mut(pos)
+                        {
+                            *slot = Some(words.clone());
+                        }
+                    }
                     *by_group
                         .get_mut(g)
                         .ok_or("a group the plan does not hold")? = Some(words);

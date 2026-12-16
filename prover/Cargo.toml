@@ -35,6 +35,8 @@ test-faults = ["stark/test-faults", "multilinear/test-faults"]
 # Route 2, B7a prototype only: the packer test fault `ZF_R2_FAULT` (piece 10 / item 5
 # real-data negatives). Dies with the `ZF_R2_LEAF` switch; never in a PR or a shipped binary.
 r2-fault = []
+# Lane 133 PoC only (scratch, never merge): whole-group mask cost proxy, `ZF_GM_SHADOW`.
+groupmask-poc = []
 test-cuda-faults = ["cuda", "test-faults", "multilinear/test-cuda-faults", "stark/test-cuda-faults"]
 debug-checks = ["stark/debug-checks"]
 instruments = ["stark/instruments"]

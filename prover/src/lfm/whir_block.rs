@@ -179,6 +179,55 @@ impl BlockPartition {
     }
 }
 
+/// Lane 133 PoC (feature `groupmask-poc`, scratch only): a leaf list entry with this bit set is a
+/// MASKED position: group `entry & !GM_SHADOW`'s verifier emitted again on its own words, its bus
+/// share forced to zero. The cost proxy of a whole-group mask (the same group verifier on a canned
+/// witness, its outputs discarded).
+pub(crate) const GM_SHADOW: usize = 1 << 48;
+
+#[inline]
+pub(crate) fn gm_real(g: usize) -> usize {
+    g & !GM_SHADOW
+}
+
+#[inline]
+pub(crate) fn gm_is_shadow(g: usize) -> bool {
+    g & GM_SHADOW != 0
+}
+
+/// `ZF_GM_SHADOW=K=6,F=2`: the masked positions to append, as the group each re-verifies: the first
+/// non-last K (else the last K), the first F, C, W, E.
+#[cfg(feature = "groupmask-poc")]
+fn gm_shadow_entries(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
+    let Ok(spec) = std::env::var("ZF_GM_SHADOW") else {
+        return Vec::new();
+    };
+    let classes = crate::block_whir::slot_plan::frame_classes(frame);
+    let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
+    let mut out = Vec::new();
+    for item in spec.split(',').filter(|s| !s.is_empty()) {
+        let (c, n) = item.split_once('=').expect("ZF_GM_SHADOW: CLASS=N");
+        let c = c.chars().next().expect("a class letter");
+        let n: usize = n.parse().expect("ZF_GM_SHADOW: a count");
+        let pick = classes
+            .iter()
+            .enumerate()
+            .find(|(g, k)| **k == Some(c) && (c != 'K' || Some(*g) != last_k))
+            .or_else(|| classes.iter().enumerate().find(|(_, k)| **k == Some(c)))
+            .map(|(g, _)| g);
+        match pick {
+            Some(g) => out.extend(std::iter::repeat_n(g | GM_SHADOW, n)),
+            None => eprintln!("GM SHADOW: no group of class {c}; none added"),
+        }
+    }
+    eprintln!(
+        "GM SHADOW spec={spec} masked positions={} (groups {:?})",
+        out.len(),
+        out.iter().map(|&g| gm_real(g)).collect::<Vec<_>>()
+    );
+    out
+}
+
 /// The groups over `num_leaves` leaves: heaviest first, each onto the leaf with
 /// the least load so far (ties: the lower group, then the lower leaf). Pure —
 /// every emitter derives the same partition from the same costs — and never
@@ -2079,6 +2128,17 @@ impl WhirBlockPlan {
         lap(5);
         LAST_PLAN_SPLIT.with(|c| c.set(Some(split)));
         plan.partition = partition_groups(&plan.costs, num_leaves);
+        #[cfg(feature = "groupmask-poc")]
+        {
+            let shadows = gm_shadow_entries(&plan.frame);
+            if !shadows.is_empty() {
+                if plan.partition.leaves.len() == 1 {
+                    plan.partition.leaves[0].extend(shadows);
+                } else {
+                    eprintln!("GM SHADOW: {} leaves; none added", plan.partition.leaves.len());
+                }
+            }
+        }
         Ok(plan)
     }
 
@@ -2635,7 +2695,7 @@ impl WhirBlockPlan {
         } else {
             // Schedule by the plan's estimated cost, keeping each group's original index.
             let mut order: Vec<usize> = (0..groups.len()).collect();
-            order.sort_by_key(|&k| std::cmp::Reverse(self.costs[groups[k]]));
+            order.sort_by_key(|&k| std::cmp::Reverse(self.costs[gm_real(groups[k])]));
             let next = std::sync::atomic::AtomicUsize::new(0);
             let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
@@ -8945,6 +9005,26 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    if !gm_is_shadow(g) {
+        return emit_leaf_group_inner(b, plan, front, g, checks, at);
+    }
+    // Lane 133 PoC: a masked position. Its verifier runs on its own (canned) words; its bus
+    // share is zero (numerator times the position's presence, here a zero cell).
+    let outputs = emit_leaf_group_inner(b, plan, front, gm_real(g), checks, at)?;
+    Ok(outputs
+        .into_iter()
+        .map(|(p, q)| (b.esub(p, p), q))
+        .collect())
+}
+
+fn emit_leaf_group_inner(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    checks: LeafChecks,
+    at: &mut u32,
+) -> Result<Vec<(Ext, Ext)>, String> {
     let frame = &plan.frame;
     let config = &frame.config;
     let refs = frame.airs.air_refs();
@@ -10715,7 +10795,7 @@ pub fn block_leaf_groups(
     let local = block_local_argues(plan, proof)?;
     let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
     for &g in plan.partition.leaf(k) {
-        groups.push(block_group_words(plan, proof, local, g)?);
+        groups.push(block_group_words(plan, proof, local, gm_real(g))?);
     }
     check_commit_answers(plan, proof)?;
     Ok(groups)

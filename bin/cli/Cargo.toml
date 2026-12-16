@@ -27,6 +27,8 @@ env_logger = "0.11"
 test-faults = ["prover/test-faults"]
 # Route 2, B7a prototype only (see prover/Cargo.toml); never in a shipped binary.
 r2-fault = ["prover/r2-fault"]
+# Lane 133 PoC only (scratch, never merge).
+groupmask-poc = ["prover/groupmask-poc"]
 # Performance diagnostics: the forced host paths, cross-checks and probes
 # listed in scripts/profiling/README.md. Never in a shipped binary.
 diagnostics = ["prover/diagnostics"]
