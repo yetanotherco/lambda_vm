@@ -103,11 +103,13 @@ pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
     })
 }
 
-/// D-160-R2-COVERAGE piece 2: the OVERFLOW profile's F rectangle (48 units, 7 bins of 26 trees),
-/// for the blocks the tight entry refuses (63 fresh blocks: units 41, trees 24 at most). A verifier
-/// constant of the entry, never read from a proof.
+/// The overflow profile's F rectangle. A bin can hold the entire stream's tree budget in the
+/// 160-bit format because the native planner packs bins by cells.
 pub(crate) const OVF_F_UNITS: usize = 48;
+#[cfg(not(feature = "route2-160"))]
 pub(crate) const OVF_F_TREES: usize = 26;
+#[cfg(feature = "route2-160")]
+pub(crate) const OVF_F_TREES: usize = OVF_F_UNITS;
 
 /// [`route_caps`] with F at the overflow rectangle ([`OVF_F_UNITS`], [`OVF_F_TREES`]); every
 /// other class unchanged. The overflow profile's caps for both rule 5 and the leaf's arenas.
@@ -268,7 +270,10 @@ impl R2Profile {
     }
 }
 
-/// The routed streams' caps: global F (40 units, 7 bins of 22), W (21 units, 7 bins of 4 in the
+const WALK_160_BINS: usize = 7;
+const WALK_TREES: usize = 4;
+
+/// The routed streams' caps: global F (40 units, 7 bins of 22), W (28 units, 7 bins of 4 in the
 /// 160-bit fixed verifier and 20 units, 6 bins of 4 otherwise), P (D11) at B1's page slot list in
 /// one bin, and the last K at structural caps (five units, one bin). C, E and a full K have fixed
 /// routes.
@@ -285,10 +290,17 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
             stair: None,
         }),
         'W' => Some(RouteCaps {
-            // Block 26535194 needs 21 units in seven bins, with at most four trees per bin.
-            units: if cfg!(feature = "route2-160") { 21 } else { 20 },
-            bins: if cfg!(feature = "route2-160") { 7 } else { 6 },
-            trees: 4,
+            units: if cfg!(feature = "route2-160") {
+                WALK_160_BINS * WALK_TREES
+            } else {
+                20
+            },
+            bins: if cfg!(feature = "route2-160") {
+                WALK_160_BINS
+            } else {
+                6
+            },
+            trees: WALK_TREES,
             draws: 4,
             coords: 3,
             chunks: 8,
@@ -6935,12 +6947,12 @@ mod profile_tests {
         );
     }
 
-    /// The overflow profile moves F only: the rectangle 48 x 7 x 26 for both rules; every other
-    /// class at the tight caps; the tight profile is today's rectangle and staircase.
+    /// The overflow profile changes F's rectangle for both rules. Other classes use tight caps.
     #[test]
     fn overflow_caps_move_f_only() {
         let f = route_caps_overflow('F').expect("F");
-        assert_eq!((f.units, f.bins, f.trees, f.stair), (48, 7, 26, None));
+        let trees = if cfg!(feature = "route2-160") { 48 } else { 26 };
+        assert_eq!((f.units, f.bins, f.trees, f.stair), (48, 7, trees, None));
         for c in ['W', 'P', 'K'] {
             assert_eq!(route_caps_overflow(c), route_caps(c), "{c}");
         }
@@ -6958,11 +6970,42 @@ mod profile_tests {
 
     #[cfg(feature = "route2-160")]
     #[test]
+    fn route2_overflow_finish_bin_can_hold_its_entire_tree_budget() {
+        let route = StreamRoute {
+            group: 0,
+            class: 'F',
+            units: (0..48)
+                .map(|m| Unit {
+                    member: m,
+                    slot: m,
+                    chunk: 0,
+                    chunks: 1,
+                    tree_vars: 17,
+                    row_vars: 16,
+                })
+                .collect(),
+            bins: vec![(0..48).collect()],
+            closed: vec![false],
+        };
+        let classes = [Some('F')];
+        let group_cols = [vec![1; 48]];
+        let routes = std::slice::from_ref(&route);
+        assert_eq!(
+            R2Profile::select(false, &classes, &group_cols, routes),
+            R2Profile::Overflow
+        );
+        R2Profile::Overflow
+            .admits(&classes, &group_cols, routes)
+            .expect("one F bin can hold all 48 units");
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
     fn route2_refusal_regression_seventh_walk_bin_fits() {
         let route = StreamRoute {
             group: 10,
             class: 'W',
-            units: (0..21)
+            units: (0..28)
                 .map(|m| Unit {
                     member: m,
                     slot: m,
@@ -6972,47 +7015,27 @@ mod profile_tests {
                     row_vars: 21,
                 })
                 .collect(),
-            bins: [0..4, 4..8, 8..12, 12..16, 16..18, 18..20, 20..21]
-                .into_iter()
-                .map(|bin| bin.collect())
-                .collect(),
+            bins: (0..7).map(|b| (4 * b..4 * b + 4).collect()).collect(),
             closed: vec![false; 7],
         };
-        let mut over_units = route.clone();
-        over_units.units.push(Unit {
-            member: 21,
-            slot: 21,
-            ..route.units[20]
-        });
-        over_units.bins[6].push(21);
-
         let mut over_bins = route.clone();
-        let split = over_bins.bins[5].split_off(1);
-        over_bins.bins.insert(6, split);
+        let split = over_bins.bins[6].split_off(2);
+        over_bins.bins.push(split);
         over_bins.closed.push(false);
 
         for profile in R2_PROFILES {
             profile
-                .admits(&[Some('W')], &[vec![1; 21]], std::slice::from_ref(&route))
-                .expect("the sampled W dimensions fit both route rules");
-            for (over, dimensions) in [
-                (&over_units, "22 units, 7 bins"),
-                (&over_bins, "21 units, 8 bins"),
-            ] {
-                check_route(over).expect("well-formed W route");
-                let (rule, why) = profile
-                    .admits(
-                        &[Some('W')],
-                        &[vec![1; over.units.len()]],
-                        std::slice::from_ref(over),
-                    )
-                    .expect_err("W route over its cap");
-                assert_eq!(rule, 5, "{profile:?}: {why}");
-                assert!(why.contains(dimensions), "{profile:?}: {why}");
-            }
+                .admits(&[Some('W')], &[vec![1; 28]], std::slice::from_ref(&route))
+                .expect("all 28 walk positions can carry trees");
+            check_route(&over_bins).expect("well-formed W route");
+            let (rule, why) = profile
+                .admits(&[Some('W')], &[vec![1; 28]], std::slice::from_ref(&over_bins))
+                .expect_err("W route over its bin cap");
+            assert_eq!(rule, 5, "{profile:?}: {why}");
+            assert!(why.contains("28 units, 8 bins"), "{profile:?}: {why}");
         }
         let caps = route_caps('W').unwrap();
-        assert_eq!((caps.units, caps.bins, caps.trees), (21, 7, 4));
+        assert_eq!((caps.units, caps.bins, caps.trees), (28, 7, 4));
     }
 
     /// The legacy overflow floor lifts the first two F positions to 8,192.

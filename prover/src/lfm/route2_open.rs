@@ -593,8 +593,11 @@ pub(crate) fn member_pieces(
     out
 }
 
-/// The most pieces a member's columns are cut into at polynomial boundaries (census: 2 for C, E,
-/// F, K, W and 1 for P on the 51 v0.3.1 statements). An entry constant; admission refuses more.
+/// A member contributes at most one contiguous piece to each polynomial of its group's stack.
+/// The 160-bit entry reserves a piece for each of the four polynomials.
+#[cfg(feature = "route2-160")]
+pub(crate) const MEMBER_PIECES: usize = crate::block_whir::slot_plan::MAXP;
+#[cfg(not(feature = "route2-160"))]
 pub(crate) const MEMBER_PIECES: usize = 2;
 
 /// Words a slot's member record takes: its first ordinal, then [`MEMBER_PIECES`] pieces
@@ -671,6 +674,30 @@ pub(crate) fn member_record_of(
         first_slot += slots;
     }
     Ok(out)
+}
+
+#[cfg(all(test, feature = "route2-160"))]
+#[test]
+fn route2_member_record_admits_a_piece_in_each_polynomial() {
+    use crate::block_whir::slot_plan::SlotSchedule;
+    use multilinear::stacking::StackedLayout;
+
+    let layout = StackedLayout::build(&[1; 7], 2).expect("four stack polynomials");
+    assert_eq!(layout.num_polys(), 4);
+    let schedule = SlotSchedule {
+        classes: "F".into(),
+        records: Vec::new(),
+        digest: [0; multilinear::whir_hash::WHIR_DIGEST_BYTES],
+        member_slots: vec![vec![0]],
+    };
+    let words = member_record_of(&[1], &[0], &[layout], &[(7, 1)], &schedule)
+        .expect("all four pieces fit the member record");
+    assert_eq!(MEMBER_RECORD_WORDS, 13);
+    assert_eq!(
+        &words[..MEMBER_RECORD_WORDS],
+        &[0, 0, 0, 2, 1, 0, 2, 2, 0, 2, 3, 0, 1]
+    );
+    assert!(words[MEMBER_RECORD_WORDS..].iter().all(|&w| w == 0));
 }
 
 /// A slot's member cells read from descriptor v4's member record (the presence is B1's cell).
