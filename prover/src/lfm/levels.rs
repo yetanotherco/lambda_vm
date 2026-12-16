@@ -6432,18 +6432,14 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
-                // Route 2's fixed level 1: one program a tuple, compiled once a process.
-                let key = plan.r2_fixed_program_words().map(|words| {
-                    super::program_cache::ProgramKey::of(
-                        "route2-fixed-level1",
-                        &[
-                            &words,
-                            format!("{format_ref:?}").as_bytes(),
-                            format!("{opts_ref:?}").as_bytes(),
-                            format!("{last:?}").as_bytes(),
-                        ],
-                    )
-                });
+                let key = plan.r2_fixed_program_key(
+                    "route2-fixed-level1",
+                    &[
+                        format!("{format_ref:?}").as_bytes(),
+                        format!("{opts_ref:?}").as_bytes(),
+                        format!("{last:?}").as_bytes(),
+                    ],
+                );
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this

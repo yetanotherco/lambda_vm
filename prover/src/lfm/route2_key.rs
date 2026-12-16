@@ -890,45 +890,51 @@ pub(crate) fn statement_stacks_v2(
     groups: &[Vec<u32>],
     format: &BlockFormat,
 ) -> Result<Vec<StackV2>, String> {
-    use crate::block_whir::TableInput;
-    const DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/stack/v2\0";
     let tables = crate::block_whir::prepared_table_list(&frame.airs, &frame.page_configs, format)
         .map_err(|e| format!("prepared tables: {e:?}"))?;
     let stacks = crate::block_whir::group_prepared(tables, groups)
         .map_err(|e| format!("prepared stacks: {e:?}"))?;
-    let decode_vars = frame.decoded.num_vars();
-    let config = format!("{:?}", frame.config);
     Ok(stacks
         .iter()
-        .map(|stack| {
-            let mut h = blake3::Hasher::new();
-            h.update(DOMAIN);
-            h.update(frame.decoded.elf_digest());
-            h.update(&(frame.tag.len() as u64).to_le_bytes());
-            h.update(&frame.tag);
-            h.update(&(config.len() as u64).to_le_bytes());
-            h.update(config.as_bytes());
-            h.update(&(stack.tables.len() as u64).to_le_bytes());
-            let mut pages = Vec::new();
-            for (_, _, t) in &stack.tables {
-                let (n, v) = t.shape(decode_vars);
-                h.update(&(n as u64).to_le_bytes());
-                h.update(&(v as u64).to_le_bytes());
-                match t {
-                    TableInput::Decode { .. } => {
-                        h.update(&[0]);
-                    }
-                    TableInput::Page { config, .. } => {
-                        h.update(&[1]);
-                        h.update(&config.page_base.to_le_bytes());
-                        h.update(&[u8::from(config.is_private_input)]);
-                        pages.push((config.page_base, config.is_private_input));
-                    }
-                }
-            }
-            (stack.group, *h.finalize().as_bytes(), pages)
-        })
+        .map(|stack| prepared_stack_v2(frame, stack))
         .collect())
+}
+
+/// The ordered prepared inputs of a stack already grouped by the statement.
+pub(crate) fn prepared_stack_v2(
+    frame: &crate::block_whir::BlockFrame,
+    stack: &crate::block_whir::PreparedGroup<crate::block_whir::TableInput<'_>>,
+) -> StackV2 {
+    use crate::block_whir::TableInput;
+    const DOMAIN: &[u8] = b"lambda-vm/route2-fixed-key/stack/v2\0";
+    let decode_vars = frame.decoded.num_vars();
+    let config = format!("{:?}", frame.config);
+    let mut h = blake3::Hasher::new();
+    h.update(DOMAIN);
+    h.update(frame.decoded.elf_digest());
+    h.update(&(frame.tag.len() as u64).to_le_bytes());
+    h.update(&frame.tag);
+    h.update(&(config.len() as u64).to_le_bytes());
+    h.update(config.as_bytes());
+    h.update(&(stack.tables.len() as u64).to_le_bytes());
+    let mut pages = Vec::new();
+    for (_, _, t) in &stack.tables {
+        let (n, v) = t.shape(decode_vars);
+        h.update(&(n as u64).to_le_bytes());
+        h.update(&(v as u64).to_le_bytes());
+        match t {
+            TableInput::Decode { .. } => {
+                h.update(&[0]);
+            }
+            TableInput::Page { config, .. } => {
+                h.update(&[1]);
+                h.update(&config.page_base.to_le_bytes());
+                h.update(&[u8::from(config.is_private_input)]);
+                pages.push((config.page_base, config.is_private_input));
+            }
+        }
+    }
+    (stack.group, *h.finalize().as_bytes(), pages)
 }
 
 /// A test-only deviation of [`FixedKeyEntry::prepared_roots_for`].
