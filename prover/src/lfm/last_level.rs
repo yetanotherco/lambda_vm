@@ -155,14 +155,41 @@ impl ProofCompression {
         }
     }
 
-    /// The profile named by a file header (or a fixed key's entry): the asked-for formats and, in
-    /// the 160-bit build, [`Self::FiveWide`]; any other code is refused.
+    /// The profile named by an ORDINARY or RANGE file's header: the asked-for formats only.
+    /// [`Self::FiveWide`]'s code is refused by name there: it is the fixed route's own, selected
+    /// inside a fixed chain and never asked for (review R-160-C5W3 F1).
     pub fn from_compression_code(code: u8) -> Result<Self, String> {
-        code.checked_sub(1)
+        Self::from_code(code, false)
+    }
+
+    /// The profile named by a FIXED-chain file's headers (outer and inner) or a fixed key's
+    /// entry: the asked-for formats and, in the 160-bit build, [`Self::FiveWide`].
+    pub fn from_fixed_compression_code(code: u8) -> Result<Self, String> {
+        Self::from_code(code, true)
+    }
+
+    fn from_code(code: u8, fixed: bool) -> Result<Self, String> {
+        if let Some(c) = code
+            .checked_sub(1)
             .and_then(|index| Self::ALL.get(usize::from(index)))
-            .copied()
-            .or(Self::WIDE.filter(|w| w.code() == code))
-            .ok_or_else(|| format!("unknown proof compression level {code}; expected 1 through 5"))
+        {
+            return Ok(*c);
+        }
+        match Self::WIDE.filter(|w| w.code() == code) {
+            Some(wide) if fixed => Ok(wide),
+            Some(wide) => Err(format!(
+                "proof compression level {code} ({}) is the fixed route's own final: an ordinary \
+                 or range file never carries it",
+                wide.word()
+            )),
+            None if fixed && Self::WIDE.is_some() => Err(format!(
+                "unknown proof compression level {code}; expected 1 through 5, or 6 (c5w3, \
+                 selected by the fixed route)"
+            )),
+            None => Err(format!(
+                "unknown proof compression level {code}; expected 1 through 5"
+            )),
+        }
     }
 
     /// The recursion stopping rule for this profile.
@@ -245,8 +272,14 @@ impl std::str::FromStr for ProofCompression {
         Self::ALL
             .into_iter()
             .find(|mode| mode.word() == word)
-            .ok_or_else(|| {
-                format!("unknown proof compression level {word:?}; expected 1 through 5")
+            .ok_or_else(|| match Self::WIDE {
+                // c5w3 is never asked for: the fixed route selects it, and a fixed key names it.
+                Some(wide) if wide.word() == word => format!(
+                    "proof compression {word:?} is selected by the fixed route, never asked for: \
+                     ask for 5 (a fixed chain takes c5w3 where it needs it), and verify a fixed file \
+                     without --compression (its key names its profile)"
+                ),
+                _ => format!("unknown proof compression level {word:?}; expected 1 through 5"),
             })
     }
 }
@@ -1052,7 +1085,12 @@ pub(crate) fn compression_file_parts(
             header[4]
         ));
     }
-    let actual = ProofCompression::from_compression_code(header[5])?;
+    // The fixed chain's file (its version) may name c5w3; an ordinary or range file never does.
+    let actual = if version == FIXED_FILE_VERSION {
+        ProofCompression::from_fixed_compression_code(header[5])?
+    } else {
+        ProofCompression::from_compression_code(header[5])?
+    };
     if actual != expected {
         return Err(format!(
             "LVLF compression level {actual}, expected {expected}"

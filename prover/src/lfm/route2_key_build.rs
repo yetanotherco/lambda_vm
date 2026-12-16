@@ -690,7 +690,17 @@ pub(crate) fn keyed_last(
         ));
     }
     let prev = &e.provenance.levels[n - 2];
-    let a = shape.last_artifacts(compression, n, &prev.id, prev.roots.clone())?;
+    // Review R-160-C5W3 F2: the last level is built from the profile the entry's final is selected
+    // from (c5w3's: 5), so the c5w3 selector decides here too; its choice must be the entry's.
+    let requested = compression.requested();
+    let a = shape.last_artifacts(requested, n, &prev.id, prev.roots.clone())?;
+    let selected = crate::lfm::levels::chain_compression(requested, &a);
+    if selected != compression {
+        return Err(format!(
+            "the entry's compression {compression} is not the final its stated level selects \
+             ({selected})"
+        ));
+    }
     // Review F7: the keyed load's binding is an evaluated last level, whose identity folds every
     // column value.
     if a.prep != crate::lfm::wlfm::WlfmPrep::Evaluated {
