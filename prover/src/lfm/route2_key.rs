@@ -186,6 +186,82 @@ pub(crate) fn chain_code() -> [u8; 32] {
     out
 }
 
+/// Lane 125 (review R-160-FV-FINAL, Fable L1): environment words that may move the fixed chain
+/// (the format's `LAMBDA_VM_ZF_*` words, the last level's `LAMBDA_VM_LAST_LEVEL_*`, the levels'
+/// and W-LFM knobs `LAMBDA_VM_LEVELS_*` / `LAMBDA_VM_WLFM_*`, the PoC words `ZF_R2_*` / `ZF_POC_*`,
+/// and `DEFAULT_BLOCK_CHILD`). The stamp cannot fold the environment: with any of them set, the
+/// keyed load is not taken (the derivation compares every field instead) and no key is built.
+/// `LAMBDA_VM_COMPRESSION` is not one: the fixed verifier's profile is its flag or the entry's,
+/// never the environment (route2_fixed `fixed_entry_compression`).
+pub(crate) const CHAIN_ENV_PREFIXES: &[&str] = &[
+    "LAMBDA_VM_ZF_",
+    "LAMBDA_VM_LAST_LEVEL_",
+    "LAMBDA_VM_LEVELS_",
+    "LAMBDA_VM_WLFM_",
+    "ZF_R2_",
+    "ZF_POC_",
+    "DEFAULT_BLOCK_CHILD",
+];
+
+/// The set (nonempty) environment words of [`CHAIN_ENV_PREFIXES`], sorted.
+pub(crate) fn chain_env_words() -> Vec<String> {
+    let mut v: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, val)| {
+            let k = k.to_str()?.to_string();
+            (!val.is_empty() && CHAIN_ENV_PREFIXES.iter().any(|p| k.starts_with(p))).then_some(k)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Lane 125 (review R-160-FV-FINAL, Astra F5): the most bytes a fixed-key entry file may have
+/// (real entries are 6-7 KB); a reader refuses a longer file before reading it whole.
+pub const MAX_KEY_FILE_BYTES: u64 = 64 << 10;
+
+/// The tuple as a manifest name stem: `K-C-W-E-F-P`.
+pub(crate) fn tuple_name(t: &[u8; 6]) -> String {
+    t.iter().map(u8::to_string).collect::<Vec<_>>().join("-")
+}
+
+/// ★ Lane 125 (review R-160-FV-FINAL, Fable M1): the entry file `entry` is the one a key manifest
+/// publishes for its tuple. The manifest is `sha256sum` output, one line per entry:
+/// `<sha256 hex>  <K>-<C>-<W>-<E>-<F>-<P>.r2fk` (a `*` before the name is allowed; blank lines and
+/// lines starting with `#` are skipped). The entry's own tuple names its line; no line, two lines,
+/// or another digest is a refusal.
+pub(crate) fn check_key_manifest(entry: &[u8], manifest: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let e = FixedKeyEntry::from_bytes(entry)?;
+    let name = format!("{}.r2fk", tuple_name(&e.tuple));
+    let mut found = Vec::new();
+    for line in manifest.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (hex, rest) = line
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| format!("key manifest: a line with no name: {line:?}"))?;
+        let file = rest.trim_start().trim_start_matches('*');
+        let file = file.rsplit('/').next().unwrap_or(file);
+        if file == name {
+            found.push(hex.to_ascii_lowercase());
+        }
+    }
+    let want: String = sha2::Sha256::digest(entry)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    match found.as_slice() {
+        [] => Err(format!("key manifest: no entry for tuple {name}")),
+        [one] if *one == want => Ok(()),
+        [_] => Err(format!(
+            "key manifest: the entry for {name} is sha256 {want}, not the manifest's"
+        )),
+        _ => Err(format!("key manifest: {} lines for {name}", found.len())),
+    }
+}
+
 /// Lane 125 (review F3): the most tables a stated level may have. The fixed chain's closing levels
 /// below the last have 17-73 (MEASURED on the named blocks); a hand-made key stating more is
 /// refused before any program is emitted.
@@ -1368,6 +1444,60 @@ pub(crate) mod tests {
             chain_code()
         );
         assert_ne!(chain_code(), [0; 32]);
+    }
+
+    /// Lane 125 (review R-160-FV-FINAL, Fable M1): the key manifest accepts the entry's own line
+    /// and refuses another digest, a missing tuple and a doubled tuple; `sha256sum`'s `*` form and
+    /// directory prefixes are read; an oversized key file is refused before it is read whole.
+    #[test]
+    fn lane125_the_key_manifest_names_the_entry_by_its_tuple() {
+        use sha2::Digest;
+        let bytes = entry().to_bytes();
+        let hex: String = sha2::Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let name = format!("{}.r2fk", tuple_name(&entry().tuple));
+        assert_eq!(name, "2-1-0-0-1-1.r2fk");
+        let ok = format!(
+            "# keys\n{}  6-8-2-1-5-1.r2fk\n{hex}  {name}\n",
+            "0".repeat(64)
+        );
+        check_key_manifest(&bytes, &ok).expect("its own line");
+        check_key_manifest(&bytes, &format!("{hex} *keys/{name}\n")).expect("binary-mode line");
+        let mut other = bytes.clone();
+        let n = other.len();
+        other[n - 1] ^= 1;
+        let e = check_key_manifest(&other, &ok);
+        assert!(e.is_err(), "a changed entry is refused (parse or digest)");
+        let wrong = format!("{}  {name}\n", "1".repeat(64));
+        assert!(
+            check_key_manifest(&bytes, &wrong)
+                .unwrap_err()
+                .contains("not the manifest's")
+        );
+        let none = format!("{hex}  6-8-2-1-5-1.r2fk\n");
+        assert!(
+            check_key_manifest(&bytes, &none)
+                .unwrap_err()
+                .contains("no entry")
+        );
+        let twice = format!("{hex}  {name}\n{hex}  {name}\n");
+        assert!(
+            check_key_manifest(&bytes, &twice)
+                .unwrap_err()
+                .contains("2 lines")
+        );
+        let dir = std::env::temp_dir().join(format!("r2fk-cap-{}", std::process::id()));
+        std::fs::write(&dir, vec![0u8; MAX_KEY_FILE_BYTES as usize + 1]).unwrap();
+        let err = crate::lfm::route2_fixed::read_fixed_key_file(&dir).unwrap_err();
+        assert!(err.contains("over"), "{err}");
+        std::fs::write(&dir, &bytes).unwrap();
+        assert_eq!(
+            crate::lfm::route2_fixed::read_fixed_key_file(&dir).unwrap(),
+            bytes
+        );
+        let _ = std::fs::remove_file(&dir);
     }
 
     #[test]

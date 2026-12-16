@@ -394,6 +394,14 @@ pub fn build_fixed_key_entry(
     let (c, file) =
         crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
+    // Lane 125 (review R-160-FV-FINAL, Fable L1): a key is built under no chain environment word.
+    let env = crate::lfm::route2_key::chain_env_words();
+    if cfg!(feature = "blake2b-320") && !env.is_empty() {
+        return Err(format!(
+            "a fixed key is built with no chain environment word set ({})",
+            env.join(", ")
+        ));
+    }
     let t = std::time::Instant::now();
     let (entry, _) = crate::lfm::route2_key_build::build_entry(
         elf,
@@ -412,6 +420,32 @@ pub fn build_fixed_key_entry(
         c.word()
     );
     Ok((bytes, line))
+}
+
+/// ★ Lane 125 (review R-160-FV-FINAL, Astra F5): a fixed-key entry file read whole only when it is
+/// at most [`crate::lfm::route2_key::MAX_KEY_FILE_BYTES`].
+pub fn read_fixed_key_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let cap = crate::lfm::route2_key::MAX_KEY_FILE_BYTES;
+    let f =
+        std::fs::File::open(path).map_err(|e| format!("the fixed key {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the fixed key {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "the fixed key {} is over {cap} bytes: not an entry",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// ★ Lane 125 (review R-160-FV-FINAL, Fable M1): the entry file is the one `manifest` publishes
+/// for its tuple ([`crate::lfm::route2_key::check_key_manifest`]); checked before any load.
+pub fn check_fixed_key_manifest(entry: &[u8], manifest: &str) -> Result<(), String> {
+    crate::lfm::route2_key::check_key_manifest(entry, manifest)
 }
 
 /// The compression a fixed-key entry was built for (its header byte, read with the entry's parse
@@ -455,10 +489,17 @@ impl FixedVerifier {
             ),
             Err(_) => (false, false),
         };
-        let keyed = !check && stated && stamp;
+        let env = crate::lfm::route2_key::chain_env_words();
+        let keyed = !check && stated && stamp && env.is_empty();
         if !check && stated && !stamp {
             eprintln!(
                 "FIXED KEY: the entry's chain-code stamp is not this verifier's: the derived load"
+            );
+        }
+        if !check && stated && !env.is_empty() {
+            eprintln!(
+                "FIXED KEY: chain environment words set ({}): the derived load",
+                env.join(", ")
             );
         }
         guarded("the fixed key's load", || {
@@ -644,6 +685,11 @@ impl LoadedFixedKey {
     /// Whether the entry was loaded keyed, with no derivation (lane 125).
     pub fn keyed(&self) -> bool {
         self.verifier.keyed
+    }
+
+    /// The entry's tuple as `K-C-W-E-F-P` (lane 125).
+    pub fn tuple_name(&self) -> String {
+        crate::lfm::route2_key::tuple_name(&self.verifier.entry.tuple)
     }
 
     /// The compression profile this key verifies.

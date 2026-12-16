@@ -376,9 +376,14 @@ enum Commands {
         #[arg(long, conflicts_with = "statement")]
         time: bool,
 
-        /// Verify a route-2 fixed-chain file against this fixed-key entry (trusted like the
-        /// verifier binary and the ELF). The entry is loaded once (its checks and the
-        /// re-derivation); with `--time` its load is printed apart from the verify. Without
+        /// Verify a route-2 fixed-chain file against this fixed-key entry. At 160 bits the
+        /// default is the KEYED load (about 0.5 s): the last level is built from the entry's stated
+        /// level below it, and the rest of the entry is read as published, so the entry is trusted
+        /// like a verifying key (pass `--key-manifest` to check it against published digests).
+        /// The keyed load is taken only for an entry written by this build's chain code with no
+        /// chain environment word set; otherwise, and always with `--check-key`, the chain is
+        /// re-derived from the ELF and the entry's statement and every field compared. The entry
+        /// is loaded once; with `--time` its load is printed apart from the verify. Without
         /// `--compression` the verify takes the compression profile the entry names.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key"])]
         fixed_key: Option<PathBuf>,
@@ -397,6 +402,12 @@ enum Commands {
         /// statement and compare every recorded field (slow), instead of the keyed load.
         #[arg(long, requires = "fixed_key")]
         check_key: bool,
+
+        /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry:
+        /// `<sha256>  <K>-<C>-<W>-<E>-<F>-<P>.r2fk`). The entry's sha256 must be its tuple's
+        /// line, or the verify is refused before the load.
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed_key")]
+        key_manifest: Option<PathBuf>,
     },
 
     /// Build a trusted verifier key from the guest ELF
@@ -709,6 +720,7 @@ fn main() -> ExitCode {
             repeat,
             more_proofs,
             check_key,
+            key_manifest,
             statement: None,
             ..
         } => report_block_levels(cmd_verify_fixed(
@@ -721,6 +733,7 @@ fn main() -> ExitCode {
             compression,
             repeat,
             check_key,
+            key_manifest.as_deref(),
         )),
         Commands::Verify {
             proof,
@@ -1476,12 +1489,18 @@ fn cmd_verify_fixed(
     expected: Option<ProofCompression>,
     repeat: usize,
     check_key: bool,
+    key_manifest: Option<&Path>,
 ) -> Result<(), String> {
     use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-    let entry = std::fs::read(entry).map_err(|e| format!("Failed to read the fixed key: {e}"))?;
+    let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
+    if let Some(m) = key_manifest {
+        let manifest = std::fs::read_to_string(m)
+            .map_err(|e| format!("Failed to read the key manifest {}: {e}", m.display()))?;
+        prover::lfm::route2_fixed::check_fixed_key_manifest(&entry, &manifest)?;
+    }
     let read = read.elapsed().as_secs_f64();
     // The profile: `--compression`, else the entry's own; never the environment (final reviews
     // M3 / M2, Opus L4).
@@ -1495,8 +1514,9 @@ fn cmd_verify_fixed(
     if time {
         println!(
             "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | check-key {check_key} \
-             | keyed {} | entry {} B | RAYON_NUM_THREADS {}",
+             | keyed {} | tuple {} | entry {} B | RAYON_NUM_THREADS {}",
             key.keyed(),
+            key.tuple_name(),
             entry.len(),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
         );
