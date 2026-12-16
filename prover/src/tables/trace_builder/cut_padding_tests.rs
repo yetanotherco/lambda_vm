@@ -196,6 +196,23 @@ fn the_default_is_the_last_real_row() {
     assert_eq!(StreamSkip::default().cut_padding, CutPadding::LastTable);
 }
 
+/// The generic-key PoC's padding (`LAMBDA_VM_GK_PAD`) is off unless asked: with the word unset
+/// every family's count is today's, at every size and cut.
+#[test]
+fn the_generic_key_padding_is_off_by_default() {
+    if std::env::var_os("LAMBDA_VM_GK_PAD").is_some() {
+        return;
+    }
+    for family in ["KECCAK_RND", "ECDAS", "KECCAK", "COPY", ""] {
+        assert_eq!(gk_pad(family), 0, "{family}");
+        for padding in [CutPadding::LastTable, CutPadding::WholeRun] {
+            for (n, rows) in [(0, 16), (9, 0), (3, 16), (17, 16), (10_659 * 24, 1 << 16), (790_528, 1 << 17)] {
+                assert_eq!(padding.tables_of(family, n, rows), padding.tables(n, rows), "{family} {n} {rows}");
+            }
+        }
+    }
+}
+
 /// The count against a model of the block's split: the whole table is
 /// `n.next_power_of_two().max(4)` rows; no taller than the cut it is one
 /// table; else it is cut into pieces of `rows` rows, and piece k holds a real
