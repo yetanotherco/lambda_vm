@@ -37,6 +37,9 @@ pub mod edsl;
 pub mod epoch;
 pub mod exec_schedule;
 pub mod executor;
+/// Fixed-L2 gate 1 probe (measure only).
+#[cfg(all(test, feature = "parallel"))]
+mod fixedl2_gate1_tests;
 pub mod hash;
 pub mod instr;
 pub mod keccak_host;

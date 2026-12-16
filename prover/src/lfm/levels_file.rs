@@ -99,6 +99,18 @@ pub(crate) fn statement_from_bytes(bytes: &[u8]) -> Result<OwnedBlockStatement, 
     Ok(s)
 }
 
+/// Tests only (fixed-L2 gate 1 probe): the statement of a published file of
+/// any version, read past its magic and two header bytes.
+#[cfg(test)]
+pub(crate) fn statement_of_any_version(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
+    let mut reader = Reader::new(bytes);
+    if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
+        return Err("missing LVBLOCK3 header".into());
+    }
+    reader.take(2)?;
+    take_statement(&mut reader)
+}
+
 fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
     let n = r.length(BLOCK_MAX_TABLES.min(r.left()))?;
     let table_num_vars = r.take(n)?.to_vec();
