@@ -1610,12 +1610,17 @@ mod keyed_tests {
             let mut m = entry.clone();
             m.prev_shape.as_mut().unwrap().num_public_words += 1;
             mutants.push(("word count", m));
+            // The cap check has no effect at 160: a 40-byte node always takes the plain check
+            // (`merkle_cap::mode`), so another stated value builds the SAME last level (accepted,
+            // one identity) and only the derived load's exact compare refuses it (F4).
             let mut m = entry.clone();
-            // Another cap check in effect: none and packed emit the same check (`WlfmChild`), so
-            // the mutant is plain, or packed where the honest one is plain.
             let x = &mut m.prev_shape.as_mut().unwrap().cap_mux;
             *x = if *x == 1 { 2 } else { 1 };
-            mutants.push(("cap check", m));
+            let (_, same) = load_entry_keyed(&m.to_bytes(), &elf, &format, c)
+                .expect("a cap check without effect builds the same last level");
+            assert_eq!(same.program_id, keyed.program_id);
+            let e = load_entry(&m.to_bytes(), &elf, &format, c).expect_err("off the derivation");
+            assert!(e.contains("stated level below the last"), "{path}: {e}");
             let mut m = entry.clone();
             m.provenance.levels[n - 2].roots[0][0] ^= 1;
             mutants.push(("level-below root", m));
@@ -1648,6 +1653,7 @@ mod keyed_tests {
                 "R125K {path}: levels {n} | keyed load {keyed_s:.3} s | {} mutants refused",
                 mutants.len() + 1
             );
+            println!("R125K {path}: cap-check mutant: same last identity, derived load refuses");
         }
     }
 }
