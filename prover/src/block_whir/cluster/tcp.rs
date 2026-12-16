@@ -2934,10 +2934,12 @@ impl Worker<'_> {
                 Some(cached) => crate::lfm::levels::Level1Program {
                     program: cached.program,
                     marks: cached.marks,
-                    setup: None,
+                    setup: cached.setup,
                 },
                 None => crate::lfm::levels::level1_share_program(plan)?,
             };
+            // The executor's setup, kept for the check-in (the execution takes a copy).
+            let kept_setup = setup.clone();
             let programmed = t.elapsed().as_secs_f64();
             eprintln!(
                 "LEVEL1 SHARE program {} {} in {programmed:.3} s",
@@ -2974,7 +2976,11 @@ impl Worker<'_> {
             match key {
                 Some(key) => program_cache::check_in(
                     key,
-                    program_cache::CachedProgram { program, marks },
+                    program_cache::CachedProgram {
+                        program,
+                        marks,
+                        setup: kept_setup,
+                    },
                 ),
                 None => drop(program),
             }
