@@ -224,6 +224,8 @@ pub fn emit_batched_argue(
     assert_eq!(proof.reduces.len(), n, "a reduction slot per table");
 
     // ── G ──
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("ladders", b.emitted());
     let (claims, outputs) = emit_ladders(
         b,
         transcript,
@@ -246,9 +248,13 @@ pub fn emit_batched_argue(
             local: None,
         })
         .collect();
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("argue-rest", b.emitted());
     let tables = emit_argue_rest_xi(
         b, transcript, proof, shapes, plan, &pairs, false, beta, None, entry,
     );
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("rd-end", b.emitted());
     BatchedVerdictWires {
         bus_outputs: outputs,
         tables,
@@ -825,8 +831,12 @@ pub(crate) fn emit_argue_rest_xi(
     let max_roots = shapes.iter().map(|s| s.ir.num_roots()).max().unwrap_or(0);
     let betas = emit_challenge_powers(b, beta, max_roots);
     let mut rebuilt: Option<Ext> = None;
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("terms", b.emitted());
     let mut native_terms = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
+        #[cfg(test)]
+        super::whir_block::stage_marks::mark("term", b.emitted());
         let padding = match suffix[shape.num_vars] {
             Some(padding) if shape.num_vars < plan.num_vars => Some(padding),
             _ => None,
@@ -851,6 +861,8 @@ pub(crate) fn emit_argue_rest_xi(
             Some(acc) => b.emul_add(weights[t], term, acc),
         });
     }
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("terms-end", b.emitted());
     let rebuilt = rebuilt.expect("a proof argues a table");
     // The host's `BatchMismatch`.
     b.assert_eq_ext(rebuilt, residual);
@@ -888,6 +900,8 @@ pub(crate) fn emit_argue_rest_xi(
     // ── Rd ──
     let mut tables = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
+        #[cfg(test)]
+        super::whir_block::stage_marks::mark("rd", b.emitted());
         let at = &r[..shape.num_vars];
         let sources = shape.sources();
         let factor_values = &proof.factor_values[t];
@@ -2059,6 +2073,8 @@ pub(crate) fn emit_batched_walk_classed(
     let (claims, outputs, xi) = match routed {
         Some(r) => (r.claims, r.outputs, Some(r.xi)),
         None => {
+            #[cfg(test)]
+            super::whir_block::stage_marks::mark("ladders", b.emitted());
             let (claims, outputs) = emit_ladders(
                 b,
                 transcript,
@@ -2093,6 +2109,8 @@ pub(crate) fn emit_batched_walk_classed(
     let reduces = store.reduces();
     let mut entry = None;
     let mut native = None;
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("argue-rest", b.emitted());
     let tables = emit_argue_rest_xi(
         b,
         transcript,
@@ -2124,6 +2142,8 @@ pub(crate) fn emit_batched_walk_classed(
         native,
     };
     for (t, (point, columns)) in tables.into_iter().enumerate() {
+        #[cfg(test)]
+        super::whir_block::stage_marks::mark("leg", b.emitted());
         super::whir_epoch::emit_preprocessed_leg_at(
             b, &plans[t], slots[t], &shapes[t], &point, &columns,
         );
@@ -2131,6 +2151,8 @@ pub(crate) fn emit_batched_walk_classed(
         walk.values.extend(columns.iter().copied());
         walk.points.push(point);
     }
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("legs-end", b.emitted());
     walk
 }
 
@@ -2244,12 +2266,16 @@ pub(crate) fn emit_batched_walk(
             point,
             column_values: columns,
         };
+        #[cfg(test)]
+        super::whir_block::stage_marks::mark("leg", b.emitted());
         super::whir_epoch::emit_preprocessed_leg(b, &plans[t], slots[t], &shapes[t], &table);
         walk.outputs.push(table.bus_output);
         walk.widths.push(table.column_values.len());
         walk.values.extend(table.column_values.iter().copied());
         walk.points.push(table.point);
     }
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("legs-end", b.emitted());
     walk
 }
 
