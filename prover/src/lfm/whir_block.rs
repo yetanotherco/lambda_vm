@@ -357,6 +357,8 @@ pub struct WhirBlockPlan {
     /// The prepared tables, in the proof's table order (the order their roots
     /// are absorbed and their openings carried).
     prepared: Vec<PlannedPrepared>,
+    /// The single prepared stack's v2 digest for fixed level-1 cache lookup.
+    stack_v2: Option<[u8; 32]>,
     /// Fresh entries and hits to apply only after proof acceptance.
     pending_roots: KeptRootEntries,
     recent_roots: Vec<Weak<KeptRoots>>,
@@ -1717,6 +1719,12 @@ impl WhirBlockPlan {
         let config = &frame.config;
         let stacks = group_prepared(prepared_tables, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
+        let stack_v2 = match stacks.as_slice() {
+            [stack] if route2_leaf.as_ref().is_some_and(|l| l.chain && l.replace) => {
+                Some(super::route2_key::prepared_stack_v2(&frame, stack).1)
+            }
+            _ => None,
+        };
         let (given, mut key) = match prepared_roots {
             PreparedRootsFrom::Commit | PreparedRootsFrom::KeyBuild => (None, KeyMode::Host),
             PreparedRootsFrom::Verifier(key) => (None, key),
@@ -2014,6 +2022,7 @@ impl WhirBlockPlan {
             public_output: statement.public_output.to_vec(),
             groups,
             prepared,
+            stack_v2,
             pending_roots,
             recent_roots,
             costs,
@@ -2252,12 +2261,14 @@ impl WhirBlockPlan {
             .unwrap_or_default()
     }
 
-    /// Route 2's fixed mode: the tuple words of the level-1 program's cache key
-    /// ([`super::program_cache`]): the class sequence, the leaf's geometry and modes, the carried
-    /// capacities (entry data of the tuple), whether the statement is a pair's (its caps), the
-    /// frame's ELF digest and the plan's lean tail rule. The caller adds the format, options and
-    /// compression. `None` outside the fixed mode (one program a block).
-    pub(crate) fn r2_fixed_program_words(&self) -> Option<Vec<u8>> {
+    /// The fixed level-1 cache key covers the tuple, ELF and prepared stack. The caller supplies
+    /// its cache domain and context (format, options and, on the coordinator, compression).
+    /// Only fixed programs with the key entry's single-stack shape are cached.
+    pub(crate) fn r2_fixed_program_key(
+        &self,
+        domain: &str,
+        context: &[&[u8]],
+    ) -> Option<super::program_cache::ProgramKey> {
         let l = self.route2_leaf.as_ref().filter(|_| self.r2_fixed())?;
         let stair =
             l.caps_of as usize == super::route2_routing::route_caps_stair as *const () as usize;
@@ -2275,7 +2286,12 @@ impl WhirBlockPlan {
         )
         .into_bytes();
         w.extend_from_slice(self.frame.decoded.elf_digest());
-        Some(w)
+        Some(super::program_cache::ProgramKey::fixed_level1(
+            domain,
+            &w,
+            self.stack_v2.as_ref()?,
+            context,
+        ))
     }
 
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf

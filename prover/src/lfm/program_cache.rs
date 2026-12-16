@@ -1,9 +1,9 @@
 //! A process-wide cache of compiled level programs, by a key their caller derives from everything
 //! the program is a function of (PoC, route 2's fixed level 1 first).
 //!
-//! Route 2's fixed level-1 program is one program a tuple: the same instructions for every admitted
-//! statement of the tuple under one ELF, format, options and compression (the fixed key's level-1
-//! id is a constant of its entry). Emitting and compiling it costs seconds a block (about 4 s on a
+//! Route 2's fixed level-1 program is shared by admitted statements with the same tuple and
+//! prepared stack under one ELF, format, options and compression (the fixed key's level-1 id is a
+//! constant of its entry). Emitting and compiling it costs seconds a block (about 4 s on a
 //! 16-core host at 160 bits), so a resident prover compiles it once and reuses it: the cache holds
 //! the compiled program and its arena marks under its [`ProgramKey`].
 //!
@@ -41,6 +41,20 @@ impl ProgramKey {
             h.update(w);
         }
         Self(h.finalize_digest())
+    }
+
+    /// The cache key for one route-2 fixed level-1 program.
+    pub(crate) fn fixed_level1(
+        domain: &str,
+        tuple_words: &[u8],
+        stack_v2: &[u8; 32],
+        context: &[&[u8]],
+    ) -> Self {
+        let mut words = Vec::with_capacity(2 + context.len());
+        words.push(tuple_words);
+        words.push(stack_v2);
+        words.extend_from_slice(context);
+        Self::of(domain, &words)
     }
 
     /// The key's bytes: what another per-key cache keys by.
@@ -319,6 +333,32 @@ mod tests {
             get_extra::<std::sync::Arc<u32>>(&key).is_none(),
             "with its extras"
         );
+        enable_for_test(false);
+    }
+
+    #[test]
+    fn fixed_level1_cache_keys_use_the_prepared_stack_digest() {
+        let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
+        enable_for_test(true);
+        for domain in ["route2-fixed-level1", "route2-fixed-level1-pair-worker"] {
+            let key = |digest| {
+                ProgramKey::fixed_level1(domain, b"classes=KKP|profile=Tight", digest, &[b"fmt"])
+            };
+            check_in(
+                key(&[1; 32]),
+                CachedProgram {
+                    program: program(),
+                    marks: vec![0, 1],
+                    setup: None,
+                },
+            );
+            assert!(
+                check_out(&key(&[2; 32])).is_none(),
+                "{domain}: changed stack"
+            );
+            let cached = check_out(&key(&[1; 32])).expect("the same stack hits");
+            assert_eq!(cached.marks, vec![0, 1]);
+        }
         enable_for_test(false);
     }
 
