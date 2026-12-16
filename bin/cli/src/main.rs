@@ -273,8 +273,8 @@ enum Commands {
         /// `--fixed=require` refuses an ineligible statement before level 1.
         /// `--fixed=probe` (a census tool) proves nothing: it prints the fixed
         /// route's decision on the block as one `R2PROBE` line (the verdict, the
-        /// entry tuple and profile, the group classes, every table's height),
-        /// then exits.
+        /// entry tuple and profile, the group classes, every table's height)
+        /// and the packer's ordered inputs as one `R2HANDOUT` line, then exits.
         #[arg(
             long,
             conflicts_with = "topology",

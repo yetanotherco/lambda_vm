@@ -51,6 +51,7 @@ hash-metrics = ["crypto/hash-metrics"]
 test-security = []
 
 [dependencies]
+serde_json = "1.0"
 stark = { path = "../crypto/stark" }
 # The multilinear argument: the WHIR proving path (`multilinear_prove`).
 multilinear = { path = "../crypto/multilinear" }
@@ -93,8 +94,6 @@ num-traits = "0.2.19"
 sha2 = { version = "0.10", default-features = false }
 # Test-only: the lean BLAKE2b tables' known answers (`lfm::blake2b_lean_tests`).
 blake2 = { version = "0.10.6", default-features = false }
-# Test-only: proof round-trip and diagnostic tests.
-serde_json = "1.0"
 rkyv = { version = "0.8.10", default-features = false, features = [
     "alloc",
     "bytecheck",

@@ -4269,6 +4269,8 @@ pub(crate) enum LocalBytesFault {
 /// default is an honest prover.
 #[derive(Default)]
 pub(crate) struct Deviations {
+    /// Record the real packer hand-out for the fixed-route probe.
+    pub(crate) probe_handout: bool,
     #[cfg(test)]
     pub(crate) replica_fault: Option<cluster::Fault>,
     /// Leave the first KECCAK_RND table out of the proof — its rows, its
@@ -4647,6 +4649,31 @@ pub(crate) fn prove_block_whir_local_observed_early(
         on_statement,
         early,
         on_group,
+    )
+}
+
+/// Run the base prover for the fixed-route probe, recording its actual hand-out.
+pub(crate) fn prove_block_whir_probe(
+    program: BlockProgram<'_>,
+    private_inputs: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    on_statement: StatementObserver<'_>,
+) -> Result<(BlockWhirProof, BlockStamps), Error> {
+    prove_block_whir_inner(
+        program,
+        private_inputs,
+        proof_options,
+        format,
+        options,
+        &Deviations {
+            probe_handout: true,
+            ..Deviations::default()
+        },
+        on_statement,
+        None,
+        &|_| {},
     )
 }
 
@@ -5388,6 +5415,15 @@ fn prove_traces_with_cluster(
         let (prepared, tampered, derive) =
             prover_prepared(prepared_columns, &groups, &config, deviations)?;
         stamps.prepared = (prepared.len(), derive);
+        if deviations.probe_handout {
+            print_probe_handout(
+                &airs,
+                &shapes,
+                &groups,
+                config.format.stack,
+                (0..shapes.len()).map(|air| (air, None)),
+            )?;
+        }
         on_statement(statement, &prepared_roots(&prepared));
         let borrowed: Vec<Vec<&Mle<F>>> = prepared
             .iter()
@@ -6187,6 +6223,8 @@ struct Packer<'a, 'p> {
     slot: Option<SlotBuf<'a>>,
     /// Route 2: each group's commit-time label, set as it is sent.
     labels: Option<PackLabels<'a>>,
+    /// The actual arrivals, only when the fixed-route probe requests them.
+    handout: Option<Vec<Key>>,
 }
 
 /// Route 2's commit-time labels ([`slot_plan::Labeler`]): a group's class is
@@ -6383,6 +6421,9 @@ impl<'a> Packer<'a, '_> {
             return Err(Error::Prover(
                 "a local sender outside the format's local lookups".into(),
             ));
+        }
+        if let Some(handout) = &mut self.handout {
+            handout.push(key);
         }
         let place = self.own.as_mut().and_then(|own| match key {
             Key::Streamed(..) => {
@@ -6869,7 +6910,7 @@ impl<'a> Packer<'a, '_> {
             self.closed_at.last().copied().unwrap_or(0.0),
             self.blocked
         );
-        Ok((self.group_keys, self.closed_at, self.blocked))
+        Ok((self.group_keys, self.closed_at, self.blocked, self.handout))
     }
 }
 
@@ -6907,7 +6948,7 @@ fn local_trace(
 
 /// Every group's tables, when each group closed, and the seconds the packer
 /// waited on phase A ([`Packer::finish`]).
-type Packed = (Vec<Vec<Key>>, Vec<f64>, f64);
+type Packed = (Vec<Vec<Key>>, Vec<f64>, f64, Option<Vec<Key>>);
 
 /// The packer's grouping decisions alone ([`Packer::place`],
 /// [`Packer::finish`]): which group each table joins, from the tables'
@@ -7224,6 +7265,66 @@ pub(crate) fn estimate_groups(
         }
     }
     Ok(groups.len())
+}
+
+/// Print the inputs to the packer and the final statement's groups. The synthetic
+/// LOCAL_BYTES closers appear in the group members, as they are added by the packer.
+fn print_probe_handout(
+    airs: &VmAirs,
+    shapes: &[(usize, usize)],
+    groups: &[Vec<u32>],
+    cap: multilinear::whir_chain::StackVars,
+    handout: impl Iterator<Item = (usize, Option<usize>)>,
+) -> Result<(), Error> {
+    let mut kinds: Vec<_> = airs
+        .air_refs()
+        .iter()
+        .map(|air| slot_plan::kind_of(air.name()))
+        .collect();
+    kinds.resize(shapes.len(), "LOCAL_BYTES".to_string());
+    let mut group_of = vec![0; shapes.len()];
+    let mut classes = Vec::with_capacity(groups.len());
+    for (group, members) in groups.iter().enumerate() {
+        let mut tables = Vec::with_capacity(members.len());
+        let mut group_shapes = Vec::with_capacity(members.len());
+        for &air in members {
+            let air = air as usize;
+            group_of[air] = group;
+            tables.push((kinds[air].clone(), shapes[air].1));
+            group_shapes.push(shapes[air]);
+        }
+        let polys = stark::multilinear_table::global_layout(&group_shapes, cap)
+            .map_err(|e| Error::Prover(format!("{e:?}")))?
+            .num_polys();
+        classes.push(slot_plan::class_of(&tables, polys));
+    }
+    // The CLI runs one local prover. These rows carry no replica owner or range.
+    let tables: Vec<_> = handout
+        .map(|(air, window)| {
+            let (width, log_height) = shapes[air];
+            let group = group_of[air];
+            serde_json::json!({
+                "owner": null,
+                "range": null,
+                "window": window,
+                "air": air,
+                "kind": kinds[air],
+                "log_height": log_height,
+                "width": width,
+                "source": if window.is_some() { "streamed" } else { "rest" },
+                "group": group,
+                "class": classes[group],
+            })
+        })
+        .collect();
+    let groups: Vec<_> = classes
+        .into_iter()
+        .zip(groups)
+        .map(|(class, members)| serde_json::json!({ "class": class, "members": members }))
+        .collect();
+    let line = serde_json::json!({ "tables": tables, "groups": groups });
+    println!("R2HANDOUT {line}");
+    Ok(())
 }
 
 /// Each group's tables as indices into the block's tables: a streamed
@@ -8861,6 +8962,7 @@ pub(crate) fn waves<T>(items: Vec<T>, budget: usize, bytes: impl Fn(&T) -> usize
 /// order's shapes, and each group's tables as AIR indices.
 struct Laid {
     table_names: Vec<String>,
+    handout: Option<Vec<(usize, bool)>>,
     table_counts: TableCounts,
     /// [`BlockWhirProof::fused_memory`].
     fused_memory: [u64; 2],
@@ -9711,6 +9813,8 @@ fn prove_streamed_on_host<'a>(
                 plan
             }
         });
+        let probe_windows = std::sync::OnceLock::new();
+        let probe_windows_ref = &probe_windows;
         let (block, built, laid, executed, early_outcome) = std::thread::scope(|scope| {
             use std::sync::atomic::Ordering::Relaxed;
             // The early statement's thread, beside the layout's.
@@ -10199,6 +10303,14 @@ fn prove_streamed_on_host<'a>(
                     setup.state,
                 );
                 let mut streamed = 0usize;
+                let mut probe_windows = Vec::new();
+                let mut window_index = 0;
+                let mut note_window = |jobs: &[ChunkJob]| {
+                    if deviations.probe_handout {
+                        probe_windows.extend(std::iter::repeat_n(window_index, jobs.len()));
+                        window_index += 1;
+                    }
+                };
                 // The walk on its own thread, doing nothing but walk; this
                 // thread appends each walked window, routes it and hands its
                 // chunks out as jobs (the layout thread generates them).
@@ -10235,6 +10347,7 @@ fn prove_streamed_on_host<'a>(
                                 }
                                 None => accumulator.absorb(walked)?,
                             };
+                            note_window(&jobs);
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {
@@ -10332,6 +10445,7 @@ fn prove_streamed_on_host<'a>(
                                 }
                                 None => accumulator.absorb(walked)?,
                             };
+                            note_window(&jobs);
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {
@@ -10358,6 +10472,9 @@ fn prove_streamed_on_host<'a>(
                             .map_err(|_| Error::Prover("the block's walker panicked".into()))?
                     })?
                 };
+                if deviations.probe_handout {
+                    let _ = probe_windows_ref.set(probe_windows);
+                }
                 if walk_refused.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::Prover("the memory plan stopped the initial walk".into()));
                 }
@@ -10697,6 +10814,7 @@ fn prove_streamed_on_host<'a>(
                         hold: deviations.hold_class,
                         held: Vec::new(),
                     }),
+                    handout: deviations.probe_handout.then(Vec::new),
                     slot: (ROUTE2_SLOT_GROUPS && range.is_none()).then(|| SlotBuf {
                         run_airs,
                         stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
@@ -10869,7 +10987,7 @@ fn prove_streamed_on_host<'a>(
                     }
                     packer.place(Key::Air(i), shape, table, counts)?;
                 }
-                let (group_keys, closed_at, blocked) = packer.finish()?;
+                let (group_keys, closed_at, blocked, handout) = packer.finish()?;
                 let mut marks = vec![("streamed placed", placed_at)];
                 marks.extend(rest_marks);
                 marks.push(("groups closed", start.elapsed().as_secs_f64()));
@@ -10951,8 +11069,20 @@ fn prove_streamed_on_host<'a>(
                 } else {
                     Vec::new()
                 };
+                let handout = handout.map(|keys| {
+                    keys.into_iter()
+                        .map(|key| match key {
+                            Key::Streamed(table, index) => {
+                                (names[&stream_name(table, index)], true)
+                            }
+                            Key::Air(air) => (air, false),
+                            Key::Local(j) => (base + j, false),
+                        })
+                        .collect()
+                });
                 Ok(Laid {
                     table_names,
+                    handout,
                     table_counts,
                     fused_memory,
                     word_memory,
@@ -11804,6 +11934,23 @@ fn prove_streamed_on_host<'a>(
                     eprintln!("BLOCK EARLY STATEMENT: not sent ({why}) · rows misses {misses}")
                 }
             }
+        }
+        if let Some(handout) = &laid.handout {
+            let airs = run_airs
+                .get()
+                .ok_or_else(|| Error::Prover("the run's AIR set was never built".into()))?;
+            let mut windows = probe_windows.get().into_iter().flatten().copied();
+            print_probe_handout(
+                airs,
+                &laid.shapes,
+                &stated_groups,
+                config.format.stack,
+                handout.iter().map(|&(air, streamed)| {
+                    let window =
+                        streamed.then(|| windows.next().expect("streamed hand-out window"));
+                    (air, window)
+                }),
+            )?;
         }
         on_statement(statement, &final_roots);
         let borrowed: Vec<Vec<&Mle<F>>> = prepared

@@ -1678,6 +1678,7 @@ pub(super) fn assemble(
         })
         .collect();
     let laid = Laid {
+        handout: None,
         table_names: Vec::new(),
         table_counts,
         fused_memory: fused.map(|n| n as u64),

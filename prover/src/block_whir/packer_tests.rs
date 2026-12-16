@@ -165,6 +165,7 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
             local: None,
             slot: None,
             labels: None,
+            handout: None,
         };
         for (index, &ops) in heights.iter().enumerate() {
             let ops: Vec<LtOperation> = (0..ops as u64)
@@ -180,7 +181,7 @@ fn the_packer_hands_phase_a_its_groups_in_order() {
                 .place(Key::Streamed(StreamTable::Lt, index), shape, table, None)
                 .expect("phase A takes it");
         }
-        let (groups, _, _) = packer.finish().expect("phase A takes the last");
+        let (groups, _, _, _) = packer.finish().expect("phase A takes the last");
         groups
             .into_iter()
             .map(|keys| {

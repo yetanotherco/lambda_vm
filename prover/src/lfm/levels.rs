@@ -6482,7 +6482,16 @@ pub(super) fn prove_block_levels_routed(
         let prove_base = || {
             let early: Option<crate::block_whir::StatementObserver<'_>> =
                 statement_early_on.then_some(&observe_early);
-            if format.local_lookups() {
+            if fixed == FixedRequest::Probe {
+                crate::block_whir::prove_block_whir_probe(
+                    program,
+                    input,
+                    base_options,
+                    format,
+                    options,
+                    &observe,
+                )
+            } else if format.local_lookups() {
                 crate::block_whir::prove_block_whir_local_observed_early(
                     program,
                     input,
