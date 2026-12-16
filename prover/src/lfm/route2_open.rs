@@ -1221,20 +1221,20 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 /// caps (63 fresh blocks: rank 1 reached 7,541 and rank 0 7,186 against tight caps of 4,007-9,622).
 pub(crate) const OVF_F_FLOOR: usize = 8_192;
 
-/// An F position's carried cap at a profile: the tight cap ([`tight_f_column_cap`]); under the
-/// overflow profile the first two positions at least [`OVF_F_FLOOR`]; under the pair profile the
-/// single F cap ([`column_cap`]) at every position.
+/// The 160-bit fixed verifier and Pair use the single F cap at every position. The legacy
+/// staircase takes [`tight_f_column_cap`], with [`OVF_F_FLOOR`] for Overflow's first two positions.
 pub(crate) fn f_column_cap(
     profile: super::route2_routing::R2Profile,
     n_f: usize,
     pos: usize,
 ) -> usize {
     use super::route2_routing::R2Profile;
+    if cfg!(feature = "route2-160") || profile == R2Profile::Pair {
+        return column_cap('F').expect("the F cap");
+    }
     let tight = tight_f_column_cap(n_f, pos);
     match profile {
         R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
-        // The pair profile: the single F cap at every position.
-        R2Profile::Pair => column_cap('F').expect("the F cap"),
         _ => tight,
     }
 }
@@ -12649,10 +12649,9 @@ mod carried_tests {
     }
 
     /// The staircase entry's caps (D7 tight, by F count and position) and the named refusal of a
-    /// statement that does not fit them. None of the 51 census statements exceeds a tight cap (each
-    /// cap is a maximum + 25 %), so the over-cap statement is synthetic: four F groups whose first
-    /// holds 4,100 columns (the (4, 0) cap is 4,007) is admitted at the default's single cap and
-    /// refused by name at the staircase entry; a W group over 340 is refused at both.
+    /// statement that does not fit them. The synthetic 4,100-column F group exceeds the legacy
+    /// staircase's cap of 4,007 and fits the uniform 160-bit cap. A W group over 340 is refused
+    /// in either configuration.
     #[test]
     fn a_statement_over_an_entrys_column_caps_is_refused_by_name() {
         assert_eq!(tight_f_column_cap(4, 0), 4_007);
@@ -12694,27 +12693,32 @@ mod carried_tests {
                 column_cap('P')
             ]
         );
-        let err = carried_caps(&classes, &cols, true).expect_err("the staircase entry refuses it");
-        assert!(
-            err.contains("group 2 class F (F position 0 of 4) has 4100 columns")
-                && err.contains("column cap 4007"),
-            "{err}"
-        );
         let mut fits = cols.clone();
         fits[2] = vec![100, 200];
         let stair = carried_caps(&classes, &fits, true).expect("fits the staircase");
-        assert_eq!(
-            stair,
-            vec![
-                Some(7_407),
-                None,
-                Some(4_007),
-                Some(7_133),
-                Some(7_365),
-                Some(5_735),
-                column_cap('P')
-            ]
-        );
+        if cfg!(feature = "route2-160") {
+            assert_eq!(carried_caps(&classes, &cols, true), Ok(rect.clone()));
+            assert_eq!(stair, rect);
+        } else {
+            let err = carried_caps(&classes, &cols, true).expect_err("the staircase refuses it");
+            assert!(
+                err.contains("group 2 class F (F position 0 of 4) has 4100 columns")
+                    && err.contains("column cap 4007"),
+                "{err}"
+            );
+            assert_eq!(
+                stair,
+                vec![
+                    Some(7_407),
+                    None,
+                    Some(4_007),
+                    Some(7_133),
+                    Some(7_365),
+                    Some(5_735),
+                    column_cap('P')
+                ]
+            );
+        }
         let mut wide = fits;
         wide[6] = vec![341];
         let classes_w = [
