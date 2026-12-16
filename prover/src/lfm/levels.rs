@@ -2273,7 +2273,9 @@ pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 /// level: 88 % for every level made level 1 about 1 s slower on the two large blocks (Box E).
 /// A prover's choice, never the proof's.
 pub const LAST_LEVEL_CARD_BUDGET_PCT: Option<u64> = if cfg!(feature = "blake2b-320") {
-    Some(88)
+    // SCRATCH (lane 118, A/B only, not for merge): 90 % to see the fixed c5 last level's two
+    // 25 MB host trees fit on the card.
+    Some(90)
 } else {
     None
 };
