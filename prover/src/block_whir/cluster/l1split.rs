@@ -103,6 +103,19 @@ pub(super) struct L1ClaimsMsg {
     pub claims: Vec<(u32, Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>)>,
 }
 
+/// The worker's readiness ([`Kind::L1Ready`]) and the coordinator's decision
+/// ([`Kind::L1Go`]), each sent once an attempt.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1FlagMsg {
+    pub plan: Digest32,
+    pub yes: bool,
+}
+
+/// How long the coordinator waits for the worker's readiness at its level-1
+/// prove: a worker that is not ready by then costs the coordinator no more,
+/// it proves the level alone.
+pub(super) const L1_READY_POLL: Duration = Duration::from_millis(100);
+
 fn receipts_msg(plan: Digest32, own: &[(usize, Committed<E>)]) -> L1ReceiptsMsg {
     L1ReceiptsMsg {
         plan,
@@ -155,6 +168,9 @@ pub(super) struct CoordinatorL1Split<'a> {
     /// The coordinator stopped waiting for a worker that may still send its
     /// level-1 frames: [`Self::drain`] reads them before the worker's Finish.
     pub gave_up: bool,
+    /// The worker's readiness was not read at the decision: [`Self::drain`]
+    /// reads it (the worker sends it once an attempt).
+    pub ready_pending: bool,
 }
 
 /// How long the coordinator waits for a worker's level-1 receipts once its
@@ -180,6 +196,7 @@ impl<'a> CoordinatorL1Split<'a> {
             stash: None,
             late: L1_LATE,
             gave_up: false,
+            ready_pending: false,
         }
     }
 
@@ -188,6 +205,16 @@ impl<'a> CoordinatorL1Split<'a> {
     /// parts, or a Finish), so that the session's stream is in step for the
     /// Finish exchange. Bounded by the exchange's wait.
     pub(super) fn drain(&mut self) {
+        if self.ready_pending {
+            self.ready_pending = false;
+            let t = Instant::now();
+            let read = self.read(&[Kind::L1Ready]);
+            eprintln!(
+                "L1 SPLIT: the worker's readiness drained in {:.3} s ({})",
+                t.elapsed().as_secs_f64(),
+                if read.is_ok() { "read" } else { "not read" }
+            );
+        }
         if !self.gave_up {
             return;
         }
@@ -268,6 +295,36 @@ impl GroupExchange for CoordinatorL1Split<'_> {
 
     fn assign(&mut self, worker: &[usize]) {
         self.worker = worker.to_vec();
+    }
+
+    fn go(&mut self, worker: &[usize]) -> bool {
+        let Ok(plan) = self.plan() else {
+            return false;
+        };
+        // The worker's readiness, if in: its level 1 filled and its build committed.
+        let t = Instant::now();
+        let ready = match self.read_within(&[Kind::L1Ready], L1_READY_POLL) {
+            Ok((_, bytes)) => wire::decode::<L1FlagMsg>(&bytes)
+                .map(|msg| msg.plan == plan && msg.yes)
+                .unwrap_or(false),
+            Err(_) => {
+                self.ready_pending = true;
+                false
+            }
+        };
+        let go = ready && !worker.is_empty();
+        let sent = self.peer.send(
+            Instant::now() + self.wait,
+            self.attempt,
+            Kind::L1Go,
+            &L1FlagMsg { plan, yes: go },
+        );
+        eprintln!(
+            "L1 SPLIT: worker ready {ready} (looked {:.3} s), worker groups {worker:?}: {}",
+            t.elapsed().as_secs_f64(),
+            if go { "split" } else { "proved here alone" }
+        );
+        go && sent.is_ok()
     }
 
     fn assembles(&self) -> bool {

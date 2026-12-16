@@ -73,6 +73,12 @@ pub(super) enum Kind {
     /// Route 2 pair stage 2: the worker's level-1 claims, sent once its
     /// groups are argued, before its openings end, under the front's seal.
     L1Claims,
+    /// Route 2 pair stage 2: the worker's level 1 is filled and its build
+    /// committed (or will not be): sent once an attempt.
+    L1Ready,
+    /// Route 2 pair stage 2: the coordinator's decision to split level 1 or
+    /// not: sent once an attempt.
+    L1Go,
 }
 
 impl Kind {
@@ -109,6 +115,8 @@ impl Kind {
             L1Receipts,
             L1Parts,
             L1Claims,
+            L1Ready,
+            L1Go,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -129,6 +137,7 @@ impl Kind {
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece | Self::L1Piece => 16 << 20,
             Self::L1Receipts | Self::L1Claims => 8 << 20,
+            Self::L1Ready | Self::L1Go => 64,
             Self::L1Parts => 128 << 20,
             Self::Leaf => 64 << 20,
             Self::CommittedAll

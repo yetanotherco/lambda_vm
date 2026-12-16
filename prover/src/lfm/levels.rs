@@ -5555,74 +5555,66 @@ pub(crate) struct Level1Split<'s> {
     pub exchange: &'s mut dyn super::wlfm::GroupExchange,
 }
 
-/// Route 2 pair, stage 2: the host half of the worker's share of the fixed chain's level 1,
-/// made beside its base openings from the fixed level-1 plan ([`pair_fixed_plan`]): the program
-/// and the streamed execution's setup, and the level's prepared build. Level 1 is never the
-/// fixed chain's last level, so its build does not depend on the compression.
-pub(crate) struct Level1Share {
-    program: LfmProgram,
-    marks: Vec<u32>,
-    setup: Option<super::executor::PiecedSetup>,
-    pre: WlfmPrebuild,
+/// Route 2 pair, stage 2: the worker's level-1 program, made from the fixed level-1 plan
+/// ([`pair_fixed_plan`]) beside its base openings, with the streamed execution's setup.
+pub(crate) struct Level1Program {
+    pub(crate) program: LfmProgram,
+    pub(crate) marks: Vec<u32>,
+    pub(crate) setup: Option<super::executor::PiecedSetup>,
 }
 
-/// [`Level1Share`] for `plan`.
-pub(crate) fn level1_share_prepare(plan: &WhirBlockPlan) -> Result<Level1Share, String> {
+/// [`Level1Program`] for `plan`.
+pub(crate) fn level1_share_program(plan: &WhirBlockPlan) -> Result<Level1Program, String> {
     let ((program, marks, _), setup) = plan.closed_block_program_marked_beside(
         true,
         Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
             super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
         }),
     )?;
+    Ok(Level1Program {
+        program,
+        marks,
+        setup,
+    })
+}
+
+/// The worker's level-1 build prepared on the host from its program. Level 1 is never the
+/// fixed chain's last level, so its build does not depend on the compression.
+pub(crate) fn level1_share_prebuild(
+    plan: &WhirBlockPlan,
+    program: &LfmProgram,
+) -> Result<WlfmPrebuild, String> {
     let compression = ProofCompression::DEFAULT;
     let rounds = level_rounds(plan);
-    let pre = prepare_as_level_bound(
+    prepare_as_level_bound(
         compression.stop(),
         1,
         compression.last(),
         level1_kind(plan),
-        |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-    )?;
-    Ok(Level1Share {
-        program,
-        marks,
-        setup,
-        pre,
-    })
+        |rate, levers| prepare_level_as(program, rate, levers, rounds),
+    )
 }
 
-/// Route 2 pair, stage 2: the worker's share of level 1, once its base openings are done. The
-/// build committed on this card; level 1 executed as its arena lands (the front from Bind's
-/// roots and answers, then every base group's words, in any order: this worker's own and the
-/// coordinator's), filled, and this worker's level-1 groups
-/// ([`super::wlfm::split_worker_groups`]) proved through `exchange`, which the coordinator
-/// assembles. `Ok(false)`: the level does not split (one side would be empty); the coordinator
-/// proves it alone and nothing is exchanged.
-pub(crate) fn prove_level1_share(
+/// The worker's level 1 executed as its arena lands, beside its base openings: the front from
+/// Bind's roots and answers first, then every base group's words in any order (its own as it
+/// opens them, the coordinator's as they arrive), then filled. `Ok(None)` when `abort` says so
+/// between pieces (the coordinator will not split level 1). The seconds: the first words, the
+/// last landing, the execution's end and the fill's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn level1_share_fill(
     plan: &WhirBlockPlan,
-    share: Level1Share,
+    program: &LfmProgram,
+    marks: &[u32],
+    setup: Option<super::executor::PiecedSetup>,
+    hasher: super::hash::HasherKind,
     roots: &[multilinear::whir_commit::Commitment],
     answers: &[crate::tables::types::FEE],
     words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
-    exchange: &mut dyn super::wlfm::GroupExchange,
-) -> Result<bool, String> {
+    abort: &dyn Fn() -> bool,
+) -> Result<Option<(super::proof::LfmFilled, [f64; 4])>, String> {
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
-    let Level1Share {
-        program,
-        marks,
-        setup,
-        pre,
-    } = share;
-    let t0 = std::time::Instant::now();
-    let build = commit_level(pre, 1)?;
-    let committed = t0.elapsed().as_secs_f64();
-    let worker = super::wlfm::split_worker_groups(&build.artifacts);
-    if worker.is_empty() {
-        return Ok(false);
-    }
-    exchange.assign(&worker);
-    let pieces = level1_pieces(&marks);
+    let pieces = level1_pieces(marks);
     let npieces = pieces.len();
     let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
         (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
@@ -5639,8 +5631,8 @@ pub(crate) fn prove_level1_share(
     .ok_or("no front")?;
     let t = std::time::Instant::now();
     let mut ex = StreamedExecution::new_pieced_in_order_beside(
-        &program,
-        level1_arena_pieces(&marks),
+        program,
+        level1_arena_pieces(marks),
         false,
         true,
         true,
@@ -5655,6 +5647,9 @@ pub(crate) fn prove_level1_share(
     landed[0] = true;
     let mut first_word = None;
     for item in words {
+        if abort() {
+            return Ok(None);
+        }
         let (g, w) = item?;
         first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
         let slot = by_group
@@ -5689,24 +5684,44 @@ pub(crate) fn prove_level1_share(
         .map_err(|e| format!("level 1's execution: {e:?}"))?;
     let executed = t.elapsed().as_secs_f64();
     let filled = super::proof::lfm_fill_executed_parts(
-        &program,
+        program,
         execution,
-        build.artifacts.hasher,
+        hasher,
         executed,
         super::wlfm::chip_records(),
         None,
         fill_parts(),
     );
     let filled_at = t.elapsed().as_secs_f64();
-    drop(program);
-    super::wlfm::prove_wlfm_traces_split(&build, filled, exchange, &|_| {})?;
-    eprintln!(
-        "LEVEL1 SHARE worker {worker:?} of {} groups: commit {committed:.3} | first words {:.3} landed {landed_at:.3} executed {executed:.3} filled {filled_at:.3} proved {:.3}",
-        build.artifacts.sizes.len(),
-        first_word.unwrap_or(f64::NAN),
-        t.elapsed().as_secs_f64()
-    );
-    Ok(true)
+    Ok(Some((
+        filled,
+        [
+            first_word.unwrap_or(f64::NAN),
+            landed_at,
+            executed,
+            filled_at,
+        ],
+    )))
+}
+
+/// The worker's level-1 build committed on its card, and the worker's level-1 groups
+/// ([`super::wlfm::split_worker_groups`], empty when the level does not split).
+pub(crate) fn level1_share_commit(pre: WlfmPrebuild) -> Result<(WlfmBuild, Vec<usize>), String> {
+    let build = commit_level(pre, 1)?;
+    let worker = super::wlfm::split_worker_groups(&build.artifacts);
+    Ok((build, worker))
+}
+
+/// The worker's level-1 groups proved through `exchange`, which the coordinator assembles.
+pub(crate) fn level1_share_prove(
+    build: &WlfmBuild,
+    worker: &[usize],
+    filled: super::proof::LfmFilled,
+    exchange: &mut dyn super::wlfm::GroupExchange,
+) -> Result<(), String> {
+    exchange.assign(worker);
+    super::wlfm::prove_wlfm_traces_split(build, filled, exchange, &|_| {})?;
+    Ok(())
 }
 
 /// [`prove_block_levels_routed`]'s driver with its base as an argument (`prove_base`, handed the
@@ -6797,12 +6812,12 @@ fn prove_block_levels_core<B>(
         // Route 2 pair, stage 2: level 1's groups proved by both machines when the level splits
         // (both derive the worker's groups from this build); a speculative check the worker's
         // parts failed after level 2 saw them fails the attempt.
-        let split_worker = split_exchange
-            .as_ref()
-            .map(|_| super::wlfm::split_worker_groups(&levels[0].build.artifacts))
-            .filter(|worker| !worker.is_empty());
-        let proved = match (split_exchange.take(), split_worker) {
-            (Some(exchange), Some(worker)) => {
+        let split = split_exchange.take().and_then(|exchange| {
+            let worker = super::wlfm::split_worker_groups(&levels[0].build.artifacts);
+            exchange.go(&worker).then_some((exchange, worker))
+        });
+        let proved = match split {
+            Some((exchange, worker)) => {
                 exchange.assign(&worker);
                 super::wlfm::prove_wlfm_traces_split(&levels[0].build, filled, exchange, &observe)
                     .and_then(|proved| proved.ok_or_else(|| "no assembled proof".to_string()))

@@ -4134,6 +4134,12 @@ pub(crate) trait GroupExchange: Send {
     /// The worker's groups, when an end learns them from the level both
     /// processes built ([`split_worker_groups`]) rather than holding its own.
     fn assign(&mut self, _worker: &[usize]) {}
+    /// The coordinator's decision, at its level's prove, to split it with
+    /// `worker` (empty: the level does not split): true only when the peer is
+    /// ready now; otherwise the coordinator proves the level alone, at once.
+    fn go(&mut self, worker: &[usize]) -> bool {
+        !worker.is_empty()
+    }
     /// Whether this process assembles the proof (the coordinator); the other
     /// process sends its opened groups and proves nothing more.
     fn assembles(&self) -> bool;
