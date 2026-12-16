@@ -9261,10 +9261,16 @@ fn emit_leaf_group(
     if b.gate().is_some() {
         return Err("route 2 ceiling: a gate inside a gate".into());
     }
+    let publics = b.public_count();
     b.set_gate(Some(p));
     let outputs = emit_leaf_group_inner(b, plan, front, g, checks, at);
     b.set_gate(None);
     let outputs = outputs?;
+    // Nothing computed at a gated position reaches acceptance but its masked shares: it
+    // publishes no word (an emission-time guard).
+    if b.public_count() != publics {
+        return Err(format!("route 2 ceiling: gated position {g} published a word"));
+    }
     let one = b.felt_const(FE::one());
     let omp = b.sub(one, p);
     let ext_one = b.ext_const(&FEE::one());

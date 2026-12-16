@@ -647,6 +647,11 @@ impl LfmBuilder {
         }
     }
 
+    /// Lane 134: public words emitted so far (a gated region must emit none).
+    pub(crate) fn public_count(&self) -> u32 {
+        self.public_len
+    }
+
     /// Lane 134: the gate's presence cell, when one is set.
     pub(crate) fn gate(&self) -> Option<Felt> {
         self.gate.map(|g| g.0)
