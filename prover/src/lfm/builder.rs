@@ -224,6 +224,8 @@ pub struct LfmBuilder {
     /// Lane 134: under a gate, the cells known boolean whatever the witness (bit decompositions'
     /// bits): a select or cap read on them needs no gating.
     gate_bits: std::collections::HashSet<u64>,
+    /// Lane 134: every interned constant's address.
+    const_addrs: std::collections::HashSet<u64>,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -491,6 +493,7 @@ impl LfmBuilder {
                     "a constant at {addr} is not before the part's first address {first}"
                 ));
             }
+            self.const_addrs.insert(addr);
             if self.const_pool.insert(value, Addr(addr)).is_some() {
                 return Err(format!("the constant at {addr} is in the pool twice"));
             }
@@ -534,6 +537,7 @@ impl LfmBuilder {
             mult: 0,
         });
         self.const_pool.insert(key, out);
+        self.const_addrs.insert(out.0);
         out
     }
 
@@ -762,6 +766,9 @@ impl LfmBuilder {
     pub fn bit_dec_be_halves(&mut self, x: Felt) -> [Felt; 2] {
         self.read(x.0);
         let halves = [(self.alloc(), 0), (self.alloc(), 0)];
+        if self.gate.is_some() {
+            self.gate_bits.extend(halves.iter().map(|(a, _)| a.0));
+        }
         self.push_instr(Instr::BitDec {
             input: x.0,
             bits: Vec::new(),
@@ -787,6 +794,18 @@ impl LfmBuilder {
 
     /// Assemble a word from four base cells.
     pub fn pack_word(&mut self, lanes: [Felt; 4]) -> Cell {
+        // Lane 134: under a gate a lane not known to be a `u32` (a decomposition's half, a
+        // constant) is taken as `lane · p`: unchanged at `p = 1`, zero when absent.
+        let lanes = match self.gate {
+            Some((p, _, _)) => lanes.map(|l| {
+                if self.gate_bits.contains(&l.0.0) || self.const_addrs.contains(&l.0.0) {
+                    l
+                } else {
+                    self.balu(BaseOp::Mul, l, p, None)
+                }
+            }),
+            None => lanes,
+        };
         for l in &lanes {
             self.read(l.0);
         }
