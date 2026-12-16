@@ -1731,10 +1731,10 @@ pub(crate) mod census {
                 )
             };
             words(out.profile).expect("the statement's own profile");
-            let err = words(other(out.profile)).unwrap_err();
+            let words_err = words(other(out.profile)).unwrap_err();
             assert!(
-                err.contains("profile") && !err.contains("tuple"),
-                "{name}: the word builder: {err}"
+                words_err.contains("profile") && !words_err.contains("tuple"),
+                "{name}: the word builder: {words_err}"
             );
             // The fixed route: an entry of the statement's own tuple and ELF frame. A statement
             // with a call kind no slot lists is refused before the tuple (skipped).
@@ -1770,10 +1770,11 @@ pub(crate) mod census {
                 };
                 key.fixed_route(st.view()).err()
             };
-            let err = route(&entry_at(other(out.profile))).expect("another profile is refused");
+            let route_err =
+                route(&entry_at(other(out.profile))).expect("another profile is refused");
             assert!(
-                err.contains("profile") && !err.contains("tuple"),
-                "{name}: the fixed route: {err}"
+                route_err.contains("profile") && !route_err.contains("tuple"),
+                "{name}: the fixed route: {route_err}"
             );
             let own = route(&entry_at(out.profile)).unwrap_or_default();
             assert!(
@@ -1781,8 +1782,8 @@ pub(crate) mod census {
                 "{name}: the fixed route at the own profile: {own}"
             );
             println!(
-                "R2L3 {name} profile {:?} tuple {tuple:?}: words refuse ({err}); own-profile route \
-                 stops at: {}",
+                "R2L3 {name} profile {:?} tuple {tuple:?}: words refuse ({words_err}); route \
+                 refuses ({route_err}); own-profile route stops at: {}",
                 out.profile,
                 if own.is_empty() { "accepted" } else { &own }
             );
