@@ -327,7 +327,9 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   low word of the result sign-extended. 38 columns, 33 constraints and 23
   interactions. The `circuit` is taken against any committed program and
   carries both obligations. **Soundness** turns the equations and the pulls into
-  `RowSpec`: the row is the program's instruction at `pc`, `signed` is bit 5 of
+  `RowSpec`. On every row the flags and `μ` are bits, and a padding row reads,
+  writes and looks up nothing. On an active row, the row is the program's
+  instruction at `pc`, `signed` is bit 5 of
   `alu_flags`, the two operands are the right extensions of the sources — or the
   immediate, when `rs2` is not read — the written value is the result's low
   word sign-extended, and the result is the sum, the difference, or whatever the

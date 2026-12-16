@@ -317,9 +317,15 @@ theorem opsel_ne {a b : ℕ} (ha : a < 2 ^ 40) (hb : b < 2 ^ 40) (hne : a ≠ b)
   hne (by rw [← val_natCast_of_lt_two_pow_40 (n := a) ha, h,
     val_natCast_of_lt_two_pow_40 (n := b) hb])
 
-/-- **What an active row establishes.**
+/-- **What a row establishes.**
 
-The row runs the instruction the program holds at `pc`: the `DECODE` pull names an entry of
+On every row, padding included, the six flags and `μ` are bits. And a padding row (`μ = 0`)
+reads no register, writes none, sends no `ALU` lookup and has `signed` and `res_sign` zero:
+the `MEMW` and `ALU` interactions go out with the flags as multiplicities, not `μ`, so without
+this a padding row could send a register request nobody accounts for. These come from the
+`IS_BIT` and padding constraints alone, with no lookup, which is why they need no guard.
+
+On an active row, the row runs the instruction the program holds at `pc`: the `DECODE` pull names an entry of
 the committed table whose `pc` and immediate are the row's and whose packed fields are the
 row's flags and bytes. `signed` is bit 5 of `alu_flags`. The two operands are the low words of
 the sources extended by `signed` -- or, when `rs2` is not read, the immediate -- and the value
@@ -331,9 +337,11 @@ Nothing is claimed about the register values read: `MEMW` carries no guarantee (
 `Buses/Memw.lean`), so what ties `rv1` and `rv2` to the register file is the ensemble's
 balance, not this row. -/
 def RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop :=
-  r.mu ≠ 0 →
-    IsBool r.src1.read ∧ IsBool r.src2.read ∧ IsBool r.writeRegister ∧
-    IsBool r.alu ∧ IsBool r.add ∧ IsBool r.sub ∧
+  IsBool r.src1.read ∧ IsBool r.src2.read ∧ IsBool r.writeRegister ∧
+  IsBool r.alu ∧ IsBool r.add ∧ IsBool r.sub ∧ IsBool r.mu ∧
+  (r.mu = 0 → r.src1.read = 0 ∧ r.src2.read = 0 ∧ r.writeRegister = 0 ∧
+    r.alu = 0 ∧ r.signed = 0 ∧ r.resSign = 0) ∧
+  (r.mu ≠ 0 →
     (∃ e ∈ prog.entries,
       r.pc.lo.val = e.pcLo ∧ r.pc.hi.val = e.pcHi ∧
       r.imm.lo.val = e.immLo ∧ r.imm.hi.val = e.immHi ∧
@@ -349,7 +357,7 @@ def RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop :=
       resVal r = (dword r.arg1.lo r.arg1.hi + dword r.arg2.lo r.arg2.hi) % 2 ^ 64) ∧
     (r.sub ≠ 0 →
       (dword r.arg2.lo r.arg2.hi + resVal r) % 2 ^ 64 = dword r.arg1.lo r.arg1.hi) ∧
-    (r.alu ≠ 0 → Alu.Guarantees (aluMsg r))
+    (r.alu ≠ 0 → Alu.Guarantees (aluMsg r)))
 
 /-- **A guarded `ADD`, honestly filled.** When `cond` is off both carry constraints vanish; when
 it is on and `lhs + rhs = sum (mod 2^64)` on words in range, the two carries are the bits of
@@ -456,7 +464,9 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
       have h20 : input_src2_read = 0 := by simpa using hp2
       have hw0 : input_writeRegister = 0 := by simpa using hpw
       have ha0 : input_alu = 0 := by simpa using hpa
-      refine ⟨fun h => (h rfl).elim, ?_⟩
+      have hrs0 : input_resSign = 0 := by simpa using hpr
+      refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inl rfl,
+        fun _ => ⟨h10, h20, hw0, ha0, hs0, hrs0⟩, fun h => (h rfl).elim⟩, ?_⟩
       simp [hs0, h10, h20, hw0, ha0]
     subst hm1'
     have c1 : CountUpTo muMax (1 : F p) := countUpTo_one
@@ -560,8 +570,9 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
       · rw [(va2.2 h0).2]; have := sgv hsg2b; interval_cases input_src2_sgn.val <;> omega
     have a1hb : input_arg1_hi.val < 2 ^ 32 := by
       rw [va1h]; have := sgv hsg1b; interval_cases input_src1_sgn.val <;> omega
-    refine ⟨fun _ => ⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, hd, (hb1 rfl).1, hfl, (hb3 rfl).1,
-      (hb4 rfl).1, (hb5 rfl).1, hsv, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩, ?_⟩
+    refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inr rfl,
+      fun h => absurd h one_ne_zero, fun _ => ⟨hd, (hb1 rfl).1, hfl, (hb3 rfl).1,
+      (hb4 rfl).1, (hb5 rfl).1, hsv, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩, ?_⟩
     · -- arg1
       rw [va1l, va1h]
       exact ext_of_sign b10 b11 hsg1
