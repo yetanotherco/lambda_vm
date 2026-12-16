@@ -515,12 +515,37 @@ pub(super) struct WorkerL1Split<'a> {
     /// The coordinator's receipts as the attempt's reader hands them over;
     /// `None`: read from the socket here.
     pub inbox: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
+    /// The coordinator's go ([`Kind::L1Go`]) as the attempt's reader hands it over, awaited
+    /// before this worker's receipts leave: its groups are committed ahead of the go, after its
+    /// readiness went out. `None`: the caller awaited the go before the prove.
+    pub go: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
+    /// The coordinator said no (or no go came): nothing more is sent.
+    pub told_no: bool,
+    /// When the go (or the no) was read.
+    pub go_at: Option<Instant>,
 }
 
 impl WorkerL1Split<'_> {
     /// A share that failed sends what the coordinator waits for next, empty:
-    /// the coordinator then proves the worker's groups at once.
+    /// the coordinator then proves the worker's groups at once. Nothing after
+    /// a no: the coordinator waits for none of this worker's frames.
     pub(super) fn abstain(&mut self) {
+        // A share that failed before its receipts: the go first, as they would have waited for
+        // it (after a no, the coordinator reads none of this worker's level-1 frames).
+        if let Some(go) = self.go.take() {
+            let yes = go
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(self.wait)
+                .ok()
+                .and_then(|bytes| wire::decode::<L1FlagMsg>(&bytes).ok())
+                .is_some_and(|msg| msg.plan == self.plan && msg.yes);
+            self.go_at = Some(Instant::now());
+            self.told_no = !yes;
+        }
+        if self.told_no {
+            return;
+        }
         let deadline = Instant::now() + self.wait;
         let sent = if !self.receipts_sent {
             self.receipts_sent = true;
@@ -568,6 +593,20 @@ impl GroupExchange for WorkerL1Split<'_> {
         &mut self,
         own: &[(usize, Committed<E>)],
     ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        if let Some(go) = self.go.take() {
+            let yes = go
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(self.wait)
+                .ok()
+                .and_then(|bytes| wire::decode::<L1FlagMsg>(&bytes).ok())
+                .is_some_and(|msg| msg.plan == self.plan && msg.yes);
+            self.go_at = Some(Instant::now());
+            if !yes {
+                self.told_no = true;
+                return Err("the coordinator proves level 1 alone".into());
+            }
+        }
         self.socket
             .send(
                 Instant::now() + self.wait,
@@ -722,6 +761,9 @@ mod tests {
                         receipts_sent: false,
                         parts_sent: false,
                         inbox: None,
+                        go: None,
+                        told_no: false,
+                        go_at: None,
                     };
                     match case {
                         Worker::Honest => {
@@ -813,7 +855,10 @@ mod tests {
     /// readiness at three times: before the go (a split at once), after the
     /// go's poll but within the wait past the coordinator's own commit (a
     /// split, decided late), and after that wait (proved alone, the worker
-    /// told no). The same bytes every time; no frame is left in the stream.
+    /// told no). The worker either awaits the go before its prove, or (`ahead`)
+    /// commits its groups at once and holds its receipts for the go, as the
+    /// pair's worker does, its frames routed by a reader of its own. The same
+    /// bytes every time; no frame is left in the stream.
     #[test]
     fn a_worker_ready_after_the_go_poll_still_splits() {
         let _settings = settings();
@@ -829,7 +874,11 @@ mod tests {
         named.set(plan).unwrap();
         let attempt = [9u8; 16];
         // (the worker's delay before its readiness, whether the level splits)
-        for (delay, splits) in [(0u64, true), (200, true), (3000, false)] {
+        let cases = [(0u64, true), (200, true), (3000, false)];
+        for (ahead, (delay, splits)) in [false, true]
+            .into_iter()
+            .flat_map(|ahead| cases.map(|case| (ahead, case)))
+        {
             let (c_conn, w_conn) = wire::tests::authenticated_pair();
             let (split, told) = std::thread::scope(|scope| {
                 let share = scope.spawn(|| {
@@ -843,6 +892,54 @@ mod tests {
                             &L1FlagMsg { plan, yes: true },
                         )
                         .map_err(|e| e.to_string())?;
+                    if ahead {
+                        // The go and the coordinator's receipts, routed as the worker's reader does.
+                        let (gtx, grx) = std::sync::mpsc::channel();
+                        let (rtx, rrx) = std::sync::mpsc::channel();
+                        let (grx, rrx) = (std::sync::Mutex::new(grx), std::sync::Mutex::new(rrx));
+                        let told = std::thread::scope(|inner| {
+                            inner.spawn(|| {
+                                while let Ok((_, kind, bytes)) = w_conn.reader().receive(
+                                    Instant::now() + L1_PEER_WAIT,
+                                    Some(attempt),
+                                    &[Kind::L1Go, Kind::L1Receipts],
+                                ) {
+                                    if kind == Kind::L1Go {
+                                        let yes = wire::decode::<L1FlagMsg>(&bytes)
+                                            .is_ok_and(|msg| msg.yes);
+                                        let _ = gtx.send(bytes);
+                                        if !yes {
+                                            break;
+                                        }
+                                    } else {
+                                        let _ = rtx.send(bytes);
+                                        break;
+                                    }
+                                }
+                            });
+                            let mut end = WorkerL1Split {
+                                socket: &w_conn,
+                                attempt,
+                                plan,
+                                worker: worker.clone(),
+                                wait: Duration::from_secs(5),
+                                receipts_sent: false,
+                                parts_sent: false,
+                                inbox: Some(&rrx),
+                                go: Some(&grx),
+                                told_no: false,
+                                go_at: None,
+                            };
+                            let proved = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
+                            assert!(end.go_at.is_some(), "the go was read");
+                            if end.told_no {
+                                assert!(!end.receipts_sent, "no receipts after a no");
+                                return Ok(false);
+                            }
+                            proved.map(|_| true)
+                        });
+                        return told;
+                    }
                     let (_, _, bytes) = w_conn
                         .reader()
                         .receive(Instant::now() + L1_PEER_WAIT, Some(attempt), &[Kind::L1Go])
@@ -860,6 +957,9 @@ mod tests {
                             receipts_sent: false,
                             parts_sent: false,
                             inbox: None,
+                            go: None,
+                            told_no: false,
+                            go_at: None,
                         };
                         prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {})?;
                     }
@@ -887,12 +987,14 @@ mod tests {
                 );
                 (proved.proof, told)
             });
-            assert_eq!(told, splits, "{delay} ms: the worker's go");
+            assert_eq!(told, splits, "{delay} ms (ahead {ahead}): the worker's go");
             assert!(
                 bytes(&whole) == bytes(&split),
-                "{delay} ms: the level's proof differs from the whole level's"
+                "{delay} ms (ahead {ahead}): the level's proof differs from the whole level's"
             );
-            println!("L1 SPLIT GO TEST: ready after {delay} ms, split {told}, identical");
+            println!(
+                "L1 SPLIT GO TEST: ready after {delay} ms, ahead {ahead}, split {told}, identical"
+            );
         }
     }
 }
