@@ -214,15 +214,12 @@ pub(crate) fn lift(
     }
     let mut lifted_routes: Vec<super::route2_routing::StreamRoute> = Vec::new();
     for (p, &c) in ct.iter().enumerate() {
-        if !matches!(c, 'W' | 'F') {
-            continue;
-        }
         match pl.group_at[p] {
             Some(g) => {
-                let r = routes
-                    .iter()
-                    .find(|r| r.group == g)
-                    .ok_or_else(|| format!("route 2 ceiling: group {g} has no route"))?;
+                // A present group keeps its own route, if it has one (W, F, the last K, P).
+                let Some(r) = routes.iter().find(|r| r.group == g) else {
+                    continue;
+                };
                 let mut r = r.clone();
                 r.group = p;
                 for u in &mut r.units {
@@ -230,6 +227,7 @@ pub(crate) fn lift(
                 }
                 lifted_routes.push(r);
             }
+            None if !matches!(c, 'W' | 'F') => {}
             None => lifted_routes.push(super::route2_routing::StreamRoute {
                 group: p,
                 class: c,
