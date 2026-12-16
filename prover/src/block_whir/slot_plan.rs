@@ -659,6 +659,12 @@ pub(crate) struct SlotStream {
     finish: Vec<Tab>,
     in_rest: bool,
     page: Vec<Tab>,
+    /// Route 2 pair, the prefix range: KECCAK_RND tables bound for the finish class (its short last
+    /// own K group, sent table by table) wait in `keccak_wait` until the open finish group holds
+    /// another kind and takes one without closing. A finish group of KECCAK_RND tables alone (and
+    /// its closer) classifies as K, and a short K ahead of the terminal's last K is refused.
+    hold_keccak: bool,
+    keccak_wait: Vec<Tab>,
     /// Each closed group's class and kinds, in close order.
     pub(crate) closed: Vec<(char, BTreeMap<String, usize>, usize)>,
 }
@@ -674,8 +680,17 @@ impl SlotStream {
             finish: Vec::new(),
             in_rest: false,
             page: Vec::new(),
+            hold_keccak: false,
+            keccak_wait: Vec::new(),
             closed: Vec::new(),
         }
+    }
+
+    /// The pair's prefix range: hold KECCAK_RND finish tables until a finish group with another kind
+    /// can take them (see `hold_keccak`).
+    pub(crate) fn holding_keccak(mut self) -> Self {
+        self.hold_keccak = true;
+        self
     }
 
     fn close(&mut self, class: char, g: Vec<Tab>) -> Vec<usize> {
@@ -694,27 +709,61 @@ impl SlotStream {
     /// when the class list's slots of `t`'s kind are all taken (so every closed group stays inside its
     /// list and admission never refuses the packer's own statement for a multiplicity).
     fn depth(&mut self, class: char, t: Tab) -> Vec<Vec<usize>> {
-        let cap = class_list(class)
-            .iter()
-            .find(|l| l.0 == t.kind)
-            .map(|l| l.1);
+        let closes = self.closes(class, &t);
         let open = if class == 'W' {
             &mut self.walk
         } else {
             &mut self.finish
         };
-        let taken = open.iter().filter(|x| x.kind == t.kind).count();
-        let kind_full = cap.is_some_and(|c| taken >= c);
-        let mut cand = open.clone();
-        cand.push(t.clone());
-        if !open.is_empty()
-            && (kind_full || layout(&tail_stack(&cand), Some(self.cap)).1 > self.maxp)
-        {
+        if closes {
             let full = std::mem::replace(open, vec![t]);
             return vec![self.close(class, full)];
         }
         open.push(t);
         Vec::new()
+    }
+
+    /// Whether `t` closes the open group of `class` ([`Self::depth`]): the group is not empty and
+    /// `t`'s kind slots are all taken or `t` would pass the polynomial budget.
+    fn closes(&self, class: char, t: &Tab) -> bool {
+        let cap = class_list(class)
+            .iter()
+            .find(|l| l.0 == t.kind)
+            .map(|l| l.1);
+        let open = if class == 'W' {
+            &self.walk
+        } else {
+            &self.finish
+        };
+        let taken = open.iter().filter(|x| x.kind == t.kind).count();
+        let kind_full = cap.is_some_and(|c| taken >= c);
+        let mut cand = open.clone();
+        cand.push(t.clone());
+        !open.is_empty() && (kind_full || layout(&tail_stack(&cand), Some(self.cap)).1 > self.maxp)
+    }
+
+    /// Into the finish class. Under `hold_keccak` a KECCAK_RND table waits, and the waiting ones join
+    /// the open finish group only while it holds another kind and takes them without closing, so a
+    /// closed finish group never holds KECCAK_RND tables alone.
+    fn finish_depth(&mut self, t: Tab) -> Vec<Vec<usize>> {
+        if !self.hold_keccak {
+            return self.depth('F', t);
+        }
+        let closed = if t.kind == "KECCAK_RND" {
+            self.keccak_wait.push(t);
+            Vec::new()
+        } else {
+            self.depth('F', t)
+        };
+        while let Some(k) = self.keccak_wait.first() {
+            let other = self.finish.iter().any(|x| x.kind != "KECCAK_RND");
+            if !other || self.closes('F', k) {
+                break;
+            }
+            let k = self.keccak_wait.remove(0);
+            self.finish.push(k);
+        }
+        closed
     }
 
     /// The rest begins: the open walk group's tables and the CPU leftovers go to the finish class.
@@ -729,7 +778,7 @@ impl SlotStream {
             .chain(std::mem::take(&mut self.cpu))
             .collect();
         for t in left {
-            closed.extend(self.depth('F', t));
+            closed.extend(self.finish_depth(t));
         }
         closed
     }
@@ -769,14 +818,15 @@ impl SlotStream {
         } else if streamed && !self.in_rest && WALK_KINDS.contains(&kind) {
             closed.extend(self.depth('W', t));
         } else {
-            closed.extend(self.depth('F', t));
+            closed.extend(self.finish_depth(t));
         }
         closed
     }
 
     /// Tail groups still open (walk and finish).
     pub(crate) fn open_groups(&self) -> usize {
-        usize::from(!self.walk.is_empty()) + usize::from(!self.finish.is_empty())
+        usize::from(!self.walk.is_empty())
+            + usize::from(!self.finish.is_empty() || !self.keccak_wait.is_empty())
     }
 
     /// The finish: the walk's leftovers if the rest never began, ECDAS's leftovers, the open finish group,
@@ -784,6 +834,11 @@ impl SlotStream {
     pub(crate) fn finish(&mut self) -> Vec<Vec<usize>> {
         let mut closed = self.begin_rest();
         for t in std::mem::take(&mut self.ecdas) {
+            closed.extend(self.finish_depth(t));
+        }
+        // KECCAK_RND tables no finish group with another kind could take: placed as without the
+        // hold (their group may classify as K; admission refuses a short one before the last K).
+        for t in std::mem::take(&mut self.keccak_wait) {
             closed.extend(self.depth('F', t));
         }
         let last = std::mem::take(&mut self.finish);
@@ -7088,6 +7143,60 @@ mod tests {
             "the lists cut the runs: {:?}",
             s.closed
         );
+    }
+
+    /// The pair prefix's short last K goes to the finish class table by table. Without the hold, the
+    /// finish list's three KECCAK_RND slots close a finish group of KECCAK_RND tables alone, which
+    /// (with its closer) classifies as a short K ahead of the terminal's last K: admission refuses
+    /// it ("a K group before the last is not full", slot 3 absent). Under the hold every closed group
+    /// holding a KECCAK_RND also holds another kind, so none classifies as K.
+    #[test]
+    fn the_prefix_short_k_never_forms_a_k_group_of_its_own() {
+        let classes = |s: &SlotStream| -> Vec<(Option<char>, usize)> {
+            s.closed
+                .iter()
+                .map(|(_, kinds, polys)| {
+                    let mut tables: Vec<(String, usize)> = kinds
+                        .iter()
+                        .flat_map(|(k, &n)| std::iter::repeat_n((k.clone(), 16usize), n))
+                        .collect();
+                    let kr = kinds.get("KECCAK_RND").copied().unwrap_or(0);
+                    if kr > 0 {
+                        tables.push(("LOCAL_BYTES".to_string(), 16));
+                    }
+                    (class_of(&tables, *polys), kr)
+                })
+                .collect()
+        };
+        let run = |s: &mut SlotStream| {
+            // The prefix's short last own K: four KECCAK_RND tables, before the rest begins.
+            for id in 0..4 {
+                s.place(id, "KECCAK_RND", (1480, 16), true);
+            }
+            // The rest: six BRANCH tables (finish list 4).
+            for id in 4..10 {
+                s.place(id, "BRANCH", (20, 16), false);
+            }
+            s.finish();
+            let placed: usize = s.closed.iter().map(|g| g.1.values().sum::<usize>()).sum();
+            assert_eq!(placed, 10, "every table placed once: {:?}", s.closed);
+        };
+        let mut plain = SlotStream::new(CAP, MAXP);
+        run(&mut plain);
+        assert!(
+            classes(&plain).contains(&(Some('K'), 3)),
+            "without the hold, three KECCAK_RND close as a K group: {:?}",
+            plain.closed
+        );
+        let mut held = SlotStream::new(CAP, MAXP).holding_keccak();
+        run(&mut held);
+        let got = classes(&held);
+        assert!(
+            got.iter().all(|&(c, _)| c == Some('F')),
+            "under the hold every group is F: {got:?} {:?}",
+            held.closed
+        );
+        assert_eq!(got.iter().map(|g| g.1).sum::<usize>(), 4);
     }
 
     /// Labels sort into the canonical order: no class first, then K C W E F P, each class in close
