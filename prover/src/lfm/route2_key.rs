@@ -1167,6 +1167,67 @@ pub(crate) mod tests {
     /// whatever follows its version byte; under the 160-bit suite, an entry whose suite word is not
     /// the build's is refused too, and the build's own entry carries the word right after its
     /// version.
+    /// Lane 125: a 160 entry's stated last-level shape round-trips canonically; a bad flag byte,
+    /// a truncated shape and a bad round-form byte are refused; an entry with no shape writes one
+    /// flag byte only.
+    #[test]
+    #[cfg(feature = "blake2b-320")]
+    fn lane125_the_last_shape_round_trips_and_a_bad_one_is_refused() {
+        let format = BlockFormat::DEFAULT;
+        let mut e = entry();
+        let none = e.to_bytes();
+        e.last_shape = Some(LastShape {
+            lfm_chunks: vec![vec![1 << 20, 1 << 18], vec![1 << 16]],
+            b3l: [
+                vec![1 << 17],
+                vec![1 << 15],
+                vec![],
+                vec![1 << 10],
+                vec![1 << 11],
+                vec![1 << 18, 1 << 12],
+                vec![1 << 14],
+            ],
+            rounds: Some(2),
+        });
+        let bytes = e.to_bytes();
+        let read = load(&bytes, &format).expect("load");
+        assert_eq!(read, e);
+        assert_eq!(read.to_bytes(), bytes, "canonical");
+        // The flag byte sits right before the shape: the no-shape entry's bytes minus the digest.
+        let at = none.len() - 32 - 1;
+        assert_eq!(bytes[at], 1);
+        let mut bad = bytes.clone();
+        bad[at] = 2;
+        assert!(FixedKeyEntry::from_bytes(&bad).unwrap_err().contains("last-shape flag"));
+        let mut short = bytes.clone();
+        short.truncate(bytes.len() - 40);
+        assert!(FixedKeyEntry::from_bytes(&short).is_err());
+        let mut rounds = bytes.clone();
+        let r = bytes.len() - 32 - 2;
+        assert_eq!(rounds[r], 1, "the round-form flag");
+        rounds[r] = 3;
+        assert!(FixedKeyEntry::from_bytes(&rounds).unwrap_err().contains("round-form"));
+    }
+
+    /// Lane 125: the fixed chain's last level is a host-verified closing level under the 160-bit
+    /// suite and today's evaluated level under the 128-bit suite; every other level is closing.
+    #[test]
+    fn lane125_the_fixed_last_level_is_committed_only_at_160() {
+        use crate::lfm::levels::{ChainKind, levers_bound};
+        use crate::lfm::wlfm::WlfmPrep;
+        let last = ProofCompression::Five.last();
+        let prep = levers_bound(last, ChainKind::FixedClosing, 4, true).prep;
+        if cfg!(feature = "blake2b-320") {
+            assert_eq!(prep, WlfmPrep::ClosingHost);
+        } else {
+            assert_eq!(prep, WlfmPrep::Evaluated);
+        }
+        assert_eq!(
+            levers_bound(last, ChainKind::FixedClosing, 3, false).prep,
+            WlfmPrep::Closing
+        );
+    }
+
     #[test]
     fn an_entry_of_the_other_suite_is_refused_by_name() {
         let bytes = entry().to_bytes();
