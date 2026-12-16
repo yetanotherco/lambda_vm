@@ -534,6 +534,62 @@ mod ceiling_front {
     }
 }
 
+// ============================ lane 134: the gated position ============================
+
+mod ceiling_gate {
+    use super::*;
+    use crate::lfm::word::{LfmWord, base_word, ext_word};
+
+    /// ONE program: a hinted presence `p` gates a block holding `a = 5` (base), `x · inv = 1`
+    /// (`inv = 1 / x`, extension) and an extension assert `y = 7`; then ungated, `p` held boolean.
+    fn program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let ar = b.declare_arena(4);
+        let p = b.hint_felt(ar, 0);
+        let a = b.hint_felt(ar, 1);
+        let x = b.hint_word(ar, 2).as_ext();
+        let y = b.hint_word(ar, 3).as_ext();
+        let sq = b.mul(p, p);
+        b.assert_eq(sq, p);
+        b.set_gate(Some(p));
+        let five = b.felt_const(FE::from(5u64));
+        b.assert_eq(a, five);
+        let one = b.ext_const(&FEE::one());
+        let inv = b.ediv(one, x);
+        let back = b.emul(x, inv);
+        b.assert_eq_ext(back, one);
+        let seven = b.ext_const(&FEE::from(7u64));
+        b.assert_eq_ext(y, seven);
+        b.set_gate(None);
+        compile(b.finish())
+    }
+
+    fn run(p: u64, a: u64, x: u64, y: u64) -> bool {
+        let arena: Vec<LfmWord> = vec![
+            base_word(FE::from(p)),
+            base_word(FE::from(a)),
+            ext_word(&FEE::from(x)),
+            ext_word(&FEE::from(y)),
+        ];
+        execute(&program(), &[arena]).is_ok()
+    }
+
+    /// ★ Lane 134, site 3: the builder gate. Present (`p = 1`) every check is today's: an honest
+    /// witness executes, and a wrong base value, a zero divisor or a wrong extension value is
+    /// refused. Absent (`p = 0`) a zero witness and a wrong one both execute. A non-boolean `p` is
+    /// refused by the ungated boolean check.
+    #[test]
+    fn the_gate_is_todays_check_when_present_and_vacuous_when_absent() {
+        assert!(run(1, 5, 3, 7), "present, honest");
+        assert!(!run(1, 6, 3, 7), "present, a wrong base value");
+        assert!(!run(1, 5, 0, 7), "present, a zero divisor");
+        assert!(!run(1, 5, 3, 8), "present, a wrong extension value");
+        assert!(run(0, 0, 0, 0), "absent, a zero witness");
+        assert!(run(0, 6, 0, 8), "absent, any witness");
+        assert!(!run(2, 5, 3, 7), "a presence of 2");
+    }
+}
+
 // ============================ step 3: the quartic draw ============================
 
 mod draws {

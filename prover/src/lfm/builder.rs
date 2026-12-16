@@ -215,6 +215,12 @@ pub struct LfmBuilder {
     /// ([`Self::fold_from_here`]).
     #[cfg(feature = "parallel")]
     folding: Option<Box<super::pieces::PartFolder<std::sync::Arc<super::pieces::LevelFrame>>>>,
+    /// Lane 134 (whole-group masks): while set, every division is GATED by the presence cell
+    /// `p` ([`Self::set_gate`]): `a / b` is emitted as `(a·p) / (b + 1 − p)`, the same constraint
+    /// at `p = 1` and a satisfiable one (`0 / (b + 1)`) at `p = 0`. Every assert is a division
+    /// (`assert_eq` is `diff / 0`), so an absent position's checks are vacuous. Holds `p`, `1 − p`
+    /// and `1 − p` as an extension element.
+    gate: Option<(Felt, Felt, Ext)>,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -578,7 +584,40 @@ impl LfmBuilder {
     /// the proof does not enforce). Never divide by a value that can be 0
     /// where `0/0` could be read.
     pub fn div(&mut self, a: Felt, b: Felt) -> Felt {
+        if let Some((p, omp, _)) = self.gate {
+            let a = self.balu(BaseOp::Mul, a, p, None);
+            let b = if self.is_const(b.0, [0; 4]) {
+                omp
+            } else {
+                self.balu(BaseOp::Add, b, omp, None)
+            };
+            return self.balu(BaseOp::Div, a, b, None);
+        }
         self.balu(BaseOp::Div, a, b, None)
+    }
+
+    /// Whether `addr` is the interned constant `key` (canonical lanes).
+    fn is_const(&self, addr: Addr, key: [u64; 4]) -> bool {
+        self.const_pool.get(&key) == Some(&addr)
+    }
+
+    /// Lane 134: gate every later division by the boolean presence cell `p` (`None`: ungated).
+    /// The caller binds `p`; an absent position's checks then hold whatever its witness, and its
+    /// outputs must be masked by the caller.
+    pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
+        self.gate = None;
+        self.gate = p.map(|p| {
+            let one = self.felt_const(FE::one());
+            let omp = self.balu(BaseOp::Sub, one, p, None);
+            let ext_one = self.ext_const(&FEE::one());
+            let eomp = self.xalu(ExtOp::MulBase, ext_one.0, omp.0, None);
+            (p, omp, eomp)
+        });
+    }
+
+    /// Lane 134: the gate's presence cell, when one is set.
+    pub(crate) fn gate(&self) -> Option<Felt> {
+        self.gate.map(|g| g.0)
     }
     /// `a·b + c` — the Horner step, first-class.
     pub fn mul_add(&mut self, a: Felt, b: Felt, c: Felt) -> Felt {
@@ -619,6 +658,15 @@ impl LfmBuilder {
     /// convention the proof does not enforce). A divisor that can be 0 takes
     /// `a · ediv(1, b)` instead (`whir_block::emit_share`).
     pub fn ediv(&mut self, a: Ext, b: Ext) -> Ext {
+        if let Some((p, _, eomp)) = self.gate {
+            let a = self.xalu(ExtOp::MulBase, a.0, p.0, None);
+            let b = if self.is_const(b.0, [0; 4]) {
+                eomp
+            } else {
+                self.xalu(ExtOp::Add, b.0, eomp.0, None)
+            };
+            return self.xalu(ExtOp::Div, a.0, b.0, None);
+        }
         self.xalu(ExtOp::Div, a.0, b.0, None)
     }
     pub fn emul_add(&mut self, a: Ext, b: Ext, c: Ext) -> Ext {

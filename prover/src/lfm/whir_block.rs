@@ -9090,6 +9090,48 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    // Lane 134: a ceiling leaf's maskable position runs its verifier with every check gated by
+    // the group's presence cell (descriptor-bound, derived by the host from the statement), and
+    // its bus shares masked: `(p·n, p·d + 1 − p)`, zero over one when absent, unchanged when
+    // present. The prover hints zeros for an absent position's words.
+    let gate = match (&front.r2_presence, plan.route2_leaf.as_ref()) {
+        (Some(presence), Some(l)) if super::route2_front::maskable_groups(&l.classes)[g] => {
+            Some(presence[g])
+        }
+        _ => None,
+    };
+    let Some(p) = gate else {
+        return emit_leaf_group_inner(b, plan, front, g, checks, at);
+    };
+    if b.gate().is_some() {
+        return Err("route 2 ceiling: a gate inside a gate".into());
+    }
+    b.set_gate(Some(p));
+    let outputs = emit_leaf_group_inner(b, plan, front, g, checks, at);
+    b.set_gate(None);
+    let outputs = outputs?;
+    let one = b.felt_const(FE::one());
+    let omp = b.sub(one, p);
+    let ext_one = b.ext_const(&FEE::one());
+    let eomp = b.emul_base(ext_one, omp);
+    Ok(outputs
+        .into_iter()
+        .map(|(n, d)| {
+            let n = b.emul_base(n, p);
+            let d = b.emul_base(d, p);
+            (n, b.eadd(d, eomp))
+        })
+        .collect())
+}
+
+fn emit_leaf_group_inner(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    checks: LeafChecks,
+    at: &mut u32,
+) -> Result<Vec<(Ext, Ext)>, String> {
     let frame = &plan.frame;
     let config = &frame.config;
     let refs = frame.airs.air_refs();
