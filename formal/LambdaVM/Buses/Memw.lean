@@ -11,15 +11,17 @@ public import Clean.Air.CountedChannel
 # MEMW bus (`BusId::Memw`)
 
 A word-granular memory request. `prover/src/tables/register_residual.rs` is its **only**
-receiver, so modelling that chip is what gives this bus an answerer; six chips send on it
-(`arith256`, `blake2b`, `cpu32`, `fp381`, `jumpdest`, `sha256`).
+receiver, so modelling that chip is what gives this bus an answerer. In `main` eleven chips
+send on it: `arith256`, `blake2b`, `bswap64`, `copy_w`, `cpu32`, `ecrec`, `fp381`, `halt`,
+`jumpdest`, `keccak_w` and `sha256`. This branch predates `blake2b`, so it has ten.
 
 ## Two shapes under one tag
 
 `spec/src/signatures.toml` carries the tag `MEMW` **twice**: once with an
 `output = ["BaseField", 8]` and once without. That is not a slip -- `MEM_WORD_MSG` is
-spelled the same way, and those two are the only repeated tags of the file's 42. A write
-states what it stores and needs nothing back; a read has to be told what was there.
+spelled the same way, and those two are the only repeated tags among the file's 42 entries,
+40 distinct tags. A write states what it stores and needs nothing back; a read has to be told
+what was there.
 
 In logUp a 16-tuple and a 24-tuple can never cancel against each other, so the two shapes
 coexist on one `BusId` as two independent balances. The model therefore carries two channels

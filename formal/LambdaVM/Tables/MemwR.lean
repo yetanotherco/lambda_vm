@@ -17,9 +17,9 @@ The chip that does what a CPU row cannot. `register_residual.rs:1` puts it plain
 handle their own register tokens on `REG`, and this table picks up the two cases they leave
 behind.
 
-**Register writes from outside the CPU.** It is the only receiver of `MEMW`, and six chips
-send on that bus (`arith256`, `blake2b`, `cpu32`, `fp381`, `jumpdest`, `sha256`). They want to
-touch a register and are not CPU rows, so they ask here.
+**Register writes from outside the CPU.** It is the only receiver of `MEMW`, and in `main`
+eleven chips send on that bus -- `cpu32` and ten accelerator and syscall tables, listed in
+`Buses/Memw.lean`. They want to touch a register and are not CPU rows, so they ask here.
 
 **Keep-alives.** A register nobody touches still has to keep its token chain alive. When the
 CPU's step range is too small to span the gap, this table emits a row that advances one

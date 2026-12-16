@@ -281,21 +281,22 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
 
 - `LambdaVM/Buses/Memw.lean` and `Tables/MemwR.lean` — MEMW_R, the residual
   register table (`prover/src/tables/register_residual.rs`): the chip that does
-  what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus six chips
-  send on, `cpu32` among them, so it is what gives that bus an answerer. Its
-  rows are register writes from outside the CPU and *keep-alives*, which advance
-  a register's clock without changing its value when the CPU's step range is too
-  small to span the gap. A keep-alive has no `MEMW` requester at all — the
-  prover adds the row itself — so nothing outside says what the new value should
-  be, and `MU_KEEP · (OLDᵢ − VALᵢ) = 0` is what stops it from being a write in
-  disguise. `step_bounds` is the other half: with both step limbs halfwords, a
-  row moves the clock forward by between 1 and 2³², so it cannot run a register
-  backwards and replay a token already consumed. `MEMW` carries **two shapes
-  under one tag** — `signatures.toml` declares it twice, once with an eight-word
-  output and once without, as it also does for `MEM_WORD_MSG`, the only two
-  repeated tags of its 42 — because a write states what it stores and a read has
-  to be told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so
-  the two live on one `BusId` as independent balances, and the model carries two
+  what a CPU row cannot. It is the **only** receiver of `MEMW`, a bus eleven
+  chips send on in `main` (ten here, `blake2b` being newer), `cpu32` among them,
+  so it is what gives that bus an answerer. Its rows are register writes from
+  outside the CPU and *keep-alives*, which advance a register's clock without
+  changing its value when the CPU's step range is too small to span the gap. A
+  keep-alive has no `MEMW` requester at all — the prover adds the row itself —
+  so nothing outside says what the new value should be, and `MU_KEEP · (OLDᵢ −
+  VALᵢ) = 0` is what stops it from being a write in disguise. `step_bounds` is
+  the other half: with both step limbs halfwords, a row moves the clock forward
+  by between 1 and 2³², so it cannot run a register backwards and replay a token
+  already consumed. `MEMW` carries **two shapes under one tag** —
+  `signatures.toml` declares it twice, once with an eight-word output and once
+  without, as it also does for `MEM_WORD_MSG`, the only two repeated tags among
+  its 42 entries — because a write states what it stores and a read has to be
+  told what was there. In logUp a 16-tuple and a 24-tuple never cancel, so the
+  two live on one `BusId` as independent balances, and the model carries two
   channels under the one name. That is a tension to settle before an ensemble
   holds either, since `Buses/Canonical.lean` keys on the name; neither is
   registered in `modelChannels`, so nothing forces the question yet. Note also

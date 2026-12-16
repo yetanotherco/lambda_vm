@@ -1052,9 +1052,9 @@ fn lean_diff_dvrm() {
     );
 }
 
-/// MEMW_R, the residual register table. No `circuit` in the model, so this pins the six
-/// constraints and the six interactions -- including the two shapes `MEMW` carries under one
-/// tag, which `formal/LambdaVM/Buses/Memw.lean` explains.
+/// MEMW_R, the residual register table. The model's `circuit` proves the row; this pins the
+/// six constraints and the six interactions against the Rust -- including the two shapes
+/// `MEMW` carries under one tag, which `formal/LambdaVM/Buses/Memw.lean` explains.
 #[test]
 fn lean_diff_memw_r() {
     use crate::tables::gpack::TraceForm;
