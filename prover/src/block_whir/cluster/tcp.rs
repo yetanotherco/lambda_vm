@@ -2844,10 +2844,12 @@ impl Worker<'_> {
         let digest = bind.digest;
         let theirs = owners.iter().filter(|&&owner| owner != self.id).count();
         let wait = self.open;
-        let pieces = self.l1_pieces.lock().unwrap_or_else(|e| e.into_inner());
+        let pieces = &self.l1_pieces;
         let id = self.id;
         let coordinator_words = (0..theirs).map(|_| -> Result<(usize, Vec<crate::lfm::LfmWord>), String> {
             let bytes = pieces
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .recv_timeout(wait)
                 .map_err(|_| "a coordinator level-1 piece never came".to_string())?;
             let msg: super::l1split::L1PieceMsg =
@@ -2872,9 +2874,13 @@ impl Worker<'_> {
             parts_sent: false,
             inbox: Some(&self.l1_receipts),
         };
-        let proved = crate::lfm::levels::prove_level1_share(
-            plan, prepared, &roots, &answers, words, &mut end,
-        );
+        // On this worker's card (its one named card), as its base openings run.
+        let card = self.cards.first().copied().unwrap_or(0);
+        let proved = multilinear::gpu::on_indexed_card(card, false, || {
+            crate::lfm::levels::prove_level1_share(
+                plan, prepared, &roots, &answers, words, &mut end,
+            )
+        });
         match proved {
             Ok(split) => self.clock.mark_with(
                 "level1-share-done",

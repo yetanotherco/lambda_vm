@@ -1732,15 +1732,26 @@ fn commit_under(
     // here, for every stack's commit.
     let _card = super::device_permit::hold_labeled("build_artifacts");
     if let Some(cards) = multilinear::gpu::indexed_cards()? {
-        if artifacts.prep == WlfmPrep::Closing {
+        // A closing level's one stack sits on the closing fork (no group's), so it has no price
+        // lane among several cards; a process that names exactly one card (a pair worker's
+        // level-1 share) commits it there.
+        let one_closing = artifacts.prep == WlfmPrep::Closing && cards.len() == 1;
+        if artifacts.prep == WlfmPrep::Closing && !one_closing {
             return Err("a closing level (PoC) is one card's, not indexed cards'".into());
         }
         let _leases = multilinear::gpu::indexed_recursion_leases(&cards);
-        let prices = level_group_prices(artifacts);
-        let assignment =
-            stark::phase_b_split::assign_indexed(&prices, &vec![None; prices.len()], cards.len())
-                .ok_or_else(|| "cannot place prepared level stacks".to_string())?;
-        let stack_lanes: Vec<_> = stacks.iter().map(|stack| assignment[stack.group]).collect();
+        let stack_lanes: Vec<usize> = if one_closing {
+            vec![0; stacks.len()]
+        } else {
+            let prices = level_group_prices(artifacts);
+            let assignment = stark::phase_b_split::assign_indexed(
+                &prices,
+                &vec![None; prices.len()],
+                cards.len(),
+            )
+            .ok_or_else(|| "cannot place prepared level stacks".to_string())?;
+            stacks.iter().map(|stack| assignment[stack.group]).collect()
+        };
         return stark::phase_b_split::commit_indexed(
             stacks,
             &cards,
