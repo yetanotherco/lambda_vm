@@ -2316,7 +2316,7 @@ pub const LEVELS_CARD_BUDGET_DEFAULT_PCT: u64 = 85;
 /// 0.04 GiB higher (Box C, lane 118). Only the last level: 88 % for every level made level 1 about
 /// 1 s slower on the two large blocks (Box E). A prover's choice, never the proof's.
 pub const LAST_LEVEL_CARD_BUDGET_PCT: Option<u64> = if cfg!(feature = "blake2b-320") {
-    Some(90)
+    Some(94) // SCRATCH (lane 118): the 3-poly x8 final's 3.1 GB tree at 94 %
 } else {
     None
 };
