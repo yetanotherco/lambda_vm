@@ -228,16 +228,22 @@ pub(crate) fn tuple_name(t: &[u8; 6]) -> String {
     t.iter().map(u8::to_string).collect::<Vec<_>>().join("-")
 }
 
-/// ★ Lane 125 (review R-160-FV-FINAL, Fable M1): the entry file `entry` is the one a key manifest
-/// publishes for its tuple. The manifest is `sha256sum` output, one line per entry:
-/// `<sha256 hex>  <K>-<C>-<W>-<E>-<F>-<P>.r2fk` (a `*` before the name is allowed; blank lines and
-/// lines starting with `#` are skipped). The entry's own tuple names its line; no line, two lines,
-/// or another digest is a refusal.
+/// ★ Lane 125 (reviews R-160-FV-FINAL Fable M1, R-160-C5W3 K1): the entry file `entry` is one a
+/// key manifest publishes. The manifest is `sha256sum` output, one line per entry,
+/// `<sha256 hex>  <name>` (a `*` before the name is allowed; blank lines and lines starting with
+/// `#` are skipped). The entry is accepted exactly when its sha256 is one of the manifest's
+/// digests. The names are advisory (`K-C-W-E-F-P.r2fk` by convention): one tuple may have several
+/// entries (a tight and an overflow profile, other compressions or builds), and the entry's own
+/// bytes carry its tuple, profile, compression, ELF digest and chain-code stamp, which the load
+/// checks. A line that is not `<64 hex digits> <name>` is refused, and so is an entry whose
+/// digest no line lists.
 pub(crate) fn check_key_manifest(entry: &[u8], manifest: &str) -> Result<(), String> {
     use sha2::Digest;
-    let e = FixedKeyEntry::from_bytes(entry)?;
-    let name = format!("{}.r2fk", tuple_name(&e.tuple));
-    let mut found = Vec::new();
+    let want: String = sha2::Sha256::digest(entry)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut listed = false;
     for line in manifest.lines() {
         let line = line.trim_end();
         if line.is_empty() || line.starts_with('#') {
@@ -246,25 +252,27 @@ pub(crate) fn check_key_manifest(entry: &[u8], manifest: &str) -> Result<(), Str
         let (hex, rest) = line
             .split_once(char::is_whitespace)
             .ok_or_else(|| format!("key manifest: a line with no name: {line:?}"))?;
-        let file = rest.trim_start().trim_start_matches('*');
-        let file = file.rsplit('/').next().unwrap_or(file);
-        if file == name {
-            found.push(hex.to_ascii_lowercase());
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) || rest.trim().is_empty()
+        {
+            return Err(format!("key manifest: not a sha256sum line: {line:?}"));
         }
+        listed |= hex.eq_ignore_ascii_case(&want);
     }
-    let want: String = sha2::Sha256::digest(entry)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    match found.as_slice() {
-        [] => Err(format!("key manifest: no entry for tuple {name}")),
-        [one] if *one == want => Ok(()),
-        [_] => Err(format!(
-            "key manifest: the entry for {name} is sha256 {want}, not the manifest's"
-        )),
-        _ => Err(format!("key manifest: {} lines for {name}", found.len())),
+    if listed {
+        Ok(())
+    } else {
+        let tuple = FixedKeyEntry::from_bytes(entry)
+            .map(|e| tuple_name(&e.tuple))
+            .unwrap_or_else(|_| "?".into());
+        Err(format!(
+            "key manifest: the entry (tuple {tuple}, sha256 {want}) is not listed"
+        ))
     }
 }
+
+/// Lane 125 (review R-160-C5W3 K5): the most bytes a key manifest file may have (one 70-byte line
+/// an entry: a few thousand entries); a reader refuses a longer file before reading it whole.
+pub const MAX_KEY_MANIFEST_BYTES: u64 = 1 << 20;
 
 /// Lane 125 (review F3): the most tables a stated level may have. The fixed chain's closing levels
 /// below the last have 17-73 (MEASURED on the named blocks); a hand-made key stating more is
@@ -402,6 +410,11 @@ impl PrevShape {
         #[cfg_attr(
             not(any(feature = "blake2b-256", feature = "blake2b-320")),
             allow(unused_mut)
+        )]
+        // The BLAKE2b suites' shape has two more fields, set below.
+        #[cfg_attr(
+            not(any(feature = "blake2b-256", feature = "blake2b-320")),
+            allow(clippy::needless_update)
         )]
         let mut b3l = crate::lfm::b3l_tables::B3lShape {
             rounds: u(&self.b3l[0]),
@@ -1531,11 +1544,12 @@ pub(crate) mod tests {
         assert_ne!(chain_code(), [0; 32]);
     }
 
-    /// Lane 125 (review R-160-FV-FINAL, Fable M1): the key manifest accepts the entry's own line
-    /// and refuses another digest, a missing tuple and a doubled tuple; `sha256sum`'s `*` form and
-    /// directory prefixes are read; an oversized key file is refused before it is read whole.
+    /// Lane 125 (reviews R-160-FV-FINAL Fable M1, R-160-C5W3 K1 / K5): the key manifest accepts
+    /// an entry whose sha256 it lists, whatever the line's name (two entries of one tuple are both
+    /// listed and both accepted), and refuses an unlisted digest and a line that is not sha256sum's;
+    /// an oversized manifest and an oversized key file are refused before they are read whole.
     #[test]
-    fn lane125_the_key_manifest_names_the_entry_by_its_tuple() {
+    fn lane125_the_key_manifest_lists_the_entry_by_its_digest() {
         use sha2::Digest;
         let bytes = entry().to_bytes();
         let hex: String = sha2::Sha256::digest(&bytes)
@@ -1550,29 +1564,44 @@ pub(crate) mod tests {
         );
         check_key_manifest(&bytes, &ok).expect("its own line");
         check_key_manifest(&bytes, &format!("{hex} *keys/{name}\n")).expect("binary-mode line");
-        let mut other = bytes.clone();
-        let n = other.len();
-        other[n - 1] ^= 1;
-        let e = check_key_manifest(&other, &ok);
-        assert!(e.is_err(), "a changed entry is refused (parse or digest)");
+        // K1: two entries of one tuple (another profile or compression) are both listed and both
+        // accepted; the names are advisory.
+        let mut other = entry();
+        other.compression = ProofCompression::Three;
+        let other_bytes = other.to_bytes();
+        let other_hex: String = sha2::Sha256::digest(&other_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let both = format!("{hex}  {name}\n{other_hex}  {name}\n");
+        check_key_manifest(&bytes, &both).expect("the first of one tuple's two entries");
+        check_key_manifest(&other_bytes, &both).expect("the second");
+        check_key_manifest(&bytes, &format!("{hex}  any-name\n")).expect("an advisory name");
+        // An entry whose digest no line lists is refused.
+        let mut changed = bytes.clone();
+        let n = changed.len();
+        changed[n - 1] ^= 1;
+        let e = check_key_manifest(&changed, &ok).unwrap_err();
+        assert!(e.contains("not listed"), "{e}");
         let wrong = format!("{}  {name}\n", "1".repeat(64));
         assert!(
             check_key_manifest(&bytes, &wrong)
                 .unwrap_err()
-                .contains("not the manifest's")
+                .contains("not listed")
         );
-        let none = format!("{hex}  6-8-2-1-5-1.r2fk\n");
-        assert!(
-            check_key_manifest(&bytes, &none)
-                .unwrap_err()
-                .contains("no entry")
+        // A line that is not sha256sum's is refused.
+        assert!(check_key_manifest(&bytes, &format!("{hex}\n")).is_err());
+        assert!(check_key_manifest(&bytes, &format!("{}  {name}\n", &hex[..63])).is_err());
+        let path = std::env::temp_dir().join(format!("r2fk-manifest-cap-{}", std::process::id()));
+        std::fs::write(&path, vec![b'#'; MAX_KEY_MANIFEST_BYTES as usize + 1]).unwrap();
+        let err = crate::lfm::route2_fixed::read_key_manifest_file(&path).unwrap_err();
+        assert!(err.contains("over"), "{err}");
+        std::fs::write(&path, &ok).unwrap();
+        assert_eq!(
+            crate::lfm::route2_fixed::read_key_manifest_file(&path).unwrap(),
+            ok
         );
-        let twice = format!("{hex}  {name}\n{hex}  {name}\n");
-        assert!(
-            check_key_manifest(&bytes, &twice)
-                .unwrap_err()
-                .contains("2 lines")
-        );
+        let _ = std::fs::remove_file(&path);
         let dir = std::env::temp_dir().join(format!("r2fk-cap-{}", std::process::id()));
         std::fs::write(&dir, vec![0u8; MAX_KEY_FILE_BYTES as usize + 1]).unwrap();
         let err = crate::lfm::route2_fixed::read_fixed_key_file(&dir).unwrap_err();

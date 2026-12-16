@@ -1,5 +1,9 @@
 //! Proves execution of RISC-V ELF programs with a BLAKE3 WHIR base
 //! and recursion levels.
+// The 160-bit suite's test build compiles out the 128-bit suite's test modules (their BLAKE3 and
+// cubic fixtures); the test helpers they share read as dead there. The default suite's lint keeps
+// dead code honest.
+#![cfg_attr(all(test, feature = "blake2b-320"), allow(dead_code))]
 
 #[cfg(all(target_arch = "riscv64", feature = "test-faults"))]
 compile_error!("the RISC-V verifier cannot be built with test-faults");

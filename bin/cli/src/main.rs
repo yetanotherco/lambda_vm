@@ -404,9 +404,11 @@ enum Commands {
         #[arg(long, requires = "fixed_key")]
         check_key: bool,
 
-        /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry:
-        /// `<sha256>  <K>-<C>-<W>-<E>-<F>-<P>.r2fk`). The entry's sha256 must be its tuple's
-        /// line, or the verify is refused before the load.
+        /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry,
+        /// `<sha256>  <name>`; the names are advisory, `K-C-W-E-F-P.r2fk` by convention). The
+        /// entry's sha256 must be one of its digests, or the verify is refused before the load.
+        /// The check runs ONLY when this flag is given: without it the entry is trusted as given.
+        /// A deployment that loads entries keyed must pass the manifest it publishes.
         #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed_key")]
         key_manifest: Option<PathBuf>,
     },
@@ -1516,8 +1518,7 @@ fn cmd_verify_fixed(
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
     if let Some(m) = key_manifest {
-        let manifest = std::fs::read_to_string(m)
-            .map_err(|e| format!("Failed to read the key manifest {}: {e}", m.display()))?;
+        let manifest = prover::lfm::route2_fixed::read_key_manifest_file(m)?;
         prover::lfm::route2_fixed::check_fixed_key_manifest(&entry, &manifest)?;
     }
     let read = read.elapsed().as_secs_f64();

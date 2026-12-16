@@ -446,8 +446,29 @@ pub fn read_fixed_key_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// ★ Lane 125 (review R-160-FV-FINAL, Fable M1): the entry file is the one `manifest` publishes
-/// for its tuple ([`crate::lfm::route2_key::check_key_manifest`]); checked before any load.
+/// ★ Lane 125 (review R-160-C5W3 K5): a key manifest file read whole only when it is at most
+/// [`crate::lfm::route2_key::MAX_KEY_MANIFEST_BYTES`], and only as UTF-8.
+pub fn read_key_manifest_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+    let cap = crate::lfm::route2_key::MAX_KEY_MANIFEST_BYTES;
+    let f = std::fs::File::open(path)
+        .map_err(|e| format!("the key manifest {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("the key manifest {}: {e}", path.display()))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!(
+            "the key manifest {} is over {cap} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| format!("the key manifest {} is not UTF-8", path.display()))
+}
+
+/// ★ Lane 125 (reviews R-160-FV-FINAL Fable M1, R-160-C5W3 K1): the entry file's sha256 is one the
+/// manifest lists ([`crate::lfm::route2_key::check_key_manifest`]); checked before any load.
 pub fn check_fixed_key_manifest(entry: &[u8], manifest: &str) -> Result<(), String> {
     crate::lfm::route2_key::check_key_manifest(entry, manifest)
 }
@@ -463,7 +484,9 @@ pub fn fixed_entry_compression(
 
 impl FixedVerifier {
     /// Load `entry` (bytes) for `elf` under the verifier's `format` and `compression`. Refused in
-    /// an `r2-fault` build ([`refuse_a_fault_build`]); a panic is a refusal ([`guarded`]).
+    /// an `r2-fault` build ([`refuse_a_fault_build`]); a panic is a refusal ([`guarded`]). The
+    /// tests' form; the consumer loads through [`Self::load_as`].
+    #[cfg(test)]
     pub(crate) fn load(
         entry: &[u8],
         elf: &[u8],
@@ -1928,9 +1951,9 @@ mod c5w3_tests {
             .expect("the c5w3 file under its entry");
         ck.verify(&cfile, None)
             .expect("the c5 file under its entry");
-        let e = ck.verify(&wfile, None).err().expect("c5w3 file, c5 entry");
+        let e = ck.verify(&wfile, None).expect_err("c5w3 file, c5 entry");
         assert!(e.contains("compression"), "{e}");
-        let e = wk.verify(&cfile, None).err().expect("c5 file, c5w3 entry");
+        let e = wk.verify(&cfile, None).expect_err("c5 file, c5w3 entry");
         assert!(e.contains("compression"), "{e}");
         // The outer header (LVBLOCK3 magic 8, version 1, then the compression byte).
         assert_eq!(wfile[9], ProofCompression::FiveWide.code());
@@ -1938,8 +1961,7 @@ mod c5w3_tests {
         outer[9] = ProofCompression::Five.code();
         let e = wk
             .verify(&outer, None)
-            .err()
-            .expect("the outer header changed");
+            .expect_err("the outer header changed");
         assert!(e.contains("compression level 5"), "{e}");
         // The inner final (the LVLF header opening the file's rest: magic 4, version, compression).
         let (_, parsed) =
@@ -1955,17 +1977,14 @@ mod c5w3_tests {
         inner[at] = ProofCompression::Five.code();
         let e = wk
             .verify(&inner, None)
-            .err()
-            .expect("the inner final changed");
+            .expect_err("the inner final changed");
         assert!(e.contains("LVLF compression level 5"), "{e}");
         // Both changed (a consistent c5 claim): refused under the c5w3 entry, and the key builder
         // refuses to enroll it (its chain selects c5w3).
         let mut both = inner.clone();
         both[9] = ProofCompression::Five.code();
         assert!(wk.verify(&both, None).is_err(), "both headers changed");
-        let e = build_fixed_key_entry(&elf, &both, None, 0)
-            .err()
-            .expect("enroll a c5 claim");
+        let e = build_fixed_key_entry(&elf, &both, None, 0).expect_err("enroll a c5 claim");
         assert!(e.contains("c5w3"), "{e}");
     }
 }
