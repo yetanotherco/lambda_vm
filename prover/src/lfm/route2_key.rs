@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
         // level cut at tail 2^12) is refused by its version the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 8 } else { 7 }
+            if cfg!(feature = "blake2b-320") { 9 } else { 7 }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
