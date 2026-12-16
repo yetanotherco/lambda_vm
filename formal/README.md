@@ -770,11 +770,10 @@ Scope limits, not bugs. Each is also noted where it applies.
   checked.
 - **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
   only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
-  CPU reaches nine buses of which four — `Reg`, `Cpu32`, `MemoryOp`, `Ecall`
-  — have no model at all, `Decode` being the one that now does. So
+  CPU reaches nine buses of which three — `Cpu32`, `MemoryOp`, `Ecall` — have
+  no model at all, `Decode` and `Reg` being the ones that now do. So
   `BRANCH.circuit` is a row theorem and a differential check, and no more: no
-  `LogUpBalanced` argument
-  ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
+  `LogUpBalanced` argument ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
   Adding it to `DvrmStaged` would not help, since a bus that is only pushed
   cannot balance.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
