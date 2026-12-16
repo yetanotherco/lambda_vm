@@ -1624,6 +1624,9 @@ pub(crate) mod census {
                     .or_else(|_| {
                         crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
                     })
+                    .or_else(|_| {
+                        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, None)
+                    })
                     .ok()?
                     .1
                     .statement;
@@ -1681,6 +1684,7 @@ pub(crate) mod census {
         let opts = presets.base_options.clone();
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
         let sts = census_statements();
+        assert!(!sts.is_empty(), "no census statement read");
         let (kinds, _) = census_kind_records(&elf, &opts, &format, &sts);
         let facts = kind_facts(&kinds);
         let program = executor::elf::Elf::load(&elf).expect("elf");
