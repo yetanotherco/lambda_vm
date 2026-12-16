@@ -132,7 +132,9 @@ fn receipts_for(
     whose: &str,
 ) -> Result<Vec<(usize, Committed<E>)>, String> {
     if msg.plan != plan {
-        return Err(format!("the {whose}'s level-1 receipts are for another plan"));
+        return Err(format!(
+            "the {whose}'s level-1 receipts are for another plan"
+        ));
     }
     let receipts: Vec<(usize, Committed<E>)> = msg
         .receipts
@@ -576,7 +578,12 @@ impl GroupExchange for WorkerL1Split<'_> {
         };
         let bytes = self
             .socket
-            .send_sized(Instant::now() + self.wait, self.attempt, Kind::L1Parts, &msg)
+            .send_sized(
+                Instant::now() + self.wait,
+                self.attempt,
+                Kind::L1Parts,
+                &msg,
+            )
             .map_err(|e| e.to_string())?;
         self.parts_sent = true;
         eprintln!("L1 SPLIT: the worker's parts sent, {bytes} bytes");
@@ -601,7 +608,12 @@ impl GroupExchange for WorkerL1Split<'_> {
                 .collect(),
         };
         self.socket
-            .send(Instant::now() + self.wait, self.attempt, Kind::L1Claims, &msg)
+            .send(
+                Instant::now() + self.wait,
+                self.attempt,
+                Kind::L1Claims,
+                &msg,
+            )
             .map_err(|e| e.to_string())
     }
 }
@@ -649,8 +661,9 @@ mod tests {
             "the fixture splits: {worker:?} of {groups}"
         );
         let fill = || execute_and_fill(&program, &[], HASHER).expect("executes");
-        let whole = prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
-            .expect("the whole level proves");
+        let whole =
+            prove_wlfm_traces_observed(&build, fill(), true, WlfmProving::Streamed, &|_| {})
+                .expect("the whole level proves");
         let plan = [7u8; 32];
         let named = std::sync::OnceLock::new();
         named.set(plan).unwrap();
@@ -699,7 +712,8 @@ mod tests {
                                 fn receipts(
                                     &mut self,
                                     own: &[(usize, Committed<E>)],
-                                ) -> Result<Vec<(usize, Committed<E>)>, String> {
+                                ) -> Result<Vec<(usize, Committed<E>)>, String>
+                                {
                                     self.0.receipts(own)
                                 }
                                 fn send_parts(
@@ -749,7 +763,10 @@ mod tests {
                 let proved = proof
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"))
                     .expect("the coordinator assembles");
-                assert!(!proved.restream, "{case:?}: no wrong part reached the observer");
+                assert!(
+                    !proved.restream,
+                    "{case:?}: no wrong part reached the observer"
+                );
                 proved.proof
             });
             assert!(

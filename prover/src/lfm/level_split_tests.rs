@@ -131,10 +131,7 @@ pub(crate) const HASHER: super::hash::HasherKind = super::hash::HasherKind::Pose
 /// The tests' thread settings: few queries, no grind, one stacked polynomial
 /// a group. Thread-local, so each side's thread takes them.
 pub(crate) fn settings() -> (test_format::Override, test_format::GroupPolysOverride) {
-    (
-        test_format::set(Some(2)),
-        test_format::set_group_polys(1),
-    )
+    (test_format::set(Some(2)), test_format::set_group_polys(1))
 }
 
 /// The level proved split under `case`, the worker on `worker_groups`; the
@@ -157,8 +154,7 @@ fn split_prove(
                 return Ok(None);
             }
             let mut worker = Contributor { end: worker, case };
-            prove_wlfm_traces_split(build, fill(), &mut worker, &|_| {})
-                .map(|p| p.map(|p| p.proof))
+            prove_wlfm_traces_split(build, fill(), &mut worker, &|_| {}).map(|p| p.map(|p| p.proof))
         });
         let proof = prove_wlfm_traces_split(build, fill(), &mut coordinator, observe);
         let share = share.join().unwrap();
@@ -200,7 +196,11 @@ fn a_closing_level_split_between_two_owners_is_the_whole_level_byte_for_byte() {
         .expect("the whole level proves");
     verify_wlfm(a, &whole, &whole.public_words).expect("the whole level verifies");
     let whole_seen = std::mem::take(&mut *seen.lock().unwrap());
-    assert_eq!(whole_seen.len(), groups + 1, "each group, then the closing opening");
+    assert_eq!(
+        whole_seen.len(),
+        groups + 1,
+        "each group, then the closing opening"
+    );
     let held = prove_wlfm(&program, &build, &[]).expect("the held prove");
     println!(
         "LEVEL SPLIT TEST: groups {groups} sizes {:?} whole {} B held == streamed {}",

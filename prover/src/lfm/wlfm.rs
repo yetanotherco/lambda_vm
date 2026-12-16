@@ -4429,13 +4429,10 @@ fn prove_split<'a>(
         let claims_of: std::sync::Mutex<Vec<(usize, ColumnClaims)>> =
             std::sync::Mutex::new(Vec::new());
         let keep = |opened: multilinear_block::GroupOpened<'_, F, E>| {
-            claims_of
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((
-                    opened.group,
-                    (opened.claim_points.to_vec(), opened.claim_values.to_vec()),
-                ));
+            claims_of.lock().unwrap_or_else(|e| e.into_inner()).push((
+                opened.group,
+                (opened.claim_points.to_vec(), opened.claim_values.to_vec()),
+            ));
         };
         let opened = BlockCommitted::open_replica_groups::<T>(
             groups,
@@ -4494,7 +4491,9 @@ fn prove_split<'a>(
             let opened = open(committed, Some(hook));
             match sender.join() {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("LEVEL SPLIT: the early claims were not sent ({error})"),
+                Ok(Err(error)) => {
+                    eprintln!("LEVEL SPLIT: the early claims were not sent ({error})")
+                }
                 Err(_) => eprintln!("LEVEL SPLIT: the early claims' thread panicked"),
             }
             opened
@@ -4526,10 +4525,12 @@ fn prove_split<'a>(
     // openings), so that on two cards it runs beside the peer's openings. A
     // wrong early claim gives an opening the assembled claims do not match:
     // it is opened again from those ([`close`]).
-    let early: Option<(Vec<ColumnClaims>, multilinear::stacked_eval::StackedProof<F, E>)> =
-        if closing && peer_present {
-            let t = std::time::Instant::now();
-            let made = exchange.peer_claims(&seal).and_then(|peer| {
+    let early: Option<(
+        Vec<ColumnClaims>,
+        multilinear::stacked_eval::StackedProof<F, E>,
+    )> = if closing && peer_present {
+        let t = std::time::Instant::now();
+        let made = exchange.peer_claims(&seal).and_then(|peer| {
                 let groups: Vec<usize> = peer.iter().map(|(g, _)| *g).collect();
                 if groups != theirs {
                     return Err(format!("early claims for groups {groups:?}, not {theirs:?}"));
@@ -4548,11 +4549,11 @@ fn prove_split<'a>(
                 );
                 Ok((all, opened))
             });
-            made.map_err(|e| eprintln!("LEVEL SPLIT: no early closing ({e})"))
-                .ok()
-        } else {
-            None
-        };
+        made.map_err(|e| eprintln!("LEVEL SPLIT: no early closing ({e})"))
+            .ok()
+    } else {
+        None
+    };
     // The peer's groups opened here: committed again from the tables this
     // process kept, each receipt held to the front's (a front that differs
     // drew other challenges: no group of it is kept).
@@ -4677,8 +4678,7 @@ fn prove_split<'a>(
         } = proof;
         let mut tables = tables.into_iter();
         let mut out = Vec::new();
-        for (g, ((opening, argue), c)) in columns.into_iter().zip(argues).zip(claims).enumerate()
-        {
+        for (g, ((opening, argue), c)) in columns.into_iter().zip(argues).zip(claims).enumerate() {
             let group: Vec<_> = tables.by_ref().take(ranges[g].len()).collect();
             if own.binary_search(&g).is_ok() {
                 out.push((

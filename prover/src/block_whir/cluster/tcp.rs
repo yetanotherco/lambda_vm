@@ -1925,6 +1925,8 @@ fn open_pair_fixed(
         peers: &coordinator.peers,
         attempt: coordinator.attempt,
     };
+    // Level 1's front at once: the worker's words land as they come.
+    hooks.feed.front(roots.clone(), answers.clone());
     let (roots, answers) = (&roots, &answers);
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel::<(usize, Parts)>();
@@ -1940,10 +1942,8 @@ fn open_pair_fixed(
                 clock,
                 |_, _, _| Ok(()),
                 |id, _, _, bytes| {
+                    // The words' plan id is checked by level 1's feed (its own plan's id).
                     let reply: LeafPieceReply = wire::decode(bytes)?;
-                    if reply.plan != bind.digest {
-                        return Err(wire::invalid("a pair piece for another plan"));
-                    }
                     let group = (reply.index as usize)
                         .checked_sub(1)
                         .filter(|&g| owners.get(g) == Some(&id))
@@ -1954,7 +1954,7 @@ fn open_pair_fixed(
                         return Err(wire::invalid("a pair piece landed twice"));
                     }
                     clock.mark(format_args!("pair-piece-received-W{id}-{group}"));
-                    (hooks.land_words)(group, roots.clone(), answers.clone(), reply.words()?);
+                    hooks.feed.words(reply.plan, group, reply.words()?);
                     Ok(())
                 },
             )
@@ -2984,8 +2984,7 @@ impl Worker<'_> {
                 ),
                 None => drop(program),
             }
-            let Some((filled, at)) = filled?
-            else {
+            let Some((filled, at)) = filled? else {
                 eprintln!("LEVEL1 SHARE: the coordinator went on alone while level 1 landed");
                 return Ok(false);
             };
@@ -3009,47 +3008,52 @@ impl Worker<'_> {
                 }),
                 declined: false,
             };
-            let shared = multilinear::gpu::on_indexed_card(card, false, || -> Result<bool, String> {
-                let (build, worker) = crate::lfm::levels::level1_share_commit(pre)?;
-                let committed = t.elapsed().as_secs_f64();
-                if worker.is_empty() {
-                    send_ready(false)?;
-                    return Ok(false);
-                }
-                // A no that came already: the coordinator is on its level 1 alone.
-                if decided().is_some() {
-                    send_ready(false)?;
-                    return Ok(false);
-                }
-                // Its groups committed now, before the coordinator's decision: the readiness
-                // and the receipts go together once they are ([`super::l1split::Handshake`]),
-                // then the go is awaited.
-                let proved = crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
-                if end.declined {
+            let shared = multilinear::gpu::on_indexed_card(
+                card,
+                false,
+                || -> Result<bool, String> {
+                    let (build, worker) = crate::lfm::levels::level1_share_commit(pre)?;
+                    let committed = t.elapsed().as_secs_f64();
+                    if worker.is_empty() {
+                        send_ready(false)?;
+                        return Ok(false);
+                    }
+                    // A no that came already: the coordinator is on its level 1 alone.
+                    if decided().is_some() {
+                        send_ready(false)?;
+                        return Ok(false);
+                    }
+                    // Its groups committed now, before the coordinator's decision: the readiness
+                    // and the receipts go together once they are ([`super::l1split::Handshake`]),
+                    // then the go is awaited.
+                    let proved =
+                        crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
+                    if end.declined {
+                        eprintln!(
+                            "LEVEL1 SHARE: committed and ready at {committed:.3}, the coordinator proved level 1 alone"
+                        );
+                        return Ok(false);
+                    }
+                    if let Err(error) = &proved {
+                        eprintln!("LEVEL1 SHARE: the proof failed after the go: {error}");
+                        end.abstain();
+                    }
+                    proved?;
+                    let stamps = crate::lfm::wlfm::take_wlfm_stamps().unwrap_or_default();
                     eprintln!(
-                        "LEVEL1 SHARE: committed and ready at {committed:.3}, the coordinator proved level 1 alone"
+                        "LEVEL1 SHARE worker {worker:?} of {} groups: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {filled_at:.3} (fill {:.3}) | committed {committed:.3} own commit {:.3} open {:.3} proved {:.3}",
+                        build.artifacts.sizes.len(),
+                        programmed + at[0],
+                        programmed + at[1],
+                        programmed + at[2],
+                        at[3] - at[2],
+                        stamps.phase_a,
+                        stamps.phase_b,
+                        t.elapsed().as_secs_f64()
                     );
-                    return Ok(false);
-                }
-                if let Err(error) = &proved {
-                    eprintln!("LEVEL1 SHARE: the proof failed after the go: {error}");
-                    end.abstain();
-                }
-                proved?;
-                let stamps = crate::lfm::wlfm::take_wlfm_stamps().unwrap_or_default();
-                eprintln!(
-                    "LEVEL1 SHARE worker {worker:?} of {} groups: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {filled_at:.3} (fill {:.3}) | committed {committed:.3} own commit {:.3} open {:.3} proved {:.3}",
-                    build.artifacts.sizes.len(),
-                    programmed + at[0],
-                    programmed + at[1],
-                    programmed + at[2],
-                    at[3] - at[2],
-                    stamps.phase_a,
-                    stamps.phase_b,
-                    t.elapsed().as_secs_f64()
-                );
-                Ok(true)
-            });
+                    Ok(true)
+                },
+            );
             shared
         })();
         if outcome.is_err() || !ready_sent.load(Ordering::Relaxed) {
@@ -3449,7 +3453,8 @@ impl Worker<'_> {
             let owners = &plan.owners;
             let (pieces, piece_bytes) = std::thread::scope(|scope| {
                 // The coordinator's L1Pieces into level 1's words.
-                let forward = scope.spawn(move || self.level1_pieces_in(owners, plan_digest, &words_tx));
+                let forward =
+                    scope.spawn(move || self.level1_pieces_in(owners, plan_digest, &words_tx));
                 // Stage 2: this worker's share of level 1, beside its openings.
                 let share = scope.spawn(move || {
                     let t = Instant::now();
@@ -3471,7 +3476,10 @@ impl Worker<'_> {
                             format_args!(" split={split} seconds={:.3}", t.elapsed().as_secs_f64()),
                         ),
                         Err(error) => {
-                            eprintln!("CLUSTER TCP: worker {} level-1 share failed: {error}", self.id)
+                            eprintln!(
+                                "CLUSTER TCP: worker {} level-1 share failed: {error}",
+                                self.id
+                            )
                         }
                     }
                 });
@@ -3503,7 +3511,9 @@ impl Worker<'_> {
                             parts.prepared.as_ref(),
                         )
                         .map_err(fail)?;
-                        let reply = LeafPieceReply::new(plan_digest, group + 1, &words);
+                        // Under the fixed level-1 plan's id: the coordinator's feed refuses
+                        // words made under another plan.
+                        let reply = LeafPieceReply::new(*plan.id(), group + 1, &words);
                         bytes += socket
                             .send_sized_marked(
                                 deadline,
@@ -5293,7 +5303,11 @@ fn prove_ranges_with(
                         .map_err(|e| e.to_string())
                     },
                 );
-                drop(words_tx.lock().map(|mut tx| std::mem::replace(&mut *tx, mpsc::channel().0)));
+                drop(
+                    words_tx
+                        .lock()
+                        .map(|mut tx| std::mem::replace(&mut *tx, mpsc::channel().0)),
+                );
                 let _ = sender.join();
                 run
             });

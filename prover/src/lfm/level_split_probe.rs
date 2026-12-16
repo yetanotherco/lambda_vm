@@ -12,8 +12,8 @@
 
 use super::whir_block::WhirBlockPlan;
 use super::wlfm::{
-    ColumnClaims, Committed, GroupExchange, OpenedGroups, WlfmBuild, WlfmProof,
-    execute_and_fill, prove_wlfm_traces_split,
+    ColumnClaims, Committed, GroupExchange, OpenedGroups, WlfmBuild, WlfmProof, execute_and_fill,
+    prove_wlfm_traces_split,
 };
 use super::word::LfmWord;
 use crate::tables::types::GoldilocksExtension;
@@ -191,7 +191,10 @@ impl GroupExchange for OneCard {
     /// its parts are awaited too (stashed), so the early closing does not
     /// share the card with the worker's openings. Two cards would overlap
     /// them; the stamps let the probe say by how much.
-    fn peer_claims(&mut self, seal: &Commitment) -> Result<super::level_split_probe::Claims, String> {
+    fn peer_claims(
+        &mut self,
+        seal: &Commitment,
+    ) -> Result<super::level_split_probe::Claims, String> {
         self.stamps.push(("c-opened", Instant::now()));
         let held = self.held.take().ok_or("no receipts held")?;
         self.end
@@ -275,7 +278,9 @@ fn split_level1(
         worker
     };
     if worker.is_empty() || worker.len() == groups {
-        return Err(format!("worker groups {worker:?} of {groups}: nothing to split"));
+        return Err(format!(
+            "worker groups {worker:?} of {groups}: nothing to split"
+        ));
     }
     let t = Instant::now();
     let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
@@ -314,7 +319,9 @@ fn split_level1(
         let t0 = Instant::now();
         let proof = prove_wlfm_traces_split(build, c_filled, &mut coordinator, &|_| {});
         let c_secs = t0.elapsed().as_secs_f64();
-        let w = share.join().map_err(|_| "the worker thread panicked".to_string());
+        let w = share
+            .join()
+            .map_err(|_| "the worker thread panicked".to_string());
         (proof, w, c_secs, t0)
     });
     let proved = proof?.ok_or("the coordinator assembled no proof")?;
@@ -347,9 +354,7 @@ fn split_level1(
     let w_claims_at = w_claims - c_opened;
     let early_close = c_closed - w_opened;
     let tail = c_secs - c_closed;
-    let two_cards = c.phase_a.max(w_a)
-        + (c_open.max(w_claims_at) + early_close).max(w_open)
-        + tail;
+    let two_cards = c.phase_a.max(w_a) + (c_open.max(w_claims_at) + early_close).max(w_open) + tail;
     let d = digest(&proof);
     eprintln!(
         "L1S SPLIT c_commit {c_committed:.3} w_commit {:.3} c_open {c_open:.3} w_open {w_open:.3} w_claims_at {w_claims_at:.3} early_close {early_close:.3} tail(assemble+emit+check) {tail:.3} c_total {c_secs:.3} restream {restream} | stamps c_a {:.3} c_b {:.3} w_a {w_a:.3} w_b {w_b:.3} w_fill {w_fill:.3} | two-card estimate {two_cards:.3} | digest {d}",
@@ -417,5 +422,8 @@ fn level1_split_probe() {
         t.elapsed().as_secs_f64()
     );
     assert!(run.is_fixed(), "the block took the fixed chain");
-    assert!(armed().is_none(), "the driver never reached level 1's prove");
+    assert!(
+        armed().is_none(),
+        "the driver never reached level 1's prove"
+    );
 }
