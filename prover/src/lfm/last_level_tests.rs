@@ -435,7 +435,20 @@ fn compression_five_is_the_narrow_blowup_eight_wrap() {
     assert_eq!(c5.code(), 5);
     assert_eq!(ProofCompression::from_compression_code(5), Ok(c5));
     assert_eq!("5".parse::<ProofCompression>(), Ok(c5));
+    // Code 6 is c5w3 on the fixed route of the 160-bit build only (review R-160-C5W3 F1/F3): an
+    // ordinary or range header refuses it in every build, by name where it exists.
     assert!(ProofCompression::from_compression_code(6).is_err());
+    if SEC160_WIDE_C3 {
+        let e = ProofCompression::from_compression_code(6).unwrap_err();
+        assert!(e.contains("fixed route's own"), "{e}");
+        assert_eq!(
+            ProofCompression::from_fixed_compression_code(6),
+            Ok(ProofCompression::FiveWide)
+        );
+    } else {
+        assert!(ProofCompression::from_fixed_compression_code(6).is_err());
+    }
+    assert!(ProofCompression::from_fixed_compression_code(7).is_err());
     assert_eq!(c5.stop(), LevelStop::Wrap { polys: 2 });
     let last = c5.last();
     assert_eq!(last.rate, WlfmRate::Eight);

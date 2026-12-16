@@ -398,7 +398,12 @@ impl BlockLevelsFile {
                 header[0]
             ));
         }
-        let compression = ProofCompression::from_compression_code(header[1])?;
+        // Only the fixed chain's file (its version) may name c5w3 (review R-160-C5W3 F1).
+        let compression = if version == super::last_level::FIXED_FILE_VERSION {
+            ProofCompression::from_fixed_compression_code(header[1])?
+        } else {
+            ProofCompression::from_compression_code(header[1])?
+        };
         if let Some(expected) = expected
             && expected != compression
         {
@@ -503,6 +508,67 @@ impl BlockLevelsFile {
 mod tests {
     use super::BlockLevelsFile;
     use crate::block_whir::OwnedBlockStatement;
+
+    /// ★ Review R-160-C5W3 F1: c5w3's code (6) is the fixed route's own. The ordinary reader and
+    /// the range reader refuse a header naming it, by name, in the 160-bit build (and as an unknown
+    /// code elsewhere), and so does an ordinary or range file's inner final header; the fixed
+    /// reader alone takes it (in the 160-bit build).
+    #[test]
+    fn only_the_fixed_reader_takes_the_c5w3_code() {
+        use crate::lfm::last_level::{
+            CLUSTER_COMPRESSION_FILE_VERSION, FIXED_FILE_VERSION, LAST_FILE_MAGIC,
+            LAST_FILE_VERSION_COMPRESSION, ProofCompression, SEC160_WIDE_C3,
+            compression_file_parts,
+        };
+        let outer = |version: u8| {
+            let mut b = super::FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 6]);
+            b.extend_from_slice(&[0u8; 64]);
+            b
+        };
+        let named = |e: &str| {
+            if SEC160_WIDE_C3 {
+                e.contains("fixed route's own")
+            } else {
+                e.contains("unknown proof compression level 6")
+            }
+        };
+        let e = BlockLevelsFile::from_published(&outer(LAST_FILE_VERSION_COMPRESSION), None)
+            .err()
+            .expect("the ordinary reader");
+        assert!(named(&e), "ordinary: {e}");
+        let e =
+            BlockLevelsFile::from_range_published(&outer(CLUSTER_COMPRESSION_FILE_VERSION), None)
+                .err()
+                .expect("the range reader");
+        assert!(named(&e), "range: {e}");
+        let inner = |version: u8| {
+            let mut b = LAST_FILE_MAGIC.to_vec();
+            b.extend_from_slice(&[version, 6, 3]);
+            b.extend_from_slice(&[0u8; 16]);
+            b
+        };
+        for version in [
+            LAST_FILE_VERSION_COMPRESSION,
+            CLUSTER_COMPRESSION_FILE_VERSION,
+        ] {
+            let e = compression_file_parts(&inner(version), ProofCompression::Five, version)
+                .err()
+                .expect("an ordinary or range inner final");
+            assert!(named(&e), "inner {version}: {e}");
+        }
+        // The fixed reader's outer header reads code 6 in the 160-bit build (it fails later, on
+        // this synthetic statement, never on the code).
+        let fixed =
+            BlockLevelsFile::read_published(&outer(FIXED_FILE_VERSION), None, FIXED_FILE_VERSION);
+        match fixed {
+            Ok((c, _)) => assert_eq!(Some(c), ProofCompression::WIDE),
+            Err(e) => assert!(
+                !e.contains("compression level 6") || !SEC160_WIDE_C3,
+                "fixed: {e}"
+            ),
+        }
+    }
 
     /// KEY_VERSION 4, design review L1: a base proof made under the version-3 class rule (a short
     /// walk group labelled F) of a statement with a short walk group is refused by today's default

@@ -634,7 +634,7 @@ impl FixedKeyEntry {
         let format_full = get_text(&mut r, MAX_TEXT, "format text bytes")?;
         let options = get_text(&mut r, MAX_TEXT, "options bytes")?;
         let elf_digest = get_node(&mut r)?;
-        let compression = ProofCompression::from_compression_code(get_u8(&mut r)?)?;
+        let compression = ProofCompression::from_fixed_compression_code(get_u8(&mut r)?)?;
         let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
         #[cfg(feature = "blake2b-320")]
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
@@ -787,9 +787,15 @@ impl FixedKeyEntry {
         }
         if e.compression != compression {
             return Err(format!(
-                "the entry's compression {} is not the verifier's {}",
+                "the entry's compression {} is not the verifier's {}{}",
                 e.compression.word(),
-                compression.word()
+                compression.word(),
+                if Some(e.compression) == ProofCompression::WIDE {
+                    " (c5w3 is selected by the fixed route: verify without --compression, the \
+                     entry names its profile)"
+                } else {
+                    ""
+                }
             ));
         }
         Ok(e)
