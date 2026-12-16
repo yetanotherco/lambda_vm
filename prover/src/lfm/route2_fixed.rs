@@ -395,6 +395,9 @@ pub fn build_fixed_key_entry(
         crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let t = std::time::Instant::now();
+    // The entry's compression is the c5w3 selector's, recomputed from S0's chain asked for the
+    // requested profile (`build_entry`: a disagreement with the file's claim `c` is refused); the
+    // file's inner final must name the same.
     let (entry, _) = crate::lfm::route2_key_build::build_entry(
         elf,
         &format,
@@ -403,6 +406,7 @@ pub fn build_fixed_key_entry(
         block,
         b"cli fixed-key",
     )?;
+    crate::lfm::last_level::fixed_file_body(&file.last_level, entry.compression)?;
     let secs = t.elapsed().as_secs_f64();
     let bytes = entry.to_bytes();
     let line = format!(
@@ -554,7 +558,16 @@ impl FixedVerifier {
         compression: crate::lfm::last_level::ProofCompression,
         file: &crate::lfm::levels_file::BlockLevelsFile,
     ) -> Result<(), String> {
-        let body = crate::lfm::last_level::fixed_file_body(&file.last_level, compression)?;
+        // c5w3 (review R-160-C5W3-LEDGER condition 2): the outer header's compression and the
+        // inner final's are each checked against the ENTRY's, never against the file's own claim.
+        if compression != self.entry.compression {
+            return Err(format!(
+                "block proof compression level {compression}, expected {}",
+                self.entry.compression
+            ));
+        }
+        let body =
+            crate::lfm::last_level::fixed_file_body(&file.last_level, self.entry.compression)?;
         let st = file.statement.view();
         let a = self
             .fixed_route(st)
@@ -1834,5 +1847,72 @@ mod tests {
             }
         }
         assert!(fails.is_empty(), "{fails:#?}");
+    }
+
+    /// ★ c5w3 (review R-160-C5W3-LEDGER acceptance; box CPU): a c5w3 file verifies under its own
+    /// entry only; a c5 file under its own; each is refused under the other's entry, and the c5w3
+    /// file is refused with its outer header's compression changed and, separately, with its inner
+    /// final's. Both entries are built here by the key builder (which recomputes the selection).
+    /// Env: `C5W3_ELF`, `C5W3_FILE` (a c5w3 fixed file), `C5_FILE` (a c5 fixed file).
+    #[cfg(feature = "security-160")]
+    #[test]
+    #[ignore = "box CPU: needs C5W3_ELF, C5W3_FILE, C5_FILE"]
+    fn a_c5w3_file_verifies_under_its_entry_only_and_with_both_its_headers() {
+        use crate::lfm::last_level::ProofCompression;
+        let read = |k: &str| std::fs::read(std::env::var(k).expect(k)).expect(k);
+        let (elf, wfile, cfile) = (read("C5W3_ELF"), read("C5W3_FILE"), read("C5_FILE"));
+        let (wkey, wl) = build_fixed_key_entry(&elf, &wfile, None, 0).expect("the c5w3 entry");
+        let (ckey, cl) = build_fixed_key_entry(&elf, &cfile, None, 0).expect("the c5 entry");
+        println!("C5W3ACC {wl}\nC5W3ACC {cl}");
+        assert_eq!(
+            fixed_entry_compression(&wkey),
+            Ok(ProofCompression::FiveWide)
+        );
+        assert_eq!(fixed_entry_compression(&ckey), Ok(ProofCompression::Five));
+        let wk = LoadedFixedKey::load(&wkey, &elf, ProofCompression::FiveWide).expect("load");
+        let ck = LoadedFixedKey::load(&ckey, &elf, ProofCompression::Five).expect("load");
+        wk.verify(&wfile, None)
+            .expect("the c5w3 file under its entry");
+        ck.verify(&cfile, None)
+            .expect("the c5 file under its entry");
+        let e = ck.verify(&wfile, None).err().expect("c5w3 file, c5 entry");
+        assert!(e.contains("compression"), "{e}");
+        let e = wk.verify(&cfile, None).err().expect("c5 file, c5w3 entry");
+        assert!(e.contains("compression"), "{e}");
+        // The outer header (LVBLOCK3 magic 8, version 1, then the compression byte).
+        assert_eq!(wfile[9], ProofCompression::FiveWide.code());
+        let mut outer = wfile.clone();
+        outer[9] = ProofCompression::Five.code();
+        let e = wk
+            .verify(&outer, None)
+            .err()
+            .expect("the outer header changed");
+        assert!(e.contains("compression level 5"), "{e}");
+        // The inner final (the LVLF header opening the file's rest: magic 4, version, compression).
+        let (_, parsed) =
+            crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&wfile, None)
+                .expect("parse");
+        let at = wfile.len() - parsed.last_level.len() + 5;
+        assert_eq!(
+            wfile[at],
+            ProofCompression::FiveWide.code(),
+            "the inner byte"
+        );
+        let mut inner = wfile.clone();
+        inner[at] = ProofCompression::Five.code();
+        let e = wk
+            .verify(&inner, None)
+            .err()
+            .expect("the inner final changed");
+        assert!(e.contains("LVLF compression level 5"), "{e}");
+        // Both changed (a consistent c5 claim): refused under the c5w3 entry, and the key builder
+        // refuses to enroll it (its chain selects c5w3).
+        let mut both = inner.clone();
+        both[9] = ProofCompression::Five.code();
+        assert!(wk.verify(&both, None).is_err(), "both headers changed");
+        let e = build_fixed_key_entry(&elf, &both, None, 0)
+            .err()
+            .expect("enroll a c5 claim");
+        assert!(e.contains("c5w3"), "{e}");
     }
 }
