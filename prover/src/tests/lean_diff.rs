@@ -1280,16 +1280,28 @@ fn lean_diff_decode() {
             .iter()
             .map(|x| x.as_u64().expect("number"))
             .collect();
-        assert_eq!(v.len(), 17, "[DECODE] sample {i}: sixteen fields and the packed value");
+        assert_eq!(
+            v.len(),
+            17,
+            "[DECODE] sample {i}: sixteen fields and the packed value"
+        );
 
         // Lean carries the flags as naturals; the Rust struct wants bools, so a flag that is
         // neither 0 nor 1 is a bug in the export rather than a disagreement about packing.
         let flag = |k: usize| -> bool {
-            assert!(v[k] < 2, "[DECODE] sample {i}: flag {k} is {}, not a bit", v[k]);
+            assert!(
+                v[k] < 2,
+                "[DECODE] sample {i}: flag {k} is {}, not a bit",
+                v[k]
+            );
             v[k] == 1
         };
         let byte = |k: usize| -> u8 {
-            assert!(v[k] < 256, "[DECODE] sample {i}: byte {k} is {}, over 255", v[k]);
+            assert!(
+                v[k] < 256,
+                "[DECODE] sample {i}: byte {k} is {}, over 255",
+                v[k]
+            );
             v[k] as u8
         };
 
