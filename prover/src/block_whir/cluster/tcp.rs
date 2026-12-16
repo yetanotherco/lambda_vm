@@ -3004,6 +3004,9 @@ impl Worker<'_> {
                 receipts_sent: false,
                 parts_sent: false,
                 inbox: Some(&self.l1_receipts),
+                go: Some(&self.l1_go),
+                told_no: false,
+                go_at: None,
             };
             let shared = multilinear::gpu::on_indexed_card(
                 card,
@@ -3022,23 +3025,20 @@ impl Worker<'_> {
                     }
                     send_ready(true)?;
                     let ready_at = t.elapsed().as_secs_f64();
-                    let go = self
-                        .l1_go
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .recv_timeout(wait)
-                        .ok()
-                        .and_then(|bytes| wire::decode::<super::l1split::L1FlagMsg>(&bytes).ok())
-                        .is_some_and(|msg| msg.plan == digest && msg.yes);
-                    let decided_at = t.elapsed().as_secs_f64();
-                    if !go {
+                    // This worker's groups committed at once, ahead of the coordinator's go: its
+                    // receipts leave when the go comes ([`super::l1split::WorkerL1Split::go`]); a
+                    // no drops them, and nothing more is sent.
+                    let proved =
+                        crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
+                    let decided_at = end
+                        .go_at
+                        .map_or(f64::NAN, |at| at.duration_since(t).as_secs_f64());
+                    if end.told_no {
                         eprintln!(
                             "LEVEL1 SHARE: ready at {ready_at:.3}, the coordinator said no at {decided_at:.3}"
                         );
                         return Ok(false);
                     }
-                    let proved =
-                        crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
                     if let Err(error) = &proved {
                         eprintln!("LEVEL1 SHARE: the proof failed after the go: {error}");
                         end.abstain();
