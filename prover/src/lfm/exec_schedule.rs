@@ -100,6 +100,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
 /// A schedule built from a program's instructions before its columns are compiled (they read only
 /// each instruction's reads, writes and kind, and the address count): [`Self::finish`] checks its
 /// chip rows against the compiled program's census, as [`build_with_merge`] does.
+#[derive(Clone)]
 pub(crate) struct ScheduleBeside(LevelSchedule, ChipRows);
 
 impl ScheduleBeside {
@@ -233,7 +234,7 @@ pub(crate) fn build_on(instrs: &[Instr], num_addrs: u64, merge: u32) -> Schedule
 
 /// Count each chip's assigned record slots and compare with the compiler census. Vector lengths
 /// cannot check slot coverage after publishing spare capacity.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ChipRows {
     const_: u32,
     balu: u32,
