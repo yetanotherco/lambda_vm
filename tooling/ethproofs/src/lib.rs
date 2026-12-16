@@ -5,6 +5,7 @@
 
 pub mod affinity;
 pub mod client;
+pub mod fixed;
 pub mod parse;
 pub mod payload;
 pub mod pipeline;

@@ -418,6 +418,29 @@ enum Commands {
         key_manifest: Option<PathBuf>,
     },
 
+    /// A resident route-2 fixed-chain verifier: every enrolled entry is loaded once, then each
+    /// stdin line `<entry name>\t<proof path>` is verified under that entry, one result line each:
+    /// `FIXED VERIFY ACCEPTED <ms> ms <name> chain <hash> output <hex>` or `FIXED VERIFY REFUSED
+    /// <name>: <why>`. An entry is loaded only when its sha256 is in the key manifest and its file
+    /// is named by its own catalog name (`<tuple>-<profile>.r2fk`); any other is skipped with a line.
+    FixedVerifier {
+        /// Path to the trusted guest ELF
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+
+        /// The directory of enrolled fixed-key entries
+        #[arg(long, value_hint = ValueHint::DirPath)]
+        entries: PathBuf,
+
+        /// The key manifest (`sha256sum` output); always checked
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        key_manifest: PathBuf,
+
+        /// Trusted chain configuration hash for a chain outside the public network table
+        #[arg(long, value_name = "HEX")]
+        chain_config_hash: Option<ChainConfigHash>,
+    },
+
     /// Build a trusted verifier key from the guest ELF
     VerifierKey {
         /// Path to the trusted guest ELF
@@ -786,6 +809,17 @@ fn main() -> ExitCode {
             println!("{line} | {}", output.display());
             Ok(())
         })()),
+        Commands::FixedVerifier {
+            elf,
+            entries,
+            key_manifest,
+            chain_config_hash,
+        } => report_block_levels(cmd_fixed_verifier(
+            &elf,
+            &entries,
+            &key_manifest,
+            chain_config_hash,
+        )),
         Commands::VerifierKey { elf, proof, output } => {
             report_block_levels(cmd_verifier_key(&elf, &proof, &output))
         }
@@ -1591,6 +1625,95 @@ fn cmd_verify_fixed(
                 warm_s * 1e3,
             );
         }
+    }
+    Ok(())
+}
+
+/// `fixed-verifier`: the resident fixed verifier (see the command's help).
+fn cmd_fixed_verifier(
+    elf: &Path,
+    entries: &Path,
+    key_manifest: &Path,
+    chain_config_hash: Option<ChainConfigHash>,
+) -> Result<(), String> {
+    use prover::lfm::route2_fixed::{
+        LoadedFixedKey, check_fixed_key_manifest, fixed_entry_compression, read_fixed_key_file,
+        read_key_manifest_file,
+    };
+    use std::collections::BTreeMap;
+
+    let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let manifest = read_key_manifest_file(key_manifest)?;
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(entries)
+        .map_err(|e| format!("Failed to read {}: {e}", entries.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "r2fk"))
+        .collect();
+    paths.sort();
+    let mut keys = BTreeMap::new();
+    let mut out = io::stdout().lock();
+    for path in paths {
+        let t = Instant::now();
+        let loaded = (|| -> Result<(String, LoadedFixedKey), String> {
+            let entry = read_fixed_key_file(&path)?;
+            check_fixed_key_manifest(&entry, &manifest)?;
+            let key = LoadedFixedKey::load(&entry, &elf, fixed_entry_compression(&entry)?)?;
+            let name = key.entry_name();
+            if path.file_name() != Some(std::ffi::OsStr::new(&format!("{name}.r2fk"))) {
+                return Err(format!("the entry's own name is {name}"));
+            }
+            Ok((name, key))
+        })();
+        match loaded {
+            Ok((name, key)) => {
+                writeln!(
+                    out,
+                    "FIXED VERIFIER LOADED {name} | {} | keyed {} | {:.3} s",
+                    key.compression().word(),
+                    key.keyed(),
+                    t.elapsed().as_secs_f64()
+                )
+                .map_err(|e| e.to_string())?;
+                keys.insert(name, key);
+            }
+            Err(why) => writeln!(
+                out,
+                "FIXED VERIFIER SKIP {}: {}",
+                path.display(),
+                why.replace(['\r', '\n'], " ")
+            )
+            .map_err(|e| e.to_string())?,
+        }
+    }
+    writeln!(out, "FIXED VERIFIER READY {} entries", keys.len()).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    for line in io::stdin().lock().lines() {
+        let line = line.map_err(|e| format!("Failed to read stdin: {e}"))?;
+        let (name, path) = line.split_once('\t').unwrap_or(("", line.as_str()));
+        let t = Instant::now();
+        let result = keys
+            .get(name)
+            .ok_or_else(|| format!("no loaded entry {name}"))
+            .and_then(|key| {
+                let bytes = read_block_proof(Path::new(path))?;
+                key.verify(&bytes, chain_config_hash)
+            });
+        match result {
+            Ok(accepted) => writeln!(
+                out,
+                "FIXED VERIFY ACCEPTED {:.2} ms {name} chain {} output {}",
+                t.elapsed().as_secs_f64() * 1e3,
+                accepted.chain_config_hash,
+                hex(&accepted.output)
+            ),
+            Err(why) => writeln!(
+                out,
+                "FIXED VERIFY REFUSED {name}: {}",
+                why.replace(['\r', '\n'], " ")
+            ),
+        }
+        .and_then(|()| out.flush())
+        .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

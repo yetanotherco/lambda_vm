@@ -72,13 +72,26 @@ struct Cli {
     /// resident workers (`cli worker TOPOLOGY ID --guest ELF`)
     #[arg(long = "prover.topology", conflicts_with = "one_shot")]
     topology: Option<PathBuf>,
-    /// One machine: the directory of enrolled fixed-key entries (route 2's
-    /// fixed chain), `<tuple>-<profile>.r2fk` each. A block whose entry is
-    /// here proves on the fixed chain and is verified under the entry before
-    /// it is posted; any other block proves on the ordinary chain, as without
-    /// this flag
-    #[arg(long = "prover.fixed-entries", conflicts_with = "topology")]
+    /// One machine: the directory of fixed-key entries (route 2's fixed
+    /// chain), `<tuple>-<profile>.r2fk` each. Only entries whose sha256 the
+    /// key manifest lists are enrolled. A block whose entry is enrolled proves
+    /// on the fixed chain and is verified under the entry before it is
+    /// posted; any other block proves on the ordinary chain, as without this
+    /// flag
+    #[arg(
+        long = "prover.fixed-entries",
+        conflicts_with = "topology",
+        requires = "fixed_manifest"
+    )]
     fixed_entries: Option<PathBuf>,
+    /// The key manifest (`sha256sum` output: a set of entry digests) the
+    /// fixed entries are checked against, here and in every fixed verify
+    #[arg(long = "prover.fixed-manifest", requires = "fixed_entries")]
+    fixed_manifest: Option<PathBuf>,
+    /// The cuda-less cli that verifies fixed files (the entries must be built
+    /// by the same build). The prover's cli when omitted
+    #[arg(long = "verifier.cli", requires = "fixed_entries")]
+    verifier_cli: Option<PathBuf>,
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
@@ -258,14 +271,27 @@ fn run(args: Cli) -> Result<(), String> {
     // the originals change.
     let pinned = run_dir.join("pinned");
     let elf = snapshot(&elf, &pinned)?;
-    let fixed_entries = args
-        .fixed_entries
-        .map(|dir| match std::path::absolute(&dir) {
-            Ok(path) if path.is_dir() => Ok(path),
-            _ => Err(format!(
-                "--prover.fixed-entries {} is not a directory",
-                dir.display()
-            )),
+    let fixed = match (&args.fixed_entries, &args.fixed_manifest) {
+        (Some(dir), Some(manifest)) => {
+            let dir = std::path::absolute(dir)
+                .map_err(|e| format!("cannot resolve {}: {e}", dir.display()))?;
+            Some(ethproofs_client::fixed::Catalog::enroll(
+                &dir,
+                manifest,
+                &std::path::absolute(&run_dir)
+                    .map_err(|e| format!("cannot resolve the run directory: {e}"))?,
+            )?)
+        }
+        _ => None,
+    };
+    let verifier_cli = args
+        .verifier_cli
+        .as_ref()
+        .map(|cli| {
+            snapshot(
+                &pipeline::find_program(cli, std::env::var_os("PATH").as_deref())?,
+                &pinned,
+            )
         })
         .transpose()?;
     let tools = Tools {
@@ -275,13 +301,24 @@ fn run(args: Cli) -> Result<(), String> {
         )?,
         converter: args.converter,
         replay: Some(args.replay),
-        fixed_entries,
+        fixed,
+        verifier_cli,
     };
     let _ = run.keep();
     affinity::initialize();
     let verifier = Verifier::build(&tools, &elf, &run_dir, args.compression)?;
     let verifier = match args.topology {
         Some(_) => verifier.for_cluster(),
+        None => verifier,
+    };
+    let verifier = match &tools.fixed {
+        Some(catalog) => verifier.with_fixed(ethproofs_client::fixed::ResidentVerifier::start(
+            tools.verifier_cli.as_ref().unwrap_or(&tools.cli),
+            &elf,
+            catalog.clone(),
+            pipeline::MAINNET_CONFIG_HASH,
+            &run_dir.join("fixed-verifier.log"),
+        )?),
         None => verifier,
     };
     let resident = if args.one_shot {
@@ -293,7 +330,7 @@ fn run(args: Cli) -> Result<(), String> {
             &run_dir,
             args.compression,
             args.topology.as_deref(),
-            tools.fixed_entries.as_deref(),
+            tools.fixed.as_ref().map(|c| c.entries.as_path()),
         )?)
     };
     let job = |block, head_hash| BlockJob {

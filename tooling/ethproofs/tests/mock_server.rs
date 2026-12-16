@@ -420,7 +420,8 @@ esac"#,
         cli,
         converter,
         replay: None,
-        fixed_entries: None,
+        fixed: None,
+        verifier_cli: None,
     }
 }
 
@@ -760,7 +761,8 @@ printf '%s\nfast\n%s\n' "$2" "$(sed -n "${{k}}p" '{dir}/hashes')" > "$7/cache_ma
         cli,
         converter,
         replay: Some(replay),
-        fixed_entries: None,
+        fixed: None,
+        verifier_cli: None,
     };
     (tools, release)
 }
@@ -1515,6 +1517,8 @@ fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
     if enrolled {
         std::fs::write(entries.join(format!("{FIXED_ENTRY}.r2fk")), b"entry bytes").unwrap();
     }
+    let manifest = dir.join("manifest.sha256");
+    std::fs::write(&manifest, "").unwrap();
     let mut output = [0u8; 192];
     output[64..96].copy_from_slice(&verified_hash);
     let output: String = output.iter().map(|b| format!("{b:02x}")).collect();
@@ -1532,8 +1536,8 @@ fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
          cp '{fixture}' "$out"; echo "Fixed entry: {FIXED_ENTRY}"
          echo "Proving time: 1.234s (the levels driver's clock)"; echo "Cycles: 4242";;
   verifier-key) [ "$3" = "-o" ]; printf key > "$4";;
-  verify) [ "$4" = "--fixed-key" ]; [ "$(cat "$5")" = "entry bytes" ]; [ "$5" != '{entries}/{FIXED_ENTRY}.r2fk' ]
-          [ "$6" = "--compression" ]; [ "$7" = "2" ]
+  verify) [ "$4" = "--fixed-key" ]; [ "$(cat "$5")" = "entry bytes" ]
+          [ "$6" = "--key-manifest" ]; [ "$7" = '{manifest}' ]
           [ "$8" = "--chain-config-hash" ]; [ "$9" = "{MAINNET}" ]
           echo "FIXED VERIFY ACCEPTED (10 B) $2"
           echo "Chain configuration hash: {MAINNET}"
@@ -1541,10 +1545,22 @@ fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
   *) exit 64;;
 esac"#,
             entries = entries.display(),
+            manifest = manifest.display(),
             fixture = fixture.display()
         ),
     );
-    tools.fixed_entries = Some(entries);
+    let mut blake3 = std::collections::BTreeMap::new();
+    if enrolled {
+        blake3.insert(
+            FIXED_ENTRY.to_owned(),
+            blake3::hash(b"entry bytes").to_hex().to_string(),
+        );
+    }
+    tools.fixed = Some(ethproofs_client::fixed::Catalog {
+        entries,
+        manifest,
+        blake3,
+    });
     tools
 }
 
@@ -1614,7 +1630,7 @@ fn a_fixed_file_without_its_entry_is_not_posted() {
                 .unwrap()
                 .replace("[ \"$fixed\" = 1 ]; [ \"$dir\" = ", "true || [ \"$dir\" = ");
             std::fs::write(&tools.cli, cli).unwrap();
-            tools.fixed_entries = None;
+            tools.fixed = None;
         }
         let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 2]);
         let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
