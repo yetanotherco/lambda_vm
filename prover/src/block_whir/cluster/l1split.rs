@@ -171,9 +171,6 @@ pub(super) struct CoordinatorL1Split<'a> {
     /// The worker's readiness was not read at the decision: [`Self::drain`]
     /// reads it (the worker sends it once an attempt).
     pub ready_pending: bool,
-    /// A ready worker's receipts (they follow its readiness at once) that a
-    /// decision of no left unread: [`Self::drain`] reads them.
-    pub receipts_pending: bool,
 }
 
 /// How long the coordinator waits for a worker's level-1 receipts once its
@@ -200,7 +197,6 @@ impl<'a> CoordinatorL1Split<'a> {
             late: L1_LATE,
             gave_up: false,
             ready_pending: false,
-            receipts_pending: false,
         }
     }
 
@@ -213,23 +209,9 @@ impl<'a> CoordinatorL1Split<'a> {
             self.ready_pending = false;
             let t = Instant::now();
             let read = self.read(&[Kind::L1Ready]);
-            // A ready worker's receipts follow its readiness.
-            self.receipts_pending |= read
-                .as_ref()
-                .ok()
-                .and_then(|(_, bytes)| wire::decode::<L1FlagMsg>(bytes).ok())
-                .is_some_and(|msg| msg.yes);
             eprintln!(
                 "L1 SPLIT: the worker's readiness drained in {:.3} s ({})",
                 t.elapsed().as_secs_f64(),
-                if read.is_ok() { "read" } else { "not read" }
-            );
-        }
-        if self.receipts_pending {
-            self.receipts_pending = false;
-            let read = self.read(&[Kind::L1Receipts]);
-            eprintln!(
-                "L1 SPLIT: a declined worker's receipts drained ({})",
                 if read.is_ok() { "read" } else { "not read" }
             );
         }
@@ -331,8 +313,6 @@ impl GroupExchange for CoordinatorL1Split<'_> {
             }
         };
         let go = ready && !worker.is_empty();
-        // A ready worker sent its receipts right after its readiness.
-        self.receipts_pending = ready && !go;
         let sent = self.peer.send(
             Instant::now() + self.wait,
             self.attempt,
@@ -430,22 +410,6 @@ pub(super) struct WorkerL1Split<'a> {
     /// The coordinator's receipts as the attempt's reader hands them over;
     /// `None`: read from the socket here.
     pub inbox: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
-    /// The pair's handshake ([`Kind::L1Ready`], [`Kind::L1Go`]): with it, this
-    /// worker's groups are committed before the coordinator's decision; its
-    /// receipts follow its readiness at once, and the coordinator's go (as
-    /// the attempt's reader hands it over) is awaited before the coordinator's
-    /// receipts. `None`: no handshake (the in-process tests).
-    pub handshake: Option<Handshake<'a>>,
-    /// The coordinator said no: it proves level 1 alone, and waits for
-    /// nothing more from this worker.
-    pub declined: bool,
-}
-
-/// [`WorkerL1Split::handshake`]: the attempt's once-sent readiness flag and
-/// the coordinator's decision as the reader hands it over.
-pub(super) struct Handshake<'a> {
-    pub ready_sent: &'a std::sync::atomic::AtomicBool,
-    pub go: &'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>,
 }
 
 impl WorkerL1Split<'_> {
@@ -499,25 +463,6 @@ impl GroupExchange for WorkerL1Split<'_> {
         &mut self,
         own: &[(usize, Committed<E>)],
     ) -> Result<Vec<(usize, Committed<E>)>, String> {
-        // With the handshake: this worker's readiness, then its receipts at once (its groups
-        // are committed already), before the coordinator decides.
-        if let Some(handshake) = &self.handshake
-            && !handshake
-                .ready_sent
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            self.socket
-                .send(
-                    Instant::now() + self.wait,
-                    self.attempt,
-                    Kind::L1Ready,
-                    &L1FlagMsg {
-                        plan: self.plan,
-                        yes: true,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-        }
         self.socket
             .send(
                 Instant::now() + self.wait,
@@ -527,20 +472,6 @@ impl GroupExchange for WorkerL1Split<'_> {
             )
             .map_err(|e| e.to_string())?;
         self.receipts_sent = true;
-        if let Some(handshake) = &self.handshake {
-            let go = handshake
-                .go
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .recv_timeout(self.wait)
-                .ok()
-                .and_then(|bytes| wire::decode::<L1FlagMsg>(&bytes).ok())
-                .is_some_and(|msg| msg.plan == self.plan && msg.yes);
-            if !go {
-                self.declined = true;
-                return Err("the coordinator proves level 1 alone".into());
-            }
-        }
         let bytes = match self.inbox {
             Some(inbox) => inbox
                 .lock()
@@ -675,8 +606,6 @@ mod tests {
                         receipts_sent: false,
                         parts_sent: false,
                         inbox: None,
-                        handshake: None,
-                        declined: false,
                     };
                     match case {
                         Worker::Honest => {
