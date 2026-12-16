@@ -1611,8 +1611,10 @@ mod keyed_tests {
             m.prev_shape.as_mut().unwrap().num_public_words += 1;
             mutants.push(("word count", m));
             let mut m = entry.clone();
+            // Another cap check in effect: none and packed emit the same check (`WlfmChild`), so
+            // the mutant is plain, or packed where the honest one is plain.
             let x = &mut m.prev_shape.as_mut().unwrap().cap_mux;
-            *x = if *x == 2 { 1 } else { 2 };
+            *x = if *x == 1 { 2 } else { 1 };
             mutants.push(("cap check", m));
             let mut m = entry.clone();
             m.provenance.levels[n - 2].roots[0][0] ^= 1;
