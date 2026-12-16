@@ -366,6 +366,35 @@ mod box_tests {
         Ok(arena)
     }
 
+    /// Level 1 of `plan` proved over `arena` (the levels driver's build: prepared, committed,
+    /// filled, proved streamed) and verified natively: the build's and the prove's seconds, rows.
+    fn prove_level1(
+        plan: &crate::lfm::whir_block::WhirBlockPlan,
+        program: &crate::lfm::compiler::LfmProgram,
+        arena: &[Vec<LfmWord>],
+    ) -> Result<(f64, f64, usize), String> {
+        let t = std::time::Instant::now();
+        let pre = crate::lfm::levels::level1_share_prebuild(plan, program)?;
+        let build = crate::lfm::levels::commit_level(pre, 1)?;
+        let build_s = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let filled = crate::lfm::wlfm::execute_and_fill(
+            program,
+            arena,
+            build.artifacts.hasher,
+        )?;
+        let proof = crate::lfm::wlfm::prove_wlfm_traces_as(
+            &build,
+            filled,
+            crate::lfm::levels::prefix_check(),
+            crate::lfm::wlfm::WlfmProving::Streamed,
+        )?;
+        let prove_s = t.elapsed().as_secs_f64();
+        crate::lfm::wlfm::verify_wlfm(&build.artifacts, &proof, &proof.public_words)?;
+        let rows = build.artifacts.table_num_vars.iter().map(|&v| 1usize << v).sum();
+        Ok((build_s, prove_s, rows))
+    }
+
     #[test]
     #[ignore = "CUDA box: proves real blocks' bases; CENSUS_ELF, CEILING_FILE, CEILING_INPUTS"]
     fn ceiling_masks_execute_on_real_blocks() {
@@ -465,6 +494,19 @@ mod box_tests {
                 program_t.instrs.len(),
                 t.elapsed().as_secs_f64()
             );
+            if std::env::var("CEILING_PROVE").is_ok() {
+                for (tag, plan, program, arena) in [
+                    ("ceiling", &plan_t, &program_t, &arena),
+                    ("exact", &plan_b, &program_b, &arena_b),
+                ] {
+                    match prove_level1(plan, program, arena) {
+                        Ok((b, p, rows)) => println!(
+                            "CEIL {name} L1 PROVE {tag}: build {b:.2} s, fill+prove {p:.2} s, {rows} rows, VERIFIED"
+                        ),
+                        Err(e) => println!("CEIL {name} L1 PROVE {tag}: FAILED {e}"),
+                    }
+                }
+            }
             // Refusal 1: a real group claimed absent (the prover's presence, its own digest).
             let real = placement.pos_of[0];
             let mut forged = placement.presence.clone();
