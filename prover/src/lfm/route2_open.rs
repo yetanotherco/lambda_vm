@@ -6123,8 +6123,11 @@ pub(crate) fn emit_chain_bounded(
     s: &ChainSetup,
 ) -> ChainOut {
     use super::builder::Bit;
+    // D-160-FV-LEVERS piece 2: round 0's openings read their cap node by index (a table a word
+    // position) where the node is three words; elsewhere the cap's own mode.
     let cap0 =
-        super::merkle_cap::CapCells::authenticate_at_live(b, w.r0_cap, R0_CAP, root_lanes, None);
+        super::merkle_cap::CapCells::authenticate_at_live(b, w.r0_cap, R0_CAP, root_lanes, None)
+            .with_word_tables(b);
     #[cfg(feature = "r2-fault")]
     let (index_mutation, tail_mutation) = r2_fault_dead_a();
     #[cfg(not(feature = "r2-fault"))]

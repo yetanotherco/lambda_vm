@@ -119,6 +119,9 @@ pub struct CapCells {
     packed: Option<Vec<Cell>>,
     /// The lookup table of those packed nodes under [`CapMux::Indexed`].
     table: Option<super::builder::CapHandle>,
+    /// D-160-FV-LEVERS piece 2: one lookup table per word position of a three-word (40-byte) node,
+    /// each over that word of every node this cap holds ([`Self::with_word_tables`]).
+    word_tables: Option<Vec<super::builder::CapHandle>>,
 }
 
 impl CapCells {
@@ -191,7 +194,29 @@ impl CapCells {
             mux_bits,
             packed,
             table,
+            word_tables: None,
         }
+    }
+
+    /// D-160-FV-LEVERS piece 2: read the node of an opening by its index from one lookup table a
+    /// word position, in place of the Plain mux (`3·(2^c − 1)` selects an opening at 40 bytes):
+    /// one index (`c − 1` `mul_add`s) and three `LEAN_CAP_READ` rows an opening, `2^c` `LEAN_CAP`
+    /// rows a table. Each table is built from this cap's own node cells (the cells the root check
+    /// hashed, or the selection of two authenticated caps), so every word it offers is a word of
+    /// an authenticated node; [`Self::verify_walked`] compares all four lanes of each of the three
+    /// words read (the tail word's two padding lanes too) with the walked node. A no-op unless the
+    /// node is three words, the program is lean and the cap is checked Plain.
+    pub(crate) fn with_word_tables(mut self, b: &mut LfmBuilder) -> Self {
+        if edsl::NODE_WORDS == 3 && b.b3_lean() && self.packed.is_none() && self.table.is_none() {
+            let tables = (0..edsl::NODE_WORDS)
+                .map(|w| {
+                    let words: Vec<Cell> = self.cap.iter().map(|node| node[w]).collect();
+                    b.cap_table(&words)
+                })
+                .collect();
+            self.word_tables = Some(tables);
+        }
+        self
     }
 
     /// Route 2 (D-ROUTE2-OPENINGS, the shared final body): `live`'s cap where `bit` is one,
@@ -240,6 +265,7 @@ impl CapCells {
             mux_bits: live.mux_bits,
             packed,
             table,
+            word_tables: None,
         }
     }
 
@@ -297,6 +323,30 @@ impl CapCells {
     /// The cap half of [`Self::verify_path`]: the node at the index's top bits (low first, the
     /// cap's own mux) against a digest already walked to the cap's level.
     pub(crate) fn verify_walked(&self, b: &mut LfmBuilder, walked: WrapDigest, top_bits: &[Bit]) {
+        if let Some(tables) = &self.word_tables {
+            // One index from the top bits (low first, the mux's order), each word read from its
+            // table and compared lane by lane with the walked node's.
+            assert_eq!(top_bits.len(), self.mux_bits, "one index bit a cap level");
+            assert_eq!(
+                walked.len(),
+                tables.len(),
+                "a walked node of the cap's width"
+            );
+            let index = match top_bits.split_last() {
+                None => b.felt_const(crate::tables::types::FE::from(0u64)),
+                Some((top, rest)) => {
+                    let two = b.felt_const(crate::tables::types::FE::from(2u64));
+                    rest.iter()
+                        .rev()
+                        .fold(top.as_felt(), |acc, bit| b.mul_add(acc, two, bit.as_felt()))
+                }
+            };
+            for (x, &table) in walked.iter().zip(tables) {
+                let node = b.cap_read_at(table, index);
+                edsl::assert_word_eq(b, *x, node);
+            }
+            return;
+        }
         if let Some(table) = self.table {
             // The walked digest against the packed node read at the index.
             let node = b.cap_read(table, top_bits);

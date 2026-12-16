@@ -672,6 +672,93 @@ mod openings {
         compile(b.finish())
     }
 
+    /// D-160-FV-LEVERS piece 2: a cap check from the index's bits (round 0's form) on hinted nodes,
+    /// through the Plain mux or (`indexed`) the per-word tables: arena = cap nodes, the walked
+    /// node, the index.
+    fn r0_cap_program(c: usize, indexed: bool) -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let n = 1usize << c;
+        let words = (n + 1) * NODE_WORDS + 1;
+        let a = b.declare_arena(words as u32);
+        let mut at = 0u32;
+        let mut digest = |b: &mut LfmBuilder| {
+            let cells: Vec<Cell> = (0..NODE_WORDS)
+                .map(|_| {
+                    at += 1;
+                    b.hint_word(a, at - 1)
+                })
+                .collect();
+            WrapDigest::from_cells(&cells)
+        };
+        let cap: Vec<WrapDigest> = (0..n).map(|_| digest(&mut b)).collect();
+        let walked = digest(&mut b);
+        let index = b.hint_felt(a, at);
+        let bits = b.bit_dec(index, c);
+        let root = crate::lfm::edsl::wrap_merkle_tree_root(&mut b, &cap);
+        let lanes: Vec<[crate::lfm::builder::Felt; 4]> =
+            root.iter().map(|w| b.unpack(*w)).collect();
+        let mut cells = CapCells::authenticate_at(&mut b, &cap, c, &lanes);
+        if indexed {
+            cells = cells.with_word_tables(&mut b);
+        }
+        cells.verify_walked(&mut b, walked, &bits);
+        compile(b.finish())
+    }
+
+    /// ★ D-160-FV-LEVERS piece 2: round 0's per-word cap tables check the walked node exactly as
+    /// the Plain mux does, at round 0's log-8 cap. The honest node at its index executes; a walked
+    /// node off in its last `u32` lane or (40 bytes) a padding lane is refused, and so is the
+    /// honest node read at another index. The indexed program reads three tables (one
+    /// `CapTable` a word position, three `CapRead`s) and no longer muxes the cap.
+    #[test]
+    fn round_zero_word_tables_check_the_node_as_the_plain_mux() {
+        use crate::lfm::instr::Instr;
+        CAP_MUX_OVERRIDE.with(|m| m.set(Some(CapMux::Plain)));
+        let c = 8usize;
+        let cap: Vec<Vec<LfmWord>> = (0..1u64 << c).map(|i| node(3000 + i)).collect();
+        let idx = 201usize;
+        for indexed in [false, true] {
+            let program = r0_cap_program(c, indexed);
+            crate::lfm::validator::validate(&program).expect("admissible");
+            let count = |f: fn(&Instr) -> bool| program.instrs.iter().filter(|i| f(i)).count();
+            let tables = count(|i| matches!(i, Instr::CapTable(_)));
+            let reads = count(|i| matches!(i, Instr::CapRead { .. }));
+            let selects = count(|i| matches!(i, Instr::Select { .. } | Instr::Mux { .. }));
+            if indexed && NODE_WORDS == 3 {
+                assert_eq!((tables, reads), (3, 3), "three word tables, three reads");
+            } else {
+                assert_eq!((tables, reads), (0, 0), "the Plain mux");
+            }
+            println!("R0CAP indexed={indexed}: tables {tables} reads {reads} selects {selects}");
+            let run = |walked: &[LfmWord], at: usize| {
+                let mut words: Vec<LfmWord> = cap.iter().flatten().copied().collect();
+                words.extend_from_slice(walked);
+                words.push(base_word(FE::from(at as u64)));
+                execute(&program, &[words]).map(|_| ())
+            };
+            let honest = cap[idx].clone();
+            run(&honest, idx).expect("the honest node at its index");
+            assert!(run(&honest, idx + 1).is_err(), "{indexed}: another index");
+            assert!(
+                run(&honest, idx ^ 0x80).is_err(),
+                "{indexed}: the top bit flipped"
+            );
+            let mut last = honest.clone();
+            let (w, l) = ((NODE_HALVES - 1) / 4, (NODE_HALVES - 1) % 4);
+            last[w][l] = FE::from(last[w][l].canonical() ^ 1);
+            assert!(run(&last, idx).is_err(), "{indexed}: the last lane");
+            let mut first = honest.clone();
+            first[0][0] = FE::from(first[0][0].canonical() ^ 1);
+            assert!(run(&first, idx).is_err(), "{indexed}: the first lane");
+            if !NODE_HALVES.is_multiple_of(4) {
+                let mut pad = honest.clone();
+                pad[NODE_WORDS - 1][3] = FE::from(1u64);
+                assert!(run(&pad, idx).is_err(), "{indexed}: a padding lane");
+            }
+        }
+        CAP_MUX_OVERRIDE.with(|m| m.set(None));
+    }
+
     /// A node's words: `NODE_HALVES` `u32` lanes from `seed`, the padding lanes zero.
     fn node(seed: u64) -> Vec<LfmWord> {
         (0..NODE_WORDS)
