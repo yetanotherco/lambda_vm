@@ -3372,16 +3372,34 @@ fn chunk_jobs(
     // far cover all of its rows (the run's padding rows only reach its last).
     if e.keccak_rnd_rows > 0 {
         let rows = e.keccak_rnd_rows;
+        // PoC (generic padded key): the asked all-padding chunks go out first, so they join
+        // KECCAK_RND's own groups as full K groups ahead of the real ones.
+        let pad = super::gk_pad("KECCAK_RND");
+        while e.keccak_rnd < pad {
+            jobs.push(ChunkJob {
+                table: StreamTable::KeccakRnd,
+                index: e.keccak_rnd,
+                ops: ChunkOps::KeccakRnd {
+                    ops: Vec::new(),
+                    skip: 0,
+                    rows,
+                    records: e.keccak_rnd_records,
+                    fault: records_fault(e),
+                },
+            });
+            e.keccak_rnd += 1;
+        }
         let len: usize = windows.iter().map(|w| list_keccak(w).len()).sum();
-        while (e.keccak_rnd + 1) * rows <= len * 24 {
+        while (e.keccak_rnd - pad + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
-            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
+            let real = index - pad;
+            let (first, end) = super::keccak_rnd_op_range(real, rows, len);
             jobs.push(ChunkJob {
                 table: StreamTable::KeccakRnd,
                 index,
                 ops: ChunkOps::KeccakRnd {
                     ops: gather(windows, list_keccak, first..end),
-                    skip: index * rows - first * 24,
+                    skip: real * rows - first * 24,
                     rows,
                     records: e.keccak_rnd_records,
                     fault: records_fault(e),
@@ -4687,10 +4705,27 @@ fn tail_jobs(
         let rows = e.keccak_rnd_rows;
         let keccak = &kept.rest.keccak_ops;
         let len = keccak.len();
-        while (e.keccak_rnd + 1) * rows <= len * 24 {
+        // PoC (generic padded key): the asked all-padding chunks first (see `chunk_jobs`).
+        let pad = super::gk_pad("KECCAK_RND");
+        while e.keccak_rnd < pad {
+            jobs.push(ChunkJob {
+                table: StreamTable::KeccakRnd,
+                index: e.keccak_rnd,
+                ops: ChunkOps::KeccakRnd {
+                    ops: keccak.range(len, len).into_owned(),
+                    skip: 0,
+                    rows,
+                    records: e.keccak_rnd_records,
+                    fault: records_fault(e),
+                },
+            });
+            e.keccak_rnd += 1;
+        }
+        while (e.keccak_rnd - pad + 1) * rows <= len * 24 {
             let index = e.keccak_rnd;
+            let real = index - pad;
             let t = Instant::now();
-            let (first, end) = super::keccak_rnd_op_range(index, rows, len);
+            let (first, end) = super::keccak_rnd_op_range(real, rows, len);
             let ops = keccak.range(first, end).into_owned();
             stamps.note(
                 StreamTable::KeccakRnd,
@@ -4703,7 +4738,7 @@ fn tail_jobs(
                 index,
                 ops: ChunkOps::KeccakRnd {
                     ops,
-                    skip: index * rows - first * 24,
+                    skip: real * rows - first * 24,
                     rows,
                     records: e.keccak_rnd_records,
                     fault: records_fault(e),

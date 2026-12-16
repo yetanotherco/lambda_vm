@@ -4062,19 +4062,26 @@ fn keccak_rnd_units<'a>(
             "{streamed} KECCAK_RND chunks were streamed but the run has {chunks}"
         )));
     }
+    // PoC (generic padded key): the first `pad` chunks are padding alone, chunk `c` past them
+    // the run's chunk `c - pad` (the streamed hand-out's order).
+    let pad = super::gk_pad("KECCAK_RND");
     Ok((0..chunks)
         .map(|c| {
             if c < streamed {
                 return Unit::Streamed { family: f };
             }
             let ops = std::sync::Arc::clone(keccak_ops);
-            let (first, end) = keccak_rnd_op_range(c, rows, n);
+            let (first, end, skip) = match c.checked_sub(pad) {
+                Some(real) => {
+                    let (first, end) = keccak_rnd_op_range(real, rows, n);
+                    (first, end, real * rows - first * 24)
+                }
+                None => (n, n, 0),
+            };
             Unit::Build {
                 family: f,
                 rows,
-                job: Box::new(move || {
-                    Ok(build(&ops.range(first, end), c * rows - first * 24, rows))
-                }) as Job<'a>,
+                job: Box::new(move || Ok(build(&ops.range(first, end), skip, rows))) as Job<'a>,
             }
         })
         .collect())

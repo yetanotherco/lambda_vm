@@ -6776,19 +6776,22 @@ fn keccak_rnd_chunks_in_waves(
             "{streamed} KECCAK_RND chunks were streamed but the run has {chunks}"
         )));
     }
+    // PoC (generic padded key): the first `pad` chunks are padding alone (see `keccak_rnd_units`).
+    let pad = gk_pad("KECCAK_RND");
     let chunk = |c: usize| {
         if c < streamed {
             return streamed_placeholder();
         }
-        let (first, end) = keccak_rnd_op_range(c, rows, ops.len());
+        let (first, end, skip) = match c.checked_sub(pad) {
+            Some(real) => {
+                let (first, end) = keccak_rnd_op_range(real, rows, ops.len());
+                (first, end, real * rows - first * 24)
+            }
+            None => (ops.len(), ops.len(), 0),
+        };
         packed_if(
             pack,
-            keccak_rnd::generate_keccak_rnd_rows_as(
-                &ops[first..end],
-                c * rows - first * 24,
-                rows,
-                form,
-            ),
+            keccak_rnd::generate_keccak_rnd_rows_as(&ops[first..end], skip, rows, form),
         )
     };
     // Packed, a few chunks at a time in parallel: each chunk's pack is serial,
