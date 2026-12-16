@@ -435,7 +435,16 @@ fn derive(
     let pair = crate::lfm::route2_routing::statement_pair(&s0.view());
     let profile = admit_both_for(&frame, &kinds, BothMutation::Honest, pair)?.profile;
     let classes = slot_plan::slot_schedule(&frame)?.classes;
-    let tuple = crate::lfm::route2_descriptor::tuple_of(&classes)?;
+    #[allow(unused_mut)]
+    let mut tuple = crate::lfm::route2_descriptor::tuple_of(&classes)?;
+    // Lane 133 PoC (groupmask): an entry built with masked K positions names the ceiling tuple.
+    let masked = crate::lfm::whir_block::gm_masked_k();
+    if masked > 0 {
+        tuple[0] = tuple[0]
+            .checked_add(u8::try_from(masked).map_err(|_| "groupmask: masked count")?)
+            .ok_or("groupmask: ceiling K overflows")?;
+        eprintln!("GM KEY: the entry's tuple is the ceiling {tuple:?}");
+    }
     let digests = crate::lfm::route2_key::statement_inputs_digests(&frame, &s0.groups, format)?;
     let [(_, inputs)] = digests[..] else {
         return Err(format!(

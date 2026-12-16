@@ -219,7 +219,13 @@ impl FixedRouteKey<'_> {
         let members =
             admit_late(&desc, &out, EnforceLate::ALL).map_err(|(r, e)| format!("rule {r}: {e}"))?;
         let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
-        if tuple != self.entry.tuple {
+        // Lane 133 PoC (groupmask): a ceiling entry admits a statement with FEWER K groups and
+        // every other class equal; the K difference is its masked positions (the presence the
+        // verifier derives, `verify_decoded`).
+        let ceiling_ok = cfg!(feature = "groupmask-poc")
+            && tuple[0] <= self.entry.tuple[0]
+            && tuple[1..] == self.entry.tuple[1..];
+        if tuple != self.entry.tuple && !ceiling_ok {
             return Err(format!(
                 "route 2: the statement's tuple {tuple:?} is not the entry's {:?}",
                 self.entry.tuple
@@ -647,10 +653,49 @@ impl FixedVerifier {
         )?;
         #[cfg(test)]
         let words = mutate_words_for_test(words);
+        let words = gm_ceiling_words(words, &a.out, &self.entry)?;
         let proof = crate::lfm::wire::decode_tight(body, &self.shape, words, state)?;
         crate::lfm::wlfm::verify_wlfm(&self.artifacts, &proof, &proof.public_words)
             .map_err(|e| format!("the last proof does not verify against the fixed key: {e}"))
     }
+}
+
+/// Lane 133 PoC (groupmask): under a ceiling entry, the statement's masked K positions are the
+/// entry's K count less the statement's; each is absent (presence 0), derived here from S and the
+/// key, never read from the proof. The descriptor digest words are replaced by their wrap over that
+/// presence ([`crate::lfm::whir_block::gm_wrap_lanes`]), the digest the ceiling program publishes.
+/// `ZF_GM_FORGE=1` (the PoC's refusal test) claims the first masked position present.
+fn gm_ceiling_words(
+    mut words: Vec<crate::lfm::LfmWord>,
+    out: &crate::lfm::route2_admit::AdmitOut,
+    entry: &crate::lfm::route2_key::FixedKeyEntry,
+) -> Result<Vec<crate::lfm::LfmWord>, String> {
+    if !cfg!(feature = "groupmask-poc") {
+        return Ok(words);
+    }
+    let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
+    // The entry's program holds S0's masked count of presence cells; a statement whose count
+    // differs hashes another length and its digest compare refuses it.
+    let masked = usize::from(entry.tuple[0].saturating_sub(tuple[0]));
+    if masked == 0 {
+        return Ok(words);
+    }
+    let mut presence = vec![0u64; masked];
+    if std::env::var("ZF_GM_FORGE").is_ok() {
+        presence[0] = 1;
+        eprintln!("GM FORGE: the verifier claims masked position 0 present");
+    }
+    let n = words.len();
+    let at = n - crate::lfm::whir_block::R2_DESC_PUBLIC_WORDS;
+    let lanes: [[u32; 4]; crate::lfm::edsl::NODE_WORDS] = core::array::from_fn(|w| {
+        core::array::from_fn(|l| words[at + w][l].canonical() as u32)
+    });
+    let d = crate::lfm::whir_block::gm_wrap_lanes(&lanes, &presence);
+    let wrapped = crate::lfm::route2_descriptor::desc_lanes(&d);
+    for (h, w) in wrapped.iter().enumerate() {
+        words[at + h] = w.map(|l| crate::tables::types::FE::from(u64::from(l)));
+    }
+    Ok(words)
 }
 
 /// Piece 9's timings in one process (`cli verify --fixed-key --time`): the entry's load (its file

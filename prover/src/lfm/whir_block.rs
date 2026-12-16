@@ -187,7 +187,50 @@ pub(crate) const GM_SHADOW: usize = 1 << 48;
 
 #[inline]
 pub(crate) fn gm_real(g: usize) -> usize {
-    g & !GM_SHADOW
+    g & 0xFFFF_FFFF
+}
+
+/// A masked entry's position among the masked positions (its presence cell's index).
+#[inline]
+pub(crate) fn gm_index(g: usize) -> usize {
+    (g >> 32) & 0xFFFF
+}
+
+/// The 64-byte prefix of the presence wrap: domain, then the count of presence cells.
+pub(crate) fn gm_prefix(n: usize) -> [u8; 64] {
+    let mut p = [0u8; 64];
+    p[..24].copy_from_slice(b"LAMBDAVM_GROUPMASK_POC_1");
+    p[24..32].copy_from_slice(&(n as u64).to_le_bytes());
+    p
+}
+
+/// The host's presence wrap: `H(prefix(n) ‖ the v5 digest's 12 u32 lanes ‖ presence)`, the
+/// digest the fixed program publishes when it has masked positions ([`emit_leaf_front`]).
+pub(crate) fn gm_wrap_lanes(
+    lanes: &[[u32; 4]; super::edsl::NODE_WORDS],
+    presence: &[u64],
+) -> super::route2_descriptor::DescDigest {
+    let mut values: Vec<u64> = lanes.iter().flatten().map(|&l| u64::from(l)).collect();
+    values.extend_from_slice(presence);
+    super::route2_descriptor::desc_hash(&gm_prefix(presence.len()), &values)
+}
+
+/// The masked K count of a ceiling run: `ZF_GM_SHADOW=K=n` (feature `groupmask-poc`), else 0.
+pub(crate) fn gm_masked_k() -> usize {
+    #[cfg(feature = "groupmask-poc")]
+    {
+        std::env::var("ZF_GM_SHADOW")
+            .ok()
+            .and_then(|s| {
+                s.split(',')
+                    .find_map(|i| i.strip_prefix("K=").and_then(|n| n.parse().ok()))
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(feature = "groupmask-poc"))]
+    {
+        0
+    }
 }
 
 #[inline]
@@ -216,7 +259,12 @@ fn gm_shadow_entries(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
             .or_else(|| classes.iter().enumerate().find(|(_, k)| **k == Some(c)))
             .map(|(g, _)| g);
         match pick {
-            Some(g) => out.extend(std::iter::repeat_n(g | GM_SHADOW, n)),
+            Some(g) => {
+                for _ in 0..n {
+                    let j = out.len();
+                    out.push(g | GM_SHADOW | (j << 32));
+                }
+            }
             None => eprintln!("GM SHADOW: no group of class {c}; none added"),
         }
     }
@@ -442,6 +490,12 @@ pub struct WhirBlockPlan {
     ladder_caps: Vec<Option<usize>>,
     /// Route 2, B7a (prototype): each routed group's stream, when the leaf mode is on.
     route2_leaf: Option<Route2Leaf>,
+    /// Lane 133 PoC (groupmask): each masked position's presence (0 honest), the descriptor words
+    /// with the presence words appended (the arena's), and the descriptor digest wrapped over the
+    /// presence ([`gm_wrap_lanes`]). Empty / `None` without masked positions: today's plan.
+    gm_presence: Vec<u64>,
+    gm_desc_words: Option<Vec<u64>>,
+    gm_digest: Option<super::route2_descriptor::DescDigest>,
 }
 
 impl WhirBlockPlan {
@@ -1397,6 +1451,9 @@ impl Route2Leaf {
 impl WhirBlockPlan {
     /// The leaf front's descriptor words (route 2's leaf modes; empty otherwise).
     pub(crate) fn r2_descriptor_words(&self) -> &[u64] {
+        if let Some(w) = &self.gm_desc_words {
+            return w;
+        }
         self.route2_leaf
             .as_ref()
             .map_or(&[], Route2Leaf::descriptor_words)
@@ -2085,6 +2142,9 @@ impl WhirBlockPlan {
             local,
             ladder_caps,
             route2_leaf,
+            gm_presence: Vec::new(),
+            gm_desc_words: None,
+            gm_digest: None,
         };
         // Under local lookups, the static receiver check over every group, by
         // the routes the leaves check the fixed columns with.
@@ -2133,7 +2193,27 @@ impl WhirBlockPlan {
             let shadows = gm_shadow_entries(&plan.frame);
             if !shadows.is_empty() {
                 if plan.partition.leaves.len() == 1 {
+                    let n = shadows.len();
                     plan.partition.leaves[0].extend(shadows);
+                    // Presence: 0 honest; `ZF_GM_FORGE_PROVE=1` claims the first one present (a
+                    // forged presence on the prover's side: its bus share then counts).
+                    let mut presence = vec![0u64; n];
+                    if std::env::var("ZF_GM_FORGE_PROVE").is_ok() {
+                        presence[0] = 1;
+                        eprintln!("GM FORGE PROVE: masked position 0 claimed present");
+                    }
+                    if let Some(l) = &plan.route2_leaf
+                        && let Some((_, d)) = l.descriptor.as_ref()
+                    {
+                        let lanes = super::route2_descriptor::desc_lanes(d);
+                        let mut words = l.descriptor_words().to_vec();
+                        words.extend_from_slice(&presence);
+                        plan.gm_digest = Some(gm_wrap_lanes(&lanes, &presence));
+                        plan.gm_desc_words = Some(words);
+                    } else {
+                        eprintln!("GM SHADOW: no route-2 descriptor; presence unbound");
+                    }
+                    plan.gm_presence = presence;
                 } else {
                     eprintln!("GM SHADOW: {} leaves; none added", plan.partition.leaves.len());
                 }
@@ -2349,6 +2429,9 @@ impl WhirBlockPlan {
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
     /// modes; `None` otherwise).
     pub(crate) fn r2_descriptor_digest(&self) -> Option<&super::route2_descriptor::DescDigest> {
+        if let Some(d) = &self.gm_digest {
+            return Some(d);
+        }
         self.route2_leaf
             .as_ref()
             .and_then(|l| l.descriptor.as_ref())
@@ -5410,6 +5493,9 @@ pub(crate) struct LeafFront {
     /// Route 2: descriptor v5's LABEL cells, one a group (statement order), which every group's
     /// commit-time prefix absorbs ([`group_commit_label`]).
     r2_labels: Option<Vec<crate::lfm::builder::Felt>>,
+    /// Lane 133 PoC: each masked position's presence cell (hinted after the descriptor, boolean,
+    /// hashed into the published digest).
+    gm_presence: Vec<crate::lfm::builder::Felt>,
 }
 
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
@@ -5564,6 +5650,7 @@ fn emit_leaf_front(
 ) -> Result<LeafFront, String> {
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
+    let mut gm_presence: Vec<crate::lfm::builder::Felt> = Vec::new();
     // Route 2, the front at data shape (`-chain` leaves): the descriptor's cells right after the
     // front's hints (the arena order unchanged: roots, answers, descriptor), so the main
     // transcript's absorb of the answers reads each variable group's `t` from them.
@@ -5575,6 +5662,15 @@ fn emit_leaf_front(
         Some(l) if plan.r2_front() => {
             let (carried, answers) = hint_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
+            // Lane 133 PoC: the masked positions' presence cells, right after the descriptor's
+            // (the arena's [`WhirBlockPlan::r2_descriptor_words`] appends them), held boolean.
+            for _ in 0..plan.gm_presence.len() {
+                *at += 1;
+                let x = b.hint_felt(arena, *at - 1);
+                if let super::mask::Presence::Cell(p) = super::mask::presence_cell(b, x) {
+                    gm_presence.push(p);
+                }
+            }
             let live = r2_front_live(b, plan, &desc.v4)?;
             #[cfg(feature = "r2-fault")]
             let seed = match super::route2_open::r2_fault_front_shadow() {
@@ -5618,6 +5714,24 @@ fn emit_leaf_front(
                 }
             }
             let digest = plan.r2_fixed().then_some(desc.v4.v3.v2.digest);
+            // Lane 133 PoC: with masked positions the program publishes the digest wrapped over
+            // the presence cells (host: [`gm_wrap_lanes`]), so the verifier's presence, derived
+            // from S and the key's ceiling, binds them.
+            let digest = match digest {
+                Some(d) if !gm_presence.is_empty() => {
+                    let mut values = Vec::new();
+                    for cell in d.iter() {
+                        values.extend(b.unpack(*cell));
+                    }
+                    values.extend(gm_presence.iter().copied());
+                    Some(super::route2_descriptor::emit_desc_hash(
+                        b,
+                        &gm_prefix(gm_presence.len()),
+                        &values,
+                    ))
+                }
+                other => other,
+            };
             (
                 front,
                 Some(desc.v4),
@@ -5678,6 +5792,7 @@ fn emit_leaf_front(
         r2_ts,
         r2_page,
         r2_labels,
+        gm_presence,
     })
 }
 
@@ -9011,9 +9126,16 @@ fn emit_leaf_group(
     // Lane 133 PoC: a masked position. Its verifier runs on its own (canned) words; its bus
     // share is zero (numerator times the position's presence, here a zero cell).
     let outputs = emit_leaf_group_inner(b, plan, front, gm_real(g), checks, at)?;
+    // With a presence cell (the fixed mode): the share is `presence · p`, load-bearing (a forged
+    // presence of 1 counts the canned group's share again and the bus does not close). Without
+    // one (the proxy): zero.
+    let presence = front.gm_presence.get(gm_index(g)).copied();
     Ok(outputs
         .into_iter()
-        .map(|(p, q)| (b.esub(p, p), q))
+        .map(|(p, q)| match presence {
+            Some(c) => (b.emul_base(p, c), q),
+            None => (b.esub(p, p), q),
+        })
         .collect())
 }
 
