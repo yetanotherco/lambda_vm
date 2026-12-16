@@ -1088,8 +1088,6 @@ fn level_plan_with(
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
-    // Route 2 pair (piece 5 PoC): a pair statement's caps ([`super::route2_routing::pair_caps`]).
-    super::route2_routing::set_pair_caps(statement.split.is_some());
     let plan = WhirBlockPlan::derive_blake3_with_share_from(
         program,
         proof_options,

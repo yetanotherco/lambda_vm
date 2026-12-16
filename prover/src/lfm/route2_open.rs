@@ -1199,10 +1199,6 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
 /// census's positions the default cap. The staircase entry's (`stair-replace`); the default entry
 /// takes [`column_cap`]'s single 10,240.
 pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
-    // Route 2 pair (piece 5 PoC): a pair statement's F groups take the single F cap.
-    if super::route2_routing::pair_caps() {
-        return 10_240;
-    }
     const BY_POS: [usize; 9] = [7_169, 9_622, 7_365, 5_735, 2_588, 2_588, 13, 13, 1_944];
     match (n_f, pos) {
         (3, 0) => 5_690,
@@ -1221,17 +1217,19 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 pub(crate) const OVF_F_FLOOR: usize = 8_192;
 
 /// An F position's carried cap at a profile: the tight cap ([`tight_f_column_cap`]); under the
-/// overflow profile the first two positions at least [`OVF_F_FLOOR`].
+/// overflow profile the first two positions at least [`OVF_F_FLOOR`]; under the pair profile the
+/// single F cap ([`column_cap`]) at every position.
 pub(crate) fn f_column_cap(
     profile: super::route2_routing::R2Profile,
     n_f: usize,
     pos: usize,
 ) -> usize {
+    use super::route2_routing::R2Profile;
     let tight = tight_f_column_cap(n_f, pos);
     match profile {
-        super::route2_routing::R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
-        // A pair statement's F groups: the single F cap at every position.
-        super::route2_routing::R2Profile::Pair => column_cap('F').expect("the F cap"),
+        R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
+        // The pair profile: the single F cap at every position.
+        R2Profile::Pair => column_cap('F').expect("the F cap"),
         _ => tight,
     }
 }

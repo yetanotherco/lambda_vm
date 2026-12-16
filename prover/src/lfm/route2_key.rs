@@ -1170,10 +1170,21 @@ pub(crate) mod tests {
         let read = load(&ob, &format).expect("load the overflow entry");
         assert_eq!(read.profile, R2Profile::Overflow);
         assert_eq!(read, over);
+        // The pair profile's entry: the same byte, 2.
+        let pair = FixedKeyEntry {
+            profile: R2Profile::Pair,
+            ..entry()
+        };
+        let pb = pair.to_bytes();
+        assert_eq!(pb[at], 2);
+        assert_eq!(
+            load(&pb, &format).expect("load the pair entry").profile,
+            R2Profile::Pair
+        );
         let mut bad = ob.clone();
-        bad[at] = 2;
+        bad[at] = 3;
         let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
-        assert!(err.contains("profile byte 2"), "{err}");
+        assert!(err.contains("profile byte 3"), "{err}");
     }
 
     #[test]
@@ -1253,7 +1264,9 @@ pub(crate) mod tests {
         // levels' identities from the old layout) is refused by its version the same way.
         // Version 7 (the fixed chain's lean tail 2^16 from level 3 on): a version-6 entry (its last
         // level cut at tail 2^12) is refused by its version the same way. Version 9 (the 160-bit
-        // suite's profile byte): a version-8 entry (no profile byte) the same way.
+        // suite's profile byte): a version-8 entry (no profile byte) the same way. Versions 9
+        // (128-bit) / 11 (160-bit), route 2 pair: level 1 reads every group's label from the
+        // descriptor's LABEL record, so a version-7 / version-10 entry is refused the same way.
         assert_eq!(
             KEY_VERSION,
             if cfg!(feature = "blake2b-320") { 11 } else { 9 }

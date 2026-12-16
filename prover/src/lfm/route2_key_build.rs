@@ -273,8 +273,19 @@ pub(crate) fn compare_front_ends(
     kinds: &[KindRecord],
     mutation: BothMutation,
 ) -> Result<Result<AdmitOut, route2_admit::Refusal>, String> {
-    let df = Desc::of_frame(frame)?;
-    let dk = Desc::of_frame_keyed(frame, &kind_key(kinds))?;
+    compare_front_ends_for(frame, kinds, mutation, false)
+}
+
+/// [`compare_front_ends`] for a statement that is (`pair`) or is not a pair statement
+/// ([`crate::lfm::route2_routing::statement_pair`]): both front ends select its profile.
+pub(crate) fn compare_front_ends_for(
+    frame: &BlockFrame,
+    kinds: &[KindRecord],
+    mutation: BothMutation,
+    pair: bool,
+) -> Result<Result<AdmitOut, route2_admit::Refusal>, String> {
+    let df = Desc::of_frame(frame)?.with_pair(pair);
+    let dk = Desc::of_frame_keyed(frame, &kind_key(kinds))?.with_pair(pair);
     let f = route2_admit::admit(&df, Enforce::ALL, None);
     let k = route2_admit::admit(&dk, Enforce::ALL, None);
     if mutation == BothMutation::Honest
@@ -296,7 +307,17 @@ pub(crate) fn admit_both(
     kinds: &[KindRecord],
     mutation: BothMutation,
 ) -> Result<AdmitOut, String> {
-    compare_front_ends(frame, kinds, mutation)?
+    admit_both_for(frame, kinds, mutation, false)
+}
+
+/// [`admit_both`] for a statement that is (`pair`) or is not a pair statement.
+pub(crate) fn admit_both_for(
+    frame: &BlockFrame,
+    kinds: &[KindRecord],
+    mutation: BothMutation,
+    pair: bool,
+) -> Result<AdmitOut, String> {
+    compare_front_ends_for(frame, kinds, mutation, pair)?
         .map_err(|(rule, e)| format!("the key build: S0 refused by rule {rule}: {e}"))
 }
 
@@ -402,8 +423,6 @@ fn derive(
     compression: crate::lfm::last_level::ProofCompression,
 ) -> Result<Derived, String> {
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
-    // Route 2 pair (piece 5 PoC): a pair statement's caps.
-    crate::lfm::route2_routing::set_pair_caps(s0.split.is_some());
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let frame = crate::block_whir::block_frame(s0.view(), elf, &opts, format)
         .map_err(|e| format!("the key build: S0's frame: {e:?}"))?;
@@ -413,7 +432,8 @@ fn derive(
     check_walk_kinds_not_local(&kinds)?;
     check_s0_records(&kinds, &s0_kinds)?;
     leg_route_grid(elf, &frame, format, GridMutation::Honest)?;
-    let profile = admit_both(&frame, &kinds, BothMutation::Honest)?.profile;
+    let pair = crate::lfm::route2_routing::statement_pair(&s0.view());
+    let profile = admit_both_for(&frame, &kinds, BothMutation::Honest, pair)?.profile;
     let classes = slot_plan::slot_schedule(&frame)?.classes;
     let tuple = crate::lfm::route2_descriptor::tuple_of(&classes)?;
     let digests = crate::lfm::route2_key::statement_inputs_digests(&frame, &s0.groups, format)?;
@@ -1613,8 +1633,10 @@ mod keyed_tests {
             m.prev_shape.as_mut().unwrap().num_public_words += 1;
             mutants.push(("word count", m));
             let mut m = entry.clone();
+            // Another cap check in effect: none and packed emit the same check (`WlfmChild`), so
+            // the mutant is plain, or packed where the honest one is plain.
             let x = &mut m.prev_shape.as_mut().unwrap().cap_mux;
-            *x = if *x == 2 { 1 } else { 2 };
+            *x = if *x == 1 { 2 } else { 1 };
             mutants.push(("cap check", m));
             let mut m = entry.clone();
             m.provenance.levels[n - 2].roots[0][0] ^= 1;
