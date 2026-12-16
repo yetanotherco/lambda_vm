@@ -2292,7 +2292,7 @@ impl WhirBlockPlan {
         let stair =
             l.caps_of as usize == super::route2_routing::route_caps_stair as *const () as usize;
         let mut w = format!(
-            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}",
+            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}{}",
             l.classes,
             l.profile,
             self.frame.split.is_some(),
@@ -2302,6 +2302,8 @@ impl WhirBlockPlan {
             self.greedy_lean_tail,
             super::levels::level_lean_tail(1),
             self.wrap_hash(),
+            // Lane 134: a ceiling program is another program (empty off the ceiling: today's key).
+            if l.ceiling { "|ceiling" } else { "" },
         )
         .into_bytes();
         w.extend_from_slice(self.frame.decoded.elf_digest());

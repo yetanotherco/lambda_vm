@@ -6439,6 +6439,21 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
+                // Lane 134: under a ceiling target, level 1 is the ceiling's program, emitted from
+                // the ceiling plan and cached under its key like any fixed level 1.
+                let ceiling_target = super::route2_ceiling::target();
+                let plan = match &ceiling_target {
+                    Some(t) => {
+                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
+                        eprintln!(
+                            "CEILING level 1: the ceiling program {} for B {}",
+                            plan_t.r2_classes().unwrap_or("?"),
+                            plan.r2_classes().unwrap_or("?")
+                        );
+                        plan_t
+                    }
+                    None => plan,
+                };
                 let key = plan.r2_fixed_program_key(
                     "route2-fixed-level1",
                     &[
@@ -6447,16 +6462,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         format!("{last:?}").as_bytes(),
                     ],
                 );
-                // Lane 134: under a ceiling target, level 1 is the ceiling's program.
-                if let Some(t) = super::route2_ceiling::target() {
-                    let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                    eprintln!(
-                        "CEILING level 1: the ceiling program {} for B {}",
-                        plan_t.r2_classes().unwrap_or("?"),
-                        plan.r2_classes().unwrap_or("?")
-                    );
-                    return on_program_pool(pool, || level1_program(plan_t));
-                }
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this
