@@ -6023,7 +6023,35 @@ fn r2_typed_parts_inner<'a>(
     }
     let range = super::route2_routing::group_slots(&leaf.classes, g)?;
     // The list: every record of the class range, or the present tables' records sorted.
-    let list: Vec<usize> = if r2_slot_iteration(plan, g) {
+    // SCRATCH (lane 118, price only, not for merge): an F or W group lays bodies out on its
+    // present records only, plus F's local-argue floors (its LOCAL_BYTES run and its first
+    // KECCAK_RND record): the tightest compact recipe a statement could have (an oracle).
+    let class = leaf.classes.chars().nth(g).unwrap_or('?');
+    let list: Vec<usize> = if r2_slot_iteration(plan, g) && matches!(class, 'F' | 'W') {
+        let kinds = super::route2_descriptor::slots_of(&leaf.classes)?;
+        let mut keep: Vec<usize> = records.clone();
+        if class == 'F' {
+            let mut first_k = true;
+            for r in range.clone() {
+                let kind = crate::block_whir::slot_plan::RECORD_KINDS[kinds[r].1 as usize];
+                if kind == "LOCAL_BYTES" || (kind == "KECCAK_RND" && first_k) {
+                    keep.push(r);
+                }
+                if kind == "KECCAK_RND" {
+                    first_k = false;
+                }
+            }
+        }
+        keep.sort_unstable();
+        keep.dedup();
+        eprintln!(
+            "R2ORACLE group {g} class {class}: {} of {} records ({} present)",
+            keep.len(),
+            range.len(),
+            records.len()
+        );
+        keep
+    } else if r2_slot_iteration(plan, g) {
         range.clone().collect()
     } else {
         let mut r = records.clone();
