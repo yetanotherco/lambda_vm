@@ -52,13 +52,36 @@ pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
 }
 
 /// A record kind's capacity: the tallest log height its typed phase-C body is compiled at (the
-/// slot's `shape.num_vars`). PROTOTYPE PROFILE (item 1 (a), lane r2e2e-15): each kind's tallest
-/// height over the 51 v0.3.1 statements, any class (MEASURED,
-/// `route2_routing::tests::route2_kind_heights_of_fresh_statements`, 12-12). Zero margin (D3
-/// again): a fresh block with a taller table is a named refusal when the route-2 leaf is built
-/// (`whir_block::r2_typed_parts`; review R-ROUTE2-TYPED L4: it belongs at admission with C4), a
-/// completeness risk until C1's profile (entry data) replaces this.
+/// slot's `shape.num_vars`). The 160-bit suite covers production chunk limits and the
+/// reachable heights of unchunked tables under their class's stack envelope. The 128-bit
+/// suite keeps the observed maxima from the 51 v0.3.1 statements
+/// (`route2_routing::tests::route2_kind_heights_of_fresh_statements`).
 pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
+    #[cfg(feature = "route2-160")]
+    {
+        use crate::block_whir::slot_plan::{CAP, GROUP_CELLS};
+        use crate::call_tables::{
+            ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_MAX_VARS, FIELD_CALL_MAX_VARS,
+        };
+        use crate::tables::{decode, ecrec_w, sha256};
+
+        // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
+        // so bound their typed bodies by the cells their class can open.
+        match kind {
+            "ARITH256" | "ARITH256_DIV" => return Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize),
+            "BN254" => return Some(BN254_CALL_MAX_VARS),
+            "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
+                return Some(crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize);
+            }
+            "DECODE" => return Some(((1usize << CAP) / decode::cols::NUM_COLUMNS).ilog2() as usize),
+            "ECREC_W" => {
+                return Some((GROUP_CELLS / ecrec_w::cols::NUM_COLUMNS as u128).ilog2() as usize);
+            }
+            "FP254" => return Some(FIELD_CALL_MAX_VARS),
+            "SHA256" => return Some(sha256::CUT_LOG2),
+            _ => {}
+        }
+    }
     Some(match kind {
         "HALT" => 0,
         "KECCAK_RC" => 5,

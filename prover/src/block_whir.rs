@@ -846,7 +846,7 @@ impl RealGuard {
     }
 }
 
-const BLOCK_MAX_ROWS: usize = 1 << 21;
+pub(crate) const BLOCK_MAX_ROWS: usize = 1 << 21;
 
 impl BlockOptions {
     /// Whether the finish streams the rest under its byte gate

@@ -840,6 +840,34 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "route2-160"))]
+#[test]
+fn route2_admits_production_dvrm_and_arith256_heights() {
+    let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
+    let mut desc = Desc {
+        kinds: vec!["REGISTER".into(), String::new()],
+        vars: vec![6, 0],
+        tmpls: Vec::new(),
+        order: vec![0, 1],
+        sizes: Vec::new(),
+        page_bases: Vec::new(),
+        first_page: 2,
+        local: true,
+        argue: config.format.argue,
+        stack: config.format.stack,
+        pair: false,
+    };
+    let refusals: Vec<_> = [("DVRM", 17), ("ARITH256", 18)]
+        .into_iter()
+        .filter_map(|(kind, height)| {
+            desc.kinds[1] = kind.into();
+            desc.vars[1] = height;
+            check_kind_heights(&desc).err()
+        })
+        .collect();
+    assert!(refusals.is_empty(), "{refusals:?}");
+}
+
 #[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) mod tests {
     use super::census::census_kind_records;
