@@ -1059,8 +1059,7 @@ fn lean_diff_dvrm() {
 fn lean_diff_memw_r() {
     use crate::tables::gpack::TraceForm;
     use crate::tables::register_residual::{
-        RegRow, ResidualConstraints, bus_interactions, cols,
-        generate_residual_trace_segments_as,
+        RegRow, ResidualConstraints, bus_interactions, cols, generate_residual_trace_segments_as,
     };
 
     let mut rng = SplitMix64(0xB1);
@@ -1081,8 +1080,20 @@ fn lean_diff_memw_r() {
     rows.push(RegRow::keep_alive(2 * 31, 5_000, [42, 99], 4_999));
     // x0 and the two high registers, whose base addresses are the far ends of the span.
     rows.push(RegRow::residual(0, 77, [0, 0], [0, 0], 76, true));
-    rows.push(RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false));
-    rows.push(RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999));
+    rows.push(RegRow::residual(
+        2 * 254,
+        2_000,
+        [1, 2],
+        [3, 4],
+        1_500,
+        false,
+    ));
+    rows.push(RegRow::keep_alive(
+        2 * 255,
+        3_000,
+        [u32::MAX, u32::MAX],
+        2_999,
+    ));
     // Random accesses after the edges.
     for _ in 0..10 {
         let reg = (rng.next_u64() % 32) * 2;
@@ -1144,7 +1155,6 @@ fn lean_diff_memw_r() {
         );
     }
 }
-
 
 /// REGISTER has no constraints at all -- `table_airs.rs` builds it with `EmptyConstraints` --
 /// so what there is to compare is the three `REG` interactions and the column count. The AIR
