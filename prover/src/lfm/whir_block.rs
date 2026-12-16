@@ -13444,6 +13444,144 @@ pub(crate) mod stage_marks {
 mod kind_airs_tests {
     use super::*;
 
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_record_kind_height_boundaries() {
+        use crate::block_whir::slot_plan::{RECORD_KINDS, kind_of};
+        use crate::lfm::route2_admit::{Desc, check_kind_heights};
+        use crate::tables::page::{DEFAULT_PAGE_SIZE, PageConfig};
+
+        let caps = [
+            ("ARITH256", 19),
+            ("ARITH256_DIV", 19),
+            ("ARITH256_WIDE", 19),
+            ("BITWISE", 20),
+            ("BN254", 16),
+            ("BRANCH", 21),
+            ("BSWAP64", 19),
+            ("BYTEWISE", 21),
+            ("COPY_W", 20),
+            ("CPU", 21),
+            ("CPU32", 21),
+            ("DECODE", 24),
+            ("DVRM", 21),
+            ("ECDAS", 17),
+            ("ECDAS_BN254", 17),
+            ("ECREC_W", 18),
+            ("EQ", 21),
+            ("FP254", 18),
+            ("FP2_254", 18),
+            ("FP2_381", 18),
+            ("FP381", 18),
+            ("HALT", 0),
+            ("JUMPDEST", 17),
+            ("JUMPDEST_STEP", 14),
+            ("KECCAK_RC", 5),
+            ("KECCAK_RND", 16),
+            ("KECCAK_W", 17),
+            ("LOCAL_BYTES", 16),
+            ("LT", 21),
+            ("MEMW_R", 21),
+            ("MEMW_W", 21),
+            ("MEM_LOAD2W", 21),
+            ("MEM_LOAD8", 21),
+            ("MEM_LOADW", 21),
+            ("MEM_STORE2W", 21),
+            ("MEM_STORE8", 21),
+            ("MEM_STOREW", 21),
+            ("MUL", 21),
+            ("PAGE_P", 19),
+            ("PAGE_W", 15),
+            ("PAGE_Z", 19),
+            ("REGISTER", 6),
+            ("SHA256", 17),
+            ("SHA256_K", 6),
+            ("SHA256_ROUND", 17),
+            ("SHA256_SCHEDULE", 17),
+            ("SHIFT", 21),
+        ];
+        assert_eq!(caps.len(), RECORD_KINDS.len());
+
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let bytes = include_bytes!("testdata/poc_rodata_commit.elf");
+        let elf = executor::elf::Elf::load(bytes).expect("fixture ELF");
+        let tag = crate::block_whir::block_format_tag(&format);
+        let decoded =
+            crate::tables::decode::decoded_for_verifier(bytes, &elf, &tag).expect("decoded ELF");
+        let program = crate::block_whir::BlockProgram::loaded(bytes, &elf);
+        let mut airs = catalog_airs(program, &decoded, &opts, &format, 1).expect("catalog AIRs");
+        let page_size = DEFAULT_PAGE_SIZE as u64;
+        let page_configs = vec![
+            PageConfig::with_data(0, vec![1]),
+            PageConfig::zero_init(page_size),
+            PageConfig::with_private_input(2 * page_size, Vec::new()),
+        ];
+        airs.with_word_memory_at(&opts, [1; 7], &page_configs, 1)
+            .expect("all three page AIR kinds");
+
+        let kinds: Vec<_> = airs.air_refs().iter().map(|a| kind_of(a.name())).collect();
+        // Rule 10 reads only the kinds and heights in the stated order.
+        let mut frame = BlockFrame {
+            tag,
+            decoded,
+            page_configs,
+            page_tables: Vec::new(),
+            airs,
+            shapes: vec![(0, 0); kinds.len()],
+            config: format.group_chain_config(&[(30, 20)]),
+            order: Vec::new(),
+            sizes: Vec::new(),
+            stack_layouts: Vec::new(),
+            domains: Vec::new(),
+            local_base: None,
+            proof_options: opts,
+            split: None,
+        };
+        for kind in RECORD_KINDS {
+            let &(_, cap) = caps
+                .iter()
+                .find(|&&(name, _)| name == kind)
+                .unwrap_or_else(|| panic!("missing cap for {kind}"));
+            let air = kinds
+                .iter()
+                .position(|name| name == kind)
+                .unwrap_or_else(|| panic!("missing AIR for {kind}"));
+            frame.order.push(air);
+            frame.shapes[air].1 = cap;
+        }
+        let mut desc = Desc {
+            kinds,
+            vars: frame.shapes.iter().map(|&(_, vars)| vars).collect(),
+            tmpls: Vec::new(),
+            order: frame.order.clone(),
+            sizes: Vec::new(),
+            page_bases: Vec::new(),
+            first_page: 0,
+            local: true,
+            argue: frame.config.format.argue,
+            stack: frame.config.format.stack,
+            pair: false,
+        };
+        check_kind_heights(&desc).expect("all literal caps fit descriptor admission");
+        r2_check_kind_heights(&frame).expect("all literal caps fit frame admission");
+
+        for &air in &frame.order {
+            let kind = &desc.kinds[air];
+            let cap = desc.vars[air];
+            desc.vars[air] = cap + 1;
+            frame.shapes[air].1 = cap + 1;
+            let reason = format!("above its kind's capacity 2^{cap}");
+            let desc_err = check_kind_heights(&desc).expect_err("descriptor height above cap");
+            let frame_err = r2_check_kind_heights(&frame).expect_err("frame height above cap");
+            for err in [desc_err, frame_err] {
+                assert!(err.contains(kind) && err.contains(&reason), "{kind}: {err}");
+            }
+            desc.vars[air] = cap;
+            frame.shapes[air].1 = cap;
+        }
+    }
+
     /// Review R-ROUTE2-D10B I2: P's slot list holds no kind with an interaction on a local bus
     /// (sender or receiver), so a P table's instance constants (REGISTER's `final_pc_ts`, a page's
     /// base) never enter a transcript through a local group's table digest. Every P kind's body is

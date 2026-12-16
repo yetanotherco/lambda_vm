@@ -6978,10 +6978,38 @@ mod profile_tests {
                 .collect(),
             closed: vec![false; 7],
         };
+        let mut over_units = route.clone();
+        over_units.units.push(Unit {
+            member: 21,
+            slot: 21,
+            ..route.units[20]
+        });
+        over_units.bins[6].push(21);
+
+        let mut over_bins = route.clone();
+        let split = over_bins.bins[5].split_off(1);
+        over_bins.bins.insert(6, split);
+        over_bins.closed.push(false);
+
         for profile in R2_PROFILES {
             profile
                 .admits(&[Some('W')], &[vec![1; 21]], std::slice::from_ref(&route))
                 .expect("the sampled W dimensions fit both route rules");
+            for (over, dimensions) in [
+                (&over_units, "22 units, 7 bins"),
+                (&over_bins, "21 units, 8 bins"),
+            ] {
+                check_route(over).expect("well-formed W route");
+                let (rule, why) = profile
+                    .admits(
+                        &[Some('W')],
+                        &[vec![1; over.units.len()]],
+                        std::slice::from_ref(over),
+                    )
+                    .expect_err("W route over its cap");
+                assert_eq!(rule, 5, "{profile:?}: {why}");
+                assert!(why.contains(dimensions), "{profile:?}: {why}");
+            }
         }
         let caps = route_caps('W').unwrap();
         assert_eq!((caps.units, caps.bins, caps.trees), (21, 7, 4));
