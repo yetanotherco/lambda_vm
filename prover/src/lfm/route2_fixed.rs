@@ -1894,13 +1894,18 @@ mod tests {
         }
         assert!(fails.is_empty(), "{fails:#?}");
     }
+}
+
+/// c5w3's acceptance test (built in the 160-bit suite, where the module above is not).
+#[cfg(all(test, feature = "security-160"))]
+mod c5w3_tests {
+    use super::*;
 
     /// ★ c5w3 (review R-160-C5W3-LEDGER acceptance; box CPU): a c5w3 file verifies under its own
     /// entry only; a c5 file under its own; each is refused under the other's entry, and the c5w3
     /// file is refused with its outer header's compression changed and, separately, with its inner
     /// final's. Both entries are built here by the key builder (which recomputes the selection).
     /// Env: `C5W3_ELF`, `C5W3_FILE` (a c5w3 fixed file), `C5_FILE` (a c5 fixed file).
-    #[cfg(feature = "security-160")]
     #[test]
     #[ignore = "box CPU: needs C5W3_ELF, C5W3_FILE, C5_FILE"]
     fn a_c5w3_file_verifies_under_its_entry_only_and_with_both_its_headers() {
