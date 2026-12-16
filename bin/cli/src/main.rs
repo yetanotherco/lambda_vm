@@ -281,13 +281,6 @@ enum Commands {
         )]
         fixed: Option<String>,
 
-        /// With `--fixed`: the directory of enrolled fixed-key entries, each named by
-        /// `<tuple>-<profile>.r2fk` (the `Fixed entry:` line). The fixed chain is taken only when
-        /// the run's entry is there; otherwise today's chain, with one line saying why
-        /// (`--fixed=require`: refused before level 1).
-        #[arg(long, requires = "fixed", value_hint = ValueHint::DirPath)]
-        fixed_entries: Option<PathBuf>,
-
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -425,6 +418,7 @@ enum Commands {
     /// `FIXED VERIFY ACCEPTED <ms> ms <name> chain <hash> output <hex>` or `FIXED VERIFY REFUSED
     /// <name>: <why>`. An entry is loaded only when its sha256 is in the key manifest and its file
     /// is named by its own catalog name (`<tuple>-<profile>.r2fk`); any other is skipped with a line.
+    /// A line `+<name>` loads that entry, added since the start, the manifest read again.
     FixedVerifier {
         /// Path to the trusted guest ELF
         #[arg(value_hint = ValueHint::FilePath)]
@@ -640,23 +634,16 @@ fn main() -> ExitCode {
             topology: Some(topology),
             runs,
             fixed,
-            fixed_entries,
             ..
-        } => report_runner(
-            set_fixed_entries(fixed_entries)
-                .map_err(Into::into)
-                .and_then(|()| {
-                    cluster_runner::prove(
-                        &topology,
-                        &elf,
-                        input.as_deref(),
-                        &output,
-                        runs,
-                        compression,
-                        fixed_request(fixed.as_deref()),
-                    )
-                }),
-        ),
+        } => report_runner(cluster_runner::prove(
+            &topology,
+            &elf,
+            input.as_deref(),
+            &output,
+            runs,
+            compression,
+            fixed_request(fixed.as_deref()),
+        )),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
@@ -664,18 +651,15 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             fixed,
-            fixed_entries,
             ..
-        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
-            cmd_prove_cluster_series(
-                &elf,
-                &inputs,
-                &output_dir,
-                &topology,
-                compression,
-                fixed_request(fixed.as_deref()),
-            )
-        })),
+        } => report_block_levels(cmd_prove_cluster_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            &topology,
+            compression,
+            fixed_request(fixed.as_deref()),
+        )),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
@@ -685,19 +669,16 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
-            fixed_entries,
             ..
-        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
-            cmd_prove_block_series(
-                &elf,
-                &inputs,
-                &output_dir,
-                time,
-                digest,
-                compression,
-                fixed_request(fixed.as_deref()),
-            )
-        })),
+        } => report_block_levels(cmd_prove_block_series(
+            &elf,
+            &inputs,
+            &output_dir,
+            time,
+            digest,
+            compression,
+            fixed_request(fixed.as_deref()),
+        )),
         Commands::Prove {
             elf,
             input,
@@ -707,19 +688,16 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
-            fixed_entries,
             ..
-        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
-            cmd_prove_block_levels(
-                &elf,
-                input.as_ref(),
-                &output,
-                time,
-                digest,
-                compression,
-                fixed_request(fixed.as_deref()),
-            )
-        })),
+        } => report_block_levels(cmd_prove_block_levels(
+            &elf,
+            input.as_ref(),
+            &output,
+            time,
+            digest,
+            compression,
+            fixed_request(fixed.as_deref()),
+        )),
         // Clap requires `--output` unless `--inputs` is given, `--inputs`
         // requires `--output-dir` and conflicts with `--topology`.
         Commands::Prove { .. } => {
@@ -864,18 +842,6 @@ fn report_block_levels(result: Result<(), String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// `prove --fixed-entries`: the enrolled entries the fixed route needs (none: eligibility alone).
-fn set_fixed_entries(dir: Option<PathBuf>) -> Result<(), String> {
-    let Some(dir) = dir else { return Ok(()) };
-    if !dir.is_dir() {
-        return Err(format!(
-            "--fixed-entries {} is not a directory",
-            dir.display()
-        ));
-    }
-    prover::lfm::levels::set_fixed_entries(dir)
 }
 
 /// `prove --fixed`'s word as the prover's request (none: today's chain).
@@ -1663,18 +1629,23 @@ fn cmd_fixed_verifier(
     paths.sort();
     let mut keys = BTreeMap::new();
     let mut out = io::stdout().lock();
-    for path in paths {
-        let t = Instant::now();
-        let loaded = (|| -> Result<(String, LoadedFixedKey), String> {
-            let entry = read_fixed_key_file(&path)?;
-            check_fixed_key_manifest(&entry, &manifest)?;
-            let key = LoadedFixedKey::load(&entry, &elf, fixed_entry_compression(&entry)?)?;
-            let name = key.entry_name();
-            if path.file_name() != Some(std::ffi::OsStr::new(&format!("{name}.r2fk"))) {
-                return Err(format!("the entry's own name is {name}"));
-            }
-            Ok((name, key))
-        })();
+    // One entry file: listed in the manifest, named by its own catalog name, loaded keyed.
+    let load = |path: &Path, manifest: &str| -> Result<(String, LoadedFixedKey), String> {
+        let entry = read_fixed_key_file(path)?;
+        check_fixed_key_manifest(&entry, manifest)?;
+        let key = LoadedFixedKey::load(&entry, &elf, fixed_entry_compression(&entry)?)?;
+        let name = key.entry_name();
+        if path.file_name() != Some(std::ffi::OsStr::new(&format!("{name}.r2fk"))) {
+            return Err(format!("the entry's own name is {name}"));
+        }
+        Ok((name, key))
+    };
+    let report = |out: &mut io::StdoutLock<'_>,
+                  path: &Path,
+                  t: Instant,
+                  loaded: Result<(String, LoadedFixedKey), String>,
+                  keys: &mut BTreeMap<String, LoadedFixedKey>|
+     -> Result<(), String> {
         match loaded {
             Ok((name, key)) => {
                 writeln!(
@@ -1695,11 +1666,26 @@ fn cmd_fixed_verifier(
             )
             .map_err(|e| e.to_string())?,
         }
+        Ok(())
+    };
+    for path in paths {
+        let t = Instant::now();
+        report(&mut out, &path, t, load(&path, &manifest), &mut keys)?;
     }
     writeln!(out, "FIXED VERIFIER READY {} entries", keys.len()).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     for line in io::stdin().lock().lines() {
         let line = line.map_err(|e| format!("Failed to read stdin: {e}"))?;
+        // `+<name>`: load an entry added since the start (the manifest is read again; the entry
+        // must be listed and carry that name), one LOADED or SKIP line.
+        if let Some(name) = line.strip_prefix('+') {
+            let t = Instant::now();
+            let path = entries.join(format!("{name}.r2fk"));
+            let loaded = read_key_manifest_file(key_manifest).and_then(|m| load(&path, &m));
+            report(&mut out, &path, t, loaded, &mut keys)?;
+            out.flush().map_err(|e| e.to_string())?;
+            continue;
+        }
         let (name, path) = line.split_once('\t').unwrap_or(("", line.as_str()));
         let t = Instant::now();
         let result = keys
