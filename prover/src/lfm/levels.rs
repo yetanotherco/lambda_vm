@@ -909,6 +909,11 @@ pub(crate) fn fixed_on_one_card(
     Ok(())
 }
 
+/// The fixed decision's card rule: [`fixed_on_one_card`] for the fixed chain, read before level 1.
+pub(crate) fn fixed_on_cards(indexed_cards: bool, two_card_split: bool) -> Result<(), String> {
+    fixed_on_one_card(ChainKind::FixedClosing, indexed_cards, two_card_split)
+}
+
 /// Whether this process names more than one card (`LAMBDA_VM_CARDS`). Route 2 pair, piece 5: a
 /// cluster process names its ONE card there, which is one card for the fixed chain. A cuda-less
 /// build (the published verifier) has no indexed card.
@@ -5503,7 +5508,11 @@ pub(crate) fn fixed_level_plan(
             if let Some(line) = plan.r2_plan_line() {
                 eprintln!("{line}");
             }
-            match fixed_plan_decision(&plan, statement) {
+            // The card mode is part of the one decision: a mode the fixed chain refuses
+            // ([`fixed_on_one_card`]) proves today's chain, never fails after the decision.
+            let decision = fixed_plan_decision(&plan, statement)
+                .and_then(|()| fixed_on_cards(several_explicit_cards(), levels_split_acts()));
+            match decision {
                 Ok(()) => plan,
                 Err(why) if fixed == FixedRequest::Require => {
                     return Err(format!("the fixed route was required: {why}"));

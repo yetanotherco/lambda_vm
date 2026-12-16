@@ -909,3 +909,15 @@ fn f4_level1_on_real_shapes_cuts_on_stacked_widths_and_refuses_the_old_cut() {
         "the old cut's identity is not the key's"
     );
 }
+
+/// The fixed decision reads the card mode before level 1: a card mode the fixed chain refuses is a
+/// "not taken" reason (today's chain), not a failure after the decision.
+#[test]
+fn the_fixed_decision_refuses_a_two_card_mode() {
+    use super::levels::fixed_on_cards;
+    fixed_on_cards(false, false).expect("one card takes the fixed chain");
+    for (indexed, split) in [(true, false), (false, true), (true, true)] {
+        let e = fixed_on_cards(indexed, split).expect_err("two card modes are not taken");
+        assert!(e.contains("one card only"), "{e}");
+    }
+}
