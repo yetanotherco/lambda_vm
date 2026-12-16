@@ -258,24 +258,26 @@ def Honest (r : Row (F p)) : Prop :=
   r.d0.val < 2^16 ∧ r.d1.val < 2^16 ∧
   (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1)
 
-/-- **What an active row establishes.** This is the meaning of the chip; the columns and the
+/-- **What a row establishes.** This is the meaning of the chip; the columns and the
 equations are the apparatus that enforces it.
 
-Three claims. The three flags are bits **and so is their sum**, which is what makes a row a
-read, a write or a keep-alive and never two at once: three bits alone could add to two. The token it consumes sits **strictly before** the one it
-produces and no further back than `maxStep`, which is what makes a register's chain a forward
-walk -- a row cannot replay a token the register has already passed. And a keep-alive produces
-the value it consumed, which is what stops a row with no `MEMW` requester from being a write
-in disguise.
+Three claims. The three flags are bits **and so is their sum**, on every row, padding
+included: that is what makes a row a read, a write or a keep-alive and never two at once --
+three bits alone could add to two -- and what keeps a padding row from sending `+1` on one
+`MEMW` channel and `−1` on the other. A keep-alive produces the value it consumed, also on
+every row, which is what stops a row with no `MEMW` requester from being a write in disguise.
+And on an active row the token it consumes sits **strictly before** the one it produces and no
+further back than `maxStep`, which is what makes a register's chain a forward walk -- a row
+cannot replay a token the register has already passed. Only this last claim needs the row
+active: it comes from the two `IS_HALF` pulls, which are made with multiplicity `μ`.
 
 Nothing is claimed of `reg`: see `equations_independent_of_reg`. Nothing is claimed about the
 `MEMW` message either -- the chip owes its requester the shape of the message, not its
 content, and that shape is checked against `register_residual.rs` by `lean_diff_memw_r`. -/
 def RowSpec (r : Row (F p)) : Prop :=
-  mu r ≠ 0 →
-    IsBool r.muRead ∧ IsBool r.muWrite ∧ IsBool r.muKeep ∧ IsBool (mu r) ∧
-    (∃ s : ℕ, 1 ≤ s ∧ s ≤ maxStep ∧ tsVal r = prevTsVal r + (s : F p)) ∧
-    (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1)
+  IsBool r.muRead ∧ IsBool r.muWrite ∧ IsBool r.muKeep ∧ IsBool (mu r) ∧
+  (r.muKeep ≠ 0 → r.old0 = r.val0 ∧ r.old1 = r.val1) ∧
+  (mu r ≠ 0 → ∃ s : ℕ, 1 ≤ s ∧ s ≤ maxStep ∧ tsVal r = prevTsVal r + (s : F p))
 
 /-- **What an honest active row establishes.** The shared half of both proofs: soundness
 derives `Honest` from the equations and the two `IS_HALF` pulls and then runs this;
@@ -283,8 +285,7 @@ completeness assumes `Honest` and owes the equations instead. The step is `1 + d
 which `step_bounds` puts in `[1, maxStep]`. -/
 theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := by
   obtain ⟨hr, hw, hk, hs, h0, h1, hkeep⟩ := h
-  intro _
-  refine ⟨hr, hw, hk, hs, ⟨1 + r.d0.val + 2 ^ 16 * r.d1.val, ?_, ?_, ?_⟩, hkeep⟩
+  refine ⟨hr, hw, hk, hs, hkeep, fun _ => ⟨1 + r.d0.val + 2 ^ 16 * r.d1.val, ?_, ?_, ?_⟩⟩
   · omega
   · simpa only [maxStep] using (step_bounds h0 h1).2
   · push_cast
@@ -327,20 +328,21 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       · exact Or.inl h0
       · exact Or.inr (countUpTo_of_ne_zero_of_val_le h0
           (by have := IsBool.val_lt_two hsb; simp only [muMax]; omega))
-    refine ⟨?_, hcount⟩
+    refine ⟨⟨hrb, hwb, hkb, hsb, ?_, ?_⟩, hcount⟩
+    -- a keep-alive produces the value it consumed, on every row
+    · intro hkne
+      exact ⟨sub_eq_zero.mp ((mul_eq_zero.mp hkv0).resolve_left hkne),
+        sub_eq_zero.mp ((mul_eq_zero.mp hkv1).resolve_left hkne)⟩
+    -- the step is `1 + d0 + 2^16·d1`, which the two halfwords put in `[1, maxStep]`; only an
+    -- active row has them, since the `IS_HALF` pulls go out with multiplicity `μ`
     intro h0
     have hd0 := h_d0 (hcount.resolve_left h0)
     have hd1 := h_d1 (hcount.resolve_left h0)
-    refine ⟨hrb, hwb, hkb, hsb, ⟨1 + input_d0.val + 2 ^ 16 * input_d1.val, by omega, ?_, ?_⟩, ?_⟩
-    -- the step is `1 + d0 + 2^16·d1`, which the two halfwords put in `[1, maxStep]`
+    refine ⟨1 + input_d0.val + 2 ^ 16 * input_d1.val, by omega, ?_, ?_⟩
     · simpa only [maxStep] using (step_bounds hd0 hd1).2
     · push_cast
       rw [ZMod.natCast_zmod_val, ZMod.natCast_zmod_val]
       norm_num
-    -- a keep-alive produces the value it consumed
-    · intro hkne
-      exact ⟨sub_eq_zero.mp ((mul_eq_zero.mp hkv0).resolve_left hkne),
-        sub_eq_zero.mp ((mul_eq_zero.mp hkv1).resolve_left hkne)⟩
 
   completeness := by
     circuit_proof_start [main, isBit, mu, ts, prevTs, req, oldWords, Honest, tsVal, prevTsVal,

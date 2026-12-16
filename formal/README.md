@@ -302,9 +302,10 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   registered in `modelChannels`, so nothing forces the question yet. Note also
   that the read's wire order is `output ++ input`, not the other way round. The
   `circuit` carries both obligations. **Soundness** turns the six equations and
-  the two `IS_HALF` pulls into `RowSpec`: at most one of the three relations is
-  selected, the token the row consumes sits strictly before the one it produces
-  and no further back than 2³², and a keep-alive produces the value it consumed.
+  the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
+  one of the three relations is selected and a keep-alive produces the value it
+  consumed; on an active row, the token it consumes also sits strictly before
+  the one it produces and no further back than 2³².
   **Completeness** owes the equations back from an honest row. Only `IS_HALF`
   carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
   soundness takes nothing from them. What the proofs do **not** cover is
