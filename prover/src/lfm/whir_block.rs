@@ -9528,7 +9528,20 @@ fn emit_leaf_group_inner(
     #[cfg(test)]
     stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
-    fork.absorb_const_bytes(&(g as u64).to_le_bytes());
+    match &front.r2_presence {
+        // Lane 134: a ceiling fork absorbs the group's NATIVE index, its rank among the present
+        // positions (`Σ_{q<g} p_q`, eight little-endian bytes: the halves `[n, 0]`), as B's
+        // native fork absorbs its own index.
+        Some(presence) => {
+            let zero = b.felt_const(FE::zero());
+            let mut n = zero;
+            for &p in &presence[..g] {
+                n = b.add(n, p);
+            }
+            fork.absorb_runtime_halves(&[n, zero]);
+        }
+        None => fork.absorb_const_bytes(&(g as u64).to_le_bytes()),
+    }
     // The local argue's state, before anything else on the fork: it binds
     // the local argue into the group's global one.
     let state_first = local_state_first();
