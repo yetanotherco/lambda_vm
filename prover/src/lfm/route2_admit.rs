@@ -831,6 +831,8 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
 pub(crate) mod tests {
+    use super::census::census_kind_records;
+    pub(crate) use super::census::census_statements;
     use super::*;
     use crate::block_whir::BlockFormat;
 
@@ -1134,203 +1136,6 @@ pub(crate) mod tests {
             frames.push((name, frame, st));
         }
         frames
-    }
-
-    /// The census statements without their frames (the N3 / N5 tests build one frame at a time:
-    /// 51 frames with their AIRs held at once run a box out of memory).
-    pub(crate) fn census_statements() -> Vec<(String, crate::block_whir::OwnedBlockStatement)> {
-        let files: Vec<std::path::PathBuf> = if let Ok(f) = std::env::var("CENSUS_FILES") {
-            f.split(':').map(Into::into).collect()
-        } else {
-            let dir = std::env::var("CENSUS_DIR").expect("CENSUS_DIR");
-            let mut v: Vec<_> = std::fs::read_dir(dir)
-                .expect("dir")
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| {
-                    p.extension().is_some_and(|x| x == "proof")
-                        && !p
-                            .file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with("._"))
-                })
-                .collect();
-            v.sort();
-            v
-        };
-        files
-            .iter()
-            .filter_map(|path| {
-                let bytes = std::fs::read(path).expect("proof");
-                let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
-                    .or_else(|_| {
-                        crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
-                    })
-                    .ok()?
-                    .1
-                    .statement;
-                let name = path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                Some((name, st))
-            })
-            .collect()
-    }
-
-    /// The key's kind records merged over the census (one frame at a time), and the statements
-    /// whose records disagree with the first statement's of that kind.
-    fn census_kind_records(
-        elf: &[u8],
-        opts: &crate::ProofOptions,
-        format: &BlockFormat,
-        sts: &[(String, crate::block_whir::OwnedBlockStatement)],
-    ) -> (Vec<crate::lfm::route2_key::KindRecord>, Vec<String>) {
-        let mut merged: std::collections::BTreeMap<String, crate::lfm::route2_key::KindRecord> =
-            Default::default();
-        let mut disagree = Vec::new();
-        for (name, st) in sts {
-            let frame =
-                crate::block_whir::block_frame(st.view(), elf, opts, format).expect("frame");
-            for r in crate::lfm::route2_key_build::kind_records(&frame).expect("kind records") {
-                match merged.get(&r.kind) {
-                    Some(old) if *old != r => disagree.push(format!("{name}: {}", r.kind)),
-                    Some(_) => {}
-                    None => {
-                        merged.insert(r.kind.clone(), r);
-                    }
-                }
-            }
-        }
-        (merged.into_values().collect(), disagree)
-    }
-
-    /// Review R-160-OVERFLOW L3 (box CPU; `CENSUS_ELF` + `CENSUS_DIR` or `CENSUS_FILES`): on every
-    /// admitted census statement, an entry of the statement's OWN tuple at the other profile is
-    /// refused by the profile checks, never by the tuple: the word builder
-    /// ([`crate::lfm::whir_block::fixed_public_words_direct`]) and the fixed route
-    /// ([`crate::lfm::route2_fixed::FixedRouteKey::fixed_route`]). At the statement's own profile
-    /// the word builder accepts and the fixed route passes both checks (it stops later, at the
-    /// test entry's prepared stack). Prints `R2L3` lines; asserts both profiles were seen when the
-    /// suite has two.
-    #[test]
-    #[ignore = "box CPU: needs CENSUS_ELF + CENSUS_DIR or CENSUS_FILES"]
-    fn a_flipped_profile_is_refused_on_the_same_tuple() {
-        use crate::lfm::route2_routing::{R2_PROFILES, R2Profile};
-        use crate::lfm::whir_block::{FixedWordsShape, fixed_public_words_direct};
-        let format = BlockFormat::DEFAULT;
-        let presets = crate::lfm::whir_block::verifier_presets(format);
-        let opts = presets.base_options.clone();
-        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
-        let sts = census_statements();
-        let (kinds, _) = census_kind_records(&elf, &opts, &format, &sts);
-        let facts = kind_facts(&kinds);
-        let program = executor::elf::Elf::load(&elf).expect("elf");
-        let genesis = crate::block_whir::light_page_configs(
-            &crate::tables::trace_builder::Traces::page_configs_from_elf(&program),
-        );
-        let tag = crate::block_whir::block_format_tag(&format);
-        let elf_digest = crate::statement::elf_digest(&elf);
-        let decode_prep = kinds
-            .iter()
-            .find(|k| k.kind == "DECODE")
-            .expect("a DECODE kind")
-            .prep;
-        let pages = crate::lfm::route2_key_build::elf_frame_pages(&elf).expect("pages");
-        let other = |p: R2Profile| match p {
-            R2Profile::Tight => R2Profile::Overflow,
-            R2Profile::Overflow => R2Profile::Tight,
-        };
-        let mut seen = [0usize; 2];
-        for (name, st) in &sts {
-            let (kf, d) = Desc::of_statement_keyed(st.view(), &genesis, &format, &kinds, &facts)
-                .expect("front end K");
-            let Ok(out) = admit(&d, Enforce::ALL, None) else {
-                println!("R2L3 {name} refused at rules 3-5 (skipped)");
-                continue;
-            };
-            let Ok(members) = admit_late(&d, &out, EnforceLate::ALL) else {
-                println!("R2L3 {name} refused at rules 6-10 (skipped)");
-                continue;
-            };
-            seen[out.profile.byte() as usize] += 1;
-            let tuple =
-                crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes).expect("tuple");
-            // The word builder.
-            let words = |p: R2Profile| {
-                fixed_public_words_direct(
-                    st.view(),
-                    &tag,
-                    &elf_digest,
-                    &kf.stacks.config,
-                    &out,
-                    members.clone(),
-                    FixedWordsShape::of_fixed_leaf().with_profile(p),
-                )
-            };
-            words(out.profile).expect("the statement's own profile");
-            let err = words(other(out.profile)).unwrap_err();
-            assert!(
-                err.contains("profile") && !err.contains("tuple"),
-                "{name}: the word builder: {err}"
-            );
-            // The fixed route: an entry of the statement's own tuple and ELF frame. A statement
-            // with a call kind no slot lists is refused before the tuple (skipped).
-            if let Err(e) =
-                crate::lfm::route2_fixed::check_call_kinds_keyed(st.view().call_tables, &kinds)
-            {
-                println!("R2L3 {name} words ok; route skipped: {e}");
-                continue;
-            }
-            let decode_log = st.view().table_num_vars[crate::lfm::route2_fixed::DECODE_TABLE];
-            let entry_at = |p: R2Profile| crate::lfm::route2_key::FixedKeyEntry {
-                elf_digest,
-                kinds: kinds.clone(),
-                tuple,
-                profile: p,
-                frame: crate::lfm::route2_key::ElfFrame {
-                    decode_log,
-                    decode_prep,
-                    pages: pages.clone(),
-                },
-                ..crate::lfm::route2_key::tests::entry()
-            };
-            let route = |e: &crate::lfm::route2_key::FixedKeyEntry| {
-                let gp = crate::lfm::route2_fixed::genesis_pages(&e.frame.pages);
-                let gc = crate::lfm::route2_fixed::genesis_configs(&gp);
-                let key = crate::lfm::route2_fixed::FixedRouteKey {
-                    entry: e,
-                    format: &format,
-                    tag: &tag,
-                    pages: &gp,
-                    genesis: &gc,
-                    facts: &facts,
-                };
-                key.fixed_route(st.view()).err()
-            };
-            let err = route(&entry_at(other(out.profile))).expect("another profile is refused");
-            assert!(
-                err.contains("profile") && !err.contains("tuple"),
-                "{name}: the fixed route: {err}"
-            );
-            let own = route(&entry_at(out.profile)).unwrap_or_default();
-            assert!(
-                !own.contains("profile") && !own.contains("tuple"),
-                "{name}: the fixed route at the own profile: {own}"
-            );
-            println!(
-                "R2L3 {name} profile {:?} tuple {tuple:?}: words refuse ({err}); own-profile route \
-                 stops at: {}",
-                out.profile,
-                if own.is_empty() { "accepted" } else { &own }
-            );
-        }
-        println!("R2L3 seen tight {} overflow {}", seen[0], seen[1]);
-        assert!(seen[0] + seen[1] > 0, "an admitted statement");
-        if R2_PROFILES.len() == 2 {
-            assert!(
-                seen[0] > 0 && seen[1] > 0,
-                "both profiles exercised: {seen:?}"
-            );
-        }
     }
 
     /// ★ N3 (box CPU; `CENSUS_ELF` + `CENSUS_DIR` or `CENSUS_FILES`): on every census statement
@@ -1781,5 +1586,210 @@ pub(crate) mod tests {
             rayon::current_num_threads()
         );
         assert!(diffs.is_empty(), "{diffs:#?}");
+    }
+}
+
+/// The census helpers (box CPU tests: `CENSUS_ELF` + `CENSUS_DIR` or `CENSUS_FILES`), compiled in
+/// both suites, and the profile test that needs the 160-bit suite's two profiles.
+#[cfg(test)]
+pub(crate) mod census {
+    use super::*;
+    use crate::block_whir::BlockFormat;
+
+    /// The census statements without their frames (the N3 / N5 tests build one frame at a time:
+    /// 51 frames with their AIRs held at once run a box out of memory).
+    pub(crate) fn census_statements() -> Vec<(String, crate::block_whir::OwnedBlockStatement)> {
+        let files: Vec<std::path::PathBuf> = if let Ok(f) = std::env::var("CENSUS_FILES") {
+            f.split(':').map(Into::into).collect()
+        } else {
+            let dir = std::env::var("CENSUS_DIR").expect("CENSUS_DIR");
+            let mut v: Vec<_> = std::fs::read_dir(dir)
+                .expect("dir")
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension().is_some_and(|x| x == "proof")
+                        && !p
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("._"))
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        files
+            .iter()
+            .filter_map(|path| {
+                let bytes = std::fs::read(path).expect("proof");
+                let st = crate::lfm::levels_file::BlockLevelsFile::from_published(&bytes, None)
+                    .or_else(|_| {
+                        crate::lfm::levels_file::BlockLevelsFile::from_range_published(&bytes, None)
+                    })
+                    .ok()?
+                    .1
+                    .statement;
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                Some((name, st))
+            })
+            .collect()
+    }
+
+    /// The key's kind records merged over the census (one frame at a time), and the statements
+    /// whose records disagree with the first statement's of that kind.
+    pub(crate) fn census_kind_records(
+        elf: &[u8],
+        opts: &crate::ProofOptions,
+        format: &BlockFormat,
+        sts: &[(String, crate::block_whir::OwnedBlockStatement)],
+    ) -> (Vec<crate::lfm::route2_key::KindRecord>, Vec<String>) {
+        let mut merged: std::collections::BTreeMap<String, crate::lfm::route2_key::KindRecord> =
+            Default::default();
+        let mut disagree = Vec::new();
+        for (name, st) in sts {
+            let frame =
+                crate::block_whir::block_frame(st.view(), elf, opts, format).expect("frame");
+            for r in crate::lfm::route2_key_build::kind_records(&frame).expect("kind records") {
+                match merged.get(&r.kind) {
+                    Some(old) if *old != r => disagree.push(format!("{name}: {}", r.kind)),
+                    Some(_) => {}
+                    None => {
+                        merged.insert(r.kind.clone(), r);
+                    }
+                }
+            }
+        }
+        (merged.into_values().collect(), disagree)
+    }
+
+    /// Review R-160-OVERFLOW L3 (box CPU; `CENSUS_ELF` + `CENSUS_DIR` or `CENSUS_FILES`): on every
+    /// admitted census statement, an entry of the statement's OWN tuple at the other profile is
+    /// refused by the profile checks, never by the tuple: the word builder
+    /// ([`crate::lfm::whir_block::fixed_public_words_direct`]) and the fixed route
+    /// ([`crate::lfm::route2_fixed::FixedRouteKey::fixed_route`]). At the statement's own profile
+    /// the word builder accepts and the fixed route passes both checks (it stops later, at the
+    /// test entry's prepared stack). Prints `R2L3` lines; asserts both profiles were seen when the
+    /// suite has two.
+    #[test]
+    #[ignore = "box CPU: needs CENSUS_ELF + CENSUS_DIR or CENSUS_FILES"]
+    fn a_flipped_profile_is_refused_on_the_same_tuple() {
+        use crate::lfm::route2_routing::{R2_PROFILES, R2Profile};
+        use crate::lfm::whir_block::{FixedWordsShape, fixed_public_words_direct};
+        let format = BlockFormat::DEFAULT;
+        let presets = crate::lfm::whir_block::verifier_presets(format);
+        let opts = presets.base_options.clone();
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let sts = census_statements();
+        let (kinds, _) = census_kind_records(&elf, &opts, &format, &sts);
+        let facts = kind_facts(&kinds);
+        let program = executor::elf::Elf::load(&elf).expect("elf");
+        let genesis = crate::block_whir::light_page_configs(
+            &crate::tables::trace_builder::Traces::page_configs_from_elf(&program),
+        );
+        let tag = crate::block_whir::block_format_tag(&format);
+        let elf_digest = crate::statement::elf_digest(&elf);
+        let decode_prep = kinds
+            .iter()
+            .find(|k| k.kind == "DECODE")
+            .expect("a DECODE kind")
+            .prep;
+        let pages = crate::lfm::route2_key_build::elf_frame_pages(&elf).expect("pages");
+        let other = |p: R2Profile| match p {
+            R2Profile::Tight => R2Profile::Overflow,
+            R2Profile::Overflow => R2Profile::Tight,
+        };
+        let mut seen = [0usize; 2];
+        for (name, st) in &sts {
+            let (kf, d) = Desc::of_statement_keyed(st.view(), &genesis, &format, &kinds, &facts)
+                .expect("front end K");
+            let Ok(out) = admit(&d, Enforce::ALL, None) else {
+                println!("R2L3 {name} refused at rules 3-5 (skipped)");
+                continue;
+            };
+            let Ok(members) = admit_late(&d, &out, EnforceLate::ALL) else {
+                println!("R2L3 {name} refused at rules 6-10 (skipped)");
+                continue;
+            };
+            seen[out.profile.byte() as usize] += 1;
+            let tuple =
+                crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes).expect("tuple");
+            // The word builder.
+            let words = |p: R2Profile| {
+                fixed_public_words_direct(
+                    st.view(),
+                    &tag,
+                    &elf_digest,
+                    &kf.stacks.config,
+                    &out,
+                    members.clone(),
+                    FixedWordsShape::of_fixed_leaf().with_profile(p),
+                )
+            };
+            words(out.profile).expect("the statement's own profile");
+            let err = words(other(out.profile)).unwrap_err();
+            assert!(
+                err.contains("profile") && !err.contains("tuple"),
+                "{name}: the word builder: {err}"
+            );
+            // The fixed route: an entry of the statement's own tuple and ELF frame. A statement
+            // with a call kind no slot lists is refused before the tuple (skipped).
+            if let Err(e) =
+                crate::lfm::route2_fixed::check_call_kinds_keyed(st.view().call_tables, &kinds)
+            {
+                println!("R2L3 {name} words ok; route skipped: {e}");
+                continue;
+            }
+            let decode_log = st.view().table_num_vars[crate::lfm::route2_fixed::DECODE_TABLE];
+            let entry_at = |p: R2Profile| crate::lfm::route2_key::FixedKeyEntry {
+                elf_digest,
+                kinds: kinds.clone(),
+                tuple,
+                profile: p,
+                frame: crate::lfm::route2_key::ElfFrame {
+                    decode_log,
+                    decode_prep,
+                    pages: pages.clone(),
+                },
+                ..crate::lfm::route2_key::tests::entry()
+            };
+            let route = |e: &crate::lfm::route2_key::FixedKeyEntry| {
+                let gp = crate::lfm::route2_fixed::genesis_pages(&e.frame.pages);
+                let gc = crate::lfm::route2_fixed::genesis_configs(&gp);
+                let key = crate::lfm::route2_fixed::FixedRouteKey {
+                    entry: e,
+                    format: &format,
+                    tag: &tag,
+                    pages: &gp,
+                    genesis: &gc,
+                    facts: &facts,
+                };
+                key.fixed_route(st.view()).err()
+            };
+            let err = route(&entry_at(other(out.profile))).expect("another profile is refused");
+            assert!(
+                err.contains("profile") && !err.contains("tuple"),
+                "{name}: the fixed route: {err}"
+            );
+            let own = route(&entry_at(out.profile)).unwrap_or_default();
+            assert!(
+                !own.contains("profile") && !own.contains("tuple"),
+                "{name}: the fixed route at the own profile: {own}"
+            );
+            println!(
+                "R2L3 {name} profile {:?} tuple {tuple:?}: words refuse ({err}); own-profile route \
+                 stops at: {}",
+                out.profile,
+                if own.is_empty() { "accepted" } else { &own }
+            );
+        }
+        println!("R2L3 seen tight {} overflow {}", seen[0], seen[1]);
+        assert!(seen[0] + seen[1] > 0, "an admitted statement");
+        if R2_PROFILES.len() == 2 {
+            assert!(
+                seen[0] > 0 && seen[1] > 0,
+                "both profiles exercised: {seen:?}"
+            );
+        }
     }
 }
