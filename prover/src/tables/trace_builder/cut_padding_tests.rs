@@ -206,8 +206,19 @@ fn the_generic_key_padding_is_off_by_default() {
     for family in ["KECCAK_RND", "ECDAS", "KECCAK", "COPY", ""] {
         assert_eq!(gk_pad(family), 0, "{family}");
         for padding in [CutPadding::LastTable, CutPadding::WholeRun] {
-            for (n, rows) in [(0, 16), (9, 0), (3, 16), (17, 16), (10_659 * 24, 1 << 16), (790_528, 1 << 17)] {
-                assert_eq!(padding.tables_of(family, n, rows), padding.tables(n, rows), "{family} {n} {rows}");
+            for (n, rows) in [
+                (0, 16),
+                (9, 0),
+                (3, 16),
+                (17, 16),
+                (10_659 * 24, 1 << 16),
+                (790_528, 1 << 17),
+            ] {
+                assert_eq!(
+                    padding.tables_of(family, n, rows),
+                    padding.tables(n, rows),
+                    "{family} {n} {rows}"
+                );
             }
         }
     }
