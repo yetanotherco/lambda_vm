@@ -446,6 +446,22 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         }
         regs.write(13, operation, ts + 1);
     }
+    if op.ecall_blake2b() {
+        // A BLAKE2b compression (`word_walk::blake2b_call`): x10 read back at
+        // T, the block's words 8..26 read at T, words 0..7 replaced at T + 1.
+        // No run holds a call the executor refuses.
+        let ptr = regs.value(10);
+        regs.write(10, ptr, ts);
+        if executor::blake2::pointer_ok(ptr).is_ok() {
+            covering(memory, ptr, executor::blake2::BLOCK_BYTES);
+            for i in executor::blake2::M_WORD as u64..executor::blake2::BLOCK_WORDS as u64 {
+                memory.access(ptr + 8 * i, 8, Some(ts));
+            }
+            for i in 0..executor::blake2::M_WORD as u64 {
+                memory.access(ptr + 8 * i, 8, Some(ts + 1));
+            }
+        }
+    }
     if op.ecall_bswap64() {
         // A byte swap (`collect_bswap64`): x10 updated in place at T.
         regs.write(10, regs.value(10).swap_bytes(), ts);
