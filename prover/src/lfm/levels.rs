@@ -2589,6 +2589,29 @@ impl TakenProgram {
     }
 }
 
+/// The program moved out whole (for the level-1 program cache), `p` left as [`take_program`]
+/// leaves it: no instructions, no column data, every height and schema kept.
+fn take_whole_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> LfmProgram {
+    use super::compiler::{ColumnGroup, LfmColumnGroups};
+    sizes.push((p.instrs.len(), p.groups.b3l.real_rows));
+    let shell_groups = p.groups.as_array().map(|g| ColumnGroup {
+        width: g.width,
+        real_rows: g.real_rows,
+        padded_rows: g.padded_rows,
+        data: Vec::new(),
+    });
+    let shell = LfmProgram {
+        instrs: Vec::new(),
+        num_addrs: p.num_addrs,
+        arena_schema: p.arena_schema.clone(),
+        public_len: p.public_len,
+        groups: LfmColumnGroups::from_array(shell_groups),
+        greedy_lean_tail: p.greedy_lean_tail,
+        lean_tail: p.lean_tail,
+    };
+    std::mem::replace(p, shell)
+}
+
 /// [`release_program`]'s taking without the freeing: the program left as
 /// [`release_program`] leaves it, what it held handed back.
 pub(crate) fn take_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> TakenProgram {
@@ -5951,6 +5974,12 @@ fn prove_block_levels_core<B>(
     // Level 1's program, emitted by its thread and read by the builder's.
     let program_cell: std::sync::OnceLock<LfmProgram> = std::sync::OnceLock::new();
     let program_ref = &program_cell;
+    // Route 2's fixed level 1 (stage 2a): the program cache's key and the program's marks, set by
+    // the program step (the last one made is the one used), read where level 1 lets its program
+    // go: the program is checked back into the cache there ([`super::program_cache`]).
+    let l1_cache: std::sync::Mutex<Option<(super::program_cache::ProgramKey, Vec<u32>)>> =
+        std::sync::Mutex::new(None);
+    let l1_cache_ref = &l1_cache;
     let (btx, brx) = mpsc::channel::<()>();
     let result = std::thread::scope(|scope| {
         // The builder's thread (`build_beside`): level 1's stacks' columns,
@@ -6066,7 +6095,33 @@ fn prove_block_levels_core<B>(
                 })
             };
             let program_step = |plan: &WhirBlockPlan| {
-                on_program_pool(pool, || -> Result<Programmed, String> {
+                // Route 2's fixed level 1: one program a tuple, compiled once a process.
+                let key = plan.r2_fixed_program_words().map(|words| {
+                    super::program_cache::ProgramKey::of(
+                        "route2-fixed-level1",
+                        &[
+                            &words,
+                            format!("{format_ref:?}").as_bytes(),
+                            format!("{opts_ref:?}").as_bytes(),
+                            format!("{last:?}").as_bytes(),
+                        ],
+                    )
+                });
+                if let Some(key) = key {
+                    if let Some(cached) = super::program_cache::check_out(&key) {
+                        eprintln!(
+                            "L1CACHE hit {} (hits {}): level 1's program from the cache",
+                            key.short(),
+                            super::program_cache::hits(&key)
+                        );
+                        if let Ok(mut c) = l1_cache_ref.lock() {
+                            *c = Some((key, cached.marks.clone()));
+                        }
+                        return Ok((cached.program, cached.marks, 0.0, 0.0, None, None));
+                    }
+                    eprintln!("L1CACHE miss {}: level 1's program emitted", key.short());
+                }
+                let made = on_program_pool(pool, || -> Result<Programmed, String> {
                     // The executor's setup (need pass and schedule) beside the compile's rows
                     // and join: it reads only the instructions, which the first pass leaves.
                     let ((program, marks, (walk, compiled)), setup) = plan
@@ -6088,7 +6143,11 @@ fn prove_block_levels_core<B>(
                         super::compiler::take_compile_split(),
                         setup,
                     ))
-                })
+                })?;
+                if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
+                    *c = Some((key, made.1.clone()));
+                }
+                Ok(made)
             };
             // A confirmed plan: set once, and the words' thread told.
             let publish = |plan: WhirBlockPlan| -> Result<&WhirBlockPlan, String> {
@@ -6759,7 +6818,36 @@ fn prove_block_levels_core<B>(
         // thread below, beside the prove.
         let t_release = std::time::Instant::now();
         let free_beside_on = free_beside();
-        let taken = take_program(&mut levels[0].program, &mut times.sizes);
+        // Route 2's fixed level 1 (stage 2a): the program back into the cache, whole (nothing
+        // freed).
+        let cached = l1_cache.lock().ok().and_then(|mut c| c.take());
+        let taken = match cached {
+            Some((key, marks)) => {
+                let id = levels[0].build.artifacts.program_id;
+                super::program_cache::record_level1_id(&key, &id);
+                let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
+                let cols: usize = program
+                    .groups
+                    .as_array()
+                    .iter()
+                    .map(|g| g.data.len())
+                    .sum();
+                eprintln!(
+                    "L1CACHE check-in {} instrs {} column felts {cols}",
+                    key.short(),
+                    program.instrs.len()
+                );
+                super::program_cache::check_in(
+                    key,
+                    super::program_cache::CachedProgram { program, marks },
+                );
+                TakenProgram {
+                    _instrs: Vec::new(),
+                    _columns: Vec::new(),
+                }
+            }
+            None => take_program(&mut levels[0].program, &mut times.sizes),
+        };
         let taken = match free_beside_on {
             true => Some(taken),
             false => {
