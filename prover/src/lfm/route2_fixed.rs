@@ -746,6 +746,12 @@ impl LoadedFixedKey {
         crate::lfm::route2_key::tuple_name(&self.verifier.entry.tuple)
     }
 
+    /// The entry's catalog name, its tuple and profile ([`entry_name`]): the name `cli prove
+    /// --fixed` prints for the files this key verifies.
+    pub fn entry_name(&self) -> String {
+        entry_name(&self.verifier.entry.tuple, self.verifier.entry.profile)
+    }
+
     /// The compression profile this key verifies.
     pub fn compression(&self) -> crate::lfm::last_level::ProofCompression {
         self.verifier.entry.compression
