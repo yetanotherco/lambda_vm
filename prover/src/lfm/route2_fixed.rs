@@ -397,6 +397,7 @@ pub(crate) fn entry_name(
     let profile = match profile {
         R2Profile::Tight => "tight",
         R2Profile::Overflow => "overflow",
+        R2Profile::Pair => "pair",
     };
     format!("{}-{profile}", counts.join("-"))
 }

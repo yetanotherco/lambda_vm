@@ -16,7 +16,8 @@ pub struct ResidentProver {
     compression: u8,
     /// Two-machine mode: the `cli` coordinates this topology's workers.
     topology: Option<PathBuf>,
-    /// One machine, fixed keys: `prove --fixed --fixed-entries DIR`.
+    /// Fixed keys: `prove --fixed --fixed-entries DIR` (one machine, or the
+    /// pair's coordinator, whose closing levels are one card's).
     fixed_entries: Option<PathBuf>,
     /// One capped log for every session of the run: the prover's stderr and
     /// its result lines. A dead session's stderr reader may still drain into
@@ -45,9 +46,6 @@ impl ResidentProver {
         topology: Option<&Path>,
         fixed_entries: Option<&Path>,
     ) -> Result<Self, String> {
-        if topology.is_some() && fixed_entries.is_some() {
-            return Err("fixed keys are a one-machine mode: not with a topology".into());
-        }
         let output_dir = std::path::absolute(work_dir.join("proofs"))
             .map_err(|e| format!("cannot resolve the proofs directory: {e}"))?;
         std::fs::create_dir_all(&output_dir)

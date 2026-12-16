@@ -640,16 +640,23 @@ fn main() -> ExitCode {
             topology: Some(topology),
             runs,
             fixed,
+            fixed_entries,
             ..
-        } => report_runner(cluster_runner::prove(
-            &topology,
-            &elf,
-            input.as_deref(),
-            &output,
-            runs,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_runner(
+            set_fixed_entries(fixed_entries)
+                .map_err(Into::into)
+                .and_then(|()| {
+                    cluster_runner::prove(
+                        &topology,
+                        &elf,
+                        input.as_deref(),
+                        &output,
+                        runs,
+                        compression,
+                        fixed_request(fixed.as_deref()),
+                    )
+                }),
+        ),
         Commands::Prove {
             elf,
             inputs: Some(inputs),
@@ -657,15 +664,18 @@ fn main() -> ExitCode {
             compression,
             topology: Some(topology),
             fixed,
+            fixed_entries,
             ..
-        } => report_block_levels(cmd_prove_cluster_series(
-            &elf,
-            &inputs,
-            &output_dir,
-            &topology,
-            compression,
-            fixed_request(fixed.as_deref()),
-        )),
+        } => report_block_levels(set_fixed_entries(fixed_entries).and_then(|()| {
+            cmd_prove_cluster_series(
+                &elf,
+                &inputs,
+                &output_dir,
+                &topology,
+                compression,
+                fixed_request(fixed.as_deref()),
+            )
+        })),
         Commands::Prove {
             elf,
             inputs: Some(inputs),

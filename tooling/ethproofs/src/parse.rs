@@ -86,19 +86,18 @@ pub(crate) enum FileKind {
     Block,
     /// A range archive: 0x83 (the format before route 2) or 0x84.
     Range,
-    /// Route 2's fixed-chain file of one machine (version 6), verified under
-    /// an enrolled fixed-key entry. Only a client with fixed keys takes it.
+    /// Route 2's fixed-chain file: one machine's (version 6) or the pair's
+    /// (version 8, its statement carries the split), verified under an
+    /// enrolled fixed-key entry. Only a client with fixed keys takes it.
     Fixed,
 }
 
-/// The kind a published proof's header names; `None` for any other version
-/// (the two-machine fixed file, version 8, among them: this client does not
-/// publish it).
+/// The kind a published proof's header names; `None` for any other version.
 pub(crate) fn file_kind(proof: &[u8]) -> Option<FileKind> {
     match proof.strip_prefix(b"LVBLOCK3")?.first()? {
         5 | 7 => Some(FileKind::Block),
         0x83 | 0x84 => Some(FileKind::Range),
-        6 => Some(FileKind::Fixed),
+        6 | 8 => Some(FileKind::Fixed),
         _ => None,
     }
 }
@@ -164,7 +163,7 @@ pub(crate) fn fixed_entry(stdout: &str) -> Option<String> {
         .trim();
     let (counts, profile) = name.rsplit_once('-')?;
     let counts: Vec<&str> = counts.split('-').collect();
-    let ok = matches!(profile, "tight" | "overflow")
+    let ok = matches!(profile, "tight" | "overflow" | "pair")
         && counts.len() == 6
         && counts
             .iter()
@@ -244,15 +243,15 @@ mod tests {
             (0x83, FileKind::Range),
             (0x84, FileKind::Range),
             (6, FileKind::Fixed),
+            (8, FileKind::Fixed),
         ] {
             range[8] = version;
             assert_eq!(file_kind(&range), Some(kind), "{version:#x}");
             assert_eq!(proved_hash(&range), canonical, "{version:#x}");
             assert_eq!(proof_profile(&range), Some(4), "{version:#x}");
         }
-        // Another version (the pair's fixed file 8 among them), or a
-        // statement cut short, names no block.
-        for version in [4, 8, 0x82, 0x85] {
+        // Another version, or a statement cut short, names no block.
+        for version in [4, 9, 0x82, 0x85] {
             range[8] = version;
             assert_eq!(file_kind(&range), None, "{version:#x}");
             assert_eq!(proved_hash(&range), None, "{version:#x}");
@@ -286,6 +285,10 @@ mod tests {
         let out = "G0 RESULT: x\nFixed entry: 6-8-2-1-5-1-tight\n";
         assert_eq!(fixed_entry(out).as_deref(), Some("6-8-2-1-5-1-tight"));
         assert_eq!(fixed_entry("Fixed entry: ../x"), None);
+        assert_eq!(
+            fixed_entry("Fixed entry: 6-8-2-1-5-1-pair").as_deref(),
+            Some("6-8-2-1-5-1-pair")
+        );
         assert_eq!(fixed_entry("Fixed entry: 6-8-2-1-5-1-loose"), None);
         assert_eq!(fixed_entry("Fixed entry: 6-8-2-1-5-tight"), None);
         assert_eq!(fixed_entry("nothing"), None);

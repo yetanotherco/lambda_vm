@@ -5320,6 +5320,10 @@ fn prove_ranges_with(
             clock.mark("pair-exchange-drained");
             finish_peers(coordinator);
             let run = run.map_err(|e| stop(fail(e)))?;
+            // The fixed-key entry the pair's file verifies under (`cli prove --fixed`'s line).
+            if let Some(name) = run.fixed_entry_name() {
+                println!("Fixed entry: {name}");
+            }
             for (k, level) in run.levels.iter().enumerate() {
                 let a = &level.build.artifacts;
                 let clock = run.times.levels.get(k);

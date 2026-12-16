@@ -72,17 +72,14 @@ struct Cli {
     /// resident workers (`cli worker TOPOLOGY ID --guest ELF`)
     #[arg(long = "prover.topology", conflicts_with = "one_shot")]
     topology: Option<PathBuf>,
-    /// One machine: the directory of fixed-key entries (route 2's fixed
-    /// chain), `<tuple>-<profile>.r2fk` each. Only entries whose sha256 the
+    /// The directory of fixed-key entries (route 2's fixed chain; one
+    /// machine's, or the pair's with `--prover.topology`),
+    /// `<tuple>-<profile>.r2fk` each. Only entries whose sha256 the
     /// key manifest lists are enrolled. A block whose entry is enrolled proves
     /// on the fixed chain and is verified under the entry before it is
     /// posted; any other block proves on the ordinary chain, as without this
     /// flag
-    #[arg(
-        long = "prover.fixed-entries",
-        conflicts_with = "topology",
-        requires = "fixed_manifest"
-    )]
+    #[arg(long = "prover.fixed-entries", requires = "fixed_manifest")]
     fixed_entries: Option<PathBuf>,
     /// The key manifest (`sha256sum` output: a set of entry digests) the
     /// fixed entries are checked against, here and in every fixed verify

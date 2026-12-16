@@ -39,7 +39,7 @@ pub struct Tools {
     pub converter: PathBuf,
     /// `ethrex-replay` (only for [`Witness::Rpc`]).
     pub replay: Option<PathBuf>,
-    /// One machine only: the run's enrolled fixed-key entries (each listed
+    /// The run's enrolled fixed-key entries (each listed
     /// in the key manifest). With it the cli proves with `--fixed
     /// --fixed-entries DIR`: a block whose entry is enrolled proves on route
     /// 2's fixed chain, any other on the ordinary chain. A fixed file is
