@@ -1063,43 +1063,32 @@ fn lean_diff_memw_r() {
     };
 
     let mut rng = SplitMix64(0xB1);
-    let mut rows: Vec<RegRow> = Vec::new();
-    // A read, a write and a keep-alive, so each of the three multiplicities is exercised and
-    // the two MEMW shapes both appear. Steps are deliberately varied: 1 is the smallest a row
-    // can take, and a step whose high limb is non-zero is what a model that dropped D1 would
-    // pass.
-    rows.push(RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true));
-    rows.push(RegRow::residual(
-        2 * 9,
-        5_000_000,
-        [0, 1],
-        [u32::MAX, 0],
-        5_000_000 - (1 << 20),
-        false,
-    ));
-    rows.push(RegRow::keep_alive(2 * 31, 5_000, [42, 99], 4_999));
-    // x0 and the two high registers, whose base addresses are the far ends of the span.
-    rows.push(RegRow::residual(0, 77, [0, 0], [0, 0], 76, true));
-    rows.push(RegRow::residual(
-        2 * 254,
-        2_000,
-        [1, 2],
-        [3, 4],
-        1_500,
-        false,
-    ));
-    rows.push(RegRow::keep_alive(
-        2 * 255,
-        3_000,
-        [u32::MAX, u32::MAX],
-        2_999,
-    ));
+    let mut rows: Vec<RegRow> = vec![
+        // A read, a write and a keep-alive, so each of the three multiplicities is exercised
+        // and the two MEMW shapes both appear. Steps are deliberately varied: 1 is the smallest
+        // a row can take, and a step whose high limb is non-zero is what a model that dropped
+        // D1 would pass.
+        RegRow::residual(2 * 5, 1_000, [7, 0], [3, 0], 999, true),
+        RegRow::residual(
+            2 * 9,
+            5_000_000,
+            [0, 1],
+            [u32::MAX, 0],
+            5_000_000 - (1 << 20),
+            false,
+        ),
+        RegRow::keep_alive(2 * 31, 5_000, [42, 99], 4_999),
+        // x0 and the two high registers, whose base addresses are the far ends of the span.
+        RegRow::residual(0, 77, [0, 0], [0, 0], 76, true),
+        RegRow::residual(2 * 254, 2_000, [1, 2], [3, 4], 1_500, false),
+        RegRow::keep_alive(2 * 255, 3_000, [u32::MAX, u32::MAX], 2_999),
+    ];
     // Random accesses after the edges.
     for _ in 0..10 {
         let reg = (rng.next_u64() % 32) * 2;
         let ts = 10_000_000 + rng.next_u64() % 1_000_000;
         let step = 1 + rng.next_u64() % 1_000_000;
-        let is_read = rng.next_u64() % 2 == 0;
+        let is_read = rng.next_u64().is_multiple_of(2);
         rows.push(RegRow::residual(
             reg,
             ts,
