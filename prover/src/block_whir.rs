@@ -10848,7 +10848,17 @@ fn prove_streamed_on_host<'a>(
                         slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
                             .then(|| SlotBuf {
                                 run_airs,
-                                stream: slot_plan::SlotStream::new(cap.get(), format.group_polys),
+                                stream: {
+                                    let stream =
+                                        slot_plan::SlotStream::new(cap.get(), format.group_polys);
+                                    // The prefix's short last K goes to the finish class table by
+                                    // table ([`Packer::end_own`]): never as a finish group of its own.
+                                    if pair_owner == Some(0) {
+                                        stream.holding_keccak()
+                                    } else {
+                                        stream
+                                    }
+                                },
                                 items: Vec::new(),
                                 pending: Vec::new(),
                                 last_close: 0.0,
