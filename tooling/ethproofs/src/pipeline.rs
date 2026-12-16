@@ -1305,7 +1305,13 @@ fn prove_once(job: &BlockJob, tools: &Tools, input: &Path) -> Result<Proof, Stri
     let proof_path = job.work_dir.join(format!("proof_{n}.bin"));
     let compression = job.compression.to_string();
     let mut command = Command::new(&tools.cli);
-    command.env("LAMBDA_VM_CARDS", "0").args([
+    // Route 2's fixed chain proves on one card in the default card mode: the
+    // card list (indexed cards) refuses it by name, so it is left unset with
+    // fixed entries and the host exposes the one card.
+    if tools.fixed_entries.is_none() {
+        command.env("LAMBDA_VM_CARDS", "0");
+    }
+    command.args([
         "prove".as_ref(),
         job.elf.as_os_str(),
         "--input".as_ref(),

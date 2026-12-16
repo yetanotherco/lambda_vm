@@ -124,8 +124,13 @@ impl Session {
         let log = Arc::clone(&prover.log);
         let log_path = prover.log_path.clone();
         let mut command = Command::new(&prover.cli);
+        // Route 2's fixed chain proves on one card in the default card mode:
+        // the card list (indexed cards) refuses it by name, so it is left
+        // unset with fixed entries and the host exposes the one card.
+        if prover.fixed_entries.is_none() {
+            command.env("LAMBDA_VM_CARDS", "0");
+        }
         without_secrets(affinity::prover(&mut command))
-            .env("LAMBDA_VM_CARDS", "0")
             .arg("prove")
             .arg(&prover.guest)
             .args(["--inputs", "-", "--output-dir"])
