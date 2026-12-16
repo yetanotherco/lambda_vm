@@ -148,7 +148,20 @@ pub(super) struct CoordinatorL1Split<'a> {
     /// The worker's parts, when they came where its early claims were
     /// awaited.
     pub stash: Option<rkyv::util::AlignedVec>,
+    /// How long the coordinator waits for the worker's receipts once its own
+    /// are sent: a later worker (its level 1 not ready in time) is not waited
+    /// for, the coordinator proves its groups itself ([`L1_LATE`]).
+    pub late: Duration,
+    /// The coordinator stopped waiting for a worker that may still send its
+    /// level-1 frames: [`Self::drain`] reads them before the worker's Finish.
+    pub gave_up: bool,
 }
+
+/// How long the coordinator waits for a worker's level-1 receipts once its
+/// own are sent. On time, the two commits end together (both fill the same
+/// level from the same pieces); a worker whose level 1 was not ready costs
+/// the coordinator no more than this before it proves the level alone.
+pub(super) const L1_LATE: Duration = Duration::from_millis(250);
 
 impl<'a> CoordinatorL1Split<'a> {
     pub(super) fn new(
@@ -165,7 +178,54 @@ impl<'a> CoordinatorL1Split<'a> {
             worker,
             wait,
             stash: None,
+            late: L1_LATE,
+            gave_up: false,
         }
+    }
+
+    /// After a coordinator that stopped waiting ([`Self::gave_up`]): the
+    /// worker's level-1 frames read and dropped (its receipts, claims and
+    /// parts, or a Finish), so that the session's stream is in step for the
+    /// Finish exchange. Bounded by the exchange's wait.
+    pub(super) fn drain(&mut self) {
+        if !self.gave_up {
+            return;
+        }
+        let deadline = Instant::now() + self.wait;
+        let t = Instant::now();
+        let mut frames = 0usize;
+        loop {
+            match self.peer.reader().receive(
+                deadline,
+                Some(self.attempt),
+                &[Kind::L1Receipts, Kind::L1Claims, Kind::L1Parts],
+            ) {
+                Ok((_, Kind::L1Parts, _)) => {
+                    frames += 1;
+                    break;
+                }
+                Ok((_, Kind::L1Receipts, bytes)) => {
+                    frames += 1;
+                    // An abstaining worker's empty receipts: nothing follows them.
+                    let empty = wire::decode::<L1ReceiptsMsg>(&bytes)
+                        .map(|msg| msg.receipts.is_empty())
+                        .unwrap_or(true);
+                    if empty {
+                        break;
+                    }
+                }
+                Ok(_) => frames += 1,
+                Err(error) => {
+                    eprintln!("L1 SPLIT: the late worker's frames were not drained: {error}");
+                    break;
+                }
+            }
+        }
+        self.gave_up = false;
+        eprintln!(
+            "L1 SPLIT: a late worker's {frames} level-1 frames drained in {:.3} s",
+            t.elapsed().as_secs_f64()
+        );
     }
 
     fn plan(&self) -> Result<Digest32, String> {
@@ -176,7 +236,15 @@ impl<'a> CoordinatorL1Split<'a> {
     }
 
     fn read(&self, kinds: &[Kind]) -> Result<(Kind, rkyv::util::AlignedVec), String> {
-        let deadline = Instant::now() + self.wait;
+        self.read_within(kinds, self.wait)
+    }
+
+    fn read_within(
+        &self,
+        kinds: &[Kind],
+        wait: Duration,
+    ) -> Result<(Kind, rkyv::util::AlignedVec), String> {
+        let deadline = Instant::now() + wait;
         let mut expected = kinds.to_vec();
         expected.push(Kind::Finish);
         // A worker that does not share level 1 sends its Finish instead: read
@@ -218,7 +286,17 @@ impl GroupExchange for CoordinatorL1Split<'_> {
                 &receipts_msg(self.plan()?, own),
             )
             .map_err(|e| e.to_string())?;
-        let (_, bytes) = self.read(&[Kind::L1Receipts])?;
+        let (_, bytes) = match self.read_within(&[Kind::L1Receipts], self.late) {
+            Ok(read) => read,
+            Err(error) => {
+                // Late: the worker's frames may still come; drained before its Finish.
+                self.gave_up = !error.contains("finished without");
+                return Err(format!(
+                    "the worker's level-1 receipts are late ({:.3} s): {error}",
+                    self.late.as_secs_f64()
+                ));
+            }
+        };
         let msg: L1ReceiptsMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
         receipts_for(self.plan()?, msg, &self.worker, "worker")
     }
@@ -426,6 +504,9 @@ mod tests {
         FailsAtOnce,
         /// Sends its Finish instead of any level-1 frame.
         Finishes,
+        /// Honest but late (its level 1 not ready): the coordinator proves
+        /// alone, then drains the worker's frames.
+        Late,
     }
 
     /// The lean fixture's closing level proved whole, then split over an
@@ -453,6 +534,7 @@ mod tests {
             Worker::FailsAfterReceipts,
             Worker::FailsAtOnce,
             Worker::Finishes,
+            Worker::Late,
         ] {
             let (c_conn, w_conn) = wire::tests::authenticated_pair();
             let split = std::thread::scope(|scope| {
@@ -470,6 +552,10 @@ mod tests {
                     };
                     match case {
                         Worker::Honest => {
+                            prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {}).map(|_| ())
+                        }
+                        Worker::Late => {
+                            std::thread::sleep(Duration::from_millis(1000));
                             prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {}).map(|_| ())
                         }
                         Worker::FailsAfterReceipts => {
@@ -529,6 +615,8 @@ mod tests {
                     Duration::from_secs(5),
                 );
                 let proof = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
+                assert_eq!(end.gave_up, case == Worker::Late, "{case:?}: gave up");
+                end.drain();
                 share.join().unwrap().unwrap();
                 let proved = proof
                     .unwrap_or_else(|e| panic!("{case:?}: {e}"))

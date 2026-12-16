@@ -3256,6 +3256,7 @@ impl Worker<'_> {
             crate::lfm::levels::Level1Share,
             Vec<(usize, Vec<crate::lfm::LfmWord>)>,
         )> = None;
+        let mut opened_all_sent = false;
         if self.fixed && has_leaf {
             // Route 2 pair, piece 5: no range leaf. The FIXED level-1 plan of Bind's statement
             // (the sealed prepared roots, as the coordinator derives it), then each opened
@@ -3344,6 +3345,18 @@ impl Worker<'_> {
                     .map_err(|_| fail("pair piece sender panicked"))?;
                 opened?;
                 let (pieces, bytes, own_words) = sent?;
+                // The OpenedAll goes now: the coordinator's base ends with this worker's
+                // openings, not with level 1's preparation.
+                self.socket
+                    .write_frame_marked(
+                        deadline,
+                        Kind::OpenedAll,
+                        self.attempt,
+                        &[],
+                        Some((self.clock, &"leaf-opened-all")),
+                    )
+                    .map_err(fail)?;
+                self.clock.mark("opened-all-sent");
                 // A share that could not be prepared is no share: the coordinator then proves
                 // the worker's level-1 groups itself.
                 let prepared = match prep.join() {
@@ -3363,6 +3376,7 @@ impl Worker<'_> {
                 .into_inner()
                 .ok_or_else(|| fail("the fixed plan"))?;
             share = prepared.map(|prepared| (plan, prepared, own_words));
+            opened_all_sent = true;
             eprintln!(
                 "CLUSTER TCP: worker {} pair pieces: {pieces} groups {piece_bytes} bytes",
                 self.id
@@ -3528,16 +3542,18 @@ impl Worker<'_> {
                 .map_err(fail)?;
             }
         }
-        self.socket
-            .write_frame_marked(
-                deadline,
-                Kind::OpenedAll,
-                self.attempt,
-                &[],
-                Some((self.clock, &"leaf-opened-all")),
-            )
-            .map_err(fail)?;
-        self.clock.mark("opened-all-sent");
+        if !opened_all_sent {
+            self.socket
+                .write_frame_marked(
+                    deadline,
+                    Kind::OpenedAll,
+                    self.attempt,
+                    &[],
+                    Some((self.clock, &"leaf-opened-all")),
+                )
+                .map_err(fail)?;
+            self.clock.mark("opened-all-sent");
+        }
         if let Some((fixed_plan, prepared, own_words)) = share {
             self.level1_share(&bind, &plan.owners, &fixed_plan, prepared, own_words);
         }
@@ -5114,6 +5130,7 @@ fn prove_ranges_with(
                 let _ = sender.join();
                 run
             });
+            exchange.drain();
             finish_peers(coordinator);
             let run = run.map_err(|e| stop(fail(e)))?;
             for (k, level) in run.levels.iter().enumerate() {

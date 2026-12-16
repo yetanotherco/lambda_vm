@@ -4360,7 +4360,14 @@ fn prove_split<'a>(
         .collect();
     let phase_a = t_a.elapsed().as_secs_f64();
     let mut peer_present = true;
-    let peer = match exchange.receipts(&receipts) {
+    let t_receipts = std::time::Instant::now();
+    let received = exchange.receipts(&receipts);
+    eprintln!(
+        "LEVEL SPLIT: own commit {phase_a:.3} s, the peer's receipts waited {:.3} s ({})",
+        t_receipts.elapsed().as_secs_f64(),
+        if received.is_ok() { "in" } else { "none" }
+    );
+    let peer = match received {
         Ok(peer) => peer,
         Err(error) if assembles => {
             // No peer: every group is committed here, as one process would.
