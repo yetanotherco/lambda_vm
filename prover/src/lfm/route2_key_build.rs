@@ -428,6 +428,15 @@ fn derive(
     let pages = elf_frame_pages(elf)?;
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
     let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression)?;
+    // Review R-160-OVERFLOW L2: the entry's profile (the admission's) is its program's (the
+    // leaf's own selection): two computations of one rule, compared so a disagreement is a named
+    // refusal here, not an entry under which every proof fails its digest compare.
+    if chain.plan.r2_profile() != profile {
+        return Err(format!(
+            "the key build: S0's admitted profile {profile:?} is not its fixed program's {:?}",
+            chain.plan.r2_profile()
+        ));
+    }
     let prepared = chain.plan.prepared();
     let [stack] = prepared else {
         return Err("the key build: the plan's prepared stacks are not one".into());
