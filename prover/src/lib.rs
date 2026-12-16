@@ -23,6 +23,10 @@ macro_rules! require_production_build {
 
 pub mod alloc_purge;
 pub(crate) mod b2h;
+/// Lane 125: the chain-code stamp's rule (`prover/build.rs` includes the same file), for its tests.
+#[cfg(test)]
+#[path = "../chain_code.rs"]
+mod chain_code;
 // The block prover runs its phases on threads and rayon: a host prover, built
 // with `parallel` (the guests take the crate without it).
 #[cfg(feature = "parallel")]

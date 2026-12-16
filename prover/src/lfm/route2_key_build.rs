@@ -657,6 +657,40 @@ pub(crate) fn load_entry(
     Ok((e, d.chain.last))
 }
 
+/// Lane 125 (review R-160-FV-FINAL, Fable L2): the entry's ELF-derived records are the ELF's:
+/// the frame's pages ([`elf_frame_pages`]), DECODE's height and preprocessed count, and every kind
+/// record ([`canonical_kind_records`] over the ELF's decoded program). No statement is read.
+pub(crate) fn elf_facts_match(
+    e: &crate::lfm::route2_key::FixedKeyEntry,
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+) -> Result<(), String> {
+    let named = |what: &str| format!("the entry's {what} is not the ELF's (KEY MISMATCH)");
+    if e.frame.pages != elf_frame_pages(elf)? {
+        return Err(named("page list"));
+    }
+    let program = executor::elf::Elf::load(elf).map_err(|e| format!("the ELF: {e:?}"))?;
+    let decoded = crate::tables::decode::decoded_for_verifier(
+        elf,
+        &program,
+        &crate::block_whir::block_format_tag(format),
+    )
+    .map_err(|e| format!("the ELF does not decode: {e:?}"))?;
+    let kinds = canonical_kind_records(elf, &decoded, format)?;
+    if e.kinds != kinds {
+        return Err(named("kind records"));
+    }
+    let decode_prep = kinds
+        .iter()
+        .find(|k| k.kind == "DECODE")
+        .map(|k| k.prep)
+        .ok_or("no DECODE kind")?;
+    if (e.frame.decode_log, e.frame.decode_prep) != (decoded.num_vars() as u8, decode_prep) {
+        return Err(named("DECODE frame"));
+    }
+    Ok(())
+}
+
 /// Lane 125: the last level's artifacts built from the entry's stated level below the last
 /// ([`PrevShape::last_artifacts`]); `None` for an entry with none. Their identity must be `last_id`.
 pub(crate) fn keyed_last(
@@ -669,6 +703,13 @@ pub(crate) fn keyed_last(
     let n = e.provenance.levels.len();
     if n < 2 || usize::from(e.level_count) != n {
         return Err("the entry records no level below its last".into());
+    }
+    // Review R-160-FV-FINAL (Astra F4): no more levels than the derivation builds.
+    if n > crate::lfm::levels::MAX_LEVELS {
+        return Err(format!(
+            "the entry records {n} levels; the fixed chain has at most {}",
+            crate::lfm::levels::MAX_LEVELS
+        ));
     }
     let prev = &e.provenance.levels[n - 2];
     let a = shape.last_artifacts(compression, n, &prev.id, prev.roots.clone())?;
@@ -749,6 +790,9 @@ pub(crate) fn load_entry_keyed(
         &elf_digest,
         compression,
     )?;
+    // Review R-160-FV-FINAL (Fable L2): what the ELF alone gives is compared, not read: its pages,
+    // DECODE's height and preprocessed count, and the format's kind records.
+    elf_facts_match(&e, elf, format)?;
     let a = keyed_last(&e, compression)?
         .ok_or("the entry states no level below its last: its load needs the derivation")?;
     Ok((e, a))
