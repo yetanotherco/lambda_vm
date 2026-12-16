@@ -518,6 +518,12 @@ pub(crate) fn build_entry(
         } else {
             None
         },
+        // Review F1: the writing build's chain-code stamp (160 only; not written at 128).
+        chain_code: if cfg!(feature = "blake2b-320") {
+            crate::lfm::route2_key::chain_code()
+        } else {
+            [0; 32]
+        },
     };
     Ok((entry, d.chain))
 }
@@ -586,6 +592,19 @@ pub(crate) fn load_entry(
     e.check_last_identity(&d.chain.last.program_id)?;
     // Lane 125: the audit of the stated level below the last: the last level the keyed load builds
     // from it must be the re-derived one, columns included.
+    // Review F4: the stated level itself, field by field, is the derivation's (not only its outcome).
+    if cfg!(feature = "blake2b-320") {
+        let want = d.chain.prev.as_ref().map(|p| {
+            crate::lfm::route2_key::PrevShape::of(
+                p,
+                d.chain.plan.top_layout().total(),
+                d.chain.plan.cap_mux(),
+            )
+        });
+        if e.prev_shape != want {
+            return Err(named("stated level below the last"));
+        }
+    }
     if let Some(keyed) = keyed_last(&e, compression)? {
         same_last(&keyed, &d.chain.last).map_err(|w| named(&format!("last-level {w}")))?;
     }
@@ -607,6 +626,11 @@ pub(crate) fn keyed_last(
     }
     let prev = &e.provenance.levels[n - 2];
     let a = shape.last_artifacts(compression, n, &prev.id, prev.roots.clone())?;
+    // Review F7: the keyed load's binding is an evaluated last level, whose identity folds every
+    // column value.
+    if a.prep != crate::lfm::wlfm::WlfmPrep::Evaluated {
+        return Err("the keyed load builds an evaluated last level only".into());
+    }
     e.check_last_identity(&a.program_id)?;
     if e.provenance.levels[n - 1].id != e.last_id {
         return Err("the entry's last level record is not its last identity".into());
@@ -626,9 +650,19 @@ fn same_last(
     if (a.rate, a.levers(), a.rounds) != (b.rate, b.levers(), b.rounds) || a.config != b.config {
         return Err("format");
     }
-    if (&a.table_num_vars, &a.counts, &a.sizes, &a.lfm_chunks, &a.b3l)
-        != (&b.table_num_vars, &b.counts, &b.sizes, &b.lfm_chunks, &b.b3l)
-    {
+    if (
+        &a.table_num_vars,
+        &a.counts,
+        &a.sizes,
+        &a.lfm_chunks,
+        &a.b3l,
+    ) != (
+        &b.table_num_vars,
+        &b.counts,
+        &b.sizes,
+        &b.lfm_chunks,
+        &b.b3l,
+    ) {
         return Err("shape");
     }
     if a.evaluated.len() != b.evaluated.len()
@@ -1473,5 +1507,129 @@ mod tests {
         }
         println!("R2KEY preprocessed kinds: {preprocessed:?}");
         assert_eq!(preprocessed.len(), 11, "{preprocessed:?}");
+    }
+}
+
+/// Lane 125 (review R-160-KEYLOAD F5): the keyed load on real statements (box CPU).
+#[cfg(all(test, feature = "blake2b-320"))]
+mod keyed_tests {
+    use super::*;
+
+    /// Per named file: the keyed load builds the derivation's last level (`same_last`, every
+    /// evaluated column), and the verifier takes it keyed; one mutant per stated field (each chunk
+    /// list, the round form, the word count, the cap check, the level-below roots and id, the last
+    /// identity) is refused by the keyed load; a non-power-of-two lean chunk and a table count past
+    /// the limit are refused; the derived load refuses a stated shape off the derivation's even
+    /// where the outcome would agree (F4); an entry with another chain-code stamp is loaded by the
+    /// derivation, not keyed (F1).
+    #[test]
+    #[ignore = "needs CENSUS_ELF and NAMED_FILES (fixed-chain files); box CPU"]
+    fn lane125_the_keyed_load_is_the_derivation_and_refuses_each_stated_field() {
+        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::route2_key::{FixedKeyEntry, MAX_STATED_TABLES};
+        let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+        let files = std::env::var("NAMED_FILES").expect("NAMED_FILES");
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let c = ProofCompression::Five;
+        for path in files.split(':') {
+            let bytes = std::fs::read(path).expect("proof");
+            let (_, file) =
+                crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+                    .expect("a fixed-chain file");
+            let s0 = file.statement;
+            let (entry, chain) = build_entry(&elf, &format, &s0, c, 0, b"lane125").expect("build");
+            assert!(entry.prev_shape.is_some(), "{path}: a stated level");
+            let written = entry.to_bytes();
+            let t = std::time::Instant::now();
+            let (_, keyed) = load_entry_keyed(&written, &elf, &format, c).expect("keyed load");
+            let keyed_s = t.elapsed().as_secs_f64();
+            same_last(&keyed, &chain.last).expect("the keyed build is the derivation's");
+            let (_, derived) = load_entry(&written, &elf, &format, c).expect("derived load");
+            assert_eq!(derived.program_id, keyed.program_id);
+            let v =
+                crate::lfm::route2_fixed::FixedVerifier::load_as(&written, &elf, &format, c, false)
+                    .expect("load");
+            assert!(v.keyed, "{path}: this build's stamp loads keyed");
+            // F1: another stamp takes the derivation.
+            let mut other = entry.clone();
+            other.chain_code[0] ^= 1;
+            let v = crate::lfm::route2_fixed::FixedVerifier::load_as(
+                &other.to_bytes(),
+                &elf,
+                &format,
+                c,
+                false,
+            )
+            .expect("an honest entry of another stamp loads by the derivation");
+            assert!(!v.keyed, "{path}: another stamp is not loaded keyed");
+            // One mutant per stated field: the keyed load refuses each.
+            let shape = entry.prev_shape.clone().unwrap();
+            let n = entry.provenance.levels.len();
+            let mut mutants: Vec<(&str, FixedKeyEntry)> = Vec::new();
+            let mut m = entry.clone();
+            let s = m.prev_shape.as_mut().unwrap();
+            let (chip, _) = s
+                .lfm_chunks
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l[0] > 1)
+                .expect("a chip chunk over one row");
+            s.lfm_chunks[chip][0] /= 2;
+            mutants.push(("chip chunk", m));
+            let list = shape
+                .b3l
+                .iter()
+                .position(|l| !l.is_empty())
+                .expect("a lean list");
+            let mut m = entry.clone();
+            m.prev_shape.as_mut().unwrap().b3l[list][0] *= 2;
+            mutants.push(("lean chunk", m));
+            let mut m = entry.clone();
+            m.prev_shape.as_mut().unwrap().b3l[list].push(1 << 10);
+            mutants.push(("lean chunk added", m));
+            let mut m = entry.clone();
+            let r = &mut m.prev_shape.as_mut().unwrap().rounds;
+            *r = if r.is_some() { None } else { Some(2) };
+            mutants.push(("round form", m));
+            let mut m = entry.clone();
+            m.prev_shape.as_mut().unwrap().num_public_words += 1;
+            mutants.push(("word count", m));
+            let mut m = entry.clone();
+            let x = &mut m.prev_shape.as_mut().unwrap().cap_mux;
+            *x = if *x == 2 { 1 } else { 2 };
+            mutants.push(("cap check", m));
+            let mut m = entry.clone();
+            m.provenance.levels[n - 2].roots[0][0] ^= 1;
+            mutants.push(("level-below root", m));
+            let mut m = entry.clone();
+            m.provenance.levels[n - 2].id[0] ^= 1;
+            mutants.push(("level-below id", m));
+            let mut m = entry.clone();
+            m.last_id[0] ^= 1;
+            m.provenance.levels[n - 1].id[0] ^= 1;
+            mutants.push(("last identity", m));
+            let mut m = entry.clone();
+            m.prev_shape.as_mut().unwrap().b3l[list][0] = 3 << 10;
+            mutants.push(("non-power-of-two lean chunk", m));
+            for (what, m) in &mutants {
+                let e = load_entry_keyed(&m.to_bytes(), &elf, &format, c)
+                    .err()
+                    .unwrap_or_else(|| panic!("{path}: the {what} mutant loaded keyed"));
+                println!("R125K {path} {what}: refused: {e}");
+            }
+            let mut wide = entry.clone();
+            wide.prev_shape.as_mut().unwrap().lfm_chunks[chip] =
+                vec![1 << 10; MAX_STATED_TABLES + 1];
+            assert!(load_entry_keyed(&wide.to_bytes(), &elf, &format, c).is_err());
+            // F4: the derived load compares the stated shape itself.
+            let mut m = entry.clone();
+            m.prev_shape.as_mut().unwrap().num_public_words += 1;
+            let e = load_entry(&m.to_bytes(), &elf, &format, c).expect_err("a stated shape off");
+            assert!(e.contains("stated level below the last"), "{path}: {e}");
+            println!(
+                "R125K {path}: levels {n} | keyed load {keyed_s:.3} s | {} mutants refused",
+                mutants.len() + 1
+            );
+        }
     }
 }

@@ -158,7 +158,29 @@ pub(crate) struct FixedKeyEntry {
     /// which the verifier builds the last level with no derivation of the chain below
     /// ([`PrevShape::last_artifacts`]). `None` in the 128-bit suite (its bytes are version 7's).
     pub prev_shape: Option<PrevShape>,
+    /// Lane 125 (review F1; 160-bit suite only, written after the stated shape): the chain-code
+    /// stamp of the build that wrote the entry ([`chain_code`]). The keyed load runs only when it
+    /// is the running verifier's own; any other stamp takes the derived load. Zero in the 128-bit
+    /// suite (not written).
+    pub chain_code: [u8; 32],
 }
+
+/// Lane 125 (review F1): this build's chain-code stamp, a BLAKE3 digest of the source that defines
+/// the fixed chain (`prover/build.rs`).
+pub(crate) fn chain_code() -> [u8; 32] {
+    let hex = env!("LAMBDA_VM_CHAIN_CODE").as_bytes();
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        let d = |c: u8| (c as char).to_digit(16).expect("a hex stamp") as u8;
+        *o = d(hex[2 * i]) << 4 | d(hex[2 * i + 1]);
+    }
+    out
+}
+
+/// Lane 125 (review F3): the most tables a stated level may have. The fixed chain's closing levels
+/// below the last have 17-73 (MEASURED on the named blocks); a hand-made key stating more is
+/// refused before any program is emitted.
+pub(crate) const MAX_STATED_TABLES: usize = 512;
 
 /// ★ Lane 125: the stated shape of the fixed chain's level below the last (a closing level): each
 /// LFM chip's table rows, the lean tables' chunks (rounds, heads, muxes, caps, cap reads, B2L
@@ -212,7 +234,8 @@ impl PrevShape {
     fn put(&self, out: &mut Vec<u8>) {
         let list = |out: &mut Vec<u8>, l: &[u32]| {
             put_u32(out, l.len());
-            l.iter().for_each(|&n| out.extend_from_slice(&n.to_le_bytes()));
+            l.iter()
+                .for_each(|&n| out.extend_from_slice(&n.to_le_bytes()));
         };
         put_u32(out, self.lfm_chunks.len());
         for c in &self.lfm_chunks {
@@ -235,7 +258,7 @@ impl PrevShape {
             (0..n).map(|_| get_u32(r)).collect()
         };
         let n = get_count(r, 64, "level chips")?;
-        let lfm_chunks = (0..n).map(|_| list(r)).collect::<Result<_, _>>()?;
+        let lfm_chunks: Vec<Vec<u32>> = (0..n).map(|_| list(r)).collect::<Result<_, _>>()?;
         let mut b3l: [Vec<u32>; 7] = Default::default();
         for l in &mut b3l {
             *l = list(r)?;
@@ -249,6 +272,13 @@ impl PrevShape {
         let cap_mux = get_u8(r)?;
         if cap_mux > 3 {
             return Err(format!("a cap-check byte {cap_mux}"));
+        }
+        let tables: usize = lfm_chunks.iter().map(Vec::len).sum::<usize>()
+            + b3l.iter().map(Vec::len).sum::<usize>();
+        if tables > MAX_STATED_TABLES {
+            return Err(format!(
+                "the stated level has {tables} tables, past the limit {MAX_STATED_TABLES}"
+            ));
         }
         Ok(Self {
             lfm_chunks,
@@ -469,12 +499,15 @@ impl FixedKeyEntry {
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
         #[cfg(feature = "blake2b-320")]
-        match &self.prev_shape {
-            Some(shape) => {
-                out.push(1);
-                shape.put(&mut out);
+        {
+            match &self.prev_shape {
+                Some(shape) => {
+                    out.push(1);
+                    shape.put(&mut out);
+                }
+                None => out.push(0),
             }
-            None => out.push(0),
+            out.extend_from_slice(&self.chain_code);
         }
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
@@ -585,6 +618,10 @@ impl FixedKeyEntry {
         };
         #[cfg(not(feature = "blake2b-320"))]
         let prev_shape = None;
+        #[cfg(feature = "blake2b-320")]
+        let chain_code = get_32(&mut r)?;
+        #[cfg(not(feature = "blake2b-320"))]
+        let chain_code = [0u8; 32];
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
             return Err(format!("{} bytes after the entry", r.left()));
@@ -620,6 +657,7 @@ impl FixedKeyEntry {
             last_id,
             last_level,
             prev_shape,
+            chain_code,
         })
     }
 
@@ -940,6 +978,7 @@ pub(crate) mod tests {
             last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
             prev_shape: None,
+            chain_code: [0; 32],
         }
     }
 
@@ -1247,19 +1286,41 @@ pub(crate) mod tests {
         let read = load(&bytes, &format).expect("load");
         assert_eq!(read, e);
         assert_eq!(read.to_bytes(), bytes, "canonical");
-        let at = none.len() - 32 - 1;
+        // The flag byte, then the shape, then the 32-byte chain-code stamp, then the kinds digest.
+        let at = none.len() - 32 - 32 - 1;
         assert_eq!(bytes[at], 1);
         let mut bad = bytes.clone();
         bad[at] = 2;
-        assert!(FixedKeyEntry::from_bytes(&bad).unwrap_err().contains("level-shape flag"));
+        assert!(
+            FixedKeyEntry::from_bytes(&bad)
+                .unwrap_err()
+                .contains("level-shape flag")
+        );
         let mut mux = bytes.clone();
-        let m = bytes.len() - 32 - 1;
+        let m = bytes.len() - 32 - 32 - 1;
         assert_eq!(mux[m], 2, "the cap-check byte");
         mux[m] = 4;
-        assert!(FixedKeyEntry::from_bytes(&mux).unwrap_err().contains("cap-check"));
+        assert!(
+            FixedKeyEntry::from_bytes(&mux)
+                .unwrap_err()
+                .contains("cap-check")
+        );
         let mut short = bytes.clone();
         short.truncate(bytes.len() - 40);
         assert!(FixedKeyEntry::from_bytes(&short).is_err());
+        // Review F3: a stated level past the table limit is refused at parse.
+        let mut wide = e.clone();
+        wide.prev_shape.as_mut().unwrap().lfm_chunks[0] = vec![1 << 10; MAX_STATED_TABLES + 1];
+        let err = FixedKeyEntry::from_bytes(&wide.to_bytes()).unwrap_err();
+        assert!(err.contains("past the limit"), "{err}");
+        // Review F1: the stamp round-trips and is this build's when the builder writes it.
+        let mut stamped = e.clone();
+        stamped.chain_code = chain_code();
+        assert_eq!(
+            load(&stamped.to_bytes(), &format).expect("load").chain_code,
+            chain_code()
+        );
+        assert_ne!(chain_code(), [0; 32]);
     }
 
     #[test]

@@ -1220,6 +1220,27 @@ pub(crate) fn closing_artifacts_from_shape(
     if !stated_heights_within_format(&lfm_chunks, &b3l) {
         return Err("a stated table is taller than the format's cut".into());
     }
+    // Review R-160-KEYLOAD F3 / F4: a bounded table count, and every lean chunk a nonzero power of
+    // two (the LFM chunks are checked below), so the stated shape is the canonical one.
+    let lean = [
+        &b3l.rounds,
+        &b3l.heads,
+        &b3l.muxes,
+        &b3l.caps,
+        &b3l.cap_reads,
+    ];
+    let lean_rows = lean
+        .iter()
+        .flat_map(|l| l.iter())
+        .chain(b3l.b2l_rounds())
+        .chain(b3l.b2l_heads());
+    if lean_rows.clone().any(|&n| !n.is_power_of_two()) {
+        return Err("a stated lean chunk is not a power of two".into());
+    }
+    let tables = lfm_chunks.iter().map(Vec::len).sum::<usize>() + lean_rows.count();
+    if tables > super::route2_key::MAX_STATED_TABLES {
+        return Err(format!("the stated level has {tables} tables"));
+    }
     let lfm = whir_lfm_airs(&air_options());
     if lfm_chunks.len() != lfm.air_refs().len() || lfm_chunks.iter().any(Vec::is_empty) {
         return Err("the stated level's chip chunks are not one list a chip".into());

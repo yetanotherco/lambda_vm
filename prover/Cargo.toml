@@ -115,3 +115,5 @@ stark = { path = "../crypto/stark", features = ["test-utils", "test-faults"] }
 # cubin when nvcc is absent, so this compiles on CPU-only hosts too.
 math-cuda = { path = "../crypto/math-cuda", features = ["test-faults"] }
 
+[build-dependencies]
+blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }

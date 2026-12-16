@@ -549,9 +549,13 @@ pub(crate) fn fixed_last_from_prev(
         cap_mux,
     };
     let (program, _) = next_program(&child, index, false)?;
-    let pre = prepare_as_level_bound(stop, index, last, ChainKind::FixedClosing, |rate, levers| {
-        prepare_level_packs_as(&program, rate, levers, rounds, false, false)
-    })?;
+    let pre = prepare_as_level_bound(
+        stop,
+        index,
+        last,
+        ChainKind::FixedClosing,
+        |rate, levers| prepare_level_packs_as(&program, rate, levers, rounds, false, false),
+    )?;
     let build = pre.commit(StackPlace::Host)?;
     if level_more(stop, index, &build) {
         return Err(format!("the fixed chain's level {index} is not its last"));

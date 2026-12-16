@@ -1495,7 +1495,8 @@ fn cmd_verify_fixed(
     if time {
         println!(
             "FIXED KEY LOAD: read {read:.4} s | entry load {load_s:.3} s | check-key {check_key} \
-             | entry {} B | RAYON_NUM_THREADS {}",
+             | keyed {} | entry {} B | RAYON_NUM_THREADS {}",
+            key.keyed(),
             entry.len(),
             std::env::var("RAYON_NUM_THREADS").unwrap_or_else(|_| "unset".into())
         );
