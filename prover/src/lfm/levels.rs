@@ -6440,6 +6440,16 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         format!("{last:?}").as_bytes(),
                     ],
                 );
+                // Lane 134: under a ceiling target, level 1 is the ceiling's program.
+                if let Some(t) = super::route2_ceiling::target() {
+                    let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
+                    eprintln!(
+                        "CEILING level 1: the ceiling program {} for B {}",
+                        plan_t.r2_classes().unwrap_or("?"),
+                        plan.r2_classes().unwrap_or("?")
+                    );
+                    return on_program_pool(pool, || level1_program(plan_t));
+                }
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this
@@ -6575,6 +6585,28 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
                 (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
             let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
+            // Lane 134: under a ceiling target, B's groups placed on the ceiling's positions
+            // (the host's placement and lifted descriptor), absent positions all zero words.
+            let ceiling_target = super::route2_ceiling::target();
+            let ceiling = match &ceiling_target {
+                Some(t) => {
+                    let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
+                    let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
+                    let (host, placement) = plan.ceiling_host(classes_t, None)?;
+                    for (p, slot) in by_group.iter_mut().enumerate() {
+                        if !placement.presence[p] {
+                            *slot = Some(super::route2_ceiling::absent_words(&marks, p));
+                        }
+                    }
+                    eprintln!(
+                        "CEILING placement {:?} absent {}",
+                        placement.pos_of,
+                        placement.presence.iter().filter(|&&x| !x).count()
+                    );
+                    Some((plan_t, host, placement))
+                }
+                None => None,
+            };
             let placing = super::placement::placement();
             let usage_from = placing.then(|| {
                 (
@@ -6646,6 +6678,11 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             };
             // Which groups' words came: each group's words come once.
             let mut came = vec![false; marks.len() - 1];
+            if let Some((_, _, placement)) = &ceiling {
+                for (p, c) in came.iter_mut().enumerate() {
+                    *c = !placement.presence[p];
+                }
+            }
             for worded in parts {
                 let Worded {
                     group,
@@ -6655,6 +6692,15 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     done: words_done,
                     arrived,
                 } = worded?;
+                let group = match (&ceiling, group) {
+                    (Some((_, _, placement)), Some(g)) => Some(
+                        *placement
+                            .pos_of
+                            .get(g)
+                            .ok_or("route 2 ceiling: a group past the placement")?,
+                    ),
+                    (_, g) => g,
+                };
                 if let Some(g) = group {
                     landing.arrivals.push((g, arrived));
                 }
@@ -6663,16 +6709,26 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 if !landed[0]
                     && let Some((roots, answers)) = &front
                 {
-                    let front = super::whir_block::leaf_arena_under(
-                        roots,
-                        &plan.r2_front_answers(answers)?,
-                        plan.r2_descriptor_words(),
-                        Vec::new(),
-                        plan.wrap_hash(),
-                    )
-                    .into_iter()
-                    .next()
-                    .ok_or("no front")?;
+                    let front = match &ceiling {
+                        Some((plan_t, host, placement)) => super::route2_ceiling::ceiling_front(
+                            plan_t,
+                            plan,
+                            roots,
+                            &plan.r2_front_answers(answers)?,
+                            placement,
+                            &host.arena,
+                        )?,
+                        None => super::whir_block::leaf_arena_under(
+                            roots,
+                            &plan.r2_front_answers(answers)?,
+                            plan.r2_descriptor_words(),
+                            Vec::new(),
+                            plan.wrap_hash(),
+                        )
+                        .into_iter()
+                        .next()
+                        .ok_or("no front")?,
+                    };
                     held[0].set(front).map_err(|_| "the front landed twice")?;
                     let at = now();
                     let words = held[0].get().ok_or("the front")?;

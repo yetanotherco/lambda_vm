@@ -255,6 +255,118 @@ pub(crate) fn lift(
     })
 }
 
+/// Lane 134 (PoC): the prover's ceiling target, set by `cli prove --ceiling-key` from a ceiling
+/// entry (its stated S0, the ceiling tuple's statement). While set, a fixed-chain prove runs level
+/// 1 as the ceiling program with the block's groups placed on it. Never set from the environment.
+pub(crate) struct CeilingTarget {
+    s0: crate::block_whir::OwnedBlockStatement,
+    plan: std::sync::OnceLock<Result<crate::lfm::whir_block::WhirBlockPlan, String>>,
+}
+
+static TARGET: std::sync::Mutex<Option<std::sync::Arc<CeilingTarget>>> =
+    std::sync::Mutex::new(None);
+
+/// ★ Lane 134: prove every later fixed-chain block under the ceiling entry `entry` (bytes);
+/// returns the ceiling's tuple name.
+pub fn set_ceiling_key(entry: &[u8]) -> Result<String, String> {
+    let e = crate::lfm::route2_key::FixedKeyEntry::from_bytes(entry)?;
+    if e.provenance.builder != CEILING_BUILDER {
+        return Err("--ceiling-key: not a ceiling entry".into());
+    }
+    let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
+    *TARGET.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(CeilingTarget {
+        s0,
+        plan: std::sync::OnceLock::new(),
+    }));
+    Ok(crate::lfm::route2_key::tuple_name(&e.tuple))
+}
+
+/// The prover's ceiling target, when set.
+pub(crate) fn target() -> Option<std::sync::Arc<CeilingTarget>> {
+    TARGET.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+impl CeilingTarget {
+    /// The ceiling plan (derived once, under `with_ceiling`, as the key build derives it).
+    pub(crate) fn plan(
+        &self,
+        program: crate::block_whir::BlockProgram<'_>,
+        opts: &crate::ProofOptions,
+        format: &crate::block_whir::BlockFormat,
+    ) -> Result<&crate::lfm::whir_block::WhirBlockPlan, String> {
+        self.plan
+            .get_or_init(|| {
+                crate::lfm::whir_block::with_ceiling(|| {
+                    crate::lfm::levels::level_plan_with(
+                        program,
+                        opts,
+                        format,
+                        self.s0.view(),
+                        crate::lfm::whir_block::PreparedRootsFrom::KeyBuild,
+                        None,
+                        false,
+                    )
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+}
+
+/// ★ Lane 134: the ceiling front of B: its roots and answers (`answers_b`: B's plan's
+/// `r2_front_answers`) on the ceiling's positions, zeros at absent ones, then `desc` (the lifted
+/// descriptor arena).
+pub(crate) fn ceiling_front(
+    plan_t: &crate::lfm::whir_block::WhirBlockPlan,
+    plan_b: &crate::lfm::whir_block::WhirBlockPlan,
+    roots_b: &[multilinear::whir_commit::Commitment],
+    answers_b: &[crate::tables::types::FEE],
+    placement: &Placement,
+    desc: &[u64],
+) -> Result<Vec<crate::lfm::word::LfmWord>, String> {
+    let nb = placement.pos_of.len();
+    let (mut root_at, mut ans_at) = (vec![0usize; nb + 1], vec![0usize; nb + 1]);
+    for g in 0..nb {
+        let (r, a) = plan_b.ceiling_front_shape(g);
+        root_at[g + 1] = root_at[g] + r;
+        ans_at[g + 1] = ans_at[g] + a;
+    }
+    if root_at[nb] != roots_b.len() || ans_at[nb] != answers_b.len() {
+        return Err("route 2 ceiling: B's front shapes are not its proof's".into());
+    }
+    let zero_root: multilinear::whir_commit::Commitment =
+        [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+    let (mut roots, mut answers) = (Vec::new(), Vec::new());
+    for p in 0..placement.presence.len() {
+        let (rt, at) = plan_t.ceiling_front_shape(p);
+        match placement.group_at[p] {
+            Some(g) => {
+                if plan_b.ceiling_front_shape(g) != (rt, at) {
+                    return Err(format!("route 2 ceiling: position {p}'s front shape is not B's"));
+                }
+                roots.extend_from_slice(&roots_b[root_at[g]..root_at[g + 1]]);
+                answers.extend_from_slice(&answers_b[ans_at[g]..ans_at[g + 1]]);
+            }
+            None => {
+                roots.extend(std::iter::repeat_n(zero_root, rt));
+                answers.extend(std::iter::repeat_n(crate::tables::types::FEE::zero(), at));
+            }
+        }
+    }
+    crate::lfm::whir_block::leaf_arena_under(&roots, &answers, desc, Vec::new(), plan_t.wrap_hash())
+        .into_iter()
+        .next()
+        .ok_or_else(|| "no front".to_string())
+}
+
+/// An absent position's words: zeros of its arena length.
+pub(crate) fn absent_words(marks: &[u32], p: usize) -> Vec<crate::lfm::word::LfmWord> {
+    vec![
+        crate::lfm::word::base_word(crate::tables::types::FE::zero());
+        (marks[p + 1] - marks[p]) as usize
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -281,6 +281,12 @@ enum Commands {
         )]
         fixed: Option<String>,
 
+        /// Lane 134 (PoC): prove on route 2's fixed chain under this CEILING entry
+        /// (`fixed-key --ceiling`): level 1 is the ceiling's program, the block's groups
+        /// placed on its positions and the missing ones masked
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        ceiling_key: Option<PathBuf>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -553,6 +559,23 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse_from(args);
+    // Lane 134 (PoC): a ceiling entry for every fixed-chain prove of this process.
+    if let Commands::Prove {
+        ceiling_key: Some(path),
+        ..
+    } = &cli.command
+    {
+        match std::fs::read(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|b| prover::lfm::route2_ceiling::set_ceiling_key(&b))
+        {
+            Ok(tuple) => eprintln!("CEILING KEY {tuple}: {}", path.display()),
+            Err(e) => {
+                eprintln!("--ceiling-key: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     // Before the first proof: the posture bounds the block prover's memory
     // and selects its grind search.
     if matches!(
