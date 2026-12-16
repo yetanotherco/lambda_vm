@@ -39,6 +39,8 @@ use crate::tables::types::FE;
 /// and admission refuses a table whose degree differs ([`check_kind_degrees`]).
 pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
     Some(match kind {
+        #[cfg(feature = "route2-160")]
+        "ARITH256_WIDE" => 3,
         "BITWISE" | "BYTEWISE" | "DECODE" | "HALT" | "JUMPDEST_STEP" | "KECCAK_RC"
         | "LOCAL_BYTES" | "PAGE_P" | "PAGE_W" | "PAGE_Z" | "REGISTER" | "SHA256_K" => 2,
         "ARITH256_DIV" | "BN254" | "BSWAP64" | "DVRM" | "EQ" | "JUMPDEST" | "KECCAK_RND"
@@ -68,7 +70,9 @@ pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
         // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
         // so bound their typed bodies by the cells their class can open.
         match kind {
-            "ARITH256" | "ARITH256_DIV" => return Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize),
+            "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => {
+                return Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize);
+            }
             "BN254" => return Some(BN254_CALL_MAX_VARS),
             "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
                 return Some(crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize);

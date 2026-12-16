@@ -554,9 +554,11 @@ pub(crate) const WALK_LIST: [(&str, usize); 7] = [
     ("MEM_STORE8", 3),
     ("SHIFT", 4),
 ];
-pub(crate) const FINISH_LIST: [(&str, usize); 36] = [
+pub(crate) const FINISH_LIST: [(&str, usize); 36 + cfg!(feature = "route2-160") as usize] = [
     ("ARITH256", 1),
     ("ARITH256_DIV", 1),
+    #[cfg(feature = "route2-160")]
+    ("ARITH256_WIDE", 1),
     ("BN254", 1),
     ("BRANCH", 4),
     // The v0.3.1 guest's byte-swap call table (ECALL -24, #1078): a finish table. One a group until
@@ -924,7 +926,7 @@ impl SlotStream {
 // ======================= piece 7: slot records, schedule digest, checker =======================
 
 /// Every kind a slot record can name, by its record id (the index).
-pub(crate) const RECORD_KINDS: [&str; 46] = [
+pub(crate) const RECORD_KINDS: [&str; 46 + cfg!(feature = "route2-160") as usize] = [
     "ARITH256",
     "ARITH256_DIV",
     "BN254",
@@ -971,6 +973,8 @@ pub(crate) const RECORD_KINDS: [&str; 46] = [
     "KECCAK_RC",
     "SHA256_K",
     "BSWAP64",
+    #[cfg(feature = "route2-160")]
+    "ARITH256_WIDE",
 ];
 
 /// Bytes of one slot record: kind id, presence, log height, class, then the table's first cell in the
@@ -7027,6 +7031,29 @@ mod tests {
             "the closer off log 16"
         );
         assert!(gate, "the F certificate exceeds the note's bounds");
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_wide_arithmetic_has_one_typed_finish_slot() {
+        use crate::call_tables::ARITHMETIC_ROWS_PER_TABLE;
+        use crate::lfm::{route2_descriptor, route2_phase_c};
+
+        let kind = crate::tables::arith256_wide::NAME;
+        let table = (kind.to_string(), 5);
+        assert_eq!(class_of(std::slice::from_ref(&table), 1), Some('F'));
+        assert_eq!(class_of(&[table.clone(), table], 1), None);
+        let slots = route2_descriptor::slots_of("FW").expect("registered slot kinds");
+        let wide_slots: Vec<char> = slots
+            .into_iter()
+            .filter_map(|(class, id)| (RECORD_KINDS[id as usize] == kind).then_some(class))
+            .collect();
+        assert_eq!(wide_slots, ['F']);
+        assert_eq!(route2_phase_c::kind_degree(kind), Some(3));
+        assert_eq!(
+            route2_phase_c::kind_capacity(kind),
+            Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize)
+        );
     }
 
     #[test]
