@@ -61,6 +61,7 @@ mod pieces_tests;
 /// G0 PoC: the pinned chain's per-block-key verifier (measure only).
 #[cfg(feature = "parallel")]
 pub mod pinned_poc;
+pub(crate) mod program_cache;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
