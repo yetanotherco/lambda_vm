@@ -3002,11 +3002,6 @@ impl Worker<'_> {
                 receipts_sent: false,
                 parts_sent: false,
                 inbox: Some(&self.l1_receipts),
-                handshake: Some(super::l1split::Handshake {
-                    ready_sent: &ready_sent,
-                    go: &self.l1_go,
-                }),
-                declined: false,
             };
             let shared = multilinear::gpu::on_indexed_card(
                 card,
@@ -3023,32 +3018,37 @@ impl Worker<'_> {
                         send_ready(false)?;
                         return Ok(false);
                     }
-                    // Its groups committed now, before the coordinator's decision: the readiness
-                    // and the receipts go together once they are ([`super::l1split::Handshake`]),
-                    // then the go is awaited.
-                    let proved =
-                        crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
-                    if end.declined {
+                    send_ready(true)?;
+                    let ready_at = t.elapsed().as_secs_f64();
+                    let go = self
+                        .l1_go
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .recv_timeout(wait)
+                        .ok()
+                        .and_then(|bytes| wire::decode::<super::l1split::L1FlagMsg>(&bytes).ok())
+                        .is_some_and(|msg| msg.plan == digest && msg.yes);
+                    let decided_at = t.elapsed().as_secs_f64();
+                    if !go {
                         eprintln!(
-                            "LEVEL1 SHARE: committed and ready at {committed:.3}, the coordinator proved level 1 alone"
+                            "LEVEL1 SHARE: ready at {ready_at:.3}, the coordinator said no at {decided_at:.3}"
                         );
                         return Ok(false);
                     }
+                    let proved =
+                        crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
                     if let Err(error) = &proved {
                         eprintln!("LEVEL1 SHARE: the proof failed after the go: {error}");
                         end.abstain();
                     }
                     proved?;
-                    let stamps = crate::lfm::wlfm::take_wlfm_stamps().unwrap_or_default();
                     eprintln!(
-                        "LEVEL1 SHARE worker {worker:?} of {} groups: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {filled_at:.3} (fill {:.3}) | committed {committed:.3} own commit {:.3} open {:.3} proved {:.3}",
+                        "LEVEL1 SHARE worker {worker:?} of {} groups: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {filled_at:.3} (fill {:.3}) | committed {committed:.3} ready {ready_at:.3} go {decided_at:.3} proved {:.3}",
                         build.artifacts.sizes.len(),
                         programmed + at[0],
                         programmed + at[1],
                         programmed + at[2],
                         at[3] - at[2],
-                        stamps.phase_a,
-                        stamps.phase_b,
                         t.elapsed().as_secs_f64()
                     );
                     Ok(true)
