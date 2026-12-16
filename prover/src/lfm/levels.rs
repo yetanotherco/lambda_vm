@@ -1157,7 +1157,7 @@ pub(crate) fn level_plan_measured(
 /// before the derivation emits anything; `measure` as
 /// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
-fn level_plan_with(
+pub(crate) fn level_plan_with(
     program: crate::block_whir::BlockProgram<'_>,
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,

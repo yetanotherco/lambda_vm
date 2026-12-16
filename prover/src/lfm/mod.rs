@@ -78,6 +78,7 @@ pub mod proof_arena;
 pub(crate) mod route2_admit;
 pub(crate) mod route2_bin;
 pub(crate) mod route2_catalog;
+pub(crate) mod route2_ceiling;
 pub(crate) mod route2_counts;
 pub(crate) mod route2_descriptor;
 pub(crate) mod route2_digests;

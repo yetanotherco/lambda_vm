@@ -3035,6 +3035,19 @@ impl WhirBlockPlan {
 
     /// Where group `g`'s first root sits among the proof's roots: one a
     /// round-0 tree of every group before it.
+    /// Lane 134: group `g`'s carried root count and commit-time answer slots (the front's
+    /// shape a group), and the route-2 leaf's class sequence.
+    pub(crate) fn ceiling_front_shape(&self, g: usize) -> (usize, usize) {
+        (
+            self.trees(&self.frame.stack_layouts[g]).len(),
+            self.answer_slots(g),
+        )
+    }
+
+    pub(crate) fn r2_classes(&self) -> Option<&str> {
+        self.route2_leaf.as_ref().map(|l| l.classes.as_str())
+    }
+
     pub(super) fn root_start(&self, g: usize) -> usize {
         self.frame.stack_layouts[..g]
             .iter()
