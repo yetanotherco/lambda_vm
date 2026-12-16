@@ -114,9 +114,14 @@ impl Catalog {
     /// The READY set is exactly `loaded` (the verifier's LOADED names): each
     /// one's BLAKE3 read from its pinned file; every other pinned entry is
     /// removed, so no later step can take it for ready.
-    fn set_loaded(&self, loaded: &BTreeSet<String>) -> Result<(), String> {
+    fn set_loaded(
+        &self,
+        loaded: &BTreeSet<String>,
+        provisional: &BTreeSet<String>,
+    ) -> Result<Vec<String>, String> {
         let mut ready = BTreeMap::new();
-        for name in loaded {
+        let mut not_loaded = Vec::new();
+        for name in loaded.difference(provisional) {
             let bytes = read_capped(&self.path(name), MAX_ENTRY_BYTES)?;
             ready.insert(name.clone(), blake3::hash(&bytes).to_hex().to_string());
         }
@@ -125,13 +130,33 @@ impl Catalog {
             .filter_map(|e| e.ok().map(|e| e.path()))
         {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            if !ready.contains_key(stem) {
-                eprintln!("FIXED ENTRY NOT LOADED {}: removed", path.display());
+            if !ready.contains_key(stem) && !provisional.contains(stem) {
+                // An entry the verifier would not load: its blocks are now
+                // posted before their check (the missing-entry policy).
+                eprintln!(
+                    "ETHPROOFS ALERT FIXED ENTRY NOT LOADED {}: removed; its blocks are posted \
+                     before their check",
+                    path.display()
+                );
+                not_loaded.push(stem.to_owned());
                 remove_pinned(&path)?;
             }
         }
         *self.lock() = ready;
-        Ok(())
+        Ok(not_loaded)
+    }
+
+    /// Rewrite the run's manifest at once (a temporary file renamed over
+    /// it): a verifier that reads it meanwhile sees the old or the new text.
+    fn rewrite_manifest(&self, text: &str) -> Result<(), String> {
+        let tmp = self.manifest.with_extension("tmp");
+        fs::write(&tmp, text)
+            .and_then(|()| fs::rename(&tmp, &self.manifest))
+            .map_err(|e| format!("cannot rewrite {}: {e}", self.manifest.display()))
+    }
+
+    fn manifest_line(name: &str, bytes: &[u8]) -> String {
+        format!("{:x}  {name}.r2fk\n", Sha256::digest(bytes))
     }
 
     /// Pin an entry derived during the run: written read-only into the run's
@@ -144,13 +169,29 @@ impl Catalog {
             return Err(format!("the entry {name} is ready already"));
         }
         write_read_only(&self.path(name), bytes)?;
-        let sha = format!("{:x}", Sha256::digest(bytes));
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&self.manifest)
-            .and_then(|mut m| writeln!(m, "{sha}  {name}.r2fk"))
-            .map_err(|e| format!("cannot append to {}: {e}", self.manifest.display()))?;
+        let mut text = String::from_utf8(read_capped(&self.manifest, MAX_MANIFEST_BYTES)?)
+            .map_err(|_| "the run's manifest is not UTF-8".to_string())?;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&Self::manifest_line(name, bytes));
+        self.rewrite_manifest(&text)?;
         Ok(blake3::hash(bytes).to_hex().to_string())
+    }
+
+    /// Undo [`Self::pin`] of `bytes` under `name`: the manifest line goes,
+    /// the pinned file moves to `to` (kept as evidence).
+    fn unpin(&self, name: &str, bytes: &[u8], to: &Path) -> Result<(), String> {
+        let line = Self::manifest_line(name, bytes);
+        let text = String::from_utf8(read_capped(&self.manifest, MAX_MANIFEST_BYTES)?)
+            .map_err(|_| "the run's manifest is not UTF-8".to_string())?;
+        self.rewrite_manifest(&text.replacen(&line, "", 1))?;
+        let path = self.path(name);
+        if let Some(parent) = to.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::copy(&path, to);
+        remove_pinned(&path)
     }
 
     /// Pin the operator's entries and manifest into `run_dir`: every
@@ -274,6 +315,12 @@ pub struct ResidentVerifier {
     catalog: Catalog,
     log: PathBuf,
     session: Option<Session>,
+    /// Derived entries pinned and not yet checked: never READY, even when a
+    /// restart loads them.
+    provisional: BTreeSet<String>,
+    /// What the last start loaded, and what it would not.
+    loaded: BTreeSet<String>,
+    not_loaded: Vec<String>,
 }
 
 impl ResidentVerifier {
@@ -284,6 +331,9 @@ impl ResidentVerifier {
             catalog,
             log: log.to_owned(),
             session: None,
+            provisional: BTreeSet::new(),
+            loaded: BTreeSet::new(),
+            not_loaded: Vec::new(),
         };
         verifier.restart()?;
         Ok(verifier)
@@ -357,10 +407,14 @@ impl ResidentVerifier {
             }
         };
         self.session = Some((child, stdin, rx));
-        if let Err(why) = ready.and_then(|()| self.catalog.set_loaded(&loaded)) {
-            self.stop();
-            return Err(why);
+        match ready.and_then(|()| self.catalog.set_loaded(&loaded, &self.provisional)) {
+            Ok(not_loaded) => self.not_loaded = not_loaded,
+            Err(why) => {
+                self.stop();
+                return Err(why);
+            }
         }
+        self.loaded = loaded.clone();
         eprintln!(
             "Fixed entries ready: {} ({})",
             loaded.len(),
@@ -428,6 +482,28 @@ impl ResidentVerifier {
             .catalog
             .digest(name)
             .ok_or_else(|| format!("no ready entry {name}"))?;
+        self.verify_entry(
+            name,
+            path,
+            proof_blake3,
+            compression,
+            &entry_blake3,
+            timeout,
+        )
+    }
+
+    /// [`Self::verify`] under the entry whose bytes hash to `entry_blake3`
+    /// (a provisional one, too).
+    fn verify_entry(
+        &mut self,
+        name: &str,
+        path: &str,
+        proof_blake3: &str,
+        compression: u8,
+        entry_blake3: &str,
+        timeout: Duration,
+    ) -> Result<Accepted, String> {
+        let entry_blake3 = entry_blake3.to_owned();
         let expected = Expected {
             proof_blake3: proof_blake3.to_owned(),
             entry_blake3,
@@ -447,36 +523,114 @@ impl ResidentVerifier {
         &self.catalog
     }
 
-    /// Load the entry `name`, pinned since the start (`+<name>`), whose bytes
-    /// hash to `digest`; READY once LOADED.
-    pub fn load(&mut self, name: &str, digest: &str, timeout: Duration) -> Result<(), String> {
-        catalog_name(name).ok_or_else(|| format!("{name:?} is not a catalog name"))?;
+    /// The operator's entries the last start would not load.
+    pub fn not_loaded(&self) -> &[String] {
+        &self.not_loaded
+    }
+
+    /// A derived entry, checked on the posted file it was derived from, all
+    /// under this one lock: pinned (file and manifest line), loaded
+    /// (`+<name>`), the file verified under it and its verdict checked by
+    /// `check` (block and chain); READY only when both pass, else unpinned
+    /// (moved to `quarantine`). `Ok(Err(_))`: the file was refused (an
+    /// invalid proof, or an entry not to trust); `Err`: the check was not done.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_derived(
+        &mut self,
+        name: &str,
+        bytes: &[u8],
+        proof: &Path,
+        proof_blake3: &str,
+        compression: u8,
+        quarantine: &Path,
+        timeout: Duration,
+        check: impl FnOnce(&Accepted) -> Result<(), String>,
+    ) -> Result<Result<Accepted, String>, String> {
+        let path = proof
+            .to_str()
+            .filter(|p| !p.contains(['\n', '\r', '\t']))
+            .ok_or("fixed proof paths must be UTF-8 without tabs or line breaks")?
+            .to_owned();
+        let digest = self.catalog.pin(name, bytes)?;
+        self.provisional.insert(name.to_owned());
+        let result = self.load_provisional(name, timeout).and_then(|()| {
+            match self.verify_entry(name, &path, proof_blake3, compression, &digest, timeout) {
+                Ok(accepted) => Ok(check(&accepted).map(|()| accepted)),
+                // A refusal is the file's verdict; anything else is the
+                // conversation's.
+                Err(why) if why.starts_with("refused: ") => Ok(Err(why)),
+                Err(why) => Err(why),
+            }
+        });
+        self.provisional.remove(name);
+        match result {
+            Ok(Ok(accepted)) => {
+                self.catalog.lock().insert(name.to_owned(), digest);
+                Ok(Ok(accepted))
+            }
+            other => {
+                self.catalog.unpin(name, bytes, quarantine)?;
+                eprintln!(
+                    "ETHPROOFS FIXED ENTRY QUARANTINED {name}: not ready; kept at {}",
+                    quarantine.display()
+                );
+                other
+            }
+        }
+    }
+
+    fn load_provisional(&mut self, name: &str, timeout: Duration) -> Result<(), String> {
         if self.session.is_none() {
             // A new session loads every pinned entry, this one among them.
             self.restart()?;
-        } else {
-            let line = self.ask_retry(&format!("+{name}"), timeout)?;
-            if !line.starts_with(&format!("FIXED VERIFIER LOADED {name} ")) {
-                return Err(format!("the fixed verifier did not load {name}: {line}"));
-            }
-            self.catalog
-                .lock()
-                .insert(name.to_owned(), digest.to_owned());
+            return if self.loaded.contains(name) {
+                Ok(())
+            } else {
+                Err(format!("the fixed verifier did not load {name}"))
+            };
         }
-        match self.catalog.digest(name) {
-            Some(d) if d == digest => Ok(()),
-            Some(_) => Err(format!("the loaded entry {name} is not the derived one")),
-            None => Err(format!("the fixed verifier did not load {name}")),
+        let line = self.ask_retry(&format!("+{name}"), timeout)?;
+        if line.starts_with(&format!("FIXED VERIFIER LOADED {name} ")) {
+            Ok(())
+        } else {
+            Err(format!("the fixed verifier did not load {name}: {line}"))
+        }
+    }
+}
+
+/// Deadlines of the derive host's steps (`cli fixed-key` takes 31-50 s and
+/// its audit as long again; a copy is a few hundred KB).
+pub const STEP_DEADLINE: Duration = Duration::from_secs(60);
+pub const BUILD_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Why a derivation did not give an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeriveError {
+    /// ssh or scp could not reach the derive host (ssh's exit 255, or a copy
+    /// that failed): worth one retry.
+    Down(String),
+    /// A step ran past its deadline and was killed.
+    TimedOut(String),
+    /// The host answered and the derivation or its audit failed, or the host
+    /// runs another cli build than the verifier's.
+    Failed(String),
+}
+
+impl std::fmt::Display for DeriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Down(why) | Self::TimedOut(why) | Self::Failed(why) => f.write_str(why),
         }
     }
 }
 
 /// Where a missing entry is derived: an ssh destination (`[user@]host`, or
 /// `ssh://[user@]host[:port]`) that is neither the coordinator nor a worker,
-/// and the path of a cuda-less `cli` there of the verifier's build (the
-/// entry's chain-code stamp names its features). The derivation is the
-/// verifier's own: `cli fixed-key` from the trusted ELF and the file's
-/// statement.
+/// and the path of the cuda-less `cli` there, the verifier's build (checked
+/// by digest). The derivation is the verifier's own: `cli fixed-key` from
+/// the trusted ELF and the file's statement, then audited there by `cli
+/// verify --fixed-key --check-key` (the chain re-derived from the ELF and the
+/// entry's statement, every field compared) before the client takes it.
 #[derive(Clone, Debug)]
 pub struct DeriveHost {
     pub host: String,
@@ -484,6 +638,13 @@ pub struct DeriveHost {
     /// The `ssh` and `scp` programs (stand-ins in tests).
     pub ssh: PathBuf,
     pub scp: PathBuf,
+    /// The deadline of `cli fixed-key` and of its audit ([`BUILD_DEADLINE`]).
+    pub build_deadline: Duration,
+}
+
+/// A word quoted for the remote shell.
+fn quoted(word: &str) -> String {
+    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 impl DeriveHost {
@@ -493,13 +654,30 @@ impl DeriveHost {
             cli,
             ssh: "ssh".into(),
             scp: "scp".into(),
+            build_deadline: BUILD_DEADLINE,
         }
     }
 
-    fn ssh(&self) -> Command {
+    const ALIVE: [&'static str; 8] = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=20",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ];
+
+    fn ssh(&self, remote: String) -> Command {
         let mut c = Command::new(&self.ssh);
-        c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
-            .arg(&self.host);
+        c.args(Self::ALIVE).arg(&self.host).arg(remote);
+        c
+    }
+
+    fn scp(&self) -> Command {
+        let mut c = Command::new(&self.scp);
+        c.arg("-q").args(Self::ALIVE);
         c
     }
 
@@ -517,34 +695,109 @@ impl DeriveHost {
         (port, format!("{host}:{path}"))
     }
 
-    fn run(mut command: Command, what: &str, log: &Path) -> Result<String, String> {
-        let out = without_secrets(&mut command)
+    /// One step under `deadline`: its stdout, or why not. Output goes to
+    /// files (no pipe can stall the wait); a step past its deadline is killed.
+    fn run(
+        command: Command,
+        what: &str,
+        log: &Path,
+        deadline: Duration,
+    ) -> Result<String, DeriveError> {
+        Self::exec(command, what, log, deadline)?.1
+    }
+
+    /// [`Self::run`] with the stdout kept on failure too.
+    fn exec(
+        mut command: Command,
+        what: &str,
+        log: &Path,
+        deadline: Duration,
+    ) -> Result<(String, Result<String, DeriveError>), DeriveError> {
+        use wait_timeout::ChildExt;
+        let out_path = log.with_extension("step.out");
+        let err_path = log.with_extension("step.err");
+        let failed = |why: String| DeriveError::Failed(format!("{what}: {why}"));
+        let out = fs::File::create(&out_path).map_err(|e| failed(e.to_string()))?;
+        let err = fs::File::create(&err_path).map_err(|e| failed(e.to_string()))?;
+        let mut child = without_secrets(&mut command)
             .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("{what}: {e}"))?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .map_err(|e| failed(e.to_string()))?;
+        let status = child
+            .wait_timeout(deadline)
+            .map_err(|e| failed(e.to_string()))?;
+        let status = match status {
+            Some(status) => Some(status),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                None
+            }
+        };
+        let stdout = fs::read_to_string(&out_path).unwrap_or_default();
+        let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&err_path);
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
-            let _ = writeln!(f, "== {what}\n{text}");
+            let _ = writeln!(f, "== {what} ({status:?})\n{stdout}{stderr}");
         }
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let tail = || {
+            // The last line of stderr, else of stdout.
+            stderr
+                .lines()
+                .rev()
+                .chain(stdout.lines().rev())
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_owned()
+        };
+        let result = match status {
+            None => Err(DeriveError::TimedOut(format!(
+                "{what}: no answer in {} s",
+                deadline.as_secs()
+            ))),
+            Some(s) if s.success() => Ok(stdout.clone()),
+            // ssh's own failure (the host unreachable, refused, dropped).
+            Some(s) if s.code() == Some(255) => Err(DeriveError::Down(format!(
+                "{what}: the derive host is unreachable: {}",
+                tail()
+            ))),
+            Some(s) => Err(DeriveError::Failed(format!(
+                "{what} failed ({s}): {}",
+                tail()
+            ))),
+        };
+        Ok((stdout, result))
+    }
+
+    /// The SHA-256 of the derive host's cli.
+    pub fn cli_digest(&self, log: &Path) -> Result<String, DeriveError> {
+        let out = Self::run(
+            self.ssh(format!("sha256sum -- {}", quoted(&self.cli))),
+            "derive: cli digest",
+            log,
+            STEP_DEADLINE,
+        )?;
+        let digest = out.split_whitespace().next().unwrap_or("");
+        if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(digest.to_ascii_lowercase())
         } else {
-            Err(format!(
-                "{what} failed ({}); see {}",
-                out.status,
-                log.display()
-            ))
+            Err(DeriveError::Failed(format!(
+                "derive: no digest of {}: {}",
+                self.cli,
+                out.trim()
+            )))
         }
     }
 
     /// Derive the entry `name` of the fixed file `proof` (block `block`) on
-    /// the derive host: the ELF and the file go to a fresh directory there,
-    /// `cli fixed-key` builds the entry, which comes back as bytes; the
-    /// directory is removed. The built entry must carry `name`.
+    /// the derive host and audit it there: the ELF and the file go to a fresh
+    /// directory, `cli fixed-key` builds the entry (it must carry `name`),
+    /// `cli verify --fixed-key --check-key` re-derives and compares it, and the
+    /// entry comes back as bytes; the directory is removed. Every step has a
+    /// deadline.
     pub fn derive(
         &self,
         elf: &Path,
@@ -552,53 +805,102 @@ impl DeriveHost {
         block: u64,
         name: &str,
         log: &Path,
-    ) -> Result<Vec<u8>, String> {
-        let mut mk = self.ssh();
-        mk.args(["mktemp", "-d", "/tmp/ethproofs-derive.XXXXXX"]);
-        let dir = Self::run(mk, "derive: mktemp", log)?.trim().to_owned();
-        if !dir.starts_with("/tmp/ethproofs-derive.") || dir.contains(char::is_whitespace) {
-            return Err(format!("derive: unexpected directory {dir:?}"));
+    ) -> Result<Vec<u8>, DeriveError> {
+        let dir = Self::run(
+            self.ssh("mktemp -d /tmp/ethproofs-derive.XXXXXX".into()),
+            "derive: mktemp",
+            log,
+            STEP_DEADLINE,
+        )?
+        .trim()
+        .to_owned();
+        if !dir.starts_with("/tmp/ethproofs-derive.")
+            || !dir[22..].bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(DeriveError::Failed(format!(
+                "derive: unexpected directory {dir:?}"
+            )));
         }
         let result = (|| {
             let (port, target) = self.scp_target(&format!("{dir}/"));
-            let mut up = Command::new(&self.scp);
-            up.args(["-q", "-o", "BatchMode=yes"])
-                .args(&port)
-                .arg(elf)
-                .arg(proof)
-                .arg(&target);
-            Self::run(up, "derive: upload", log)?;
-            let elf_name = elf.file_name().and_then(|n| n.to_str()).ok_or("ELF name")?;
-            let proof_name = proof
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or("proof name")?;
-            let mut build = self.ssh();
-            build.arg(format!(
-                "{} fixed-key {dir}/{elf_name} --proof {dir}/{proof_name} --block {block} -o {dir}/entry.r2fk",
-                self.cli
-            ));
-            let built = Self::run(build, "derive: fixed-key", log)?;
+            let mut up = self.scp();
+            up.args(&port).arg(elf).arg(proof).arg(&target);
+            // A copy that failed is the host's or the link's.
+            Self::run(up, "derive: upload", log, STEP_DEADLINE).map_err(down)?;
+            let file_name = |p: &Path| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| quoted(&format!("{dir}/{n}")))
+                    .ok_or_else(|| DeriveError::Failed(format!("derive: no name {}", p.display())))
+            };
+            let (elf_at, proof_at) = (file_name(elf)?, file_name(proof)?);
+            let cli = quoted(&self.cli);
+            let entry_at = quoted(&format!("{dir}/entry.r2fk"));
+            let built = Self::run(
+                self.ssh(format!(
+                    "{cli} fixed-key {elf_at} --proof {proof_at} --block {block} -o {entry_at}"
+                )),
+                "derive: fixed-key",
+                log,
+                self.build_deadline,
+            )?;
             if !built.contains(&format!("| entry {name} |")) {
-                return Err(format!(
+                return Err(DeriveError::Failed(format!(
                     "derive: the built entry is not {name}: {}",
                     built.trim()
-                ));
+                )));
+            }
+            // The audit: the entry's chain re-derived and every field
+            // compared. Its load line comes before the verify, so a refused
+            // proof under an audited entry is the proof's (checked here).
+            let (out, audit) = Self::exec(
+                self.ssh(format!(
+                    "{cli} verify {proof_at} {elf_at} --fixed-key {entry_at} --check-key --time"
+                )),
+                "derive: audit",
+                log,
+                self.build_deadline,
+            )?;
+            let audited = out
+                .lines()
+                .any(|l| l.starts_with("FIXED KEY LOAD:") && l.contains("| check-key true |"));
+            match audit {
+                // Audited; a refused proof is left to the client's own check.
+                Ok(_) | Err(DeriveError::Failed(_)) if audited => {}
+                Ok(_) => {
+                    return Err(DeriveError::Failed(
+                        "derive: the audit printed no audited load".into(),
+                    ));
+                }
+                Err(DeriveError::Failed(why)) => {
+                    return Err(DeriveError::Failed(format!(
+                        "derive: the audit refused the entry: {why}"
+                    )));
+                }
+                Err(e) => return Err(e),
             }
             let (port, target) = self.scp_target(&format!("{dir}/entry.r2fk"));
             let local = log.with_extension("r2fk");
-            let mut down = Command::new(&self.scp);
-            down.args(["-q", "-o", "BatchMode=yes"])
-                .args(&port)
-                .arg(&target)
-                .arg(&local);
-            Self::run(down, "derive: download", log)?;
-            read_capped(&local, MAX_ENTRY_BYTES)
+            let mut back = self.scp();
+            back.args(&port).arg(&target).arg(&local);
+            Self::run(back, "derive: download", log, STEP_DEADLINE).map_err(down)?;
+            read_capped(&local, MAX_ENTRY_BYTES).map_err(DeriveError::Failed)
         })();
-        let mut rm = self.ssh();
-        rm.args(["rm", "-rf", &dir]);
-        let _ = Self::run(rm, "derive: clean", log);
+        let _ = Self::run(
+            self.ssh(format!("rm -rf {}", quoted(&dir))),
+            "derive: clean",
+            log,
+            STEP_DEADLINE,
+        );
         result
+    }
+}
+
+/// A copy's failure is the host's or the link's.
+fn down(e: DeriveError) -> DeriveError {
+    match e {
+        DeriveError::Failed(why) => DeriveError::Down(why),
+        other => other,
     }
 }
 
@@ -730,6 +1032,8 @@ mod tests {
         assert_eq!(v.catalog().digest(TIGHT), Some(b3(b"tight")));
         assert!(v.catalog().digest(OVER).is_none());
         assert!(!v.catalog().entries.join(format!("{OVER}.r2fk")).exists());
+        // An operator entry it would not load is named (alerted).
+        assert_eq!(v.not_loaded(), [OVER]);
     }
 
     /// One process for every file; the accepted line must echo the posted
@@ -768,35 +1072,84 @@ mod tests {
         assert!(v.verify(TIGHT, Path::new("/p/\t4"), "P", 5, t).is_err());
     }
 
-    /// A derived entry: pinned (file and manifest line), ready only once the
-    /// verifier loads it; a ready name is not pinned again.
+    /// A derived entry is checked on its own file under the lock: pinned
+    /// (file and one manifest line, written whole), loaded, verified; READY
+    /// only once that check passes. A ready name is not pinned again; a
+    /// restart reloads it.
     #[cfg(unix)]
     #[test]
-    fn a_derived_entry_is_ready_once_loaded() {
+    fn a_derived_entry_is_ready_only_after_its_check() {
         let dir = tempfile::tempdir().unwrap();
         let mut v = started(dir.path());
         let catalog = v.catalog().clone();
-        let digest = catalog.pin(PAIR, b"derived").unwrap();
-        assert_eq!(digest, b3(b"derived"));
-        assert!(catalog.digest(PAIR).is_none(), "pinned is not ready");
-        let text = fs::read_to_string(&catalog.manifest).unwrap();
-        assert!(text.contains(&format!("{:x}  {PAIR}.r2fk", Sha256::digest(b"derived"))));
-        fs::write(dir.path().join(format!("b3_{PAIR}")), &digest).unwrap();
-        v.load(PAIR, &digest, Duration::from_secs(5)).unwrap();
+        let t = Duration::from_secs(5);
+        fs::write(dir.path().join(format!("b3_{PAIR}")), b3(b"derived")).unwrap();
+        let q = dir.path().join("q/x.r2fk");
+        let accepted = v
+            .check_derived(PAIR, b"derived", Path::new("/p/5"), "P", 5, &q, t, |a| {
+                assert!(v_ready_is_none(&catalog), "not ready during its check");
+                assert_eq!(a.block_hash, [0x11; 32]);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.ms, 40);
         assert_eq!(
             catalog.digest(PAIR),
-            Some(digest.clone()),
+            Some(b3(b"derived")),
             "shared by clones"
         );
-        v.verify(PAIR, Path::new("/p/5"), "P", 5, Duration::from_secs(5))
-            .unwrap();
+        let text = fs::read_to_string(&catalog.manifest).unwrap();
+        assert!(text.ends_with(&format!("{:x}  {PAIR}.r2fk\n", Sha256::digest(b"derived"))));
+        assert!(
+            !catalog.manifest.with_extension("tmp").exists(),
+            "renamed over"
+        );
         assert!(catalog.pin(PAIR, b"again").is_err());
         assert!(catalog.pin("../x", b"x").is_err());
-        // A restart reloads the pinned set, the derived entry among them.
         v.stop();
-        v.verify(PAIR, Path::new("/p/6"), "P", 5, Duration::from_secs(5))
-            .unwrap();
+        v.verify(PAIR, Path::new("/p/6"), "P", 5, t).unwrap();
         assert_eq!(catalog.names(), [PAIR, TIGHT]);
+    }
+
+    fn v_ready_is_none(catalog: &Catalog) -> bool {
+        catalog.digest(PAIR).is_none()
+    }
+
+    /// A derived entry whose own check fails is quarantined: not ready, its
+    /// manifest line gone, its file moved out of the entries; a later
+    /// restart does not load it.
+    #[cfg(unix)]
+    #[test]
+    fn a_derived_entry_that_fails_its_check_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = started(dir.path());
+        let catalog = v.catalog().clone();
+        let before = fs::read_to_string(&catalog.manifest).unwrap();
+        fs::write(dir.path().join(format!("b3_{PAIR}")), b3(b"derived")).unwrap();
+        let q = dir.path().join("q/pair-7.r2fk");
+        let refused = v
+            .check_derived(
+                PAIR,
+                b"derived",
+                Path::new("/p/7"),
+                "P",
+                5,
+                &q,
+                Duration::from_secs(5),
+                |_| Err("the verified output names block 0x22".into()),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(refused.contains("0x22"), "{refused}");
+        assert!(catalog.digest(PAIR).is_none());
+        assert_eq!(fs::read_to_string(&catalog.manifest).unwrap(), before);
+        assert!(!catalog.entries.join(format!("{PAIR}.r2fk")).exists());
+        assert_eq!(fs::read(&q).unwrap(), b"derived");
+        v.stop();
+        v.verify(TIGHT, Path::new("/p/8"), "P", 5, Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(catalog.names(), [TIGHT]);
     }
 
     #[test]

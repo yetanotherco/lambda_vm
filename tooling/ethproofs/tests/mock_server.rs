@@ -1552,7 +1552,10 @@ fn fixed_tools(dir: &Path, verified_hash: [u8; 32], enrolled: bool) -> Tools {
            *) n="${{line%%	*}}"; p="${{line#*	}}"; [ -e "$p" ]
               echo "FIXED VERIFY ACCEPTED 1.00 ms $n chain {MAINNET} blake3 {proof_b3} entry $(b3 "$4/$n.r2fk") compression 2 output {output}";;
          esac; done;;
-  fixed-key) [ "$3 $5 $7" = "--proof --block -o" ]; [ "$6" = {BLOCK} ]; [ -e "$4" ]
+  verify) case "$*" in *--check-key*) [ -e "$2" ]
+           echo "FIXED KEY LOAD: read 0.0 s | entry load 1.0 s | check-key true | keyed false | tuple t | entry 13 B | RAYON_NUM_THREADS unset"
+           echo "FIXED VERIFY ACCEPTED (1 B) $2";; *) exit 64;; esac;;
+  fixed-key) [ "$3 $5 $7" = "--proof --block -o" ]; [ -e "$4" ]
          printf 'derived entry' > "$8"
          echo "FIXED KEY BUILT: 13 B | levels 3 | compression 2 | build 0.01 s | entry {FIXED_ENTRY} | $8";;
   *) exit 64;;
@@ -1567,11 +1570,11 @@ esac"#,
         ethproofs_client::fixed::DeriveHost::new("derive".into(), tools.cli.display().to_string());
     // `ssh -o .. -o .. derive CMD` runs CMD here; `scp` copies with the
     // `derive:` prefix dropped.
-    derive.ssh = script(dir, "ssh", r#"shift 5; exec sh -c "$*""#);
+    derive.ssh = script(dir, "ssh", r#"shift 9; exec sh -c "$*""#);
     derive.scp = script(
         dir,
         "scp",
-        r#"shift 3; args=""; for a in "$@"; do args="$args '${a#derive:}'"; done; eval "cp $args""#,
+        r#"shift 9; args=""; for a in "$@"; do args="$args '${a#derive:}'"; done; eval "cp $args""#,
     );
     tools.derive = Some(derive);
     tools.fixed = Some(
@@ -1683,7 +1686,7 @@ fn a_fixed_file_of_a_missing_entry_is_posted_then_derived_and_verified() {
         derived.contains(&format!(
             "ETHPROOFS FIXED VERIFIED AFTER POST block {BLOCK} proof_id 5: entry {FIXED_ENTRY} ({})",
             blake3::hash(b"derived entry").to_hex()
-        )) && derived.contains("entry derived and loaded"),
+        )) && derived.contains("entry derived and audited"),
         "{derived}"
     );
     let catalog = tools.fixed.as_ref().unwrap();
@@ -1715,17 +1718,38 @@ fn a_posted_fixed_file_that_fails_after_derivation_is_logged() {
     assert!(
         derived.contains(&format!(
             "ETHPROOFS VERIFY FAILED AFTER POST block {BLOCK} proof_id 5: the verified output names block 0x2222"
-        )),
+        )) && derived.contains("the derived entry is quarantined"),
         "{derived}"
+    );
+    // Quarantined: not ready, not in the run's manifest, kept apart.
+    let catalog = tools.fixed.as_ref().unwrap();
+    assert!(catalog.digest(FIXED_ENTRY).is_none());
+    assert_eq!(std::fs::read_to_string(&catalog.manifest).unwrap(), "");
+    assert!(
+        dir.path()
+            .join(format!(
+                "work/fixed-derive/quarantine/{FIXED_ENTRY}-{BLOCK}.r2fk"
+            ))
+            .exists()
     );
 }
 
-/// A derive host that fails: the file is posted, the failure logged.
+/// A derive host that is down: the client still starts (an alert), the
+/// file is posted, and after one retry the outcome is DERIVE HOST DOWN, not a
+/// verify failure.
 #[test]
-fn a_failed_derivation_is_logged_after_the_post() {
+fn a_derive_host_outage_is_its_own_outcome_after_one_retry() {
     let dir = tempfile::tempdir().unwrap();
     let mut tools = fixed_tools(dir.path(), HASH, false);
-    tools.derive.as_mut().unwrap().ssh = script(dir.path(), "ssh-down", "exit 255");
+    let count = dir.path().join("ssh-count");
+    tools.derive.as_mut().unwrap().ssh = script(
+        dir.path(),
+        "ssh-down",
+        &format!(
+            "echo x >> '{}'; echo 'connect: refused' >&2; exit 255",
+            count.display()
+        ),
+    );
     let mut job = job(dir.path());
     let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
     let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
@@ -1736,9 +1760,127 @@ fn a_failed_derivation_is_logged_after_the_post() {
     let derived = derive_log(dir.path());
     assert!(
         derived.contains(&format!(
-            "ETHPROOFS VERIFY FAILED AFTER POST block {BLOCK} proof_id 5: derive: mktemp failed"
+            "ETHPROOFS FIXED DERIVE HOST DOWN block {BLOCK} proof_id 5: derive: cli digest"
+        )),
+        "{derived}"
+    );
+    assert!(!derived.contains("VERIFY FAILED"), "{derived}");
+    // The start's digest check, then the task's check and its one retry.
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 3);
+    assert!(tools.fixed.as_ref().unwrap().digest(FIXED_ENTRY).is_none());
+}
+
+/// A derivation that stalls is killed at its deadline: a TIMED OUT outcome,
+/// and the run does not hang.
+#[test]
+fn a_stalled_derivation_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    let cli = std::fs::read_to_string(&tools.cli)
+        .unwrap()
+        .replace("  fixed-key) ", "  fixed-key) sleep 30; ");
+    std::fs::write(&tools.cli, cli).unwrap();
+    tools.derive.as_mut().unwrap().build_deadline = Duration::from_secs(1);
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    let start = std::time::Instant::now();
+    run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
+    let derived = derive_log(dir.path());
+    assert!(
+        derived.contains(&format!(
+            "ETHPROOFS FIXED DERIVE TIMED OUT block {BLOCK} proof_id 5: derive: fixed-key: no answer in 1 s"
+        )),
+        "{derived}"
+    );
+}
+
+/// The derive host must run the verifier's cli build: another refuses the
+/// start. (Next: an entry its audit refuses is a DERIVE FAILED outcome,
+/// never ready.)
+#[test]
+fn the_derive_cli_must_be_the_verifiers_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    let other = script(dir.path(), "other-cli", "exit 1");
+    tools.derive.as_mut().unwrap().cli = other.display().to_string();
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    let error = run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new()).unwrap_err();
+    assert!(error.contains("is not the verifier's build"), "{error}");
+}
+
+#[test]
+fn an_entry_the_derive_audit_refuses_is_never_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    let cli = std::fs::read_to_string(&tools.cli).unwrap().replace(
+        "  verify) case",
+        "  verify) echo 'entry mismatch: level 2' >&2; exit 1; case",
+    );
+    std::fs::write(&tools.cli, cli).unwrap();
+    let mut job = job(dir.path());
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    let derived = derive_log(dir.path());
+    assert!(
+        derived.contains(&format!(
+            "ETHPROOFS FIXED DERIVE FAILED block {BLOCK} proof_id 5: derive: the audit refused the entry"
         )),
         "{derived}"
     );
     assert!(tools.fixed.as_ref().unwrap().digest(FIXED_ENTRY).is_none());
+}
+
+/// A check left by a stopped client (persisted beside the runs) is resumed
+/// by the next start, before its own blocks.
+#[test]
+fn a_queued_check_resumes_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tools = fixed_tools(dir.path(), HASH, false);
+    let mut job = job(dir.path());
+    let pending = dir.path().join("fixed-pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let mut fixed = proof();
+    fixed[8] = 6;
+    let b3 = blake3::hash(&fixed).to_hex().to_string();
+    let key = format!("99-{}", &b3[..16]);
+    std::fs::write(pending.join(format!("{key}.bin")), &fixed).unwrap();
+    let task = serde_json::json!({
+        "block": 99, "name": FIXED_ENTRY, "proof_blake3": b3, "compression": 2,
+        "expected_hash": format!("0x{}", "11".repeat(32)), "proof_id": "7",
+        "elf_blake3": blake3::hash(b"\x7fELF fake").to_hex().to_string(),
+    });
+    std::fs::write(pending.join(format!("{key}.json")), task.to_string()).unwrap();
+    let _rpc = from_rpc(dir.path(), &mut tools, &mut job, vec![(200, HEADER); 2]);
+    let mock = Mock::start(vec![(200, r#"{"proof_id": 5}"#); 3]);
+    run_block(&job, &tools, &mut http(&mock.url), &mut Vec::new())
+        .unwrap()
+        .unwrap();
+    let derived = derive_log(dir.path());
+    let resumed = derived
+        .find("ETHPROOFS FIXED VERIFIED AFTER POST block 99 proof_id 7")
+        .unwrap_or_else(|| panic!("{derived}"));
+    let own = derived
+        .find(&format!(
+            "ETHPROOFS FIXED VERIFIED AFTER POST block {BLOCK} proof_id 5"
+        ))
+        .unwrap_or_else(|| panic!("{derived}"));
+    assert!(resumed < own, "{derived}");
+    assert_eq!(
+        std::fs::read_dir(&pending).unwrap().count(),
+        0,
+        "done tasks leave"
+    );
 }

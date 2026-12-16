@@ -949,18 +949,56 @@ impl Verifier {
             .derive
             .clone()
             .ok_or("fixed entries need a derive host")?;
+        // The derive host must run the verifier's build: its entries are
+        // loaded keyed only under this build's chain code.
+        let want = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                fs::read(cli).map_err(|e| format!("cannot read {}: {e}", cli.display()))?
+            )
+        );
+        let dir = run_dir.join("fixed-derive");
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let cli_checked = match derive.cli_digest(&dir.join("cli-digest.log")) {
+            Ok(digest) if digest == want => true,
+            Ok(digest) => {
+                return Err(format!(
+                    "the derive host's cli {} (sha256 {digest}) is not the verifier's build \
+                     (sha256 {want})",
+                    derive.cli
+                ));
+            }
+            Err(crate::fixed::DeriveError::Failed(why)) => return Err(why),
+            Err(why) => {
+                eprintln!(
+                    "ETHPROOFS ALERT FIXED DERIVE HOST DOWN at start: {why}; its cli is checked \
+                     before the first derivation"
+                );
+                false
+            }
+        };
         let resident = Arc::new(Mutex::new(crate::fixed::ResidentVerifier::start(
             cli,
             elf,
             catalog.clone(),
             &run_dir.join("fixed-verifier.log"),
         )?));
-        let deriver = Deriver::start(
-            Arc::clone(&resident),
-            catalog.clone(),
-            derive,
-            run_dir.join("fixed-derive"),
-        )?;
+        let elf_blake3 = blake3::hash(
+            &fs::read(elf).map_err(|e| format!("cannot read {}: {e}", elf.display()))?,
+        )
+        .to_hex()
+        .to_string();
+        let deriver = Deriver::start(DeriverParts {
+            resident: Arc::clone(&resident),
+            catalog: catalog.clone(),
+            host: derive,
+            want,
+            cli_checked,
+            elf: elf.to_owned(),
+            elf_blake3,
+            dir,
+            pending: run_dir.parent().unwrap_or(run_dir).join("fixed-pending"),
+        })?;
         Ok(Self {
             fixed: Some(resident),
             deriver: Some(deriver),
@@ -1190,6 +1228,8 @@ fn finish(
 
     let compression = job.compression.to_string();
     let verify_start = Instant::now();
+    // A queued check has not happened: no verify end on the timeline.
+    let mut queued_check = false;
     let verification = if let Some((_, ms)) = fixed {
         // Verified before the post.
         Ok(ms)
@@ -1200,25 +1240,38 @@ fn finish(
             Some((Stage::Proved, PostOutcome::Accepted { proof_id: Some(id) })) => id.to_string(),
             _ => "n/a".into(),
         };
-        let deriver = verifier
-            .deriver
-            .as_ref()
-            .ok_or("a fixed file of a missing entry, and no deriver")?;
-        deriver.queue(DeriveTask {
-            block: n,
-            elf: job.elf.clone(),
-            proof: proof.clone(),
-            name: name.clone(),
-            proof_blake3: proof_blake3.clone(),
-            compression: profile,
-            expected_hash,
-            proof_id,
-        })?;
         let _ = writeln!(
             log,
             "ETHPROOFS FIXED POSTED BEFORE CHECK block {n}: entry {name} not ready; derive and \
              verify queued"
         );
+        // Never an error of the block: it is posted. Persisted first, so a
+        // restart resumes it.
+        let queued = verifier
+            .deriver
+            .as_ref()
+            .ok_or_else(|| "no deriver".to_string())
+            .and_then(|deriver| {
+                deriver.queue(
+                    DeriveTask {
+                        block: n,
+                        name: name.clone(),
+                        proof_blake3: proof_blake3.clone(),
+                        compression: profile,
+                        expected_hash: parse::hex(&expected_hash),
+                        proof_id: proof_id.clone(),
+                        elf_blake3: String::new(),
+                    },
+                    &proof,
+                )
+            });
+        if let Err(why) = queued {
+            let _ = writeln!(
+                log,
+                "ETHPROOFS FIXED CHECK NOT DONE block {n} proof_id {proof_id}: {why}"
+            );
+        }
+        queued_check = true;
         Ok(0)
     } else if verifier.cluster {
         // A cluster run's file, a range archive or a one-card file: the
@@ -1270,7 +1323,7 @@ fn finish(
         )
         .map(|ran| ran.ms)
     };
-    if fixed.is_none() {
+    if fixed.is_none() && !queued_check {
         timeline.mark(Event::VerifyEnd);
     }
     let verify_ms = match verification {
@@ -1339,16 +1392,7 @@ fn verify_fixed(
 ) -> Result<FixedVerified, String> {
     let mut resident = resident.lock().unwrap_or_else(PoisonError::into_inner);
     let accepted = resident.verify(name, proof_path, proof_blake3, compression, VERIFY_TIMEOUT)?;
-    if accepted.chain_config_hash != MAINNET_CONFIG_HASH {
-        return Err("the verified statement is not mainnet's chain configuration".into());
-    }
-    if accepted.block_hash != expected_hash {
-        return Err(format!(
-            "the verified output names block {}, not {}",
-            parse::hex(&accepted.block_hash),
-            parse::hex(&expected_hash)
-        ));
-    }
+    check_accepted(&accepted, expected_hash)?;
     let entry_blake3 = resident
         .catalog()
         .digest(name)
@@ -1359,138 +1403,340 @@ fn verify_fixed(
     })
 }
 
-/// A posted fixed file whose entry was not ready.
+/// An accepted verdict must name mainnet's chain configuration and the
+/// selected block.
+fn check_accepted(
+    accepted: &crate::fixed::Accepted,
+    expected_hash: BlockHash,
+) -> Result<(), String> {
+    if accepted.chain_config_hash != MAINNET_CONFIG_HASH {
+        return Err("the verified statement is not mainnet's chain configuration".into());
+    }
+    if accepted.block_hash != expected_hash {
+        return Err(format!(
+            "the verified output names block {}, not {}",
+            parse::hex(&accepted.block_hash),
+            parse::hex(&expected_hash)
+        ));
+    }
+    Ok(())
+}
+
+/// A posted fixed file whose entry was not ready: the record persisted
+/// beside its bytes (`<pending>/<key>.json` and `.bin`) until its outcome.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DeriveTask {
     block: u64,
-    elf: PathBuf,
-    /// The posted bytes.
-    proof: Vec<u8>,
     name: String,
     proof_blake3: String,
     compression: u8,
-    expected_hash: BlockHash,
+    /// The selected block's hash, in hex.
+    expected_hash: String,
     proof_id: String,
+    /// The guest it was proved for (a resumed task needs the same).
+    elf_blake3: String,
+}
+
+impl DeriveTask {
+    fn key(&self) -> String {
+        format!(
+            "{}-{}",
+            self.block,
+            &self.proof_blake3[..16.min(self.proof_blake3.len())]
+        )
+    }
+}
+
+/// How long a stopping client waits for the queued checks; what is left
+/// stays persisted and resumes at the next start.
+const DRAIN_BOUND: Duration = Duration::from_secs(600);
+
+struct DeriverParts {
+    resident: Arc<Mutex<crate::fixed::ResidentVerifier>>,
+    catalog: crate::fixed::Catalog,
+    host: crate::fixed::DeriveHost,
+    /// The verifier cli's SHA-256: the derive host's cli must have it.
+    want: String,
+    cli_checked: bool,
+    elf: PathBuf,
+    elf_blake3: String,
+    /// The run's derive logs and quarantine.
+    dir: PathBuf,
+    /// The queue, persisted beside the run directories (a restart's run
+    /// resumes it).
+    pending: PathBuf,
 }
 
 /// One thread that derives missing entries on the derive host, one at a time
-/// in posting order, and verifies each posted file: a task whose entry is
+/// in posting order, and checks each posted file. A task whose entry is
 /// ready by its turn (an earlier task of the tuple derived it) is only
-/// verified, so a tuple is derived once. Each outcome is one line on stderr
-/// and in `<dir>/derive.log`; a failed check is `ETHPROOFS VERIFY FAILED
-/// AFTER POST`, as on the ordinary path. Dropping it finishes the queue.
+/// verified, so a tuple is derived once. A derived entry is READY only after
+/// its own file's check passes (else quarantined). Each outcome is one line
+/// on stderr and in `<run>/fixed-derive/derive.log`:
+/// - `ETHPROOFS FIXED VERIFIED AFTER POST`: checked;
+/// - `ETHPROOFS VERIFY FAILED AFTER POST`: the file was refused (invalid);
+/// - `ETHPROOFS FIXED DERIVE HOST DOWN` (after one retry), `... DERIVE TIMED
+///   OUT`, `... DERIVE FAILED`, `... CHECK NOT DONE`: no verdict.
+///
+/// Each task is persisted until its outcome; a client that stops waits at
+/// most [`DRAIN_BOUND`] for the queue, never on a stalled host.
 pub(crate) struct Deriver {
-    tx: Option<Sender<DeriveTask>>,
-    worker: Option<JoinHandle<()>>,
+    tx: Option<Sender<String>>,
+    done: Receiver<()>,
+    pending: PathBuf,
+    elf_blake3: String,
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)
+        .and_then(|()| fs::rename(&tmp, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 impl Deriver {
-    fn start(
-        resident: Arc<Mutex<crate::fixed::ResidentVerifier>>,
-        catalog: crate::fixed::Catalog,
-        host: crate::fixed::DeriveHost,
-        dir: PathBuf,
-    ) -> Result<Self, String> {
-        fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let (tx, rx) = mpsc::channel::<DeriveTask>();
-        let worker = thread::Builder::new()
+    fn start(parts: DeriverParts) -> Result<Self, String> {
+        fs::create_dir_all(&parts.pending)
+            .map_err(|e| format!("cannot create {}: {e}", parts.pending.display()))?;
+        let (tx, rx) = mpsc::channel::<String>();
+        let (done_tx, done) = mpsc::channel();
+        // Tasks left by an earlier run go first.
+        let mut left: Vec<PathBuf> = fs::read_dir(&parts.pending)
+            .map_err(|e| format!("cannot read {}: {e}", parts.pending.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        left.sort();
+        for path in left {
+            if let Some(key) = path.file_stem().and_then(|s| s.to_str()) {
+                eprintln!("ETHPROOFS FIXED CHECK RESUMED {key}");
+                let _ = tx.send(key.to_owned());
+            }
+        }
+        let pending = parts.pending.clone();
+        let elf_blake3 = parts.elf_blake3.clone();
+        thread::Builder::new()
             .name("fixed-deriver".into())
             .spawn(move || {
-                for task in rx {
-                    let line = derive_and_verify(&resident, &catalog, &host, &dir, &task);
+                let mut parts = parts;
+                for key in rx {
+                    let line = run_task(&mut parts, &key);
                     eprintln!("{line}");
                     if let Ok(mut f) = OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(dir.join("derive.log"))
+                        .open(parts.dir.join("derive.log"))
                     {
                         let _ = writeln!(f, "{line}");
                     }
+                    let _ = fs::remove_file(parts.pending.join(format!("{key}.json")));
+                    let _ = fs::remove_file(parts.pending.join(format!("{key}.bin")));
                 }
+                let _ = done_tx.send(());
             })
             .map_err(|e| format!("cannot start the deriver: {e}"))?;
         Ok(Self {
             tx: Some(tx),
-            worker: Some(worker),
+            done,
+            pending,
+            elf_blake3,
         })
     }
 
-    fn queue(&self, task: DeriveTask) -> Result<(), String> {
+    /// Persist the task and its posted bytes, then queue it.
+    fn queue(&self, mut task: DeriveTask, proof: &[u8]) -> Result<(), String> {
+        task.elf_blake3 = self.elf_blake3.clone();
+        let key = task.key();
+        write_atomic(&self.pending.join(format!("{key}.bin")), proof)?;
+        let record = serde_json::to_vec(&task).map_err(|e| e.to_string())?;
+        write_atomic(&self.pending.join(format!("{key}.json")), &record)?;
         self.tx
             .as_ref()
-            .and_then(|tx| tx.send(task).ok())
-            .ok_or_else(|| "the deriver has stopped".to_string())
+            .and_then(|tx| tx.send(key).ok())
+            .ok_or_else(|| "the deriver has stopped; the check resumes at the next start".into())
     }
 }
 
 impl Drop for Deriver {
     fn drop(&mut self) {
         drop(self.tx.take());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if self.done.recv_timeout(DRAIN_BOUND).is_err() {
+            eprintln!(
+                "ETHPROOFS FIXED CHECK NOT DONE at shutdown: the queue did not drain in {} s; \
+                 it resumes at the next start",
+                DRAIN_BOUND.as_secs()
+            );
         }
     }
 }
 
-/// One [`DeriveTask`]: the entry derived (unless ready by now), pinned,
-/// loaded, then the posted bytes verified under it. The outcome's line.
-fn derive_and_verify(
-    resident: &Mutex<crate::fixed::ResidentVerifier>,
-    catalog: &crate::fixed::Catalog,
-    host: &crate::fixed::DeriveHost,
-    dir: &Path,
-    task: &DeriveTask,
-) -> String {
-    let n = task.block;
-    let name = &task.name;
-    let start = Instant::now();
-    let proof_path = dir.join(format!("proof_{n}.bin"));
-    let mut derived = String::new();
-    let result = (|| {
-        fs::write(&proof_path, &task.proof)
-            .map_err(|e| format!("cannot write {}: {e}", proof_path.display()))?;
-        if catalog.digest(name).is_none() {
-            let t = Instant::now();
-            let bytes = host.derive(
-                &task.elf,
-                &proof_path,
-                n,
-                name,
-                &dir.join(format!("derive_{n}.log")),
-            )?;
-            let digest = catalog.pin(name, &bytes)?;
-            resident
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .load(name, &digest, VERIFY_TIMEOUT)?;
-            derived = format!(
-                "; entry derived and loaded in {:.1} s",
-                t.elapsed().as_secs_f64()
+/// One persisted task: its outcome line.
+fn run_task(parts: &mut DeriverParts, key: &str) -> String {
+    let record = fs::read(parts.pending.join(format!("{key}.json")))
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice::<DeriveTask>(&b).map_err(|e| e.to_string()));
+    let proof = fs::read(parts.pending.join(format!("{key}.bin")));
+    let (task, proof) = match (record, proof) {
+        (Ok(task), Ok(proof)) => (task, proof),
+        (record, proof) => {
+            return format!(
+                "ETHPROOFS FIXED CHECK NOT DONE {key}: the queued task is unreadable ({:?}, {:?})",
+                record.err(),
+                proof.err().map(|e| e.to_string())
             );
         }
-        verify_fixed(
-            resident,
+    };
+    let n = task.block;
+    let id = &task.proof_id;
+    let start = Instant::now();
+    match derive_and_verify(parts, &task, &proof) {
+        Outcome::Verified {
             name,
-            &proof_path,
-            &task.proof_blake3,
-            task.compression,
-            task.expected_hash,
-        )
-    })();
-    let _ = fs::remove_file(&proof_path);
-    match result {
-        Ok(fixed) => format!(
-            "ETHPROOFS FIXED VERIFIED AFTER POST block {n} proof_id {}: entry {} ({}) in {} ms{derived}",
-            task.proof_id,
-            fixed.name,
-            fixed.entry_blake3,
+            digest,
+            derived,
+        } => format!(
+            "ETHPROOFS FIXED VERIFIED AFTER POST block {n} proof_id {id}: entry {name} ({digest}) \
+             in {} ms{derived}",
             start.elapsed().as_millis()
         ),
-        Err(reason) => format!(
-            "ETHPROOFS VERIFY FAILED AFTER POST block {n} proof_id {}: {}{derived}",
-            task.proof_id,
-            reason.replace(['\r', '\n'], " ")
-        ),
+        Outcome::Refused(why) => {
+            format!("ETHPROOFS VERIFY FAILED AFTER POST block {n} proof_id {id}: {why}")
+        }
+        Outcome::NoVerdict(tag, why) => {
+            format!("ETHPROOFS FIXED {tag} block {n} proof_id {id}: {why}")
+        }
     }
+}
+
+enum Outcome {
+    Verified {
+        name: String,
+        digest: String,
+        derived: String,
+    },
+    /// The file was refused: invalid.
+    Refused(String),
+    /// No verdict: `DERIVE HOST DOWN`, `DERIVE TIMED OUT`, `DERIVE FAILED`
+    /// or `CHECK NOT DONE`, and why.
+    NoVerdict(&'static str, String),
+}
+
+fn no_verdict(e: crate::fixed::DeriveError) -> Outcome {
+    use crate::fixed::DeriveError;
+    match e {
+        DeriveError::Down(why) => Outcome::NoVerdict("DERIVE HOST DOWN", why),
+        DeriveError::TimedOut(why) => Outcome::NoVerdict("DERIVE TIMED OUT", why),
+        DeriveError::Failed(why) => Outcome::NoVerdict("DERIVE FAILED", why),
+    }
+}
+
+/// [`crate::fixed::DeriveHost`]'s step, once more when the host was down.
+fn retried<T>(
+    mut step: impl FnMut() -> Result<T, crate::fixed::DeriveError>,
+) -> Result<T, crate::fixed::DeriveError> {
+    match step() {
+        Err(crate::fixed::DeriveError::Down(why)) => {
+            eprintln!("FIXED DERIVE HOST DOWN, one retry: {why}");
+            thread::sleep(Duration::from_secs(2));
+            step()
+        }
+        other => other,
+    }
+}
+
+/// One task: the entry derived and audited on the derive host (unless ready
+/// by now), checked on this file under the resident lock, READY only when
+/// the check passes; or the file verified under its ready entry.
+fn derive_and_verify(parts: &mut DeriverParts, task: &DeriveTask, proof: &[u8]) -> Outcome {
+    let n = task.block;
+    let name = &task.name;
+    if task.elf_blake3 != parts.elf_blake3 {
+        return Outcome::NoVerdict(
+            "CHECK NOT DONE",
+            "the task was proved for another guest than this run's".into(),
+        );
+    }
+    let Some(expected_hash) = parse::block_hash(&task.expected_hash) else {
+        return Outcome::NoVerdict("CHECK NOT DONE", "the task names no block hash".into());
+    };
+    let proof_path = parts.dir.join(format!("proof_{}.bin", task.key()));
+    if let Err(e) = fs::write(&proof_path, proof) {
+        return Outcome::NoVerdict("CHECK NOT DONE", format!("cannot write the file: {e}"));
+    }
+    let outcome = (|| {
+        if parts.catalog.digest(name).is_some() {
+            return match verify_fixed(
+                &parts.resident,
+                name,
+                &proof_path,
+                &task.proof_blake3,
+                task.compression,
+                expected_hash,
+            ) {
+                Ok(fixed) => Outcome::Verified {
+                    name: fixed.name,
+                    digest: fixed.entry_blake3,
+                    derived: String::new(),
+                },
+                Err(why) if why.starts_with("refused: ") || why.starts_with("the verified ") => {
+                    Outcome::Refused(why)
+                }
+                Err(why) => Outcome::NoVerdict("CHECK NOT DONE", why),
+            };
+        }
+        let log = parts.dir.join(format!("derive_{n}.log"));
+        if !parts.cli_checked {
+            match retried(|| parts.host.cli_digest(&log)) {
+                Ok(digest) if digest == parts.want => parts.cli_checked = true,
+                Ok(digest) => {
+                    return Outcome::NoVerdict(
+                        "DERIVE FAILED",
+                        format!(
+                            "the derive host's cli (sha256 {digest}) is not the verifier's build \
+                             (sha256 {})",
+                            parts.want
+                        ),
+                    );
+                }
+                Err(e) => return no_verdict(e),
+            }
+        }
+        let t = Instant::now();
+        let bytes = match retried(|| parts.host.derive(&parts.elf, &proof_path, n, name, &log)) {
+            Ok(bytes) => bytes,
+            Err(e) => return no_verdict(e),
+        };
+        let derive_s = t.elapsed().as_secs_f64();
+        let quarantine = parts.dir.join(format!("quarantine/{name}-{n}.r2fk"));
+        let checked = parts
+            .resident
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .check_derived(
+                name,
+                &bytes,
+                &proof_path,
+                &task.proof_blake3,
+                task.compression,
+                &quarantine,
+                VERIFY_TIMEOUT,
+                |accepted| check_accepted(accepted, expected_hash),
+            );
+        match checked {
+            Ok(Ok(_)) => Outcome::Verified {
+                name: name.clone(),
+                digest: blake3::hash(&bytes).to_hex().to_string(),
+                derived: format!("; entry derived and audited in {derive_s:.1} s, now ready"),
+            },
+            Ok(Err(why)) => Outcome::Refused(format!("{why}; the derived entry is quarantined")),
+            Err(why) => Outcome::NoVerdict(
+                "CHECK NOT DONE",
+                format!("{why}; the derived entry is quarantined"),
+            ),
+        }
+    })();
+    let _ = fs::remove_file(&proof_path);
+    outcome
 }
 
 fn prove_input(
