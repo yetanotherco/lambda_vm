@@ -6647,6 +6647,37 @@ impl CutPadding {
             Self::LastTable => n.div_ceil(rows),
         }
     }
+
+    /// [`Self::tables`] for the cut family `family`, plus the all-padding tables the
+    /// generic-key PoC asks for ([`gk_pad`]) when the family is cut (more rows than one
+    /// table). A padding row has every bus multiplicity at zero, so the extra tables add
+    /// nothing to the bus; the statement states the count.
+    pub(crate) fn tables_of(self, family: &str, n: usize, rows: usize) -> usize {
+        let base = self.tables(n, rows);
+        if n == 0 || rows == 0 || n.next_power_of_two().max(4) <= rows {
+            return base;
+        }
+        base + gk_pad(family)
+    }
+}
+
+/// PoC (generic padded key, lane 131): extra all-padding tables a cut family is given,
+/// from `LAMBDA_VM_GK_PAD` (`KECCAK_RND=10,ECDAS=7`); zero by default.
+pub(crate) fn gk_pad(family: &str) -> usize {
+    static PAD: std::sync::OnceLock<Vec<(String, usize)>> = std::sync::OnceLock::new();
+    PAD.get_or_init(|| {
+        std::env::var("LAMBDA_VM_GK_PAD")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|kv| {
+                let (k, v) = kv.split_once('=')?;
+                Some((k.trim().to_string(), v.trim().parse().ok()?))
+            })
+            .collect()
+    })
+    .iter()
+    .find(|(k, _)| k == family)
+    .map_or(0, |&(_, v)| v)
 }
 
 /// BITWISE lookups a windowed build counted while the run was still being
@@ -6739,7 +6770,7 @@ fn keccak_rnd_chunks_in_waves(
             keccak_rnd::generate_keccak_rnd_rows_as(ops, 0, total, form),
         )]);
     }
-    let chunks = padding.tables(ops.len() * 24, rows);
+    let chunks = padding.tables_of("KECCAK_RND", ops.len() * 24, rows);
     if streamed > chunks {
         return Err(Error::Prover(format!(
             "{streamed} KECCAK_RND chunks were streamed but the run has {chunks}"
@@ -6799,7 +6830,7 @@ pub(crate) fn keccak_rnd_padding_rows(n: usize, rows: usize, padding: CutPadding
     if rows == 0 || total <= rows {
         return total - real;
     }
-    padding.tables(real, rows) * rows - real
+    padding.tables_of("KECCAK_RND", real, rows) * rows - real
 }
 
 /// KECCAK_RND chunks built and packed at once ([`keccak_rnd_chunks`]): each is

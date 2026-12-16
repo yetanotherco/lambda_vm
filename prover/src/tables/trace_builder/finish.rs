@@ -1290,7 +1290,7 @@ impl<'a> FinishPlan<'a> {
             (0, _) => 0,
             (n, rows) => {
                 let total = (n * 24).next_power_of_two().max(4);
-                let chunks = skip.cut_padding.tables(n * 24, rows);
+                let chunks = skip.cut_padding.tables_of("KECCAK_RND", n * 24, rows);
                 if skip.keccak_rnd > 0 && (total <= rows || skip.keccak_rnd > chunks) {
                     return Err(Error::Prover(format!(
                         "{} KECCAK_RND chunks were streamed but the run has {chunks}",
@@ -1301,9 +1301,9 @@ impl<'a> FinishPlan<'a> {
             }
         };
         // [`cut_tables`]' count, or the one whole table.
-        let accelerator = |n: usize, rows: usize| {
+        let accelerator = |name: &str, n: usize, rows: usize| {
             if rows > 0 {
-                skip.cut_padding.tables(n, rows)
+                skip.cut_padding.tables_of(name, n, rows)
             } else {
                 usize::from(n > 0)
             }
@@ -1348,11 +1348,11 @@ impl<'a> FinishPlan<'a> {
             bytewise: chunked(bytewise_ops.len(), max_rows.bytewise, 0, false, true)?,
             store: 0,
             cpu32: chunked(cpu32_ops.len(), max_rows.cpu32, 0, false, true)?,
-            keccak: accelerator(keccak_ops.len(), skip.keccak_rows),
+            keccak: accelerator("KECCAK", keccak_ops.len(), skip.keccak_rows),
             keccak_rnd,
-            ecdas: accelerator(ecdas_ops.len(), skip.ecdas_rows),
+            ecdas: accelerator("ECDAS", ecdas_ops.len(), skip.ecdas_rows),
             // COPY's tables are COPY_W's.
-            copy: accelerator(word_rows.copy.len(), skip.copy_rows),
+            copy: accelerator("COPY", word_rows.copy.len(), skip.copy_rows),
             ecrec: usize::from(!ecrec_ops.is_empty()),
             // The retired chips' tables: never built (`block_whir::chip_tables`).
             ecsm: 0,
@@ -2793,7 +2793,8 @@ fn cut_units_try<'a, T: Clone + Send + Sync + 'a>(
             job: Box::new(move || Ok(packed_if(pack, generate(&ops.whole(), total, form)?))),
         }]);
     }
-    Ok((0..padding.tables(n, rows))
+    let name = FAMILIES.get(family).map_or("", |&(f, _)| f);
+    Ok((0..padding.tables_of(name, n, rows))
         .map(|k| {
             let ops = std::sync::Arc::clone(ops);
             let generate = std::sync::Arc::clone(&generate);
@@ -4055,7 +4056,7 @@ fn keccak_rnd_units<'a>(
             job: Box::new(move || Ok(build(&ops.whole(), 0, total))),
         }]);
     }
-    let chunks = skip.cut_padding.tables(n * 24, rows);
+    let chunks = skip.cut_padding.tables_of("KECCAK_RND", n * 24, rows);
     if streamed > chunks {
         return Err(Error::Prover(format!(
             "{streamed} KECCAK_RND chunks were streamed but the run has {chunks}"
