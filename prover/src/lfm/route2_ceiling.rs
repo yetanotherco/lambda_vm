@@ -550,8 +550,15 @@ mod box_tests {
         for input_path in env("CEILING_INPUTS").split(':') {
             let input = std::fs::read(input_path).expect("input");
             let t = std::time::Instant::now();
-            let (base, _) = crate::block_whir::prove_block_whir(&elf, &input, &opts, &format, &options)
-                .expect("the base proves");
+            let (base, _) = crate::block_whir::prove_block_whir_local_with(
+                &elf,
+                &input,
+                &opts,
+                &format,
+                &options,
+                &crate::block_whir::Deviations::default(),
+            )
+            .expect("the base proves");
             let base_s = t.elapsed().as_secs_f64();
             let plan_b = level_plan_with(
                 elf.as_slice().into(),
