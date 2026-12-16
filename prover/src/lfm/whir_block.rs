@@ -3671,6 +3671,64 @@ impl WhirBlockPlan {
     }
 }
 
+/// ★ Lane 134: [`fixed_public_words_direct`] under a CEILING entry of class sequence
+/// `classes_t`: the admission core's outputs lifted onto the ceiling
+/// ([`super::route2_ceiling::lift`]), presence from the placement (the host's, from the admitted
+/// statement alone), the statement's own labels on the present positions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fixed_public_words_ceiling(
+    statement: BlockStatement<'_>,
+    tag: &[u8],
+    elf_digest: &Commitment,
+    config: &multilinear::whir_chain::ChainConfig,
+    admitted: &super::route2_admit::AdmitOut,
+    members: Vec<u64>,
+    shape: FixedWordsShape,
+    classes_t: &str,
+) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+    let statement_bytes = block_statement_bytes(statement, tag, elf_digest, config);
+    let statement_calls = block_statement_calls_with_digest(statement, tag, elf_digest, config)?;
+    if admitted.profile != shape.profile {
+        return Err(format!(
+            "route 2: the statement's profile {:?} is not the entry's {:?}",
+            admitted.profile, shape.profile
+        ));
+    }
+    let caps_of = shape.profile.caps(shape.stair);
+    let openings: Vec<(usize, usize)> = admitted
+        .layouts
+        .iter()
+        .map(|l| (l.n_stack(), l.num_polys()))
+        .collect();
+    let labels = crate::block_whir::slot_plan::split_labels(
+        &admitted.schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+        statement.split.as_ref(),
+    )?;
+    let lifted = super::route2_ceiling::lift(
+        classes_t,
+        &admitted.schedule,
+        &admitted.routes,
+        &members,
+        &openings,
+        &labels,
+    )?;
+    let host = r2_v5_host_from_presence(
+        lifted.schedule,
+        lifted.routes,
+        lifted.members,
+        &statement_bytes,
+        &statement_calls,
+        statement.public_output,
+        caps_of,
+        shape.profile,
+        &lifted.openings,
+        None,
+        Some(&lifted.placement.presence),
+        Some(lifted.labels),
+    )?;
+    Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
+}
+
 /// The words of [`fixed_public_words`] from the statement bytes and the descriptor host.
 fn fixed_words_of(
     statement: BlockStatement<'_>,

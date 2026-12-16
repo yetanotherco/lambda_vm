@@ -447,6 +447,11 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         block: u64,
 
+        /// Lane 134 (PoC): build a CEILING entry (whole-group masks): the file's statement is the
+        /// ceiling tuple's, and the entry verifies every admitted tuple at or below it
+        #[arg(long)]
+        ceiling: bool,
+
         /// Where to write the entry
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
@@ -764,12 +769,16 @@ fn main() -> ExitCode {
             proof,
             compression,
             block,
+            ceiling,
             output,
         } => report_block_levels((|| -> Result<(), String> {
             let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
             let file = read_block_proof(&proof)?;
-            let (bytes, line) =
-                prover::lfm::route2_fixed::build_fixed_key_entry(&elf, &file, compression, block)?;
+            let (bytes, line) = if ceiling {
+                prover::lfm::route2_fixed::build_ceiling_key_entry(&elf, &file, compression, block)?
+            } else {
+                prover::lfm::route2_fixed::build_fixed_key_entry(&elf, &file, compression, block)?
+            };
             std::fs::write(&output, &bytes)
                 .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
             println!("{line} | {}", output.display());

@@ -15,6 +15,19 @@
 
 use crate::block_whir::slot_plan::{self, CLASS_ORDER, RECORD_BYTES, RECORD_KINDS, SlotSchedule};
 
+/// PoC: a ceiling entry is named by its builder label (a trusted key's field). A release would
+/// carry a versioned key field instead (open item).
+pub(crate) const CEILING_BUILDER: &[u8] = b"lane134 ceiling";
+
+/// The class sequence of a tuple `K-C-W-E-F-P`, canonical order.
+pub(crate) fn classes_of_tuple(tuple: &[u8; 6]) -> String {
+    CLASS_ORDER
+        .iter()
+        .zip(tuple)
+        .flat_map(|(&c, &n)| std::iter::repeat_n(c, n as usize))
+        .collect()
+}
+
 /// B's groups placed on T's positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Placement {

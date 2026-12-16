@@ -219,7 +219,13 @@ impl FixedRouteKey<'_> {
         let members =
             admit_late(&desc, &out, EnforceLate::ALL).map_err(|(r, e)| format!("rule {r}: {e}"))?;
         let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
-        if tuple != self.entry.tuple {
+        // Lane 134: a ceiling entry admits a tuple at or below its own (the placement's checks).
+        if self.entry.provenance.builder == crate::lfm::route2_ceiling::CEILING_BUILDER {
+            crate::lfm::route2_ceiling::placement(
+                &out.schedule.classes,
+                &crate::lfm::route2_ceiling::classes_of_tuple(&self.entry.tuple),
+            )?;
+        } else if tuple != self.entry.tuple {
             return Err(format!(
                 "route 2: the statement's tuple {tuple:?} is not the entry's {:?}",
                 self.entry.tuple
@@ -422,6 +428,41 @@ pub fn build_fixed_key_entry(
         bytes.len(),
         entry.level_count,
         c.word()
+    );
+    Ok((bytes, line))
+}
+
+/// Lane 134 (PoC): [`build_fixed_key_entry`] of a CEILING entry: the chain derived under
+/// [`crate::lfm::whir_block::with_ceiling`] (every maskable position gated by its presence cell),
+/// the entry labelled [`crate::lfm::route2_ceiling::CEILING_BUILDER`].
+pub fn build_ceiling_key_entry(
+    elf: &[u8],
+    fixed_file: &[u8],
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    block: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let (c, file) =
+        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let t = std::time::Instant::now();
+    let (entry, _) = crate::lfm::whir_block::with_ceiling(|| {
+        crate::lfm::route2_key_build::build_entry(
+            elf,
+            &format,
+            &file.statement,
+            c,
+            block,
+            crate::lfm::route2_ceiling::CEILING_BUILDER,
+        )
+    })?;
+    let bytes = entry.to_bytes();
+    let line = format!(
+        "CEILING KEY BUILT: {} B | tuple {} | levels {} | compression {} | build {:.2} s",
+        bytes.len(),
+        crate::lfm::route2_key::tuple_name(&entry.tuple),
+        entry.level_count,
+        c.word(),
+        t.elapsed().as_secs_f64()
     );
     Ok((bytes, line))
 }
@@ -636,15 +677,29 @@ impl FixedVerifier {
         let a = self
             .fixed_route(st)
             .map_err(|e| format!("a fixed-chain file whose statement is not fixed: {e}"))?;
-        let (words, state) = crate::lfm::whir_block::fixed_public_words_direct(
-            st,
-            &self.tag,
-            &self.entry.elf_digest,
-            &a.frame.stacks.config,
-            &a.out,
-            a.members,
-            self.words,
-        )?;
+        let (words, state) =
+            if self.entry.provenance.builder == crate::lfm::route2_ceiling::CEILING_BUILDER {
+                crate::lfm::whir_block::fixed_public_words_ceiling(
+                    st,
+                    &self.tag,
+                    &self.entry.elf_digest,
+                    &a.frame.stacks.config,
+                    &a.out,
+                    a.members,
+                    self.words,
+                    &crate::lfm::route2_ceiling::classes_of_tuple(&self.entry.tuple),
+                )?
+            } else {
+                crate::lfm::whir_block::fixed_public_words_direct(
+                    st,
+                    &self.tag,
+                    &self.entry.elf_digest,
+                    &a.frame.stacks.config,
+                    &a.out,
+                    a.members,
+                    self.words,
+                )?
+            };
         #[cfg(test)]
         let words = mutate_words_for_test(words);
         let proof = crate::lfm::wire::decode_tight(body, &self.shape, words, state)?;
