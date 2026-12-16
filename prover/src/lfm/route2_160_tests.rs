@@ -340,7 +340,9 @@ mod descriptor {
     /// Lane 134: a ceiling descriptor of `classes` with `presence`, every slot absent but the
     /// first slot of each group named in `live` (height 5).
     fn ceiling_v5(classes: &str, presence: &[bool], live: &[usize]) -> (DescDigest, Vec<u64>) {
-        let s: Vec<u8> = (0..392u32).map(|i| (i as u8).wrapping_mul(29) | 1).collect();
+        let s: Vec<u8> = (0..392u32)
+            .map(|i| (i as u8).wrapping_mul(29) | 1)
+            .collect();
         let identity = statement_identity(&[s.clone()]);
         let seed = front_seed(&s).expect("admissible");
         let output: Vec<u8> = (0..FRONT_OUTPUT_LEN).map(|i| (i as u8) ^ 0x5A).collect();
@@ -352,7 +354,10 @@ mod descriptor {
                 r[1] = 1;
                 r[2] = 5;
             }
-            first += slot_plan::class_list(c).iter().map(|(_, n)| n).sum::<usize>();
+            first += slot_plan::class_list(c)
+                .iter()
+                .map(|(_, n)| n)
+                .sum::<usize>();
         }
         let labels = crate::block_whir::slot_plan::split_labels(
             &classes.chars().map(Some).collect::<Vec<_>>(),
@@ -414,14 +419,21 @@ mod descriptor {
         const T: &str = "KKKP";
         let honest = [true, false, true, true];
         let (d, a) = ceiling_v5(T, &honest, &[0, 2, 3]);
-        assert_eq!(ceiling_circuit(T, &a), Ok(desc_lanes(&d).to_vec()), "honest");
+        assert_eq!(
+            ceiling_circuit(T, &a),
+            Ok(desc_lanes(&d).to_vec()),
+            "honest"
+        );
         // An absent group claimed present (its slots empty): the program runs, the digest moves.
         let (d1, a1) = ceiling_v5(T, &[true; 4], &[0, 2, 3]);
         assert_ne!(d1, d, "presence is hashed");
         assert_eq!(ceiling_circuit(T, &a1), Ok(desc_lanes(&d1).to_vec()));
         // A real group claimed absent (its slot present): refused in level 1.
         let (_, a2) = ceiling_v5(T, &honest, &[0, 1, 2, 3]);
-        assert!(ceiling_circuit(T, &a2).is_err(), "a present slot in an absent group");
+        assert!(
+            ceiling_circuit(T, &a2).is_err(),
+            "a present slot in an absent group"
+        );
         // The last K or the page group absent: refused.
         for g in [2usize, 3] {
             let mut p = [true; 4];
@@ -486,11 +498,19 @@ mod ceiling_front {
         let mut t = WhirTranscript::for_builder(&mut b);
         t.absorb_const_bytes(b"lane 134 front!!");
         let roots: Vec<Vec<Cell>> = (0..3)
-            .map(|r| (0..dw).map(|w| b.hint_word(a, (r * dw + w) as u32)).collect())
+            .map(|r| {
+                (0..dw)
+                    .map(|w| b.hint_word(a, (r * dw + w) as u32))
+                    .collect()
+            })
             .collect();
         let p = b.hint_felt(a, (3 * dw) as u32);
         t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[0]));
-        t.absorb_root_if(&mut b, p, crate::lfm::edsl::WrapDigest::from_cells(&roots[1]));
+        t.absorb_root_if(
+            &mut b,
+            p,
+            crate::lfm::edsl::WrapDigest::from_cells(&roots[1]),
+        );
         t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[2]));
         let z = t.sample_ext(&mut b);
         b.public(z.as_cell());

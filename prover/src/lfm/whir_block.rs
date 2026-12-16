@@ -3632,7 +3632,12 @@ impl WhirBlockPlan {
             frame.split.as_ref(),
         )?;
         let lifted = super::route2_ceiling::lift(
-            classes_t, &schedule, &routes, &members, &l.openings, &labels,
+            classes_t,
+            &schedule,
+            &routes,
+            &members,
+            &l.openings,
+            &labels,
         )?;
         let presence = forged.unwrap_or_else(|| lifted.placement.presence.clone());
         let bytes = self.statement_calls.concat();
@@ -3714,7 +3719,12 @@ pub(crate) fn fixed_public_words_ceiling(
         .map(|l| (l.n_stack(), l.num_polys()))
         .collect();
     let labels = crate::block_whir::slot_plan::split_labels(
-        &admitted.schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+        &admitted
+            .schedule
+            .classes
+            .chars()
+            .map(Some)
+            .collect::<Vec<_>>(),
         statement.split.as_ref(),
     )?;
     let lifted = super::route2_ceiling::lift(
@@ -4674,11 +4684,7 @@ fn front_transcript(
         Some(presence) => {
             assert!(seeded, "a ceiling front is the seeded one");
             let maskable = super::route2_front::maskable_groups(
-                &plan
-                    .route2_leaf
-                    .as_ref()
-                    .expect("a ceiling leaf")
-                    .classes,
+                &plan.route2_leaf.as_ref().expect("a ceiling leaf").classes,
             );
             let dw = super::edsl::digest_words(b) as usize;
             for (g, layout) in plan.frame.stack_layouts.iter().enumerate() {
@@ -5760,7 +5766,9 @@ fn r2_ceiling_live(
     let mut it = live.into_iter();
     for g in 0..plan.frame.stack_layouts.len() {
         for _ in 0..plan.answer_slots(g) {
-            let bit = it.next().ok_or("route 2 ceiling: fewer live bits than answer slots")?;
+            let bit = it
+                .next()
+                .ok_or("route 2 ceiling: fewer live bits than answer slots")?;
             out.push(match (maskable[g], bit) {
                 (false, bit) => bit,
                 (true, None) => Some(presence[g]),
@@ -5832,8 +5840,7 @@ fn emit_leaf_front(
                 desc.presence.as_deref(),
             );
             if !l.replace {
-                let native =
-                    front_transcript(b, plan, carried, answers, Some(&live), None, None);
+                let native = front_transcript(b, plan, carried, answers, Some(&live), None, None);
                 b.assert_eq_ext(front.z, native.z);
                 b.assert_eq_ext(front.alpha, native.alpha);
                 b.assert_eq_ext(front.beta, native.beta);
