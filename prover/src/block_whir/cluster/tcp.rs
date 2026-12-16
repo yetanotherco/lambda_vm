@@ -2917,15 +2917,10 @@ impl Worker<'_> {
                 .map_err(|_| "the fixed plan was never derived")?;
             let plan = plan.get().ok_or("the fixed plan")?;
             let t = Instant::now();
-            // Stage 2a on the worker: its level-1 program from its process cache when this tuple
-            // was proved before (the program is one a tuple), else compiled and checked in.
+            // Stage 2a on the worker: reuse the program for the same tuple and prepared stack.
             use crate::lfm::program_cache;
-            let key = plan.r2_fixed_program_words().map(|words| {
-                program_cache::ProgramKey::of(
-                    "route2-fixed-level1-pair-worker",
-                    &[&words, key_context.as_bytes()],
-                )
-            });
+            let key = plan
+                .r2_fixed_program_key("route2-fixed-level1-pair-worker", &[key_context.as_bytes()]);
             let cached = key.as_ref().and_then(program_cache::check_out);
             let hit = cached.is_some();
             let crate::lfm::levels::Level1Program {
@@ -2974,7 +2969,7 @@ impl Worker<'_> {
             if pre.artifacts().hasher != hasher {
                 return Err("level 1's build and fill disagree on the hasher".into());
             }
-            // The program back into the cache, whole, for the tuple's next block.
+            // Return the whole program to the cache for the next matching block.
             match key {
                 Some(key) => program_cache::check_in(
                     key,
@@ -3443,8 +3438,8 @@ impl Worker<'_> {
             let (done_tx, done_rx) = mpsc::channel::<()>();
             let own_tx = words_tx.clone();
             let share_settings = witness_settings();
-            // The worker's own process cache of level-1 programs, keyed by the tuple's words, the
-            // format and the options (its level 1 does not depend on the compression).
+            // The worker adds the format and options to its tuple and prepared-stack key.
+            // Its level 1 is independent of final compression.
             let key_context = format!("{format:?}|{opts:?}");
             let (front_roots, front_answers) = bind.plan.front();
             let owners = &plan.owners;
