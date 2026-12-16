@@ -1021,6 +1021,130 @@ impl Labeler {
     }
 }
 
+/// Route 2 on the two-machine pair: the label bit that holds a group's owner, below the class field
+/// (label = `(1 + class) · 2^24 + owner · 2^23 + rank`). Owner 0 = the prefix owner (the worker, the first
+/// windows; every group of one machine); owner 1 = the terminal owner. The P group is always owner 0.
+pub(crate) const OWNER_BIT: u32 = 23;
+
+/// The classes a split record counts, in record order: per class the number of TRAILING owner-1 groups.
+pub(crate) const SPLIT_CLASSES: [char; 5] = ['K', 'C', 'W', 'E', 'F'];
+
+/// A pair statement's split record ([`SPLIT_CLASSES`]); absent for one machine, never all zero.
+pub(crate) type Split = [u8; 5];
+
+/// The label of the `rank`-th group of `class` among `owner`'s (`None`: not a class, owner past 1, P owned
+/// by 1, or the rank past `2^23`).
+pub(crate) fn owned_class_label(class: char, owner: usize, rank: usize) -> Option<usize> {
+    if owner > 1 || (owner == 1 && class == 'P') || rank >= 1 << OWNER_BIT {
+        return None;
+    }
+    class_label(class, rank).map(|label| label | (owner << OWNER_BIT))
+}
+
+/// Labels a pair owner's groups one after another, by class and owner ([`owned_class_label`]); a group no
+/// class admits is refused (a pair statement has none: its rank would alias the other owner's).
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedLabeler {
+    owner: usize,
+    ranks: [usize; CLASS_ORDER.len()],
+}
+
+impl OwnedLabeler {
+    pub(crate) fn new(owner: usize) -> Self {
+        Self {
+            owner,
+            ranks: [0; CLASS_ORDER.len()],
+        }
+    }
+
+    /// The next group's label (P always owner 0).
+    pub(crate) fn label(&mut self, class: Option<char>) -> Result<usize, String> {
+        let class = class.ok_or("route 2 pair: a group no class admits")?;
+        let c = CLASS_ORDER
+            .iter()
+            .position(|&k| k == class)
+            .ok_or("route 2 pair: an unknown class")?;
+        let owner = if class == 'P' { 0 } else { self.owner };
+        let rank = self.ranks[c];
+        self.ranks[c] += 1;
+        owned_class_label(class, owner, rank)
+            .ok_or_else(|| format!("route 2 pair: no label for class {class} rank {rank}"))
+    }
+}
+
+/// The split record of a pair statement's groups from their labels (by statement place): per
+/// [`SPLIT_CLASSES`] the count of owner-1 groups; `None` when there is none (one machine).
+pub(crate) fn split_of_labels(labels: &[usize]) -> Result<Option<Split>, String> {
+    let mut split = [0u8; 5];
+    for &label in labels {
+        if label >> OWNER_BIT & 1 == 0 {
+            continue;
+        }
+        let c = (label >> CLASS_RANK_BITS)
+            .checked_sub(1)
+            .and_then(|c| CLASS_ORDER.get(c))
+            .ok_or("route 2 pair: an owner-1 label of no class")?;
+        let x = SPLIT_CLASSES
+            .iter()
+            .position(|k| k == c)
+            .ok_or("route 2 pair: an owner-1 P group")?;
+        split[x] = split[x]
+            .checked_add(1)
+            .ok_or("route 2 pair: more than 255 owner-1 groups of a class")?;
+    }
+    Ok((split != [0; 5]).then_some(split))
+}
+
+/// ★ Each statement group's commit-time label from its class (statement order) and the split record: ONE
+/// function for every verifier (the host's, the plan's, the fixed route's) and the prover's check.
+/// `None` = one machine: today's [`Labeler`] labels. With a split: a present all-zero record is refused;
+/// per class X of n groups, `t[X] > n` is refused; the group at place i among X's is owner
+/// `[i >= n - t[X]]`, of rank `i - owner · (n - t[X])`; P (no byte) is owner 0; a group no class admits is
+/// refused.
+pub(crate) fn split_labels(
+    classes: &[Option<char>],
+    split: Option<&Split>,
+) -> Result<Vec<usize>, String> {
+    let Some(split) = split else {
+        let mut labeler = Labeler::default();
+        return Ok(classes.iter().map(|&class| labeler.label(class)).collect());
+    };
+    if *split == [0; 5] {
+        return Err("route 2 pair: a split record of all zeros".into());
+    }
+    let count = |x: char| classes.iter().filter(|&&c| c == Some(x)).count();
+    for (x, &t) in SPLIT_CLASSES.iter().zip(split) {
+        let n = count(*x);
+        if usize::from(t) > n {
+            return Err(format!(
+                "route 2 pair: the split record names {t} owner-1 groups of class {x}, of {n}"
+            ));
+        }
+    }
+    let mut seen = [0usize; CLASS_ORDER.len()];
+    classes
+        .iter()
+        .map(|&class| {
+            let class = class.ok_or("route 2 pair: a group no class admits")?;
+            let c = CLASS_ORDER
+                .iter()
+                .position(|&k| k == class)
+                .ok_or("route 2 pair: an unknown class")?;
+            let i = seen[c];
+            seen[c] += 1;
+            let (owner, rank) = match SPLIT_CLASSES.iter().position(|&k| k == class) {
+                Some(x) => {
+                    let first = count(class) - usize::from(split[x]);
+                    if i >= first { (1, i - first) } else { (0, i) }
+                }
+                None => (0, i),
+            };
+            owned_class_label(class, owner, rank)
+                .ok_or_else(|| format!("route 2 pair: no label for class {class} rank {rank}"))
+        })
+        .collect()
+}
+
 /// Route 2's canonical order from each group's label (by commit index): `canon[g]` is group `g`'s place,
 /// the groups sorted by label (class, then close order within the class).
 pub(crate) fn canonical_order(labels: &[usize]) -> Vec<usize> {
@@ -1105,12 +1229,13 @@ pub(crate) fn frame_classes(frame: &crate::block_whir::BlockFrame) -> Vec<Option
 
 /// Each statement group's commit-time label, the verifier's own: its class from its tables, its rank
 /// among the earlier groups of that class in statement order.
+/// With a pair's split record the labels are [`split_labels`]'; a split it refuses gives today's
+/// labels here (which no proof under the split matches): [`route2_admit`] is the refusing entry.
 pub(crate) fn frame_labels(frame: &crate::block_whir::BlockFrame) -> Vec<usize> {
-    let mut labeler = Labeler::default();
-    frame_classes(frame)
-        .into_iter()
-        .map(|class| labeler.label(class))
-        .collect()
+    let classes = frame_classes(frame);
+    split_labels(&classes, frame.split.as_ref())
+        .or_else(|_| split_labels(&classes, None))
+        .expect("labels without a split never fail")
 }
 
 /// One block's slot schedule: the class sequence, the records, their digest.
@@ -1269,9 +1394,13 @@ const _: () = assert!(multilinear::whir_chain::MAX_INDEX_POLYS >= MAXP);
 /// takes today's leaf, so the default verifier's accept set is main's.
 pub(crate) fn route2_admit(
     frame: &crate::block_whir::BlockFrame,
-    _format: &crate::block_whir::BlockFormat,
+    format: &crate::block_whir::BlockFormat,
 ) -> Result<Vec<usize>, String> {
-    Ok(frame_labels(frame))
+    // A pair's split record: only under a governed format, and then it must be one this rule takes.
+    if frame.split.is_some() && !route2_governs(format) {
+        return Err("a pair's split record under a format route 2 does not govern".into());
+    }
+    split_labels(&frame_classes(frame), frame.split.as_ref())
 }
 
 /// ★ Route 2's statement rules (governance, D14; they were route-2 admission's until then): under
@@ -7223,5 +7352,119 @@ mod wclass_probe {
             }
         }
         println!("R2WC TIGHT tables equal the census rule (v3 and v4)");
+    }
+}
+
+#[cfg(test)]
+mod pair_label_tests {
+    use super::*;
+
+    /// A canonical class sequence of a pair: per class `n[X]` groups, the last `t[X]` owner 1, one P.
+    fn classes_of(n: &[usize; 5]) -> Vec<Option<char>> {
+        let mut out = Vec::new();
+        for (x, &k) in SPLIT_CLASSES.iter().zip(n) {
+            out.extend(std::iter::repeat_n(Some(*x), k));
+        }
+        out.push(Some('P'));
+        out
+    }
+
+    /// The prover's labels: owner 0 labels its groups, then owner 1 its own (P owner 0), merged in label order.
+    fn prover_labels(n: &[usize; 5], t: &[u8; 5]) -> Vec<usize> {
+        let (mut a, mut b) = (OwnedLabeler::new(0), OwnedLabeler::new(1));
+        let mut labels = Vec::new();
+        for (x, (&k, &tk)) in SPLIT_CLASSES.iter().zip(n.iter().zip(t)) {
+            for i in 0..k {
+                let l = if i < k - usize::from(tk) {
+                    &mut a
+                } else {
+                    &mut b
+                };
+                labels.push(l.label(Some(*x)).expect("label"));
+            }
+        }
+        labels.push(b.label(Some('P')).expect("P"));
+        labels.sort_unstable();
+        labels
+    }
+
+    /// F3 / F5: for every tuple and split up to small maxima the labels are distinct and strictly
+    /// increasing in canonical order, equal to the prover's, and the split is read back from them; no
+    /// split gives today's labels.
+    #[test]
+    fn pair_labels_are_distinct_increasing_and_the_provers() {
+        let ranges = [0..=3usize, 0..=4, 0..=3, 0..=2, 0..=3];
+        let mut cases = 0;
+        let mut n = [0usize; 5];
+        let mut tuples = vec![];
+        for k in ranges[0].clone() {
+            for c in ranges[1].clone() {
+                for w in ranges[2].clone() {
+                    for e in ranges[3].clone() {
+                        for f in ranges[4].clone() {
+                            tuples.push([k, c, w, e, f]);
+                        }
+                    }
+                }
+            }
+        }
+        for tuple in tuples {
+            n.copy_from_slice(&tuple);
+            let classes = classes_of(&n);
+            let mut today = Labeler::default();
+            let plain: Vec<usize> = classes.iter().map(|&c| today.label(c)).collect();
+            assert_eq!(split_labels(&classes, None).unwrap(), plain);
+            let splits = n.iter().map(|&k| 0..=k as u8).fold(vec![vec![]], |acc, r| {
+                acc.iter()
+                    .flat_map(|p: &Vec<u8>| {
+                        r.clone().map(move |v| {
+                            let mut q = p.clone();
+                            q.push(v);
+                            q
+                        })
+                    })
+                    .collect()
+            });
+            for t in splits {
+                let t: Split = t.try_into().unwrap();
+                if t == [0; 5] {
+                    assert!(
+                        split_labels(&classes, Some(&t)).is_err(),
+                        "all-zero refused"
+                    );
+                    continue;
+                }
+                let labels = split_labels(&classes, Some(&t)).expect("labels");
+                assert!(labels.windows(2).all(|p| p[0] < p[1]), "{n:?} {t:?}");
+                assert_eq!(labels, prover_labels(&n, &t), "{n:?} {t:?}");
+                assert_eq!(split_of_labels(&labels).unwrap(), Some(t));
+                // The P group's label never moves.
+                assert_eq!(*labels.last().unwrap(), class_label('P', 0).unwrap());
+                cases += 1;
+            }
+        }
+        assert!(cases > 1000, "{cases}");
+    }
+
+    /// F3: a count past the class's groups is refused by name; F5: owner 2 and rank 2^23 have no label.
+    #[test]
+    fn pair_split_and_owner_bounds_are_refused() {
+        let classes = classes_of(&[2, 3, 1, 0, 1]);
+        let e = split_labels(&classes, Some(&[0, 4, 0, 0, 0])).unwrap_err();
+        assert!(e.contains("4 owner-1 groups of class C, of 3"), "{e}");
+        assert!(split_labels(&classes, Some(&[0, 0, 0, 1, 0])).is_err());
+        assert!(owned_class_label('C', 2, 0).is_none());
+        assert!(owned_class_label('C', 1, 1 << OWNER_BIT).is_none());
+        assert!(owned_class_label('P', 1, 0).is_none());
+        assert_eq!(owned_class_label('K', 1, 0), Some((1 << 24) | (1 << 23)));
+        // An unclassed group under a split is refused (its rank would alias across owners).
+        let mut bad = classes.clone();
+        bad[0] = None;
+        assert!(split_labels(&bad, Some(&[1, 0, 0, 0, 0])).is_err());
+        // The owner-bit mutant: dropping the bit makes two groups share a label.
+        let labels = split_labels(&classes, Some(&[0, 1, 0, 0, 0])).unwrap();
+        let dropped: std::collections::BTreeSet<usize> =
+            labels.iter().map(|l| l & !(1 << OWNER_BIT)).collect();
+        assert!(dropped.len() < labels.len());
     }
 }

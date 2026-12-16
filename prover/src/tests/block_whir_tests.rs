@@ -3439,6 +3439,7 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
             &proof.table_num_vars,
             &frame.config,
             &proof.groups,
+            proof.split.as_ref(),
         );
         let mut run = T::new(&[]);
         run.append_bytes(&bytes);

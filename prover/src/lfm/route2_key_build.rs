@@ -402,6 +402,8 @@ fn derive(
     compression: crate::lfm::last_level::ProofCompression,
 ) -> Result<Derived, String> {
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
+    // Route 2 pair (piece 5 PoC): a pair statement's caps.
+    crate::lfm::route2_routing::set_pair_caps(s0.split.is_some());
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let frame = crate::block_whir::block_frame(s0.view(), elf, &opts, format)
         .map_err(|e| format!("the key build: S0's frame: {e:?}"))?;

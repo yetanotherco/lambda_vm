@@ -597,6 +597,11 @@ pub const LAST_FILE_VERSION_COMPRESSION_EARLIER: u8 = 5;
 /// today's file by version ([`fixed_file_body`], [`super::levels_file::BlockLevelsFile::from_fixed_published`]).
 pub const FIXED_FILE_VERSION: u8 = 6;
 
+/// Route 2's fixed-chain file of a two-machine pair: [`FIXED_FILE_VERSION`]'s layout, its statement
+/// followed by the pair's split record (`slot_plan::Split`, 5 bytes, never all zero). The inner last
+/// level keeps [`FIXED_FILE_VERSION`]'s header.
+pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
+
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions (the programs before the nonzero test). No reader reads

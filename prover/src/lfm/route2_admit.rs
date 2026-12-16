@@ -1392,6 +1392,11 @@ pub(crate) mod tests {
                     &seed,
                     st.public_output.as_slice(),
                     &legacy,
+                    &crate::block_whir::slot_plan::split_labels(
+                        &out.schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+                        st.split.as_ref(),
+                    )
+                    .expect("labels"),
                 ));
                 parts[4].push(t.elapsed().as_secs_f64());
             }

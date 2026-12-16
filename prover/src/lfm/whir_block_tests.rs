@@ -1059,6 +1059,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
         &proof.table_num_vars,
         &frame.config,
         &proof.groups,
+        proof.split.as_ref(),
     );
     for root in proof.proof.roots.iter().chain(&derived) {
         t.append_bytes(root);

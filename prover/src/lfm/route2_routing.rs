@@ -86,6 +86,28 @@ impl RouteCaps {
     }
 }
 
+/// Route 2 pair, piece 5 (PoC, to be set from a census of pair statements): a pair statement's F
+/// routing rectangle, units and trees a bin (7 bins as the one-machine rectangle).
+pub(crate) const PAIR_F_UNITS: usize = 64;
+pub(crate) const PAIR_F_TREES: usize = 32;
+
+/// Route 2 pair, piece 5 (PoC): whether the statement being derived, admitted or verified in this
+/// process states a split (a pair statement), set from that statement at each entry
+/// ([`set_pair_caps`]: the levels' plan derivation, the key build's derivation, the fixed
+/// verifier's route). Selects the pair's F caps; a verifier-side function of the statement, never
+/// read from a proof. One statement at a time per process (the production form threads the split).
+static PAIR_CAPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set [`PAIR_CAPS`] from the statement about to be derived, admitted or verified.
+pub(crate) fn set_pair_caps(pair: bool) {
+    PAIR_CAPS.store(pair, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// [`PAIR_CAPS`].
+pub(crate) fn pair_caps() -> bool {
+    PAIR_CAPS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// D4's per-bin F staircase: the v0.3.1 census envelope of trees a bin by bin index (51
 /// statements, `route2_d4_completeness_census`), zero margin like the rectangle.
 pub(crate) const F_STAIR: [usize; 7] = [15, 14, 20, 22, 18, 8, 3];
@@ -94,6 +116,8 @@ pub(crate) const F_STAIR: [usize; 7] = [15, 14, 20, 22, 18, 8, 3];
 /// its rectangle). The same builder at another entry parameter; production passes [`route_caps`].
 pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
     route_caps(class).map(|c| match class {
+        // Route 2 pair (piece 5 PoC): a pair statement's F at the pair's rectangle.
+        'F' if pair_caps() => c,
         'F' => RouteCaps {
             stair: Some(&F_STAIR),
             ..c
@@ -230,6 +254,18 @@ impl R2Profile {
 /// K sit at fixed positions (B4a's dead slots) and are not routed.
 pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
     match class {
+        // Route 2 pair (piece 5 PoC): a pair statement's F groups are fuller than any census
+        // one-machine F (the terminal's leftover CPU and once-a-block tables): a wider rectangle.
+        'F' if pair_caps() => Some(RouteCaps {
+            units: PAIR_F_UNITS,
+            bins: 7,
+            trees: PAIR_F_TREES,
+            draws: 4,
+            coords: 3,
+            chunks: 8,
+            slots: super::route2_counts::F_STEP_CAP,
+            stair: None,
+        }),
         'F' => Some(RouteCaps {
             units: 40,
             bins: 7,
@@ -3962,6 +3998,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            split: None,
         }
     }
 
@@ -5677,7 +5714,7 @@ mod tests {
                     let setup = emit_chain_setup(&mut b, &h_oh_c, &t_oh, &cases, grind);
                     let (pt, mut tr) = emit_commit_ood_entry(
                         &mut b,
-                        *g as u64,
+                        crate::lfm::route2_open::CommitLabel::Const(*g as u64),
                         h_e,
                         &h_oh_e,
                         t_e,

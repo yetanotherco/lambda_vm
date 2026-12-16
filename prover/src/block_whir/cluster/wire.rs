@@ -110,6 +110,24 @@ pub(super) enum Kind {
     BeginCommit,
     /// Start a job on a session that has already authenticated its fixed ELF.
     Job,
+    /// Route 2 pair stage 2: a piece of the coordinator's level-1 arena (its
+    /// base groups' words), for the worker's fill of the whole level 1.
+    L1Piece,
+    /// Route 2 pair stage 2: one side's level-1 receipts (roots and
+    /// commit-time answers of its groups).
+    L1Receipts,
+    /// Route 2 pair stage 2: the worker's opened level-1 groups and their
+    /// claims, under the front's seal.
+    L1Parts,
+    /// Route 2 pair stage 2: the worker's level-1 claims, sent once its
+    /// groups are argued, before its openings end, under the front's seal.
+    L1Claims,
+    /// Route 2 pair stage 2: the worker's level 1 is filled and its build
+    /// committed (or will not be): sent once an attempt.
+    L1Ready,
+    /// Route 2 pair stage 2: the coordinator's decision to split level 1 or
+    /// not: sent once an attempt.
+    L1Go,
 }
 
 impl Kind {
@@ -142,6 +160,12 @@ impl Kind {
             InputsReady,
             BeginCommit,
             Job,
+            L1Piece,
+            L1Receipts,
+            L1Parts,
+            L1Claims,
+            L1Ready,
+            L1Go,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -160,7 +184,10 @@ impl Kind {
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
-            Self::Result | Self::LeafPiece => 16 << 20,
+            Self::Result | Self::LeafPiece | Self::L1Piece => 16 << 20,
+            Self::L1Receipts | Self::L1Claims => 8 << 20,
+            Self::L1Ready | Self::L1Go => 64,
+            Self::L1Parts => 128 << 20,
             Self::Leaf => 64 << 20,
             Self::CommittedAll
             | Self::OpenedAll

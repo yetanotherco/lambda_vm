@@ -206,6 +206,8 @@ impl FixedRouteKey<'_> {
         st: crate::block_whir::BlockStatement<'_>,
     ) -> Result<FixedAdmitted, String> {
         use crate::lfm::route2_admit::{Desc, Enforce, EnforceLate, admit, admit_late};
+        // Route 2 pair (piece 5 PoC): a pair statement's caps, from the statement.
+        crate::lfm::route2_routing::set_pair_caps(st.split.is_some());
         crate::lfm::whir_block::r2_rules_0_to_2(self.format, st.public_output, true, true)?;
         crate::lfm::levels_file::fixed_statement_capped(&st.to_owned())?;
         check_decode_height(st.table_num_vars, self.entry.frame.decode_log)?;
@@ -1139,6 +1141,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: Vec::new(),
+            split: None,
         };
         let wrong = statement(entry.frame.decode_log + 1);
         let err = key
@@ -1228,6 +1231,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables,
+            split: None,
         };
         const RULE: &str = "has no slot in the fixed key; the block proves on today's chain";
         for stated in [vec![[calls, 1], [rounds, 1]], vec![[calls, 1]]] {

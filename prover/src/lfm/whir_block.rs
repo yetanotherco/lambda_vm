@@ -532,6 +532,8 @@ pub(crate) struct RoutedGroup {
 const R2_V5_IDENTITY_WORDS: usize = super::route2_front::DIGEST_LIMBS;
 
 /// D13 piece 4: the words descriptor v5 appends after v4's member record (FRONT, OUTPUT, ID).
+/// The LABEL record (one word a group, `self.classes.len()`) sits between the member record and
+/// these.
 const R2_V5_TAIL_WORDS: usize = super::route2_front::FRONT_RECORD_WORDS;
 
 /// D13 piece 6 (the lead's ruling): whether the route-2 leaf governs a statement with this public
@@ -1029,7 +1031,7 @@ impl Route2Leaf {
         let groups = super::route2_open::opening_groups(&self.classes);
         let at0 = arena
             .len()
-            .checked_sub(members.len() + 2 * groups.len() + R2_V5_TAIL_WORDS)
+            .checked_sub(members.len() + 2 * groups.len() + self.classes.len() + R2_V5_TAIL_WORDS)
             .ok_or("route 2: the descriptor is shorter than its records")?;
         let mut rebuilt = vec![None; frame.sizes.len()];
         for (k, (g, ..)) in groups.iter().enumerate() {
@@ -1056,7 +1058,12 @@ impl Route2Leaf {
                     })
                     .ok_or("route 2 fault: no group of two heights")?;
                 let (g, c, hs, _) = &groups[k];
-                let at = arena.len() - R2_V5_TAIL_WORDS - members.len() - 2 * groups.len() + 2 * k;
+                let at = arena.len()
+                    - R2_V5_TAIL_WORDS
+                    - self.classes.len()
+                    - members.len()
+                    - 2 * groups.len()
+                    + 2 * k;
                 let h = arena[at] as usize;
                 if (h, arena[at + 1] as usize) != self.openings[*g] {
                     return Err(format!(
@@ -1090,7 +1097,12 @@ impl Route2Leaf {
                     })
                     .ok_or("route 2 fault: no group of two polynomial counts")?;
                 let (g, c, _, ts) = &groups[k];
-                let at = arena.len() - R2_V5_TAIL_WORDS - members.len() - 2 * groups.len() + 2 * k;
+                let at = arena.len()
+                    - R2_V5_TAIL_WORDS
+                    - self.classes.len()
+                    - members.len()
+                    - 2 * groups.len()
+                    + 2 * k;
                 let t = arena[at + 1] as usize;
                 if (arena[at] as usize, t) != self.openings[*g] {
                     return Err(format!(
@@ -1604,7 +1616,11 @@ impl WhirBlockPlan {
                 Some(crate::block_whir::slot_plan::route2_admit(&frame, format)?)
             }
             LabelRegime::Block => None,
-            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]).
+            // A range map's labels replace these ([`Self::with_cluster_leaf_map`]); a statement
+            // never has two label sources.
+            LabelRegime::RangeMap if frame.split.is_some() => {
+                return Err("a range map's statement with a pair's split record".into());
+            }
             LabelRegime::RangeMap => None,
         };
         // Route-2 GOVERNANCE (D14): ONE decision per statement, this call, the same at the
@@ -2219,6 +2235,31 @@ impl WhirBlockPlan {
             .as_ref()
             .map(|r| r.profile)
             .unwrap_or_default()
+    }
+
+    /// Route 2's fixed mode: the tuple words of the level-1 program's cache key
+    /// ([`super::program_cache`]): the class sequence, the leaf's geometry and modes, the carried
+    /// capacities (entry data of the tuple), whether the statement is a pair's (its caps), the
+    /// frame's ELF digest and the plan's lean tail rule. The caller adds the format, options and
+    /// compression. `None` outside the fixed mode (one program a block).
+    pub(crate) fn r2_fixed_program_words(&self) -> Option<Vec<u8>> {
+        let l = self.route2_leaf.as_ref().filter(|_| self.r2_fixed())?;
+        let stair = l.caps_of as usize == super::route2_routing::route_caps_stair as usize;
+        let mut w = format!(
+            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}",
+            l.classes,
+            l.profile,
+            self.frame.split.is_some(),
+            l.chain,
+            l.replace,
+            l.carried,
+            self.greedy_lean_tail,
+            super::levels::level_lean_tail(1),
+            self.wrap_hash(),
+        )
+        .into_bytes();
+        w.extend_from_slice(self.frame.decoded.elf_digest());
+        Some(w)
     }
 
     /// The descriptor v5 digest the verifier rebuilt from the admitted statement (route-2 leaf
@@ -3265,6 +3306,7 @@ pub(crate) fn r2_v5_host(
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
 ) -> Result<R2V5Host, String> {
+    let split = frame.split;
     let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
     let routes = super::route2_routing::stream_routes_of(frame, &schedule, profile)?;
     let members = super::route2_open::member_record(frame, &schedule)?;
@@ -3278,6 +3320,7 @@ pub(crate) fn r2_v5_host(
         caps_of,
         profile,
         openings,
+        split.as_ref(),
     )
 }
 
@@ -3294,6 +3337,7 @@ pub(crate) fn r2_v5_host_from(
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
+    split: Option<&crate::block_whir::slot_plan::Split>,
 ) -> Result<R2V5Host, String> {
     let id = super::route2_routing::statement_identity(statement_calls);
     if statement_calls.concat() != statement_bytes {
@@ -3317,6 +3361,11 @@ pub(crate) fn r2_v5_host_from(
         seed
     };
     let legacy_id = crate::statement::elf_digest(statement_bytes);
+    // The LABEL record: every group's commit-time label, the one split-aware derivation.
+    let labels = crate::block_whir::slot_plan::split_labels(
+        &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+        split,
+    )?;
     let (_, digest, arena) = super::route2_front::descriptor_v5_with(
         &id,
         profile.byte(),
@@ -3328,6 +3377,7 @@ pub(crate) fn r2_v5_host_from(
         &seed,
         public_output,
         &legacy_id,
+        &labels,
     )?;
     Ok(R2V5Host {
         schedule,
@@ -3447,6 +3497,7 @@ pub(crate) fn fixed_public_words_direct(
         caps_of,
         shape.profile,
         &openings,
+        statement.split.as_ref(),
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
@@ -4509,6 +4560,74 @@ pub(crate) fn emit_commit_ood_transcript(
     (powers, transcript)
 }
 
+/// [`emit_commit_ood_transcript`] over group `g`'s prefix with its label as `label`: the constant
+/// prefix ([`stark::multilinear_block::commit_ood_prefix`]) for a constant, else the same bytes
+/// with the label's eight absorbed from its cell (route 2: the descriptor's LABEL cell).
+pub(crate) fn emit_commit_ood_transcript_labelled(
+    b: &mut LfmBuilder,
+    label: super::route2_open::CommitLabel,
+    layout: &multilinear::stacking::StackedLayout,
+    config: &multilinear::whir_chain::ChainConfig,
+    roots: &[Cell],
+) -> (Vec<Ext>, WhirTranscript) {
+    let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
+    let super::route2_open::CommitLabel::Cell(_) = label else {
+        let super::route2_open::CommitLabel::Const(c) = label else {
+            unreachable!()
+        };
+        let prefix = stark::multilinear_block::commit_ood_prefix(c as usize, layout, config);
+        return emit_commit_ood_transcript(b, &prefix, roots, n_stack, log_size);
+    };
+    assert!(n_stack <= log_size, "the stack lies inside its domain");
+    let mut transcript = WhirTranscript::for_builder(b);
+    label.absorb(b, &mut transcript);
+    // The prefix's words after the label, as `commit_ood_prefix` writes them.
+    let mut rest = Vec::with_capacity(32);
+    for word in [
+        layout.n_stack() as u64,
+        layout.num_polys() as u64,
+        config.log_blowup as u64,
+        config.fold_word(),
+    ] {
+        rest.extend_from_slice(&word.to_le_bytes());
+    }
+    transcript.absorb_const_bytes(&rest);
+    let dw = super::edsl::digest_words(b) as usize;
+    for root in roots.chunks(dw) {
+        transcript.absorb_root(b, super::edsl::WrapDigest::from_cells(root));
+    }
+    let z0 = transcript.sample_ext(b);
+    let mut powers = Vec::with_capacity(log_size + 1);
+    powers.push(z0);
+    for j in 0..log_size {
+        let squared = b.emul(powers[j], powers[j]);
+        powers.push(squared);
+    }
+    let one = b.ext_const(&FEE::one());
+    super::whir_chain::emit_require_out_of_domain(b, powers[log_size], one);
+    powers.truncate(n_stack);
+    (powers, transcript)
+}
+
+/// Group `g`'s commit-time label in level 1: the descriptor's LABEL cell in a route-2 leaf (the
+/// cell the bound digest hashes), else the plan's constant.
+fn group_commit_label(
+    plan: &WhirBlockPlan,
+    front: Option<&LeafFront>,
+    g: usize,
+) -> Result<super::route2_open::CommitLabel, String> {
+    match front.and_then(|f| f.r2_labels.as_ref()) {
+        Some(cells) => cells
+            .get(g)
+            .copied()
+            .map(super::route2_open::CommitLabel::Cell)
+            .ok_or_else(|| format!("group {g}: no LABEL cell in the descriptor")),
+        None => Ok(super::route2_open::CommitLabel::Const(
+            plan.commit_label(g) as u64
+        )),
+    }
+}
+
 /// A group's local challenges, emitted ([`emit_local_challenges`]): its
 /// commit-time point, its local transcript after the draws, and
 /// `(z_g, α_g)`.
@@ -4608,30 +4727,19 @@ fn emit_local_challenges(
     answers: &[Ext],
     r2_entry: Option<&super::route2_open::OpeningCells>,
     r2_digests: Option<&R2LocalDigests>,
+    label: super::route2_open::CommitLabel,
 ) -> Result<LocalChallenges, String> {
     let config = &plan.frame.config;
     let layout = &plan.frame.stack_layouts[g];
-    let prefix = stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config);
     // Review R-ROUTE2-DESC-LEAF H1: a bounded local group's entry at the descriptor's (h, t)
     // cells (the same sponge, continued below).
     let (point, mut own) = match r2_entry {
-        Some(o) => emit_r2_commit_ood_entry(
-            b,
-            plan.commit_label(g),
-            o,
-            roots,
-            config,
-            plan.digest_words(),
-        )?,
-        None => emit_commit_ood_transcript(
-            b,
-            &prefix,
-            roots,
-            layout.n_stack(),
-            layout.n_stack() + config.log_blowup,
-        ),
+        Some(o) => emit_r2_commit_ood_entry(b, label, o, roots, config, plan.digest_words())?,
+        None => emit_commit_ood_transcript_labelled(b, label, layout, config, roots),
     };
     if local_fault!(NoLocalRoots) {
+        let prefix =
+            stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config);
         own = WhirTranscript::for_builder(b);
         own.absorb_const_bytes(&prefix);
         let _ = own.sample_ext(b);
@@ -4800,7 +4908,7 @@ fn r2_chain_opening(
 /// fold word, its ONE round-0 root (the front's cells).
 fn emit_r2_commit_ood_entry(
     b: &mut LfmBuilder,
-    label: usize,
+    label: super::route2_open::CommitLabel,
     o: &super::route2_open::OpeningCells,
     roots: &[Cell],
     config: &multilinear::whir_chain::ChainConfig,
@@ -4815,7 +4923,7 @@ fn emit_r2_commit_ood_entry(
     }
     Ok(super::route2_open::emit_commit_ood_entry(
         b,
-        label as u64,
+        label,
         o.h,
         &o.h_onehot,
         o.t,
@@ -4849,7 +4957,8 @@ pub(crate) fn local_challenges_program(
     let answer_at = plan.answer_start(g);
     let roots = &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())];
     let answers = &front.answers[answer_at..answer_at + layout.num_polys()];
-    let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, None, None)?;
+    let label = super::route2_open::CommitLabel::Const(plan.commit_label(g) as u64);
+    let drawn = emit_local_challenges(&mut b, plan, g, local, roots, answers, None, None, label)?;
     for e in [drawn.z, drawn.alpha] {
         b.public(e.as_cell());
     }
@@ -4909,6 +5018,7 @@ fn emit_local_argue(
     at: &mut u32,
     r2_entry: Option<&super::route2_open::OpeningCells>,
     r2_digests: Option<&R2LocalDigests>,
+    label: super::route2_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
     // A test's mutant reads the local transcript's roots and answers from
     // hints of its own instead of the front's cells.
@@ -4933,7 +5043,9 @@ fn emit_local_argue(
         mut own,
         z,
         alpha,
-    } = emit_local_challenges(b, plan, g, local, roots, answers, r2_entry, r2_digests)?;
+    } = emit_local_challenges(
+        b, plan, g, local, roots, answers, r2_entry, r2_digests, label,
+    )?;
     let store =
         super::whir_batch::hint_local_shaped(b, arena, at, &classes.local.plan, planning.ladder());
     let own_before = plan.route2_leaf.as_ref().map(|_| own.clone());
@@ -5211,6 +5323,9 @@ pub(crate) struct LeafFront {
     /// D10 (PAGE_*): every page slot's base halves `(base_lo, base_hi)`, by B1 record, from its
     /// aux cell ([`super::route2_phase_c::emit_page_base_halves`]).
     r2_page: Option<Vec<Option<(crate::lfm::builder::Felt, crate::lfm::builder::Felt)>>>,
+    /// Route 2: descriptor v5's LABEL cells, one a group (statement order), which every group's
+    /// commit-time prefix absorbs ([`group_commit_label`]).
+    r2_labels: Option<Vec<crate::lfm::builder::Felt>>,
 }
 
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
@@ -5372,7 +5487,7 @@ fn emit_leaf_front(
     // after the statement, hashed into the bound digest); no byte of the statement is emitted. The
     // differential (`-chain` without `-replace`) also runs today's constant-statement front and
     // asserts `z, α, β` and the state equal.
-    let (front, r2_desc, r2_out, r2_digest) = match &plan.route2_leaf {
+    let (front, r2_desc, r2_out, r2_digest, r2_labels) = match &plan.route2_leaf {
         Some(l) if plan.r2_front() => {
             let (carried, answers) = hint_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
@@ -5424,6 +5539,7 @@ fn emit_leaf_front(
                 Some(desc.v4),
                 Some((desc.output, desc.legacy_id)),
                 digest,
+                Some(desc.labels),
             )
         }
         Some(l) => {
@@ -5434,9 +5550,10 @@ fn emit_leaf_front(
                 Some(desc.v4),
                 Some((desc.output, desc.legacy_id)),
                 None,
+                Some(desc.labels),
             )
         }
-        None => (emit_front(b, plan, arena, at), None, None, None),
+        None => (emit_front(b, plan, arena, at), None, None, None, None),
     };
     let r2_ts = match (&plan.route2_leaf, &r2_desc) {
         (Some(l), Some(d)) => Some(super::route2_phase_c::emit_cpu_ts_bases(
@@ -5476,6 +5593,7 @@ fn emit_leaf_front(
         r2_digest,
         r2_ts,
         r2_page,
+        r2_labels,
     })
 }
 
@@ -9021,6 +9139,7 @@ fn emit_leaf_group(
             at,
             r2_entry.as_ref(),
             r2_digests.as_ref(),
+            group_commit_label(plan, Some(front), g)?,
         )?),
         _ => None,
     };
@@ -9048,6 +9167,7 @@ fn emit_leaf_group(
                 &answers[answer_at..answer_at + plan.answer_slots(g)],
                 r2_entry.as_ref(),
                 r2_digests.as_ref(),
+                group_commit_label(plan, Some(front), g)?,
             )?;
             let out = emit_r2_local_stream(b, plan, g, lu, &mut own, arena, at)?;
             Some((point, out.state, out.units, z, alpha, out.by_pos))
@@ -9833,15 +9953,13 @@ fn emit_leaf_group(
         // descriptor's (h, t) cells and refuses z0 in the domain selected by h's one-hot; its
         // point spans the widest admitted h.
         (None, Some(o)) => {
-            emit_r2_commit_ood_entry(b, plan.commit_label(g), o, group_roots, config, dw)?.0
+            let label = group_commit_label(plan, Some(front), g)?;
+            emit_r2_commit_ood_entry(b, label, o, group_roots, config, dw)?.0
         }
-        (None, None) => emit_commit_ood_point(
-            b,
-            &stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config),
-            group_roots,
-            layout.n_stack(),
-            layout.n_stack() + config.log_blowup,
-        ),
+        (None, None) => {
+            let label = group_commit_label(plan, Some(front), g)?;
+            emit_commit_ood_transcript_labelled(b, label, layout, config, group_roots).0
+        }
     };
     #[cfg(test)]
     let fresh: Vec<Ext> = match ood_faults::get() {
@@ -10570,9 +10688,24 @@ pub fn block_leaf_groups(
     proof: &BlockWhirProof,
     k: usize,
 ) -> Result<Vec<Vec<LfmWord>>, String> {
-    // The plan's format decides whether a proof carries local argues, never
-    // the proof: the other kind is refused.
-    let local = match (plan.local.is_some(), proof.local.as_slice()) {
+    let local = block_local_argues(plan, proof)?;
+    let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
+    for &g in plan.partition.leaf(k) {
+        groups.push(block_group_words(plan, proof, local, g)?);
+    }
+    check_commit_answers(plan, proof)?;
+    Ok(groups)
+}
+
+/// The proof's local argues as the plan's format reads them: every group's under local lookups,
+/// none without. The plan's format decides whether a proof carries local argues, never the
+/// proof: the other kind is refused.
+pub(crate) fn block_local_argues<'p>(
+    plan: &WhirBlockPlan,
+    proof: &'p BlockWhirProof,
+) -> Result<Option<&'p [stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>, String>
+{
+    Ok(match (plan.local.is_some(), proof.local.as_slice()) {
         (true, argues) if argues.len() == plan.groups.len() => Some(argues),
         (false, []) => None,
         (true, other) => {
@@ -10585,32 +10718,49 @@ pub fn block_leaf_groups(
         (false, _) => {
             return Err("a proof carrying local argues under a plan without local lookups".into());
         }
+    })
+}
+
+/// Group `g`'s words from the block proof ([`group_arena_words`] over its share of the proof):
+/// one group of [`block_leaf_groups`], on its own (`local`: [`block_local_argues`]'s).
+pub(crate) fn block_group_words(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+    local: Option<&[stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>]>,
+    g: usize,
+) -> Result<Vec<LfmWord>, String> {
+    let prepared = match plan.prepared.iter().position(|p| p.group == g) {
+        Some(index) => Some(
+            proof
+                .prepared
+                .get(index)
+                .ok_or("the proof is short of prepared openings")?,
+        ),
+        None => None,
     };
-    let mut groups = Vec::with_capacity(plan.partition.leaf(k).len());
-    for &g in plan.partition.leaf(k) {
-        let prepared = match plan.prepared.iter().position(|p| p.group == g) {
-            Some(index) => Some(
-                proof
-                    .prepared
-                    .get(index)
-                    .ok_or("the proof is short of prepared openings")?,
-            ),
-            None => None,
-        };
-        let opening = proof
-            .proof
-            .columns
-            .get(g)
-            .ok_or("the proof is short of openings")?;
-        groups.push(group_arena_words(
-            plan,
-            g,
-            proof.argues.get(g),
-            local.map(|argues| &argues[g]),
-            opening,
-            prepared,
-        )?);
-    }
+    let opening = proof
+        .proof
+        .columns
+        .get(g)
+        .ok_or("the proof is short of openings")?;
+    group_arena_words(
+        plan,
+        g,
+        proof.argues.get(g),
+        local
+            .map(|argues| argues.get(g).ok_or("the proof is short of local argues"))
+            .transpose()?,
+        opening,
+        prepared,
+    )
+}
+
+/// The proof's commit-time answers counted against the plan's stacked polynomials (what
+/// [`block_leaf_groups`] refuses after its groups).
+pub(crate) fn check_commit_answers(
+    plan: &WhirBlockPlan,
+    proof: &BlockWhirProof,
+) -> Result<(), String> {
     let polys: usize = plan
         .frame
         .stack_layouts
@@ -10624,7 +10774,7 @@ pub fn block_leaf_groups(
             polys
         ));
     }
-    Ok(groups)
+    Ok(())
 }
 
 /// Test only: the arena of [`WhirBlockPlan::first_groups_program_marked`]'s

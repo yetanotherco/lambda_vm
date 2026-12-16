@@ -53,16 +53,20 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// 10 (160-bit suite only, the integration of the two 9s): the profile byte after the tuple AND the
 /// stated level below the last with the chain-code stamp; an entry of either 9 is refused by its
 /// version.
+/// 9 (128-bit suite, route 2 pair, lane 116 piece 3) / 11 (160-bit suite, the pair merged onto 10):
+/// level 1 absorbs every group's commit-time label from descriptor v5's LABEL record (descriptor
+/// version 7), so one program serves every two-machine split of a tuple: every level-1 program and
+/// identity moves.
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) const KEY_VERSION: u8 = 7;
+pub(crate) const KEY_VERSION: u8 = 9;
 #[cfg(feature = "blake2b-320")]
-pub(crate) const KEY_VERSION: u8 = 10;
+pub(crate) const KEY_VERSION: u8 = 11;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE_VERSION: (u8, &str) = (10, "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (11, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE_VERSION: (u8, &str) = (7, "128-bit (BLAKE3, cubic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (9, "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version from version 8 on: the hash and its
 /// node width, the extension and the security target. A verifier constant, compared at parse.
 #[cfg(feature = "blake2b-320")]
@@ -1252,7 +1256,7 @@ pub(crate) mod tests {
         // suite's profile byte): a version-8 entry (no profile byte) the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 10 } else { 7 }
+            if cfg!(feature = "blake2b-320") { 11 } else { 9 }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();

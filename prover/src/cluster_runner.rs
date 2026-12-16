@@ -62,9 +62,11 @@ use crate::{
     lfm::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment, prove_cluster_attempt,
-            prove_cluster_block_compression_unchecked, prove_range_compression_reference_unchecked,
+            prove_cluster_block_compression_unchecked, prove_cluster_fixed_attempt,
+            prove_range_compression_reference_unchecked,
         },
         last_level::{ProofCompression, compression_setting},
+        levels::FixedRequest,
         levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
     },
@@ -153,6 +155,11 @@ pub fn resident_worker(
 }
 
 fn require_cards(cards: &str) -> Result<(), RunError> {
+    // Route 2 pair, piece 5: a fixed series' coordinator runs on the process's default card with
+    // no card list (the fixed chain's closing levels are one card's, never indexed cards').
+    if cards.is_empty() {
+        return Ok(());
+    }
     if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(cards) {
         return Err(format!("set LAMBDA_VM_CARDS={cards} before CUDA initializes").into());
     }
@@ -272,6 +279,40 @@ impl ResidentCoordinator {
         result
     }
 
+    /// Route 2 pair, piece 5: read a private input within the wire limit, prove it on the pair's
+    /// fixed chain (`fixed`, not off) and publish the fixed file (outer version 8) at `output`,
+    /// unchecked: the caller verifies it with the fixed-key verifier. Returns the seconds from the
+    /// proving call to the file's bytes in memory, and the cycles.
+    pub fn prove_fixed_file_to(
+        &mut self,
+        input: &Path,
+        output: &Path,
+        fixed: FixedRequest,
+    ) -> Result<(f64, u64), RunError> {
+        let input = read_limited_file(input, INPUT_LIMIT)?;
+        ensure_absent(output)?;
+        let result = (|| -> Result<(f64, u64), RunError> {
+            let start = std::time::Instant::now();
+            let (bytes, clock, cycles) = prove_cluster_fixed_attempt(
+                ClusterGuest::Session(&self.session),
+                &input,
+                &self.options,
+                &self.topology,
+                self.compression,
+                fixed,
+            )?;
+            let proving_seconds = start.elapsed().as_secs_f64();
+            publish_new(output, &bytes)?;
+            clock.mark("PUBLISHED");
+            Ok((proving_seconds, cycles))
+        })();
+        if result.is_err() {
+            self.session.close_peers();
+        }
+        crate::alloc_purge::purge_resident_job();
+        result
+    }
+
     /// Return the freed host pages of the last job.
     pub fn purge(&self) {
         crate::alloc_purge::purge_resident_job();
@@ -313,6 +354,7 @@ pub fn prove(
     output: &Path,
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
+    fixed: FixedRequest,
 ) -> Result<(), RunError> {
     crate::setup::install();
     let topology = Topology::read(topology)?;
@@ -327,6 +369,27 @@ pub fn prove(
         Some(input) => read_limited_file(input, INPUT_LIMIT)?,
         None => Vec::new(),
     };
+    // Route 2 pair, piece 5: each run one fixed attempt, its file written at `output`.
+    if fixed != FixedRequest::Off {
+        for run in 1..=runs.get() {
+            let start = Instant::now();
+            let (bytes, _, cycles) = prove_cluster_fixed_attempt(
+                ClusterGuest::OneShot(&elf_bytes),
+                &input_bytes,
+                &options,
+                &topology,
+                settings.compression,
+                fixed,
+            )?;
+            let seconds = start.elapsed().as_secs_f64();
+            fs::write(output, &bytes)?;
+            println!(
+                "CLUSTER FIXED RUN {run}: proving {seconds:.3}s · cycles {cycles} · file {} B",
+                bytes.len()
+            );
+        }
+        return Ok(());
+    }
     prove_runs(
         &topology,
         &elf_bytes,
@@ -1007,6 +1070,7 @@ mod tests {
             fused_memory: [0; 2],
             word_memory: [0; 7],
             call_tables: Vec::new(),
+            split: None,
         }
     }
 

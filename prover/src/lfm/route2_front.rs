@@ -220,8 +220,10 @@ pub(crate) fn resume(seed: &FrontSeed) -> Result<multilinear::whir_hash::WhirSpo
 /// `u32` limbs, v4's records unchanged and in v4's order, then FRONT, OUTPUT and ID. A verifier
 /// constant (prefix bytes `32..40`). 6 with KEY_VERSION 4: a short walk group is class W, so every
 /// W group carries an opening `(h, t)` record (5 is the version before; the encoding hashed in the
-/// fixed program is this one).
-pub(crate) const DESCRIPTOR_V5: u64 = 6;
+/// fixed program is this one). 7: a LABEL record, one word a group (its commit-time label, the
+/// pair's owner bit included), between v4's records and FRONT; level 1 absorbs these very cells in
+/// every group's commit-time prefix (the pair's format, review R-ROUTE2-PAIR-FMT F1 / F2).
+pub(crate) const DESCRIPTOR_V5: u64 = 7;
 
 /// The public output's length, pinned per catalog entry by governance (192 bytes, the ethrex
 /// guest's): the OUTPUT record is this many byte words and carries no length cell. A statement
@@ -298,8 +300,17 @@ pub(crate) fn descriptor_v5_with(
     seed: &FrontSeed,
     output: &[u8],
     legacy_id: &super::route2_descriptor::DescDigest,
+    labels: &[usize],
 ) -> Result<(Vec<u64>, super::route2_descriptor::DescDigest, Vec<u64>), String> {
     use super::route2_descriptor::{IDENTITY_WORDS, identity_words};
+    if labels.len() != schedule.classes.len() {
+        return Err(format!(
+            "route 2: {} labels for {} groups",
+            labels.len(),
+            schedule.classes.len()
+        ));
+    }
+    let labels: Vec<u64> = labels.iter().map(|&l| l as u64).collect();
     let (v4_words, _, v4_arena) = super::route2_routing::descriptor_v4_with(
         statement_id,
         profile,
@@ -321,9 +332,11 @@ pub(crate) fn descriptor_v5_with(
     let records = front_records(seed, output, legacy_id)?;
     let mut words: Vec<u64> = limbs.to_vec();
     words.extend_from_slice(&v4_words[IDENTITY_WORDS..]);
+    words.extend_from_slice(&labels);
     words.extend_from_slice(&records);
     let mut arena: Vec<u64> = limbs.to_vec();
     arena.extend_from_slice(&v4_arena[IDENTITY_WORDS..]);
+    arena.extend_from_slice(&labels);
     arena.extend_from_slice(&records);
     let digest = super::route2_descriptor::desc_hash(
         &descriptor_v5_prefix(&schedule.classes, profile)?,
@@ -347,6 +360,8 @@ pub(crate) struct DescriptorV5Cells {
     pub v4: super::route2_routing::DescriptorV4Cells,
     pub identity: [super::builder::Felt; DIGEST_LIMBS],
     pub front: super::route2_sponge::FrontSeedCells,
+    /// The LABEL record: each group's commit-time label cell, in statement order (hashed).
+    pub labels: Vec<super::builder::Felt>,
     pub output: Vec<super::builder::Felt>,
     pub legacy_id: [super::builder::Felt; ID_LIMBS],
     /// The arena word after the descriptor's.
@@ -401,6 +416,8 @@ pub(crate) fn emit_descriptor_v5_cells_with(
         at += 1;
         b.hint_felt(arena, at - 1)
     };
+    // The LABEL record first (the arena's order: after v4's records, before the FRONT record).
+    let labels: Vec<Felt> = classes.chars().map(|_| hint(b)).collect();
     #[cfg(not(feature = "blake2b-320"))]
     let (front, mut front_words) = {
         let cv: [Felt; 8] = core::array::from_fn(|_| hint(b));
@@ -446,6 +463,7 @@ pub(crate) fn emit_descriptor_v5_cells_with(
     if mutation == V5Mutation::FrontRecordNotHashed {
         front_words = (0..FRONT_SEED_WORDS).map(|_| hint(b)).collect();
     }
+    hashed.extend_from_slice(&labels);
     hashed.extend(front_words);
     hashed.extend_from_slice(&output);
     hashed.extend_from_slice(&legacy_id);
@@ -454,6 +472,7 @@ pub(crate) fn emit_descriptor_v5_cells_with(
         v4: records.with_digest(digest),
         identity,
         front,
+        labels,
         output,
         legacy_id,
         end: at,
@@ -1437,6 +1456,11 @@ mod tests {
         arena: Vec<u64>,
     }
 
+    /// The test statement's labels: one a group of [`V5_CLASSES`].
+    fn v5_labels() -> Vec<usize> {
+        (0..V5_CLASSES.len()).map(|g| 0x0100_0000 + g).collect()
+    }
+
     impl V5 {
         fn build(
             s: Vec<u8>,
@@ -1456,6 +1480,7 @@ mod tests {
                 &seed,
                 &output,
                 &legacy,
+                &v5_labels(),
             )
             .expect("v5");
             V5 {
@@ -1602,7 +1627,10 @@ mod tests {
         .expect("v4");
         let n = x.words.len();
         assert_eq!(&x.words[..8], &digest_limbs(&x.identity));
-        assert_eq!(&x.words[8..n - FRONT_RECORD_WORDS], &v4[4..]);
+        let labels = n - FRONT_RECORD_WORDS - V5_CLASSES.len();
+        assert_eq!(&x.words[8..labels], &v4[4..]);
+        let want: Vec<u64> = v5_labels().into_iter().map(|l| l as u64).collect();
+        assert_eq!(&x.words[labels..n - FRONT_RECORD_WORDS], &want[..]);
         assert_eq!(
             &x.words[n - FRONT_RECORD_WORDS..],
             &front_records(&x.seed, &x.output, &x.legacy).expect("records")[..]
@@ -1681,6 +1709,8 @@ mod tests {
         let front = n - FRONT_RECORD_WORDS;
         for (at, name) in [
             (0, "identity limb"),
+            (front - 1, "label word"),
+            (front - V5_CLASSES.len(), "first label word"),
             (front, "cv lane"),
             (front + 8, "pending half"),
             (front + 24, "cursor"),

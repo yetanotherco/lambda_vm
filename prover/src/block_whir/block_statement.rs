@@ -35,6 +35,7 @@ pub(crate) fn block_statement_calls_with_digest(
         statement.table_num_vars,
         config,
         statement.groups,
+        statement.split.as_ref(),
     );
     if calls.foreign {
         return Err("the block statement absorbs more than byte strings".to_string());
@@ -90,6 +91,8 @@ pub struct BlockStatement<'a> {
     pub word_memory: [u64; 7],
     /// [`BlockWhirProof::call_tables`].
     pub call_tables: &'a [[u64; 2]],
+    /// [`BlockWhirProof::split`].
+    pub split: Option<super::slot_plan::Split>,
 }
 
 /// A [`BlockStatement`] owned: what a statement observer keeps
@@ -105,6 +108,7 @@ pub struct OwnedBlockStatement {
     pub fused_memory: [u64; 2],
     pub word_memory: [u64; 7],
     pub call_tables: Vec<[u64; 2]>,
+    pub split: Option<super::slot_plan::Split>,
 }
 
 impl OwnedBlockStatement {
@@ -119,6 +123,7 @@ impl OwnedBlockStatement {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: &self.call_tables,
+            split: self.split,
         }
     }
 }
@@ -135,6 +140,7 @@ impl BlockStatement<'_> {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: self.call_tables.to_vec(),
+            split: self.split,
         }
     }
 }
@@ -152,6 +158,7 @@ impl BlockWhirProof {
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
             call_tables: &self.call_tables,
+            split: self.split,
         }
     }
 }

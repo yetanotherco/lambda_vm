@@ -71,6 +71,7 @@ pub mod pinned_poc;
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
+pub(crate) mod program_cache;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
@@ -163,6 +164,10 @@ mod chip_records_tests;
 mod close160_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod closing_tests;
+#[cfg(test)]
+mod level_split_probe;
+#[cfg(all(test, feature = "parallel"))]
+pub(crate) mod level_split_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
