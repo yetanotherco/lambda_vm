@@ -1166,10 +1166,21 @@ pub(crate) mod tests {
         let read = load(&ob, &format).expect("load the overflow entry");
         assert_eq!(read.profile, R2Profile::Overflow);
         assert_eq!(read, over);
+        // The pair profile's entry: the same byte, 2.
+        let pair = FixedKeyEntry {
+            profile: R2Profile::Pair,
+            ..entry()
+        };
+        let pb = pair.to_bytes();
+        assert_eq!(pb[at], 2);
+        assert_eq!(
+            load(&pb, &format).expect("load the pair entry").profile,
+            R2Profile::Pair
+        );
         let mut bad = ob.clone();
-        bad[at] = 2;
+        bad[at] = 3;
         let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
-        assert!(err.contains("profile byte 2"), "{err}");
+        assert!(err.contains("profile byte 3"), "{err}");
     }
 
     #[test]

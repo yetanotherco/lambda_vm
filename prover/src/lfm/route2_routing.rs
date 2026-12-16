@@ -121,6 +121,37 @@ pub(crate) fn route_caps_overflow(class: char) -> Option<RouteCaps> {
     })
 }
 
+/// Route 2 pair (lane 123's PoC caps, the 160-bit pair port): a pair statement's F rectangle, 64
+/// units in 7 bins of 32 trees for both rule 5 and the leaf's arenas (Astra's coverage design
+/// suggested 8 bins of 32; 7 for now, the one-machine bin count). Its F groups take the single
+/// carried cap ([`super::route2_open::column_cap`], 10,240). Verifier constants of the entry.
+pub(crate) const PAIR_F_UNITS: usize = 64;
+pub(crate) const PAIR_F_BINS: usize = 7;
+pub(crate) const PAIR_F_TREES: usize = 32;
+
+/// [`route_caps`] with F at the pair rectangle ([`PAIR_F_UNITS`], [`PAIR_F_BINS`],
+/// [`PAIR_F_TREES`]); every other class unchanged.
+pub(crate) fn route_caps_pair(class: char) -> Option<RouteCaps> {
+    route_caps(class).map(|c| match class {
+        'F' => RouteCaps {
+            units: PAIR_F_UNITS,
+            bins: PAIR_F_BINS,
+            trees: PAIR_F_TREES,
+            ..c
+        },
+        _ => c,
+    })
+}
+
+/// Whether a statement is a pair statement (it carries a split record): the [`R2Profile::Pair`]
+/// selector, ONE function for every entry point (the levels' derivation and governance, the key
+/// build, the fixed route). No statement of this build carries a split, so it is `false` here; the
+/// pair port answers `statement.split.is_some()`.
+pub(crate) fn statement_pair(statement: &crate::block_whir::BlockStatement<'_>) -> bool {
+    let _ = statement;
+    false
+}
+
 /// D-160-R2-COVERAGE piece 2: the fixed leaf's entry profile. TIGHT is the staircase entry (rule 5
 /// at [`route_caps`], rule 6 at D7's tight F caps, rule 9 at [`route_caps_stair`]); OVERFLOW the
 /// margin entry (F at [`route_caps_overflow`] for rules 5 and 9, the first two F positions' carried
@@ -133,12 +164,17 @@ pub(crate) enum R2Profile {
     #[default]
     Tight,
     Overflow,
+    /// A pair statement's (route 2 pair): F at [`route_caps_pair`], the single carried F cap.
+    /// Selected exactly when the statement carries a split ([`statement_pair`]).
+    Pair,
 }
 
-/// The profiles in selection order. The 128-bit suite keeps the tight entry alone (its entries and
-/// programs stay byte for byte).
+/// The profiles of this suite (every valid byte): selection takes [`R2Profile::Pair`] for a pair
+/// statement, else the first of the others in this order that admits. The 128-bit suite keeps the
+/// tight entry alone (its entries and programs stay byte for byte).
 #[cfg(feature = "blake2b-320")]
-pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight, R2Profile::Overflow];
+pub(crate) const R2_PROFILES: &[R2Profile] =
+    &[R2Profile::Tight, R2Profile::Overflow, R2Profile::Pair];
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight];
 
@@ -148,6 +184,7 @@ impl R2Profile {
         match self {
             Self::Tight => 0,
             Self::Overflow => 1,
+            Self::Pair => 2,
         }
     }
 
@@ -165,6 +202,7 @@ impl R2Profile {
         match self {
             Self::Tight => route_caps,
             Self::Overflow => route_caps_overflow,
+            Self::Pair => route_caps_pair,
         }
     }
 
@@ -173,6 +211,7 @@ impl R2Profile {
         match self {
             Self::Tight => route_caps_stair,
             Self::Overflow => route_caps_overflow,
+            Self::Pair => route_caps_pair,
         }
     }
 
@@ -209,18 +248,24 @@ impl R2Profile {
         Ok(())
     }
 
-    /// The statement's profile: the first of [`R2_PROFILES`] that [`Self::admits`] it, else the
-    /// last (whose rules then refuse it by name). Never refuses: selection is not enforcement.
+    /// The statement's profile: [`Self::Pair`] for a pair statement (`pair`, [`statement_pair`]);
+    /// else the first of the one-machine profiles of [`R2_PROFILES`] that [`Self::admits`] it, else
+    /// the last of them (whose rules then refuse it by name). Never refuses: selection is not
+    /// enforcement. A suite without [`Self::Pair`] selects among the others for a pair statement too.
     pub(crate) fn select(
+        pair: bool,
         classes: &[Option<char>],
         group_cols: &[Vec<usize>],
         routes: &[StreamRoute],
     ) -> Self {
-        R2_PROFILES
-            .iter()
-            .copied()
+        if pair && R2_PROFILES.contains(&Self::Pair) {
+            return Self::Pair;
+        }
+        let one_machine = || R2_PROFILES.iter().copied().filter(|&p| p != Self::Pair);
+        one_machine()
             .find(|p| p.admits(classes, group_cols, routes).is_ok())
-            .unwrap_or(R2_PROFILES[R2_PROFILES.len() - 1])
+            .or_else(|| one_machine().last())
+            .unwrap_or(Self::Tight)
     }
 }
 
@@ -464,10 +509,11 @@ pub(crate) fn frame_group_cols(frame: &crate::block_whir::BlockFrame) -> Vec<Vec
 pub(crate) fn stream_routes_profiled(
     frame: &crate::block_whir::BlockFrame,
     schedule: &slot_plan::SlotSchedule,
+    pair: bool,
 ) -> Result<(Vec<StreamRoute>, R2Profile), String> {
     let routes = stream_routes_at(frame, schedule, true, None)?;
     let classes = slot_plan::frame_classes(frame);
-    let profile = R2Profile::select(&classes, &frame_group_cols(frame), &routes);
+    let profile = R2Profile::select(pair, &classes, &frame_group_cols(frame), &routes);
     for route in &routes {
         let caps = (profile.rect_caps())(route.class).ok_or("a routed class has caps")?;
         check_caps(route, caps)?;
@@ -6938,16 +6984,91 @@ mod profile_tests {
         use super::super::route2_open::carried_caps_at;
         let classes = vec![Some('F'); 4];
         let fits = vec![vec![3_000], vec![3_000], vec![3_000], vec![1_000]];
-        assert_eq!(R2Profile::select(&classes, &fits, &[]), R2Profile::Tight);
+        assert_eq!(
+            R2Profile::select(false, &classes, &fits, &[]),
+            R2Profile::Tight
+        );
         let wide = vec![vec![3_600, 3_586], vec![3_000], vec![3_000], vec![1_000]];
         assert!(carried_caps_at(&classes, &wide, true, R2Profile::Tight).is_err());
         assert!(carried_caps_at(&classes, &wide, true, R2Profile::Overflow).is_ok());
-        let last = *R2_PROFILES.last().expect("a profile");
-        assert_eq!(R2Profile::select(&classes, &wide, &[]), last);
+        let last = *R2_PROFILES
+            .iter()
+            .rfind(|&&p| p != R2Profile::Pair)
+            .expect("a one-machine profile");
+        assert_eq!(R2Profile::select(false, &classes, &wide, &[]), last);
         #[cfg(feature = "blake2b-320")]
         assert_eq!(last, R2Profile::Overflow);
         let over = vec![vec![9_000], vec![3_000], vec![3_000], vec![1_000]];
-        assert_eq!(R2Profile::select(&classes, &over, &[]), last);
+        assert_eq!(R2Profile::select(false, &classes, &over, &[]), last);
         assert!(last.admits(&classes, &over, &[]).is_err());
+    }
+
+    /// The pair profile: F at the 64 x 7 x 32 rectangle for both rules, every other class at
+    /// the tight caps, the single F carried cap (10,240) at every position; its byte is 2.
+    #[cfg(feature = "blake2b-320")]
+    #[test]
+    fn pair_caps_move_f_only_and_take_the_single_carried_cap() {
+        use super::super::route2_open::{column_cap, f_column_cap};
+        let f = route_caps_pair('F').expect("F");
+        assert_eq!((f.units, f.bins, f.trees, f.stair), (64, 7, 32, None));
+        for c in ['W', 'P', 'K'] {
+            assert_eq!(route_caps_pair(c), route_caps(c), "{c}");
+        }
+        assert_eq!((R2Profile::Pair.rect_caps())('F'), route_caps_pair('F'));
+        assert_eq!((R2Profile::Pair.stair_caps())('F'), route_caps_pair('F'));
+        assert_eq!(R2Profile::Pair.byte(), 2);
+        assert_eq!(R2Profile::from_byte(2), Ok(R2Profile::Pair));
+        for n_f in 1..=10 {
+            for pos in 0..n_f {
+                assert_eq!(
+                    f_column_cap(R2Profile::Pair, n_f, pos),
+                    column_cap('F').unwrap()
+                );
+            }
+        }
+    }
+
+    /// Selection: a pair statement takes the pair profile whatever its shape (one the pair caps
+    /// refuse too: its rules then refuse it by name); a one-machine statement never takes it, even
+    /// one only the pair caps would admit.
+    #[test]
+    fn a_pair_statement_selects_the_pair_profile_and_only_it_does() {
+        let classes = vec![Some('F'); 4];
+        let fits = vec![vec![3_000], vec![3_000], vec![3_000], vec![1_000]];
+        let wide = vec![vec![9_000], vec![3_000], vec![3_000], vec![1_000]];
+        let huge = vec![vec![20_000], vec![3_000], vec![3_000], vec![1_000]];
+        let one_machine_last = *R2_PROFILES
+            .iter()
+            .rfind(|&&p| p != R2Profile::Pair)
+            .expect("a one-machine profile");
+        assert_ne!(
+            R2Profile::select(false, &classes, &wide, &[]),
+            R2Profile::Pair
+        );
+        assert_eq!(
+            R2Profile::select(false, &classes, &wide, &[]),
+            one_machine_last
+        );
+        if R2_PROFILES.contains(&R2Profile::Pair) {
+            for cols in [&fits, &wide, &huge] {
+                assert_eq!(
+                    R2Profile::select(true, &classes, cols, &[]),
+                    R2Profile::Pair
+                );
+            }
+            assert!(
+                R2Profile::Pair.admits(&classes, &wide, &[]).is_ok(),
+                "9,000 <= 10,240"
+            );
+            assert!(
+                R2Profile::Pair.admits(&classes, &huge, &[]).is_err(),
+                "20,000 > 10,240"
+            );
+        } else {
+            assert_eq!(
+                R2Profile::select(true, &classes, &fits, &[]),
+                R2Profile::Tight
+            );
+        }
     }
 }

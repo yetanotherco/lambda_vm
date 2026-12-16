@@ -1217,15 +1217,19 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 pub(crate) const OVF_F_FLOOR: usize = 8_192;
 
 /// An F position's carried cap at a profile: the tight cap ([`tight_f_column_cap`]); under the
-/// overflow profile the first two positions at least [`OVF_F_FLOOR`].
+/// overflow profile the first two positions at least [`OVF_F_FLOOR`]; under the pair profile the
+/// single F cap ([`column_cap`]) at every position.
 pub(crate) fn f_column_cap(
     profile: super::route2_routing::R2Profile,
     n_f: usize,
     pos: usize,
 ) -> usize {
+    use super::route2_routing::R2Profile;
     let tight = tight_f_column_cap(n_f, pos);
     match profile {
-        super::route2_routing::R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
+        R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
+        // The pair profile: the single F cap at every position.
+        R2Profile::Pair => column_cap('F').expect("the F cap"),
         _ => tight,
     }
 }

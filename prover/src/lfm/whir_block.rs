@@ -687,7 +687,9 @@ fn r2_leaf_governs_parts(
     // change B9): in a mode that cannot select the route-2 leaf ([`R2GovMode::Ladders`]) rules
     // 0-4 decide the ladder form alone and rules 5-10 are not evaluated.
     let leaf = mode == R2GovMode::Route2Leaf;
-    let desc = super::route2_admit::Desc::of_frame(frame).map_err(named(3))?;
+    let desc = super::route2_admit::Desc::of_frame(frame)
+        .map_err(named(3))?
+        .with_pair(super::route2_routing::statement_pair(statement));
     let admitted = super::route2_admit::admit(
         &desc,
         super::route2_admit::Enforce {
@@ -892,19 +894,21 @@ impl Route2Leaf {
     fn of_deriver(
         prepared_roots: &PreparedRootsFrom<'_>,
         frame: &BlockFrame,
+        pair: bool,
     ) -> Result<Option<Self>, String> {
         match prepared_roots {
             PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => {
-                Self::from_mode(frame, R2_FIXED_LEAF_MODE.to_string()).map(Some)
+                Self::from_mode(frame, R2_FIXED_LEAF_MODE.to_string(), pair).map(Some)
             }
             _ => Self::test_mode()
-                .map(|mode| Self::from_mode(frame, mode))
+                .map(|mode| Self::from_mode(frame, mode, pair))
                 .transpose(),
         }
     }
 
     /// The leaf mode `mode` names (`ZF_R2_LEAF`'s words), over the admitted frame.
-    fn from_mode(frame: &BlockFrame, mode: String) -> Result<Self, String> {
+    /// `pair`: the statement is a pair statement ([`super::route2_routing::statement_pair`]).
+    fn from_mode(frame: &BlockFrame, mode: String, pair: bool) -> Result<Self, String> {
         // `stair-replace` (review R-ROUTE2-REPLACE L3, built): the tree staircase AND D7's tight
         // F column caps, both entry data; `rect-replace` the rectangle and the single F cap.
         let (mode, chain) = match mode.strip_suffix("-chain") {
@@ -924,7 +928,7 @@ impl Route2Leaf {
         // Piece 2: the staircase leaf takes the statement's profile (the admission core's
         // selection over the same routes); a rectangle test mode the tight one.
         let (routes, profile) = if geometry == "stair" {
-            super::route2_routing::stream_routes_profiled(frame, &schedule)?
+            super::route2_routing::stream_routes_profiled(frame, &schedule, pair)?
         } else {
             (
                 super::route2_routing::stream_routes(frame, &schedule)?,
@@ -1636,12 +1640,15 @@ impl WhirBlockPlan {
                 // Route 2 piece A: the canonical kind AIRs governance checked every present table
                 // against.
                 let leaf = match g.kinds {
-                    Some(kinds) if gov_mode == R2GovMode::Route2Leaf => {
-                        Route2Leaf::of_deriver(&prepared_roots, &frame)?.map(|mut l| {
-                            l.kinds = Some(kinds);
-                            l
-                        })
-                    }
+                    Some(kinds) if gov_mode == R2GovMode::Route2Leaf => Route2Leaf::of_deriver(
+                        &prepared_roots,
+                        &frame,
+                        super::route2_routing::statement_pair(&statement),
+                    )?
+                    .map(|mut l| {
+                        l.kinds = Some(kinds);
+                        l
+                    }),
                     _ => None,
                 };
                 (g.ladder_caps, leaf)

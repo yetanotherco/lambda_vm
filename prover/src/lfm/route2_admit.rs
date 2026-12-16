@@ -125,9 +125,18 @@ pub(crate) struct Desc {
     pub local: bool,
     pub argue: ArgueFormat,
     pub stack: StackVars,
+    /// Route 2 pair: the statement carries a split ([`route2_routing::statement_pair`]); selects
+    /// [`route2_routing::R2Profile::Pair`]. The frame front ends set it from the statement
+    /// ([`Self::with_pair`]); the keyed front end from its own statement.
+    pub pair: bool,
 }
 
 impl Desc {
+    /// This description for a statement that is (`pair`) or is not a pair statement.
+    pub(crate) fn with_pair(self, pair: bool) -> Self {
+        Self { pair, ..self }
+    }
+
     fn of_frame_with(frame: &BlockFrame, tmpls: Vec<KindTemplate>) -> Result<Self, String> {
         let refs = frame.airs.air_refs();
         Ok(Self {
@@ -142,6 +151,7 @@ impl Desc {
             local: frame.local_base.is_some(),
             argue: frame.config.format.argue,
             stack: frame.config.format.stack,
+            pair: false,
         })
     }
 
@@ -235,6 +245,7 @@ impl Desc {
             local: kf.local_base.is_some(),
             argue: kf.stacks.config.format.argue,
             stack: kf.stacks.config.format.stack,
+            pair: route2_routing::statement_pair(&statement),
         };
         Ok((kf, desc))
     }
@@ -701,7 +712,7 @@ pub(crate) fn admit(
             })
             .collect()
     };
-    let profile = route2_routing::R2Profile::select(&classes, &group_cols, &routed);
+    let profile = route2_routing::R2Profile::select(d.pair, &classes, &group_cols, &routed);
     if enforce.rule5 {
         for route in routed {
             let rcaps = (profile.rect_caps())(route.class)
@@ -862,6 +873,7 @@ pub(crate) mod tests {
             local: true,
             argue: config.format.argue,
             stack: config.format.stack,
+            pair: false,
         };
         let named = "group 0: class W with a local sender";
         match admit(&desc(0), Enforce::ALL, None) {
@@ -1699,11 +1711,11 @@ pub(crate) mod census {
             .expect("a DECODE kind")
             .prep;
         let pages = crate::lfm::route2_key_build::elf_frame_pages(&elf).expect("pages");
-        let other = |p: R2Profile| match p {
-            R2Profile::Tight => R2Profile::Overflow,
-            R2Profile::Overflow => R2Profile::Tight,
+        // Every other profile of the suite (Tight <-> Overflow <-> Pair), each flip refused.
+        let others = |p: R2Profile| -> Vec<R2Profile> {
+            R2_PROFILES.iter().copied().filter(|&q| q != p).collect()
         };
-        let mut seen = [0usize; 2];
+        let mut seen = [0usize; 3];
         for (name, st) in &sts {
             let (kf, d) = Desc::of_statement_keyed(st.view(), &genesis, &format, &kinds, &facts)
                 .expect("front end K");
@@ -1731,11 +1743,14 @@ pub(crate) mod census {
                 )
             };
             words(out.profile).expect("the statement's own profile");
-            let words_err = words(other(out.profile)).unwrap_err();
-            assert!(
-                words_err.contains("profile") && !words_err.contains("tuple"),
-                "{name}: the word builder: {words_err}"
-            );
+            let mut words_err = String::new();
+            for flip in others(out.profile) {
+                words_err = words(flip).unwrap_err();
+                assert!(
+                    words_err.contains("profile") && !words_err.contains("tuple"),
+                    "{name}: the word builder at {flip:?}: {words_err}"
+                );
+            }
             // The fixed route: an entry of the statement's own tuple and ELF frame. A statement
             // with a call kind no slot lists is refused before the tuple (skipped).
             if let Err(e) =
@@ -1770,12 +1785,14 @@ pub(crate) mod census {
                 };
                 key.fixed_route(st.view()).err()
             };
-            let route_err =
-                route(&entry_at(other(out.profile))).expect("another profile is refused");
-            assert!(
-                route_err.contains("profile") && !route_err.contains("tuple"),
-                "{name}: the fixed route: {route_err}"
-            );
+            let mut route_err = String::new();
+            for flip in others(out.profile) {
+                route_err = route(&entry_at(flip)).expect("another profile is refused");
+                assert!(
+                    route_err.contains("profile") && !route_err.contains("tuple"),
+                    "{name}: the fixed route at {flip:?}: {route_err}"
+                );
+            }
             let own = route(&entry_at(out.profile)).unwrap_or_default();
             assert!(
                 !own.contains("profile") && !own.contains("tuple"),
@@ -1788,12 +1805,17 @@ pub(crate) mod census {
                 if own.is_empty() { "accepted" } else { &own }
             );
         }
-        println!("R2L3 seen tight {} overflow {}", seen[0], seen[1]);
-        assert!(seen[0] + seen[1] > 0, "an admitted statement");
-        if R2_PROFILES.len() == 2 {
+        println!(
+            "R2L3 seen tight {} overflow {} pair {}",
+            seen[0], seen[1], seen[2]
+        );
+        assert!(seen.iter().sum::<usize>() > 0, "an admitted statement");
+        // The one-machine census exercises Tight and Overflow (a pair statement, once the port
+        // states its split, Pair too); every flip above, Pair included, was refused by profile.
+        if R2_PROFILES.contains(&R2Profile::Overflow) {
             assert!(
                 seen[0] > 0 && seen[1] > 0,
-                "both profiles exercised: {seen:?}"
+                "both one-machine profiles exercised: {seen:?}"
             );
         }
     }
