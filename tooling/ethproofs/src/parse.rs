@@ -77,16 +77,43 @@ pub(crate) fn converted_hash(stdout: &str) -> Option<BlockHash> {
     block_hash(line.split_once(" state root ")?.0)
 }
 
+/// What a published proof's LVBLOCK3 version byte says it is
+/// (prover/src/lfm/last_level.rs). Every kind shares the flat statement
+/// prefix; the verifier, not this parser, decides whether a file verifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileKind {
+    /// One machine's file: version 5 (the format before route 2) or 7.
+    Block,
+    /// A range archive: 0x83 (the format before route 2) or 0x84.
+    Range,
+    /// Route 2's fixed-chain file of one machine (version 6), verified under
+    /// an enrolled fixed-key entry. Only a client with fixed keys takes it.
+    Fixed,
+}
+
+/// The kind a published proof's header names; `None` for any other version
+/// (the two-machine fixed file, version 8, among them: this client does not
+/// publish it).
+pub(crate) fn file_kind(proof: &[u8]) -> Option<FileKind> {
+    match proof.strip_prefix(b"LVBLOCK3")?.first()? {
+        5 | 7 => Some(FileKind::Block),
+        0x83 | 0x84 => Some(FileKind::Range),
+        6 => Some(FileKind::Fixed),
+        _ => None,
+    }
+}
+
 /// The compression profile in a published proof's header (1 to 5).
 pub(crate) fn proof_profile(proof: &[u8]) -> Option<u8> {
+    file_kind(proof)?;
     match proof.strip_prefix(b"LVBLOCK3")? {
-        [5 | 0x83, profile, ..] => Some(*profile),
+        [_, profile, ..] => Some(*profile),
         _ => None,
     }
 }
 
 /// The flat LVBLOCK3 statement prefix (prover/src/lfm/levels_file.rs).
-/// Version 5 and the range envelope share this layout.
+/// Every [`FileKind`] shares this layout.
 pub(crate) fn proved_hash(proof: &[u8]) -> Option<BlockHash> {
     fn varint(input: &mut &[u8]) -> Option<u64> {
         let mut value = 0;
@@ -109,10 +136,8 @@ pub(crate) fn proved_hash(proof: &[u8]) -> Option<BlockHash> {
         usize::try_from(varint(input)?).ok()
     }
 
+    file_kind(proof)?;
     let input = &mut proof.strip_prefix(b"LVBLOCK3")?;
-    if !matches!(input.first(), Some(5 | 0x83)) {
-        return None;
-    }
     *input = input.get(2..)?; // Version and compression profile.
     let table_vars = count(input)?;
     *input = input.get(table_vars..)?;
@@ -127,6 +152,38 @@ pub(crate) fn proved_hash(proof: &[u8]) -> Option<BlockHash> {
     let output_len = count(input)?;
     let output: &[u8; 192] = input.get(..output_len)?.try_into().ok()?;
     output[64..96].try_into().ok()
+}
+
+/// `cli prove --fixed`: `Fixed entry: 6-8-2-1-5-1-tight`, the catalog name of
+/// the fixed-key entry the file verifies under. Only six decimal counts and a
+/// known profile pass, so the name is safe as a file name.
+pub(crate) fn fixed_entry(stdout: &str) -> Option<String> {
+    let name = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Fixed entry: "))?
+        .trim();
+    let (counts, profile) = name.rsplit_once('-')?;
+    let counts: Vec<&str> = counts.split('-').collect();
+    let ok = matches!(profile, "tight" | "overflow")
+        && counts.len() == 6
+        && counts
+            .iter()
+            .all(|c| !c.is_empty() && c.len() <= 3 && c.bytes().all(|b| b.is_ascii_digit()));
+    ok.then(|| name.to_owned())
+}
+
+/// `cli verify --fixed-key`: the block hash in the verified `Output:` (the
+/// 192-byte ethrex output, its hash at bytes 64..96). Printed only after the
+/// proof verified.
+pub(crate) fn verified_hash(stdout: &str) -> Option<BlockHash> {
+    let hex = stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Output: "))?
+        .trim();
+    if hex.len() != 2 * 192 {
+        return None;
+    }
+    block_hash(&hex[128..192])
 }
 
 #[cfg(test)]
@@ -179,10 +236,58 @@ mod tests {
         let mut range = proof.to_vec();
         range[8] = 0x83;
         assert_eq!(proved_hash(&range), canonical);
-        // Another version, or a statement cut short, names no block.
-        range[8] = 6;
-        assert_eq!(proved_hash(&range), None);
-        assert_eq!(proof_profile(&range), None);
+        // Route 2's versions share it too: 7 (one machine), 0x84 (range),
+        // 6 (the fixed chain).
+        for (version, kind) in [
+            (5, FileKind::Block),
+            (7, FileKind::Block),
+            (0x83, FileKind::Range),
+            (0x84, FileKind::Range),
+            (6, FileKind::Fixed),
+        ] {
+            range[8] = version;
+            assert_eq!(file_kind(&range), Some(kind), "{version:#x}");
+            assert_eq!(proved_hash(&range), canonical, "{version:#x}");
+            assert_eq!(proof_profile(&range), Some(4), "{version:#x}");
+        }
+        // Another version (the pair's fixed file 8 among them), or a
+        // statement cut short, names no block.
+        for version in [4, 8, 0x82, 0x85] {
+            range[8] = version;
+            assert_eq!(file_kind(&range), None, "{version:#x}");
+            assert_eq!(proved_hash(&range), None, "{version:#x}");
+            assert_eq!(proof_profile(&range), None, "{version:#x}");
+        }
         assert_eq!(proved_hash(&proof[..400]), None);
+    }
+
+    /// The fixed verifier's `Output:` line: the 192 output bytes in hex, the
+    /// block hash at 64..96, the same bytes the statement prefix carries.
+    #[test]
+    fn reads_the_verified_output() {
+        let proof = include_bytes!("../tests/fixtures/proof_26587400.prefix");
+        let canonical = proved_hash(proof).unwrap();
+        let mut output = [0u8; 192];
+        output[64..96].copy_from_slice(&canonical);
+        let line = format!(
+            "FIXED VERIFY ACCEPTED (1 B) p\nOutput: {}\n",
+            output
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        assert_eq!(verified_hash(&line), Some(canonical));
+        assert_eq!(verified_hash("Output: 00ff"), None);
+        assert_eq!(verified_hash("no output"), None);
+    }
+
+    #[test]
+    fn reads_the_fixed_entry_line() {
+        let out = "G0 RESULT: x\nFixed entry: 6-8-2-1-5-1-tight\n";
+        assert_eq!(fixed_entry(out).as_deref(), Some("6-8-2-1-5-1-tight"));
+        assert_eq!(fixed_entry("Fixed entry: ../x"), None);
+        assert_eq!(fixed_entry("Fixed entry: 6-8-2-1-5-1-loose"), None);
+        assert_eq!(fixed_entry("Fixed entry: 6-8-2-1-5-tight"), None);
+        assert_eq!(fixed_entry("nothing"), None);
     }
 }

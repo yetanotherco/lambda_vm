@@ -420,6 +420,7 @@ esac"#,
         cli,
         converter,
         replay: None,
+        fixed_entries: None,
     }
 }
 
@@ -759,6 +760,7 @@ printf '%s\nfast\n%s\n' "$2" "$(sed -n "${{k}}p" '{dir}/hashes')" > "$7/cache_ma
         cli,
         converter,
         replay: Some(replay),
+        fixed_entries: None,
     };
     (tools, release)
 }

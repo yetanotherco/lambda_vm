@@ -72,6 +72,13 @@ struct Cli {
     /// resident workers (`cli worker TOPOLOGY ID --guest ELF`)
     #[arg(long = "prover.topology", conflicts_with = "one_shot")]
     topology: Option<PathBuf>,
+    /// One machine: the directory of enrolled fixed-key entries (route 2's
+    /// fixed chain), `<tuple>-<profile>.r2fk` each. A block whose entry is
+    /// here proves on the fixed chain and is verified under the entry before
+    /// it is posted; any other block proves on the ordinary chain, as without
+    /// this flag
+    #[arg(long = "prover.fixed-entries", conflicts_with = "topology")]
+    fixed_entries: Option<PathBuf>,
     /// Time limit for proving one block in seconds
     #[arg(short = 't', long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
     prove_timeout: u64,
@@ -251,6 +258,16 @@ fn run(args: Cli) -> Result<(), String> {
     // the originals change.
     let pinned = run_dir.join("pinned");
     let elf = snapshot(&elf, &pinned)?;
+    let fixed_entries = args
+        .fixed_entries
+        .map(|dir| match std::path::absolute(&dir) {
+            Ok(path) if path.is_dir() => Ok(path),
+            _ => Err(format!(
+                "--prover.fixed-entries {} is not a directory",
+                dir.display()
+            )),
+        })
+        .transpose()?;
     let tools = Tools {
         cli: snapshot(
             &pipeline::find_program(&cli, std::env::var_os("PATH").as_deref())?,
@@ -258,6 +275,7 @@ fn run(args: Cli) -> Result<(), String> {
         )?,
         converter: args.converter,
         replay: Some(args.replay),
+        fixed_entries,
     };
     let _ = run.keep();
     affinity::initialize();
@@ -275,6 +293,7 @@ fn run(args: Cli) -> Result<(), String> {
             &run_dir,
             args.compression,
             args.topology.as_deref(),
+            tools.fixed_entries.as_deref(),
         )?)
     };
     let job = |block, head_hash| BlockJob {

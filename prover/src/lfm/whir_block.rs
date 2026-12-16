@@ -2213,6 +2213,14 @@ impl WhirBlockPlan {
             .is_some_and(|r| r.chain && r.replace)
     }
 
+    /// The catalog name of the fixed-key entry this plan's fixed file verifies under
+    /// ([`super::route2_fixed::entry_name`]); `None` off route 2's fixed mode.
+    pub(crate) fn r2_fixed_entry_name(&self) -> Option<String> {
+        let leaf = self.route2_leaf.as_ref().filter(|r| r.chain && r.replace)?;
+        let tuple = super::route2_descriptor::tuple_of(&leaf.classes).ok()?;
+        Some(super::route2_fixed::entry_name(&tuple, leaf.profile))
+    }
+
     /// Piece 2: the route-2 leaf's entry profile (tight without a leaf).
     pub(crate) fn r2_profile(&self) -> super::route2_routing::R2Profile {
         self.route2_leaf
