@@ -506,6 +506,18 @@ pub(crate) fn build_entry(
         },
         last_id: d.chain.last.program_id,
         last_level: crate::lfm::levels_file::statement_bytes(s0)?,
+        // Lane 125: the level below the last, so a verifier builds the last level from it alone.
+        prev_shape: if cfg!(feature = "blake2b-320") {
+            d.chain.prev.as_ref().map(|p| {
+                crate::lfm::route2_key::PrevShape::of(
+                    p,
+                    d.chain.plan.top_layout().total(),
+                    d.chain.plan.cap_mux(),
+                )
+            })
+        } else {
+            None
+        },
     };
     Ok((entry, d.chain))
 }
@@ -572,7 +584,94 @@ pub(crate) fn load_entry(
         return Err(named("level-1 identity"));
     }
     e.check_last_identity(&d.chain.last.program_id)?;
+    // Lane 125: the audit of the stated level below the last: the last level the keyed load builds
+    // from it must be the re-derived one, columns included.
+    if let Some(keyed) = keyed_last(&e, compression)? {
+        same_last(&keyed, &d.chain.last).map_err(|w| named(&format!("last-level {w}")))?;
+    }
     Ok((e, d.chain.last))
+}
+
+/// Lane 125: the last level's artifacts built from the entry's stated level below the last
+/// ([`PrevShape::last_artifacts`]); `None` for an entry with none. Their identity must be `last_id`.
+pub(crate) fn keyed_last(
+    e: &crate::lfm::route2_key::FixedKeyEntry,
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<Option<crate::lfm::wlfm::WlfmArtifacts>, String> {
+    let Some(shape) = &e.prev_shape else {
+        return Ok(None);
+    };
+    let n = e.provenance.levels.len();
+    if n < 2 || usize::from(e.level_count) != n {
+        return Err("the entry records no level below its last".into());
+    }
+    let prev = &e.provenance.levels[n - 2];
+    let a = shape.last_artifacts(compression, n, &prev.id, prev.roots.clone())?;
+    e.check_last_identity(&a.program_id)?;
+    if e.provenance.levels[n - 1].id != e.last_id {
+        return Err("the entry's last level record is not its last identity".into());
+    }
+    Ok(Some(a))
+}
+
+/// Lane 125's audit: two last-level artifacts agree on everything a verifier reads, the evaluated
+/// columns included.
+fn same_last(
+    a: &crate::lfm::wlfm::WlfmArtifacts,
+    b: &crate::lfm::wlfm::WlfmArtifacts,
+) -> Result<(), &'static str> {
+    if a.program_id != b.program_id {
+        return Err("identity");
+    }
+    if (a.rate, a.levers(), a.rounds) != (b.rate, b.levers(), b.rounds) || a.config != b.config {
+        return Err("format");
+    }
+    if (&a.table_num_vars, &a.counts, &a.sizes, &a.lfm_chunks, &a.b3l)
+        != (&b.table_num_vars, &b.counts, &b.sizes, &b.lfm_chunks, &b.b3l)
+    {
+        return Err("shape");
+    }
+    if a.evaluated.len() != b.evaluated.len()
+        || a.evaluated.iter().zip(&b.evaluated).any(|(x, y)| {
+            x.len() != y.len() || x.iter().zip(y).any(|(p, q)| p.evals() != q.evals())
+        })
+    {
+        return Err("evaluated columns");
+    }
+    Ok(())
+}
+
+/// ★ Lane 125: load an entry WITHOUT the chain's derivation: the file's checks
+/// ([`FixedKeyEntry::load`]: format, full format, options, ELF digest, compression, kinds digest),
+/// then the last level built from the entry's stated level below it and that level's recorded roots
+/// ([`keyed_last`]), whose identity must be the recorded one. Every other field (the kinds, the
+/// frame, the tuple, the prepared roots, the level records) is a key constant, trusted like the
+/// verifier binary; `--check-key` ([`load_entry`]) re-derives them all and compares. An entry with
+/// no stated level is refused here: it needs the derivation.
+pub(crate) fn load_entry_keyed(
+    bytes: &[u8],
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::wlfm::WlfmArtifacts,
+    ),
+    String,
+> {
+    use crate::lfm::route2_key::FixedKeyEntry;
+    let elf_digest = crate::statement::elf_digest(elf);
+    let e = FixedKeyEntry::load(
+        bytes,
+        format,
+        &options_text(format),
+        &elf_digest,
+        compression,
+    )?;
+    let a = keyed_last(&e, compression)?
+        .ok_or("the entry states no level below its last: its load needs the derivation")?;
+    Ok((e, a))
 }
 
 /// The preprocessed kinds that may be absent from S0 and whose route and leg read the AIR alone

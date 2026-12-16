@@ -46,12 +46,15 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// suite's name after the version. The 128-bit suite's entries stay version 7 byte for byte.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_VERSION: u8 = 7;
+/// 9 (lane 125): the 160-bit suite's entries state the shape of the level below the last
+/// ([`PrevShape`]), so a verifier builds the last level's columns from it alone, with no derivation
+/// of the chain below.
 #[cfg(feature = "blake2b-320")]
-pub(crate) const KEY_VERSION: u8 = 8;
+pub(crate) const KEY_VERSION: u8 = 9;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE_VERSION: (u8, &str) = (8, "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (9, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
 const OTHER_SUITE_VERSION: (u8, &str) = (7, "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version from version 8 on: the hash and its
@@ -151,6 +154,182 @@ pub(crate) struct FixedKeyEntry {
     pub last_id: Node,
     /// The last level's program and levers (piece 6 writes and reads it).
     pub last_level: Vec<u8>,
+    /// Lane 125 (key version 9, 160-bit suite only): the level below the last's stated shape, from
+    /// which the verifier builds the last level with no derivation of the chain below
+    /// ([`PrevShape::last_artifacts`]). `None` in the 128-bit suite (its bytes are version 7's).
+    pub prev_shape: Option<PrevShape>,
+}
+
+/// ★ Lane 125: the stated shape of the fixed chain's level below the last (a closing level): each
+/// LFM chip's table rows, the lean tables' chunks (rounds, heads, muxes, caps, cap reads, B2L
+/// rounds, B2L heads), its chains' round form, and what its parent's leg reads beside it (the
+/// public word count, the cap check). With the verifier's own levers and the provenance's closing
+/// roots of that level it gives that level's shape-only artifacts, whose identity must be the
+/// provenance's record; the last level is then emitted and built over them, and its identity must
+/// be the entry's `last_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrevShape {
+    pub lfm_chunks: Vec<Vec<u32>>,
+    pub b3l: [Vec<u32>; 7],
+    pub rounds: Option<u8>,
+    pub num_public_words: u32,
+    /// 0 none, 1 plain, 2 packed, 3 indexed.
+    pub cap_mux: u8,
+}
+
+impl PrevShape {
+    /// The shape of `a` (the fixed chain's level below the last) and its parent's leg facts.
+    pub(crate) fn of(
+        a: &crate::lfm::wlfm::WlfmArtifacts,
+        num_public_words: usize,
+        cap_mux: Option<crate::lfm::merkle_cap::CapMux>,
+    ) -> Self {
+        use crate::lfm::merkle_cap::CapMux;
+        let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+        let b = &a.b3l;
+        Self {
+            lfm_chunks: a.lfm_chunks.iter().map(|c| v(c)).collect(),
+            b3l: [
+                v(&b.rounds),
+                v(&b.heads),
+                v(&b.muxes),
+                v(&b.caps),
+                v(&b.cap_reads),
+                v(b.b2l_rounds()),
+                v(b.b2l_heads()),
+            ],
+            rounds: a.rounds,
+            num_public_words: num_public_words as u32,
+            cap_mux: match cap_mux {
+                None => 0,
+                Some(CapMux::Plain) => 1,
+                Some(CapMux::Packed) => 2,
+                Some(CapMux::Indexed) => 3,
+            },
+        }
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        let list = |out: &mut Vec<u8>, l: &[u32]| {
+            put_u32(out, l.len());
+            l.iter().for_each(|&n| out.extend_from_slice(&n.to_le_bytes()));
+        };
+        put_u32(out, self.lfm_chunks.len());
+        for c in &self.lfm_chunks {
+            list(out, c);
+        }
+        for l in &self.b3l {
+            list(out, l);
+        }
+        match self.rounds {
+            None => out.push(0),
+            Some(r) => out.extend_from_slice(&[1, r]),
+        }
+        put_u32(out, self.num_public_words as usize);
+        out.push(self.cap_mux);
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+        let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
+            let n = get_count(r, MAX_ROOTS, "level chunks")?;
+            (0..n).map(|_| get_u32(r)).collect()
+        };
+        let n = get_count(r, 64, "level chips")?;
+        let lfm_chunks = (0..n).map(|_| list(r)).collect::<Result<_, _>>()?;
+        let mut b3l: [Vec<u32>; 7] = Default::default();
+        for l in &mut b3l {
+            *l = list(r)?;
+        }
+        let rounds = match get_u8(r)? {
+            0 => None,
+            1 => Some(get_u8(r)?),
+            b => return Err(format!("a round-form flag byte {b}")),
+        };
+        let num_public_words = get_count(r, 1 << 16, "public words")? as u32;
+        let cap_mux = get_u8(r)?;
+        if cap_mux > 3 {
+            return Err(format!("a cap-check byte {cap_mux}"));
+        }
+        Ok(Self {
+            lfm_chunks,
+            b3l,
+            rounds,
+            num_public_words,
+            cap_mux,
+        })
+    }
+
+    /// ★ The fixed chain's LAST level (level `level_count`) built from this shape alone: the level
+    /// below's artifacts under the verifier's OWN rate and levers (code constants, never the
+    /// entry's) and `roots` (the provenance's closing roots of that level), their identity
+    /// required to be `prev_id`; then the last level's program emitted over them and its columns
+    /// built ([`crate::lfm::levels::fixed_last_from_prev`]). No lower level is derived.
+    pub(crate) fn last_artifacts(
+        &self,
+        compression: ProofCompression,
+        level_count: usize,
+        prev_id: &Node,
+        roots: Vec<Node>,
+    ) -> Result<crate::lfm::wlfm::WlfmArtifacts, String> {
+        use crate::lfm::levels::{ChainKind, LEVEL_RATE, fixed_last_from_prev, levers_bound};
+        use crate::lfm::merkle_cap::CapMux;
+        if level_count < 2 {
+            return Err("a fixed chain of one level has no level below its last".into());
+        }
+        let last = compression.last();
+        let index = level_count - 1;
+        let levers = levers_bound(last, ChainKind::FixedClosing, index, false);
+        let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+        #[cfg_attr(
+            not(any(feature = "blake2b-256", feature = "blake2b-320")),
+            allow(unused_mut)
+        )]
+        let mut b3l = crate::lfm::b3l_tables::B3lShape {
+            rounds: u(&self.b3l[0]),
+            heads: u(&self.b3l[1]),
+            muxes: u(&self.b3l[2]),
+            caps: u(&self.b3l[3]),
+            cap_reads: u(&self.b3l[4]),
+            ..Default::default()
+        };
+        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+        {
+            b3l.b2l_rounds = u(&self.b3l[5]);
+            b3l.b2l_heads = u(&self.b3l[6]);
+        }
+        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+        if !self.b3l[5].is_empty() || !self.b3l[6].is_empty() {
+            return Err("B2L chunks in a suite with no BLAKE2b tables".into());
+        }
+        let prev = crate::lfm::wlfm::closing_artifacts_from_shape(
+            self.lfm_chunks.iter().map(|c| u(c)).collect(),
+            b3l,
+            LEVEL_RATE,
+            levers,
+            self.rounds,
+            roots,
+        )?;
+        if &prev.program_id != prev_id {
+            return Err(
+                "the entry's stated level below the last is not its recorded identity (KEY \
+                 MISMATCH)"
+                    .into(),
+            );
+        }
+        let cap_mux = match self.cap_mux {
+            0 => None,
+            1 => Some(CapMux::Plain),
+            2 => Some(CapMux::Packed),
+            _ => Some(CapMux::Indexed),
+        };
+        fixed_last_from_prev(
+            prev,
+            self.num_public_words as usize,
+            cap_mux,
+            level_count,
+            compression,
+        )
+    }
 }
 
 /// The verifier's own format words: the tag and the full text (N4-5).
@@ -289,6 +468,14 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
+        #[cfg(feature = "blake2b-320")]
+        match &self.prev_shape {
+            Some(shape) => {
+                out.push(1);
+                shape.put(&mut out);
+            }
+            None => out.push(0),
+        }
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
     }
@@ -390,6 +577,14 @@ impl FixedKeyEntry {
         let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
+        #[cfg(feature = "blake2b-320")]
+        let prev_shape = match get_u8(&mut r)? {
+            0 => None,
+            1 => Some(PrevShape::get(&mut r)?),
+            b => return Err(format!("a level-shape flag byte {b}")),
+        };
+        #[cfg(not(feature = "blake2b-320"))]
+        let prev_shape = None;
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
             return Err(format!("{} bytes after the entry", r.left()));
@@ -424,6 +619,7 @@ impl FixedKeyEntry {
             },
             last_id,
             last_level,
+            prev_shape,
         })
     }
 
@@ -743,6 +939,7 @@ pub(crate) mod tests {
             },
             last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
+            prev_shape: None,
         }
     }
 
@@ -969,7 +1166,7 @@ pub(crate) mod tests {
         // level cut at tail 2^12) is refused by its version the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 8 } else { 7 }
+            if cfg!(feature = "blake2b-320") { 9 } else { 7 }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
@@ -1023,6 +1220,48 @@ pub(crate) mod tests {
     /// whatever follows its version byte; under the 160-bit suite, an entry whose suite word is not
     /// the build's is refused too, and the build's own entry carries the word right after its
     /// version.
+    /// Lane 125: a 160 entry's stated level below the last round-trips canonically; a bad flag
+    /// byte, a bad cap-check byte and a truncated shape are refused.
+    #[test]
+    #[cfg(feature = "blake2b-320")]
+    fn lane125_the_prev_shape_round_trips_and_a_bad_one_is_refused() {
+        let format = BlockFormat::DEFAULT;
+        let mut e = entry();
+        let none = e.to_bytes();
+        e.prev_shape = Some(PrevShape {
+            lfm_chunks: vec![vec![1 << 20, 1 << 18], vec![1 << 16]],
+            b3l: [
+                vec![1 << 17],
+                vec![1 << 15],
+                vec![],
+                vec![1 << 10],
+                vec![1 << 11],
+                vec![1 << 18, 1 << 12],
+                vec![1 << 14],
+            ],
+            rounds: Some(3),
+            num_public_words: 57,
+            cap_mux: 2,
+        });
+        let bytes = e.to_bytes();
+        let read = load(&bytes, &format).expect("load");
+        assert_eq!(read, e);
+        assert_eq!(read.to_bytes(), bytes, "canonical");
+        let at = none.len() - 32 - 1;
+        assert_eq!(bytes[at], 1);
+        let mut bad = bytes.clone();
+        bad[at] = 2;
+        assert!(FixedKeyEntry::from_bytes(&bad).unwrap_err().contains("level-shape flag"));
+        let mut mux = bytes.clone();
+        let m = bytes.len() - 32 - 1;
+        assert_eq!(mux[m], 2, "the cap-check byte");
+        mux[m] = 4;
+        assert!(FixedKeyEntry::from_bytes(&mux).unwrap_err().contains("cap-check"));
+        let mut short = bytes.clone();
+        short.truncate(bytes.len() - 40);
+        assert!(FixedKeyEntry::from_bytes(&short).is_err());
+    }
+
     #[test]
     fn an_entry_of_the_other_suite_is_refused_by_name() {
         let bytes = entry().to_bytes();

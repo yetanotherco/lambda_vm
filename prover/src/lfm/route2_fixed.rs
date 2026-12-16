@@ -422,10 +422,28 @@ impl FixedVerifier {
         format: &BlockFormat,
         compression: crate::lfm::last_level::ProofCompression,
     ) -> Result<Self, String> {
+        Self::load_as(entry, elf, format, compression, true)
+    }
+
+    /// [`Self::load`]; `check` false (lane 125): an entry that states the level below its last is
+    /// loaded with no derivation of the chain ([`crate::lfm::route2_key_build::load_entry_keyed`]);
+    /// an entry with none is re-derived as before.
+    pub(crate) fn load_as(
+        entry: &[u8],
+        elf: &[u8],
+        format: &BlockFormat,
+        compression: crate::lfm::last_level::ProofCompression,
+        check: bool,
+    ) -> Result<Self, String> {
         refuse_a_fault_build()?;
+        let stated = crate::lfm::route2_key::FixedKeyEntry::from_bytes(entry)
+            .is_ok_and(|e| e.prev_shape.is_some());
         guarded("the fixed key's load", || {
-            let (entry, artifacts) =
-                crate::lfm::route2_key_build::load_entry(entry, elf, format, compression)?;
+            let (entry, artifacts) = if check || !stated {
+                crate::lfm::route2_key_build::load_entry(entry, elf, format, compression)?
+            } else {
+                crate::lfm::route2_key_build::load_entry_keyed(entry, elf, format, compression)?
+            };
             let shape = crate::lfm::wire::TightShape::of(&artifacts)?;
             let pages = genesis_pages(&entry.frame.pages);
             let genesis = genesis_configs(&pages);
@@ -567,8 +585,25 @@ impl LoadedFixedKey {
         elf: &[u8],
         compression: crate::lfm::last_level::ProofCompression,
     ) -> Result<Self, String> {
+        Self::load_as(entry, elf, compression, false)
+    }
+
+    /// [`Self::load`]; `check` (`--check-key`, lane 125): re-derive the whole entry from the ELF
+    /// and its statement and compare (the audit), instead of the keyed load.
+    pub fn load_as(
+        entry: &[u8],
+        elf: &[u8],
+        compression: crate::lfm::last_level::ProofCompression,
+        check: bool,
+    ) -> Result<Self, String> {
         Ok(Self {
-            verifier: FixedVerifier::load(entry, elf, &BlockFormat::DEFAULT, compression)?,
+            verifier: FixedVerifier::load_as(
+                entry,
+                elf,
+                &BlockFormat::DEFAULT,
+                compression,
+                check,
+            )?,
         })
     }
 
