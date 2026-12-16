@@ -2,15 +2,15 @@
 //!
 //! `formal/export/<table>.json` holds the operations of each Lean row circuit:
 //! the constraint polynomials (`assert`) and the bus interactions (`interact`),
-//! with variables numbered in Rust column order. For each of LT, EQ and SHIFT
-//! this test evaluates them on random rows next to what the verifier enforces,
+//! with variables numbered in Rust column order. For each of LT, EQ, SHIFT,
+//! BYTEWISE, MUL and DVRM this test evaluates them on random rows next to what the verifier enforces,
 //! the captured Rust `ConstraintSet` program and, per interaction of
 //! `bus_interactions()`, the multiplicity and LogUp fingerprint expressions of
 //! `emit_multiplicity` and `emit_fingerprint` at fixed challenges, and matches
 //! them as multisets of functions (Schwartz–Zippel over [`TRIALS`] rows).
 //! Direction, multiplicity and fingerprint are matched separately. It also
 //! checks that the Lean constraints vanish on honest Rust traces, padding rows
-//! included. The three tables read the current row only; a constraint on
+//! included. These tables read the current row only; a constraint on
 //! another row or an aux column fails in `eval_program_roots`, it is not
 //! skipped.
 //!
@@ -154,11 +154,13 @@ fn bus_id_of(channel: &str) -> u64 {
     bus as u64
 }
 
-/// Padding rows are the rows with `μ = 0`; the honest-row checks cover them only if the
-/// trace has some.
-fn assert_has_padding(label: &str, honest: &[Vec<FE>], mu: usize) {
+/// Padding rows are the rows whose multiplicities are all `0`; the honest-row checks cover them
+/// only if the trace has some.
+fn assert_has_padding(label: &str, honest: &[Vec<FE>], mus: &[usize]) {
     assert!(
-        honest.iter().any(|r| r[mu] == FE::zero()),
+        honest
+            .iter()
+            .any(|r| mus.iter().all(|&mu| r[mu] == FE::zero())),
         "[{label}] the trace has padding rows"
     );
 }
@@ -470,7 +472,7 @@ fn lean_diff_lt() {
     let lean = load_lean("lt");
     let interactions = bus_interactions();
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert_has_padding("LT", &honest, cols::MU);
+    assert_has_padding("LT", &honest, &[cols::MU]);
     let report = compare(
         "LT",
         &lean,
@@ -505,6 +507,50 @@ fn lean_diff_lt() {
         .filter(|r| r[cols::MU].canonical_u64() > 1)
         .count();
     assert!(dedup_rows >= 2, "[LT] the trace has deduplicated rows");
+}
+
+#[test]
+fn lean_diff_eq() {
+    use crate::tables::eq::{
+        EqConstraints, EqOperation, bus_interactions, cols, generate_eq_trace,
+    };
+    let mut rng = SplitMix64(0xE0);
+    let mut ops = Vec::new();
+    for &a in &EDGE {
+        for &b in &EDGE {
+            for invert in [false, true] {
+                ops.push(EqOperation::new(a, b, invert));
+            }
+        }
+    }
+    for _ in 0..256 {
+        let a = rng.next_u64();
+        let b = if rng.next_u64() & 1 == 1 {
+            a
+        } else {
+            rng.next_u64()
+        };
+        ops.push(EqOperation::new(a, b, rng.next_u64() & 1 == 1));
+    }
+    let trace = generate_eq_trace(&ops);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("EQ", &honest, &[cols::MU]);
+    let report = compare(
+        "EQ",
+        &load_lean("eq"),
+        &EqConstraints,
+        &bus_interactions(),
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty() && report.rust_constraints_unmatched.is_empty(),
+        "[EQ] constraints differ"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
+        "[EQ] interactions differ"
+    );
 }
 
 #[test]
@@ -553,7 +599,7 @@ fn lean_diff_shift() {
     }
     let trace = generate_shift_trace(&ops);
     let honest = rows_of(&trace, cols::NUM_COLUMNS);
-    assert_has_padding("SHIFT", &honest, cols::MU);
+    assert_has_padding("SHIFT", &honest, &[cols::MU]);
     let report = compare(
         "SHIFT",
         &load_lean("shift"),
@@ -725,5 +771,186 @@ fn lean_diff_bitwise() {
         indices.len(),
         seen.len(),
         interactions.len()
+    );
+}
+
+#[test]
+fn lean_diff_bytewise() {
+    use crate::tables::bytewise::{
+        BytewiseOperation, bus_interactions, cols, generate_bytewise_trace,
+    };
+    use crate::tables::types::alu_op;
+    use stark::constraints::builder::EmptyConstraints;
+    const OPS: [u8; 3] = [alu_op::AND, alu_op::OR, alu_op::XOR];
+    let mut rng = SplitMix64(0x2B);
+    let mut ops = Vec::new();
+    for &a in &EDGE {
+        for &b in &EDGE {
+            for op in OPS {
+                ops.push(BytewiseOperation::new(a, b, op));
+            }
+        }
+    }
+    for _ in 0..512 {
+        ops.push(BytewiseOperation::new(
+            rng.next_u64(),
+            rng.next_u64(),
+            OPS[(rng.next_u64() % 3) as usize],
+        ));
+    }
+    // Repeats, so `dedup_rows` sums multiplicities and the honest trace holds rows with `μ > 1`;
+    // the 300 copies also cross `MU_MAX`, so one operation becomes two rows, `μ = 255` and
+    // `μ = 45`. Honest rows only face the constraint check, and this chip has no arithmetic
+    // constraints: the interactions, `μ` included, are matched on the random rows of `compare`.
+    for _ in 0..300 {
+        ops.push(BytewiseOperation::new(
+            0xDEAD_BEEF,
+            0x0123_4567,
+            alu_op::XOR,
+        ));
+    }
+    let trace = generate_bytewise_trace(&ops);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("BYTEWISE", &honest, &[cols::MU]);
+    let report = compare(
+        "BYTEWISE",
+        &load_lean("bytewise"),
+        &EmptyConstraints,
+        &bus_interactions(),
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty() && report.rust_constraints_unmatched.is_empty(),
+        "[BYTEWISE] constraints differ"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
+        "[BYTEWISE] interactions differ"
+    );
+}
+
+#[test]
+fn lean_diff_mul() {
+    use crate::tables::mul::{
+        MulConstraints, MulOperation, bus_interactions, cols, generate_mul_trace,
+    };
+    let mut rng = SplitMix64(0x3D);
+    let mut ops = Vec::new();
+    for &a in &EDGE {
+        for &b in &EDGE {
+            for lhs_signed in [false, true] {
+                for rhs_signed in [false, true] {
+                    // `wants_hi` picks which half the ALU message asks for, which is what
+                    // separates MUL from MULH, MULHU and MULHSU on one row.
+                    for wants_hi in [false, true] {
+                        ops.push((MulOperation::new(a, lhs_signed, b, rhs_signed), wants_hi));
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..512 {
+        ops.push((
+            MulOperation::new(
+                rng.next_u64(),
+                rng.next_u64() & 1 == 1,
+                rng.next_u64(),
+                rng.next_u64() & 1 == 1,
+            ),
+            rng.next_u64() & 1 == 1,
+        ));
+    }
+    // Repeats on one operation, asking for both halves, so the honest trace holds a row with
+    // `μ_lo > 1` and `μ_hi > 1` at once. Honest rows only face the constraint check, none of
+    // whose constraints reads `μ`: the multiplicities, `μ_lo + μ_hi` on every range check
+    // included, are matched on the random rows of `compare`.
+    for _ in 0..200 {
+        let op = MulOperation::new(0x0123_4567_89AB_CDEF, true, 0xFEDC_BA98_7654_3210, true);
+        ops.push((op.clone(), false));
+        ops.push((op, true));
+    }
+    let trace = generate_mul_trace(&ops);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("MUL", &honest, &[cols::MU_LO, cols::MU_HI]);
+    let report = compare(
+        "MUL",
+        &load_lean("mul"),
+        &MulConstraints,
+        &bus_interactions(),
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty() && report.rust_constraints_unmatched.is_empty(),
+        "[MUL] constraints differ"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
+        "[MUL] interactions differ"
+    );
+}
+
+#[test]
+fn lean_diff_dvrm() {
+    use crate::tables::dvrm::{
+        DvrmConstraints, DvrmOperation, bus_interactions, cols, generate_dvrm_trace,
+    };
+    let mut rng = SplitMix64(0x4F);
+    let mut ops = Vec::new();
+    for &n in &EDGE {
+        for &d in &EDGE {
+            for signed in [false, true] {
+                // `wants_remainder` is what makes one chip serve DIV and REM, and DIVU and REMU.
+                for wants_remainder in [false, true] {
+                    ops.push((DvrmOperation::new(n, d, signed), wants_remainder));
+                }
+            }
+        }
+    }
+    // The two cases the chip special-cases, named rather than left to chance: division by zero,
+    // where the quotient is forced to 2^64 - 1, and the signed overflow -2^63 / -1, which wraps.
+    for &(n, d, signed) in &[
+        (7u64, 0u64, false),
+        (7, 0, true),
+        (i64::MIN as u64, u64::MAX, true),
+        (i64::MIN as u64, 1, true),
+    ] {
+        for wants_remainder in [false, true] {
+            ops.push((DvrmOperation::new(n, d, signed), wants_remainder));
+        }
+    }
+    for _ in 0..512 {
+        ops.push((
+            DvrmOperation::new(rng.next_u64(), rng.next_u64(), rng.next_u64() & 1 == 1),
+            rng.next_u64() & 1 == 1,
+        ));
+    }
+    // As in MUL: repeats on one operation asking for both results, so the honest trace holds a
+    // row with `μ_q > 1` and `μ_r > 1`. As there, the multiplicities are matched on the random
+    // rows of `compare`, not on these.
+    for _ in 0..200 {
+        let op = DvrmOperation::new(0x0123_4567_89AB_CDEF, 0x0000_0000_1234_5678, true);
+        ops.push((op.clone(), false));
+        ops.push((op, true));
+    }
+    let trace = generate_dvrm_trace(&ops);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("DVRM", &honest, &[cols::MU_Q, cols::MU_R]);
+    let report = compare(
+        "DVRM",
+        &load_lean("dvrm"),
+        &DvrmConstraints,
+        &bus_interactions(),
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty() && report.rust_constraints_unmatched.is_empty(),
+        "[DVRM] constraints differ"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
+        "[DVRM] interactions differ"
     );
 }

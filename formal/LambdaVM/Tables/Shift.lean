@@ -513,17 +513,25 @@ theorem soundness :
     have hflagsV : (5 + input_wordInstr + 32 * input_signed + 64 * input_direction : F p).val
         = 5 + input_wordInstr.val + 32 * input_signed.val + 64 * input_direction.val :=
       val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-    refine ⟨?_, ?_, ?_, ?_⟩
+    refine ⟨?_, ?_, ?_,
+      -- nor the three BYTEWISE clauses: opsel(AND | OR | XOR) is below opsel(SHIFT)
+      fun hflags => by
+        exfalso; rw [hflagsV] at hflags; have : opselAND = 0 := rfl; omega,
+      fun hflags => by
+        exfalso; rw [hflagsV] at hflags; have : opselOR = 1 := rfl; omega,
+      fun hflags => by
+        exfalso; rw [hflagsV] at hflags; have : opselXOR = 2 := rfl; omega,
+      -- nor MUL: 7 (mod 32) against opsel(SHIFT) + w ≡ 5 or 6
+      fun ls rs hg hls hrs hhg hflags => by
+        exfalso; rw [hflagsV] at hflags; have : opselMUL = 7 := rfl; omega,
+      fun s rm hs hrm hflags => by
+        exfalso; rw [hflagsV] at hflags; have : opselDIVREM = 8 := rfl; omega⟩
     · -- not LT: 5 + w + 32 s + 64 d ≠ 4 + 32 s' + 64 i (mod 32)
       intro s i hs hi hflags
       exfalso; rw [hflagsV] at hflags; simp only [opselLT] at hflags; omega
     · -- not EQ
       intro i hi hflags
       exfalso; rw [hflagsV] at hflags; simp only [opselEQ] at hflags; omega
-    swap
-    · -- not MIN
-      intro hflags
-      exfalso; rw [hflagsV] at hflags; simp only [Alu.opselMIN] at hflags; omega
     · intro w s d hw hs hd hflags
       rw [hflagsV] at hflags; simp only [opselSHIFT] at hflags
       obtain ⟨rfl, rfl, rfl⟩ : input_wordInstr.val = w ∧ input_signed.val = s ∧

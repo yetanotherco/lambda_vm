@@ -11,14 +11,27 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
 
 - `LambdaVM/Field.lean` — Goldilocks as the base field (`F p`), with the size
   facts Clean's gadgets ask for. Primality comes from CompPoly's Pratt certificate.
-- `LambdaVM/Templates/` — the constraint templates of the spec as helpers
-  (`isBit`, `isByte`, `areBytes`, `add`, `sub`), each with a `FormalAssertion`
-  whose `Spec` is the template's meaning taken from `spec/src/*.toml`:
-  `IsBit.circuit`, `IsByteCheck.circuit`, `AreBytesCheck.circuit`, `Add.circuit`.
+- `LambdaVM/Templates/` — every constraint template the vendored spec declares,
+  as helpers the chips call (`isBit`, `isByte`, `areBytes`, `add`, `sub`, `sign`,
+  `neg`), each with a `FormalAssertion` whose `Spec` is the template's meaning
+  taken from `spec/src/*.toml`: `IsBit.circuit`, `IsByteCheck.circuit`,
+  `AreBytesCheck.circuit`, `Add.circuit`, `SignCheck.circuit`, `NegCheck.circuit`.
+  The `kind` of a component lives in `spec/src/signatures.toml`, not in its own
+  file, and six tags carry `kind = "template"` there: `IS_BIT`, `IS_BYTE`, `ADD`,
+  `SUB`, `NEG` and `SIGN`. A newer spec than the one under `spec/` declares three
+  more, `REG`, `REGW` and `IS_WHH`, which cannot be modelled until their
+  dependencies are: `REG` and `REGW` read `MEMW`, and `IS_WHH` reads `IS_WH`.
   The chips call `isBit`, `add` and `sub`; no chip calls `isByte` or `areBytes`
-  yet (SHIFT pulls `ARE_BYTES` directly).
+  yet (SHIFT pulls `ARE_BYTES` directly). `sign` has its first caller in MUL;
+  `neg` has its only one in DVRM, which calls it twice, for the absolute values
+  of the remainder and the divisor. `shift` reads `MSB16` directly rather than
+  through `SIGN`, which is what `shift.toml` asks for.
 - `LambdaVM/AluOp.lean` — the `alu_op` descriptors of `types.rs`, one enumeration
   for the `opsel` of BYTE_ALU and the low bits of the ALU flag byte.
+- `LambdaVM/Mu.lean` — the bound every counted pull uses, one constant for the
+  model rather than one per chip, because `Channel.counted N` is a different
+  channel for each `N`. Its value is twice `u8::MAX`, the largest multiplicity a
+  chip adds up: MUL's `μ_lo + μ_hi` and DVRM's `μ_q + μ_r`.
 - `LambdaVM/StaticLookup.lean` — `StaticLookupChannel`: a table the verifier
   knows, given as a list of rows, with `guarantees_iff` relating the list to the
   semantic reading of a row, and `toChannel` for the components that read it.
@@ -26,11 +39,12 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   rows are witness programs of the row index, so the structure lives here.
 - `LambdaVM/Buses/` — the buses that are not static tables. `Alu.lean` is the
   unified ALU bus: message layout as in `BusId::Alu` and one `Guarantees` clause
-  per `opsel` (LT, EQ, SHIFT and the toy MIN of the counted-pulls PoC), each
-  taking as hypotheses the `IS_WORD` assumptions of its chip's spec (LT: the low
-  words; EQ: all four words; SHIFT: none; MIN: all four). The flag byte is read
-  as a natural, so a chip pushing with one `opsel` discharges the other clauses
-  by `omega`.
+  per `opsel` (AND, OR and XOR for BYTEWISE, then LT, EQ, SHIFT, MUL and
+  DIVREM), which is now every value `alu_op` takes in `types.rs`. Each clause
+  takes as hypotheses the `IS_WORD` assumptions of its chip's spec (BYTEWISE:
+  none; LT: the low words; EQ: all four words; SHIFT, MUL and DIVREM: none). The
+  flag byte is read as a natural, so a chip pushing with one `opsel` discharges
+  the other clauses by `omega`.
 - `LambdaVM/Tables/` — one file per chip. `Bitwise.lean` transcribes the
   precomputed row function of `prover/src/tables/bitwise.rs` and defines each bus
   the table serves as a `StaticLookupChannel` (read through `toChannel`), with
@@ -59,8 +73,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   trivially true. That IS_HALF → ZERO → EQ compose is shown by `eqLookup`
   itself, which only type-checks as a `SoundEnsemble` because every channel is
   finished before the tables that pull from it; the theorem says something
-  about active rows once a component pulls from ALU. `LtStaged.lean` and
-  `CountedSameBus.lean` are the counted-pulls ensembles (see below).
+  about active rows once a component pulls from ALU. `LtStaged.lean` is the
+  counted-pulls ensemble (see below).
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in
@@ -69,12 +83,50 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   overrides) and concludes `shiftResult`. `Shift.lean` mirrors the 22 constraints
   and 17 interactions of `shift.rs` and proves soundness and completeness, the
   latter for both the honest active row and the padding row.
-- `LambdaVM/Tables/MinToy.lean` — MIN, a toy ALU operation with the shape of
-  DVRM: it pulls an LT result on the ALU bus and pushes its own result on the
-  same bus. Not an RV64IM operation; it stands in for DVRM until DVRM is
-  modelled.
+- `LambdaVM/Tables/Bytewise.lean` — the BYTEWISE chip: `AND`, `OR` and `XOR` of
+  two 64-bit operands, looked up one byte triple at a time in `BYTE_ALU` with a
+  common `op` and pushed on the `ALU` bus with the operands re-limbed to
+  `DWordWL`. `Bits.compose` is the arithmetic behind the re-limbing: an
+  operation that acts on each bit independently commutes with reading bytes as a
+  little-endian number, so the eight byte results assemble into the operation on
+  the whole values. `op` is never constrained — `BYTE_ALU` only has rows for the
+  three operations, so the lookup is the range check — and the operand bytes are
+  not assumed either, since that same guarantee supplies them, which is why
+  soundness needs no assumption at all. `IS_BYTE[μ]` is a constraint of the chip,
+  which is what makes the eight pulls counted pulls of multiplicity at most 255.
+- `LambdaVM/Tables/MulCore.lean` and `Mul.lean` — the MUL chip, the 128-bit
+  product of two 64-bit operands, each read as signed or unsigned by its own
+  flag, so one chip serves `MUL`, `MULH`, `MULHU` and `MULHSU`. `MulCore` is the
+  arithmetic on naturals, the way `ShiftCore` is for SHIFT: the schoolbook
+  convolution of the two operands over sixteen 16-bit halves after sign
+  extension, with the terms at or above `2^128` named rather than left implicit,
+  the `2^51` bound on each `raw_product` limb, and both directions of the
+  four-step carry chain. `Mul.lean` is the translation between a row and those
+  statements. The two `SIGN` templates give the sign bits that make the upper
+  four halves two's complement; the row pushes two `ALU` messages for one
+  product, `high = 0` for `lo` and `high = 1` for `hi`, and every range check
+  fires with `μ_lo + μ_hi`, which is what sets the model's counted-pull bound.
+- `LambdaVM/Tables/DvrmCore.lean` and `Dvrm.lean` — the DVRM chip, truncated
+  division of two 64-bit operands, both read signed or unsigned by one flag, so
+  one chip serves `DIV`, `DIVU`, `REM` and `REMU`. The chip never divides: it
+  witnesses the quotient and the remainder and checks them. `DvrmCore` is the
+  arithmetic on naturals, the way `MulCore` is for MUL, and `tdiv_unique`, the
+  uniqueness of truncated division, is its core; `dvrm_core` and `honest_nat`
+  are the two directions the chip consumes. `Dvrm.lean` is the translation
+  between a row and those statements: `d · q = n − r` through two `ALU` messages
+  with `opsel = MUL`, `|r| < |d|` through one with `opsel = LT`, two `NEG`
+  templates for the absolute values, the rule that a nonzero remainder carries
+  the sign of the numerator, and division by zero forcing `q` to `2^64 − 1`. The
+  signed overflow `−2^63 / −1` needs no case of its own, since `Int.tdiv`
+  already wraps. `ProverAssumptions` is `Honest r ∨ Padding r`, as in SHIFT:
+  `dvrm.rs` builds its trace from `zeroed_fe_vec`, so a padding row is all zero,
+  and an all-zero row is not honest, since an honest row with `d = 0` carries
+  `div_by_zero = 1` and `q = 2^64 − 1`. The row groups its four-half operands
+  rather than holding 34 flat fields, because `deriving ProvableStruct` does not
+  reach that many components; the flattened order is unchanged, so it is still
+  the column order of `dvrm.rs`.
 
-## Lessons for big chips (from SHIFT)
+## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
   elaborate_circuit`) and pass it explicitly; without it every proof of a
@@ -87,13 +139,31 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   budget while abstracting the proof terms.
 - `rw ... at h` closes goals by `rfl`; a following `simp`/`ring` then fails with
   "no goals". Guard with `try` where the rewrite may already close the goal.
+- Clean's `doc/performance-problems.md` is the catalogue for elaboration and
+  kernel blowups, and DVRM hit two of its items hard enough to be worth naming.
+  Item 7, `have` over `obtain ⟨..⟩ :=` on a big conjunction, is a *kernel*
+  failure here, not only a slow one: destructuring the result of a large
+  application gave `(kernel) deep recursion detected` with no failing tactic,
+  while `have h := …` and then `h.1` / `h.2` went through unchanged.
+- Item 9, keeping powers opaque to `omega`, costs more than it looks. The four
+  limb equations of a DVRM row are 32-bit facts, but with the `% 2^128` equation
+  still in scope one declaration went from 15 seconds to over twenty minutes.
+  `clear` the wide hypotheses before calling `omega`, which is why the soundness
+  proof clears so aggressively.
+- `simp` can build a proof term the elaborator accepts and the kernel rejects.
+  On DVRM's nested `if`s — the division-by-zero and remainder cases — it reported
+  the failure at the declaration header with no line to blame; rewriting the
+  same steps with the primitive `ite_eq_left` and `ite_eq_right` removed it.
+  When a kernel error has no obvious source, bisect by moving a closing `sorry`
+  through the proof: the elaborator reports nothing.
 
 ## Differential check against the Rust prover
 
 The Lean circuits are hand transcriptions of `prover/src/tables/*.rs`. The check
 that they are the same polynomials and the same bus interactions is mechanical:
 
-1. `lake env lean --run LambdaVM/Export.lean` writes `export/{lt,eq,shift}.json`:
+1. `lake env lean --run LambdaVM/Export.lean` writes
+   `export/{lt,eq,shift,bytewise,mul,dvrm}.json`:
    every `assert` as an expression tree and every `interact` with its channel,
    direction, multiplicity and message, variables numbered in Rust column order.
    Multiplicities are nonnegative; the direction carries the sign. It also writes
@@ -125,15 +195,40 @@ sampled rows pin to the Lean export.
 The models follow the multiplicity constraints of PR #1016. What `lean_diff`
 enforces, on every PR:
 
+- EQ: 5 constraints and 6 interactions, exact match.
 - SHIFT: 22 constraints and 17 interactions, exact match.
 - LT: 6 constraints and 10 interactions, exact match, with `μ` a byte as in
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
+- BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
+  `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
+  one of them crosses `MU_MAX` into two rows, which is the only way to exercise
+  the counted pull this chip is built on.
+- MUL: 8 constraints and 25 interactions, over 26 columns. The column count, the
+  eight constraints in the order `mul.rs` emits them (`IS_BIT` on each sign flag,
+  `(1 − signed)·is_negative` for each, then the four `raw_product` convolutions)
+  and the interaction split (`ARE_BYTES` once, `IS_HALF` sixteen times, `MSB16`
+  twice, `IS_B20` four times, `ALU` twice) all agree with `mul.rs`, and
+  `lean_diff_mul` checks it, asking for both halves of one repeated product so
+  the row carries `μ_lo > 1` and `μ_hi > 1` and the range checks fire with
+  their sum.
+- DVRM: 19 constraints and 35 interactions, over 34 columns. The column count
+  (`cols::NUM_COLUMNS = 34`), the nineteen constraints in the order `dvrm.rs`
+  emits them and the interaction split (`ARE_BYTES` once, `IS_HALF` twenty
+  times, `MSB16` three times, `ZERO` six times, `ALU` five) all agree with
+  `dvrm.rs`. That `ZERO` count follows the Rust code and not its module comment,
+  which says the bus is sent five times while the code emits six: two per `NEG`
+  template, plus `overflow` and `div_by_zero`. `lean_diff_dvrm` checks all of
+  it, with division by zero and the signed overflow `−2^63 / −1` named among
+  the cases rather than left to the random ones, and one repeated operation
+  asked for both results so the row carries `μ_q > 1` and `μ_r > 1`.
 
-EQ is not enforced: `lean_diff_eq` was removed in #1014. Until it returns, EQ's
-5 constraints and 6 interactions match `eq.rs` by reading only, and
-`export/eq.json` is written but not compared with Rust.
+Every modelled chip now has a test here. The three that landed without one,
+BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
+written, and writing them found two real differences: BYTEWISE sent the
+`ARE_BYTES` pair in the other order, and MUL's four convolutions were the
+negation of what `mul.rs` emits.
 
 The check compares polynomials, not zero sets: it caught `μ·(μ − 1)` versus
 `μ·(1 − μ)` in EQ, which is why the Lean bit constraints use the spec's form.
@@ -142,14 +237,14 @@ The check compares polynomials, not zero sets: it caught `μ·(μ − 1)` versus
 `formal/`, re-runs the export and fails if it differs, on every PR that touches
 `formal/`.
 
-## Counted pulls (`μ ∈ [0, 255]`)
+## Counted pulls
 
 After PR #1016 a deduplicated row pulls its range checks with multiplicity `μ`,
 `μ` a byte. Clean's typed channel grants the guarantee to a pull of multiplicity
 `1` only, and requires every pull to carry `0` or `1`; any other nonzero
 multiplicity is a requirement the row cannot meet.
 `LambdaVM/Channels/Counted.lean` is this model's own generalisation. It is **not**
-the channel LT and CMIN pull on — those use the fork's `Channel.counted`, whose
+the channel LT pulls on — that one is the fork's `Channel.counted`, whose
 semantics differ; see the comparison at the end of this section.
 
 - `countedCharged N channel` grants the guarantee to a pull of `1, …, N` and
@@ -201,24 +296,45 @@ itself: `Balance.logUpUpTo N` with `RawChannel.ConsistentUpTo N`, the typed
 `_stagedRequirementsOn` (soundness by finishing order of channels, and of
 message classes within a channel). On top of it:
 
-- `Tables/Lt.lean` pulls `IS_HALF` and `MSB16` with multiplicity `μ` through
-  `Channel.counted 255`, bounded by its own pull of `ARE_BYTES[μ, 0]`, exactly
-  as `lt.rs`.
+- `Tables/Lt.lean` pulls `IS_HALF` and `MSB16` with multiplicity `μ`, bounded by
+  its own pull of `ARE_BYTES[μ, 0]`, exactly as `lt.rs`.
+- `Tables/Bytewise.lean` pulls `BYTE_ALU` eight times with multiplicity `μ`,
+  bounded by its own `IS_BYTE[μ]` constraint.
+- `Tables/Mul.lean` pulls `IS_HALF` sixteen times and `IS_B20` four times with
+  `μ_lo + μ_hi`, bounded by its own `ARE_BYTES[μ_lo, μ_hi]`. This is the chip
+  that fixes `LambdaVM.muMax` at `2 * 255`: the bound is shared, so LT and
+  BYTEWISE pull through the same channel even though their own `μ` is a byte.
+- `Tables/Dvrm.lean` pulls `IS_HALF` twenty times with `μ_q + μ_r`, bounded by
+  its own `ARE_BYTES[μ_q, μ_r]`, and is the one chip that pulls the `ALU` bus.
 - `Ensembles/LtStaged.lean` proves `tableSoundness`, that is
-  `Ensemble.TableSoundness (Balance.logUpUpTo 255)` for the LT ensemble,
+  `Ensemble.TableSoundness (Balance.logUpUpTo muMax)` for the LT ensemble,
   finishing `ARE_BYTES` before the counted `IS_HALF` and `MSB16` and those
-  before ALU. Its second half adds MIN, which pulls LT and pushes MIN on the
-  ALU bus: ALU is finished in two stages, the non-MIN messages first and the
-  MIN messages after.
-- `Ensembles/CountedSameBus.lean` (CMIN) does the same with the ALU bus itself
-  counted: a row answers `μ` identical MIN requests, the full shape of DVRM.
+  before ALU.
 
-What the MIN halves conclude about rows: `MinToy.RowSpec`, that a MIN row with
-range-checked operand limbs carries `out = min(a, b)` as a 64-bit unsigned
-value — on every row, since MIN pulls its LT answer unconditionally; and
-`CountedMin.RowSpec`, the same for a CMIN row, guarded by `μ ≠ 0` because that
-row pulls its LT answer `μ` times and a `μ = 0` row pulls nothing. The provider
-and consumer stand-ins conclude `True`, which is what the next paragraphs are about.
+DVRM is the chip that pulls and pushes the *same* bus. A toy MIN table and
+`Ensembles/CountedSameBus.lean` carried that shape while counted pulls were
+being designed, and were removed once BYTEWISE exercised the mechanism on a real
+chip; DVRM replaces them with the real thing. The table proof is unaffected,
+since the chip receives on its pulls and owes on its pushes, so ordering the
+`ALU` messages is an ensemble concern:
+`Ensemble.tableSoundness_of_stagedRequirementsOn` finishes one bus in two classes of
+messages, which is how a puller and a pusher of one bus are ordered.
+
+That ensemble is not written yet, and it needs the two names for the `ALU` bus
+resolved first. The six chips that push, DVRM's own two `DIVREM` pushes included,
+use `Alu.channel.toRaw`, which requires every pull to carry `0` or `1`; DVRM's
+multiplicity reaches 510, so it has to pull on `Alu.channel.counted muMax`. Those
+are two different `RawChannel`s under one name, which `unique_channel_names`
+rejects, so no ensemble can hold DVRM at all, not even on its own: its
+`channelsWithRequirements` lists both, and `ZERO` likewise (counted for its own
+pulls, plain for the ones inlined from `neg`). Moving the pushers to the counted
+channel leaves `export/` byte-identical — the channel is a choice in the Lean
+model, invisible in the AIR — but it does change proofs.
+
+The toy MIN table and the `CountedSameBus` ensemble that stood in for DVRM are gone:
+the real DVRM is here, so the stand-ins have nothing left to stand in for.
+The provider and consumer stand-ins of `LtStaged.lean` conclude `True`, which is what the
+next paragraphs are about.
 
 That is not an end-to-end LT theorem. `TableSoundness` is one premise of a
 sound ensemble, not the conclusion: it reads `witness.Assumptions →
@@ -230,19 +346,17 @@ discharge. In `LtStaged` that premise is not free, because the `ARE_BYTES`,
 `Assumptions input data := channel.Guarantees input.1 data`, and
 `providerComponent` and `countedProviderComponent` carry the same assumption
 into the ensemble. Each provider assumes its own answers are correct; nothing
-in the file derives that from a row of BITWISE. `CountedSameBus` reuses those
-two components, so the LT answers it feeds to CMIN are assumed in the same way.
+in the file derives that from a row of BITWISE.
 
-Both ensembles also carry a consumer of the ALU bus (`consumer` and
-`countedConsumer` in `LtStaged.lean`), and that stand-in is not a concession. A
+The LT ensemble also carries a consumer of the ALU bus (`consumer` in
+`LtStaged.lean`), and that stand-in is not a concession. A
 pull gains the channel's guarantee instead of owing it, so a consumer assumes
 nothing on the soundness side; what the honest prover must know — that it pulls
 a message the bus really answers — is a `ProverAssumptions`, which only
 completeness may use. Without a consumer the bus would carry pushes and no
 pulls at all, a balanced witness would have to send every `μ` on it to zero, and
-every row spec guarded by `μ ≠ 0` would hold vacuously: `LT.RowSpec` in
-`LtStaged.tableSoundness`, `CountedMin.RowSpec` in `CountedMin.tableSoundness`.
-`MinToy.RowSpec` carries no such guard, so it does not depend on this.
+every row spec guarded by `μ ≠ 0` would hold vacuously, starting with `LT.RowSpec` in
+`LtStaged.tableSoundness`.
 
 `EqLookup`, already in the model (PR #1027), is the contrast. Its `pushStatic` emits the
 entries of a real `StaticLookupChannel` and proves the guarantee from
@@ -251,9 +365,8 @@ outright — "no component assumes anything" — and states a conclusion about
 rows: every EQ row with `μ = 1` and range-checked operands carries the
 equality bit. There is no `lt_rows_correct`. Writing one needs `pushStatic`,
 or a counted analogue of it, behind LT's three range checks, and this branch
-has neither. What `LtStaged` and `CountedSameBus` do establish is that the
-staged finishing order admits counted pulls, which is what they were written
-for.
+has neither. What `LtStaged` does establish is that the staged finishing order
+admits counted pulls, which is what it was written for.
 
 `Channels/Counted.lean` above predates the fork, and its `countedCharged` is a
 different channel from the fork's, not a copy. They part on what a pull of an
@@ -264,26 +377,28 @@ out-of-range multiplicity costs:
 | this file (`countedCharged`) | `mult ≠ 0 → ¬ IsPull N mult → Guarantees` — charged like a push: the row must justify the message |
 | the fork (`Channel.counted`) | `mult = 0 ∨ CountUpTo N mult` — forbidden: a range obligation the row must discharge |
 
-LT, MIN and CMIN are all on the fork's. This file's channel has one consumer,
+LT is on the fork's. This file's channel has one consumer,
 `Demo.circuit`, and keeping it is deliberate: its `not_consistent` is the reason
 the fork's balance carries the `N * count` bound, and its `consistentUpTo` shows
 the channel is consistent under the fork's `BalancedUpTo N`. Nothing else uses it.
 
 Moving LT onto the counted channel has one structural cost: **LT cannot share an
 ensemble with EQ or SHIFT.** `Channel.counted` keeps the base channel's name
-(`name := channel.name`), so `Bitwise.IsHalf.counted 255`, which `Tables/Lt.lean`
+(`name := channel.name`), so `Bitwise.IsHalf.counted muMax`, which `Tables/Lt.lean`
 pulls, and `Bitwise.IsHalf.toRaw`, which `Tables/Eq.lean` and `Tables/Shift.lean`
 pull through Clean's `Channel.pullIf`, are two different `RawChannel`s both
 called `IS_HALF`, and `Ensemble.unique_channel_names` rejects a `tables` list
 holding both. `MSB16` is
-the same. A combined ensemble would have to put EQ and SHIFT on the *same*
-counted channel LT uses, at `N = 255`. Dropping them onto `Channel.counted 1`
-would not do: it keeps the base name too, so it collides with `Channel.counted
-255` for exactly the reason above, and the pinned fork has no lemma collapsing it
+the same, and there MUL and DVRM join EQ and SHIFT on the plain channel, because
+`Templates/Sign.lean` pulls it through `Channel.pullIf`: LT cannot share an
+ensemble with MUL or DVRM either. A combined ensemble would have to put the plain
+pullers on the *same* counted channel LT uses, at `N = muMax`. Dropping them onto
+`Channel.counted 1` would not do: it keeps the base name too, so it collides with
+`Channel.counted muMax` for exactly the reason above, and the pinned fork has no lemma collapsing it
 to the plain channel either. EQ and SHIFT reach the channel through Clean's
 `Channel.pullIf`, so moving them is a proof obligation about their rows, not a
 rename. No ensemble
-here needs it yet: `LtStaged` and `CountedSameBus` hold LT and its toy MIN only.
+here needs it yet: `LtStaged` holds LT only.
 
 ## What is intentionally not proven
 
@@ -313,10 +428,18 @@ Scope limits, not bugs. Each is also noted where it applies.
 
 ## Known differences from the Rust prover
 
-- Every chip whose `μ` the spec types as `Byte` (MUL, DVRM, BRANCH, BYTEWISE)
-  needs the counted treatment LT got above; none of them is modelled yet.
+- Every chip whose `μ` the spec types as `Byte` needs the counted treatment LT
+  got above. BYTEWISE, MUL and DVRM have it; BRANCH is not modelled yet.
 - `isByte` sends `ARE_BYTES[X, 0]`, as every single-byte check in the prover
   does; `spec/src/is_byte.toml` writes `[0, X]`.
+- `bytewise.toml` is one of the files where the `spec/` copy in this repository
+  and `spec/main` disagree in substance, not only in wording: here `μ` is still
+  typed `BaseField` with no range check, while the branch types it `Byte` and
+  adds `IS_BYTE[μ]`. The model follows the branch, because an unbounded `μ` on
+  the pull side admits no sound bound for counted pulls at all.
+- `dvrm.toml` lags in the same way, in two readings the model takes from
+  `dvrm.rs` and the newer spec instead: the multiplicities are bytes,
+  range-checked through `ARE_BYTES`, and `div_by_zero` pads to `0`, not `1`.
 - The `spec/` copy in this repository lags the `spec/main` branch; the spec the
   models follow is that branch at `2eaf1f080` (EQ's `μ` is `Bit` with
   `IS_BIT[μ]` there). Constraints are cited from `spec/src/*.toml`, which the

@@ -68,16 +68,32 @@ def shiftResult (word signed direction x s : ℕ) : ℕ :=
   else if signed = 0 then x >>> k
   else sra64 x k
 
-/-- `opsel` of MIN: a toy operation for the counted-pulls PoC, not an RV64IM op. It has the shape
-of DIVREM: its chip pulls LT on this bus and pushes its own result on the same bus.
+/-- A 64-bit value sign-extended to 128 bits: when the operand is read as signed and its top bit
+is set, two's complement fills the upper half with ones. -/
+def ext128 (signed x : ℕ) : ℕ := if signed = 1 ∧ 2^63 ≤ x then x + (2^128 - 2^64) else x
 
-The value sits just past the prover's `alu_op` enum (`prover/src/tables/types.rs`, which ends at
-`MUL = 7`, `DIVREM = 8`), so it collides with no opsel the prover defines today, MUL and DIVREM
-included -- those two being the ones still to be modelled on this bus. It is the first free value
-rather than a reserved one: an `alu_op` added upstream would take 9, and then this clause and that
-chip's would both key on `flags.val = 9`. `alu_op` is the low 5 bits of the flag byte, so 31 is
-where a value out of that enum's way would have to go. -/
-def opselMIN : ℕ := 9
+/-- `MUL` (`spec/src/mul.toml`): the low (`high = 0`) or high (`high = 1`) 64 bits of the 128-bit
+product of the operands, each sign-extended according to its own flag. The four RV64IM forms
+`MUL`, `MULH`, `MULHU` and `MULHSU` are the four combinations of the two flags. -/
+def mulResult (lhsSigned rhsSigned high x y : ℕ) : ℕ :=
+  if high = 1 then (ext128 lhsSigned x * ext128 rhsSigned y) % 2^128 / 2^64
+  else (ext128 lhsSigned x * ext128 rhsSigned y) % 2^128 % 2^64
+
+/-- Two's-complement reading of a 64-bit value. -/
+def toSigned64 (x : ℕ) : ℤ := if x < 2^63 then x else (x : ℤ) - 2^64
+
+/-- A 64-bit value read as signed (`signed = 1`) or unsigned. -/
+def sgn64 (signed x : ℕ) : ℤ := if signed = 1 then toSigned64 x else x
+
+/-- `DIVREM` (`spec/src/dvrm.toml`): the quotient (`rem = 0`) or the remainder (`rem = 1`) of `a` by
+`b`, rounding towards zero, which is `DIV`, `DIVU`, `REM` and `REMU`. Division by zero gives the
+quotient `2^64 - 1` and the remainder `a`. The signed overflow `-2^63 / -1` needs no case of its
+own: `Int.tdiv` gives `2^63`, which is `-2^63` modulo `2^64`, with remainder `0`, as RISC-V
+requires. -/
+def divremResult (signed rem a b : ℕ) : ℕ :=
+  if b = 0 then (if rem = 1 then a else 2^64 - 1)
+  else ((if rem = 1 then (sgn64 signed a).tmod (sgn64 signed b)
+    else (sgn64 signed a).tdiv (sgn64 signed b)) % 2^64).toNat
 
 /-- What a puller learns. One clause per `opsel`, selected by the flag byte read as a natural.
 Each clause takes as hypotheses exactly the `[[assumptions]]` of its chip's spec: the words the
@@ -102,13 +118,31 @@ def Guarantees (m : Msg (F p)) : Prop :=
     m.flags.val = opselSHIFT + w + 32 * s + 64 * d →
     m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
     dword m.outLo m.outHi = shiftResult w s d (dword m.in1Lo m.in1Hi) (m.in2Lo.val % 256)) ∧
-  -- MIN (toy, see `opselMIN`): flags = opsel(MIN), out = the unsigned minimum;
-  -- assumes `IS_WORD` on both words of both operands, as the global antecedent did before the
-  -- per-opsel refactor
-  (m.flags.val = opselMIN →
-    m.in1Lo.val < 2^32 → m.in1Hi.val < 2^32 → m.in2Lo.val < 2^32 → m.in2Hi.val < 2^32 →
+  -- BYTEWISE (spec/src/bytewise.toml): flags = opsel(AND | OR | XOR), with no flag bits above
+  -- it; out is the operation applied to the whole 64-bit values. No assumptions: bytewise.toml
+  -- declares none, so the chip range-checks its own operands.
+  (m.flags.val = opselAND →
     m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
-    dword m.outLo m.outHi = min (dword m.in1Lo m.in1Hi) (dword m.in2Lo m.in2Hi))
+    dword m.outLo m.outHi = dword m.in1Lo m.in1Hi &&& dword m.in2Lo m.in2Hi) ∧
+  (m.flags.val = opselOR →
+    m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
+    dword m.outLo m.outHi = dword m.in1Lo m.in1Hi ||| dword m.in2Lo m.in2Hi) ∧
+  (m.flags.val = opselXOR →
+    m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
+    dword m.outLo m.outHi = dword m.in1Lo m.in1Hi ^^^ dword m.in2Lo m.in2Hi) ∧
+  -- MUL (spec/src/mul.toml): flags = opsel(MUL) + 32·lhs_signed + 64·rhs_signed + 128·high;
+  -- no assumptions, as mul.toml declares none
+  (∀ ls rs h : ℕ, ls < 2 → rs < 2 → h < 2 →
+    m.flags.val = opselMUL + 32 * ls + 64 * rs + 128 * h →
+    m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
+    dword m.outLo m.outHi = mulResult ls rs h (dword m.in1Lo m.in1Hi) (dword m.in2Lo m.in2Hi)) ∧
+  -- DIVREM (spec/src/dvrm.toml): flags = opsel(DIVREM) + 32·signed + 128·rem;
+  -- no assumptions, as dvrm.toml declares none
+  (∀ s rm : ℕ, s < 2 → rm < 2 →
+    m.flags.val = opselDIVREM + 32 * s + 128 * rm →
+    m.outLo.val < 2^32 ∧ m.outHi.val < 2^32 ∧
+    dword m.outLo m.outHi
+      = divremResult s rm (dword m.in1Lo m.in1Hi) (dword m.in2Lo m.in2Hi))
 
 def channel : Channel (F p) Msg where
   name := "ALU"
