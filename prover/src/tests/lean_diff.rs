@@ -165,6 +165,11 @@ fn bus_id_of(channel: &str) -> u64 {
         // Carries two shapes under one tag -- a read is 24 elements and a write 16 -- which
         // never cancel against each other in logUp. See `formal/LambdaVM/Buses/Memw.lean`.
         "MEMW" => BusId::Memw,
+        // The program's instruction table, pulled by CPU and CPU32. See
+        // `formal/LambdaVM/Tables/Decode.lean`.
+        "DECODE" => BusId::Decode,
+        // The main CPU's hand-off of a `*W` instruction. See `formal/LambdaVM/Buses/Cpu32.lean`.
+        "CPU32" => BusId::Cpu32,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1512,4 +1517,206 @@ fn lean_diff_decode() {
             "[DECODE] sample {i}: ShrunkDecode::pack disagrees with DecodeCore.pack"
         );
     }
+}
+
+/// CPU32 has 33 constraints and 23 interactions, the most of any chip compared here. The rows
+/// are built as `Cpu32Operation`s and run through the prover's own `compute_aux`, so the
+/// derived columns -- the two sign bits, the extended operands, `rvd` -- are the generator's,
+/// not the test's. Where a row takes the `ADD` or `SUB` fast path its `res` must be the true
+/// sum or difference, because the carry templates check it; an `ALU` row's `res` is whatever
+/// the ALU chip answers, which nothing on this chip constrains, so it is random.
+#[test]
+fn lean_diff_cpu32() {
+    use crate::tables::cpu32::{
+        Cpu32Constraints, Cpu32Operation, bus_interactions, cols, generate_cpu32_trace,
+    };
+    use crate::tables::types::alu_op;
+
+    const SIGNED: u8 = 1 << 5;
+
+    // An operation with `res` filled in from the extended operands when the row takes a fast
+    // path. `rv1`/`rv2`/`imm` are what the registers and the decoder hold.
+    #[allow(clippy::too_many_arguments)]
+    fn op(
+        rv1: Option<u64>,
+        rv2: Option<u64>,
+        imm: u64,
+        rd: Option<u8>,
+        flags: u8,
+        path: char,
+        alu_res: u64,
+        half: u8,
+    ) -> Cpu32Operation {
+        let mut o = Cpu32Operation {
+            timestamp: 4_000 + u64::from(flags) * 3,
+            pc: 0x1000 + u64::from(flags) * 4,
+            rs1: 5,
+            read_register1: rv1.is_some(),
+            rv1: rv1.unwrap_or(0),
+            rs2: 6,
+            read_register2: rv2.is_some(),
+            rv2: rv2.unwrap_or(0),
+            imm,
+            res: 0,
+            rd: rd.unwrap_or(0),
+            write_register: rd.is_some(),
+            alu: path == 'a',
+            alu_flags: flags,
+            add: path == '+',
+            sub: path == '-',
+            half_instruction_length: half,
+        };
+        let aux = o.compute_aux();
+        o.res = match path {
+            '+' => aux.arg1.wrapping_add(aux.arg2),
+            '-' => aux.arg1.wrapping_sub(aux.arg2),
+            _ => alu_res,
+        };
+        o
+    }
+
+    let mut rng = SplitMix64(0xC32);
+    let mut ops = vec![
+        // ADDW and SUBW on negative low words: both operands sign-extend, and so does res.
+        op(
+            Some(0x1234_5678_8000_0001),
+            Some(0xFFFF_FFFF_FFFF_FFFF),
+            0,
+            Some(7),
+            SIGNED,
+            '+',
+            0,
+            2,
+        ),
+        op(
+            Some(0x0000_0000_7FFF_FFFF),
+            Some(0x0000_0000_8000_0000),
+            0,
+            Some(8),
+            SIGNED,
+            '-',
+            0,
+            2,
+        ),
+        // ADDIW: no second register, a negative immediate in its place.
+        op(
+            Some(0xDEAD_BEEF_0000_0010),
+            None,
+            0xFFFF_FFFF_FFFF_FFF0,
+            Some(9),
+            SIGNED,
+            '+',
+            0,
+            2,
+        ),
+        // A compressed instruction, half length 1, writing nowhere.
+        op(Some(3), Some(4), 0, None, SIGNED, '+', 0, 1),
+        // SLLW and SRLW through the ALU: signed and unsigned extension of the inputs.
+        op(
+            Some(0xAAAA_AAAA_F000_000F),
+            Some(31),
+            0,
+            Some(10),
+            alu_op::SHIFTW | SIGNED,
+            'a',
+            0xFFFF_FFFF_8000_0000,
+            2,
+        ),
+        op(
+            Some(0x0000_0001_8000_0000),
+            Some(4),
+            0,
+            Some(11),
+            alu_op::SHIFTW | (1 << 6),
+            'a',
+            0x0000_0000_0800_0000,
+            2,
+        ),
+    ];
+    // Nine more, so that fifteen rows leave one padding row in a trace of sixteen.
+    for _ in 0..9 {
+        let path = ['+', '-', 'a'][(rng.next_u64() % 3) as usize];
+        let use_imm = rng.next_u64().is_multiple_of(2);
+        let signed = if rng.next_u64().is_multiple_of(2) {
+            SIGNED
+        } else {
+            0
+        };
+        let rv2 = (!use_imm).then(|| rng.next_u64());
+        let imm = if use_imm {
+            (rng.next_u64() as i32) as i64 as u64
+        } else {
+            0
+        };
+        let flags = if path == 'a' {
+            alu_op::SHIFTW | signed
+        } else {
+            signed
+        };
+        ops.push(op(
+            Some(rng.next_u64()),
+            rv2,
+            imm,
+            Some((rng.next_u64() % 32) as u8),
+            flags,
+            path,
+            (rng.next_u64() as u32 as i32) as i64 as u64,
+            2,
+        ));
+    }
+
+    let trace = generate_cpu32_trace(&ops);
+    let lean = load_lean("cpu32");
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 23, "[CPU32] twenty-three interactions");
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert!(
+        honest.len() > ops.len(),
+        "[CPU32] the trace has padding rows"
+    );
+    let report = compare(
+        "CPU32",
+        &lean,
+        &Cpu32Constraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[CPU32] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[CPU32] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[CPU32] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[CPU32] Rust-only interactions"
+    );
+    // Each path and both extensions really are in the trace: without them a model that swapped
+    // the two carry templates, or gated a sign on the wrong flag, would still pass.
+    for (name, col) in [
+        ("ADD", cols::ADD),
+        ("SUB", cols::SUB),
+        ("ALU", cols::ALU),
+        ("signed", cols::SIGNED),
+        ("rv1 sign", cols::RV1_SIGN),
+        ("res sign", cols::RES_SIGN),
+    ] {
+        assert!(
+            honest.iter().any(|r| r[col].canonical_u64() == 1),
+            "[CPU32] no {name} row in the trace"
+        );
+    }
+    assert!(
+        honest
+            .iter()
+            .any(|r| r[cols::MU].canonical_u64() == 1 && r[cols::SIGNED].canonical_u64() == 0),
+        "[CPU32] no unsigned row in the trace"
+    );
 }
