@@ -6661,7 +6661,9 @@ impl CutPadding {
     }
 }
 
-/// PoC (generic padded key, lane 131): extra all-padding tables a cut family is given,
+/// PoC (generic padded key, lane 131), SCRATCH ONLY on zf/sec160-generic-key: this word and the
+/// padding path are for one measurement and are never merged (no new knobs).
+/// Extra all-padding tables a cut family is given,
 /// from `LAMBDA_VM_GK_PAD` (`KECCAK_RND=10,ECDAS=7`); zero by default.
 pub(crate) fn gk_pad(family: &str) -> usize {
     static PAD: std::sync::OnceLock<Vec<(String, usize)>> = std::sync::OnceLock::new();

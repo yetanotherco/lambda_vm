@@ -97,7 +97,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_FIXED_TRACE_HASH", "switch: a fixed trace hash seed, for byte-identical proofs"),
     ("LAMBDA_VM_GKR_TREE_SKIP_MIDDLE", "switch: skip the GKR tree's middle levels (default on)"),
     ("LAMBDA_VM_GKR_TWO_LEVEL_FOLDS", "switch: fold two GKR levels a pass (default on)"),
-    ("LAMBDA_VM_GK_PAD", "PoC: extra all-padding tables a cut family gets (`KECCAK_RND=n,ECDAS=m`; default none)"),
+    ("LAMBDA_VM_GK_PAD", "SCRATCH ONLY, never merged: PoC extra all-padding tables a cut family gets (`KECCAK_RND=n,ECDAS=m`; default none)"),
     ("LAMBDA_VM_GPU_XCHECK","diagnostics: recompute the card's composition and OOD values on the host"),
     ("LAMBDA_VM_GRIND_GRID", "number: the card grind's blocks per launch (default 1024)"),
     ("LAMBDA_VM_GRIND_SCAN_FACTOR", "number: expected hit distances one grind launch covers (default 8)"),
