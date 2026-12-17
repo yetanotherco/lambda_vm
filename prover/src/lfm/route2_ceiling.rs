@@ -413,6 +413,11 @@ mod tests {
         let e = placement("KKKKKKCCCCCCCCCWWEFFFFFP", t).expect_err("nine C");
         assert!(e.contains("over the ceiling"), "{e}");
         assert!(placement("KKCKP", t).is_err(), "not canonical");
+        // Review R-160-FKINTEG M3(a): a statement with no page group leaves the ceiling's page
+        // position absent, which no presence may mask. Mutation (scratch, reverted): the
+        // must-be-present check removed admits this placement.
+        let e = placement("KKKKKKCCCCCCCCWWEFFFFF", t).expect_err("no page group");
+        assert!(e.contains("must be present"), "{e}");
     }
 }
 

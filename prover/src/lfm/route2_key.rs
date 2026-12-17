@@ -503,7 +503,7 @@ impl LastShape {
                 v(b.b2l_rounds()),
                 v(b.b2l_heads()),
             ],
-            rounds: a.rounds,
+            rounds: a.shrink.or(a.rounds),
         }
     }
 
@@ -561,6 +561,14 @@ impl LastShape {
         use crate::lfm::levels::{ChainKind, levers_bound};
         let last = compression.last();
         let levers = levers_bound(last, ChainKind::FixedClosingHost, level_count, true);
+        // The identity binds the effective round form, so the stored form must match it.
+        if let Some(shrink) = levers.shrink
+            && self.rounds != Some(shrink)
+        {
+            return Err(format!(
+                "the committed final's round form must match its shrink {shrink} (KEY MISMATCH)"
+            ));
+        }
         let rate = last.rate;
         let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
         let b3l = crate::lfm::b3l_tables::B3lShape {
