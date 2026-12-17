@@ -1115,9 +1115,29 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
+    /// BLAKE2B_ROUND cut at `rows` rows a table (a power of two) instead of
+    /// [`crate::tables::blake2b::ROUND_CUT_ROWS`] ([`StreamSkip::blake2b_round_rows`]):
+    /// a test's small block crosses round tables.
+    pub(crate) fn blake2b_round_cut(mut self, rows: usize) -> Result<Self, Error> {
+        if !rows.is_power_of_two() || rows < 4 {
+            return Err(Error::Prover(format!(
+                "BLAKE2B_ROUND cut at {rows} rows: a power of two of at least 4 is needed"
+            )));
+        }
+        self.emitted.blake2b_round_rows = rows;
+        Ok(self)
+    }
+
+    /// The BLAKE2B_ROUND admission reads `bytes` as its memory target
+    /// instead of the host's ([`StreamSkip::blake2b_admission_target`]).
+    pub(crate) fn blake2b_admission_target(mut self, bytes: u64) -> Self {
+        self.emitted.blake2b_admission_target = Some(bytes);
+        self
+    }
+
     /// The bn254 steps cut at `rows` rows a table (a power of two) instead of
-    /// [`crate::call_tables::BN254_STEPS_CUT`] ([`StreamSkip::bn254_steps_rows`]):
-    /// a test's small block crosses step tables.
+    /// [`crate::call_tables::BN254_STEPS_CUT`]: a test's small block crosses
+    /// step tables.
     pub(crate) fn bn254_steps_cut(mut self, rows: usize) -> Result<Self, Error> {
         if !rows.is_power_of_two() || rows < 4 {
             return Err(Error::Prover(format!(
@@ -3702,6 +3722,7 @@ struct WordTails {
     field_calls: [Vec<crate::tables::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
     bn254: Vec<crate::tables::bn254::Bn254Operation>,
     jumpdest: Vec<crate::tables::jumpdest::JumpdestOperation>,
+    blake2b: Vec<crate::tables::blake2b::Blake2bOperation>,
 }
 
 impl WordTails {
@@ -3721,6 +3742,7 @@ impl WordTails {
             field_calls,
             mut bn254,
             mut jumpdest,
+            mut blake2b,
         } = rows;
         self.load8.push(load8);
         self.store8.push(store8);
@@ -3737,6 +3759,7 @@ impl WordTails {
         }
         self.bn254.append(&mut bn254);
         self.jumpdest.append(&mut jumpdest);
+        self.blake2b.append(&mut blake2b);
     }
 
     /// The rows not handed out, one list a family: the finish's.
@@ -3790,6 +3813,7 @@ impl WordTails {
             field_calls: self.field_calls,
             bn254: self.bn254,
             jumpdest: self.jumpdest,
+            blake2b: self.blake2b,
         }
     }
 
@@ -3816,6 +3840,7 @@ impl WordTails {
                 .map(|op| op.bytes.capacity())
                 .sum::<usize>()
             + super::vec_heap_bytes(&self.jumpdest)
+            + super::vec_heap_bytes(&self.blake2b)
     }
 
     /// The bytes its largest single allocation takes: a window's list of one
@@ -3833,6 +3858,7 @@ impl WordTails {
             super::vec_heap_bytes(&self.sha256),
             super::vec_heap_bytes(&self.bn254),
             super::vec_heap_bytes(&self.jumpdest),
+            super::vec_heap_bytes(&self.blake2b),
         ]
         .into_iter()
         .chain(self.field_calls.iter().map(super::vec_heap_bytes))
