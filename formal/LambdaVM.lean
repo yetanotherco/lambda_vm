@@ -33,6 +33,10 @@ public import LambdaVM.Buses.Memw
 public import LambdaVM.Buses.Reg
 public import LambdaVM.Tables.MemwR
 public import LambdaVM.Tables.Register
+public import LambdaVM.Buses.Cpu32
+public import LambdaVM.Buses.MemoryOp
+public import LambdaVM.Buses.Ecall
+public import LambdaVM.Tables.Cpu
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical

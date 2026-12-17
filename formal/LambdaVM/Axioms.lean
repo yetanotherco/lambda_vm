@@ -166,3 +166,9 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Gkr.root_ratio
 #print axioms LambdaVM.Verifier.Gkr.witness_passes_iff_rootsCheck
 #print axioms LambdaVM.Verifier.Gkr.check_iff_rootsCheck
+
+-- CPU: the row's two proofs, and the lemma that reads `packed_decode` back.
+#print axioms LambdaVM.CPU.circuit
+#print axioms LambdaVM.CPU.soundness
+#print axioms LambdaVM.CPU.completeness
+#print axioms LambdaVM.CPU.packed_val

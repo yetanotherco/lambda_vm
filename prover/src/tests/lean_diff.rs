@@ -3,7 +3,7 @@
 //! `formal/export/<table>.json` holds the operations of each Lean row circuit:
 //! the constraint polynomials (`assert`) and the bus interactions (`interact`),
 //! with variables numbered in Rust column order. For each of LT, EQ, SHIFT,
-//! BYTEWISE, MUL, DVRM and BRANCH this test evaluates them on random rows next
+//! BYTEWISE, MUL, DVRM, BRANCH and CPU this test evaluates them on random rows next
 //! to what the verifier enforces,
 //! the captured Rust `ConstraintSet` program and, per interaction of
 //! `bus_interactions()`, the multiplicity and LogUp fingerprint expressions of
@@ -169,6 +169,10 @@ fn bus_id_of(channel: &str) -> u64 {
         // never cancel against each other in logUp. See `formal/LambdaVM/Buses/Memw.lean`.
         "MEMW" => BusId::Memw,
         "COMMIT" => BusId::Commit,
+        "DECODE" => BusId::Decode,
+        "CPU32" => BusId::Cpu32,
+        "MEMORY" => BusId::MemoryOp,
+        "ECALL" => BusId::Ecall,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1507,4 +1511,252 @@ fn lean_diff_decode() {
             "[DECODE] sample {i}: ShrunkDecode::pack disagrees with DecodeCore.pack"
         );
     }
+}
+
+/// CPU against `formal/export/cpu.json`, taken at `CPU.exportTsBase`: the 41 constraints and
+/// the 24 interactions, and the constraints on an honest trace with one row of each
+/// instruction class, a word delegate and padding.
+#[test]
+fn lean_diff_cpu() {
+    use crate::constraints::cpu::CpuConstraints;
+    use crate::tables::cpu::{
+        CPU_PADDING_PC, CpuOperation, bus_interactions, cols, generate_cpu_trace_inrow_segments_as,
+        inrow_cols,
+    };
+    use crate::tables::decode::DecodeTable;
+    use crate::tables::gpack::TraceForm;
+    use executor::vm::{
+        instruction::decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth},
+        logs::Log,
+        memory::U64HashMap,
+    };
+
+    const TS_BASE: u64 = 4 << 21;
+    const PC: u64 = 0x1000;
+    let arith = |op| Instruction::Arith {
+        dst: 3,
+        src1: 1,
+        src2: 2,
+        op,
+    };
+    // (instruction, src1, src2, dst, next_pc − pc)
+    let cases: Vec<(Instruction, u64, u64, u64, u64)> = vec![
+        (arith(ArithOp::Add), 10, 20, 30, 4),
+        (arith(ArithOp::Add), u64::MAX, 5, 4, 4),
+        (arith(ArithOp::Sub), 5, 7, 5u64.wrapping_sub(7), 4),
+        (arith(ArithOp::And), 0xF0F0, 0x0FF0, 0x00F0, 4),
+        (arith(ArithOp::SetLessThan), u64::MAX, 1, 1, 4),
+        (arith(ArithOp::Mul), 1 << 40, 1 << 30, 0, 4),
+        (
+            Instruction::ArithImm {
+                dst: 3,
+                src: 1,
+                imm: -1,
+                op: ArithOp::Add,
+            },
+            7,
+            0,
+            6,
+            4,
+        ),
+        (
+            Instruction::Branch {
+                src1: 1,
+                src2: 2,
+                cond: Comparison::Equal,
+                offset: 64,
+            },
+            9,
+            9,
+            0,
+            64,
+        ),
+        (
+            Instruction::Branch {
+                src1: 1,
+                src2: 2,
+                cond: Comparison::LessThan,
+                offset: 64,
+            },
+            9,
+            3,
+            0,
+            4,
+        ),
+        (
+            Instruction::JumpAndLink {
+                dst: 1,
+                offset: 128,
+            },
+            0,
+            0,
+            0,
+            128,
+        ),
+        (
+            Instruction::JumpAndLinkRegister {
+                base: 5,
+                dst: 1,
+                offset: 4,
+            },
+            0x2001,
+            0,
+            0,
+            0,
+        ),
+        (
+            Instruction::Load {
+                dst: 3,
+                offset: 8,
+                base: 1,
+                width: LoadStoreWidth::DoubleWord,
+            },
+            0x8000,
+            0,
+            0xDEAD_BEEF,
+            4,
+        ),
+        (
+            Instruction::Store {
+                src: 2,
+                offset: -8,
+                base: 1,
+                width: LoadStoreWidth::Word,
+            },
+            0x8000,
+            0x1234,
+            0,
+            4,
+        ),
+        (
+            Instruction::ArithW {
+                dst: 3,
+                src1: 1,
+                src2: 2,
+                op: ArithOp::Add,
+            },
+            10,
+            20,
+            30,
+            4,
+        ),
+        (
+            Instruction::LoadUpperImm {
+                dst: 3,
+                imm: 0x12345,
+            },
+            0,
+            0,
+            0,
+            4,
+        ),
+        (
+            Instruction::AddUpperImmToPc {
+                dst: 3,
+                imm: 0x12345,
+            },
+            0,
+            0,
+            0,
+            4,
+        ),
+        (Instruction::EcallEbreak, 93, 0, 0, 4),
+    ];
+    let mut instructions = U64HashMap::default();
+    for (i, c) in cases.iter().enumerate() {
+        instructions.insert(PC + 4 * i as u64, c.0);
+    }
+    let decode = DecodeTable::from_instructions(&instructions);
+    let ops: Vec<CpuOperation> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, &(instr, src1, src2, dst, step))| {
+            let pc = PC + 4 * i as u64;
+            let row = decode.row(pc).expect("an instruction");
+            let entry = decode.entry(row);
+            // The link and the upper-immediate results are functions of `pc` and `imm`.
+            let (dst, next_pc) = match instr {
+                Instruction::JumpAndLink { .. } => (pc + 4, pc + step),
+                Instruction::JumpAndLinkRegister { offset, .. } => {
+                    (pc + 4, src1.wrapping_add(offset as u64) & !1)
+                }
+                Instruction::LoadUpperImm { .. } => (entry.imm, pc + step),
+                Instruction::AddUpperImmToPc { .. } => (pc.wrapping_add(entry.imm), pc + step),
+                _ => (dst, pc + step),
+            };
+            let log = Log {
+                current_pc: pc,
+                next_pc,
+                src1_val: src1,
+                src2_val: src2,
+                dst_val: dst,
+            };
+            CpuOperation::from_log(&log, 4 * (i as u64 + 1), entry, row)
+        })
+        .collect();
+    let sides = vec![Default::default(); ops.len()];
+    let trace = generate_cpu_trace_inrow_segments_as(&[&ops], &[&sides], &decode, TraceForm::Wide);
+    let honest = rows_of(&trace, inrow_cols::NUM_COLUMNS_INROW);
+
+    let lean = load_lean("cpu");
+    let interactions = bus_interactions(TS_BASE);
+    assert_eq!(interactions.len(), 24, "[CPU] 24 interactions");
+    let report = compare(
+        "CPU",
+        &lean,
+        &CpuConstraints,
+        &interactions,
+        inrow_cols::NUM_COLUMNS_INROW,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[CPU] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[CPU] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[CPU] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[CPU] Rust-only interactions"
+    );
+
+    // The honest rows cover what the constraints branch on.
+    let has = |f: &dyn Fn(&Vec<FE>) -> bool, what: &str| {
+        assert!(honest.iter().any(f), "[CPU] the trace has {what}");
+    };
+    let one = FE::one();
+    for (col, what) in [
+        (cols::ALU, "an ALU row"),
+        (cols::ADD, "an ADD row"),
+        (cols::SUB, "a SUB row"),
+        (cols::MEMORY, "a MEMORY row"),
+        (cols::BRANCH, "a BRANCH row"),
+        (cols::ECALL, "an ECALL row"),
+        (cols::WORD_INSTR, "a word delegate row"),
+        (cols::PC_DOUBLE_READ, "a row reading the pc as rs1"),
+        (cols::BRANCH_COND, "a taken branch"),
+    ] {
+        has(&|r| r[col] == one, what);
+    }
+    has(
+        &|r| r[cols::BRANCH] == one && r[cols::BRANCH_COND] == FE::zero(),
+        "a branch not taken",
+    );
+    has(
+        &|r| r[cols::BRANCH] == one && r[cols::MEM_FLAGS] == one,
+        "a JAL/JALR row",
+    );
+    has(
+        &|r| {
+            r[cols::PC_0] == FE::from(CPU_PADDING_PC)
+                && r[cols::HALF_INSTRUCTION_LENGTH] == FE::zero()
+        },
+        "a padding row",
+    );
 }

@@ -348,6 +348,22 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   a row from naming a register no REGISTER row opened is the `REG` balance. Like
   `register.toml`, **`memw_r.toml` exists only in PR #1049**; the vendored spec
   and `spec/main` describe an architecture the prover no longer has.
+- `LambdaVM/Tables/Cpu.lean`, with `Buses/Cpu32.lean`, `Buses/MemoryOp.lean`
+  and `Buses/Ecall.lean` — the CPU row of `cpu.rs`: 42 columns, the 41
+  constraints of `constraints/cpu.rs`, 24 interactions, sound and complete.
+  `RowSpec` says the row runs the program's instruction at its `pc`
+  (`fetched`, from `DECODE` and `DecodeCore.pack_inj`), what `arg2` is, that
+  `ADD`/`SUB` are the sum and difference modulo `2^64`, that an `ALU` row
+  carries `Alu.Guarantees`, that a jump's link is `pc + length`, that
+  `branch_cond` is a bit, and what `next_pc` is on both sides of it. It
+  leans on two hypotheses the row cannot discharge. `RegistersAreWords`: the
+  values read are words, which is a fact about the `REG` token chain and not
+  about a row. `BranchShape`: a branch entry is a jump or compares through
+  `EQ`/`LT`, which is the decoder's doing; without it `branch_cond` is only a
+  halfword. `MEMORY`, `CPU32` and `ECALL` carry `Guarantees := True` until
+  their tables are modelled, so the row says nothing of a loaded value, a
+  `*W` result or a call. The three buses and `REG` are not in `modelChannels`
+  yet, and CPU is in no ensemble.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
