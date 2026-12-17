@@ -24,6 +24,21 @@ pub(crate) fn check_published_len(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads a published proof from `source`, at most [`MAX_PUBLISHED_BYTES`]:
+/// one byte past the limit is read to tell an oversized file, never the
+/// rest. A caller holding only a path uses this rather than reading the
+/// whole file and checking its length after.
+pub fn read_published_bounded(source: impl std::io::Read) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    source
+        .take(MAX_PUBLISHED_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read the published proof: {e}"))?;
+    check_published_len(&bytes)?;
+    Ok(bytes)
+}
+
 fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     let put_bytes = |bytes: &[u8], out: &mut Out| {
         (bytes.len() as u64).put(out);
@@ -471,6 +486,45 @@ mod tests {
         assert!(err.contains("exceeds 8388608 bytes"), "{err}");
         let err = BlockLevelsFile::from_range_published(&bytes, None).unwrap_err();
         assert!(err.contains("exceeds 8388608 bytes"), "{err}");
+    }
+
+    /// The bounded read stops one byte past the published limit: an endless
+    /// source is refused (reading it whole would never return), a file over
+    /// the limit is refused, and one at the limit is returned whole.
+    #[test]
+    fn the_bounded_read_refuses_an_oversized_proof_before_reading_it_whole() {
+        use super::{MAX_PUBLISHED_BYTES, read_published_bounded};
+        use std::io::Read as _;
+
+        let err = read_published_bounded(std::io::repeat(0x5a)).unwrap_err();
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
+
+        // What the read takes from an oversized source: the limit plus one.
+        struct Counted<R>(R, usize);
+        impl<R: std::io::Read> std::io::Read for &mut Counted<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += n;
+                Ok(n)
+            }
+        }
+        let mut source = Counted(std::io::repeat(0).take(4 * MAX_PUBLISHED_BYTES as u64), 0);
+        let err = read_published_bounded(&mut source).unwrap_err();
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
+        assert_eq!(source.1, MAX_PUBLISHED_BYTES + 1);
+
+        let path = std::env::temp_dir().join(format!(
+            "lvm-bounded-read-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, vec![0u8; MAX_PUBLISHED_BYTES + 2]).unwrap();
+        let err = read_published_bounded(std::fs::File::open(&path).unwrap()).unwrap_err();
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
+        std::fs::write(&path, vec![7u8; MAX_PUBLISHED_BYTES]).unwrap();
+        let bytes = read_published_bounded(std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(bytes.len(), MAX_PUBLISHED_BYTES);
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// The file's public verifiers: `verify_compression` for any guest (the

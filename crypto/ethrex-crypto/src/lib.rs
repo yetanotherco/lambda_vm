@@ -230,6 +230,13 @@ impl Crypto for LambdaVmEcsmCrypto {
         arith::smod_le(a, b, &mut arith::Vm)
     }
 
+    // riscv64 guest: BLAKE2F (`0x09`) through one BLAKE2B call (ECALL -6) a
+    // compression, however many rounds; on host the trait's software default.
+    #[cfg(target_arch = "riscv64")]
+    fn blake2_compress(&self, rounds: u32, h: &mut [u64; 8], m: [u64; 16], t: [u64; 2], f: bool) {
+        lambda_vm_syscalls::blake2::compress(rounds, h, &m, &t, f);
+    }
+
     // riscv64 guest: P256VERIFY (`0x100`) on ARITH256 calls (`secp256r1`); on
     // host, and for a call whose addresses the VM refuses, the trait's default
     // (the `p256` crate).

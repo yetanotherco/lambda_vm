@@ -11,6 +11,7 @@
 //! accesses within the cycle. [`HISTORY_MAX_CYCLES`] keeps these timestamps in `u32`.
 use std::collections::BTreeMap;
 
+use crate::blake2::BLAKE2B_SYSCALL_NUMBER;
 use crate::bn254::{BN254_SYSCALL_NUMBER, POINT_BYTES, SCALAR_BYTES};
 use crate::fp381::Field;
 use crate::jumpdest::{JUMPDEST_SYSCALL_NUMBER, bitmap_words, source_words};
@@ -1064,6 +1065,7 @@ fn ecall_registers(
             keep(cells, &mut before, 10, ts);
             keep(cells, &mut before, 11, ts);
         }
+        n if n == BLAKE2B_SYSCALL_NUMBER => keep(cells, &mut before, 10, ts),
         n if n == BSWAP64_SYSCALL_NUMBER => {
             // One update of x10 at T: the old value consumed, the swap left.
             note(&mut before, cells, 10);
@@ -1143,6 +1145,19 @@ pub fn ecall_accesses(
             }
             for i in 0..4u64 {
                 access(state.wrapping_add(8 * i), 8, Some(ts + 1));
+            }
+        }
+        n if n == BLAKE2B_SYSCALL_NUMBER => {
+            // m, t and the rounds word (words 8..26) at T; h (words 0..7),
+            // replaced, at T + 1.
+            let ptr = r(10);
+            if crate::blake2::pointer_ok(ptr).is_ok() {
+                for i in crate::blake2::M_WORD as u64..crate::blake2::BLOCK_WORDS as u64 {
+                    access(ptr + 8 * i, 8, Some(ts));
+                }
+                for i in 0..crate::blake2::M_WORD as u64 {
+                    access(ptr + 8 * i, 8, Some(ts + 1));
+                }
             }
         }
         n if n == JUMPDEST_SYSCALL_NUMBER => {
