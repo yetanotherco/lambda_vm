@@ -44,6 +44,7 @@ public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
 public import LambdaVM.Ensembles.DvrmStaged
+public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Verifier.LogUp
 public import LambdaVM.Verifier.Commit
 public import LambdaVM.Verifier.Witness

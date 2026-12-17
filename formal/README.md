@@ -375,8 +375,18 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   with the sentinel `pc` counted later, because HALT consumes and produces at
   one timestamp. `lawful_of_step` and `lawful_bridge` are what a chip owes, and
   `CPU.slot1_lawful`, `slot2_lawful`, `slotD_lawful` and `pc_lawful` pay it for
-  a CPU row. Not done: reading the token lists off an ensemble's witness, which
-  is where `RegistersAreWords` gets discharged.
+  a CPU row. `RegChain.read_sees_last_write` starts from Clean's
+  `BalancedInteractions` instead of a permutation: on a bus whose
+  multiplicities are bits the two are the same (`perm_of_balanced`). What it
+  still asks for is the bus's interactions sorted into initial tokens,
+  accesses and final tokens, and each of the four tables on the bus says what
+  its rows contribute: `CPU.reg_tokens`, `HALT.reg_tokens`, and
+  `REGISTER.reg_tokens` and `MEMW_R.reg_tokens` in `Ensembles/RegTokens.lean`,
+  with `CPU.regAccesses_lawful`, `HALT.bridge_lawful` and
+  `MEMW_R.access_lawful`. Not done: the ensemble that holds the four tables
+  and concatenates their rows, the bound on produced timestamps, and that a
+  real `next_pc` is never the sentinel; that is where `RegistersAreWords`
+  gets discharged.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.

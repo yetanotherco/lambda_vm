@@ -2,6 +2,7 @@ module
 
 public import LambdaVM.Buses.Reg
 public import LambdaVM.Buses.TokenChain
+public import Clean.Air.Balance
 
 @[expose] public section
 
@@ -58,5 +59,49 @@ lemma lawful_bridge {old new : Reg.Msg (F p)} (hreg : old.reg = new.reg) (hts : 
     (ho : ¬ Sentinel old) (hn : Sentinel new) : Lawful reg clock ⟨old, new⟩ where
   reg := by simp only [reg, hreg]
   step := by simp [clock, hts, ho, hn]
+
+/-! ## From Clean's balance to the chain
+
+`BalancedInteractions` equates pushes and pulls message by message when the multiplicities
+are bits, which on `REG` they all are. That is a permutation of the active messages, and with
+the bus's interactions sorted into initial tokens, accesses and final tokens it is the
+premise of `TokenChain.consumes_latest`. Sorting them is the ensemble's job: it depends on
+which tables are there. -/
+
+/-- A `REG` message as the bus carries it. -/
+def ofMsg (m : Reg.Msg (F p)) : Array (F p) := (toElements m).toArray
+
+lemma ofMsg_injective : Function.Injective (ofMsg : Reg.Msg (F p) → Array (F p)) := by
+  intro a b e
+  have h : toElements a = toElements b := Vector.toArray_inj.mp e
+  rw [← ProvableType.fromElements_toElements a, ← ProvableType.fromElements_toElements b, h]
+
+/-- On a bus whose multiplicities are bits, balance is a permutation: the messages pushed
+are the messages pulled. -/
+theorem perm_of_balanced {I : List (Interaction (F p))} (hb : BalancedInteractions I)
+    (hbool : ∀ i ∈ I, IsBool i.mult) :
+    (activeMessages I .push).Perm (activeMessages I .pull) := by
+  refine List.perm_iff_count.mpr fun msg => ?_
+  have h := hb.activeCount_push_eq_activeCount_pull_of_isBool msg fun i hi _ => hbool i hi
+  rw [← count_activeMessages, ← count_activeMessages] at h
+  convert h
+
+/-- **A register read sees the last write**, from balance. `I` is the `REG` interactions of
+a proof; `inits`, `accs` and `finis` sort its active pushes and pulls into REGISTER's initial
+tokens, the accesses, and REGISTER's final tokens. -/
+theorem read_sees_last_write {I : List (Interaction (F p))} (hb : BalancedInteractions I)
+    (hbool : ∀ i ∈ I, IsBool i.mult)
+    {inits finis : List (Reg.Msg (F p))} {accs : List (Access (Reg.Msg (F p)))}
+    (hpush : (activeMessages I .push).Perm ((inits ++ accs.map (·.new)).map ofMsg))
+    (hpull : (activeMessages I .pull).Perm ((accs.map (·.old) ++ finis).map ofMsg))
+    (hlaw : ∀ a ∈ accs, Lawful reg clock a)
+    (hinit : ∀ r T, inits.countP (below reg clock r T) ≤ 1)
+    {a : Access (Reg.Msg (F p))} (ha : a ∈ accs) {t : Reg.Msg (F p)}
+    (ht : t ∈ inits ++ accs.map (·.new)) (hreg : reg t = reg a.new)
+    (hlt : clock t < clock a.new) : clock t ≤ clock a.old :=
+  consumes_latest
+    ((List.map_perm_map_iff ofMsg_injective).mp
+      (hpush.symm.trans ((perm_of_balanced hb hbool).trans hpull)))
+    hlaw hinit ha ht hreg hlt
 
 end LambdaVM.RegChain

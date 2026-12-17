@@ -3,6 +3,7 @@ module
 public import LambdaVM.Buses.Ecall
 public import LambdaVM.Buses.Memw
 public import LambdaVM.Buses.Reg
+public import LambdaVM.Buses.RegChain
 public import Clean.Air.CountedChannel
 
 @[expose] public section
@@ -93,5 +94,49 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
   Reg.channel.pullUpTo muMax 1 ⟨255, bridgeTs r, ⟨r.pc0, r.pc1⟩⟩
   Reg.channel.emitUpTo muMax 1
     ⟨255, bridgeTs r, ⟨((sentinelPc : F p) : Expression (F p)), 0⟩⟩
+
+/-! ## The row on the `REG` chain -/
+
+section Chain
+open TokenChain RegChain
+
+/-- `T + 1` on a row. -/
+def Row.bridgeTs (r : Row (F p)) : F p := r.ts0 + 4294967296 * r.ts1 + 1
+
+/-- The bridge: the last `next_pc` token in, the sentinel out, at one timestamp. -/
+def Row.bridge (r : Row (F p)) : Access (Reg.Msg (F p)) :=
+  ⟨⟨255, r.bridgeTs, ⟨r.pc0, r.pc1⟩⟩, ⟨255, r.bridgeTs, ⟨((sentinelPc : ℕ) : F p), 0⟩⟩⟩
+
+lemma ne_of_name {a b : RawChannel (F p)} (h : a.name ≠ b.name) : a ≠ b :=
+  fun e => h (congrArg RawChannel.name e)
+
+/-- **The row's `REG` tokens**: one access, the bridge. -/
+theorem reg_tokens (rv : Var Row (F p)) (n : ℕ) (env : Environment (F p)) :
+    let I := ((main rv).operations n).interactionValuesWith Reg.channelC env
+    activeMessages I .push = [ofMsg (eval env rv : Row (F p)).bridge.new] ∧
+    activeMessages I .pull = [ofMsg (eval env rv : Row (F p)).bridge.old] ∧
+    ∀ i ∈ I, IsBool i.mult := by
+  obtain ⟨_, _, _, _⟩ := rv
+  have n1 : Ecall.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Ecall.channel, Reg.channel])
+  have n2 : Memw.writeChannel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Memw.writeChannel, Reg.channel])
+  have n3 : Memw.readChannel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Memw.readChannel, Reg.channel])
+  simp only [circuit_norm, main]
+  simp only [n1, n2, n3, Reg.channelC, ↓reduceIte, List.map_cons, List.map_nil, bridgeTs]
+  simp only [activeMessages, AbstractInteraction.eval, Channel.pulledUpTo, Channel.emittedUpTo,
+    Row.bridge, Row.bridgeTs]
+  simp [circuit_norm, explicit_provable_type, IsBool, ofMsg, sentinelPc]
+
+/-- The bridge is lawful when the `pc` it consumes is not the sentinel. A real `next_pc` is
+even, which is the ensemble's to show: it comes from `DECODE`'s even addresses and BRANCH's
+cleared low bit. -/
+theorem bridge_lawful {r : Row (F p)} (h : ¬ (r.pc0 = 1 ∧ r.pc1 = 0)) :
+    Lawful reg clock r.bridge :=
+  lawful_bridge rfl rfl (fun ⟨_, h0, h1⟩ => h ⟨h0, h1⟩)
+    ⟨rfl, by simp [sentinelPc], rfl⟩
+
+end Chain
 
 end LambdaVM.HALT

@@ -182,3 +182,11 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.CPU.slot2_lawful
 #print axioms LambdaVM.CPU.slotD_lawful
 #print axioms LambdaVM.CPU.pc_lawful
+#print axioms LambdaVM.RegChain.read_sees_last_write
+#print axioms LambdaVM.CPU.reg_tokens
+#print axioms LambdaVM.CPU.regAccesses_lawful
+#print axioms LambdaVM.HALT.reg_tokens
+#print axioms LambdaVM.HALT.bridge_lawful
+#print axioms LambdaVM.REGISTER.reg_tokens
+#print axioms LambdaVM.MEMW_R.reg_tokens
+#print axioms LambdaVM.MEMW_R.access_lawful

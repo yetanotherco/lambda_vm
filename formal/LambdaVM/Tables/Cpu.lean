@@ -1075,6 +1075,91 @@ theorem pc_lawful (h : RowSpec prog tsBase r)
         ZMod.val_zero]
       norm_num)
 
+/-- The accesses a row makes on `REG`, in the order it writes them: a slot is there when its
+flag is set, the `pc` token always. -/
+def Row.regAccesses (tsBase : F p) (r : Row (F p)) : List (Access (Reg.Msg (F p))) :=
+  (if r.f.readRegister1 = 1 then
+      [⟨⟨r.f.rs1, r.t.prevTs1, ⟨r.x.rv1_0, r.x.rv1_1⟩⟩,
+        ⟨r.f.rs1, r.f.timestamp + (tsBase + 0), ⟨r.x.rv1_0, r.x.rv1_1⟩⟩⟩] else [])
+  ++ (if r.f.readRegister2 = 1 then
+      [⟨⟨r.f.rs2, r.t.prevTs2, ⟨r.x.rv2_0, r.x.rv2_1⟩⟩,
+        ⟨r.f.rs2, r.f.timestamp + (tsBase + 1), ⟨r.x.rv2_0, r.x.rv2_1⟩⟩⟩] else [])
+  ++ (if r.f.writeRegister = 1 then
+      [⟨⟨r.f.rd, r.t.prevTsD, ⟨r.t.oldRd0, r.t.oldRd1⟩⟩,
+        ⟨r.f.rd, r.f.timestamp + (tsBase + 2), ⟨r.x.rvd0, r.x.rvd1⟩⟩⟩] else [])
+  ++ [⟨⟨255, r.f.timestamp + (tsBase + -3) + 3 * r.x.pcDoubleRead, ⟨r.f.pc0, r.f.pc1⟩⟩,
+        ⟨255, r.f.timestamp + (tsBase + 1), ⟨r.x.nextPc0, r.x.nextPc1⟩⟩⟩]
+
+/-- Channels with different names are different channels. -/
+lemma ne_of_name {a b : RawChannel (F p)} (h : a.name ≠ b.name) : a ≠ b :=
+  fun e => h (congrArg RawChannel.name e)
+
+/-- Reads the row's `REG` interactions off `main`: every other bus is filtered out by name. -/
+local macro "reg_interactions" : tactic => `(tactic| (
+  have n1 : (DECODE.channel prog).counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, DECODE.channel, DECODE.table, Reg.channel,
+      StaticLookupChannel.toChannel])
+  have n2 : Alu.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Alu.channel, Reg.channel])
+  have n3 : Cpu32.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Cpu32.channel, Reg.channel])
+  have n4 : MemoryOp.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, MemoryOp.channel, Reg.channel])
+  have n5 : Branch.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Branch.channel, Reg.channel])
+  have n6 : Bitwise.IsHalf.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Bitwise.IsHalf, Bitwise.isHalfTable, Reg.channel,
+      StaticLookupChannel.toChannel])
+  have n7 : Ecall.channel.counted muMax ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Ecall.channel, Reg.channel])
+  have n8 : (Bitwise.AreBytes : Channel (F p) _).toRaw ≠ (Reg.channelC : RawChannel (F p)) :=
+    ne_of_name (by simp [Channel.counted, Channel.toRaw, Bitwise.AreBytes,
+      Bitwise.areBytesTable, Reg.channel, StaticLookupChannel.toChannel])
+  simp only [DECODE.channel, Bitwise.IsHalf, Bitwise.AreBytes,
+    StaticLookupChannel.toChannel] at n1 n6 n8
+  simp only [circuit_norm, main, areBytes, isBit, addIf, isBitIf] at *
+  simp only [n1, n2, n3, n4, n5, n6, n7, n8, Reg.channelC, ite_false, ↓reduceIte,
+    List.map_cons, List.map_nil, slot]))
+
+variable (prog) (tsBase) in
+/-- **A row's `REG` tokens.** With the three slot flags bits, the messages the row pushes are
+its accesses' new tokens, the ones it pulls are their old tokens, and every multiplicity is
+a bit. This is what sorts the row's interactions for `RegChain.read_sees_last_write`. -/
+theorem reg_tokens (rv : Var Row (F p)) (n : ℕ) (env : Environment (F p))
+    (h1 : IsBool (eval env rv : Row (F p)).f.readRegister1)
+    (h2 : IsBool (eval env rv : Row (F p)).f.readRegister2)
+    (hD : IsBool (eval env rv : Row (F p)).f.writeRegister) :
+    let I := ((main prog tsBase rv).operations n).interactionValuesWith Reg.channelC env
+    activeMessages I .push = (((eval env rv : Row (F p)).regAccesses tsBase).map (·.new)).map ofMsg ∧
+    activeMessages I .pull = (((eval env rv : Row (F p)).regAccesses tsBase).map (·.old)).map ofMsg ∧
+    ∀ i ∈ I, IsBool i.mult := by
+  obtain ⟨⟨_, _, _, _, _, _, rr1, rr2, wr, _, _, _, _, _, _, _, _, _, _, _, _⟩,
+    ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩, ⟨_, _, _, _, _⟩⟩ := rv
+  reg_interactions
+  simp only [activeMessages, AbstractInteraction.eval, Channel.pulledUpTo, Channel.emittedUpTo,
+    Row.regAccesses]
+  rcases h1 with e1 | e1 <;> rcases h2 with e2 | e2 <;> rcases hD with eD | eD <;>
+    simp [e1, e2, eD, circuit_norm, explicit_provable_type, IsBool, ofMsg]
+
+/-- Every access of a row is lawful, given that the tokens it consumes are not near `p`. -/
+theorem regAccesses_lawful (h : RowSpec prog tsBase r)
+    (ho : ∀ a ∈ r.regAccesses tsBase, a.old.ts.val < 2^61) :
+    ∀ a ∈ r.regAccesses tsBase, Lawful reg clock a := by
+  intro a ha
+  have hb := ho a ha
+  simp only [Row.regAccesses, List.mem_append, List.mem_singleton] at ha
+  rcases ha with ((ha | ha) | ha) | rfl
+  · split_ifs at ha with hf
+    · rw [List.mem_singleton] at ha; subst ha; exact slot1_lawful h hf hb
+    · simp at ha
+  · split_ifs at ha with hf
+    · rw [List.mem_singleton] at ha; subst ha; exact slot2_lawful h hf hb
+    · simp at ha
+  · split_ifs at ha with hf
+    · rw [List.mem_singleton] at ha; subst ha; exact slotD_lawful h hf hb
+    · simp at ha
+  · exact pc_lawful h hb
+
 end Chain
 
 /-- The `tsBase` the export is taken at: a second CPU table after one of `2^21` rows. -/
