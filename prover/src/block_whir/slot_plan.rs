@@ -90,14 +90,8 @@ pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) 
     tables.sort_by_key(|t| std::cmp::Reverse(vars(t)));
 }
 
-/// PAGE_Z's slots: the corpus maximum 22; the 160-bit suite takes 26 (D-160-R2-COVERAGE piece 2:
-/// 63 fresh blocks reached 23, and four slots cost about nothing in the fixed prove). Both profiles
-/// of the suite share it, so the ordinary path's class lists stay one list.
-pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") {
-    26
-} else {
-    22
-};
+/// The 26 zero-page slots leave room above the 23 seen in the fresh-block census.
+pub(crate) const PAGE_Z_SLOTS: usize = 26;
 
 /// Reserve one private-page slot above the observed maximum of eight.
 pub(crate) const PAGE_P_SLOTS: usize = 9;
@@ -7051,7 +7045,7 @@ mod tests {
         let kinds = [
             ("PAGE_W", 52, page_w::cols::NUM_COLUMNS, 15),
             // Keep the full column count while fitting the P group's single opening.
-            ("PAGE_Z", PAGE_Z_SLOTS, page_w::zero_cols::NUM_COLUMNS, 18),
+            ("PAGE_Z", 26, page_w::zero_cols::NUM_COLUMNS, 18),
             ("PAGE_P", 9, page_w::cols::NUM_COLUMNS, 19),
             ("DECODE", 1, decode::cols::NUM_COLUMNS, 21),
             ("BITWISE", 1, bitwise::cols::NUM_COLUMNS, 20),
@@ -7079,7 +7073,7 @@ mod tests {
         assert!(heights.contains(&stack.n_stack()) && polys.contains(&stack.num_polys()));
 
         let cols: Vec<_> = shapes.iter().map(|(width, _)| *width).collect();
-        let column_budget = 539 + 4 * PAGE_Z_SLOTS;
+        let column_budget = 643;
         assert_eq!(cols.iter().sum::<usize>(), column_budget);
         assert_eq!(
             carried_caps(&[Some('P')], &[cols], true),
