@@ -1,8 +1,8 @@
 //! Linux benchmark for a resident authenticated committed-final catalog.
 //! Build with `blake2b-320,ext4,security-160,route2-160` and set RAYON_NUM_THREADS=12.
 //! Pass ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...]
-//! [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...
-//! Masked proofs use the authenticated ceiling entry at the specified catalog index.
+//! [REFUSE=INDEX=PROOF ...] -- INDEX[@ELF]=ENTRY ...
+//! Masked proofs and proofs using an alternate ELF select an authenticated entry by index.
 //! Omit proofs to measure startup and shuffled dispatch alone.
 
 prover::require_production_build!();
@@ -162,7 +162,7 @@ mod benchmark {
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
         let [elf_path, chain_hash, root_hex, path_dir, rest @ ..] = args.as_slice() else {
-            return Err("usage: fixed_catalog_preload ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...] [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...".into());
+            return Err("usage: fixed_catalog_preload ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...] [REFUSE=INDEX=PROOF ...] -- INDEX[@ELF]=ENTRY ...".into());
         };
         let separator = rest
             .iter()
@@ -171,7 +171,7 @@ mod benchmark {
         let (proof_specs, entries) = rest.split_at(separator);
         let entries = &entries[1..];
         if entries.is_empty() {
-            return Err("provide at least one INDEX=ENTRY".into());
+            return Err("provide at least one INDEX[@ELF]=ENTRY".into());
         }
         let root = hex::<40>(root_hex)?;
         let chain_hash = chain_hash.parse::<ChainConfigHash>()?;
@@ -189,40 +189,48 @@ mod benchmark {
             _ => (None, proof_specs),
         };
         let (proofs, refusals) = read_proofs(proof_specs)?;
-        let mut keys = HashMap::<FixedDispatch, LoadedFixedKey>::with_capacity(entries.len());
+        let mut keys = HashMap::with_capacity(entries.len());
+        let mut dispatch = HashMap::<FixedDispatch, usize>::with_capacity(entries.len());
         let mut order = Vec::with_capacity(entries.len());
-        let mut paths = HashMap::with_capacity(entries.len());
         let loads = CatalogLoads::default();
         let start = Instant::now();
         for spec in entries {
-            let (index, filename) = spec.split_once('=').ok_or("expected INDEX=ENTRY")?;
+            let (selection, filename) = spec.split_once('=').ok_or("expected INDEX[@ELF]=ENTRY")?;
+            let (index, alternate_elf) = selection
+                .split_once('@')
+                .map_or((selection, None), |(index, path)| (index, Some(path)));
             let index: usize = index.parse()?;
-            if paths.contains_key(&index) {
+            if keys.contains_key(&index) {
                 return Err(format!("duplicate membership path {index}").into());
             }
+            let selected_elf = alternate_elf.map(fs::read).transpose()?;
             let (key, bytes, elapsed_ms) = loads.load(
                 Path::new(filename),
                 &Path::new(path_dir).join(format!("{index}.r2cp")),
                 &root,
-                &elf,
+                selected_elf.as_deref().unwrap_or(&elf),
             )?;
             let route = key.dispatch_index();
             println!(
                 "LOAD {index} {route:?} {bytes} B {} cells {elapsed_ms:.3} ms",
                 key.final_cells(),
             );
-            if keys.insert(route, key).is_some() {
+            if alternate_elf.is_none() && dispatch.insert(route, index).is_some() {
                 return Err(format!("duplicate dispatch index {route:?}").into());
             }
-            paths.insert(index, route);
-            order.push(route);
+            keys.insert(index, key);
+            order.push(index);
         }
         shuffle(&mut order);
-        for route in &order {
-            let key = keys.get(route).ok_or("missing preloaded dispatch")?;
+        for index in &order {
+            let key = keys.get(index).ok_or("missing preloaded entry")?;
             black_box((key.dispatch_index(), key.compression(), key.final_cells()));
         }
-        let shared = keys.get(&order[0]).ok_or("empty resident catalog")?;
+        let shared = dispatch.values().next().and_then(|index| keys.get(index));
+        let discover = |proof: &[u8]| -> BenchResult<FixedDispatch> {
+            let key = shared.ok_or("no default ELF entry for statement dispatch")?;
+            Ok(key.proof_dispatch(proof)?)
+        };
         let ready_counts = loads.counts();
         let [entry_reads, path_reads, keyed_loads] = ready_counts;
         println!(
@@ -241,8 +249,8 @@ mod benchmark {
         let mut over = 0;
         let refuse_unknown = || -> BenchResult<()> {
             if let Some(proof) = &unknown {
-                let route = shared.proof_dispatch(proof)?;
-                if keys.contains_key(&route) {
+                let route = discover(proof)?;
+                if dispatch.contains_key(&route) {
                     return Err(format!(
                         "the unknown-key specimen matches a resident route {route:?}"
                     )
@@ -258,19 +266,23 @@ mod benchmark {
                 let draws = &proofs[&(block, index)];
                 let proof = &draws[run % draws.len()];
                 let clock = Instant::now();
-                let route = match index {
-                    Some(index) => *paths.get(&index).ok_or("missing requested catalog index")?,
-                    None => shared.proof_dispatch(&proof.bytes)?,
+                let index = match index {
+                    Some(index) => index,
+                    None => {
+                        let route = discover(&proof.bytes)?;
+                        *dispatch
+                            .get(&route)
+                            .ok_or_else(|| format!("unenrolled route {route:?}"))?
+                    }
                 };
-                let key = keys
-                    .get(&route)
-                    .ok_or_else(|| format!("unenrolled route {route:?}"))?;
+                let key = keys.get(&index).ok_or("missing requested catalog index")?;
+                let route = key.dispatch_index();
                 let accepted = key.verify(&proof.bytes, Some(chain_hash))?;
                 if accepted.output != proof.expected {
                     return Err(format!("block {block} returned unexpected public output").into());
                 }
                 let ms = clock.elapsed().as_secs_f64() * 1000.0;
-                first.insert(route);
+                first.insert(index);
                 let stage = if run == 0 { "first" } else { "warm" };
                 let rss = memory_bytes(&fs::read_to_string("/proc/self/status")?, "VmRSS:")?;
                 println!(
@@ -285,8 +297,7 @@ mod benchmark {
             }
             if run == 0 {
                 for (index, proof) in &refusals {
-                    let route = paths.get(index).ok_or("missing refusal catalog index")?;
-                    let key = keys.get(route).ok_or("missing refusal dispatch")?;
+                    let key = keys.get(index).ok_or("missing refusal catalog index")?;
                     let clock = Instant::now();
                     let Err(error) = key.verify(proof, Some(chain_hash)) else {
                         return Err(format!("refusal specimen accepted under key {index}").into());
