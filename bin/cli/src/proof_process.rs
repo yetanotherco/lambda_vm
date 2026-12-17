@@ -88,6 +88,54 @@ pub mod allocator {
         rc == 0
     }
 
+    /// Give a long-lived verifier process a decaying heap: dirty pages decay
+    /// over [`RESIDENT_VERIFIER_DIRTY_DECAY_MS`] and muzzy pages at once, in
+    /// every arena made later (`arenas.*`) and every arena already made
+    /// (`arena.<i>.*`; jemalloc has no every-arena index for decay). The
+    /// compiled-in never-purge posture suits one proof per process. A
+    /// resident verifier under it grew by about 1.5 MB per verification over
+    /// 1,500 (194 MB to 2.4 GB) with a flat live heap, and with this decay it
+    /// held at 140-150 MB at the same verify time. Returns `false` when
+    /// jemalloc refused a default or no existing arena took the decay.
+    pub fn resident_verifier_decay() -> bool {
+        let dirty = RESIDENT_VERIFIER_DIRTY_DECAY_MS;
+        let write = |name: &[u8], value: isize| -> Result<(), String> {
+            // SAFETY: each name is NUL-terminated and takes an `ssize_t`.
+            unsafe { tikv_jemalloc_ctl::raw::write(name, value) }.map_err(|error| {
+                format!(
+                    "{} refused: {error}",
+                    String::from_utf8_lossy(&name[..name.len() - 1])
+                )
+            })
+        };
+        let defaults = write(b"arenas.dirty_decay_ms\0", dirty)
+            .and_then(|()| write(b"arenas.muzzy_decay_ms\0", 0));
+        if let Err(why) = defaults {
+            eprintln!("ALLOC DECAY: {why}");
+            return false;
+        }
+        // SAFETY: `arenas.narenas` is a NUL-terminated `unsigned` count.
+        let Ok(narenas) = (unsafe { tikv_jemalloc_ctl::raw::read::<u32>(b"arenas.narenas\0") })
+        else {
+            eprintln!("ALLOC DECAY: arenas.narenas unread");
+            return false;
+        };
+        // An index jemalloc has not made yet refuses the write; it takes the
+        // `arenas.*` defaults set above when it is made.
+        let set = (0..narenas)
+            .filter(|i| {
+                write(format!("arena.{i}.dirty_decay_ms\0").as_bytes(), dirty)
+                    .and_then(|()| write(format!("arena.{i}.muzzy_decay_ms\0").as_bytes(), 0))
+                    .is_ok()
+            })
+            .count();
+        set > 0
+    }
+
+    /// The dirty-page decay [`resident_verifier_decay`] sets (jemalloc's own
+    /// default).
+    pub const RESIDENT_VERIFIER_DIRTY_DECAY_MS: isize = 10_000;
+
     /// The running `opt.dirty_decay_ms` and `opt.muzzy_decay_ms`: `-1` is the
     /// never-purge posture this binary compiles in.
     pub fn decay_ms() -> Option<(isize, isize)> {

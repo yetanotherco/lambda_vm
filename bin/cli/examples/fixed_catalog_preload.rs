@@ -177,6 +177,9 @@ mod benchmark {
         let chain_hash = chain_hash.parse::<ChainConfigHash>()?;
 
         prover::alloc_purge::install(super::proof_process::allocator::HOOKS);
+        if !super::proof_process::allocator::resident_verifier_decay() {
+            return Err("jemalloc refused the resident verifier's decay".into());
+        }
         for line in super::proof_process::posture_lines() {
             println!("{line}");
         }
