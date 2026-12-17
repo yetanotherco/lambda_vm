@@ -136,8 +136,10 @@ pub(crate) struct RowCatalog {
 #[cfg(feature = "parallel")]
 impl RowCatalog {
     pub(crate) const CLASS: u64 = 1;
+    #[cfg(all(feature = "route2-160", feature = "security-160", feature = "ext4"))]
     pub(crate) const SIZE: usize = 4096;
 
+    #[cfg(all(feature = "route2-160", feature = "security-160", feature = "ext4"))]
     pub(crate) fn new(capacity: [usize; super::compiler::NUM_CHIPS], entries: [Entry; 2]) -> Self {
         let mut leaves: Vec<_> = entries.iter().map(|e| leaf_of(Self::CLASS, e)).collect();
         for i in 2..Self::SIZE {
