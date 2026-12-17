@@ -40,9 +40,6 @@ fn groups_for(tuple: [u8; 6], extra_finish: &[Table]) -> Vec<Vec<Table>> {
             if w == 0 {
                 group.push(("MEMW_R", 17));
             }
-            if k == 0 {
-                group.extend([("KECCAK_RND", 15), ("LOCAL_BYTES", 16)]);
-            }
             group.extend_from_slice(extra_finish);
         }
         groups.push(group);
@@ -241,9 +238,7 @@ pub(super) fn statement_for_shape(
             ("KECCAK_RND", 14),
             1 + usize::from(tuple[0] > 0),
         ));
-        if tuple[0] > 0 {
-            extra.push(("LOCAL_BYTES", 16));
-        }
+        extra.push(("LOCAL_BYTES", 16));
         return admit(&extra);
     }
     if profile != R2Profile::Overflow {

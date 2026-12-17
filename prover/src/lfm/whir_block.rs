@@ -4525,7 +4525,7 @@ fn route_for(
 }
 
 /// [`route_for`]'s routes read from the AIR alone (its name and its preprocessed columns): the
-/// CPU's TIMESTAMP, BITWISE, the constant tables, JUMPDEST_STEP. Also the key build's grid
+/// CPU's TIMESTAMP, BITWISE, LOCAL_BYTES, the constant tables and JUMPDEST_STEP. Also the key build's grid
 /// (`route2_key_build`, audit pin N4-8), which runs it on canonical kind AIRs outside a statement.
 pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, String> {
     // A CPU table's TIMESTAMP is checked by its closed form, by name and with its
@@ -4534,6 +4534,11 @@ pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, Str
         && air.num_precomputed_columns() == crate::tables::cpu::NUM_PRECOMPUTED_COLS
     {
         return Ok(Route::Timestamp);
+    }
+    if crate::block_whir::slot_plan::kind_of(air.name()) == "LOCAL_BYTES"
+        && air.num_precomputed_columns() == crate::tables::local_bytes::NUM_PRECOMPUTED_COLS
+    {
+        return Ok(Route::LocalBytes);
     }
     let columns = air.precomputed_columns();
     if columns.is_empty() {

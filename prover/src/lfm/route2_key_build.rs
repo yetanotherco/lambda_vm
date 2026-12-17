@@ -9,7 +9,7 @@
 //!
 //! Audit pin N4-8 (`r2_leg_checks_route` for every preprocessed kind, since `r2_kind_air_check`
 //! compares only the preprocessed COUNT): S0's own emission checks the kinds S0 holds, which must
-//! include [`always_present_kinds`]; [`leg_route_grid`] checks [`GRID_KINDS`] on their canonical
+//! include [`ALWAYS_PRESENT_KINDS`]; [`leg_route_grid`] checks [`GRID_KINDS`] on their canonical
 //! AIRs. Since key version 3 the key holds every kind the format can produce, so a statement's kinds
 //! are within the format's, not within S0's: the two lists must cover every preprocessed kind.
 #![allow(
@@ -198,27 +198,14 @@ pub(crate) fn check_s0_records(canonical: &[KindRecord], s0: &[KindRecord]) -> R
     Ok(())
 }
 
-/// The preprocessed kinds every governed statement holds (the lead's ruling on N4-8 (iii)): their
-/// leg-route differential runs in S0's own level-1 emission, so the key build requires them present
-/// in S0. LOCAL_BYTES only under a format with local lookups. Since key version 3 a statement may
-/// hold a kind S0 lacks (the key holds every kind the format can produce, [`format_kinds`]; no
-/// longer kinds(S) within kinds(S0)), so every preprocessed kind must be here or in [`GRID_KINDS`]
-/// (review R-ROUTE2-KINDS-V3 L1: PAGE_Z and PAGE_P added; the census holds all of them in every
-/// statement). A tuple whose S0 lacks one is refused at the key build by name.
-pub(crate) fn always_present_kinds(format: &crate::block_whir::BlockFormat) -> Vec<&'static str> {
-    let mut v = vec!["CPU", "DECODE", "PAGE_P", "PAGE_W", "PAGE_Z", "REGISTER"];
-    if format.local_lookups() {
-        v.push("LOCAL_BYTES");
-    }
-    v
-}
+/// The preprocessed kinds checked by S0's own level-1 emission. Other preprocessed
+/// kinds are checked on canonical AIRs by [`leg_route_grid`].
+pub(crate) const ALWAYS_PRESENT_KINDS: [&str; 6] =
+    ["CPU", "DECODE", "PAGE_P", "PAGE_W", "PAGE_Z", "REGISTER"];
 
-/// N4-8 (iii): refuses S0 unless every kind of [`always_present_kinds`] is among its kind records.
-pub(crate) fn check_always_present(
-    kinds: &[KindRecord],
-    format: &crate::block_whir::BlockFormat,
-) -> Result<(), String> {
-    for k in always_present_kinds(format) {
+/// N4-8 (iii): refuses S0 unless every mandatory kind is among its kind records.
+pub(crate) fn check_always_present(kinds: &[KindRecord]) -> Result<(), String> {
+    for k in ALWAYS_PRESENT_KINDS {
         if !kinds.iter().any(|r| r.kind == k) {
             return Err(format!(
                 "the key build: S0 holds no {k} table (its leg check needs one)"
@@ -432,7 +419,7 @@ fn derive(
     let frame = crate::block_whir::block_frame(s0.view(), elf, &opts, format)
         .map_err(|e| format!("the key build: S0's frame: {e:?}"))?;
     let s0_kinds = kind_records(&frame)?;
-    check_always_present(&s0_kinds, format)?;
+    check_always_present(&s0_kinds)?;
     let kinds = canonical_kind_records(elf, &frame.decoded, format)?;
     check_walk_kinds_not_local(&kinds)?;
     check_s0_records(&kinds, &s0_kinds)?;
@@ -1000,9 +987,15 @@ pub(crate) fn load_entry_keyed(
 
 /// The preprocessed kinds that may be absent from S0 and whose route and leg read the AIR alone
 /// (audit pin N4-8 (ii)): the key build checks their leg against their route on the canonical AIR.
-/// With [`always_present_kinds`] they cover every preprocessed kind of the format (a statement may
+/// With [`ALWAYS_PRESENT_KINDS`] they cover every preprocessed kind of the format (a statement may
 /// hold a kind S0 lacks since key version 3; the test `lane34_every_preprocessed_kind_is_checked`).
-pub(crate) const GRID_KINDS: [&str; 4] = ["BITWISE", "JUMPDEST_STEP", "KECCAK_RC", "SHA256_K"];
+pub(crate) const GRID_KINDS: [&str; 5] = [
+    "BITWISE",
+    "JUMPDEST_STEP",
+    "KECCAK_RC",
+    "SHA256_K",
+    "LOCAL_BYTES",
+];
 
 /// A test-only deviation of [`leg_route_grid`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1035,11 +1028,15 @@ pub(crate) fn leg_route_grid(
     let kinds =
         crate::lfm::whir_block::canonical_kind_airs(elf.into(), &frame.decoded, &opts, format)?;
     let mut out = Vec::new();
-    for (i, kind) in GRID_KINDS.iter().enumerate() {
+    let grid: Vec<_> = GRID_KINDS
+        .into_iter()
+        .filter(|&kind| kind != "LOCAL_BYTES" || format.local_lookups())
+        .collect();
+    for (i, kind) in grid.iter().enumerate() {
         let canon = kinds.get(kind)?;
         let route_kind = match mutation {
             GridMutation::Honest => kind,
-            GridMutation::RotateRoutes => &GRID_KINDS[(i + 1) % GRID_KINDS.len()],
+            GridMutation::RotateRoutes => &grid[(i + 1) % grid.len()],
         };
         let route_air = kinds.get(route_kind)?;
         let npre = canon.num_precomputed_columns();
@@ -1187,13 +1184,11 @@ mod tests {
     #[test]
     fn the_key_build_requires_the_always_present_kinds() {
         let frame = fixture();
-        let format = crate::block_whir::BlockFormat::DEFAULT;
-        let kinds = kind_records(&frame).expect("kind records");
-        let r = check_always_present(&kinds, &format);
-        println!("R2KEY fixture always-present: {r:?}");
-        let mut short = kinds.clone();
+        let mut short = kind_records(&frame).expect("kind records");
+        short.retain(|k| k.kind != "LOCAL_BYTES");
+        check_always_present(&short).expect("S0 can omit LOCAL_BYTES");
         short.retain(|k| k.kind != "REGISTER");
-        let e = check_always_present(&short, &format).unwrap_err();
+        let e = check_always_present(&short).unwrap_err();
         assert!(e.contains("REGISTER"), "{e}");
     }
 
@@ -1243,6 +1238,7 @@ mod tests {
             println!("R2KEY grid {l}");
         }
         assert_eq!(lines.len(), GRID_KINDS.len());
+        assert!(lines.iter().any(|line| line.starts_with("LOCAL_BYTES:")));
         let e = leg_route_grid(elf, &frame, &format, GridMutation::RotateRoutes).unwrap_err();
         assert!(e.contains("N4-8"), "{e}");
     }
@@ -1436,7 +1432,7 @@ mod tests {
                     .filter(|k| k.prep > 0)
                     .map(|k| k.kind.clone())
                     .collect::<Vec<_>>(),
-                check_always_present(&kinds, &format).is_ok(),
+                check_always_present(&kinds).is_ok(),
             ));
             let t = std::time::Instant::now();
             match admit_both(&frame, &kinds, BothMutation::Honest) {
@@ -1782,7 +1778,6 @@ mod tests {
     fn lane34_every_preprocessed_kind_is_checked() {
         use crate::lfm::whir_block::{KindLeg, kind_leg};
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        let present = always_present_kinds(&format);
         let mut preprocessed = Vec::new();
         for kind in format_kinds(&format) {
             // `kind_leg` names a leg for every preprocessed kind; at a count of zero it refuses
@@ -1790,7 +1785,7 @@ mod tests {
             if kind_leg(kind, 0) != Ok(KindLeg::None) {
                 preprocessed.push(kind);
                 assert!(
-                    present.contains(&kind) || GRID_KINDS.contains(&kind),
+                    ALWAYS_PRESENT_KINDS.contains(&kind) || GRID_KINDS.contains(&kind),
                     "{kind}: a preprocessed kind neither always present nor in the grid"
                 );
             }
@@ -1998,6 +1993,40 @@ mod committed_tests {
         e.last_shape = Some(shape);
         e.compression = COMPRESSION;
         FixedKeyEntry::from_bytes(&e.to_bytes()).expect("a joint committed key")
+    }
+
+    #[test]
+    fn route2_zero_local_key_still_requires_a_receiver_for_each_sender() -> Result<(), String> {
+        use crate::block_whir::BlockFormat;
+        use crate::lfm::{route2_routing::R2Profile, route2_shape_key::representative};
+
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let format = BlockFormat::DEFAULT;
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        let zero = representative(elf, &format, [0, 0, 0, 0, 1, 1], R2Profile::Tight, 128, &[])?;
+        let frame = crate::block_whir::block_frame(zero.view(), elf, &opts, &format)
+            .map_err(|e| format!("{e:?}"))?;
+        let kinds = kind_records(&frame)?;
+        assert!(kinds.iter().all(|kind| kind.kind != "LOCAL_BYTES"));
+        check_always_present(&kinds)?;
+        let grid = leg_route_grid(elf, &frame, &format, GridMutation::Honest)?;
+        assert!(grid.iter().any(|line| line.starts_with("LOCAL_BYTES:")));
+
+        let mut statement =
+            representative(elf, &format, [1, 0, 0, 0, 1, 1], R2Profile::Tight, 128, &[])?;
+        let receiver = statement.groups[0]
+            .pop()
+            .expect("the closer in the K group");
+        assert_eq!(receiver as usize + 1, statement.table_num_vars.len());
+        assert_eq!(statement.table_num_vars.pop(), Some(16));
+        let err = crate::block_whir::block_frame(statement.view(), elf, &opts, &format)
+            .err()
+            .expect("a sender with no receiver must be refused");
+        assert!(
+            format!("{err:?}").contains("exactly one LOCAL_BYTES table"),
+            "{err:?}"
+        );
+        Ok(())
     }
 
     // This exercises actual Closing commitments and the join in the audit. A synthetic
