@@ -28,7 +28,8 @@ unconditional `IS_BYTE[μ]`, and the check on `next_pc_low[1]` is unconditional 
 `IS_BYTE` calls share one `ARE_BYTES` interaction. The vendored copy types `μ` as a `Bit` and
 guards the low-byte check by `μ`, which is not merely older: with that shape a BRANCH row can
 carry a **negative** `ARE_BYTES` weight and cancel another table's `μ` bound, which is the
-forgery `prover/src/tests/branch_carrier_poc.rs` rejects. `branch.rs:232-243` records the fix.
+forgery `prover/src/tests/branch_carrier_poc.rs` rejects. The comment on the `ARE_BYTES`
+sender in `branch.rs` (`bus_interactions`) records the fix.
 -/
 
 namespace LambdaVM.Branch
@@ -52,7 +53,7 @@ modulo `2^64`, with the least significant bit cleared.
 `/ 2 * 2` is the bit-clear on naturals. The ISA only requires it for `JALR`, but the chip
 clears it for every jump, which is sound because branch and `JAL` targets are even anyway.
 That is also what keeps a BRANCH row from ever writing `next_pc = 1`, the padding `pc` the
-verifier pins; `branch.rs:100-105` relies on it, and the chip cannot state it here because no
+verifier pins; `MASK_254` in `branch.rs` relies on it, and the chip cannot state it here because no
 CPU is modelled. -/
 def branchResult (jalr pc offset register : ℕ) : ℕ :=
   ((if jalr = 1 then register else pc) + offset) % 2^64 / 2 * 2
@@ -64,22 +65,23 @@ checked. **Both limbs of each**, including `offset` — the spec's assumption fo
 written without an `iter`, so it literally covers one limb of a two-limb value, while `pc` and
 `register` carry `iter = ["i", 0, 1]`. That is a defect of the prose, not of the chip: the
 value is the CPU's `imm`, already sign-extended to 64 bits before it is sent
-(`branch.rs:8`, `cpu.rs` sends `IMM_0`/`IMM_1`), so two full words is the right reading.
+(the module doc of `branch.rs`, `cpu.rs` sends `IMM_0`/`IMM_1`), so two full words is the right reading.
 
 `JALR` is **not** a premise. `branch.toml` lists `IS_BIT<JALR>` under `[[assumptions]]`, but
 the chip also constrains it — it is the fifth constraint of `BranchConstraints`,
-`JALR·(1 − JALR)` — so the chip discharges it itself and a puller gets it as a conclusion.
+`JALR·(1 − JALR)` — so the chip discharges it itself and a puller gets it as a conclusion,
+outside the range premises, since the chip's constraint does not depend on them.
 This follows the rule stated in `Buses/Alu.lean`: a clause assumes what the caller checks, and
 concludes what the chip checks. -/
 def Guarantees (m : Msg (F p)) : Prop :=
-  m.pcLo.val < 2^32 → m.pcHi.val < 2^32 →
-  m.offsetLo.val < 2^32 → m.offsetHi.val < 2^32 →
-  m.registerLo.val < 2^32 → m.registerHi.val < 2^32 →
-    IsBool m.jalr ∧
-    m.nextPcLo.val < 2^32 ∧ m.nextPcHi.val < 2^32 ∧
-    dword m.nextPcLo m.nextPcHi
-      = branchResult m.jalr.val (dword m.pcLo m.pcHi) (dword m.offsetLo m.offsetHi)
-          (dword m.registerLo m.registerHi)
+  IsBool m.jalr ∧
+  (m.pcLo.val < 2^32 → m.pcHi.val < 2^32 →
+    m.offsetLo.val < 2^32 → m.offsetHi.val < 2^32 →
+    m.registerLo.val < 2^32 → m.registerHi.val < 2^32 →
+      m.nextPcLo.val < 2^32 ∧ m.nextPcHi.val < 2^32 ∧
+      dword m.nextPcLo m.nextPcHi
+        = branchResult m.jalr.val (dword m.pcLo m.pcHi) (dword m.offsetLo m.offsetHi)
+            (dword m.registerLo m.registerHi))
 
 def channel : Channel (F p) Msg where
   name := "BRANCH"
@@ -87,8 +89,9 @@ def channel : Channel (F p) Msg where
 
 /-- The counted spelling, which is the one the model agrees on for this bus.
 
-`μ` is a `Byte` here, so the chip pushes with `emitUpTo muMax` rather than `pushIf`, and a
-future `CPU` will pull with a multiplicity that can exceed one. `Channel.counted N` is a
+`μ` is a `Byte` here, so the chip pushes with `emitUpTo muMax` rather than `pushIf`: one
+deduplicated BRANCH row answers up to 255 jumps. The `CPU`, not modelled yet, pulls each one
+with `branch_cond`, which is a bit. `Channel.counted N` is a
 different `RawChannel` for each `N` and `Channel.toRaw` is a different one again, all three
 under the name `"BRANCH"`; `Buses/Canonical.lean` is where the model records which one is
 canonical, and `unique_channel_names` is what would reject a second spelling. -/

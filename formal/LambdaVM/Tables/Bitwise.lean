@@ -331,6 +331,20 @@ def byteAluTable : StaticLookupChannel (F p) ByteAluMsg where
 
 abbrev ByteAlu : Channel (F p) ByteAluMsg := byteAluTable.toChannel
 
+/-- A `BYTE_ALU` answer to an `AND` query is the `AND`: the three `opsel` values are distinct
+in the field, since their casts are injective below `2^40`, so the `OR` and `XOR` branches of
+the guarantee cannot hold. -/
+lemma byteAlu_and {x y out : F p}
+    (h : byteAluTable.Guarantees ⟨(opselAND : F p), x, y, out⟩) :
+    x.val < 2^8 ∧ y.val < 2^8 ∧ out.val = x.val &&& y.val := by
+  obtain ⟨hx, hy, ⟨-, h⟩ | ⟨h, -⟩ | ⟨h, -⟩⟩ := h
+  · exact ⟨hx, hy, h⟩
+  all_goals
+    have := congrArg ZMod.val h
+    rw [val_natCast_of_lt_two_pow_40 (by norm_num [opselAND, opselOR, opselXOR]),
+      val_natCast_of_lt_two_pow_40 (by norm_num [opselAND, opselOR, opselXOR])] at this
+    norm_num [opselAND, opselOR, opselXOR] at this
+
 /-- Message of `HWSL[X + 2^8·Y, Z] -> [SLL, SLLC]` (`BusId::Hwsl`). -/
 structure HwslMsg (F : Type) where
   h : F
