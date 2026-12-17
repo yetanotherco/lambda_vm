@@ -800,9 +800,14 @@ impl FixedKeyEntry {
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
         #[cfg(not(feature = "blake2b-320"))]
         let profile = crate::lfm::route2_routing::R2Profile::Tight;
+        if profile == crate::lfm::route2_routing::R2Profile::PairSix
+            && usize::from(tuple[4]) != crate::lfm::route2_open::PAIR_SIX_F_CAPS.len()
+        {
+            return Err("a PairSix key requires exactly six F groups".into());
+        }
         #[cfg(feature = "blake2b-320")]
         let committed = if ceiling {
-            if profile == crate::lfm::route2_routing::R2Profile::Pair {
+            if profile.is_pair() {
                 return Err("a ceiling entry requires a solo profile".into());
             }
             match get_u8(&mut r)? {
@@ -1595,10 +1600,22 @@ pub(crate) mod tests {
             load(&pb, &format).expect("load the pair entry").profile,
             R2Profile::Pair
         );
-        let mut bad = ob.clone();
-        bad[at] = 3;
+        #[cfg(feature = "route2-160")]
+        {
+            let mut compact = pair;
+            compact.profile = R2Profile::PairSix;
+            let err = FixedKeyEntry::from_bytes(&compact.to_bytes()).unwrap_err();
+            assert!(err.contains("requires exactly six F groups"), "{err}");
+            compact.tuple[4] = 6;
+            let bytes = compact.to_bytes();
+            assert_eq!(bytes[at], 3);
+            assert_eq!(FixedKeyEntry::from_bytes(&bytes).unwrap(), compact);
+        }
+        let mut bad = ob;
+        let unknown = if cfg!(feature = "route2-160") { 4 } else { 3 };
+        bad[at] = unknown;
         let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
-        assert!(err.contains("profile byte 3"), "{err}");
+        assert!(err.contains(&format!("profile byte {unknown}")), "{err}");
     }
 
     #[test]
