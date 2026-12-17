@@ -3285,7 +3285,7 @@ fn rta_one_run(
                 .map_err(|e| println!("RTA BLOCK REFUSED: {e}"))
                 .is_ok();
             let block_s = t.elapsed().as_secs_f64();
-            // No file: the published file (version 5) is the compression
+            // No file: the published file (version 7) is the compression
             // profile's, which this harness's chain need not be.
             (ok_last.to_string(), block_s, ok_last, 0.0, "")
         } else {

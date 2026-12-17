@@ -202,6 +202,11 @@ pub enum Error {
     /// column is not the program's.
     #[error("preprocessed column {column} at its table's reduced point is not the verifier's")]
     PreprocessedMismatch { column: usize },
+    /// A closing level's instruction prefix left out of its group's stack
+    /// (the block path's `outside` counts) is not one the block's shape
+    /// admits; the reason names the rule.
+    #[error("outside prefix: {0}")]
+    OutsidePrefix(&'static str),
     #[error("eq(z, alpha) vanished, leaving the evaluation unconstrained")]
     DegenerateEvaluationPoint,
     #[error("the out-of-domain point landed inside the evaluation domain")]

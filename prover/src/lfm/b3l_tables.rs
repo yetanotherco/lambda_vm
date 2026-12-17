@@ -53,10 +53,25 @@ pub const MUX_CHUNK_LOG: u32 = 22;
 /// tables would each cost a full set of column claims.
 pub const TAIL_LOG: u32 = 12;
 
+/// Route 2's level-1 lean tail log ([`super::levels::level_lean_tail`]): each lean family's
+/// remainder below 2^16 consolidated in one padded chunk, fewer opening tables at level 1 (the
+/// kinds pricing in ROUTE2-PROTO-log).
+pub const ROUTE2_L1_TAIL_LOG: u32 = 16;
+
+/// Route 2's fixed chain's lean tail log from level 3 on ([`super::levels::chain_lean_tail`]):
+/// level 1's, so the final level's lean families take one padded chunk each below 2^16 (fewer
+/// tables, and the final file carries 1 + 24 B a column of each table).
+pub const ROUTE2_FIXED_UPPER_TAIL_LOG: u32 = ROUTE2_L1_TAIL_LOG;
+
 // The tail is a chunk under each family's cap, and above the smallest chunk
 // (at or under it the rule is the greedy cut).
 const _: () =
     assert!(TAIL_LOG > MIN_CHUNK_LOG && TAIL_LOG <= CHUNK_LOG && TAIL_LOG <= MUX_CHUNK_LOG);
+const _: () = assert!(
+    ROUTE2_L1_TAIL_LOG > MIN_CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= CHUNK_LOG
+        && ROUTE2_L1_TAIL_LOG <= MUX_CHUNK_LOG
+);
 
 /// The tail rule's log a shape is cut with: [`TAIL_LOG`], or in a mutant's
 /// prover process another ([`test_tail::set_in_a_mutant_process`]).
@@ -159,6 +174,7 @@ impl B3lShape {
             g.cap.real_rows,
             g.cap_read.real_rows,
             program.greedy_lean_tail,
+            program.lean_tail,
         )
     }
 
@@ -176,8 +192,13 @@ impl B3lShape {
         caps: usize,
         cap_reads: usize,
         greedy: bool,
+        lean_tail: Option<u32>,
     ) -> Self {
-        let tail = if greedy { MIN_CHUNK_LOG } else { tail_log() };
+        let tail = if greedy {
+            MIN_CHUNK_LOG
+        } else {
+            lean_tail.unwrap_or_else(tail_log)
+        };
         Self::of_rows_at(compressions, muxes, caps, cap_reads, tail)
     }
 
@@ -795,6 +816,15 @@ pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
 /// The cap tables' constraint set and whether their node read is dropped:
 /// today's, or a test's mutant.
 fn cap_mutant() -> (CapConstraints, bool) {
+    #[cfg(test)]
+    if let Some(m) = test_cap::get() {
+        return (
+            CapConstraints {
+                drop_real_gate: m.drop_real_gate,
+            },
+            m.drop_node_read,
+        );
+    }
     (CapConstraints::default(), false)
 }
 
@@ -1787,5 +1817,39 @@ pub(crate) mod test_hold {
 
     pub(super) fn get() -> Option<B3lHold> {
         HOLD.with(Cell::get)
+    }
+}
+
+/// A TEST-ONLY mutant of the cap tables (their padding gate, or their node
+/// read, dropped), per thread, restored when the guard drops; it reaches
+/// prover and verifier alike.
+#[cfg(test)]
+pub(crate) mod test_cap {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct CapMutant {
+        pub(crate) drop_real_gate: bool,
+        pub(crate) drop_node_read: bool,
+    }
+
+    thread_local! {
+        static CAP: Cell<Option<CapMutant>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Override(Option<CapMutant>);
+
+    impl Drop for Override {
+        fn drop(&mut self) {
+            CAP.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(crate) fn set(mutant: CapMutant) -> Override {
+        Override(CAP.with(|c| c.replace(Some(mutant))))
+    }
+
+    pub(super) fn get() -> Option<CapMutant> {
+        CAP.with(Cell::get)
     }
 }

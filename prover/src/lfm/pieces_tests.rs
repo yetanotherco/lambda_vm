@@ -19,13 +19,13 @@ use crate::tables::types::{FE, FEE, GoldilocksField};
 use super::builder::LfmProgramSource;
 use super::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
 use super::instr::{Addr, Instr};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_rounds};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_cuts, level_rounds};
 use super::pieces::{
     Joiner, LevelFrame, PieceStart, Refusal, SealedPiece, consume, row_faults::RowFault,
 };
 use super::validator::{LfmViolation, validate};
 use super::whir_block::{ClosedPart, WhirBlockPlan};
-use super::wlfm::{ProgramRows, table_rows, wlfm_chunk_log};
+use super::wlfm::{ChipCuts, ProgramRows, table_rows, wlfm_chunk_log};
 
 /// The closed program emitted part by part: the whole program's source
 /// (finished: its select pass made), each part's instructions as emitted
@@ -153,7 +153,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let parts = parts_of(&plan);
     let source = LfmProgramSource {
         instrs: parts.source.instrs.clone(),
@@ -162,9 +162,14 @@ fn fixture() -> Fixture {
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
     };
-    let program = compile(source);
+    // Level 1's lean tail, as the plan's programs take it.
+    let program = compile(source).with_lean_tail(super::levels::level_lean_tail(1));
     validate(&program).expect("the whole program is admissible");
     let closed = plan.closed_block_program().expect("the closed program");
+    assert_eq!(
+        program.lean_tail, closed.lean_tail,
+        "the closed program's lean tail"
+    );
     assert_eq!(
         super::whir_chain_tests::program_digest(&program),
         super::whir_chain_tests::program_digest(&closed),
@@ -195,7 +200,8 @@ fn fixture() -> Fixture {
         read_counts: parts.source.read_counts.clone(),
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
-    });
+    })
+    .with_lean_tail(super::levels::level_lean_tail(1));
     let level = build_level_bound(
         copy,
         level_rounds(&plan),
@@ -220,7 +226,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
     fn frame(&self, points: &[Vec<FEE>]) -> LevelFrame {
-        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log());
+        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log(), &level_cuts(1));
         LevelFrame::new(
             tables,
             &self.counts,
@@ -487,6 +493,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
             .map(|b| b.width);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
             width: widths,
         };
@@ -502,7 +509,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
         let points = points_for(&a.table_num_vars, &a.counts, 41);
         let frame = std::sync::Arc::new(
             LevelFrame::new(
-                table_rows(&rows, wlfm_chunk_log()).0,
+                table_rows(&rows, wlfm_chunk_log(), &level_cuts(1)).0,
                 &a.counts,
                 &points,
                 pieces.totals,
@@ -736,12 +743,13 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
     }
     let hand_rows = ProgramRows {
         greedy_lean_tail: false,
+        lean_tail: None,
         real: rows,
         width: super::compiler::emit_rows(&[], 0)
             .into_array()
             .map(|b| b.width),
     };
-    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log());
+    let (tables, _, _) = table_rows(&hand_rows, wlfm_chunk_log(), &ChipCuts::NONE);
     let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
     let num_vars: Vec<u8> = tables
         .iter()
@@ -1365,7 +1373,7 @@ struct WholeLevel1 {
 }
 
 fn whole_level1(seed: u64) -> WholeLevel1 {
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let level = build_level_bound(
         plan.closed_block_program().expect("level 1"),
         level_rounds(&plan),
@@ -1427,6 +1435,15 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
             w.artifacts.program_id, build.artifacts.program_id,
             "the identity"
         );
+        if seed == 21 {
+            println!(
+                "LEVEL 1 PIECES under {:?}, lean tail {:?}: chips {:?} | lean {:?}",
+                w.artifacts.levers().cuts,
+                super::levels::level_lean_tail(1),
+                build.artifacts.lfm_chunks,
+                build.artifacts.b3l
+            );
+        }
         assert_eq!(w.tables, tables, "the tables with instruction columns");
         assert_eq!(w.values, values, "seed {seed}: every column at its point");
     }
@@ -1517,7 +1534,8 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     use super::levels::test_hooks::{self, PiecesFault};
     use super::levels::{refuse_a_panic, verifier_level_plan, verify_levels_digested};
     let w = whole_level1(31);
-    let (elf, statement) = super::whir_block::words_tests::default_level_1_fixture_statement();
+    // `whole_level1`'s statement and format: the ungoverned fixture's.
+    let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
     let entries: Vec<super::wlfm::DigestedTable<'_>> = w
         .tables
         .iter()
@@ -1553,7 +1571,7 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         commit_ood: Vec::new(),
         public_words: words,
     };
-    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let format = super::whir_block::words_tests::UNGOVERNED_FIXTURE_FORMAT;
     let verify = |points: &[Vec<FEE>]| -> (String, Vec<String>) {
         let (verdict, stamps) = super::verify_stamps::record(|| {
             refuse_a_panic(|| {
@@ -1724,13 +1742,70 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("whir_block.rs", "emit_part_alone", ".next_addr()", 1),
         ("whir_block.rs", "emit_part_alone", ".seal()", 2),
         ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
-        ("whir_block.rs", "emit_leaf_over", ".instrs()", 1),
+        ("whir_block.rs", "emit_leaf_over", ".instrs()", 3),
         ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
         ("whir_block.rs", "held_part_count", ".instrs()", 1),
         ("whir_block.rs", "held_part_count", ".next_addr()", 1),
         ("whir_block.rs", "held_part_count", ".read_counts()", 1),
         ("whir_chain.rs", "mark", ".instrs()", 1),
-        ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 2),
+        ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 3),
+        // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
+        ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
+        ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
+        ("whir_block.rs", "emit_leaf_group", ".emitted()", 9),
+        ("whir_stacked.rs", "emit_bounded_run", ".emitted()", 4),
+        // Route 2, tests and their row counters only (inline test modules and #[cfg(test)] helpers).
+        (
+            "mask.rs",
+            "the_constant_forms_emit_what_the_unmasked_code_emits",
+            ".emitted()",
+            8,
+        ),
+        (
+            "route2_bin.rs",
+            "a_round_bounded_or_both_fixed",
+            ".instrs()",
+            3,
+        ),
+        ("route2_bin.rs", "charge", ".instrs()", 2),
+        ("route2_bin.rs", "straight_bin_rows", ".instrs()", 2),
+        ("route2_bin.rs", "tuple_bin_rows", ".instrs()", 2),
+        ("route2_open.rs", "bounded", ".instrs()", 3),
+        (
+            "route2_open.rs",
+            "carried_absorb_rows_by_chip",
+            ".instrs()",
+            2,
+        ),
+        ("route2_open.rs", "envelope_layout", ".instrs()", 1),
+        ("route2_open.rs", "native", ".instrs()", 3),
+        ("route2_open.rs", "price", ".instrs()", 2),
+        ("route2_open.rs", "program", ".instrs()", 17),
+        ("route2_open.rs", "rows", ".instrs()", 2),
+        (
+            "route2_open.rs",
+            "the_carried_absorb_rows_by_part",
+            ".instrs()",
+            2,
+        ),
+        (
+            "route2_open.rs",
+            "the_envelope_hints_in_the_canonical_order",
+            ".instrs()",
+            1,
+        ),
+        (
+            "route2_phase_c.rs",
+            "route2_typed_body_rows_of_fresh_statements",
+            ".instrs()",
+            2,
+        ),
+        (
+            "route2_routing.rs",
+            "every_routed_class_emits_its_routed_stream_at_its_caps",
+            ".instrs()",
+            2,
+        ),
     ]
     .iter()
     .map(|&(file, f, a, n)| ((file.to_string(), f.to_string(), a), n))
@@ -1862,12 +1937,13 @@ impl Hand {
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
             greedy_lean_tail: false,
+            lean_tail: None,
             real: totals,
             width: super::compiler::emit_rows(&[], 0)
                 .into_array()
                 .map(|b| b.width),
         };
-        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log(), &ChipCuts::NONE);
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -2594,7 +2670,11 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
         );
         // And the shape's tables are the build's (prepare_wlfm_built checks
         // its groups against the shape from the rows, row ranges included).
-        let (tables, _, b3l) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
+        let (tables, _, b3l) = table_rows(
+            &ProgramRows::of(&program),
+            wlfm_chunk_log(),
+            &ChipCuts::NONE,
+        );
         assert_eq!(b3l, whole);
         assert!(!tables.is_empty());
     }
@@ -2793,7 +2873,9 @@ fn a_counting_builder_is_not_finished() {
 fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
     use super::whir_block::{PartAlone, PartsOf};
     let f = fixture();
-    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    // The fixture's own plan (ungoverned, as `fixture` derives it): its whole columns are the
+    // reference the honest seeds are held to.
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
     let counts = plan.count_closed_block_parts(1).expect("the count pass");
     let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
     let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");

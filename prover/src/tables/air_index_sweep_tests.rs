@@ -288,6 +288,9 @@ fn for_every_production_air(f: &mut dyn FnMut(Machine, &str, DynAir<'_>)) -> usi
     let local_rnd = crate::table_airs::create_keccak_rnd_air_for(&opts, KeccakRndForm::LeanLocal);
     let local_bytes = crate::table_airs::create_local_bytes_air(&opts);
     visit(Machine::Block, "local lookups", &[&local_rnd, &local_bytes]);
+    // Route 2's admission tests: HALT under a shifted constraint set (a test-only AIR).
+    let shifted_halt = crate::table_airs::create_shifted_halt_air(&opts);
+    visit(Machine::Block, "shifted HALT", &[&shifted_halt]);
 
     // The recursion machine: the chips, as the W-LFM levels build them.
     let chips = crate::lfm::wlfm::whir_lfm_airs(&opts);

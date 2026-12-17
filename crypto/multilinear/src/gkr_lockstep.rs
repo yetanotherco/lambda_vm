@@ -208,10 +208,7 @@ impl LadderStep {
 /// step's degree is 5 when any tree descends two layers, else 3.
 pub fn ladder_steps(input_vars: &[usize], form: GkrLadder) -> Vec<LadderStep> {
     let height = input_vars.iter().copied().max().unwrap_or(0);
-    let stride = match form {
-        GkrLadder::Single => 1,
-        GkrLadder::Double => 2,
-    };
+    let stride = form.layers();
     (0..height)
         .step_by(stride)
         .map(|parent| {
@@ -219,7 +216,7 @@ pub fn ladder_steps(input_vars: &[usize], form: GkrLadder) -> Vec<LadderStep> {
                 .into_iter()
                 .map(|t| {
                     let relation = match form {
-                        GkrLadder::Double if input_vars[t] >= parent + 2 => Relation::Double,
+                        _ if stride == 2 && input_vars[t] >= parent + 2 => Relation::Double,
                         _ => Relation::Single,
                     };
                     (t, relation)
@@ -394,21 +391,23 @@ fn plane<F: IsField>(
 }
 
 /// The step's point challenges, drawn once its halves are absorbed: `c₁`,
-/// then `c₂` when a tree of the step descends two layers. Both sides draw
-/// them here.
+/// then `c₂` when a tree of the step descends two layers or, under
+/// [`GkrLadder::DoubleC2`], on every step; `c₂` is returned only when a tree
+/// of the step descends two layers (a step of one-layer trees continues at
+/// `(c₁, ρ)` under either rule). Both sides draw them here.
 fn draw_point_challenges<F, T>(
     step: &LadderStep,
     transcript: &mut T,
+    form: GkrLadder,
 ) -> (FieldElement<F>, Option<FieldElement<F>>)
 where
     F: IsField,
     T: IsTranscript<F>,
 {
     let c1: FieldElement<F> = transcript.sample_field_element();
-    let c2 = step
-        .draws_second_challenge()
-        .then(|| transcript.sample_field_element());
-    (c1, c2)
+    let used = step.draws_second_challenge();
+    let c2 = (used || form.c2_every_step()).then(|| transcript.sample_field_element());
+    (c1, c2.filter(|_| used))
 }
 
 /// Moves every tree of `step` to its claim on the layer it descended to, from
@@ -1687,7 +1686,7 @@ where
             }
         }
         drop(stepping);
-        let (c1, c2) = draw_point_challenges(step, transcript);
+        let (c1, c2) = draw_point_challenges(step, transcript, form);
         point = descend(
             step,
             &halves,
@@ -2027,7 +2026,7 @@ where
         for v in &values {
             transcript.append_field_element(v);
         }
-        let (c1, c2) = draw_point_challenges(step, transcript);
+        let (c1, c2) = draw_point_challenges(step, transcript, form);
         point = descend(
             step,
             &layer.halves,
@@ -3277,6 +3276,46 @@ mod tests {
                 verdict.unwrap_err(),
                 Error::LayerRelationMismatch { layer: 1 },
                 "{heights:?}"
+            );
+        }
+    }
+
+    /// ★ Route 2's draw rule ([`GkrLadder::DoubleC2`], `c₂` on every step):
+    /// its proof is [`GkrLadder::Double`]'s value for value and both rules
+    /// reach the same input claims, but after an odd close (the last step all
+    /// one-layer, or mixed with an odd tree) only `DoubleC2` drew `c₂`, so the
+    /// first undrawn challenge differs: what a block's next draws (`s′`, `ξ`,
+    /// the constraint phase) see, and refuse. After an even close the two
+    /// transcripts agree; the statement tag carries the rule there.
+    #[test]
+    fn every_step_c2_moves_the_transcript_after_an_odd_close_only() {
+        for heights in [
+            &[4usize, 4][..],
+            &[2, 1],
+            &[3, 4],
+            &[1],
+            &[3, 3, 3],
+            &[5, 4, 3],
+            &[6],
+        ] {
+            let odd = heights.iter().max().copied().unwrap_or(0) % 2 == 1;
+            let (_, outputs, double) = outputs_and_proof(heights, GkrLadder::Double);
+            let (_, _, every) = outputs_and_proof(heights, GkrLadder::DoubleC2);
+            assert!(double == every, "{heights:?}: the same proof values");
+            let next = |proof: &LockstepProof<F>, form: GkrLadder| {
+                let mut verifier = transcript();
+                let claims = verify(proof, &outputs, heights, form, &mut verifier)
+                    .unwrap_or_else(|e| panic!("{heights:?} {form:?}: {e:?}"));
+                let next: FE = verifier.sample_field_element();
+                (claims, next)
+            };
+            let (claims_d, next_d) = next(&double, GkrLadder::Double);
+            let (claims_e, next_e) = next(&double, GkrLadder::DoubleC2);
+            assert_eq!(claims_d, claims_e, "{heights:?}: the same input claims");
+            assert_eq!(
+                next_d != next_e,
+                odd,
+                "{heights:?}: the next draw moves iff odd"
             );
         }
     }

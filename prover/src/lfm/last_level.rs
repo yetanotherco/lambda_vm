@@ -539,8 +539,23 @@ pub const LAST_FILE_VERSION: u8 = 1;
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
-/// digested level, followed by a deduplicated final proof.
-pub const LAST_FILE_VERSION_COMPRESSION: u8 = 5;
+/// digested level, followed by a deduplicated final proof. Version 7 since
+/// route 2's slot groups changed the ladder and the group labels (the format
+/// cutover from [`LAST_FILE_VERSION_COMPRESSION_EARLIER`]).
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = 7;
+
+/// The retired version of [`LAST_FILE_VERSION_COMPRESSION`]: the same layout,
+/// its levels' programs before route 2's slot groups (main's ladder and
+/// group labels). No reader reads it; it is refused at the header as an
+/// earlier format ([`earlier_format_refusal`]) and named so no new file takes
+/// its number.
+pub const LAST_FILE_VERSION_COMPRESSION_EARLIER: u8 = 5;
+
+/// Closing chain piece 4: route 2's FIXED chain's file, inner and outer version byte: the
+/// compression header, ZERO group-point sets (its levels are closing levels: no level-1 points),
+/// then the tight last proof. Today's reader refuses it by version, and the fixed reader refuses
+/// today's file by version ([`fixed_file_body`], [`super::levels_file::BlockLevelsFile::from_fixed_published`]).
+pub const FIXED_FILE_VERSION: u8 = 6;
 
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
@@ -586,7 +601,32 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// proof. Each base group's commit-time point is drawn under its label by
 /// owner (`multilinear_block::group_label`: its leaf in the map and its index
 /// among that leaf's groups), which every leaf derives from the map.
-pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 3;
+/// 0x84 since route 2's slot groups changed the ladder and the group labels
+/// (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_EARLIER`]).
+pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 4;
+
+/// The retired version of [`CLUSTER_COMPRESSION_FILE_VERSION`]: the same
+/// layout, its levels' programs before route 2's slot groups. No reader reads
+/// it; it is refused at the header as an earlier format
+/// ([`earlier_format_refusal`]) and named so no new file takes its number.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_EARLIER: u8 = CLUSTER_FILE_VERSIONS | 3;
+
+/// The refusal of a file whose version is one of the format before the
+/// current one (the cutover at [`LAST_FILE_VERSION_COMPRESSION`] and
+/// [`CLUSTER_COMPRESSION_FILE_VERSION`]): its layout parses, its proof does
+/// not verify under today's programs, so it is refused by its version alone.
+pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    matches!(
+        version,
+        LAST_FILE_VERSION_COMPRESSION_EARLIER | CLUSTER_COMPRESSION_FILE_VERSION_EARLIER
+    )
+    .then(|| {
+        format!(
+            "block proof version {version:#x}: a proof of an earlier format version; \
+             verify it with the release that made it"
+        )
+    })
+}
 
 /// A retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
@@ -792,7 +832,53 @@ pub(crate) fn encode_wrap(
 ) -> Result<Vec<u8>, String> {
     let shape = super::wire::TightShape::of(artifacts)?;
     let (words, state) = super::whir_block::tight_public_words(plan, digests);
+    // TEST FAULT (feature `r2-fault`, prototype only; must not exist in any PR): D13 pieces 5-6's
+    // arms `id-limb-swap` / `out-byte-bump-commitconst` write the tight file over the proof's OWN
+    // public words (what a cheating prover sends): the verifier, which derives the words, must
+    // refuse it at the last level's verification.
+    #[cfg(feature = "r2-fault")]
+    let words = if matches!(
+        super::route2_open::r2_fault_word().as_deref(),
+        Some("id-limb-swap" | "out-byte-bump-commitconst")
+    ) {
+        let own: Vec<super::LfmWord> = final_proof.public_words.iter().map(|(_, w)| *w).collect();
+        let moved = own
+            .iter()
+            .zip(&words)
+            .enumerate()
+            .filter(|(i, (a, b))| !state.contains(i) && a != b)
+            .count();
+        eprintln!(
+            "R2FAULT forged tight file: the proof's own public words ({moved} differ from the derived)"
+        );
+        own
+    } else {
+        words
+    };
     let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
+    // Depth-3 guard probe (piece 1, tests (a)/(b)): on every tight proof a test makes, the exact
+    // walker's parts sum to the body and the shape-only bound covers every part.
+    #[cfg(test)]
+    {
+        let (again, exact) =
+            super::wire::encode_tight_parts(final_proof, &shape, &words, state.clone())?;
+        assert_eq!(again, wire);
+        assert_eq!(exact.total(), wire.len(), "the exact walker misses bytes");
+        let zeros = super::wire::known_zero_factors(artifacts)?;
+        for z in [None, Some(&zeros)] {
+            let bound = super::wire::tight_bytes_max(&shape, state.len(), z)?;
+            assert_eq!(
+                bound.reduces, exact.reduces,
+                "the reductions' bytes are not the shape's"
+            );
+            for ((name, e), (_, b)) in exact.named().iter().zip(bound.named()) {
+                assert!(
+                    b >= *e,
+                    "the bound's {name} ({b}) is under its exact bytes ({e})"
+                );
+            }
+        }
+    }
     // The prover decodes what it wrote and re-encodes it in the full wire
     // format before publishing, so a writer bug fails here instead of at a
     // verifier. It costs about 0.5-2 ms on a real block's final proof.
@@ -810,6 +896,56 @@ pub(crate) fn encode_wrap(
     Ok(wire)
 }
 
+/// Closing chain piece 4: the fixed chain's inner file over its tight last proof `body`
+/// ([`encode_wrap`] with no digested words): [`FIXED_FILE_VERSION`]'s header, a point-set count
+/// of zero, the body.
+pub(crate) fn fixed_file(compression: ProofCompression, body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut file = LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[FIXED_FILE_VERSION, compression.code(), TIGHT_WIRE_CODE]);
+    put_group_point_sets(&mut file, &[])?;
+    file.extend_from_slice(body);
+    Ok(file)
+}
+
+/// Closing chain piece 4: the fixed file's tight last proof, refused unless the header is
+/// [`FIXED_FILE_VERSION`]'s at `expected` and the file carries no group-point set.
+pub(crate) fn fixed_file_body(file: &[u8], expected: ProofCompression) -> Result<&[u8], String> {
+    #[cfg(test)]
+    let version = if test_fixed::ignores_version() {
+        file.get(4).copied().unwrap_or(FIXED_FILE_VERSION)
+    } else {
+        FIXED_FILE_VERSION
+    };
+    #[cfg(not(test))]
+    let version = FIXED_FILE_VERSION;
+    let rest = compression_file_parts(file, expected, version)?;
+    let (sets, body) = take_group_point_sets(rest, 0, 0)
+        .map_err(|e| format!("the fixed file carries group-point sets: {e}"))?;
+    if !sets.is_empty() {
+        return Err("the fixed file carries group-point sets".into());
+    }
+    if body.is_empty() {
+        return Err("the fixed file has no last proof".into());
+    }
+    Ok(body)
+}
+
+/// Piece 4's mutant (test only): a fixed reader that takes whatever version the file names.
+#[cfg(test)]
+pub(crate) mod test_fixed {
+    std::thread_local! {
+        static IGNORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn ignores_version() -> bool {
+        IGNORE.with(std::cell::Cell::get)
+    }
+
+    pub(crate) fn set_ignore_version(on: bool) {
+        IGNORE.with(|c| c.set(on));
+    }
+}
+
 pub(crate) fn compression_file_parts(
     file: &[u8],
     expected: ProofCompression,
@@ -823,6 +959,9 @@ pub(crate) fn compression_file_parts(
         return Err("missing LVLF compression header".into());
     }
     if header[4] != version {
+        if let Some(refusal) = earlier_format_refusal(header[4]) {
+            return Err(refusal);
+        }
         return Err(format!(
             "LVLF version {}, expected version {version}",
             header[4]

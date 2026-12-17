@@ -97,6 +97,23 @@ where
         res
     }
 
+    /// A transcript whose sponge is `hasher` as it stands, output buffer empty:
+    /// the state `new` reaches after absorbing the bytes `hasher` holds. The
+    /// caller vouches for `hasher`'s state (a test resuming from a prefix it
+    /// hashed itself): it is never to be built from proof data.
+    pub fn from_hasher(hasher: T::Digest) -> Self {
+        Self {
+            hasher,
+            out_buf: [0u8; SQUEEZE_LEN],
+            out_pos: SQUEEZE_LEN,
+            #[cfg(feature = "hash-metrics")]
+            window: 0,
+            #[cfg(feature = "hash-metrics")]
+            counting: false,
+            phantom: PhantomData,
+        }
+    }
+
     /// Finalize and advance the hash chain by reabsorbing the returned bytes in
     /// the same order, selected by [`TranscriptHash::REVERSES_SQUEEZE`].
     /// Invalidate the buffer so a later buffered draw cannot reuse bytes from

@@ -40,3 +40,39 @@ fn stated_heights_stop_at_the_format_chunk_caps() {
         }
     }
 }
+
+/// Split remainders (route 2's level 1, [`chip_chunk_rows_split`]): off is today's cut; on, a
+/// remainder splits as its top power of two plus the rest padded only when that saves at least
+/// 2^[`SPLIT_MIN_SAVING_LOG`] padded rows. The kinds pricing's two cliffs: level 1's XALU on
+/// 25475471 and its LANES on 25481021.
+#[test]
+fn split_remainders_cut_only_where_they_save() {
+    let m = 1usize << 20;
+    for (real, cut) in [
+        (4_462_863usize, 20u32),
+        (2_647_835, 20),
+        (600_000, 20),
+        (5 * m, 20),
+    ] {
+        let padded = crate::lfm::layout::padded_rows(real);
+        assert_eq!(
+            chip_chunk_rows_split(real, padded, cut, false),
+            chip_chunk_rows(real, padded, cut),
+            "off is today's cut"
+        );
+    }
+    let cut =
+        |real: usize| chip_chunk_rows_split(real, crate::lfm::layout::padded_rows(real), 20, true);
+    assert_eq!(cut(4_462_863), vec![m, m, m, m, 1 << 18, 1 << 13]);
+    assert_eq!(cut(2_647_835), vec![m, m, 1 << 19, 1 << 15]);
+    // A remainder just over a power of two inside one table: split too (600,000 = 2^19 + 75,712).
+    assert_eq!(cut(600_000), vec![1 << 19, 1 << 17]);
+    // Exact chunks, a power-of-two remainder, a saving under 2^17: unchanged.
+    assert_eq!(cut(5 * m), vec![m; 5]);
+    assert_eq!(cut(4 * m + (1 << 18)), vec![m, m, m, m, 1 << 18]);
+    assert_eq!(cut(4 * m + (1 << 19) - 1000), vec![m, m, m, m, 1 << 19]);
+    // Every split keeps the rows: the tables cover the real rows.
+    for real in [4_462_863usize, 2_647_835, 600_000, 3 * m + 1] {
+        assert!(cut(real).iter().sum::<usize>() >= real);
+    }
+}

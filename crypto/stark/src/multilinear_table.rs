@@ -289,6 +289,16 @@ where
 {
     layout: TableLayout<'a, F, E>,
     trace: TraceData<F, E>,
+    /// The leading columns that are in no group's stack of the block path:
+    /// a closing level's instruction prefix, opened once on the closing
+    /// fork. 0 everywhere else, and then the group's stack holds every
+    /// column, as before.
+    outside: usize,
+    /// ⛔ A test's fault (F4's commit-differs case): the group's stack holds,
+    /// in place of this table's LAST column, the column before it, while the
+    /// argue reads the true one. The group's opening must refuse it.
+    #[cfg(test)]
+    commit_differs_last: bool,
 }
 
 impl<'a, F, E> CommittedTable<'a, F, E>
@@ -364,7 +374,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// [`Self::from_layout`] over columns held narrow from the start: `packed`
@@ -396,7 +412,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// [`Self::from_narrow`] over columns held as the records their rows come
@@ -425,7 +447,13 @@ where
             layout.kinds().to_vec(),
             layout.shape().public_tables()?,
         )?;
-        Ok(Self { layout, trace })
+        Ok(Self {
+            layout,
+            trace,
+            outside: 0,
+            #[cfg(test)]
+            commit_differs_last: false,
+        })
     }
 
     /// The structure alone — what the verifier holds.
@@ -460,6 +488,47 @@ where
         self.trace.num_columns()
     }
 
+    /// This table with its leading `count` columns left out of its group's
+    /// stack in the block path (a closing level's instruction prefix, which
+    /// the closing stack holds once). Refuses `count >= width`: a table must
+    /// keep a column in its group (the per-table path's rule for `settled`).
+    pub fn with_outside_prefix(mut self, count: usize) -> Result<Self, MlError> {
+        if count >= self.num_committed_columns() {
+            return Err(MlError::OutsidePrefix(
+                "a table's prefix is its whole width (count >= width)",
+            ));
+        }
+        self.outside = count;
+        Ok(self)
+    }
+
+    /// The leading columns in no group's stack ([`Self::with_outside_prefix`]).
+    pub fn outside(&self) -> usize {
+        self.outside
+    }
+
+    /// The columns this table's group stack holds: `outside()..width`.
+    pub fn stacked_columns(&self) -> usize {
+        self.num_committed_columns() - self.outside
+    }
+
+    /// The trace column the group's stack holds at this table's column
+    /// `index`: `index` itself, except under a test's commit-differs fault.
+    pub(crate) fn stacked_source(&self, index: usize) -> usize {
+        #[cfg(test)]
+        if self.commit_differs_last && index + 1 == self.num_committed_columns() && index > 0 {
+            return index - 1;
+        }
+        index
+    }
+
+    /// ⛔ A test's fault: see `commit_differs_last`.
+    #[cfg(test)]
+    pub(crate) fn with_commit_differs_last(mut self) -> Self {
+        self.commit_differs_last = true;
+        self
+    }
+
     /// Points the table's columns at a device copy of them (see
     /// [`TraceData::set_resident`]) — the block prover's per-group store.
     pub(crate) fn set_resident(
@@ -482,6 +551,9 @@ where
         Self {
             layout: self.layout.clone(),
             trace: self.trace.probe_view(host_columns),
+            outside: self.outside,
+            #[cfg(test)]
+            commit_differs_last: self.commit_differs_last,
         }
     }
 
@@ -741,7 +813,11 @@ pub fn stack_height(shapes: &[(usize, usize)], cap: StackVars) -> usize {
 /// `settled[k]` columns are left out: table `k`'s columns `settled[k]..width`,
 /// which sit at `firsts[k] + settled[k]..firsts[k] + width` in a store that
 /// keeps every table's columns contiguous.
-fn settled_column_map(widths: &[usize], firsts: &[usize], settled: &[usize]) -> Vec<usize> {
+pub(crate) fn settled_column_map(
+    widths: &[usize],
+    firsts: &[usize],
+    settled: &[usize],
+) -> Vec<usize> {
     widths
         .iter()
         .zip(firsts)
@@ -753,7 +829,7 @@ fn settled_column_map(widths: &[usize], firsts: &[usize], settled: &[usize]) -> 
 /// A group's claims with each table's leading `settled[k]` columns left out,
 /// gathered from the global per-column lists: the points and values the group's
 /// stack opens under policy B. `starts[k]` is table `k`'s first global column.
-fn unsettled_claims<E: IsField>(
+pub(crate) fn unsettled_claims<E: IsField>(
     widths: &[usize],
     starts: &[usize],
     settled: &[usize],
@@ -1870,7 +1946,7 @@ fn prepared_runs(at: &[PreparedColumn]) -> Result<Vec<(usize, usize)>, MlError> 
 /// bound on a type alias is not enforced, and `FieldElement`'s own is checked
 /// at every use. That is the form `sumcheck::RoundGroup` and
 /// `batch::ResidentProof` already take in this workspace.
-type PreparedClaims<E> = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
+pub(crate) type PreparedClaims<E> = (Vec<Vec<FieldElement<E>>>, Vec<FieldElement<E>>);
 
 /// The points and claimed values a prepared opening is settled against, gathered
 /// in stack order.
