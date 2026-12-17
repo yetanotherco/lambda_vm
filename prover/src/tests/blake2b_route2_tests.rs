@@ -1,5 +1,4 @@
-//! BLAKE2F blocks on route 2's default chain (D-ROUTE2-BLAKE2B section 4.2): the two kinds have no
-//! slot class, so their groups are class 0 and the statement takes today's leaf.
+//! BLAKE2F blocks on route 2's default chain, including mixed class labels at a small stack.
 
 use crate::block_whir::{self, BlockFormat, Deviations, prove_block_whir_with, slot_plan};
 use crate::call_tables::CallTable;
@@ -9,9 +8,9 @@ use stark::proof::options::ProofOptions;
 
 /// T1: the honest BLAKE2B block (five calls, rounds cut at 32 rows: three round tables) through
 /// the REAL prover on a stack of 2^10 cells, so each BLAKE2B table is a group of its own: the slot
-/// machine, the packer's labels and the canonical order with four class-0 groups beside classed
-/// ones. The base verifies and level 1's closed program executes on it; the BLAKE2B groups have no
-/// class, and the statement's groups are in label order.
+/// machine and packer still agree on commit labels and canonical order. The BLAKE2B group fits F
+/// in the 160-bit suite. Each BLAKE2B_ROUND group exceeds the four-polynomial limit. The base
+/// verifies and level 1's closed program executes on it.
 #[test]
 fn a_blake2b_block_through_the_real_prover_on_a_small_stack_verifies() {
     use crate::lfm::executor::execute;
@@ -49,7 +48,17 @@ fn a_blake2b_block_through_the_real_prover_on_a_small_stack_verifies() {
         .collect();
     assert_eq!(blake2b.len(), 4, "four BLAKE2B groups: {tables:?}");
     for &g in &blake2b {
-        assert_eq!(classes[g], None, "group {g}: {tables:?}");
+        let calls = tables[g].iter().any(|(kind, _)| kind == "BLAKE2B");
+        assert_eq!(
+            frame.stack_layouts[g].num_polys() <= slot_plan::MAXP,
+            calls,
+            "only the call group fits the F polynomial budget"
+        );
+        assert_eq!(
+            classes[g],
+            (calls && cfg!(feature = "route2-160")).then_some('F'),
+            "group {g}: {tables:?}"
+        );
     }
     let labels = slot_plan::frame_labels(&frame);
     assert!(
