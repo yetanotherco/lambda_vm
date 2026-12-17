@@ -1210,8 +1210,10 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
         // P holds 52 ordinary pages and nine private pages at eight columns each,
         // four columns per zero page, and 51 fixed-table columns.
         'P' => Some(
-            8 * (52 + crate::block_whir::slot_plan::PAGE_P_SLOTS)
-                + 4 * crate::block_whir::slot_plan::PAGE_Z_SLOTS
+            crate::tables::page_w::cols::NUM_COLUMNS
+                * (52 + crate::block_whir::slot_plan::PAGE_P_SLOTS)
+                + crate::tables::page_w::zero_cols::NUM_COLUMNS
+                    * crate::block_whir::slot_plan::PAGE_Z_SLOTS
                 + 51,
         ),
         _ => None,

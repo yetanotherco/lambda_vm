@@ -57,7 +57,8 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// level 1 absorbs every group's commit-time label from descriptor v5's LABEL record (descriptor
 /// version 7), so one program serves every two-machine split of a tuple: every level-1 program and
 /// identity moves.
-/// 12 (128-bit suite): expanded typed slots and routes, profiles and a stamped level shape.
+/// 12 (128-bit suite): suite tag, expanded typed slots and routes, profiles and a stamped level
+/// shape.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_VERSION: u8 = 12;
 #[cfg(feature = "blake2b-320")]
@@ -68,8 +69,9 @@ pub(crate) const KEY_VERSION: u8 = 11;
 const OTHER_SUITE_VERSION: (u8, &str) = (11, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
 const OTHER_SUITE_VERSION: (u8, &str) = (12, "128-bit (BLAKE3, cubic)");
-/// The suite an entry belongs to, written after the version from version 8 on: the hash and its
-/// node width, the extension and the security target. A verifier constant, compared at parse.
+/// The suite an entry belongs to, written after the version and compared during parsing.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) const KEY_SUITE: &[u8] = b"lambda-vm/route2-fixed-key/suite/32-byte-nodes\0";
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_SUITE: &[u8] =
     b"lambda-vm/route2-fixed-key/suite/blake2b-320/ext4/security-160\0";
@@ -562,7 +564,6 @@ impl FixedKeyEntry {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = KEY_MAGIC.to_vec();
         out.push(KEY_VERSION);
-        #[cfg(feature = "blake2b-320")]
         put_text(&mut out, KEY_SUITE);
         put_text(&mut out, &self.format_tag);
         put_text(&mut out, &self.format_full);
@@ -624,7 +625,7 @@ impl FixedKeyEntry {
             return Err("not a route-2 fixed-key entry (magic)".into());
         }
         let version = get_u8(&mut r)?;
-        if version == OTHER_SUITE_VERSION.0 {
+        if version != KEY_VERSION && version == OTHER_SUITE_VERSION.0 {
             return Err(format!(
                 "a {} fixed-key entry (version {version}) in this build, whose entries are \
                  version {KEY_VERSION}",
@@ -636,7 +637,6 @@ impl FixedKeyEntry {
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
         }
-        #[cfg(feature = "blake2b-320")]
         if get_text(&mut r, MAX_TEXT, "suite bytes")? != KEY_SUITE {
             return Err("the entry's suite is not this build's".into());
         }
@@ -1624,15 +1624,12 @@ pub(crate) mod tests {
         foreign.extend_from_slice(&[0u8; 64]);
         let err = FixedKeyEntry::from_bytes(&foreign).unwrap_err();
         assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
-        #[cfg(feature = "blake2b-320")]
-        {
-            let at = 5 + 4;
-            assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
-            let mut renamed = bytes.clone();
-            renamed[at + KEY_SUITE.len() - 2] ^= 1;
-            let err = FixedKeyEntry::from_bytes(&renamed).unwrap_err();
-            assert!(err.contains("suite is not this build's"), "{err}");
-        }
+        let at = 5 + 4;
+        assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
+        let mut renamed = bytes;
+        renamed[at + KEY_SUITE.len() - 2] ^= 1;
+        let err = FixedKeyEntry::from_bytes(&renamed).unwrap_err();
+        assert!(err.contains("suite is not this build's"), "{err}");
     }
 
     /// Under the 160-bit suite route 2's fixed program is not built (its sponge, descriptor and

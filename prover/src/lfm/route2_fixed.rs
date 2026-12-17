@@ -1496,6 +1496,8 @@ mod tests {
     #[ignore = "needs CENSUS_ELF + FIXED_FILES; box CPU"]
     fn d3guard_bound_census() {
         use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::levels::FIXED_FILE_LINE;
+        use crate::lfm::levels_file::FIXED_STATEMENT_CAP;
         use math::field::element::FieldElement;
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
         let format = BlockFormat::DEFAULT;
@@ -1673,7 +1675,7 @@ mod tests {
                     .expect("statement")
                     .len();
             println!(
-                "D3G {name} TIGHT bound {} slack {} factors bound {} exact {} gkr bound {} exact {} bus bound {} exact {} | file {} vs line 307200: {}",
+                "D3G {name} TIGHT bound {} slack {} factors bound {} exact {} gkr bound {} exact {} bus bound {} exact {} | file {} vs line {FIXED_FILE_LINE}: {}",
                 tight.total(),
                 tight.total() as i64 - exact.total() as i64,
                 tight.factors,
@@ -1682,8 +1684,8 @@ mod tests {
                 exact.gkr_sparse,
                 tight.bus_sparse,
                 exact.bus_sparse,
-                frame + crate::lfm::levels_file::FIXED_STATEMENT_CAP + tight.total(),
-                if frame + crate::lfm::levels_file::FIXED_STATEMENT_CAP + tight.total() <= 307_200 {
+                frame + FIXED_STATEMENT_CAP + tight.total(),
+                if frame + FIXED_STATEMENT_CAP + tight.total() <= FIXED_FILE_LINE {
                     "DEPTH3"
                 } else {
                     "DEPTH4"
@@ -1788,18 +1790,17 @@ mod tests {
                     }
                 }
             }
-            let cap = crate::lfm::levels_file::FIXED_STATEMENT_CAP;
             println!(
-                "D3G {name} BOUNDFILE frame {frame} + cap {cap} + bound {} = {} vs line 307200: {} | actual {} margin {}",
+                "D3G {name} BOUNDFILE frame {frame} + cap {FIXED_STATEMENT_CAP} + bound {} = {} vs line {FIXED_FILE_LINE}: {} | actual {} margin {}",
                 bound.total(),
-                frame + cap + bound.total(),
-                if frame + cap + bound.total() <= 307_200 {
+                frame + FIXED_STATEMENT_CAP + bound.total(),
+                if frame + FIXED_STATEMENT_CAP + bound.total() <= FIXED_FILE_LINE {
                     "DEPTH3"
                 } else {
                     "DEPTH4"
                 },
                 bytes.len(),
-                307_200i64 - bytes.len() as i64,
+                FIXED_FILE_LINE as i64 - bytes.len() as i64,
             );
             if exact.total() != body.len() || again != body {
                 fails.push(format!(
