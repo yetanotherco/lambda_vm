@@ -4552,14 +4552,40 @@ pub(crate) trait GroupExchange: Send {
 
 pub(crate) use stark::multilinear_block::replica::{Committed, GroupParts, SealedPlan};
 
-/// The worker's groups of a split level, as both processes derive them from
-/// the level they both built (never sent): the levels' two-card price
-/// assignment's card 1 ([`stark::phase_b_split::assign_cards`] of
-/// [`level_group_prices`]). None when the level has one group or the
-/// assignment leaves either side empty: the coordinator then proves the
-/// level alone, with no exchange.
+/// Price the trace groups in microseconds using Box B's warm RTX 5090 samples.
+/// Commit used 86 µs per million stacked cells and 5.57 ms per table.
+/// Opening used 788 µs per million full-width cells and 59 ms per group.
+/// The coordinator's closing fork runs after the trace group assignment.
+fn pair_group_prices(artifacts: &WlfmArtifacts) -> Vec<u64> {
+    let shapes = artifacts.shapes(&artifacts.airs());
+    let Ok(stacked) = stacked_shapes(artifacts.prep, &shapes, &artifacts.counts) else {
+        return level_group_prices(artifacts);
+    };
+    artifacts
+        .groups()
+        .iter()
+        .map(|group| {
+            let cells = |shapes: &[(usize, usize)]| -> u64 {
+                group
+                    .iter()
+                    .map(|&table| {
+                        let (width, num_vars) = shapes[table];
+                        (width as u64) << num_vars
+                    })
+                    .sum()
+            };
+            let commit = 86 * cells(&stacked) / 1_000_000 + 5_570 * group.len() as u64;
+            let open = 788 * cells(&shapes) / 1_000_000 + 59_000;
+            commit + open
+        })
+        .collect()
+}
+
+/// Both processes derive the worker's groups by assigning the groups with
+/// the highest estimated commit and open costs first. An empty side leaves
+/// the whole level with the coordinator.
 pub(crate) fn split_worker_groups(artifacts: &WlfmArtifacts) -> Vec<usize> {
-    let prices = level_group_prices(artifacts);
+    let prices = pair_group_prices(artifacts);
     let worker: Vec<usize> = stark::phase_b_split::assign_cards(&prices, &[])
         .iter()
         .enumerate()
