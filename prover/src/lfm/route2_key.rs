@@ -1336,13 +1336,10 @@ pub(crate) mod tests {
         };
         let pb = pair.to_bytes();
         assert_eq!(pb[at], 2);
-        #[cfg(feature = "blake2b-320")]
         assert_eq!(
             load(&pb, &format).expect("load the pair entry").profile,
             R2Profile::Pair
         );
-        #[cfg(not(feature = "blake2b-320"))]
-        assert!(load(&pb, &format).is_err());
         let mut bad = ob.clone();
         bad[at] = 3;
         let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();

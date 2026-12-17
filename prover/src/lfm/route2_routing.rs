@@ -168,12 +168,9 @@ pub(crate) enum R2Profile {
 }
 
 /// The profiles of this suite (every valid byte): selection takes [`R2Profile::Pair`] for a pair
-/// statement if enabled, else the first one-machine profile in this order that admits.
-#[cfg(feature = "blake2b-320")]
+/// statement, else the first one-machine profile in this order that admits.
 pub(crate) const R2_PROFILES: &[R2Profile] =
     &[R2Profile::Tight, R2Profile::Overflow, R2Profile::Pair];
-#[cfg(not(feature = "blake2b-320"))]
-pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight, R2Profile::Overflow];
 
 impl R2Profile {
     /// The descriptor prefix's and the key entry's profile byte (tight 0: today's prefix).
@@ -255,7 +252,7 @@ impl R2Profile {
         group_cols: &[Vec<usize>],
         routes: &[StreamRoute],
     ) -> Self {
-        if pair && R2_PROFILES.contains(&Self::Pair) {
+        if pair {
             return Self::Pair;
         }
         let one_machine = || R2_PROFILES.iter().copied().filter(|&p| p != Self::Pair);
@@ -7120,7 +7117,6 @@ mod profile_tests {
 
     /// The pair profile: F at the 64 x 7 x 32 rectangle for both rules, every other class at
     /// the tight caps, the single F carried cap (10,240) at every position; its byte is 2.
-    #[cfg(feature = "blake2b-320")]
     #[test]
     fn pair_caps_move_f_only_and_take_the_single_carried_cap() {
         let f = route_caps_pair('F').expect("F");
@@ -7152,26 +7148,19 @@ mod profile_tests {
             R2Profile::select(false, &classes, &wide, &[]),
             R2Profile::Tight
         );
-        if R2_PROFILES.contains(&R2Profile::Pair) {
-            for cols in [&fits, &wide, &huge] {
-                assert_eq!(
-                    R2Profile::select(true, &classes, cols, &[]),
-                    R2Profile::Pair
-                );
-            }
-            assert!(
-                R2Profile::Pair.admits(&classes, &wide, &[]).is_ok(),
-                "9,000 <= 10,240"
-            );
-            assert!(
-                R2Profile::Pair.admits(&classes, &huge, &[]).is_err(),
-                "20,000 > 10,240"
-            );
-        } else {
+        for cols in [&fits, &wide, &huge] {
             assert_eq!(
-                R2Profile::select(true, &classes, &fits, &[]),
-                R2Profile::Tight
+                R2Profile::select(true, &classes, cols, &[]),
+                R2Profile::Pair
             );
         }
+        assert!(
+            R2Profile::Pair.admits(&classes, &wide, &[]).is_ok(),
+            "9,000 <= 10,240"
+        );
+        assert!(
+            R2Profile::Pair.admits(&classes, &huge, &[]).is_err(),
+            "20,000 > 10,240"
+        );
     }
 }
