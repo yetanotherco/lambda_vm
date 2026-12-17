@@ -148,6 +148,40 @@ where
         })
     }
 
+    /// Expose the leading, unshifted instruction columns as public factors.
+    /// The original slots still address AIR and bus operands.
+    #[cfg(feature = "tiled-p2")]
+    pub fn with_tiled_prefix(
+        mut self,
+        columns: Vec<multilinear_air::TiledColumn<E>>,
+    ) -> Result<Self, MlError> {
+        let count = columns.len();
+        if count != self.preprocessed_count
+            || count >= self.num_columns()
+            || self.shape.tiled_prefix_len() != 0
+            || columns
+                .iter()
+                .any(|col| col.body.num_vars() > self.num_vars)
+        {
+            return Err(MlError::OutsidePrefix("invalid tiled instruction prefix"));
+        }
+        for kind in &mut self.kinds {
+            if let FactorKind::Committed(source) = kind {
+                if source.column < count {
+                    if source.offset != 0 {
+                        return Err(MlError::OutsidePrefix("shifted tiled instruction column"));
+                    }
+                    *kind = FactorKind::Public;
+                } else {
+                    source.column -= count;
+                }
+            }
+        }
+        self.preprocessed_count = 0;
+        self.shape.set_tiled_prefix(columns);
+        Ok(self)
+    }
+
     /// Keep a layout after its AIR goes away.
     pub fn into_owned(self) -> TableLayout<'static, F, E> {
         TableLayout {
@@ -249,12 +283,12 @@ where
 
     /// How many columns get committed — main columns only.
     pub fn num_columns(&self) -> usize {
-        self.leaves.num_columns()
+        self.column_keys().len()
     }
 
     /// The columns to commit, in the order they must be materialized.
     pub fn column_keys(&self) -> &[ColumnKey] {
-        self.leaves.column_keys()
+        &self.leaves.column_keys()[self.shape.tiled_prefix_len()..]
     }
 }
 
@@ -1092,6 +1126,14 @@ pub struct TableStatement<'a, F: IsFFTField + IsPrimeField, E: IsField> {
     pub num_vars: usize,
 }
 
+impl<F: IsFFTField + IsPrimeField + IsSubFieldOf<E>, E: IsField + 'static>
+    TableStatement<'_, F, E>
+{
+    pub fn num_committed_columns(&self) -> usize {
+        self.slot_of.len() - self.shape.tiled_prefix_len()
+    }
+}
+
 /// Every field is a reference or a length, so copying is free — spelled out
 /// rather than derived, which would demand `F: Copy` and `E: Copy` of the field
 /// markers.
@@ -1756,7 +1798,7 @@ where
     let reduced = constraint_argument::verify_core(
         &proof.constraint,
         statement.kinds,
-        statement.slot_of.len(),
+        statement.num_committed_columns(),
         num_vars,
         &[zerocheck, bus.numerator, bus.denominator],
         &[
@@ -2211,7 +2253,7 @@ where
         settled_counts.push(settled);
         let (output, reduced) = verify(table, *statement, &z, &alpha, &beta, transcript, settled)?;
         balance += contribution(&output).ok_or(MlError::BusImbalance)?;
-        for _ in 0..statement.slot_of.len() {
+        for _ in 0..statement.num_committed_columns() {
             points.push(reduced.point.clone());
         }
         values.extend(reduced.column_values);
@@ -2508,7 +2550,7 @@ where
     {
         let width: usize = statements[statement_at..statement_at + size]
             .iter()
-            .map(|s| s.slot_of.len())
+            .map(TableStatement::num_committed_columns)
             .sum();
         // One root a round-0 tree: a polynomial's, or a joint run's.
         let trees = stacked_eval::round0_trees(layout.num_polys(), config).len();
@@ -2523,7 +2565,7 @@ where
             // prefix the prepared opening settles, and these are its claims.
             let widths: Vec<usize> = statements[statement_at..statement_at + size]
                 .iter()
-                .map(|s| s.slot_of.len())
+                .map(TableStatement::num_committed_columns)
                 .collect();
             let (at_points, at_values) = unsettled_claims(
                 &widths,

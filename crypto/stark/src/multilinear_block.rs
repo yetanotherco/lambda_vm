@@ -8758,7 +8758,7 @@ where
         ));
     }
     for ((&count, statement), &settled) in outside.iter().zip(statements).zip(settled) {
-        if count >= statement.slot_of.len() {
+        if count >= statement.num_committed_columns() {
             return Err(MlError::OutsidePrefix(
                 "a table's prefix is its whole width (count >= width)",
             ));
@@ -8774,7 +8774,7 @@ where
         let kept: usize = statements[at..at + size]
             .iter()
             .zip(&outside[at..at + size])
-            .map(|(s, &count)| s.slot_of.len() - count)
+            .map(|(s, &count)| s.num_committed_columns() - count)
             .sum();
         if layout.placements().len() != kept {
             return Err(MlError::OutsidePrefix(
@@ -8835,7 +8835,7 @@ where
                     verify(table, *statement, z, alpha, beta, &mut fork, settled)?;
                 balance += contribution(&output).ok_or(MlError::BusImbalance)?;
                 observe(statement_at + k, &reduced);
-                for _ in 0..statement.slot_of.len() {
+                for _ in 0..statement.num_committed_columns() {
                     points.push(reduced.point.clone());
                 }
                 values.extend(reduced.column_values);
@@ -8931,7 +8931,7 @@ where
                     check_preprocessed(*statement, &reduced, settled)?;
                 }
                 observe(statement_at + k, &reduced);
-                for _ in 0..statement.slot_of.len() {
+                for _ in 0..statement.num_committed_columns() {
                     points.push(reduced.point.clone());
                 }
                 values.extend(reduced.column_values);
@@ -8982,7 +8982,10 @@ where
     // closing opening's, which the caller checks; `points` / `values` stay
     // full for the prepared stack.
     let kept = if group_outside.iter().any(|&count| count > 0) {
-        let widths: Vec<usize> = group_statements.iter().map(|s| s.slot_of.len()).collect();
+        let widths: Vec<usize> = group_statements
+            .iter()
+            .map(|s| s.num_committed_columns())
+            .collect();
         let starts = column_starts(&widths);
         Some(crate::multilinear_table::unsettled_claims(
             &widths,
@@ -9014,7 +9017,7 @@ where
             .iter()
             .scan(0usize, |first, s| {
                 let at = *first;
-                *first += s.slot_of.len();
+                *first += s.num_committed_columns();
                 Some(at)
             })
             .collect();

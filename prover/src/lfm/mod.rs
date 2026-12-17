@@ -258,3 +258,11 @@ mod reach_profile;
 mod tests;
 #[cfg(test)]
 mod trace_identity_tests;
+
+#[cfg(all(
+    test,
+    feature = "test-security",
+    feature = "tiled-p2",
+    feature = "ext4"
+))]
+mod tiled_p2;
