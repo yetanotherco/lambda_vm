@@ -377,6 +377,280 @@ impl FamilyProver {
 }
 
 #[cfg(feature = "cuda")]
+mod stream {
+    use std::sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    use crate::{
+        block_whir::BlockWhirProof,
+        lfm::{
+            proof::LfmFilled,
+            route2_ceiling::{Placement, absent_words, ceiling_front},
+            whir_block::{R2V5Host, block_local_argues, check_commit_answers, group_arena_words},
+            word::LfmWord,
+        },
+    };
+
+    use super::*;
+
+    pub(super) enum Words {
+        Front(Arc<Vec<LfmWord>>),
+        Body(Vec<LfmWord>),
+    }
+
+    impl AsRef<[LfmWord]> for Words {
+        fn as_ref(&self) -> &[LfmWord] {
+            match self {
+                Self::Front(words) => words.as_slice(),
+                Self::Body(words) => words,
+            }
+        }
+    }
+
+    type Piece = (usize, Words);
+    pub(super) type Receiver = mpsc::Receiver<Piece>;
+
+    struct RoutedBase {
+        plan: WhirBlockPlan,
+        host: R2V5Host,
+        placement: Placement,
+        ids: &'static [usize],
+        destinations: Vec<(usize, usize)>,
+        seen: Vec<AtomicBool>,
+    }
+
+    impl RoutedBase {
+        fn new(
+            family: &FamilyProver,
+            plan: WhirBlockPlan,
+            senders: &[mpsc::Sender<Piece>],
+        ) -> Result<Self, String> {
+            let native = plan
+                .r2_classes()
+                .ok_or("this statement has no admitted route-2 classes")?;
+            let ids = pack(native)?;
+            if ids != family.ids {
+                return Err("the admitted statement requires another resident join layout".into());
+            }
+            if family.ceiling.r2_profile() != plan.r2_profile() {
+                return Err(format!(
+                    "family profile {:?} cannot verify {:?}",
+                    family.ceiling.r2_profile(),
+                    plan.r2_profile()
+                ));
+            }
+            let (host, placement) = plan.ceiling_host(&classes(), None)?;
+            let mut destinations = vec![None; plan.num_groups()];
+            for &id in ids {
+                let (_, marks) = family.leaf(id)?;
+                for (piece, slot) in run_spec(id).slots().into_iter().enumerate() {
+                    let index = piece + 1;
+                    if let Some(g) = placement.group_at[slot] {
+                        if destinations[g].replace((id, index)).is_some() {
+                            return Err("a group appeared in two family leaves".into());
+                        }
+                    } else {
+                        senders[id]
+                            .send((index, Words::Body(absent_words(marks, piece))))
+                            .map_err(|_| "a leaf stopped taking absent pieces")?;
+                    }
+                }
+            }
+            let destinations = destinations
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or("the family packer left base groups unconsumed")?;
+            let seen = (0..destinations.len())
+                .map(|_| AtomicBool::new(false))
+                .collect();
+            Ok(Self {
+                plan,
+                host,
+                placement,
+                ids,
+                destinations,
+                seen,
+            })
+        }
+    }
+
+    pub(super) fn fill(
+        family: &FamilyProver,
+        id: usize,
+        pieces: Receiver,
+        started: Instant,
+    ) -> Result<LfmFilled, String> {
+        let (entry, marks) = family.leaf(id)?;
+        let (filled, times) = stream_level_over_arenas(
+            &entry.program,
+            arena_pieces_from_marks(marks)?,
+            entry.prebuild.hasher(),
+            pieces.into_iter().map(Ok),
+            started,
+            StreamOpts {
+                fill_parts: fill_parts(),
+                in_order: waves_in_order(),
+            },
+            |_| {},
+        )?;
+        eprintln!(
+            "E2 LEAF FILLED id={id} first={:.3} last={:.3} execute={:.3} fill={:.3}",
+            times.first, times.last, times.executed, times.fill
+        );
+        Ok(filled)
+    }
+
+    pub(super) struct StreamedBase {
+        pub(super) proof: BlockWhirProof,
+        pub(super) plan: WhirBlockPlan,
+        pub(super) ids: &'static [usize],
+        pub(super) first: LfmFilled,
+        pub(super) receivers: Vec<Option<Receiver>>,
+    }
+
+    pub(super) fn collect(
+        family: &FamilyProver,
+        elf: &[u8],
+        input: &[u8],
+        started: Instant,
+    ) -> Result<StreamedBase, String> {
+        let (format, options, block_options) = default_block_base()?;
+        let (senders, mut receivers): (Vec<_>, Vec<_>) = (0..family.leaves.len())
+            .map(|_| {
+                let (tx, rx) = mpsc::channel();
+                (tx, Some(rx))
+            })
+            .unzip();
+        let routed = OnceLock::<Result<RoutedBase, String>>::new();
+        let front = OnceLock::new();
+        let failure = OnceLock::new();
+        let (base, first, receivers) = std::thread::scope(|scope| -> Result<_, String> {
+            let (selected, ready) = mpsc::channel::<usize>();
+            let worker = scope.spawn(move || {
+                let id = ready
+                    .recv()
+                    .map_err(|_| "base admission did not select a leaf")?;
+                let pieces = receivers[id]
+                    .take()
+                    .ok_or("the first leaf has no witness queue")?;
+                let first = fill(family, id, pieces, started)?;
+                Ok::<_, String>((first, receivers))
+            });
+            let base = crate::block_whir::prove_block_whir_local_observed_groups(
+                elf,
+                input,
+                &options,
+                &format,
+                &block_options,
+                &|statement, roots| {
+                    let result = fixed_level_plan(
+                        elf.into(),
+                        &options,
+                        &format,
+                        statement,
+                        roots,
+                        FixedRequest::Require,
+                    )
+                    .and_then(|plan| RoutedBase::new(family, plan, &senders));
+                    let first = result.as_ref().ok().map(|route| route.ids[0]);
+                    assert!(routed.set(result).is_ok());
+                    if let Some(id) = first
+                        && selected.send(id).is_err()
+                    {
+                        let _ =
+                            failure.set("the first leaf stopped waiting for admission".to_owned());
+                    }
+                },
+                &|opened| {
+                    let land = || -> Result<(), String> {
+                        let route = routed
+                            .get()
+                            .ok_or("a base group opened before its statement")?
+                            .as_ref()
+                            .map_err(String::clone)?;
+                        front
+                            .get_or_init(|| -> Result<(), String> {
+                                let words = Arc::new(ceiling_front(
+                                    &family.ceiling,
+                                    &route.plan,
+                                    opened.roots,
+                                    &route.plan.r2_front_answers(opened.commit_ood)?,
+                                    &route.placement,
+                                    &route.host.arena,
+                                )?);
+                                for &id in route.ids {
+                                    senders[id]
+                                        .send((0, Words::Front(Arc::clone(&words))))
+                                        .map_err(|_| "a leaf stopped taking its front")?;
+                                }
+                                Ok(())
+                            })
+                            .as_ref()
+                            .map_err(String::clone)?;
+                        let g = opened.group;
+                        let &(leaf, piece) =
+                            route.destinations.get(g).ok_or("unexpected base group")?;
+                        if route.seen[g].swap(true, Ordering::Relaxed) {
+                            return Err("base opened a group twice".into());
+                        }
+                        let words = group_arena_words(
+                            &route.plan,
+                            g,
+                            opened.argue,
+                            opened.local,
+                            opened.opening,
+                            opened.prepared,
+                        )?;
+                        senders[leaf]
+                            .send((piece, Words::Body(words)))
+                            .map_err(|_| "a leaf stopped taking its base groups".into())
+                    };
+                    if let Err(error) = land() {
+                        let _ = failure.set(error);
+                    }
+                },
+            );
+            eprintln!("E2 BASE OPENED secs={:.3}", started.elapsed().as_secs_f64());
+            drop((senders, selected));
+            let (base, _) = base.map_err(|e| e.to_string())?;
+            if let Some(error) = failure.into_inner() {
+                return Err(error);
+            }
+            if let Some(Err(error)) = routed.get() {
+                return Err(error.clone());
+            }
+            let (first, receivers) = worker
+                .join()
+                .map_err(|_| "the first leaf worder panicked")??;
+            Ok((base, first, receivers))
+        })?;
+        let RoutedBase {
+            mut plan,
+            host,
+            ids,
+            seen,
+            ..
+        } = routed.into_inner().ok_or("base prepared roots missing")??;
+        if seen.iter().any(|seen| !seen.load(Ordering::Relaxed)) {
+            return Err("the family packer missed a base group".into());
+        }
+        block_local_argues(&plan, &base)?;
+        check_commit_answers(&plan, &base)?;
+        plan.install_ceiling_descriptor(host)?;
+        Ok(StreamedBase {
+            proof: base,
+            plan,
+            ids,
+            first,
+            receivers,
+        })
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn prove(
     family: &FamilyProver,
     elf: &[u8],
@@ -386,17 +660,10 @@ fn prove(
 ) -> Result<(), String> {
     use super::super::giant_leaf_poc::Fallbacks;
     use crate::lfm::{
-        last_level,
-        levels_file::BlockLevelsFile,
-        route2_ceiling::{absent_words, ceiling_front},
-        whir_block::{block_leaf_groups, check_commit_answers},
-        wlfm::execute_and_fill,
-        word::base_word,
+        last_level, levels_file::BlockLevelsFile, wlfm::execute_and_fill, word::base_word,
     };
     use multilinear::gpu;
-    use std::sync::OnceLock;
 
-    let (format, options, block_options) = default_block_base()?;
     let FamilyProver {
         ceiling,
         enrollment,
@@ -406,56 +673,16 @@ fn prove(
         ..
     } = family;
     let started = Instant::now();
-    let roots = OnceLock::new();
-    let (base, _) = crate::block_whir::prove_block_whir_local_observed_groups(
-        elf,
-        input,
-        &options,
-        &format,
-        &block_options,
-        &|_, prepared| assert!(roots.set(prepared.to_vec()).is_ok()),
-        &|_| {},
-    )
-    .map_err(|e| e.to_string())?;
-    let roots = roots.into_inner().ok_or("base prepared roots missing")?;
+    let stream::StreamedBase {
+        proof: base,
+        plan,
+        ids,
+        first: mut filled,
+        mut receivers,
+    } = stream::collect(family, elf, input, started)?;
     let statement = base.statement().to_owned();
-    let mut plan = fixed_level_plan(
-        elf.into(),
-        &options,
-        &format,
-        base.statement(),
-        &roots,
-        FixedRequest::Require,
-    )?;
-    let native = plan
-        .r2_classes()
-        .ok_or("this statement has no admitted route-2 classes")?;
-    let ids = pack(native)?;
-    if ids != family.ids {
-        return Err("the admitted statement requires another resident join layout".into());
-    }
-    let branch = usize::from(ids == JOIN7);
-    if ceiling.r2_profile() != plan.r2_profile() {
-        return Err(format!(
-            "family profile {:?} cannot verify {:?}",
-            ceiling.r2_profile(),
-            plan.r2_profile()
-        ));
-    }
-    check_commit_answers(&plan, &base)?;
-    let (host, placement) = plan.ceiling_host(&classes(), None)?;
-    let front = ceiling_front(
-        ceiling,
-        &plan,
-        &base.proof.roots,
-        &plan.r2_front_answers(&base.commit_ood)?,
-        &placement,
-        &host.arena,
-    )?;
-    let all_groups = block_leaf_groups(&plan, &base, 0)?;
-    let mut groups: Vec<_> = all_groups.into_iter().map(Some).collect();
     drop(base);
-    plan.set_ceiling_descriptor(&classes())?;
+    let branch = usize::from(ids == JOIN7);
     let _ = crate::alloc_purge::purge_now();
     let card = card_settle("shape-free one-card entry").ok_or("a CUDA device is required")?;
     let _budget = BudgetRelease;
@@ -466,45 +693,53 @@ fn prove(
         ids.len()
     );
     let mut leaves = Vec::with_capacity(ids.len());
-    for &id in ids {
+    for (position, &id) in ids.iter().enumerate() {
         let start = Instant::now();
-        let (cached, marks) = family.leaf(id)?;
+        let (cached, _) = family.leaf(id)?;
         let rows = cached.screen(&format!("family leaf {id}"), budget)?;
-        let mut arena = front.clone();
-        for (i, slot) in run_spec(id).slots().into_iter().enumerate() {
-            let words = match placement.group_at[slot] {
-                Some(g) => groups[g]
+        let next = ids
+            .get(position + 1)
+            .map(|&next| {
+                let pieces = receivers[next]
                     .take()
-                    .ok_or("a group appeared in two family leaves")?,
-                None => absent_words(marks, i),
-            };
-            if words.len() != (marks[i + 1] - marks[i]) as usize {
-                return Err(format!(
-                    "family leaf {id} slot {slot} has different group arena geometry"
-                ));
+                    .ok_or("a leaf has no witness queue")?;
+                Ok::<_, String>((next, pieces))
+            })
+            .transpose()?;
+        let (proof, next_filled) = std::thread::scope(|scope| {
+            let prepare = next.map(|(next, pieces)| {
+                scope.spawn(move || stream::fill(family, next, pieces, started))
+            });
+            let fallbacks = Fallbacks::read();
+            gpu::reset_reserved_window();
+            let built = commit_level_staged(cached.prebuild.for_proof()?, 1, Clock::default())?;
+            enrollment.leaves[id].check(&built.artifacts)?;
+            let proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
+            if fallbacks.report(&format!("family leaf {id}")) {
+                return Err(format!("family leaf {id} used a host fallback"));
             }
-            arena.extend(words);
-        }
-        let fallbacks = Fallbacks::read();
-        gpu::reset_reserved_window();
-        let built = commit_level_staged(cached.prebuild.for_proof()?, 1, Clock::default())?;
-        enrollment.leaves[id].check(&built.artifacts)?;
-        let filled = execute_and_fill(&cached.program, &[arena], built.artifacts.hasher)?;
-        let proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
-        if fallbacks.report(&format!("family leaf {id}")) {
-            return Err(format!("family leaf {id} used a host fallback"));
-        }
+            eprintln!(
+                "E2 LEAF PROVE block={block} id={id} rows={rows} peak={} secs={:.3}",
+                gpu::reserved_window_peak(),
+                start.elapsed().as_secs_f64()
+            );
+            drop(built);
+            card_settle("shape-free one-card leaf handoff");
+            let wait = Instant::now();
+            let next_filled = prepare
+                .map(|task| task.join().map_err(|_| "a leaf fill panicked")?)
+                .transpose()?;
+            eprintln!(
+                "E2 LEAF PREFETCH id={id} wait={:.3}",
+                wait.elapsed().as_secs_f64()
+            );
+            Ok((proof, next_filled))
+        })?;
         leaves.push((catalog.children[id].clone(), proof));
-        eprintln!(
-            "E2 LEAF PROVE block={block} id={id} rows={rows} peak={} secs={:.3}",
-            gpu::reserved_window_peak(),
-            start.elapsed().as_secs_f64()
-        );
-        drop(built);
-        card_settle("shape-free one-card leaf handoff");
-    }
-    if groups.iter().any(Option::is_some) {
-        return Err("the family packer left base groups unconsumed".into());
+        match next_filled {
+            Some(next) => filled = next,
+            None => break,
+        }
     }
     let rows = join.screen("family join", budget)?;
     let arenas = catalog.join_arenas(ids, &leaves)?;

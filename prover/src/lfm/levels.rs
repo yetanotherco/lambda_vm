@@ -3457,11 +3457,11 @@ pub(super) fn arena_pieces_from_marks(
 
 /// A level streamed over its arena's pieces as they arrive, executed as
 /// `opts` says, then filled; `landed_piece(i)` is told as piece `i` lands.
-pub(super) fn stream_level_over_arenas(
+pub(super) fn stream_level_over_arenas<Words: AsRef<[LfmWord]>>(
     program: &LfmProgram,
     arena_pieces: Vec<super::executor::ArenaPiece>,
     hasher: super::HasherKind,
-    pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
+    pieces: impl IntoIterator<Item = Result<(usize, Words), String>>,
     t0: std::time::Instant,
     opts: StreamOpts,
     mut landed_piece: impl FnMut(usize),
@@ -3475,7 +3475,7 @@ pub(super) fn stream_level_over_arenas(
     }
     let npieces = arena_pieces.len();
     let lens: Vec<u32> = arena_pieces.iter().map(|piece| piece.len).collect();
-    let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
+    let held: Vec<std::cell::OnceCell<Words>> =
         (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
     let mut times = NextStream {
         pieces: npieces,
@@ -3500,7 +3500,7 @@ pub(super) fn stream_level_over_arenas(
             let slot = held.get(i).ok_or("a piece the arena does not have")?;
             slot.set(words)
                 .map_err(|_| "a piece landed twice".to_string())?;
-            let words = slot.get().ok_or("the piece")?;
+            let words = slot.get().ok_or("the piece")?.as_ref();
             let want = lens[i];
             if words.len() != want as usize {
                 return Err(format!(

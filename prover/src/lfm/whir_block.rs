@@ -3746,6 +3746,13 @@ impl WhirBlockPlan {
     /// against are the ceiling verifier's.
     pub(crate) fn set_ceiling_descriptor(&mut self, classes_t: &str) -> Result<(), String> {
         let (host, _) = self.ceiling_host(classes_t, None)?;
+        self.install_ceiling_descriptor(host)
+    }
+
+    pub(in crate::lfm) fn install_ceiling_descriptor(
+        &mut self,
+        host: R2V5Host,
+    ) -> Result<(), String> {
         let l = self
             .route2_leaf
             .as_mut()
