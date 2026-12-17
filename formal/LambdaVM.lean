@@ -22,3 +22,10 @@ public import LambdaVM.Tables.Dvrm
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
+public import LambdaVM.Verifier.LogUp
+public import LambdaVM.Verifier.Commit
+public import LambdaVM.Verifier.Witness
+public import LambdaVM.Verifier.CommitWitness
+public import LambdaVM.Verifier.Statement
+public import LambdaVM.Verifier.Fixed
+public import LambdaVM.Verifier.EqExample
