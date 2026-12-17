@@ -584,7 +584,6 @@ pub(super) fn build_giant_entry(
     leaf_cuts: &[usize],
     block: u64,
 ) -> Result<crate::lfm::route2_key::FixedKeyEntry, String> {
-    use crate::lfm::{last_level::ProofCompression, levels::giant_leaf};
     super::whir_block::validate_fixed_leaf_cuts(leaf_cuts, s0.groups.len())?;
     let (entry, _) = build_entry_with_chain(
         elf,
@@ -596,18 +595,27 @@ pub(super) fn build_giant_entry(
         leaf_cuts,
         block,
         b"cli fixed-key --leaf-cuts",
-        || {
-            giant_leaf::derive(
-                elf,
-                format,
-                s0.view(),
-                leaf_cuts,
-                compression.requested(),
-                compression == ProofCompression::Five,
-            )
-        },
+        || derive_giant_entry_chain(elf, format, s0.view(), leaf_cuts, compression),
     )?;
     Ok(entry)
+}
+
+fn derive_giant_entry_chain(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    leaf_cuts: &[usize],
+    compression: crate::lfm::last_level::ProofCompression,
+) -> Result<crate::lfm::levels::FixedChain, String> {
+    use crate::lfm::{last_level::ProofCompression, levels::giant_leaf};
+    giant_leaf::derive(
+        elf,
+        format,
+        statement,
+        leaf_cuts,
+        compression.requested(),
+        compression == ProofCompression::Five,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,7 +725,7 @@ pub(crate) fn load_entry(
     let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
     // Request c5 when auditing c5w3 so the selector makes the same decision as enrollment.
     let d = derive(elf, format, &s0, Some(compression), e.ceiling, || {
-        use crate::lfm::{last_level::ProofCompression, levels};
+        use crate::lfm::levels;
         if e.leaf_cuts.is_empty() {
             levels::fixed_chain_with_final(
                 elf,
@@ -727,14 +735,7 @@ pub(crate) fn load_entry(
                 e.committed_final(),
             )
         } else {
-            levels::giant_leaf::derive(
-                elf,
-                format,
-                s0.view(),
-                &e.leaf_cuts,
-                compression.requested(),
-                compression == ProofCompression::Five,
-            )
+            derive_giant_entry_chain(elf, format, s0.view(), &e.leaf_cuts, compression)
         }
     })?;
     let named =
@@ -1999,24 +2000,35 @@ mod committed_tests {
         FixedKeyEntry::from_bytes(&e.to_bytes()).expect("a joint committed key")
     }
 
+    // This exercises actual Closing commitments and the join in the audit. A synthetic
+    // stored identity would leave the release derivation untested.
     #[test]
     fn route2_giant_entry_rederives_and_refuses_an_altered_cut() -> Result<(), String> {
         use crate::block_whir::BlockFormat;
-        use crate::lfm::{route2_routing::R2Profile, route2_shape_key::statement_for_shape};
+        use crate::lfm::{
+            route2_key_catalog::{FixedCatalog, authenticate_entry},
+            route2_routing::R2Profile,
+            route2_shape_key::statement_for_shape,
+        };
 
         let elf = include_bytes!("testdata/basic-program.elf");
         let format = BlockFormat::DEFAULT;
         let statement = statement_for_shape(elf, &format, [0, 0, 0, 0, 2, 1], R2Profile::Tight)?;
         let mut entry = build_giant_entry(elf, &format, &statement, COMPRESSION, &[0, 1, 3], 0)?;
-        let (audited, _) = load_entry(&entry.to_bytes(), elf, &format, COMPRESSION)?;
+        let bytes = [entry.to_bytes()];
+        let (audited, _) = load_entry(&bytes[0], elf, &format, COMPRESSION)?;
         assert_eq!(audited.leaf_cuts, [0, 1, 3]);
         assert_eq!(audited.last_id, entry.last_id);
+        let catalog = FixedCatalog::build(&bytes)?;
+        authenticate_entry(&catalog.root, &bytes[0], &catalog.paths[0])?;
 
-        entry.leaf_cuts[1] = 0;
-        let err = load_entry(&entry.to_bytes(), elf, &format, COMPRESSION)
+        entry.leaf_cuts[1] = 2;
+        let altered = entry.to_bytes();
+        assert!(authenticate_entry(&catalog.root, &altered, &catalog.paths[0]).is_err());
+        let err = load_entry(&altered, elf, &format, COMPRESSION)
             .err()
             .expect("an altered cut is refused");
-        assert!(err.contains("fixed leaf cuts"), "{err}");
+        assert!(err.contains(MISMATCH), "{err}");
         Ok(())
     }
 

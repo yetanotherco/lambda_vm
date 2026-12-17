@@ -16,9 +16,6 @@ use crate::tables::types::FE;
 
 use super::super::giant_leaf::{check_children, join_program, prepare, prepare_wrap};
 use super::*;
-pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
-    super::super::giant_leaf::leaf_child(plan, build)
-}
 
 pub(super) struct Block {
     height: u64,

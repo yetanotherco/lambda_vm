@@ -5,7 +5,7 @@ use std::{path::Path, process::Command, sync::OnceLock, time::Instant};
 use multilinear::{gpu, stacked_eval::commit_card_bytes, whir_commit::Commitment};
 use stark::multilinear_table::global_layout;
 
-use super::*;
+use super::{giant_leaf::leaf_child, *};
 use crate::lfm::{
     b3l_tables::{B3lAirs, B3lShape},
     program_cache::ProgramKey,
@@ -846,5 +846,5 @@ fn prove_partial(
         gpu::reserved_window_peak(),
         gpu::reserve_budget(),
     );
-    Ok((join::leaf_child(plan, &build), proof))
+    Ok((leaf_child(plan, &build), proof))
 }

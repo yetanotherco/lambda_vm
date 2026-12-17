@@ -276,7 +276,7 @@ impl Schedule {
                 proof.public_words.len(),
                 gpu::reserved_window_peak(),
             );
-            let child = join::leaf_child(plan, &build);
+            let child = leaf_child(plan, &build);
             drop(build);
             let waited = Instant::now();
             let prepared = pending
