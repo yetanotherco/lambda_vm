@@ -1193,3 +1193,83 @@ fn fixed_public_words_equal_the_plan_and_their_time() {
         );
     }
 }
+
+/// Stage 0 (D-BASENORM): per base group of level 1, the instructions between the group's stage
+/// marks, ordinary leaf (`R2_MODE` unset) and the fixed exact-key leaf ([`R2_FIXED_LEAF_MODE`]),
+/// on every statement of `CENSUS_FILES`. Plan and emission only, no proving. Prints `S0MARK` lines:
+/// `mode file g class stage instrs` (a stage's instructions are those since the previous mark).
+#[test]
+#[ignore = "stage-0 marks: needs CENSUS_ELF + CENSUS_FILES; box CPU only (whole leaf emitted)"]
+fn stage0_group_marks() {
+    use super::super::levels_file::BlockLevelsFile;
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let presets = verifier_presets(format);
+    let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
+    let modes = [None, Some(super::R2_FIXED_LEAF_MODE)];
+    for path in std::env::var("CENSUS_FILES")
+        .expect("CENSUS_FILES")
+        .split(':')
+    {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes = std::fs::read(path).expect("proof");
+        let st = BlockLevelsFile::from_published(&bytes, None)
+            .expect("decode")
+            .1
+            .statement;
+        for mode in modes {
+            // SAFETY: the test runs alone (ignored, named filter); nothing else reads the env.
+            match mode {
+                Some(m) => unsafe { std::env::set_var("ZF_R2_LEAF", m) },
+                None => unsafe { std::env::remove_var("ZF_R2_LEAF") },
+            }
+            let tag = if mode.is_some() { "fixed" } else { "ordinary" };
+            let plan = verifier_plan(&elf, st.view(), &presets).expect("plan");
+            let classes = crate::block_whir::slot_plan::frame_classes(&plan.frame);
+            let groups: Vec<usize> = plan.partition.leaf(0).to_vec();
+            let mut b = plan.closed_block_builder();
+            let mut ends: Vec<usize> = vec![0];
+            let _ = super::stage_marks::take();
+            plan.emit_closed_block_parts(&mut b, |b, _| {
+                ends.push(b.emitted());
+                Ok(())
+            })
+            .expect("emitted");
+            let stages = super::stage_marks::take();
+            let total = b.emitted();
+            drop(b);
+            println!(
+                "S0PLAN {tag} {name} fixed={} groups={} parts={} total={total}",
+                plan.r2_fixed(),
+                groups.len(),
+                ends.len() - 1
+            );
+            // Parts: front, one per group (in `groups` order), the tail.
+            for (pi, w) in ends.windows(2).enumerate() {
+                let (lo, hi) = (w[0], w[1]);
+                let label = if pi == 0 {
+                    "front".to_string()
+                } else if pi <= groups.len() {
+                    let g = groups[pi - 1];
+                    format!(
+                        "g{g} {}",
+                        classes.get(g).copied().flatten().unwrap_or('?')
+                    )
+                } else {
+                    "tail".to_string()
+                };
+                let mut prev = lo;
+                for &(stage, at) in stages.iter().filter(|(_, at)| *at >= lo && *at <= hi) {
+                    println!("S0MARK {tag} {name} {label} {stage} {}", at - prev);
+                    prev = at;
+                }
+                println!("S0MARK {tag} {name} {label} rest {}", hi - prev);
+                println!("S0PART {tag} {name} {label} {}", hi - lo);
+            }
+        }
+    }
+    // SAFETY: as above.
+    unsafe { std::env::remove_var("ZF_R2_LEAF") };
+}

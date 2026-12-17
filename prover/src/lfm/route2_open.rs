@@ -6201,6 +6201,8 @@ pub(crate) fn emit_chain_bounded(
     s: &ChainSetup,
 ) -> ChainOut {
     use super::builder::Bit;
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("pre-chain", b.emitted());
     // D-160-FV-LEVERS piece 2: round 0's openings read their cap node by index (a table a word
     // position) where the node is three words; elsewhere the cap's own mode.
     let cap0 =
@@ -6223,6 +6225,8 @@ pub(crate) fn emit_chain_bounded(
         &cap0,
         Round0Mutation::Honest,
     );
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("chain-r0", b.emitted());
     let first = emit_successor_body(
         b,
         tr,
@@ -6305,6 +6309,8 @@ pub(crate) fn emit_chain_bounded(
             chain_weight = b.emul_add(*power, eq, chain_weight);
         }
     }
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("chain-post-r0", b.emitted());
     ChainOut {
         claim: tail.claim,
         data0: idx.data,

@@ -952,6 +952,8 @@ fn emit_chain(
         "one set of wires per scheduled round"
     );
     assert_eq!(roots.len(), shape.trees_at(0), "one root per round-0 tree");
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark("pre-chain", b.emitted());
     let one = b.ext_const(&FEE::one());
     let (grind_folding, grind_ood, grind_query) = shape.grind;
 
@@ -1004,6 +1006,10 @@ fn emit_chain(
             sent,
             "round {r} carries {sent} sumcheck messages"
         );
+        #[cfg(test)]
+        if r == 1 {
+            super::whir_block::stage_marks::mark("chain-r0", b.emitted());
+        }
 
         #[cfg(test)]
         onechain_steps::mark(b, onechain_steps::Step::Sumcheck { round: r });
@@ -1225,6 +1231,11 @@ fn emit_chain(
         let value = emit_mle_eval(b, sent, &tail_alphas);
         b.assert_eq_ext(final_value, value);
     }
+    #[cfg(test)]
+    super::whir_block::stage_marks::mark(
+        if rounds.len() > 1 { "chain-post-r0" } else { "chain-r0" },
+        b.emitted(),
+    );
 }
 
 /// ★ The final-polynomial round's queries (`whir_chain::verify_final_against`

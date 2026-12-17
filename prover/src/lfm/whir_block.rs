@@ -9457,7 +9457,11 @@ fn emit_leaf_group_inner(
                 .unwrap_or(1),
         );
     }
+    #[cfg(test)]
+    stage_marks::mark("group-setup", b.emitted());
     let ladder = super::whir_poly::emit_challenge_powers(b, alpha, ladder_len);
+    #[cfg(test)]
+    stage_marks::mark("ladder", b.emitted());
 
     let layout = &frame.stack_layouts[g];
     let dw = plan.digest_words();
@@ -9793,6 +9797,8 @@ fn emit_leaf_group_inner(
                     positions_only: r2_positions_only,
                 },
             );
+        #[cfg(test)]
+        stage_marks::mark("routing", b.emitted());
         if plan.route2_leaf.as_ref().is_some_and(|l| !l.replace) {
             let store = routed_store.as_ref().ok_or("route 2: a routed store")?;
             r2_phase_c = Some((
@@ -10121,6 +10127,8 @@ fn emit_leaf_group_inner(
             });
         }
     }
+    #[cfg(test)]
+    stage_marks::mark("typed-bodies", b.emitted());
     let r2_phase_c_replaced = r2_walk.is_some();
     let walk = match (r2_walk.take(), &local) {
         (Some(walk), _) => walk,
