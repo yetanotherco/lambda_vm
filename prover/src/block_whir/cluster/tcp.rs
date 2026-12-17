@@ -2870,8 +2870,9 @@ impl Worker<'_> {
     /// plan is derived: level 1's program and prepared build, then its streamed execution as
     /// its words come in beside this worker's openings, its fill; once the openings are done,
     /// the build committed on this worker's card and its readiness sent ([`Kind::L1Ready`],
-    /// once an attempt). On the coordinator's go ([`Kind::L1Go`]), its level-1 groups proved and
-    /// sent ([`super::l1split::WorkerL1Split`]); on its no, nothing more. A decision that comes
+    /// once an attempt). It starts committing its groups after Ready, then waits for
+    /// the coordinator's go ([`Kind::L1Go`]) before sending their receipts
+    /// ([`super::l1split::WorkerL1Split`]). A decision that comes
     /// before the readiness is a no (the coordinator reached its level 1 first): the share
     /// stops and says it is not ready. `Ok(true)`: the share was proved.
     #[allow(clippy::too_many_arguments)]
@@ -3028,6 +3029,8 @@ impl Worker<'_> {
                 receipts_sent: false,
                 parts_sent: false,
                 inbox: Some(&self.l1_receipts),
+                go: Some(&self.l1_go),
+                decision: None,
             };
             multilinear::gpu::on_indexed_card(card, false, || -> Result<bool, String> {
                 if worker.is_empty() {
@@ -3041,27 +3044,22 @@ impl Worker<'_> {
                 }
                 send_ready(true)?;
                 let ready_at = t.elapsed().as_secs_f64();
-                let go = self
-                    .l1_go
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .recv_timeout(wait)
-                    .ok()
-                    .and_then(|bytes| wire::decode::<super::l1split::L1FlagMsg>(&bytes).ok())
-                    .is_some_and(|msg| msg.plan == digest && msg.yes);
-                let decided_at = t.elapsed().as_secs_f64();
-                if !go {
-                    eprintln!(
-                        "LEVEL1 SHARE: ready at {ready_at:.3}, the coordinator said no at {decided_at:.3}"
-                    );
-                    return Ok(false);
-                }
                 let proved =
                     crate::lfm::levels::level1_share_prove(&build, &worker, filled, &mut end);
-                if let Err(error) = &proved {
-                    eprintln!("LEVEL1 SHARE: the proof failed after the go: {error}");
+                if proved.is_err() {
                     end.abstain();
                 }
+                let decided_at = match end.decision {
+                    Some((at, true)) => at.duration_since(t).as_secs_f64(),
+                    Some((at, false)) => {
+                        eprintln!(
+                            "LEVEL1 SHARE: ready at {ready_at:.3}, the coordinator said no at {:.3}",
+                            at.duration_since(t).as_secs_f64()
+                        );
+                        return Ok(false);
+                    }
+                    None => f64::NAN,
+                };
                 proved?;
                 eprintln!(
                     "LEVEL1 SHARE worker {worker:?} of {} groups: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {filled_at:.3} (fill {:.3}) | committed {committed:.3} ready {ready_at:.3} go {decided_at:.3} proved {:.3}",
