@@ -51,15 +51,8 @@ pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
 }
 
 fn join_program(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<LfmProgram, String> {
+    check_children(plan, children)?;
     let layout = plan.child_layout();
-    if children.len() != plan.partition().num_leaves()
-        || children.len() < 2
-        || children.iter().any(|child| {
-            child.artifacts.prep != WlfmPrep::Closing || child.num_public_words != layout.total()
-        })
-    {
-        return Err("the fixed join requires every enrolled Closing leaf".into());
-    }
     let mut builder = wlfm_leg_builder();
     if let Some(cap) = plan.cap_mux() {
         builder = builder.with_cap_mux(cap);
@@ -73,13 +66,57 @@ fn join_program(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<LfmProg
     finish_program(builder).map(|program| program.with_lean_tail(level_lean_tail(1)))
 }
 
-fn build(
+fn check_children(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<(), String> {
+    if children.len() != plan.partition().num_leaves()
+        || children.len() < 2
+        || children.iter().any(|child| {
+            child.artifacts.prep != WlfmPrep::Closing
+                || child.num_public_words != plan.child_layout().total()
+        })
+    {
+        return Err("the fixed join requires every enrolled Closing leaf".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct JoinCache(Option<JoinEntry>);
+
+struct JoinEntry {
+    key: ProgramKey,
+    program: LfmProgram,
+    prebuild: WlfmPrebuild,
+}
+
+fn join_key(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> ProgramKey {
+    // The ordered child program IDs bind their complete Closing shapes and
+    // prepared roots. The plan key also pins the enrolled statement/layout.
+    let settings = format!(
+        "{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+        plan.cap_mux(),
+        level_rate(),
+        levers_bound(REQUESTED.last(), ChainKind::FixedClosing, 1, false),
+        level_rounds(plan),
+        level_lean_tail(1),
+        wlfm::chunk_log(),
+        wlfm::narrow_commit(),
+        wlfm::chip_records(),
+    );
+    let mut words: Vec<&[u8]> = vec![VERSION, plan.id(), settings.as_bytes()];
+    words.extend(
+        children
+            .iter()
+            .map(|child| child.artifacts.program_id.as_slice()),
+    );
+    ProgramKey::of("giant-leaf-join-1", &words)
+}
+
+fn prepare(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
     index: usize,
-    on_host: bool,
-) -> Result<WlfmBuild, String> {
-    let mut pre = prepare_as_level_bound(
+) -> Result<WlfmPrebuild, String> {
+    prepare_as_level_bound(
         REQUESTED.stop(),
         index,
         REQUESTED.last(),
@@ -87,14 +124,66 @@ fn build(
         |rate, levers| {
             prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
         },
-    )?;
+    )
+}
+
+fn build(
+    plan: &WhirBlockPlan,
+    program: &LfmProgram,
+    index: usize,
+    on_host: bool,
+) -> Result<WlfmBuild, String> {
+    let pre = prepare(plan, program, index)?;
     if on_host {
         return pre.commit(StackPlace::Host);
     }
-    if wlfm::narrow_commit() {
-        pre.hold_narrow_packs();
-    }
     commit_level_staged(pre, index, Clock::default())
+}
+
+fn check_join_budget(
+    plan: &WhirBlockPlan,
+    program: &LfmProgram,
+    budget: u64,
+) -> Result<usize, String> {
+    let cost = price(&shape(plan, program, ChainKind::FixedClosing)?, budget)?;
+    if cost.rows > ROW_LIMIT || cost.peak > budget {
+        return Err("the fixed join exceeds the row or card gate".into());
+    }
+    Ok(cost.rows)
+}
+
+fn prepare_join<'a>(
+    plan: &WhirBlockPlan,
+    children: &[&WlfmChild],
+    budget: u64,
+    cache: Option<&'a mut JoinCache>,
+    fresh: &'a mut Option<LfmProgram>,
+) -> Result<(&'a LfmProgram, WlfmPrebuild, usize), String> {
+    check_children(plan, children)?;
+    if let Some(cache) = cache {
+        let key = join_key(plan, children);
+        let hit = cache.0.as_ref().is_some_and(|entry| entry.key == key);
+        println!("GIANT JOIN CACHE hit={hit}");
+        let rows;
+        let entry = if hit {
+            let entry = cache.0.as_ref().expect("the matching join entry");
+            rows = check_join_budget(plan, &entry.program, budget)?;
+            entry
+        } else {
+            let program = join_program(plan, children)?;
+            rows = check_join_budget(plan, &program, budget)?;
+            let prebuild = prepare(plan, &program, 1)?;
+            cache.0.insert(JoinEntry {
+                key,
+                program,
+                prebuild,
+            })
+        };
+        return Ok((&entry.program, entry.prebuild.copy_closing_prebuild(), rows));
+    }
+    let program = fresh.insert(join_program(plan, children)?);
+    let rows = check_join_budget(plan, program, budget)?;
+    Ok((program, prepare(plan, program, 1)?, rows))
 }
 
 fn execute(
@@ -156,6 +245,7 @@ pub(super) fn prove(
     out: &Path,
     started: Instant,
     base_chains: usize,
+    cache: Option<&mut JoinCache>,
 ) -> Result<(), String> {
     let join_started = Instant::now();
     let before = Fallbacks::read();
@@ -164,22 +254,28 @@ pub(super) fn prove(
         .map(|(_, p)| chains(&p.proof, &p.prepared))
         .collect();
     let children: Vec<_> = leaves.iter().map(|(child, _)| child).collect();
-    let program = join_program(plan, &children)?;
-    let cost = price(&shape(plan, &program, ChainKind::FixedClosing)?, budget)?;
-    if cost.rows > ROW_LIMIT || cost.peak > budget {
-        return Err("the fixed join exceeds the row or card gate".into());
-    }
+    let mut fresh = None;
+    let (program, prebuild, rows) = prepare_join(plan, &children, budget, cache, &mut fresh)?;
+    let setup_secs = join_started.elapsed().as_secs_f64();
+    let stage = Instant::now();
     let arenas = leaves
         .iter()
         .map(|(child, proof)| wlfm_leg_arena(child, proof))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut level = build(plan, &program, 1, false)?;
-    let mut proof = execute(&program, &level, &arenas)?;
+    let arena_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let mut level = commit_level_staged(prebuild, 1, Clock::default())?;
+    let commit_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let filled = wlfm::execute_and_fill(program, &arenas, level.artifacts.hasher)?;
+    let fill_secs = stage.elapsed().as_secs_f64();
+    let stage = Instant::now();
+    let mut proof = wlfm::prove_wlfm_traces_as(&level, filled, true, WlfmProving::Streamed)?;
+    let prove_secs = stage.elapsed().as_secs_f64();
     let join_chains = chains(&proof.proof, &proof.prepared);
     println!(
-        "GIANT JOIN secs={:.3} rows={} chains={join_chains}",
+        "GIANT JOIN secs={:.3} rows={rows} chains={join_chains} setup={setup_secs:.3} arena={arena_secs:.3} commit={commit_secs:.3} execute_fill={fill_secs:.3} prove={prove_secs:.3}",
         join_started.elapsed().as_secs_f64(),
-        cost.rows
     );
     before.report("join");
     let refusals = std::env::var_os("GIANT_REFUSALS")
@@ -236,7 +332,7 @@ pub(super) fn prove(
                 index - 1
             );
             if let Some((program, arenas)) = refusals {
-                check_refusals(plan, &program, &arenas, statement.groups.len())?;
+                check_refusals(plan, program, &arenas, statement.groups.len())?;
             }
             return Ok(());
         }

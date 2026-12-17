@@ -280,6 +280,7 @@ fn giant_leaf_poc() -> Result<(), String> {
         }
         let peer = session::Peer::start(socket.as_ref())?;
         let mut cache = LeafCache::resident(cuts.len() - 1);
+        let mut join_cache = join::JoinCache::default();
         return session::serve(socket.as_ref(), |path| {
             prove_block(
                 &elf,
@@ -287,7 +288,7 @@ fn giant_leaf_poc() -> Result<(), String> {
                 None,
                 Some(Path::new(path)),
                 &mut cache,
-                Some(&peer),
+                Some((&peer, &mut join_cache)),
             )
         });
     }
@@ -342,7 +343,7 @@ fn prove_block(
     selection: Option<usize>,
     join_path: Option<&Path>,
     cache: &mut LeafCache,
-    peer: Option<&session::Peer>,
+    resident: Option<(&session::Peer, &mut join::JoinCache)>,
 ) -> Result<(), String> {
     if join_path.is_some() && (selection.is_some() || cuts != join::Block::from_env()?.cuts) {
         return Err("the joined run requires the enrolled leaves in order".into());
@@ -416,6 +417,7 @@ fn prove_block(
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| e.to_string())?;
         write(&work.join("base"), &bytes)?;
         drop(bytes);
+        let peer = resident.as_ref().map(|(peer, _)| *peer);
         let leaves = prove_waves(&plan, &snapshot.0, cuts, budget, &work, cache, peer)?;
         drop(snapshot);
         join::prove(
@@ -426,6 +428,7 @@ fn prove_block(
             path,
             started,
             base_chains,
+            resident.map(|(_, cache)| cache),
         )?;
         return Ok(());
     }
