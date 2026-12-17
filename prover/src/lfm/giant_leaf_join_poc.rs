@@ -1,4 +1,4 @@
-//! Fixed two-leaf join and independent CPU enrollment for block 26617684.
+//! Fixed multi-leaf join and independent CPU enrollment for the two giant blocks.
 
 use std::path::Path;
 
@@ -9,6 +9,7 @@ use crate::lfm::{
     last_level,
     levels_file::BlockLevelsFile,
     route2_fixed::FixedVerifier,
+    route2_key::FixedKeyEntry,
     route2_key_build,
     whir_block::{finish_program, fixed_leaf_partition},
     wlfm_leg::{emit_wlfm_leg, wlfm_leg_builder},
@@ -17,8 +18,21 @@ use crate::tables::types::FE;
 
 use super::*;
 
-pub(super) const CUTS: [usize; 3] = [0, 21, 34];
-const BLOCK: u64 = 26617684;
+pub(super) struct Block {
+    height: u64,
+    pub cuts: &'static [usize],
+}
+
+impl Block {
+    pub fn from_env() -> Result<Self, String> {
+        match std::env::var("GIANT_BLOCK").as_deref() {
+            Ok("26617684") => Ok(Self { height: 26617684, cuts: &[0, 21, 34] }),
+            Ok("26622548") => Ok(Self { height: 26622548, cuts: &[0, 36, 57, 68, 79, 91] }),
+            _ => Err("GIANT_BLOCK must name 26617684 or 26622548".into()),
+        }
+    }
+}
+
 const VERSION: &[u8] = b"ZF-FIXED-LEAF-JOIN-1";
 const REQUESTED: ProofCompression = ProofCompression::Five;
 
@@ -32,12 +46,13 @@ pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
 
 fn join_program(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<LfmProgram, String> {
     let layout = plan.child_layout();
-    if children.len() != CUTS.len() - 1
+    if children.len() != plan.partition().num_leaves()
+        || children.len() < 2
         || children.iter().any(|child| {
             child.artifacts.prep != WlfmPrep::Closing || child.num_public_words != layout.total()
         })
     {
-        return Err("the fixed join requires the two enrolled Closing leaves".into());
+        return Err("the fixed join requires every enrolled Closing leaf".into());
     }
     let mut builder = wlfm_leg_builder();
     if let Some(cap) = plan.cap_mux() {
@@ -89,14 +104,15 @@ fn check_refusals(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
+    group_count: usize,
 ) -> Result<(), String> {
     let invalid_cuts: [(&str, &[usize]); 3] = [
-        ("missing group", &[1, 21, 34]),
-        ("duplicate boundary", &[0, 21, 21, 34]),
-        ("reordered boundary", &[0, 22, 21, 34]),
+        ("missing group", &[1, 21, group_count]),
+        ("duplicate boundary", &[0, 21, 21, group_count]),
+        ("reordered boundary", &[0, 22, 21, group_count]),
     ];
     for (name, cuts) in invalid_cuts {
-        if fixed_leaf_partition(cuts, CUTS[2]).is_ok() {
+        if fixed_leaf_partition(cuts, group_count).is_ok() {
             return Err(format!("the fixed join admitted a partition with {name}"));
         }
         println!("GIANT REFUSED {name} at partition admission");
@@ -132,8 +148,12 @@ pub(super) fn prove(
     leaves: Vec<(WlfmChild, WlfmProof)>,
     budget: u64,
     out: &Path,
+    started: Instant,
+    base_chains: usize,
 ) -> Result<(), String> {
-    let started = Instant::now();
+    let join_started = Instant::now();
+    let before = Fallbacks::read();
+    let leaf_chains: Vec<_> = leaves.iter().map(|(_, p)| chains(&p.proof, &p.prepared)).collect();
     let children: Vec<_> = leaves.iter().map(|(child, _)| child).collect();
     let program = join_program(plan, &children)?;
     let cost = price(&shape(plan, &program, ChainKind::FixedClosing)?, budget)?;
@@ -146,13 +166,18 @@ pub(super) fn prove(
         .collect::<Result<Vec<_>, _>>()?;
     let mut level = build(plan, &program, 1, false)?;
     let mut proof = execute(&program, &level, &arenas)?;
-    println!("GIANT JOIN secs={:.3}", started.elapsed().as_secs_f64());
-    check_refusals(plan, &program, &arenas)?;
-    drop((leaves, program, arenas));
+    let join_chains = chains(&proof.proof, &proof.prepared);
+    println!("GIANT JOIN secs={:.3} rows={} chains={join_chains}", join_started.elapsed().as_secs_f64(), cost.rows);
+    before.report("join");
+    let refusals = std::env::var_os("GIANT_REFUSALS").is_some().then_some((program, arenas));
+    drop(leaves);
+    let mut upper_chains = Vec::new();
 
     // The joined level is the first of the usual one-parent wrapping chain.
-    // The two Closing leaf proofs stay beneath it, in the join's private witness.
+    // The Closing leaf proofs stay beneath it, in the join's private witness.
     for index in 2..=MAX_LEVELS {
+        let wrap_started = Instant::now();
+        let before = Fallbacks::read();
         let child = child_of_build(plan, &level, index - 1);
         let (program, _) = next_program(&child, index, false)?;
         let arenas = [wlfm_leg_arena(&child, &proof)?];
@@ -160,6 +185,10 @@ pub(super) fn prove(
         let _ = crate::alloc_purge::purge_now();
         level = build(plan, &program, index, false)?;
         proof = execute(&program, &level, &arenas)?;
+        let count = chains(&proof.proof, &proof.prepared);
+        upper_chains.push(count);
+        println!("GIANT WRAP index={index} secs={:.3} chains={count}", wrap_started.elapsed().as_secs_f64());
+        before.report(&format!("wrap={index}"));
         if !level_more(REQUESTED.stop(), index, &level) {
             let compression = chain_compression(REQUESTED, &level.artifacts);
             let body = last_level::encode_wrap(plan, &level.artifacts, &proof, &[])?;
@@ -169,14 +198,20 @@ pub(super) fn prove(
             };
             let mut bytes = VERSION.to_vec();
             bytes.extend(file.to_fixed_published_bytes(compression)?);
-            std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+            write(out, &bytes)?;
+            let reloaded = read(out)?;
+            BlockLevelsFile::from_fixed_published(body_of(&reloaded)?, Some(compression))?;
+            let elapsed = started.elapsed().as_secs_f64();
+            let m = base_chains + join_chains + leaf_chains.iter().sum::<usize>()
+                + upper_chains.iter().sum::<usize>();
+            println!("GIANT CHAINS M={m} base={base_chains} leaves={leaf_chains:?} join={join_chains} upper={upper_chains:?}");
             println!(
-                "GIANT FILE compression={} bytes={} join_and_wrap_secs={:.3} wraps={}",
-                compression.word(),
-                bytes.len(),
-                started.elapsed().as_secs_f64(),
-                index - 1
+                "GIANT FILE compression={} bytes={} driver_secs={elapsed:.3} wraps={}",
+                compression.word(), bytes.len(), index - 1
             );
+            if let Some((program, arenas)) = refusals {
+                check_refusals(plan, &program, &arenas, statement.groups.len())?;
+            }
             return Ok(());
         }
     }
@@ -240,70 +275,89 @@ fn derive(
     Err("the enrolled fixed join has no final wrap".into())
 }
 
-pub(super) fn verify(elf: &[u8], path: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let body = bytes
-        .strip_prefix(VERSION)
-        .ok_or("the proof has no fixed-leaf join version")?;
-    let (compression, file) = BlockLevelsFile::from_fixed_published(body, None)?;
+fn body_of(bytes: &[u8]) -> Result<&[u8], String> {
+    bytes.strip_prefix(VERSION).ok_or_else(|| "the proof has no fixed-leaf join version".into())
+}
+
+pub(super) fn enroll(elf: &[u8], ordinary: &Path, key: &Path, block: Block) -> Result<(), String> {
+    let (_, file) = BlockLevelsFile::from_published(&read(ordinary)?, None)?;
     let (format, _, _) = default_block_base()?;
     let started = Instant::now();
+    let chain = derive(elf, &format, &file.statement, block.cuts)?;
     let (entry, _) = route2_key_build::build_entry_with_chain(
         elf,
         &format,
         &file.statement,
-        compression,
-        BLOCK,
+        chain.compression,
+        block.height,
         VERSION,
-        || derive(elf, &format, &file.statement, &CUTS),
+        || Ok(chain),
     )?;
-    let key = entry.to_bytes();
-    println!(
-        "GIANT KEY secs={:.3} bytes={}",
-        started.elapsed().as_secs_f64(),
-        key.len()
-    );
+    let bytes = entry.to_bytes();
+    write(key, &bytes)?;
+    println!("GIANT KEY secs={:.3} bytes={}", started.elapsed().as_secs_f64(), bytes.len());
+    Ok(())
+}
+
+pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> {
+    let bytes = read(path)?;
+    let body = body_of(&bytes)?;
+    let (format, _, _) = default_block_base()?;
     let started = Instant::now();
-    let loaded = FixedVerifier::load_as(&key, elf, &format, compression, false)?;
+    let key = read(key)?;
+    let entry = FixedKeyEntry::from_bytes(&key)?;
+    let loaded = FixedVerifier::load_as(&key, elf, &format, entry.compression, false)?;
     if !loaded.keyed {
         return Err("the fixed join verifier did not load its enrolled root directly".into());
     }
-    println!("GIANT KEY LOAD secs={:.3}", started.elapsed().as_secs_f64());
+    println!("GIANT KEY LOAD secs={:.6} keyed=true", started.elapsed().as_secs_f64());
     let started = Instant::now();
     loaded.verify_file(body)?;
+    println!("GIANT KEY PRIME secs={:.6}", started.elapsed().as_secs_f64());
+    for sample in 1..=5 {
+        let started = Instant::now();
+        loaded.verify_file(body)?;
+        println!("GIANT KEY VERIFY sample={sample} secs={:.6}", started.elapsed().as_secs_f64());
+    }
+
+    let (_, file) = BlockLevelsFile::from_fixed_published(body, Some(entry.compression))?;
+    let enrolled = crate::lfm::levels_file::statement_from_bytes(&entry.last_level)?;
+    if file.statement.public_output != enrolled.public_output {
+        return Err("the proved output differs from the independently enrolled output".into());
+    }
+    let started = Instant::now();
+    loaded.fixed_route(file.statement.view())?;
     println!(
-        "GIANT KEY VERIFY secs={:.6}",
-        started.elapsed().as_secs_f64()
+        "GIANT ADMISSION secs={:.6} output_bytes={} matches_enrollment=true",
+        started.elapsed().as_secs_f64(),
+        file.statement.public_output.len(),
     );
+
+    let mut corrupt = body.to_vec();
+    let flip = corrupt.len() / 2;
+    corrupt[flip] ^= 1;
+    let why = loaded.verify_file(&corrupt).expect_err("a corrupted proof verified");
+    println!("GIANT REFUSED corrupt byte {flip}: {why}");
     let mut mismatched = entry;
     mismatched.last_id[0] ^= 1;
-    if FixedVerifier::load_as(&mismatched.to_bytes(), elf, &format, compression, false).is_ok() {
+    if FixedVerifier::load_as(&mismatched.to_bytes(), elf, &format, mismatched.compression, false)
+        .is_ok()
+    {
         return Err("the keyed loader accepted a mismatched root identity".into());
     }
     println!("GIANT REFUSED wrong root key at keyed load");
-    let started = Instant::now();
-    let other = derive(elf, &format, &file.statement, &[0, 20, 34])?;
-    let other_compression = other.compression;
-    let (other, _) = route2_key_build::build_entry_with_chain(
-        elf,
-        &format,
-        &file.statement,
-        other_compression,
-        BLOCK,
-        VERSION,
-        || Ok(other),
-    )?;
-    let wrong_key =
-        FixedVerifier::load_as(&other.to_bytes(), elf, &format, other_compression, false)?;
-    if !wrong_key.keyed {
-        return Err("the alternate enrollment did not load keyed".into());
+    if std::env::var_os("GIANT_REFUSALS").is_some() && mismatched.provenance.block == 26617684 {
+        let other = derive(elf, &format, &file.statement, &[0, 20, 34])?;
+        let other_compression = other.compression;
+        let (other, _) = route2_key_build::build_entry_with_chain(
+            elf, &format, &file.statement, other_compression, 26617684, VERSION, || Ok(other),
+        )?;
+        let wrong_key = FixedVerifier::load_as(&other.to_bytes(), elf, &format, other_compression, false)?;
+        if !wrong_key.keyed {
+            return Err("the alternate enrollment did not load keyed".into());
+        }
+        let why = wrong_key.verify_file(body).expect_err("the proof verified under the other cut");
+        println!("GIANT REFUSED alternate key: {why}");
     }
-    let why = wrong_key
-        .verify_file(body)
-        .expect_err("the proof verified under the other cut");
-    println!(
-        "GIANT REFUSED alternate key after {:.3}s: {why}",
-        started.elapsed().as_secs_f64()
-    );
     Ok(())
 }

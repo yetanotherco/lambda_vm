@@ -8007,6 +8007,6 @@ mod fixed_decision_tests {
     }
 }
 
-#[cfg(all(test, feature = "route2-160", feature = "parallel", feature = "cuda"))]
+#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
 #[path = "giant_leaf_poc.rs"]
 mod giant_leaf_poc;
