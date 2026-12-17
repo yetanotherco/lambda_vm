@@ -1250,7 +1250,7 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 /// fixed program, and the carried one costs about 27.5 rows a capacity column against 17 native.
 /// Returns a replaced group's carried capacity `nmax`, `None` for a group that keeps the native
 /// absorb. `table_cols` are the group's tables' column counts in member order; `f_cap` the
-/// entry's cap for this F position (the default's single cap or D7's tight vector).
+/// entry's cap for this F position (the common F column cap).
 ///
 /// The last K, selected by POSITION (`last_k`: the tuple's last K group, as `routed_groups`
 /// selects its routed stream; review R-ROUTE2-LASTK M1, the lead's ruling): its count is
@@ -1280,7 +1280,7 @@ pub(crate) fn replace_cap(
 
 /// The replacing mode's admission at an entry's caps (prover and verifier derive it from the
 /// admitted frame): per group its carried capacity ([`replace_cap`]; `stair` = the staircase entry,
-/// D7's tight F caps by (F count, position)), or `None` where the native absorb is kept. A group
+/// the same F column cap in every geometry), or `None` where the native absorb is kept. A group
 /// whose columns exceed its capacity, or with a member wider than twice it (a slot read past the
 /// doubled stream), is refused by name: such a statement is not this entry's.
 pub(crate) fn carried_caps(

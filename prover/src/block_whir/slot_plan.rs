@@ -7072,7 +7072,7 @@ mod tests {
         let column_budget = 643;
         assert_eq!(cols.iter().sum::<usize>(), column_budget);
         assert_eq!(
-            carried_caps(&[Some('P')], &[cols], true),
+            carried_caps(&[Some('P')], &[cols]),
             Ok(vec![Some(column_budget)])
         );
 
