@@ -11,7 +11,7 @@
 //! The program fixes candidate consumption. If all candidates for a coordinate miss, the host
 //! redraws and the machine has no witness.
 
-use crate::tables::types::FE;
+use crate::tables::types::{EXT_DEGREE, FE};
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, WrapHash};
@@ -130,20 +130,14 @@ impl TranscriptReplay {
 
     /// Absorb one 32-byte commitment: its words' `u32` halves.
     pub fn append_root_cells(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        let mut halves = Vec::with_capacity(4 * cells.len());
-        for c in cells {
-            halves.extend_from_slice(&b.unpack(*c));
-        }
+        let halves = edsl::node_halves(b, cells);
         self.append_halves(&halves);
     }
 
     /// [`Self::append_root_cells`] where the cursor is not 4-byte aligned — the
     /// statement leg's position.
     pub fn append_root_cells_misaligned(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        let mut halves = Vec::with_capacity(4 * cells.len());
-        for c in cells {
-            halves.extend_from_slice(&b.unpack(*c));
-        }
+        let halves = edsl::node_halves(b, cells);
         self.append_halves_misaligned(&halves);
     }
 
@@ -162,9 +156,9 @@ impl TranscriptReplay {
         self.append_halves(&halves);
     }
 
-    /// Absorb the three coordinates in order 0, 1, 2 as one host call. Each streams eight
-    /// big-endian bytes.
-    pub fn append_ext(&mut self, b: &mut LfmBuilder, coords: [Felt; 3]) {
+    /// Absorb the `EXT_DEGREE` coordinates in order 0, 1, .. as one host call. Each streams
+    /// eight big-endian bytes.
+    pub fn append_ext(&mut self, b: &mut LfmBuilder, coords: [Felt; EXT_DEGREE]) {
         for c in coords {
             self.append_felt(b, c);
         }
@@ -228,15 +222,23 @@ impl TranscriptReplay {
     /// what `sample()` returns.
     fn squeeze(&mut self, b: &mut LfmBuilder) -> (edsl::WrapDigest, [Cell; DIGEST_WORDS]) {
         let packed = self.pack_segment(b);
-        let (plain, rev) = edsl::wrap_hash_bytes_with_rev(b, &packed, self.segment_len);
+        let (plain, rev, carry) = edsl::wrap_squeeze(b, &packed, self.segment_len);
         // The transcript absorbs the reversed bytes into a freshly reset hasher,
         // so they are the WHOLE of the next segment, not a suffix of this one.
-        let mut halves = Vec::with_capacity(SQUEEZE_HALVES);
+        // Under `blake2b-320` the sponge first re-absorbs the digest's last 8 bytes
+        // (`Blake2b320Sponge`): the tail word's two lanes open the next segment.
+        let mut halves = Vec::with_capacity(SQUEEZE_HALVES + 2);
+        let mut len = SQUEEZE_LEN;
+        if let Some(tail) = carry {
+            let lanes = b.unpack(tail);
+            halves.extend_from_slice(&lanes[..2]);
+            len += 8;
+        }
         for w in rev {
             halves.extend_from_slice(&b.unpack(w));
         }
         self.segment = vec![Append::Bytes { halves }];
-        self.segment_len = SQUEEZE_LEN;
+        self.segment_len = len;
         (plain, rev)
     }
 
@@ -300,12 +302,11 @@ impl TranscriptReplay {
         felt_of_candidates(b, &candidates)
     }
 
-    /// Draw a cubic extension in the host's coordinate order 0, 1, 2.
+    /// Draw an extension element in the host's coordinate order 0, 1, .. (`from_fn` calls in
+    /// index order).
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        let a0 = self.sample_felt(b);
-        let a1 = self.sample_felt(b);
-        let a2 = self.sample_felt(b);
-        b.pack_ext(a0, a1, a2)
+        let coords: [Felt; EXT_DEGREE] = core::array::from_fn(|_| self.sample_felt(b));
+        b.pack_ext(coords)
     }
 
     /// Take the low `nbits ≤ 32` of one candidate. At a power-of-two bound the host rejection
@@ -329,6 +330,13 @@ impl TranscriptReplay {
     pub fn state(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
         let packed = self.pack_segment(b);
         edsl::wrap_hash_bytes(b, &packed, self.segment_len)
+    }
+
+    /// [`Self::state`] at the node width ([`edsl::wrap_hash_bytes_wide`]): the binding state a
+    /// statement publishes. 40 bytes under `blake2b-320`, [`Self::state`] otherwise.
+    pub fn state_wide(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
+        let packed = self.pack_segment(b);
+        edsl::wrap_hash_bytes_wide(b, &packed, self.segment_len)
     }
 
     /// Emit-time buffer position, for tests that pin the consumption schedule.
@@ -548,7 +556,8 @@ pub fn reject_probability_per_candidate() -> f64 {
     ((1u64 << 32) - 1) as f64 / 2f64.powi(64)
 }
 
-/// Union bound for a one-candidate schedule. Count three base draws per cubic-extension challenge.
+/// Union bound for a one-candidate schedule. Count `EXT_DEGREE` base draws per extension challenge
+/// (three on the cubic, four under `ext4`).
 pub fn reject_probability_per_proof(base_draws: usize) -> f64 {
     base_draws as f64 * reject_probability_per_candidate()
 }

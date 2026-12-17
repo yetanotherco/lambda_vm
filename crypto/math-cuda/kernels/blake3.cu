@@ -26,7 +26,7 @@
 // themselves do not move.
 
 #include <cstdint>
-#include "goldilocks.cuh"
+#include "extension.cuh"
 
 // 7 = standard BLAKE3. `blake3_whir.cu` defines it too before including this.
 #ifndef BLAKE3_ROUNDS
@@ -382,7 +382,7 @@ extern "C" __global__ void blake3_leaves_base_row_pair_batched(
 
 // Goldilocks EXT3 leaf hashing, one leaf per bit-reversed row. Components live
 // in three separate base-field slabs: column `c` component `k` is at
-// `columns_base_ptr[(c*3 + k)*col_stride + br]`, and per-element bytes are
+// `columns_base_ptr[(c*EXT_DEGREE + k)*col_stride + br]`, and per-element bytes are
 // `[comp0, comp1, comp2]` each 8 big-endian bytes (matching
 // `FieldElement::<Ext3>::write_bytes_be`).
 // Twin of `keccak256_leaves_ext3_batched` (`keccak.cu`).
@@ -401,8 +401,8 @@ extern "C" __global__ void blake3_leaves_ext3_batched(
     h.init();
     for (uint64_t c = 0; c < num_cols; ++c) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            h.push_felt(columns_base_ptr[(c * 3 + (uint64_t)k) * col_stride + br]);
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            h.push_felt(columns_base_ptr[(c * EXT_DEGREE + (uint64_t)k) * col_stride + br]);
         }
     }
     h.finalize(hashed_leaves_out + tid * 32);
@@ -430,14 +430,14 @@ extern "C" __global__ void blake3_comp_poly_leaves_ext3(
     h.init();
     for (uint64_t p = 0; p < num_parts; ++p) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            h.push_felt(parts_base_ptr[(p * 3 + (uint64_t)k) * col_stride + br_0]);
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            h.push_felt(parts_base_ptr[(p * EXT_DEGREE + (uint64_t)k) * col_stride + br_0]);
         }
     }
     for (uint64_t p = 0; p < num_parts; ++p) {
         #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-            h.push_felt(parts_base_ptr[(p * 3 + (uint64_t)k) * col_stride + br_1]);
+        for (int k = 0; k < EXT_DEGREE; ++k) {
+            h.push_felt(parts_base_ptr[(p * EXT_DEGREE + (uint64_t)k) * col_stride + br_1]);
         }
     }
     h.finalize(leaves_out + tid * 32);
@@ -452,44 +452,44 @@ extern "C" __global__ void blake3_comp_poly_leaves_ext3(
 // same shape as a Merkle parent but at a different length.
 // Twin of `keccak_fri_leaves_ext3` (`keccak.cu`).
 extern "C" __global__ void blake3_fri_leaves_ext3(
-    const uint64_t *evals_interleaved,  // 3 * num_evals u64s (ext3 interleaved)
+    const uint64_t *evals_interleaved,  // EXT_DEGREE * num_evals u64s (ext3 interleaved)
     uint64_t num_leaves,                 // = num_evals / 2
     uint8_t *leaves_out) {
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= num_leaves) return;
 
-    const uint64_t *left = evals_interleaved + 2 * tid * 3;  // 3 u64s
-    const uint64_t *right = left + 3;
+    const uint64_t *left = evals_interleaved + 2 * tid * EXT_DEGREE;  // 3 u64s
+    const uint64_t *right = left + EXT_DEGREE;
 
     Blake3Chain h;
     h.init();
     #pragma unroll
-    for (int i = 0; i < 3; ++i) h.push_felt(left[i]);
+    for (int i = 0; i < EXT_DEGREE; ++i) h.push_felt(left[i]);
     #pragma unroll
-    for (int i = 0; i < 3; ++i) h.push_felt(right[i]);
+    for (int i = 0; i < EXT_DEGREE; ++i) h.push_felt(right[i]);
     h.finalize(leaves_out + tid * 32);
 }
 
 // FRI GROUP-leaf hashing (S3): leaf `tid` hashes the `group` consecutive ext3
 // values `evals[tid*group .. (tid+1)*group]` of an interleaved eval vector (the
-// `3*group` contiguous u64s at `evals_interleaved + tid*group*3`), each as its
+// `EXT_DEGREE*group` contiguous u64s at `evals_interleaved + tid*group*EXT_DEGREE`), each as its
 // canonical big-endian components. The host `Batched` leaf over the group; at
 // `group = 2` exactly `blake3_fri_leaves_ext3`'s message. A group of 2^d values
 // is 24*2^d bytes, several blocks from d = 2 on — the chain handles any length.
 // Twin of `keccak_fri_group_leaves_ext3`.
 extern "C" __global__ void blake3_fri_group_leaves_ext3(
-    const uint64_t *evals_interleaved,  // 3 * num_leaves * group u64s
+    const uint64_t *evals_interleaved,  // EXT_DEGREE * num_leaves * group u64s
     uint64_t num_leaves,
     uint64_t group,                      // ext3 values per leaf (2^d)
     uint8_t *leaves_out) {
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= num_leaves) return;
 
-    const uint64_t *g = evals_interleaved + tid * group * 3;
+    const uint64_t *g = evals_interleaved + tid * group * EXT_DEGREE;
 
     Blake3Chain h;
     h.init();
-    for (uint64_t i = 0; i < 3 * group; ++i) h.push_felt(g[i]);
+    for (uint64_t i = 0; i < EXT_DEGREE * group; ++i) h.push_felt(g[i]);
     h.finalize(leaves_out + tid * 32);
 }
 

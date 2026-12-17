@@ -247,12 +247,8 @@ pub(crate) fn newton_constants(degree: usize) -> Vec<FEE> {
         let inv = FE::from((j + 1) as u64)
             .inv()
             .expect("j + 1 is a small nonzero Goldilocks element");
-        values.push(FEE::new([inv, FE::zero(), FE::zero()]));
-        values.push(FEE::new([
-            FE::zero() - FE::from(j as u64) * inv,
-            FE::zero(),
-            FE::zero(),
-        ]));
+        values.push(inv.to_extension());
+        values.push((FE::zero() - FE::from(j as u64) * inv).to_extension());
     }
     values
 }

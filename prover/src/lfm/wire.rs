@@ -244,14 +244,15 @@ impl Wire for u32 {
 }
 
 impl Wire for Commitment {
-    const MIN_BYTES: usize = 32;
+    const MIN_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
     fn put(&self, out: &mut Out) {
         out.extend_from_slice(self);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        let mut d = [0u8; 32];
-        d.copy_from_slice(r.take(32)?);
+        // The node width: 32 bytes, 40 under `blake2b-320` (what `put` writes).
+        let mut d = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+        d.copy_from_slice(r.take(multilinear::whir_hash::WHIR_DIGEST_BYTES)?);
         Ok(d)
     }
 }
@@ -275,7 +276,7 @@ impl Wire for FE {
 }
 
 impl Wire for FEE {
-    const MIN_BYTES: usize = 24;
+    const MIN_BYTES: usize = 8 * crate::tables::types::EXT_DEGREE;
 
     fn put(&self, out: &mut Out) {
         for c in self.value() {
@@ -283,11 +284,11 @@ impl Wire for FEE {
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        Ok(FieldElement::<E>::new([
-            FE::get(r)?,
-            FE::get(r)?,
-            FE::get(r)?,
-        ]))
+        let mut c = [FE::zero(); crate::tables::types::EXT_DEGREE];
+        for x in c.iter_mut() {
+            *x = FE::get(r)?;
+        }
+        Ok(FieldElement::<E>::new(c))
     }
 }
 
@@ -456,7 +457,7 @@ fn factor_mode(values: &[FEE]) -> u8 {
     let zeroes = values.iter().filter(|v| **v == FEE::zero()).count();
     if zeroes == values.len() {
         0
-    } else if 24 * zeroes > values.len().div_ceil(8) {
+    } else if 8 * crate::tables::types::EXT_DEGREE * zeroes > values.len().div_ceil(8) {
         1
     } else {
         2
@@ -1506,7 +1507,83 @@ pub fn census(proof: &WlfmProof) -> Census {
     }
 }
 
+/// Built under every hash, `blake2b-320` included (unlike [`tests`]).
 #[cfg(test)]
+mod state_width_tests {
+    use super::*;
+
+    /// The published transcript state travels the tight file whole at the
+    /// build's state width (three words, a 40-byte BLAKE2b-320 state, under
+    /// `blake2b-320`): it round-trips, and a byte changed in the state's last
+    /// eight decodes to another public word, which the final proof's check
+    /// then refuses (the state is no derived word: only the file carries it).
+    #[test]
+    fn a_node_width_state_round_trips_the_tight_file() {
+        use super::super::edsl::WrapHash;
+        use super::super::proof_arena::commitment_words_for;
+        use super::super::whir_block::STATE_WORDS;
+        let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let state_bytes: Vec<u8> = (0..width as u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let state_words = commitment_words_for(&state_bytes, WrapHash::Blake3);
+        assert_eq!(
+            state_words.len(),
+            STATE_WORDS,
+            "one word per 16 state bytes"
+        );
+        let id = [FE::from(7u64); 4];
+        let out = [FE::from(9u64); 4];
+        let mut published = vec![id, id];
+        published.extend(&state_words);
+        published.push(out);
+        let state = 2..2 + STATE_WORDS;
+        let mut derived = published.clone();
+        for w in state.clone() {
+            derived[w] = [FE::zero(); 4];
+        }
+        let proof = WlfmProof {
+            proof: MultiProof {
+                roots: Vec::new(),
+                tables: Vec::new(),
+                columns: Vec::new(),
+                preprocessed: None,
+            },
+            argues: Vec::new(),
+            prepared: Vec::new(),
+            commit_ood: Vec::new(),
+            public_words: published
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i as u32, *w))
+                .collect(),
+        };
+        let shape = TightShape {
+            roots: 0,
+            answers: 0,
+            groups: Vec::new(),
+            argues: Vec::new(),
+            config: crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]),
+        };
+        let file = encode_tight(&proof, &shape, &derived, state.clone()).expect("encodes");
+        assert_eq!(
+            file.len(),
+            16 * STATE_WORDS,
+            "the file carries every state lane"
+        );
+        let back = decode_tight(&file, &shape, derived.clone(), state.clone()).expect("decodes");
+        assert_eq!(back.public_words, proof.public_words);
+        // The state's last byte: byte 39 under `blake2b-320` (the tail word's
+        // second lane), byte 31 at 32-byte nodes.
+        let last = width - 1;
+        let mut tampered = file.clone();
+        tampered[4 * (last / 4) + last % 4] ^= 1;
+        let moved = decode_tight(&tampered, &shape, derived, state).expect("decodes");
+        assert_ne!(moved.public_words, proof.public_words);
+    }
+}
+
+#[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use super::*;
 
@@ -1547,7 +1624,7 @@ mod tests {
         let x = FE::from(0x1234_5678_9abc_def0u64);
         assert_eq!(get::<FE>(&put(&x)), Ok(x));
         assert_eq!(put(&x).len(), 8);
-        let e = FEE::new([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
+        let e = crate::tables::types::fee3([FE::from(1u64), FE::from(2u64), FE::from(3u64)]);
         assert_eq!(get::<FEE>(&put(&e)), Ok(e));
         assert_eq!(put(&e).len(), 24);
         assert!(get::<FE>(&GOLDILOCKS.to_le_bytes()).is_err());
@@ -1659,7 +1736,7 @@ mod tests {
 
         let a = [0u8; 32];
         let proof = Path {
-            merkle_path: vec![a, a],
+            merkle_path: vec![crate::b2h::from32(a), a],
         };
         let mut out = Out::new(true);
         out.tight = true;

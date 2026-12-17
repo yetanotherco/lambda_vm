@@ -46,7 +46,7 @@ fn pseudo(seed: u64, count: usize) -> Vec<FEE> {
         FE::from(state >> 2)
     };
     (0..count)
-        .map(|_| FEE::new([next(), next(), next()]))
+        .map(|_| crate::tables::types::fee3([next(), next(), next()]))
         .collect()
 }
 
@@ -1077,7 +1077,9 @@ fn assert_leaves_claim_the_block(
         .collect();
     for w in words {
         assert_eq!(w.len(), layout.total(), "{name}");
-        assert_eq!([w[layout.id(0)], w[layout.id(1)]], id, "{name}: the id");
+        let got: [LfmWord; super::super::block_node::ID_WORDS] =
+            core::array::from_fn(|h| w[layout.id(h)]);
+        assert_eq!(got, id, "{name}: the id");
         assert_eq!(
             w[layout.state(0)],
             words[0][layout.state(0)],
@@ -1500,7 +1502,7 @@ fn the_word_plans_statement_calls_are_the_word_statements() {
         crate::block_whir::block_statement_bytes(owned.view(), &tag, &digest, &plan.frame.config);
     let calls: Vec<u8> = plan.statement_calls.concat();
     assert_eq!(calls, bytes, "the word statement");
-    assert_eq!(crate::statement::elf_digest(&calls), *plan.id());
+    assert_eq!(crate::b2h::bind_digest(&calls), *plan.id());
 }
 
 /// ★ Each fixed or prepared table stated off its columns' height, one at a

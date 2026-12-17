@@ -120,16 +120,12 @@ pub struct RoundCaps {
 /// The two value fields differ in the first round of a chain: the committed
 /// codeword is base-field, because a trace is, while its successor has been
 /// folded with an extension challenge. Later rounds have `C = N`.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct RoundProof<C: IsField, N: IsField> {
     /// Per query: the block of the current codeword that folds onto the query.
     pub current: Vec<CosetOpening<C>>,
@@ -140,16 +136,12 @@ pub struct RoundProof<C: IsField, N: IsField> {
 /// Grouped round 0 uses one transcript query set for all round-0 trees.
 /// `current[i]` holds one block per tree in tree order at query `i`.
 /// Each tree's cap rides its first opening, `current[0][p]`.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct GroupedRoundProof<C: IsField, N: IsField> {
     /// Per query: one block per round-0 tree, in tree order.
     pub current: Vec<Vec<CosetOpening<C>>>,

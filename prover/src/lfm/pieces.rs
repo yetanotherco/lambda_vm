@@ -147,7 +147,7 @@ impl LevelFrame {
         if points.next().is_some() {
             return piece_err("more points than tables with instruction columns");
         }
-        let lean_tables = totals[chip::B3L] > 0;
+        let lean_tables = totals[chip::B3L] > 0 || totals[chip::B2L] > 0;
         Ok(Self {
             tables,
             weights,
@@ -447,7 +447,7 @@ pub(crate) fn consume(
     #[cfg(test)]
     timing.lap(3);
     // Pass 2: the rows, from the piece's first row in each chip.
-    let rows = emit_rows(&piece.instrs, start.rows[chip::B3L]);
+    let rows = emit_rows(&piece.instrs, start.rows[chip::B3L], start.rows[chip::B2L]);
     #[cfg(not(test))]
     let groups = LfmColumnGroups::from_array(rows.into_array().map(|b| b.unpadded()));
     // A test's fault: one cell of this piece's rows changed.
@@ -472,6 +472,7 @@ pub(crate) fn consume(
         &groups,
         RowStarts {
             b3l: start.rows[chip::B3L],
+            b2l: start.rows[chip::B2L],
             cap_row: start.rows[chip::CAP],
             cap_tag: start.cap_tables,
         },
@@ -534,7 +535,7 @@ fn count_column(instr: &Instr, cell: Addr) -> Result<usize, Refusal> {
     let row = |m: u64| {
         let mut one = instr.clone();
         backfill(&mut one, &mut |a| if a == cell { m } else { 0 });
-        let groups = emit_rows(std::slice::from_ref(&one), 0).into_array();
+        let groups = emit_rows(std::slice::from_ref(&one), 0, 0).into_array();
         groups
             .into_iter()
             .find(|g| g.real_rows > 0)
@@ -634,7 +635,13 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                 }
                 out.push((t, fold(&data, cols.len())?));
             }
-            TableSource::Rounds { from, compressions } => {
+            TableSource::Spread => {
+                let data = super::blake2b_lean::spread_prep_data();
+                out.push((t, fold(&data, super::blake2b_lean::spread::PREP_WIDTH)?));
+            }
+            TableSource::Rounds { from, compressions }
+            | TableSource::B2lRounds { from, compressions } => {
+                let b2 = matches!(table.source, TableSource::B2lRounds { .. });
                 // The table's rows in blocks, each a function of its index.
                 const BLOCK: usize = 1 << 12;
                 let width = table.width;
@@ -645,9 +652,16 @@ pub(crate) fn fixed_sums(frame: &LevelFrame) -> Result<Vec<(usize, Vec<FEE>)>, R
                     let block_end = (row + BLOCK).min(table.padded);
                     data.clear();
                     for i in row..block_end {
-                        data.extend(
-                            super::b3l_tables::round_prep(from + i, compressions).map(FE::from),
-                        );
+                        if b2 {
+                            data.extend(
+                                super::b3l_tables::b2l_round_prep(from + i, compressions)
+                                    .map(FE::from),
+                            );
+                        } else {
+                            data.extend(
+                                super::b3l_tables::round_prep(from + i, compressions).map(FE::from),
+                            );
+                        }
                     }
                     weights
                         .fold_rows(row, &data, width, &mut sum)
@@ -705,7 +719,7 @@ impl Joiner {
 
     /// Adds one piece's output, the piece checked from `start`.
     pub(crate) fn add(&mut self, out: PieceOut, start: &PieceStart) -> Result<(), Refusal> {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
         super::pieces_oracle_tests::record_piece(&out);
         let PieceOut {
             first_addr,
@@ -893,8 +907,11 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
-        // Check 11: cap rows only beside lean compressions.
-        if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0) && self.rows[chip::B3L] == 0
+        // Check 11: cap rows only beside lean compressions, BLAKE3 or BLAKE2b ones (the frame's
+        // and the whole validator's rule).
+        if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0)
+            && self.rows[chip::B3L] == 0
+            && self.rows[chip::B2L] == 0
         {
             return Err(LfmViolation::CapWithoutLeanTables.into());
         }
@@ -1125,7 +1142,9 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
         .chain(&counts.groups)
         .chain(std::iter::once(&counts.tail))
         .collect();
-    let lean_tables = parts.iter().any(|p| p.rows[chip::B3L] > 0);
+    let lean_tables = parts
+        .iter()
+        .any(|p| p.rows[chip::B3L] > 0 || p.rows[chip::B2L] > 0);
     let lean_selects = b3_lean && lean_tables;
     let front_end = counts.front.allocs;
     let mut front_total = counts.front.front_reads.clone();
@@ -1206,6 +1225,7 @@ const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "LEAN_MUX",
     "LEAN_CAP",
     "LEAN_CAP_READ",
+    "B2L_HEAD",
 ];
 
 /// A written cell's multiplicity slot: its writer's chip, the column and the
@@ -1260,6 +1280,20 @@ fn mult_slots(instr: &Instr, row: usize, mut slot: impl FnMut(Addr, usize, usize
             if let Some(rev) = &k.rev {
                 for j in 0..l::b3l::DIGEST_WORDS {
                     slot(rev.outs[j], l::b3l::rcnt(j), row);
+                }
+            }
+        }
+        Instr::B2l(k) => {
+            use super::blake2b_lean::head as h;
+            for j in 0..4 {
+                slot(k.outs[j], h::OCNT + j, row);
+            }
+            if let Some((a, _)) = k.tail {
+                slot(a, h::TCNT, row);
+            }
+            if let Some(rev) = &k.rev {
+                for j in 0..2 {
+                    slot(rev.outs[j], h::RCNT + j, row);
                 }
             }
         }
@@ -1489,10 +1523,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
         // The chunk's rows: today's encoder, shape and row checks, then the
         // fold (multiplicities zero: they are folded at the part's end).
         let b3l_first = self.start.rows[chip::B3L] + rank_before[chip::B3L];
+        let b2l_first = self.start.rows[chip::B2L] + rank_before[chip::B2L];
         let mut rows = self
             .rows
             .take()
-            .unwrap_or_else(|| super::compiler::GroupBuilders::new(b3l_first));
+            .unwrap_or_else(|| super::compiler::GroupBuilders::new(b3l_first, b2l_first));
         super::compiler::emit_rows_into(&mut rows, instrs);
         #[allow(unused_mut)]
         let mut groups = rows.take_groups().into_array_owned();
@@ -1515,6 +1550,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
             &groups,
             RowStarts {
                 b3l: b3l_first,
+                b2l: b2l_first,
                 cap_row: self.start.rows[chip::CAP] + rank_before[chip::CAP],
                 cap_tag: self.start.cap_tables + caps_before,
             },
@@ -1557,7 +1593,11 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 &mut self.sums,
             )?;
         }
-        rows.restore(groups, self.start.rows[chip::B3L] + self.rank[chip::B3L]);
+        rows.restore(
+            groups,
+            self.start.rows[chip::B3L] + self.rank[chip::B3L],
+            self.start.rows[chip::B2L] + self.rank[chip::B2L],
+        );
         self.rows = Some(rows);
         Ok(())
     }
@@ -1729,7 +1769,7 @@ impl<Fr: std::ops::Deref<Target = LevelFrame>> PartFolder<Fr> {
                 }
             }
         }
-        let rows = emit_rows(&self.held, 0);
+        let rows = emit_rows(&self.held, 0, 0);
         #[allow(unused_mut)]
         let mut held_groups = rows.into_array().map(|b| b.unpadded());
         #[cfg(test)]
@@ -2112,7 +2152,7 @@ mod slot_tests {
             let (c, n) = chip_rows_of(instr);
             assert!(n > 0, "{instr:?} takes rows");
             let groups = LfmColumnGroups::from_array(
-                emit_rows(std::slice::from_ref(instr), 0)
+                emit_rows(std::slice::from_ref(instr), 0, 0)
                     .into_array()
                     .map(|b| b.unpadded()),
             );

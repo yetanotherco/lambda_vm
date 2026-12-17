@@ -249,6 +249,11 @@ where
         self.hasher.clone().finalize().into()
     }
 
+    fn binding_state(&self) -> alloc::vec::Vec<u8> {
+        crate::hash_metrics::count_transcript_state::<T::Digest>();
+        T::binding_state(&self.hasher)
+    }
+
     fn sample_field_element(&mut self) -> FieldElement<F> {
         match T::CANDIDATES_PER_COORDINATE {
             None => F::sample_field_element_from(|| self.next_sample_u64()),
@@ -278,4 +283,42 @@ where
     S: IsField + IsSubFieldOf<F>,
 {
     // nothing to implement: sample_z_ood uses the default body
+}
+
+#[cfg(all(test, any(feature = "blake2b-256", feature = "blake2b-320")))]
+mod blake2b_tests {
+    use super::*;
+    use crate::fiat_shamir::transcript_hash::{Blake2b256TranscriptHash, Blake2b320TranscriptHash};
+    use alloc::format;
+    use math::field::goldilocks::GoldilocksField;
+
+    fn check_squeezes<T: TranscriptHash>(expected: [&str; 3]) {
+        let mut transcript = DefaultTranscript::<GoldilocksField, T>::new(b"whir transcript KAT");
+        for (i, want) in expected.into_iter().enumerate() {
+            let squeeze: digest::Output<T::Digest> = transcript.sample().into();
+            assert_eq!(
+                format!("{squeeze:x}"),
+                want,
+                "{} squeeze {}",
+                T::NAME,
+                i + 1
+            );
+        }
+    }
+
+    // Starting from b"whir transcript KAT", Python hashlib.blake2b hashes
+    // each input. Reabsorb digest[32:] + digest[:32][::-1] for the next one.
+    #[test]
+    fn blake2b_transcript_squeezes_match_hashlib() {
+        check_squeezes::<Blake2b256TranscriptHash>([
+            "daf8b3e86f18c5cd7168781a4c7112defb1acae0dee56582d6931df28b53ee69",
+            "55bed4a78361576b99d776dcc7334343756e6f8a96485e39df5d0eefbeac92c8",
+            "e5eebfe13137cdd54a2e6b8504d0f8363d18a23781df79febac2d0b617ba9c95",
+        ]);
+        check_squeezes::<Blake2b320TranscriptHash>([
+            "e268191a4a8eae88343d3e68dd7404d11f43fdcdaba0de157746da99bc60288b",
+            "31e1312eb9ad1361991e51aa5ee35960410a22a391d7910084b08f622c0c1f60",
+            "1f890705641bab8a2b067a023fe92a34319b278b287c78a7b4a41e6df298fad4",
+        ]);
+    }
 }

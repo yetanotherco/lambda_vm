@@ -14,14 +14,12 @@ use super::transcript_replay::TranscriptReplay;
 /// host's bytes (`default_transcript.rs:19`).
 pub const CANDIDATES_PER_SQUEEZE: usize = 4;
 
-/// Coordinates in a cubic extension element, one candidate each.
-pub const COORDINATES_PER_EXT: usize = 3;
+/// Coordinates in an extension element (3 on the cubic, 4 under the PoC
+/// feature `ext4`), each streamed as one felt.
+pub const COORDINATES_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 
 /// Bytes one felt occupies in the sponge's stream.
 const BYTES_PER_FELT: usize = 8;
-
-/// Words a byte hash's 32-byte digest occupies: two of four `u32` lanes.
-const BYTE_DIGEST_WORDS: usize = super::layout::b3l::DIGEST_WORDS;
 
 /// The WHIR transcript, replayed: the byte sponge (`TranscriptReplay`) under
 /// the builder's byte hash. A clone is a fork: the host's
@@ -53,8 +51,9 @@ impl WhirTranscript {
         }
     }
 
-    /// `append_field_element` of a cubic extension element: its three
-    /// coordinates, big-endian and in order, are three felts of the stream.
+    /// `append_field_element` of an extension element: its
+    /// [`COORDINATES_PER_EXT`] coordinates, big-endian and in order, are that
+    /// many felts of the stream.
     pub fn absorb_ext(&mut self, b: &mut LfmBuilder, value: Ext) {
         let lanes = b.unpack(value.as_cell());
         self.absorb_felts(b, &lanes[..COORDINATES_PER_EXT]);
@@ -66,14 +65,32 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, &lanes);
     }
 
+    /// `append_bytes(&own.binding_state())` of a transcript's state (re-applies zf/sec160's
+    /// 111054770 at the widened state): the whole node-width state, 32 bytes (eight halves) at
+    /// 32-byte nodes and BLAKE2b-320's 40 (ten halves of three words) under `blake2b-320`, as the
+    /// host's group fork appends it (`IsTranscript::binding_state`). The state comes from
+    /// [`Self::state_digest_wide`].
+    pub fn absorb_state(&mut self, b: &mut LfmBuilder, digest: WrapDigest) {
+        let lanes: Vec<[Felt; 4]> = digest.iter().map(|cell| b.unpack(*cell)).collect();
+        assert_eq!(
+            lanes.len(),
+            super::whir_block::STATE_WORDS,
+            "a published transcript state is one node wide"
+        );
+        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        halves.truncate(super::edsl::NODE_HALVES);
+        append_runtime_halves(&mut self.t, &halves);
+    }
+
     /// Absorb one 32-byte root: eight little-endian halves.
     pub fn absorb_digest_lanes(&mut self, _b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         assert_eq!(
             lanes.len(),
-            BYTE_DIGEST_WORDS,
-            "a BLAKE3 digest is two words of u32 lanes"
+            super::edsl::NODE_WORDS,
+            "a node is two words of u32 lanes (three under blake2b-320)"
         );
-        let halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        let mut halves: Vec<Felt> = lanes.iter().flatten().copied().collect();
+        halves.truncate(super::edsl::NODE_HALVES);
         append_runtime_halves(&mut self.t, &halves);
     }
 
@@ -88,7 +105,7 @@ impl WhirTranscript {
         self.absorb_felts(b, felts);
     }
 
-    /// Draw three coordinates: two candidates per coordinate, and
+    /// Draw [`COORDINATES_PER_EXT`] coordinates: two candidates per coordinate, and
     /// [`TranscriptReplay::sample_felt`] rejects only if both miss, where the
     /// host would draw again.
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
@@ -106,6 +123,13 @@ impl WhirTranscript {
     /// finalizes a clone, with no reversal).
     pub fn state_digest(&mut self, b: &mut LfmBuilder) -> WrapDigest {
         self.t.state(b)
+    }
+
+    /// The state a statement publishes, at the node width
+    /// ([`TranscriptReplay::state_wide`]; `multilinear::whir_hash::sponge_state` on the host):
+    /// three words under `blake2b-320`, [`Self::state_digest`] otherwise.
+    pub fn state_digest_wide(&mut self, b: &mut LfmBuilder) -> WrapDigest {
+        self.t.state_wide(b)
     }
 
     /// Whether a runtime absorb here starts on a 4-byte boundary of the
@@ -137,8 +161,8 @@ pub const fn sample_ext_rows() -> usize {
     1
 }
 
-/// Felts a squeeze's digest occupies when it is re-absorbed: 32 bytes.
-pub const DIGEST_FELTS: usize = 4;
+/// Felts a root occupies when it is absorbed: 32 bytes (40 under `blake2b-320`).
+pub const DIGEST_FELTS: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES / 8;
 
 /// Start the cost schedule from the caller's transcript state. A nested verifier inherits the
 /// statement and earlier tables' absorbs.
@@ -159,8 +183,13 @@ pub struct ByteSpongeEntry {
     pub out_pos: usize,
 }
 
-/// Bytes a squeeze re-absorbs: its 32 reversed digest bytes.
-const SQUEEZE_BYTES: usize = 32;
+/// Bytes a squeeze re-absorbs: its 32 reversed digest bytes (after the carried 8 under
+/// `blake2b-320`: `Blake2b320Sponge`).
+const SQUEEZE_BYTES: usize = if cfg!(feature = "blake2b-320") {
+    40
+} else {
+    32
+};
 
 /// 64-bit candidates one BLAKE3 coordinate draws
 /// (`Blake3StdTranscriptHash::CANDIDATES_PER_COORDINATE`).
@@ -168,8 +197,17 @@ const BYTE_CANDIDATES_PER_COORDINATE: usize = 2;
 
 /// BLAKE3 compressions a `Blake3Std` hash of `len` bytes costs: one a 64-byte
 /// block, and one for the empty message (`chain::num_blocks`).
+#[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
 const fn byte_hash_compressions(len: usize) -> usize {
     crypto::hash::blake3::chain::num_blocks(len)
+}
+
+/// BLAKE2b compressions a byte hash of `len` bytes costs under a BLAKE2b
+/// hash: one a 128-byte block, and one for the empty message.
+#[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+const fn byte_hash_compressions(len: usize) -> usize {
+    let n = len.div_ceil(super::blake2b_lean::BLOCK_BYTES);
+    if n == 0 { 1 } else { n }
 }
 
 impl SpongeEntry {
@@ -230,8 +268,9 @@ impl SpongeSchedule {
         t.out_pos += 1;
     }
 
-    /// `sample_field_element` on the cubic extension: two candidates a
-    /// coordinate (drawn whichever lands).
+    /// `sample_field_element` on the extension: two candidates a coordinate
+    /// (drawn whichever lands), so 6 on the cubic and 8 (two whole squeezes)
+    /// under `ext4`.
     pub fn draw_ext(&mut self) {
         for _ in 0..COORDINATES_PER_EXT * BYTE_CANDIDATES_PER_COORDINATE {
             self.candidate();

@@ -815,6 +815,36 @@ pub const LOCAL_LOGUP_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_LOCAL_LOGUP1";
 /// The label that opens a table's digest ([`table_digest`]). 32 bytes.
 pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
 
+/// A table's digest ([`table_digest`]): one WHIR node wide. 32 bytes at the
+/// default and under `blake2b-256` (today's bytes); under `blake2b-320` the
+/// whole 40-byte BLAKE2b-320 output, absorbed whole by every side, so the
+/// local lookups' table definitions bind at 160 bits, not at a 32-byte
+/// squeeze's 128.
+pub type TableDigest = Commitment;
+
+/// The digest a transcript `t` has absorbed, one node wide: its binding state
+/// ([`IsTranscript::binding_state`], the hash's whole output; `state()`'s 32
+/// bytes for every 32-byte hash). A hash narrower than the node (a 32-byte
+/// transcript in a `blake2b-320` test build) is zero-padded: the same
+/// binding as its own output. The one place a table digest is finalized.
+///
+/// [`IsTranscript::binding_state`]: crypto::fiat_shamir::is_transcript::IsTranscript::binding_state
+fn node_digest<E, T>(t: &T) -> TableDigest
+where
+    E: IsField,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
+{
+    let state = t.binding_state();
+    let mut out = [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
+    assert!(
+        state.len() <= out.len(),
+        "a binding state of {} bytes is wider than a node",
+        state.len()
+    );
+    out[..state.len()].copy_from_slice(&state);
+    out
+}
+
 /// WHERE GROUP `g`'s LOCAL CHALLENGES `(z_g, α_g)` COME FROM — the only
 /// place, called by the prover and the verifier.
 ///
@@ -846,7 +876,7 @@ pub fn local_challenges<E, T>(
     layout: &StackedLayout,
     roots: &[Commitment],
     answers: &[FieldElement<E>],
-    digests: &[[u8; 32]],
+    digests: &[TableDigest],
     config: &ChainConfig,
     binding: LocalBinding,
 ) -> Result<(FieldElement<E>, FieldElement<E>, T), MlError>
@@ -891,7 +921,9 @@ where
 /// width, its preprocessed count and its interaction count, then per
 /// interaction its bus id, its side (1 a sender), its multiplicity and its
 /// values, each enum by an explicit tag (an exhaustive match: a new variant
-/// is a compile error here).
+/// is a compile error here). Finalized one node wide ([`TableDigest`]: the
+/// transcript's binding state, `state()` at 32 bytes, all 40 bytes of
+/// BLAKE2b-320 under `blake2b-320`).
 ///
 /// Computed by each side from its own tables, never read from a proof.
 pub fn table_digest<E, T>(
@@ -899,7 +931,7 @@ pub fn table_digest<E, T>(
     width: usize,
     num_preprocessed: usize,
     interactions: &[BusInteraction],
-) -> [u8; 32]
+) -> TableDigest
 where
     E: IsField + 'static,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
@@ -930,7 +962,7 @@ pub(crate) fn table_digest_with<E, T>(
     num_preprocessed: usize,
     interactions: &[BusInteraction],
     constants: bool,
-) -> [u8; 32]
+) -> TableDigest
 where
     E: IsField + 'static,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
@@ -996,7 +1028,7 @@ where
     }
     let mut transcript = T::default();
     transcript.append_bytes(&bytes);
-    transcript.state()
+    node_digest::<E, T>(&transcript)
 }
 
 /// A table's digest ([`table_digest`]) from its own layout: its height, its
@@ -1004,7 +1036,7 @@ where
 /// ([`TableLayout::with_preprocessed_count`]) and its interactions. The
 /// prover computes the digests it absorbs at commit time with this; the
 /// verifier computes its own from its AIRs, never from a proof.
-pub fn table_digest_of<F, E, T>(table: &CommittedTable<'_, F, E>) -> [u8; 32]
+pub fn table_digest_of<F, E, T>(table: &CommittedTable<'_, F, E>) -> TableDigest
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
@@ -1043,7 +1075,7 @@ fn packing_tag(packing: BusPacking) -> u64 {
 #[derive(Clone, Debug)]
 pub struct BlockLocal {
     pub buses: Vec<u64>,
-    pub digests: Vec<[u8; 32]>,
+    pub digests: Vec<TableDigest>,
 }
 
 /// Local lookups from phase A on ([`BlockCommitted::commit_groups_probed`]):
@@ -1126,7 +1158,7 @@ fn begin_local<F, E, T>(
     done: &CommittedGroup<F, E>,
     config: &ChainConfig,
     local: &LocalPhaseA,
-) -> (Vec<[u8; 32]>, Option<Box<dyn std::any::Any + Send>>)
+) -> (Vec<TableDigest>, Option<Box<dyn std::any::Any + Send>>)
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
     E: IsField + Send + Sync + 'static,
@@ -1137,12 +1169,15 @@ where
     let statements: Vec<TableStatement<'_, F, E>> =
         tables.iter().map(CommittedTable::statement).collect();
     if !group_is_local(&statements, &local.buses) {
-        return (vec![[0u8; 32]; tables.len()], None);
+        return (
+            vec![[0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]; tables.len()],
+            None,
+        );
     }
     // Tables of one AIR and shape share a digest: hashed once.
     type Key = (usize, usize, usize, usize, usize);
-    let mut seen: Vec<(Key, [u8; 32])> = Vec::new();
-    let digests: Vec<[u8; 32]> = tables
+    let mut seen: Vec<(Key, TableDigest)> = Vec::new();
+    let digests: Vec<TableDigest> = tables
         .iter()
         .map(|table| {
             let layout = table.layout();
@@ -1217,7 +1252,7 @@ impl<E: IsField> Copy for BlockLocalCheck<'_, E> {}
 pub(crate) fn statement_digests<F, E, T>(
     statements: &[TableStatement<'_, F, E>],
     constants: bool,
-) -> Vec<[u8; 32]>
+) -> Vec<TableDigest>
 where
     F: IsFFTField + IsPrimeField,
     E: IsField + 'static,
@@ -3222,7 +3257,7 @@ where
         let mut stamps = Vec::new();
         // Under local lookups: every table's digest, and each group's local
         // argue begun (when the lane did not take it).
-        let mut local_digests: Vec<[u8; 32]> = Vec::new();
+        let mut local_digests: Vec<TableDigest> = Vec::new();
         let mut local_started: Vec<Option<Box<dyn std::any::Any + Send>>> = Vec::new();
         let mut incoming = groups.into_iter();
         let started = Instant::now();
@@ -3832,7 +3867,7 @@ where
     /// Every table's digest under local lookups, taken in phase A
     /// ([`LocalPhaseA`]) or set with [`Self::with_local_lookups`]; `None` in
     /// today's format.
-    pub fn local_digests(&self) -> Option<&[[u8; 32]]> {
+    pub fn local_digests(&self) -> Option<&[TableDigest]> {
         self.local.as_ref().map(|local| local.digests.as_slice())
     }
 
@@ -6927,7 +6962,7 @@ where
                                         }
                                         local_b = prover.bin_secs()[ran_before..].to_vec();
                                         let (local_proof, claims) = prover.finish()?;
-                                        fork.append_bytes(&own.state());
+                                        fork.append_bytes(&own.binding_state());
                                         local_argue = Some(local_proof);
                                         let global =
                                             ClassTables::split(&statements, &local.buses, false);
@@ -8065,7 +8100,7 @@ fn verify_opened_group<F, E, T>(
     beta: &FieldElement<E>,
     mut fork: T,
     checks: VerifierChecks,
-    local: Option<(&[u64], &[[u8; 32]])>,
+    local: Option<(&[u64], &[TableDigest])>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<FieldElement<E>, MlError>
 where
@@ -8139,7 +8174,7 @@ where
                         g,
                     )?;
                     if checks.local_state {
-                        fork.append_bytes(&own.state());
+                        fork.append_bytes(&own.binding_state());
                     }
                     let global = ClassTables::split(group_statements, buses, false);
                     batched::verify_argue_classed(

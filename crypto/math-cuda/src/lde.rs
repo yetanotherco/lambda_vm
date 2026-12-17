@@ -10,6 +10,8 @@
 //! On-device steps, picks a stream from the shared pool so rayon-parallel
 //! callers overlap on the GPU. Twiddles are cached in the backend.
 
+use crate::EXT_DEGREE;
+
 use std::sync::Arc;
 
 use cudarc::driver::sys;
@@ -63,74 +65,54 @@ impl TreeCommit {
     }
 }
 
-/// De-interleave `columns` (each `3*n` u64s, ext3-per-element layout
-/// `[a, b, c, a, b, c, ...]`) into `pinned` as `3*m` base-field slabs.
-/// Component `k` of column `c` lands at `pinned[(c*3 + k)*n .. (c*3 + k)*n + n]`.
+/// Pack interleaved extension columns into `EXT_DEGREE` base-field slabs per column.
+/// Component `k` of column `c` lands at `pinned[(c*EXT_DEGREE + k)*n .. (c*EXT_DEGREE + k)*n + n]`.
 ///
-/// Caller invariants: `pinned.len() >= 3 * columns.len() * n` and each
-/// `columns[c].len() >= 3 * n`. The caller must hold the pinned-staging lock.
+/// Caller invariants: `pinned.len() >= EXT_DEGREE * columns.len() * n` and each
+/// `columns[c].len() >= EXT_DEGREE * n`. The caller must hold the pinned-staging lock.
 pub(crate) fn pack_ext3_to_pinned_slabs(columns: &[&[u64]], pinned: &mut [u64], n: usize) {
     let m = columns.len();
-    debug_assert!(pinned.len() >= 3 * m * n);
-    let pinned_ptr_u = pinned.as_mut_ptr() as usize;
-    // Runs under the pinned-staging lock, where rayon can deadlock. See
-    // `Backend::pinned_staging`.
-    columns.iter().enumerate().for_each(|(c, col)| {
-        // SAFETY: each task writes to disjoint `[(c*3 + k)*n .. ..+n]` regions
-        // of `pinned`. The outer `&mut [u64]` borrow guarantees no aliasing.
-        let slab_a = unsafe {
-            std::slice::from_raw_parts_mut((pinned_ptr_u as *mut u64).add((c * 3) * n), n)
+    debug_assert!(pinned.len() >= EXT_DEGREE * m * n);
+    if n == 0 {
+        return;
+    }
+    // This runs under the staging lock, so the packing is serial.
+    for (column, slabs) in columns.iter().zip(pinned.chunks_exact_mut(EXT_DEGREE * n)) {
+        let mut slabs: [&mut [u64]; EXT_DEGREE] = {
+            let mut parts = slabs.chunks_exact_mut(n);
+            std::array::from_fn(|_| parts.next().unwrap())
         };
-        let slab_b = unsafe {
-            std::slice::from_raw_parts_mut((pinned_ptr_u as *mut u64).add((c * 3 + 1) * n), n)
-        };
-        let slab_c = unsafe {
-            std::slice::from_raw_parts_mut((pinned_ptr_u as *mut u64).add((c * 3 + 2) * n), n)
-        };
-        for i in 0..n {
-            slab_a[i] = col[i * 3];
-            slab_b[i] = col[i * 3 + 1];
-            slab_c[i] = col[i * 3 + 2];
+        for (row, element) in column.chunks_exact(EXT_DEGREE).take(n).enumerate() {
+            for (slab, &limb) in slabs.iter_mut().zip(element) {
+                slab[row] = limb;
+            }
         }
-    });
+    }
 }
 
-/// Re-interleave the `3*m` base-field slabs in `pinned` (layout matches
+/// Re-interleave the `EXT_DEGREE*m` base-field slabs in `pinned` (layout matches
 /// `pack_ext3_to_pinned_slabs`) into `outputs`, writing each as
-/// `3*lde_size` interleaved u64s.
+/// `EXT_DEGREE*lde_size` interleaved u64s.
 fn unpack_pinned_slabs_to_ext3(pinned: &[u64], outputs: &mut [&mut [u64]], lde_size: usize) {
     let m = outputs.len();
-    debug_assert!(pinned.len() >= 3 * m * lde_size);
-    let pinned_const = pinned.as_ptr() as usize;
-    // Runs under the pinned-staging lock, where rayon can deadlock. See
-    // `Backend::pinned_staging`.
-    outputs.iter_mut().enumerate().for_each(|(c, dst)| {
-        // SAFETY: each task reads from disjoint `[(c*3 + k)*lde_size .. ..+lde_size]`
-        // regions of `pinned`. Caller borrows `pinned` for the duration of the call.
-        let slab_a = unsafe {
-            std::slice::from_raw_parts(
-                (pinned_const as *const u64).add((c * 3) * lde_size),
-                lde_size,
-            )
-        };
-        let slab_b = unsafe {
-            std::slice::from_raw_parts(
-                (pinned_const as *const u64).add((c * 3 + 1) * lde_size),
-                lde_size,
-            )
-        };
-        let slab_c = unsafe {
-            std::slice::from_raw_parts(
-                (pinned_const as *const u64).add((c * 3 + 2) * lde_size),
-                lde_size,
-            )
-        };
-        for i in 0..lde_size {
-            dst[i * 3] = slab_a[i];
-            dst[i * 3 + 1] = slab_b[i];
-            dst[i * 3 + 2] = slab_c[i];
+    debug_assert!(pinned.len() >= EXT_DEGREE * m * lde_size);
+    if lde_size == 0 {
+        return;
+    }
+    // This runs under the staging lock, so the unpacking is serial.
+    for (slabs, output) in pinned.chunks_exact(EXT_DEGREE * lde_size).zip(outputs) {
+        let slabs: [&[u64]; EXT_DEGREE] =
+            std::array::from_fn(|k| &slabs[k * lde_size..(k + 1) * lde_size]);
+        for (row, element) in output
+            .chunks_exact_mut(EXT_DEGREE)
+            .take(lde_size)
+            .enumerate()
+        {
+            for (limb, slab) in element.iter_mut().zip(slabs) {
+                *limb = slab[row];
+            }
         }
-    });
+    }
 }
 
 /// Run `bit_reverse_permute_batched` over `m` columns of length `n` each
@@ -1217,7 +1199,7 @@ fn row_major_commit_takes_engine(n: usize, blowup_factor: usize, retain_host_lde
 /// paths, committing with the kernel family `hash` selects.
 ///
 /// `total_cols` is the number of base-field columns in the row-major layout:
-/// `m` for base, `m * 3` for ext3. Because `Fp3 = [u64; 3]`, the three ext3
+/// `m` for base, `m * 3` for ext3. Because `Fp3 = [u64; EXT_DEGREE]`, the three ext3
 /// components are just three adjacent base-field columns, so the same row-major
 /// NTT and Keccak kernels process all of them simultaneously — no de-interleave.
 ///
@@ -2030,13 +2012,13 @@ fn coset_lde_row_major_split_trees_col_major(
 
 /// Row-major ext3 LDE + leaf hashing + Merkle, all on-device.
 ///
-/// `Fp3` is `[u64; 3]` in memory, so row-major ext3 with `m` ext3 columns is
+/// `Fp3` is `[u64; EXT_DEGREE]` in memory, so row-major ext3 with `m` ext3 columns is
 /// identical to row-major base-field with `m3 = m * 3`. The same row-major NTT
 /// and Keccak kernels handle all three components simultaneously — no extra
 /// de-interleave step.
 ///
 /// Input: `row_major` is `n * m` ext3 elements as flat `n * m * 3` u64s
-/// (element [row][col] components k=0,1,2 at `row_major[(row*m + col)*3 + k]`).
+/// (element [row][col] components k=0,1,2 at `row_major[(row*m + col)*EXT_DEGREE + k]`).
 /// Returns (merkle_nodes, GpuLdeExt3 handle, row-major ext3 LDE Vec<u64>).
 pub fn coset_lde_ext3_row_major_with_merkle_tree_keep(
     row_major: &[u64],
@@ -2076,7 +2058,7 @@ pub fn coset_lde_ext3_row_major_with_merkle_tree_keep_rpl(
         InnerInput::Host(row_major),
         hash,
         n,
-        m * 3,
+        m * EXT_DEGREE,
         blowup_factor,
         weights,
         "coset_lde_ext3_row_major lde_size",
@@ -2136,7 +2118,7 @@ pub fn coset_lde_ext3_row_major_with_merkle_tree_keep_dev_rpl(
         InnerInput::Dev(input_dev),
         hash,
         n,
-        m * 3,
+        m * EXT_DEGREE,
         blowup_factor,
         weights,
         "coset_lde_ext3_row_major_dev lde_size",
@@ -2191,7 +2173,7 @@ impl GpuLdeBase {
 
 /// Handle to an ext3 LDE kept live on device, de-interleaved into 3 base
 /// slabs per column. Column `c` component `k` at u64 offset
-/// `(c*3 + k) * lde_size` within `buf`.
+/// `(c*EXT_DEGREE + k) * lde_size` within `buf`.
 #[derive(Clone)]
 pub struct GpuLdeExt3 {
     pub buf: Arc<CudaSlice<u64>>,
@@ -2846,11 +2828,11 @@ fn evaluate_poly_coset_batch_ext3_into_inner(
     assert_eq!(weights.len(), n);
     assert!(blowup_factor.is_power_of_two());
     for c in coefs.iter() {
-        assert_eq!(c.len(), 3 * n);
+        assert_eq!(c.len(), EXT_DEGREE * n);
     }
     let lde_size = n * blowup_factor;
     for o in outputs.iter() {
-        assert_eq!(o.len(), 3 * lde_size);
+        assert_eq!(o.len(), EXT_DEGREE * lde_size);
     }
     assert_u32_domain(lde_size, "evaluate_poly_coset_batch_ext3_into lde_size");
     if merkle_nodes_out.is_some() {
@@ -2858,7 +2840,7 @@ fn evaluate_poly_coset_batch_ext3_into_inner(
     }
     let log_lde = lde_size.trailing_zeros() as u64;
 
-    let mb = 3 * m;
+    let mb = EXT_DEGREE * m;
     let be = backend()?;
     let stream = be.next_stream();
     let staging_slot = be.pinned_staging();
@@ -3043,16 +3025,24 @@ pub fn coset_lde_batch_ext3_into(
         "blowup must be power of two"
     );
     for c in columns.iter() {
-        assert_eq!(c.len(), 3 * n, "each ext3 column must be 3*n u64s");
+        assert_eq!(
+            c.len(),
+            EXT_DEGREE * n,
+            "each ext3 column must be EXT_DEGREE*n u64s"
+        );
     }
     let lde_size = n * blowup_factor;
     for o in outputs.iter() {
-        assert_eq!(o.len(), 3 * lde_size, "each output must be 3*lde_size u64s");
+        assert_eq!(
+            o.len(),
+            EXT_DEGREE * lde_size,
+            "each output must be EXT_DEGREE*lde_size u64s"
+        );
     }
     assert_u32_domain(lde_size, "coset_lde_batch_ext3_into lde_size");
 
-    // 3 base slabs per ext3 column; slab index `c*3 + k` holds component `k`.
-    let mb = 3 * m;
+    // EXT_DEGREE base slabs per ext3 column; slab index `c*EXT_DEGREE + k` holds component `k`.
+    let mb = EXT_DEGREE * m;
 
     let be = backend()?;
     let stream = be.next_stream();
@@ -3123,7 +3113,7 @@ pub fn coset_lde_batch_ext3_into(
 /// zero-padded), e.g. from the on-device degree-2 decomposition. Runs the
 /// same butterfly pipeline as [`coset_lde_batch_ext3_into`] and keeps the
 /// device buffer as a [`GpuLdeExt3`] handle. With `outputs = Some(..)` the
-/// evaluations are also drained to host (interleaved ext3, `3*lde_size` u64
+/// evaluations are also drained to host (interleaved ext3, `EXT_DEGREE*lde_size` u64
 /// each; the drain synchronizes, so `ready: None`). With `None` nothing
 /// leaves the device and the handle carries a `ready` event instead.
 pub fn coset_lde_batch_ext3_slabs_keep(
@@ -3142,12 +3132,16 @@ pub fn coset_lde_batch_ext3_slabs_keep(
         "blowup must be power of two"
     );
     let lde_size = n * blowup_factor;
-    let mb = 3 * m;
+    let mb = EXT_DEGREE * m;
     assert_eq!(buf.len(), mb * lde_size, "slab buffer shape");
     if let Some(outputs) = outputs.as_ref() {
         assert_eq!(outputs.len(), m, "outputs must match column count");
         for o in outputs.iter() {
-            assert_eq!(o.len(), 3 * lde_size, "each output must be 3*lde_size u64s");
+            assert_eq!(
+                o.len(),
+                EXT_DEGREE * lde_size,
+                "each output must be EXT_DEGREE*lde_size u64s"
+            );
         }
     }
     assert_u32_domain(lde_size, "coset_lde_batch_ext3_slabs_keep lde_size");

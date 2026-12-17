@@ -24,7 +24,9 @@ fn sample(seed: u64, n: usize) -> Vec<FEE> {
         state ^= state << 17;
         FE::from(state >> 2)
     };
-    (0..n).map(|_| FEE::new([next(), next(), next()])).collect()
+    (0..n)
+        .map(|_| crate::tables::types::fee3([next(), next(), next()]))
+        .collect()
 }
 
 /// `eq` over `n` variables, both points hinted, the result published.

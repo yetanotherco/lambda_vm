@@ -269,7 +269,7 @@ impl ChainShape {
             num_queries: config.num_queries,
             form: config.format.rounds,
             round_queries,
-            digest_words: 2,
+            digest_words: super::edsl::NODE_WORDS,
             final_at: config.final_round(num_vars),
             caps,
             grind: (
@@ -483,10 +483,14 @@ impl ChainShape {
     }
 
     /// Felts in round `r`'s current block: one per value in round 0, where the
-    /// codeword is still base-field, and three after.
+    /// codeword is still base-field, and `EXT_DEGREE` (3, or 4 under `ext4`) after.
     pub fn current_felts(&self, r: usize) -> usize {
         let values = self.current_block(r);
-        if r == 0 { values } else { 3 * values }
+        if r == 0 {
+            values
+        } else {
+            crate::tables::types::EXT_DEGREE * values
+        }
     }
 
     /// Variables bound after round `r`, the index ones included (round 0 binds
@@ -2350,7 +2354,7 @@ pub fn try_push_round_words(
                 .ood_value
                 .as_ref()
                 .ok_or_else(|| format!("round {r}: missing out-of-domain value"))?;
-            push_node(words, root, shape.digest_words);
+            push_node(words, &root[..], shape.digest_words);
             words.push(ext_word(ood));
             // The round form opens no successor: its round carries its cap.
             continue;
@@ -2472,7 +2476,7 @@ fn push_openings(
             .map_or(0, |o| o.proof.merkle_path.len().saturating_sub(owner_cap));
         if let Some(owner) = openings.first() {
             for node in &owner.proof.merkle_path[owner_split..] {
-                push_node(words, node, dw);
+                push_node(words, &node[..], dw);
             }
         }
         for (i, opening) in openings.iter().enumerate() {
@@ -2485,7 +2489,7 @@ fn push_openings(
                 &opening.proof.merkle_path[..]
             };
             for node in path {
-                push_node(words, node, dw);
+                push_node(words, &node[..], dw);
             }
         }
     }
@@ -2511,7 +2515,7 @@ fn push_openings(
                             let path = &owner.proof.merkle_path;
                             let split = path.len().saturating_sub(owner_cap);
                             for node in &path[split..] {
-                                push_node(words, node, dw);
+                                push_node(words, &node[..], dw);
                             }
                             split
                         })
@@ -2529,7 +2533,7 @@ fn push_openings(
                         _ => &path[..],
                     };
                     for node in path {
-                        push_node(words, node, dw);
+                        push_node(words, &node[..], dw);
                     }
                 }
             }
@@ -2540,9 +2544,10 @@ fn push_openings(
 /// One Merkle node's arena words in a chain of `digest_words`-word digests:
 /// a byte hash's 32 bytes as two words of `u32` lanes, lane `h` of word `w`
 /// the little-endian `u32` of bytes `4(4w + h)..` ([`byte_digest_words`]).
-pub fn push_node(words: &mut Vec<LfmWord>, node: &Commitment, digest_words: usize) {
-    debug_assert_eq!(digest_words, 2, "a digest is two words");
-    words.extend(byte_digest_words(node));
+pub fn push_node(words: &mut Vec<LfmWord>, node: &[u8], digest_words: usize) {
+    let w = super::proof_arena::commitment_words_for(node, WrapHash::Blake3);
+    debug_assert_eq!(w.len(), digest_words, "a node's words");
+    words.extend(w);
 }
 
 /// A byte hash's 32-byte digest as the two words of `u32` lanes the machine
@@ -2671,7 +2676,7 @@ impl ChipRows {
                 Instr::BitDec { .. } => &mut rows.bitdec,
                 Instr::Const { .. } => &mut rows.consts,
                 Instr::Public { .. } => &mut rows.public,
-                Instr::B3l(_) => &mut rows.accel,
+                Instr::B3l(_) | Instr::B2l(_) => &mut rows.accel,
             };
             *chip += 1;
         }

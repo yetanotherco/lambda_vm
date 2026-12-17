@@ -16,6 +16,9 @@
 pub mod airs;
 pub mod b3l;
 pub mod b3l_tables;
+pub mod blake2b_lean;
+#[cfg(test)]
+mod blake2b_lean_tests;
 pub mod blake3;
 pub mod blake3_lean;
 pub mod block_node;
@@ -53,7 +56,9 @@ pub mod per_table_aggregator;
 #[cfg(feature = "parallel")]
 pub(crate) mod pieces;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod pieces_oracle_tests;
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(all(test, feature = "parallel"))]
 mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
@@ -119,6 +124,12 @@ pub use word::{LfmWord, base_word, ext_word};
 // The algebraic `StarkHash` configurations this differential drives the host
 // with are `#[cfg(not(feature = "cuda"))]` — inexpressible under cuda, by
 // design — so the gate follows them rather than failing to compile there.
+#[cfg(all(
+    test,
+    feature = "cuda",
+    any(feature = "blake2b-256", feature = "blake2b-320")
+))]
+mod b2l_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
@@ -127,6 +138,7 @@ mod chip_records_card_tests;
 mod chip_records_tests;
 
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 pub(crate) mod default_block_tests;
 #[cfg(test)]
 mod exec_identity_tests;
@@ -150,6 +162,7 @@ mod program_fast_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod round_form_level_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
@@ -158,12 +171,16 @@ mod two_card_levels_tests;
 #[cfg(test)]
 pub(crate) mod whir_air_tests;
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_b3_tests;
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[cfg(test)]
 mod whir_batch_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_block_b3_tests;
 #[cfg(all(test, feature = "parallel"))]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_block_local_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod whir_block_tests;
@@ -175,6 +192,7 @@ mod whir_chain_tests;
 mod whir_fold_tests;
 
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 mod whir_open_tests;
 
 #[cfg(test)]

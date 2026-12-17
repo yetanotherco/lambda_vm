@@ -1789,16 +1789,12 @@ pub struct RoundNonces {
 /// enum out at its widest variant: [`BaseGrouped`](Self::BaseGrouped) is last
 /// and, like the others, two `Vec`s, so neither encoding of a proof that does
 /// not use it moves.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub enum RoundOpenings<F: IsField, E: IsField> {
     Base(RoundProof<F, E>),
     Extension(RoundProof<E, E>),
@@ -1813,16 +1809,12 @@ pub enum RoundOpenings<F: IsField, E: IsField> {
 }
 
 /// One round of the chain.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct ChainRound<F: IsField, E: IsField> {
     /// The sumcheck rounds this group consumed.
     pub sumcheck: Vec<SumcheckRoundProof<E>>,
@@ -1837,16 +1829,12 @@ pub struct ChainRound<F: IsField, E: IsField> {
 }
 
 /// A chained proof that `Σ_x w(x)·f(x) = y`.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct ChainProof<F: IsField, E: IsField> {
     pub rounds: Vec<ChainRound<F, E>>,
     /// The constant the codeword folds to — the prover's claim for `f(α)`.

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{EXT_DEGREE, FE, FEE, GoldilocksField};
 
 use super::edsl::WrapHash;
 use super::instr::{Addr, ArenaId, BaseOp, ExtOp, Instr};
@@ -59,6 +59,34 @@ pub enum B3Cv {
     Words([Cell; layout::b3l::DIGEST_WORDS]),
 }
 
+/// The chaining value of a [`LfmBuilder::b2_compress`].
+#[derive(Debug, Clone, Copy)]
+pub enum B2Cv {
+    /// The parameter-block IV for the call's output length: nothing read.
+    Iv,
+    /// Four words of four `u32` lanes: `h[0..8]` as little-endian halves (a previous block's
+    /// `h'`).
+    Words([Cell; 4]),
+}
+
+/// One 64-byte half of a [`LfmBuilder::b2_compress`] block.
+#[derive(Debug, Clone, Copy)]
+pub enum B2Half {
+    /// Four words of four `u32` lanes, each little-endian in the block.
+    Lanes([Cell; 4]),
+    /// Two words of four field elements, each its canonical value's eight big-endian bytes.
+    Felts([Cell; 2]),
+}
+
+/// What a [`LfmBuilder::b2_compress`] writes: `h'` as four words, and when asked the tail word
+/// `(h'_8, h'_9, 0, 0)` and the first 32 digest bytes reversed as two words.
+#[derive(Debug, Clone, Copy)]
+pub struct B2Out {
+    pub words: [Cell; 4],
+    pub tail: Option<Cell>,
+    pub rev: Option<[Cell; 2]>,
+}
+
 /// The 64-byte block of a [`LfmBuilder::b3_compress`].
 #[derive(Debug, Clone, Copy)]
 pub enum B3Block {
@@ -95,9 +123,11 @@ impl Cell {
         DigestVal(self.0)
     }
 
-    /// Reinterpret as an ext value. Sound by construction: every ext-typed
-    /// bus receive carries a constant zero in lane 3, so a word whose lane 3
-    /// is nonzero makes the program unprovable (and the executor errors).
+    /// Reinterpret as an ext value. Sound by construction: on the cubic every
+    /// ext-typed bus receive carries a constant zero in lane 3, so a word whose
+    /// lane 3 is nonzero makes the program unprovable (and the executor
+    /// errors). Under the PoC feature `ext4` the quartic uses all four lanes:
+    /// every word is an ext value and no lane is left free (EXT4-MAP section 10).
     pub fn as_ext(&self) -> Ext {
         Ext(self.0)
     }
@@ -683,11 +713,19 @@ impl LfmBuilder {
         Cell(out)
     }
 
-    /// Assemble an ext cell `(a0, a1, a2, 0)` from three base cells (lane 3
-    /// is the shared zero constant).
-    pub fn pack_ext(&mut self, a0: Felt, a1: Felt, a2: Felt) -> Ext {
-        let zero = self.felt_const(FE::zero());
-        Ext(self.pack_word([a0, a1, a2, zero]).0)
+    /// Assemble an ext cell from its `EXT_DEGREE` coordinates: `(a0, a1, a2,
+    /// 0)` on the cubic (lane 3 is the shared zero constant), `(a0..a3)` under
+    /// the PoC feature `ext4`.
+    pub fn pack_ext(&mut self, coords: [Felt; EXT_DEGREE]) -> Ext {
+        let zero = (EXT_DEGREE < 4).then(|| self.felt_const(FE::zero()));
+        let lanes: [Felt; 4] = core::array::from_fn(|i| {
+            if i < EXT_DEGREE {
+                coords[i]
+            } else {
+                zero.unwrap()
+            }
+        });
+        Ext(self.pack_word(lanes).0)
     }
 
     // ---- standard BLAKE3 on the lean tables (B3L) ----
@@ -783,6 +821,73 @@ impl LfmBuilder {
         let rev = op.rev.as_ref().map(|r| r.outs.map(Cell));
         self.push_instr(Instr::B3l(Box::new(op)));
         (outs, rev)
+    }
+
+    /// One RFC 7693 BLAKE2b compression ([`Instr::B2l`]): `cv` (the parameter-block IV for an
+    /// `outlen`-byte digest, or four words), the 128-byte block as two halves, the byte counter
+    /// `t` after this block and the final flag, all but the words program constants. Every `u32`
+    /// lane read must be below `2^32` (the executor refuses one that is not).
+    ///
+    /// Only the block prover (W-LFM) proves this instruction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn b2_compress(
+        &mut self,
+        outlen: u8,
+        cv: B2Cv,
+        halves: [B2Half; 2],
+        t: u64,
+        last: bool,
+        want_tail: bool,
+        want_rev: bool,
+    ) -> B2Out {
+        use super::instr::{B2lCv, B2lHalf, B2lOperands, B3lReversed};
+        // `B2L_HEAD`'s IV constraint enforces the build's length alone and the compiled rows carry
+        // none: an instruction naming the other would execute one IV and prove another.
+        assert_eq!(
+            usize::from(outlen),
+            super::b3l_tables::b2l_outlen(),
+            "the build's B2L digest length"
+        );
+        let cv = match cv {
+            B2Cv::Iv => B2lCv::Iv,
+            B2Cv::Words(w) => B2lCv::Words(w.map(|c| c.0)),
+        };
+        let halves = halves.map(|h| match h {
+            B2Half::Lanes(w) => B2lHalf::Lanes(w.map(|c| c.0)),
+            B2Half::Felts(w) => B2lHalf::Felts(w.map(|c| c.0)),
+        });
+        let mut op = B2lOperands {
+            outlen,
+            cv,
+            halves,
+            t,
+            last,
+            outs: [Addr(0); 4],
+            mults: [0; 4],
+            tail: None,
+            rev: None,
+        };
+        let reads: Vec<Addr> = op.read_words().collect();
+        for a in reads {
+            self.read(a);
+        }
+        op.outs = core::array::from_fn(|_| self.alloc());
+        if want_tail {
+            op.tail = Some((self.alloc(), 0));
+        }
+        if want_rev {
+            op.rev = Some(B3lReversed {
+                outs: core::array::from_fn(|_| self.alloc()),
+                mults: [0; 2],
+            });
+        }
+        let out = B2Out {
+            words: op.outs.map(Cell),
+            tail: op.tail.map(|(a, _)| Cell(a)),
+            rev: op.rev.as_ref().map(|r| r.outs.map(Cell)),
+        };
+        self.push_instr(Instr::B2l(Box::new(op)));
+        out
     }
 
     // ---- hints / public ----
@@ -908,8 +1013,16 @@ impl LfmBuilder {
         // A lean program's selects of which one output nothing reads become
         // one-output selects (`Instr::Mux`, the lean `LEAN_MUX` table): the
         // cap's and a slot's muxes keep one arm of each pair. Only in a
-        // program with lean compressions, whose lean tables carry it.
-        if self.b3_lean() && self.instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+        // program with lean compressions, whose lean tables carry it: BLAKE3
+        // or BLAKE2b ones, the same rule as the pieces' fold
+        // (`pieces::PiecesFrame::lean_selects`), so a level built whole and
+        // one a verifier folds from pieces agree on their `LEAN_MUX` rows.
+        if self.b3_lean()
+            && self
+                .instrs
+                .iter()
+                .any(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_)))
+        {
             let reads = &self.read_counts;
             one_output_selects(&mut self.instrs, |a| {
                 reads.get(a.0 as usize).is_none_or(|&n| n == 0)

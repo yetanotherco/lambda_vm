@@ -35,12 +35,12 @@ impl RootLanes {
         let first = b.unpack(digest[0]);
         // An unused slot repeats the first word, as `WrapDigest::from_cell`'s
         // does: nothing reads past `len`.
-        let second = match digest.cells() {
-            [_, second] => b.unpack(*second),
-            _ => first,
-        };
+        let mut words = [first; MAX_DIGEST_CELLS];
+        for (k, cell) in digest.cells().iter().enumerate().skip(1) {
+            words[k] = b.unpack(*cell);
+        }
         Self {
-            words: [first, second],
+            words,
             len: digest.len() as u8,
         }
     }
@@ -70,8 +70,8 @@ impl From<&RootLanes> for RootLanes {
     }
 }
 
-/// Base felts a cubic extension element decomposes to.
-const FELTS_PER_EXT: usize = 3;
+/// Base felts an extension element decomposes to (3 on the cubic, 4 under `ext4`).
+const FELTS_PER_EXT: usize = crate::tables::types::EXT_DEGREE;
 
 /// A rate block, in felts: eight (64 bytes, one BLAKE3 block).
 const RATE_FELTS: usize = 8;
@@ -243,6 +243,25 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
         felts.len()
     );
     let per_block = felts.len() / blocks;
+    // PoC: under BLAKE2b the base hashes the prefix afresh (`whir_hash::joint_leaf`, no midstate),
+    // so the leaf is the prefix's four lane words, then the values.
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        use crypto::merkle_tree::backends::blake3_joint::joint_leaf_prefix;
+        let prefix = joint_leaf_prefix(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
+        let words: [super::builder::Cell; 4] = core::array::from_fn(|w| {
+            let lanes = core::array::from_fn(|l| {
+                let at = 16 * w + 4 * l;
+                crate::tables::types::FE::from(u64::from(u32::from_le_bytes(
+                    prefix[at..at + 4].try_into().expect("4 bytes"),
+                )))
+            });
+            b.digest_const(lanes).as_cell()
+        });
+        let o = edsl::blake2b_felts(b, edsl::B2_OUTLEN, Some(words), felts);
+        return edsl::b2_digest(&o);
+    }
+    #[allow(unreachable_code)]
     let midstate = joint_leaf_midstate(blocks as u64, per_block as u64, BYTES_PER_BASE as u64);
     // The prefix is exactly the one block the midstate stands for.
     const _: () = assert!(JOINT_LEAF_PREFIX_LEN == super::blake3::chain::BLOCK_LEN);

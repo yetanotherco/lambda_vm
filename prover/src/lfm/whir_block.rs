@@ -82,6 +82,12 @@ use super::word::{LfmWord, base_word};
 /// The leaf that subtracts the COMMIT-bus target.
 pub const CARRIER: usize = 0;
 
+/// Words the transcript's state digest is published as ([`WhirBlockPlan::state_words`]):
+/// `edsl::wrap_hash_bytes_wide`'s node-width digest, words of four `u32` lanes. Two (32 bytes)
+/// at 32-byte nodes; three under `blake2b-320`, the whole 40-byte BLAKE2b-320 state (a 32-byte
+/// published state would cap collisions at 128 bits).
+pub(crate) const STATE_WORDS: usize = super::edsl::NODE_WORDS;
+
 /// One table's share `p/q` of the block's bus sum, as `p · ediv(1, q)`:
 /// `q · inv = 1` has no assignment for any `q = 0`, whatever `p` is — the
 /// host's `contribution() = None` refusal. Never `ediv(p, q)`: XALU division
@@ -356,8 +362,9 @@ pub struct WhirBlockPlan {
     commit_labels: Option<Vec<usize>>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
-    /// A digest of the statement, published by each range leaf or closed level.
-    id: [u8; 32],
+    /// A digest of the statement, published by each range leaf or closed level:
+    /// one node wide ([`crate::b2h::bind_digest`]), 40 bytes under `blake2b-320`.
+    id: Commitment,
     /// Local lookups ([`BlockFormat::local_lookups`]), the deriver's own: the
     /// format's local buses and every table's digest, or `None` for a format
     /// without them. The leaf's format is the deriver's, never the proof's.
@@ -402,7 +409,7 @@ fn local_state_first() -> bool {
 /// commit-time prefix.
 struct PlanLocal {
     buses: Vec<u64>,
-    digests: Vec<[u8; 32]>,
+    digests: Vec<stark::multilinear_block::TableDigest>,
     /// Each group's two LogUp classes ([`Shapes::classes`]), `None` for a
     /// group that argues no local lookup: split once at derive, shared by
     /// groups of one definition, and read by the cost, the emission and the
@@ -420,7 +427,7 @@ struct PlanLocal {
 /// keeps groups of one family list at different heights apart; it is real
 /// (not zero) for every local group because the frame admits LOCAL_BYTES
 /// only in a group with a local sender.
-type ClassKey = Vec<([u8; 32], String, usize, usize)>;
+type ClassKey = Vec<(stark::multilinear_block::TableDigest, String, usize, usize)>;
 
 /// A marked level program and the seconds of its walk and its compile
 /// ([`WhirBlockPlan::closed_block_program_marked_timed`]).
@@ -898,7 +905,7 @@ impl WhirBlockPlan {
         if let Some(local) = &mut local {
             local.classes = group_classes;
         }
-        let id = crate::statement::elf_digest(&statement_bytes);
+        let id = crate::b2h::bind_digest(&statement_bytes);
         // The partition comes after the rows are measured, over a plan whose
         // partition the measuring never reads.
         let partition = partition_groups(&costs, 1);
@@ -1058,6 +1065,15 @@ impl WhirBlockPlan {
         super::proof_arena::words_per_root_for(self.wrap_hash())
     }
 
+    /// Words the transcript's state digest publishes: the node-width state
+    /// (`edsl::wrap_hash_bytes_wide`), two words at 32-byte nodes and three
+    /// under `blake2b-320`, as the local state a group's fork absorbs
+    /// (`IsTranscript::binding_state`). The grinding seed stays the 32-byte
+    /// `wrap_hash_bytes`.
+    pub fn state_words(&self) -> usize {
+        STATE_WORDS
+    }
+
     pub fn carrier(&self) -> usize {
         CARRIER
     }
@@ -1083,18 +1099,18 @@ impl WhirBlockPlan {
     }
 
     /// The block's identity: a digest of the statement run.
-    pub fn id(&self) -> &[u8; 32] {
+    pub fn id(&self) -> &Commitment {
         &self.id
     }
 
     /// What a leaf and a non-top node publish.
     pub fn child_layout(&self) -> BlockLayout {
-        BlockLayout::child(self.digest_words(), out_halves(&self.public_output).len())
+        BlockLayout::child(self.state_words(), out_halves(&self.public_output).len())
     }
 
     /// What the top node publishes.
     pub fn top_layout(&self) -> BlockLayout {
-        BlockLayout::top(self.digest_words(), out_halves(&self.public_output).len())
+        BlockLayout::top(self.state_words(), out_halves(&self.public_output).len())
     }
 
     /// ★ The whole block verified by ONE program (the recursion's level 1): the
@@ -1863,14 +1879,15 @@ pub fn out_halves(bytes: &[u8]) -> Vec<FE> {
     super::keccak_host::pack_stream(bytes)
 }
 
-/// The two published words of the block's id: its eight little-endian `u32`
-/// halves, four to a word.
-pub fn id_words(id: &[u8; 32]) -> [LfmWord; 2] {
+/// The published words of the block's id ([`super::block_node::ID_WORDS`]): its
+/// little-endian `u32` halves, four to a word, the last word zero-padded: two
+/// words of eight halves at 32-byte nodes, three under `blake2b-320` (ten
+/// halves, the third word `(h8, h9, 0, 0)`).
+pub fn id_words(id: &Commitment) -> [LfmWord; super::block_node::ID_WORDS] {
     let halves = super::keccak_host::pack_stream(id);
-    [
-        [halves[0], halves[1], halves[2], halves[3]],
-        [halves[4], halves[5], halves[6], halves[7]],
-    ]
+    core::array::from_fn(|w| {
+        core::array::from_fn(|l| halves.get(4 * w + l).copied().unwrap_or(FE::zero()))
+    })
 }
 
 fn finish(b: LfmBuilder) -> Result<LfmProgram, String> {
@@ -1920,7 +1937,18 @@ pub(crate) fn finish_program_unadmitted(b: LfmBuilder) -> LfmProgram {
 /// id and the public output, in the top layout. The state is bound across the
 /// children by the nodes.
 pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
-    let layout = plan.top_layout();
+    claims_block(&plan.top_layout(), &plan.id, &plan.public_output, words)
+}
+
+/// [`top_claims`] over its parts: whether `words`, in `layout`, publish the
+/// block id `id` (every one of its [`super::block_node::ID_WORDS`] words) and
+/// the output `output`.
+pub(crate) fn claims_block(
+    layout: &BlockLayout,
+    id: &Commitment,
+    output: &[u8],
+    words: &[(u32, LfmWord)],
+) -> bool {
     if words.len() != layout.total()
         || words
             .iter()
@@ -1929,9 +1957,9 @@ pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
     {
         return false;
     }
-    let id = id_words(&plan.id);
-    (0..2).all(|h| words[layout.id(h)].1 == id[h])
-        && out_halves(&plan.public_output)
+    let id = id_words(id);
+    (0..super::block_node::ID_WORDS).all(|h| words[layout.id(h)].1 == id[h])
+        && out_halves(output)
             .iter()
             .enumerate()
             .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
@@ -2247,7 +2275,7 @@ fn class_key(
     list: &[usize],
     refs: &[&DynAir<'_>],
     owned: &Shapes<'_>,
-    digests: &[[u8; 32]],
+    digests: &[stark::multilinear_block::TableDigest],
 ) -> ClassKey {
     list.iter()
         .zip(&owned.layouts)
@@ -2256,7 +2284,7 @@ fn class_key(
             let name = refs[t].name();
             let family = name.split('[').next().unwrap_or(name).to_string();
             let digest = if local_fault!(KeyWithoutDigest) {
-                [0; 32]
+                [0; multilinear::whir_hash::WHIR_DIGEST_BYTES]
             } else {
                 *digest
             };
@@ -2737,9 +2765,9 @@ fn emit_front(
         .prepared
         .iter()
         .flat_map(|p| {
-            p.roots
-                .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash()))
+            p.roots.iter().flat_map(|root| {
+                super::proof_arena::commitment_words_for(&root[..], plan.wrap_hash())
+            })
         })
         .collect();
     emit_absorb_roots(b, &mut transcript, &carried, &derived);
@@ -2771,7 +2799,7 @@ fn emit_front(
             transcript.absorb_ext(b, *answer);
         }
     }
-    let state = transcript.state_digest(b);
+    let state = transcript.state_digest_wide(b);
     Front {
         carried,
         answers,
@@ -3061,7 +3089,9 @@ fn emit_local_argue(
         let zero = b.ext_const(&FEE::zero());
         b.assert_eq_ext(sum, zero);
     }
-    let state = own.state_digest(b);
+    // The local argue's binding state, which the group's fork absorbs whole
+    // (`own.binding_state()` on the host: 40 bytes under `blake2b-320`).
+    let state = own.state_digest_wide(b);
     let mut claims: Vec<Option<(Vec<Ext>, Ext, Ext)>> = vec![None; plan.groups[g].len()];
     for (&t, claim) in classes.local.members.iter().zip(member_claims) {
         claims[t] = Some(claim);
@@ -3465,7 +3495,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && state_first
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
     let argue_plan = owned.argue_plan(planning);
     let walk = match &local {
@@ -3541,7 +3571,7 @@ fn emit_leaf_group(
     if let Some(local) = &local
         && local_fault!(LocalStateLast)
     {
-        fork.absorb_root(b, local.state);
+        fork.absorb_state(b, local.state);
     }
 
     // The group's opening, against its own carried roots, its answers
@@ -3637,7 +3667,7 @@ fn emit_leaf_group(
         let roots: Vec<Cell> = p
             .roots
             .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash()))
+            .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], plan.wrap_hash()))
             .map(|word| b.digest_const(word).as_cell())
             .collect();
         let openings: Vec<_> = held
@@ -3887,7 +3917,7 @@ pub fn leaf_arena_under(
 ) -> Vec<Vec<LfmWord>> {
     let mut words: Vec<LfmWord> = roots
         .iter()
-        .flat_map(|root| super::proof_arena::commitment_words_for(root, hash))
+        .flat_map(|root| super::proof_arena::commitment_words_for(&root[..], hash))
         .collect();
     words.extend(answers.iter().map(super::word::ext_word));
     for group in groups {
@@ -4225,7 +4255,7 @@ impl Hasher for Blake3Hasher {
 /// config goes in by its derived `Debug` text, which names every field, as
 /// [`super::verifier_key`]'s format digest already does for the block format.
 pub(super) fn stack_inputs_digest<'p>(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     shapes: &[(usize, usize)],
@@ -4468,6 +4498,7 @@ pub(crate) fn kept_roots_for_test() -> usize {
 pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 
 #[cfg(test)]
+#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
 #[path = "whir_block_words_tests.rs"]
 pub(crate) mod words_tests;
 

@@ -286,10 +286,15 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 
     // The security target, and at production the base chain's round-0
     // queries and grind at its tallest stack.
-    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, 128);
+    let (target, queries) = if cfg!(feature = "security-160") {
+        (160, 294)
+    } else {
+        (128, 229)
+    };
+    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, target);
     if !crate::security_posture::TEST_POSTURE {
         let config = f.chain_config(&[(1, 27)]);
-        assert_eq!((config.num_queries, config.grind.query), (229, 18));
+        assert_eq!((config.num_queries, config.grind.query), (queries, 18));
     }
 
     // The levels' own chain, by name: every level's levers and the last
@@ -302,7 +307,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // At production, the three chains of the default block at a 2^27 stack
     // (the base's, level 1's, the last level's under the base's round form):
     // each one's fold word, every round's query count, its grind and its cap.
-    if !crate::security_posture::TEST_POSTURE {
+    if !crate::security_posture::TEST_POSTURE && !cfg!(feature = "security-160") {
         let shapes = [(1usize, 27usize)];
         let rounds = Some(3u8);
         let level = |levers: &super::wlfm::WlfmLevers| {
@@ -2922,7 +2927,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
                         crate::tables::types::FE::from(s.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     };
                     let base = (k as u64) << 32 | j as u64;
-                    crate::tables::types::FEE::new([v(base + 1), v(base + 2), v(base + 3)])
+                    crate::tables::types::fee3([v(base + 1), v(base + 2), v(base + 3)])
                 })
                 .collect()
         })
@@ -3123,7 +3128,7 @@ fn pieces_costs(
         let rows = super::wlfm::ProgramRows {
             greedy_lean_tail: false,
             real: pieces.totals,
-            width: super::compiler::emit_rows(&[], 0)
+            width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()
                 .map(|b| b.width),
         };
@@ -3204,7 +3209,7 @@ fn level_1_in_pieces_costs_on_the_fixture() {
             (0..n)
                 .map(|j| {
                     let v = crate::tables::types::FE::from(j as u64 + 3);
-                    crate::tables::types::FEE::new([v, v + v, v * v])
+                    crate::tables::types::fee3([v, v + v, v * v])
                 })
                 .collect()
         })

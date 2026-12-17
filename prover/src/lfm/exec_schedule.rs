@@ -227,6 +227,7 @@ struct ChipRows {
     mux: u32,
     cap: u32,
     cap_read: u32,
+    b2l: u32,
 }
 
 impl ChipRows {
@@ -252,6 +253,7 @@ impl ChipRows {
             Instr::Hint { .. } => &mut self.hint,
             Instr::Public { .. } => &mut self.public,
             Instr::B3l(_) => &mut self.b3l,
+            Instr::B2l(_) => &mut self.b2l,
             Instr::Mux { .. } => &mut self.mux,
             Instr::CapRead { .. } => &mut self.cap_read,
             Instr::CapTable(_) => unreachable!("taken above"),

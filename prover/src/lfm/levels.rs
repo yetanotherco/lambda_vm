@@ -275,7 +275,7 @@ pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
     prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_format(last)?;
@@ -2213,7 +2213,7 @@ pub(crate) fn build_level_bound(
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<Level, String> {
     let build = build_of_program(&program, rounds, on_host, at, last, bound)?;
     Ok(Level { program, build })
@@ -2226,7 +2226,7 @@ fn build_of_program(
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmBuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
@@ -2250,7 +2250,7 @@ pub(crate) fn build_level_admitting(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<Level, String> {
     let (build, admitted) = std::thread::scope(|scope| {
         let admitted = scope.spawn(|| {
@@ -2280,7 +2280,7 @@ pub(crate) fn build_level_shape(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmBuild, String> {
     let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
@@ -2296,7 +2296,7 @@ pub(super) fn prepare_level_program(
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
-    bound: Option<[u8; 32]>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
@@ -3569,7 +3569,7 @@ fn pieces_level_shape(
     last: LastLevel,
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
-    let width = super::compiler::emit_rows(&[], 0)
+    let width = super::compiler::emit_rows(&[], 0, 0)
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {
@@ -5057,7 +5057,7 @@ pub(super) fn prove_block_levels_program(
                     let at = now();
                     let words = held[0].get().ok_or("the front")?;
                     on_program_pool(pool, || ex.land_piece(0, words))
-                        .map_err(|e| format!("level 1's front: {e:?}"))?;
+                        .map_err(|e| level1_refusal(program, "front", &e))?;
                     landing.front = (at, now() - at);
                     hand_on_lean(&mut ex, lean_tx.as_ref());
                     landed[0] = true;
@@ -5092,7 +5092,7 @@ pub(super) fn prove_block_levels_program(
                     let t = std::time::Instant::now();
                     let words = held[i].get().ok_or("a piece")?;
                     on_program_pool(pool, || ex.land_piece(i, words))
-                        .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
+                        .map_err(|e| level1_refusal(program, &format!("piece {i}"), &e))?;
                     hand_on_lean(&mut ex, lean_tx.as_ref());
                     if base_end_ref.get().is_none() {
                         waves_before += 1;
@@ -5973,4 +5973,17 @@ fn level1_points_checked(
         );
     }
     Ok(claims.into_iter().map(|(point, _)| point).collect())
+}
+
+/// A level-1 refusal's message; a failed assert (`DivByZero`) also names the
+/// instruction that wrote its address and its neighbours on stderr, so a
+/// box log maps the refusal to the emitting check without a rebuild.
+fn level1_refusal(program: &LfmProgram, what: &str, e: &super::executor::LfmExecError) -> String {
+    if let super::executor::LfmExecError::DivByZero { addr } = e {
+        eprintln!(
+            "LEVEL1 REFUSAL {what}: {}",
+            super::executor::locate_addr(program, *addr)
+        );
+    }
+    format!("level 1's {what}: {e:?}")
 }

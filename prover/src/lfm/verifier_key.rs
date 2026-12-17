@@ -38,9 +38,11 @@ pub(crate) enum KeyMode<'a> {
 /// from a proof file. A key entry is found by its stack's inputs (the ELF,
 /// tag, config, shapes and page configs, [`stack_inputs_digest`]) without
 /// building any column, or else by the digest of the full stack (config,
-/// shapes and columns). Both rely on BLAKE3 collision resistance; the inputs
-/// lookup also relies on this build's column builders being the ones that
-/// wrote the key, which the inputs digest's bump rule keeps.
+/// shapes and columns). Both rely on BLAKE3 second-preimage resistance
+/// against the key's trusted entries: a proof can only lead the verifier to
+/// a digest of verifier-built data, never choose an entry. The inputs lookup
+/// also relies on this build's column builders being the ones that wrote the
+/// key, which the inputs digest's bump rule keeps.
 #[derive(Debug)]
 pub struct VerifierKey {
     format: blake3::Hash,
@@ -113,7 +115,7 @@ fn canonical_stacks(
 /// One prepared stack: the dense pages in base order, then DECODE, in the
 /// one prepared group. Only the shapes and columns enter its column digest.
 fn prepared_stack(
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     tag: &[u8],
     config: &ChainConfig,
     dense: &[&PageConfig],
@@ -185,7 +187,8 @@ impl VerifierKey {
     /// digests. Version 2 then has a little-endian u32 count of inputs pairs,
     /// each a 32-byte inputs digest and the 32-byte stack digest of an entry.
     /// Each entry to EOF has a 32-byte stack digest, a little-endian u32 root
-    /// count and that many 32-byte roots.
+    /// count and that many roots of the build's node width (32 bytes, 40
+    /// under `blake2b-320`).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
@@ -218,10 +221,15 @@ impl VerifierKey {
         while reader.left() != 0 {
             let stack = *digest(&mut reader)?.as_bytes();
             let count = u32::from_le_bytes(reader.take(4)?.try_into().unwrap()) as usize;
-            let len = count.checked_mul(32).ok_or("too many verifier key roots")?;
+            // A root is a whole WHIR node: 32 bytes, 40 under `blake2b-320`
+            // ([`Self::to_bytes`] writes each root whole).
+            let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+            let len = count
+                .checked_mul(width)
+                .ok_or("too many verifier key roots")?;
             let roots = reader
                 .take(len)?
-                .chunks_exact(32)
+                .chunks_exact(width)
                 .map(|root| root.try_into().unwrap())
                 .collect();
             if entries.insert(stack, roots).is_some() {
@@ -450,13 +458,39 @@ pub(super) fn check_default_proof(
 mod tests {
     use super::*;
 
+    /// A key round-trips its roots whole at the build's node width: several
+    /// distinct roots whose every byte, the tail of a 40-byte node included,
+    /// is nonzero and differs, come back equal (the reader once took 32 bytes
+    /// a root while the writer wrote 40), and a cut last byte is refused.
+    #[test]
+    fn a_key_round_trips_whole_node_width_roots() {
+        let root = |seed: u8| -> Commitment {
+            core::array::from_fn(|i| seed.wrapping_mul(31).wrapping_add(i as u8 + 1))
+        };
+        let mut entries = KeyEntries::new();
+        entries.insert([1u8; 32], vec![root(1), root(2), root(3)]);
+        entries.insert([2u8; 32], vec![root(4)]);
+        let key = VerifierKey {
+            format: blake3::hash(b"format"),
+            elf: blake3::hash(b"elf"),
+            entries,
+            inputs: BTreeMap::from([([9u8; 32], [2u8; 32])]),
+        };
+        let bytes = key.to_bytes();
+        let back = VerifierKey::from_bytes(&bytes).expect("a written key reads back");
+        assert_eq!(back.entries, key.entries);
+        assert_eq!(back.inputs, key.inputs);
+        assert_eq!(back.to_bytes(), bytes);
+        assert!(VerifierKey::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
     /// Every input of a prepared stack's columns moves its inputs digest:
     /// the ELF, the tag, the config, the shapes, the table order and kinds, and each
     /// page's base, privacy and bytes. A key hit is then a hit on the same
     /// columns.
     #[test]
     fn the_stack_inputs_digest_reads_every_input() {
-        let elf = [5u8; 32];
+        let elf = [5u8; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let tag = block_format_tag(&BlockFormat::DEFAULT);
         let config = BlockFormat::DEFAULT.chain_config(&[]);
         let page = PageConfig::with_data(0x1000, vec![1, 2, 3]);
@@ -472,7 +506,7 @@ mod tests {
         );
         let mut changed = Vec::new();
         changed.push(stack_inputs_digest(
-            &[6u8; 32],
+            &[6u8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
             &tag,
             &config,
             &shapes,
@@ -605,7 +639,7 @@ mod tests {
                     PageConfig::with_data(0x5_0000, bytes[..1000].to_vec()),
                 ];
                 let (inputs, digest, _) = prepared_stack(
-                    &[9; 32],
+                    &[9; multilinear::whir_hash::WHIR_DIGEST_BYTES],
                     b"pinned tag",
                     &config,
                     &[&pages[0], &pages[1]],

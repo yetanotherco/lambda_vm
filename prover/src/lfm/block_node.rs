@@ -11,7 +11,11 @@ use crate::tables::types::{FE, FEE};
 use super::builder::{Ext, LfmBuilder};
 use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
-/// Child public words are `[id₀, id₁, state…, output halves…, bus share]`. The top node omits the
+/// Words of the block's id in a [`BlockLayout`]: the id is one node wide
+/// ([`crate::b2h::bind_digest`]), two words at 32-byte nodes, three under `blake2b-320`.
+pub const ID_WORDS: usize = super::edsl::NODE_WORDS;
+
+/// Child public words are `[id…, state…, output halves…, bus share]`. The top node omits the
 /// bus share after checking it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLayout {
@@ -46,17 +50,17 @@ impl BlockLayout {
         half
     }
     pub fn state(&self, w: usize) -> usize {
-        2 + w
+        ID_WORDS + w
     }
     pub fn out_half(&self, i: usize) -> usize {
-        2 + self.state_words + i
+        ID_WORDS + self.state_words + i
     }
     pub fn sum(&self) -> usize {
         assert!(self.has_sum, "the top node publishes no sum");
-        2 + self.state_words + self.out_halves
+        ID_WORDS + self.state_words + self.out_halves
     }
     pub fn total(&self) -> usize {
-        2 + self.state_words + self.out_halves + usize::from(self.has_sum)
+        ID_WORDS + self.state_words + self.out_halves + usize::from(self.has_sum)
     }
 }
 
@@ -96,13 +100,19 @@ impl BlockBindings {
     }
 }
 
-/// The sum a child published, as an extension cell. Lane 3 of an extension
-/// publish is zero by construction; asserted so a word that is not one cannot be
-/// summed as if it were.
+/// The sum a child published, as an extension cell. Lanes past `EXT_DEGREE`
+/// of an extension publish are zero by construction (lane 3 on the cubic, none
+/// under `ext4`); asserted so a word that is not one cannot be summed as if it
+/// were.
 fn hinted_ext(b: &mut LfmBuilder, w: &HintedPublicWord) -> Ext {
-    let zero = b.felt_const(FE::from(0u64));
-    b.assert_eq(w.lanes[3], zero);
-    b.pack_ext(w.lanes[0], w.lanes[1], w.lanes[2])
+    const D: usize = crate::tables::types::EXT_DEGREE;
+    if D < 4 {
+        let zero = b.felt_const(FE::from(0u64));
+        for lane in &w.lanes[D..] {
+            b.assert_eq(*lane, zero);
+        }
+    }
+    b.pack_ext(core::array::from_fn(|i| w.lanes[i]))
 }
 
 /// The cross-child checks on verified children's published words, and the sum of
@@ -118,7 +128,7 @@ fn emit_block_bindings(
     let first = &legs[0];
     for leg in &legs[1..] {
         if checks.id {
-            for half in 0..2 {
+            for half in 0..ID_WORDS {
                 assert_words_equal(
                     b,
                     &first.publics[layout.id(half)],
@@ -194,7 +204,7 @@ fn emit_block_publishes(
     layout: &BlockLayout,
     sum: Option<Ext>,
 ) {
-    for half in 0..2 {
+    for half in 0..ID_WORDS {
         let lanes = &first.publics[layout.id(half)].lanes;
         let word = b.pack_word([lanes[0], lanes[1], lanes[2], lanes[3]]);
         b.public(word);

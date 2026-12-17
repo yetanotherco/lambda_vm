@@ -74,6 +74,19 @@ pub const LAST_FIRST_FOLD_MEASURED: u8 = 4;
 /// base's own (`block_whir::B3_BASE_FINAL_VARS`).
 pub const LAST_FINAL_MEASURED: u8 = 9;
 
+/// ★ FORMAT (160-bit build only): compression 3 under `security-160` wraps at
+/// [`SEC160_C3_WRAP_POLYS`] polynomials with compression 2's last level
+/// ([`ProofCompression::stop`], [`ProofCompression::last`]). At the 160-bit
+/// query counts level 3 of a median block is about 13 % over two 2^27
+/// polynomials, so the two-polynomial stop proves a fourth level; three
+/// polynomials hold it with about a quarter to spare. Off in every other
+/// build, where compression 3 is unchanged.
+pub const SEC160_WIDE_C3: bool = cfg!(feature = "security-160");
+
+/// The polynomials compression 3's last level may stack under
+/// [`SEC160_WIDE_C3`]: one group of at most three 2^27 polynomials.
+pub const SEC160_C3_WRAP_POLYS: usize = 3;
+
 /// The fixed block proof compression profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -113,15 +126,29 @@ impl ProofCompression {
     }
 
     /// The recursion stopping rule for this profile.
+    ///
+    /// ★ Under `security-160`, compression 3 stops at the first level above
+    /// level 1 that is one group of at most [`SEC160_C3_WRAP_POLYS`]
+    /// polynomials, not two ([`Self::last`] gives it compression 2's last
+    /// level, blowup 4). A verifier constant of the build: the prover's chain
+    /// and the verifier's derivation both read the stop here.
     pub const fn stop(self) -> super::levels::LevelStop {
         match self {
             Self::One => super::levels::LevelStop::DEFAULT,
+            Self::Three if SEC160_WIDE_C3 => super::levels::LevelStop::Wrap {
+                polys: SEC160_C3_WRAP_POLYS,
+            },
             _ => super::levels::LevelStop::Wrap { polys: 2 },
         }
     }
 
-    /// The profile's fixed final-level parameters.
+    /// The profile's fixed final-level parameters. Under `security-160`,
+    /// compression 3's are compression 2's (blowup 4, the default argue bin):
+    /// three stacked polynomials at blowup 8 would not fit a 32 GB card.
     pub fn last(self) -> LastLevel {
+        if SEC160_WIDE_C3 && self == Self::Three {
+            return Self::Two.last();
+        }
         LastLevel {
             rate: match self {
                 Self::One | Self::Two => WlfmRate::Four,
@@ -142,6 +169,9 @@ impl ProofCompression {
             }
             Self::Two => {
                 "Near-constant size, wrap at blowup 4. About 328 KB median and 374 KB large. Adds 0.21 s median and 0.24 s large."
+            }
+            Self::Three if SEC160_WIDE_C3 => {
+                "Near-constant size, wrap of up to three polynomials at blowup 4 (the 160-bit build)."
             }
             Self::Three => {
                 "Near-constant size, wrap at blowup 8. About 288 KB median and 317 KB large. Adds 0.33 s median and 0.40 s large."
@@ -608,7 +638,7 @@ pub(crate) type GroupPointSets = Vec<Vec<Vec<FEE>>>;
 /// A prefix node remembers the first earlier point that reaches it.
 #[derive(Default)]
 struct PointPrefixes {
-    edges: std::collections::HashMap<(usize, [u64; 3]), usize>,
+    edges: std::collections::HashMap<(usize, [u64; crate::tables::types::EXT_DEGREE]), usize>,
     first: Vec<usize>,
 }
 

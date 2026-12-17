@@ -705,19 +705,23 @@ fn mark_plan_done(clock: Clock) {
 struct Bind {
     leaf_statement: OwnedBlockStatement,
     plan: SealedPlan<E>,
-    digest: Digest32,
+    digest: PlanSeal,
     challenges: replica::Challenges<E>,
 }
 
+/// A sealed plan's identity ([`SealedPlan::digest`]): one node, 40 bytes
+/// under `blake2b-320` and 32 (today's bytes) otherwise.
+type PlanSeal = multilinear::whir_commit::Commitment;
+
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafArtifactsReply {
-    plan: Digest32,
+    plan: PlanSeal,
     artifacts: LeafArtifacts,
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafProofReply {
-    plan: Digest32,
+    plan: PlanSeal,
     proof: WlfmProof,
 }
 
@@ -726,13 +730,13 @@ struct LeafProofReply {
 /// canonical.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafPieceReply {
-    plan: Digest32,
+    plan: PlanSeal,
     index: u32,
     words: Vec<[u64; 4]>,
 }
 
 impl LeafPieceReply {
-    fn new(plan: Digest32, index: usize, words: &[crate::lfm::LfmWord]) -> Self {
+    fn new(plan: PlanSeal, index: usize, words: &[crate::lfm::LfmWord]) -> Self {
         Self {
             plan,
             index: index as u32,
@@ -2046,7 +2050,7 @@ fn worker_child(
     groups: usize,
     layout: &BlockLayout,
     rounds: Option<u8>,
-    bound: stark::config::Commitment,
+    bound: multilinear::whir_commit::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
         return Err(fail(
@@ -2518,9 +2522,9 @@ pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
 fn take_leaf_reply<R>(
     replies: &mut [Option<R>],
     owners: &[usize],
-    bound: &Digest32,
+    bound: &PlanSeal,
     id: usize,
-    plan: Digest32,
+    plan: PlanSeal,
     reply: R,
 ) -> WireResult<()> {
     if plan != *bound || !owners.contains(&id) || replies.get(id).is_none_or(Option::is_some) {
@@ -2997,7 +3001,7 @@ impl Worker<'_> {
             let (plan, leaf, pre, arena) =
                 range_leaf_inputs(derive_plan, open_groups, &bind, self.clock)?;
             // Test faults exercise the order and validation of artifact and proof frames.
-            let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts, stage: &str| {
+            let send_artifacts = |plan: PlanSeal, artifacts: LeafArtifacts, stage: &str| {
                 self.socket
                     .send_sized_marked(
                         deadline,
@@ -3185,7 +3189,7 @@ impl Worker<'_> {
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     rounds: Option<u8>,
-    bound: Option<stark::config::Commitment>,
+    bound: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     if fault_is("oversized-leaf") {
         // One chip table a variable above the format's chip cut.
@@ -3206,7 +3210,7 @@ fn faulted_shapes(
 fn faulted_shapes(
     artifacts: LeafArtifacts,
     _: Option<u8>,
-    _: Option<stark::config::Commitment>,
+    _: Option<multilinear::whir_commit::Commitment>,
 ) -> Result<LeafArtifacts, String> {
     Ok(artifacts)
 }
@@ -3223,7 +3227,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// Test only: on the coordinator's thread, the sealed plan's digest of
     /// its last attempt.
-    pub(crate) static SEAL_DIGEST: std::cell::Cell<Option<Digest32>> =
+    pub(crate) static SEAL_DIGEST: std::cell::Cell<Option<PlanSeal>> =
         const { std::cell::Cell::new(None) };
     /// Test only: on the coordinator's thread, its id and its groups' labels
     /// by owner, as it committed them.
@@ -6206,11 +6210,54 @@ mod tests {
         assert_eq!(HOST_LANE_THREADS.load(Ordering::Relaxed), started);
     }
 
+    /// The plan seal Bind and every leaf reply carry is one node of the
+    /// build's hash (40 bytes under `blake2b-320`, its tail hash output) and
+    /// survives the wire whole: a seal that differs in its last byte, or a plan
+    /// whose root or answer differs in its last byte or coordinate, is another
+    /// plan, and a leaf reply under it is refused.
+    #[test]
+    fn a_plan_seal_is_one_node_and_its_last_byte_is_checked() {
+        const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+        let answer = FieldElement::<E>::from(7u64);
+        let plan = || SealedPlan::<E> {
+            statement: vec![vec![1, 2, 3]],
+            groups: vec![Committed {
+                roots: vec![[5; NODE]],
+                answers: vec![answer, answer],
+                prepared_roots: Vec::new(),
+                local_digests: vec![[6; NODE]],
+            }],
+            derived: Vec::new(),
+        };
+        let seal: PlanSeal = plan().digest();
+        assert_eq!(seal.len(), NODE);
+        #[cfg(feature = "blake2b-320")]
+        assert_ne!(seal[32..], [0u8; 8], "the seal's tail is hash output");
+        let reply = LeafPieceReply::new(seal, 0, &[]);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&reply).unwrap();
+        let back: LeafPieceReply = wire::decode(&bytes).unwrap();
+        assert_eq!(back.plan, seal, "the whole seal crosses the wire");
+        let mut moved = plan();
+        moved.groups[0].roots[0][NODE - 1] ^= 1;
+        assert_ne!(moved.digest(), seal, "a root's last byte");
+        let mut moved = plan();
+        let mut coords = *moved.groups[0].answers[1].value();
+        let last = coords.len() - 1;
+        coords[last] += FieldElement::<math::field::goldilocks::GoldilocksField>::one();
+        moved.groups[0].answers[1] = FieldElement::<E>::new(coords);
+        assert_ne!(moved.digest(), seal, "an answer's last coordinate");
+        let mut other = seal;
+        other[NODE - 1] ^= 1;
+        let mut replies = vec![None; 1];
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, other, ()).is_err());
+        assert!(take_leaf_reply(&mut replies, &[0], &seal, 0, seal, ()).is_ok());
+    }
+
     #[test]
     fn a_worker_leaf_is_refused_unless_once_from_an_owner_for_the_bound_plan() {
         // Three workers and the coordinator (machine 3); worker 1 owns no leaf.
         let owners = [3, 0, 2];
-        let bound = [7; 32];
+        let bound = [7; multilinear::whir_hash::WHIR_DIGEST_BYTES];
         let refused = |replies: &mut [Option<u32>], id, plan, reply| {
             let before = replies.to_vec();
             let error = take_leaf_reply(replies, &owners, &bound, id, plan, reply).unwrap_err();
@@ -6225,7 +6272,12 @@ mod tests {
         let mut replies = vec![None; 3];
         take_leaf_reply(&mut replies, &owners, &bound, 0, bound, 10).unwrap();
         // Stale: another attempt's plan.
-        refused(&mut replies, 2, [8; 32], 12);
+        refused(
+            &mut replies,
+            2,
+            [8; multilinear::whir_hash::WHIR_DIGEST_BYTES],
+            12,
+        );
         // Duplicate: a second leaf from worker 0.
         refused(&mut replies, 0, bound, 11);
         // Unexpected: worker 1 owns no leaf.

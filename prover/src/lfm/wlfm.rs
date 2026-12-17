@@ -49,7 +49,6 @@
 //! name the rate, and the identity folds the config it gives.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use digest::Digest;
 use math::field::element::FieldElement;
 use math::field::traits::IsPrimeField;
@@ -281,6 +280,8 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
         && within(&b3l.muxes, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.caps, super::b3l_tables::MUX_CHUNK_LOG)
         && within(&b3l.cap_reads, super::b3l_tables::MUX_CHUNK_LOG)
+        && within(b3l.b2l_rounds(), super::b3l_tables::B2L_ROUND_CHUNK_LOG)
+        && within(b3l.b2l_heads(), super::b3l_tables::CHUNK_LOG)
 }
 
 #[cfg(test)]
@@ -717,7 +718,7 @@ pub fn check_wlfm_round_form(
 
 /// The AIR set's options: inert on the multilinear path (they reach only each
 /// AIR's STARK context), fixed so no caller's options move a layout.
-fn air_options() -> ProofOptions {
+pub(crate) fn air_options() -> ProofOptions {
     GoldilocksCubicProofOptions::with_blowup(2).expect("blowup 2 is valid")
 }
 
@@ -882,7 +883,9 @@ impl LeafArtifacts {
             prepared: Vec::new(),
         }
         .shaped(rounds, bound, |count| {
-            let roots = (0..count).map(|i| [i as u8; 32]).collect::<Vec<_>>();
+            let roots = (0..count)
+                .map(|i| [i as u8; multilinear::whir_hash::WHIR_DIGEST_BYTES])
+                .collect::<Vec<_>>();
             prepared.push(roots.clone());
             Ok(roots)
         })?;
@@ -928,12 +931,17 @@ impl LeafArtifacts {
             .chain(&self.b3l.heads)
             .chain(&self.b3l.muxes)
             .chain(&self.b3l.caps)
-            .chain(&self.b3l.cap_reads);
+            .chain(&self.b3l.cap_reads)
+            .chain(self.b3l.b2l_rounds())
+            .chain(self.b3l.b2l_heads());
         let rows = self.lfm_chunks.iter().flatten().chain(lean_rows);
         if self.lfm_chunks.len() != lfm.air_refs().len()
             || self.lfm_chunks.iter().any(Vec::is_empty)
             || self.b3l.is_empty()
-            || self.b3l.rounds.is_empty()
+            // Each compression family's heads come with its rounds: a frame of BLAKE2b
+            // compressions alone has no BLAKE3 rounds.
+            || self.b3l.heads.is_empty() != self.b3l.rounds.is_empty()
+            || self.b3l.b2l_heads().is_empty() != self.b3l.b2l_rounds().is_empty()
             || rows.clone().count() > 4096
             || rows.into_iter().any(|&n| {
                 !n.is_power_of_two()
@@ -2401,8 +2409,13 @@ pub(crate) enum TableSource {
     /// The lean round rows `[from, from + padded)` of a program of
     /// `compressions` compressions (each row a function of the two).
     Rounds { from: usize, compressions: usize },
+    /// The `B2L_ROUND` rows `[from, from + padded)` of a program of
+    /// `compressions` BLAKE2b compressions (each row a function of the two).
+    B2lRounds { from: usize, compressions: usize },
     /// The lean byte table's fixed columns.
     Bytes,
+    /// `B2L_SPREAD`'s fixed columns.
+    Spread,
 }
 
 /// [`program_prep_groups`] and [`b3l_prep_groups`]' tables from a program's
@@ -2470,6 +2483,7 @@ pub(crate) fn table_rows(
     }
     let b3l = B3lShape::of_rows_with_tail(
         rows.real[chip::B3L],
+        rows.real[chip::B2L],
         rows.real[chip::MUX],
         rows.real[chip::CAP],
         rows.real[chip::CAP_READ],
@@ -2506,11 +2520,32 @@ pub(crate) fn table_rows(
             }
         };
         chunked(chip::B3L, &b3l.heads, &mut tables);
+        let b2l_compressions = rows.real[chip::B2L];
+        let mut start = 0usize;
+        for &padded_rows in b3l.b2l_rounds() {
+            tables.push(TableRows {
+                source: TableSource::B2lRounds {
+                    from: start,
+                    compressions: b2l_compressions,
+                },
+                width: super::blake2b_lean::round::PREP_WIDTH,
+                padded: padded_rows,
+            });
+            start += padded_rows;
+        }
+        chunked(chip::B2L, b3l.b2l_heads(), &mut tables);
         tables.push(TableRows {
             source: TableSource::Bytes,
             width: super::blake3_lean::table::PREP_WIDTH,
             padded: super::blake3_lean::table::ROWS,
         });
+        if b3l.has_spread() {
+            tables.push(TableRows {
+                source: TableSource::Spread,
+                width: super::blake2b_lean::spread::PREP_WIDTH,
+                padded: super::blake2b_lean::spread::ROWS,
+            });
+        }
         chunked(chip::MUX, &b3l.muxes, &mut tables);
         chunked(chip::CAP, &b3l.caps, &mut tables);
         chunked(chip::CAP_READ, &b3l.cap_reads, &mut tables);
@@ -2673,7 +2708,7 @@ pub(crate) fn prepare_wlfm_shape(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     let secs = t.elapsed().as_secs_f64();
     Ok(WlfmPrebuild {
@@ -2797,7 +2832,13 @@ pub(crate) fn prepare_wlfm_built(
             }
             (Some(_), _) => false,
             (None, TableSource::Chip { real, .. }) => k >= lfm_tables && g.group.real_rows == real,
-            (None, TableSource::Rounds { .. } | TableSource::Bytes) => k >= lfm_tables,
+            (
+                None,
+                TableSource::Rounds { .. }
+                | TableSource::B2lRounds { .. }
+                | TableSource::Bytes
+                | TableSource::Spread,
+            ) => k >= lfm_tables,
             (None, TableSource::Range { .. }) => false,
         }
     };
@@ -2919,7 +2960,7 @@ pub(crate) fn prepare_wlfm_built(
             stacks: Vec::new(),
             evaluated,
             bound: None,
-            program_id: [0u8; 32],
+            program_id: crate::b2h::from32([0u8; 32]),
         };
         // ★ The identity here, not at the commit: with no prepared stack
         // every input to it is known now, and its column digests (a hash of
@@ -2967,7 +3008,7 @@ pub(crate) fn prepare_wlfm_built(
         stacks: Vec::new(),
         evaluated: Vec::new(),
         bound: None,
-        program_id: [0u8; 32],
+        program_id: crate::b2h::from32([0u8; 32]),
     };
     Ok(WlfmPrebuild {
         artifacts,
@@ -3094,10 +3135,11 @@ pub fn digested_table_head(table: usize, num_vars: u8, count: usize) -> [u8; DIG
 /// in table order ([`WlfmArtifacts::digested_tables`]), and the in-guest leg
 /// absorbs the same bytes in the same order. The BLAKE3 family's alone.
 ///
-/// ⛔ 256 bits, the whole state: the prover influences both sides of the
-/// comparison (the points in the file, and level 1's proof, hence the values
-/// the leg digests), so a wrong column is accepted only through a collision,
-/// and the digest is twice the 128-bit target.
+/// ⛔ The whole node-width state (`whir_hash::sponge_state`: 256 bits, 320
+/// under `blake2b-320`): the prover influences both sides of the comparison
+/// (the points in the file, and level 1's proof, hence the values the leg
+/// digests), so a wrong column is accepted only through a collision, and the
+/// digest is twice the security target.
 pub fn digested_columns_digest(
     program_id: &Commitment,
     tables: &[DigestedTable<'_>],
@@ -3117,11 +3159,12 @@ pub fn digested_columns_digest(
             t.append_field_element(value);
         }
     }
-    Ok(t.state())
+    Ok(multilinear::whir_hash::sponge_state(&t))
 }
 
-/// The words a parent publishes a 32-byte digest as: two words of `u32`
-/// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
+/// The words a parent publishes a columns digest as: words of `u32` lanes at
+/// the node width ([`super::proof_arena::commitment_words_for`]), two for 32
+/// bytes and three for `blake2b-320`'s 40.
 pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
     super::proof_arena::commitment_words_for(digest, super::edsl::WrapHash::Blake3)
 }
@@ -3359,6 +3402,107 @@ fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<()
     Ok(())
 }
 
+/// A program id is one node wide ([`crate::b2h::BindHash`]: 40 bytes under
+/// `blake2b-320`). Every byte of the statement a bound level is bound to, the
+/// tail included, moves it, as does every column digest's; the host refuses a
+/// stated id that is not the one its artifacts derive (`LeafArtifacts::into_artifacts`
+/// compares the whole id).
+#[cfg(test)]
+mod program_id_width_tests {
+    use super::*;
+    use multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn artifacts(prep: WlfmPrep, bound: Commitment) -> WlfmArtifacts {
+        let rate = WlfmRate::Two;
+        WlfmArtifacts {
+            rate,
+            hasher: HasherKind::default(),
+            table_num_vars: vec![4],
+            counts: vec![1],
+            sizes: vec![1],
+            config: wlfm_config(rate, &[(4, 1)]),
+            prep,
+            final_poly: FinalPoly::Off,
+            fold: None,
+            first_fold: None,
+            shrink: None,
+            argue_bin: None,
+            grind: None,
+            rounds: None,
+            lfm_chunks: Vec::new(),
+            b3l: B3lShape::default(),
+            stacks: Vec::new(),
+            evaluated: Vec::new(),
+            bound: Some(bound),
+            program_id: [0u8; WHIR_DIGEST_BYTES],
+        }
+    }
+
+    #[test]
+    fn a_program_id_binds_every_byte_of_its_statement() {
+        let bound: Commitment = core::array::from_fn(|i| i as u8 + 1);
+        for prep in [WlfmPrep::Digested, WlfmPrep::EvaluatedBound] {
+            let id = wlfm_program_id(&artifacts(prep, bound));
+            #[cfg(feature = "blake2b-320")]
+            assert_ne!(id[32..], [0u8; 8], "{prep:?}: the id's tail is hash output");
+            for k in 0..WHIR_DIGEST_BYTES {
+                let mut other = bound;
+                other[k] ^= 1;
+                let moved = wlfm_program_id(&artifacts(prep, other));
+                assert_ne!(moved, id, "{prep:?}: bound byte {k} moves the id");
+                #[cfg(feature = "blake2b-320")]
+                assert_ne!(
+                    moved[32..],
+                    id[32..],
+                    "{prep:?}: bound byte {k}, the id's tail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_digest_is_one_node_of_hash_output() {
+        let col = |v: u64| Mle::new(vec![FieldElement::<F>::from(v); 4]).expect("an MLE");
+        let one = column_digests(&[col(3)]);
+        let two = column_digests(&[col(4)]);
+        assert_eq!(one[0].len(), WHIR_DIGEST_BYTES);
+        assert_ne!(one[0], two[0]);
+        #[cfg(feature = "blake2b-320")]
+        {
+            assert_ne!(
+                one[0][32..],
+                [0u8; 8],
+                "a column digest's tail is hash output"
+            );
+            assert_ne!(one[0][32..], two[0][32..]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod columns_digest_width_tests {
+    use super::*;
+
+    /// A columns digest is published whole at the node width
+    /// ([`super::super::wlfm_leg::DIGEST_PUBLIC_WORDS`] words: three, all 40
+    /// bytes, under `blake2b-320`), and a change in its last byte, in the
+    /// BLAKE2b-320 tail, is refused by the host's comparison.
+    #[test]
+    fn a_columns_digest_binds_its_last_byte() {
+        let program_id: Commitment = core::array::from_fn(|i| i as u8 + 3);
+        let digest = digested_columns_digest(&program_id, &[]).expect("digests");
+        let words = digest_words(&digest);
+        assert_eq!(words.len(), super::super::wlfm_leg::DIGEST_PUBLIC_WORDS);
+        assert!(compare_digest_words(&words, &words).is_ok());
+        let mut tampered = digest;
+        *tampered.last_mut().expect("a digest has bytes") ^= 1;
+        assert!(
+            compare_digest_words(&words, &digest_words(&tampered)).is_err(),
+            "a digest's last byte is bound"
+        );
+    }
+}
+
 /// ★ The prover's own check of a digested level's proof against its program:
 /// each table's reduced claim ([`wlfm_reduced_claims`], in table order)
 /// against the prover's own instruction columns (`columns[t]`, derived from
@@ -3464,7 +3608,8 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
         )
 }
 
-/// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
+/// ★ The identity a parent holds for a W-LFM child: [`crate::b2h::BindHash`]
+/// (Keccak-256; BLAKE2b-320 under `blake2b-320`, one node wide) over the tag, the
 /// machine version, the hasher and the chip set, the WHIR hash's name, the
 /// rate, every table's height and preprocessed count, the groups, every
 /// prepared stack (its group, its tables and its roots), the chain config's
@@ -3483,7 +3628,7 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
 ///   statement a verifier derives both programs from, the statement names the
 ///   programs for that verifier.
 pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
-    let mut h = Keccak256::new();
+    let mut h = crate::b2h::BindHash::new();
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
     h.update([a.hasher.as_tag(), WLFM_CHIP_TAG]);
@@ -3586,19 +3731,25 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ([`check_bound`] refuses a digested level bound to none).
     if a.prep == WlfmPrep::Digested {
         h.update(b"DIGESTED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
     // A last level the host evaluates whose level 1 is digested: no column
     // digest either (the host evaluates every column at its point), the
     // statement instead.
     if a.prep == WlfmPrep::EvaluatedBound {
         h.update(b"EVALUATED BOUND");
-        h.update(a.bound.unwrap_or_default());
+        h.update(
+            a.bound
+                .unwrap_or([0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+        );
     }
-    h.finalize().into()
+    crate::b2h::bind_node(h)
 }
 
-/// Each column's Keccak-256 over its length and its values, eight
+/// Each column's [`crate::b2h::BindHash`] over its length and its values, eight
 /// little-endian canonical bytes each: the evaluated identity's leaves.
 fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
     let digest = |col: &Mle<F>| -> Commitment {
@@ -3608,9 +3759,7 @@ fn column_digests(cols: &[Mle<F>]) -> Vec<Commitment> {
         for v in evals {
             bytes.extend_from_slice(&F::canonical(v.value()).to_le_bytes());
         }
-        let mut h = Keccak256::new();
-        h.update(&bytes);
-        h.finalize().into()
+        crate::b2h::bind_digest(&bytes)
     };
     #[cfg(feature = "parallel")]
     {

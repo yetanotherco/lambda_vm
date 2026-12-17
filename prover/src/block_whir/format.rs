@@ -866,7 +866,7 @@ impl BlockFormat {
             config.format.final_poly = b3_base_final();
         }
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
-        // round 0's among them, derived for the 128-bit target over ONE union
+        // round 0's among them, derived for the build's target over ONE union
         // bound that reads no shape — the rounds of a chain over
         // [`B3_ROUND_FORM_STACK_BOUND`] variables. The frame and leaf cap the
         // height, and the chain checks the round count. So the config's format

@@ -337,3 +337,9 @@ pub enum Error {
     #[error("round {round} opens its successor, which the round form never does")]
     SuccessorOpened { round: usize },
 }
+
+// PoC: under `cuda` the blake2b-* features run the WHIR trees, joint leaves
+// and grind on `math_cuda::blake2b_whir` (the `DeviceHash::Blake3` WHIR arm
+// loads it), with `math_cuda::NODE_BYTES` = `WHIR_DIGEST_BYTES`.
+#[cfg(feature = "cuda")]
+const _: () = assert!(math_cuda::NODE_BYTES == crate::whir_hash::WHIR_DIGEST_BYTES);

@@ -19,7 +19,7 @@ pub(crate) fn block_statement_calls(
 pub(crate) fn block_statement_calls_with_digest(
     statement: BlockStatement<'_>,
     tag: &[u8],
-    elf_digest: &[u8; 32],
+    elf_digest: &multilinear::whir_commit::Commitment,
     config: &multilinear::whir_chain::ChainConfig,
 ) -> Result<Vec<Vec<u8>>, String> {
     let mut calls = StatementCalls::default();

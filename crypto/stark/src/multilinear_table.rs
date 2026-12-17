@@ -1269,16 +1269,12 @@ where
 }
 
 /// Every table's argument, and the **one** opening that settles all of them.
-#[derive(
-    Clone,
-    Debug,
-    serde::Serialize,
-    serde::Deserialize,
-    rkyv::Archive,
-    rkyv::Serialize,
-    rkyv::Deserialize,
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[cfg_attr(
+    not(feature = "blake2b-320"),
+    derive(serde::Serialize, serde::Deserialize),
+    serde(bound = "")
 )]
-#[serde(bound = "")]
 pub struct MultiProof<F: IsField, E: IsField> {
     /// One per stacked polynomial. The verifier absorbs these before any
     /// challenge is drawn, so a prover cannot choose a commitment after seeing
@@ -2545,7 +2541,7 @@ mod tests {
     /// The block's sponge: the transcript `whir_hash`'s trees are proved under.
     type DefaultTranscript<E> = crypto::fiat_shamir::default_transcript::DefaultTranscript<
         E,
-        crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash,
+        multilinear::whir_hash::WhirTranscriptHash,
     >;
 
     /// ★ The verifier evaluates a table's preprocessed columns on the host:

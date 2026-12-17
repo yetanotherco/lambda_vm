@@ -85,7 +85,7 @@ impl ChipKind {
     pub(crate) fn values(self) -> LfmValues {
         match self {
             ChipKind::Balu => LfmValues::Words(4),
-            ChipKind::Xalu => LfmValues::Words(12),
+            ChipKind::Xalu => LfmValues::Words(4 * crate::tables::types::EXT_DEGREE),
             ChipKind::Select => LfmValues::Words(17),
             ChipKind::Lanes | ChipKind::Hint | ChipKind::Public => LfmValues::Words(4),
             ChipKind::Bitdec => LfmValues::Bits,
@@ -143,7 +143,7 @@ impl ChipVec {
         unsafe {
             match self {
                 ChipVec::Balu(v) => cast::<BaluRow, 4>(v),
-                ChipVec::Xalu(v) => cast::<XaluRow, 12>(v),
+                ChipVec::Xalu(v) => cast::<XaluRow, { 4 * crate::tables::types::EXT_DEGREE }>(v),
                 ChipVec::Select(v) => cast::<SelectRow, 17>(v),
                 ChipVec::Words(v) => cast::<LfmWord, 4>(v),
                 ChipVec::Values(v) => v,
@@ -168,7 +168,7 @@ impl ChipVec {
 const _: () = {
     use std::mem::size_of;
     assert!(size_of::<BaluRow>() == 4 * 8);
-    assert!(size_of::<XaluRow>() == 12 * 8);
+    assert!(size_of::<XaluRow>() == 4 * crate::tables::types::EXT_DEGREE * 8);
     assert!(size_of::<SelectRow>() == 17 * 8);
     assert!(size_of::<LfmWord>() == 4 * 8);
 };

@@ -1136,6 +1136,7 @@ fn prove_block_to(
     let (time, series_timing) = timing;
     if time {
         let base = &run.base_stamps;
+        eprintln!("BLOCK BASE: {:.3}s", run.times.base);
         eprintln!(
             "BLOCK PHASES: execute {:.3} · build {:.3} · prep {:.3} · A {:.3} · B {:.3}",
             base.execute, base.build, base.prep, base.phase_a, base.phase_b,

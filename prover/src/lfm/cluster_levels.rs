@@ -184,8 +184,6 @@ pub(crate) struct ClusterBounds {
 /// map: each group's byte its leaf). Refused unless it has two to
 /// [`MAX_CLUSTER_LEAVES`] leaves.
 pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, String> {
-    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
-    use digest::Digest;
     let partition = plan.partition();
     let leaves = partition.num_leaves();
     if !(2..=MAX_CLUSTER_LEAVES).contains(&leaves) {
@@ -200,23 +198,35 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
         }
     }
     let len = u32::try_from(map.len()).map_err(|_| "leaf map length overflows u32")?;
-    let bound = |tag: &[u8], leaf: Option<u32>| -> Commitment {
-        let mut h = Keccak256::new();
-        h.update(tag);
-        h.update(plan.id());
-        h.update(len.to_le_bytes());
-        h.update(&map);
-        if let Some(leaf) = leaf {
-            h.update(leaf.to_le_bytes());
-        }
-        h.finalize().into()
-    };
+    let bound = |tag: &[u8], leaf: Option<u32>| range_bound(tag, plan.id(), len, &map, leaf);
     Ok(ClusterBounds {
         leaves: (0..leaves as u32)
             .map(|leaf| bound(CLUSTER_LEAF_BOUND_TAG, Some(leaf)))
             .collect(),
         join: bound(CLUSTER_JOIN_BOUND_TAG, None),
     })
+}
+
+/// One bound of [`cluster_bounds`]: [`crate::b2h::BindHash`] over the tag, the
+/// block id `id` (whole: one node), the map's length and bytes, and the leaf
+/// (none for the join). One node wide: 40 bytes under `blake2b-320`.
+pub(crate) fn range_bound(
+    tag: &[u8],
+    id: &Commitment,
+    len: u32,
+    map: &[u8],
+    leaf: Option<u32>,
+) -> Commitment {
+    use digest::Digest;
+    let mut h = crate::b2h::BindHash::new();
+    h.update(tag);
+    h.update(id);
+    h.update(len.to_le_bytes());
+    h.update(map);
+    if let Some(leaf) = leaf {
+        h.update(leaf.to_le_bytes());
+    }
+    crate::b2h::bind_node(h)
 }
 
 #[cfg(test)]
@@ -286,7 +296,7 @@ fn join_builder(
     ),
 ) -> Result<super::builder::LfmBuilder, String> {
     if !(2..=MAX_CLUSTER_LEAVES).contains(&children.len())
-        || layout.state_words != 2
+        || layout.state_words != super::whir_block::STATE_WORDS
         || !layout.has_sum
     {
         return Err("the join requires several BLAKE3 leaves with bus shares".into());
@@ -451,9 +461,15 @@ fn prove_level_staged(
 
 fn mark_filled_level(filled: &LfmFilled, clock: Clock, stage: &str) {
     let (execute, fill) = filled.execute_and_fill_secs();
+    // The fill's parts, when this thread filled: the chips', the lean part's
+    // (its lean tables', its selects' and caps').
+    let (chips, lean) = super::proof::take_fill_split().unwrap_or_default();
+    let (tables, selects) = super::proof::take_lean_parts().unwrap_or_default();
     clock.mark_with(
         format_args!("{stage}-fill-done"),
-        format_args!(" execute={execute:.6} fill={fill:.6}"),
+        format_args!(
+            " execute={execute:.6} fill={fill:.6} chips={chips:.6} lean={lean:.6} tables={tables:.6} selects={selects:.6}"
+        ),
     );
 }
 
