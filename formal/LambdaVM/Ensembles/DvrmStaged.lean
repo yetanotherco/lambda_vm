@@ -306,7 +306,7 @@ theorem lt_guarantees_in {earlier : List (Stage (F p))}
 /-- LT's fourteen obligations, one per stage of `finished`. Ten stages are buses it does not
 require, so it owes nothing there.
 On the two `ALU` stages everything it receives is already finished. The two that carry weight are
-`IS_HALF` and `MSB16`, where the counted pull's bound comes from `ARE_BYTES`, finished last. -/
+`IS_HALF` and `MSB16`, where the counted pull's bound comes from `ARE_BYTES`, finished first. -/
 theorem lt_staged : ltComponent.StagedRequirementsOn finished := by
   have easy : ∀ {earlier : List (Stage (F p))} (stage : Stage (F p)),
       ({ channel := Bitwise.AreBytes.toRaw } : Stage (F p)) ∈ earlier →
@@ -474,7 +474,7 @@ macro "dvrm_norm" loc:(Lean.Parser.Tactic.location)? : tactic =>
                Bitwise.areBytesTable, Bitwise.isHalfTable, Bitwise.msb16Table, Bitwise.zeroTable,
                StaticLookupChannel.toChannel] $(loc)?))
 
-/-- DVRM's sixteen `IS_HALF` pulls all carry `mu`, so `ARE_BYTES` bounds them, exactly as it does
+/-- DVRM's twenty `IS_HALF` pulls all carry `mu`, so `ARE_BYTES` bounds them, exactly as it does
 for `MUL`. -/
 theorem dvrm_requirementsAfter_isHalf {earlier : List (RawChannel (F p))}
     (h_ab : Bitwise.AreBytes.toRaw ∈ earlier) :
@@ -591,7 +591,7 @@ theorem dvrm_stageQuery {earlier : List (Stage (F p))}
   have hm := mul_mu_count g.1.1 g.1.2
   dvrm_norm at hi
   repeat' rcases hi with rfl | hi
-  -- the twenty-nine interactions on other buses
+  -- the thirty interactions on other buses
   all_goals try (simp only [circuit_norm] at hchan
                  refine absurd hchan ?_
                  channel_ne
@@ -676,7 +676,7 @@ theorem dvrm_rowChannelGuarantees {earlier : List (Stage (F p))}
 /-- Every guarantee of one row, once its two sign flags are known to be bits.
 
 This is the step the `DIVREM` stage needs and the only place the message classes do real work.
-Twenty-nine of the thirty-three pulls are on whole-channel stages and come straight from the
+Thirty of the thirty-three pulls are on whole-channel stages and come straight from the
 ensemble. The two pushes receive nothing, a pull guarantee being vacuous on a push. The three
 left are the `ALU` answers the chip borrows, and they are covered by the query stage exactly
 because their opcodes are not `DIVREM`'s -- which is what `hs` and `hq` are for.
@@ -919,8 +919,9 @@ theorem dvrm_rows_correct
       ∀ row ∈ table.table, DVRM.RowSpec (valueFromOffset DVRM.Row 0 (table.environment row)) :=
   component_rows_correct witness hc hfit hb
 
-/-- The same conclusion at `LT`: every `LT` row carries the comparison bit its operands
-determine.
+/-- The same conclusion at `LT`: every active `LT` row whose two low words are range-checked
+carries the comparison bit its operands determine. Those two `IS_WORD` hypotheses stay in
+`LT.RowSpec`: no component of this ensemble discharges them, since the consumer checks nothing.
 
 It is stated about *this* ensemble, which asks `MUL` and `DVRM` to balance as well; the narrower
 statement, about `LT` and its three providers alone, needs `LtStaged` to move off the providers

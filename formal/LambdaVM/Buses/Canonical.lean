@@ -10,6 +10,8 @@ public import LambdaVM.Tables.Branch
 public import LambdaVM.Tables.KeccakRc
 public import LambdaVM.Buses.Keccak
 public import LambdaVM.Tables.LocalBytes
+public import LambdaVM.Ensembles.EqLookup
+public import LambdaVM.Ensembles.LtStaged
 
 @[expose] public section
 
@@ -23,7 +25,7 @@ under one name and no ensemble can hold the chips that disagree about it.
 
 Nothing said so until somebody wrote the ensemble that crossed them. This file says it here.
 `modelChannels` is the one spelling the model agrees on for each bus; `Canonical` says a
-channel list only holds those. The six chips are checked below, so a chip that moves a pull
+channel list only holds those. The seven chips are checked below, so a chip that moves a pull
 between `pullIf` and `pullUpTo` without the rest of the model moving with it fails `lake build`
 here, at the chip, instead of at the next ensemble somebody writes.
 
@@ -74,11 +76,15 @@ theorem canonical_cons {c : RawChannel (F p)} {l : List (RawChannel (F p))}
 
 /-- Peel the channel list one entry at a time, closing each by evaluating `busOf` on a string
 literal; the `rfl` that follows then meets two syntactically equal channels, so no `Guarantees`
-closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions. -/
+closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions.
+If a channel is not the canonical one, the peeling stops there and the error names it as the
+head of the remaining list. -/
 macro "canonical_channels" : tactic =>
-  `(tactic| repeat first
-      | exact canonical_nil
-      | refine canonical_cons rfl ?_)
+  `(tactic| (
+    repeat (first | exact canonical_nil | refine canonical_cons rfl ?_)
+    first
+      | done
+      | fail "canonical_channels: the head of this list is not its bus's modelChannels entry"))
 
 /-! ## The seven chips -/
 
@@ -89,6 +95,18 @@ theorem bytewise_canonical : Canonical BYTEWISE.circuit.channels := by canonical
 theorem mul_canonical      : Canonical MUL.circuit.channels      := by canonical_channels
 theorem dvrm_canonical     : Canonical DVRM.circuit.channels     := by canonical_channels
 theorem branch_canonical   : Canonical BRANCH.circuit.channels   := by canonical_channels
+
+/-! ## The ensembles and the stand-alone templates
+
+The ensembles bring providers and a consumer that are not chips, and they have to spell a bus
+the way the chips do. -/
+
+theorem ltStaged_canonical : Canonical Ensembles.LtStaged.ensemble.channels := by
+  canonical_channels
+theorem eqLookup_canonical : Canonical Ensembles.eqLookup.ensemble.channels := by
+  canonical_channels
+theorem signCheck_canonical : Canonical SignCheck.circuit.channels := by canonical_channels
+theorem negCheck_canonical  : Canonical NegCheck.circuit.channels  := by canonical_channels
 
 /-! ## What the seven checks buy -/
 

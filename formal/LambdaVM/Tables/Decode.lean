@@ -84,10 +84,19 @@ theorem packed_lt {e : Entry} (h : e.WellFormed) : (toMsg e).packed < 2 ^ 58 :=
 end Entry
 
 /-- The committed program: its instruction table, one entry a `pc`. The model takes this as a
-parameter because the table is the program, not a constant. -/
+parameter because the table is the program, not a constant.
+
+`pcFunctional` is what "one entry a `pc`" means, and what lets a pull pin an instruction: two
+entries at the same `pc` are the same entry. `generate_decode_trace` meets it by construction.
+Its instructions come out of a map keyed by `pc` (`rows_of`, `decode.rs:97`), and the rows
+past them -- the CPU padding entry and the power-of-two padding -- all hold `pc = 1`, every
+flag zero and `imm = 0`, so they are one entry repeated. No real instruction sits at `pc = 1`,
+which is odd. -/
 structure Program where
   entries : List Entry
   wellFormed : ∀ e ∈ entries, e.WellFormed
+  pcFunctional : ∀ e₁ ∈ entries, ∀ e₂ ∈ entries,
+    e₁.pcLo = e₂.pcLo → e₁.pcHi = e₂.pcHi → e₁ = e₂
 
 namespace Program
 
@@ -145,18 +154,38 @@ abbrev channel (prog : Program) : Channel (F p) Msg := (table prog).toChannel
 
 A chip that pulls `DECODE` learns the message is some program entry. Composed with
 `DecodeCore.pack_inj`, that pins the sixteen fields: the `packed_decode` it holds unpacks to
-one instruction and no other. These two are the interface CPU and CPU32 will use. -/
+one instruction and no other. And with `Program.pcFunctional`, the `pc` alone pins the rest:
+`same_pc` says two pulls at one `pc` carry the same immediate and the same packed fields.
+These are the interface CPU and CPU32 use. -/
 
-/-- A pulled message's packed value unpacks to its entry's fields. -/
+/-- A pulled message is the entry at its `pc`: its limbs are the entry's, and its packed value
+unpacks to the entry's fields. -/
 theorem unpack_of_guarantees {prog : Program} {m : Msg (F p)}
     (h : (table prog).Guarantees m) :
     ∃ e ∈ prog.entries,
+      m.pcLo.val = e.pcLo ∧ m.pcHi.val = e.pcHi ∧
+      m.immLo.val = e.immLo ∧ m.immHi.val = e.immHi ∧
       (∀ i < 10, unpackFlag m.packed.val i = e.fields.flag i) ∧
       (∀ i < 6, unpackByte m.packed.val i = e.fields.byte i) := by
-  obtain ⟨e, he, -, -, -, -, hp⟩ := h
+  obtain ⟨e, he, h0, h1, h2, h3, hp⟩ := h
   have hw := prog.wellFormed e he
-  exact ⟨e, he, by rw [hp]; exact unpackFlag_pack hw.fieldsWf,
+  exact ⟨e, he, h0, h1, h2, h3, by rw [hp]; exact unpackFlag_pack hw.fieldsWf,
     by rw [hp]; exact unpackByte_pack hw.fieldsWf⟩
+
+/-- **The `pc` pins the instruction.** Two pulled messages at the same `pc` carry the same
+immediate and the same packed fields: by `Program.pcFunctional` they answer from one entry.
+This is what makes "the instruction at `pc`" well defined for a consumer. -/
+theorem same_pc {prog : Program} {m₁ m₂ : Msg (F p)}
+    (h₁ : (table prog).Guarantees m₁) (h₂ : (table prog).Guarantees m₂)
+    (hlo : m₁.pcLo = m₂.pcLo) (hhi : m₁.pcHi = m₂.pcHi) :
+    m₁.immLo = m₂.immLo ∧ m₁.immHi = m₂.immHi ∧ m₁.packed = m₂.packed := by
+  obtain ⟨e₁, he₁, a0, a1, a2, a3, ap⟩ := h₁
+  obtain ⟨e₂, he₂, b0, b1, b2, b3, bp⟩ := h₂
+  have he : e₁ = e₂ := prog.pcFunctional e₁ he₁ e₂ he₂
+    (by rw [← a0, ← b0, hlo]) (by rw [← a1, ← b1, hhi])
+  subst he
+  exact ⟨ZMod.val_injective _ (a2.trans b2.symm), ZMod.val_injective _ (a3.trans b3.symm),
+    ZMod.val_injective _ (ap.trans bp.symm)⟩
 
 /-- A pulled message's four limbs are words and its packed value fits 58 bits. `Guarantees`
 alone does not say this: it gives an entry, and the bounds live on `Program.wellFormed`, so

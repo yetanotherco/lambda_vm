@@ -193,8 +193,7 @@ theorem traceRow_isPc_isBool (init fini : ℕ → ℕ) (finalTs : ℕ → Option
 
 /-- And it is one exactly on the PC's row, so exactly one row of the table pulls at
 `final_pc_ts`. -/
-theorem traceRow_isPc_eq_one_iff (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) {row : ℕ}
-    (h : row < numRows) :
+theorem traceRow_isPc_eq_one_iff (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) {row : ℕ} :
     (traceRow init fini finalTs row).isPc = 1 ↔ row = pcRow := by
   by_cases hpc : row = pcRow
   · subst hpc
@@ -219,12 +218,16 @@ theorem traceRow_offset_lt (init fini : ℕ → ℕ) (finalTs : ℕ → Option �
 
 /-- **The padding rows cancel.** Past the 34 registers every preprocessed column is zero and
 `TS` is `1`, so the token this row pushes, `(0, 1, 0, 0)`, is the very token it pulls: `is_pc`
-is zero there, so the pull is the `T` one, at `T = 1`. The row contributes nothing to the
-`REG` balance, which is what lets the table be padded to a power of two at all.
+is zero there, so the `final_pc_ts` pull has multiplicity `0` and the `T` pull has `1`, the
+same as the push. The row contributes nothing to the `REG` balance, which is what lets the
+table be padded to a power of two at all.
 
-`register.rs:177` states this in prose; here it is the two messages being equal. -/
+`register.rs:177` states this in prose. Here it is both halves: the multiplicities (`is_pc` is
+zero, so the push and the `T` pull both count once and the PC pull not at all) and the
+messages (the pushed and the pulled token are equal). -/
 theorem padding_cancels (init fini : ℕ → ℕ) (finalTs : ℕ → Option ℕ) {row : ℕ}
     (h : numRegisters ≤ row) :
+    (traceRow init fini finalTs row).isPc = 0 ∧
     initMsg (traceRow init fini finalTs row) = finalMsg (traceRow init fini finalTs row) := by
   rw [traceRow_of_ge h]
   simp [padRow, initMsg, finalMsg]
