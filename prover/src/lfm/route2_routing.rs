@@ -7002,19 +7002,29 @@ mod profile_tests {
     #[cfg(feature = "route2-160")]
     #[test]
     fn route2_refusal_regression_seventh_walk_bin_fits() {
-        let route = StreamRoute {
-            group: 10,
-            class: 'W',
-            units: (0..28)
-                .map(|m| Unit {
-                    member: m,
-                    slot: m,
-                    chunk: 0,
-                    chunks: 1,
+        // Five bins each hold one two-chunk member and two single-chunk members.
+        // The last two bins hold four single-chunk members each, for 23 members in all.
+        let units = [2, 1, 1]
+            .into_iter()
+            .cycle()
+            .take(15)
+            .chain([1; 8])
+            .enumerate()
+            .flat_map(|(member, chunks)| {
+                (0..chunks).map(move |chunk| Unit {
+                    member,
+                    slot: member,
+                    chunk,
+                    chunks,
                     tree_vars: 22,
                     row_vars: 21,
                 })
-                .collect(),
+            })
+            .collect();
+        let route = StreamRoute {
+            group: 10,
+            class: 'W',
+            units,
             bins: (0..7).map(|b| (4 * b..4 * b + 4).collect()).collect(),
             closed: vec![false; 7],
         };
@@ -7025,11 +7035,15 @@ mod profile_tests {
 
         for profile in R2_PROFILES {
             profile
-                .admits(&[Some('W')], &[vec![1; 28]], std::slice::from_ref(&route))
+                .admits(&[Some('W')], &[vec![1; 23]], std::slice::from_ref(&route))
                 .expect("all 28 walk positions can carry trees");
             check_route(&over_bins).expect("well-formed W route");
             let (rule, why) = profile
-                .admits(&[Some('W')], &[vec![1; 28]], std::slice::from_ref(&over_bins))
+                .admits(
+                    &[Some('W')],
+                    &[vec![1; 23]],
+                    std::slice::from_ref(&over_bins),
+                )
                 .expect_err("W route over its bin cap");
             assert_eq!(rule, 5, "{profile:?}: {why}");
             assert!(why.contains("28 units, 8 bins"), "{profile:?}: {why}");
