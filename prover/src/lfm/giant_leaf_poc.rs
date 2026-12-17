@@ -20,6 +20,9 @@ mod join;
 #[path = "giant_leaf_session.rs"]
 mod session;
 
+#[path = "giant_leaf_stream.rs"]
+mod stream;
+
 const ROW_LIMIT: usize = 55_000_000;
 const TEST_NAME: &str = "lfm::levels::giant_leaf_poc::giant_leaf_poc";
 
@@ -257,15 +260,17 @@ fn giant_leaf_poc() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if let Some(socket) = std::env::var_os("GIANT_RESIDENT_PEER") {
         let mut cache = LeafCache::resident(cuts.len() - 1);
+        let mut stream = stream::PeerState::default();
         return session::serve(socket.as_ref(), |request| {
             let (leaf, work) = request.split_once('\n').ok_or("malformed leaf request")?;
-            prove_worker(
-                &elf,
-                &cuts,
-                Path::new(work),
-                leaf.parse().map_err(|_| "malformed leaf index")?,
-                &mut cache,
-            )?;
+            let work = Path::new(work);
+            let leaf = leaf.parse().map_err(|_| "malformed leaf index")?;
+            if work.join("stream-base").is_file() {
+                let (child, proof) = stream.prove(&elf, &cuts, work, leaf, &mut cache)?;
+                write_leaf_transfer(work, leaf, child, proof)?;
+            } else {
+                prove_worker(&elf, &cuts, work, leaf, &mut cache)?;
+            }
             card_settle("resident leaf handoff");
             Ok(())
         });
@@ -325,6 +330,15 @@ fn prove_worker(
     .with_fixed_leaf_cuts(cuts)?;
     let (_budget, budget) = leaf_budget()?;
     let (child, proof) = timed_leaf(&plan, &base, cuts, leaf, 1, budget, cache)?;
+    write_leaf_transfer(work, leaf, child, proof)
+}
+
+fn write_leaf_transfer(
+    work: &Path,
+    leaf: usize,
+    child: WlfmChild,
+    proof: WlfmProof,
+) -> Result<(), String> {
     let a = child.artifacts;
     let transfer = LeafTransfer {
         proof,
@@ -343,7 +357,7 @@ fn prove_block(
     selection: Option<usize>,
     join_path: Option<&Path>,
     cache: &mut LeafCache,
-    resident: Option<(&session::Peer, &mut join::JoinCache)>,
+    mut resident: Option<(&session::Peer, &mut join::JoinCache)>,
 ) -> Result<(), String> {
     if join_path.is_some() && (selection.is_some() || cuts != join::Block::from_env()?.cuts) {
         return Err("the joined run requires the enrolled leaves in order".into());
@@ -354,6 +368,48 @@ fn prove_block(
     let roots = OnceLock::new();
     let base_start = Instant::now();
     let base_fallbacks = Fallbacks::read();
+    if cache.slots.first().is_some_and(Option::is_some)
+        && std::env::var_os("GIANT_COMPARE").is_none()
+        && let (Some(path), Some((peer, join_cache))) = (join_path, resident.as_mut())
+    {
+        let (base, plan, mut inputs) =
+            stream::collect(elf, &input, &options, &format, &block_options, cuts)?;
+        println!(
+            "GIANT BASE secs={:.3} groups={}",
+            base_start.elapsed().as_secs_f64(),
+            base.groups.len(),
+        );
+        let (_budget, budget) = after_base(base_fallbacks, true)?;
+        let base_chains = chains(&base.proof, &base.prepared);
+        drop(base);
+        let work = path.with_extension("work");
+        std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        let statement = inputs.statement.clone();
+        let local = inputs
+            .leaves
+            .iter_mut()
+            .enumerate()
+            .map(|(leaf, slot)| if leaf % 2 == 0 { slot.take() } else { None })
+            .collect();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&inputs).map_err(|e| e.to_string())?;
+        write(&work.join("stream-base"), &bytes)?;
+        drop((inputs, bytes));
+        let mut schedule = stream::Schedule::new(local);
+        let leaves = prove_waves(&plan, cuts, &work, Some(peer), |leaf| {
+            schedule.prove(&plan, cuts, leaf, 0, budget, cache)
+        })?;
+        return join::prove(
+            &plan,
+            &statement,
+            leaves,
+            budget,
+            path,
+            started,
+            base_chains,
+            Some(join_cache),
+        );
+    }
+
     let (base, _) = crate::block_whir::prove_block_whir_local_observed_groups(
         elf,
         &input,
@@ -371,12 +427,7 @@ fn prove_block(
         base.groups.len()
     );
 
-    base_fallbacks.report("base");
-    if join_path.is_some() && gpu::two_card_split_on() && gpu::two_card_split_ready() {
-        // Return the base's idle pages before the card 1 worker opens its context.
-        second_card_settle("giant leaf handoff", true);
-    }
-    let (_budget, budget) = leaf_budget()?;
+    let (_budget, budget) = after_base(base_fallbacks, join_path.is_some())?;
     let plan = fixed_level_plan(
         elf.into(),
         &options,
@@ -418,7 +469,9 @@ fn prove_block(
         write(&work.join("base"), &bytes)?;
         drop(bytes);
         let peer = resident.as_ref().map(|(peer, _)| *peer);
-        let leaves = prove_waves(&plan, &snapshot.0, cuts, budget, &work, cache, peer)?;
+        let leaves = prove_waves(&plan, cuts, &work, peer, |leaf| {
+            timed_leaf(&plan, &snapshot.0, cuts, leaf, 0, budget, cache)
+        })?;
         drop(snapshot);
         join::prove(
             &plan,
@@ -442,6 +495,15 @@ fn prove_block(
         }
     }
     Ok(())
+}
+
+fn after_base(fallbacks: Fallbacks, joined: bool) -> Result<(BudgetRelease, u64), String> {
+    fallbacks.report("base");
+    if joined && gpu::two_card_split_on() && gpu::two_card_split_ready() {
+        // Return the base's idle pages before the card 1 worker opens its context.
+        second_card_settle("giant leaf handoff", true);
+    }
+    leaf_budget()
 }
 
 fn leaf_budget() -> Result<(BudgetRelease, u64), String> {
@@ -542,39 +604,7 @@ fn cached_leaf(
         .ok_or("GIANT_PROVE names a missing leaf")?;
     let emit = Instant::now();
     if let Some(slot) = slot {
-        let key = leaf_key(plan, cuts, leaf)?;
-        if let Some(entry) = slot.as_ref().filter(|entry| entry.key == key) {
-            println!(
-                "GIANT LEAF CACHE leaf={leaf} card={card} hit=true marks={}",
-                entry.marks.len()
-            );
-            screen_leaf(plan, &entry.program, leaf, budget)?;
-            return prove_partial(plan, base, leaf, &entry.program, || {
-                Ok(entry.prebuild.copy_closing_prebuild())
-            });
-        }
-        let (program, marks) = plan.leaf_program_marked(leaf)?;
-        fixed_level1_admitted(&program)?;
-        println!(
-            "GIANT LEAF {leaf} card={card} groups={}..{} emit_validate_secs={:.3}",
-            pair[0],
-            pair[1],
-            emit.elapsed().as_secs_f64()
-        );
-        println!("GIANT LEAF CACHE leaf={leaf} card={card} hit=false");
-        screen_leaf(plan, &program, leaf, budget)?;
-        let started = Instant::now();
-        let prebuild = prepare_leaf(plan, &program)?;
-        println!(
-            "GIANT LEAF CACHE BUILD leaf={leaf} secs={:.3}",
-            started.elapsed().as_secs_f64()
-        );
-        let entry = slot.insert(LeafEntry {
-            key,
-            program,
-            marks,
-            prebuild,
-        });
+        let entry = resident_leaf(plan, cuts, leaf, card, budget, slot)?;
         return prove_partial(plan, base, leaf, &entry.program, || {
             Ok(entry.prebuild.copy_closing_prebuild())
         });
@@ -590,6 +620,48 @@ fn cached_leaf(
     );
     screen_leaf(plan, &program, leaf, budget)?;
     prove_partial(plan, base, leaf, &program, || prepare_leaf(plan, &program))
+}
+
+fn resident_leaf<'a>(
+    plan: &WhirBlockPlan,
+    cuts: &[usize],
+    leaf: usize,
+    card: usize,
+    budget: u64,
+    slot: &'a mut Option<LeafEntry>,
+) -> Result<&'a LeafEntry, String> {
+    let key = leaf_key(plan, cuts, leaf)?;
+    let hit = slot.as_ref().is_some_and(|entry| entry.key == key);
+    println!("GIANT LEAF CACHE leaf={leaf} card={card} hit={hit}");
+    if hit {
+        let entry = slot.as_ref().expect("the matching leaf entry");
+        screen_leaf(plan, &entry.program, leaf, budget)?;
+        return Ok(entry);
+    }
+
+    let pair = cuts.windows(2).nth(leaf).ok_or("missing resident leaf")?;
+    let emit = Instant::now();
+    let (program, marks) = plan.leaf_program_marked(leaf)?;
+    fixed_level1_admitted(&program)?;
+    println!(
+        "GIANT LEAF {leaf} card={card} groups={}..{} emit_validate_secs={:.3}",
+        pair[0],
+        pair[1],
+        emit.elapsed().as_secs_f64(),
+    );
+    screen_leaf(plan, &program, leaf, budget)?;
+    let started = Instant::now();
+    let prebuild = prepare_leaf(plan, &program)?;
+    println!(
+        "GIANT LEAF CACHE BUILD leaf={leaf} secs={:.3}",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(slot.insert(LeafEntry {
+        key,
+        program,
+        marks,
+        prebuild,
+    }))
 }
 
 fn timed_leaf(
@@ -637,12 +709,10 @@ fn worker_command() -> Result<Command, String> {
 
 fn prove_waves(
     plan: &WhirBlockPlan,
-    base: &BlockWhirProof,
     cuts: &[usize],
-    budget: u64,
     work: &Path,
-    cache: &mut LeafCache,
     resident: Option<&session::Peer>,
+    mut prove_local: impl FnMut(usize) -> Result<(WlfmChild, WlfmProof), String>,
 ) -> Result<Vec<(WlfmChild, WlfmProof)>, String> {
     let mut leaves = Vec::with_capacity(cuts.len() - 1);
     for leaf in (0..cuts.len() - 1).step_by(2) {
@@ -672,7 +742,7 @@ fn prove_waves(
         } else {
             None
         };
-        let local = timed_leaf(plan, base, cuts, leaf, 0, budget, cache);
+        let local = prove_local(leaf);
         if let Some(pending) = pending {
             session::Peer::finish(pending)?;
         }
