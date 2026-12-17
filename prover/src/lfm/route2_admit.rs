@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use multilinear::whir_chain::{ArgueFormat, StackVars};
-use stark::multilinear_table::{ArgueShape, argue_plan_packed};
+use stark::multilinear_table::{ArguePlan, ArgueShape, argue_plan_packed};
 
 use crate::block_whir::BlockFrame;
 use crate::block_whir::slot_plan::{self, SlotSchedule};
@@ -272,8 +272,8 @@ pub(crate) struct AdmitOut {
 pub(crate) struct Enforce {
     /// Rule 4: no bin over its class's step capacity.
     pub rule4: bool,
-    /// Rule 5: kind degrees, full K, last-K senders, opening envelopes, the fixed routes and the
-    /// routed streams' caps. Off: every route of the planner is returned unchecked
+    /// Rule 5: kind degrees, full K, last-K senders, opening envelopes, the fixed routes, the
+    /// local leaf's plan and the routed streams' caps. Off: every route is returned unchecked
     /// (`stream_routes_checked(.., false)`).
     pub rule5: bool,
 }
@@ -325,6 +325,13 @@ fn class_shapes(
         });
     }
     (idx, shapes)
+}
+
+/// D12 implements one tree and one bin per local member, in native member order.
+pub(crate) fn local_plan_fits_leaf(plan: &ArguePlan, members: usize) -> bool {
+    plan.chunks.iter().all(|c| c.count == 1)
+        && plan.bins.len() == members
+        && plan.bins.iter().enumerate().all(|(i, bin)| bin[..] == [i])
 }
 
 /// ★ Governance rules 3, 4 and 5 (without D10's instance check, which sits beside rule 8): the
@@ -546,6 +553,9 @@ pub(crate) fn admit(
 
     // ---- Rule 4: every bin's ladder, the class caps (`counted_bins`, `ladder_caps`).
     let r4 = |e: String| (4usize, e);
+    let r5 = |e: String| (5usize, e);
+    let last_k = slot_plan::last_k(&schedule.classes);
+    let mut unsupported_local = None;
     let mut bins = Vec::new();
     let mut plans: Vec<Option<(Vec<usize>, stark::multilinear_table::ArguePlan)>> =
         (0..groups.len()).map(|_| None).collect();
@@ -573,6 +583,19 @@ pub(crate) fn admit(
         for &(local, which) in streams {
             let (idx, shapes) = class_shapes(&ms, which);
             let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+            if enforce.rule5
+                && local
+                && (class == 'F' || Some(g) == last_k)
+                && unsupported_local.is_none()
+                && !local_plan_fits_leaf(&plan, idx.len())
+            {
+                unsupported_local = Some(r5(format!(
+                    "route 2 D12: group {g}'s native local plan must have one tree and one bin \
+                     per local member in member order ({} members, bins {:?})",
+                    idx.len(),
+                    plan.bins
+                )));
+            }
             for (k, bin) in plan.bins.iter().enumerate() {
                 let input_vars: Vec<usize> = bin
                     .iter()
@@ -615,9 +638,10 @@ pub(crate) fn admit(
     let caps: Vec<Option<usize>> = classes.iter().map(|c| c.and_then(cap_of)).collect();
     let t3 = std::time::Instant::now();
 
-    // ---- Rule 5: kind degrees, full K, last-K senders, opening shapes, the routes, envelopes
-    // (`stream_routes` and governance's envelope loop).
-    let r5 = |e: String| (5usize, e);
+    // ---- Rule 5: local plan, kind degrees, full K, last-K senders, opening shapes, routes.
+    if let Some(refusal) = unsupported_local {
+        return Err(refusal);
+    }
     if enforce.rule5 {
         for &air in &d.order {
             let t = tm(air).map_err(r5)?;
@@ -644,7 +668,6 @@ pub(crate) fn admit(
                 crate::lfm::route2_open::OPENING_STACK_CAP
             )));
         }
-        let last_k = slot_plan::last_k_of(&classes);
         for (g, layout) in layouts.iter().enumerate() {
             let (h, t) = (layout.n_stack(), layout.num_polys());
             let class = classes[g].ok_or_else(|| r5(format!("route 2: group {g}: no class")))?;
@@ -658,14 +681,13 @@ pub(crate) fn admit(
             }
         }
     }
-    let last_k_s = slot_plan::last_k(&schedule.classes);
     let mut routes = Vec::new();
     // Piece 2: the routed (not fixed) streams, every check but the caps passed; the profile is
     // selected over them, then rule 5's caps are checked at it.
     let mut routed = Vec::new();
     for (g, _) in groups.iter().enumerate() {
         let class = classes[g].ok_or_else(|| r5(format!("group {g}: no class")))?;
-        let fixed = if class == 'K' && Some(g) != last_k_s {
+        let fixed = if class == 'K' && Some(g) != last_k {
             Some(route2_routing::full_k_route())
         } else {
             route2_routing::fixed_route(class)
@@ -838,6 +860,60 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn route2_refuses_grouped_local_members_before_emission() {
+    let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
+    let tmpl = |local_m| KindTemplate {
+        width: 30,
+        local_m,
+        global_m: 2,
+        degree: 3,
+        shifted: false,
+    };
+    let desc = Desc {
+        kinds: vec![
+            "KECCAK_RND".into(),
+            "EQ".into(),
+            "LOCAL_BYTES".into(),
+            "HALT".into(),
+        ],
+        vars: vec![16, 10, 16, 4],
+        tmpls: vec![tmpl(1), tmpl(0), tmpl(1), tmpl(0)],
+        order: vec![0, 1, 2, 3],
+        sizes: vec![3, 1],
+        page_bases: Vec::new(),
+        first_page: 4,
+        local: true,
+        argue: config.format.argue,
+        stack: config.format.stack,
+        pair: false,
+    };
+    let ladders = admit(
+        &desc,
+        Enforce {
+            rule4: true,
+            rule5: false,
+        },
+        None,
+    )
+    .expect("the ordinary ladder path supports grouped local members");
+    assert_eq!(ladders.schedule.classes, "FP");
+    assert!(
+        ladders
+            .bins
+            .iter()
+            .any(|b| b.group == 0 && b.local && b.input_vars.len() == 2)
+    );
+
+    let (rule, why) = admit(&desc, Enforce::ALL, None).expect_err("D12 needs singleton local bins");
+    assert_eq!(rule, 5, "{why}");
+    assert!(
+        why.contains("D12: group 0") && why.contains("bins [[0, 1]]"),
+        "{why}"
+    );
 }
 
 #[cfg(all(test, feature = "route2-160"))]

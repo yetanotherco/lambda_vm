@@ -8642,11 +8642,7 @@ fn r2_local_unit_shape_inner<'a>(
         }
     };
     if u_cap == 0
-        || lplan.is_some_and(|lplan| {
-            lplan.chunks.iter().any(|c| c.count != 1)
-                || lplan.bins.len() != lmembers.len()
-                || lplan.bins.iter().enumerate().any(|(i, bin)| bin[..] != [i])
-        })
+        || lplan.is_some_and(|p| !super::route2_admit::local_plan_fits_leaf(p, lmembers.len()))
     {
         return Err(format!(
             "route 2 D12: group {g}'s native local plan is not one unit a bin in member order \
