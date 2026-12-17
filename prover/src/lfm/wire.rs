@@ -853,10 +853,11 @@ impl TightShape {
                 &config,
             )?;
             if fixed.num_polys() != 1
-                || artifacts
-                    .stacks
-                    .first()
-                    .is_some_and(|stack| stack.layout != fixed || stack.roots.len() != 1)
+                || artifacts.stacks.first().is_some_and(|stack| {
+                    stack.layout.n_stack() != fixed.n_stack()
+                        || stack.layout.placements() != fixed.placements()
+                        || stack.roots.len() != 1
+                })
             {
                 return Err("joint terminal needs one native fixed polynomial".into());
             }

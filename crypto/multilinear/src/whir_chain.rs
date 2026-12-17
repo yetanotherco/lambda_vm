@@ -2690,7 +2690,7 @@ where
         }
         let mut sent = vec![FieldElement::<E>::zero(); 2];
         if let Some(slot) = &prefix {
-            sent[1] -= &slot.claim;
+            sent[1] = FieldElement::<E>::zero() - &slot.claim;
         }
         for poly in &polys {
             for (total, value) in sent

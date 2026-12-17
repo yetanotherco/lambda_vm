@@ -8705,7 +8705,7 @@ impl GroupedFactors {
             }
             let mut sums = vec![FieldElement::<E>::zero(); degree];
             if let Some(slot) = &prefix {
-                sums[1] -= &slot.claim;
+                sums[1] = FieldElement::<E>::zero() - &slot.claim;
             }
             for ((part, session), folds) in parts
                 .iter_mut()
