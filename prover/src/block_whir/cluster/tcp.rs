@@ -2028,6 +2028,13 @@ struct LeafGroups {
 
 impl LeafGroups {
     fn send(&self, group: (usize, Parts)) {
+        let (index, parts) = &group;
+        let trace = parts.opening.polys.len();
+        let prepared = parts.prepared.as_ref().map_or(0, |proof| proof.polys.len());
+        self.clock.mark_with(
+            "base-group-whir-chains",
+            format_args!(" group={index} count={}", trace + prepared),
+        );
         let _ = self.tx.send(group);
     }
 }
@@ -5324,6 +5331,12 @@ fn prove_ranges_with(
                     a.table_num_vars.len(),
                     clock.map_or(0.0, |c| c.prove),
                     clock.map_or(0.0, |c| c.end),
+                );
+            }
+            for (index, proof) in run.proofs.iter().enumerate() {
+                clock.mark_with(
+                    format_args!("level-{}-whir-chains", index + 1),
+                    format_args!(" count={}", proof.whir_chain_count()),
                 );
             }
             let t = &run.times;

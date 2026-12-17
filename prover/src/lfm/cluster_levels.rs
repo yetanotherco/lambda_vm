@@ -502,6 +502,10 @@ fn prove_filled_level_observed(
         WlfmProving::Streamed,
         on_group,
     )?;
+    clock.mark_with(
+        format_args!("{stage}-whir-chains"),
+        format_args!(" count={}", proof.whir_chain_count()),
+    );
     if let Some(stamps) = super::wlfm::take_wlfm_stamps() {
         let pool_ready = multilinear::pinned::ready();
         let pool_requested = multilinear::pinned::stats().is_some();

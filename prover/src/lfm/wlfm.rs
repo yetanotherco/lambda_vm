@@ -2171,6 +2171,18 @@ pub struct WlfmProof {
     pub public_words: Vec<(u32, LfmWord)>,
 }
 
+impl WlfmProof {
+    pub(crate) fn whir_chain_count(&self) -> usize {
+        self.proof
+            .columns
+            .iter()
+            .chain(&self.prepared)
+            .chain(self.proof.preprocessed.iter())
+            .map(|opening| opening.polys.len())
+            .sum()
+    }
+}
+
 /// ⛔ THE COVERAGE RULE: every table whose AIR declares preprocessed columns
 /// is settled by exactly one prepared stack — of its own group, over exactly
 /// its `count` leading columns — and no other table appears in any stack.
