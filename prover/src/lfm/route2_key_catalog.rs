@@ -4,21 +4,22 @@
 use std::io::Read;
 use std::path::Path;
 
-use crypto::hash::blake2b::Blake2b320;
-use digest::Digest;
-
 use super::route2_key::{FixedKeyEntry, MAX_KEY_FILE_BYTES};
 
-pub type CatalogDigest = [u8; 40];
+pub type CatalogDigest = [u8; DIGEST_BYTES];
+pub const DIGEST_BYTES: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
 
 const ENTRY_DOMAIN: &[u8] = b"lambda-vm/route2-catalog/entry/v1\0";
 const LEAF_DOMAIN: &[u8] = b"lambda-vm/route2-catalog/leaf/v1\0";
 const NODE_DOMAIN: &[u8] = b"lambda-vm/route2-catalog/node/v1\0";
 const EMPTY_DOMAIN: &[u8] = b"lambda-vm/route2-catalog/empty/v1\0";
 const ROOT_DOMAIN: &[u8] = b"lambda-vm/route2-catalog/root/v1\0";
-const PATH_MAGIC: &[u8; 5] = b"R2CP\x01";
+const PATH_MAGIC: &[u8; 5] = if cfg!(feature = "blake2b-320") {
+    b"R2CP\x01"
+} else {
+    b"R2CP\x02"
+};
 const HEADER_BYTES: usize = PATH_MAGIC.len() + 8;
-const DIGEST_BYTES: usize = 40;
 const MAX_PATH_BYTES: usize = HEADER_BYTES + 32 * DIGEST_BYTES;
 
 pub struct FixedCatalog {
@@ -27,7 +28,11 @@ pub struct FixedCatalog {
     pub paths: Vec<Vec<u8>>,
 }
 
+#[cfg(feature = "blake2b-320")]
 fn hash(domain: &[u8], fields: &[&[u8]]) -> CatalogDigest {
+    use crypto::hash::blake2b::Blake2b320;
+    use digest::Digest;
+
     let mut hasher = Blake2b320::new();
     hasher.update(domain);
     for field in fields {
@@ -36,7 +41,21 @@ fn hash(domain: &[u8], fields: &[&[u8]]) -> CatalogDigest {
     hasher.finalize().into()
 }
 
+#[cfg(not(feature = "blake2b-320"))]
+fn hash(domain: &[u8], fields: &[&[u8]]) -> CatalogDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(super::route2_key::KEY_SUITE);
+    for field in fields {
+        hasher.update(field);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 fn entry_leaf(bytes: &[u8]) -> Result<CatalogDigest, String> {
+    if !super::route2_fixed::INTEGRATED_FIXED_SUITE {
+        return Err("fixed catalogs require a supported fixed-key suite".into());
+    }
     if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err("fixed catalog entry exceeds the fixed-key size limit".into());
     }
@@ -120,9 +139,23 @@ impl FixedCatalog {
     }
 }
 
+/// Entry bytes authenticated under a caller-supplied trusted catalog root.
+pub struct AuthenticatedEntry<'a>(&'a [u8]);
+
+impl<'a> AuthenticatedEntry<'a> {
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.0
+    }
+}
+
 /// Authenticate the same bytes the caller will give to the fixed-key loader.
-pub fn authenticate_entry(root: &CatalogDigest, entry: &[u8], path: &[u8]) -> Result<(), String> {
-    authenticate_leaf(root, entry_leaf(entry)?, path)
+pub fn authenticate_entry<'a>(
+    root: &CatalogDigest,
+    entry: &'a [u8],
+    path: &[u8],
+) -> Result<AuthenticatedEntry<'a>, String> {
+    authenticate_leaf(root, entry_leaf(entry)?, path)?;
+    Ok(AuthenticatedEntry(entry))
 }
 
 fn authenticate_leaf(
@@ -171,7 +204,7 @@ mod tests {
 
     #[test]
     fn catalog_paths_bind_the_leaf_index_and_count() {
-        let leaves = [[1; 40], [2; 40], [3; 40]];
+        let leaves = [[1; DIGEST_BYTES], [2; DIGEST_BYTES], [3; DIGEST_BYTES]];
         let catalog = FixedCatalog::from_leaves(leaves.to_vec()).unwrap();
         for (leaf, path) in leaves.into_iter().zip(&catalog.paths) {
             authenticate_leaf(&catalog.root, leaf, path).unwrap();
@@ -184,7 +217,7 @@ mod tests {
         wrong_path[HEADER_BYTES] ^= 1;
         assert!(authenticate_leaf(&catalog.root, leaves[0], &wrong_path).is_err());
         assert!(authenticate_leaf(&catalog.root, leaves[1], &catalog.paths[0]).is_err());
-        assert!(authenticate_leaf(&catalog.root, [4; 40], &catalog.paths[0]).is_err());
+        assert!(authenticate_leaf(&catalog.root, [4; DIGEST_BYTES], &catalog.paths[0]).is_err());
         assert!(authenticate_leaf(&catalog.root, leaves[0], &wrong_path[..HEADER_BYTES]).is_err());
         assert!(FixedCatalog::from_leaves(vec![leaves[0]; 2]).is_err());
 
@@ -195,7 +228,6 @@ mod tests {
 
     /// Five entry encodings: the base, then four that each differ from it in one field (the
     /// release stamp, the ELF, the profile, the compression).
-    #[cfg(feature = "blake2b-320")]
     fn entries() -> Vec<Vec<u8>> {
         use crate::lfm::last_level::ProofCompression;
         use crate::lfm::route2_routing::R2Profile;
@@ -224,7 +256,6 @@ mod tests {
     /// build this catalog (the base and the other-profile entries share every bound field, so their
     /// leaves collide): the whole-entry digest is what binds the profile and the key body.
     #[test]
-    #[cfg(feature = "blake2b-320")]
     fn catalog_refuses_swapped_absent_and_foreign_entries_and_altered_paths_and_roots() {
         let entries = entries();
         let catalog = FixedCatalog::build(&entries).unwrap();

@@ -424,7 +424,7 @@ fn derive(
     ceiling: bool,
     derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
 ) -> Result<Derived, String> {
-    if ceiling && (!cfg!(feature = "route2-160") || s0.split.is_some()) {
+    if ceiling && (!super::route2_fixed::INTEGRATED_FIXED_SUITE || s0.split.is_some()) {
         return Err("a ceiling entry requires a solo route2-160 shape".into());
     }
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
@@ -642,7 +642,6 @@ pub(super) fn build_entry_with_chain(
         } else {
             None
         },
-        #[cfg(feature = "blake2b-320")]
         last_shape: committed.then(|| crate::lfm::route2_key::LastShape::of(&d.chain.last)),
         chain_code: crate::lfm::route2_key::chain_code(),
     };
@@ -798,7 +797,6 @@ pub(crate) fn keyed_last(
             crate::lfm::levels::MAX_LEVELS
         ));
     }
-    #[cfg(feature = "blake2b-320")]
     if let Some(shape) = &e.last_shape {
         use crate::lfm::last_level::ProofCompression;
         use crate::lfm::levels::{FIXED_DEPTH3_LEVEL, FIXED_WIDE_LEVEL, LevelStop};

@@ -123,7 +123,11 @@ pub struct BlockPartition {
     num_units: usize,
 }
 
-#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 pub(super) fn fixed_leaf_partition(
     cuts: &[usize],
     group_count: usize,
@@ -3025,7 +3029,11 @@ impl WhirBlockPlan {
     }
 
     /// A partition of a base proof already committed under its original labels.
-    #[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+    #[cfg(all(
+        test,
+        feature = "parallel",
+        any(not(feature = "blake2b-320"), feature = "route2-160")
+    ))]
     pub(super) fn with_fixed_leaf_cuts(mut self, cuts: &[usize]) -> Result<Self, String> {
         if !self.r2_fixed() {
             return Err("a fixed leaf partition needs a fixed plan".into());

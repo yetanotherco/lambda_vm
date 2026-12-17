@@ -13,6 +13,7 @@ use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
 use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
+use prover::lfm::route2_key_catalog::CatalogDigest;
 use prover::lfm::verifier_key::VerifierKey;
 
 use clap::{Parser, Subcommand, ValueHint};
@@ -393,9 +394,9 @@ enum Commands {
         #[arg(long, group = "fixed_verification", value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key", "fixed_catalog_root"])]
         fixed_key: Option<PathBuf>,
 
-        /// Trust this 40-byte catalog root and authenticate --entry with --path before loading it
+        /// Trust this suite-width catalog root and authenticate --entry with --path before loading it
         #[arg(long, group = "fixed_verification", value_name = "HEX", value_parser = fixed_catalog_root, requires_all = ["entry", "path"], conflicts_with_all = ["statement", "verifier_key"])]
-        fixed_catalog_root: Option<[u8; 40]>,
+        fixed_catalog_root: Option<CatalogDigest>,
 
         /// Fixed-key entry to authenticate under the trusted catalog root
         #[arg(long, requires = "fixed_catalog_root", value_hint = ValueHint::FilePath)]
@@ -1633,12 +1634,13 @@ fn fixed_key_tuple(word: &str) -> Result<[u8; 6], String> {
         .map_err(|_| error())
 }
 
-fn fixed_catalog_root(word: &str) -> Result<[u8; 40], String> {
-    let error = || "expected an 80-digit hexadecimal fixed catalog root".to_owned();
-    if word.len() != 80 || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+fn fixed_catalog_root(word: &str) -> Result<CatalogDigest, String> {
+    let width = prover::lfm::route2_key_catalog::DIGEST_BYTES * 2;
+    let error = || format!("expected a {width}-digit hexadecimal fixed catalog root");
+    if word.len() != width || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(error());
     }
-    let mut root = [0; 40];
+    let mut root = [0; prover::lfm::route2_key_catalog::DIGEST_BYTES];
     for (i, byte) in root.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&word[2 * i..2 * i + 2], 16).map_err(|_| error())?;
     }
@@ -1646,52 +1648,31 @@ fn fixed_catalog_root(word: &str) -> Result<[u8; 40], String> {
 }
 
 fn cmd_fixed_catalog(entries: &[PathBuf], output: &Path) -> Result<(), String> {
-    #[cfg(feature = "route2-160")]
-    {
-        use prover::lfm::route2_fixed::read_fixed_key_file;
-        use prover::lfm::route2_key_catalog::FixedCatalog;
+    use prover::lfm::route2_fixed::read_fixed_key_file;
+    use prover::lfm::route2_key_catalog::FixedCatalog;
 
-        let start = Instant::now();
-        let bytes = entries
-            .iter()
-            .map(|path| read_fixed_key_file(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        let catalog = FixedCatalog::build(&bytes)?;
-        let build_ms = start.elapsed().as_secs_f64() * 1e3;
-        std::fs::create_dir(output)
-            .map_err(|e| format!("fixed catalog directory {}: {e}", output.display()))?;
-        for (i, path) in catalog.paths.iter().enumerate() {
-            let file = output.join(format!("{i}.r2cp"));
-            std::fs::write(&file, path)
-                .map_err(|e| format!("fixed catalog path {}: {e}", file.display()))?;
-        }
-        let root = hex(&catalog.root);
-        std::fs::write(output.join("root"), format!("{root}\n"))
-            .map_err(|e| format!("fixed catalog root: {e}"))?;
-        println!(
-            "FIXED CATALOG ROOT: {root} | {} entries | build {build_ms:.3} ms",
-            entries.len()
-        );
-        Ok(())
+    let start = Instant::now();
+    let bytes = entries
+        .iter()
+        .map(|path| read_fixed_key_file(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let catalog = FixedCatalog::build(&bytes)?;
+    let build_ms = start.elapsed().as_secs_f64() * 1e3;
+    std::fs::create_dir(output)
+        .map_err(|e| format!("fixed catalog directory {}: {e}", output.display()))?;
+    for (i, path) in catalog.paths.iter().enumerate() {
+        let file = output.join(format!("{i}.r2cp"));
+        std::fs::write(&file, path)
+            .map_err(|e| format!("fixed catalog path {}: {e}", file.display()))?;
     }
-    #[cfg(not(feature = "route2-160"))]
-    {
-        let _ = (entries, output);
-        Err("fixed catalogs require the route2-160 build".into())
-    }
-}
-
-fn check_fixed_catalog(root: &[u8; 40], entry: &[u8], path: &Path) -> Result<(), String> {
-    #[cfg(feature = "route2-160")]
-    {
-        use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
-        authenticate_entry(root, entry, &read_path(path)?)
-    }
-    #[cfg(not(feature = "route2-160"))]
-    {
-        let _ = (root, entry, path);
-        Err("fixed catalogs require the route2-160 build".into())
-    }
+    let root = hex(&catalog.root);
+    std::fs::write(output.join("root"), format!("{root}\n"))
+        .map_err(|e| format!("fixed catalog root: {e}"))?;
+    println!(
+        "FIXED CATALOG ROOT: {root} | {} entries | build {build_ms:.3} ms",
+        entries.len()
+    );
+    Ok(())
 }
 
 /// `verify --fixed-key`: route 2's fixed-key verifier (piece 9). The entry is loaded once; each
@@ -1709,28 +1690,40 @@ fn cmd_verify_fixed(
     repeat: usize,
     check_key: bool,
     key_manifest: Option<&Path>,
-    catalog: Option<(&[u8; 40], &Path)>,
+    catalog: Option<(&CatalogDigest, &Path)>,
 ) -> Result<(), String> {
     use prover::lfm::route2_fixed::LoadedFixedKey;
+    use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
-    if let Some((root, path)) = catalog {
+    let authenticated = if let Some((root, path)) = catalog {
         let start = Instant::now();
-        check_fixed_catalog(root, &entry, path)?;
+        let authenticated = authenticate_entry(root, &entry, &read_path(path)?)?;
         if time {
             let ms = start.elapsed().as_secs_f64() * 1e3;
             println!("FIXED CATALOG AUTH: {ms:.3} ms");
         }
-    }
+        Some(authenticated)
+    } else {
+        None
+    };
     let manifest = key_manifest
         .map(prover::lfm::route2_fixed::read_key_manifest_file)
         .transpose()?;
     let read = read.elapsed().as_secs_f64();
     let load = Instant::now();
-    let key =
-        LoadedFixedKey::load_with_manifest(&entry, &elf, expected, check_key, manifest.as_deref())?;
+    let key = match authenticated {
+        Some(entry) => LoadedFixedKey::load_with_catalog(entry, &elf, expected, check_key)?,
+        None => LoadedFixedKey::load_with_manifest(
+            &entry,
+            &elf,
+            expected,
+            check_key,
+            manifest.as_deref(),
+        )?,
+    };
     let load_s = load.elapsed().as_secs_f64();
     if time {
         println!(

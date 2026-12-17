@@ -45,7 +45,11 @@ impl Block {
 }
 
 const BUILDER: &[u8] = b"ZF-FIXED-LEAF-JOIN-1";
-const REQUESTED: ProofCompression = ProofCompression::Five;
+const REQUESTED: ProofCompression = if cfg!(feature = "route2-160") {
+    ProofCompression::Five
+} else {
+    ProofCompression::Four
+};
 const CHAIN_KIND: ChainKind = ChainKind::FixedClosingHost;
 const GIANT_C5_BLOCK: u64 = 26622548;
 
@@ -458,14 +462,17 @@ fn derive(
     Err("the enrolled fixed join has no final wrap".into())
 }
 
-fn catalog_root() -> Result<[u8; 40], String> {
+fn catalog_root() -> Result<crate::lfm::route2_key_catalog::CatalogDigest, String> {
+    use crate::lfm::route2_key_catalog::DIGEST_BYTES;
+
+    let digits = 2 * DIGEST_BYTES;
     let word =
         std::env::var("GIANT_CATALOG_ROOT").map_err(|e| format!("GIANT_CATALOG_ROOT: {e}"))?;
-    let error = || "GIANT_CATALOG_ROOT must be an 80-digit hexadecimal catalog root".to_owned();
-    if word.len() != 80 || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let error = || format!("GIANT_CATALOG_ROOT must be a {digits}-digit hexadecimal catalog root");
+    if word.len() != digits || !word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(error());
     }
-    let mut root = [0; 40];
+    let mut root = [0; DIGEST_BYTES];
     for (i, byte) in root.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&word[2 * i..2 * i + 2], 16).map_err(|_| error())?;
     }
@@ -511,12 +518,15 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     let started = Instant::now();
     let key = read_fixed_key_file(key)?;
     let path = read_path(&env_path("GIANT_CATALOG_PATH")?)?;
-    authenticate_entry(&catalog_root()?, &key, &path)?;
+    let authenticated = authenticate_entry(&catalog_root()?, &key, &path)?;
     let entry = FixedKeyEntry::from_bytes(&key)?;
     if entry.provenance.block == GIANT_C5_BLOCK && entry.compression != REQUESTED {
-        return Err("block 26622548 requires an independently enrolled c5 root".into());
+        return Err(
+            "block 26622548 requires an independently enrolled root at the requested compression"
+                .into(),
+        );
     }
-    let loaded = LoadedFixedKey::load_resident_committed(&key, elf)?;
+    let loaded = LoadedFixedKey::load_resident_committed(authenticated, elf)?;
     println!(
         "GIANT KEY LOAD secs={:.6} keyed=true",
         started.elapsed().as_secs_f64()
@@ -559,7 +569,7 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     println!("GIANT REFUSED corrupt byte {flip}: {why}");
     let mut mismatched = entry;
     mismatched.last_id[0] ^= 1;
-    if LoadedFixedKey::load_resident_committed(&mismatched.to_bytes(), elf).is_ok() {
+    if LoadedFixedKey::load_test_resident_committed(mismatched.to_bytes(), elf).is_ok() {
         return Err("the keyed loader accepted a mismatched root identity".into());
     }
     println!("GIANT REFUSED wrong root key at keyed load");
@@ -577,7 +587,7 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
             BUILDER,
             || derive(elf, &format, &file.statement, &[0, 20, 34], false),
         )?;
-        let wrong_key = LoadedFixedKey::load_resident_committed(&other.to_bytes(), elf)?;
+        let wrong_key = LoadedFixedKey::load_test_resident_committed(other.to_bytes(), elf)?;
         let why = wrong_key
             .verify(&proof, None)
             .expect_err("the proof verified under the other cut");

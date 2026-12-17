@@ -64,19 +64,31 @@ pub(crate) const KEY_VERSION: u8 = 12;
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_VERSION: u8 = 11;
 /// A committed terminal shape with a joint prefix opening.
-const COMMITTED_KEY_VERSION: u8 = 14;
+const COMMITTED_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    14
+} else {
+    16
+};
 /// The evaluated ceiling entry keeps its original format.
-const EVALUATED_CEILING_KEY_VERSION: u8 = 13;
+const EVALUATED_CEILING_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    13
+} else {
+    18
+};
 /// The ceiling entry version with joint committed finals.
-const CEILING_KEY_VERSION: u8 = 15;
+const CEILING_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    15
+} else {
+    17
+};
 const CEILING_FLAG: u8 = 1;
 const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE_VERSION: (u8, &str) = (11, "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE: (&[u8], &str) = (&[11, 13, 14, 15], "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE_VERSION: (u8, &str) = (12, "128-bit (BLAKE3, cubic)");
+const OTHER_SUITE: (&[u8], &str) = (&[12, 16, 17, 18], "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version and compared during parsing.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_SUITE: &[u8] = b"lambda-vm/route2-fixed-key/suite/32-byte-nodes\0";
@@ -180,17 +192,12 @@ pub(crate) struct FixedKeyEntry {
     pub last_id: Node,
     /// The last level's program and levers (piece 6 writes and reads it).
     pub last_level: Vec<u8>,
-    /// Lane 125 (key version 9, 160-bit suite only): the level below the last's stated shape, from
-    /// which the verifier builds the last level with no derivation of the chain below
-    /// ([`PrevShape::last_artifacts`]). `None` in the 128-bit suite (its bytes are version 7's).
+    /// The predecessor shape for an evaluated final. The keyed loader uses it to re-derive
+    /// the final level ([`PrevShape::last_artifacts`]).
     pub prev_shape: Option<PrevShape>,
     /// Shape of the final level in the committed format.
-    #[cfg(feature = "blake2b-320")]
     pub last_shape: Option<LastShape>,
-    /// Lane 125 (review F1; 160-bit suite only, written after the stated shape): the chain-code
-    /// stamp of the build that wrote the entry ([`chain_code`]). The keyed load runs only when it
-    /// is the running verifier's own; any other stamp takes the derived load. Zero in the 128-bit
-    /// suite (not written).
+    /// The writing build's chain-code stamp ([`chain_code`]). A keyed load requires a stamp match.
     pub chain_code: [u8; 32],
 }
 
@@ -423,32 +430,7 @@ impl PrevShape {
         let index = level_count - 1;
         let levers = levers_bound(last, ChainKind::FixedClosing, index, false);
         let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-        #[cfg_attr(
-            not(any(feature = "blake2b-256", feature = "blake2b-320")),
-            allow(unused_mut)
-        )]
-        // The BLAKE2b suites' shape has two more fields, set below.
-        #[cfg_attr(
-            not(any(feature = "blake2b-256", feature = "blake2b-320")),
-            allow(clippy::needless_update)
-        )]
-        let mut b3l = crate::lfm::b3l_tables::B3lShape {
-            rounds: u(&self.b3l[0]),
-            heads: u(&self.b3l[1]),
-            muxes: u(&self.b3l[2]),
-            caps: u(&self.b3l[3]),
-            cap_reads: u(&self.b3l[4]),
-            ..Default::default()
-        };
-        #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
-        {
-            b3l.b2l_rounds = u(&self.b3l[5]);
-            b3l.b2l_heads = u(&self.b3l[6]);
-        }
-        #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
-        if !self.b3l[5].is_empty() || !self.b3l[6].is_empty() {
-            return Err("B2L chunks in a suite with no BLAKE2b tables".into());
-        }
+        let b3l = stated_hash_shape(&self.b3l)?;
         let prev = crate::lfm::wlfm::closing_artifacts_from_shape(
             self.lfm_chunks.iter().map(|c| u(c)).collect(),
             b3l,
@@ -480,8 +462,39 @@ impl PrevShape {
     }
 }
 
+/// Rebuild only hash-table geometry supported by this suite.
+fn stated_hash_shape(lists: &[Vec<u32>; 7]) -> Result<crate::lfm::b3l_tables::B3lShape, String> {
+    let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(unused_mut)
+    )]
+    // The BLAKE2b suites' shape has two more fields, set below.
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
+    let mut b3l = crate::lfm::b3l_tables::B3lShape {
+        rounds: u(&lists[0]),
+        heads: u(&lists[1]),
+        muxes: u(&lists[2]),
+        caps: u(&lists[3]),
+        cap_reads: u(&lists[4]),
+        ..Default::default()
+    };
+    #[cfg(any(feature = "blake2b-256", feature = "blake2b-320"))]
+    {
+        b3l.b2l_rounds = u(&lists[5]);
+        b3l.b2l_heads = u(&lists[6]);
+    }
+    #[cfg(not(any(feature = "blake2b-256", feature = "blake2b-320")))]
+    if !lists[5].is_empty() || !lists[6].is_empty() {
+        return Err("B2L chunks in a suite with no BLAKE2b tables".into());
+    }
+    Ok(b3l)
+}
+
 /// Geometry of the committed final program. Its roots come from the last level record.
-#[cfg(feature = "blake2b-320")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LastShape {
     pub lfm_chunks: Vec<Vec<u32>>,
@@ -489,7 +502,6 @@ pub(crate) struct LastShape {
     pub rounds: Option<u8>,
 }
 
-#[cfg(feature = "blake2b-320")]
 impl LastShape {
     /// The shape of `a` (a host-verified closing level's artifacts).
     pub(crate) fn of(a: &crate::lfm::wlfm::WlfmArtifacts) -> Self {
@@ -566,15 +578,7 @@ impl LastShape {
         let levers = levers_bound(last, ChainKind::FixedClosingHost, level_count, true);
         let rate = last.rate;
         let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
-        let b3l = crate::lfm::b3l_tables::B3lShape {
-            rounds: u(&self.b3l[0]),
-            heads: u(&self.b3l[1]),
-            muxes: u(&self.b3l[2]),
-            caps: u(&self.b3l[3]),
-            cap_reads: u(&self.b3l[4]),
-            b2l_rounds: u(&self.b3l[5]),
-            b2l_heads: u(&self.b3l[6]),
-        };
+        let b3l = stated_hash_shape(&self.b3l)?;
         crate::lfm::wlfm::closing_artifacts_from_shape(
             self.lfm_chunks.iter().map(|c| u(c)).collect(),
             b3l,
@@ -679,14 +683,7 @@ fn put_roots(out: &mut Vec<u8>, roots: &[Node]) {
 
 impl FixedKeyEntry {
     pub(crate) fn committed_final(&self) -> bool {
-        #[cfg(feature = "blake2b-320")]
-        {
-            self.last_shape.is_some()
-        }
-        #[cfg(not(feature = "blake2b-320"))]
-        {
-            false
-        }
+        self.last_shape.is_some()
     }
 
     pub(crate) fn version(&self) -> u8 {
@@ -750,11 +747,8 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
-        if self.committed_final() {
-            #[cfg(feature = "blake2b-320")]
-            if let Some(shape) = &self.last_shape {
-                shape.put(&mut out);
-            }
+        if let Some(shape) = &self.last_shape {
+            shape.put(&mut out);
         } else {
             match &self.prev_shape {
                 Some(shape) => {
@@ -779,16 +773,17 @@ impl FixedKeyEntry {
             return Err("not a route-2 fixed-key entry (magic)".into());
         }
         let version = get_u8(&mut r)?;
-        if version != KEY_VERSION && version == OTHER_SUITE_VERSION.0 {
+        if OTHER_SUITE.0.contains(&version) {
             return Err(format!(
                 "a {} fixed-key entry (version {version}) in this build, whose entries are \
                  version {KEY_VERSION}",
-                OTHER_SUITE_VERSION.1
+                OTHER_SUITE.1
             ));
         }
-        let ceiling = cfg!(feature = "route2-160")
+        let ceiling = super::route2_fixed::INTEGRATED_FIXED_SUITE
             && matches!(version, CEILING_KEY_VERSION | EVALUATED_CEILING_KEY_VERSION);
-        let committed_exact = cfg!(feature = "blake2b-320") && version == COMMITTED_KEY_VERSION;
+        let committed_exact =
+            super::route2_fixed::INTEGRATED_FIXED_SUITE && version == COMMITTED_KEY_VERSION;
         if version != KEY_VERSION && !committed_exact && !ceiling {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
@@ -885,7 +880,6 @@ impl FixedKeyEntry {
         let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
-        #[cfg(feature = "blake2b-320")]
         let last_shape = if committed {
             Some(LastShape::get(&mut r)?)
         } else {
@@ -938,7 +932,6 @@ impl FixedKeyEntry {
             last_id,
             last_level,
             prev_shape,
-            #[cfg(feature = "blake2b-320")]
             last_shape,
             chain_code,
         })
@@ -1275,7 +1268,6 @@ pub(crate) mod tests {
             last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
             prev_shape: None,
-            #[cfg(feature = "blake2b-320")]
             last_shape: None,
             chain_code: [0; 32],
         }
@@ -1419,7 +1411,6 @@ pub(crate) mod tests {
         )
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_ceiling_key_mode_is_versioned() {
         let mut e = entry();
@@ -1461,7 +1452,6 @@ pub(crate) mod tests {
     /// encodings are different entries: each is refused by a catalog holding only the other.
     /// Mutation (scratch, reverted): a flag parse that takes any flags byte as "not committed"
     /// accepts flags 0 and 2.
-    #[cfg(feature = "route2-160")]
     #[test]
     fn a_ceiling_flag_cleared_or_set_on_another_entry_is_refused() {
         use crate::lfm::route2_key_catalog::{FixedCatalog, authenticate_entry};
@@ -1711,13 +1701,7 @@ pub(crate) mod tests {
                 12
             }
         );
-        let next_unsupported = if cfg!(feature = "route2-160") {
-            CEILING_KEY_VERSION + 1
-        } else if cfg!(feature = "blake2b-320") {
-            COMMITTED_KEY_VERSION + 1
-        } else {
-            KEY_VERSION + 1
-        };
+        let next_unsupported = 19;
         for other in [KEY_VERSION - 1, next_unsupported] {
             let mut v = bytes.clone();
             v[4] = other;
@@ -1907,16 +1891,18 @@ pub(crate) mod tests {
     fn an_entry_of_the_other_suite_is_refused_by_name() {
         let bytes = entry().to_bytes();
         assert_eq!(bytes[4], KEY_VERSION);
-        let mut other = bytes.clone();
-        other[4] = OTHER_SUITE_VERSION.0;
-        let err = FixedKeyEntry::from_bytes(&other).unwrap_err();
-        assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
+        for &version in OTHER_SUITE.0 {
+            let mut other = bytes.clone();
+            other[4] = version;
+            let err = FixedKeyEntry::from_bytes(&other).unwrap_err();
+            assert!(err.contains(OTHER_SUITE.1), "{err}");
+        }
         // The other suite's real header: its magic and version, then anything.
         let mut foreign = KEY_MAGIC.to_vec();
-        foreign.push(OTHER_SUITE_VERSION.0);
+        foreign.push(OTHER_SUITE.0[0]);
         foreign.extend_from_slice(&[0u8; 64]);
         let err = FixedKeyEntry::from_bytes(&foreign).unwrap_err();
-        assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
+        assert!(err.contains(OTHER_SUITE.1), "{err}");
         let at = 5 + 4;
         assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
         let mut renamed = bytes;

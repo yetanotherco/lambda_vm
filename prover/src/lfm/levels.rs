@@ -6172,8 +6172,8 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         fixed,
     } = steps;
     let committed_final = fixed == FixedRequest::RequireCommitted;
-    if committed_final && !cfg!(feature = "route2-160") {
-        return Err("the committed final requires the route2-160 build".into());
+    if committed_final && !super::route2_fixed::INTEGRATED_FIXED_SUITE {
+        return Err("the committed final requires a supported fixed-key suite".into());
     }
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
@@ -8177,6 +8177,10 @@ mod fixed_decision_tests {
     }
 }
 
-#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 #[path = "giant_leaf_poc.rs"]
 mod giant_leaf_poc;

@@ -88,7 +88,6 @@ pub mod route2_fixed;
 pub(crate) mod route2_front;
 pub(crate) mod route2_key;
 pub(crate) mod route2_key_build;
-#[cfg(feature = "route2-160")]
 pub mod route2_key_catalog;
 pub(crate) mod route2_open;
 pub(crate) mod route2_phase_c;

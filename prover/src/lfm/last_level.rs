@@ -679,10 +679,18 @@ pub const FIXED_FILE_VERSION: u8 = 6;
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
 /// The fixed terminal with a joint prefix opening.
-pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = 12;
+pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    12
+} else {
+    16
+};
 
 /// The pair envelope for version 12.
-pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = 13;
+pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    13
+} else {
+    17
+};
 
 pub(crate) const fn fixed_outer_version(committed: bool, pair: bool) -> u8 {
     match (committed, pair) {
@@ -695,12 +703,13 @@ pub(crate) const fn fixed_outer_version(committed: bool, pair: bool) -> u8 {
 
 pub(crate) const fn is_fixed_pair_version(version: u8) -> bool {
     version == FIXED_PAIR_FILE_VERSION
-        || (cfg!(feature = "route2-160") && version == FIXED_COMMITTED_PAIR_FILE_VERSION)
+        || (super::route2_fixed::INTEGRATED_FIXED_SUITE
+            && version == FIXED_COMMITTED_PAIR_FILE_VERSION)
 }
 
 pub(crate) const fn is_fixed_inner_version(version: u8) -> bool {
     version == FIXED_FILE_VERSION
-        || (cfg!(feature = "route2-160") && version == FIXED_COMMITTED_FILE_VERSION)
+        || (super::route2_fixed::INTEGRATED_FIXED_SUITE && version == FIXED_COMMITTED_FILE_VERSION)
 }
 
 /// Only fixed outer headers may name the c5w3 compression code.

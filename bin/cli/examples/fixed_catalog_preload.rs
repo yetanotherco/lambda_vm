@@ -1,5 +1,5 @@
 //! Linux benchmark for a resident authenticated committed-final catalog.
-//! Build with `blake2b-320,ext4,security-160,route2-160` and set RAYON_NUM_THREADS=12.
+//! Build for the intended suite and set RAYON_NUM_THREADS=12.
 //! Pass ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...]
 //! [REFUSE=INDEX=PROOF ...] -- INDEX[@ELF]=ENTRY ...
 //! Masked proofs and proofs using an alternate ELF select an authenticated entry by index.
@@ -7,11 +7,9 @@
 
 prover::require_production_build!();
 
-#[cfg(feature = "route2-160")]
 #[path = "../src/proof_process.rs"]
 mod proof_process;
 
-#[cfg(feature = "route2-160")]
 mod benchmark {
     use std::cell::Cell;
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -24,7 +22,9 @@ mod benchmark {
     use executor::ethrex_output::ChainConfigHash;
     use prover::lfm::levels_file::MAX_PUBLISHED_BYTES;
     use prover::lfm::route2_fixed::{FixedDispatch, LoadedFixedKey, read_fixed_key_file};
-    use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
+    use prover::lfm::route2_key_catalog::{
+        CatalogDigest, DIGEST_BYTES, authenticate_entry, read_path,
+    };
 
     type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -48,17 +48,17 @@ mod benchmark {
             &self,
             filename: &Path,
             membership: &Path,
-            root: &[u8; 40],
+            root: &CatalogDigest,
             elf: &[u8],
         ) -> BenchResult<(LoadedFixedKey, usize, f64)> {
             self.entry_reads.set(self.entry_reads.get() + 1);
             let bytes = read_fixed_key_file(filename)?;
             self.path_reads.set(self.path_reads.get() + 1);
             let path = read_path(membership)?;
-            authenticate_entry(root, &bytes, &path)?;
+            let authenticated = authenticate_entry(root, &bytes, &path)?;
             self.keyed_loads.set(self.keyed_loads.get() + 1);
             let start = Instant::now();
-            let key = LoadedFixedKey::load_resident_committed(&bytes, elf)?;
+            let key = LoadedFixedKey::load_resident_committed(authenticated, elf)?;
             Ok((key, bytes.len(), start.elapsed().as_secs_f64() * 1000.0))
         }
 
@@ -173,7 +173,7 @@ mod benchmark {
         if entries.is_empty() {
             return Err("provide at least one INDEX[@ELF]=ENTRY".into());
         }
-        let root = hex::<40>(root_hex)?;
+        let root = hex::<DIGEST_BYTES>(root_hex)?;
         let chain_hash = chain_hash.parse::<ChainConfigHash>()?;
 
         prover::alloc_purge::install(super::proof_process::allocator::HOOKS);
@@ -322,13 +322,6 @@ mod benchmark {
     }
 }
 
-#[cfg(feature = "route2-160")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     benchmark::run()
-}
-
-#[cfg(not(feature = "route2-160"))]
-fn main() -> std::process::ExitCode {
-    eprintln!("Build with --features blake2b-320,ext4,security-160,route2-160");
-    std::process::ExitCode::FAILURE
 }

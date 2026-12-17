@@ -436,6 +436,15 @@ pub fn build_fixed_key_entry(
     Ok(finished_key(entry, t))
 }
 
+/// The production suites that support catalogs, ceilings and joint committed finals.
+pub(crate) const INTEGRATED_FIXED_SUITE: bool = cfg!(feature = "route2-160")
+    || !cfg!(any(
+        feature = "blake2b-256",
+        feature = "blake2b-320",
+        feature = "ext4",
+        feature = "security-160"
+    ));
+
 /// Build a fixed-key entry from an ELF and the route 2 shape, without a proof file.
 pub fn build_fixed_shape_key_entry(
     elf: &[u8],
@@ -448,8 +457,8 @@ pub fn build_fixed_shape_key_entry(
 ) -> Result<(Vec<u8>, String), String> {
     use crate::lfm::{last_level::ProofCompression, route2_routing::R2Profile};
 
-    if !cfg!(feature = "route2-160") {
-        return Err("shape keys require the route2-160 build".into());
+    if !INTEGRATED_FIXED_SUITE {
+        return Err("shape keys require a supported fixed-key suite".into());
     }
     refuse_a_fault_build()?;
     check_key_build_environment()?;
@@ -466,7 +475,11 @@ pub fn build_fixed_shape_key_entry(
         elf,
         &format,
         &statement,
-        expected.unwrap_or(ProofCompression::Five),
+        expected.unwrap_or(if cfg!(feature = "route2-160") {
+            ProofCompression::Five
+        } else {
+            ProofCompression::Four
+        }),
         expected,
         committed,
         ceiling,
@@ -850,11 +863,30 @@ impl LoadedFixedKey {
         if let Some(manifest) = manifest {
             check_fixed_key_manifest(entry, manifest)?;
         }
+        let check = check || (!cfg!(feature = "blake2b-320") && manifest.is_none());
+        Self::load_entry(entry, elf, compression, check)
+    }
+
+    /// Load authenticated catalog bytes. Explicit audits still take precedence.
+    pub fn load_with_catalog(
+        entry: super::route2_key_catalog::AuthenticatedEntry<'_>,
+        elf: &[u8],
+        compression: Option<crate::lfm::last_level::ProofCompression>,
+        check: bool,
+    ) -> Result<Self, String> {
+        Self::load_entry(entry.bytes(), elf, compression, check)
+    }
+
+    fn load_entry(
+        entry: &[u8],
+        elf: &[u8],
+        compression: Option<crate::lfm::last_level::ProofCompression>,
+        check: bool,
+    ) -> Result<Self, String> {
         let compression = match compression {
             Some(level) => level,
             None => fixed_entry_compression(entry)?,
         };
-        let check = check || (!cfg!(feature = "blake2b-320") && manifest.is_none());
         Ok(Self {
             verifier: FixedVerifier::load_as(
                 entry,
@@ -868,7 +900,11 @@ impl LoadedFixedKey {
 
     /// Prepare an authenticated committed entry for residency. Refuse anything that would
     /// require a derived load, including a mismatched release stamp.
-    pub fn load_resident_committed(bytes: &[u8], elf: &[u8]) -> Result<Self, String> {
+    pub fn load_resident_committed(
+        authenticated: super::route2_key_catalog::AuthenticatedEntry<'_>,
+        elf: &[u8],
+    ) -> Result<Self, String> {
+        let bytes = authenticated.bytes();
         use super::route2_key::{FixedKeyEntry, chain_code, chain_env_words};
         let entry = FixedKeyEntry::from_bytes(bytes)?;
         if !entry.committed_final()
@@ -877,11 +913,20 @@ impl LoadedFixedKey {
         {
             return Err("a resident committed entry requires the current release and its default configuration".into());
         }
-        let key = Self::load(bytes, elf, entry.compression)?;
+        let key = Self::load_with_catalog(authenticated, elf, Some(entry.compression), false)?;
         if !key.keyed() || !key.committed_final() {
             return Err("the entry did not prepare a compact resident key".into());
         }
         Ok(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn load_test_resident_committed(entry: Vec<u8>, elf: &[u8]) -> Result<Self, String> {
+        use super::route2_key_catalog::{FixedCatalog, authenticate_entry};
+        let entries = [entry];
+        let catalog = FixedCatalog::build(&entries)?;
+        let authenticated = authenticate_entry(&catalog.root, &entries[0], &catalog.paths[0])?;
+        Self::load_resident_committed(authenticated, elf)
     }
 
     /// Whether the entry was loaded keyed, with no derivation (lane 125).
@@ -2213,7 +2258,7 @@ mod c5w3_tests {
     }
 }
 
-#[cfg(all(test, feature = "blake2b-320"))]
+#[cfg(test)]
 mod resident_tests {
     use super::*;
 
@@ -2238,7 +2283,7 @@ mod resident_tests {
         e.chain_code = chain_code();
         let release = "requires the current release";
         let load = |e: &crate::lfm::route2_key::FixedKeyEntry, elf: &[u8]| {
-            LoadedFixedKey::load_resident_committed(&e.to_bytes(), elf)
+            LoadedFixedKey::load_test_resident_committed(e.to_bytes(), elf)
                 .err()
                 .expect("refused")
         };
