@@ -327,7 +327,9 @@ this a padding row could send a register request nobody accounts for. These come
 
 On an active row, the row runs the instruction the program holds at `pc`: the `DECODE` pull names an entry of
 the committed table whose `pc` and immediate are the row's and whose packed fields are the
-row's flags and bytes. `signed` is bit 5 of `alu_flags`. The two operands are the low words of
+row's flags and bytes; the bytes are bytes and the eight halves (`rv1`, `rv2` and `res`, low
+limbs first) are below `2^16`, so `lo1`, `lo2`, `resLo` and `resVal` are the words they name.
+`signed` is bit 5 of `alu_flags`. The two operands are the low words of
 the sources extended by `signed` -- or, when `rs2` is not read, the immediate -- and the value
 written back is the low word of the result, sign-extended. The result itself is the sum on the
 `ADD` path, the difference on the `SUB` path, and on the `ALU` path whatever the ALU bus
@@ -348,6 +350,10 @@ def RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop :=
       (packedVal r).val = DecodeCore.pack e.fields) ∧
     r.halfLen.val < 2 ^ 8 ∧ r.aluFlags.val < 2 ^ 8 ∧
     r.src1.rs.val < 2 ^ 8 ∧ r.src2.rs.val < 2 ^ 8 ∧ r.rd.val < 2 ^ 8 ∧
+    r.src1.h0.val < 2 ^ 16 ∧ r.src1.h1.val < 2 ^ 16 ∧
+    r.src2.h0.val < 2 ^ 16 ∧ r.src2.h1.val < 2 ^ 16 ∧
+    r.res.x0.val < 2 ^ 16 ∧ r.res.x1.val < 2 ^ 16 ∧
+    r.res.x2.val < 2 ^ 16 ∧ r.res.x3.val < 2 ^ 16 ∧
     r.signed.val = r.aluFlags.val / 32 % 2 ∧
     dword r.arg1.lo r.arg1.hi = ext r.signed.val (lo1 r) ∧
     (r.src2.read = 0 → dword r.arg2.lo r.arg2.hi = dword r.imm.lo r.imm.hi) ∧
@@ -572,7 +578,7 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
       rw [va1h]; have := sgv hsg1b; interval_cases input_src1_sgn.val <;> omega
     refine ⟨⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, Or.inr rfl,
       fun h => absurd h one_ne_zero, fun _ => ⟨hd, (hb1 rfl).1, hfl, (hb3 rfl).1,
-      (hb4 rfl).1, (hb5 rfl).1, hsv, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩, ?_⟩
+      (hb4 rfl).1, (hb5 rfl).1, b10, b11, b20, b21, bx0, bx1, bx2, bx3, hsv, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩⟩, ?_⟩
     · -- arg1
       rw [va1l, va1h]
       exact ext_of_sign b10 b11 hsg1
