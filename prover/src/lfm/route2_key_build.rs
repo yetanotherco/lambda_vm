@@ -421,6 +421,7 @@ fn derive(
     format: &crate::block_whir::BlockFormat,
     s0: &crate::block_whir::OwnedBlockStatement,
     compression: crate::lfm::last_level::ProofCompression,
+    derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
 ) -> Result<Derived, String> {
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -451,7 +452,7 @@ fn derive(
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
     // The chain is asked for the compression the entry's final is selected from (c5w3's: 5), so
     // the c5w3 selector decides again here (the key build and `--check-key` alike).
-    let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression.requested())?;
+    let chain = derive_chain()?;
     if chain.compression != compression {
         return Err(format!(
             "the key build: S0's fixed chain ends in compression {}, not {} (the c5w3 selector)",
@@ -513,8 +514,28 @@ pub(crate) fn build_entry(
     ),
     String,
 > {
+    build_entry_with_chain(elf, format, s0, compression, block, builder, || {
+        crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression.requested())
+    })
+}
+
+pub(super) fn build_entry_with_chain(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    compression: crate::lfm::last_level::ProofCompression,
+    block: u64,
+    builder: &[u8],
+    derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::levels::FixedChain,
+    ),
+    String,
+> {
     use crate::lfm::route2_key::{FixedKeyEntry, LevelRecord, Provenance, format_words};
-    let d = derive(elf, format, s0, compression)?;
+    let d = derive(elf, format, s0, compression, derive_chain)?;
     let (format_tag, format_full) = format_words(format);
     let levels: Vec<LevelRecord> = d
         .chain
@@ -601,7 +622,9 @@ pub(crate) fn load_entry(
         compression,
     )?;
     let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
-    let d = derive(elf, format, &s0, compression)?;
+    let d = derive(elf, format, &s0, compression, || {
+        crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression.requested())
+    })?;
     let named =
         |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");
     if d.elf_digest != elf_digest {

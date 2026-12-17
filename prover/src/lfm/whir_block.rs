@@ -123,6 +123,25 @@ pub struct BlockPartition {
     num_units: usize,
 }
 
+#[cfg(all(test, feature = "route2-160", feature = "parallel", feature = "cuda"))]
+pub(super) fn fixed_leaf_partition(
+    cuts: &[usize],
+    group_count: usize,
+) -> Result<BlockPartition, String> {
+    if cuts.first() != Some(&0)
+        || cuts.last() != Some(&group_count)
+        || cuts.len() < 3
+        || cuts.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err("fixed leaf cuts must cover the original groups once, in order".into());
+    }
+    let leaves = cuts
+        .windows(2)
+        .map(|pair| (pair[0]..pair[1]).collect())
+        .collect();
+    BlockPartition::new(leaves, group_count)
+}
+
 impl BlockPartition {
     /// Validate and sort each list. Refuses an empty leaf, an index out of
     /// range, an index in two leaves (or twice in one), and a unit in none.
@@ -2973,6 +2992,16 @@ impl WhirBlockPlan {
     ) -> Result<Self, String> {
         self.partition = map.partition(self.groups.len())?;
         self.commit_labels = Some(range_labels(Some(map), self.groups.len())?);
+        Ok(self)
+    }
+
+    /// A partition of a base proof already committed under its original labels.
+    #[cfg(all(test, feature = "route2-160", feature = "parallel", feature = "cuda"))]
+    pub(super) fn with_fixed_leaf_cuts(mut self, cuts: &[usize]) -> Result<Self, String> {
+        if !self.r2_fixed() {
+            return Err("a fixed leaf partition needs a fixed plan".into());
+        }
+        self.partition = fixed_leaf_partition(cuts, self.groups.len())?;
         Ok(self)
     }
 
