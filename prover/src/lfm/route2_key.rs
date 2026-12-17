@@ -602,7 +602,6 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
-        #[cfg(feature = "blake2b-320")]
         {
             match &self.prev_shape {
                 Some(shape) => {
@@ -715,18 +714,12 @@ impl FixedKeyEntry {
         let len = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
-        #[cfg(feature = "blake2b-320")]
         let prev_shape = match get_u8(&mut r)? {
             0 => None,
             1 => Some(PrevShape::get(&mut r)?),
             b => return Err(format!("a level-shape flag byte {b}")),
         };
-        #[cfg(not(feature = "blake2b-320"))]
-        let prev_shape = None;
-        #[cfg(feature = "blake2b-320")]
         let chain_code = get_32(&mut r)?;
-        #[cfg(not(feature = "blake2b-320"))]
-        let chain_code = [0u8; 32];
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
             return Err(format!("{} bytes after the entry", r.left()));
@@ -1482,10 +1475,9 @@ pub(crate) mod tests {
     /// whatever follows its version byte; under the 160-bit suite, an entry whose suite word is not
     /// the build's is refused too, and the build's own entry carries the word right after its
     /// version.
-    /// Lane 125: a 160 entry's stated level below the last round-trips canonically; a bad flag
+    /// Lane 125: an entry's stated level below the last round-trips canonically; a bad flag
     /// byte, a bad cap-check byte and a truncated shape are refused.
     #[test]
-    #[cfg(feature = "blake2b-320")]
     fn lane125_the_prev_shape_round_trips_and_a_bad_one_is_refused() {
         let format = BlockFormat::DEFAULT;
         let mut e = entry();

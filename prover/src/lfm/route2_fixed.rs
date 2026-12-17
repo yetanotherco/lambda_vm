@@ -396,7 +396,7 @@ pub fn build_fixed_key_entry(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     // Lane 125 (review R-160-FV-FINAL, Fable L1): a key is built under no chain environment word.
     let env = crate::lfm::route2_key::chain_env_words();
-    if cfg!(feature = "blake2b-320") && !env.is_empty() {
+    if !env.is_empty() {
         return Err(format!(
             "a fixed key is built with no chain environment word set ({})",
             env.join(", ")

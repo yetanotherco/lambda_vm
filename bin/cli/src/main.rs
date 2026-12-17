@@ -268,7 +268,7 @@ enum Commands {
 
         /// Prove on route 2's fixed chain and write its file (version 6) when the
         /// statement is eligible (route 2 governs it, its call kinds are keyed, it
-        /// is within the 1,280-byte statement cap and its output is 192 bytes);
+        /// is within the 2 KiB statement cap and its output is 192 bytes);
         /// otherwise prove today's chain and file, with one line saying why.
         /// `--fixed=require` refuses an ineligible statement before level 1.
         /// With `--topology` (one worker): the pair's fixed chain (route 2 pair,
@@ -377,8 +377,8 @@ enum Commands {
         #[arg(long, conflicts_with = "statement")]
         time: bool,
 
-        /// Verify a route-2 fixed-chain file against this fixed-key entry. At 160 bits the
-        /// default is the KEYED load (about 0.5 s): the last level is built from the entry's stated
+        /// Verify a route-2 fixed-chain file against this fixed-key entry. The default is the
+        /// keyed load: the last level is built from the entry's stated
         /// level below it, and the rest of the entry is read as published, so the entry is trusted
         /// like a verifying key (pass `--key-manifest` to check it against published digests).
         /// The keyed load is taken only for an entry written by this build's chain code with no
