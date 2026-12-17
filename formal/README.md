@@ -364,6 +364,22 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   their tables are modelled, so the row says nothing of a loaded value, a
   `*W` result or a call. The three buses and `REG` are not in `modelChannels`
   yet, and CPU is in no ensemble.
+- `LambdaVM/Buses/TokenChain.lean` and `Buses/RegChain.lean` — what balance on
+  `REG` means. `TokenChain` is pure counting, with no circuit: if the tokens
+  produced are the tokens consumed, every access stays on its register and
+  moves a clock forward, and each register has one initial token, then
+  **the token an access consumes is the latest produced before it**
+  (`consumes_latest`), and a register's final token is its last
+  (`final_latest`). So a read returns the last write. `RegChain` instantiates
+  the register and the clock for `REG` messages; the clock is the timestamp
+  with the sentinel `pc` counted later, because HALT consumes and produces at
+  one timestamp. `lawful_of_step` and `lawful_bridge` are what a chip owes, and
+  `CPU.slot1_lawful`, `slot2_lawful`, `slotD_lawful` and `pc_lawful` pay it for
+  a CPU row. Not done: reading the token lists off an ensemble's witness, which
+  is where `RegistersAreWords` gets discharged.
+- `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
+  interactions, so there is nothing to prove of a row. It is here for the
+  differential check and for the `pc` bridge the chain needs.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 

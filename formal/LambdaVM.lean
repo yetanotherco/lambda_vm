@@ -31,12 +31,15 @@ public import LambdaVM.Tables.DecodeCore
 public import LambdaVM.Tables.Decode
 public import LambdaVM.Buses.Memw
 public import LambdaVM.Buses.Reg
+public import LambdaVM.Buses.TokenChain
+public import LambdaVM.Buses.RegChain
 public import LambdaVM.Tables.MemwR
 public import LambdaVM.Tables.Register
 public import LambdaVM.Buses.Cpu32
 public import LambdaVM.Buses.MemoryOp
 public import LambdaVM.Buses.Ecall
 public import LambdaVM.Tables.Cpu
+public import LambdaVM.Tables.Halt
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical

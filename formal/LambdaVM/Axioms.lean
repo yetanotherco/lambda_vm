@@ -172,3 +172,13 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.CPU.soundness
 #print axioms LambdaVM.CPU.completeness
 #print axioms LambdaVM.CPU.packed_val
+
+-- The `REG` token chain: a read sees the last write, and the final token is the last one.
+#print axioms LambdaVM.TokenChain.consumes_latest
+#print axioms LambdaVM.TokenChain.final_latest
+#print axioms LambdaVM.RegChain.lawful_of_step
+#print axioms LambdaVM.RegChain.lawful_bridge
+#print axioms LambdaVM.CPU.slot1_lawful
+#print axioms LambdaVM.CPU.slot2_lawful
+#print axioms LambdaVM.CPU.slotD_lawful
+#print axioms LambdaVM.CPU.pc_lawful

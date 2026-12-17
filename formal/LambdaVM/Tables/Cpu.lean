@@ -5,6 +5,7 @@ public import Clean.Air.CountedChannel
 public import LambdaVM.Buses.Alu
 public import LambdaVM.Buses.Branch
 public import LambdaVM.Buses.Reg
+public import LambdaVM.Buses.RegChain
 public import LambdaVM.Buses.Cpu32
 public import LambdaVM.Buses.MemoryOp
 public import LambdaVM.Buses.Ecall
@@ -366,7 +367,7 @@ def RegistersAreWords (r : Row (F p)) : Prop :=
 
 /-- What a CPU row establishes. `MEMORY`, `CPU32` and `ECALL` grant nothing yet, so the row
 says nothing about a loaded value, a `*W` result or a call. -/
-structure RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop where
+structure RowSpec (prog : DECODE.Program) (tsBase : F p) (r : Row (F p)) : Prop where
   readRegister1 : IsBool r.f.readRegister1
   readRegister2 : IsBool r.f.readRegister2
   writeRegister : IsBool r.f.writeRegister
@@ -421,6 +422,11 @@ structure RowSpec (prog : DECODE.Program) (r : Row (F p)) : Prop where
   fallthrough : r.x.branchCond = 0 → r.f.pc0.val < 2^32 → r.f.pc1.val < 2^32 →
     r.x.nextPc0.val < 2^32 → r.x.nextPc1.val < 2^32 →
     r.nextPcVal = (r.pcVal + 2 * r.f.halfLen.val) % 2^64
+  /-- Each register slot's step, less one, is a halfword: the token it consumes is older than
+  the one it produces (`Buses/RegChain.lean`). -/
+  step1 : r.f.readRegister1 = 1 → (r.f.timestamp + (tsBase - 1) - r.t.prevTs1).val < 2^16
+  step2 : r.f.readRegister2 = 1 → (r.f.timestamp + tsBase - r.t.prevTs2).val < 2^16
+  stepD : r.f.writeRegister = 1 → (r.f.timestamp + (tsBase + 1) - r.t.prevTsD).val < 2^16
 
 -- Without the precomputed instance the proofs below elaborate with metavariables and time out.
 @[reducible]
@@ -458,7 +464,7 @@ theorem requirementsChannelsLawful (prog : DECODE.Program) (tsBase : F p) :
 set_option maxHeartbeats 1000000 in
 theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F p) :
     GeneralFormalCircuit.Soundness (F p) (Input := Row) (Output := unit) (main prog tsBase)
-      (fun r _ => RegistersAreWords r) (fun r _ _ => RowSpec prog r) := by
+      (fun r _ => RegistersAreWords r) (fun r _ _ => RowSpec prog tsBase r) := by
   circuit_proof_start [main, areBytes, isBit, addIf, isBitIf, Add.carry0, Add.carry1,
     resLo, resHi, packed, slot, RegistersAreWords, Alu.channel, Branch.channel, Reg.channel,
     Reg.Guarantees, Cpu32.channel, MemoryOp.channel, Ecall.channel, DECODE.channel,
@@ -469,7 +475,7 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     c_add0, c_add1, c_sub0, c_sub1, c_wm, c_wb, c_we, c_ww, c_wr1, c_wr2, c_arg0, c_arg1,
     c_u10, c_u11, c_u20, c_u21, c_rvd0, c_rvd1, c_lk0, c_lk1, c_bc, c_np0, c_np1, c_mb,
     c_ex0, c_ex1, c_mf, c_l0, c_l1, c_wa, g_dec, g_alu, g_br, ⟨b_rs1, b_rs2⟩, ⟨b_rd, b_hl⟩,
-    ⟨b_af, b_mf⟩, g_r0, g_r1, g_r2, g_r3, -, -, -⟩ := h_holds
+    ⟨b_af, b_mf⟩, g_r0, g_r1, g_r2, g_r3, g_s1, g_s2, g_sd⟩ := h_holds
   -- the eleven flags
   have hrr1 := mul_one_sub_eq_zero_iff.mp c_rr1
   have hrr2 := mul_one_sub_eq_zero_iff.mp c_rr2
@@ -672,7 +678,10 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     rvd := hrvd, jalr := hjalr, link := hlink,
     branchCond := hbc, notBranch := hnb, jump := hjump, conditional := hcond,
     taken := fun h => g_br (countUpTo_of_eq_one h),
-    fallthrough := hfall },
+    fallthrough := hfall,
+    step1 := fun h => g_s1 (countUpTo_of_eq_one h),
+    step2 := fun h => g_s2 (countUpTo_of_eq_one h),
+    stepD := fun h => g_sd (countUpTo_of_eq_one h) },
     hnw, eq_zero_or_countUpTo halu, eq_zero_or_countUpTo hw, eq_zero_or_countUpTo hmem,
     eq_zero_or_countUpTo hbc, countUpTo_one, countUpTo_one, countUpTo_one, countUpTo_one,
     eq_zero_or_countUpTo hec, eq_zero_or_countUpTo hrr1, eq_zero_or_countUpTo hrr1,
@@ -1000,12 +1009,73 @@ def circuit (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F p) :
   main := main prog tsBase
   elaborated := elaborated prog tsBase
   Assumptions r _ := RegistersAreWords r
-  Spec r _ _ := RowSpec prog r
+  Spec r _ _ := RowSpec prog tsBase r
   channelsWithRequirements := requirements prog
   requirementsChannelsLawful := requirementsChannelsLawful prog tsBase
   soundness := soundness prog hprog tsBase
   ProverAssumptions r _ _ := Honest prog tsBase r
   completeness := completeness prog tsBase
+
+/-! ## The row on the `REG` chain
+
+Each register slot the row uses, and its `pc` token, is a lawful access of
+`Buses/TokenChain.lean`: same register, later token. The consumed timestamp's bound is a
+premise; it holds because a consumed token is a produced one. -/
+
+section Chain
+open TokenChain RegChain
+
+variable {prog : DECODE.Program} {tsBase : F p} {r : Row (F p)}
+
+theorem slot1_lawful (h : RowSpec prog tsBase r) (hr : r.f.readRegister1 = 1)
+    (ho : r.t.prevTs1.val < 2^61) :
+    Lawful reg clock ⟨⟨r.f.rs1, r.t.prevTs1, ⟨r.x.rv1_0, r.x.rv1_1⟩⟩,
+      ⟨r.f.rs1, r.f.timestamp + (tsBase + 0), ⟨r.x.rv1_0, r.x.rv1_1⟩⟩⟩ :=
+  lawful_of_step rfl ho (by
+    have := h.step1 hr
+    rw [show r.f.timestamp + (tsBase + 0) - 1 - r.t.prevTs1
+      = r.f.timestamp + (tsBase - 1) - r.t.prevTs1 by ring]
+    omega)
+
+theorem slot2_lawful (h : RowSpec prog tsBase r) (hr : r.f.readRegister2 = 1)
+    (ho : r.t.prevTs2.val < 2^61) :
+    Lawful reg clock ⟨⟨r.f.rs2, r.t.prevTs2, ⟨r.x.rv2_0, r.x.rv2_1⟩⟩,
+      ⟨r.f.rs2, r.f.timestamp + (tsBase + 1), ⟨r.x.rv2_0, r.x.rv2_1⟩⟩⟩ :=
+  lawful_of_step rfl ho (by
+    have := h.step2 hr
+    rw [show r.f.timestamp + (tsBase + 1) - 1 - r.t.prevTs2
+      = r.f.timestamp + tsBase - r.t.prevTs2 by ring]
+    omega)
+
+theorem slotD_lawful (h : RowSpec prog tsBase r) (hr : r.f.writeRegister = 1)
+    (ho : r.t.prevTsD.val < 2^61) :
+    Lawful reg clock ⟨⟨r.f.rd, r.t.prevTsD, ⟨r.t.oldRd0, r.t.oldRd1⟩⟩,
+      ⟨r.f.rd, r.f.timestamp + (tsBase + 2), ⟨r.x.rvd0, r.x.rvd1⟩⟩⟩ :=
+  lawful_of_step rfl ho (by
+    have := h.stepD hr
+    rw [show r.f.timestamp + (tsBase + 2) - 1 - r.t.prevTsD
+      = r.f.timestamp + (tsBase + 1) - r.t.prevTsD by ring]
+    omega)
+
+/-- The `pc` token: consumed three slots back, or at this row's own slot `0` when the row
+also reads the `pc` as `rs1`. -/
+theorem pc_lawful (h : RowSpec prog tsBase r)
+    (ho : (r.f.timestamp + (tsBase + -3) + 3 * r.x.pcDoubleRead).val < 2^61) :
+    Lawful reg clock
+      ⟨⟨255, r.f.timestamp + (tsBase + -3) + 3 * r.x.pcDoubleRead, ⟨r.f.pc0, r.f.pc1⟩⟩,
+       ⟨255, r.f.timestamp + (tsBase + 1), ⟨r.x.nextPc0, r.x.nextPc1⟩⟩⟩ :=
+  lawful_of_step rfl ho (by
+    rcases h.pcDoubleRead with hp | hp
+    · rw [show r.f.timestamp + (tsBase + 1) - 1
+        - (r.f.timestamp + (tsBase + -3) + 3 * r.x.pcDoubleRead) = 3 by rw [hp]; ring,
+        val_ofNat 3 (by norm_num)]
+      norm_num
+    · rw [show r.f.timestamp + (tsBase + 1) - 1
+        - (r.f.timestamp + (tsBase + -3) + 3 * r.x.pcDoubleRead) = 0 by rw [hp]; ring,
+        ZMod.val_zero]
+      norm_num)
+
+end Chain
 
 /-- The `tsBase` the export is taken at: a second CPU table after one of `2^21` rows. -/
 def exportTsBase : ℕ := 4 * 2 ^ 21

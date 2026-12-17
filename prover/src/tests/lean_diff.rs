@@ -1760,3 +1760,47 @@ fn lean_diff_cpu() {
         "a padding row",
     );
 }
+
+/// HALT against `formal/export/halt.json`: no constraints, 34 interactions. The trace is one
+/// row, so the honest rows only say the generator fills the four columns.
+#[test]
+fn lean_diff_halt() {
+    use stark::constraints::builder::EmptyConstraints;
+
+    use crate::tables::halt::{bus_interactions, cols, generate_halt_trace};
+
+    let trace = generate_halt_trace(4 * 1000, 0x1_0000_2004);
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_eq!(honest.len(), 1, "[HALT] one row");
+    assert_eq!(honest[0][cols::TIMESTAMP_0], FE::from(4000u64));
+    assert_eq!(honest[0][cols::PC_0], FE::from(0x2004u64));
+    assert_eq!(honest[0][cols::PC_1], FE::from(1u64));
+
+    let lean = load_lean("halt");
+    let interactions = bus_interactions();
+    assert_eq!(interactions.len(), 34, "[HALT] 34 interactions");
+    let report = compare(
+        "HALT",
+        &lean,
+        &EmptyConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[HALT] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[HALT] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[HALT] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[HALT] Rust-only interactions"
+    );
+}

@@ -133,6 +133,7 @@ public meta def main : IO Unit := do
   exportCircuit "keccak_round" KECCAK_ROUND.main
   exportCircuit "register" (REGISTER.main (REGISTER.exportFinalPcTs : F p))
   exportCircuit "memw_r" MEMW_R.main
+  exportCircuit "halt" HALT.main
   exportCircuit "cpu" (CPU.main CPU.exportProgram (CPU.exportTsBase : F p))
   exportBitwise
   exportKeccakRc
