@@ -3424,6 +3424,52 @@ pub(crate) fn emit_typed_terms(
     Ok((terms, rebuilt, count))
 }
 
+#[cfg(all(test, feature = "route2-160"))]
+mod walk_cap_tests {
+    use super::*;
+    use crate::lfm::compiler::compile;
+    use crate::lfm::edsl::WrapHash;
+    use crate::lfm::executor::execute;
+    use crate::lfm::word::base_word;
+
+    #[test]
+    fn the_walk_tie_refuses_a_present_unit_past_the_w_steps() {
+        use crate::block_whir::slot_plan::WALK_LIST;
+        use crate::lfm::route2_routing::{RoutedMember, route_caps};
+
+        let steps: usize = WALK_LIST.iter().map(|&(_, count)| count).sum();
+        let units = route_caps('W').expect("W caps").units;
+        assert_eq!((steps, units), (23, 28));
+
+        let mut b = LfmBuilder::new()
+            .with_wrap_hash(WrapHash::Blake3)
+            .with_b3_lean(true);
+        let arena = b.declare_arena(units as u32);
+        let records: Vec<_> = (0..steps).map(|i| i + 1).collect();
+        let walk: Vec<_> = (0..steps)
+            .map(|i| b.felt_const(FE::from(i as u64)))
+            .collect();
+        let live = vec![b.felt_const(FE::one()); steps];
+        let members: Vec<_> = (0..units)
+            .map(|i| RoutedMember {
+                present: b.hint_felt(arena, i as u32),
+                slot: b.felt_const(FE::from(records.get(i).copied().unwrap_or(0) as u64)),
+                chunks: Vec::new(),
+                leaf_at: Vec::new(),
+                draw_at: Vec::new(),
+            })
+            .collect();
+        emit_walk_tie(&mut b, &members, &walk, &live, &records, false).expect("W walk tie");
+        let program = compile(b.finish());
+        let mut presence = vec![base_word(FE::zero()); units];
+        presence[..steps].fill(base_word(FE::one()));
+        assert!(execute(&program, &[presence.clone()]).is_ok());
+
+        presence[steps] = base_word(FE::one());
+        assert!(execute(&program, &[presence]).is_err());
+    }
+}
+
 #[cfg(all(test, not(feature = "blake2b-320")))]
 mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;

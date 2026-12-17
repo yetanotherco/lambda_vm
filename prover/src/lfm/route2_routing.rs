@@ -6997,6 +6997,21 @@ mod profile_tests {
         R2Profile::Overflow
             .admits(&classes, &group_cols, routes)
             .expect("one F bin can hold all 48 units");
+
+        let mut over = route.clone();
+        over.units.push(Unit {
+            member: 48,
+            slot: 48,
+            ..over.units[47]
+        });
+        over.bins.push(vec![48]);
+        over.closed.push(false);
+        check_route(&over).expect("well-formed F route");
+        let (rule, why) = R2Profile::Overflow
+            .admits(&classes, &[vec![1; 49]], &[over])
+            .expect_err("F route over its unit cap");
+        assert_eq!(rule, 5, "{why}");
+        assert!(why.contains("49 units, 2 bins"), "{why}");
     }
 
     #[cfg(feature = "route2-160")]
@@ -7032,6 +7047,16 @@ mod profile_tests {
         let split = over_bins.bins[6].split_off(2);
         over_bins.bins.push(split);
         over_bins.closed.push(false);
+        let mut over_units = route.clone();
+        let tail = over_units.bins[6].pop().unwrap();
+        over_units.units[tail].chunks = 2;
+        over_units.units.push(Unit {
+            chunk: 1,
+            ..over_units.units[tail]
+        });
+        over_units.bins.push(vec![tail, 28]);
+        over_units.closed.push(false);
+        check_route(&over_units).expect("well-formed W route");
 
         for profile in R2_PROFILES {
             profile
@@ -7047,9 +7072,23 @@ mod profile_tests {
                 .expect_err("W route over its bin cap");
             assert_eq!(rule, 5, "{profile:?}: {why}");
             assert!(why.contains("28 units, 8 bins"), "{profile:?}: {why}");
+            let (rule, why) = profile
+                .admits(
+                    &[Some('W')],
+                    &[vec![1; 23]],
+                    std::slice::from_ref(&over_units),
+                )
+                .expect_err("W route with 29 units");
+            assert_eq!(rule, 5, "{profile:?}: {why}");
+            assert!(why.contains("29 units, 8 bins"), "{profile:?}: {why}");
         }
         let caps = route_caps('W').unwrap();
         assert_eq!((caps.units, caps.bins, caps.trees), (28, 7, 4));
+        // Seven four-tree bins cannot contain 29 units. Allow an eighth bin
+        // in this check to exercise the unit limit independently.
+        let why = check_caps(&over_units, RouteCaps { bins: 8, ..caps })
+            .expect_err("29 units exceed the W unit cap alone");
+        assert!(why.contains("29 units, 8 bins"), "{why}");
     }
 
     /// The legacy overflow floor lifts the first two F positions to 8,192.
