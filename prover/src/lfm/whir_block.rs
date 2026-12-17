@@ -3226,6 +3226,7 @@ fn emit_out_halves(
     b: &mut LfmBuilder,
     bytes: &[super::builder::Felt],
 ) -> Vec<super::builder::Felt> {
+    let _cs = super::builder::census_hook::Scope::new("emit_out_halves");
     assert_eq!(bytes.len() % 4, 0, "the pinned output is whole halves");
     let radix = b.felt_const(FE::from(256u64));
     bytes
@@ -3248,6 +3249,7 @@ fn emit_expected_cells(
     z: Ext,
     alpha: Ext,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_expected_cells");
     if bytes.is_empty() {
         return b.ext_const(&FEE::zero());
     }
@@ -4633,6 +4635,7 @@ fn emit_front(
     arena: super::instr::ArenaId,
     at: &mut u32,
 ) -> Front {
+    let _cs = super::builder::census_hook::Scope::new("emit_front");
     let (carried, answers) = hint_front(b, plan, arena, at);
     front_transcript(b, plan, carried, answers, None, None, None)
 }
@@ -4902,6 +4905,7 @@ pub(crate) fn emit_commit_ood_transcript_labelled(
     config: &multilinear::whir_chain::ChainConfig,
     roots: &[Cell],
 ) -> (Vec<Ext>, WhirTranscript) {
+    let _cs = super::builder::census_hook::Scope::new("emit_commit_ood_transcript_labelled");
     let (n_stack, log_size) = (layout.n_stack(), layout.n_stack() + config.log_blowup);
     let super::route2_open::CommitLabel::Cell(_) = label else {
         let super::route2_open::CommitLabel::Const(c) = label else {
@@ -5061,6 +5065,7 @@ fn emit_local_challenges(
     r2_digests: Option<&R2LocalDigests>,
     label: super::route2_open::CommitLabel,
 ) -> Result<LocalChallenges, String> {
+    let _cs = super::builder::census_hook::Scope::new("emit_local_challenges");
     let config = &plan.frame.config;
     let layout = &plan.frame.stack_layouts[g];
     // Review R-ROUTE2-DESC-LEAF H1: a bounded local group's entry at the descriptor's (h, t)
@@ -5352,6 +5357,7 @@ fn emit_local_argue(
     r2_digests: Option<&R2LocalDigests>,
     label: super::route2_open::CommitLabel,
 ) -> Result<LocalLeaf, String> {
+    let _cs = super::builder::census_hook::Scope::new("emit_local_argue");
     // A test's mutant reads the local transcript's roots and answers from
     // hints of its own instead of the front's cells.
     #[cfg(test)]
@@ -5872,6 +5878,7 @@ fn emit_leaf_front(
     plan: &WhirBlockPlan,
     at: &mut u32,
 ) -> Result<LeafFront, String> {
+    let _cs = super::builder::census_hook::Scope::new("emit_leaf_front");
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
     // Route 2, the front at data shape (`-chain` leaves): the descriptor's cells right after the
@@ -8933,6 +8940,7 @@ fn emit_local_any(
     prefix: bool,
     tie: bool,
 ) -> crate::lfm::builder::Felt {
+    let _cs = super::builder::census_hook::Scope::new("emit_local_any");
     let n = presence.len();
     assert!(n >= 2, "KECCAK_RND units then LOCAL_BYTES");
     let zero = b.felt_const(FE::zero());
@@ -9302,6 +9310,7 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    let _cs = super::builder::census_hook::Scope::new("emit_leaf_group");
     // Lane 134: a ceiling leaf's maskable position runs its verifier with every check gated by
     // the group's presence cell (descriptor-bound, derived by the host from the statement), and
     // its bus shares masked: `(p·n, p·d + 1 − p)`, zero over one when absent, unchanged when
@@ -10992,6 +11001,7 @@ fn emit_leaf_tail(
     at: u32,
     marks: Option<&mut LeafMarks>,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_leaf_tail");
     let Front {
         z, alpha, state, ..
     } = &front.front;

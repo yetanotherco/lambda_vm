@@ -508,6 +508,7 @@ pub fn emit_grind_check(
     bits: u8,
     nonce: Felt,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_grind_check");
     emit_grind_check_live(b, transcript, bits, nonce, None)
 }
 
