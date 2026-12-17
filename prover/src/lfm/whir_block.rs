@@ -4673,6 +4673,31 @@ fn hint_front(
     (carried, answers)
 }
 
+/// Lane 134: a ceiling front's carried roots, group by group (`groups[g]`: the group's first root
+/// and root count; `carried`: the roots' cells, one digest width each). A maskable group's roots
+/// are absorbed under its presence cell, every other group's always.
+pub(crate) fn absorb_ceiling_roots(
+    b: &mut LfmBuilder,
+    transcript: &mut WhirTranscript,
+    maskable: &[bool],
+    presence: &[super::builder::Felt],
+    groups: &[(usize, usize)],
+    carried: &[Cell],
+) {
+    let dw = super::edsl::digest_words(b) as usize;
+    for (g, &(at, n)) in groups.iter().enumerate() {
+        for r in 0..n {
+            let root = &carried[dw * (at + r)..dw * (at + r + 1)];
+            let digest = super::edsl::WrapDigest::from_cells(root);
+            if maskable[g] {
+                transcript.absorb_root_if(b, presence[g], digest);
+            } else {
+                transcript.absorb_root(b, digest);
+            }
+        }
+    }
+}
+
 /// The front's main transcript over the hinted cells: the statement, the roots, the commit-time
 /// answers, then `z, α, β`. With `live` (route 2's front at data shape, one entry an answer
 /// slot: `None` a slot live in every statement of the tuple, `Some([t > p])` a variable group's
@@ -4725,19 +4750,10 @@ fn front_transcript(
             let maskable = super::route2_front::maskable_groups(
                 &plan.route2_leaf.as_ref().expect("a ceiling leaf").classes,
             );
-            let dw = super::edsl::digest_words(b) as usize;
-            for (g, layout) in plan.frame.stack_layouts.iter().enumerate() {
-                let at = plan.root_start(g);
-                for r in 0..plan.trees(layout).len() {
-                    let root = &carried[dw * (at + r)..dw * (at + r + 1)];
-                    let digest = super::edsl::WrapDigest::from_cells(root);
-                    if maskable[g] {
-                        transcript.absorb_root_if(b, presence[g], digest);
-                    } else {
-                        transcript.absorb_root(b, digest);
-                    }
-                }
-            }
+            let groups: Vec<(usize, usize)> = (plan.frame.stack_layouts.iter().enumerate())
+                .map(|(g, layout)| (plan.root_start(g), plan.trees(layout).len()))
+                .collect();
+            absorb_ceiling_roots(b, &mut transcript, &maskable, presence, &groups, &carried);
             emit_absorb_roots(b, &mut transcript, &[], &derived);
         }
         None => emit_absorb_roots(b, &mut transcript, &carried, &derived),
@@ -5800,11 +5816,25 @@ fn r2_ceiling_live(
     presence: &[super::builder::Felt],
     live: Vec<Option<super::builder::Felt>>,
 ) -> Result<Vec<Option<super::builder::Felt>>, String> {
+    let slots: Vec<usize> = (0..plan.frame.stack_layouts.len())
+        .map(|g| plan.answer_slots(g))
+        .collect();
+    r2_ceiling_live_slots(b, &slots, classes, presence, live)
+}
+
+/// [`r2_ceiling_live`] over each group's answer slot count `slots[g]`.
+pub(crate) fn r2_ceiling_live_slots(
+    b: &mut LfmBuilder,
+    slots: &[usize],
+    classes: &str,
+    presence: &[super::builder::Felt],
+    live: Vec<Option<super::builder::Felt>>,
+) -> Result<Vec<Option<super::builder::Felt>>, String> {
     let maskable = super::route2_front::maskable_groups(classes);
     let mut out = Vec::with_capacity(live.len());
     let mut it = live.into_iter();
-    for g in 0..plan.frame.stack_layouts.len() {
-        for _ in 0..plan.answer_slots(g) {
+    for (g, &n) in slots.iter().enumerate() {
+        for _ in 0..n {
             let bit = it
                 .next()
                 .ok_or("route 2 ceiling: fewer live bits than answer slots")?;
@@ -5819,6 +5849,21 @@ fn r2_ceiling_live(
         return Err("route 2 ceiling: more live bits than answer slots".into());
     }
     Ok(out)
+}
+
+/// Lane 134: a ceiling fork's native index of position `g`, its rank among the present positions
+/// (`Σ_{q<g} p_q`, from `zero`).
+pub(crate) fn ceiling_fork_rank(
+    b: &mut LfmBuilder,
+    presence: &[super::builder::Felt],
+    g: usize,
+    zero: super::builder::Felt,
+) -> super::builder::Felt {
+    let mut n = zero;
+    for &p in &presence[..g] {
+        n = b.add(n, p);
+    }
+    n
 }
 
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
@@ -9607,10 +9652,7 @@ fn emit_leaf_group_inner(
         // native fork absorbs its own index.
         Some(presence) => {
             let zero = b.felt_const(FE::zero());
-            let mut n = zero;
-            for &p in &presence[..g] {
-                n = b.add(n, p);
-            }
+            let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
         None => fork.absorb_const_bytes(&(g as u64).to_le_bytes()),

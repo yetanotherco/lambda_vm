@@ -414,6 +414,9 @@ mod descriptor {
     /// digest, and the digest differs from the all-present one (the verifier's comparison refuses
     /// a presence the host did not derive). Level 1 refuses a present slot in an absent group (a
     /// real group claimed absent), an absent page group or last K, and a non-boolean cell.
+    /// Mutations (scratch, reverted; review R-160-FKINTEG M3(a)): `p_slot · (1 - p_group) = 0`
+    /// removed executes the real group claimed absent; the page-group pin or the last-K pin
+    /// removed executes that position absent with its slots absent.
     #[test]
     fn a_ceiling_descriptor_binds_presence_on_both_sides() {
         const T: &str = "KKKP";
@@ -434,12 +437,21 @@ mod descriptor {
             ceiling_circuit(T, &a2).is_err(),
             "a present slot in an absent group"
         );
-        // The last K or the page group absent: refused.
+        // The last K or the page group absent: refused, with its slots present (the slot gate)
+        // and with them absent too (review R-160-FKINTEG M3(a): only the pin refuses; mutation,
+        // scratch, reverted: the page-group pin or the last-K pin removed from
+        // `emit_presence_checks` executes that forged presence).
         for g in [2usize, 3] {
             let mut p = [true; 4];
             p[g] = false;
             let (_, a3) = ceiling_v5(T, &p, &[0, 2, 3]);
             assert!(ceiling_circuit(T, &a3).is_err(), "group {g} absent");
+            let live: Vec<usize> = [0usize, 2, 3].into_iter().filter(|&x| x != g).collect();
+            let (_, a5) = ceiling_v5(T, &p, &live);
+            assert!(
+                ceiling_circuit(T, &a5).is_err(),
+                "group {g} absent, its slots absent"
+            );
         }
         // A presence cell of 2: refused.
         let mut a4 = a.clone();
@@ -550,6 +562,173 @@ mod ceiling_front {
                 host(&[rs[0].clone(), rs[2].clone()])
             };
             assert_eq!(z, want, "present {present}");
+        }
+    }
+}
+
+/// Review R-160-FKINTEG M3(b): the ceiling front's production helpers on unit programs.
+mod ceiling_front_sites {
+    use super::*;
+    use crate::lfm::word::{LfmWord, base_word};
+
+    const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn root(salt: u8) -> Vec<u8> {
+        (0..NODE as u8).map(|i| i.wrapping_mul(41) ^ salt).collect()
+    }
+
+    /// Groups of the roots program: (first root, root count); the first two maskable.
+    const GROUPS: [(usize, usize); 3] = [(0, 2), (2, 1), (3, 1)];
+    const MASKABLE: [bool; 3] = [true, true, false];
+
+    /// ONE program: four hinted roots in three groups, two presence cells, the production
+    /// [`absorb_ceiling_roots`], then a draw (published).
+    fn roots_program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let dw = crate::lfm::edsl::NODE_WORDS;
+        let a = b.declare_arena((4 * dw + 2) as u32);
+        let mut t = WhirTranscript::for_builder(&mut b);
+        t.absorb_const_bytes(b"fk-tests2 roots!");
+        let carried: Vec<Cell> = (0..4 * dw).map(|w| b.hint_word(a, w as u32)).collect();
+        let p: Vec<crate::lfm::builder::Felt> = (0..2)
+            .map(|i| b.hint_felt(a, (4 * dw + i) as u32))
+            .collect();
+        let presence = [p[0], p[1], b.felt_const(FE::one())];
+        crate::lfm::whir_block::absorb_ceiling_roots(
+            &mut b, &mut t, &MASKABLE, &presence, &GROUPS, &carried,
+        );
+        let z = t.sample_ext(&mut b);
+        b.public(z.as_cell());
+        compile(b.finish())
+    }
+
+    fn roots_draw(program: &crate::lfm::compiler::LfmProgram, rs: &[Vec<u8>], p: [u64; 2]) -> FEE {
+        let mut arena: Vec<LfmWord> = Vec::new();
+        for r in rs {
+            arena.extend(crate::lfm::proof_arena::commitment_words_for(
+                r,
+                crate::lfm::edsl::WrapHash::default(),
+            ));
+        }
+        arena.extend(p.map(|x| base_word(FE::from(x))));
+        let exec = execute(program, &[arena]).expect("executes");
+        word_as_ext(&exec.public_words[0].1).expect("an ext")
+    }
+
+    fn host(rs: &[&Vec<u8>]) -> FEE {
+        let mut h = multilinear::whir_hash::whir_sponge();
+        h.append_bytes(b"fk-tests2 roots!");
+        for r in rs {
+            h.append_bytes(r);
+        }
+        h.sample_field_element()
+    }
+
+    /// ★ M3(b), `whir_block.rs` ceiling front: every PRESENT group's roots are absorbed, in
+    /// order, and an absent group's are not. For each presence of the two maskable groups the
+    /// draw is the host's over exactly the present groups' roots, and a present root changed in
+    /// one byte moves the draw. Mutations (scratch, reverted): `absorb_root_if` under
+    /// `presence[g + 1]` (a wrong presence index), and a maskable group's roots skipped; each
+    /// makes some present group's root unabsorbed and the host compare fails.
+    #[test]
+    fn a_ceiling_front_absorbs_every_present_groups_roots() {
+        let program = roots_program();
+        let rs = [root(1), root(2), root(3), root(4)];
+        for p in [[1u64, 1], [1, 0], [0, 1], [0, 0]] {
+            let mut want: Vec<&Vec<u8>> = Vec::new();
+            for (g, &(at, n)) in GROUPS.iter().enumerate() {
+                if g >= 2 || p[g] == 1 {
+                    want.extend(&rs[at..at + n]);
+                }
+            }
+            assert_eq!(roots_draw(&program, &rs, p), host(&want), "presence {p:?}");
+            // A present group's root changed: the draw moves.
+            for (g, &(at, _)) in GROUPS.iter().enumerate() {
+                if g < 2 && p[g] == 0 {
+                    continue;
+                }
+                let mut bad = rs.clone();
+                bad[at][NODE - 1] ^= 1;
+                assert_ne!(
+                    roots_draw(&program, &bad, p),
+                    roots_draw(&program, &rs, p),
+                    "presence {p:?}: group {g}'s root is absorbed"
+                );
+            }
+        }
+    }
+
+    /// ★ M3(b), the ceiling fork's native index: position `g`'s rank among the present
+    /// positions. Mutation (scratch, reverted): the sum over `presence[..=g]` moves every rank
+    /// after a present position.
+    #[test]
+    fn a_ceiling_fork_index_is_the_rank_among_present_positions() {
+        let presence = [1u64, 0, 1, 1, 0, 1];
+        let mut b = builder();
+        let a = b.declare_arena(presence.len() as u32);
+        let cells: Vec<crate::lfm::builder::Felt> = (0..presence.len())
+            .map(|i| b.hint_felt(a, i as u32))
+            .collect();
+        let zero = b.felt_const(FE::zero());
+        for g in 0..presence.len() {
+            let n = crate::lfm::whir_block::ceiling_fork_rank(&mut b, &cells, g, zero);
+            b.public(n.as_cell());
+        }
+        let program = compile(b.finish());
+        let arena: Vec<LfmWord> = presence.iter().map(|&x| base_word(FE::from(x))).collect();
+        let exec = execute(&program, &[arena]).expect("executes");
+        let got: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+        let want: Vec<LfmWord> = [0u64, 1, 1, 2, 3, 3]
+            .iter()
+            .map(|&x| base_word(FE::from(x)))
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// ★ M3(b), `r2_ceiling_live`: a maskable group's answer slot is live only when its group is
+    /// present (`p_g`, or `p_g · l`), the true-last K and the page group keep their bits.
+    /// `KKKP`, slots 1-2-1-1. Mutations (scratch, reverted): the presence product dropped
+    /// (`(true, Some(l)) => Some(l)`), and a slot gated by `presence[g + 1]`; each leaves a slot
+    /// live in an absent group (or dead in a present one) and the compare fails.
+    #[test]
+    fn a_ceiling_live_bit_is_gated_by_its_own_groups_presence() {
+        const T: &str = "KKKP";
+        let slots = [1usize, 2, 1, 1];
+        let run = |p: [u64; 2], l: u64| -> Vec<LfmWord> {
+            let mut b = builder();
+            let a = b.declare_arena(4);
+            let p0 = b.hint_felt(a, 0);
+            let p1 = b.hint_felt(a, 1);
+            let l1 = b.hint_felt(a, 2);
+            let l3 = b.hint_felt(a, 3);
+            let one = b.felt_const(FE::one());
+            let presence = [p0, p1, one, one];
+            let live = vec![None, None, Some(l1), None, Some(l3)];
+            let out =
+                crate::lfm::whir_block::r2_ceiling_live_slots(&mut b, &slots, T, &presence, live)
+                    .expect("live bits");
+            for bit in out {
+                let c = bit.unwrap_or(one);
+                b.public(c.as_cell());
+            }
+            let program = compile(b.finish());
+            let arena: Vec<LfmWord> = [p[0], p[1], l, l]
+                .iter()
+                .map(|&x| base_word(FE::from(x)))
+                .collect();
+            let exec = execute(&program, &[arena]).expect("executes");
+            exec.public_words.iter().map(|(_, w)| *w).collect()
+        };
+        for p in [[1u64, 1], [1, 0], [0, 1], [0, 0]] {
+            for l in [0u64, 1] {
+                // Group 0: p0; group 1: p1, p1 · l; group 2 (last K): untouched (1 when None);
+                // group 3 (page): l.
+                let want: Vec<LfmWord> = [p[0], p[1], p[1] * l, 1, l]
+                    .iter()
+                    .map(|&x| base_word(FE::from(x)))
+                    .collect();
+                assert_eq!(run(p, l), want, "presence {p:?}, l {l}");
+            }
         }
     }
 }
