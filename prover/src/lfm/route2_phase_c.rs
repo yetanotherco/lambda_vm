@@ -5048,12 +5048,21 @@ mod tests {
             b.public(super::super::builder::Cell(d.addr()));
         }
         let program = compile(b.finish());
-        let g1 = group_slots(CLASSES, 1).expect("group 1").start;
-        // F slot kinds: 1 ARITH256_DIV (3), 3 BRANCH (4), 8 BYTEWISE (2).
+        let slot = |group, kind| {
+            group_slots(CLASSES, group)
+                .expect("group")
+                .find(|&i| kinds[i] == kind)
+                .expect("kind slot")
+        };
+        let arith = slot(0, "ARITH256_DIV");
+        let bytewise = slot(0, "BYTEWISE");
+        let arith_next = slot(1, "ARITH256_DIV");
+        let branch_next = slot(1, "BRANCH");
+        let bytewise_next = slot(1, "BYTEWISE");
         let cases: [(&[usize], usize, usize); 4] = [
-            (&[1, 8, g1 + 8], 3, 2),
-            (&[8, g1 + 8, g1 + 3], 2, 4),
-            (&[g1 + 1], 2, 3),
+            (&[arith, bytewise, bytewise_next], 3, 2),
+            (&[bytewise, bytewise_next, branch_next], 2, 4),
+            (&[arith_next], 2, 3),
             (&[], 2, 2),
         ];
         for (present, d0, d1) in cases {
