@@ -209,6 +209,68 @@ pub fn count_keccak_rnd_rows<'i>(
     counts.bump_n(zero, n)
 }
 
+/// Parallel slice specialization of [`count_keccak_rnd_rows`] over `&[KeccakRndOp]`.
+pub fn count_keccak_rnd_ops(
+    ops: &[multilinear::records::KeccakRndOp],
+    skip: usize,
+    rows: usize,
+    form: KeccakRndForm,
+    counts: &mut LocalCounts,
+) -> Result<(), String> {
+    if !form.byte_lookups_local() {
+        return Err(format!("KECCAK_RND's {form:?} sends no local lookup"));
+    }
+    #[cfg(feature = "parallel")]
+    {
+        let end = skip + rows;
+        let k_start = (skip / 24).min(ops.len());
+        let k_end = end.div_ceil(24).min(ops.len());
+        if k_end.saturating_sub(k_start) >= 64 {
+            use rayon::prelude::*;
+            let reduced = (k_start..k_end)
+                .into_par_iter()
+                .with_min_len(32)
+                .try_fold(
+                    LocalCounts::default,
+                    |mut acc, k| -> Result<LocalCounts, String> {
+                        let first = k * 24;
+                        let rounds = skip.max(first) - first..end.min(first + 24) - first;
+                        let mut failed: Option<String> = None;
+                        crate::tables::trace_builder::emit_keccak_rnd_rounds(
+                            &ops[k].input,
+                            form,
+                            rounds,
+                            &mut |op| {
+                                if failed.is_none()
+                                    && let Err(e) = acc.bump_n(op, 1)
+                                {
+                                    failed = Some(e);
+                                }
+                            },
+                        );
+                        if let Some(e) = failed {
+                            return Err(e);
+                        }
+                        Ok(acc)
+                    },
+                )
+                .try_reduce(LocalCounts::default, |mut a, b| {
+                    a.add(&b)?;
+                    Ok(a)
+                })?;
+            counts.add(&reduced)?;
+            let real_end = (ops.len() * 24).clamp(skip, end);
+            let padding = end - real_end;
+            let per_row = form.are_bytes_per_row();
+            let zero = BitwiseOperation::byte_op(BitwiseOperationType::AreBytes, 0, 0);
+            let n = u32::try_from(padding * per_row)
+                .map_err(|_| "too many padding rows".to_string())?;
+            return counts.bump_n(zero, n);
+        }
+    }
+    count_keccak_rnd_rows(ops.iter().map(|op| &op.input), skip, rows, form, counts)
+}
+
 /// THE REFERENCE COUNT: a table of `rows` rows whose main column `c` at row
 /// `r` is `get(r, c)`, its local SENDS counted through their definitions:
 /// each send's multiplicity and tuple evaluated row by row, and the tuple's
@@ -301,13 +363,7 @@ pub fn local_counts_of(
         let multilinear::records::RecordsFill::KeccakRnd { ops, skip } = records.0.fill() else {
             return Err("a local sender held as records other than KECCAK_RND's".to_string());
         };
-        count_keccak_rnd_rows(
-            ops.iter().map(|op| &op.input),
-            skip,
-            rows,
-            form,
-            &mut counts,
-        )?;
+        count_keccak_rnd_ops(ops, skip, rows, form, &mut counts)?;
     } else if let Some(narrow) = table.narrow() {
         count_from_columns(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
     } else {
@@ -338,13 +394,7 @@ pub(crate) fn local_counts_from_trace(
         let multilinear::records::RecordsFill::KeccakRnd { ops, skip } = records.fill() else {
             return Err("a local sender held as records other than KECCAK_RND's".to_string());
         };
-        count_keccak_rnd_rows(
-            ops.iter().map(|op| &op.input),
-            skip,
-            rows,
-            form,
-            &mut counts,
-        )?;
+        count_keccak_rnd_ops(ops, skip, rows, form, &mut counts)?;
     } else if let Some(narrow) = trace.narrow_main() {
         count_from_columns(interactions, rows, |r, c| narrow.get(r, c), &mut counts)?;
     } else {
@@ -500,6 +550,33 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn parallel_keccak_rnd_ops_matches_serial_rows() {
+        // 80 perms exceeds the parallel threshold (64), exercising partial skip + padding.
+        let ops: Vec<multilinear::records::KeccakRndOp> = ops(80)
+            .into_iter()
+            .map(|op| multilinear::records::KeccakRndOp {
+                input: op.input,
+                timestamp: op.timestamp,
+            })
+            .collect();
+        for (skip, rows) in [(0, 2048), (13, 1900), (24 * 5, 24 * 70 + 17)] {
+            let mut serial = LocalCounts::default();
+            count_keccak_rnd_rows(
+                ops.iter().map(|op| &op.input),
+                skip,
+                rows,
+                KeccakRndForm::LeanLocal,
+                &mut serial,
+            )
+            .unwrap();
+            let mut parallel = LocalCounts::default();
+            count_keccak_rnd_ops(&ops, skip, rows, KeccakRndForm::LeanLocal, &mut parallel)
+                .unwrap();
+            assert_eq!(parallel, serial, "skip={skip} rows={rows}");
+        }
     }
 
     /// A false tuple is counted nowhere: the XOR result of a sent tuple moved.

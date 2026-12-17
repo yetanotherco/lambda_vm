@@ -204,13 +204,21 @@ impl LfmChipValues {
                 .enumerate()
                 .fold(0u64, |v, (i, b)| v | (b.canonical() & 1) << i)
         };
+        let bitdec_bytes = bitdec.len().saturating_mul(core::mem::size_of::<u64>());
+        let mut values: Vec<u64> =
+            multilinear::pinned::with_pinned(bitdec_bytes, || vec![0u64; bitdec.len()]);
         #[cfg(feature = "parallel")]
-        let values: Vec<u64> = {
+        {
             use rayon::prelude::*;
-            bitdec.par_iter().map(value).collect()
-        };
+            values
+                .par_iter_mut()
+                .zip(bitdec.par_iter())
+                .for_each(|(dst, row)| *dst = value(row));
+        }
         #[cfg(not(feature = "parallel"))]
-        let values: Vec<u64> = bitdec.iter().map(value).collect();
+        for (dst, row) in values.iter_mut().zip(bitdec.iter()) {
+            *dst = value(row);
+        }
         drop(bitdec);
         let chips = ChipKind::ALL
             .iter()
