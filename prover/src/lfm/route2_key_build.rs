@@ -1902,34 +1902,40 @@ mod keyed_tests {
     }
 }
 
-#[cfg(all(test, feature = "blake2b-320"))]
+#[cfg(test)]
 mod committed_tests {
     use super::*;
     use crate::lfm::last_level::ProofCompression;
     use crate::lfm::route2_key::{FixedKeyEntry, LastShape, Node};
 
+    const COMPRESSION: ProofCompression = if cfg!(feature = "route2-160") {
+        ProofCompression::Five
+    } else {
+        ProofCompression::Four
+    };
+
     /// A joint committed final with one 2^10 chunk per chip and one closing root.
-    fn committed_entry(compression: ProofCompression) -> FixedKeyEntry {
+    fn committed_entry() -> FixedKeyEntry {
         let chips = crate::lfm::wlfm::whir_lfm_airs(&crate::lfm::wlfm::air_options())
             .air_refs()
             .len();
         let shape = LastShape {
             lfm_chunks: vec![vec![1 << 10]; chips],
             b3l: Default::default(),
-            rounds: compression.last().shrink,
+            rounds: COMPRESSION.last().shrink,
         };
         let mut e = crate::lfm::route2_key::tests::entry();
         let n = e.provenance.levels.len();
         let root: Node = core::array::from_fn(|b| (b as u8) ^ 0x5A);
         let roots = vec![root];
         let a = shape
-            .artifacts(compression, n, roots.clone())
+            .artifacts(COMPRESSION, n, roots.clone())
             .expect("a joint terminal with one closing root");
         e.provenance.levels[n - 1].roots = roots;
         e.provenance.levels[n - 1].id = a.program_id;
         e.last_id = a.program_id;
         e.last_shape = Some(shape);
-        e.compression = compression;
+        e.compression = COMPRESSION;
         FixedKeyEntry::from_bytes(&e.to_bytes()).expect("a joint committed key")
     }
 
@@ -1939,15 +1945,14 @@ mod committed_tests {
     /// closing root and final shape against the recorded identity.
     #[test]
     fn keyed_last_refuses_a_changed_closing_root_count_or_final_shape() {
-        let compression = ProofCompression::Five;
-        let honest = committed_entry(compression);
+        let honest = committed_entry();
         assert!(honest.committed_final());
         let n = honest.provenance.levels.len();
-        let a = keyed_last(&honest, compression)
+        let a = keyed_last(&honest, COMPRESSION)
             .expect("the honest committed entry")
             .expect("a committed final");
         assert_eq!(a.program_id, honest.last_id);
-        let refused = |e: &FixedKeyEntry| keyed_last(e, compression).err().expect("refused");
+        let refused = |e: &FixedKeyEntry| keyed_last(e, COMPRESSION).err().expect("refused");
         // A closing root changed in its last byte.
         let mut bad = honest.clone();
         let last = bad.provenance.levels[n - 1].roots[0].len() - 1;
@@ -1978,9 +1983,8 @@ mod committed_tests {
 
     #[test]
     fn keyed_last_requires_the_explicit_shrink_as_the_round_form() {
-        let compression = ProofCompression::Five;
-        let mut entry = committed_entry(compression);
-        let keyed = keyed_last(&entry, compression).unwrap().unwrap();
+        let mut entry = committed_entry();
+        let keyed = keyed_last(&entry, COMPRESSION).unwrap().unwrap();
         assert_eq!(keyed.rounds, Some(2));
 
         // The prover inherits WHIR3 from the previous level and applies shrink 2 at the final.
@@ -1992,7 +1996,7 @@ mod committed_tests {
         for rounds in [Some(3), None] {
             entry.last_shape.as_mut().unwrap().rounds = rounds;
             let changed = FixedKeyEntry::from_bytes(&entry.to_bytes()).unwrap();
-            let err = keyed_last(&changed, compression).err().expect("refused");
+            let err = keyed_last(&changed, COMPRESSION).err().expect("refused");
             assert!(err.contains("round form must match its shrink 2"), "{err}");
         }
     }
