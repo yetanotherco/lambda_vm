@@ -5434,6 +5434,53 @@ pub fn prove_blake3_block_compression_fixed(
     stream_wrap: bool,
     fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
+    prove_blake3_block_with_route(
+        elf,
+        input,
+        compression,
+        stream_wrap,
+        fixed,
+        BlockRoute::Default,
+    )
+}
+
+/// Optional fixed routing for a single request.
+#[derive(Clone, Copy, Default)]
+pub enum BlockRoute<'a> {
+    #[default]
+    Default,
+    Ceiling(&'a super::route2_ceiling::CeilingTarget),
+    Catalog(&'a super::resident_catalog::ResidentCatalog),
+}
+
+impl BlockRoute<'_> {
+    fn ceiling<'a>(
+        &'a self,
+        plan: &WhirBlockPlan,
+    ) -> Result<Option<&'a super::route2_ceiling::CeilingTarget>, String> {
+        match self {
+            Self::Default => Ok(None),
+            Self::Ceiling(target) => Ok(Some(target)),
+            Self::Catalog(catalog) => Ok(catalog.select(plan)?.ceiling),
+        }
+    }
+}
+
+/// Prove using the requested ceiling or an authenticated resident catalog.
+pub fn prove_blake3_block_with_route(
+    elf: &[u8],
+    input: &[u8],
+    compression: ProofCompression,
+    stream_wrap: bool,
+    fixed: FixedRequest,
+    route: BlockRoute<'_>,
+) -> Result<LevelsRun, String> {
+    let fixed = if let BlockRoute::Catalog(catalog) = route {
+        catalog.check_context(elf, compression)?;
+        FixedRequest::RequireCommitted
+    } else {
+        fixed
+    };
     #[cfg(test)]
     if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
         return Err(format!(
@@ -5443,7 +5490,7 @@ pub fn prove_blake3_block_compression_fixed(
     let format = crate::block_whir::BlockFormat::DEFAULT;
     ZfFormat::install(format.zf)?;
     crate::base_only::refuse_recursion()?;
-    prove_block_levels_routed(
+    prove_solo_block_levels(
         elf.into(),
         input,
         &super::proof::block_base_options_under(&format.zf),
@@ -5456,6 +5503,7 @@ pub fn prove_blake3_block_compression_fixed(
         compression.last(),
         stream_wrap,
         fixed,
+        route,
     )
 }
 
@@ -5795,6 +5843,39 @@ pub(super) fn prove_block_levels_routed(
     stream_wrap: bool,
     fixed: FixedRequest,
 ) -> Result<LevelsRun, String> {
+    prove_solo_block_levels(
+        program,
+        input,
+        base_options,
+        format,
+        options,
+        stop,
+        beside,
+        build_beside,
+        greedy_lean_tail,
+        last,
+        stream_wrap,
+        fixed,
+        BlockRoute::Default,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_solo_block_levels(
+    program: crate::block_whir::BlockProgram<'_>,
+    input: &[u8],
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    options: &crate::block_whir::BlockOptions,
+    stop: LevelStop,
+    beside: bool,
+    build_beside: bool,
+    greedy_lean_tail: bool,
+    last: LastLevel,
+    stream_wrap: bool,
+    fixed: FixedRequest,
+    route: BlockRoute<'_>,
+) -> Result<LevelsRun, String> {
     // Level 1's groups arrive as a streamed base's phase B opens them; the
     // whole-run base prover opens them without telling anyone.
     if options.window_log2.is_none() {
@@ -5804,7 +5885,7 @@ pub(super) fn prove_block_levels_routed(
                 .into(),
         );
     }
-    let over = prove_levels_with_base(
+    let over = prove_levels_with_route(
         program,
         base_options,
         format,
@@ -5817,6 +5898,9 @@ pub(super) fn prove_block_levels_routed(
             stream_wrap,
             fixed,
         },
+        false,
+        None,
+        route,
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
     )?;
     let (base_proof, base_stamps) = over.base;
@@ -6226,6 +6310,7 @@ pub(crate) struct LevelsSteps {
 /// One machine ([`prove_block_levels_routed`]) hands in its own base ([`one_machine_base`]); a
 /// pair's coordinator hands in its half of the merged statement's base with the worker's groups'
 /// words fed in.
+#[cfg(test)]
 pub(crate) fn prove_levels_with_base<T>(
     program: crate::block_whir::BlockProgram<'_>,
     base_options: &crate::ProofOptions,
@@ -6247,6 +6332,29 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     steps: LevelsSteps,
     pair: bool,
     split: Option<Level1Split<'_>>,
+    base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
+) -> Result<LevelsOver<T>, String> {
+    prove_levels_with_route(
+        program,
+        base_options,
+        format,
+        steps,
+        pair,
+        split,
+        BlockRoute::Default,
+        base,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_levels_with_route<T>(
+    program: crate::block_whir::BlockProgram<'_>,
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    steps: LevelsSteps,
+    pair: bool,
+    split: Option<Level1Split<'_>>,
+    route: BlockRoute<'_>,
     base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
 ) -> Result<LevelsOver<T>, String> {
     // Route 2 pair, stage 2: this machine's level-1 words go to the worker as the driver makes
@@ -6331,45 +6439,6 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let peak_reset = reset_peak_rss();
     // What an earlier block left in the card's pool goes back too.
     let at_start = if keep { None } else { card_settle("start") };
-    // Lane 134, step 1: a ceiling target's level-1 program is prebuilt with its key, before any
-    // block's clock (a resident prover loads it once), and cached under the key the program step
-    // reads.
-    if let Some(t) = super::route2_ceiling::target() {
-        let tp = std::time::Instant::now();
-        let plan_t = t.plan(program, base_options, format)?;
-        let plan_s = tp.elapsed().as_secs_f64();
-        if let Some(key) = plan_t.r2_fixed_program_key(
-            "route2-fixed-level1",
-            &[
-                format!("{format:?}").as_bytes(),
-                format!("{base_options:?}").as_bytes(),
-                format!("{last:?}").as_bytes(),
-            ],
-        ) {
-            match super::program_cache::check_out(&key) {
-                Some(cached) => super::program_cache::check_in(key, cached),
-                None => {
-                    let te = std::time::Instant::now();
-                    let (program, marks, _, _, _, setup) = level1_program(plan_t)?;
-                    eprintln!(
-                        "CEILING PREBUILT level 1 {}: {} instrs | plan {plan_s:.2} s | emit {:.2} s (outside the block clock)",
-                        key.short(),
-                        program.instrs.len(),
-                        te.elapsed().as_secs_f64()
-                    );
-                    super::program_cache::check_in(
-                        key,
-                        super::program_cache::CachedProgram {
-                            program,
-                            marks,
-                            setup,
-                            pair_prebuild: None,
-                        },
-                    );
-                }
-            }
-        }
-    }
     let t0 = std::time::Instant::now();
     let now = || t0.elapsed().as_secs_f64();
     let (stx, srx) = mpsc::channel::<Stated>();
@@ -6619,31 +6688,17 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         fixed,
                     )?;
                     plan.greedy_lean_tail = greedy_lean_tail;
-                    // Lane 134: under a ceiling target the plan's descriptor is its ceiling lift
-                    // (the words the final is checked against are the ceiling verifier's).
-                    if let Some(t) = super::route2_ceiling::target() {
-                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                        let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
-                        plan.set_ceiling_descriptor(classes_t)?;
+                    if let Some(target) = route.ceiling(&plan)? {
+                        plan.set_ceiling_descriptor(target.classes())?;
                     }
                     let planned = now();
                     Ok((plan, planned, super::whir_block::take_plan_split()))
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
-                // Lane 134: under a ceiling target, level 1 is the ceiling's program, emitted from
-                // the ceiling plan and cached under its key like any fixed level 1.
-                let ceiling_target = super::route2_ceiling::target();
-                let plan = match &ceiling_target {
-                    Some(t) => {
-                        let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                        eprintln!(
-                            "CEILING level 1: the ceiling program {} for B {}",
-                            plan_t.r2_classes().unwrap_or("?"),
-                            plan.r2_classes().unwrap_or("?")
-                        );
-                        plan_t
-                    }
+                let target = route.ceiling(plan)?;
+                let plan = match target {
+                    Some(target) => target.plan(elf_ref, opts_ref, format_ref)?,
                     None => plan,
                 };
                 let key = plan.r2_fixed_program_key(
@@ -6796,12 +6851,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
             // Lane 134: under a ceiling target, B's groups placed on the ceiling's positions
             // (the host's placement and lifted descriptor), absent positions all zero words.
-            let ceiling_target = super::route2_ceiling::target();
-            let ceiling = match &ceiling_target {
-                Some(t) => {
-                    let plan_t = t.plan(elf_ref, opts_ref, format_ref)?;
-                    let classes_t = plan_t.r2_classes().ok_or("the ceiling has no leaf")?;
-                    let (host, placement) = plan.ceiling_host(classes_t, None)?;
+            if let BlockRoute::Catalog(catalog) = route {
+                catalog.select(plan)?.report();
+            }
+            let ceiling = match route.ceiling(plan)? {
+                Some(target) => {
+                    let plan_t = target.plan(elf_ref, opts_ref, format_ref)?;
+                    let (host, placement) = plan.ceiling_host(target.classes(), None)?;
                     for (p, slot) in by_group.iter_mut().enumerate() {
                         if !placement.presence[p] {
                             *slot = Some(super::route2_ceiling::absent_words(&marks, p));

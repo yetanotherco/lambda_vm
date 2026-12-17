@@ -255,47 +255,43 @@ pub(crate) fn lift(
     })
 }
 
-/// Lane 134 (PoC): the prover's ceiling target, set by `cli prove --ceiling-key` from a ceiling
-/// entry (its stated S0, the ceiling tuple's statement). While set, a fixed-chain prove runs level
-/// 1 as the ceiling program with the block's groups placed on it. Never set from the environment.
-pub(crate) struct CeilingTarget {
+/// A ceiling's enrolled statement. A resident catalog holds one target per ceiling.
+pub struct CeilingTarget {
     s0: crate::block_whir::OwnedBlockStatement,
-    plan: std::sync::OnceLock<Result<crate::lfm::whir_block::WhirBlockPlan, String>>,
+    classes: String,
+    plan: std::sync::OnceLock<crate::lfm::whir_block::WhirBlockPlan>,
 }
 
-static TARGET: std::sync::Mutex<Option<std::sync::Arc<CeilingTarget>>> =
-    std::sync::Mutex::new(None);
-
-/// ★ Lane 134: prove every later fixed-chain block under the ceiling entry `entry` (bytes);
-/// returns the ceiling's tuple name.
-pub fn set_ceiling_key(entry: &[u8], fixed: super::levels::FixedRequest) -> Result<String, String> {
-    use super::levels::FixedRequest;
-    let e = crate::lfm::route2_key::FixedKeyEntry::from_bytes(entry)?;
-    if !e.ceiling {
-        return Err("not a ceiling entry".into());
+impl CeilingTarget {
+    /// Decode a ceiling for the single-block or fixed-ceiling CLI.
+    pub fn from_bytes(entry: &[u8], fixed: super::levels::FixedRequest) -> Result<Self, String> {
+        use super::levels::FixedRequest;
+        let entry = super::route2_key::FixedKeyEntry::from_bytes(entry)?;
+        let required = if entry.committed_final() {
+            FixedRequest::RequireCommitted
+        } else {
+            FixedRequest::Require
+        };
+        if fixed != required {
+            return Err("the ceiling entry requires its matching --fixed=require or --fixed=require-committed".into());
+        }
+        Self::from_entry(&entry)
     }
-    let required = if e.committed_final() {
-        FixedRequest::RequireCommitted
-    } else {
-        FixedRequest::Require
-    };
-    if fixed != required {
-        return Err(
-            "the ceiling entry requires its matching --fixed=require or --fixed=require-committed"
-                .into(),
-        );
-    }
-    let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
-    *TARGET.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(CeilingTarget {
-        s0,
-        plan: std::sync::OnceLock::new(),
-    }));
-    Ok(crate::lfm::route2_key::tuple_name(&e.tuple))
-}
 
-/// The prover's ceiling target, when set.
-pub(crate) fn target() -> Option<std::sync::Arc<CeilingTarget>> {
-    TARGET.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    pub(crate) fn from_entry(entry: &super::route2_key::FixedKeyEntry) -> Result<Self, String> {
+        if !entry.ceiling {
+            return Err("not a ceiling entry".into());
+        }
+        Ok(Self {
+            s0: super::levels_file::statement_from_bytes(&entry.last_level)?,
+            classes: classes_of_tuple(&entry.tuple),
+            plan: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn classes(&self) -> &str {
+        &self.classes
+    }
 }
 
 impl CeilingTarget {
@@ -306,22 +302,21 @@ impl CeilingTarget {
         opts: &crate::ProofOptions,
         format: &crate::block_whir::BlockFormat,
     ) -> Result<&crate::lfm::whir_block::WhirBlockPlan, String> {
-        self.plan
-            .get_or_init(|| {
-                crate::lfm::whir_block::with_ceiling(|| {
-                    crate::lfm::levels::level_plan_with(
-                        program,
-                        opts,
-                        format,
-                        self.s0.view(),
-                        crate::lfm::whir_block::PreparedRootsFrom::KeyBuild,
-                        None,
-                        false,
-                    )
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        if let Some(plan) = self.plan.get() {
+            return Ok(plan);
+        }
+        let plan = crate::lfm::whir_block::with_ceiling(|| {
+            crate::lfm::levels::level_plan_with(
+                program,
+                opts,
+                format,
+                self.s0.view(),
+                crate::lfm::whir_block::PreparedRootsFrom::KeyBuild,
+                None,
+                false,
+            )
+        })?;
+        Ok(self.plan.get_or_init(|| plan))
     }
 }
 

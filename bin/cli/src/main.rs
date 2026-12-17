@@ -286,6 +286,18 @@ enum Commands {
         #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed", conflicts_with = "topology")]
         ceiling_key: Option<PathBuf>,
 
+        /// Directory of .r2fk entries for per-block exact and ceiling routing
+        #[arg(long, requires_all = ["inputs", "catalog_root"], conflicts_with_all = ["topology", "ceiling_key", "fixed"])]
+        catalog_dir: Option<PathBuf>,
+
+        /// Trusted root of the proving catalog
+        #[arg(long, requires = "catalog_dir", value_parser = fixed_catalog_root)]
+        catalog_root: Option<CatalogDigest>,
+
+        /// Host memory budget for retained level programs, in MiB
+        #[arg(long, requires = "inputs", conflicts_with = "topology")]
+        program_cache_mib: Option<usize>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -601,22 +613,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse_from(args);
-    if let Commands::Prove {
-        ceiling_key: Some(path),
-        fixed,
-        ..
-    } = &cli.command
-    {
-        match prover::lfm::route2_fixed::read_fixed_key_file(path).and_then(|bytes| {
-            prover::lfm::route2_ceiling::set_ceiling_key(&bytes, fixed_request(fixed.as_deref()))
-        }) {
-            Ok(tuple) => eprintln!("CEILING KEY {tuple}: {}", path.display()),
-            Err(e) => {
-                eprintln!("--ceiling-key: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
     // Before the first proof: the posture bounds the block prover's memory
     // and selects its grind search.
     if matches!(
@@ -714,6 +710,10 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
+            ceiling_key,
+            catalog_dir,
+            catalog_root,
+            program_cache_mib,
             ..
         } => report_block_levels(cmd_prove_block_series(
             &elf,
@@ -723,6 +723,9 @@ fn main() -> ExitCode {
             digest,
             compression,
             fixed_request(fixed.as_deref()),
+            ceiling_key.as_deref(),
+            catalog_dir.as_deref().zip(catalog_root),
+            program_cache_mib,
         )),
         Commands::Prove {
             elf,
@@ -733,6 +736,7 @@ fn main() -> ExitCode {
             compression,
             topology: None,
             fixed,
+            ceiling_key,
             ..
         } => report_block_levels(cmd_prove_block_levels(
             &elf,
@@ -742,6 +746,7 @@ fn main() -> ExitCode {
             digest,
             compression,
             fixed_request(fixed.as_deref()),
+            ceiling_key.as_deref(),
         )),
         // Clap requires `--output` unless `--inputs` is given, `--inputs`
         // requires `--output-dir` and conflicts with `--topology`.
@@ -929,6 +934,16 @@ fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
     }
 }
 
+fn load_ceiling(
+    path: Option<&Path>,
+    fixed: prover::lfm::levels::FixedRequest,
+) -> Result<Option<prover::lfm::route2_ceiling::CeilingTarget>, String> {
+    use prover::lfm::{route2_ceiling::CeilingTarget, route2_fixed::read_fixed_key_file};
+    path.map(|path| CeilingTarget::from_bytes(&read_fixed_key_file(path)?, fixed))
+        .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cmd_prove_block_levels(
     elf: &Path,
     input: Option<&PathBuf>,
@@ -937,6 +952,7 @@ fn cmd_prove_block_levels(
     digest: bool,
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
+    ceiling_key: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -945,6 +961,11 @@ fn cmd_prove_block_levels(
     #[cfg(feature = "jemalloc-stats")]
     let tracker = heap_tracker::HeapTracker::start();
 
+    let ceiling = load_ceiling(ceiling_key, fixed)?;
+    let route = ceiling
+        .as_ref()
+        .map(prover::lfm::levels::BlockRoute::Ceiling)
+        .unwrap_or_default();
     prove_block_to(
         &elf,
         &input,
@@ -954,6 +975,7 @@ fn cmd_prove_block_levels(
         level,
         stream_wrap,
         fixed,
+        route,
     )?;
     #[cfg(feature = "jemalloc-stats")]
     println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
@@ -971,6 +993,7 @@ fn print_unnamed_block(index: usize, total: &str, (line, why): (String, String))
 
 /// Prove a list or a stream in one process, keeping the pool locked between
 /// blocks. Stdin has no total until EOF, so it uses `?` in the block lines.
+#[allow(clippy::too_many_arguments)]
 fn cmd_prove_block_series(
     elf: &Path,
     inputs: &Path,
@@ -979,6 +1002,9 @@ fn cmd_prove_block_series(
     digest: bool,
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
+    ceiling_key: Option<&Path>,
+    catalog: Option<(&Path, CatalogDigest)>,
+    program_cache_mib: Option<usize>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -986,6 +1012,37 @@ fn cmd_prove_block_series(
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("Failed to create {output_dir:?}: {e}"))?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    use prover::lfm::{
+        levels::BlockRoute, resident_catalog::ResidentCatalog, route2_fixed::read_fixed_key_file,
+    };
+    if let Some(mib) = program_cache_mib {
+        let bytes = mib
+            .checked_mul(1 << 20)
+            .ok_or("program cache budget is too large")?;
+        prover::lfm::program_cache::set_memory_budget(bytes);
+    }
+    let ceiling = load_ceiling(ceiling_key, fixed)?;
+    let catalog = catalog
+        .map(|(dir, root)| {
+            let mut entries = Vec::new();
+            for item in
+                std::fs::read_dir(dir).map_err(|e| format!("catalog {}: {e}", dir.display()))?
+            {
+                let path = item
+                    .map_err(|e| format!("catalog {}: {e}", dir.display()))?
+                    .path();
+                if path.extension().is_some_and(|ext| ext == "r2fk") {
+                    entries.push(read_fixed_key_file(&path)?);
+                }
+            }
+            ResidentCatalog::load(&entries, &root, &elf, level)
+        })
+        .transpose()?;
+    let route = match (&catalog, &ceiling) {
+        (Some(catalog), _) => BlockRoute::Catalog(catalog),
+        (_, Some(ceiling)) => BlockRoute::Ceiling(ceiling),
+        _ => BlockRoute::Default,
+    };
     let series = Instant::now();
     let mut count = 0;
     let mut failed = 0;
@@ -1020,6 +1077,7 @@ fn cmd_prove_block_series(
                     level,
                     stream_wrap,
                     fixed,
+                    route,
                 )
             });
         let wall = wall.elapsed().as_secs_f64();
@@ -1214,6 +1272,7 @@ fn cmd_prove_cluster_series(
                         level,
                         stream_wrap,
                         fixed,
+                        Default::default(),
                     )
                 })
         };
@@ -1370,14 +1429,15 @@ fn prove_block_to(
     level: ProofCompression,
     stream_wrap: bool,
     fixed: prover::lfm::levels::FixedRequest,
+    route: prover::lfm::levels::BlockRoute<'_>,
 ) -> Result<(f64, u64), String> {
-    use prover::lfm::levels::prove_blake3_block_compression_fixed;
+    use prover::lfm::levels::prove_blake3_block_with_route;
     use prover::lfm::levels_file::BlockLevelsFile;
 
     if let ProofOutput::New(output) = output {
         cluster_runner::ensure_absent(output).map_err(|e| e.to_string())?;
     }
-    let run = prove_blake3_block_compression_fixed(elf, input, level, stream_wrap, fixed)
+    let run = prove_blake3_block_with_route(elf, input, level, stream_wrap, fixed, route)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let end = run.proving_seconds();
     // G0 (measure only): per level its prove, its build (prepare, commit of
@@ -2434,6 +2494,7 @@ mod tests {
             ProofCompression::DEFAULT,
             false,
             prover::lfm::levels::FixedRequest::Off,
+            Default::default(),
         )
         .unwrap_err();
         assert!(error.contains("already exists"), "{error}");

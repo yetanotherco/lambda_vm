@@ -2441,6 +2441,32 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    pub(super) fn resident_bytes(&self) -> usize {
+        let stacks = self.stacks.iter().flatten().map(|stack| {
+            stack
+                .columns
+                .iter()
+                .map(|column| column.len() * size_of::<FieldElement<F>>())
+                .sum::<usize>()
+                + stack
+                    .packed
+                    .as_ref()
+                    .map_or(0, |pack| pack.packed_bytes() as usize)
+                + stack
+                    .retired
+                    .as_ref()
+                    .and_then(|tree| tree.get())
+                    .map_or(0, |tree| tree.tree_bytes())
+        });
+        stacks.sum::<usize>()
+            + self
+                .chip_prefixes
+                .iter()
+                .flatten()
+                .map(|p| p.data().len())
+                .sum::<usize>()
+    }
+
     /// Share the resident columns, packs and retired tree tops between proofs.
     /// Device allocation and revival still use the current card budget.
     pub(super) fn copy_closing_prebuild(&self) -> Self {

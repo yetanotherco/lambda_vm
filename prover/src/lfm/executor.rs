@@ -1641,6 +1641,22 @@ pub struct PiecedSetup {
     in_order_buckets: Arc<OnceLock<Arc<WaveBuckets>>>,
 }
 
+impl PiecedSetup {
+    pub(super) fn resident_bytes(&self) -> usize {
+        let buckets = self.in_order_buckets.get().map_or(0, |b| {
+            b.masks.capacity() * size_of::<u64>()
+                + b.order
+                    .iter()
+                    .map(|v| v.capacity() * size_of::<u32>())
+                    .sum::<usize>()
+        });
+        self.pieces.capacity() * size_of::<ArenaPiece>()
+            + self.need.capacity() * size_of::<u64>()
+            + self.schedule.resident_bytes()
+            + buckets
+    }
+}
+
 /// [`StreamedExecution`]'s pieced setup (the schedule on a thread of its own beside the need
 /// pass, as `setup_fast` makes it) over `instrs` and `num_addrs`: what the compile leaves of
 /// them unchanged after its first pass (it writes multiplicities only).

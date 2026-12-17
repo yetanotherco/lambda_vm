@@ -92,8 +92,9 @@ struct Entry {
     level1_id: Option<Vec<u8>>,
     hits: u64,
     /// When the entry was last checked in or out (the cache's own counter): the least recent
-    /// cached program is evicted past [`MAX_CACHED`].
+    /// cached program is evicted when the byte budget is exceeded.
     used: u64,
+    program_bytes: usize,
     /// Other per-key artifacts (the seam: lane 121's closing stack), one a type, shared.
     #[cfg_attr(not(test), allow(dead_code))]
     // the seam's callers (lane 121's closing stack) are not landed yet
@@ -107,14 +108,95 @@ impl Entry {
             level1_id: None,
             hits: 0,
             used: 0,
+            program_bytes: 0,
             extras: HashMap::new(),
         }
     }
 }
 
-/// The most programs held at once: a route-2 fixed level-1 program holds 6.7-11 GiB (lane 119,
-/// 61d437237), so a resident prover keeps the few most recent tuples.
-pub(crate) const MAX_CACHED: usize = 4;
+/// Default allowance for idle level programs. Active proof memory is separate.
+const DEFAULT_BUDGET: usize = 32 << 30;
+static MEMORY_BUDGET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_BUDGET);
+
+/// Set the process-wide host byte budget for idle level programs and evict if necessary.
+/// Zero disables retention.
+pub fn set_memory_budget(bytes: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut map = cache().lock().unwrap_or_else(|error| error.into_inner());
+    MEMORY_BUDGET.store(bytes, Relaxed);
+    evict(&mut map);
+}
+
+impl CachedProgram {
+    fn program_bytes(&self) -> usize {
+        use super::instr::*;
+        let instrs = &self.program.instrs;
+        instrs.capacity() * size_of::<Instr>()
+            + instrs
+                .iter()
+                .map(|instr| match instr {
+                    Instr::BitDec { bits, .. } => bits.capacity() * size_of::<(Addr, u64)>(),
+                    Instr::B3l(_) => size_of::<B3lOperands>(),
+                    Instr::B2l(_) => size_of::<B2lOperands>(),
+                    Instr::CapTable(table) => {
+                        size_of::<CapTableOperands>() + table.nodes.capacity() * size_of::<Addr>()
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>()
+            + self
+                .program
+                .groups
+                .as_array()
+                .iter()
+                .map(|group| group.data.capacity() * size_of::<crate::tables::types::FE>())
+                .sum::<usize>()
+            + self.program.arena_schema.lens.capacity() * size_of::<u32>()
+            + self.marks.capacity() * size_of::<u32>()
+    }
+}
+
+impl Entry {
+    fn resident_bytes(&self) -> usize {
+        match &self.slot {
+            Slot::Out => 0,
+            Slot::In(program) => {
+                self.program_bytes
+                    + program
+                        .setup
+                        .as_ref()
+                        .map_or(0, |setup| setup.resident_bytes())
+                    + program
+                        .pair_prebuild
+                        .as_ref()
+                        .map_or(0, |pre| pre.resident_bytes())
+            }
+        }
+    }
+}
+
+fn evict(map: &mut HashMap<ProgramKey, Entry>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let budget = MEMORY_BUDGET.load(Relaxed);
+    let mut bytes: usize = map.values().map(Entry::resident_bytes).sum();
+    while bytes > budget {
+        let Some((&key, entry)) = map
+            .iter()
+            .filter(|(_, e)| matches!(e.slot, Slot::In(_)))
+            .min_by_key(|(_, e)| e.used)
+        else {
+            break;
+        };
+        let evicted = entry.resident_bytes();
+        bytes -= evicted;
+        map.remove(&key);
+        eprintln!(
+            "L1CACHE evict {} bytes {evicted} remaining {bytes} budget {budget}",
+            key.short()
+        );
+    }
+}
 
 /// The cache's use counter ([`Entry::used`]).
 fn tick() -> u64 {
@@ -177,25 +259,27 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     }
     if let Ok(mut map) = cache().lock() {
         let entry = map.entry(key).or_insert_with(Entry::empty);
+        if entry.program_bytes == 0 {
+            entry.program_bytes = cached.program_bytes();
+        }
         entry.slot = Slot::In(Box::new(cached));
         entry.used = tick();
-        // Past the bound, the least recently used cached program goes (never the one just in).
-        while map
+        let bytes = entry.resident_bytes();
+        if bytes > MEMORY_BUDGET.load(std::sync::atomic::Ordering::Relaxed) {
+            map.remove(&key);
+            eprintln!("L1CACHE oversize {} bytes {bytes}", key.short());
+            return;
+        }
+        evict(&mut map);
+        let bytes_held: usize = map.values().map(Entry::resident_bytes).sum();
+        let count = map
             .values()
             .filter(|e| matches!(e.slot, Slot::In(_)))
-            .count()
-            > MAX_CACHED
-        {
-            let Some(old) = map
-                .iter()
-                .filter(|(k, e)| **k != key && matches!(e.slot, Slot::In(_)))
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
-            map.remove(&old);
-        }
+            .count();
+        eprintln!(
+            "L1CACHE retained {} bytes {bytes} total {bytes_held} programs {count}",
+            key.short()
+        );
     }
 }
 
@@ -366,42 +450,29 @@ mod tests {
         enable_for_test(false);
     }
 
-    /// Past [`MAX_CACHED`] programs the least recently used one is evicted, never the newest.
     #[test]
     fn the_least_recent_program_goes_past_the_bound() {
         let _turn = TURNS.lock().unwrap_or_else(|e| e.into_inner());
         enable_for_test(true);
-        let keys: Vec<_> = (0..=MAX_CACHED as u8)
-            .map(|i| ProgramKey::of("bound", &[&[i]]))
-            .collect();
-        for &key in &keys[..MAX_CACHED] {
-            check_in(
-                key,
-                CachedProgram {
-                    program: program(),
-                    marks: vec![0],
-                    setup: None,
-                    pair_prebuild: None,
-                },
-            );
-        }
-        // Key 0 used again: key 1 is now the least recent.
-        let c = check_out(&keys[0]).expect("cached");
-        check_in(keys[0], c);
-        check_in(
-            keys[MAX_CACHED],
-            CachedProgram {
-                program: program(),
-                marks: vec![0],
-                setup: None,
-                pair_prebuild: None,
-            },
-        );
-        assert!(check_out(&keys[1]).is_none(), "the least recent is evicted");
-        for &key in [keys[0], keys[2], keys[MAX_CACHED]].iter() {
-            let c = check_out(&key).expect("kept");
-            check_in(key, c);
-        }
+        let make = || CachedProgram {
+            program: program(),
+            marks: vec![0],
+            setup: None,
+            pair_prebuild: None,
+        };
+        set_memory_budget(2 * make().program_bytes());
+        let [a, b, c] = [0, 1, 2].map(|i| ProgramKey::of("bound", &[&[i]]));
+        check_in(a, make());
+        check_in(b, make());
+        check_in(a, check_out(&a).expect("cached"));
+        check_in(c, make());
+        assert!(check_out(&b).is_none(), "the least recent is evicted");
+        assert!(check_out(&a).is_some());
+        assert!(check_out(&c).is_some());
+        set_memory_budget(0);
+        check_in(a, make());
+        assert!(check_out(&a).is_none());
+        set_memory_budget(DEFAULT_BUDGET);
         enable_for_test(false);
     }
 }

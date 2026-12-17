@@ -106,6 +106,10 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
 pub(crate) struct ScheduleBeside(Arc<LevelSchedule>, ChipRows);
 
 impl ScheduleBeside {
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.0.resident_bytes()
+    }
+
     /// The schedule, its chip rows checked against `program`'s census.
     pub(crate) fn finish(self, program: &LfmProgram) -> LevelSchedule {
         Arc::unwrap_or_clone(self.finish_shared(program))
