@@ -312,6 +312,7 @@ pub(crate) fn emit_ladders(
     let mut outputs: Vec<Option<(Ext, Ext)>> = vec![None; n];
     let form = ladder;
     for (bin, ladder) in plan.bins.iter().zip(proof.gkr) {
+        let _s = super::builder::census_hook::Scope::new("ladder_bin");
         // The bin's trees: each table's chunks, in order, as `(table, tree)`.
         let members: Vec<(usize, usize)> = bin
             .iter()
@@ -321,6 +322,7 @@ pub(crate) fn emit_ladders(
             })
             .collect();
         for &(_, tree) in &members {
+            let _s = super::builder::census_hook::Scope::new("ladder_tree_absorb");
             transcript.absorb_ext(b, proof.bus_outputs[tree].0);
             transcript.absorb_ext(b, proof.bus_outputs[tree].1);
         }
@@ -365,6 +367,7 @@ pub(crate) fn emit_ladders(
             if counted.is_some() && k >= 1 {
                 continue;
             }
+            let _s = super::builder::census_hook::Scope::new("ladder_step");
             let i = step.parent;
             assert_eq!(
                 wires.halves.len(),
@@ -375,6 +378,7 @@ pub(crate) fn emit_ladders(
             let mu = transcript.sample_ext(b);
             let mut rounds = Vec::with_capacity(i);
             for evaluations in &wires.sumcheck {
+                let _s = super::builder::census_hook::Scope::new("ladder_round");
                 assert_eq!(evaluations.len(), step.degree, "the step's degree");
                 for e in evaluations {
                     transcript.absorb_ext(b, *e);
@@ -382,6 +386,7 @@ pub(crate) fn emit_ladders(
                 rounds.push(transcript.sample_ext(b));
             }
             for h in &wires.halves {
+                let _s = super::builder::census_hook::Scope::new("ladder_half");
                 for v in h {
                     transcript.absorb_ext(b, *v);
                 }
@@ -399,6 +404,7 @@ pub(crate) fn emit_ladders(
             let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
             let mut claimed: Option<Ext> = None;
             for (k, &(a, _)) in step.relations.iter().enumerate() {
+                let _s = super::builder::census_hook::Scope::new("ladder_claim");
                 let (p, q) = running[a];
                 let with_p = match claimed {
                     None => p,
@@ -419,6 +425,7 @@ pub(crate) fn emit_ladders(
                 c2.map(|c2| [c1, c2].into_iter().chain(rounds.iter().copied()).collect());
             let mut at = 0;
             for &(a, relation) in &step.relations {
+                let _s = super::builder::census_hook::Scope::new("ladder_rel");
                 let reached = match relation {
                     Relation::Single => {
                         let [p_lo, p_hi, q_lo, q_hi] = wires.halves[at];
@@ -466,6 +473,7 @@ pub(crate) fn emit_ladders(
         // `table_claim`).
         let mut at_tree = 0;
         for &t in bin {
+            let _s = super::builder::census_hook::Scope::new("ladder_table");
             let count = plan.chunks[t].count;
             let chunks: Vec<(Vec<Ext>, Ext, Ext)> = leaves[at_tree..at_tree + count]
                 .iter()
@@ -560,6 +568,7 @@ fn emit_counted_steps(
         relations: (0..heights.len()).map(|a| (a, Relation::Double)).collect(),
     };
     for (k, &a_k) in active.iter().enumerate().skip(1) {
+        let _s = super::builder::census_hook::Scope::new("counted_slot");
         let live = k < m;
         let step = if live {
             schedule[k].clone()
@@ -579,6 +588,7 @@ fn emit_counted_steps(
         let mu = t.sample_ext(b);
         let mut rounds = Vec::with_capacity(step.parent);
         for evaluations in &sumcheck {
+            let _s = super::builder::census_hook::Scope::new("counted_round");
             assert_eq!(evaluations.len(), step.degree, "the step's degree");
             for e in evaluations {
                 t.absorb_ext(b, *e);
@@ -586,6 +596,7 @@ fn emit_counted_steps(
             rounds.push(t.sample_ext(b));
         }
         for h in &halves {
+            let _s = super::builder::census_hook::Scope::new("counted_half");
             for v in h {
                 t.absorb_ext(b, *v);
             }
@@ -596,6 +607,7 @@ fn emit_counted_steps(
         let weights = emit_challenge_powers(b, mu, 2 * step.relations.len());
         let mut claimed: Option<Ext> = None;
         for (j, &(a, _)) in step.relations.iter().enumerate() {
+            let _s = super::builder::census_hook::Scope::new("counted_claim");
             let (p, q) = running[a];
             let with_p = match claimed {
                 None => p,
@@ -615,6 +627,7 @@ fn emit_counted_steps(
         let fresh_point: Vec<Ext> = [c1, c2].into_iter().chain(rounds).collect();
         let mut at = 0;
         for &(a, relation) in &step.relations {
+            let _s = super::builder::census_hook::Scope::new("counted_rel");
             let (p, q) = match relation {
                 Relation::Single => {
                     let [p_lo, p_hi, q_lo, q_hi] = halves[at];
@@ -649,6 +662,7 @@ fn emit_counted_steps(
         let fresh = t.squeezed_state().expect("a slot ends just after c₂");
         state = mux_squeezed_state(b, a_k, &state, &fresh);
         for (x, f) in padded.iter_mut().zip(fresh_point) {
+            let _s = super::builder::census_hook::Scope::new("counted_pad_sel");
             *x = b.select(a_k, x.as_cell(), f.as_cell()).0.as_ext();
         }
     }
@@ -753,7 +767,10 @@ pub(crate) fn emit_argue_rest_xi(
             xi
         }
         None => (0..plan.num_vars)
-            .map(|_| transcript.sample_ext(b))
+            .map(|_| {
+                let _s = super::builder::census_hook::Scope::new("xi_draw");
+                transcript.sample_ext(b)
+            })
             .collect(),
     };
     for pair in pairs
@@ -761,6 +778,7 @@ pub(crate) fn emit_argue_rest_xi(
         .filter_map(|p| p.global)
         .chain(pairs.iter().filter_map(|p| p.local))
     {
+        let _s = super::builder::census_hook::Scope::new("xi_pair_absorb");
         let (_, p, q) = pair.claim;
         transcript.absorb_ext(b, *p);
         transcript.absorb_ext(b, *q);
@@ -769,6 +787,7 @@ pub(crate) fn emit_argue_rest_xi(
     assert_eq!(proof.constraint.len(), plan.num_vars, "n_max rounds");
     let mut r: Vec<Ext> = Vec::with_capacity(plan.num_vars);
     for evaluations in proof.constraint {
+        let _s = super::builder::census_hook::Scope::new("xi_round");
         assert_eq!(evaluations.len(), plan.degree, "D_max evaluations a round");
         for e in evaluations {
             transcript.absorb_ext(b, *e);
@@ -803,6 +822,7 @@ pub(crate) fn emit_argue_rest_xi(
     };
     let mut claimed: Option<Ext> = None;
     for (t, pair) in pairs.iter().enumerate() {
+        let _s = super::builder::census_hook::Scope::new("xi_claim_table");
         let mut inner: Option<Ext> = None;
         for (first, pair) in [(1, pair.global), (3, pair.local)] {
             let Some(pair) = pair else { continue };
@@ -827,6 +847,7 @@ pub(crate) fn emit_argue_rest_xi(
     let lowest = shapes.iter().map(|s| s.num_vars).min().unwrap_or(0);
     let mut suffix: Vec<Option<Ext>> = vec![None; plan.num_vars + 1];
     for j in (lowest..plan.num_vars).rev() {
+        let _s = super::builder::census_hook::Scope::new("xi_suffix");
         suffix[j] = Some(match suffix[j + 1] {
             None => r[j],
             Some(rest) => b.emul(r[j], rest),
@@ -837,6 +858,7 @@ pub(crate) fn emit_argue_rest_xi(
     let mut rebuilt: Option<Ext> = None;
     let mut native_terms = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
+        let _s = super::builder::census_hook::Scope::new("xi_rebuild");
         let padding = match suffix[shape.num_vars] {
             Some(padding) if shape.num_vars < plan.num_vars => Some(padding),
             _ => None,
@@ -890,6 +912,7 @@ pub(crate) fn emit_argue_rest_xi(
     if !replaced {
         for values in proof.factor_values {
             for v in values {
+                let _s = super::builder::census_hook::Scope::new("xi_factor_absorb");
                 transcript.absorb_ext(b, *v);
             }
         }
@@ -898,6 +921,7 @@ pub(crate) fn emit_argue_rest_xi(
     // ── Rd ──
     let mut tables = Vec::with_capacity(n);
     for (t, shape) in shapes.iter().enumerate() {
+        let _s = super::builder::census_hook::Scope::new("xi_rd_table");
         let at = &r[..shape.num_vars];
         let sources = shape.sources();
         let factor_values = &proof.factor_values[t];

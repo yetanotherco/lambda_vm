@@ -62,6 +62,7 @@ struct SegOut {
     ext: Vec<u64>,
     ext_prod_label: Vec<&'static str>,
     hints: Vec<(u32, u32)>,
+    fresh: u32,
     first_write: u64,
     n: u64,
     rows: [u64; N_CHIPS],
@@ -151,84 +152,77 @@ fn fold(toks: &[u64]) -> (u128, u64) {
 
 pub(crate) struct Census {
     pub(crate) lines: Vec<String>,
-    /// Per granularity: shape hash -> (instrs, label).
-    pub(crate) bodies: [HashMap<u128, (u64, &'static str)>; 2],
-    pub(crate) folded: [HashMap<u128, (u64, &'static str)>; 2],
+    /// Shape hash -> (instrs, label).
+    pub(crate) bodies: HashMap<u128, (u64, &'static str)>,
+    pub(crate) folded: HashMap<u128, (u64, &'static str)>,
 }
 
-/// `seg_of[i]` = segment index of instruction `i`; segments are `(lo, hi, label, top)`.
-fn segments(
-    n: usize,
-    marks: &[(usize, &'static str, bool)],
-    keep: impl Fn(&str) -> bool,
-) -> Vec<(usize, usize, &'static str, usize)> {
-    // Instance stack; each kept enter opens an instance. Runs of instructions of one innermost
-    // instance form a segment. `top` = the index of the enclosing group-level instance.
-    let mut stack: Vec<(usize, &'static str)> = Vec::new();
+/// Labels whose zero reads land on a zero block laid out like the wires (run 2: dead slots).
+const ZERO_BLOCK: [&str; 1] = ["emit_counted_steps"];
+
+type Seg = (usize, usize, &'static str, bool);
+
+/// Segments `(lo, hi, label, zero_block)`: maximal runs of instructions of one innermost scope
+/// instance; `zero_block` when an enclosing scope is in [`ZERO_BLOCK`].
+fn segments(n: usize, marks: &[(usize, &'static str, bool)]) -> Vec<Seg> {
+    let mut stack: Vec<&'static str> = Vec::new();
     let mut segs = Vec::new();
-    let mut inst = 0usize;
-    let mut cur = (0usize, "root");
+    let mut cur: &'static str = "root";
     let mut at = 0usize;
-    let mut top = 0usize;
-    let mut tops = 0usize;
-    let push = |segs: &mut Vec<_>, lo: usize, hi: usize, l: &'static str, top: usize| {
+    let mut zb = 0usize;
+    let push = |segs: &mut Vec<Seg>, lo: usize, hi: usize, l: &'static str, z: bool| {
         if hi > lo {
-            segs.push((lo, hi, l, top));
+            segs.push((lo, hi, l, z));
         }
     };
     for &(pos, label, enter) in marks {
-        if !keep(label) {
-            continue;
-        }
-        push(&mut segs, at, pos, cur.1, top);
+        push(&mut segs, at, pos, cur, zb > 0);
         at = pos;
         if enter {
-            if matches!(label, "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail") {
-                tops += 1;
-                top = tops;
+            if ZERO_BLOCK.contains(&label) {
+                zb += 1;
             }
             stack.push(cur);
-            inst += 1;
-            cur = (inst, label);
+            cur = label;
         } else {
-            if matches!(label, "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail") {
-                top = 0;
+            if ZERO_BLOCK.contains(&label) {
+                zb -= 1;
             }
-            cur = stack.pop().unwrap_or((0, "root"));
+            cur = stack.pop().unwrap_or("root");
         }
     }
-    push(&mut segs, at, n, cur.1, top);
-    let _ = inst;
+    push(&mut segs, at, n, cur, zb > 0);
     segs
 }
 
 fn analyse(
     instrs: &[Instr],
     n_addr: u64,
-    segs: &[(usize, usize, &'static str, usize)],
-    gran: &str,
+    mult: &[u64],
+    segs: &[Seg],
+    marks: &[(usize, &'static str, bool)],
     lines: &mut Vec<String>,
 ) -> (HashMap<u128, (u64, &'static str)>, HashMap<u128, (u64, &'static str)>) {
-    // Producer segment and local ordinal of every address; constants by address.
+    let gran = "routine";
+    // Producer segment and local ordinal of every non-constant address; constants are frame cells
+    // (no producer body): every constant read is an outside read.
     let mut prod: Vec<u32> = vec![u32::MAX; n_addr as usize];
     let mut local: Vec<u32> = vec![0; n_addr as usize];
-    let mut consts: HashMap<u64, [u64; 4]> = HashMap::new();
+    let mut is_const: Vec<bool> = vec![false; n_addr as usize];
+    let mut is_zero: Vec<bool> = vec![false; n_addr as usize];
     let mut w = Vec::new();
     for (si, &(lo, hi, _, _)) in segs.iter().enumerate() {
         let mut k = 0u32;
         for ins in &instrs[lo..hi] {
-            w.clear();
-            ins.writes_into(&mut w);
             if let Instr::Const { out, value, .. } = ins {
-                consts.insert(
-                    out.0,
-                    core::array::from_fn(|i| {
-                        crate::tables::types::GoldilocksField::canonical(value[i].value())
-                    }),
-                );
-                prod[out.0 as usize] = si as u32;
+                is_const[out.0 as usize] = true;
+                is_zero[out.0 as usize] = value
+                    .iter()
+                    .all(|x| crate::tables::types::GoldilocksField::canonical(x.value()) == 0);
                 continue;
             }
+            w.clear();
+            ins.writes_into(&mut w);
             for a in &w {
                 prod[a.0 as usize] = si as u32;
                 local[a.0 as usize] = k;
@@ -236,19 +230,21 @@ fn analyse(
             }
         }
     }
-    // Reads from outside the producing segment, per producer cell (fan-out multiplicities).
+    let mut outside_reads: Vec<u32> = vec![0; n_addr as usize];
+    let mut all_reads: Vec<u32> = vec![0; n_addr as usize];
     let mut outs = Vec::with_capacity(segs.len());
     let mut r = Vec::new();
-    let mut fan_cells: u64 = 0;
-    let mut fan_seen: HashSet<u64> = HashSet::new();
-    for (si, &(lo, hi, label, top)) in segs.iter().enumerate() {
+    let mut edges_distinct: u64 = 0;
+    let mut mult_hash: HashMap<u128, HashSet<u128>> = HashMap::new();
+    let mut fresh_zero_reads: u64 = 0;
+    for (si, &(lo, hi, label, zb)) in segs.iter().enumerate() {
         let mut so = SegOut {
             label,
-            top,
             first_write: u64::MAX,
             ..Default::default()
         };
         let mut hs = H2::new();
+        let mut hm = H2::new();
         let mut ext_slot: HashMap<u64, u32> = HashMap::new();
         let mut arena_slot: HashMap<u32, (u32, u32)> = HashMap::new();
         let mut toks: Vec<u64> = Vec::with_capacity(hi - lo);
@@ -303,6 +299,7 @@ fn analyse(
                 so.first_write = so.first_write.min(a.0);
                 hs.u(1);
                 hs.u(local[a.0 as usize] as u64);
+                hm.u(mult[a.0 as usize]);
             }
             if let Some(a) = w.first() {
                 kloc = local[a.0 as usize] as u64;
@@ -311,29 +308,39 @@ fn analyse(
             ins.reads_into(&mut r);
             for a in &r {
                 let a = a.0;
-                if let Some(v) = consts.get(&a) {
-                    91u64.hash(&mut ht);
-                    hs.u(2);
-                    hs.u(so.lits.len() as u64);
-                    so.lits.push(*v);
-                } else if prod[a as usize] == si as u32 {
+                all_reads[a as usize] += 1;
+                if !is_const[a as usize] && prod[a as usize] == si as u32 {
                     hs.u(1);
                     hs.u(local[a as usize] as u64);
                     let d = kloc.saturating_sub(local[a as usize] as u64);
                     (92u64, if d <= 64 { d } else { 1 << 40 }).hash(&mut ht);
                 } else {
+                    outside_reads[a as usize] += 1;
                     93u64.hash(&mut ht);
-                    if fan_seen.insert(a) {
-                        fan_cells += 1;
-                    }
-                    let n = ext_slot.len() as u32;
-                    let e = *ext_slot.entry(a).or_insert_with(|| {
+                    let fresh = zb && is_zero[a as usize];
+                    let n = ext_slot.len() as u32 + so.fresh;
+                    let e = if fresh {
+                        fresh_zero_reads += 1;
+                        so.fresh += 1;
                         so.ext.push(a);
-                        let p = prod[a as usize];
-                        so.ext_prod_label
-                            .push(if p == u32::MAX { "none" } else { segs[p as usize].2 });
+                        so.ext_prod_label.push("zero_block");
+                        edges_distinct += 1;
                         n
-                    });
+                    } else {
+                        *ext_slot.entry(a).or_insert_with(|| {
+                            so.ext.push(a);
+                            let p = prod[a as usize];
+                            so.ext_prod_label.push(if is_const[a as usize] {
+                                "const"
+                            } else if p == u32::MAX {
+                                "none"
+                            } else {
+                                segs[p as usize].2
+                            });
+                            edges_distinct += 1;
+                            n
+                        })
+                    };
                     hs.u(3);
                     hs.u(e as u64);
                 }
@@ -341,84 +348,94 @@ fn analyse(
             toks.push(ht.finish());
         }
         so.shape = hs.fin();
+        hm.u(so.shape as u64);
+        hm.u((so.shape >> 64) as u64);
+        let mh = hm.fin();
+        if so.n > 0 {
+            mult_hash.entry(so.shape).or_default().insert(mh);
+        }
         let (fh, fnn) = fold(&toks);
         so.folded = fh;
         so.folded_n = fnn;
-        let mut hf = H2::new();
-        hf.u(so.shape as u64);
-        hf.u((so.shape >> 64) as u64);
-        for l in &so.lits {
-            for x in l {
-                hf.u(*x);
-            }
-        }
-        so.full = hf.fin();
         outs.push(so);
     }
-    // Bodies (ROM) at shape granularity, literal values as slots; and with literal values.
-    let mut bodies: HashMap<u128, (u64, &'static str)> = HashMap::new();
-    let mut full: HashSet<u128> = HashSet::new();
-    let mut lit_sets: HashMap<u128, Vec<Vec<[u64; 4]>>> = HashMap::new();
-    let mut inst_count: HashMap<u128, u64> = HashMap::new();
-    for so in &outs {
-        if so.n == 0 {
-            continue;
+    // (1) Multiplicity: compiler multiplicity against reads seen per instruction; outside reads.
+    let mut mismatch = 0u64;
+    let mut cells_out_const = 0u64;
+    let mut cells_out_cell = 0u64;
+    let mut edges_out_const = 0u64;
+    let mut edges_out_cell = 0u64;
+    let mut cells_written = 0u64;
+    let mut out_by_prod: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    for a in 0..n_addr as usize {
+        if all_reads[a] as u64 != mult[a] {
+            mismatch += 1;
         }
-        bodies.entry(so.shape).or_insert((so.n, so.label));
-        full.insert(so.full);
-        *inst_count.entry(so.shape).or_default() += 1;
-        let v = lit_sets.entry(so.shape).or_default();
-        if v.len() < 64 && !v.iter().any(|x| x == &so.lits) {
-            v.push(so.lits.clone());
+        if is_const[a] {
+            if outside_reads[a] > 0 {
+                cells_out_const += 1;
+                edges_out_const += outside_reads[a] as u64;
+            }
+        } else if prod[a] != u32::MAX {
+            cells_written += 1;
+            if outside_reads[a] > 0 {
+                cells_out_cell += 1;
+                edges_out_cell += outside_reads[a] as u64;
+                let e = out_by_prod.entry(segs[prod[a] as usize].2).or_default();
+                e.0 += 1;
+                e.1 += outside_reads[a] as u64;
+            }
+        }
+    }
+    let shapes_split_by_mult = mult_hash.values().filter(|v| v.len() > 1).count();
+    let bodies_plus_mult: usize = mult_hash.values().map(|v| v.len()).sum();
+    lines.push(format!(
+        "S0 {gran} MULT compiler-vs-reads mismatched cells {mismatch}; written cells {cells_written}; \
+         cells read from outside their body: {cells_out_cell} cells + {cells_out_const} constants; \
+         outside-read edges (operand reads) {} (cells {edges_out_cell}, constants {edges_out_const}); \
+         distinct (segment, cell) edges {edges_distinct} (fresh zero-block reads {fresh_zero_reads}); \
+         bodies(shape) {} bodies(shape+mult) {bodies_plus_mult} shapes split by mult {shapes_split_by_mult}",
+        edges_out_cell + edges_out_const,
+        mult_hash.len(),
+    ));
+    let mut v: Vec<_> = out_by_prod.into_iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (l, (c, e)) in v.iter().take(12) {
+        lines.push(format!("S0 {gran}   MULT outside-read cells produced in {l}: {c} cells, {e} edges"));
+    }
+    // Bodies (ROM) at shape granularity.
+    let mut bodies: HashMap<u128, (u64, &'static str)> = HashMap::new();
+    for so in &outs {
+        if so.n > 0 {
+            bodies.entry(so.shape).or_insert((so.n, so.label));
         }
     }
     let rom: u64 = bodies.values().map(|b| b.0).sum();
-    let rom_full: u64 = {
-        let mut seen = HashSet::new();
-        outs.iter()
-            .filter(|s| s.n > 0 && seen.insert(s.full))
-            .map(|s| s.n)
-            .sum()
-    };
     let total: u64 = outs.iter().map(|s| s.n).sum();
     let consts_n = instrs.iter().filter(|i| matches!(i, Instr::Const { .. })).count();
+    let nseg = outs.iter().filter(|s| s.n > 0).count();
     lines.push(format!(
-        "S0 {gran} instrs {} (non-const {total}, const {consts_n}) segments {} bodies(shape) {} \
-         ROM(shape) {rom} bodies(+literals) {} ROM(+literals) {rom_full} fanout_cells {fan_cells}",
+        "S0 {gran} instrs {} (non-const {total}, const {consts_n}) segments {nseg} bodies(shape) {} ROM(shape) {rom}",
         instrs.len(),
-        outs.iter().filter(|s| s.n > 0).count(),
         bodies.len(),
-        full.len(),
     ));
-    // Per-instance literals: for each shape, the literal slots whose value differs between its
-    // instances; cells = instances x varying slots.
-    let mut per_inst_cells: u64 = 0;
-    let mut per_inst_by_label: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    // Family share of instructions (innermost-scope attribution).
+    let mut share: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
     for so in &outs {
-        if so.n == 0 {
-            continue;
+        if so.n > 0 {
+            let e = share.entry(so.label).or_default();
+            e.0 += so.n;
+            e.1 += 1;
         }
-        let sets = &lit_sets[&so.shape];
-        if sets.len() < 2 {
-            continue;
-        }
-        let first = &sets[0];
-        let varying = (0..so.lits.len())
-            .filter(|&k| sets.iter().any(|s| s[k] != first[k]))
-            .count() as u64;
-        per_inst_cells += varying;
-        let e = per_inst_by_label.entry(so.label).or_default();
-        e.0 += varying;
-        e.1 += 1;
     }
-    lines.push(format!(
-        "S0 {gran} per_instance_literal_cells {per_inst_cells} (shapes with >1 literal vector: {})",
-        lit_sets.values().filter(|v| v.len() > 1).count()
-    ));
-    let mut v: Vec<_> = per_inst_by_label.into_iter().collect();
+    let mut v: Vec<_> = share.into_iter().collect();
     v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    for (l, (c, i)) in v.iter().take(12) {
-        lines.push(format!("S0 {gran}   per_inst_lits {l}: cells {c} over {i} instances"));
+    for (l, (n, segsn)) in v.iter().take(40) {
+        lines.push(format!(
+            "S0 {gran}   SHARE {l}: {n} instrs ({:.2} %), {segsn} segments, {} bodies",
+            100.0 * *n as f64 / total as f64,
+            bodies.values().filter(|b| b.1 == *l).count()
+        ));
     }
     // Schedule: greedy period-1..6 run detection over the segment shape sequence.
     let seq: Vec<u128> = outs.iter().filter(|s| s.n > 0).map(|s| s.shape).collect();
@@ -427,10 +444,11 @@ fn analyse(
     let mut entries = 0u64;
     let mut pages: [u64; N_CHIPS] = [0; N_CHIPS];
     let mut page_terms: u64 = 0;
-    let mut ctx_words: u64 = 0;
+    let mut ctx_affine: u64 = 0;
+    let mut ctx_nonaffine: u64 = 0;
     let mut nonaffine: BTreeMap<String, u64> = BTreeMap::new();
-    let mut nonaffine_lit: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut by_entry_label: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut ctx_by_label: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut entries_by_label: BTreeMap<&'static str, u64> = BTreeMap::new();
     while i < seq.len() {
         let (mut bp, mut br) = (1usize, 1usize);
         for p in 1..=6usize {
@@ -456,29 +474,26 @@ fn analyse(
             for c in 0..N_CHIPS {
                 rows[c] += so.rows[c];
             }
-            *by_entry_label.entry(so.label).or_default() += 1;
-            // Context words: one base per external slot per entry; literal slots varying within
-            // the run are per-repeat (must be affine in the repeat index or carried as data).
-            ctx_words += so.ext.len() as u64;
-            if br >= 2 {
-                let reps: Vec<&SegOut> = (0..br).map(|r| &outs[idx[i + r * bp + j]]).collect();
-                for k in 0..so.ext.len() {
+            *entries_by_label.entry(so.label).or_default() += 1;
+            // Context words: one base per external slot per entry when the slot is affine in
+            // the repeat index; one word per repeat otherwise.
+            for k in 0..so.ext.len() {
+                let affine = br < 2 || {
+                    let reps: Vec<&SegOut> =
+                        (0..br).map(|r| &outs[idx[i + r * bp + j]]).collect();
                     let a0 = reps[0].ext[k] as i128;
                     let d = reps[1].ext[k] as i128 - a0;
-                    if (2..br).any(|r| reps[r].ext[k] as i128 - a0 != d * r as i128) {
-                        *nonaffine
-                            .entry(format!("{} <- {}", so.label, so.ext_prod_label[k]))
-                            .or_default() += br as u64;
-                    }
-                }
-                for k in 0..so.lits.len() {
-                    if (1..br).any(|r| reps[r].lits[k] != reps[0].lits[k]) {
-                        let f = |r: usize| reps[r].lits[k][0] as i128;
-                        let d = f(1) - f(0);
-                        if (2..br).any(|r| f(r) - f(0) != d * r as i128) {
-                            *nonaffine_lit.entry(so.label).or_default() += br as u64;
-                        }
-                    }
+                    (2..br).all(|r| reps[r].ext[k] as i128 - a0 == d * r as i128)
+                };
+                if affine {
+                    ctx_affine += 1;
+                    *ctx_by_label.entry(so.label).or_default() += 1;
+                } else {
+                    ctx_nonaffine += br as u64;
+                    *ctx_by_label.entry(so.label).or_default() += br as u64;
+                    *nonaffine
+                        .entry(format!("{} <- {}", so.label, so.ext_prod_label[k]))
+                        .or_default() += br as u64;
                 }
             }
         }
@@ -493,7 +508,9 @@ fn analyse(
     let tp: u64 = pages.iter().sum();
     lines.push(format!(
         "S0 {gran} schedule_entries {entries} pages_total {tp} page_terms {page_terms} \
-         context_words {ctx_words}"
+         context_words {} (affine bases {ctx_affine}, non-affine per-repeat {ctx_nonaffine}) \
+         = outside-read edges after run compression",
+        ctx_affine + ctx_nonaffine
     ));
     lines.push(format!(
         "S0 {gran} pages_by_chip {}",
@@ -502,21 +519,20 @@ fn analyse(
             .collect::<Vec<_>>()
             .join(" ")
     ));
-    let na: u64 = nonaffine.values().sum();
-    lines.push(format!("S0 {gran} nonaffine_ext_read_cells {na}"));
+    let mut v: Vec<_> = ctx_by_label.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, c) in v.iter().take(12) {
+        lines.push(format!(
+            "S0 {gran}   ctx {k}: {c} words, {} entry members",
+            entries_by_label.get(k).copied().unwrap_or(0)
+        ));
+    }
     let mut v: Vec<_> = nonaffine.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
-    for (k, c) in v.iter().take(15) {
+    for (k, c) in v.iter().take(12) {
         lines.push(format!("S0 {gran}   nonaffine {k}: {c}"));
     }
-    let nl: u64 = nonaffine_lit.values().sum();
-    lines.push(format!("S0 {gran} nonaffine_literal_cells {nl}"));
-    let mut v: Vec<_> = nonaffine_lit.into_iter().collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1));
-    for (k, c) in v.iter().take(10) {
-        lines.push(format!("S0 {gran}   nonaffine_lit {k}: {c}"));
-    }
-    // (c) Families with the most distinct shapes: how many distinct sizes, and two members.
+    // Families with the most distinct shapes, plus the counted-steps ones: two members' mix.
     let mut fam: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
     {
         let mut seen = HashSet::new();
@@ -528,30 +544,31 @@ fn analyse(
     }
     let mut v: Vec<_> = fam.into_iter().collect();
     v.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
-    for (l, ks) in v.iter().take(10) {
+    let mix = |so: &SegOut| {
+        let rows: Vec<String> = (0..N_CHIPS)
+            .filter(|&c| so.rows[c] > 0)
+            .map(|c| format!("{}:{}", CHIP_NAMES[c], so.rows[c]))
+            .collect();
+        format!(
+            "n {} ext {} hints {} [{}]",
+            so.n,
+            so.ext.len(),
+            so.hints.len(),
+            rows.join(" ")
+        )
+    };
+    for (rank, (l, ks)) in v.iter().enumerate() {
+        if rank >= 12 && !l.starts_with("counted") && *l != "emit_counted_steps" {
+            continue;
+        }
         let sizes: HashSet<u64> = ks.iter().map(|&k| outs[k].n).collect();
-        let mix = |k: usize| {
-            let so = &outs[k];
-            let rows: Vec<String> = (0..N_CHIPS)
-                .filter(|&c| so.rows[c] > 0)
-                .map(|c| format!("{}:{}", CHIP_NAMES[c], so.rows[c]))
-                .collect();
-            format!(
-                "n {} lits {} ext {} hints {} [{}]",
-                so.n,
-                so.lits.len(),
-                so.ext.len(),
-                so.hints.len(),
-                rows.join(" ")
-            )
-        };
-        // Two members of equal size if any, else the two smallest.
         let mut by_n: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for &k in ks {
             by_n.entry(outs[k].n).or_default().push(k);
         }
         let pair = by_n
             .values()
+            .rev()
             .find(|v| v.len() >= 2)
             .map(|v| (v[0], v[1]))
             .unwrap_or_else(|| {
@@ -563,9 +580,71 @@ fn analyse(
             "S0 {gran} FAMILY {l}: {} shapes, {} distinct sizes; A: {}; B: {}",
             ks.len(),
             sizes.len(),
-            mix(pair.0),
-            mix(pair.1)
+            mix(&outs[pair.0]),
+            mix(&outs[pair.1])
         ));
+    }
+    // (4) Inclusive chip mix of emit_counted_steps instances (children included).
+    {
+        let mut stack: Vec<(usize, &'static str)> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &(pos, label, enter) in marks {
+            if enter {
+                stack.push((pos, label));
+            } else if let Some((p0, l)) = stack.pop()
+                && l == "emit_counted_steps"
+            {
+                ranges.push((p0, pos));
+            }
+        }
+        let mut by_len: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for r in &ranges {
+            by_len.entry(r.1 - r.0).or_default().push(*r);
+        }
+        let mut picks: Vec<(usize, usize)> = by_len
+            .values()
+            .rev()
+            .find(|v| v.len() >= 2)
+            .map(|v| vec![v[0], v[1]])
+            .unwrap_or_default();
+        if let Some(v) = by_len.values().next() {
+            picks.push(v[0]);
+        }
+        for (lo, hi) in picks {
+            let mut rows = [0u64; N_CHIPS];
+            let mut ops: BTreeMap<String, u64> = BTreeMap::new();
+            for ins in &instrs[lo..hi] {
+                if matches!(ins, Instr::Const { .. }) {
+                    continue;
+                }
+                chip_rows(ins, &mut rows);
+                let k = match ins {
+                    Instr::ExtAlu { op, .. } => format!("x{op:?}"),
+                    Instr::BaseAlu { op, .. } => format!("b{op:?}"),
+                    _ => continue,
+                };
+                *ops.entry(k).or_default() += 1;
+            }
+            let child: BTreeMap<&'static str, u64> = {
+                let mut m = BTreeMap::new();
+                for so in segs.iter().filter(|s| s.0 >= lo && s.1 <= hi) {
+                    *m.entry(so.2).or_default() += (so.1 - so.0) as u64;
+                }
+                m
+            };
+            lines.push(format!(
+                "S0 {gran} COUNTED_STEPS instance [{lo}, {hi}) {} instrs: [{}] ops {:?} by scope {:?} ({} instances total)",
+                hi - lo,
+                (0..N_CHIPS)
+                    .filter(|&c| rows[c] > 0)
+                    .map(|c| format!("{}:{}", CHIP_NAMES[c], rows[c]))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                ops,
+                child,
+                ranges.len()
+            ));
+        }
     }
     let mut folded: HashMap<u128, (u64, &'static str)> = HashMap::new();
     for so in &outs {
@@ -573,23 +652,11 @@ fn analyse(
             folded.entry(so.folded).or_insert((so.folded_n, so.label));
         }
     }
-    let mut fl: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
-    for (_, (n, l)) in folded.iter() {
-        let e = fl.entry(l).or_default();
-        e.0 += 1;
-        e.1 += n;
-    }
     lines.push(format!(
         "S0 {gran} FOLDED bodies {} ROM {}",
         folded.len(),
         folded.values().map(|b| b.0).sum::<u64>()
     ));
-    let mut v: Vec<_> = fl.into_iter().collect();
-    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-    for (l, (c, n)) in v.iter().take(12) {
-        lines.push(format!("S0 {gran}   folded {l}: {c} distinct, ROM {n}"));
-    }
-    // Bodies by label: count and ROM instructions.
     let mut by_label: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
     for (_, (n, l)) in bodies.iter() {
         let e = by_label.entry(l).or_default();
@@ -597,8 +664,8 @@ fn analyse(
         e.1 += n;
     }
     let mut v: Vec<_> = by_label.into_iter().collect();
-    v.sort_by(|a, b| b.1.1.cmp(&a.1.1));
-    for (l, (c, n)) in v.iter().take(25) {
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    for (l, (c, n)) in v.iter().take(30) {
         lines.push(format!(
             "S0 {gran}   bodies {l}: {c} distinct, ROM {n}, instances {}",
             outs.iter().filter(|s| s.label == *l && s.n > 0).count()
@@ -607,30 +674,19 @@ fn analyse(
     (bodies, folded)
 }
 
-pub(crate) fn census_of(instrs: &[Instr], marks: &[(usize, &'static str, bool)]) -> Census {
-    let n_addr = {
-        let mut w = Vec::new();
-        let mut m = 0u64;
-        for i in instrs {
-            w.clear();
-            i.writes_into(&mut w);
-            for a in &w {
-                m = m.max(a.0 + 1);
-            }
-        }
-        m
-    };
+pub(crate) fn census_of(
+    instrs: &[Instr],
+    mult: &[u64],
+    marks: &[(usize, &'static str, bool)],
+) -> Census {
+    let n_addr = mult.len() as u64;
     let mut lines = Vec::new();
-    let routine = segments(instrs.len(), marks, |_| true);
-    let (b0, f0) = analyse(instrs, n_addr, &routine, "routine", &mut lines);
-    let group = segments(instrs.len(), marks, |l| {
-        matches!(l, "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail")
-    });
-    let (b1, f1) = analyse(instrs, n_addr, &group, "group", &mut lines);
+    let routine = segments(instrs.len(), marks);
+    let (bodies, folded) = analyse(instrs, n_addr, mult, &routine, marks, &mut lines);
     Census {
         lines,
-        bodies: [b0, b1],
-        folded: [f0, f1],
+        bodies,
+        folded,
     }
 }
 
@@ -638,7 +694,7 @@ pub(crate) fn census_of(instrs: &[Instr], marks: &[(usize, &'static str, bool)])
 pub(crate) fn emit_with_marks(
     elf: &[u8],
     statement: &crate::block_whir::OwnedBlockStatement,
-) -> Result<(Vec<Instr>, Vec<(usize, &'static str, bool)>, usize), String> {
+) -> Result<(Vec<Instr>, Vec<u64>, Vec<(usize, &'static str, bool)>, usize), String> {
     use crate::block_whir::BlockFormat;
     let format = BlockFormat::DEFAULT;
     let presets = super::whir_block::verifier_presets(format);
@@ -684,7 +740,39 @@ pub(crate) fn emit_with_marks(
         ));
     }
     let groups = plan.num_groups();
-    Ok((b.instrs().to_vec(), marks, groups))
+    // Run 2: the compiler's pass 1 (the builder's finish, then the multiplicity backfill exactly as
+    // `compiler::compile` does it), so every instruction carries its filled multiplicity.
+    let t = std::time::Instant::now();
+    let source = b.finish();
+    let mut instrs = source.instrs;
+    let mut counts = source.read_counts;
+    if counts.len() as u64 != source.num_addrs {
+        return Err(format!("read counts {} != addresses {}", counts.len(), source.num_addrs));
+    }
+    let mult = counts.clone();
+    let mut written = vec![false; counts.len()];
+    {
+        let mut take = |addr: super::instr::Addr| -> u64 {
+            let slot = &mut written[addr.0 as usize];
+            assert!(!*slot, "address {} written twice", addr.0);
+            *slot = true;
+            core::mem::take(&mut counts[addr.0 as usize])
+        };
+        for ins in &mut instrs {
+            super::compiler::backfill(ins, &mut take);
+        }
+    }
+    if counts.iter().any(|&c| c != 0) {
+        return Err("read counts not drained: a read of a never-written address".into());
+    }
+    let muxes = instrs.iter().filter(|i| matches!(i, Instr::Mux { .. })).count();
+    eprintln!(
+        "S0 finish + multiplicity backfill in {:.2}s; {} addresses; {} one-output muxes",
+        t.elapsed().as_secs_f64(),
+        mult.len(),
+        muxes
+    );
+    Ok((instrs, mult, marks, groups))
 }
 
 #[cfg(test)]
@@ -703,90 +791,52 @@ mod tests {
         s
     }
 
-    /// `S0_ELF`, `S0_FILES` (comma-separated `name=path` of published files): per block census
-    /// lines, then the union across blocks.
+    /// `S0_ELF`, `S0_FILES` (comma-separated `name=path` of published files, in time order): per
+    /// block census lines, then each later block's new bodies by family against the earlier ones.
     #[test]
     #[ignore = "S0 census: needs S0_ELF and S0_FILES"]
     fn s0_census() {
         let elf = std::fs::read(std::env::var("S0_ELF").expect("S0_ELF")).expect("elf");
         let files = std::env::var("S0_FILES").expect("S0_FILES");
-        let mut union: [HashMap<u128, (u64, &'static str)>; 2] = Default::default();
-        let mut per_block: Vec<(String, [HashSet<u128>; 2])> = Vec::new();
-        let mut funion: [HashMap<u128, (u64, &'static str)>; 2] = Default::default();
-        let mut fper: Vec<(String, [HashSet<u128>; 2])> = Vec::new();
+        let mut per: Vec<(String, Census)> = Vec::new();
         for spec in files.split(',') {
             let (name, path) = spec.split_once('=').expect("name=path");
             let st = statement_of(path);
-            let (instrs, marks, groups) = emit_with_marks(&elf, &st).expect("emit");
+            let (instrs, mult, marks, groups) = emit_with_marks(&elf, &st).expect("emit");
             println!("S0 BLOCK {name} groups {groups} instrs {}", instrs.len());
-            let c = census_of(&instrs, &marks);
+            let c = census_of(&instrs, &mult, &marks);
+            drop((instrs, mult, marks));
             for l in &c.lines {
                 println!("S0 BLOCK {name} {l}");
             }
-            let mut sets: [HashSet<u128>; 2] = Default::default();
-            let mut fsets: [HashSet<u128>; 2] = Default::default();
-            for g in 0..2 {
-                for (h, v) in &c.folded[g] {
-                    funion[g].insert(*h, *v);
-                    fsets[g].insert(*h);
-                }
-            }
-            fper.push((name.to_string(), fsets));
-            for g in 0..2 {
-                for (h, v) in &c.bodies[g] {
-                    union[g].insert(*h, *v);
-                    sets[g].insert(*h);
-                }
-            }
-            per_block.push((name.to_string(), sets));
+            per.push((name.to_string(), c));
         }
-        for (g, gran) in ["routine", "group"].iter().enumerate() {
-            let rom: u64 = funion[g].values().map(|b| b.0).sum();
-            println!("S0 UNION FOLDED {gran} bodies {} ROM {rom}", funion[g].len());
-            for (i, (name, sets)) in fper.iter().enumerate() {
-                let earlier: HashSet<u128> = fper[..i]
-                    .iter()
-                    .flat_map(|(_, s)| s[g].iter().copied())
-                    .collect();
-                let others: HashSet<u128> = fper
-                    .iter()
-                    .filter(|(n, _)| n != name)
-                    .flat_map(|(_, s)| s[g].iter().copied())
-                    .collect();
-                let new_vs_earlier = sets[g].iter().filter(|h| !earlier.contains(h)).count();
-                let own = sets[g].iter().filter(|h| !others.contains(h)).count();
-                let own_rom: u64 = sets[g]
-                    .iter()
-                    .filter(|h| !others.contains(h))
-                    .map(|h| funion[g][h].0)
-                    .sum();
+        for folded in [false, true] {
+            let tag = if folded { "FOLDED" } else { "RAW" };
+            let mut seen: HashMap<u128, (u64, &'static str)> = HashMap::new();
+            for (name, c) in &per {
+                let set = if folded { &c.folded } else { &c.bodies };
+                let mut new_by: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+                for (h, v) in set {
+                    if !seen.contains_key(h) {
+                        let e = new_by.entry(v.1).or_default();
+                        e.0 += 1;
+                        e.1 += v.0;
+                    }
+                }
+                let n_new: u64 = new_by.values().map(|x| x.0).sum();
+                let rom_new: u64 = new_by.values().map(|x| x.1).sum();
                 println!(
-                    "S0 UNION FOLDED {gran} {name}: bodies {} new vs earlier blocks {new_vs_earlier}, only here {own} (ROM {own_rom})",
-                    sets[g].len()
+                    "S0 UNION {tag} {name}: bodies {} new vs earlier {n_new} (ROM {rom_new}); by family {:?}",
+                    set.len(),
+                    new_by
                 );
+                for (h, v) in set {
+                    seen.entry(*h).or_insert(*v);
+                }
             }
-            let rom: u64 = union[g].values().map(|b| b.0).sum();
-            println!(
-                "S0 UNION {gran} bodies {} ROM {rom} instrs",
-                union[g].len()
-            );
-            for (name, sets) in &per_block {
-                let others: HashSet<u128> = per_block
-                    .iter()
-                    .filter(|(n, _)| n != name)
-                    .flat_map(|(_, s)| s[g].iter().copied())
-                    .collect();
-                let own = sets[g].iter().filter(|h| !others.contains(h)).count();
-                let own_rom: u64 = sets[g]
-                    .iter()
-                    .filter(|h| !others.contains(h))
-                    .map(|h| union[g][h].0)
-                    .sum();
-                println!(
-                    "S0 UNION {gran} {name}: bodies {} of which only in this block {own} (ROM {own_rom})",
-                    sets[g].len()
-                );
-            }
+            let rom: u64 = seen.values().map(|b| b.0).sum();
+            println!("S0 UNION {tag} total bodies {} ROM {rom}", seen.len());
         }
     }
 }

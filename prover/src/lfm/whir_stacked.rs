@@ -156,6 +156,7 @@ pub fn emit_weight_at(
     let mut total: Option<Ext> = None;
 
     for (_, members) in &groups {
+        let _s = super::builder::census_hook::Scope::new("weight_group");
         let leader = members[0];
         let prefix = prefix_len(layout, leader);
         assert_eq!(
@@ -167,8 +168,10 @@ pub fn emit_weight_at(
 
         let mut inner: Option<Ext> = None;
         for &column in members {
+            let _s = super::builder::census_hook::Scope::new("weight_column");
             let mut indicator: Option<Ext> = None;
             for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
+                let _b = super::builder::census_hook::Scope::new("weight_bit");
                 let factor = if *bit {
                     at[position]
                 } else {
@@ -331,6 +334,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         Some(gamma) => gamma,
         None => {
             for value in values {
+                let _s = super::builder::census_hook::Scope::new("gamma_value_absorb");
                 transcript.absorb_ext(b, *value);
             }
             let gamma = transcript.sample_ext(b);
@@ -392,6 +396,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
     });
 
     for (chain, run) in chains.iter().zip(runs) {
+        let _s = super::builder::census_hook::Scope::new("gamma_run");
         #[cfg(test)]
         super::whir_chain::onechain_steps::mark(
             b,
@@ -406,7 +411,10 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         let roots: Vec<RootLanes> = chain
             .roots
             .chunks(dw)
-            .map(|cells| RootLanes::unpack(b, WrapDigest::from_cells(cells)))
+            .map(|cells| {
+                let _s = super::builder::census_hook::Scope::new("gamma_root_unpack");
+                RootLanes::unpack(b, WrapDigest::from_cells(cells))
+            })
             .collect();
         // Route 2, B7a (`ZF_R2_LEAF=…-chain`): the composed data-shape chain on the run's own
         // wires, its claim and its layout weight from the members' data-shape shares; the
@@ -496,6 +504,7 @@ pub(crate) fn emit_stacked_verify_chains_gamma(
         let mut claimed = emit_claimed(b, layout, run.clone(), values, &weights);
         if let Some((wires, scales)) = ood.as_ref() {
             for i in run.clone() {
+                let _s = super::builder::census_hook::Scope::new("gamma_ood_add");
                 claimed = b.emul_add(scales[i], wires.answers[i], claimed);
             }
         }

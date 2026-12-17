@@ -447,6 +447,7 @@ pub(crate) fn emit_group_walk_chains_gamma(
     let mut column_at = 0usize;
     let mut gammas = Vec::with_capacity(groups.len());
     for (group, &size) in groups.iter().zip(sizes) {
+        let _s = super::builder::census_hook::Scope::new("gamma_group");
         let width: usize = walk.widths[statement_at..statement_at + size].iter().sum();
         gammas.push(super::whir_stacked::emit_stacked_verify_chains_gamma(
             b,
