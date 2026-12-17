@@ -7046,26 +7046,23 @@ mod profile_tests {
         over_units.closed.push(false);
         check_route(&over_units).expect("well-formed W route");
 
+        // Exercise the walk limit with a carried shape that also admits PairSix.
+        let mut classes = [Some('F'); 7];
+        classes[0] = Some('W');
+        let mut cols = vec![vec![1]; classes.len()];
+        cols[0] = vec![1; 23];
         for profile in R2_PROFILES {
             profile
-                .admits(&[Some('W')], &[vec![1; 23]], std::slice::from_ref(&route))
+                .admits(&classes, &cols, std::slice::from_ref(&route))
                 .expect("all 28 walk positions can carry trees");
             check_route(&over_bins).expect("well-formed W route");
             let (rule, why) = profile
-                .admits(
-                    &[Some('W')],
-                    &[vec![1; 23]],
-                    std::slice::from_ref(&over_bins),
-                )
+                .admits(&classes, &cols, std::slice::from_ref(&over_bins))
                 .expect_err("W route over its bin cap");
             assert_eq!(rule, 5, "{profile:?}: {why}");
             assert!(why.contains("28 units, 8 bins"), "{profile:?}: {why}");
             let (rule, why) = profile
-                .admits(
-                    &[Some('W')],
-                    &[vec![1; 23]],
-                    std::slice::from_ref(&over_units),
-                )
+                .admits(&classes, &cols, std::slice::from_ref(&over_units))
                 .expect_err("W route with 29 units");
             assert_eq!(rule, 5, "{profile:?}: {why}");
             assert!(why.contains("29 units, 8 bins"), "{profile:?}: {why}");
