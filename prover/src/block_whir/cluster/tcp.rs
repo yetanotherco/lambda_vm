@@ -2952,20 +2952,39 @@ impl Worker<'_> {
             );
             let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
             let abort = || decided().is_some();
-            // The prepared build beside the execution, as the coordinator's driver makes it.
-            let (pre, filled) = std::thread::scope(|scope| {
-                let pre = scope.spawn(|| {
+            let card = self.cards.first().copied().unwrap_or(0);
+            // Commit the prepared stack when this card finishes the base. Its
+            // commit can overlap the last incoming L1 waves and trace fill.
+            let cancelled = AtomicBool::new(false);
+            let (built, filled, filled_at) = std::thread::scope(|scope| {
+                let program = &program;
+                let pair_prebuild = &mut pair_prebuild;
+                let cancelled = &cancelled;
+                let commit = scope.spawn(move || {
                     let pre = crate::lfm::levels::level1_share_prebuild(
                         plan,
-                        &program,
-                        &mut pair_prebuild,
+                        program,
+                        pair_prebuild,
                         key.is_some() && !cfg!(test),
-                    );
-                    (pre, t.elapsed().as_secs_f64())
+                    )?;
+                    let prepared = t.elapsed().as_secs_f64();
+                    if pre.artifacts().hasher != hasher {
+                        return Err("level 1's build and fill disagree on the hasher".into());
+                    }
+                    openings_done
+                        .recv()
+                        .map_err(|_| "this worker's openings did not end")?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let build = multilinear::gpu::on_indexed_card(card, false, || {
+                        crate::lfm::levels::level1_share_commit(pre)
+                    })?;
+                    Ok::<_, String>(Some((build, prepared, t.elapsed().as_secs_f64())))
                 });
                 let filled = crate::lfm::levels::level1_share_fill(
                     plan,
-                    &program,
+                    program,
                     &marks,
                     setup,
                     hasher,
@@ -2974,13 +2993,12 @@ impl Worker<'_> {
                     words.iter(),
                     &abort,
                 );
-                (pre.join(), filled)
+                let filled_at = t.elapsed().as_secs_f64();
+                if !matches!(filled, Ok(Some(_))) {
+                    cancelled.store(true, Ordering::Release);
+                }
+                (commit.join(), filled, filled_at)
             });
-            let (pre, prepared) = pre.map_err(|_| "level 1's prepared build panicked")?;
-            let pre = pre?;
-            if pre.artifacts().hasher != hasher {
-                return Err("level 1's build and fill disagree on the hasher".into());
-            }
             // Return the whole program to the cache for the next matching block.
             match key {
                 Some(key) => program_cache::check_in(
@@ -2998,11 +3016,9 @@ impl Worker<'_> {
                 eprintln!("LEVEL1 SHARE: the coordinator went on alone while level 1 landed");
                 return Ok(false);
             };
-            let filled_at = t.elapsed().as_secs_f64();
-            openings_done
-                .recv()
-                .map_err(|_| "this worker's openings did not end")?;
-            let card = self.cards.first().copied().unwrap_or(0);
+            let ((build, worker), prepared, committed) = built
+                .map_err(|_| "level 1's build panicked")??
+                .ok_or("level 1's build was cancelled")?;
             let mut end = super::l1split::WorkerL1Split {
                 socket: self.socket,
                 attempt: self.attempt,
@@ -3014,8 +3030,6 @@ impl Worker<'_> {
                 inbox: Some(&self.l1_receipts),
             };
             multilinear::gpu::on_indexed_card(card, false, || -> Result<bool, String> {
-                let (build, worker) = crate::lfm::levels::level1_share_commit(pre)?;
-                let committed = t.elapsed().as_secs_f64();
                 if worker.is_empty() {
                     send_ready(false)?;
                     return Ok(false);
@@ -3519,6 +3533,7 @@ impl Worker<'_> {
                         // Under the fixed level-1 plan's id: the coordinator's feed refuses
                         // words made under another plan.
                         let reply = LeafPieceReply::new(*plan.id(), group + 1, &words);
+                        let _ = own_tx.send(Ok((group, words)));
                         bytes += socket
                             .send_sized_marked(
                                 deadline,
@@ -3528,7 +3543,6 @@ impl Worker<'_> {
                                 Some((clock, &format_args!("pair-piece-{group}"))),
                             )
                             .map_err(fail)?;
-                        let _ = own_tx.send(Ok((group, words)));
                         pieces += 1;
                     }
                     Ok((pieces, bytes))
@@ -3552,6 +3566,7 @@ impl Worker<'_> {
                     .map_err(fail)?;
                 self.clock.mark("opened-all-sent");
                 let _ = done_tx.send(());
+                drop(done_tx);
                 let _ = share.join();
                 let _ = forward.join();
                 Ok::<_, Error>(sent)

@@ -5566,11 +5566,42 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     ))
 }
 
+type LeanWave = Vec<(u32, super::b3l::B3lValues)>;
+type LeanFillOutcome = (
+    Result<super::b3l_tables::LeanPrefilled, String>,
+    super::b3l_tables::LeanBesideStats,
+);
+
+/// Fill each wave's lean records while the next base groups land.
+fn spawn_level1_lean_fill<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    program: &'env LfmProgram,
+    pool: Option<&'env rayon::ThreadPool>,
+    enabled: bool,
+) -> (
+    Option<mpsc::Sender<LeanWave>>,
+    Option<std::thread::ScopedJoinHandle<'scope, LeanFillOutcome>>,
+) {
+    if !enabled || program.groups.b3l.real_rows == 0 {
+        return (None, None);
+    }
+    let (tx, rx) = mpsc::channel::<LeanWave>();
+    let worker = scope.spawn(move || {
+        let mut fill = super::b3l_tables::LeanFillBeside::new(program);
+        for wave in rx {
+            on_program_pool(pool, || fill.feed(&wave));
+        }
+        let stats = fill.stats();
+        (fill.finish(), stats)
+    });
+    (Some(tx), Some(worker))
+}
+
 /// The compressions level 1's waves wrote since the last call, handed to the
 /// lean fill beside the execution (`to`, when it runs).
 fn hand_on_lean(
     ex: &mut super::executor::StreamedExecution<'_, '_>,
-    to: Option<&std::sync::mpsc::Sender<Vec<(u32, super::b3l::B3lValues)>>>,
+    to: Option<&mpsc::Sender<LeanWave>>,
 ) {
     if let Some(to) = to {
         let wave = ex.take_lean_tap();
@@ -6024,96 +6055,118 @@ pub(crate) fn level1_share_fill(
     words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
     abort: &dyn Fn() -> bool,
 ) -> Result<Option<(super::proof::LfmFilled, [f64; 4])>, String> {
-    use super::executor::StreamedExecution;
-    use super::word::LfmWord;
-    let pieces = level1_pieces(marks);
-    let npieces = pieces.len();
-    let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
-        (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
-    let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
-    let front = super::whir_block::leaf_arena_under(
-        roots,
-        &plan.r2_front_answers(answers)?,
-        plan.r2_descriptor_words(),
-        Vec::new(),
-        plan.wrap_hash(),
-    )
-    .into_iter()
-    .next()
-    .ok_or("no front")?;
-    let t = std::time::Instant::now();
-    let mut ex = StreamedExecution::new_pieced_in_order_beside(
-        program,
-        level1_arena_pieces(marks),
-        false,
-        true,
-        true,
-        waves_in_order(),
-        setup,
-    )
-    .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
-    held[0].set(front).map_err(|_| "the front landed twice")?;
-    ex.land_piece(0, held[0].get().ok_or("the front")?)
-        .map_err(|e| format!("level 1's front: {e:?}"))?;
-    let mut landed = vec![false; npieces];
-    landed[0] = true;
-    let mut first_word = None;
-    for item in words {
-        if abort() {
-            return Ok(None);
-        }
-        let (g, w) = item?;
-        first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
-        let slot = by_group
-            .get_mut(g)
-            .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
-        if slot.replace(w).is_some() {
-            return Err(format!("group {g}'s words landed twice"));
-        }
-        for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
-            if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
-                continue;
+    std::thread::scope(|scope| {
+        use super::executor::StreamedExecution;
+        use super::word::LfmWord;
+        let pieces = level1_pieces(marks);
+        let npieces = pieces.len();
+        let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
+            (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
+        let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
+        let front = super::whir_block::leaf_arena_under(
+            roots,
+            &plan.r2_front_answers(answers)?,
+            plan.r2_descriptor_words(),
+            Vec::new(),
+            plan.wrap_hash(),
+        )
+        .into_iter()
+        .next()
+        .ok_or("no front")?;
+        let t = std::time::Instant::now();
+        let lean_beside = super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
+        let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, None, lean_beside);
+        let mut ex = StreamedExecution::new_pieced_in_order_beside(
+            program,
+            level1_arena_pieces(marks),
+            lean_tx.is_some(),
+            true,
+            true,
+            waves_in_order(),
+            setup,
+        )
+        .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
+        hand_on_lean(&mut ex, lean_tx.as_ref());
+        held[0].set(front).map_err(|_| "the front landed twice")?;
+        ex.land_piece(0, held[0].get().ok_or("the front")?)
+            .map_err(|e| format!("level 1's front: {e:?}"))?;
+        hand_on_lean(&mut ex, lean_tx.as_ref());
+        let mut landed = vec![false; npieces];
+        landed[0] = true;
+        let mut first_word = None;
+        let mut came = vec![false; marks.len() - 1];
+        for item in words {
+            if abort() {
+                return Ok(None);
             }
-            let words: Vec<LfmWord> = groups
-                .clone()
-                .flat_map(|h| by_group[h].take().unwrap_or_default())
-                .collect();
-            held[i].set(words).map_err(|_| "a piece landed twice")?;
-            ex.land_piece(i, held[i].get().ok_or("a piece")?)
-                .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
-            landed[i] = true;
+            let (g, w) = item?;
+            first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
+            let seen = came
+                .get_mut(g)
+                .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
+            if std::mem::replace(seen, true) {
+                return Err(format!("group {g}'s words landed twice"));
+            }
+            by_group[g] = Some(w);
+            for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
+                if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
+                    continue;
+                }
+                let words: Vec<LfmWord> = groups
+                    .clone()
+                    .flat_map(|h| by_group[h].take().unwrap_or_default())
+                    .collect();
+                held[i].set(words).map_err(|_| "a piece landed twice")?;
+                ex.land_piece(i, held[i].get().ok_or("a piece")?)
+                    .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
+                hand_on_lean(&mut ex, lean_tx.as_ref());
+                landed[i] = true;
+            }
+            if landed.iter().all(|&l| l) {
+                break;
+            }
         }
-        if landed.iter().all(|&l| l) {
-            break;
+        if !landed.iter().all(|&l| l) {
+            return Err("the base ended before level 1 had every group".into());
         }
-    }
-    if !landed.iter().all(|&l| l) {
-        return Err("the base ended before level 1 had every group".into());
-    }
-    let landed_at = t.elapsed().as_secs_f64();
-    let execution = ex
-        .finish()
-        .map_err(|e| format!("level 1's execution: {e:?}"))?;
-    let executed = t.elapsed().as_secs_f64();
-    let filled = super::proof::lfm_fill_executed_parts(
-        program,
-        execution,
-        hasher,
-        executed,
-        super::wlfm::chip_records(),
-        None,
-        fill_parts(),
-    );
-    let filled_at = t.elapsed().as_secs_f64();
-    Ok(Some((
-        filled,
-        [
-            first_word.unwrap_or(f64::NAN),
-            landed_at,
+        let landed_at = t.elapsed().as_secs_f64();
+        let execution = ex
+            .finish()
+            .map_err(|e| format!("level 1's execution: {e:?}"))?;
+        let executed = t.elapsed().as_secs_f64();
+        drop(lean_tx);
+        let prefilled = lean_fill
+            .map(|worker| {
+                let (prefilled, stats) = worker
+                    .join()
+                    .map_err(|_| "the worker's level-1 lean fill panicked")?;
+                eprintln!(
+                    "LEVEL1 SHARE lean fill: {} waves, {} compressions in {:.3} s",
+                    stats.waves, stats.compressions, stats.secs
+                );
+                prefilled
+            })
+            .transpose()?;
+        let filled = super::proof::lfm_fill_executed_parts(
+            program,
+            execution,
+            hasher,
             executed,
-            filled_at,
-        ],
-    )))
+            super::wlfm::chip_records(),
+            prefilled,
+            fill_parts(),
+        );
+        let filled_at = t.elapsed().as_secs_f64();
+        Ok(Some((
+            filled,
+            [
+                first_word.unwrap_or(f64::NAN),
+                landed_at,
+                executed,
+                filled_at,
+            ],
+        )))
+    })
 }
 
 /// The worker's level-1 build committed on its card, and the worker's level-1 groups
@@ -6395,7 +6448,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let late = settle_late() || super::wlfm_knobs::levels_untrimmed();
     // Level 1's lean round tables filled beside its execution: under the
     // knob, and only where they are held as their records.
-    let lean_beside = super::wlfm::lean_beside()
+    let lean_beside = (pair || super::wlfm::lean_beside())
         && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
     let base_end: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let base_end_ref = &base_end;
@@ -6792,22 +6845,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 setup: now() - execute_from,
                 ..Level1Landing::default()
             };
-            // Under the knob, each wave's compressions go to a thread of their
-            // own that makes the round records and counts as they come.
-            let (lean_tx, lean_fill) = if lean_beside {
-                let (tx, rx) = mpsc::channel::<Vec<(u32, super::b3l::B3lValues)>>();
-                let fill = scope.spawn(move || {
-                    let mut fill = super::b3l_tables::LeanFillBeside::new(program);
-                    for wave in rx {
-                        on_program_pool(pool, || fill.feed(&wave));
-                    }
-                    let stats = fill.stats();
-                    (fill.finish(), stats)
-                });
-                (Some(tx), Some(fill))
-            } else {
-                (None, None)
-            };
+            let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, pool, lean_beside);
             hand_on_lean(&mut ex, lean_tx.as_ref());
             let mut landed = vec![false; npieces];
             let (mut waves_before, mut wave_secs_before) = (0usize, 0.0f64);
