@@ -28,7 +28,7 @@ at most `V` times, as long as `V + 2^16 · 2^27 · B < p`. For Goldilocks that h
 
 For `Balance.logUpUpTo N` (counted pulls, the LT ensembles) the condition is
 `count · N < p`; `interactionsFit_upTo_of_checks` proves it from a per-table bound
-(`TableBound`), and `goldilocks_fitsUpTo` does the arithmetic for `N ≤ 255`.
+(`TableBound`), and `goldilocks_fitsUpTo` does the arithmetic for `N ≤ 510`.
 
 Heights are stated as numbers of variables, `n` meaning `2^n` rows (`table_num_vars`); Clean
 counts rows, so the heights the model sees are `heightsOf numVars`.
@@ -112,7 +112,7 @@ theorem witness_interactionsFit [ComputableRingChar F] {ens : Ensemble F PublicI
 
 /-! ## Counted pulls
 
-`Balance.logUpUpTo N` (the LT ensembles, `N = 255`) also asks `count · N < p`, so that a pull of
+`Balance.logUpUpTo N` (every ensemble since counted pulls, `N = muMax = 510`) also asks `count · N < p`, so that a pull of
 multiplicity up to `N` is matched by a push. The uniform bound above, `2^16 · 2^27 · B`, is too
 coarse for that: the idealized static providers interact `2^16` times in their one row. So here
 each table gets its own bound `b component`, and only the tables of the ensemble count:
@@ -178,14 +178,14 @@ theorem witness_fitsUpTo [ComputableRingChar F] {ens : Ensemble F PublicIO}
 
 end Generic
 
-/-- For Goldilocks and pulls counted up to `255`: a verifier interacting with a channel at most
+/-- For Goldilocks and pulls counted up to `510`: a verifier interacting with a channel at most
 `2^20` times and tables whose per-row bounds add up to at most `2^28` are within the bound:
-`(2^20 + 2^55) · 255 < p`. -/
-theorem goldilocks_fitsUpTo {S V N : ℕ} (hS : S ≤ 2 ^ 28) (hV : V ≤ 2 ^ 20) (hN : N ≤ 255) :
+`(2^20 + 2^55) · 510 < p`. -/
+theorem goldilocks_fitsUpTo {S V N : ℕ} (hS : S ≤ 2 ^ 28) (hV : V ≤ 2 ^ 20) (hN : N ≤ 510) :
     (V + 2 ^ maxTableVars * S) * N < ringChar (F p) := by
   rw [ZMod.ringChar_zmod_n]
   calc (V + 2 ^ maxTableVars * S) * N
-      ≤ (2 ^ 20 + 2 ^ maxTableVars * 2 ^ 28) * 255 := by gcongr
+      ≤ (2 ^ 20 + 2 ^ maxTableVars * 2 ^ 28) * 510 := by gcongr
     _ < p := by decide
 
 /-- For Goldilocks, rows that interact with a channel at most `2^20` times and a verifier that

@@ -103,6 +103,9 @@ thread_local! {
     /// The page tables (PAGE_W) [`VmAirs::with_word_memory_at`] built on this
     /// thread: a test reads it around a frame.
     pub(crate) static PAGE_AIRS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The LOCAL_BYTES AIRs [`VmAirs::with_local_bytes`] built on this
+    /// thread: a test reads it around a frame.
+    pub(crate) static LOCAL_BYTES_AIRS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Re-exported for downstream hosts: the commitment type and the proof-options
@@ -1172,6 +1175,8 @@ impl VmAirs {
     /// after every other table in [`Self::air_refs`] order.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn with_local_bytes(&mut self, opts: &ProofOptions, count: usize) {
+        #[cfg(test)]
+        LOCAL_BYTES_AIRS_BUILT.with(|built| built.set(built.get() + count));
         self.local_bytes = (0..count)
             .map(|j| {
                 // A test's LOCAL_BYTES of another definition

@@ -106,6 +106,9 @@ syscall_numbers! {
     Jumpdest = 111 => JUMPDEST_SYSCALL_NUMBER,
     /// `x10` with its eight bytes reversed, written back to `x10`.
     Bswap64 = 112 => BSWAP64_SYSCALL_NUMBER,
+    /// One BLAKE2b compression (EIP-152's F) on the 27-word block at `x10`,
+    /// proven by the BLAKE2B table and its round table (`crate::blake2`).
+    Blake2b = 113 => BLAKE2B_SYSCALL_NUMBER,
 }
 
 /// BSWAP64 syscall `-24`: `x10` is replaced by `x10.swap_bytes()`; no memory is
@@ -129,6 +132,7 @@ pub use crate::arith::{
 /// `syscalls/src/sha256.rs`.
 pub const SHA256_SYSCALL_NUMBER: u64 = u64::MAX;
 
+pub use crate::blake2::BLAKE2B_SYSCALL_NUMBER;
 pub use crate::bn254::BN254_SYSCALL_NUMBER;
 pub use crate::fp381::{
     FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
@@ -343,6 +347,9 @@ pub enum Accelerator {
     Bn254,
     /// A code's JUMPDEST bitmap: one JUMPDEST row a 64 code bytes.
     Jumpdest,
+    /// A BLAKE2b compression: one BLAKE2B row a call and a BLAKE2B_ROUND row
+    /// a round.
+    Blake2b,
 }
 
 impl SyscallNumbers {
@@ -361,6 +368,7 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256Div => Some(Accelerator::Arith256Div),
             SyscallNumbers::Bn254 => Some(Accelerator::Bn254),
             SyscallNumbers::Jumpdest => Some(Accelerator::Jumpdest),
+            SyscallNumbers::Blake2b => Some(Accelerator::Blake2b),
             SyscallNumbers::Fp381 => Some(Accelerator::Fp381),
             SyscallNumbers::Fp254 => Some(Accelerator::Fp254),
             SyscallNumbers::Fp2Bls381 => Some(Accelerator::Fp2Bls381),
@@ -914,6 +922,12 @@ impl Instruction {
                         )
                         .map_err(ExecutionError::Jumpdest)?;
                     }
+                    SyscallNumbers::Blake2b => {
+                        // BLAKE2B(-6): x10 = the 27-word block, h replaced; see
+                        // `crate::blake2`.
+                        crate::blake2::run_call(memory, registers.read(10)?)
+                            .map_err(ExecutionError::Blake2b)?;
+                    }
                     SyscallNumbers::Fp381
                     | SyscallNumbers::Fp2Bls381
                     | SyscallNumbers::Fp254
@@ -1086,6 +1100,8 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         | SyscallNumbers::Fp254
         | SyscallNumbers::Fp2Bn254 => (r(11), r(12), None),
         SyscallNumbers::Sha256 => (r(10), r(11), None),
+        // The block's address; no second operand.
+        SyscallNumbers::Blake2b => (r(10), 0, None),
         // The call's rows (bitmap words) and its byte count, for the counters.
         SyscallNumbers::Jumpdest => (crate::jumpdest::bitmap_words(r(12)), r(12), None),
         // The value before and after; the swapped value is x10's write-back.
@@ -1287,6 +1303,8 @@ pub enum ExecutionError {
     Bn254(crate::bn254::Bn254Refusal),
     #[error("{0}")]
     Jumpdest(crate::jumpdest::JumpdestRefusal),
+    #[error("{0}")]
+    Blake2b(crate::blake2::Blake2Refusal),
 }
 
 // =============================================================================
