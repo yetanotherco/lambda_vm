@@ -56,56 +56,42 @@ pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
 }
 
 /// A record kind's capacity: the tallest log height its typed phase-C body is compiled at (the
-/// slot's `shape.num_vars`). The 160-bit suite covers production chunk limits and the
-/// reachable heights of unchunked tables under their class's stack envelope. The 128-bit
-/// suite keeps the observed maxima from the 51 v0.3.1 statements
-/// (`route2_routing::tests::route2_kind_heights_of_fresh_statements`).
+/// slot's `shape.num_vars`). It covers the production chunk limits and the reachable heights
+/// of unchunked tables under their class's stack envelope.
 pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
-    #[cfg(feature = "route2-160")]
-    {
-        use crate::block_whir::slot_plan::{CAP, GROUP_CELLS};
-        use crate::call_tables::{
-            ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_MAX_VARS, FIELD_CALL_MAX_VARS,
-        };
-        use crate::tables::{decode, ecrec_w, sha256};
+    use crate::block_whir::slot_plan::{CAP, GROUP_CELLS};
+    use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_MAX_VARS, FIELD_CALL_MAX_VARS};
+    use crate::tables::{decode, ecrec_w, sha256};
 
-        // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
-        // so bound their typed bodies by the cells their class can open.
-        match kind {
-            "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => {
-                return Some(ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize);
-            }
-            "BLAKE2B" => return Some(crate::tables::blake2b::CALL_CUT_LOG2),
-            "BLAKE2B_ROUND" => return Some(crate::tables::blake2b::ROUND_CUT_LOG2),
-            "BN254" => return Some(BN254_CALL_MAX_VARS),
-            "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
-                return Some(crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize);
-            }
-            "DECODE" => return Some(((1usize << CAP) / decode::cols::NUM_COLUMNS).ilog2() as usize),
-            "ECREC_W" => {
-                return Some((GROUP_CELLS / ecrec_w::cols::NUM_COLUMNS as u128).ilog2() as usize);
-            }
-            "FP254" => return Some(FIELD_CALL_MAX_VARS),
-            "SHA256" => return Some(sha256::CUT_LOG2),
-            _ => {}
-        }
-    }
+    // Use the block producer's cuts. DECODE and ECREC_W are unchunked,
+    // so bound their typed bodies by the cells their class can open.
     Some(match kind {
         "HALT" => 0,
         "KECCAK_RC" => 5,
         "REGISTER" | "SHA256_K" => 6,
-        "BN254" => 10,
-        "ECREC_W" | "SHA256" => 11,
-        "DVRM" => 13,
+        "ARITH256" | "ARITH256_DIV" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
+        #[cfg(feature = "route2-160")]
+        "ARITH256_WIDE" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
+        #[cfg(feature = "route2-160")]
+        "BLAKE2B" => crate::tables::blake2b::CALL_CUT_LOG2,
+        #[cfg(feature = "route2-160")]
+        "BLAKE2B_ROUND" => crate::tables::blake2b::ROUND_CUT_LOG2,
+        "BN254" => BN254_CALL_MAX_VARS,
+        "DECODE" => ((1usize << CAP) / decode::cols::NUM_COLUMNS).ilog2() as usize,
+        "ECREC_W" => (GROUP_CELLS / ecrec_w::cols::NUM_COLUMNS as u128).ilog2() as usize,
+        "FP254" => FIELD_CALL_MAX_VARS,
+        "SHA256" => sha256::CUT_LOG2,
         "JUMPDEST_STEP" => 14,
-        "ARITH256_DIV" | "FP254" => 15,
         "KECCAK_RND" | "LOCAL_BYTES" => 16,
-        "ARITH256" | "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND"
+        "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND"
         | "SHA256_SCHEDULE" => 17,
-        "BRANCH" | "FP2_254" | "FP2_381" | "FP381" => 18,
-        "BSWAP64" | "CPU32" | "MEM_STORE2W" | "PAGE_P" | "PAGE_Z" => 19,
-        "BITWISE" | "BYTEWISE" | "COPY_W" | "LT" | "MEM_STOREW" => 20,
-        "CPU" | "DECODE" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8"
+        "FP2_254" | "FP2_381" | "FP381" => 18,
+        "BSWAP64" | "PAGE_P" | "PAGE_Z" => 19,
+        "BITWISE" | "COPY_W" => 20,
+        "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
+            crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize
+        }
+        "CPU" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8"
         | "MEM_LOADW" | "MEM_STORE8" | "MUL" | "SHIFT" => 21,
         "PAGE_W" => 15,
         _ => return None,

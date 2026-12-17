@@ -916,7 +916,7 @@ fn route2_refuses_grouped_local_members_before_emission() {
     );
 }
 
-#[cfg(all(test, feature = "route2-160"))]
+#[cfg(test)]
 #[test]
 fn route2_admits_production_dvrm_and_arith256_heights() {
     let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
