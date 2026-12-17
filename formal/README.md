@@ -3,9 +3,11 @@
 Lean 4 project that models the Lambda VM arithmetization in
 [Clean](https://github.com/Verified-zkEVM/clean) and proves it against `spec/`.
 
-What it covers: the AIR tables, the LogUp buses (Clean "channels") and the
-semantic specification of each table. What it does not cover: the STARK /
-FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
+What it covers: the AIR tables, the LogUp buses (Clean "channels"), the
+semantic specification of each table, and some of the verifier's checks (see
+`LambdaVM/Verifier/`, which includes the sumcheck, the zerocheck and GKR in
+their plain form). What it does not cover: the batched forms the block
+verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
 
 ## Layout
 
@@ -82,6 +84,32 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   about active rows once a component pulls from ALU. `LtStaged.lean` is the
   counted-pulls ensemble, and `DvrmStaged.lean` the one that orders a single
   bus by class of message (both below).
+- `LambdaVM/Verifier/` — checks of `verify_block_whir` (`prover/src/block_whir/verifier.rs`)
+  against the Clean model, with WHIR and hashes taken as given and
+  challenges drawn uniformly from the extension field `K`. `LogUp.lean`: if the
+  buses do not balance, the fraction-sum check passes for at most `(n·L + n)·|K|`
+  of the `|K|²` challenge pairs; if they do, it passes at every pair with no
+  zero denominator. `Witness.lean`: the same
+  for a Clean witness, its balance being `witness.Balanced Balance.logUp`.
+  `Statement.lean`: the table-count and height checks give `InteractionsFit`,
+  also for counted pulls (`Balance.logUpUpTo N`), from a per-table bound.
+  `Commit.lean`, `CommitWitness.lean`: the check against the public output
+  (`compute_commit_bus_offset`, any start index) is a LogUp check; in a balanced
+  witness the tables send exactly the published bytes. `Fixed.lean`: multilinear
+  Schwartz-Zippel, so a committed fixed column that differs from the verifier's
+  passes its check with probability at most `n/|K|`. `EqExample.lean`: an
+  integration test on the EQ ensemble. `Sumcheck.lean`: a false sum is accepted
+  with probability at most `n·d/|K|`. `Zerocheck.lean`: a table that breaks one
+  of its component's constraints on some row passes the zerocheck with
+  probability at most `(m + n + n·(d+1))/|K|`. `Gkr.lean`: the root of a
+  fraction tree is the sum of its leaves, a wrong root is accepted with
+  probability at most `Σ_{k<n} (3k+2)/|K| = n·(3n+1)/(2·|K|)`, and the check on
+  the true roots is the LogUp check on the leaves of `Witness.lean`, or the
+  COMMIT check of `Commit.lean` for the global trees. Each of the three also proves
+  completeness: the honest prover is always accepted. These three model the plain
+  protocols (`crypto/multilinear/src/{sumcheck,zerocheck,gkr}.rs`), not the
+  batched ones of the block verifier (lockstep GKR, one constraint sumcheck
+  per group).
 - `LambdaVM/Tables/ShiftCore.lean` and `Shift.lean` — the SHIFT chip. `ShiftCore`
   is the two-phase shift argument of `spec/src/shift.toml` on naturals (HWSL
   per limb, then whole limbs, left and right, logical and arithmetic), ending in

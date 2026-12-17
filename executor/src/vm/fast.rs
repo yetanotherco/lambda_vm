@@ -493,6 +493,12 @@ impl FastExecutor {
         self.budget.set_jumpdest_cap(max_rows);
     }
 
+    /// The run's BLAKE2b caps from now on, instead of a block's
+    /// ([`crate::blake2::Blake2Budget`]).
+    pub fn set_blake2_caps(&mut self, max_calls: u64, max_rounds: u64) {
+        self.budget.set_blake2_caps(max_calls, max_rounds);
+    }
+
     /// Counts every ECALL a state-only run takes from now on, by syscall
     /// number (`advance_state`); no other run counts them.
     pub fn enable_ecall_counts(&mut self) {

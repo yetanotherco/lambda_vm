@@ -75,6 +75,12 @@ impl Executor {
         self.budget.set_jumpdest_cap(max_rows);
     }
 
+    /// The run's BLAKE2b caps from now on, instead of a block's
+    /// ([`crate::blake2::Blake2Budget`]).
+    pub fn set_blake2_caps(&mut self, max_calls: u64, max_rounds: u64) {
+        self.budget.set_blake2_caps(max_calls, max_rounds);
+    }
+
     /// [`Executor::new`] on the given access paths (the default is
     /// [`ExecPaths::FAST`]): what a test compares the paths with.
     pub fn new_with_paths(
@@ -283,12 +289,14 @@ impl Executor {
 const LAST_WORD: u64 = 0u64.wrapping_sub(4);
 
 /// A run's calls whose tables a block caps, each against its caps: the bn254
-/// multiplications' calls and steps, and the JUMPDEST calls' rows. Every
+/// multiplications' calls and steps, the JUMPDEST calls' rows, and the
+/// BLAKE2b calls and their rounds. Every
 /// engine takes an ECALL into it before the call runs ([`step`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallBudget {
     pub bn254: crate::bn254::Bn254Budget,
     pub jumpdest: crate::jumpdest::JumpdestBudget,
+    pub blake2: crate::blake2::Blake2Budget,
 }
 
 impl CallBudget {
@@ -297,6 +305,7 @@ impl CallBudget {
         Self {
             bn254: crate::bn254::Bn254Budget::unlimited(),
             jumpdest: crate::jumpdest::JumpdestBudget::unlimited(),
+            blake2: crate::blake2::Blake2Budget::unlimited(),
         }
     }
 
@@ -312,6 +321,13 @@ impl CallBudget {
         let rows = self.jumpdest.taken();
         self.jumpdest = crate::jumpdest::JumpdestBudget::with_cap(max_rows);
         self.jumpdest.restore(rows);
+    }
+
+    /// The BLAKE2b caps from now on, the calls and rounds taken kept.
+    pub fn set_blake2_caps(&mut self, max_calls: u64, max_rounds: u64) {
+        let (calls, rounds) = self.blake2.taken();
+        self.blake2 = crate::blake2::Blake2Budget::with_caps(max_calls, max_rounds);
+        self.blake2.restore(calls, rounds);
     }
 
     /// Takes the ECALL at hand (`registers` before it) into its budget, if
@@ -332,6 +348,10 @@ impl CallBudget {
             self.jumpdest
                 .take(registers.read(12)?)
                 .map_err(ExecutionError::Jumpdest)?;
+        } else if number == crate::blake2::BLAKE2B_SYSCALL_NUMBER {
+            self.blake2
+                .take(memory, registers.read(10)?)
+                .map_err(ExecutionError::Blake2b)?;
         }
         Ok(())
     }

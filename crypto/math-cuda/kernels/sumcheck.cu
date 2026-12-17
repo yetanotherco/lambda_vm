@@ -1611,6 +1611,108 @@ __device__ __forceinline__ void gkr_gruen_finish_body(uint64_t *__restrict__ p,
 // `0/1` and writes nothing, as `gkr_cell` does for today's halves. No address past a stored run is
 // formed.
 
+// The two-layer rounds' ext3 product: the same raw limbs as `ext3::mul`, its three u128 sums as
+// 32-bit carry chains and the reduction as `sub.cc`/`addc` (KAT'd bit-identical over 4.19 M
+// inputs including overflow count 2; the round tests compare it limb for limb). Round 0 of a
+// step is ALU-bound (0.86x with it); the folding rounds are memory-bound. Off the card (the host
+// KAT's shim) it is `ext3::mul` itself.
+namespace gkr2_ext3 {
+#ifdef __CUDA_ARCH__
+
+__device__ __forceinline__ uint64_t reduce128(uint64_t lo, uint64_t hi) {
+    uint32_t r0, r1;
+    asm("{\n\t"
+        ".reg .u32 t0, t1, m, u0, u1, c;\n\t"
+        "sub.cc.u32  t0, %2, %5;\n\t"
+        "subc.cc.u32 t1, %3, 0;\n\t"
+        "subc.u32    m, 0, 0;\n\t"
+        "sub.cc.u32  t0, t0, m;\n\t"
+        "subc.u32    t1, t1, 0;\n\t"
+        "sub.cc.u32  u0, 0, %4;\n\t"
+        "subc.u32    u1, %4, 0;\n\t"
+        "add.cc.u32  t0, t0, u0;\n\t"
+        "addc.cc.u32 t1, t1, u1;\n\t"
+        "addc.u32    c, 0, 0;\n\t"
+        "neg.s32     m, c;\n\t"
+        "add.cc.u32  %0, t0, m;\n\t"
+        "addc.u32    %1, t1, 0;\n\t"
+        "}"
+        : "=r"(r0), "=r"(r1)
+        : "r"((uint32_t)lo), "r"((uint32_t)(lo >> 32)), "r"((uint32_t)hi),
+          "r"((uint32_t)(hi >> 32)));
+    return ((uint64_t)r1 << 32) | r0;
+}
+
+__device__ __forceinline__ uint64_t dot3(uint64_t a0, uint64_t b0, uint64_t a1, uint64_t b1,
+                                         uint64_t a2, uint64_t b2) {
+    uint64_t lo0 = a0 * b0, hi0 = __umul64hi(a0, b0);
+    uint64_t lo1 = a1 * b1, hi1 = __umul64hi(a1, b1);
+    uint64_t lo2 = a2 * b2, hi2 = __umul64hi(a2, b2);
+    uint32_t r0, r1, r2, r3, r4;
+    asm("{\n\t"
+        "add.cc.u32 %0, %5, %9;\n\taddc.cc.u32 %1, %6, %10;\n\t"
+        "addc.cc.u32 %2, %7, %11;\n\taddc.cc.u32 %3, %8, %12;\n\taddc.u32 %4, 0, 0;\n\t"
+        "add.cc.u32 %0, %0, %13;\n\taddc.cc.u32 %1, %1, %14;\n\t"
+        "addc.cc.u32 %2, %2, %15;\n\taddc.cc.u32 %3, %3, %16;\n\taddc.u32 %4, %4, 0;\n\t}"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3), "=r"(r4)
+        : "r"((uint32_t)lo0), "r"((uint32_t)(lo0 >> 32)), "r"((uint32_t)hi0),
+          "r"((uint32_t)(hi0 >> 32)), "r"((uint32_t)lo1), "r"((uint32_t)(lo1 >> 32)),
+          "r"((uint32_t)hi1), "r"((uint32_t)(hi1 >> 32)), "r"((uint32_t)lo2),
+          "r"((uint32_t)(lo2 >> 32)), "r"((uint32_t)hi2), "r"((uint32_t)(hi2 >> 32)));
+    uint64_t red = reduce128(((uint64_t)r1 << 32) | r0, ((uint64_t)r3 << 32) | r2);
+    uint32_t q0 = (uint32_t)red, q1 = (uint32_t)(red >> 32);
+    // EPSILON^2 = 0xfffffffe00000001, added once if r4 >= 1 and again if r4 >= 2, each through
+    // `add_no_canonicalize` (an EPSILON bump on carry).
+    asm("{\n\t.reg .u32 a0, a1, m, k;\n\t.reg .pred p;\n\t"
+        "setp.ne.u32 p, %2, 0;\n\tselp.u32 a0, 1, 0, p;\n\tselp.u32 a1, 0xfffffffe, 0, p;\n\t"
+        "add.cc.u32 %0, %0, a0;\n\taddc.cc.u32 %1, %1, a1;\n\taddc.u32 k, 0, 0;\n\tneg.s32 m, k;\n\t"
+        "add.cc.u32 %0, %0, m;\n\taddc.u32 %1, %1, 0;\n\t"
+        "setp.gt.u32 p, %2, 1;\n\tselp.u32 a0, 1, 0, p;\n\tselp.u32 a1, 0xfffffffe, 0, p;\n\t"
+        "add.cc.u32 %0, %0, a0;\n\taddc.cc.u32 %1, %1, a1;\n\taddc.u32 k, 0, 0;\n\tneg.s32 m, k;\n\t"
+        "add.cc.u32 %0, %0, m;\n\taddc.u32 %1, %1, 0;\n\t}"
+        : "+r"(q0), "+r"(q1)
+        : "r"(r4));
+    return ((uint64_t)q1 << 32) | q0;
+}
+
+#endif  // __CUDA_ARCH__
+
+__device__ __forceinline__ Fe3 mul(const Fe3 &x, const Fe3 &y) {
+#ifndef __CUDA_ARCH__
+    return ext3::mul(x, y);
+#else
+    uint64_t b1_2 = goldilocks::add(y.b, y.b);
+    uint64_t b2_2 = goldilocks::add(y.c, y.c);
+    uint64_t c0 = dot3(x.a, y.a, x.b, b2_2, x.c, b1_2);
+    uint64_t c1 = dot3(x.a, y.b, x.b, y.a, x.c, b2_2);
+    uint64_t c2 = dot3(x.a, y.c, x.b, y.b, x.c, y.a);
+    return ext3::make(c0, c1, c2);
+#endif
+}
+
+}  // namespace gkr2_ext3
+
+__device__ __forceinline__ Fe3 gkr2_mul(const Fe3 &x, const Fe3 &y) { return gkr2_ext3::mul(x, y); }
+
+// `gkr2_ext3::mul` beside `ext3::mul` over `n` pairs, for the raw-limb test
+// (`gkr::gkr2_ext3_mul_check`).
+extern "C" __global__ void gkr2_ext3_mul_check(const uint64_t *__restrict__ a,
+                                               const uint64_t *__restrict__ b, uint64_t n,
+                                               uint64_t *__restrict__ got,
+                                               uint64_t *__restrict__ want) {
+    for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += (uint64_t)gridDim.x * blockDim.x) {
+        const Fe3 x = load_ext(a + i * 3), y = load_ext(b + i * 3);
+        const Fe3 g = gkr2_ext3::mul(x, y), w = ext3::mul(x, y);
+        got[i * 3] = g.a;
+        got[i * 3 + 1] = g.b;
+        got[i * 3 + 2] = g.c;
+        want[i * 3] = w.a;
+        want[i * 3 + 1] = w.b;
+        want[i * 3 + 2] = w.c;
+    }
+}
+
 template <bool REAL>
 __device__ __forceinline__ bool gkr2_stored(bool upper, uint64_t i, uint64_t stored) {
     return !REAL || !upper || i < stored;
@@ -1642,8 +1744,8 @@ __device__ __forceinline__ void gkr2_factor(uint64_t *f, uint64_t at, bool upper
         Fe3 b = gkr2_cell<REAL>(f, at, upper, den, x + quarter, stored);
         Fe3 c = gkr2_cell<REAL>(f, at, upper, den, x + 2 * quarter, stored);
         Fe3 d = gkr2_cell<REAL>(f, at, upper, den, x + 3 * quarter, stored);
-        lo = ext3::add(a, ext3::mul(s, ext3::sub(c, a)));
-        hi = ext3::add(b, ext3::mul(s, ext3::sub(d, b)));
+        lo = ext3::add(a, gkr2_mul(s, ext3::sub(c, a)));
+        hi = ext3::add(b, gkr2_mul(s, ext3::sub(d, b)));
         if (gkr2_stored<REAL>(upper, x, stored)) gkr2_store(f, at + x, lo);
         if (gkr2_stored<REAL>(upper, x + quarter, stored)) gkr2_store(f, at + x + quarter, hi);
     } else {
@@ -1661,9 +1763,9 @@ struct Gkr2Quad {
 __device__ __forceinline__ Gkr2Quad gkr2_prod(const Fe3 &lo_a, const Fe3 &hi_a, const Fe3 &lo_b,
                                               const Fe3 &hi_b) {
     Gkr2Quad r;
-    r.v0 = ext3::mul(lo_a, lo_b);
-    r.v1 = ext3::mul(hi_a, hi_b);
-    r.c2 = ext3::mul(ext3::sub(hi_a, lo_a), ext3::sub(hi_b, lo_b));
+    r.v0 = gkr2_mul(lo_a, lo_b);
+    r.v1 = gkr2_mul(hi_a, hi_b);
+    r.c2 = gkr2_mul(ext3::sub(hi_a, lo_a), ext3::sub(hi_b, lo_b));
     return r;
 }
 
@@ -1740,14 +1842,14 @@ __device__ __forceinline__ void gkr2_round_body(
             gkr2_factor<REAL>(p, hi_at, true, false, x, quarter, fold, s, stored, ph_lo, ph_hi);
             gkr2_factor<REAL>(q, lo_at, false, true, x, quarter, fold, s, 0, ql_lo, ql_hi);
             gkr2_factor<REAL>(q, hi_at, true, true, x, quarter, fold, s, stored, qh_lo, qh_hi);
-            w = ext3::mul(load_ext(e_hi + (x >> low) * 3), load_ext(e_lo + (x & mask) * 3));
+            w = gkr2_mul(load_ext(e_hi + (x >> low) * 3), load_ext(e_lo + (x & mask) * 3));
         }
         // Y'_r = (w·q_r)·q_{r+2}, the partner's.
         const Gkr2Quad y =
-            gkr2_prod(ext3::mul(w, ql_lo), ext3::mul(w, ql_hi), qh_lo, qh_hi);
+            gkr2_prod(gkr2_mul(w, ql_lo), gkr2_mul(w, ql_hi), qh_lo, qh_hi);
         // Z_r = q_{r+2}·(p_r + h·q_r) + p_{r+2}·q_r.
-        const Fe3 b_lo = ext3::add(pl_lo, ext3::mul(h, ql_lo));
-        const Fe3 b_hi = ext3::add(pl_hi, ext3::mul(h, ql_hi));
+        const Fe3 b_lo = ext3::add(pl_lo, gkr2_mul(h, ql_lo));
+        const Fe3 b_hi = ext3::add(pl_hi, gkr2_mul(h, ql_hi));
         const Gkr2Quad z = gkr2_qadd(gkr2_prod(qh_lo, qh_hi, b_lo, b_hi),
                                      gkr2_prod(ph_lo, ph_hi, ql_lo, ql_hi));
         Gkr2Quad u;
@@ -1767,7 +1869,7 @@ __device__ __forceinline__ void gkr2_round_body(
                 uv = ext3::add(uv, ud);
                 ud = ext3::add(ud, udd);
             }
-            const Fe3 m = ext3::mul(zv, uv);
+            const Fe3 m = gkr2_mul(zv, uv);
             volatile uint64_t *at = sacc + (uint64_t)(t * 3) * nb + tid;
             at[0] = goldilocks::add(at[0], m.a);
             at[nb] = goldilocks::add(at[nb], m.b);
@@ -1810,6 +1912,7 @@ GKR2_ROUND(gkr2_round_real, true)
     }
 GKR2_ROUND_SLOT(gkr2_round_slot, false)
 GKR2_ROUND_SLOT(gkr2_round_real_slot, true)
+
 
 // `H(0)` of a round, after it: one thread a cube index reads the eight factors' cells at `t = 0`
 // (the halves the round folded and wrote back, or the layer's own in a round without a fold) and
