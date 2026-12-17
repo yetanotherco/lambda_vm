@@ -1,11 +1,6 @@
 //! Box-only diagnostics for fixed leaves over one globally labelled base proof.
 
-use std::{
-    path::Path,
-    process::Command,
-    sync::OnceLock,
-    time::Instant,
-};
+use std::{path::Path, process::Command, sync::OnceLock, time::Instant};
 
 use multilinear::{gpu, stacked_eval::commit_card_bytes, whir_commit::Commitment};
 use stark::multilinear_table::global_layout;
@@ -13,6 +8,7 @@ use stark::multilinear_table::global_layout;
 use super::*;
 use crate::lfm::{
     b3l_tables::{B3lAirs, B3lShape},
+    program_cache::ProgramKey,
     whir_block::{Shapes, block_leaf_arena},
     wlfm::{self, ProgramRows, TableSource, WlfmAirs, WlfmProving, WlfmShape},
     wlfm_leg::child_planning,
@@ -20,6 +16,9 @@ use crate::lfm::{
 
 #[path = "giant_leaf_join_poc.rs"]
 mod join;
+
+#[path = "giant_leaf_session.rs"]
+mod session;
 
 const ROW_LIMIT: usize = 55_000_000;
 const TEST_NAME: &str = "lfm::levels::giant_leaf_poc::giant_leaf_poc";
@@ -86,7 +85,9 @@ fn chains(
 }
 
 fn env_path(name: &str) -> Result<std::path::PathBuf, String> {
-    std::env::var_os(name).map(Into::into).ok_or_else(|| format!("missing {name}"))
+    std::env::var_os(name)
+        .map(Into::into)
+        .ok_or_else(|| format!("missing {name}"))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
@@ -241,7 +242,10 @@ fn giant_leaf_poc() -> Result<(), String> {
         );
     }
     let cuts = match std::env::var("GIANT_CUTS") {
-        Ok(cuts) => cuts.split(',').map(str::parse).collect::<Result<Vec<usize>, _>>()
+        Ok(cuts) => cuts
+            .split(',')
+            .map(str::parse)
+            .collect::<Result<Vec<usize>, _>>()
             .map_err(|e| e.to_string())?,
         Err(std::env::VarError::NotPresent) => join::Block::from_env()?.cuts.to_vec(),
         Err(e) => return Err(e.to_string()),
@@ -251,42 +255,106 @@ fn giant_leaf_poc() -> Result<(), String> {
         .map(|v| v.parse::<usize>())
         .transpose()
         .map_err(|e| e.to_string())?;
+    if let Some(socket) = std::env::var_os("GIANT_RESIDENT_PEER") {
+        let mut cache = LeafCache::resident(cuts.len() - 1);
+        return session::serve(socket.as_ref(), |request| {
+            let (leaf, work) = request.split_once('\n').ok_or("malformed leaf request")?;
+            prove_worker(
+                &elf,
+                &cuts,
+                Path::new(work),
+                leaf.parse().map_err(|_| "malformed leaf index")?,
+                &mut cache,
+            )?;
+            card_settle("resident leaf handoff");
+            Ok(())
+        });
+    }
+    if let Some(work) = std::env::var_os("GIANT_WORKER") {
+        let leaf = selection.ok_or("the leaf worker requires its leaf index")?;
+        return prove_worker(&elf, &cuts, work.as_ref(), leaf, &mut LeafCache::default());
+    }
+    if let Some(socket) = std::env::var_os("GIANT_RESIDENT") {
+        if selection.is_some() || cuts != join::Block::from_env()?.cuts {
+            return Err("the resident driver requires the enrolled leaves in order".into());
+        }
+        let peer = session::Peer::start(socket.as_ref())?;
+        let mut cache = LeafCache::resident(cuts.len() - 1);
+        return session::serve(socket.as_ref(), |path| {
+            prove_block(
+                &elf,
+                &cuts,
+                None,
+                Some(Path::new(path)),
+                &mut cache,
+                Some(&peer),
+            )
+        });
+    }
     let join_path = std::env::var_os("GIANT_JOIN");
+    prove_block(
+        &elf,
+        &cuts,
+        selection,
+        join_path.as_deref().map(Path::new),
+        &mut LeafCache::default(),
+        None,
+    )
+}
+
+fn prove_worker(
+    elf: &[u8],
+    cuts: &[usize],
+    work: &Path,
+    leaf: usize,
+    cache: &mut LeafCache,
+) -> Result<(), String> {
+    let (format, options, _) = default_block_base()?;
+    let (base, roots): BaseSnapshot =
+        rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(&work.join("base"))?)
+            .map_err(|e| e.to_string())?;
+    let plan = fixed_level_plan(
+        elf.into(),
+        &options,
+        &format,
+        base.statement(),
+        &roots,
+        FixedRequest::Require,
+    )?
+    .with_fixed_leaf_cuts(cuts)?;
+    let (_budget, budget) = leaf_budget()?;
+    let (child, proof) = timed_leaf(&plan, &base, cuts, leaf, 1, budget, cache)?;
+    let a = child.artifacts;
+    let transfer = LeafTransfer {
+        proof,
+        program_id: a.program_id,
+        lfm_chunks: a.lfm_chunks,
+        b3l: a.b3l,
+        roots: a.stacks.into_iter().flat_map(|s| s.roots).collect(),
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&transfer).map_err(|e| e.to_string())?;
+    write(&work.join(format!("leaf-{leaf}")), &bytes)
+}
+
+fn prove_block(
+    elf: &[u8],
+    cuts: &[usize],
+    selection: Option<usize>,
+    join_path: Option<&Path>,
+    cache: &mut LeafCache,
+    peer: Option<&session::Peer>,
+) -> Result<(), String> {
     if join_path.is_some() && (selection.is_some() || cuts != join::Block::from_env()?.cuts) {
         return Err("the joined run requires the enrolled leaves in order".into());
     }
-
     let (format, options, block_options) = default_block_base()?;
-    if let Some(work) = std::env::var_os("GIANT_WORKER") {
-        let leaf = selection.ok_or("the leaf worker requires its leaf index")?;
-        let work = Path::new(&work);
-        let (base, roots): BaseSnapshot =
-            rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(&work.join("base"))?)
-                .map_err(|e| e.to_string())?;
-        let plan = fixed_level_plan(
-            elf.as_slice().into(), &options, &format, base.statement(), &roots, FixedRequest::Require,
-        )?
-        .with_fixed_leaf_cuts(&cuts)?;
-        let (_budget, budget) = leaf_budget()?;
-        let (child, proof) = timed_leaf(&plan, &base, &cuts, leaf, 1, budget)?;
-        let a = child.artifacts;
-        let transfer = LeafTransfer {
-            proof,
-            program_id: a.program_id,
-            lfm_chunks: a.lfm_chunks,
-            b3l: a.b3l,
-            roots: a.stacks.into_iter().flat_map(|s| s.roots).collect(),
-        };
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&transfer).map_err(|e| e.to_string())?;
-        return write(&work.join(format!("leaf-{leaf}")), &bytes);
-    }
     let input = read(&env_path("BLOCK_WHIR_INPUT")?)?;
     let started = Instant::now();
     let roots = OnceLock::new();
     let base_start = Instant::now();
     let base_fallbacks = Fallbacks::read();
     let (base, _) = crate::block_whir::prove_block_whir_local_observed_groups(
-        &elf,
+        elf,
         &input,
         &options,
         &format,
@@ -309,7 +377,7 @@ fn giant_leaf_poc() -> Result<(), String> {
     }
     let (_budget, budget) = leaf_budget()?;
     let plan = fixed_level_plan(
-        elf.as_slice().into(),
+        elf.into(),
         &options,
         &format,
         base.statement(),
@@ -322,7 +390,7 @@ fn giant_leaf_poc() -> Result<(), String> {
         fixed_level1_admitted(&fixed)?;
         let fixed = rows_by_chip(&shape(&plan, &fixed, ChainKind::FixedClosing)?);
         let ordinary = fixed_level_plan(
-            elf.as_slice().into(),
+            elf.into(),
             &options,
             &format,
             base.statement(),
@@ -338,9 +406,8 @@ fn giant_leaf_poc() -> Result<(), String> {
         println!("GIANT CHIP ordinary={ordinary:?} fixed={fixed:?}");
     }
 
-    let plan = plan.with_fixed_leaf_cuts(&cuts)?;
+    let plan = plan.with_fixed_leaf_cuts(cuts)?;
     if let Some(path) = join_path {
-        let path = Path::new(&path);
         let work = path.with_extension("work");
         std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         let base_chains = chains(&base.proof, &base.prepared);
@@ -349,17 +416,25 @@ fn giant_leaf_poc() -> Result<(), String> {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| e.to_string())?;
         write(&work.join("base"), &bytes)?;
         drop(bytes);
-        let leaves = prove_waves(&plan, &snapshot.0, &cuts, budget, &work)?;
+        let leaves = prove_waves(&plan, &snapshot.0, cuts, budget, &work, cache, peer)?;
         drop(snapshot);
-        join::prove(&plan, &statement, leaves, budget, path, started, base_chains)?;
+        join::prove(
+            &plan,
+            &statement,
+            leaves,
+            budget,
+            path,
+            started,
+            base_chains,
+        )?;
         return Ok(());
     }
 
     if let Some(leaf) = selection {
-        timed_leaf(&plan, &base, &cuts, leaf, 0, budget)?;
+        timed_leaf(&plan, &base, cuts, leaf, 0, budget, cache)?;
     } else {
         for leaf in 0..cuts.len() - 1 {
-            screened_program(&plan, &cuts, leaf, 0, budget)?;
+            screen_leaf(&plan, &plan.leaf_program(leaf)?, leaf, budget)?;
             let _ = crate::alloc_purge::purge_now();
         }
     }
@@ -372,26 +447,146 @@ fn leaf_budget() -> Result<(BudgetRelease, u64), String> {
     Ok((guard, take_levels_budget(Some(reading.total))?))
 }
 
-fn screened_program(
+#[derive(Default)]
+struct LeafCache {
+    slots: Vec<Option<LeafEntry>>,
+}
+
+struct LeafEntry {
+    key: ProgramKey,
+    program: LfmProgram,
+    marks: Vec<u32>,
+    prebuild: WlfmPrebuild,
+}
+
+impl LeafCache {
+    fn resident(leaves: usize) -> Self {
+        Self {
+            slots: (0..leaves).map(|_| None).collect(),
+        }
+    }
+}
+
+fn leaf_key(plan: &WhirBlockPlan, cuts: &[usize], leaf: usize) -> Result<ProgramKey, String> {
+    let (format, options, _) = default_block_base()?;
+    let labels: Vec<_> = (0..plan.num_groups())
+        .map(|g| plan.commit_label(g))
+        .collect();
+    let format = format!("{format:?}/{options:?}");
+    let geometry = format!("{cuts:?}/{leaf}/{labels:?}/{}", leaf == plan.carrier());
+    let settings = format!(
+        "{:?}/{:?}/{:?}/{:?}/{:?}/{:?}",
+        level_rate(),
+        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
+        level_rounds(plan),
+        wlfm::chunk_log(),
+        wlfm::narrow_commit(),
+        wlfm::chip_records(),
+    );
+    // The process pins the executing build. The base key covers the ELF,
+    // ordered classes/profile and prepared-stack digest. The exact statement
+    // ID conservatively restricts reuse to this enrollment's statement.
+    plan.r2_fixed_program_key(
+        "giant-leaf-1",
+        &[
+            crate::lfm::route2_key::KEY_SUITE,
+            format.as_bytes(),
+            geometry.as_bytes(),
+            settings.as_bytes(),
+            plan.id(),
+        ],
+    )
+    .ok_or("a resident leaf needs the fixed prepared-stack identity".into())
+}
+
+fn screen_leaf(
     plan: &WhirBlockPlan,
+    program: &LfmProgram,
+    leaf: usize,
+    budget: u64,
+) -> Result<(), String> {
+    let cost = price(&shape(plan, program, ChainKind::FixedClosing)?, budget)?;
+    if cost.rows > ROW_LIMIT || cost.peak > budget {
+        return Err(format!("leaf {leaf} exceeds the row or card gate"));
+    }
+    Ok(())
+}
+
+fn prepare_leaf(plan: &WhirBlockPlan, program: &LfmProgram) -> Result<WlfmPrebuild, String> {
+    prepare_as_level_bound(
+        LevelStop::DEFAULT,
+        1,
+        DEFAULT_BLOCK_LAST,
+        ChainKind::FixedClosing,
+        |rate, levers| {
+            prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
+        },
+    )
+}
+
+fn cached_leaf(
+    plan: &WhirBlockPlan,
+    base: &BlockWhirProof,
     cuts: &[usize],
     leaf: usize,
     card: usize,
     budget: u64,
-) -> Result<LfmProgram, String> {
-    let pair = cuts.windows(2).nth(leaf).ok_or("GIANT_PROVE names a missing leaf")?;
+    slot: Option<&mut Option<LeafEntry>>,
+) -> Result<(WlfmChild, WlfmProof), String> {
+    let pair = cuts
+        .windows(2)
+        .nth(leaf)
+        .ok_or("GIANT_PROVE names a missing leaf")?;
     let emit = Instant::now();
+    if let Some(slot) = slot {
+        let key = leaf_key(plan, cuts, leaf)?;
+        if let Some(entry) = slot.as_ref().filter(|entry| entry.key == key) {
+            println!(
+                "GIANT LEAF CACHE leaf={leaf} card={card} hit=true marks={}",
+                entry.marks.len()
+            );
+            screen_leaf(plan, &entry.program, leaf, budget)?;
+            return prove_partial(plan, base, leaf, &entry.program, || {
+                Ok(entry.prebuild.copy_closing_prebuild())
+            });
+        }
+        let (program, marks) = plan.leaf_program_marked(leaf)?;
+        fixed_level1_admitted(&program)?;
+        println!(
+            "GIANT LEAF {leaf} card={card} groups={}..{} emit_validate_secs={:.3}",
+            pair[0],
+            pair[1],
+            emit.elapsed().as_secs_f64()
+        );
+        println!("GIANT LEAF CACHE leaf={leaf} card={card} hit=false");
+        screen_leaf(plan, &program, leaf, budget)?;
+        let started = Instant::now();
+        let prebuild = prepare_leaf(plan, &program)?;
+        println!(
+            "GIANT LEAF CACHE BUILD leaf={leaf} secs={:.3}",
+            started.elapsed().as_secs_f64()
+        );
+        let entry = slot.insert(LeafEntry {
+            key,
+            program,
+            marks,
+            prebuild,
+        });
+        return prove_partial(plan, base, leaf, &entry.program, || {
+            Ok(entry.prebuild.copy_closing_prebuild())
+        });
+    }
+
     let program = plan.leaf_program(leaf)?;
     fixed_level1_admitted(&program)?;
     println!(
         "GIANT LEAF {leaf} card={card} groups={}..{} emit_validate_secs={:.3}",
-        pair[0], pair[1], emit.elapsed().as_secs_f64()
+        pair[0],
+        pair[1],
+        emit.elapsed().as_secs_f64()
     );
-    let cost = price(&shape(plan, &program, ChainKind::FixedClosing)?, budget)?;
-    if cost.rows > ROW_LIMIT || cost.peak > budget {
-        return Err(format!("leaf {leaf} exceeds the row or card gate"));
-    }
-    Ok(program)
+    screen_leaf(plan, &program, leaf, budget)?;
+    prove_partial(plan, base, leaf, &program, || prepare_leaf(plan, &program))
 }
 
 fn timed_leaf(
@@ -401,12 +596,20 @@ fn timed_leaf(
     leaf: usize,
     card: usize,
     budget: u64,
+    cache: &mut LeafCache,
 ) -> Result<(WlfmChild, WlfmProof), String> {
     let epoch = stark::prove_split::epoch_secs();
     let started = Instant::now();
     let fallbacks = Fallbacks::read();
-    let result = screened_program(plan, cuts, leaf, card, budget)
-        .and_then(|program| prove_partial(plan, base, leaf, &program));
+    let result = cached_leaf(
+        plan,
+        base,
+        cuts,
+        leaf,
+        card,
+        budget,
+        cache.slots.get_mut(leaf),
+    );
     let fell_back = fallbacks.report(&format!("leaf={leaf} card={card}"));
     println!(
         "GIANT LEAF WALL leaf={leaf} card={card} start={epoch:.6} end={:.6} secs={:.3}",
@@ -419,58 +622,86 @@ fn timed_leaf(
     result
 }
 
+fn worker_command() -> Result<Command, String> {
+    let mut worker = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+    worker
+        .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
+        .env("CUDA_VISIBLE_DEVICES", "1")
+        .env("LAMBDA_VM_TWO_CARD_SPLIT", "0")
+        .env_remove("GIANT_JOIN");
+    Ok(worker)
+}
+
 fn prove_waves(
     plan: &WhirBlockPlan,
     base: &BlockWhirProof,
     cuts: &[usize],
     budget: u64,
     work: &Path,
+    cache: &mut LeafCache,
+    resident: Option<&session::Peer>,
 ) -> Result<Vec<(WlfmChild, WlfmProof)>, String> {
     let mut leaves = Vec::with_capacity(cuts.len() - 1);
     for leaf in (0..cuts.len() - 1).step_by(2) {
         let started = Instant::now();
         let peer = leaf + 1;
+        let has_peer = peer < cuts.len() - 1;
         // Separate processes keep CUDA affinity, the single-card permit, and
         // process-wide fallback counters local to each Closing proof.
-        let mut worker = if peer < cuts.len() - 1 {
-            let log = std::fs::File::create(work.join(format!("leaf-{peer}.log")))
-                .map_err(|e| e.to_string())?;
-            let stderr = log.try_clone().map_err(|e| e.to_string())?;
-            Some(Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
-                .env("CUDA_VISIBLE_DEVICES", "1")
-                .env("LAMBDA_VM_TWO_CARD_SPLIT", "0")
-                .env_remove("GIANT_JOIN")
-                .env("GIANT_WORKER", work)
-                .env("GIANT_PROVE", peer.to_string())
-                .stdout(log)
-                .stderr(stderr)
-                .spawn()
-                .map_err(|e| e.to_string())?)
+        let pending = if let Some(resident) = resident.filter(|_| has_peer) {
+            Some(resident.submit(work, peer)?)
         } else {
             None
         };
-        let local = timed_leaf(plan, base, cuts, leaf, 0, budget);
-        let remote = worker.as_mut().map(|worker| read_peer(worker, work, plan, peer)).transpose();
+        let worker = if has_peer && pending.is_none() {
+            let log = std::fs::File::create(work.join(format!("leaf-{peer}.log")))
+                .map_err(|e| e.to_string())?;
+            let stderr = log.try_clone().map_err(|e| e.to_string())?;
+            Some(
+                worker_command()?
+                    .env("GIANT_WORKER", work)
+                    .env("GIANT_PROVE", peer.to_string())
+                    .stdout(log)
+                    .stderr(stderr)
+                    .spawn()
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let local = timed_leaf(plan, base, cuts, leaf, 0, budget, cache);
+        if let Some(pending) = pending {
+            session::Peer::finish(pending)?;
+        }
+        if let Some(mut worker) = worker {
+            let status = worker.wait().map_err(|e| e.to_string())?;
+            let log = work.join(format!("leaf-{peer}.log"));
+            print!("{}", String::from_utf8_lossy(&read(&log)?));
+            if !status.success() {
+                return Err(format!(
+                    "card 1 leaf {peer} failed ({status}); see {}",
+                    log.display()
+                ));
+            }
+        }
         leaves.push(local?);
-        leaves.extend(remote?);
-        println!("GIANT WAVE index={} secs={:.3}", leaf / 2, started.elapsed().as_secs_f64());
+        if has_peer {
+            leaves.push(read_peer(work, plan, peer)?);
+        }
+        println!(
+            "GIANT WAVE index={} secs={:.3}",
+            leaf / 2,
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(leaves)
 }
 
 fn read_peer(
-    worker: &mut std::process::Child,
     work: &Path,
     plan: &WhirBlockPlan,
     leaf: usize,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    let status = worker.wait().map_err(|e| e.to_string())?;
-    let log = work.join(format!("leaf-{leaf}.log"));
-    print!("{}", String::from_utf8_lossy(&read(&log)?));
-    if !status.success() {
-        return Err(format!("card 1 leaf {leaf} failed ({status}); see {}", log.display()));
-    }
     let transfer: LeafTransfer =
         rkyv::from_bytes::<_, rkyv::rancor::Error>(&read(&work.join(format!("leaf-{leaf}")))?)
             .map_err(|e| e.to_string())?;
@@ -483,7 +714,9 @@ fn read_peer(
         transfer.roots,
     )?;
     if artifacts.program_id != transfer.program_id {
-        return Err(format!("card 1 leaf {leaf} artifacts disagree with its program ID"));
+        return Err(format!(
+            "card 1 leaf {leaf} artifacts disagree with its program ID"
+        ));
     }
     Ok((
         WlfmChild {
@@ -500,23 +733,13 @@ fn prove_partial(
     base: &crate::block_whir::BlockWhirProof,
     leaf: usize,
     program: &LfmProgram,
+    prepare: impl FnOnce() -> Result<WlfmPrebuild, String>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
     let start = Instant::now();
     let arena = block_leaf_arena(plan, base, leaf)?;
     let arena_secs = start.elapsed().as_secs_f64();
     let start = Instant::now();
-    let mut pre = prepare_as_level_bound(
-        LevelStop::DEFAULT,
-        1,
-        DEFAULT_BLOCK_LAST,
-        ChainKind::FixedClosing,
-        |rate, levers| {
-            prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
-        },
-    )?;
-    if wlfm::narrow_commit() {
-        pre.hold_narrow_packs();
-    }
+    let pre = prepare()?;
     let prep_secs = start.elapsed().as_secs_f64();
     let reserved = gpu::ledger_reserved();
     gpu::reset_reserved_window();

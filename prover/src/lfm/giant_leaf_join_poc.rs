@@ -26,8 +26,14 @@ pub(super) struct Block {
 impl Block {
     pub fn from_env() -> Result<Self, String> {
         match std::env::var("GIANT_BLOCK").as_deref() {
-            Ok("26617684") => Ok(Self { height: 26617684, cuts: &[0, 21, 34] }),
-            Ok("26622548") => Ok(Self { height: 26622548, cuts: &[0, 36, 57, 68, 79, 91] }),
+            Ok("26617684") => Ok(Self {
+                height: 26617684,
+                cuts: &[0, 21, 34],
+            }),
+            Ok("26622548") => Ok(Self {
+                height: 26622548,
+                cuts: &[0, 36, 57, 68, 79, 91],
+            }),
             _ => Err("GIANT_BLOCK must name 26617684 or 26622548".into()),
         }
     }
@@ -153,7 +159,10 @@ pub(super) fn prove(
 ) -> Result<(), String> {
     let join_started = Instant::now();
     let before = Fallbacks::read();
-    let leaf_chains: Vec<_> = leaves.iter().map(|(_, p)| chains(&p.proof, &p.prepared)).collect();
+    let leaf_chains: Vec<_> = leaves
+        .iter()
+        .map(|(_, p)| chains(&p.proof, &p.prepared))
+        .collect();
     let children: Vec<_> = leaves.iter().map(|(child, _)| child).collect();
     let program = join_program(plan, &children)?;
     let cost = price(&shape(plan, &program, ChainKind::FixedClosing)?, budget)?;
@@ -167,9 +176,15 @@ pub(super) fn prove(
     let mut level = build(plan, &program, 1, false)?;
     let mut proof = execute(&program, &level, &arenas)?;
     let join_chains = chains(&proof.proof, &proof.prepared);
-    println!("GIANT JOIN secs={:.3} rows={} chains={join_chains}", join_started.elapsed().as_secs_f64(), cost.rows);
+    println!(
+        "GIANT JOIN secs={:.3} rows={} chains={join_chains}",
+        join_started.elapsed().as_secs_f64(),
+        cost.rows
+    );
     before.report("join");
-    let refusals = std::env::var_os("GIANT_REFUSALS").is_some().then_some((program, arenas));
+    let refusals = std::env::var_os("GIANT_REFUSALS")
+        .is_some()
+        .then_some((program, arenas));
     drop(leaves);
     let mut upper_chains = Vec::new();
 
@@ -184,10 +199,15 @@ pub(super) fn prove(
         drop(level);
         let _ = crate::alloc_purge::purge_now();
         level = build(plan, &program, index, false)?;
+        let last_budget = LastLevelBudget::raise(level.artifacts.prep);
         proof = execute(&program, &level, &arenas)?;
+        drop(last_budget);
         let count = chains(&proof.proof, &proof.prepared);
         upper_chains.push(count);
-        println!("GIANT WRAP index={index} secs={:.3} chains={count}", wrap_started.elapsed().as_secs_f64());
+        println!(
+            "GIANT WRAP index={index} secs={:.3} chains={count}",
+            wrap_started.elapsed().as_secs_f64()
+        );
         before.report(&format!("wrap={index}"));
         if !level_more(REQUESTED.stop(), index, &level) {
             let compression = chain_compression(REQUESTED, &level.artifacts);
@@ -202,12 +222,18 @@ pub(super) fn prove(
             let reloaded = read(out)?;
             BlockLevelsFile::from_fixed_published(body_of(&reloaded)?, Some(compression))?;
             let elapsed = started.elapsed().as_secs_f64();
-            let m = base_chains + join_chains + leaf_chains.iter().sum::<usize>()
+            let m = base_chains
+                + join_chains
+                + leaf_chains.iter().sum::<usize>()
                 + upper_chains.iter().sum::<usize>();
-            println!("GIANT CHAINS M={m} base={base_chains} leaves={leaf_chains:?} join={join_chains} upper={upper_chains:?}");
+            println!(
+                "GIANT CHAINS M={m} base={base_chains} leaves={leaf_chains:?} join={join_chains} upper={upper_chains:?}"
+            );
             println!(
                 "GIANT FILE compression={} bytes={} driver_secs={elapsed:.3} wraps={}",
-                compression.word(), bytes.len(), index - 1
+                compression.word(),
+                bytes.len(),
+                index - 1
             );
             if let Some((program, arenas)) = refusals {
                 check_refusals(plan, &program, &arenas, statement.groups.len())?;
@@ -276,7 +302,9 @@ fn derive(
 }
 
 fn body_of(bytes: &[u8]) -> Result<&[u8], String> {
-    bytes.strip_prefix(VERSION).ok_or_else(|| "the proof has no fixed-leaf join version".into())
+    bytes
+        .strip_prefix(VERSION)
+        .ok_or_else(|| "the proof has no fixed-leaf join version".into())
 }
 
 pub(super) fn enroll(elf: &[u8], ordinary: &Path, key: &Path, block: Block) -> Result<(), String> {
@@ -295,7 +323,11 @@ pub(super) fn enroll(elf: &[u8], ordinary: &Path, key: &Path, block: Block) -> R
     )?;
     let bytes = entry.to_bytes();
     write(key, &bytes)?;
-    println!("GIANT KEY secs={:.3} bytes={}", started.elapsed().as_secs_f64(), bytes.len());
+    println!(
+        "GIANT KEY secs={:.3} bytes={}",
+        started.elapsed().as_secs_f64(),
+        bytes.len()
+    );
     Ok(())
 }
 
@@ -310,14 +342,23 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     if !loaded.keyed {
         return Err("the fixed join verifier did not load its enrolled root directly".into());
     }
-    println!("GIANT KEY LOAD secs={:.6} keyed=true", started.elapsed().as_secs_f64());
+    println!(
+        "GIANT KEY LOAD secs={:.6} keyed=true",
+        started.elapsed().as_secs_f64()
+    );
     let started = Instant::now();
     loaded.verify_file(body)?;
-    println!("GIANT KEY PRIME secs={:.6}", started.elapsed().as_secs_f64());
+    println!(
+        "GIANT KEY PRIME secs={:.6}",
+        started.elapsed().as_secs_f64()
+    );
     for sample in 1..=5 {
         let started = Instant::now();
         loaded.verify_file(body)?;
-        println!("GIANT KEY VERIFY sample={sample} secs={:.6}", started.elapsed().as_secs_f64());
+        println!(
+            "GIANT KEY VERIFY sample={sample} secs={:.6}",
+            started.elapsed().as_secs_f64()
+        );
     }
 
     let (_, file) = BlockLevelsFile::from_fixed_published(body, Some(entry.compression))?;
@@ -336,12 +377,20 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     let mut corrupt = body.to_vec();
     let flip = corrupt.len() / 2;
     corrupt[flip] ^= 1;
-    let why = loaded.verify_file(&corrupt).expect_err("a corrupted proof verified");
+    let why = loaded
+        .verify_file(&corrupt)
+        .expect_err("a corrupted proof verified");
     println!("GIANT REFUSED corrupt byte {flip}: {why}");
     let mut mismatched = entry;
     mismatched.last_id[0] ^= 1;
-    if FixedVerifier::load_as(&mismatched.to_bytes(), elf, &format, mismatched.compression, false)
-        .is_ok()
+    if FixedVerifier::load_as(
+        &mismatched.to_bytes(),
+        elf,
+        &format,
+        mismatched.compression,
+        false,
+    )
+    .is_ok()
     {
         return Err("the keyed loader accepted a mismatched root identity".into());
     }
@@ -350,13 +399,22 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
         let other = derive(elf, &format, &file.statement, &[0, 20, 34])?;
         let other_compression = other.compression;
         let (other, _) = route2_key_build::build_entry_with_chain(
-            elf, &format, &file.statement, other_compression, 26617684, VERSION, || Ok(other),
+            elf,
+            &format,
+            &file.statement,
+            other_compression,
+            26617684,
+            VERSION,
+            || Ok(other),
         )?;
-        let wrong_key = FixedVerifier::load_as(&other.to_bytes(), elf, &format, other_compression, false)?;
+        let wrong_key =
+            FixedVerifier::load_as(&other.to_bytes(), elf, &format, other_compression, false)?;
         if !wrong_key.keyed {
             return Err("the alternate enrollment did not load keyed".into());
         }
-        let why = wrong_key.verify_file(body).expect_err("the proof verified under the other cut");
+        let why = wrong_key
+            .verify_file(body)
+            .expect_err("the proof verified under the other cut");
         println!("GIANT REFUSED alternate key: {why}");
     }
     Ok(())
