@@ -61,10 +61,12 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 pub(crate) const KEY_VERSION: u8 = 9;
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_VERSION: u8 = 11;
-/// The version whose final program is recorded as a shape and a committed prefix.
-const COMMITTED_KEY_VERSION: u8 = 12;
-/// Version 13 carries the ceiling and committed-final flags.
-const CEILING_KEY_VERSION: u8 = 13;
+/// A committed terminal shape with a joint prefix opening.
+const COMMITTED_KEY_VERSION: u8 = 14;
+/// The evaluated ceiling entry keeps its original format.
+const EVALUATED_CEILING_KEY_VERSION: u8 = 13;
+/// The ceiling entry version with joint committed finals.
+const CEILING_KEY_VERSION: u8 = 15;
 const CEILING_FLAG: u8 = 1;
 const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
@@ -686,7 +688,11 @@ impl FixedKeyEntry {
 
     pub(crate) fn version(&self) -> u8 {
         if self.ceiling {
-            CEILING_KEY_VERSION
+            if self.committed_final() {
+                CEILING_KEY_VERSION
+            } else {
+                EVALUATED_CEILING_KEY_VERSION
+            }
         } else if self.committed_final() {
             COMMITTED_KEY_VERSION
         } else {
@@ -779,7 +785,8 @@ impl FixedKeyEntry {
                 OTHER_SUITE_VERSION.1
             ));
         }
-        let ceiling = cfg!(feature = "route2-160") && version == CEILING_KEY_VERSION;
+        let ceiling = cfg!(feature = "route2-160")
+            && matches!(version, CEILING_KEY_VERSION | EVALUATED_CEILING_KEY_VERSION);
         let committed_exact = cfg!(feature = "blake2b-320") && version == COMMITTED_KEY_VERSION;
         if version != KEY_VERSION && !committed_exact && !ceiling {
             return Err(format!(
@@ -806,8 +813,12 @@ impl FixedKeyEntry {
                 return Err("a ceiling entry requires a solo profile".into());
             }
             match get_u8(&mut r)? {
-                CEILING_FLAG => false,
-                flags if flags == CEILING_FLAG | COMMITTED_FLAG => true,
+                CEILING_FLAG if version == EVALUATED_CEILING_KEY_VERSION => false,
+                flags
+                    if version == CEILING_KEY_VERSION && flags == CEILING_FLAG | COMMITTED_FLAG =>
+                {
+                    true
+                }
                 flags => return Err(format!("invalid ceiling key flags {flags}")),
             }
         } else {

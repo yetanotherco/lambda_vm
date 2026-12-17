@@ -431,6 +431,102 @@ where
     Ok(())
 }
 
+/// Authenticate both native leaves before restricting and folding the logical tuple.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_joint_prefix<F, E, T>(
+    proof: &GroupedRoundProof<F, E>,
+    trees: &[TreeCheck<'_>],
+    prefix: crate::whir_chain::JointPrefix,
+    log_blowup: usize,
+    domain: &Domain<F>,
+    alphas: &[FieldElement<E>],
+    rho: &[FieldElement<E>],
+    config: &RoundConfig,
+    folds: &mut Vec<(usize, FieldElement<E>)>,
+    transcript: &mut T,
+) -> Result<(), Error>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + 'static,
+    E: IsField + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: IsTranscript<E>,
+{
+    let [main_tree, fixed_tree] = trees else {
+        return Err(Error::JointPrefix("expected two root roles"));
+    };
+    let k = config.log_folding;
+    let block = 1usize << k;
+    let main_depth = domain.log_size() - k;
+    if proof.current.len() != config.num_queries
+        || proof.current.is_empty()
+        || !proof.next.is_empty()
+    {
+        return Err(Error::JointPrefix("wrong round-zero query shape"));
+    }
+    let fixed_depth = prefix.fixed_vars + log_blowup - k;
+    let main_leaves = 1usize << main_depth;
+    let fixed_leaves = 1usize << fixed_depth;
+    let [first_main, first_fixed] = proof.current[0].as_slice() else {
+        return Err(Error::JointPrefix("expected one leaf from each tree"));
+    };
+    let (main_check, main_first) = main_tree.open::<F>(main_depth, first_main)?;
+    let (fixed_check, fixed_first) = fixed_tree.open::<F>(fixed_depth, first_fixed)?;
+    let eqs = combine_weights(rho, prefix.main_width + 1);
+    let queries = sample_queries(transcript, config.num_queries, main_leaves);
+    for (i, (&q, leaves)) in queries.iter().zip(&proof.current).enumerate() {
+        let [main, fixed] = leaves.as_slice() else {
+            return Err(Error::JointPrefix("expected one leaf from each tree"));
+        };
+        if main.values.len() != block * prefix.main_width || fixed.values.len() != block {
+            return Err(Error::JointPrefix("wrong native leaf width"));
+        }
+        let main_at = main_tree.position(q, main_depth);
+        let main_path = if i == 0 {
+            main_first
+        } else {
+            &main.proof.merkle_path
+        };
+        let main_auth = if prefix.main_width == 1 {
+            verify_opening_capped::<F>(&main_check, main_at, main, main_path)
+        } else {
+            verify_joint_opening_capped::<F>(
+                &main_check,
+                main_at,
+                main,
+                main_path,
+                prefix.main_width,
+            )
+        };
+        if !main_auth {
+            return Err(Error::GroupedOpeningRejected { query: i, tree: 0 });
+        }
+        let fixed_at = fixed_tree.position(q % fixed_leaves, fixed_depth);
+        let fixed_path = if i == 0 {
+            fixed_first
+        } else {
+            &fixed.proof.merkle_path
+        };
+        if !verify_opening_capped::<F>(&fixed_check, fixed_at, fixed, fixed_path) {
+            return Err(Error::GroupedOpeningRejected { query: i, tree: 1 });
+        }
+
+        // A main exponent q + t L_m reduces modulo the fixed domain size.
+        let combined: Vec<FieldElement<E>> = (0..block)
+            .map(|t| {
+                let fixed_slot = ((q + t * main_leaves) / fixed_leaves) % block;
+                let mut value = &fixed.values[fixed_slot] * &eqs[prefix.main_width];
+                for (p, eq) in eqs[..prefix.main_width].iter().enumerate() {
+                    value += &main.values[p * block + t] * eq;
+                }
+                value
+            })
+            .collect();
+        folds.push((q, fold_coset::<F, E, E>(&combined, domain, q, alphas)?));
+    }
+    Ok(())
+}
+
 /// Produces round 0 of a grouped chain over a JOINT tree
 /// (`whir_chain::Round0Trees::One`) that is the chain's last round: ONE
 /// position set, each query one leaf of `current` — every polynomial's block

@@ -8588,7 +8588,7 @@ where
     F: math::field::traits::IsField + 'static,
     E: math::field::traits::IsField + 'static,
 {
-    if messages.len() < 2
+    if messages.is_empty()
         || messages.len() != shares.len()
         || overlays.is_some_and(|overlays| overlays.len() != messages.len())
     {
@@ -8644,6 +8644,21 @@ impl GroupedFactors {
         self,
         data_rounds: usize,
         index_vars: usize,
+        challenge: impl FnMut(
+            &[math::field::element::FieldElement<E>],
+        ) -> math::field::element::FieldElement<E>,
+    ) -> Result<GroupedRounds<E>, crate::Error>
+    where
+        E: math::field::traits::IsField + 'static,
+    {
+        self.rounds_with_prefix(data_rounds, index_vars, None, challenge)
+    }
+
+    pub(crate) fn rounds_with_prefix<E>(
+        self,
+        data_rounds: usize,
+        index_vars: usize,
+        mut prefix: Option<crate::whir_chain::DeferredSlot<'_, E, OpeningFactors>>,
         mut challenge: impl FnMut(
             &[math::field::element::FieldElement<E>],
         ) -> math::field::element::FieldElement<E>,
@@ -8674,8 +8689,24 @@ impl GroupedFactors {
         let mut folded = vec![0usize; parts.len()];
         let mut proofs = Vec::with_capacity(data_rounds + index_vars);
         let mut challenges = Vec::with_capacity(data_rounds + index_vars);
-        for _ in 0..data_rounds {
+        for round in 0..=data_rounds {
+            if prefix.as_ref().is_some_and(|slot| slot.delay == round) {
+                parts.push(
+                    prefix
+                        .take()
+                        .ok_or_else(|| failed("missing fixed slot"))?
+                        .start()?,
+                );
+                sessions.push(None);
+                folded.push(0);
+            }
+            if round == data_rounds {
+                break;
+            }
             let mut sums = vec![FieldElement::<E>::zero(); degree];
+            if let Some(slot) = &prefix {
+                sums[1] -= &slot.claim;
+            }
             for ((part, session), folds) in parts
                 .iter_mut()
                 .zip(sessions.iter_mut())
@@ -8732,6 +8763,9 @@ impl GroupedFactors {
                 }
             }
             let r = challenge(&sums);
+            if let Some(slot) = &mut prefix {
+                slot.bind(&r);
+            }
             let raw = extension_raw(&r).ok_or_else(|| failed("challenge"))?;
             for ((part, session), folds) in parts
                 .iter_mut()
@@ -8791,6 +8825,20 @@ impl GroupedFactors {
         self,
         _data_rounds: usize,
         _index_vars: usize,
+        _challenge: impl FnMut(
+            &[math::field::element::FieldElement<E>],
+        ) -> math::field::element::FieldElement<E>,
+    ) -> Result<GroupedRounds<E>, crate::Error>
+    where
+        E: math::field::traits::IsField + 'static,
+    {
+        match self.0 {}
+    }
+    pub(crate) fn rounds_with_prefix<E>(
+        self,
+        _data_rounds: usize,
+        _index_vars: usize,
+        _prefix: Option<crate::whir_chain::DeferredSlot<'_, E, OpeningFactors>>,
         _challenge: impl FnMut(
             &[math::field::element::FieldElement<E>],
         ) -> math::field::element::FieldElement<E>,

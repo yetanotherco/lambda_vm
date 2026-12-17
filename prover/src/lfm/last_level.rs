@@ -678,11 +678,11 @@ pub const FIXED_FILE_VERSION: u8 = 6;
 /// The fixed outer envelope for a pair. The inner version remains 6.
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
-/// The separate-prefix-opening format. Version 9 was used by the earlier experiment.
-pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = 10;
+/// The fixed terminal with a joint prefix opening.
+pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = 12;
 
-/// The pair envelope for the separate-prefix-opening format. The inner version is 10.
-pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = 11;
+/// The pair envelope for version 12.
+pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = 13;
 
 pub(crate) const fn fixed_outer_version(committed: bool, pair: bool) -> u8 {
     match (committed, pair) {

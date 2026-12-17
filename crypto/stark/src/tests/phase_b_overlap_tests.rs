@@ -287,6 +287,7 @@ pub(super) fn prove_block_with(
         .enumerate()
         .zip(&borrowed)
         .map(|((k, (group, tables)), columns)| BlockPrepared {
+            joint_prefix: false,
             group: *group,
             tables: tables.to_vec(),
             commitment: if retired {
@@ -430,6 +431,7 @@ pub(super) fn verify_block_under(
         .zip(&roots)
         .map(
             |(((group, tables), commitment), roots)| BlockPreparedCheck {
+                joint_prefix: false,
                 group: *group,
                 tables: tables.to_vec(),
                 roots,

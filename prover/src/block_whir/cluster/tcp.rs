@@ -1570,6 +1570,7 @@ fn prove_as<'a>(
     let mut settled = Vec::with_capacity(prepared.len());
     for p in &prepared {
         settled.push(multilinear_block::BlockPreparedCheck {
+            joint_prefix: false,
             group: p.group,
             tables: p.tables.clone(),
             roots: &p.roots,
@@ -1798,6 +1799,7 @@ fn prove_as<'a>(
             {
                 let start = shapes[*group].0.start;
                 openings.push(multilinear_block::BlockPrepared {
+                    joint_prefix: false,
                     card: 0,
                     group: slot,
                     tables: p

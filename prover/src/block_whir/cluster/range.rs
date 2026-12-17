@@ -2166,6 +2166,7 @@ pub(in crate::block_whir) fn prove_local(
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
+                joint_prefix: false,
                 card: 0,
                 group: p.group,
                 tables: p.tables.clone(),

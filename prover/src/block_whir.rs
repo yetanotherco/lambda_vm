@@ -5387,6 +5387,7 @@ fn prove_traces_with_cluster(
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
+                joint_prefix: false,
                 card: 0,
                 group: p.group,
                 tables: p.tables.clone(),
@@ -11990,6 +11991,7 @@ fn prove_streamed_on_host<'a>(
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
+                joint_prefix: false,
                 card: 0,
                 group: p.group,
                 tables: p.tables.clone(),

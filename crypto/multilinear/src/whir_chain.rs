@@ -2368,7 +2368,7 @@ where
             Self::Lockstep { parts, index_vars } => {
                 let index_vars = *index_vars;
                 let (proofs, challenges, weight, message) =
-                    lockstep_rounds(core::mem::take(parts), rounds, index_vars, transcript)?;
+                    lockstep_rounds(core::mem::take(parts), rounds, index_vars, None, transcript)?;
                 *self = Self::Host {
                     weight,
                     message,
@@ -2399,6 +2399,76 @@ where
                 *self = Self::Device(combined);
                 Ok((proofs, challenges))
             }
+        }
+    }
+
+    fn rounds_joint<T: IsTranscript<E>>(
+        &mut self,
+        rounds: usize,
+        prefix: PrefixSlot<'_, F, E>,
+        transcript: &mut T,
+    ) -> Result<sumcheck::RoundGroup<E>, Error>
+    where
+        FieldElement<F>: Send + Sync,
+    {
+        match core::mem::replace(
+            self,
+            Self::Lockstep {
+                parts: Vec::new(),
+                index_vars: 0,
+            },
+        ) {
+            Self::Lockstep { parts, index_vars } => {
+                let fixed = DeferredSlot::new(prefix.delay, prefix.claim, |scale| {
+                    let shares = scaled_prefix_shares(prefix.shares, scale);
+                    let message = Mle::new(
+                        prefix
+                            .source
+                            .assemble()?
+                            .evals()
+                            .iter()
+                            .map(|v| v.clone().to_extension::<E>())
+                            .collect(),
+                    )?;
+                    Ok((host_weight(&shares, None, prefix.source.num_vars)?, message))
+                });
+                let (proofs, challenges, weight, message) =
+                    lockstep_rounds(parts, rounds, index_vars, Some(fixed), transcript)?;
+                *self = Self::Host {
+                    weight,
+                    message,
+                    field: core::marker::PhantomData,
+                };
+                Ok((proofs, challenges))
+            }
+            Self::DeviceLockstep {
+                parts, index_vars, ..
+            } => {
+                let program = Self::program()?;
+                let fixed = DeferredSlot::new(prefix.delay, prefix.claim, |scale| {
+                    let shares = scaled_prefix_shares(prefix.shares, scale);
+                    crate::gpu::open_shared(
+                        prefix.source,
+                        &shares,
+                        None,
+                        prefix.source.num_vars,
+                        &program,
+                    )
+                    .ok_or(Error::DeviceFailed {
+                        stage: "joint opening fixed slot",
+                    })
+                });
+                let (proofs, challenges, combined) =
+                    parts.rounds_with_prefix(rounds, index_vars, Some(fixed), |evaluations| {
+                        for value in evaluations {
+                            transcript.append_field_element(value);
+                        }
+                        transcript.sample_field_element()
+                    })?;
+                *self = Self::Device(combined);
+                Ok((proofs, challenges))
+            }
+            _ => Err(Error::JointPrefix("expected grouped opening factors")),
         }
     }
 
@@ -2545,6 +2615,7 @@ where
         Current::Grouped(held) => held
             .first()
             .and_then(|first| factors.encode_successor_always(first.codeword(), levels)),
+        Current::JointPrefix(held) => factors.encode_successor_always(held[0].codeword(), levels),
         Current::Extension(held) => factors.encode_successor_always(held.codeword(), levels),
     };
     if let Some(encoded) = on_card {
@@ -2583,6 +2654,7 @@ fn lockstep_rounds<E, T>(
     parts: Vec<(Mle<E>, Mle<E>)>,
     rounds: usize,
     index_vars: usize,
+    mut prefix: Option<DeferredSlot<'_, E, (Mle<E>, Mle<E>)>>,
     transcript: &mut T,
 ) -> Result<
     (
@@ -2605,8 +2677,21 @@ where
         .collect::<Result<Vec<_>, Error>>()?;
     let mut proofs = Vec::with_capacity(rounds + index_vars);
     let mut challenges = Vec::with_capacity(rounds + index_vars);
-    for _ in 0..rounds {
+    for round in 0..=rounds {
+        if prefix.as_ref().is_some_and(|slot| slot.delay == round) {
+            let (weight, message) = prefix
+                .take()
+                .ok_or(Error::JointPrefix("missing host slot"))?
+                .start()?;
+            polys.push(Composed::new(vec![weight, message], product::<E>, 2)?);
+        }
+        if round == rounds {
+            break;
+        }
         let mut sent = vec![FieldElement::<E>::zero(); 2];
+        if let Some(slot) = &prefix {
+            sent[1] -= &slot.claim;
+        }
         for poly in &polys {
             for (total, value) in sent
                 .iter_mut()
@@ -2619,6 +2704,9 @@ where
             transcript.append_field_element(value);
         }
         let r: FieldElement<E> = transcript.sample_field_element();
+        if let Some(slot) = &mut prefix {
+            slot.bind(&r);
+        }
         for poly in &mut polys {
             poly.fix_first_variable(&r)?;
         }
@@ -2667,6 +2755,61 @@ where
     Ok((proofs, challenges, weight, message))
 }
 
+/// The fixed polynomial is constant in the leading lifted variables. Its weight
+/// selects their zero corner, so those rounds have a linear contribution.
+pub(crate) struct DeferredSlot<'a, E: IsField, A> {
+    pub delay: usize,
+    pub claim: FieldElement<E>,
+    scale: FieldElement<E>,
+    build: Box<dyn FnOnce(&FieldElement<E>) -> Result<A, Error> + 'a>,
+}
+
+impl<'a, E: IsField, A> DeferredSlot<'a, E, A> {
+    fn new(
+        delay: usize,
+        claim: FieldElement<E>,
+        build: impl FnOnce(&FieldElement<E>) -> Result<A, Error> + 'a,
+    ) -> Self {
+        Self {
+            delay,
+            claim,
+            scale: FieldElement::one(),
+            build: Box::new(build),
+        }
+    }
+
+    pub fn bind(&mut self, challenge: &FieldElement<E>) {
+        let selector = FieldElement::<E>::one() - challenge;
+        self.scale *= &selector;
+        self.claim *= &selector;
+    }
+
+    pub fn start(self) -> Result<A, Error> {
+        (self.build)(&self.scale)
+    }
+}
+
+struct PrefixSlot<'a, F: IsField, E: IsField> {
+    source: &'a Stacked<'a, F>,
+    shares: &'a [crate::stacked_eval::WeightShare<'a, E>],
+    claim: FieldElement<E>,
+    delay: usize,
+}
+
+fn scaled_prefix_shares<'a, E: IsField>(
+    shares: &[crate::stacked_eval::WeightShare<'a, E>],
+    scale: &FieldElement<E>,
+) -> Vec<crate::stacked_eval::WeightShare<'a, E>> {
+    shares
+        .iter()
+        .map(|share| crate::stacked_eval::WeightShare {
+            offset: share.offset,
+            point: share.point,
+            scale: &share.scale * scale,
+        })
+        .collect()
+}
+
 /// What a round folds: the codeword and the commitment that answers for it.
 ///
 /// Only the first round's is base-field. Folding it with an extension challenge
@@ -2686,6 +2829,7 @@ where
     /// Round 0 of a grouped chain whose run is ONE joint tree
     /// ([`Round0Trees::One`]): its codewords in slot order.
     Joint(&'a CodewordCommitment<F>),
+    JointPrefix(&'a [&'a CodewordCommitment<F>; 2]),
     Extension(CodewordCommitment<E>),
 }
 
@@ -2766,6 +2910,7 @@ where
         f.num_vars(),
         factors,
         Current::Base(commitment),
+        None,
         domain,
         config,
         transcript,
@@ -2901,6 +3046,90 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_joint_prefix<F, E, T>(
+    main: &[Stacked<'_, F>],
+    shares: &[Vec<crate::stacked_eval::WeightShare<'_, E>>],
+    overlays: Option<&[Overlay<'_, E>]>,
+    fixed: &Stacked<'_, F>,
+    fixed_shares: &[crate::stacked_eval::WeightShare<'_, E>],
+    fixed_claim: FieldElement<E>,
+    trees: &[&CodewordCommitment<F>; 2],
+    domain: &Domain<F>,
+    fixed_domain: &Domain<F>,
+    config: &ChainConfig,
+    transcript: &mut T,
+) -> Result<ChainProof<F, E>, Error>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: IsTranscript<E>,
+{
+    let num_vars = main
+        .first()
+        .ok_or(Error::JointPrefix("empty main stack"))?
+        .num_vars;
+    let shape = JointPrefix {
+        main_width: main.len(),
+        fixed_vars: fixed.num_vars,
+    };
+    let delay = shape.lift(num_vars, domain, fixed_domain, config)?;
+    if trees[0].blocks() != main.len()
+        || trees[1].blocks() != 1
+        || shares.len() != main.len()
+        || overlays.is_some_and(|overlays| overlays.len() != main.len())
+    {
+        return Err(Error::JointPrefix("wrong round-zero tree widths"));
+    }
+    let index_vars = index_vars(main.len() + 1);
+    let factors = if let Some(parts) =
+        crate::gpu::open_grouped(main, shares, overlays, num_vars, &opening_program::<E>()?)
+    {
+        Factors::DeviceLockstep {
+            parts,
+            index_vars,
+            num_vars,
+        }
+    } else {
+        let parts = main
+            .iter()
+            .zip(shares)
+            .enumerate()
+            .map(|(p, (f, shares))| {
+                let message = Mle::new(
+                    f.assemble()?
+                        .evals()
+                        .iter()
+                        .map(|v| v.clone().to_extension::<E>())
+                        .collect(),
+                )?;
+                Ok((
+                    host_weight(shares, overlays.map(|values| &values[p]), num_vars)?,
+                    message,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Factors::Lockstep { parts, index_vars }
+    };
+    let slot = PrefixSlot {
+        source: fixed,
+        shares: fixed_shares,
+        claim: fixed_claim,
+        delay,
+    };
+    prove_with_factors::<F, E, T>(
+        num_vars,
+        factors,
+        Current::JointPrefix(trees),
+        Some(slot),
+        domain,
+        config,
+        transcript,
+    )
+}
+
 /// A grouped run's chain: its factors on the card or the host, then the
 /// rounds over `current` (its `width` round-0 trees, or its joint tree).
 #[allow(clippy::too_many_arguments)]
@@ -2978,7 +3207,7 @@ where
             }
         }
     };
-    prove_with_factors::<F, E, T>(n_stack, factors, current, domain, config, transcript)
+    prove_with_factors::<F, E, T>(n_stack, factors, current, None, domain, config, transcript)
 }
 
 /// Proves `Σ_x w(x)·f(x) = y` for a weight the verifier can evaluate itself.
@@ -3002,6 +3231,7 @@ where
         f.num_vars(),
         factors,
         Current::Base(commitment),
+        None,
         domain,
         config,
         transcript,
@@ -3015,6 +3245,7 @@ fn prove_with_factors<F, E, T>(
     num_vars: usize,
     mut factors: Factors<F, E>,
     mut current: Current<'_, F, E>,
+    mut prefix_slot: Option<PrefixSlot<'_, F, E>>,
     domain: &Domain<F>,
     config: &ChainConfig,
     transcript: &mut T,
@@ -3033,6 +3264,7 @@ where
     let round0: &[&CodewordCommitment<F>] = match &current {
         Current::Base(held) | Current::Joint(held) => std::slice::from_ref(held),
         Current::Grouped(held) => held,
+        Current::JointPrefix(held) => &held[..],
         Current::Extension(_) => &[],
     };
     if let Some(held) = round0
@@ -3095,7 +3327,10 @@ where
         crate::whir_split::open_trace_lap("grind", r);
 
         let __wc_sc = crate::whir_split::mark();
-        let (sumcheck_rounds, challenges) = factors.rounds(k, transcript)?;
+        let (sumcheck_rounds, challenges) = match prefix_slot.take() {
+            Some(slot) => factors.rounds_joint(k, slot, transcript)?,
+            None => factors.rounds(k, transcript)?,
+        };
         crate::whir_split::add(&crate::whir_split::SUMCHECK, __wc_sc);
         crate::whir_split::open_trace_lap("sumcheck", r);
         // A grouped round 0 also bound its index: the challenges past the
@@ -3306,6 +3541,9 @@ where
                         fold_grouped::<F, E>(&codewords, &current_domain, alphas, rho)?
                     }
                 },
+                Current::JointPrefix(_) => {
+                    return Err(Error::JointPrefix("round zero needs a successor"));
+                }
                 Current::Extension(held) => {
                     fold_held::<F, E, E>(held.codeword(), &current_domain, alphas)?
                 }
@@ -3419,6 +3657,9 @@ where
                     Current::Grouped(held) => RoundOpenings::BaseGrouped(
                         whir_round::prove_grouped(held, &round_config, round_caps, transcript)?,
                     ),
+                    Current::JointPrefix(_) => {
+                        return Err(Error::JointPrefix("round zero needs a successor"));
+                    }
                     Current::Joint(held) => RoundOpenings::BaseJoint(whir_round::prove_joint(
                         *held,
                         &round_config,
@@ -3490,6 +3731,7 @@ where
             .first()
             .ok_or(Error::GroupedShape(GroupedShape::RunWidth { polys: 0 }))?
             .num_leaves(),
+        Current::JointPrefix(held) => held[0].num_leaves(),
         Current::Extension(held) => held.num_leaves(),
     };
     let __wq_sample = crate::whir_split::mark();
@@ -3506,6 +3748,23 @@ where
         }),
         Current::Grouped(held) => {
             RoundOpenings::BaseGrouped(whir_round::prove_grouped_at(held, &positions, caps)?)
+        }
+        Current::JointPrefix([main, fixed]) => {
+            let native_positions: Vec<_> =
+                positions.iter().map(|q| q % fixed.num_leaves()).collect();
+            let fixed_cap = caps
+                .current
+                .min(fixed.num_leaves().trailing_zeros() as usize);
+            let main = main.open_many_capped(&positions, caps.current, caps.current_owner)?;
+            let fixed = fixed.open_many_capped(&native_positions, fixed_cap, caps.current_owner)?;
+            RoundOpenings::BaseGrouped(GroupedRoundProof {
+                current: main
+                    .into_iter()
+                    .zip(fixed)
+                    .map(|(main, fixed)| vec![main, fixed])
+                    .collect(),
+                next: Vec::new(),
+            })
         }
         Current::Extension(held) => RoundOpenings::Extension(RoundProof {
             current: held.open_many_capped(&positions, caps.current, caps.current_owner)?,
@@ -3886,6 +4145,7 @@ where
         proof,
         core::slice::from_ref(root),
         1,
+        None,
         weight_at,
         y,
         num_vars,
@@ -3926,6 +4186,7 @@ where
         proof,
         roots,
         roots.len(),
+        None,
         weight_at,
         y,
         num_vars,
@@ -3968,6 +4229,92 @@ where
         proof,
         std::slice::from_ref(root),
         polys,
+        None,
+        weight_at,
+        y,
+        num_vars,
+        domain,
+        config,
+        transcript,
+    )
+}
+
+/// Two round-zero trees in role order: the carried stack and the native fixed prefix.
+#[derive(Clone, Copy, Debug)]
+pub struct JointPrefix {
+    pub main_width: usize,
+    pub fixed_vars: usize,
+}
+
+impl JointPrefix {
+    pub fn lift<F: IsFFTField + IsPrimeField>(
+        self,
+        main_vars: usize,
+        main: &Domain<F>,
+        fixed: &Domain<F>,
+        config: &ChainConfig,
+    ) -> Result<usize, Error> {
+        let lift = main_vars
+            .checked_sub(self.fixed_vars)
+            .ok_or(Error::JointPrefix(
+                "fixed stack is taller than the main stack",
+            ))?;
+        let k = config
+            .schedule(main_vars)
+            .first()
+            .copied()
+            .ok_or(Error::JointPrefix("empty main stack"))?;
+        if !(1..MAX_INDEX_POLYS).contains(&self.main_width)
+            || config.format.round0 != Round0Trees::One
+            || !matches!(config.format.rounds, RoundForm::Whir(_))
+            || config.schedule(main_vars).len() < 2
+            || config.final_round(main_vars).is_some_and(|(r, _)| r == 0)
+            || lift > k
+            || config.schedule(self.fixed_vars).first() != Some(&k)
+            || main.log_size() != main_vars + config.log_blowup
+            || fixed.log_size() != self.fixed_vars + config.log_blowup
+            || main.generator().pow(1u64 << lift) != *fixed.generator()
+            || main.log_size() >= usize::BITS as usize
+        {
+            return Err(Error::JointPrefix("unsupported round-zero geometry"));
+        }
+        check_index_domain(
+            main_vars,
+            index_vars(self.main_width + 1),
+            config.log_blowup,
+            F::TWO_ADICITY as usize,
+        )?;
+        Ok(lift)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_joint_prefix<'a, F, E, T, W>(
+    proof: &'a ChainProof<F, E>,
+    roots: &'a [Commitment; 2],
+    prefix: JointPrefix,
+    weight_at: W,
+    y: FieldElement<E>,
+    num_vars: usize,
+    domain: &Domain<F>,
+    fixed_domain: &Domain<F>,
+    config: &ChainConfig,
+    transcript: &mut T,
+) -> Result<(), Error>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + 'static,
+    E: IsField + Send + Sync + 'static,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: IsTranscript<E>,
+    W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
+{
+    prefix.lift(num_vars, domain, fixed_domain, config)?;
+    verify_chain::<F, E, T, W>(
+        proof,
+        roots,
+        prefix.main_width + 1,
+        Some(prefix),
         weight_at,
         y,
         num_vars,
@@ -4021,6 +4368,7 @@ fn verify_chain<'a, F, E, T, W>(
     proof: &'a ChainProof<F, E>,
     roots: &'a [Commitment],
     width: usize,
+    prefix: Option<JointPrefix>,
     weight_at: W,
     y: FieldElement<E>,
     num_vars: usize,
@@ -4056,8 +4404,14 @@ where
     // (`stacked_eval::index_chains`) — never the proof's. A run of `P' ≥ 2`
     // under one tree a run has ONE root; every other chain one a polynomial.
     let grouped = width >= 2;
-    let joint = grouped && config.format.round0 == Round0Trees::One;
-    let trees = if joint { 1 } else { width };
+    let joint = grouped && config.format.round0 == Round0Trees::One && prefix.is_none();
+    let trees = if prefix.is_some() {
+        2
+    } else if joint {
+        1
+    } else {
+        width
+    };
     let Some(root) = roots
         .first()
         .filter(|_| width <= MAX_INDEX_POLYS && roots.len() == trees)
@@ -4098,9 +4452,14 @@ where
     let round0_trees: Vec<TreeCheck<'a>> = if grouped && !joint {
         roots
             .iter()
-            .map(|root| TreeCheck::Owner {
+            .enumerate()
+            .map(|(i, root)| TreeCheck::Owner {
                 root,
-                cap_height: caps[0],
+                cap_height: if let Some(p) = prefix.filter(|_| i == 1) {
+                    caps[0].min(p.fixed_vars + config.log_blowup - schedule[0])
+                } else {
+                    caps[0]
+                },
                 leaves: config.format.leaves,
             })
             .collect()
@@ -4258,6 +4617,7 @@ where
                         width,
                         current,
                         round0_trees: &round0_trees,
+                        prefix: if r == 0 { prefix } else { None },
                         current_domain: &current_domain,
                         folded_domain: &next_domain,
                         successor_domain: &successor_domain,
@@ -4403,6 +4763,7 @@ struct RoundFormRound<'a, 'b, F: IsField + 'static, E: IsField + 'static> {
     width: usize,
     current: TreeCheck<'a>,
     round0_trees: &'b [TreeCheck<'a>],
+    prefix: Option<JointPrefix>,
     current_domain: &'b Domain<F>,
     /// Round `r`'s domain squared `k_r` times: where its queries' points are.
     folded_domain: &'b Domain<F>,
@@ -4508,6 +4869,23 @@ where
         }
         // A grouped or joint round 0 with no successor block: the shape check
         // inside refuses one (`GroupedShape::SuccessorBlocks`).
+        RoundOpenings::BaseGrouped(openings) if at.prefix.is_some() => {
+            let prefix = at
+                .prefix
+                .ok_or(Error::JointPrefix("missing prefix geometry"))?;
+            whir_round::verify_joint_prefix::<F, E, T>(
+                openings,
+                at.round0_trees,
+                prefix,
+                config.log_blowup,
+                at.current_domain,
+                at.data,
+                at.rho,
+                round_config,
+                &mut folds,
+                transcript,
+            )?;
+        }
         RoundOpenings::BaseGrouped(openings) => {
             whir_round::verify_grouped::<F, E, T>(
                 openings,
