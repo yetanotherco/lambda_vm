@@ -415,8 +415,7 @@ pub(crate) fn direct(
     for (g, layout) in layouts.iter().enumerate() {
         let (h, t) = (layout.n_stack(), layout.num_polys());
         let class = classes[g].ok_or_else(|| format!("route 2: group {g}: no class"))?;
-        let ok = crate::lfm::route2_open::opening_envelope(class, Some(g) == last_k)
-            .is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t));
+        let ok = crate::lfm::route2_open::opening_allowed(class, Some(g) == last_k, h, t);
         if !ok {
             return Err(format!("route 2: group {g} outside the entry's envelope"));
         }

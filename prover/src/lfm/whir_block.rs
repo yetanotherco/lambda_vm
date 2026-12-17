@@ -4525,7 +4525,7 @@ fn route_for(
 }
 
 /// [`route_for`]'s routes read from the AIR alone (its name and its preprocessed columns): the
-/// CPU's TIMESTAMP, BITWISE, the constant tables, JUMPDEST_STEP. Also the key build's grid
+/// CPU's TIMESTAMP, BITWISE, LOCAL_BYTES, the constant tables and JUMPDEST_STEP. Also the key build's grid
 /// (`route2_key_build`, audit pin N4-8), which runs it on canonical kind AIRs outside a statement.
 pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, String> {
     // A CPU table's TIMESTAMP is checked by its closed form, by name and with its
@@ -4534,6 +4534,11 @@ pub(crate) fn route_for_air(air: &DynAir<'_>, table: usize) -> Result<Route, Str
         && air.num_precomputed_columns() == crate::tables::cpu::NUM_PRECOMPUTED_COLS
     {
         return Ok(Route::Timestamp);
+    }
+    if crate::block_whir::slot_plan::kind_of(air.name()) == "LOCAL_BYTES"
+        && air.num_precomputed_columns() == crate::tables::local_bytes::NUM_PRECOMPUTED_COLS
+    {
+        return Ok(Route::LocalBytes);
     }
     let columns = air.precomputed_columns();
     if columns.is_empty() {
@@ -8469,13 +8474,12 @@ fn r2_local_digests<'a>(
     }))
 }
 
-/// D12.3a: the local stream's caps: one unit a bin (`units = bins`), one position a bin, no
-/// combine draw, `K_cap` ladder slots. Verifier constants of the slot list.
+/// Each local member has one tree. First-fit may place all of them in the same bin.
 fn r2_local_caps(units: usize, k_cap: usize) -> super::route2_routing::RouteCaps {
     super::route2_routing::RouteCaps {
         units,
         bins: units,
-        trees: 1,
+        trees: units,
         draws: 1,
         coords: 0,
         chunks: 1,
@@ -8484,9 +8488,7 @@ fn r2_local_caps(units: usize, k_cap: usize) -> super::route2_routing::RouteCaps
     }
 }
 
-/// D12.3a (the replacing mode): the native local argue's words in the data-shape stream's layout
-/// ([`super::route2_routing::push_routed_words`] over [`r2_local_caps`]): unit `u`'s output and
-/// ladder its local member's (`unit_of`), an absent unit's zeros (dead data is zeros).
+/// The native local argue's outputs mapped to slots, followed by ladders in first-fit bin order.
 fn push_r2_local_words(
     words: &mut Vec<LfmWord>,
     argue: Option<&stark::multilinear_table::batched::LocalArgue<GoldilocksExtension>>,
@@ -8494,7 +8496,7 @@ fn push_r2_local_words(
 ) -> Result<(), String> {
     let u_cap = shape.lslots.len();
     let (outs, ladders) = argue.map_or((&[][..], &[][..]), |a| (&a.bus_outputs[..], &a.gkr[..]));
-    if outs.len() != shape.unit_of.len() || ladders.len() != shape.unit_of.len() {
+    if outs.len() != shape.unit_of.len() || ladders.len() != shape.native_bins {
         return Err(format!(
             "route 2 D12.3: the native local argue carries {} outputs and {} ladders for {} local \
              members",
@@ -8504,12 +8506,8 @@ fn push_r2_local_words(
         ));
     }
     let mut outputs = vec![(FEE::zero(), FEE::zero()); u_cap];
-    let mut gkr: Vec<multilinear::gkr_lockstep::LockstepProof<GoldilocksExtension>> = (0..u_cap)
-        .map(|_| multilinear::gkr_lockstep::LockstepProof { layers: Vec::new() })
-        .collect();
     for (j, &u) in shape.unit_of.iter().enumerate() {
         outputs[u] = outs[j];
-        gkr[u] = ladders[j].clone();
     }
     // TEST FAULT (D12.3a, feature `r2-fault`; must not exist in any PR):
     // `local-absent-output[-noassert|-nobalance]`: the first ABSENT unit's output p is one.
@@ -8526,7 +8524,7 @@ fn push_r2_local_words(
     super::route2_routing::push_routed_words(
         words,
         &outputs,
-        &gkr,
+        ladders,
         r2_local_caps(u_cap, shape.k_cap),
     )
 }
@@ -8534,9 +8532,8 @@ fn push_r2_local_words(
 /// ★ Route 2, D12.3a (the replacing mode): group `g`'s LOCAL ARGUE at data shape, replacing the
 /// native local ladders on its local transcript `own` (right after `z_g, α_g`, D12.2): the
 /// local units' wires hinted in [`push_r2_local_words`]' layout; an ABSENT unit's output asserted
-/// zero (class (a): canonical dead data); [`super::route2_routing::emit_routed_stream`] at a fixed
-/// route (unit / bin = the `u`-th local slot, live by presence, its tree height from the height
-/// cells, one chunk: D12.1's construction, there asserted equal to native); THE LOCAL BALANCE
+/// zero (class (a): canonical dead data). First-fit over the authenticated slot heights
+/// derives the native route. THE LOCAL BALANCE
 /// `Σ_u p_u / (q_u + 1 − presence_u) = 0` (an absent unit's share `0 / 1`); the local state after
 /// the stream (its dual state collapsed) for the fork. Returns that state, each table's local
 /// claim (a local member's from its unit, its point cut at the native tree's variables: per
@@ -8551,13 +8548,11 @@ fn emit_r2_local_stream(
     arena: super::instr::ArenaId,
     at: &mut u32,
 ) -> Result<R2LocalStreamOut, String> {
-    use super::route2_routing::{RouteMutation, RoutedMember, RoutedPosition};
+    use super::route2_routing::{RouteMutation, RoutedMember, emit_local_first_fit};
     // Review R-ROUTE2-BYPOS M2: ONE path for every local-capable group, with or without a local
     // table: nothing here reads the block's native local classes (the per-table claims and the
     // native member lists are gone; `unit_of` / `tree_vars` stay emission checks of
     // [`r2_local_unit_shape`] and feed no instruction).
-    #[cfg(not(feature = "r2-fault"))]
-    let _ = plan;
     let u_cap = lu.presence.len();
     let k_cap = lu.k_cap;
     if u_cap == 0 {
@@ -8567,23 +8562,10 @@ fn emit_r2_local_stream(
     let one = b.felt_const(FE::one());
     let zero_e = b.ext_const(&FEE::zero());
     let one_e = b.ext_const(&FEE::one());
-    let width = 2 * k_cap + 2;
-    let heads = (0..u_cap)
-        .map(|u| {
-            let id = b.felt_const(FE::from(u as u64));
-            (
-                lu.presence[u],
-                vec![RoutedPosition {
-                    live: lu.presence[u],
-                    id,
-                    unary: lu.unary[u].clone(),
-                }],
-                vec![zero],
-            )
-        })
-        .collect();
-    let (outputs, bins) =
-        super::route2_routing::hint_routed_wires(b, arena, at, heads, r2_local_caps(u_cap, k_cap));
+    let caps = r2_local_caps(u_cap, k_cap);
+    let bin_log_cells = batched_cap(&plan.frame.config)?.bin_log_cells;
+    let (heads, leaf_at) = emit_local_first_fit(b, &lu.presence, &lu.unary, bin_log_cells, caps);
+    let (outputs, bins) = super::route2_routing::hint_routed_wires(b, arena, at, heads, caps);
     #[cfg(feature = "r2-fault")]
     let word = super::route2_open::r2_fault_word();
     #[cfg(feature = "r2-fault")]
@@ -8612,7 +8594,7 @@ fn emit_r2_local_stream(
             present: lu.presence[u],
             slot: b.felt_const(FE::from(lu.records[u] as u64)),
             chunks: vec![lu.presence[u]],
-            leaf_at: vec![b.felt_const(FE::from((u * width) as u64))],
+            leaf_at: vec![leaf_at[u]],
             draw_at: Vec::new(),
         })
         .collect();
@@ -8979,6 +8961,7 @@ struct R2LocalUnitShape {
     records: Vec<usize>,
     bits: Vec<usize>,
     unit_of: Vec<usize>,
+    native_bins: usize,
     tree_vars: Vec<usize>,
     k_cap: usize,
     caps: Vec<usize>,
@@ -9022,7 +9005,7 @@ fn r2_local_unit_shape_inner<'a>(
         || lplan.is_some_and(|p| !super::route2_admit::local_plan_fits_leaf(p, lmembers.len()))
     {
         return Err(format!(
-            "route 2 D12: group {g}'s native local plan is not one unit a bin in member order \
+            "route 2 D12: group {g}'s native local plan is outside the one-tree-per-member route \
              ({} local slots, {} members, bins {:?})",
             u_cap,
             lmembers.len(),
@@ -9079,6 +9062,7 @@ fn r2_local_unit_shape_inner<'a>(
         kinds,
         bits,
         unit_of,
+        native_bins: lplan.map_or(0, |plan| plan.bins.len()),
         tree_vars,
         k_cap: h_cap.div_ceil(2),
     })

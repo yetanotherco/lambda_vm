@@ -4125,12 +4125,14 @@ pub(crate) fn chain_case(
 
 /// The stack cap the opening envelope is written for (the BLAKE3 base's).
 pub(crate) const OPENING_STACK_CAP: usize = 27;
+const SHORT_F_MIN_HEIGHT: usize = 15;
+const REGULAR_F_MIN_HEIGHT: usize = 21;
 
 /// D-ROUTE2-OPENINGS section 2: the admitted `(h, t)` of a group's carried opening, by class and
 /// position (verifier constants of the entry; the lead's decision 12-12): full K, C, E pinned
-/// at `(27, 4)`; the last K group at 27 with 1..4 polynomials; F and W at 21..=27 with 1..4 (W since
-/// KEY_VERSION 4: a walk group the packer closes short keeps the walk class, so W's opening shape is
-/// data like F's); P at 26 or 27 with one. Returns `(heights, polys)`.
+/// at `(27, 4)`. The last K group is at 27 with 1–4 polynomials, W at 21–27 with 1–4,
+/// and P at 26 or 27 with one. F adds single-polynomial openings at heights 15–20
+/// to its regular heights of 21–27 with 1–4 polynomials. Returns the selector ranges.
 pub(crate) fn opening_envelope(
     class: char,
     last_k: bool,
@@ -4141,10 +4143,17 @@ pub(crate) fn opening_envelope(
     Some(match (class, last_k) {
         ('K', true) => (27..=27, 1..=4),
         ('K' | 'C' | 'E', _) => (27..=27, 4..=4),
-        ('F' | 'W', _) => (21..=27, 1..=4),
+        ('F', _) => (SHORT_F_MIN_HEIGHT..=OPENING_STACK_CAP, 1..=4),
+        ('W', _) => (21..=27, 1..=4),
         ('P', _) => (26..=27, 1..=1),
         _ => return None,
     })
+}
+
+/// Whether the descriptor can carry this opening. Short F groups are single-polynomial.
+pub(crate) fn opening_allowed(class: char, last_k: bool, h: usize, t: usize) -> bool {
+    opening_envelope(class, last_k).is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t))
+        && (class != 'F' || h >= REGULAR_F_MIN_HEIGHT || t == 1)
 }
 
 /// Admission (host): every group's carried opening `(h, t)` (the native `global_layout` over its
@@ -4175,8 +4184,7 @@ pub(crate) fn check_opening_shapes(
             .map_err(|e| format!("route 2: group {g}: layout {e:?}"))?;
         let (h, t) = (layout.n_stack(), layout.num_polys());
         let class = classes[g].ok_or_else(|| format!("route 2: group {g}: no class"))?;
-        let ok = opening_envelope(class, Some(g) == last_k)
-            .is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t));
+        let ok = opening_allowed(class, Some(g) == last_k, h, t);
         if !ok {
             return Err(format!(
                 "route 2: group {g} (class {class}) opens 2^{h} in {t} polynomials, outside the \
@@ -4238,7 +4246,7 @@ pub(crate) fn opening_record(
     for (g, (c, &(h, t))) in classes.chars().zip(openings).enumerate() {
         let (hs, ts) = opening_envelope(c, Some(g) == last_k)
             .ok_or_else(|| format!("route 2: group {g}: class {c} has no opening envelope"))?;
-        if !(hs.contains(&h) && ts.contains(&t)) {
+        if !opening_allowed(c, Some(g) == last_k, h, t) {
             return Err(format!(
                 "route 2: group {g} (class {c}) opens 2^{h} in {t} polynomials, outside the \
                  entry's envelope"
@@ -4330,14 +4338,25 @@ pub(crate) fn emit_opening_cells(
 ) -> Result<(Vec<OpeningCells>, Vec<Felt>), String> {
     let mut hashed = Vec::new();
     let mut out = Vec::new();
-    for (group, _, hs, ts) in opening_groups(classes) {
+    for (group, class, hs, ts) in opening_groups(classes) {
         let h = b.hint_felt(arena, *at);
         let t = b.hint_felt(arena, *at + 1);
         *at += 2;
         hashed.extend([h, t]);
         let h_onehot = emit_value_onehot(b, h, &hs.collect::<Vec<_>>());
         let t_onehot = emit_value_onehot(b, t, &ts.collect::<Vec<_>>());
-        let mut index_vars = b.felt_const(FE::zero());
+        let zero = b.felt_const(FE::zero());
+        if class == 'F' {
+            let short = h_onehot
+                .iter()
+                .take_while(|&&(height, _)| height < REGULAR_F_MIN_HEIGHT)
+                .fold(zero, |acc, &(_, sel)| b.add(acc, sel));
+            let one = b.felt_const(FE::one());
+            let extra_polys = b.sub(t, one);
+            let invalid = b.mul(short, extra_polys);
+            b.assert_eq(invalid, zero);
+        }
+        let mut index_vars = zero;
         for &(v, cell) in &t_onehot {
             let i = (v.next_power_of_two().trailing_zeros()) as u64;
             if i > 0 {
@@ -4357,7 +4376,7 @@ pub(crate) fn emit_opening_cells(
     Ok((out, hashed))
 }
 
-#[cfg(all(test, not(feature = "blake2b-320")))]
+#[cfg(test)]
 mod opening_record_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -4419,7 +4438,7 @@ mod opening_record_tests {
         };
         // One (h, t) per variable group: the last K, the W, three F, the P.
         for record in [
-            [(27, 1), (22, 2), (21, 1), (27, 4), (26, 1), (26, 1)],
+            [(27, 1), (22, 2), (15, 1), (27, 4), (20, 1), (26, 1)],
             [(27, 4), (27, 4), (27, 3), (23, 1), (27, 2), (27, 1)],
             [(27, 2), (21, 1), (25, 1), (22, 1), (24, 1), (27, 1)],
         ] {
@@ -4430,7 +4449,8 @@ mod opening_record_tests {
             (0, (27, 5)),
             (1, (20, 1)),
             (1, (27, 5)),
-            (2, (20, 1)),
+            (2, (14, 1)),
+            (2, (15, 2)),
             (2, (28, 1)),
             (2, (27, 0)),
             (5, (25, 1)),
@@ -4459,10 +4479,15 @@ mod opening_record_tests {
             "a pinned C at 3 polys"
         );
         let mut low = all;
-        low[4] = (20, 1);
+        low[4] = (14, 1);
         assert!(
             opening_record(classes, &low).is_err(),
             "an F below the envelope"
+        );
+        low[4] = (19, 2);
+        assert!(
+            opening_record(classes, &low).is_err(),
+            "short F needs one polynomial"
         );
     }
 }
@@ -5058,11 +5083,11 @@ pub(crate) enum PathMutation {
 }
 
 /// D-ROUTE2-OPENINGS piece 4 (round 0): a query's path from its leaf to round 0's cap when the
-/// depth `d = h − 5` is data (`h_onehot` over 21..=27). Natively ([`super::merkle_cap::CapCells::
+/// depth `d = h − 5` is data (selected by the opening height). Natively ([`super::merkle_cap::CapCells::
 /// verify_path`] at `walk_bits` reversed, coset order) the walk takes `d − 8` levels with bits
 /// `q[d − 1] … q[8]` and the cap index is `q[7] … q[0]` (low first). Here the siblings sit
 /// right-aligned in `14` slots: slot `s` uses the raw bit `q[21 − s]` at every depth, the first
-/// `22 − d` slots are identity steps (live iff `h ≥ 27 − s`; only slots 0..6 can be dead): their
+/// `22 − d` slots are identity steps (live iff `h ≥ 27 − s`): their
 /// sibling is selected to zero and their parent computed but not taken. `raw_bits` are the query
 /// candidate's low 22 bits, low first (bits at or above `d` only reach identity steps).
 /// The per-group part of [`emit_r0_path`]: each slot's live bit (`None` where every admitted
@@ -5072,7 +5097,7 @@ pub(crate) struct R0PathSetup {
     zero_word: super::builder::Cell,
 }
 
-/// [`R0PathSetup`] from `h`'s one-hot over 21..=27: slot `s` is live iff `h ≥ 27 − s`.
+/// [`R0PathSetup`] from `h`'s one-hot: slot `s` is live iff `h ≥ 27 − s`.
 pub(crate) fn emit_r0_path_setup(
     b: &mut LfmBuilder,
     h_onehot: &[(usize, Felt)],
@@ -5080,17 +5105,24 @@ pub(crate) fn emit_r0_path_setup(
 ) -> R0PathSetup {
     let zero = b.felt_const(FE::zero());
     let zero_word = b.pack_word([zero; 4]);
+    let min_height = h_onehot
+        .iter()
+        .map(|&(h, _)| h)
+        .min()
+        .expect("an admitted height");
     let live = (0..R0_PATH_SLOTS)
         .map(|s| {
-            (mutation != PathMutation::NoIdentity && s + 21 < 27).then(|| {
-                let mut acc = zero;
-                for &(h, c) in h_onehot {
-                    if h + s >= 27 {
-                        acc = b.add(acc, c);
+            (mutation != PathMutation::NoIdentity && s + min_height < OPENING_STACK_CAP).then(
+                || {
+                    let mut acc = zero;
+                    for &(h, c) in h_onehot {
+                        if h + s >= OPENING_STACK_CAP {
+                            acc = b.add(acc, c);
+                        }
                     }
-                }
-                acc
-            })
+                    acc
+                },
+            )
         })
         .collect();
     R0PathSetup { live, zero_word }
@@ -5178,11 +5210,11 @@ pub(crate) fn select_digest(
 /// successor bodies, one optional successor body, one shared final body").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Site {
-    /// Round 1 (a successor at every admitted height).
+    /// Round 1 where it opens a successor tree.
     First,
     /// Round 2 where the final round is 3 (inert where the final round is 2).
     Optional,
-    /// The final-polynomial round (2 or 3 by `h`).
+    /// The final-polynomial round (1, 2 or 3 by `h`).
     Final,
 }
 
@@ -5873,7 +5905,7 @@ pub(crate) enum Round0Mutation {
 
 /// [`Round0BodySetup`] from each admitted `(h, case)` (piece 1's oracle at the frame's config,
 /// `t = 1`: round 0's depth, domains and query count do not depend on `t`) and `h`'s one-hot over
-/// `21..=27`. Per live `h`: round 0 folds [`R0_DATA_MESSAGES`] data variables at depth `d₀ = h − 5`
+/// the class envelope. Per live `h`: round 0 folds [`R0_DATA_MESSAGES`] data variables at depth `d₀ = h − 5`
 /// ([`emit_r0_path_setup`]'s rule) under a cap of [`R0_CAP`]; one query count for every `h`.
 pub(crate) fn emit_round0_body_setup(
     b: &mut LfmBuilder,
@@ -6080,6 +6112,11 @@ pub(crate) struct ChainSetup {
 }
 
 impl ChainSetup {
+    /// Round 1's successor activity (`None`: live at every admitted `h`).
+    fn first_active(&self) -> Option<Felt> {
+        self.first.path.active
+    }
+
     /// The optional round's activity (`None`: live at every admitted `h`).
     pub(crate) fn optional_active(&self) -> Option<Felt> {
         self.optional.path.active
@@ -6236,6 +6273,7 @@ pub(crate) fn emit_chain_bounded(
         &w.fin,
         &s.fin,
         current,
+        s.fin.early_path.as_ref().map(|_| &r0.next_cap),
         &final_alphas,
         FinalMutation::Honest,
     );
@@ -6251,7 +6289,7 @@ pub(crate) fn emit_chain_bounded(
         .chain(&tail.point)
         .copied()
         .collect();
-    let slots = emit_suffix_slots(b, &alphas, active, &s.fin.v_onehot);
+    let slots = emit_suffix_slots(b, &alphas, s.first_active(), active, &s.fin.v_onehot);
     let one = b.ext_const(&FEE::one());
     let mut chain_weight = b.ext_const(&FEE::zero());
     for (out, start) in [
@@ -6343,7 +6381,9 @@ pub(crate) enum DeadSlot {
     R0Sibling,
     /// (b) Successor and final path slots past the live depth (walked digest taken at `p`).
     SitePath,
-    /// (b) The whole inert optional round (`live_ext` / `live_cell`, path selectors).
+    /// (b) The whole inert first successor.
+    First,
+    /// (b) The whole inert optional successor (`live_ext` / `live_cell`, path selectors).
     Optional,
     /// (b) Final values past `L`.
     FinalValue,
@@ -6357,11 +6397,12 @@ impl DeadSlot {
         matches!(self, Self::IndexMessage | Self::TailMessage)
     }
 
-    /// Class (b)'s six categories (the junk tests' one-at-a-time list).
-    pub(crate) const FREE: [Self; 6] = [
+    /// Class (b)'s categories (the junk tests' one-at-a-time list).
+    pub(crate) const FREE: [Self; 7] = [
         Self::R0Value,
         Self::R0Sibling,
         Self::SitePath,
+        Self::First,
         Self::Optional,
         Self::FinalValue,
         Self::FinalQuery,
@@ -6543,7 +6584,7 @@ impl ChainWiresOwned {
         let rf = (0..shape.rounds())
             .find(|&r| shape.final_vars_at(r).is_some())
             .ok_or("route 2 chain: no final-polynomial round")?;
-        if !(2..=3).contains(&rf) || shape.schedule[0] != R0_DATA_MESSAGES {
+        if !(1..=3).contains(&rf) || shape.schedule[0] != R0_DATA_MESSAGES {
             return Err(format!(
                 "route 2 chain: final round {rf}, round 0 folds {}: outside the envelope",
                 shape.schedule[0]
@@ -6635,36 +6676,36 @@ impl ChainWiresOwned {
                 siblings,
             })
         };
-        let first = succ(b, dead, 1, site_dims(cases, |c| c.site_round(Site::First)))?;
-        let opt_dims = site_dims(cases, |c| c.site_round(Site::Optional));
-        let optional = if rf == 3 {
-            succ(b, dead, 2, opt_dims)?
-        } else {
-            const OPT: DeadSlot = DeadSlot::Optional;
-            let (pmax, qmax) = opt_dims.ok_or("route 2 chain: no optional site")?;
+        let mut successor = |site, r, slot| -> Result<SuccessorOwned, String> {
+            let dims = site_dims(cases, |c| c.site_round(site));
+            if rf > r {
+                return succ(b, dead, r, dims);
+            }
+            let (pmax, qmax) = dims.ok_or("route 2 chain: no successor site")?;
             let k = cases
                 .iter()
-                .find_map(|(_, c)| c.site_round(Site::Optional).map(|r| c.schedule[r]))
-                .ok_or("route 2 chain: the optional site's k")?;
-            SuccessorOwned {
+                .find_map(|(_, c)| c.site_round(site).map(|r| c.schedule[r]))
+                .ok_or("route 2 chain: the successor site's k")?;
+            Ok(SuccessorOwned {
                 sumcheck: (0..k)
-                    .map(|_| vec![dead.ext(b, OPT), dead.ext(b, OPT)])
+                    .map(|_| vec![dead.ext(b, slot), dead.ext(b, slot)])
                     .collect(),
-                next_root: dead.digest(b, OPT),
-                next_cap: (0..1usize
-                    << site_cap(cases, |c| c.site_round(Site::Optional).map(|r| r + 1)))
-                    .map(|_| dead.digest(b, OPT))
+                next_root: dead.digest(b, slot),
+                next_cap: (0..1usize << site_cap(cases, |c| c.site_round(site).map(|r| r + 1)))
+                    .map(|_| dead.digest(b, slot))
                     .collect(),
-                y0: dead.ext(b, OPT),
-                nonce: dead.felt(b, OPT),
+                y0: dead.ext(b, slot),
+                nonce: dead.felt(b, slot),
                 blocks: (0..qmax)
-                    .map(|_| (0..16).map(|_| dead.ext(b, OPT)).collect())
+                    .map(|_| (0..16).map(|_| dead.ext(b, slot)).collect())
                     .collect(),
                 siblings: (0..qmax)
-                    .map(|_| (0..pmax).map(|_| dead.digest(b, OPT)).collect())
+                    .map(|_| (0..pmax).map(|_| dead.digest(b, slot)).collect())
                     .collect(),
-            }
+            })
         };
+        let first = successor(Site::First, 1, DeadSlot::First)?;
+        let optional = successor(Site::Optional, 2, DeadSlot::Optional)?;
         let fw = &rounds[rf];
         let (fp, fq) = site_dims(cases, |c| c.final_at.map(|(r, _)| r))
             .ok_or("route 2 chain: the final site")?;
@@ -7163,7 +7204,9 @@ pub(crate) fn native_point_of(out: &ChainOut, shape: &super::whir_chain::ChainSh
     let v: usize = shape.schedule[rf + 1..].iter().sum();
     let mut at: Vec<Ext> = out.data0.clone();
     at.extend_from_slice(&out.rho[..shape.index_vars()]);
-    at.extend_from_slice(&out.first.alphas);
+    if rf > 1 {
+        at.extend_from_slice(&out.first.alphas);
+    }
     if rf == 3 {
         at.extend_from_slice(&out.optional.alphas);
     }
@@ -7238,6 +7281,7 @@ pub(crate) fn emit_data_row(
 ) -> DataRow {
     use super::builder::Bit;
     let width = OPENING_STACK_CAP;
+    let first_active = setup.first_active();
     let opt = setup.optional_active();
     let (f, o, k) = (out.first.len(), out.optional.len(), setup.final_messages());
     assert_eq!(out.data0.len(), R0_DATA_MESSAGES, "round 0's data slots");
@@ -7254,10 +7298,16 @@ pub(crate) fn emit_data_row(
         let has_opt = c.site_round(Site::Optional).is_some();
         assert_eq!(has_opt, rf == 3, "h {h}: the optional round is round 3's");
         assert!(has_opt || opt.is_some(), "h {h}: inert where always live");
+        let has_first = c.site_round(Site::First).is_some();
+        assert_eq!(has_first, rf > 1, "h {h}: round 1 is a successor");
+        assert!(
+            has_first || first_active.is_some(),
+            "h {h}: inert where always live"
+        );
         assert!(v <= TAIL_SLOTS, "h {h}: the tail's slots");
         assert_eq!(c.schedule[0], R0_DATA_MESSAGES, "h {h}: round 0's data");
         assert_eq!(
-            R0_DATA_MESSAGES + f + usize::from(has_opt) * o + k + v,
+            R0_DATA_MESSAGES + usize::from(has_first) * f + usize::from(has_opt) * o + k + v,
             h,
             "h {h}: the native data point's length"
         );
@@ -7298,10 +7348,17 @@ pub(crate) fn emit_data_row(
     );
     with_opt.resize(width, zero);
     inert.resize(width, zero);
+    let early = first_active.map(|_| {
+        let mut row = out.data0.to_vec();
+        row.extend_from_slice(out.final_alphas);
+        row.extend_from_slice(&tail);
+        row.resize(width, zero);
+        row
+    });
     let row = (0..width)
         .map(|q| {
             let (x1, x0) = (with_opt[q], inert[q]);
-            match opt {
+            let late = match opt {
                 _ if x1.addr() == x0.addr() => x1,
                 None => x1,
                 Some(_) if mutation == DataRowMutation::OptionalUngated => x1,
@@ -7309,6 +7366,13 @@ pub(crate) fn emit_data_row(
                     .select(Bit(a.addr()), x0.as_cell(), x1.as_cell())
                     .0
                     .as_ext(),
+            };
+            match (first_active, &early) {
+                (Some(a), Some(row)) if row[q].addr() != late.addr() => b
+                    .select(Bit(a.addr()), row[q].as_cell(), late.as_cell())
+                    .0
+                    .as_ext(),
+                _ => late,
             }
         })
         .collect();
@@ -7766,6 +7830,7 @@ pub(crate) struct FinalWires<'a> {
 /// (piece 4b), the `L`, `v` and `Q` one-hots and the widths.
 pub(crate) struct FinalSetup {
     path: SitePathSetup,
+    early_path: Option<SitePathSetup>,
     fx: Vec<Felt>,
     fy: Vec<Felt>,
     pub(crate) l_onehot: Vec<(usize, Felt)>,
@@ -7802,14 +7867,28 @@ pub(crate) fn emit_final_setup(
         );
         width = width.max(c.depth(r));
     }
-    let cap = site_cap(cases, |c| c.final_at.map(|(r, _)| r));
+    let later = |r: usize| (r > 1).then_some(r);
+    let cap = site_cap(cases, |c| c.final_at.and_then(|(r, _)| later(r)));
     let path = emit_site_path_setup(
         b,
         h_onehot,
-        |h| at(h).map(|(c, r, _)| c.depth(r)),
+        |h| at(h).and_then(|(c, r, _)| later(r).map(|r| c.depth(r))),
         cap,
         SitePathMutation::Honest,
     );
+    let early = |r: usize| (r == 1).then_some(r);
+    let early_path = cases
+        .iter()
+        .any(|(_, c)| c.final_at.is_some_and(|(r, _)| r == 1))
+        .then(|| {
+            emit_site_path_setup(
+                b,
+                h_onehot,
+                |h| at(h).and_then(|(c, r, _)| early(r).map(|r| c.depth(r))),
+                site_cap(cases, |c| c.final_at.and_then(|(r, _)| early(r))),
+                SitePathMutation::Honest,
+            )
+        });
     let fx = emit_site_factors(
         b,
         h_onehot,
@@ -7831,6 +7910,7 @@ pub(crate) fn emit_final_setup(
     let q_onehot = emit_grouped_onehot(b, h_onehot, |h| at(h).map(|(c, r, _)| c.queries[r]));
     FinalSetup {
         path,
+        early_path,
         fx,
         fy,
         l_onehot,
@@ -7886,12 +7966,14 @@ pub(crate) struct FinalOut {
 /// at `g_D^(−q)` and the check that it equals the encoding at `ω_d^q` (Horner over the 512
 /// coefficients). A draw past the live `Q` is dead: its wires are normalized to zero and its
 /// path and encoding checks gated.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_final_body(
     b: &mut LfmBuilder,
     tr: &mut WhirTranscript,
     w: &FinalWires<'_>,
     setup: &FinalSetup,
     current: &super::merkle_cap::CapCells,
+    early_current: Option<&super::merkle_cap::CapCells>,
     alphas: &[Ext],
     mutation: FinalMutation,
 ) -> FinalOut {
@@ -7953,16 +8035,26 @@ pub(crate) fn emit_final_body(
             ),
         };
         let leaf = super::whir_open::emit_block_leaf(b, super::whir_open::BlockValues::Ext(&block));
-        emit_site_path_gated(
-            b,
-            leaf,
-            q,
-            &sibs,
-            &setup.path,
-            current,
-            live,
-            SitePathMutation::Honest,
-        );
+        let mut check_path = |path: &SitePathSetup, cap| {
+            let levels = path.live.len();
+            emit_site_path_gated(
+                b,
+                leaf,
+                &q[..levels + path.cap],
+                &sibs[..levels],
+                path,
+                cap,
+                live,
+                SitePathMutation::Honest,
+            );
+        };
+        check_path(&setup.path, current);
+        if let Some(path) = &setup.early_path {
+            check_path(
+                path,
+                early_current.expect("round 0 authenticates the early final cap"),
+            );
+        }
         let x_inv = emit_point_at(b, q, &setup.fx);
         let folded = fold.fold_at(b, &block, &strides, x_inv);
         let y = emit_point_at(b, q, &setup.fy);
@@ -7981,9 +8073,9 @@ pub(crate) fn emit_final_body(
     }
 }
 
-/// The tail's message slots (`v ≤ 9`) and the ones every admitted `v` sends (`v ≥ 6`).
+/// The tail's message slots and the minimum number of live messages.
 pub(crate) const TAIL_SLOTS: usize = 9;
-pub(crate) const TAIL_ALWAYS: usize = 6;
+pub(crate) const TAIL_MIN: usize = 5;
 
 /// A test-only deviation of [`emit_tail`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8004,7 +8096,8 @@ pub(crate) struct Tail {
 }
 
 /// D-ROUTE2-OPENINGS piece 7 (tail replay): the `v` sumcheck messages after the final round when
-/// `v` is data (6..9 by `v_onehot`): slots `0..6` run natively; slot `j ≥ 6` is live iff `v > j`
+/// `v` is data (5 through 9 by `v_onehot`): slots live at all heights run natively. Other slots
+/// are live iff `v > j`
 /// and runs speculatively, its residual and its whole post-squeeze state (buffer and cursor
 /// included: the next operation may read it) selected by its liveness; a dead slot's values are
 /// asserted zero (class (a): they are absorbed and folded speculatively). The MLE point is every
@@ -8023,7 +8116,7 @@ pub(crate) fn emit_tail(
     assert!(
         v_onehot
             .iter()
-            .all(|&(v, _)| (TAIL_ALWAYS..=TAIL_SLOTS).contains(&v)),
+            .all(|&(v, _)| (TAIL_MIN..=TAIL_SLOTS).contains(&v)),
         "v within the tail's slots"
     );
     let zero = b.ext_const(&FEE::zero());
@@ -8102,17 +8195,19 @@ pub(crate) struct SuffixSlots {
     prepared: Vec<(Ext, Ext)>,
     /// Per slot: its liveness (`None`: live at every admitted height).
     live: Vec<Option<Felt>>,
+    first: Option<Felt>,
     opt: Option<Felt>,
 }
 
 /// The slot groups' sizes: round 1, optional, final, tail.
 const SUFFIX_GROUPS: [usize; 4] = [4, 4, 4, TAIL_SLOTS];
 
-/// [`SuffixSlots`] from the 21 slot challenges, the optional round's activity (`None`: always
-/// live) and the `v` one-hot (tail slots `j ≥ 6` live iff `v > j`).
+/// [`SuffixSlots`] from the 21 slot challenges, the successor activity selectors
+/// (`None`: always live) and the tail's `v` one-hot.
 pub(crate) fn emit_suffix_slots(
     b: &mut LfmBuilder,
     alphas: &[Ext],
+    first: Option<Felt>,
     opt: Option<Felt>,
     v_onehot: &[(usize, Felt)],
 ) -> SuffixSlots {
@@ -8131,7 +8226,7 @@ pub(crate) fn emit_suffix_slots(
         })
         .collect();
     let mut live = Vec::with_capacity(alphas.len());
-    live.extend([None; 4]);
+    live.extend([first; 4]);
     live.extend([opt; 4]);
     live.extend([None; 4]);
     for j in 0..TAIL_SLOTS {
@@ -8149,6 +8244,7 @@ pub(crate) fn emit_suffix_slots(
     SuffixSlots {
         prepared,
         live,
+        first,
         opt,
     }
 }
@@ -8167,8 +8263,8 @@ pub(crate) enum SuffixMutation {
 /// `eq(P, α_suffix)` for a claim entering at `start`, `P[i]` its point's `i`-th coordinate (an
 /// OOD point's `z^(2^i)` or a shift claim's `y^(2^i)`, as many as the widest suffix): natively
 /// `emit_eq_eval` / `emit_shift_weight` over `alphas[bound..]`. A slot's coordinate is `P` at
-/// the slot's position in the live suffix (`+4` past the optional slots when the optional round
-/// is live, selected by its activity); a dead slot contributes the factor one.
+/// the slot's position in the live suffix. Each inactive successor is skipped using its
+/// activity bit, and every dead slot contributes the factor one.
 pub(crate) fn emit_suffix_eq(
     b: &mut LfmBuilder,
     powers: &[Ext],
@@ -8211,6 +8307,14 @@ pub(crate) fn emit_suffix_eq(
                 powers[base + 4]
             } else {
                 powers[base]
+            };
+            let p = match slots.first {
+                Some(first) if first_group == 0 && g > 1 && mutation != SuffixMutation::NoShift => {
+                    b.select(Bit(first.addr()), powers[base - 4].as_cell(), p.as_cell())
+                        .0
+                        .as_ext()
+                }
+                _ => p,
             };
             let mut factor = b.emul_add(slope, p, low);
             if let (Some(l), false) = (slots.live[slot], mutation == SuffixMutation::DeadFactors) {
@@ -8384,16 +8488,14 @@ mod chain_case_tests {
     /// The envelope's named refusals.
     #[test]
     fn the_opening_envelope_by_class() {
-        let inside = |c: char, last: bool, h: usize, t: usize| {
-            opening_envelope(c, last).is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t))
-        };
+        let inside = opening_allowed;
         assert!(
             inside('C', false, 27, 4) && !inside('C', false, 27, 3) && !inside('C', false, 26, 4)
         );
         assert!(inside('K', false, 27, 4) && !inside('K', false, 27, 2));
         assert!(inside('K', true, 27, 1) && inside('K', true, 27, 4) && !inside('K', true, 26, 1));
         assert!(
-            inside('F', false, 21, 1) && inside('F', false, 27, 4) && !inside('F', false, 20, 1)
+            inside('F', false, 15, 1) && inside('F', false, 27, 4) && !inside('F', false, 14, 1)
         );
         assert!(
             inside('P', false, 26, 1) && inside('P', false, 27, 1) && !inside('P', false, 25, 1)
@@ -11233,7 +11335,7 @@ mod final_eval_tests {
             blocks: &c.blocks,
             siblings: &c.sibs,
         };
-        let _ = emit_final_body(&mut b, &mut tr, &w, &setup, &cur, &c.alphas, mutation);
+        let _ = emit_final_body(&mut b, &mut tr, &w, &setup, &cur, None, &c.alphas, mutation);
         let n = rows(&b, from);
         for v in &c.tail {
             tr.absorb_ext(&mut b, *v);
@@ -11559,18 +11661,19 @@ mod final_eval_tests {
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
 mod suffix_eq_tests {
-    use super::successor_tests::{builder, cases, ext, publics};
+    use super::successor_tests::{builder, config, ext, publics};
     use super::*;
     use crate::lfm::compiler::{LfmProgram, compile};
     use crate::lfm::word::{LfmWord, base_word, ext_word};
 
-    /// (h, opt live, v) per F height.
-    fn shapes() -> Vec<(usize, bool, usize)> {
-        cases()
-            .into_iter()
-            .map(|(h, c)| {
+    /// (h, first live, optional live, v) per F height.
+    fn shapes() -> Vec<(usize, bool, bool, usize)> {
+        (SHORT_F_MIN_HEIGHT..=OPENING_STACK_CAP)
+            .map(|h| {
+                let c = chain_case(&config(h), h, 1);
                 (
                     h,
+                    c.site_round(Site::First).is_some(),
                     c.site_round(Site::Optional).is_some(),
                     c.final_at.unwrap().1,
                 )
@@ -11586,14 +11689,15 @@ mod suffix_eq_tests {
 
     /// The native suffix (slot indices) for a claim entering at `start`, or `None` (the
     /// optional round inert: no claim enters after it).
-    fn native_slots(start: SuffixStart, opt: bool, v: usize) -> Option<Vec<usize>> {
+    fn native_slots(start: SuffixStart, first: bool, opt: bool, v: usize) -> Option<Vec<usize>> {
         let r1 = 0..4;
         let o = 4..8;
         let f = 8..12;
         let t = 12..12 + v;
         let mut out: Vec<usize> = Vec::new();
         match start {
-            SuffixStart::AfterRound0 => out.extend(r1),
+            SuffixStart::AfterRound0 if first => out.extend(r1),
+            SuffixStart::AfterFirst if !first => return None,
             SuffixStart::AfterOptional if !opt => return None,
             _ => {}
         }
@@ -11606,8 +11710,8 @@ mod suffix_eq_tests {
     }
 
     /// Arena: h, z, 21 slot challenges. Bounded: publishes the three starts' eq; native at
-    /// `(opt, v)`: the live starts' `emit_eq_eval` (the dead one's slot published as zero).
-    fn program(native: Option<(bool, usize)>, mutation: SuffixMutation) -> LfmProgram {
+    /// `(first, opt, v)`: the live starts' `emit_eq_eval` (dead starts publish zero).
+    fn program(native: Option<(bool, bool, usize)>, mutation: SuffixMutation) -> LfmProgram {
         let mut b = builder();
         let arena = b.declare_arena(2 + 21);
         let h = b.hint_felt(arena, 0);
@@ -11623,23 +11727,31 @@ mod suffix_eq_tests {
         let zero = b.ext_const(&FEE::zero());
         let outs: Vec<Ext> = match native {
             None => {
-                let oh = emit_value_onehot(&mut b, h, &(21..=27).collect::<Vec<_>>());
+                let oh = emit_value_onehot(
+                    &mut b,
+                    h,
+                    &(SHORT_F_MIN_HEIGHT..=OPENING_STACK_CAP).collect::<Vec<_>>(),
+                );
                 let sh = shapes();
-                let opt = oh
+                let first = oh
                     .iter()
                     .filter(|&&(x, _)| sh.iter().any(|s| s.0 == x && s.1))
                     .fold(b.felt_const(FE::zero()), |acc, &(_, s)| b.add(acc, s));
+                let opt = oh
+                    .iter()
+                    .filter(|&&(x, _)| sh.iter().any(|s| s.0 == x && s.2))
+                    .fold(b.felt_const(FE::zero()), |acc, &(_, s)| b.add(acc, s));
                 let v_onehot =
-                    emit_grouped_onehot(&mut b, &oh, |x| sh.iter().find(|s| s.0 == x).map(|s| s.2));
-                let slots = emit_suffix_slots(&mut b, &alphas, Some(opt), &v_onehot);
+                    emit_grouped_onehot(&mut b, &oh, |x| sh.iter().find(|s| s.0 == x).map(|s| s.3));
+                let slots = emit_suffix_slots(&mut b, &alphas, Some(first), Some(opt), &v_onehot);
                 STARTS
                     .iter()
                     .map(|&s| emit_suffix_eq(&mut b, &powers, s, &slots, mutation))
                     .collect()
             }
-            Some((opt, v)) => STARTS
+            Some((first, opt, v)) => STARTS
                 .iter()
-                .map(|&s| match native_slots(s, opt, v) {
+                .map(|&s| match native_slots(s, first, opt, v) {
                     None => zero,
                     Some(idx) => {
                         let a: Vec<Ext> = idx.iter().map(|&i| alphas[i]).collect();
@@ -11657,20 +11769,19 @@ mod suffix_eq_tests {
     /// ★ D-ROUTE2-OPENINGS piece 7 (the chain's later weights at data length): ONE program
     /// evaluates `eq(P, α_suffix)` for a claim entering after round 0, round 1 or the optional
     /// round, with the 21 challenge slots at fixed places, and equals the native `emit_eq_eval`
-    /// over the native suffix at every F height (the optional round live or not, v 6..9); junk
-    /// in the dead slots changes nothing. Mutants: no shift past the optional slots, dead
-    /// factors kept.
+    /// over the native suffix at every F height, including a round-1 final and its five-message
+    /// tail. Junk in inactive slots does not change the checked suffixes.
     #[test]
     fn a_suffix_eq_at_a_data_height_is_the_native_eq() {
         let honest = program(None, SuffixMutation::Honest);
         let noshift = program(None, SuffixMutation::NoShift);
         let deadf = program(None, SuffixMutation::DeadFactors);
         let (mut c1, mut c2) = (false, false);
-        for (h, opt, v) in shapes() {
+        for (h, first, opt, v) in shapes() {
             let arena = |junk: bool| -> Vec<LfmWord> {
                 let mut a = vec![base_word(FE::from(h as u64)), ext_word(&ext(0x2E))];
                 a.extend((0..21u64).map(|j| {
-                    let dead = (4..8).contains(&j) && !opt || j >= 12 + v as u64;
+                    let dead = j < 4 && !first || (4..8).contains(&j) && !opt || j >= 12 + v as u64;
                     ext_word(&if dead && !junk {
                         FEE::zero()
                     } else {
@@ -11680,16 +11791,17 @@ mod suffix_eq_tests {
                 a
             };
             let a = arena(false);
-            let want = publics(&program(Some((opt, v)), SuffixMutation::Honest), &a).unwrap();
+            let want =
+                publics(&program(Some((first, opt, v)), SuffixMutation::Honest), &a).unwrap();
             let got = publics(&honest, &a).unwrap();
             for (k, s) in STARTS.iter().enumerate() {
-                if native_slots(*s, opt, v).is_some() {
+                if native_slots(*s, first, opt, v).is_some() {
                     assert_eq!(got[k], want[k], "h {h} {s:?}");
                 }
             }
             let junk = publics(&honest, &arena(true)).unwrap();
             for (k, s) in STARTS.iter().enumerate() {
-                if native_slots(*s, opt, v).is_some() {
+                if native_slots(*s, first, opt, v).is_some() {
                     assert_eq!(junk[k], got[k], "h {h} {s:?}: dead slots ignored");
                 }
             }
@@ -12637,7 +12749,7 @@ mod carried_tests {
     #[test]
     fn a_w_group_opens_at_a_variable_shape() {
         assert_eq!(opening_envelope('W', false), Some((21..=27, 1..=4)));
-        assert_eq!(opening_envelope('F', false), opening_envelope('W', false));
+        assert_eq!(opening_envelope('F', false), Some((15..=27, 1..=4)));
         assert!(is_variable_class('W', false));
         for c in ['C', 'E'] {
             assert_eq!(opening_envelope(c, false), Some((27..=27, 4..=4)));
@@ -13192,7 +13304,7 @@ mod envelope_tests {
         ChainShape::for_hash(&cfg(), h, WrapHash::Blake3)
     }
 
-    /// Every admitted `(h, t)` of F (21..=27 x 1..=4), P (26..=27 x 1) and the last K (27 x 1..=4)
+    /// Every admitted `(h, t)` of F, P and the last K
     /// packs at its class envelope: one dims list a class (so one arena length, `E`), every native
     /// word in exactly one live slot (refused otherwise), and the dead cells where the shape says:
     /// class (a) index messages `2·(2 − i)` and tail messages `2·(9 − v)` (both asserted), class
@@ -13213,7 +13325,10 @@ mod envelope_tests {
             let e = env.words();
             println!("R2ENV class {class}: E = {e} words");
             for (h, case) in &cases {
-                for t in polys.clone() {
+                for t in polys
+                    .clone()
+                    .filter(|&t| opening_allowed(class, last_k, *h, t))
+                {
                     let run = run_shape_at(&shape_at(*h), t);
                     let l = envelope_layout(&run, &cases).expect("the layout");
                     assert_eq!(l.words(), e, "{class} ({h},{t}): one arena length a class");
@@ -13244,6 +13359,7 @@ mod envelope_tests {
                     assert_eq!(count(DeadSlot::FinalValue), FINAL_MAX_VALUES - (1 << fv));
                     let inert = case.site_round(Site::Optional).is_none();
                     assert_eq!(count(DeadSlot::Optional) > 0, inert, "{class} ({h},{t})");
+                    assert_eq!(count(DeadSlot::First) > 0, rf == 1, "{class} ({h},{t})");
                     // Review R-ROUTE2-PACKER L3: the closed forms of the path and query slots
                     // (a digest is two words).
                     let dw = run.digest_words;

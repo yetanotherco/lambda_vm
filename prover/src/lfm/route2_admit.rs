@@ -327,11 +327,20 @@ fn class_shapes(
     (idx, shapes)
 }
 
-/// D12 implements one tree and one bin per local member, in native member order.
+/// D12 routes the native first-fit bins, with one tree per local member.
 pub(crate) fn local_plan_fits_leaf(plan: &ArguePlan, members: usize) -> bool {
-    plan.chunks.iter().all(|c| c.count == 1)
-        && plan.bins.len() == members
-        && plan.bins.iter().enumerate().all(|(i, bin)| bin[..] == [i])
+    let mut seen = vec![false; members];
+    plan.chunks.len() == members
+        && plan.chunks.iter().all(|c| c.count == 1)
+        && plan.bins.iter().all(|bin| {
+            !bin.is_empty()
+                && bin.windows(2).all(|w| w[0] < w[1])
+                && bin.iter().all(|&member| {
+                    seen.get_mut(member)
+                        .is_some_and(|used| !std::mem::replace(used, true))
+                })
+        })
+        && seen.into_iter().all(|used| used)
 }
 
 /// ★ Governance rules 3, 4 and 5 (without D10's instance check, which sits beside rule 8): the
@@ -590,8 +599,8 @@ pub(crate) fn admit(
                 && !local_plan_fits_leaf(&plan, idx.len())
             {
                 unsupported_local = Some(r5(format!(
-                    "route 2 D12: group {g}'s native local plan must have one tree and one bin \
-                     per local member in member order ({} members, bins {:?})",
+                    "route 2 D12: group {g}'s native local plan is outside the one-tree-per-member \
+                     route ({} members, bins {:?})",
                     idx.len(),
                     plan.bins
                 )));
@@ -671,8 +680,7 @@ pub(crate) fn admit(
         for (g, layout) in layouts.iter().enumerate() {
             let (h, t) = (layout.n_stack(), layout.num_polys());
             let class = classes[g].ok_or_else(|| r5(format!("route 2: group {g}: no class")))?;
-            let ok = crate::lfm::route2_open::opening_envelope(class, Some(g) == last_k)
-                .is_some_and(|(hs, ts)| hs.contains(&h) && ts.contains(&t));
+            let ok = crate::lfm::route2_open::opening_allowed(class, Some(g) == last_k, h, t);
             if !ok {
                 return Err(r5(format!(
                     "route 2: group {g} (class {class}) opens 2^{h} in {t} polynomials, outside \
@@ -864,7 +872,7 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
 
 #[cfg(test)]
 #[test]
-fn route2_refuses_grouped_local_members_before_emission() {
+fn route2_admits_grouped_local_members() {
     let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
     let tmpl = |local_m| KindTemplate {
         width: 30,
@@ -908,12 +916,22 @@ fn route2_refuses_grouped_local_members_before_emission() {
             .any(|b| b.group == 0 && b.local && b.input_vars.len() == 2)
     );
 
-    let (rule, why) = admit(&desc, Enforce::ALL, None).expect_err("D12 needs singleton local bins");
-    assert_eq!(rule, 5, "{why}");
-    assert!(
-        why.contains("D12: group 0") && why.contains("bins [[0, 1]]"),
-        "{why}"
-    );
+    let local = [tmpl(1), tmpl(1)].map(|template| (16, template));
+    let (_, shapes) = class_shapes(&local, Some(true));
+    let ArgueFormat::Batched {
+        bin_log_cells,
+        pack,
+        ..
+    } = desc.argue
+    else {
+        panic!("the route uses the batched planner");
+    };
+    let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
+    assert_eq!(plan.bins, [vec![0, 1]]);
+    assert!(local_plan_fits_leaf(&plan, 2));
+    let mut malformed = plan;
+    malformed.bins[0][1] = 0;
+    assert!(!local_plan_fits_leaf(&malformed, 2));
 }
 
 #[cfg(test)]
