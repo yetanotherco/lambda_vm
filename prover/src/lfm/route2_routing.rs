@@ -239,7 +239,7 @@ impl R2Profile {
                 .ok_or_else(|| (5usize, format!("class {} has no caps", route.class)))?;
             check_caps(route, rect).map_err(|e| (5usize, e))?;
         }
-        super::route2_open::carried_caps_at(classes, group_cols, true, self)
+        super::route2_open::carried_caps(classes, group_cols)
             .map_err(|e| (6usize, e))?;
         for route in routes {
             let caps = (self.stair_caps())(route.class)
@@ -7091,28 +7091,6 @@ mod profile_tests {
         assert!(why.contains("29 units, 8 bins"), "{why}");
     }
 
-    /// The legacy overflow floor lifts the first two F positions to 8,192.
-    #[cfg(not(feature = "route2-160"))]
-    #[test]
-    fn overflow_floor_lifts_the_first_two_f_positions() {
-        use super::super::route2_open::{f_column_cap, tight_f_column_cap};
-        for n_f in 1..=10 {
-            for pos in 0..n_f {
-                let t = tight_f_column_cap(n_f, pos);
-                assert_eq!(f_column_cap(R2Profile::Tight, n_f, pos), t);
-                let want = if pos <= 1 { t.max(8_192) } else { t };
-                assert_eq!(
-                    f_column_cap(R2Profile::Overflow, n_f, pos),
-                    want,
-                    "({n_f},{pos})"
-                );
-            }
-        }
-        assert_eq!(f_column_cap(R2Profile::Overflow, 4, 0), 8_192);
-        assert_eq!(f_column_cap(R2Profile::Overflow, 3, 1), 9_622);
-    }
-
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_refusal_regression_late_finish_positions_get_the_full_cap() {
         let classes = [Some('F'); 8];
@@ -7140,7 +7118,6 @@ mod profile_tests {
     /// and its rule 6 refuses the group.
     #[test]
     fn selection_takes_tight_first_then_overflow() {
-        use super::super::route2_open::carried_caps_at;
         let classes = vec![Some('F'); 4];
         let fits = vec![vec![3_000], vec![3_000], vec![3_000], vec![1_000]];
         assert_eq!(
@@ -7148,20 +7125,15 @@ mod profile_tests {
             R2Profile::Tight
         );
         let wide = vec![vec![3_600, 3_586], vec![3_000], vec![3_000], vec![1_000]];
-        assert!(carried_caps_at(&classes, &wide, true, R2Profile::Overflow).is_ok());
+        assert_eq!(
+            R2Profile::select(false, &classes, &wide, &[]),
+            R2Profile::Tight
+        );
         let last = *R2_PROFILES
             .iter()
             .rfind(|&&p| p != R2Profile::Pair)
             .expect("a one-machine profile");
-        let (selected, over_cap) = if cfg!(feature = "route2-160") {
-            assert!(carried_caps_at(&classes, &wide, true, R2Profile::Tight).is_ok());
-            (R2Profile::Tight, 10_241)
-        } else {
-            assert!(carried_caps_at(&classes, &wide, true, R2Profile::Tight).is_err());
-            (last, 9_000)
-        };
-        assert_eq!(R2Profile::select(false, &classes, &wide, &[]), selected);
-        let over = vec![vec![over_cap], vec![3_000], vec![3_000], vec![1_000]];
+        let over = vec![vec![10_241], vec![3_000], vec![3_000], vec![1_000]];
         assert_eq!(R2Profile::select(false, &classes, &over, &[]), last);
         assert!(last.admits(&classes, &over, &[]).is_err());
     }
@@ -7171,7 +7143,6 @@ mod profile_tests {
     #[cfg(feature = "blake2b-320")]
     #[test]
     fn pair_caps_move_f_only_and_take_the_single_carried_cap() {
-        use super::super::route2_open::{column_cap, f_column_cap};
         let f = route_caps_pair('F').expect("F");
         assert_eq!((f.units, f.bins, f.trees, f.stair), (64, 7, 32, None));
         for c in ['W', 'P', 'K'] {
@@ -7181,14 +7152,7 @@ mod profile_tests {
         assert_eq!((R2Profile::Pair.stair_caps())('F'), route_caps_pair('F'));
         assert_eq!(R2Profile::Pair.byte(), 2);
         assert_eq!(R2Profile::from_byte(2), Ok(R2Profile::Pair));
-        for n_f in 1..=10 {
-            for pos in 0..n_f {
-                assert_eq!(
-                    f_column_cap(R2Profile::Pair, n_f, pos),
-                    column_cap('F').unwrap()
-                );
-            }
-        }
+
     }
 
     /// Selection: a pair statement takes the pair profile whatever its shape (one the pair caps
@@ -7200,20 +7164,14 @@ mod profile_tests {
         let fits = vec![vec![3_000], vec![3_000], vec![3_000], vec![1_000]];
         let wide = vec![vec![9_000], vec![3_000], vec![3_000], vec![1_000]];
         let huge = vec![vec![20_000], vec![3_000], vec![3_000], vec![1_000]];
-        let one_machine_last = *R2_PROFILES
-            .iter()
-            .rfind(|&&p| p != R2Profile::Pair)
-            .expect("a one-machine profile");
         assert_ne!(
             R2Profile::select(false, &classes, &wide, &[]),
             R2Profile::Pair
         );
-        let selected = if cfg!(feature = "route2-160") {
+        assert_eq!(
+            R2Profile::select(false, &classes, &wide, &[]),
             R2Profile::Tight
-        } else {
-            one_machine_last
-        };
-        assert_eq!(R2Profile::select(false, &classes, &wide, &[]), selected);
+        );
         if R2_PROFILES.contains(&R2Profile::Pair) {
             for cols in [&fits, &wide, &huge] {
                 assert_eq!(
