@@ -2755,13 +2755,15 @@ where
     Ok((proofs, challenges, weight, message))
 }
 
+type SlotBuilder<'a, E, A> = Box<dyn FnOnce(&FieldElement<E>) -> Result<A, Error> + 'a>;
+
 /// The fixed polynomial is constant in the leading lifted variables. Its weight
 /// selects their zero corner, so those rounds have a linear contribution.
 pub(crate) struct DeferredSlot<'a, E: IsField, A> {
     pub delay: usize,
     pub claim: FieldElement<E>,
     scale: FieldElement<E>,
-    build: Box<dyn FnOnce(&FieldElement<E>) -> Result<A, Error> + 'a>,
+    build: SlotBuilder<'a, E, A>,
 }
 
 impl<'a, E: IsField, A> DeferredSlot<'a, E, A> {
