@@ -1824,7 +1824,7 @@ pub(crate) mod census {
         let others = |p: R2Profile| -> Vec<R2Profile> {
             R2_PROFILES.iter().copied().filter(|&q| q != p).collect()
         };
-        let mut seen = [0usize; 3];
+        let mut seen = [0usize; 4];
         for (name, st) in &sts {
             let (kf, d) = Desc::of_statement_keyed(st.view(), &genesis, &format, &kinds, &facts)
                 .expect("front end K");
@@ -1915,8 +1915,8 @@ pub(crate) mod census {
             );
         }
         println!(
-            "R2L3 seen tight {} overflow {} pair {}",
-            seen[0], seen[1], seen[2]
+            "R2L3 seen tight {} overflow {} pair {} pair-six {}",
+            seen[0], seen[1], seen[2], seen[3]
         );
         assert!(seen.iter().sum::<usize>() > 0, "an admitted statement");
         // The one-machine census exercises Tight and Overflow (a pair statement, once the port

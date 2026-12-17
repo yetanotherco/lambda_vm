@@ -4881,6 +4881,15 @@ fn prove_split<'a>(
     let mut stamps = vec![multilinear_block::GroupStamps::default(); n];
     let mut parts: OpenedGroups = Vec::with_capacity(opened.len());
     for (g, p, s, c) in opened {
+        eprintln!(
+            "LEVEL SPLIT GROUP {g}: tables {} polys {} cells {} stacked {} commit {:.6} open {:.6}",
+            s.tables,
+            s.polys,
+            s.cells,
+            s.stacked_cells,
+            s.upload_paid + s.commit + s.retire,
+            s.upload_b + s.argue + s.encode + s.open,
+        );
         stamps[g] = s;
         parts.push((g, p, c));
     }

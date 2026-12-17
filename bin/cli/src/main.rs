@@ -1150,9 +1150,6 @@ fn cmd_prove_cluster_series(
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
-    if fixed == prover::lfm::levels::FixedRequest::RequireCommitted {
-        return Err("committed-final proving requires the solo route".into());
-    }
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     // Read once, within the cluster's limit: the pair and the local blocks

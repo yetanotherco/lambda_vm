@@ -1059,6 +1059,7 @@ pub(crate) fn encode_wrap(
 /// Closing chain piece 4: the fixed chain's inner file over its tight last proof `body`
 /// ([`encode_wrap`] with no digested words): [`FIXED_FILE_VERSION`]'s header, a point-set count
 /// of zero, the body.
+#[cfg(test)]
 pub(crate) fn fixed_file(compression: ProofCompression, body: &[u8]) -> Result<Vec<u8>, String> {
     fixed_file_with_final(compression, body, false)
 }

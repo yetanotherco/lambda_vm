@@ -585,7 +585,8 @@ struct Start {
     elf_hash: Digest32,
     input_hash: Digest32,
     /// Route 2 pair, piece 5: the coordinator's fixed request ([`FIXED_OFF`], [`FIXED_PREFER`],
-    /// [`FIXED_REQUIRE`]). On, the pair packs by slot class, cuts on the 12-window grid, and the
+    /// [`FIXED_REQUIRE`], [`FIXED_REQUIRE_COMMITTED`]). On, the pair packs by slot class, cuts on
+    /// the 12-window grid, and the
     /// worker ships its groups' level-1 words under the fixed plan instead of a range leaf.
     fixed: u8,
 }
@@ -596,6 +597,8 @@ pub(crate) const FIXED_OFF: u8 = 0;
 pub(crate) const FIXED_PREFER: u8 = 1;
 /// [`Start::fixed`]: the fixed chain, or the attempt fails.
 pub(crate) const FIXED_REQUIRE: u8 = 2;
+/// [`Start::fixed`]: the fixed chain with a joint committed final.
+const FIXED_REQUIRE_COMMITTED: u8 = 3;
 
 /// [`Start::fixed`]'s byte of a fixed request.
 pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> Result<u8, Error> {
@@ -604,8 +607,11 @@ pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> Result<u8, 
         FixedRequest::Off => Ok(FIXED_OFF),
         FixedRequest::Prefer => Ok(FIXED_PREFER),
         FixedRequest::Require => Ok(FIXED_REQUIRE),
+        FixedRequest::RequireCommitted if crate::lfm::route2_fixed::INTEGRATED_FIXED_SUITE => {
+            Ok(FIXED_REQUIRE_COMMITTED)
+        }
         FixedRequest::RequireCommitted => {
-            Err(fail("committed-final proving requires the solo route"))
+            Err(fail("the committed final requires a supported fixed-key suite"))
         }
     }
 }
@@ -5301,6 +5307,7 @@ fn prove_ranges_with(
                     options,
                     compression,
                     stream_wrap,
+                    coordinator.start.fixed == FIXED_REQUIRE_COMMITTED,
                     Some(crate::lfm::levels::Level1Split {
                         on_words: &on_words,
                         exchange: &mut exchange,
@@ -5948,7 +5955,13 @@ fn validate_start(
     if start.elf_len == 0 || start.elf_len > ELF_LIMIT || start.input_len > INPUT_LIMIT {
         return Err(fail("ELF or private input exceeds cluster limits"));
     }
-    if start.fixed > FIXED_REQUIRE || start.fixed != FIXED_OFF && topology.workers() != 1 {
+    if start.fixed > FIXED_REQUIRE_COMMITTED
+        || start.fixed == FIXED_REQUIRE_COMMITTED
+            && !crate::lfm::route2_fixed::INTEGRATED_FIXED_SUITE
+    {
+        return Err(fail("unsupported fixed proof request"));
+    }
+    if start.fixed != FIXED_OFF && topology.workers() != 1 {
         return Err(fail(
             "route 2 pair: the fixed chain takes one worker and the coordinator",
         ));

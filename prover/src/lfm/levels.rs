@@ -5894,8 +5894,8 @@ pub(crate) struct BaseHooks<'h> {
 /// levels driver ([`prove_levels_with_base_pair`]). `prove_base` is the pair's base (the
 /// coordinator's commits, the seal and Bind, its own openings and the worker's words,
 /// [`BaseHooks`]); it returns the merged statement. Level 1 is the fixed leaf
-/// (`FixedRequest::Require`: no fallback until piece 6); `split` proves it on both machines
-/// (stage 2). The run's `base_proof` is the statement the file states.
+/// and `split` proves it on both machines. The requested final is built by the same driver as
+/// the solo route. The run's `base_proof` is the statement the file states.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_pair_fixed_levels(
     program: crate::block_whir::BlockProgram<'_>,
@@ -5904,6 +5904,7 @@ pub(crate) fn prove_pair_fixed_levels(
     _options: &crate::block_whir::BlockOptions,
     compression: ProofCompression,
     stream_wrap: bool,
+    committed_final: bool,
     split: Option<Level1Split<'_>>,
     prove_base: impl FnOnce(
         BaseHooks<'_>,
@@ -5926,7 +5927,11 @@ pub(crate) fn prove_pair_fixed_levels(
             greedy_lean_tail: false,
             last: compression.last(),
             stream_wrap,
-            fixed: FixedRequest::Require,
+            fixed: if committed_final {
+                FixedRequest::RequireCommitted
+            } else {
+                FixedRequest::Require
+            },
         },
         true,
         split,
