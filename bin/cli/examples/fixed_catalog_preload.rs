@@ -1,35 +1,45 @@
 //! Linux benchmark for an authenticated catalog. Pass ELF, pinned hex root, path directory,
 //! proof for the first entry, then one or more INDEX=ENTRY arguments.
+//! Build with `blake2b-320,ext4,security-160,route2-160`.
 
 prover::require_production_build!();
 
+#[cfg(feature = "route2-160")]
 #[path = "../src/proof_process.rs"]
 mod proof_process;
 
-use std::fs::{self, File};
-use std::hint::black_box;
-use std::io::Read;
-use std::path::Path;
-use std::time::Instant;
-
-use prover::lfm::levels_file::MAX_PUBLISHED_BYTES;
-use prover::lfm::route2_fixed::{
-    LoadedFixedKey, fixed_entry_compression, read_fixed_key_file, time_fixed_verify,
-};
-use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
-
+#[cfg(feature = "route2-160")]
 fn memory(stage: &str) {
-    let status = fs::read_to_string("/proc/self/status").expect("Linux process status");
+    let status = std::fs::read_to_string("/proc/self/status").expect("Linux process status");
     let stats = prover::alloc_purge::stats().expect("jemalloc statistics");
-    let rss = status.lines().find(|line| line.starts_with("VmRSS:")).unwrap();
-    let hwm = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    let rss = status
+        .lines()
+        .find(|line| line.starts_with("VmRSS:"))
+        .unwrap();
+    let hwm = status
+        .lines()
+        .find(|line| line.starts_with("VmHWM:"))
+        .unwrap();
     println!(
         "MEM {stage} | {rss} | {hwm} | allocated {} B | active {} B | allocator resident {} B",
         stats.allocated, stats.active, stats.resident
     );
 }
 
+#[cfg(feature = "route2-160")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::fs::{self, File};
+    use std::hint::black_box;
+    use std::io::Read;
+    use std::path::Path;
+    use std::time::Instant;
+
+    use prover::lfm::levels_file::MAX_PUBLISHED_BYTES;
+    use prover::lfm::route2_fixed::{
+        LoadedFixedKey, fixed_entry_compression, read_fixed_key_file, time_fixed_verify,
+    };
+    use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [elf_path, root_hex, path_dir, proof_path, entries @ ..] = args.as_slice() else {
         return Err("usage: fixed_catalog_preload ELF ROOT PATH_DIR PROOF INDEX=ENTRY ...".into());
@@ -113,4 +123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(keys);
     memory("after drop");
     Ok(())
+}
+
+#[cfg(not(feature = "route2-160"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("Build with --features blake2b-320,ext4,security-160,route2-160");
+    std::process::ExitCode::FAILURE
 }
