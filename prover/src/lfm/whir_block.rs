@@ -518,6 +518,30 @@ pub(crate) struct Route2Leaf {
     /// Route 2 piece A: every record kind's canonical AIR ([`canonical_kind_airs`]), each present
     /// table checked equal to its kind's ([`r2_check_kind_airs`]) when the leaf is derived.
     pub(crate) kinds: Option<Arc<KindAirs>>,
+    /// Lane 134: a ceiling leaf ([`R2_CEILING`] at derivation).
+    pub(crate) ceiling: bool,
+}
+
+thread_local! {
+    /// Lane 134 (whole-group masks, PoC): a route-2 leaf derived on this thread while set is a
+    /// CEILING leaf: its descriptor carries the PRESENCE record and every maskable position's
+    /// verifier is gated by its presence cell. Set only by [`with_ceiling`] (the ceiling key
+    /// build and the masked prover); never from the environment.
+    static R2_CEILING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lane 134: run `f` with [`R2_CEILING`] set on this thread (restored after).
+pub(crate) fn with_ceiling<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    R2_CEILING.with(|ceiling| {
+        let _restore = Restore(ceiling, ceiling.replace(true));
+        f()
+    })
 }
 
 /// One routed group of [`Route2Leaf`]: its map and its caps (its routing cells are descriptor
@@ -975,6 +999,7 @@ impl Route2Leaf {
             register_d10: None,
             page_d10: None,
             kinds: None,
+            ceiling: R2_CEILING.with(std::cell::Cell::get),
         })
     }
 
@@ -1022,6 +1047,7 @@ impl Route2Leaf {
             self.caps_of,
             self.profile,
             &self.openings,
+            self.ceiling,
         )?;
         // The residues the gates cover (the reviewer's ask): L_S, the compressed blocks, the cursor.
         eprintln!(
@@ -1037,7 +1063,12 @@ impl Route2Leaf {
         let groups = super::route2_open::opening_groups(&self.classes);
         let at0 = arena
             .len()
-            .checked_sub(members.len() + 2 * groups.len() + self.classes.len() + R2_V5_TAIL_WORDS)
+            .checked_sub(
+                members.len()
+                    + 2 * groups.len()
+                    + self.classes.len() * (1 + usize::from(self.ceiling))
+                    + R2_V5_TAIL_WORDS,
+            )
             .ok_or("route 2: the descriptor is shorter than its records")?;
         let mut rebuilt = vec![None; frame.sizes.len()];
         for (k, (g, ..)) in groups.iter().enumerate() {
@@ -1303,13 +1334,15 @@ impl Route2Leaf {
             .descriptor
             .as_ref()
             .ok_or("route 2: the leaf's descriptor v5 is not derived")?;
-        let cells = super::route2_front::emit_descriptor_v5_cells(
+        let cells = super::route2_front::emit_descriptor_v5_cells_ceiling(
             b,
             arena,
             *at,
             &self.classes,
             self.profile.byte(),
             self.caps_of,
+            super::route2_front::V5Mutation::Honest,
+            self.ceiling,
         )?;
         // TEST FAULT (`front-shadow-seed[-same]`): the host arena carries the shadow seed's words
         // after the descriptor's; the front hints them.
@@ -2265,7 +2298,7 @@ impl WhirBlockPlan {
         let stair =
             l.caps_of as usize == super::route2_routing::route_caps_stair as *const () as usize;
         let mut w = format!(
-            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}",
+            "classes={}|profile={:?}|stair={stair}|pair={}|chain={}|replace={}|carried={:?}|greedy={}|tail={:?}|hash={:?}{}",
             l.classes,
             l.profile,
             self.frame.split.is_some(),
@@ -2275,6 +2308,8 @@ impl WhirBlockPlan {
             self.greedy_lean_tail,
             super::levels::level_lean_tail(1),
             self.wrap_hash(),
+            // Lane 134: a ceiling program is another program (empty off the ceiling: today's key).
+            if l.ceiling { "|ceiling" } else { "" },
         )
         .into_bytes();
         w.extend_from_slice(self.frame.decoded.elf_digest());
@@ -3008,6 +3043,19 @@ impl WhirBlockPlan {
 
     /// Where group `g`'s first root sits among the proof's roots: one a
     /// round-0 tree of every group before it.
+    /// Lane 134: group `g`'s carried root count and commit-time answer slots (the front's
+    /// shape a group), and the route-2 leaf's class sequence.
+    pub(crate) fn ceiling_front_shape(&self, g: usize) -> (usize, usize) {
+        (
+            self.trees(&self.frame.stack_layouts[g]).len(),
+            self.answer_slots(g),
+        )
+    }
+
+    pub(crate) fn r2_classes(&self) -> Option<&str> {
+        self.route2_leaf.as_ref().map(|l| l.classes.as_str())
+    }
+
     pub(super) fn root_start(&self, g: usize) -> usize {
         self.frame.stack_layouts[..g]
             .iter()
@@ -3329,12 +3377,15 @@ pub(crate) fn r2_v5_host(
     caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
+    ceiling: bool,
 ) -> Result<R2V5Host, String> {
     let split = frame.split;
     let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
     let routes = super::route2_routing::stream_routes_of(frame, &schedule, profile)?;
     let members = super::route2_open::member_record(frame, &schedule)?;
-    r2_v5_host_from(
+    // Lane 134: a ceiling leaf's own statement is a full one: every position present.
+    let presence = ceiling.then(|| vec![true; schedule.classes.len()]);
+    r2_v5_host_from_presence(
         schedule,
         routes,
         members,
@@ -3345,6 +3396,8 @@ pub(crate) fn r2_v5_host(
         profile,
         openings,
         split.as_ref(),
+        presence.as_deref(),
+        None,
     )
 }
 
@@ -3362,6 +3415,39 @@ pub(crate) fn r2_v5_host_from(
     profile: super::route2_routing::R2Profile,
     openings: &[(usize, usize)],
     split: Option<&crate::block_whir::slot_plan::Split>,
+) -> Result<R2V5Host, String> {
+    r2_v5_host_from_presence(
+        schedule,
+        routes,
+        members,
+        statement_bytes,
+        statement_calls,
+        public_output,
+        caps_of,
+        profile,
+        openings,
+        split,
+        None,
+        None,
+    )
+}
+
+/// [`r2_v5_host_from`]; lane 134: `presence` (a ceiling descriptor's PRESENCE record) and
+/// `labels` (the present groups' native labels, given by the lift; `None`: the schedule's own).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn r2_v5_host_from_presence(
+    schedule: crate::block_whir::slot_plan::SlotSchedule,
+    routes: Vec<super::route2_routing::StreamRoute>,
+    members: Vec<u64>,
+    statement_bytes: &[u8],
+    statement_calls: &[Vec<u8>],
+    public_output: &[u8],
+    caps_of: fn(char) -> Option<super::route2_routing::RouteCaps>,
+    profile: super::route2_routing::R2Profile,
+    openings: &[(usize, usize)],
+    split: Option<&crate::block_whir::slot_plan::Split>,
+    presence: Option<&[bool]>,
+    labels: Option<Vec<usize>>,
 ) -> Result<R2V5Host, String> {
     let id = super::route2_routing::statement_identity(statement_calls);
     if statement_calls.concat() != statement_bytes {
@@ -3386,11 +3472,14 @@ pub(crate) fn r2_v5_host_from(
     };
     let legacy_id = crate::statement::elf_digest(statement_bytes);
     // The LABEL record: every group's commit-time label, the one split-aware derivation.
-    let labels = crate::block_whir::slot_plan::split_labels(
-        &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
-        split,
-    )?;
-    let (_, digest, arena) = super::route2_front::descriptor_v5_with(
+    let labels = match labels {
+        Some(l) => l,
+        None => crate::block_whir::slot_plan::split_labels(
+            &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+            split,
+        )?,
+    };
+    let (_, digest, arena) = super::route2_front::descriptor_v5_with_presence(
         &id,
         profile.byte(),
         &schedule,
@@ -3402,6 +3491,7 @@ pub(crate) fn r2_v5_host_from(
         public_output,
         &legacy_id,
         &labels,
+        presence,
     )?;
     Ok(R2V5Host {
         schedule,
@@ -3476,6 +3566,7 @@ pub(crate) fn fixed_public_words(
         caps_of,
         shape.profile,
         &openings,
+        false,
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
@@ -3522,6 +3613,149 @@ pub(crate) fn fixed_public_words_direct(
         shape.profile,
         &openings,
         statement.split.as_ref(),
+    )?;
+    Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
+}
+
+impl WhirBlockPlan {
+    /// ★ Lane 134: this (governed, fixed-mode) plan's statement lifted onto the ceiling class
+    /// sequence `classes_t` ([`super::route2_ceiling::lift`]) and its ceiling descriptor host
+    /// (presence from the placement; `forged`: a prover's other presence, tests only). The host's
+    /// derivation, the same for the prover's arena and the verifier's digest.
+    pub(crate) fn ceiling_host(
+        &self,
+        classes_t: &str,
+        forged: Option<Vec<bool>>,
+    ) -> Result<(R2V5Host, super::route2_ceiling::Placement), String> {
+        let l = self
+            .route2_leaf
+            .as_ref()
+            .ok_or("route 2 ceiling: the statement's plan has no route-2 leaf")?;
+        let frame = &self.frame;
+        let schedule = crate::block_whir::slot_plan::slot_schedule(frame)?;
+        let routes = super::route2_routing::stream_routes_of(frame, &schedule, l.profile)?;
+        let members = super::route2_open::member_record(frame, &schedule)?;
+        let labels = crate::block_whir::slot_plan::split_labels(
+            &schedule.classes.chars().map(Some).collect::<Vec<_>>(),
+            frame.split.as_ref(),
+        )?;
+        let lifted = super::route2_ceiling::lift(
+            classes_t,
+            &schedule,
+            &routes,
+            &members,
+            &l.openings,
+            &labels,
+        )?;
+        let presence = forged.unwrap_or_else(|| lifted.placement.presence.clone());
+        let bytes = self.statement_calls.concat();
+        let host = r2_v5_host_from_presence(
+            lifted.schedule,
+            lifted.routes,
+            lifted.members,
+            &bytes,
+            &self.statement_calls,
+            &self.public_output,
+            l.caps_of,
+            l.profile,
+            &lifted.openings,
+            None,
+            Some(&presence),
+            Some(lifted.labels),
+        )?;
+        Ok((host, lifted.placement))
+    }
+
+    /// Lane 134 (the prover under a ceiling target): this plan's descriptor replaced by its
+    /// ceiling lift onto `classes_t`, so the words the prover derives and checks its final
+    /// against are the ceiling verifier's.
+    pub(crate) fn set_ceiling_descriptor(&mut self, classes_t: &str) -> Result<(), String> {
+        let (host, _) = self.ceiling_host(classes_t, None)?;
+        let l = self
+            .route2_leaf
+            .as_mut()
+            .ok_or("route 2 ceiling: no route-2 leaf")?;
+        l.descriptor = Some((host.arena, host.digest));
+        Ok(())
+    }
+
+    /// Lane 134: the fixed words a verifier expects of `statement` under `host` (a ceiling
+    /// descriptor), at this plan's profile: [`fixed_public_words_direct`]'s words.
+    pub(crate) fn ceiling_fixed_words(
+        &self,
+        statement: BlockStatement<'_>,
+        host: &R2V5Host,
+    ) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+        let l = self.route2_leaf.as_ref().ok_or("no route-2 leaf")?;
+        let shape = FixedWordsShape::of_fixed_leaf().with_profile(l.profile);
+        Ok(fixed_words_of(
+            statement,
+            &self.statement_calls.concat(),
+            host,
+            shape,
+        ))
+    }
+}
+
+/// ★ Lane 134: [`fixed_public_words_direct`] under a CEILING entry of class sequence
+/// `classes_t`: the admission core's outputs lifted onto the ceiling
+/// ([`super::route2_ceiling::lift`]), presence from the placement (the host's, from the admitted
+/// statement alone), the statement's own labels on the present positions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fixed_public_words_ceiling(
+    statement: BlockStatement<'_>,
+    tag: &[u8],
+    elf_digest: &Commitment,
+    config: &multilinear::whir_chain::ChainConfig,
+    admitted: &super::route2_admit::AdmitOut,
+    members: Vec<u64>,
+    shape: FixedWordsShape,
+    classes_t: &str,
+) -> Result<(Vec<LfmWord>, std::ops::Range<usize>), String> {
+    let statement_bytes = block_statement_bytes(statement, tag, elf_digest, config);
+    let statement_calls = block_statement_calls_with_digest(statement, tag, elf_digest, config)?;
+    if admitted.profile != shape.profile {
+        return Err(format!(
+            "route 2: the statement's profile {:?} is not the entry's {:?}",
+            admitted.profile, shape.profile
+        ));
+    }
+    let caps_of = shape.profile.caps(shape.stair);
+    let openings: Vec<(usize, usize)> = admitted
+        .layouts
+        .iter()
+        .map(|l| (l.n_stack(), l.num_polys()))
+        .collect();
+    let labels = crate::block_whir::slot_plan::split_labels(
+        &admitted
+            .schedule
+            .classes
+            .chars()
+            .map(Some)
+            .collect::<Vec<_>>(),
+        statement.split.as_ref(),
+    )?;
+    let lifted = super::route2_ceiling::lift(
+        classes_t,
+        &admitted.schedule,
+        &admitted.routes,
+        &members,
+        &openings,
+        &labels,
+    )?;
+    let host = r2_v5_host_from_presence(
+        lifted.schedule,
+        lifted.routes,
+        lifted.members,
+        &statement_bytes,
+        &statement_calls,
+        statement.public_output,
+        caps_of,
+        shape.profile,
+        &lifted.openings,
+        None,
+        Some(&lifted.placement.presence),
+        Some(lifted.labels),
     )?;
     Ok(fixed_words_of(statement, &statement_bytes, &host, shape))
 }
@@ -4369,7 +4603,7 @@ fn emit_front(
     at: &mut u32,
 ) -> Front {
     let (carried, answers) = hint_front(b, plan, arena, at);
-    front_transcript(b, plan, carried, answers, None, None)
+    front_transcript(b, plan, carried, answers, None, None, None)
 }
 
 /// The front's hinted cells: every round-0 root, then the commit-time answers
@@ -4427,6 +4661,7 @@ fn front_transcript(
     answers: Vec<Ext>,
     live: Option<&[Option<super::builder::Felt>]>,
     seed: Option<super::route2_sponge::FrontSeedCells>,
+    presence: Option<&[super::builder::Felt]>,
 ) -> Front {
     let seeded = seed.is_some();
     let mut transcript = match seed {
@@ -4449,7 +4684,33 @@ fn front_transcript(
             })
         })
         .collect();
-    emit_absorb_roots(b, &mut transcript, &carried, &derived);
+    match presence {
+        // Lane 134: a ceiling front absorbs a maskable group's roots only when it is present
+        // (`append_halves_if` under its presence cell): projected onto the present groups, the
+        // byte stream is the statement's native one. The prepared roots (the page group's)
+        // follow, always.
+        Some(presence) => {
+            assert!(seeded, "a ceiling front is the seeded one");
+            let maskable = super::route2_front::maskable_groups(
+                &plan.route2_leaf.as_ref().expect("a ceiling leaf").classes,
+            );
+            let dw = super::edsl::digest_words(b) as usize;
+            for (g, layout) in plan.frame.stack_layouts.iter().enumerate() {
+                let at = plan.root_start(g);
+                for r in 0..plan.trees(layout).len() {
+                    let root = &carried[dw * (at + r)..dw * (at + r + 1)];
+                    let digest = super::edsl::WrapDigest::from_cells(root);
+                    if maskable[g] {
+                        transcript.absorb_root_if(b, presence[g], digest);
+                    } else {
+                        transcript.absorb_root(b, digest);
+                    }
+                }
+            }
+            emit_absorb_roots(b, &mut transcript, &[], &derived);
+        }
+        None => emit_absorb_roots(b, &mut transcript, &carried, &derived),
+    }
     #[cfg(test)]
     let late = ood_faults::get() == ood_faults::Fault::AnswersAfterDraws;
     #[cfg(not(test))]
@@ -5350,6 +5611,8 @@ pub(crate) struct LeafFront {
     /// Route 2: descriptor v5's LABEL cells, one a group (statement order), which every group's
     /// commit-time prefix absorbs ([`group_commit_label`]).
     r2_labels: Option<Vec<crate::lfm::builder::Felt>>,
+    /// Lane 134: a ceiling leaf's PRESENCE cells, one a group (descriptor-bound).
+    r2_presence: Option<Vec<crate::lfm::builder::Felt>>,
 }
 
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
@@ -5496,6 +5759,37 @@ fn r2_front_live(
     Ok(live)
 }
 
+/// Lane 134: a ceiling front's answer live bits: a maskable group's slot is live only when the
+/// group is present (`p_g`, or `p_g · [t > p]` for a variable slot); the page group and the
+/// true-last K keep their bits.
+fn r2_ceiling_live(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    classes: &str,
+    presence: &[super::builder::Felt],
+    live: Vec<Option<super::builder::Felt>>,
+) -> Result<Vec<Option<super::builder::Felt>>, String> {
+    let maskable = super::route2_front::maskable_groups(classes);
+    let mut out = Vec::with_capacity(live.len());
+    let mut it = live.into_iter();
+    for g in 0..plan.frame.stack_layouts.len() {
+        for _ in 0..plan.answer_slots(g) {
+            let bit = it
+                .next()
+                .ok_or("route 2 ceiling: fewer live bits than answer slots")?;
+            out.push(match (maskable[g], bit) {
+                (false, bit) => bit,
+                (true, None) => Some(presence[g]),
+                (true, Some(l)) => Some(b.mul(l, presence[g])),
+            });
+        }
+    }
+    if it.next().is_some() {
+        return Err("route 2 ceiling: more live bits than answer slots".into());
+    }
+    Ok(out)
+}
+
 /// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
 fn emit_leaf_front(
     b: &mut LfmBuilder,
@@ -5511,7 +5805,7 @@ fn emit_leaf_front(
     // after the statement, hashed into the bound digest); no byte of the statement is emitted. The
     // differential (`-chain` without `-replace`) also runs today's constant-statement front and
     // asserts `z, α, β` and the state equal.
-    let (front, r2_desc, r2_out, r2_digest, r2_labels) = match &plan.route2_leaf {
+    let (front, r2_desc, r2_out, r2_digest, r2_labels, r2_presence) = match &plan.route2_leaf {
         Some(l) if plan.r2_front() => {
             let (carried, answers) = hint_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
@@ -5539,6 +5833,11 @@ fn emit_leaf_front(
             };
             #[cfg(not(feature = "r2-fault"))]
             let seed = desc.front;
+            // Lane 134: a ceiling front's answer slots are live only in a present group.
+            let live = match &desc.presence {
+                Some(presence) => r2_ceiling_live(b, plan, &l.classes, presence, live)?,
+                None => live,
+            };
             let front = front_transcript(
                 b,
                 plan,
@@ -5546,9 +5845,10 @@ fn emit_leaf_front(
                 answers.clone(),
                 Some(&live),
                 Some(seed),
+                desc.presence.as_deref(),
             );
             if !l.replace {
-                let native = front_transcript(b, plan, carried, answers, Some(&live), None);
+                let native = front_transcript(b, plan, carried, answers, Some(&live), None, None);
                 b.assert_eq_ext(front.z, native.z);
                 b.assert_eq_ext(front.alpha, native.alpha);
                 b.assert_eq_ext(front.beta, native.beta);
@@ -5564,20 +5864,25 @@ fn emit_leaf_front(
                 Some((desc.output, desc.legacy_id)),
                 digest,
                 Some(desc.labels),
+                desc.presence,
             )
         }
         Some(l) => {
             let front = emit_front(b, plan, arena, at);
             let desc = l.emit_descriptor(b, arena, at)?;
+            if desc.presence.is_some() {
+                return Err("route 2: a ceiling leaf is the seeded fixed one".into());
+            }
             (
                 front,
                 Some(desc.v4),
                 Some((desc.output, desc.legacy_id)),
                 None,
                 Some(desc.labels),
+                None,
             )
         }
-        None => (emit_front(b, plan, arena, at), None, None, None, None),
+        None => (emit_front(b, plan, arena, at), None, None, None, None, None),
     };
     let r2_ts = match (&plan.route2_leaf, &r2_desc) {
         (Some(l), Some(d)) => Some(super::route2_phase_c::emit_cpu_ts_bases(
@@ -5618,6 +5923,7 @@ fn emit_leaf_front(
         r2_ts,
         r2_page,
         r2_labels,
+        r2_presence,
     })
 }
 
@@ -8941,6 +9247,56 @@ fn emit_leaf_group(
     checks: LeafChecks,
     at: &mut u32,
 ) -> Result<Vec<(Ext, Ext)>, String> {
+    // Lane 134: a ceiling leaf's maskable position runs its verifier with every check gated by
+    // the group's presence cell (descriptor-bound, derived by the host from the statement), and
+    // its bus shares masked: `(p·n, p·d + 1 − p)`, zero over one when absent, unchanged when
+    // present. The prover hints zeros for an absent position's words.
+    let gate = match (&front.r2_presence, plan.route2_leaf.as_ref()) {
+        (Some(presence), Some(l)) if super::route2_front::maskable_groups(&l.classes)[g] => {
+            Some(presence[g])
+        }
+        _ => None,
+    };
+    let Some(p) = gate else {
+        return emit_leaf_group_inner(b, plan, front, g, checks, at);
+    };
+    if b.gate().is_some() {
+        return Err("route 2 ceiling: a gate inside a gate".into());
+    }
+    let publics = b.public_count();
+    b.set_gate(Some(p));
+    let outputs = emit_leaf_group_inner(b, plan, front, g, checks, at);
+    b.set_gate(None);
+    let outputs = outputs?;
+    // Nothing computed at a gated position reaches acceptance but its masked shares: it
+    // publishes no word (an emission-time guard).
+    if b.public_count() != publics {
+        return Err(format!(
+            "route 2 ceiling: gated position {g} published a word"
+        ));
+    }
+    let one = b.felt_const(FE::one());
+    let omp = b.sub(one, p);
+    let ext_one = b.ext_const(&FEE::one());
+    let eomp = b.emul_base(ext_one, omp);
+    Ok(outputs
+        .into_iter()
+        .map(|(n, d)| {
+            let n = b.emul_base(n, p);
+            let d = b.emul_base(d, p);
+            (n, b.eadd(d, eomp))
+        })
+        .collect())
+}
+
+fn emit_leaf_group_inner(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    checks: LeafChecks,
+    at: &mut u32,
+) -> Result<Vec<(Ext, Ext)>, String> {
     let frame = &plan.frame;
     let config = &frame.config;
     let refs = frame.airs.air_refs();
@@ -9204,7 +9560,20 @@ fn emit_leaf_group(
     #[cfg(test)]
     stage_marks::mark("local-argue", b.emitted());
     let mut fork = front.front.transcript.clone();
-    fork.absorb_const_bytes(&(g as u64).to_le_bytes());
+    match &front.r2_presence {
+        // Lane 134: a ceiling fork absorbs the group's NATIVE index, its rank among the present
+        // positions (`Σ_{q<g} p_q`, eight little-endian bytes: the halves `[n, 0]`), as B's
+        // native fork absorbs its own index.
+        Some(presence) => {
+            let zero = b.felt_const(FE::zero());
+            let mut n = zero;
+            for &p in &presence[..g] {
+                n = b.add(n, p);
+            }
+            fork.absorb_runtime_halves(&[n, zero]);
+        }
+        None => fork.absorb_const_bytes(&(g as u64).to_le_bytes()),
+    }
     // The local argue's state, before anything else on the fork: it binds
     // the local argue into the group's global one.
     let state_first = local_state_first();

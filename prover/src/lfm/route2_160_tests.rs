@@ -337,6 +337,118 @@ mod descriptor {
         );
     }
 
+    /// Lane 134: a ceiling descriptor of `classes` with `presence`, every slot absent but the
+    /// first slot of each group named in `live` (height 5).
+    fn ceiling_v5(classes: &str, presence: &[bool], live: &[usize]) -> (DescDigest, Vec<u64>) {
+        let s: Vec<u8> = (0..392u32)
+            .map(|i| (i as u8).wrapping_mul(29) | 1)
+            .collect();
+        let identity = statement_identity(&[s.clone()]);
+        let seed = front_seed(&s).expect("admissible");
+        let output: Vec<u8> = (0..FRONT_OUTPUT_LEN).map(|i| (i as u8) ^ 0x5A).collect();
+        let mut schedule = absent_schedule(classes);
+        let mut first = 0usize;
+        for (g, c) in classes.chars().enumerate() {
+            if live.contains(&g) {
+                let r = &mut schedule.records[first * 12..first * 12 + 12];
+                r[1] = 1;
+                r[2] = 5;
+            }
+            first += slot_plan::class_list(c)
+                .iter()
+                .map(|(_, n)| n)
+                .sum::<usize>();
+        }
+        let labels = crate::block_whir::slot_plan::split_labels(
+            &classes.chars().map(Some).collect::<Vec<_>>(),
+            None,
+        )
+        .expect("labels");
+        let (_, digest, arena) = crate::lfm::route2_front::descriptor_v5_with_presence(
+            &identity,
+            0,
+            &schedule,
+            &[],
+            no_routes,
+            &openings_of(classes),
+            &members_of(classes),
+            &seed,
+            &output,
+            &crate::statement::elf_digest(&s),
+            &labels,
+            Some(presence),
+        )
+        .expect("ceiling v5");
+        (digest, arena)
+    }
+
+    /// Level 1's ceiling descriptor over `arena`: its published digest, or the execution's refusal.
+    fn ceiling_circuit(classes: &str, arena: &[u64]) -> Result<Vec<[u32; 4]>, String> {
+        let mut b = builder();
+        let a = b.declare_arena(arena.len() as u32);
+        let cells = crate::lfm::route2_front::emit_descriptor_v5_cells_ceiling(
+            &mut b,
+            a,
+            0,
+            classes,
+            0,
+            no_routes,
+            V5Mutation::Honest,
+            true,
+        )
+        .expect("ceiling cells");
+        assert_eq!(cells.end as usize, arena.len(), "the arena's end");
+        for &c in cells.v4.v3.v2.digest.cells() {
+            b.public(c);
+        }
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("admissible");
+        let words: Vec<LfmWord> = arena.iter().map(|&w| base_word(FE::from(w))).collect();
+        let exec = execute(&program, &[words]).map_err(|e| format!("{e:?}"))?;
+        let words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+        Ok(published_lanes(&words))
+    }
+
+    /// ★ Lane 134, site 1: the ceiling descriptor's PRESENCE record on both sides. `KKKP`: the
+    /// two non-last K are maskable. An honest presence (group 1 absent) publishes the host's
+    /// digest, and the digest differs from the all-present one (the verifier's comparison refuses
+    /// a presence the host did not derive). Level 1 refuses a present slot in an absent group (a
+    /// real group claimed absent), an absent page group or last K, and a non-boolean cell.
+    #[test]
+    fn a_ceiling_descriptor_binds_presence_on_both_sides() {
+        const T: &str = "KKKP";
+        let honest = [true, false, true, true];
+        let (d, a) = ceiling_v5(T, &honest, &[0, 2, 3]);
+        assert_eq!(
+            ceiling_circuit(T, &a),
+            Ok(desc_lanes(&d).to_vec()),
+            "honest"
+        );
+        // An absent group claimed present (its slots empty): the program runs, the digest moves.
+        let (d1, a1) = ceiling_v5(T, &[true; 4], &[0, 2, 3]);
+        assert_ne!(d1, d, "presence is hashed");
+        assert_eq!(ceiling_circuit(T, &a1), Ok(desc_lanes(&d1).to_vec()));
+        // A real group claimed absent (its slot present): refused in level 1.
+        let (_, a2) = ceiling_v5(T, &honest, &[0, 1, 2, 3]);
+        assert!(
+            ceiling_circuit(T, &a2).is_err(),
+            "a present slot in an absent group"
+        );
+        // The last K or the page group absent: refused.
+        for g in [2usize, 3] {
+            let mut p = [true; 4];
+            p[g] = false;
+            let (_, a3) = ceiling_v5(T, &p, &[0, 2, 3]);
+            assert!(ceiling_circuit(T, &a3).is_err(), "group {g} absent");
+        }
+        // A presence cell of 2: refused.
+        let mut a4 = a.clone();
+        let at = a4.len() - crate::lfm::route2_front::FRONT_RECORD_WORDS - T.len() + 1;
+        assert_eq!(a4[at], 0, "group 1's presence word");
+        a4[at] = 2;
+        assert!(ceiling_circuit(T, &a4).is_err(), "a non-boolean presence");
+    }
+
     /// The fixed block's public words: `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS`, 54
     /// at 32-byte nodes and 57 under `blake2b-320`; the descriptor words sit after the output
     /// halves and the comparison reads every lane of them.
@@ -362,6 +474,141 @@ mod descriptor {
             .collect();
         assert_eq!(bytes[..d.len()], d[..]);
         assert!(bytes[d.len()..].iter().all(|&x| x == 0));
+    }
+}
+
+// ============================ lane 134: the ceiling front ============================
+
+mod ceiling_front {
+    use super::*;
+    use crate::lfm::word::{LfmWord, base_word};
+
+    const NODE: usize = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+
+    fn root(salt: u8) -> Vec<u8> {
+        (0..NODE as u8).map(|i| i.wrapping_mul(37) ^ salt).collect()
+    }
+
+    /// ONE program over three hinted roots: the first and last absorbed always, the middle one
+    /// under a hinted presence cell, then a draw (published).
+    fn program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let dw = crate::lfm::edsl::NODE_WORDS;
+        let a = b.declare_arena((3 * dw + 1) as u32);
+        let mut t = WhirTranscript::for_builder(&mut b);
+        t.absorb_const_bytes(b"lane 134 front!!");
+        let roots: Vec<Vec<Cell>> = (0..3)
+            .map(|r| {
+                (0..dw)
+                    .map(|w| b.hint_word(a, (r * dw + w) as u32))
+                    .collect()
+            })
+            .collect();
+        let p = b.hint_felt(a, (3 * dw) as u32);
+        t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[0]));
+        t.absorb_root_if(
+            &mut b,
+            p,
+            crate::lfm::edsl::WrapDigest::from_cells(&roots[1]),
+        );
+        t.absorb_root(&mut b, crate::lfm::edsl::WrapDigest::from_cells(&roots[2]));
+        let z = t.sample_ext(&mut b);
+        b.public(z.as_cell());
+        compile(b.finish())
+    }
+
+    fn host(roots: &[Vec<u8>]) -> FEE {
+        let mut h = multilinear::whir_hash::whir_sponge();
+        h.append_bytes(b"lane 134 front!!");
+        for r in roots {
+            h.append_bytes(r);
+        }
+        h.sample_field_element()
+    }
+
+    /// ★ Lane 134, site 2: a maskable group's root absorbed under its presence cell. Absent, the
+    /// draw is the host's over the present roots alone (the native transcript of the smaller
+    /// statement); present, the host's over all three. One program for both.
+    #[test]
+    fn an_absent_roots_absorb_is_the_native_transcript() {
+        let program = program();
+        let rs = [root(1), root(2), root(3)];
+        for present in [false, true] {
+            let mut arena: Vec<LfmWord> = Vec::new();
+            for r in &rs {
+                arena.extend(crate::lfm::proof_arena::commitment_words_for(
+                    r,
+                    crate::lfm::edsl::WrapHash::default(),
+                ));
+            }
+            arena.push(base_word(FE::from(u64::from(present))));
+            let exec = execute(&program, &[arena]).expect("executes");
+            let z = word_as_ext(&exec.public_words[0].1).expect("an ext");
+            let want = if present {
+                host(&rs)
+            } else {
+                host(&[rs[0].clone(), rs[2].clone()])
+            };
+            assert_eq!(z, want, "present {present}");
+        }
+    }
+}
+
+// ============================ lane 134: the gated position ============================
+
+mod ceiling_gate {
+    use super::*;
+    use crate::lfm::word::{LfmWord, base_word, ext_word};
+
+    /// ONE program: a hinted presence `p` gates a block holding `a = 5` (base), `x · inv = 1`
+    /// (`inv = 1 / x`, extension) and an extension assert `y = 7`; then ungated, `p` held boolean.
+    fn program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let ar = b.declare_arena(4);
+        let p = b.hint_felt(ar, 0);
+        let a = b.hint_felt(ar, 1);
+        let x = b.hint_word(ar, 2).as_ext();
+        let y = b.hint_word(ar, 3).as_ext();
+        let sq = b.mul(p, p);
+        b.assert_eq(sq, p);
+        b.set_gate(Some(p));
+        let five = b.felt_const(FE::from(5u64));
+        b.assert_eq(a, five);
+        let one = b.ext_const(&FEE::one());
+        let inv = b.ediv(one, x);
+        let back = b.emul(x, inv);
+        b.assert_eq_ext(back, one);
+        let seven = b.ext_const(&FEE::from(7u64));
+        b.assert_eq_ext(y, seven);
+        b.set_gate(None);
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("a gated program is admissible");
+        program
+    }
+
+    fn run(p: u64, a: u64, x: u64, y: u64) -> bool {
+        let arena: Vec<LfmWord> = vec![
+            base_word(FE::from(p)),
+            base_word(FE::from(a)),
+            ext_word(&FEE::from(x)),
+            ext_word(&FEE::from(y)),
+        ];
+        execute(&program(), &[arena]).is_ok()
+    }
+
+    /// ★ Lane 134, site 3: the builder gate. Present (`p = 1`) every check is today's: an honest
+    /// witness executes, and a wrong base value, a zero divisor or a wrong extension value is
+    /// refused. Absent (`p = 0`) a zero witness and a wrong one both execute. A non-boolean `p` is
+    /// refused by the ungated boolean check.
+    #[test]
+    fn the_gate_is_todays_check_when_present_and_vacuous_when_absent() {
+        assert!(run(1, 5, 3, 7), "present, honest");
+        assert!(!run(1, 6, 3, 7), "present, a wrong base value");
+        assert!(!run(1, 5, 0, 7), "present, a zero divisor");
+        assert!(!run(1, 5, 3, 8), "present, a wrong extension value");
+        assert!(run(0, 0, 0, 0), "absent, a zero witness");
+        assert!(run(0, 6, 0, 8), "absent, any witness");
+        assert!(!run(2, 5, 3, 7), "a presence of 2");
     }
 }
 

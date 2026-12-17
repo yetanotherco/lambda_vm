@@ -281,6 +281,10 @@ enum Commands {
         )]
         fixed: Option<String>,
 
+        /// Prove under a fixed-key ceiling, with missing groups masked
+        #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed", conflicts_with = "topology")]
+        ceiling_key: Option<PathBuf>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -470,6 +474,10 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         block: u64,
 
+        /// Build a ceiling entry that verifies admitted tuples within its group limits
+        #[arg(long)]
+        ceiling: bool,
+
         /// Where to write the entry
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
@@ -582,6 +590,22 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cli = Cli::parse_from(args);
+    if let Commands::Prove {
+        ceiling_key: Some(path),
+        fixed,
+        ..
+    } = &cli.command
+    {
+        match prover::lfm::route2_fixed::read_fixed_key_file(path).and_then(|bytes| {
+            prover::lfm::route2_ceiling::set_ceiling_key(&bytes, fixed_request(fixed.as_deref()))
+        }) {
+            Ok(tuple) => eprintln!("CEILING KEY {tuple}: {}", path.display()),
+            Err(e) => {
+                eprintln!("--ceiling-key: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     // Before the first proof: the posture bounds the block prover's memory
     // and selects its grind search.
     if matches!(
@@ -809,14 +833,21 @@ fn main() -> ExitCode {
             profile,
             compression,
             block,
+            ceiling,
             output,
         } => report_block_levels((|| -> Result<(), String> {
             let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
-            use prover::lfm::route2_fixed::{build_fixed_key_entry, build_fixed_shape_key_entry};
+            use prover::lfm::route2_fixed::{
+                build_ceiling_key_entry, build_fixed_key_entry, build_fixed_shape_key_entry,
+            };
             let (bytes, line) = match (proof, tuple, profile) {
                 (Some(proof), None, None) => {
                     let file = read_block_proof(&proof)?;
-                    build_fixed_key_entry(&elf, &file, compression, block)?
+                    if ceiling {
+                        build_ceiling_key_entry(&elf, &file, compression, block)?
+                    } else {
+                        build_fixed_key_entry(&elf, &file, compression, block)?
+                    }
                 }
                 (None, Some(tuple), Some(profile)) => build_fixed_shape_key_entry(
                     &elf,
@@ -825,6 +856,7 @@ fn main() -> ExitCode {
                     compression,
                     block,
                     committed_final,
+                    ceiling,
                 )?,
                 _ => return Err("provide either --proof or --tuple with --profile".into()),
             };
@@ -1672,7 +1704,7 @@ fn cmd_verify_fixed(
     key_manifest: Option<&Path>,
     catalog: Option<(&[u8; 40], &Path)>,
 ) -> Result<(), String> {
-    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
+    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
@@ -1712,9 +1744,15 @@ fn cmd_verify_fixed(
     for path in std::iter::once(proof).chain(more.iter().map(PathBuf::as_path)) {
         // Bounded like today's verify (final reviews, Opus M4): at most the published cap is read.
         let bytes = read_block_proof(path)?;
-        let (first_s, warm_s, accepted) =
-            time_fixed_verify(&key, &bytes, chain_config_hash, repeat)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        let (first_s, warm, accepted) = prover::lfm::route2_fixed::time_fixed_verify_samples(
+            &key,
+            &bytes,
+            chain_config_hash,
+            repeat,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let warm_s = warm.get(warm.len() / 2).copied().unwrap_or(first_s);
+        let warm_max = warm.last().copied().unwrap_or(first_s);
         println!(
             "FIXED VERIFY ACCEPTED ({} B) {}",
             bytes.len(),
@@ -1724,10 +1762,11 @@ fn cmd_verify_fixed(
         println!("Output: {}", hex(&accepted.output));
         if time {
             println!(
-                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat}",
+                "FIXED VERIFY TIME: {} | first verify {:.2} ms | warm median {:.2} ms over {repeat} | warm max {:.2} ms",
                 path.display(),
                 first_s * 1e3,
                 warm_s * 1e3,
+                warm_max * 1e3,
             );
         }
     }

@@ -1,6 +1,8 @@
 //! Linux benchmark for a resident authenticated committed-final catalog.
 //! Build with `blake2b-320,ext4,security-160,route2-160` and set RAYON_NUM_THREADS=12.
-//! Pass ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK=PROOF=EXPECTED_OUTPUT_HEX ...] -- INDEX=ENTRY ...
+//! Pass ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...]
+//! [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...
+//! Masked proofs use the authenticated ceiling entry at the specified catalog index.
 //! Omit proofs to measure startup and shuffled dispatch alone.
 
 prover::require_production_build!();
@@ -24,6 +26,9 @@ mod benchmark {
     use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
 
     type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+    type Proofs = BTreeMap<(u64, Option<usize>), Vec<Proof>>;
+    type Refusals = Vec<(usize, Vec<u8>)>;
 
     struct Proof {
         bytes: Vec<u8>,
@@ -110,19 +115,33 @@ mod benchmark {
         Ok(bytes)
     }
 
-    fn read_proofs(specs: &[String]) -> BenchResult<BTreeMap<u64, Vec<Proof>>> {
-        let mut proofs = BTreeMap::<u64, Vec<Proof>>::new();
+    fn read_proofs(specs: &[String]) -> BenchResult<(Proofs, Refusals)> {
+        let mut proofs = Proofs::new();
+        let mut refusals = Vec::new();
         for spec in specs {
             let (block, rest) = spec
                 .split_once('=')
-                .ok_or("expected BLOCK=PROOF=OUTPUT_HEX")?;
+                .ok_or("expected BLOCK[@INDEX]=PROOF=OUTPUT_HEX or REFUSE=INDEX=PROOF")?;
+            if block == "REFUSE" {
+                let (index, path) = rest.split_once('=').ok_or("expected INDEX=PROOF")?;
+                refusals.push((index.parse()?, read_proof(path)?));
+                continue;
+            }
+            let (block, index) = if let Some((block, index)) = block.split_once('@') {
+                (block, Some(index.parse()?))
+            } else {
+                (block, None)
+            };
             let (path, expected) = rest.rsplit_once('=').ok_or("expected PROOF=OUTPUT_HEX")?;
-            proofs.entry(block.parse()?).or_default().push(Proof {
-                bytes: read_proof(path)?,
-                expected: hex(expected)?,
-            });
+            proofs
+                .entry((block.parse()?, index))
+                .or_default()
+                .push(Proof {
+                    bytes: read_proof(path)?,
+                    expected: hex(expected)?,
+                });
         }
-        Ok(proofs)
+        Ok((proofs, refusals))
     }
 
     fn shuffle<T>(items: &mut [T]) {
@@ -141,7 +160,7 @@ mod benchmark {
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
         let [elf_path, root_hex, path_dir, rest @ ..] = args.as_slice() else {
-            return Err("usage: fixed_catalog_preload ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK=PROOF=OUTPUT_HEX ...] -- INDEX=ENTRY ...".into());
+            return Err("usage: fixed_catalog_preload ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...] [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...".into());
         };
         let separator = rest
             .iter()
@@ -166,16 +185,16 @@ mod benchmark {
             }
             _ => (None, proof_specs),
         };
-        let proofs = read_proofs(proof_specs)?;
+        let (proofs, refusals) = read_proofs(proof_specs)?;
         let mut keys = HashMap::<FixedDispatch, LoadedFixedKey>::with_capacity(entries.len());
         let mut order = Vec::with_capacity(entries.len());
-        let mut paths = HashSet::with_capacity(entries.len());
+        let mut paths = HashMap::with_capacity(entries.len());
         let loads = CatalogLoads::default();
         let start = Instant::now();
         for spec in entries {
             let (index, filename) = spec.split_once('=').ok_or("expected INDEX=ENTRY")?;
             let index: usize = index.parse()?;
-            if !paths.insert(index) {
+            if paths.contains_key(&index) {
                 return Err(format!("duplicate membership path {index}").into());
             }
             let (key, bytes, elapsed_ms) = loads.load(
@@ -192,6 +211,7 @@ mod benchmark {
             if keys.insert(route, key).is_some() {
                 return Err(format!("duplicate dispatch index {route:?}").into());
             }
+            paths.insert(index, route);
             order.push(route);
         }
         shuffle(&mut order);
@@ -231,11 +251,14 @@ mod benchmark {
         };
         refuse_unknown()?;
         for run in 0..=20 {
-            for &block in &block_order {
-                let draws = &proofs[&block];
+            for &(block, index) in &block_order {
+                let draws = &proofs[&(block, index)];
                 let proof = &draws[run % draws.len()];
                 let clock = Instant::now();
-                let route = shared.proof_dispatch(&proof.bytes)?;
+                let route = match index {
+                    Some(index) => *paths.get(&index).ok_or("missing requested catalog index")?,
+                    None => shared.proof_dispatch(&proof.bytes)?,
+                };
                 let key = keys
                     .get(&route)
                     .ok_or_else(|| format!("unenrolled route {route:?}"))?;
@@ -254,6 +277,18 @@ mod benchmark {
                 verified += 1;
                 max_ms = max_ms.max(ms);
                 over += usize::from(ms > 105.0);
+            }
+            if run == 0 {
+                for (index, proof) in &refusals {
+                    let route = paths.get(index).ok_or("missing refusal catalog index")?;
+                    let key = keys.get(route).ok_or("missing refusal dispatch")?;
+                    let clock = Instant::now();
+                    let Err(error) = key.verify(proof, None) else {
+                        return Err(format!("refusal specimen accepted under key {index}").into());
+                    };
+                    let ms = clock.elapsed().as_secs_f64() * 1000.0;
+                    println!("REFUSED key={index} {ms:.3} ms {error}");
+                }
             }
         }
         refuse_unknown()?;

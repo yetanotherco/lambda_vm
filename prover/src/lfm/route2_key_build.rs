@@ -423,7 +423,11 @@ fn derive(
     requested: crate::lfm::last_level::ProofCompression,
     expected: Option<crate::lfm::last_level::ProofCompression>,
     committed: bool,
+    ceiling: bool,
 ) -> Result<Derived, String> {
+    if ceiling && (!cfg!(feature = "route2-160") || s0.split.is_some()) {
+        return Err("a ceiling entry requires a solo route2-160 shape".into());
+    }
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let frame = crate::block_whir::block_frame(s0.view(), elf, &opts, format)
@@ -453,13 +457,20 @@ fn derive(
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
     // The chain is asked for the compression the entry's final is selected from (c5w3's: 5), so
     // the c5w3 selector decides again here (the key build and `--check-key` alike).
-    let chain = crate::lfm::levels::fixed_chain_with_final(
-        elf,
-        format,
-        s0.view(),
-        requested.requested(),
-        committed,
-    )?;
+    let chain = || {
+        crate::lfm::levels::fixed_chain_with_final(
+            elf,
+            format,
+            s0.view(),
+            requested.requested(),
+            committed,
+        )
+    };
+    let chain = if ceiling {
+        crate::lfm::whir_block::with_ceiling(chain)
+    } else {
+        chain()
+    }?;
     if let Some(compression) = expected
         && chain.compression != compression
     {
@@ -531,6 +542,7 @@ pub(crate) fn build_entry(
         compression,
         Some(compression),
         false,
+        false,
         block,
         builder,
     )
@@ -544,6 +556,7 @@ pub(super) fn build_entry_for(
     requested: crate::lfm::last_level::ProofCompression,
     expected: Option<crate::lfm::last_level::ProofCompression>,
     committed: bool,
+    ceiling: bool,
     block: u64,
     builder: &[u8],
 ) -> Result<
@@ -554,7 +567,7 @@ pub(super) fn build_entry_for(
     String,
 > {
     use crate::lfm::route2_key::{FixedKeyEntry, LevelRecord, Provenance, format_words};
-    let d = derive(elf, format, s0, requested, expected, committed)?;
+    let d = derive(elf, format, s0, requested, expected, committed, ceiling)?;
     let (format_tag, format_full) = format_words(format);
     let levels: Vec<LevelRecord> = d
         .chain
@@ -573,6 +586,7 @@ pub(super) fn build_entry_for(
         compression: d.chain.compression,
         tuple: d.tuple,
         profile: d.profile,
+        ceiling,
         frame: d.frame,
         kinds: d.kinds,
         level_count: u8::try_from(levels.len()).map_err(|_| "too many levels")?,
@@ -650,6 +664,7 @@ pub(crate) fn load_entry(
         compression,
         Some(compression),
         e.committed_final(),
+        e.ceiling,
     )?;
     let named =
         |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");

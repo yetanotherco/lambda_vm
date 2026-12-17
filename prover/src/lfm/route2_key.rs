@@ -63,6 +63,10 @@ pub(crate) const KEY_VERSION: u8 = 9;
 pub(crate) const KEY_VERSION: u8 = 11;
 /// The version whose final program is recorded as a shape and a committed prefix.
 const COMMITTED_KEY_VERSION: u8 = 12;
+/// Version 13 carries the ceiling and committed-final flags.
+const CEILING_KEY_VERSION: u8 = 13;
+const CEILING_FLAG: u8 = 1;
+const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
@@ -153,6 +157,8 @@ pub(crate) struct FixedKeyEntry {
     /// Piece 2: the tuple's entry profile (written from version 9, the 160-bit suite; the 128-bit
     /// suite's entries are tight and carry no byte).
     pub profile: crate::lfm::route2_routing::R2Profile,
+    /// Admit statements within this tuple using the ceiling program.
+    pub ceiling: bool,
     pub frame: ElfFrame,
     /// Sorted by kind, unique.
     pub kinds: Vec<KindRecord>,
@@ -679,7 +685,9 @@ impl FixedKeyEntry {
     }
 
     pub(crate) fn version(&self) -> u8 {
-        if self.committed_final() {
+        if self.ceiling {
+            CEILING_KEY_VERSION
+        } else if self.committed_final() {
             COMMITTED_KEY_VERSION
         } else {
             KEY_VERSION
@@ -701,6 +709,9 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.tuple);
         #[cfg(feature = "blake2b-320")]
         out.push(self.profile.byte());
+        if self.ceiling {
+            out.push(CEILING_FLAG | (u8::from(self.committed_final()) * COMMITTED_FLAG));
+        }
         out.push(self.frame.decode_log);
         put_u32(&mut out, self.frame.decode_prep as usize);
         put_u32(&mut out, self.frame.pages.len());
@@ -768,8 +779,9 @@ impl FixedKeyEntry {
                 OTHER_SUITE_VERSION.1
             ));
         }
-        let committed = cfg!(feature = "blake2b-320") && version == COMMITTED_KEY_VERSION;
-        if version != KEY_VERSION && !committed {
+        let ceiling = cfg!(feature = "route2-160") && version == CEILING_KEY_VERSION;
+        let committed_exact = cfg!(feature = "blake2b-320") && version == COMMITTED_KEY_VERSION;
+        if version != KEY_VERSION && !committed_exact && !ceiling {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
@@ -788,6 +800,18 @@ impl FixedKeyEntry {
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
         #[cfg(not(feature = "blake2b-320"))]
         let profile = crate::lfm::route2_routing::R2Profile::Tight;
+        let committed = if ceiling {
+            if profile == crate::lfm::route2_routing::R2Profile::Pair {
+                return Err("a ceiling entry requires a solo profile".into());
+            }
+            match get_u8(&mut r)? {
+                CEILING_FLAG => false,
+                flags if flags == CEILING_FLAG | COMMITTED_FLAG => true,
+                flags => return Err(format!("invalid ceiling key flags {flags}")),
+            }
+        } else {
+            committed_exact
+        };
         let decode_log = get_u8(&mut r)?;
         let decode_prep = get_u32(&mut r)?;
         let n = get_count(&mut r, MAX_PAGES, "pages")?;
@@ -885,6 +909,7 @@ impl FixedKeyEntry {
             compression,
             tuple,
             profile,
+            ceiling,
             frame: ElfFrame {
                 decode_log,
                 decode_prep,
@@ -1184,6 +1209,7 @@ pub(crate) mod tests {
             compression: ProofCompression::Four,
             tuple: [2, 1, 0, 0, 1, 1],
             profile: crate::lfm::route2_routing::R2Profile::Tight,
+            ceiling: false,
             frame: ElfFrame {
                 decode_log: 17,
                 decode_prep: 9,
@@ -1578,7 +1604,9 @@ pub(crate) mod tests {
             KEY_VERSION,
             if cfg!(feature = "blake2b-320") { 11 } else { 9 }
         );
-        let next_unsupported = if cfg!(feature = "blake2b-320") {
+        let next_unsupported = if cfg!(feature = "route2-160") {
+            CEILING_KEY_VERSION + 1
+        } else if cfg!(feature = "blake2b-320") {
             COMMITTED_KEY_VERSION + 1
         } else {
             KEY_VERSION + 1

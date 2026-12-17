@@ -235,7 +235,13 @@ impl FixedRouteKey<'_> {
         let members =
             admit_late(&desc, &out, EnforceLate::ALL).map_err(|(r, e)| format!("rule {r}: {e}"))?;
         let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
-        if tuple != self.entry.tuple {
+        // Lane 134: a ceiling entry admits a tuple at or below its own (the placement's checks).
+        if self.entry.ceiling {
+            crate::lfm::route2_ceiling::placement(
+                &out.schedule.classes,
+                &crate::lfm::route2_ceiling::classes_of_tuple(&self.entry.tuple),
+            )?;
+        } else if tuple != self.entry.tuple {
             return Err(format!(
                 "route 2: the statement's tuple {tuple:?} is not the entry's {:?}",
                 self.entry.tuple
@@ -422,6 +428,7 @@ pub fn build_fixed_key_entry(
         c,
         Some(c),
         file.committed_final(),
+        false,
         block,
         b"cli fixed-key",
     )?;
@@ -437,6 +444,7 @@ pub fn build_fixed_shape_key_entry(
     expected: Option<crate::lfm::last_level::ProofCompression>,
     block: u64,
     committed: bool,
+    ceiling: bool,
 ) -> Result<(Vec<u8>, String), String> {
     use crate::lfm::{last_level::ProofCompression, route2_routing::R2Profile};
 
@@ -461,6 +469,7 @@ pub fn build_fixed_shape_key_entry(
         expected.unwrap_or(ProofCompression::Five),
         expected,
         committed,
+        ceiling,
         block,
         b"cli fixed-key --tuple",
     )?;
@@ -488,13 +497,39 @@ fn finished_key(
 ) -> (Vec<u8>, String) {
     let secs = start.elapsed().as_secs_f64();
     let bytes = entry.to_bytes();
+    let mode = if entry.ceiling { "CEILING" } else { "FIXED" };
     let line = format!(
-        "FIXED KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s",
+        "{mode} KEY BUILT: {} B | levels {} | compression {} | build {secs:.2} s",
         bytes.len(),
         entry.level_count,
         entry.compression.word()
     );
     (bytes, line)
+}
+
+/// Build a ceiling entry from a fixed file's statement.
+pub fn build_ceiling_key_entry(
+    elf: &[u8],
+    fixed_file: &[u8],
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    block: u64,
+) -> Result<(Vec<u8>, String), String> {
+    let (compression, file) =
+        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
+    check_key_build_environment()?;
+    let start = std::time::Instant::now();
+    let (entry, _) = super::route2_key_build::build_entry_for(
+        elf,
+        &BlockFormat::DEFAULT,
+        &file.statement,
+        compression,
+        Some(compression),
+        file.committed_final(),
+        true,
+        block,
+        b"cli fixed-key --proof",
+    )?;
+    Ok(finished_key(entry, start))
 }
 
 /// ★ Lane 125 (review R-160-FV-FINAL, Astra F5): a fixed-key entry file read whole only when it is
@@ -711,15 +746,28 @@ impl FixedVerifier {
         let a = self
             .fixed_route(st)
             .map_err(|e| format!("a fixed-chain file whose statement is not fixed: {e}"))?;
-        let (words, state) = crate::lfm::whir_block::fixed_public_words_direct(
-            st,
-            &self.tag,
-            &self.entry.elf_digest,
-            &a.frame.stacks.config,
-            &a.out,
-            a.members,
-            self.words,
-        )?;
+        let (words, state) = if self.entry.ceiling {
+            crate::lfm::whir_block::fixed_public_words_ceiling(
+                st,
+                &self.tag,
+                &self.entry.elf_digest,
+                &a.frame.stacks.config,
+                &a.out,
+                a.members,
+                self.words,
+                &crate::lfm::route2_ceiling::classes_of_tuple(&self.entry.tuple),
+            )?
+        } else {
+            crate::lfm::whir_block::fixed_public_words_direct(
+                st,
+                &self.tag,
+                &self.entry.elf_digest,
+                &a.frame.stacks.config,
+                &a.out,
+                a.members,
+                self.words,
+            )?
+        };
         #[cfg(test)]
         let words = mutate_words_for_test(words);
         let proof = crate::lfm::wire::decode_tight(body, &self.shape, words, state)?;
@@ -753,6 +801,7 @@ pub struct FixedDispatch {
     tuple: [u8; 6],
     profile: u8,
     compression: u8,
+    ceiling: bool,
 }
 
 /// A fixed-key entry loaded once for a long-running consumer: the load is paid once, and every
@@ -831,6 +880,7 @@ impl LoadedFixedKey {
             tuple: entry.tuple,
             profile: entry.profile.byte(),
             compression: entry.compression.code(),
+            ceiling: entry.ceiling,
         }
     }
 
@@ -851,6 +901,7 @@ impl LoadedFixedKey {
                 tuple: super::route2_descriptor::tuple_of(&out.schedule.classes)?,
                 profile: out.profile.byte(),
                 compression: compression.code(),
+                ceiling: false,
             })
         })
     }
@@ -941,6 +992,22 @@ pub fn time_fixed_verify(
     chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
     repeat: usize,
 ) -> Result<(f64, f64, FixedAccepted), String> {
+    let (first_s, warm, accepted) =
+        time_fixed_verify_samples(key, proof, chain_config_hash, repeat)?;
+    Ok((
+        first_s,
+        warm.get(warm.len() / 2).copied().unwrap_or(first_s),
+        accepted,
+    ))
+}
+
+/// [`time_fixed_verify`] with every warm sample, sorted ascending (the last is the slowest).
+pub fn time_fixed_verify_samples(
+    key: &LoadedFixedKey,
+    proof: &[u8],
+    chain_config_hash: Option<executor::ethrex_output::ChainConfigHash>,
+    repeat: usize,
+) -> Result<(f64, Vec<f64>, FixedAccepted), String> {
     let t = std::time::Instant::now();
     let accepted = key.verify(proof, chain_config_hash)?;
     let first_s = t.elapsed().as_secs_f64();
@@ -951,11 +1018,7 @@ pub fn time_fixed_verify(
         warm.push(t.elapsed().as_secs_f64());
     }
     warm.sort_by(f64::total_cmp);
-    Ok((
-        first_s,
-        warm.get(warm.len() / 2).copied().unwrap_or(first_s),
-        accepted,
-    ))
+    Ok((first_s, warm, accepted))
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]

@@ -215,6 +215,17 @@ pub struct LfmBuilder {
     /// ([`Self::fold_from_here`]).
     #[cfg(feature = "parallel")]
     folding: Option<Box<super::pieces::PartFolder<std::sync::Arc<super::pieces::LevelFrame>>>>,
+    /// Lane 134 (whole-group masks): while set, every division is GATED by the presence cell
+    /// `p` ([`Self::set_gate`]): `a / b` is emitted as `(a·p) / (b + 1 − p)`, the same constraint
+    /// at `p = 1` and a satisfiable one (`0 / (b + 1)`) at `p = 0`. Every assert is a division
+    /// (`assert_eq` is `diff / 0`), so an absent position's checks are vacuous. Holds `p`, `1 − p`
+    /// and `1 − p` as an extension element.
+    gate: Option<(Felt, Felt, Ext)>,
+    /// Lane 134: under a gate, the cells known boolean whatever the witness (bit decompositions'
+    /// bits): a select or cap read on them needs no gating.
+    gate_bits: std::collections::HashSet<u64>,
+    /// Lane 134: every interned constant's address.
+    const_addrs: std::collections::HashSet<u64>,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -482,6 +493,7 @@ impl LfmBuilder {
                     "a constant at {addr} is not before the part's first address {first}"
                 ));
             }
+            self.const_addrs.insert(addr);
             if self.const_pool.insert(value, Addr(addr)).is_some() {
                 return Err(format!("the constant at {addr} is in the pool twice"));
             }
@@ -525,6 +537,7 @@ impl LfmBuilder {
             mult: 0,
         });
         self.const_pool.insert(key, out);
+        self.const_addrs.insert(out.0);
         out
     }
 
@@ -578,7 +591,70 @@ impl LfmBuilder {
     /// the proof does not enforce). Never divide by a value that can be 0
     /// where `0/0` could be read.
     pub fn div(&mut self, a: Felt, b: Felt) -> Felt {
+        if let Some((p, omp, _)) = self.gate {
+            if self.const_addrs.contains(&a.0.0) && !self.is_const(a.0, [0; 4]) {
+                let bp = self.balu(BaseOp::Mul, b, p, None);
+                let b = self.balu(BaseOp::Add, bp, omp, None);
+                return self.balu(BaseOp::Div, a, b, None);
+            }
+            let a = self.balu(BaseOp::Mul, a, p, None);
+            let b = if self.is_const(b.0, [0; 4]) {
+                omp
+            } else {
+                self.balu(BaseOp::Add, b, omp, None)
+            };
+            return self.balu(BaseOp::Div, a, b, None);
+        }
         self.balu(BaseOp::Div, a, b, None)
+    }
+
+    /// Whether `addr` is the interned constant `key` (canonical lanes).
+    fn is_const(&self, addr: Addr, key: [u64; 4]) -> bool {
+        self.const_pool.get(&key) == Some(&addr)
+    }
+
+    /// Lane 134: gate every later division by the boolean presence cell `p` (`None`: ungated).
+    /// The caller binds `p`; an absent position's checks then hold whatever its witness, and its
+    /// outputs must be masked by the caller.
+    pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
+        self.gate = None;
+        self.gate_bits.clear();
+        self.gate = p.map(|p| {
+            let one = self.felt_const(FE::one());
+            let omp = self.balu(BaseOp::Sub, one, p, None);
+            let ext_one = self.ext_const(&FEE::one());
+            let eomp = self.xalu(ExtOp::MulBase, ext_one.0, omp.0, None);
+            (p, omp, eomp)
+        });
+    }
+
+    /// Lane 134: whether `bit` is boolean whatever the witness (a decomposition's bit, or the
+    /// constant zero or one).
+    fn known_bool(&self, bit: Bit) -> bool {
+        self.gate_bits.contains(&bit.0.0)
+            || self.is_const(bit.0, [0; 4])
+            || self.is_const(bit.0, [1, 0, 0, 0])
+    }
+
+    /// Lane 134: under a gate, a select's or cap read's bit that is not known boolean is taken
+    /// as `bit · p`: the same bit at `p = 1`, zero (a boolean) at `p = 0`.
+    fn gated_bit(&mut self, bit: Bit) -> Bit {
+        match self.gate {
+            Some((p, _, _)) if !self.known_bool(bit) => {
+                Bit(self.balu(BaseOp::Mul, bit.as_felt(), p, None).0)
+            }
+            _ => bit,
+        }
+    }
+
+    /// Lane 134: public words emitted so far (a gated region must emit none).
+    pub(crate) fn public_count(&self) -> u32 {
+        self.public_len
+    }
+
+    /// Lane 134: the gate's presence cell, when one is set.
+    pub(crate) fn gate(&self) -> Option<Felt> {
+        self.gate.map(|g| g.0)
     }
     /// `a·b + c` — the Horner step, first-class.
     pub fn mul_add(&mut self, a: Felt, b: Felt, c: Felt) -> Felt {
@@ -619,6 +695,24 @@ impl LfmBuilder {
     /// convention the proof does not enforce). A divisor that can be 0 takes
     /// `a · ediv(1, b)` instead (`whir_block::emit_share`).
     pub fn ediv(&mut self, a: Ext, b: Ext) -> Ext {
+        if let Some((p, _, eomp)) = self.gate {
+            // A nonzero constant numerator (`a · ediv(1, b)`: the only extension quotient a
+            // program reads, validator check 12) keeps its numerator and takes the divisor
+            // `b·p + 1 − p`: `a / b` at `p = 1`, `a / 1` at `p = 0`. Any other quotient is never
+            // read: `(a·p) / (b + 1 − p)`, `0 / (b + 1)` at `p = 0` (0/0 proves).
+            if self.const_addrs.contains(&a.0.0) && !self.is_const(a.0, [0; 4]) {
+                let bp = self.xalu(ExtOp::MulBase, b.0, p.0, None);
+                let b = self.xalu(ExtOp::Add, bp.0, eomp.0, None);
+                return self.xalu(ExtOp::Div, a.0, b.0, None);
+            }
+            let a = self.xalu(ExtOp::MulBase, a.0, p.0, None);
+            let b = if self.is_const(b.0, [0; 4]) {
+                eomp
+            } else {
+                self.xalu(ExtOp::Add, b.0, eomp.0, None)
+            };
+            return self.xalu(ExtOp::Div, a.0, b.0, None);
+        }
         self.xalu(ExtOp::Div, a.0, b.0, None)
     }
     pub fn emul_add(&mut self, a: Ext, b: Ext, c: Ext) -> Ext {
@@ -649,6 +743,7 @@ impl LfmBuilder {
 
     /// Conditional swap: `bit = 0 ⇒ (l, r)`; `bit = 1 ⇒ (r, l)`.
     pub fn select(&mut self, bit: Bit, l: Cell, r: Cell) -> (Cell, Cell) {
+        let bit = self.gated_bit(bit);
         self.read(bit.0);
         self.read(l.0);
         self.read(r.0);
@@ -673,6 +768,9 @@ impl LfmBuilder {
         assert!(nbits <= 64, "bit_dec: at most 64 bits");
         self.read(x.0);
         let bits: Vec<(Addr, u64)> = (0..nbits).map(|_| (self.alloc(), 0)).collect();
+        if self.gate.is_some() {
+            self.gate_bits.extend(bits.iter().map(|(a, _)| a.0));
+        }
         let handles = bits.iter().map(|(a, _)| Bit(*a)).collect();
         self.push_instr(Instr::BitDec {
             input: x.0,
@@ -687,6 +785,9 @@ impl LfmBuilder {
     pub fn bit_dec_be_halves(&mut self, x: Felt) -> [Felt; 2] {
         self.read(x.0);
         let halves = [(self.alloc(), 0), (self.alloc(), 0)];
+        if self.gate.is_some() {
+            self.gate_bits.extend(halves.iter().map(|(a, _)| a.0));
+        }
         self.push_instr(Instr::BitDec {
             input: x.0,
             bits: Vec::new(),
@@ -712,6 +813,18 @@ impl LfmBuilder {
 
     /// Assemble a word from four base cells.
     pub fn pack_word(&mut self, lanes: [Felt; 4]) -> Cell {
+        // Lane 134: under a gate a lane not known to be a `u32` (a decomposition's half, a
+        // constant) is taken as `lane · p`: unchanged at `p = 1`, zero when absent.
+        let lanes = match self.gate {
+            Some((p, _, _)) => lanes.map(|l| {
+                if self.gate_bits.contains(&l.0.0) || self.const_addrs.contains(&l.0.0) {
+                    l
+                } else {
+                    self.balu(BaseOp::Mul, l, p, None)
+                }
+            }),
+            None => lanes,
+        };
         for l in &lanes {
             self.read(l.0);
         }
@@ -1013,6 +1126,7 @@ impl LfmBuilder {
             bits.len(),
             handle.nodes
         );
+        let bits: Vec<Bit> = bits.iter().map(|&b| self.gated_bit(b)).collect();
         let index = match bits.split_last() {
             None => self.felt_const(FE::zero()),
             Some((top, rest)) => {
@@ -1022,12 +1136,21 @@ impl LfmBuilder {
                 })
             }
         };
-        self.cap_read_at(handle, index)
+        self.cap_read_raw(handle, index)
     }
 
     /// [`Self::cap_read`] at an index cell the caller built (a base felt). An
     /// index with no node makes the program unexecutable, and unprovable.
+    /// Lane 134: under a gate the index is `index · p` (node 0 when absent).
     pub fn cap_read_at(&mut self, handle: CapHandle, index: Felt) -> Cell {
+        let index = match self.gate {
+            Some((p, _, _)) => self.balu(BaseOp::Mul, index, p, None),
+            None => index,
+        };
+        self.cap_read_raw(handle, index)
+    }
+
+    fn cap_read_raw(&mut self, handle: CapHandle, index: Felt) -> Cell {
         self.read(handle.cell.0);
         self.read(index.0);
         let out = self.alloc();
