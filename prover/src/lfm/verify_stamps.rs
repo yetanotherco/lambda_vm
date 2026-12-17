@@ -83,6 +83,35 @@ pub(crate) fn mark_part_end(instrs: usize) {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// PoC B census (tests only): labelled instruction positions of the program being emitted
+    /// on this thread; `None` when unarmed.
+    static POC_MARKS: RefCell<Option<Vec<(String, usize)>>> = const { RefCell::new(None) };
+}
+
+/// PoC B census (tests only): arms the labelled marks on this thread.
+#[cfg(test)]
+pub(crate) fn poc_marks_arm() {
+    POC_MARKS.with(|m| *m.borrow_mut() = Some(Vec::new()));
+}
+
+/// PoC B census (tests only): the labelled marks since [`poc_marks_arm`], disarmed.
+#[cfg(test)]
+pub(crate) fn poc_marks_take() -> Vec<(String, usize)> {
+    POC_MARKS.with(|m| m.borrow_mut().take()).unwrap_or_default()
+}
+
+/// PoC B census (tests only): marks that the region `label` ends after `at` instructions.
+#[cfg(test)]
+pub(crate) fn poc_mark(label: impl FnOnce() -> String, at: usize) {
+    POC_MARKS.with(|m| {
+        if let Some(v) = m.borrow_mut().as_mut() {
+            v.push((label(), at));
+        }
+    });
+}
+
 /// The part ends marked on this thread since the last take, cleared.
 pub(crate) fn take_part_ends() -> Vec<usize> {
     PART_ENDS.with(|p| std::mem::take(&mut *p.borrow_mut()))
