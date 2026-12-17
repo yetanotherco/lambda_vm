@@ -61,6 +61,8 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 pub(crate) const KEY_VERSION: u8 = 9;
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_VERSION: u8 = 11;
+/// The version whose final program is recorded as a shape and a committed prefix.
+const COMMITTED_KEY_VERSION: u8 = 12;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
@@ -171,6 +173,9 @@ pub(crate) struct FixedKeyEntry {
     /// which the verifier builds the last level with no derivation of the chain below
     /// ([`PrevShape::last_artifacts`]). `None` in the 128-bit suite (its bytes are version 7's).
     pub prev_shape: Option<PrevShape>,
+    /// Shape of the final level in the committed format.
+    #[cfg(feature = "blake2b-320")]
+    pub last_shape: Option<LastShape>,
     /// Lane 125 (review F1; 160-bit suite only, written after the stated shape): the chain-code
     /// stamp of the build that wrote the entry ([`chain_code`]). The keyed load runs only when it
     /// is the running verifier's own; any other stamp takes the derived load. Zero in the 128-bit
@@ -464,6 +469,112 @@ impl PrevShape {
     }
 }
 
+/// Geometry of the committed final program. Its roots come from the last level record.
+#[cfg(feature = "blake2b-320")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LastShape {
+    pub lfm_chunks: Vec<Vec<u32>>,
+    pub b3l: [Vec<u32>; 7],
+    pub rounds: Option<u8>,
+}
+
+#[cfg(feature = "blake2b-320")]
+impl LastShape {
+    /// The shape of `a` (a host-verified closing level's artifacts).
+    pub(crate) fn of(a: &crate::lfm::wlfm::WlfmArtifacts) -> Self {
+        let v = |x: &[usize]| x.iter().map(|&n| n as u32).collect::<Vec<u32>>();
+        let b = &a.b3l;
+        Self {
+            lfm_chunks: a.lfm_chunks.iter().map(|c| v(c)).collect(),
+            b3l: [
+                v(&b.rounds),
+                v(&b.heads),
+                v(&b.muxes),
+                v(&b.caps),
+                v(&b.cap_reads),
+                v(b.b2l_rounds()),
+                v(b.b2l_heads()),
+            ],
+            rounds: a.rounds,
+        }
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        let list = |out: &mut Vec<u8>, l: &[u32]| {
+            put_u32(out, l.len());
+            l.iter()
+                .for_each(|&n| out.extend_from_slice(&n.to_le_bytes()));
+        };
+        put_u32(out, self.lfm_chunks.len());
+        for c in &self.lfm_chunks {
+            list(out, c);
+        }
+        for l in &self.b3l {
+            list(out, l);
+        }
+        match self.rounds {
+            None => out.push(0),
+            Some(r) => out.extend_from_slice(&[1, r]),
+        }
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Self, String> {
+        let list = |r: &mut Reader<'_>| -> Result<Vec<u32>, String> {
+            let n = get_count(r, MAX_STATED_TABLES, "last-level chunks")?;
+            (0..n).map(|_| get_u32(r)).collect()
+        };
+        let n = get_count(r, 64, "last-level chips")?;
+        let lfm_chunks = (0..n).map(|_| list(r)).collect::<Result<_, _>>()?;
+        let mut b3l: [Vec<u32>; 7] = Default::default();
+        for l in &mut b3l {
+            *l = list(r)?;
+        }
+        let rounds = match get_u8(r)? {
+            0 => None,
+            1 => Some(get_u8(r)?),
+            b => return Err(format!("a round-form flag byte {b}")),
+        };
+        Ok(Self {
+            lfm_chunks,
+            b3l,
+            rounds,
+        })
+    }
+
+    /// ★ The last level's artifacts: this shape under the verifier's OWN rate and levers for the
+    /// last level of a `level_count`-level fixed chain at `compression` (code constants, never the
+    /// entry's), and `roots`, the provenance's last closing roots. No program is derived.
+    pub(crate) fn artifacts(
+        &self,
+        compression: ProofCompression,
+        level_count: usize,
+        roots: Vec<Node>,
+    ) -> Result<crate::lfm::wlfm::WlfmArtifacts, String> {
+        use crate::lfm::levels::{ChainKind, levers_bound};
+        let last = compression.last();
+        let levers = levers_bound(last, ChainKind::FixedClosingHost, level_count, true);
+        let rate = last.rate;
+        let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+        let b3l = crate::lfm::b3l_tables::B3lShape {
+            rounds: u(&self.b3l[0]),
+            heads: u(&self.b3l[1]),
+            muxes: u(&self.b3l[2]),
+            caps: u(&self.b3l[3]),
+            cap_reads: u(&self.b3l[4]),
+            b2l_rounds: u(&self.b3l[5]),
+            b2l_heads: u(&self.b3l[6]),
+        };
+        crate::lfm::wlfm::closing_artifacts_from_shape(
+            self.lfm_chunks.iter().map(|c| u(c)).collect(),
+            b3l,
+            rate,
+            levers,
+            self.rounds,
+            roots,
+        )
+    }
+}
+
 /// The verifier's own format words: the tag and the full text (N4-5).
 pub(crate) fn format_words(format: &BlockFormat) -> (Vec<u8>, Vec<u8>) {
     (block_format_tag(format), format!("{format:?}").into_bytes())
@@ -556,11 +667,30 @@ fn put_roots(out: &mut Vec<u8>, roots: &[Node]) {
 }
 
 impl FixedKeyEntry {
+    pub(crate) fn committed_final(&self) -> bool {
+        #[cfg(feature = "blake2b-320")]
+        {
+            self.last_shape.is_some()
+        }
+        #[cfg(not(feature = "blake2b-320"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn version(&self) -> u8 {
+        if self.committed_final() {
+            COMMITTED_KEY_VERSION
+        } else {
+            KEY_VERSION
+        }
+    }
+
     /// The entry's file: magic, version, then every field in declaration order (counts and lengths
     /// as little-endian u32, the last level's section with a u64 length), then the kinds digest.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = KEY_MAGIC.to_vec();
-        out.push(KEY_VERSION);
+        out.push(self.version());
         #[cfg(feature = "blake2b-320")]
         put_text(&mut out, KEY_SUITE);
         put_text(&mut out, &self.format_tag);
@@ -604,12 +734,16 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_level);
         #[cfg(feature = "blake2b-320")]
         {
-            match &self.prev_shape {
-                Some(shape) => {
-                    out.push(1);
-                    shape.put(&mut out);
+            if let Some(shape) = &self.last_shape {
+                shape.put(&mut out);
+            } else {
+                match &self.prev_shape {
+                    Some(shape) => {
+                        out.push(1);
+                        shape.put(&mut out);
+                    }
+                    None => out.push(0),
                 }
-                None => out.push(0),
             }
             out.extend_from_slice(&self.chain_code);
         }
@@ -634,7 +768,8 @@ impl FixedKeyEntry {
                 OTHER_SUITE_VERSION.1
             ));
         }
-        if version != KEY_VERSION {
+        let committed = cfg!(feature = "blake2b-320") && version == COMMITTED_KEY_VERSION;
+        if version != KEY_VERSION && !committed {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
@@ -719,10 +854,15 @@ impl FixedKeyEntry {
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
         #[cfg(feature = "blake2b-320")]
-        let prev_shape = match get_u8(&mut r)? {
-            0 => None,
-            1 => Some(PrevShape::get(&mut r)?),
-            b => return Err(format!("a level-shape flag byte {b}")),
+        let (prev_shape, last_shape) = if committed {
+            (None, Some(LastShape::get(&mut r)?))
+        } else {
+            let prev = match get_u8(&mut r)? {
+                0 => None,
+                1 => Some(PrevShape::get(&mut r)?),
+                b => return Err(format!("a level-shape flag byte {b}")),
+            };
+            (prev, None)
         };
         #[cfg(not(feature = "blake2b-320"))]
         let prev_shape = None;
@@ -766,6 +906,8 @@ impl FixedKeyEntry {
             last_id,
             last_level,
             prev_shape,
+            #[cfg(feature = "blake2b-320")]
+            last_shape,
             chain_code,
         })
     }
@@ -1100,6 +1242,8 @@ pub(crate) mod tests {
             last_id: [40; NODE_BYTES],
             last_level: (0..1000u32).map(|i| (i * 13) as u8).collect(),
             prev_shape: None,
+            #[cfg(feature = "blake2b-320")]
+            last_shape: None,
             chain_code: [0; 32],
         }
     }

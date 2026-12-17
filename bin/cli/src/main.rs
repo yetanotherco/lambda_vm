@@ -277,7 +277,7 @@ enum Commands {
             long,
             num_args = 0..=1,
             default_missing_value = "prefer",
-            value_parser = ["prefer", "require"]
+            value_parser = ["prefer", "require", "require-committed"]
         )]
         fixed: Option<String>,
 
@@ -453,6 +453,10 @@ enum Commands {
         /// Group counts in K-C-W-E-F-P order
         #[arg(long, value_parser = fixed_key_tuple, requires = "profile")]
         tuple: Option<[u8; 6]>,
+
+        /// Enroll the shape with a separate final prefix opening.
+        #[arg(long, requires = "tuple")]
+        committed_final: bool,
 
         /// Capacity profile for a shape (Tight, Overflow, Pair)
         #[arg(long, requires = "tuple")]
@@ -801,6 +805,7 @@ fn main() -> ExitCode {
             elf,
             proof,
             tuple,
+            committed_final,
             profile,
             compression,
             block,
@@ -813,9 +818,14 @@ fn main() -> ExitCode {
                     let file = read_block_proof(&proof)?;
                     build_fixed_key_entry(&elf, &file, compression, block)?
                 }
-                (None, Some(tuple), Some(profile)) => {
-                    build_fixed_shape_key_entry(&elf, tuple, &profile, compression, block)?
-                }
+                (None, Some(tuple), Some(profile)) => build_fixed_shape_key_entry(
+                    &elf,
+                    tuple,
+                    &profile,
+                    compression,
+                    block,
+                    committed_final,
+                )?,
                 _ => return Err("provide either --proof or --tuple with --profile".into()),
             };
             std::fs::write(&output, &bytes)
@@ -867,6 +877,7 @@ fn fixed_request(word: Option<&str>) -> prover::lfm::levels::FixedRequest {
     match word {
         None => FixedRequest::Off,
         Some("require") => FixedRequest::Require,
+        Some("require-committed") => FixedRequest::RequireCommitted,
         Some(_) => FixedRequest::Prefer,
     }
 }
@@ -1092,6 +1103,9 @@ fn cmd_prove_cluster_series(
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
 ) -> Result<(), String> {
+    if fixed == prover::lfm::levels::FixedRequest::RequireCommitted {
+        return Err("committed-final proving requires the solo route".into());
+    }
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     // Read once, within the cluster's limit: the pair and the local blocks

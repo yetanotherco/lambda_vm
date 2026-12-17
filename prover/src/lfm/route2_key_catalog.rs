@@ -7,7 +7,7 @@ use std::path::Path;
 use crypto::hash::blake2b::Blake2b320;
 use digest::Digest;
 
-use super::route2_key::{FixedKeyEntry, KEY_VERSION, MAX_KEY_FILE_BYTES};
+use super::route2_key::{FixedKeyEntry, MAX_KEY_FILE_BYTES};
 
 pub type CatalogDigest = [u8; 40];
 
@@ -51,7 +51,7 @@ fn entry_leaf(bytes: &[u8]) -> Result<CatalogDigest, String> {
             &entry_digest,
             &entry.chain_code,
             &entry.elf_digest,
-            &[KEY_VERSION, entry.compression.code()],
+            &[entry.version(), entry.compression.code()],
             &(entry.format_tag.len() as u32).to_le_bytes(),
             &entry.format_tag,
             &(entry.format_full.len() as u32).to_le_bytes(),

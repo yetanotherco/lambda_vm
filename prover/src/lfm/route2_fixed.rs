@@ -201,11 +201,18 @@ pub(crate) struct FixedRouteKey<'a> {
 }
 
 impl FixedRouteKey<'_> {
-    pub(crate) fn fixed_route(
+    fn admit_statement(
         &self,
         st: crate::block_whir::BlockStatement<'_>,
-    ) -> Result<FixedAdmitted, String> {
-        use crate::lfm::route2_admit::{Desc, Enforce, EnforceLate, admit, admit_late};
+    ) -> Result<
+        (
+            KeyedFrame,
+            crate::lfm::route2_admit::Desc,
+            crate::lfm::route2_admit::AdmitOut,
+        ),
+        String,
+    > {
+        use crate::lfm::route2_admit::{Desc, Enforce, admit};
         crate::lfm::whir_block::r2_rules_0_to_2(self.format, st.public_output, true, true)?;
         crate::lfm::levels_file::fixed_statement_capped(&st.to_owned())?;
         check_decode_height(st.table_num_vars, self.entry.frame.decode_log)?;
@@ -216,6 +223,15 @@ impl FixedRouteKey<'_> {
             return Err("route 2: DECODE is not at its family's place".into());
         }
         let out = admit(&desc, Enforce::ALL, None).map_err(|(r, e)| format!("rule {r}: {e}"))?;
+        Ok((frame, desc, out))
+    }
+
+    pub(crate) fn fixed_route(
+        &self,
+        st: crate::block_whir::BlockStatement<'_>,
+    ) -> Result<FixedAdmitted, String> {
+        use crate::lfm::route2_admit::{EnforceLate, admit_late};
+        let (frame, desc, out) = self.admit_statement(st)?;
         let members =
             admit_late(&desc, &out, EnforceLate::ALL).map_err(|(r, e)| format!("rule {r}: {e}"))?;
         let tuple = crate::lfm::route2_descriptor::tuple_of(&out.schedule.classes)?;
@@ -399,11 +415,13 @@ pub fn build_fixed_key_entry(
     // The entry's compression is the c5w3 selector's, recomputed from S0's chain asked for the
     // requested profile (`build_entry`: a disagreement with the file's claim `c` is refused); the
     // file's inner final must name the same.
-    let (entry, _) = crate::lfm::route2_key_build::build_entry(
+    let (entry, _) = crate::lfm::route2_key_build::build_entry_for(
         elf,
         &format,
         &file.statement,
         c,
+        Some(c),
+        file.committed_final(),
         block,
         b"cli fixed-key",
     )?;
@@ -418,6 +436,7 @@ pub fn build_fixed_shape_key_entry(
     profile: &str,
     expected: Option<crate::lfm::last_level::ProofCompression>,
     block: u64,
+    committed: bool,
 ) -> Result<(Vec<u8>, String), String> {
     use crate::lfm::{last_level::ProofCompression, route2_routing::R2Profile};
 
@@ -441,6 +460,7 @@ pub fn build_fixed_shape_key_entry(
         &statement,
         expected.unwrap_or(ProofCompression::Five),
         expected,
+        committed,
         block,
         b"cli fixed-key --tuple",
     )?;
@@ -562,7 +582,7 @@ impl FixedVerifier {
         // a build of this verifier's own chain code (review F1): any other entry is re-derived.
         let (stated, stamp) = match crate::lfm::route2_key::FixedKeyEntry::from_bytes(entry) {
             Ok(e) => (
-                e.prev_shape.is_some(),
+                e.prev_shape.is_some() || e.committed_final(),
                 e.chain_code == crate::lfm::route2_key::chain_code(),
             ),
             Err(_) => (false, false),
@@ -660,10 +680,14 @@ impl FixedVerifier {
         ),
         String,
     > {
-        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(
+        let decoded = crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(
             bytes,
             Some(self.entry.compression),
-        )
+        )?;
+        if decoded.1.committed_final() != self.entry.committed_final() {
+            return Err("the fixed proof and entry use different final formats".into());
+        }
+        Ok(decoded)
     }
 
     /// [`Self::verify_file`] after the decode: a caller that already decoded the file (to read
@@ -723,6 +747,14 @@ pub struct FixedAccepted {
     pub output: Vec<u8>,
 }
 
+/// Candidate index within a catalog whose entries share one ELF, release and final format.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct FixedDispatch {
+    tuple: [u8; 6],
+    profile: u8,
+    compression: u8,
+}
+
 /// A fixed-key entry loaded once for a long-running consumer: the load is paid once, and every
 /// file after it costs only its own verify. Each file's public output is decoded and its chain
 /// configuration checked before the proof, file by file.
@@ -769,9 +801,75 @@ impl LoadedFixedKey {
         })
     }
 
+    /// Prepare an authenticated committed entry for residency. Refuse anything that would
+    /// require a derived load, including a mismatched release stamp.
+    pub fn load_resident_committed(bytes: &[u8], elf: &[u8]) -> Result<Self, String> {
+        use super::route2_key::{FixedKeyEntry, chain_code, chain_env_words};
+        let entry = FixedKeyEntry::from_bytes(bytes)?;
+        if !entry.committed_final()
+            || entry.chain_code != chain_code()
+            || !chain_env_words().is_empty()
+        {
+            return Err("a resident committed entry requires the current release and its default configuration".into());
+        }
+        let key = Self::load(bytes, elf, entry.compression)?;
+        if !key.keyed() || !key.committed_final() {
+            return Err("the entry did not prepare a compact resident key".into());
+        }
+        Ok(key)
+    }
+
     /// Whether the entry was loaded keyed, with no derivation (lane 125).
     pub fn keyed(&self) -> bool {
         self.verifier.keyed
+    }
+
+    /// The authenticated entry's dispatch index.
+    pub fn dispatch_index(&self) -> FixedDispatch {
+        let entry = &self.verifier.entry;
+        FixedDispatch {
+            tuple: entry.tuple,
+            profile: entry.profile.byte(),
+            compression: entry.compression.code(),
+        }
+    }
+
+    /// Discover the candidate from the proof statement using the shared ELF facts of this catalog.
+    /// The selected key must still verify the full proof and statement.
+    pub fn proof_dispatch(&self, proof: &[u8]) -> Result<FixedDispatch, String> {
+        guarded("the fixed dispatch", || {
+            let (compression, file) =
+                crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(proof, None)?;
+            if file.committed_final() != self.verifier.entry.committed_final() {
+                return Err("the fixed proof and catalog use different final formats".into());
+            }
+            let (_, _, out) = self
+                .verifier
+                .route_key()
+                .admit_statement(file.statement.view())?;
+            Ok(FixedDispatch {
+                tuple: super::route2_descriptor::tuple_of(&out.schedule.classes)?,
+                profile: out.profile.byte(),
+                compression: compression.code(),
+            })
+        })
+    }
+
+    /// Whether the key holds a committed prefix and no dense final columns.
+    pub fn committed_final(&self) -> bool {
+        self.verifier.entry.committed_final()
+            && self.verifier.artifacts.evaluated.is_empty()
+            && self.verifier.artifacts.stacks.len() == 1
+    }
+
+    /// Number of cells in the final's full table geometry, including its prefix.
+    pub fn final_cells(&self) -> usize {
+        let artifacts = &self.verifier.artifacts;
+        artifacts
+            .shapes(&artifacts.airs())
+            .iter()
+            .map(|&(columns, vars)| columns << vars)
+            .sum()
     }
 
     /// The entry's tuple as `K-C-W-E-F-P` (lane 125).

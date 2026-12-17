@@ -228,16 +228,30 @@ pub(crate) enum ChainKind {
     /// ([`WlfmPrep::Evaluated`]); the keyed cuts ([`level_cuts`]). The statement is bound only
     /// through the published words (ruling D-a).
     FixedClosing,
+    /// The same inner chain with a separate opening of the final instruction prefix.
+    FixedClosingHost,
     /// The tests' unbound chain: [`levers_for`]'s, no cut.
     Unbound,
 }
 
 impl ChainKind {
+    fn is_fixed(self) -> bool {
+        matches!(self, Self::FixedClosing | Self::FixedClosingHost)
+    }
+
+    fn with_committed_final(self, committed: bool) -> Self {
+        if committed && self.is_fixed() {
+            Self::FixedClosingHost
+        } else {
+            self
+        }
+    }
+
     /// The statement a bound chain's levels are bound to.
     pub(crate) fn statement(self) -> Option<multilinear::whir_commit::Commitment> {
         match self {
             Self::Bound(id) => Some(id),
-            Self::FixedClosing | Self::Unbound => None,
+            Self::FixedClosing | Self::FixedClosingHost | Self::Unbound => None,
         }
     }
 
@@ -285,6 +299,8 @@ pub enum FixedRequest {
     Prefer,
     /// The fixed chain and file, or an error before level 1 when the statement is not eligible.
     Require,
+    /// Require route 2 with a separate final prefix opening.
+    RequireCommitted,
 }
 
 /// The fixed route's eligibility of a plan derived for it ([`PreparedRootsFrom::GivenFixed`]):
@@ -377,7 +393,7 @@ pub(crate) fn levers_bound(
     let statement_only = false;
     let cut = match kind {
         ChainKind::Bound(_) => true,
-        ChainKind::FixedClosing => !statement_only,
+        ChainKind::FixedClosing | ChainKind::FixedClosingHost => !statement_only,
         ChainKind::Unbound => false,
     };
     WlfmLevers {
@@ -425,7 +441,7 @@ pub(crate) fn level_lean_tail(index: usize) -> Option<u32> {
 /// upper levels are leg programs, the same under either grouping.
 pub(crate) fn chain_lean_tail(kind: ChainKind, index: usize) -> Option<u32> {
     match kind {
-        ChainKind::FixedClosing if index >= FIXED_DEPTH3_LEVEL => {
+        kind if kind.is_fixed() && index >= FIXED_DEPTH3_LEVEL => {
             Some(super::b3l_tables::ROUTE2_FIXED_UPPER_TAIL_LOG)
         }
         _ => level_lean_tail(index),
@@ -457,8 +473,15 @@ fn levers_bound_uncut(last: LastLevel, kind: ChainKind, is_last: bool) -> WlfmLe
             ..level_levers()
         },
         // The fixed chain's non-last levels on ONE closing stack each (the G2 form).
-        ChainKind::FixedClosing if !is_last => WlfmLevers {
+        kind if kind.is_fixed() && !is_last => WlfmLevers {
             prep: WlfmPrep::Closing,
+            ..levers_for(last, is_last)
+        },
+        // Lane 125 (160-bit suite): the fixed chain's LAST level commits its instruction prefix on
+        // one closing stack too, verified by the host against the key's closing roots
+        // ([`WlfmPrep::ClosingHost`]): the verifier holds no column and derives none.
+        ChainKind::FixedClosingHost => WlfmLevers {
+            prep: WlfmPrep::ClosingHost,
             ..levers_for(last, is_last)
         },
         _ => {
@@ -587,11 +610,22 @@ pub(crate) fn fixed_last_from_prev(
     Ok(build.artifacts)
 }
 
+#[cfg(test)]
 pub(crate) fn fixed_chain(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     compression: ProofCompression,
+) -> Result<FixedChain, String> {
+    fixed_chain_with_final(elf, format, statement, compression, false)
+}
+
+pub(crate) fn fixed_chain_with_final(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    statement: crate::block_whir::BlockStatement<'_>,
+    compression: ProofCompression,
+    committed: bool,
 ) -> Result<FixedChain, String> {
     let options = super::proof::block_base_options_under(&format.zf);
     let plan = level_plan_with(
@@ -643,6 +677,7 @@ pub(crate) fn fixed_chain(
                 index - 1
             ));
         }
+        let kind = kind.with_committed_final(committed);
         let pre = prepare_as_level_bound(stop, index, last, kind, |rate, levers| {
             prepare_level_packs_as(&program, rate, levers, rounds, false, false)
         })?;
@@ -742,7 +777,7 @@ pub(crate) fn inadmissible_for_test(program: LfmProgram) -> LfmProgram {
 /// under the depth-3 guard ([`fixed_depth3_fits`]); otherwise at level 4, as before.
 pub(crate) fn wrap_min_level(kind: ChainKind) -> usize {
     match kind {
-        ChainKind::FixedClosing => FIXED_DEPTH3_LEVEL,
+        ChainKind::FixedClosing | ChainKind::FixedClosingHost => FIXED_DEPTH3_LEVEL,
         ChainKind::Bound(_) | ChainKind::Unbound => 2,
     }
 }
@@ -776,7 +811,7 @@ pub(crate) fn fixed_wide_final(
     let LevelStop::Wrap { polys: five_polys } = five.stop() else {
         return Ok(None);
     };
-    if kind != ChainKind::FixedClosing
+    if !kind.is_fixed()
         || index != FIXED_WIDE_LEVEL
         || stop != five.stop()
         || last != five.last()
@@ -900,7 +935,7 @@ pub(crate) fn fixed_on_one_card(
     indexed_cards: bool,
     two_card_split: bool,
 ) -> Result<(), String> {
-    if kind == ChainKind::FixedClosing && (indexed_cards || two_card_split) {
+    if kind.is_fixed() && (indexed_cards || two_card_split) {
         return Err(format!(
             "route 2's fixed chain proves on one card only (indexed cards {indexed_cards}, the \
              levels' two-card split {two_card_split})"
@@ -1020,7 +1055,7 @@ pub(crate) fn prepare_as_level_bound(
     // under the line; otherwise this level is not the last (the prebuild under every level's
     // levers, `pre`, which is never prepared as the last: `known_last` is false under a wrap stop),
     // and the chain goes on to level 4, as before the guard.
-    let guarded = is_last && kind == ChainKind::FixedClosing && index == FIXED_DEPTH3_LEVEL;
+    let guarded = is_last && kind.is_fixed() && index == FIXED_DEPTH3_LEVEL;
     if (a.rate, a.levers()) == (want_rate, want_levers) {
         if guarded && !fixed_depth3_fits(pre.artifacts())? {
             // Unreachable in production (the last level is evaluated, every other closing): a
@@ -1319,7 +1354,7 @@ pub(super) fn stack_place(
         StackPlace::Host
     } else if let Some(place) = forced {
         place
-    } else if pre.artifacts().prep == WlfmPrep::Closing {
+    } else if pre.artifacts().prep.is_closing() {
         // PoC (G2): a closing stack is opened once, after every group: let go
         // at once and revived then over its narrow store (measured faster
         // than held: 0.08 vs 0.19 s on 250 M cells).
@@ -2215,11 +2250,12 @@ fn prepare_next(
     index: usize,
     last: LastLevel,
     greedy_lean_tail: bool,
+    committed: bool,
 ) -> Result<PreparedNext, String> {
     let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
-    let bound = ChainKind::after(&child.artifacts);
+    let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
     let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
         prepare_level_as(&program, rate, levers, rounds)
     })?;
@@ -2453,8 +2489,10 @@ impl LastLevelBudget {
         let Some(last_pct) = LAST_LEVEL_CARD_BUDGET_PCT else {
             return Self(None);
         };
-        if !matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound)
-            || levels_split_acts()
+        if !matches!(
+            prep,
+            WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound | WlfmPrep::ClosingHost
+        ) || levels_split_acts()
             || card_budget_pct() != Ok(Some(LEVELS_CARD_BUDGET_DEFAULT_PCT))
             || std::env::var(CARD_BUDGET_ENV).is_ok_and(|w| !w.trim().is_empty())
         {
@@ -3315,11 +3353,12 @@ pub(super) fn stream_next_level_beside(
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
     greedy_lean_tail: bool,
+    committed: bool,
 ) -> Result<StreamedNext, String> {
     let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
-    let bound = ChainKind::after(&child.artifacts);
+    let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
     let prepare = || {
         prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
@@ -3659,7 +3698,7 @@ fn stamp_build(index: usize, build: &WlfmBuild, lap: &mut Lap) {
     let (prepare, commit) = build.secs();
     let [tables, columns, third] = build.prepare_split();
     let third_name = match build.artifacts.prep {
-        WlfmPrep::Stacked | WlfmPrep::Closing => "stacks",
+        WlfmPrep::Stacked | WlfmPrep::Closing | WlfmPrep::ClosingHost => "stacks",
         WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => "identity",
     };
     verify_stamps::stamp_part(&format!("level {index} tables"), tables);
@@ -5492,14 +5531,14 @@ pub(crate) fn fixed_level_plan(
     };
     Ok(match fixed {
         FixedRequest::Off => derive(Some(roots).into())?,
-        FixedRequest::Prefer | FixedRequest::Require => {
+        FixedRequest::Prefer | FixedRequest::Require | FixedRequest::RequireCommitted => {
             let plan = derive(PreparedRootsFrom::GivenFixed(roots))?;
             if let Some(line) = plan.r2_plan_line() {
                 eprintln!("{line}");
             }
             match fixed_plan_decision(&plan, statement) {
                 Ok(()) => plan,
-                Err(why) if fixed == FixedRequest::Require => {
+                Err(why) if fixed != FixedRequest::Prefer => {
                     return Err(format!("the fixed route was required: {why}"));
                 }
                 Err(why) => {
@@ -6137,6 +6176,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         stream_wrap,
         fixed,
     } = steps;
+    let committed_final = fixed == FixedRequest::RequireCommitted;
+    if committed_final && !cfg!(feature = "route2-160") {
+        return Err("the committed final requires the route2-160 build".into());
+    }
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
     check_stop(stop)?;
@@ -7064,6 +7107,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
             purge_at_end: !pair,
+            committed_final,
         },
         #[cfg(test)]
         carried,
@@ -7254,7 +7298,11 @@ pub fn fixed_file_of(
     let body = super::last_level::encode_wrap(plan, final_level, final_proof, &[])?;
     let file = super::levels_file::BlockLevelsFile {
         statement: statement.clone(),
-        last_level: super::last_level::fixed_file(compression, &body)?,
+        last_level: super::last_level::fixed_file_with_final(
+            compression,
+            &body,
+            final_level.prep == WlfmPrep::ClosingHost,
+        )?,
     };
     let bytes = file.to_fixed_published_bytes(compression)?;
     super::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(compression))?;
@@ -7278,6 +7326,7 @@ struct UpperOpts {
     /// does not wait for it: its file is not out yet, and its resident series purges after the
     /// block anyway.
     purge_at_end: bool,
+    committed_final: bool,
 }
 
 /// Every level, every level's proof and the digested levels' points ([`prove_levels_from_level1`]).
@@ -7319,6 +7368,7 @@ fn prove_levels_from_level1(
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
         purge_at_end,
+        committed_final,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
     let stamp_uploads = |level, before: Vec<(&str, u64, u64)>, values| {
@@ -7365,7 +7415,14 @@ fn prove_levels_from_level1(
                 scope.spawn(move || {
                     #[cfg(test)]
                     let _hooks = carried.install();
-                    prepare_next(child, stop, count + 1, last, greedy_lean_tail)
+                    prepare_next(
+                        child,
+                        stop,
+                        count + 1,
+                        last,
+                        greedy_lean_tail,
+                        committed_final,
+                    )
                 })
             })
         };
@@ -7420,6 +7477,7 @@ fn prove_levels_from_level1(
                     stream_opts,
                     early_tx,
                     greedy_lean_tail,
+                    committed_final,
                 )
             }));
             None
@@ -7739,6 +7797,7 @@ fn prove_levels_from_level1(
                         stream_opts,
                         None,
                         greedy_lean_tail,
+                        committed_final,
                     )
                 });
                 (Some(task), Some(tx))

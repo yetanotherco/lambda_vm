@@ -1747,6 +1747,7 @@ fn prove_filled_join(
                 opts,
                 None,
                 false,
+                false,
             )
         });
         let proof = prove_filled_level_observed(level, filled, clock, "join", &|opened| {
