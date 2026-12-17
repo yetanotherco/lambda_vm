@@ -9,10 +9,10 @@ use stark::proof::options::ProofOptions;
 /// T1: the honest BLAKE2B block (five calls, rounds cut at 32 rows: three round tables) through
 /// the REAL prover on a stack of 2^10 cells, so each BLAKE2B table is a group of its own: the slot
 /// machine and packer still agree on commit labels and canonical order. The BLAKE2B group fits F
-/// in the 160-bit suite. Each BLAKE2B_ROUND group exceeds the four-polynomial limit. The base
+/// in both suites. Each BLAKE2B_ROUND group exceeds the four-polynomial limit. The base
 /// verifies and level 1's closed program executes on it.
 #[test]
-fn a_blake2b_block_through_the_real_prover_on_a_small_stack_verifies() {
+fn route2_blake2b_block_on_a_small_stack_verifies() {
     use crate::lfm::executor::execute;
     use crate::lfm::whir_block::block_leaf_arena;
     let elf = asm_elf_bytes("test_blake2b");
@@ -56,7 +56,7 @@ fn a_blake2b_block_through_the_real_prover_on_a_small_stack_verifies() {
         );
         assert_eq!(
             classes[g],
-            (calls && cfg!(feature = "route2-160")).then_some('F'),
+            calls.then_some('F'),
             "group {g}: {tables:?}"
         );
     }

@@ -746,12 +746,7 @@ mod tests {
         let mut over = s.clone();
         over.table_num_vars.push(1);
         refused(&over, true, "statement cap");
-        let unkeyed_kinds = if cfg!(feature = "route2-160") {
-            &[9, 10][..]
-        } else {
-            &[9, 10, 11, 12][..]
-        };
-        for &kind in unkeyed_kinds {
+        for kind in [9, 10] {
             let mut unkeyed = s.clone();
             unkeyed.call_tables.push([kind, 1]);
             unkeyed

@@ -13446,9 +13446,7 @@ mod kind_airs_tests {
             ("ARITH256_DIV", 19),
             ("ARITH256_WIDE", 19),
             ("BITWISE", 20),
-            #[cfg(feature = "route2-160")]
             ("BLAKE2B", 16),
-            #[cfg(feature = "route2-160")]
             ("BLAKE2B_ROUND", 18),
             ("BN254", 16),
             ("BRANCH", 21),
@@ -13496,36 +13494,33 @@ mod kind_airs_tests {
         ];
         assert_eq!(caps.len(), RECORD_KINDS.len());
 
-        #[cfg(feature = "route2-160")]
-        {
-            let blake2b_group = [
-                ("BRANCH".to_string(), 18),
-                ("BLAKE2B_ROUND".to_string(), 18),
-                ("BLAKE2B_ROUND".to_string(), 18),
-                ("BLAKE2B".to_string(), 16),
-            ];
-            use crate::block_whir::slot_plan::class_of;
-            assert_eq!(class_of(&blake2b_group, 4), Some('F'));
-            let mut over = blake2b_group.to_vec();
-            over.push(blake2b_group[1].clone());
-            assert_eq!(class_of(&over, 4), None);
-            let blake2b_slots: Vec<_> = super::super::route2_descriptor::slots_of("FW")
-                .expect("typed finish and walk slots")
-                .into_iter()
-                .filter_map(|(class, id)| {
-                    let kind = RECORD_KINDS[id as usize];
-                    kind.starts_with("BLAKE2B").then_some((class, kind))
-                })
-                .collect();
-            assert_eq!(
-                blake2b_slots,
-                [
-                    ('F', "BLAKE2B"),
-                    ('F', "BLAKE2B_ROUND"),
-                    ('F', "BLAKE2B_ROUND")
-                ]
-            );
-        }
+        let blake2b_group = [
+            ("BRANCH".to_string(), 18),
+            ("BLAKE2B_ROUND".to_string(), 18),
+            ("BLAKE2B_ROUND".to_string(), 18),
+            ("BLAKE2B".to_string(), 16),
+        ];
+        use crate::block_whir::slot_plan::class_of;
+        assert_eq!(class_of(&blake2b_group, 4), Some('F'));
+        let mut over = blake2b_group.to_vec();
+        over.push(blake2b_group[1].clone());
+        assert_eq!(class_of(&over, 4), None);
+        let blake2b_slots: Vec<_> = super::super::route2_descriptor::slots_of("FW")
+            .expect("typed finish and walk slots")
+            .into_iter()
+            .filter_map(|(class, id)| {
+                let kind = RECORD_KINDS[id as usize];
+                kind.starts_with("BLAKE2B").then_some((class, kind))
+            })
+            .collect();
+        assert_eq!(
+            blake2b_slots,
+            [
+                ('F', "BLAKE2B"),
+                ('F', "BLAKE2B_ROUND"),
+                ('F', "BLAKE2B_ROUND")
+            ]
+        );
 
         let format = BlockFormat::DEFAULT;
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);

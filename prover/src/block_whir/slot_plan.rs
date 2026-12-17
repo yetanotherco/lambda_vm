@@ -551,7 +551,7 @@ pub(crate) const WALK_LIST: [(&str, usize); 7] = [
     ("MEM_STORE8", 3),
     ("SHIFT", 4),
 ];
-pub(crate) const FINISH_LIST: [(&str, usize); 37 + 2 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const FINISH_LIST: [(&str, usize); 39] = [
     ("ARITH256", 1),
     ("ARITH256_DIV", 1),
     ("ARITH256_WIDE", 1),
@@ -592,9 +592,7 @@ pub(crate) const FINISH_LIST: [(&str, usize); 37 + 2 * cfg!(feature = "route2-16
     ("SHA256_ROUND", 1),
     ("SHA256_SCHEDULE", 1),
     ("SHIFT", 4),
-    #[cfg(feature = "route2-160")]
     ("BLAKE2B", 1),
-    #[cfg(feature = "route2-160")]
     ("BLAKE2B_ROUND", 2),
 ];
 
@@ -926,7 +924,7 @@ impl SlotStream {
 // ======================= piece 7: slot records, schedule digest, checker =======================
 
 /// Every kind a slot record can name, by its record id (the index).
-pub(crate) const RECORD_KINDS: [&str; 47 + 2 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const RECORD_KINDS: [&str; 49] = [
     "ARITH256",
     "ARITH256_DIV",
     "BN254",
@@ -974,9 +972,7 @@ pub(crate) const RECORD_KINDS: [&str; 47 + 2 * cfg!(feature = "route2-160") as u
     "SHA256_K",
     "BSWAP64",
     "ARITH256_WIDE",
-    #[cfg(feature = "route2-160")]
     "BLAKE2B",
-    #[cfg(feature = "route2-160")]
     "BLAKE2B_ROUND",
 ];
 
