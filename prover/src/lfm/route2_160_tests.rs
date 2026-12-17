@@ -343,7 +343,7 @@ mod descriptor {
         let s: Vec<u8> = (0..392u32)
             .map(|i| (i as u8).wrapping_mul(29) | 1)
             .collect();
-        let identity = statement_identity(&[s.clone()]);
+        let identity = statement_identity(std::slice::from_ref(&s));
         let seed = front_seed(&s).expect("admissible");
         let output: Vec<u8> = (0..FRONT_OUTPUT_LEN).map(|i| (i as u8) ^ 0x5A).collect();
         let mut schedule = absent_schedule(classes);
