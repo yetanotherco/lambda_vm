@@ -1387,8 +1387,8 @@ impl WlfmArtifacts {
 
     /// The prepared roots in absorb order.
     pub fn derived_roots(&self) -> Vec<Commitment> {
-        // The closing stack's roots are constants of the identity; the roots
-        // block absorbs none of them (its opening runs on the closing fork).
+        // An inner closing level binds this root in its identity and opens on
+        // its closing fork. The host terminal also absorbs it with the main root.
         if self.prep == WlfmPrep::Closing {
             return Vec::new();
         }
@@ -6639,6 +6639,11 @@ fn verify_block_under(
         return Err(
             "a closing level reached the block check without its closing check: refused".into(),
         );
+    }
+    if artifacts.prep == WlfmPrep::ClosingHost
+        && !matches!(checks_of, [prefix] if prefix.joint_prefix)
+    {
+        return Err("the terminal block check needs its fixed-prefix opening".into());
     }
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
