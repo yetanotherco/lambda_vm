@@ -2440,11 +2440,60 @@ pub struct WlfmPrebuild {
     chip_prefix_secs: f64,
 }
 
+/// A resident Closing prebuild keeps its packed columns and expands only the
+/// current level's wide host view. The device still takes the prebuilt pack.
+#[cfg(all(test, feature = "cuda", feature = "parallel", feature = "route2-160"))]
+pub(super) struct CompactClosingPrebuild(WlfmPrebuild);
+
+#[cfg(all(test, feature = "cuda", feature = "parallel", feature = "route2-160"))]
+impl CompactClosingPrebuild {
+    pub(super) fn new(mut pre: WlfmPrebuild) -> Result<Self, String> {
+        if !pre.artifacts.prep.is_closing() {
+            return Err("a compact prebuild requires a Closing level".into());
+        }
+        for stack in pre.stacks.iter_mut().flatten() {
+            if stack.packed.is_none() {
+                stack.pack_narrow();
+            }
+            let packed = stack
+                .packed
+                .as_ref()
+                .ok_or("a Closing stack needs packed columns")?;
+            if !packed.fits(&multilinear::stacking::borrow(&stack.columns)) {
+                return Err("the packed Closing stack has a different column layout".into());
+            }
+            stack.columns = std::sync::Arc::default();
+        }
+        Ok(Self(pre))
+    }
+
+    pub(super) fn hasher(&self) -> HasherKind {
+        self.0.artifacts.hasher
+    }
+
+    pub(super) fn for_proof(&self) -> Result<WlfmPrebuild, String> {
+        let mut pre = self.0.copy_host_prebuild();
+        for stack in pre.stacks.iter_mut().flatten() {
+            let columns = stack
+                .packed
+                .as_ref()
+                .and_then(|packed| packed.widen())
+                .ok_or("the cached Closing stack did not restore its columns")?;
+            stack.columns = std::sync::Arc::new(columns);
+        }
+        Ok(pre)
+    }
+}
+
 impl WlfmPrebuild {
     /// Share the resident columns, packs and retired tree tops between proofs.
     /// Device allocation and revival still use the current card budget.
     pub(super) fn copy_closing_prebuild(&self) -> Self {
         assert_eq!(self.artifacts.prep, WlfmPrep::Closing);
+        self.copy_host_prebuild()
+    }
+
+    fn copy_host_prebuild(&self) -> Self {
         Self {
             artifacts: self.artifacts.clone(),
             prove_layouts: self.prove_layouts.clone(),

@@ -5882,6 +5882,18 @@ impl PackedStore {
         self.pack_secs
     }
 
+    /// Restore the field columns in their original order from this store.
+    pub fn widen<F: math::field::traits::IsField + 'static>(
+        &self,
+    ) -> Option<Vec<crate::mle::Mle<F>>> {
+        let mut columns = Vec::with_capacity(self.lens.len());
+        for run in self.runs.iter() {
+            columns.extend(run.widen::<F>()?);
+        }
+        self.fits(&columns.iter().collect::<Vec<_>>())
+            .then_some(columns)
+    }
+
     /// Whether it packs columns of these heights, in this order: what a caller
     /// checks before sending it for them.
     pub fn fits<F: math::field::traits::IsField + 'static>(

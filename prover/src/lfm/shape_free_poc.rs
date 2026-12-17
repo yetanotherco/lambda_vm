@@ -254,8 +254,137 @@ fn enroll_chain(elf: &[u8], format: &BlockFormat) -> Result<(FixedChain, Enrollm
 }
 
 #[cfg(feature = "cuda")]
-fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), String> {
-    use super::super::giant_leaf_poc::{Fallbacks, ROW_LIMIT, price, shape};
+use crate::lfm::wlfm::CompactClosingPrebuild;
+
+#[cfg(feature = "cuda")]
+struct CachedClosing {
+    program: LfmProgram,
+    prebuild: CompactClosingPrebuild,
+    shape: crate::lfm::wlfm::WlfmShape,
+}
+
+#[cfg(feature = "cuda")]
+impl CachedClosing {
+    fn new(ceiling: &WhirBlockPlan, program: LfmProgram) -> Result<Self, String> {
+        let shape = super::super::giant_leaf_poc::shape(ceiling, &program, KIND)?;
+        let prebuild = CompactClosingPrebuild::new(prepare_closing(ceiling, &program, 1)?)?;
+        Ok(Self {
+            program,
+            prebuild,
+            shape,
+        })
+    }
+
+    fn screen(&self, name: &str, budget: u64) -> Result<usize, String> {
+        use super::super::giant_leaf_poc::{ROW_LIMIT, price};
+        let cost = price(&self.shape, budget)?;
+        if cost.rows > ROW_LIMIT || cost.peak > budget {
+            return Err(format!(
+                "{name} exceeds the row or card gate: {cost:?}, budget {budget}"
+            ));
+        }
+        Ok(cost.rows)
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct FamilyProver {
+    ceiling: WhirBlockPlan,
+    enrollment: Enrollment,
+    catalog: ChildCatalog,
+    ids: &'static [usize],
+    leaves: Vec<Option<(CachedClosing, Vec<u32>)>>,
+    join: CachedClosing,
+    upper: Vec<(LfmProgram, CompactClosingPrebuild)>,
+}
+
+#[cfg(feature = "cuda")]
+impl FamilyProver {
+    fn new(elf: &[u8], format: &BlockFormat, work: &Path, branch: usize) -> Result<Self, String> {
+        let ids = *JOIN_FAMILIES
+            .get(branch)
+            .ok_or("unknown family join layout")?;
+        let started = Instant::now();
+        let bytes = std::fs::read(work.join("family.enrollment")).map_err(|e| e.to_string())?;
+        let enrollment = rkyv::from_bytes::<Enrollment, rkyv::rancor::Error>(&bytes)
+            .map_err(|e| e.to_string())?;
+        if enrollment.leaves.len() != FAMILY.len() + 1 || enrollment.shared.is_empty() {
+            return Err("unexpected ceiling family enrollment".into());
+        }
+        let ceiling = ceiling_plan(elf, format)?;
+        let words = ceiling.child_layout().total() + 1;
+        let children = enrollment
+            .leaves
+            .iter()
+            .map(|entry| entry.child(&ceiling, 1, words))
+            .collect::<Result<Vec<_>, _>>()?;
+        let catalog = ChildCatalog::new(children);
+        // A worker keeps one complete layout resident. Putting both layouts' wide columns
+        // and host packs on one worker would compete with its live base and leaf witnesses.
+        let mut leaves: Vec<_> = (0..enrollment.leaves.len()).map(|_| None).collect();
+        for &id in ids {
+            let (program, marks) = emit_leaf(&ceiling, id)?;
+            leaves[id] = Some((CachedClosing::new(&ceiling, program)?, marks));
+            let _ = crate::alloc_purge::purge_now();
+        }
+        let program = catalog.join_program(ceiling.child_layout(), ids)?;
+        let join = CachedClosing::new(&ceiling, program)?;
+        let words = ceiling.top_layout().total();
+        let children = [
+            enrollment.joins[0].child(&ceiling, 1, words)?,
+            enrollment.joins[1].child(&ceiling, 1, words)?,
+        ];
+        let program = selector_program(&children)?;
+        let pre = prepare_closing(&ceiling, &program, SELECT_LEVEL)?;
+        let mut upper = vec![(program, CompactClosingPrebuild::new(pre)?)];
+        for (pos, record) in enrollment
+            .shared
+            .iter()
+            .enumerate()
+            .take(enrollment.shared.len() - 1)
+        {
+            let index = SELECT_LEVEL + pos + 1;
+            let child = record.child(&ceiling, index - 1, words)?;
+            let (program, _) = next_program(&child, index, false)?;
+            let pre = giant_leaf::prepare(&ceiling, &program, index, REQUEST)?;
+            upper.push((program, CompactClosingPrebuild::new(pre)?));
+        }
+        let _ = crate::alloc_purge::purge_now();
+        let live = crate::alloc_purge::stats().map(|stats| stats.allocated);
+        eprintln!(
+            "E2 CACHE leaves={} joins=1 upper={} live_bytes={live:?} secs={:.3}",
+            ids.len(),
+            upper.len(),
+            started.elapsed().as_secs_f64()
+        );
+        Ok(Self {
+            ceiling,
+            enrollment,
+            catalog,
+            ids,
+            leaves,
+            join,
+            upper,
+        })
+    }
+
+    fn leaf(&self, id: usize) -> Result<&(CachedClosing, Vec<u32>), String> {
+        self.leaves
+            .get(id)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("leaf {id} is outside the resident join layout"))
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn prove(
+    family: &FamilyProver,
+    elf: &[u8],
+    work: &Path,
+    block: &str,
+    input: &[u8],
+) -> Result<(), String> {
+    use super::super::giant_leaf_poc::Fallbacks;
     use crate::lfm::{
         last_level,
         levels_file::BlockLevelsFile,
@@ -268,11 +397,15 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
     use std::sync::OnceLock;
 
     let (format, options, block_options) = default_block_base()?;
-    let bytes = std::fs::read(work.join("family.enrollment")).map_err(|e| e.to_string())?;
-    let enrollment =
-        rkyv::from_bytes::<Enrollment, rkyv::rancor::Error>(&bytes).map_err(|e| e.to_string())?;
+    let FamilyProver {
+        ceiling,
+        enrollment,
+        catalog,
+        join,
+        upper,
+        ..
+    } = family;
     let started = Instant::now();
-    let ceiling = ceiling_plan(elf, &format)?;
     let roots = OnceLock::new();
     let (base, _) = crate::block_whir::prove_block_whir_local_observed_groups(
         elf,
@@ -298,6 +431,9 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
         .r2_classes()
         .ok_or("this statement has no admitted route-2 classes")?;
     let ids = pack(native)?;
+    if ids != family.ids {
+        return Err("the admitted statement requires another resident join layout".into());
+    }
     let branch = usize::from(ids == JOIN7);
     if ceiling.r2_profile() != plan.r2_profile() {
         return Err(format!(
@@ -309,7 +445,7 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
     check_commit_answers(&plan, &base)?;
     let (host, placement) = plan.ceiling_host(&classes(), None)?;
     let front = ceiling_front(
-        &ceiling,
+        ceiling,
         &plan,
         &base.proof.roots,
         &plan.r2_front_answers(&base.commit_ood)?,
@@ -324,12 +460,6 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
     let card = card_settle("shape-free one-card entry").ok_or("a CUDA device is required")?;
     let _budget = BudgetRelease;
     let budget = take_levels_budget(Some(card.total))?;
-    let children = enrollment
-        .leaves
-        .iter()
-        .map(|entry| entry.child(&ceiling, 1, plan.child_layout().total() + 1))
-        .collect::<Result<Vec<_>, _>>()?;
-    let catalog = ChildCatalog::new(children);
     eprintln!(
         "E2 BASE block={block} secs={:.3} leaf_count={}",
         started.elapsed().as_secs_f64(),
@@ -338,20 +468,15 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
     let mut leaves = Vec::with_capacity(ids.len());
     for &id in ids {
         let start = Instant::now();
-        let (program, marks) = emit_leaf(&ceiling, id)?;
-        let cost = price(&shape(&ceiling, &program, KIND)?, budget)?;
-        if cost.rows > ROW_LIMIT || cost.peak > budget {
-            return Err(format!(
-                "family leaf {id} exceeds the row or card gate: {cost:?}, budget {budget}"
-            ));
-        }
+        let (cached, marks) = family.leaf(id)?;
+        let rows = cached.screen(&format!("family leaf {id}"), budget)?;
         let mut arena = front.clone();
         for (i, slot) in run_spec(id).slots().into_iter().enumerate() {
             let words = match placement.group_at[slot] {
                 Some(g) => groups[g]
                     .take()
                     .ok_or("a group appeared in two family leaves")?,
-                None => absent_words(&marks, i),
+                None => absent_words(marks, i),
             };
             if words.len() != (marks[i + 1] - marks[i]) as usize {
                 return Err(format!(
@@ -362,85 +487,67 @@ fn prove(elf: &[u8], work: &Path, block: &str, input: &[u8]) -> Result<(), Strin
         }
         let fallbacks = Fallbacks::read();
         gpu::reset_reserved_window();
-        let built =
-            commit_level_staged(prepare_closing(&ceiling, &program, 1)?, 1, Clock::default())?;
+        let built = commit_level_staged(cached.prebuild.for_proof()?, 1, Clock::default())?;
         enrollment.leaves[id].check(&built.artifacts)?;
-        let filled = execute_and_fill(&program, &[arena], built.artifacts.hasher)?;
+        let filled = execute_and_fill(&cached.program, &[arena], built.artifacts.hasher)?;
         let proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
         if fallbacks.report(&format!("family leaf {id}")) {
             return Err(format!("family leaf {id} used a host fallback"));
         }
         leaves.push((catalog.children[id].clone(), proof));
         eprintln!(
-            "E2 LEAF PROVE block={block} id={id} rows={} peak={} secs={:.3}",
-            cost.rows,
+            "E2 LEAF PROVE block={block} id={id} rows={rows} peak={} secs={:.3}",
             gpu::reserved_window_peak(),
             start.elapsed().as_secs_f64()
         );
-        drop((program, built));
+        drop(built);
         card_settle("shape-free one-card leaf handoff");
     }
     if groups.iter().any(Option::is_some) {
         return Err("the family packer left base groups unconsumed".into());
     }
-    let join = catalog.join_program(plan.child_layout(), ids)?;
-    let cost = price(&shape(&ceiling, &join, KIND)?, budget)?;
-    if cost.rows > ROW_LIMIT || cost.peak > budget {
-        return Err(format!(
-            "the family join exceeds the row or card gate: {cost:?}, budget {budget}"
-        ));
-    }
+    let rows = join.screen("family join", budget)?;
     let arenas = catalog.join_arenas(ids, &leaves)?;
     drop(leaves);
-    let mut built = commit_level_staged(prepare_closing(&ceiling, &join, 1)?, 1, Clock::default())?;
+    let mut built = commit_level_staged(join.prebuild.for_proof()?, 1, Clock::default())?;
     enrollment.joins[branch].check(&built.artifacts)?;
-    let filled = execute_and_fill(&join, &arenas, built.artifacts.hasher)?;
-    drop((join, arenas));
+    let filled = execute_and_fill(&join.program, &arenas, built.artifacts.hasher)?;
+    drop(arenas);
     let mut proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
     eprintln!(
-        "E2 JOIN PROVE block={block} rows={} elapsed={:.3}",
-        cost.rows,
+        "E2 JOIN PROVE block={block} rows={rows} elapsed={:.3}",
         started.elapsed().as_secs_f64()
     );
-    let other = branch ^ 1;
-    let active = child_of_build(&ceiling, &built, 1);
-    let passive = enrollment.joins[other].child(&ceiling, 1, plan.top_layout().total())?;
-    let active_words = wlfm_leg_arena(&active, &proof)?;
-    let selected = if branch == 0 {
-        [active, passive]
-    } else {
-        [passive, active]
-    };
+    let active = child_of_build(ceiling, &built, 1);
+    let mut active_words = Some(wlfm_leg_arena(&active, &proof)?);
     drop(built);
-    let program = selector_program(&selected)?;
+    let (program, pre) = &upper[0];
     let mut arenas = vec![vec![base_word(FE::from(branch as u64))]];
     for arm in 0..2 {
         arenas.push(if arm == branch {
-            active_words.clone()
+            active_words
+                .take()
+                .ok_or("family selector witness missing")?
         } else {
             vec![base_word(FE::zero()); program.arena_schema.lens[arm + 1] as usize]
         });
     }
-    built = commit_level_staged(
-        prepare_closing(&ceiling, &program, SELECT_LEVEL)?,
-        SELECT_LEVEL,
-        Clock::default(),
-    )?;
+    built = commit_level_staged(pre.for_proof()?, SELECT_LEVEL, Clock::default())?;
     enrollment.shared[0].check(&built.artifacts)?;
-    let filled = execute_and_fill(&program, &arenas, built.artifacts.hasher)?;
-    drop((program, arenas));
+    let filled = execute_and_fill(program, &arenas, built.artifacts.hasher)?;
+    drop(arenas);
     proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
     for (pos, record) in enrollment.shared.iter().enumerate().skip(1) {
         let index = SELECT_LEVEL + pos;
-        let child = child_of_build(&ceiling, &built, index - 1);
-        let (program, _) = next_program(&child, index, false)?;
+        let child = child_of_build(ceiling, &built, index - 1);
         let arenas = [wlfm_leg_arena(&child, &proof)?];
         drop(built);
-        let pre = giant_leaf::prepare(&ceiling, &program, index, REQUEST)?;
+        let (program, pre) = &upper[pos];
+        let pre = pre.for_proof()?;
         built = commit_level_staged(pre, index, Clock::default())?;
         record.check(&built.artifacts)?;
         let last_budget = LastLevelBudget::raise(built.artifacts.prep);
-        let filled = execute_and_fill(&program, &arenas, built.artifacts.hasher)?;
+        let filled = execute_and_fill(program, &arenas, built.artifacts.hasher)?;
         proof = prove_wlfm_traces_as(&built, filled, true, WlfmProving::Streamed)?;
         drop(last_budget);
         eprintln!(
@@ -508,13 +615,31 @@ fn shape_free_box() -> Result<(), String> {
         "enroll" => enroll(&elf, &format, work),
         "verify" => verify(&elf, work),
         #[cfg(feature = "cuda")]
-        "prove" => {
+        "prove" | "prove-resident" => {
+            let repeats = if var("SHAPE_FREE_ACTION")? == "prove" {
+                1
+            } else {
+                2
+            };
             let block = var("SHAPE_FREE_BLOCK")?;
-            if !matches!(block.as_str(), "25481021" | "26617684") {
-                return Err("the E2 run requires one of the two control blocks".into());
+            let branch = match block.as_str() {
+                "25481021" => 0,
+                "26617684" => 1,
+                _ => return Err("the E2 run requires one of the two control blocks".into()),
+            };
+            let input_path = var("SHAPE_FREE_INPUT")?;
+            let family = FamilyProver::new(&elf, &format, work, branch)?;
+            let _ = crate::alloc_purge::purge_now();
+            for sample in 0..repeats {
+                let started = Instant::now();
+                let input = std::fs::read(&input_path).map_err(|e| e.to_string())?;
+                prove(&family, &elf, work, &block, &input)?;
+                eprintln!(
+                    "E2 REQUEST block={block} sample={sample} wall={:.3}",
+                    started.elapsed().as_secs_f64()
+                );
             }
-            let input = std::fs::read(var("SHAPE_FREE_INPUT")?).map_err(|e| e.to_string())?;
-            prove(&elf, work, &block, &input)
+            Ok(())
         }
         mode => Err(format!("unknown E2 action {mode}")),
     }
