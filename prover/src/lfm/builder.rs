@@ -336,6 +336,7 @@ impl LfmBuilder {
     /// seals and counts what it holds whenever it holds a chunk's worth.
     fn push_instr(&mut self, instr: Instr) {
         self.instrs.push(instr);
+        census_hook::bump();
         #[cfg(feature = "parallel")]
         if self
             .counting
@@ -1197,6 +1198,49 @@ impl LfmBuilder {
             read_counts: self.read_counts,
             arena_schema: self.arena_schema,
             public_len: self.public_len,
+        }
+    }
+}
+
+/// S0 census (scratch): a thread-local count of instructions pushed and the routine scopes
+/// entered and left at those counts. No-ops outside tests.
+pub(crate) mod census_hook {
+    #[cfg(test)]
+    use std::cell::{Cell, RefCell};
+    #[cfg(test)]
+    thread_local! {
+        pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static N: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static MARKS: RefCell<Vec<(usize, &'static str, bool)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    #[inline(always)]
+    pub(crate) fn bump() {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            N.with(|n| n.set(n.get() + 1));
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn mark(_label: &'static str, _enter: bool) {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            let at = N.with(|n| n.get());
+            MARKS.with(|m| m.borrow_mut().push((at, _label, _enter)));
+        }
+    }
+    pub(crate) struct Scope(&'static str);
+    impl Scope {
+        #[inline(always)]
+        pub(crate) fn new(label: &'static str) -> Self {
+            mark(label, true);
+            Scope(label)
+        }
+    }
+    impl Drop for Scope {
+        #[inline(always)]
+        fn drop(&mut self) {
+            mark(self.0, false);
         }
     }
 }

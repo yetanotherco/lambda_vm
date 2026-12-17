@@ -100,6 +100,7 @@ pub fn emit_claim_reduce_verify(
     alpha: &[Ext],
     num_columns: usize,
 ) -> ReducedClaimWires {
+    let _cs = super::builder::census_hook::Scope::new("emit_claim_reduce_verify");
     assert_eq!(
         sources.len(),
         factor_values.len(),

@@ -53,6 +53,7 @@ pub fn emit_program(
     program: &Program<GoldilocksExtension>,
     values: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_program");
     let wires = emit_steps(b, program.steps(), values);
     wires[program.root() as usize]
 }
@@ -67,6 +68,7 @@ pub fn emit_steps(
     steps: &[Op<GoldilocksExtension>],
     values: &[Ext],
 ) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_steps");
     let mut wires: Vec<Ext> = Vec::with_capacity(steps.len());
     let mut zero: Option<Ext> = None;
     for (index, step) in steps.iter().enumerate() {

@@ -120,6 +120,7 @@ pub fn emit_weight_at(
     claims: &[ColumnClaim<'_>],
     at: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_weight_at");
     assert_eq!(
         at.len(),
         layout.n_stack(),
@@ -244,6 +245,7 @@ fn emit_claimed(
     values: &[Ext],
     weights: &[Ext],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_claimed");
     let mut claimed: Option<Ext> = None;
     for column in run.flat_map(|poly| columns_of(layout, poly)) {
         claimed = Some(match claimed {
@@ -277,6 +279,7 @@ pub fn emit_stacked_verify_chains(
     shape: &ChainShape,
     domain: &Domain<GoldilocksField>,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_stacked_verify_chains");
     emit_stacked_verify_chains_gamma(
         b, transcript, layout, chains, points, values, ood, shape, domain, None, None, None,
     )
@@ -594,6 +597,7 @@ fn emit_bounded_run(
     shape: &ChainShape,
     bc: &BoundedChain<'_>,
 ) -> BoundedRunOut {
+    let _cs = super::builder::census_hook::Scope::new("emit_bounded_run");
     use super::route2_open as r2;
     use crate::tables::types::FE;
     let run_shape = if run.len() > 1 {
@@ -893,6 +897,7 @@ fn emit_one_run(
     domain: &Domain<GoldilocksField>,
     run: std::ops::Range<usize>,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_one_run");
     if run.len() == 1 {
         let i = run.start;
         emit_verify_weighted(

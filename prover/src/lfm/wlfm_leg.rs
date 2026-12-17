@@ -303,6 +303,8 @@ fn emit_wlfm_leg_digesting(
     catalog: Option<&LegCatalog>,
 ) -> Result<(LegCells, Option<super::edsl::WrapDigest>), String> {
     let a = &child.artifacts;
+    // PoC B census (tests only): the leg's front, each group and the tail as scopes.
+    let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
     // ⛔ The in-guest walk replays the child's family's hash and no other: a
     // builder under another hash is refused, never walked under the wrong one.
     if b.wrap_hash() != wlfm_wrap_hash() {
@@ -460,7 +462,9 @@ fn emit_wlfm_leg_digesting(
     // closing fork after the last group (`WlfmPrep::Closing`).
     let mut closing_entries: Vec<(usize, u8, Vec<Ext>, Vec<Ext>)> = Vec::new();
     let (mut root_at, mut answer_at) = (0usize, 0usize);
+    drop(census_front);
     for (g, tables) in a.groups().iter().enumerate() {
+        let _census_group = super::builder::census_hook::Scope::new("emit_leaf_group");
         let start = a.group_start(g);
         let owned = Shapes::build(&refs, &shapes, tables)?;
         let table_shapes = owned.table_shapes();
@@ -756,6 +760,7 @@ fn emit_wlfm_leg_digesting(
         super::verify_stamps::poc_mark(|| format!("g{g}.end"), b.emitted());
     }
 
+    let _census_tail = super::builder::census_hook::Scope::new("emit_leaf_tail");
     // ---- 3b. a closing child's one prepared stack (`WlfmPrep::Closing`), on
     // the closing fork (index = the group count): every table's head, point
     // and prefix values absorbed, then one stacked opening against the

@@ -74,6 +74,7 @@ pub fn emit_fold_coset_lean(
     index_bits: &[Bit],
     prepared: &LeanAlphas,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_fold_coset_lean");
     let levels = prepared.half_alphas.len();
     assert_eq!(
         values.len(),
@@ -106,6 +107,7 @@ pub(crate) fn emit_fold_coset_lean_at(
     x_inv: super::builder::Felt,
     prepared: &LeanAlphas,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_fold_coset_lean_at");
     let levels = prepared.half_alphas.len();
     assert_eq!(values.len(), 1usize << levels);
     let mut x_inv = x_inv;

@@ -47,6 +47,7 @@ pub fn emit_absorb_roots(
     carried: &[Cell],
     derived: &[LfmWord],
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_absorb_roots");
     // A root is the builder's digest width in cells: one on the felt hashes
     // (each call below then absorbs one cell, as it always has), two words of
     // `u32` lanes under BLAKE3.
@@ -72,6 +73,7 @@ pub(crate) fn emit_expected(
     z: Ext,
     alpha: Ext,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_expected");
     if published.is_empty() {
         // ⛔ The host's own early return, and it reads NEITHER challenge.
         return b.ext_const(&FEE::zero());
@@ -227,6 +229,7 @@ pub(crate) fn emit_preprocessed_leg(
     shape: &TableShape<'_>,
     verdict: &TableVerdictWires,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_preprocessed_leg");
     emit_preprocessed_leg_at(
         b,
         plan,
@@ -247,6 +250,7 @@ pub(crate) fn emit_preprocessed_leg_at(
     point: &[Ext],
     column_values: &[Ext],
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_preprocessed_leg_at");
     let verdict = PointValues {
         point,
         column_values,
@@ -407,6 +411,7 @@ pub fn emit_group_walk_chains(
     sizes: &[usize],
     walk: &TableWalk,
 ) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains");
     emit_group_walk_chains_gamma(b, transcript, groups, sizes, walk, None, None, None)
 }
 
@@ -422,6 +427,7 @@ pub(crate) fn emit_group_walk_chains_gamma(
     mut after_gamma: Option<&mut Option<WhirTranscript>>,
     bounded: Option<&super::whir_stacked::BoundedChain<'_>>,
 ) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains_gamma");
     assert!(
         gamma.is_none() || groups.len() == 1,
         "a carried gamma is one group's"
@@ -504,6 +510,7 @@ pub fn emit_group_walk_chains_kept(
     walk: &TableWalk,
     outside: &[usize],
 ) -> Result<Ext, String> {
+    let _cs = super::builder::census_hook::Scope::new("emit_group_walk_chains_kept");
     let kept = kept_walk_columns(&walk.widths, outside)?;
     let points: Vec<&[Ext]> = kept
         .iter()

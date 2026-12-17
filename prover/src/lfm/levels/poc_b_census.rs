@@ -223,3 +223,222 @@ fn poc_b_level2_census() {
     let large = census(&elf, [12, 8, 2, 0, 5, 1]).expect("25481021's tuple");
     print_census(&large);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Round-3 step 4: the ORDINARY chain's level-2 and level-3 legs, segmented into bodies with the
+// S0 census (`lfm::s0_census`, routine scopes in the emitters), for two blocks.
+
+/// The block statement of a published 128 file (fixed or ordinary), split cleared.
+fn statement_of(path: &str) -> crate::block_whir::OwnedBlockStatement {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    use crate::lfm::levels_file::BlockLevelsFile as F;
+    let (_, f) = F::from_fixed_published(&bytes, None)
+        .or_else(|_| F::from_published(&bytes, None))
+        .or_else(|_| F::from_range_published(&bytes, None))
+        .expect("a block file");
+    let mut s = f.statement;
+    s.split = None;
+    s
+}
+
+/// The program `emit` builds on this thread, with the census hook armed: its instructions and
+/// the routine marks.
+fn marked<T>(emit: impl FnOnce() -> Result<T, String>) -> (T, Vec<(usize, &'static str, bool)>, usize) {
+    use crate::lfm::builder::census_hook as hook;
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let r = emit();
+    hook::ON.with(|o| o.set(false));
+    let counted = hook::N.with(|n| n.get());
+    let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    (r.expect("the program"), marks, counted)
+}
+
+type Shapes = [std::collections::HashMap<u128, (u64, &'static str, u64)>; 2];
+
+/// Per granularity: shape -> instances, from the census's segmentation.
+fn instances(
+    instrs: &[super::super::instr::Instr],
+    marks: &[(usize, &'static str, bool)],
+) -> (Shapes, Vec<String>) {
+    let c = crate::lfm::s0_census::census_of(instrs, marks);
+    let with = |g: usize| {
+        c.bodies[g]
+            .iter()
+            .map(|(h, (n, l))| (*h, (*n, *l, c.counts[g].get(h).copied().unwrap_or(0))))
+            .collect()
+    };
+    (([with(0), with(1)]), c.lines)
+}
+
+/// The ordinary chain of one block under compression 4: level 1 (Ladders leaf, digested), then
+/// each next level's leg program, censused, until the last level. Returns per level (2, 3, ..)
+/// the census bodies.
+fn ordinary_legs(elf: &[u8], name: &str, path: &str) -> Vec<(usize, usize, Shapes)> {
+    use crate::block_whir::BlockFormat;
+    let st = statement_of(path);
+    let format = BlockFormat::DEFAULT;
+    let presets = crate::lfm::whir_block::verifier_presets(format);
+    let opts = presets.base_options.clone();
+    let t = std::time::Instant::now();
+    let plan = level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        st.view(),
+        PreparedRootsFrom::Commit,
+        None,
+        false,
+    )
+    .expect("the plan");
+    let compression = ProofCompression::Four;
+    let (stop, last) = (compression.stop(), compression.last());
+    let program = plan.closed_block_program().expect("level 1");
+    println!(
+        "POCB4 {name} level 1: {} instructions, {} groups, emitted at {:.1}s",
+        program.instrs.len(),
+        plan.num_groups(),
+        t.elapsed().as_secs_f64()
+    );
+    let level1 = build_level_bound(
+        program,
+        level_rounds(&plan),
+        true,
+        (stop, 1),
+        last,
+        Some(*plan.id()),
+    )
+    .expect("level 1's build");
+    println!(
+        "POCB4 {name} level 1 built (digested {}) at {:.1}s",
+        level1.build.artifacts.prep == crate::lfm::wlfm::WlfmPrep::Digested,
+        t.elapsed().as_secs_f64()
+    );
+    let mut build = level1.build;
+    drop(level1.program);
+    let mut out = Vec::new();
+    let mut index = 1usize;
+    while level_more(stop, index, &build) {
+        let child = child_of_build(&plan, &build, index);
+        let a = &child.artifacts;
+        {
+            let airs = a.airs();
+            let refs = airs.air_refs();
+            for (g, tables) in a.groups().iter().enumerate() {
+                let list: Vec<String> = tables
+                    .iter()
+                    .map(|&t| format!("{}:{}", refs[t].name(), a.table_num_vars[t]))
+                    .collect();
+                println!(
+                    "POCB4 {name} level {index} child group {g}: {}",
+                    list.join(" ")
+                );
+            }
+        }
+        index += 1;
+        let rounds = child.artifacts.rounds;
+        let kind = ChainKind::after(&child.artifacts);
+        let (program, marks, counted) = marked(|| levels_leg_program(&child));
+        assert_eq!(counted, program.instrs.len(), "the census counted every instruction");
+        let (bodies, lines) = instances(&program.instrs, &marks);
+        println!(
+            "POCB4 {name} level {index} program: {} instructions, {} marks",
+            program.instrs.len(),
+            marks.len()
+        );
+        for l in &lines {
+            println!("POCB4 {name} level {index} {l}");
+        }
+        out.push((index, program.instrs.len(), bodies));
+        let level = build_level_bound(program, rounds, true, (stop, index), last, kind)
+            .expect("the level's build");
+        build = level.build;
+    }
+    println!(
+        "POCB4 {name} chain: {index} levels at {:.1}s",
+        t.elapsed().as_secs_f64()
+    );
+    out
+}
+
+/// Round-3 step 4: is each ordinary leg (levels 2 and 3) one small body set for both blocks,
+/// with the child's heights only as counts? `POC_B_FILES` = `name=path,name=path` (published
+/// 128 files; the statement is read from them).
+#[test]
+#[ignore = "PoC B step 4: derives two real ordinary chains (box only)"]
+fn poc_b_ordinary_leg_census() {
+    let elf = elf();
+    let files = std::env::var("POC_B_FILES").expect("POC_B_FILES");
+    let mut per: Vec<(String, Vec<(usize, usize, Shapes)>)> = Vec::new();
+    for spec in files.split(',') {
+        let (name, path) = spec.split_once('=').expect("name=path");
+        per.push((name.to_string(), ordinary_legs(&elf, name, path)));
+    }
+    let levels: std::collections::BTreeSet<usize> = per
+        .iter()
+        .flat_map(|(_, v)| v.iter().map(|(i, _, _)| *i))
+        .collect();
+    for level in levels {
+        for (g, gran) in ["routine", "group"].iter().enumerate() {
+            let mut union: std::collections::HashMap<u128, (u64, &'static str, u64)> =
+                Default::default();
+            for (_, v) in &per {
+                for (i, _, b) in v {
+                    if *i == level {
+                        union.extend(b[g].iter().map(|(h, x)| (*h, *x)));
+                    }
+                }
+            }
+            let rom: u64 = union.values().map(|x| x.0).sum();
+            println!(
+                "POCB4 UNION level {level} {gran}: bodies {} ROM {rom}",
+                union.len()
+            );
+            for (name, v) in &per {
+                let Some((_, n, mine)) = v.iter().find(|(i, _, _)| *i == level) else {
+                    println!("POCB4 UNION level {level} {gran} {name}: no such level");
+                    continue;
+                };
+                let others: std::collections::HashSet<u128> = per
+                    .iter()
+                    .filter(|(o, _)| o != name)
+                    .flat_map(|(_, w)| {
+                        w.iter()
+                            .filter(|(i, _, _)| *i == level)
+                            .flat_map(|(_, _, b)| b[g].keys().copied())
+                    })
+                    .collect();
+                let own: Vec<(u128, (u64, &'static str, u64))> = mine[g]
+                    .iter()
+                    .filter(|(h, _)| !others.contains(h))
+                    .map(|(h, x)| (*h, *x))
+                    .collect();
+                let own_rom: u64 = own.iter().map(|(_, x)| x.0).sum();
+                // Instructions (non-const) covered by shared and by block-only shapes.
+                let own_cov: u64 = own.iter().map(|(_, x)| x.0 * x.2).sum();
+                let all_cov: u64 = mine[g].values().map(|x| x.0 * x.2).sum();
+                println!(
+                    "POCB4 UNION level {level} {gran} {name}: program {n}, bodies {}, only here {} (ROM {own_rom}); instrs in bodies {all_cov}, in block-only bodies {own_cov} ({:.1} %)",
+                    mine[g].len(),
+                    own.len(),
+                    100.0 * own_cov as f64 / all_cov.max(1) as f64
+                );
+                let mut by: std::collections::BTreeMap<&'static str, (u64, u64)> =
+                    Default::default();
+                for (_, (k, l, c)) in &own {
+                    let e = by.entry(l).or_default();
+                    e.0 += 1;
+                    e.1 += k * c;
+                }
+                let mut by: Vec<_> = by.into_iter().collect();
+                by.sort_by(|a, b| b.1.1.cmp(&a.1.1));
+                for (l, (c, k)) in by.iter().take(20) {
+                    println!(
+                        "POCB4 UNION level {level} {gran} {name}   only-here {l}: {c} bodies, {k} instrs covered"
+                    );
+                }
+            }
+        }
+    }
+}

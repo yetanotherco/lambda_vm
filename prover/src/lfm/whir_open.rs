@@ -199,6 +199,7 @@ pub const fn cap_check_rows(cap: usize) -> usize {
 /// Share [`edsl::wrap_leaf_hash`] with the commitment builder so the same element stream gives the
 /// same digest.
 pub fn emit_block_leaf(b: &mut LfmBuilder, values: BlockValues<'_>) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_block_leaf");
     match values {
         BlockValues::Base(felts) => edsl::wrap_leaf_hash(b, felts),
         BlockValues::Ext(cells) => {
@@ -221,6 +222,7 @@ pub fn emit_joint_block_leaf(
     values: BlockValues<'_>,
     blocks: usize,
 ) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_joint_block_leaf");
     assert_eq!(
         b.wrap_hash(),
         WrapHash::Blake3,
@@ -236,6 +238,7 @@ pub fn emit_joint_block_leaf(
 /// so start from its interned midstate. Derive the prefix from the number and width of blocks in
 /// the verifier shape; a hinted midstate would leave the prefix unbound.
 pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize) -> WrapDigest {
+    let _cs = super::builder::census_hook::Scope::new("emit_blake3_joint_leaf");
     use crypto::merkle_tree::backends::blake3_joint::{JOINT_LEAF_PREFIX_LEN, joint_leaf_midstate};
     assert!(
         blocks >= 1 && !felts.is_empty() && felts.len().is_multiple_of(blocks),
@@ -281,6 +284,7 @@ pub fn emit_verify_opening_at(
     siblings: &[WrapDigest],
     root: &RootLanes,
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_verify_opening_at");
     assert_eq!(
         index_bits.len(),
         siblings.len(),

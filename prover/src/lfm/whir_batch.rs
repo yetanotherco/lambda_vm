@@ -66,6 +66,7 @@ pub struct BatchedVerdictWires {
 
 /// One half's fraction, `(p_lo q_hi + p_hi q_lo, q_lo q_hi)`: three rows.
 fn emit_fraction(b: &mut LfmBuilder, h: [Ext; 4]) -> (Ext, Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_fraction");
     let [p_lo, p_hi, q_lo, q_hi] = h;
     let cross = b.emul(p_lo, q_hi);
     let numerator = b.emul_add(p_hi, q_lo, cross);
@@ -83,6 +84,7 @@ pub(crate) fn emit_relation(
     relations: &[(usize, Relation)],
     halves: &[[Ext; 4]],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_relation");
     let mut acc: Option<Ext> = None;
     let mut at = 0;
     for (a, &(_, relation)) in relations.iter().enumerate() {
@@ -134,6 +136,7 @@ fn descend_rows(relations: &[(usize, Relation)]) -> usize {
 
 /// `lo + c·(hi − lo)`.
 pub(crate) fn emit_line(b: &mut LfmBuilder, lo: Ext, hi: Ext, c: Ext) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_line");
     let spread = b.esub(hi, lo);
     b.emul_add(c, spread, lo)
 }
@@ -148,6 +151,7 @@ pub(crate) fn emit_combine_chunks(
     chunks: &[(Vec<Ext>, Ext, Ext)],
     combine: &[Ext],
 ) -> (Vec<Ext>, Ext, Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_combine_chunks");
     let weights = emit_eq_evals(b, combine);
     assert!(
         chunks.len() <= weights.len(),
@@ -183,6 +187,7 @@ pub(crate) fn emit_combine_chunks(
 /// A cut table's chunk outputs as one fraction: `p/q = Σ_j p_j/q_j`, three rows
 /// a chunk after the first.
 pub(crate) fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) {
+    let _cs = super::builder::census_hook::Scope::new("emit_add_fractions");
     let (mut p, mut q) = outputs[0];
     for &(pj, qj) in &outputs[1..] {
         let scaled = b.emul(p, qj);
@@ -212,6 +217,7 @@ pub fn emit_batched_argue(
     cap: Option<usize>,
     entry: Option<Tap<'_>>,
 ) -> BatchedVerdictWires {
+    let _cs = super::builder::census_hook::Scope::new("emit_batched_argue");
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
     assert_eq!(
@@ -296,6 +302,7 @@ pub(crate) fn emit_ladders(
     ladder: GkrLadder,
     cap: Option<usize>,
 ) -> (Vec<ClassClaim>, Vec<(Ext, Ext)>) {
+    let _cs = super::builder::census_hook::Scope::new("emit_ladders");
     let n = plan.shapes.len();
     assert_eq!(bus_outputs.len(), plan.trees(), "one bus output per tree");
     assert_eq!(gkr.len(), plan.bins.len(), "one ladder per bin");
@@ -536,6 +543,7 @@ fn emit_counted_steps(
     leaves: &mut [Option<(Vec<Ext>, Ext, Ext)>],
     point: &[Ext],
 ) {
+    let _cs = super::builder::census_hook::Scope::new("emit_counted_steps");
     use super::route2_counts::{emit_active_bits, mux_squeezed_state};
     let m = schedule.len();
     let cap = m + dead;
@@ -672,6 +680,7 @@ pub(crate) fn emit_argue_rest(
     local: bool,
     beta: Ext,
 ) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    let _cs = super::builder::census_hook::Scope::new("emit_argue_rest");
     emit_argue_rest_xi(
         b, transcript, proof, shapes, plan, pairs, local, beta, None, None,
     )
@@ -722,6 +731,7 @@ pub(crate) fn emit_argue_rest_xi(
     xi: Option<Vec<Ext>>,
     entry: Option<Tap<'_>>,
 ) -> Vec<(Vec<Ext>, Vec<Ext>)> {
+    let _cs = super::builder::census_hook::Scope::new("emit_argue_rest_xi");
     let n = shapes.len();
     assert_eq!(plan.shapes.len(), n, "the plan is over these tables");
     assert_eq!(pairs.len(), n, "one pair set per table");
@@ -946,6 +956,7 @@ pub(crate) fn emit_table_term(
     ctx: &TermContext<'_>,
     padding: Option<Ext>,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_table_term");
     let num_vars = shape.num_vars;
     let at = &ctx.r[..num_vars];
     let mut public: Vec<Ext> = shape
@@ -990,6 +1001,7 @@ pub(crate) fn emit_table_term_at(
     row_vars: usize,
     padding: Option<Ext>,
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_table_term_at");
     emit_table_term_at_with(
         b,
         shape,
@@ -1017,6 +1029,7 @@ pub(crate) fn emit_table_term_at_with(
     padding: Option<Ext>,
     extras: [Option<&[Ext]>; 2],
 ) -> Ext {
+    let _cs = super::builder::census_hook::Scope::new("emit_table_term_at_with");
     let [lambda, lambda2, lambda3] = ctx.lambdas;
     let pair_powers = |first: usize| -> (Ext, Ext) {
         match first {
@@ -1068,6 +1081,7 @@ pub(crate) fn emit_direct_columns(
     factor_values: &[Ext],
     num_columns: usize,
 ) -> Vec<Ext> {
+    let _cs = super::builder::census_hook::Scope::new("emit_direct_columns");
     assert_eq!(sources.len(), factor_values.len(), "one value per factor");
     let mut columns: Vec<Option<Ext>> = vec![None; num_columns];
     for (source, value) in sources.iter().zip(factor_values) {
@@ -2060,6 +2074,7 @@ pub(crate) fn emit_batched_walk_classed(
     routed: Option<RoutedG>,
     tap: Option<bool>,
 ) -> super::whir_epoch::TableWalk {
+    let _cs = super::builder::census_hook::Scope::new("emit_batched_walk_classed");
     let n = shapes.len();
     assert_eq!(n, plans.len(), "one preprocessed plan per table");
     assert_eq!(n, slots.len(), "one slot map per table");
@@ -2165,6 +2180,7 @@ pub(crate) fn emit_batched_walk(
     routed: Option<RoutedG>,
     tap: Option<bool>,
 ) -> super::whir_epoch::TableWalk {
+    let _cs = super::builder::census_hook::Scope::new("emit_batched_walk");
     assert_eq!(shapes.len(), plans.len(), "one preprocessed plan per table");
     assert_eq!(shapes.len(), slots.len(), "one slot map per table");
     let reduces = store.reduces();
