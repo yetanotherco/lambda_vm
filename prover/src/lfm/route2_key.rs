@@ -1578,7 +1578,12 @@ pub(crate) mod tests {
             KEY_VERSION,
             if cfg!(feature = "blake2b-320") { 11 } else { 9 }
         );
-        for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
+        let next_unsupported = if cfg!(feature = "blake2b-320") {
+            COMMITTED_KEY_VERSION + 1
+        } else {
+            KEY_VERSION + 1
+        };
+        for other in [KEY_VERSION - 1, next_unsupported] {
             let mut v = bytes.clone();
             v[4] = other;
             assert!(
