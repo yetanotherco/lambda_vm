@@ -602,16 +602,14 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
-        {
-            match &self.prev_shape {
-                Some(shape) => {
-                    out.push(1);
-                    shape.put(&mut out);
-                }
-                None => out.push(0),
+        match &self.prev_shape {
+            Some(shape) => {
+                out.push(1);
+                shape.put(&mut out);
             }
-            out.extend_from_slice(&self.chain_code);
+            None => out.push(0),
         }
+        out.extend_from_slice(&self.chain_code);
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
     }
@@ -1421,7 +1419,11 @@ pub(crate) mod tests {
         // descriptor's LABEL record, so a version-7 / version-10 entry is refused the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 11 } else { 12 }
+            if cfg!(feature = "blake2b-320") {
+                11
+            } else {
+                12
+            }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();

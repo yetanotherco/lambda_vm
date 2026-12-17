@@ -67,9 +67,7 @@ pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
         "HALT" => 0,
         "KECCAK_RC" => 5,
         "REGISTER" | "SHA256_K" => 6,
-        "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => {
-            ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize
-        }
+        "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
         "BLAKE2B" => crate::tables::blake2b::CALL_CUT_LOG2,
         "BLAKE2B_ROUND" => crate::tables::blake2b::ROUND_CUT_LOG2,
         "BN254" => BN254_CALL_MAX_VARS,
@@ -79,16 +77,17 @@ pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
         "SHA256" => sha256::CUT_LOG2,
         "JUMPDEST_STEP" => 14,
         "KECCAK_RND" | "LOCAL_BYTES" => 16,
-        "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND"
-        | "SHA256_SCHEDULE" => 17,
+        "ECDAS" | "ECDAS_BN254" | "JUMPDEST" | "KECCAK_W" | "SHA256_ROUND" | "SHA256_SCHEDULE" => {
+            17
+        }
         "FP2_254" | "FP2_381" | "FP381" => 18,
         "BSWAP64" | "PAGE_P" | "PAGE_Z" => 19,
         "BITWISE" | "COPY_W" => 20,
         "BRANCH" | "BYTEWISE" | "CPU32" | "DVRM" | "LT" | "MEM_STORE2W" | "MEM_STOREW" => {
             crate::block_whir::BLOCK_MAX_ROWS.ilog2() as usize
         }
-        "CPU" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8"
-        | "MEM_LOADW" | "MEM_STORE8" | "MUL" | "SHIFT" => 21,
+        "CPU" | "EQ" | "MEMW_R" | "MEMW_W" | "MEM_LOAD2W" | "MEM_LOAD8" | "MEM_LOADW"
+        | "MEM_STORE8" | "MUL" | "SHIFT" => 21,
         "PAGE_W" => 15,
         _ => return None,
     })

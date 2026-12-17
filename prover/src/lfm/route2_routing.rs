@@ -152,7 +152,7 @@ pub(crate) fn statement_pair(statement: &crate::block_whir::BlockStatement<'_>) 
 
 /// D-160-R2-COVERAGE piece 2: the fixed leaf's entry profile. TIGHT is the staircase entry (rule 5
 /// at [`route_caps`] and rule 9 at [`route_caps_stair`]); OVERFLOW the margin entry (F at
-/// [`route_caps_overflow`] for rules 5 and 9). Rule 6 uses [`super::route2_open::f_column_cap`].
+/// [`route_caps_overflow`] for rules 5 and 9). Rule 6 uses [`super::route2_open::carried_caps`].
 /// A statement's profile is a function of its
 /// admitted frame ([`R2Profile::select`]): the first of [`R2_PROFILES`] whose rules 5, 6 and 9
 /// admit it. The profile is a key-entry field and the descriptor prefix's profile byte; it is
@@ -182,7 +182,7 @@ impl R2Profile {
         }
     }
 
-    /// The profile of a byte; a byte no profile of this suite has is refused.
+    /// The profile of a byte, with unknown bytes refused.
     pub(crate) fn from_byte(b: u8) -> Result<Self, String> {
         R2_PROFILES
             .iter()
@@ -232,8 +232,7 @@ impl R2Profile {
                 .ok_or_else(|| (5usize, format!("class {} has no caps", route.class)))?;
             check_caps(route, rect).map_err(|e| (5usize, e))?;
         }
-        super::route2_open::carried_caps(classes, group_cols)
-            .map_err(|e| (6usize, e))?;
+        super::route2_open::carried_caps(classes, group_cols).map_err(|e| (6usize, e))?;
         for route in routes {
             let caps = (self.stair_caps())(route.class)
                 .ok_or_else(|| (9usize, format!("class {} has no caps", route.class)))?;
@@ -7090,9 +7089,8 @@ mod profile_tests {
         }
     }
 
-    /// Selection takes the first admitted profile. A group beyond the legacy Tight cap can
-    /// still fit 160-bit Tight. Beyond every profile's cap, selection takes the last profile
-    /// and its rule 6 refuses the group.
+    /// Selection takes Tight when the common column cap admits a group. A group above the
+    /// cap reaches the last one-machine profile and its rule 6 refuses the group.
     #[test]
     fn selection_takes_tight_first_then_overflow() {
         let classes = vec![Some('F'); 4];
@@ -7128,7 +7126,6 @@ mod profile_tests {
         assert_eq!((R2Profile::Pair.stair_caps())('F'), route_caps_pair('F'));
         assert_eq!(R2Profile::Pair.byte(), 2);
         assert_eq!(R2Profile::from_byte(2), Ok(R2Profile::Pair));
-
     }
 
     /// Selection: a pair statement takes the pair profile whatever its shape (one the pair caps

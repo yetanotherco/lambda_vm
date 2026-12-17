@@ -1691,7 +1691,8 @@ mod keyed_tests {
                 let (_, same) = load_entry_keyed(&m.to_bytes(), &elf, &format, c)
                     .expect("a cap check without effect builds the same last level");
                 assert_eq!(same.program_id, keyed.program_id);
-                let e = load_entry(&m.to_bytes(), &elf, &format, c).expect_err("off the derivation");
+                let e =
+                    load_entry(&m.to_bytes(), &elf, &format, c).expect_err("off the derivation");
                 assert!(e.contains("stated level below the last"), "{path}: {e}");
             } else {
                 mutants.push(("cap check", m));
@@ -1729,7 +1730,9 @@ mod keyed_tests {
                 mutants.len() + 1
             );
             if cfg!(feature = "blake2b-320") {
-                println!("R125K {path}: cap-check mutant: same last identity, derived load refuses");
+                println!(
+                    "R125K {path}: cap-check mutant: same last identity, derived load refuses"
+                );
             }
         }
     }

@@ -54,11 +54,7 @@ fn route2_blake2b_block_on_a_small_stack_verifies() {
             calls,
             "only the call group fits the F polynomial budget"
         );
-        assert_eq!(
-            classes[g],
-            calls.then_some('F'),
-            "group {g}: {tables:?}"
-        );
+        assert_eq!(classes[g], calls.then_some('F'), "group {g}: {tables:?}");
     }
     let labels = slot_plan::frame_labels(&frame);
     assert!(

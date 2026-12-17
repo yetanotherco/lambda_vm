@@ -12630,10 +12630,7 @@ mod carried_tests {
         );
     }
 
-    /// The staircase entry's caps (D7 tight, by F count and position) and the named refusal of a
-    /// statement that does not fit them. The synthetic 4,100-column F group exceeds the legacy
-    /// staircase's cap of 4,007 and fits the uniform 160-bit cap. A W group over 340 is refused
-    /// in either configuration.
+    /// The synthetic F group fits the common F column cap. A W group over 340 is refused by name.
     #[test]
     fn a_statement_over_an_entrys_column_caps_is_refused_by_name() {
         assert_eq!(tight_f_column_cap(4, 0), 4_007);
