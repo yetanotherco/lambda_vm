@@ -1307,6 +1307,7 @@ fn open_owner(
     clock: Clock,
     card: Option<usize>,
     deliver: Option<&OpenedGroup<'_>>,
+    overlap: multilinear_block::PhaseBOverlap,
 ) -> Result<Vec<(usize, Parts)>, Error> {
     let refusals_before = multilinear::gpu::room_turn_refusals();
     let opened = Mutex::new(std::collections::BTreeMap::new());
@@ -1336,6 +1337,7 @@ fn open_owner(
             }
         },
         clock.sample().is_some().then_some(&mut tail),
+        overlap,
     )
     .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
     let returned = tail.since(None);
@@ -1349,6 +1351,15 @@ fn open_owner(
         .iter()
         .filter(|(_, _, s)| s.zc_lane.state == multilinear_block::LaneState::Ran)
         .count();
+    // The local bins left to phase B, run at each group's turn: their count
+    // and seconds (the readout of the bins Bind's wait did not take).
+    let (local_b_bins, local_b_secs) = groups.iter().fold((0usize, 0.0f64), |(n, t), (_, _, s)| {
+        (n + s.local_b.len(), t + s.local_b.iter().sum::<f64>())
+    });
+    clock.mark_with(
+        "owner-local-b",
+        format_args!(" bins={local_b_bins} seconds={local_b_secs:.6}"),
+    );
     let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
     let peak = groups
         .iter()
@@ -1365,8 +1376,40 @@ fn open_owner(
         .join(",");
     let joins = if joins.is_empty() { "none" } else { &joins };
     let (callback, prepared_drop, group_release) = tail.last_group_times();
+    // Each admission test: the group, the need and the ledger's free (MiB),
+    // its terms (the pending group's openings / the next group's trees / the
+    // following upload / the next group's columns, MiB),
+    // and when its openings ran alone why: `s` short of room, `h` a held
+    // prepared stack, `l` a layout the price does not describe, `e` a refusal
+    // since phase B began.
+    let admits = groups
+        .iter()
+        .filter(|(_, _, s)| s.overlap_plan_need > 0)
+        .map(|(g, _, s)| {
+            let [columns, opening, bins, upload] = s.owner_terms.map(|t| t >> 20);
+            format!(
+                "{g}:{}/{}({opening}/{bins}/{upload}/{columns}){}",
+                s.overlap_plan_need >> 20,
+                s.overlap_plan_free >> 20,
+                match s.owner_why {
+                    0 => String::new(),
+                    why => char::from(why).to_string(),
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let short = groups.iter().filter(|(_, _, s)| s.owner_room_short).count();
+    // Of those, alone for a held prepared stack; and the groups that went
+    // serial after a counted refusal latched the rest of phase B (they skip
+    // the admission, so they are in neither count above).
+    let held = groups.iter().filter(|(_, _, s)| s.owner_held_alone).count();
+    let serial = groups
+        .iter()
+        .filter(|(_, _, s)| s.serial_after_refusal)
+        .count();
     clock.mark_with("owner-groups", format_args!(
-        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
+        " groups={} lane-done={lane_done} overlaps={overlaps} short={short} held={held} serial={serial} admit-mib=[{admits}] refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
         groups.len(),
         tail.driver, tail.worker_join, tail.collector_join,
         tail.scope, tail.records, tail.memory_log, tail.assemble, tail.spill_drop, tail.table_drop,
@@ -1697,6 +1740,8 @@ fn prove_as<'a>(
             at += frame.sizes[*group];
         }
         let deliver = |group, parts| tx.send((group, parts));
+        // The owner's phase B under the one-card base's overlap: it retires
+        // no prepared stack, the case the planned overlap is for.
         let groups = open_owner(
             owned,
             &frame.config,
@@ -1706,6 +1751,7 @@ fn prove_as<'a>(
             clock,
             None,
             Some(&deliver),
+            coordinator.start.options.phase_b_overlap,
         )?;
         clock.mark("base-openings-end");
         let start = Instant::now();
@@ -2511,6 +2557,69 @@ fn leaves_in_order<L, R>(
         .collect()
 }
 
+/// A worker's committed groups, each with its card, while the early local
+/// bins hold them ([`EarlyBins`]).
+type EarlyGroups<'a> = Vec<(super::Committed<'a>, usize)>;
+
+/// Work on a thread of its own that owns `G` until [`Self::join`]: a pair
+/// worker's early local bins ([`Worker::advance_local_early`]) while the
+/// attempt's own thread waits for Assign and Bind exactly as it would
+/// without them. The work asks `stop` before it starts each unit (a bin):
+/// after [`Self::join`] asks, the work in flight finishes and no new unit
+/// starts, then `G` comes back. The wait is not bounded by one bin: the stop
+/// can land during a whole-group upload, a prover's construction or a bin
+/// that falls back to the host, and the join waits for that work and its
+/// cleanup (a few tens of ms on the card is a measurement, not a bound).
+/// Dropped unjoined (any error
+/// path), it asks the same and waits for the thread, dropping `G` with it:
+/// no thread outlives the attempt's path that started it.
+struct EarlyBins<'scope, G> {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::ScopedJoinHandle<'scope, G>>,
+}
+
+impl<'scope, G: Send + 'scope> EarlyBins<'scope, G> {
+    fn start<'env>(
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        mut groups: G,
+        work: impl FnOnce(&mut G, &(dyn Fn() -> bool + Sync)) + Send + 'scope,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = Arc::clone(&stop);
+        let thread = scope.spawn(move || {
+            work(&mut groups, &|| asked.load(Ordering::Acquire));
+            groups
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops the work at its next unit boundary and takes `G` back, with the
+    /// time this waited for that boundary.
+    fn join(mut self) -> Result<(G, Duration), Error> {
+        // Sampled before the stop is published, so the time covers all of
+        // the work the stop waits for.
+        let start = Instant::now();
+        self.stop.store(true, Ordering::Release);
+        let thread = self.thread.take().expect("joined once");
+        let groups = thread
+            .join()
+            .map_err(|_| fail("the early local bins panicked"))?;
+        Ok((groups, start.elapsed()))
+    }
+}
+
+impl<G> Drop for EarlyBins<'_, G> {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.stop.store(true, Ordering::Release);
+            let _ = thread.join();
+        }
+    }
+}
+
 pub(in crate::block_whir) struct Worker<'a> {
     socket: &'a Connection,
     attempt: Attempt,
@@ -2671,16 +2780,78 @@ impl Worker<'_> {
         Ok(())
     }
 
-    /// Every receipt sent (`private`, each under its group's place in
-    /// `plan`): waits for Bind, checks the seal holds each of them at its
-    /// place, and opens.
+    /// Every receipt sent, the card idle until Bind: on [`EarlyBins`]'
+    /// thread, runs the local bins phase A left, group by group in the
+    /// range's order, each on its group's own local transcript (drawn at its
+    /// commit; nothing here reads Bind or its challenges). `stop`, or a
+    /// cancellation, asked before every bin, ends them at a bin boundary.
+    /// Phase B runs the bins left at the group's turn, so the proof's bytes
+    /// are the same; a failed bin leaves its group whole to phase B.
+    fn advance_local_early(
+        &self,
+        groups: &mut EarlyGroups<'_>,
+        config: &multilinear::whir_chain::ChainConfig,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) {
+        let stop = || self.cancelled.load(Ordering::Relaxed) || stop();
+        self.clock.mark("early-local-start");
+        let (mut touched, mut bins, mut seconds) = (0usize, 0usize, 0.0f64);
+        for (committed, card) in groups.iter_mut() {
+            if stop() {
+                break;
+            }
+            let (ran, secs) = multilinear::gpu::on_indexed_card(*card, false, || {
+                committed.advance_local::<multilinear::whir_hash::WhirSponge>(config, &stop)
+            });
+            touched += usize::from(ran > 0);
+            bins += ran;
+            seconds += secs;
+        }
+        let stopped = stop();
+        self.clock.mark_with(
+            "early-local-end",
+            format_args!(" groups={touched} bins={bins} seconds={seconds:.6} stopped={stopped}"),
+        );
+    }
+
+    /// Stops the early local bins at their next bin boundary
+    /// ([`EarlyBins::join`]) and puts each group back beside its receipt.
+    fn join_early<'a>(
+        &self,
+        early: EarlyBins<'_, EarlyGroups<'a>>,
+        replies: Vec<CommitReply>,
+    ) -> Result<Vec<SentGroup<'a>>, Error> {
+        let (groups, waited) = early.join()?;
+        self.clock.mark_with(
+            "early-local-join",
+            format_args!(" seconds={:.6}", waited.as_secs_f64()),
+        );
+        if groups.len() != replies.len() {
+            return Err(fail("the early local bins lost a group"));
+        }
+        Ok(groups
+            .into_iter()
+            .zip(replies)
+            .map(|((committed, card), reply)| (committed, card, reply))
+            .collect())
+    }
+
+    /// Every receipt sent (`replies`, each under its group's place in
+    /// `plan`, its group held by the early local bins): waits for Bind, takes
+    /// the groups back, checks the seal holds each receipt at its place, and
+    /// opens.
     fn open_sent(
         &self,
         plan: &Plan,
         leaf_statement: &OwnedBlockStatement,
-        private: Vec<SentGroup<'_>>,
+        (early, replies): (EarlyBins<'_, EarlyGroups<'_>>, Vec<CommitReply>),
         config: &multilinear::whir_chain::ChainConfig,
-        (program, opts, format): (BlockProgram<'_>, &ProofOptions, &BlockFormat),
+        (program, opts, format, options): (
+            BlockProgram<'_>,
+            &ProofOptions,
+            &BlockFormat,
+            &BlockOptions,
+        ),
     ) -> Result<(), Error> {
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
@@ -2695,6 +2866,10 @@ impl Worker<'_> {
         self.clock.mark("bind-received");
         let deadline = Instant::now() + self.open;
         let _ = self.watchdog.send(("open", deadline));
+        // Bind is in and the opening's deadline runs: the early local bins
+        // stop at their next bin boundary, and the groups (and the card) are
+        // this thread's again before anything below reads them.
+        let private = self.join_early(early, replies)?;
         let bind: Bind = wire::decode(&bind_bytes).map_err(fail)?;
         let mut post = multilinear::whir_hash::whir_sponge();
         if bind.plan.statement != plan.statement
@@ -2737,6 +2912,7 @@ impl Worker<'_> {
                 let challenges = bind.challenges;
                 let deliver = |group, parts| leaf_groups.send((group, worker_group_parts(parts)));
                 let groups = multilinear::gpu::on_indexed_card(card, false, move || {
+                    // As the coordinator's: the one-card base's overlap.
                     open_owner(
                         owned,
                         config,
@@ -2746,6 +2922,7 @@ impl Worker<'_> {
                         self.clock,
                         Some(card),
                         Some(&deliver),
+                        options.phase_b_overlap,
                     )
                 })?;
                 let start = Instant::now();
@@ -4811,6 +4988,7 @@ fn serve_assigned(
         // Read Assign beside the final commits and receipts. The leaf starts
         // at Bind ([`Worker::open_sent`]).
         let take_assign = &take_assign;
+        let bin_settings = settings.clone();
         let early = scope.spawn(move || with_settings(settings, || take_assign(&assign)));
         let sent = owner_receipts(
             worker,
@@ -4822,26 +5000,41 @@ fn serve_assigned(
             counts_check,
         )
         .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+        // The card is idle until Bind: the local bins phase A left run on a
+        // thread of their own, which owns the groups until `open_sent` takes
+        // them back at Bind (or, on any error path, until its drop stops and
+        // joins it). This thread waits for Assign and Bind as it would
+        // without them.
+        let (groups, replies): (EarlyGroups<'_>, Vec<_>) = sent
+            .into_iter()
+            .map(|(committed, card, reply)| ((committed, card), reply))
+            .unzip();
+        let bin_config = format.chain_config(&[]);
+        let bins = EarlyBins::start(scope, groups, move |groups, stop| {
+            with_settings(bin_settings, || {
+                worker.advance_local_early(groups, &bin_config, stop)
+            })
+        });
         let (plan, leaf_statement, indices, config) = early
             .join()
             .map_err(|_| fail("the Assign reader panicked"))??;
         // Each receipt was sent under its group's index in the range: its
         // place in the block is the plan's.
-        let private = sent
+        let replies = replies
             .into_iter()
-            .map(|(committed, card, mut reply)| {
+            .map(|mut reply| {
                 reply.group = *indices
                     .get(reply.group)
                     .ok_or_else(|| fail("a receipt past the range's groups"))?;
-                Ok((committed, card, reply))
+                Ok(reply)
             })
             .collect::<Result<Vec<_>, Error>>()?;
         worker.open_sent(
             &plan,
             &leaf_statement,
-            private,
+            (bins, replies),
             &config,
-            (program, opts, format),
+            (program, opts, format, options),
         )
     })
 }
@@ -5722,6 +5915,163 @@ mod repeat_tests {
 #[cfg(all(test, not(feature = "cuda")))]
 mod tests {
     use super::*;
+
+    /// A group for [`EarlyBins`]' tests: its bins, and what each bin sent,
+    /// in order. `_alive` counts the groups not yet dropped.
+    struct FakeGroup {
+        bins: usize,
+        sent: Vec<usize>,
+        _alive: Arc<()>,
+    }
+
+    impl FakeGroup {
+        fn new(bins: usize, alive: &Arc<()>) -> Self {
+            Self {
+                bins,
+                sent: Vec::new(),
+                _alive: Arc::clone(alive),
+            }
+        }
+
+        fn left(&self) -> bool {
+            self.sent.len() < self.bins
+        }
+
+        fn step(&mut self) {
+            self.sent.push(self.sent.len());
+        }
+    }
+
+    /// ★ Bind comes while an early bin is on the card. The attempt thread
+    /// takes Bind in its own wait, on its own deadline (main's, unchanged),
+    /// then joins the bins: the join waits for that bin's boundary, and no
+    /// later bin starts. Phase B runs the bins left on the attempt thread,
+    /// and what each group sent is what one run without the early bins
+    /// sends.
+    #[test]
+    fn a_bind_during_an_early_bin_waits_for_that_bins_boundary_only() {
+        let rest = Duration::from_millis(40);
+        let alive = Arc::new(());
+        let groups = || {
+            (0..3)
+                .map(|_| FakeGroup::new(4, &alive))
+                .collect::<Vec<_>>()
+        };
+        let mut reference = groups();
+        for group in &mut reference {
+            while group.left() {
+                group.step();
+            }
+        }
+        let (on_card_tx, on_card) = mpsc::channel();
+        let (btx, bind) = mpsc::sync_channel::<WireResult<AlignedVec>>(1);
+        let (mut early, waited) = std::thread::scope(|scope| {
+            let bins = EarlyBins::start(scope, groups(), move |groups, stop| {
+                let mut started = 0;
+                for group in groups.iter_mut() {
+                    while group.left() && !stop() {
+                        started += 1;
+                        if started == 6 {
+                            // On the card when Bind comes: the bin runs until
+                            // the stop is asked, then `rest` more.
+                            on_card_tx.send(()).unwrap();
+                            let since = Instant::now();
+                            while !stop() && since.elapsed() < Duration::from_secs(30) {
+                                std::thread::yield_now();
+                            }
+                            std::thread::sleep(rest);
+                        }
+                        group.step();
+                    }
+                }
+            });
+            // The coordinator seals once the sixth bin is on the card.
+            scope.spawn(move || {
+                on_card.recv().unwrap();
+                btx.send(Ok(AlignedVec::new())).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            bind.recv_timeout(wire::remaining(deadline).unwrap())
+                .expect("Bind by its deadline")
+                .expect("a Bind frame");
+            bins.join().expect("the groups come back")
+        });
+        assert!(
+            waited >= rest,
+            "the join did not wait for the bin on the card: {waited:?}"
+        );
+        let ran: Vec<usize> = early.iter().map(|group| group.sent.len()).collect();
+        assert_eq!(ran, [4, 2, 0], "a bin started after the stop");
+        for group in &mut early {
+            while group.left() {
+                group.step();
+            }
+        }
+        let sent = |groups: &[FakeGroup]| {
+            groups
+                .iter()
+                .map(|group| group.sent.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sent(&early), sent(&reference), "phase B moved a bin");
+        drop((early, reference));
+        assert_eq!(Arc::strong_count(&alive), 1, "a group outlived the test");
+    }
+
+    /// ★ The attempt fails while the early bins run (here Bind's wait times
+    /// out; an Assign refusal or a cancellation leaves by the same `?`): the
+    /// error path's drop stops the bins at their next boundary and joins the
+    /// thread before the error leaves, and the groups go with it. A bins
+    /// thread that panics fails the join, and nothing hangs.
+    #[test]
+    fn an_attempt_that_fails_during_the_early_bins_joins_them() {
+        let alive = Arc::new(());
+        let done = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let attempt = || -> Result<(), Error> {
+                let groups = vec![FakeGroup::new(usize::MAX, &alive)];
+                let bins = EarlyBins::start(scope, groups, |groups, stop| {
+                    for group in groups.iter_mut() {
+                        while group.left() && !stop() {
+                            std::thread::sleep(Duration::from_millis(5));
+                            group.step();
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+                let (_btx, bind) = mpsc::sync_channel::<WireResult<AlignedVec>>(1);
+                let deadline = Instant::now() + Duration::from_millis(50);
+                bind.recv_timeout(wire::remaining(deadline).map_err(fail)?)
+                    .map_err(fail)?
+                    .map_err(fail)?;
+                bins.join().map(drop)
+            };
+            assert!(attempt().is_err(), "no Bind by its deadline, no attempt");
+            assert!(
+                done.load(Ordering::SeqCst),
+                "the bins thread outlived the failed attempt"
+            );
+            assert_eq!(
+                Arc::strong_count(&alive),
+                1,
+                "the groups outlived the failed attempt"
+            );
+        });
+        let joined = std::thread::scope(|scope| {
+            EarlyBins::start(scope, vec![FakeGroup::new(1, &alive)], |_, _| {
+                panic!("a test's panicking bin")
+            })
+            .join()
+            .map(drop)
+        });
+        assert!(joined.is_err(), "a panicked bins thread joined as done");
+        assert_eq!(Arc::strong_count(&alive), 1);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the failed attempt hung"
+        );
+    }
 
     #[test]
     fn peer_io_retries_only_kernel_timeouts() {

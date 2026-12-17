@@ -23,6 +23,9 @@
 //! against a transcription of the Lean row function, pinned to the Lean export
 //! on the sampled rows.
 //!
+//! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
+//! verifier proofs, checked against `BusId`.
+//!
 //! Run with `cargo test -p lambda-vm-prover lean_diff -- --nocapture`.
 
 use std::collections::HashMap;
@@ -170,6 +173,7 @@ fn bus_id_of(channel: &str) -> u64 {
         "DECODE" => BusId::Decode,
         // The main CPU's hand-off of a `*W` instruction. See `formal/LambdaVM/Buses/Cpu32.lean`.
         "CPU32" => BusId::Cpu32,
+        "COMMIT" => BusId::Commit,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -456,6 +460,19 @@ const EDGE: [u64; 8] = [
 // =============================================================================
 // Tables
 // =============================================================================
+
+/// The bus IDs the Lean verifier proofs use (`Verifier.rustBusId`, exported to
+/// `formal/export/bus_ids.json`) are the discriminants of `BusId`.
+#[test]
+fn lean_diff_bus_ids() {
+    let json = load_export("bus_ids");
+    let ids = json.as_object().expect("bus_ids");
+    assert!(!ids.is_empty(), "no bus IDs exported");
+    for (channel, id) in ids {
+        let lean = id.as_u64().expect("bus id");
+        assert_eq!(lean, bus_id_of(channel), "bus ID of {channel}");
+    }
+}
 
 #[test]
 fn lean_diff_lt() {
