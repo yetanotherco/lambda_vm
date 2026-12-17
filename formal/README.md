@@ -411,7 +411,10 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `branch_canonical` check the seven chips against it. A chip that
+uses; `lt_canonical` through `branch_canonical` check the seven chips against it, and four
+more checks do the same for the `LtStaged` and `eqLookup` ensembles and the stand-alone `SIGN`
+and `NEG` templates. `DvrmStaged` needs no check of its own: its `channels` is `modelChannels`
+itself. A chip that
 moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
 not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
 spelling decided rather than defaulted.
@@ -480,11 +483,13 @@ and overflow cases the spec names. That is the shape `eq_rows_correct` has and
 `lt_rows_correct` and `mul_rows_correct` are the same conclusion,
 `component_rows_correct`, read at the other two chips, and cost nothing beyond
 their statements: the providers that answer LT's and MUL's range checks are the
-same static tables. Every `LT` row of this ensemble carries the comparison bit
-its operands determine, and every `MUL` row holds the low and high halves of the
-128-bit product of its two operands, each read as signed or unsigned by its own
-flag. **Every chip of this ensemble concludes about its rows, and no component
-assumes anything.**
+same static tables. Every active `LT` row of this ensemble whose two low words
+are range-checked carries the comparison bit its operands determine — those two
+`IS_WORD` hypotheses stay in `LT.RowSpec`, since no component discharges them —
+and every active `MUL` row holds the low and high halves of the 128-bit product
+of its two operands, each read as signed or unsigned by its own flag. **Every
+chip of this ensemble concludes about its rows, and no component assumes
+anything.**
 
 Without the consumer the three would be vacuous; with it, active rows are admissible, though
 no lemma here exhibits a witness that has one. `Balanced` is

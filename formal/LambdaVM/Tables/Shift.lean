@@ -305,7 +305,7 @@ theorem soundness :
     rcases hmb with hmu0 | hmu1
     · -- μ = 0: nothing is required of the row
       rw [hmu0] at hleft ⊢
-      -- each pull owes a multiplicity of 0 or 1, and the inactive push owes nothing
+      -- each pull owes its multiplicity requirement, and the inactive push owes nothing
       constructorm* _ ∧ _
       all_goals first
         -- the counted pulls owe `mult = 0 ∨ CountUpTo muMax mult`, which a bit satisfies
@@ -501,7 +501,7 @@ theorem soundness :
       omega
     -- the row spec and the bus requirements
     refine ⟨fun _ => key, ?_⟩
-    -- each pull owes a multiplicity of 0 or 1
+    -- what each pull owes for its multiplicity
     constructorm* _ ∧ _
     all_goals try first
       -- the counted pulls: a bit satisfies the disjunction, and μ is 1 on an active row
@@ -783,7 +783,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       have hsb := mul_one_sub_eq_zero_iff.mp h_sg
       have hzb := mul_one_sub_eq_zero_iff.mp h_zbs
       have hmb := mul_one_sub_eq_zero_iff.mp h_mu
-      -- each pull owes a multiplicity of 0 or 1
+      -- a counted pull owes `mult = 0 ∨ CountUpTo muMax mult`, an HWSL pull (`toRaw`) a bit
       constructorm* _ ∧ _ <;>
         rcases hmb with hm | hm <;> rcases hdb with hd | hd <;> rcases hzb with hz | hz <;>
           rcases hsb with hs | hs <;> simp_all [countUpTo_one, not_countUpTo_zero]
