@@ -550,18 +550,19 @@ impl LeafPrebuild {
                 build,
             };
             let result = prove(&level);
-            let (host, stacks) = if clock.sample().is_some() {
-                let start = Instant::now();
-                level.build.release_prepared_stacks();
-                let stacks = start.elapsed().as_secs_f64();
-                let start = Instant::now();
-                drop(level);
-                (start.elapsed().as_secs_f64(), stacks)
-            } else {
-                drop(level);
-                (0.0, 0.0)
-            };
-            Ok((result, host, stacks))
+            // The prepared stacks (the part a card may hold) let go here,
+            // inside the card scope; the rest of the level is host memory,
+            // dropped on a thread of its own so the proof is handed on
+            // without waiting for it.
+            let start = Instant::now();
+            level.build.release_prepared_stacks();
+            let stacks = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            // A thread that cannot start drops the level here, as before.
+            let _ = std::thread::Builder::new()
+                .name("leaf-level-drop".into())
+                .spawn(move || drop(level));
+            Ok((result, start.elapsed().as_secs_f64(), stacks))
         })?;
         let rss = peak_rss_kib(clock);
         clock.mark_with(
