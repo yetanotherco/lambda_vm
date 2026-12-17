@@ -121,6 +121,15 @@ pub(crate) fn route_caps_overflow(class: char) -> Option<RouteCaps> {
     })
 }
 
+/// The solo overflow geometry with one more F bin. A separate profile keeps the
+/// existing exact and ceiling keys' descriptor layouts and programs.
+fn route_caps_overflow_eight(class: char) -> Option<RouteCaps> {
+    route_caps_overflow(class).map(|caps| match class {
+        'F' => RouteCaps { bins: 8, ..caps },
+        _ => caps,
+    })
+}
+
 /// Route 2 pair (lane 123's PoC caps, the 160-bit pair port): a pair statement's F rectangle, 64
 /// units in 7 bins of 32 trees for both rule 5 and the leaf's arenas (Astra's coverage design
 /// suggested 8 bins of 32; 7 for now, the one-machine bin count). Its F groups take the single
@@ -164,6 +173,8 @@ pub(crate) enum R2Profile {
     Pair,
     /// The Pair routing geometry with six smaller carried F caps, in rank order.
     PairSix,
+    /// Solo Overflow with an eighth F bin.
+    OverflowEight,
 }
 
 /// Profiles admitted by this suite. PairSix is available in the 160-bit Route 2 suite.
@@ -173,6 +184,7 @@ pub(crate) const R2_PROFILES: &[R2Profile] = &[
     R2Profile::Pair,
     #[cfg(feature = "route2-160")]
     R2Profile::PairSix,
+    R2Profile::OverflowEight,
 ];
 
 impl R2Profile {
@@ -183,6 +195,7 @@ impl R2Profile {
             Self::Overflow => 1,
             Self::Pair => 2,
             Self::PairSix => 3,
+            Self::OverflowEight => 4,
         }
     }
 
@@ -204,6 +217,7 @@ impl R2Profile {
         match self {
             Self::Tight => route_caps,
             Self::Overflow => route_caps_overflow,
+            Self::OverflowEight => route_caps_overflow_eight,
             Self::Pair | Self::PairSix => route_caps_pair,
         }
     }
@@ -213,6 +227,7 @@ impl R2Profile {
         match self {
             Self::Tight => route_caps_stair,
             Self::Overflow => route_caps_overflow,
+            Self::OverflowEight => route_caps_overflow_eight,
             Self::Pair | Self::PairSix => route_caps_pair,
         }
     }
@@ -7001,6 +7016,47 @@ mod profile_tests {
             .expect_err("F route over its unit cap");
         assert_eq!(rule, 5, "{why}");
         assert!(why.contains("49 units, 2 bins"), "{why}");
+    }
+
+    #[test]
+    fn route2_eighth_finish_bin_selects_the_wider_profile() {
+        let route = |bins| StreamRoute {
+            group: 0,
+            class: 'F',
+            units: (0..bins)
+                .map(|member| Unit {
+                    member,
+                    slot: member,
+                    chunk: 0,
+                    chunks: 1,
+                    tree_vars: 22,
+                    row_vars: 21,
+                })
+                .collect(),
+            bins: (0..bins).map(|member| vec![member]).collect(),
+            closed: vec![false; bins],
+        };
+        let classes = [Some('F')];
+        let cols = [vec![1; 9]];
+        let seven = [route(7)];
+        assert_eq!(
+            R2Profile::select(false, &classes, &cols, &seven),
+            R2Profile::Tight
+        );
+
+        let eight = [route(8)];
+        let profile = R2Profile::select(false, &classes, &cols, &eight);
+        assert_eq!(profile, R2Profile::OverflowEight);
+        profile
+            .admits(&classes, &cols, &eight)
+            .expect("eight F bins fit");
+        assert_eq!(R2Profile::from_byte(profile.byte()), Ok(profile));
+
+        let nine = [route(9)];
+        let err = profile.admits(&classes, &cols, &nine).unwrap_err();
+        assert_eq!(err.0, 5);
+        assert!(err.1.contains("9 units, 9 bins"), "{}", err.1);
+        assert!(route_arena_at(&nine[0], (profile.stair_caps())('F').unwrap()).is_err());
     }
 
     #[test]
