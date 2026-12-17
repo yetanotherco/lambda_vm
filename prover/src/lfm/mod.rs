@@ -72,6 +72,8 @@ pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
 pub mod program_cache;
+#[cfg(feature = "parallel")]
+mod program_cache_disk;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;

@@ -128,6 +128,12 @@ pub fn set_memory_budget(bytes: usize) {
     evict(&mut map);
 }
 
+/// Enable a local tier for compiled level-1 programs.
+#[cfg(feature = "parallel")]
+pub fn set_disk_directory(path: &std::path::Path) -> std::io::Result<()> {
+    super::program_cache_disk::configure(path)
+}
+
 impl CachedProgram {
     fn program_bytes(&self) -> usize {
         use super::instr::*;

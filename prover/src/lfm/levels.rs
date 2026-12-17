@@ -6709,6 +6709,7 @@ fn prove_levels_with_route<T>(
                         format!("{last:?}").as_bytes(),
                     ],
                 );
+                let mut disk_hit = false;
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this
@@ -6733,9 +6734,35 @@ fn prove_levels_with_route<T>(
                         }
                         return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
-                    eprintln!("L1CACHE miss {}: level 1's program emitted", key.short());
                 }
-                let made = on_program_pool(pool, || level1_program(plan))?;
+                let made = on_program_pool(pool, || {
+                    if let Some(key) = key {
+                        if !pair
+                            && let Some((program, marks)) = super::program_cache_disk::load(&key)
+                        {
+                            let started = std::time::Instant::now();
+                            let setup = super::executor::pieced_setup(
+                                &program.instrs,
+                                program.num_addrs,
+                                level1_arena_pieces(&marks),
+                            );
+                            eprintln!("L1CACHE disk setup {} {:.3}s", key.short(), started.elapsed().as_secs_f64());
+                            disk_hit = true;
+                            return Ok((program, marks, 0.0, 0.0, None, Some(setup)));
+                        }
+                        let started = std::time::Instant::now();
+                        let made = level1_program(plan)?;
+                        eprintln!("L1CACHE miss {} rebuild {:.3}s", key.short(), started.elapsed().as_secs_f64());
+                        return Ok(made);
+                    }
+                    level1_program(plan)
+                })?;
+                if let Some(key) = key
+                    && !pair
+                    && !disk_hit
+                {
+                    super::program_cache_disk::save(&key, &made.0, &made.1);
+                }
                 if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
                     *c = Some((key, made.1.clone(), made.5.clone(), None));
                 }

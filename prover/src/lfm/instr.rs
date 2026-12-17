@@ -10,6 +10,10 @@ use crate::tables::types::FE;
 use super::layout;
 
 /// A write-once memory cell address (dense index into the address space).
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Addr(pub u64);
 
@@ -17,6 +21,10 @@ pub struct Addr(pub u64);
 pub type ArenaId = u32;
 
 /// Base-field ALU operations. `MulAdd` computes `a·b + c` (the Horner step).
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseOp {
     Add,
@@ -28,6 +36,10 @@ pub enum BaseOp {
 
 /// Fp3 ALU operations, on word lanes 0–2. `MulAdd` is `a·b + c`; `MulBase`
 /// multiplies an extension element by a base element (3 base muls, not 9).
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtOp {
     Add,
@@ -39,6 +51,10 @@ pub enum ExtOp {
 }
 
 /// The chaining value an [`Instr::B3l`] compression starts from.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B3lCv {
     /// BLAKE3's IV: a constant of the row, nothing read.
@@ -48,6 +64,10 @@ pub enum B3lCv {
 }
 
 /// The 64-byte block an [`Instr::B3l`] compression absorbs.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B3lBlock {
     /// Four words of four `u32` lanes: message words `m[0..16]` in order,
@@ -61,6 +81,10 @@ pub enum B3lBlock {
 
 /// [`Instr::B3l`] uses standard seven-round BLAKE3 at counter zero. It writes two digest words and
 /// optionally two byte-reversed words. Program constants fix the frame's length and flags.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct B3lOperands {
     pub cv: B3lCv,
@@ -75,6 +99,10 @@ pub struct B3lOperands {
 }
 
 /// The reversed-digest outputs of a [`B3lOperands`] row.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct B3lReversed {
     pub outs: [Addr; layout::b3l::DIGEST_WORDS],
@@ -98,6 +126,10 @@ impl B3lOperands {
 }
 
 /// The chaining value an [`Instr::B2l`] compression starts from.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B2lCv {
     /// The parameter-block IV for the operands' output length: nothing read.
@@ -107,6 +139,10 @@ pub enum B2lCv {
 }
 
 /// One 64-byte half of an [`Instr::B2l`] block.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum B2lHalf {
     /// Four words of four `u32` lanes, each little-endian in the block.
@@ -120,6 +156,10 @@ pub enum B2lHalf {
 /// counter is a constant too (the immediate mode) or a counter word's count plus a constant
 /// transition (the data-counter mode, `ctr`). It writes `h'` as four words, optionally the tail
 /// word `(h'_8, h'_9, 0, 0)` and the first 32 digest bytes reversed as two words.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct B2lOperands {
     /// The digest length the parameter block names: 32 or 40.
@@ -162,6 +202,10 @@ impl B2lOperands {
 }
 
 /// One authenticated Merkle cap as a lookup table ([`Instr::CapTable`]).
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapTableOperands {
     /// The table's tag: its ordinal among the program's cap tables (`0, 1,
@@ -185,6 +229,10 @@ pub struct CapTableOperands {
 /// - `BitDec.bits` lists, low-to-high from bit 0, exactly the bit cells the
 ///   program consumes; bits beyond `bits.len()` exist as constrained witness
 ///   columns but get no memory cell.
+#[cfg_attr(
+    feature = "parallel",
+    derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum Instr {
     Const {

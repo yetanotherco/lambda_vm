@@ -298,6 +298,10 @@ enum Commands {
         #[arg(long, requires = "inputs", conflicts_with = "topology")]
         program_cache_mib: Option<usize>,
 
+        /// Persist compiled level programs here and load them on a memory-cache miss
+        #[arg(long, requires = "inputs", conflicts_with = "topology", value_hint = ValueHint::DirPath)]
+        program_cache_dir: Option<PathBuf>,
+
         /// Coordinate this TCP topology's workers (the file `worker` reads)
         #[arg(long, value_hint = ValueHint::FilePath)]
         topology: Option<PathBuf>,
@@ -714,6 +718,7 @@ fn main() -> ExitCode {
             catalog_dir,
             catalog_root,
             program_cache_mib,
+            program_cache_dir,
             ..
         } => report_block_levels(cmd_prove_block_series(
             &elf,
@@ -726,6 +731,7 @@ fn main() -> ExitCode {
             ceiling_key.as_deref(),
             catalog_dir.as_deref().zip(catalog_root),
             program_cache_mib,
+            program_cache_dir.as_deref(),
         )),
         Commands::Prove {
             elf,
@@ -1005,6 +1011,7 @@ fn cmd_prove_block_series(
     ceiling_key: Option<&Path>,
     catalog: Option<(&Path, CatalogDigest)>,
     program_cache_mib: Option<usize>,
+    program_cache_dir: Option<&Path>,
 ) -> Result<(), String> {
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
@@ -1020,6 +1027,10 @@ fn cmd_prove_block_series(
             .checked_mul(1 << 20)
             .ok_or("program cache budget is too large")?;
         prover::lfm::program_cache::set_memory_budget(bytes);
+    }
+    if let Some(dir) = program_cache_dir {
+        prover::lfm::program_cache::set_disk_directory(dir)
+            .map_err(|e| format!("program cache {}: {e}", dir.display()))?;
     }
     let ceiling = load_ceiling(ceiling_key, fixed)?;
     let catalog = catalog
