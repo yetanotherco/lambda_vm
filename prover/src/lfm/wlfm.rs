@@ -1770,7 +1770,7 @@ struct WlfmPrepared {
     card: Option<usize>,
     group: usize,
     tables: Vec<(usize, usize)>,
-    columns: Vec<Mle<F>>,
+    columns: std::sync::Arc<Vec<Mle<F>>>,
     roots: Vec<Commitment>,
     hold: PreparedHold,
     /// Under [`NARROW_COMMIT_ENV`], the stack's commit sent narrow
@@ -1830,7 +1830,7 @@ fn prepared_device_failed(card: Option<usize>, error: &multilinear::Error) -> St
 
 enum PreparedHold {
     Held(multilinear::stacked_eval::StackedCommitment<F>),
-    Retired(multilinear::stacked_eval::RetiredStack<F>),
+    Retired(std::sync::Arc<multilinear::stacked_eval::RetiredStack<F>>),
 }
 
 impl WlfmPrepared {
@@ -1838,7 +1838,7 @@ impl WlfmPrepared {
         WlfmPrepared {
             group: p.group,
             tables: p.tables,
-            columns: p.columns,
+            columns: std::sync::Arc::new(p.columns),
             roots: p.roots,
             hold: PreparedHold::Held(p.commitment),
             narrow: None,
@@ -1923,6 +1923,21 @@ fn commit_one(
     card: Option<usize>,
 ) -> Result<WlfmPrepared, String> {
     let group = stack.group;
+    if place == StackPlace::CardRetired
+        && let Some(retired) = stack.retired.as_ref().and_then(|slot| slot.get())
+    {
+        eprintln!("L1 PREBUILD retired stack hit for group {group}");
+        return Ok(WlfmPrepared {
+            group,
+            tables: stack.table_prefixes(),
+            columns: std::mem::take(&mut stack.columns),
+            roots: retired.roots(),
+            hold: PreparedHold::Retired(retired.clone()),
+            narrow: None,
+            packed: stack.packed.take().filter(|_| narrow_store()),
+            card: Some(card.unwrap_or(0)),
+        });
+    }
     let (commitment, packed) = stack
         .commit(config, false, narrow_commit().then(narrow_commit_staged))
         .map_err(|e| {
@@ -1941,6 +1956,10 @@ fn commit_one(
             return Err(format!(
                 "group {group}: a retired prepared stack's roots moved"
             ));
+        }
+        let retired = std::sync::Arc::new(retired);
+        if let Some(slot) = &stack.retired {
+            let _ = slot.set(retired.clone());
         }
         PreparedHold::Retired(retired)
     } else {
@@ -2422,41 +2441,26 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
-    /// A resident diagnostic keeps the immutable host preparation. Copy the
-    /// columns for a fresh device commit using the current card's budget.
-    #[cfg(all(
-        test,
-        feature = "parallel",
-        any(not(feature = "blake2b-320"), feature = "route2-160")
-    ))]
+    /// Share the resident columns, packs and retired tree tops between proofs.
+    /// Device allocation and revival still use the current card budget.
     pub(super) fn copy_closing_prebuild(&self) -> Self {
-        use rayon::prelude::*;
-
         assert_eq!(self.artifacts.prep, WlfmPrep::Closing);
         Self {
             artifacts: self.artifacts.clone(),
             prove_layouts: self.prove_layouts.clone(),
-            stacks: self.stacks.as_ref().map(|stacks| {
-                stacks
-                    .par_iter()
-                    .map(|stack| {
-                        let (columns, packed) = rayon::join(
-                            || stack.columns.par_iter().cloned().collect(),
-                            || stack.packed.clone(),
-                        );
-                        GroupStack {
-                            group: stack.group,
-                            tables: stack.tables.clone(),
-                            columns,
-                            packed,
-                        }
-                    })
-                    .collect()
-            }),
+            stacks: self.stacks.clone(),
             secs: 0.0,
             split: [0.0; 3],
             chip_prefixes: self.chip_prefixes.clone(),
             chip_prefix_secs: 0.0,
+        }
+    }
+
+    /// Let copies of this host preparation reuse roots and tree tops after a
+    /// successful retired commit. Each opening still revives on its own card.
+    pub(super) fn share_retired_closing_stacks(&mut self) {
+        for stack in self.stacks.iter_mut().flatten() {
+            stack.retired = Some(std::sync::Arc::default());
         }
     }
 
@@ -6003,6 +6007,7 @@ fn prove_closing_stack(
         PreparedHold::Held(c) => c,
         PreparedHold::Retired(r) => {
             revived = r
+                .as_ref()
                 .clone()
                 .revive(
                     &columns,

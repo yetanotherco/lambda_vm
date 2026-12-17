@@ -996,7 +996,7 @@ impl Route2Leaf {
         let carried = if replace {
             let classes = crate::block_whir::slot_plan::frame_classes(frame);
             let group_cols = super::route2_routing::frame_group_cols(frame);
-            super::route2_open::carried_caps(&classes, &group_cols)?
+            super::route2_open::carried_caps_at(&classes, &group_cols, profile)?
         } else {
             Vec::new()
         };

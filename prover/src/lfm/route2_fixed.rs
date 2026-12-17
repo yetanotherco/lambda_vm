@@ -496,7 +496,8 @@ pub fn build_fixed_shape_key_entry(
         "tight" => R2Profile::Tight,
         "overflow" => R2Profile::Overflow,
         "pair" => R2Profile::Pair,
-        _ => return Err("shape key profile must be Tight, Overflow, or Pair".into()),
+        "pair-six" => R2Profile::PairSix,
+        _ => return Err("shape key profile must be Tight, Overflow, Pair, or Pair-Six".into()),
     };
     let start = std::time::Instant::now();
     let format = BlockFormat::DEFAULT;

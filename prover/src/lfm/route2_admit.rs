@@ -801,7 +801,7 @@ pub(crate) fn admit_late(
                 cols
             })
             .collect();
-        crate::lfm::route2_open::carried_caps(&out.classes, &group_cols)
+        crate::lfm::route2_open::carried_caps_at(&out.classes, &group_cols, out.profile)
             .map_err(|e| (6usize, e))?;
     }
     let shapes: Vec<(usize, usize)> = (0..d.vars.len()).map(|a| (width(a), d.vars[a])).collect();

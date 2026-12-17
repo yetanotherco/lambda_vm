@@ -463,7 +463,7 @@ enum Commands {
         #[arg(long, requires = "tuple")]
         committed_final: bool,
 
-        /// Capacity profile for a shape (Tight, Overflow, Pair)
+        /// Capacity profile for a shape (Tight, Overflow, Pair, Pair-Six)
         #[arg(long, requires = "tuple")]
         profile: Option<String>,
 

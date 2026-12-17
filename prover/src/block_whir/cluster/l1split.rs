@@ -500,7 +500,8 @@ impl GroupExchange for CoordinatorL1Split<'_> {
     }
 }
 
-/// The worker's end: it reads the coordinator's receipts itself.
+/// The worker's end: commit its groups as soon as it is ready, then
+/// wait for the coordinator's decision before sending its receipts.
 pub(super) struct WorkerL1Split<'a> {
     pub socket: &'a Connection,
     pub attempt: Attempt,
@@ -513,12 +514,32 @@ pub(super) struct WorkerL1Split<'a> {
     /// The coordinator's receipts as the attempt's reader hands them over;
     /// `None`: read from the socket here.
     pub inbox: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
+    /// The attempt reader's decision channel. Tests that already read Go omit it.
+    pub go: Option<&'a std::sync::Mutex<std::sync::mpsc::Receiver<rkyv::util::AlignedVec>>>,
+    pub decision: Option<(Instant, bool)>,
 }
 
 impl WorkerL1Split<'_> {
+    fn await_go(&mut self) -> bool {
+        if let Some(go) = self.go.take() {
+            let yes = go
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(self.wait)
+                .ok()
+                .and_then(|bytes| wire::decode::<L1FlagMsg>(&bytes).ok())
+                .is_some_and(|msg| msg.plan == self.plan && msg.yes);
+            self.decision = Some((Instant::now(), yes));
+        }
+        self.decision.is_none_or(|(_, yes)| yes)
+    }
+
     /// A share that failed sends what the coordinator waits for next, empty:
     /// the coordinator then proves the worker's groups at once.
     pub(super) fn abstain(&mut self) {
+        if !self.await_go() {
+            return;
+        }
         let deadline = Instant::now() + self.wait;
         let sent = if !self.receipts_sent {
             self.receipts_sent = true;
@@ -566,6 +587,9 @@ impl GroupExchange for WorkerL1Split<'_> {
         &mut self,
         own: &[(usize, Committed<E>)],
     ) -> Result<Vec<(usize, Committed<E>)>, String> {
+        if !self.await_go() {
+            return Err("the coordinator did not dispatch the level-1 split".into());
+        }
         self.socket
             .send(
                 Instant::now() + self.wait,
@@ -723,6 +747,8 @@ mod tests {
                         receipts_sent: false,
                         parts_sent: false,
                         inbox: None,
+                        go: None,
+                        decision: None,
                     };
                     match case {
                         Worker::Honest => {
@@ -814,7 +840,8 @@ mod tests {
     /// readiness at three times: before the go (a split at once), after the
     /// go's poll but within the wait past the coordinator's own commit (a
     /// split, decided late), and after that wait (proved alone, the worker
-    /// told no). The same bytes every time; no frame is left in the stream.
+    /// told no). The worker commits before observing Go. The same bytes every
+    /// time; a refused worker sends no receipts.
     #[test]
     fn a_worker_ready_after_the_go_poll_still_splits() {
         let _settings = settings();
@@ -844,14 +871,31 @@ mod tests {
                             &L1FlagMsg { plan, yes: true },
                         )
                         .map_err(|e| e.to_string())?;
-                    let (_, _, bytes) = w_conn
-                        .reader()
-                        .receive(Instant::now() + L1_PEER_WAIT, Some(attempt), &[Kind::L1Go])
-                        .map_err(|e| e.to_string())?;
-                    let go = wire::decode::<L1FlagMsg>(&bytes)
-                        .map(|msg| msg.plan == plan && msg.yes)
-                        .unwrap_or(false);
-                    if go {
+                    let (go_tx, go_rx) = std::sync::mpsc::channel();
+                    let (receipt_tx, receipt_rx) = std::sync::mpsc::channel();
+                    let (go_rx, receipt_rx) = (
+                        std::sync::Mutex::new(go_rx),
+                        std::sync::Mutex::new(receipt_rx),
+                    );
+                    std::thread::scope(|inner| {
+                        let conn = &w_conn;
+                        let reader = inner.spawn(move || -> Result<(), String> {
+                            let mut reader = conn.reader();
+                            let deadline = Instant::now() + L1_PEER_WAIT;
+                            let (_, _, bytes) = reader
+                                .receive(deadline, Some(attempt), &[Kind::L1Go])
+                                .map_err(|error| error.to_string())?;
+                            let yes = wire::decode::<L1FlagMsg>(&bytes)
+                                .is_ok_and(|msg| msg.plan == plan && msg.yes);
+                            go_tx.send(bytes).map_err(|error| error.to_string())?;
+                            if yes {
+                                let (_, _, bytes) = reader
+                                    .receive(deadline, Some(attempt), &[Kind::L1Receipts])
+                                    .map_err(|error| error.to_string())?;
+                                receipt_tx.send(bytes).map_err(|error| error.to_string())?;
+                            }
+                            Ok(())
+                        });
                         let mut end = WorkerL1Split {
                             socket: &w_conn,
                             attempt,
@@ -860,11 +904,21 @@ mod tests {
                             wait: Duration::from_secs(5),
                             receipts_sent: false,
                             parts_sent: false,
-                            inbox: None,
+                            inbox: Some(&receipt_rx),
+                            go: Some(&go_rx),
+                            decision: None,
                         };
-                        prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {})?;
-                    }
-                    Ok::<bool, String>(go)
+                        let result = prove_wlfm_traces_split(&build, fill(), &mut end, &|_| {});
+                        let (_, yes) = end.decision.expect("the worker read the decision");
+                        if yes {
+                            result?;
+                        } else {
+                            assert!(result.is_err());
+                            assert!(!end.receipts_sent, "a refusal sends no receipts");
+                        }
+                        reader.join().expect("the worker's reader did not panic")?;
+                        Ok::<bool, String>(yes)
+                    })
                 });
                 let mut end = CoordinatorL1Split::new(
                     &c_conn,

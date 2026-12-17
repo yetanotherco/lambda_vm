@@ -1243,6 +1243,9 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
     }
 }
 
+/// PairSix's carried capacities, in the order of the six F groups.
+pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];
+
 /// D8 (lead, 2026-12-12): in the REPLACING mode the carried absorb replaces the native one only
 /// where a group's column count or member order is data: F, W, P, and a K group short of its
 /// class's five KECCAK_RND slots (the last K). A full K, C and E group (member order = slot order,
@@ -1279,21 +1282,39 @@ pub(crate) fn replace_cap(
 }
 
 /// The replacing mode's admission at an entry's caps (prover and verifier derive it from the
-/// admitted frame): per group its carried capacity ([`replace_cap`]; `stair` = the staircase entry,
-/// the same F column cap in every geometry), or `None` where the native absorb is kept. A group
+/// admitted frame): per group its carried capacity ([`replace_cap`]), or `None` where the native
+/// absorb is kept. PairSix uses its six rank-specific F caps. A group
 /// whose columns exceed its capacity, or with a member wider than twice it (a slot read past the
 /// doubled stream), is refused by name: such a statement is not this entry's.
+#[cfg(test)]
 pub(crate) fn carried_caps(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
 ) -> Result<Vec<Option<usize>>, String> {
-    let f_cap = column_cap('F').expect("the F cap");
+    carried_caps_at(classes, group_cols, super::route2_routing::R2Profile::Tight)
+}
+
+pub(crate) fn carried_caps_at(
+    classes: &[Option<char>],
+    group_cols: &[Vec<usize>],
+    profile: super::route2_routing::R2Profile,
+) -> Result<Vec<Option<usize>>, String> {
+    let default_f_cap = column_cap('F').expect("the F cap");
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
+    let pair_six = profile == super::route2_routing::R2Profile::PairSix;
+    if pair_six && n_f != PAIR_SIX_F_CAPS.len() {
+        return Err("route 2: the PairSix profile takes exactly six F ranks".into());
+    }
     let last_k = crate::block_whir::slot_plan::last_k_of(classes);
     let mut f_rank = 0usize;
     let mut out = Vec::with_capacity(classes.len());
     for (g, (class, cols)) in classes.iter().zip(group_cols).enumerate() {
         let class = class.unwrap_or('?');
+        let f_cap = if pair_six && class == 'F' {
+            PAIR_SIX_F_CAPS[f_rank]
+        } else {
+            default_f_cap
+        };
         let at = if class == 'F' {
             f_rank += 1;
             format!(" (F position {} of {n_f})", f_rank - 1)

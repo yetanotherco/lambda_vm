@@ -1533,13 +1533,33 @@ pub fn fill_compression_rounds(rounds: &mut [FE], prep: &[FE], values: &B2lValue
 
 /// [`fill_compression`]'s head row alone: the final state computed natively, no round rows.
 pub fn fill_compression_head(head_row: &mut [FE], prep: &[FE], values: &B2lValues) {
-    let (_, v0, m) = compression_start(prep, values);
-    let fs = executor::blake2::rounds_from(v0, &m, 0, ROUNDS as u64);
+    let fs = compression_head_state(prep, values);
     fill_head_values(head_row, prep, values, &fs);
+}
+
+fn compression_head_state(prep: &[FE], values: &B2lValues) -> [u64; 16] {
+    let (_, v0, m) = compression_start(prep, values);
+    executor::blake2::rounds_from(v0, &m, 0, ROUNDS as u64)
+}
+
+/// Fill the head before batch-inverting its nonzero canonicity witnesses.
+pub(super) fn fill_compression_head_uninverted(row: &mut [FE], prep: &[FE], values: &B2lValues) {
+    let fs = compression_head_state(prep, values);
+    fill_head_values_with(row, prep, values, &fs, std::convert::identity);
 }
 
 /// [`fill_head`] from the recorded values.
 pub fn fill_head_values(row: &mut [FE], prep: &[FE], values: &B2lValues, fs: &[u64; 16]) {
+    fill_head_values_with(row, prep, values, fs, |g| g.inv().expect("nonzero"));
+}
+
+fn fill_head_values_with(
+    row: &mut [FE],
+    prep: &[FE],
+    values: &B2lValues,
+    fs: &[u64; 16],
+    witness: impl Fn(FE) -> FE,
+) {
     let op = values;
     row[..head::PREP_WIDTH].copy_from_slice(&prep[..head::PREP_WIDTH]);
     for (k, &byte) in op.block.iter().enumerate() {
@@ -1559,7 +1579,7 @@ pub fn fill_head_values(row: &mut [FE], prep: &[FE], values: &B2lValues, fs: &[u
         if g == 0 {
             row[head::CZ + f] = FE::one();
         } else {
-            row[head::CG + f] = FE::from(g).inv().expect("nonzero");
+            row[head::CG + f] = witness(FE::from(g));
         }
     }
     if prep[head::CTR] == FE::one() {

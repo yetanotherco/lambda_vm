@@ -5566,11 +5566,42 @@ fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
     ))
 }
 
+type LeanWave = Vec<(u32, super::b3l::B3lValues)>;
+type LeanFillOutcome = (
+    Result<super::b3l_tables::LeanPrefilled, String>,
+    super::b3l_tables::LeanBesideStats,
+);
+
+/// Fill each wave's lean records while the next base groups land.
+fn spawn_level1_lean_fill<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    program: &'env LfmProgram,
+    pool: Option<&'env rayon::ThreadPool>,
+    enabled: bool,
+) -> (
+    Option<mpsc::Sender<LeanWave>>,
+    Option<std::thread::ScopedJoinHandle<'scope, LeanFillOutcome>>,
+) {
+    if !enabled || program.groups.b3l.real_rows == 0 {
+        return (None, None);
+    }
+    let (tx, rx) = mpsc::channel::<LeanWave>();
+    let worker = scope.spawn(move || {
+        let mut fill = super::b3l_tables::LeanFillBeside::new(program);
+        for wave in rx {
+            on_program_pool(pool, || fill.feed(&wave));
+        }
+        let stats = fill.stats();
+        (fill.finish(), stats)
+    });
+    (Some(tx), Some(worker))
+}
+
 /// The compressions level 1's waves wrote since the last call, handed to the
 /// lean fill beside the execution (`to`, when it runs).
 fn hand_on_lean(
     ex: &mut super::executor::StreamedExecution<'_, '_>,
-    to: Option<&std::sync::mpsc::Sender<Vec<(u32, super::b3l::B3lValues)>>>,
+    to: Option<&mpsc::Sender<LeanWave>>,
 ) {
     if let Some(to) = to {
         let wave = ex.take_lean_tap();
@@ -5961,16 +5992,50 @@ pub(crate) fn level1_share_program(plan: &WhirBlockPlan) -> Result<Level1Program
 pub(crate) fn level1_share_prebuild(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
+    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
+    cache_on: bool,
 ) -> Result<WlfmPrebuild, String> {
     let compression = ProofCompression::DEFAULT;
     let rounds = level_rounds(plan);
-    prepare_as_level_bound(
+    prepare_pair_level1(
+        plan,
         compression.stop(),
-        1,
         compression.last(),
-        level1_kind(plan),
+        cached,
+        cache_on,
         |rate, levers| prepare_level_as(program, rate, levers, rounds),
     )
+}
+
+/// Reuse the Pair program's host preparation under the usual admission and
+/// build checks. Keep the uncommitted columns and packs with the compiled program.
+fn prepare_pair_level1(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last: LastLevel,
+    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
+    cache_on: bool,
+    prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
+) -> Result<WlfmPrebuild, String> {
+    let kind = level1_kind(plan);
+    let hit = std::cell::Cell::new(false);
+    let mut pre = prepare_as_level_bound(stop, 1, last, kind, |rate, levers| {
+        if let Some(pre) = cached.as_ref()
+            && (pre.artifacts().rate, pre.artifacts().levers()) == (rate, levers)
+        {
+            hit.set(true);
+            return Ok(pre.copy_closing_prebuild());
+        }
+        prepare(rate, levers)
+    })?;
+    if cache_on && pre.artifacts().prep == WlfmPrep::Closing {
+        eprintln!("L1 PREBUILD {}", if hit.get() { "hit" } else { "miss" });
+        if !hit.get() {
+            pre.share_retired_closing_stacks();
+            *cached = Some(std::sync::Arc::new(pre.copy_closing_prebuild()));
+        }
+    }
+    Ok(pre)
 }
 
 /// The worker's level 1 executed as its arena lands, beside its base openings: the front from
@@ -5990,96 +6055,118 @@ pub(crate) fn level1_share_fill(
     words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
     abort: &dyn Fn() -> bool,
 ) -> Result<Option<(super::proof::LfmFilled, [f64; 4])>, String> {
-    use super::executor::StreamedExecution;
-    use super::word::LfmWord;
-    let pieces = level1_pieces(marks);
-    let npieces = pieces.len();
-    let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
-        (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
-    let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
-    let front = super::whir_block::leaf_arena_under(
-        roots,
-        &plan.r2_front_answers(answers)?,
-        plan.r2_descriptor_words(),
-        Vec::new(),
-        plan.wrap_hash(),
-    )
-    .into_iter()
-    .next()
-    .ok_or("no front")?;
-    let t = std::time::Instant::now();
-    let mut ex = StreamedExecution::new_pieced_in_order_beside(
-        program,
-        level1_arena_pieces(marks),
-        false,
-        true,
-        true,
-        waves_in_order(),
-        setup,
-    )
-    .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
-    held[0].set(front).map_err(|_| "the front landed twice")?;
-    ex.land_piece(0, held[0].get().ok_or("the front")?)
-        .map_err(|e| format!("level 1's front: {e:?}"))?;
-    let mut landed = vec![false; npieces];
-    landed[0] = true;
-    let mut first_word = None;
-    for item in words {
-        if abort() {
-            return Ok(None);
-        }
-        let (g, w) = item?;
-        first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
-        let slot = by_group
-            .get_mut(g)
-            .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
-        if slot.replace(w).is_some() {
-            return Err(format!("group {g}'s words landed twice"));
-        }
-        for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
-            if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
-                continue;
+    std::thread::scope(|scope| {
+        use super::executor::StreamedExecution;
+        use super::word::LfmWord;
+        let pieces = level1_pieces(marks);
+        let npieces = pieces.len();
+        let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
+            (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
+        let mut by_group: Vec<Option<Vec<LfmWord>>> = vec![None; marks.len() - 1];
+        let front = super::whir_block::leaf_arena_under(
+            roots,
+            &plan.r2_front_answers(answers)?,
+            plan.r2_descriptor_words(),
+            Vec::new(),
+            plan.wrap_hash(),
+        )
+        .into_iter()
+        .next()
+        .ok_or("no front")?;
+        let t = std::time::Instant::now();
+        let lean_beside = super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
+        let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, None, lean_beside);
+        let mut ex = StreamedExecution::new_pieced_in_order_beside(
+            program,
+            level1_arena_pieces(marks),
+            lean_tx.is_some(),
+            true,
+            true,
+            waves_in_order(),
+            setup,
+        )
+        .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
+        hand_on_lean(&mut ex, lean_tx.as_ref());
+        held[0].set(front).map_err(|_| "the front landed twice")?;
+        ex.land_piece(0, held[0].get().ok_or("the front")?)
+            .map_err(|e| format!("level 1's front: {e:?}"))?;
+        hand_on_lean(&mut ex, lean_tx.as_ref());
+        let mut landed = vec![false; npieces];
+        landed[0] = true;
+        let mut first_word = None;
+        let mut came = vec![false; marks.len() - 1];
+        for item in words {
+            if abort() {
+                return Ok(None);
             }
-            let words: Vec<LfmWord> = groups
-                .clone()
-                .flat_map(|h| by_group[h].take().unwrap_or_default())
-                .collect();
-            held[i].set(words).map_err(|_| "a piece landed twice")?;
-            ex.land_piece(i, held[i].get().ok_or("a piece")?)
-                .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
-            landed[i] = true;
+            let (g, w) = item?;
+            first_word.get_or_insert_with(|| t.elapsed().as_secs_f64());
+            let seen = came
+                .get_mut(g)
+                .ok_or_else(|| format!("words for group {g}, not the plan's"))?;
+            if std::mem::replace(seen, true) {
+                return Err(format!("group {g}'s words landed twice"));
+            }
+            by_group[g] = Some(w);
+            for (i, (_, groups)) in pieces.iter().enumerate().skip(1) {
+                if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
+                    continue;
+                }
+                let words: Vec<LfmWord> = groups
+                    .clone()
+                    .flat_map(|h| by_group[h].take().unwrap_or_default())
+                    .collect();
+                held[i].set(words).map_err(|_| "a piece landed twice")?;
+                ex.land_piece(i, held[i].get().ok_or("a piece")?)
+                    .map_err(|e| format!("level 1's piece {i}: {e:?}"))?;
+                hand_on_lean(&mut ex, lean_tx.as_ref());
+                landed[i] = true;
+            }
+            if landed.iter().all(|&l| l) {
+                break;
+            }
         }
-        if landed.iter().all(|&l| l) {
-            break;
+        if !landed.iter().all(|&l| l) {
+            return Err("the base ended before level 1 had every group".into());
         }
-    }
-    if !landed.iter().all(|&l| l) {
-        return Err("the base ended before level 1 had every group".into());
-    }
-    let landed_at = t.elapsed().as_secs_f64();
-    let execution = ex
-        .finish()
-        .map_err(|e| format!("level 1's execution: {e:?}"))?;
-    let executed = t.elapsed().as_secs_f64();
-    let filled = super::proof::lfm_fill_executed_parts(
-        program,
-        execution,
-        hasher,
-        executed,
-        super::wlfm::chip_records(),
-        None,
-        fill_parts(),
-    );
-    let filled_at = t.elapsed().as_secs_f64();
-    Ok(Some((
-        filled,
-        [
-            first_word.unwrap_or(f64::NAN),
-            landed_at,
+        let landed_at = t.elapsed().as_secs_f64();
+        let execution = ex
+            .finish()
+            .map_err(|e| format!("level 1's execution: {e:?}"))?;
+        let executed = t.elapsed().as_secs_f64();
+        drop(lean_tx);
+        let prefilled = lean_fill
+            .map(|worker| {
+                let (prefilled, stats) = worker
+                    .join()
+                    .map_err(|_| "the worker's level-1 lean fill panicked")?;
+                eprintln!(
+                    "LEVEL1 SHARE lean fill: {} waves, {} compressions in {:.3} s",
+                    stats.waves, stats.compressions, stats.secs
+                );
+                prefilled
+            })
+            .transpose()?;
+        let filled = super::proof::lfm_fill_executed_parts(
+            program,
+            execution,
+            hasher,
             executed,
-            filled_at,
-        ],
-    )))
+            super::wlfm::chip_records(),
+            prefilled,
+            fill_parts(),
+        );
+        let filled_at = t.elapsed().as_secs_f64();
+        Ok(Some((
+            filled,
+            [
+                first_word.unwrap_or(f64::NAN),
+                landed_at,
+                executed,
+                filled_at,
+            ],
+        )))
+    })
 }
 
 /// The worker's level-1 build committed on its card, and the worker's level-1 groups
@@ -6262,6 +6349,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             program,
                             marks,
                             setup,
+                            pair_prebuild: None,
                         },
                     );
                 }
@@ -6360,7 +6448,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     let late = settle_late() || super::wlfm_knobs::levels_untrimmed();
     // Level 1's lean round tables filled beside its execution: under the
     // knob, and only where they are held as their records.
-    let lean_beside = super::wlfm::lean_beside()
+    let lean_beside = (pair || super::wlfm::lean_beside())
         && super::b3l_tables::fill_hold() == super::b3l_tables::B3lHold::Records;
     let base_end: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     let base_end_ref = &base_end;
@@ -6390,19 +6478,33 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 let rounds = level_rounds(plan);
                 // The whole-pool watch's note of the prebuild kept.
                 let note = std::cell::Cell::new(None);
-                let pre =
-                    prepare_as_level_bound(stop, 1, last, level1_kind(plan), |rate, levers| {
-                        let (pre, n) = prepare_level_watching(
-                            program,
-                            rate,
-                            levers,
-                            rounds,
-                            base_returned_ref.clone(),
-                            builder_pool,
-                        )?;
-                        note.set(n);
-                        Ok(pre)
-                    })?;
+                let prepare = |rate, levers| {
+                    let (pre, n) = prepare_level_watching(
+                        program,
+                        rate,
+                        levers,
+                        rounds,
+                        base_returned_ref.clone(),
+                        builder_pool,
+                    )?;
+                    note.set(n);
+                    Ok(pre)
+                };
+                let cache = l1_cache_ref
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.as_mut().map(|(_, _, _, pre)| pre.take()));
+                let pre = if let Some(mut cached) = cache.filter(|_| pair && !cfg!(test)) {
+                    let pre = prepare_pair_level1(plan, stop, last, &mut cached, true, prepare)?;
+                    if let Ok(mut slot) = l1_cache_ref.lock()
+                        && let Some((_, _, _, saved)) = slot.as_mut()
+                    {
+                        *saved = cached;
+                    }
+                    pre
+                } else {
+                    prepare_as_level_bound(stop, 1, last, level1_kind(plan), prepare)?
+                };
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 let b_end = now();
                 eprintln!(
@@ -6553,7 +6655,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             t.elapsed().as_secs_f64()
                         );
                         if let Ok(mut c) = l1_cache_ref.lock() {
-                            *c = Some((key, cached.marks.clone(), cached.setup));
+                            *c = Some((
+                                key,
+                                cached.marks.clone(),
+                                cached.setup,
+                                cached.pair_prebuild,
+                            ));
                         }
                         return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
@@ -6561,7 +6668,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 }
                 let made = on_program_pool(pool, || level1_program(plan))?;
                 if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
-                    *c = Some((key, made.1.clone(), made.5.clone()));
+                    *c = Some((key, made.1.clone(), made.5.clone(), None));
                 }
                 Ok(made)
             };
@@ -6738,22 +6845,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 setup: now() - execute_from,
                 ..Level1Landing::default()
             };
-            // Under the knob, each wave's compressions go to a thread of their
-            // own that makes the round records and counts as they come.
-            let (lean_tx, lean_fill) = if lean_beside {
-                let (tx, rx) = mpsc::channel::<Vec<(u32, super::b3l::B3lValues)>>();
-                let fill = scope.spawn(move || {
-                    let mut fill = super::b3l_tables::LeanFillBeside::new(program);
-                    for wave in rx {
-                        on_program_pool(pool, || fill.feed(&wave));
-                    }
-                    let stats = fill.stats();
-                    (fill.finish(), stats)
-                });
-                (Some(tx), Some(fill))
-            } else {
-                (None, None)
-            };
+            let (lean_tx, lean_fill) = spawn_level1_lean_fill(scope, program, pool, lean_beside);
             hand_on_lean(&mut ex, lean_tx.as_ref());
             let mut landed = vec![false; npieces];
             let (mut waves_before, mut wave_secs_before) = (0usize, 0.0f64);
@@ -6854,10 +6946,16 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
                         continue;
                     }
-                    let words: Vec<LfmWord> = groups
-                        .clone()
-                        .flat_map(|h| by_group[h].take().unwrap_or_default())
-                        .collect();
+                    let words = if groups.len() == 1 {
+                        by_group[groups.start]
+                            .take()
+                            .ok_or("a ready group has no words")?
+                    } else {
+                        groups
+                            .clone()
+                            .flat_map(|h| by_group[h].take().unwrap_or_default())
+                            .collect()
+                    };
                     held[i].set(words).map_err(|_| "a piece landed twice")?;
                     let cpu = placing.then(super::placement::this_cpu).flatten();
                     if placing {
@@ -7449,6 +7547,7 @@ type L1Cached = (
     super::program_cache::ProgramKey,
     Vec<u32>,
     Option<super::executor::PiecedSetup>,
+    Option<std::sync::Arc<WlfmPrebuild>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -7600,7 +7699,7 @@ fn prove_levels_from_level1(
         // Route 2's fixed level 1 (stage 2a): the program back into the cache, whole (nothing
         // freed).
         let taken = match l1_cached {
-            Some((key, marks, setup)) => {
+            Some((key, marks, setup, pair_prebuild)) => {
                 let id = levels[0].build.artifacts.program_id;
                 super::program_cache::record_level1_id(&key, &id);
                 let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
@@ -7616,6 +7715,7 @@ fn prove_levels_from_level1(
                         program,
                         marks,
                         setup,
+                        pair_prebuild,
                     },
                 );
                 TakenProgram {

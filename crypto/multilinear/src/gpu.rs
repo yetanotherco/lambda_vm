@@ -5857,7 +5857,7 @@ pub struct NarrowStore {
 /// its opening) keeps it and packs once.
 #[derive(Clone, Debug)]
 pub struct PackedStore {
-    runs: Vec<crate::narrow::NarrowColumns>,
+    runs: std::sync::Arc<Vec<crate::narrow::NarrowColumns>>,
     lens: Vec<usize>,
     pack_secs: f64,
 }
@@ -5935,7 +5935,7 @@ where
         .map(|run| crate::narrow::NarrowColumns::pack_par(&raw[run]))
         .collect::<Option<_>>()?;
     Some(PackedStore {
-        runs,
+        runs: std::sync::Arc::new(runs),
         lens,
         pack_secs: t.elapsed().as_secs_f64(),
     })

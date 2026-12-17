@@ -14,9 +14,8 @@
 //! does not name), never soundness (the verifier compares its key's level ids).
 //!
 //! The seam for other per-key artifacts (the closing stack's prepared columns, lane 121): key them
-//! by the same [`ProgramKey`] ([`ProgramKey::bytes`]); this module holds the program and its marks
-//! only, and a level-1 id once the caller recorded one ([`record_level1_id`]) for a check against a
-//! fixed key entry ([`check_level1_id`]).
+//! by the same [`ProgramKey`] ([`ProgramKey::bytes`]). A fixed-key entry can check the recorded
+//! level-1 id ([`record_level1_id`], [`check_level1_id`]).
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -77,6 +76,8 @@ pub(crate) struct CachedProgram {
     /// The executor's pieced setup of the program (need pass and schedule: a function of its
     /// instructions and marks), so a hit does not make it again before its first wave.
     pub(crate) setup: Option<super::executor::PiecedSetup>,
+    /// Pair level 1's immutable host preparation and any retired prepared stack.
+    pub(crate) pair_prebuild: Option<std::sync::Arc<super::wlfm::WlfmPrebuild>>,
 }
 
 enum Slot {
@@ -301,6 +302,7 @@ mod tests {
                 program: program(),
                 marks: vec![0, 1],
                 setup: None,
+                pair_prebuild: None,
             },
         );
         assert!(check_out(&key).is_none(), "off on this thread");
@@ -311,6 +313,7 @@ mod tests {
                 program: program(),
                 marks: vec![0, 1],
                 setup: None,
+                pair_prebuild: None,
             },
         );
         let c = check_out(&key).expect("cached");
@@ -350,6 +353,7 @@ mod tests {
                     program: program(),
                     marks: vec![0, 1],
                     setup: None,
+                    pair_prebuild: None,
                 },
             );
             assert!(
@@ -377,6 +381,7 @@ mod tests {
                     program: program(),
                     marks: vec![0],
                     setup: None,
+                    pair_prebuild: None,
                 },
             );
         }
@@ -389,6 +394,7 @@ mod tests {
                 program: program(),
                 marks: vec![0],
                 setup: None,
+                pair_prebuild: None,
             },
         );
         assert!(check_out(&keys[1]).is_none(), "the least recent is evicted");

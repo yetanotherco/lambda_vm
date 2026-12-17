@@ -12,6 +12,8 @@
 //!
 //! Constants read nothing and run at depth zero.
 
+use std::sync::Arc;
+
 use super::compiler::LfmProgram;
 use super::instr::{Addr, Instr};
 
@@ -101,11 +103,16 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
 /// each instruction's reads, writes and kind, and the address count): [`Self::finish`] checks its
 /// chip rows against the compiled program's census, as [`build_with_merge`] does.
 #[derive(Clone)]
-pub(crate) struct ScheduleBeside(LevelSchedule, ChipRows);
+pub(crate) struct ScheduleBeside(Arc<LevelSchedule>, ChipRows);
 
 impl ScheduleBeside {
     /// The schedule, its chip rows checked against `program`'s census.
     pub(crate) fn finish(self, program: &LfmProgram) -> LevelSchedule {
+        Arc::unwrap_or_clone(self.finish_shared(program))
+    }
+
+    /// Run the census check before passing the cached schedule to a proof.
+    pub(crate) fn finish_shared(self, program: &LfmProgram) -> Arc<LevelSchedule> {
         self.1.assert_matches_census(program);
         self.0
     }
@@ -220,14 +227,14 @@ pub(crate) fn build_on(instrs: &[Instr], num_addrs: u64, merge: u32) -> Schedule
         }
     }
     ScheduleBeside(
-        LevelSchedule {
+        Arc::new(LevelSchedule {
             hash_rows,
             hash_starts,
             hash_instr,
             other,
             other_starts,
             record_row,
-        },
+        }),
         chip_rows,
     )
 }
