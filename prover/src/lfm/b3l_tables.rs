@@ -1560,7 +1560,7 @@ fn b2l_heads_narrow(
         let (packed, part) = fill_narrow_turns(
             size,
             &widths,
-            B2L_HEAD_BLOCKS_PER_TURN,
+            HEAD_BLOCKS_PER_TURN,
             |first, len, scratch, hists| {
                 let lo = chunk_start + first;
                 let hi = (lo + len).min(n);
@@ -1569,7 +1569,10 @@ fn b2l_heads_narrow(
                 scratch.iter_mut().for_each(|v| *v = FE::zero());
                 for k in lo..hi {
                     let row = &mut scratch[(k - lo) * hw..(k - lo + 1) * hw];
-                    b2::fill_compression_head(row, prep(k), &records[k]);
+                    b2::fill_compression_head_uninverted(row, prep(k), &records[k]);
+                }
+                lean::invert_head_witnesses(scratch, hw, b2::head::CG, 16);
+                for row in scratch[..hi.saturating_sub(lo) * hw].chunks_exact(hw) {
                     head_sends.count(row, &mut hists.counted);
                 }
             },
@@ -2039,10 +2042,10 @@ const WRITE_TILE: usize = 8;
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const BLOCKS_PER_WORKER_TURN: usize = 32;
 
-/// [`BLOCKS_PER_WORKER_TURN`] for the B2L head chunks: a head row is one
+/// [`BLOCKS_PER_WORKER_TURN`] for narrow head chunks: a head row is one
 /// compression, so 32 blocks a turn left a 2^18-row chunk 16 turns, the fill
 /// on 16 of the pool's threads past the level's execution.
-const B2L_HEAD_BLOCKS_PER_TURN: usize = 4;
+const HEAD_BLOCKS_PER_TURN: usize = 4;
 
 /// The fewest compressions the records path counts in one turn, for the same
 /// reason.
@@ -2382,26 +2385,31 @@ fn fill_heads_narrow<'p>(
     let mut start = 0usize;
     for &size in &shape.heads {
         let chunk_start = start;
-        let (packed, part) = fill_narrow(size, &widths, |first, len, scratch, hists| {
-            let lo = chunk_start + first;
-            let hi = (lo + len).min(n);
-            // The scratch is the worker's last block's: every row zeroed
-            // before its fill, the padding rows past the last compression too.
-            scratch.iter_mut().for_each(|v| *v = FE::zero());
-            for (k, record) in records.iter().enumerate().take(hi).skip(lo) {
-                let (prep, block_len, flags) = consts(k);
-                let fs = lean::final_state(record, block_len, flags);
-                let at = (k - lo) * width;
-                lean::fill_head_uninverted(
-                    &mut scratch[at..at + width],
-                    prep,
-                    record,
-                    &fs,
-                    &mut hists.counted,
-                );
-            }
-            lean::invert_heads(scratch);
-        })?;
+        let (packed, part) = fill_narrow_turns(
+            size,
+            &widths,
+            HEAD_BLOCKS_PER_TURN,
+            |first, len, scratch, hists| {
+                let lo = chunk_start + first;
+                let hi = (lo + len).min(n);
+                // The scratch is the worker's last block's: every row zeroed
+                // before its fill, the padding rows past the last compression too.
+                scratch.iter_mut().for_each(|v| *v = FE::zero());
+                for (k, record) in records.iter().enumerate().take(hi).skip(lo) {
+                    let (prep, block_len, flags) = consts(k);
+                    let fs = lean::final_state(record, block_len, flags);
+                    let at = (k - lo) * width;
+                    lean::fill_head_uninverted(
+                        &mut scratch[at..at + width],
+                        prep,
+                        record,
+                        &fs,
+                        &mut hists.counted,
+                    );
+                }
+                lean::invert_heads(scratch);
+            },
+        )?;
         hist = hist.merge(&part);
         heads.push(HeldTable::Narrow(packed));
         start += size;

@@ -524,7 +524,7 @@ mod box_tests {
         arena: &[Vec<LfmWord>],
     ) -> Result<(f64, f64, usize), String> {
         let t = std::time::Instant::now();
-        let pre = crate::lfm::levels::level1_share_prebuild(plan, program)?;
+        let pre = crate::lfm::levels::level1_share_prebuild(plan, program, &mut None, false)?;
         let build = crate::lfm::levels::commit_level(pre, 1)?;
         let build_s = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();

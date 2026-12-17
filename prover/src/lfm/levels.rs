@@ -6946,10 +6946,16 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     if landed[i] || !groups.clone().all(|h| by_group[h].is_some()) {
                         continue;
                     }
-                    let words: Vec<LfmWord> = groups
-                        .clone()
-                        .flat_map(|h| by_group[h].take().unwrap_or_default())
-                        .collect();
+                    let words = if groups.len() == 1 {
+                        by_group[groups.start]
+                            .take()
+                            .ok_or("a ready group has no words")?
+                    } else {
+                        groups
+                            .clone()
+                            .flat_map(|h| by_group[h].take().unwrap_or_default())
+                            .collect()
+                    };
                     held[i].set(words).map_err(|_| "a piece landed twice")?;
                     let cpu = placing.then(super::placement::this_cpu).flatten();
                     if placing {

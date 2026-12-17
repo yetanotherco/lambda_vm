@@ -1983,12 +1983,14 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             if best == usize::MAX {
                 break;
             }
-            let run = &b.order[picked[best]];
-            while let Some(&i) = run.get(heads[best]) {
-                if i >= limit {
-                    break;
-                }
-                heads[best] += 1;
+            let remaining = &b.order[picked[best]][heads[best]..];
+            let end = if limit == u32::MAX {
+                remaining.len()
+            } else {
+                remaining.partition_point(|&i| i < limit)
+            };
+            heads[best] += end;
+            for &i in &remaining[..end] {
                 let i = i as usize;
                 #[cfg(test)]
                 wave_trace::note_index(i);
