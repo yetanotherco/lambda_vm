@@ -7077,15 +7077,25 @@ where
                     })?;
             let group_answers =
                 &answers[answer_starts[g]..answer_starts[g] + group_layout.num_polys()];
+            // Give the opener mutable access to its own tables so it can drop
+            // their device columns while the current group's argue is live.
+            let mut prev_tables = prev
+                .as_ref()
+                .map(|earlier| {
+                    lane_tables
+                        .get_mut(earlier.group)
+                        .and_then(Option::take)
+                        .ok_or(MlError::QueryCountMismatch {
+                            expected: n,
+                            got: earlier.group,
+                        })
+                })
+                .transpose()?;
             let group_ref = lane_ref(&lane_tables, g)?;
             // Under `upload_beside` off the next group's columns go up at its own
             // turn instead (`pre_uploaded` stays empty).
             let next = match next_g.filter(|_| upload_beside) {
                 Some(next) => Some(lane_ref(&lane_tables, next)?),
-                None => None,
-            };
-            let prev_tables = match prev.as_ref() {
-                Some(earlier) => Some(lane_ref(&lane_tables, earlier.group)?),
                 None => None,
             };
             let roots_ref = &roots;
@@ -7105,7 +7115,8 @@ where
                     } else {
                         (None, None)
                     };
-                    let opener = prev.as_mut().zip(prev_tables).map(|(earlier, its_tables)| {
+                    let earlier = prev.as_mut().zip(prev_tables.as_deref_mut());
+                    let opener = earlier.map(|(earlier, its_tables)| {
                         scope.spawn(move || {
                             on_lane_openings(
                                 indexed,
@@ -7180,8 +7191,15 @@ where
                                             false, fails,
                                         ).map_err(PhaseBDriverError::from)
                                     }?;
-                                    // Retry a refused zerocheck once the opening has released its room.
+                                    // Return all of this opening's room before
+                                    // a refused tree or zerocheck retries.
                                     drop(stacked);
+                                    if !prev_on_own_card {
+                                        for table in its_tables.iter_mut() {
+                                            table.clear_resident();
+                                        }
+                                        earlier.store = None;
+                                    }
                                     drop(opening_done);
                                     if local_observer {
                                         on_group(GroupOpened {
@@ -7394,6 +7412,9 @@ where
                         waited.elapsed().as_secs_f64(),
                     )
                 });
+            if let (Some(earlier), Some(tables)) = (prev.as_ref(), prev_tables) {
+                lane_tables[earlier.group] = Some(tables);
+            }
             // The previous group's openings answer first: their error is the one
             // one group at a time would have met first. A panic on their thread
             // is refused, never resumed.
