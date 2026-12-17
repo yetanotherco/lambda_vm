@@ -543,6 +543,8 @@ struct FamChip {
     fam: char,
     chip: usize,
     repeats: usize,
+    /// The family's ranges this chip's repeats are, in order.
+    members: Vec<usize>,
     rows: usize,
     b: usize,
     width: usize,
@@ -717,6 +719,8 @@ fn tiled_p3_page_sum() {
         .num_threads(12)
         .build()
         .unwrap();
+    #[allow(clippy::type_complexity)]
+    let mut cross: HashMap<(char, usize), Vec<(u64, usize, Vec<[FE; 4]>)>> = HashMap::new();
     let pool1 = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
@@ -747,6 +751,8 @@ fn tiled_p3_page_sum() {
             .filter(|p| p.class != 'f' && p.class != 't')
             .collect();
         let mut fams: Vec<(char, Vec<(usize, usize)>)> = Vec::new();
+        let mut strict: Vec<Vec<bool>> = Vec::new();
+        let mut range_a0: Vec<Vec<u64>> = Vec::new();
         let mut in_body = vec![false; groups.len()];
         for class in ['K', 'C'] {
             let idx: Vec<usize> = (0..groups.len())
@@ -754,11 +760,27 @@ fn tiled_p3_page_sum() {
                 .collect();
             let lens: Vec<usize> = idx.iter().map(|&g| groups[g].i1 - groups[g].i0).collect();
             let Some(len) = majority(&lens) else { continue };
+            // K: every group within 0.1 % of the full body's length (the first K's literals; not
+            // the last K); a chip whose rows or terms do not close falls back to the strict set.
+            let close = |l: usize| {
+                if class == 'K' {
+                    l.abs_diff(len) * 1000 <= len
+                } else {
+                    l == len
+                }
+            };
             let chosen: Vec<usize> = idx
                 .iter()
                 .copied()
-                .filter(|&g| groups[g].i1 - groups[g].i0 == len)
+                .filter(|&g| close(groups[g].i1 - groups[g].i0))
                 .collect();
+            strict.push(
+                chosen
+                    .iter()
+                    .map(|&g| groups[g].i1 - groups[g].i0 == len)
+                    .collect(),
+            );
+            range_a0.push(chosen.iter().map(|&g| groups[g].a0).collect());
             eprintln!(
                 "S3 FAMILY {height} {class}: groups {} lens {lens:?} chosen {} of len {len}",
                 idx.len(),
@@ -811,6 +833,8 @@ fn tiled_p3_page_sum() {
                 "S3 FAMILY {height} O: openings outside K/C bodies {open_desc:?}; chosen {} of len {len}",
                 chosen.len()
             );
+            strict.push(vec![true; chosen.len()]);
+            range_a0.push(Vec::new());
             fams.push(('O', chosen));
         }
         // Family chips: the ROM.
@@ -827,36 +851,74 @@ fn tiled_p3_page_sum() {
             }
             let cols = range_columns(&e.program, ranges);
             for c in 0..NUM_CHIPS {
-                let gs: Vec<&compiler::ColumnGroup> =
-                    cols.iter().map(|g| g.as_array()[c]).collect();
-                let rows = gs[0].real_rows;
-                let width = gs[0].width;
+                let all_rows: Vec<usize> = cols.iter().map(|g| g.as_array()[c].real_rows).collect();
+                let Some(rows) = majority(&all_rows) else {
+                    continue;
+                };
+                let width = cols[0].as_array()[c].width;
                 if rows == 0 {
                     continue;
                 }
-                if gs.iter().any(|g| g.real_rows != rows) {
-                    eprintln!(
-                        "S3 CHIP {height} {fam} {}: rows differ {:?} -> remainder",
-                        CHIP_NAMES[c],
-                        gs.iter().map(|g| g.real_rows).collect::<Vec<_>>()
-                    );
-                    continue;
+                let mut found = None;
+                for strict_only in [false, true] {
+                    let members: Vec<usize> = (0..r)
+                        .filter(|&m| all_rows[m] == rows && (!strict_only || strict[fi][m]))
+                        .collect();
+                    if members.len() < 3 {
+                        continue;
+                    }
+                    let gs: Vec<&compiler::ColumnGroup> =
+                        members.iter().map(|&m| cols[m].as_array()[c]).collect();
+                    let n = rows * width;
+                    let terms_of: Vec<Option<(FE, FE, FE, FE)>> = (0..n)
+                        .into_par_iter()
+                        .map(|x| {
+                            let v: Vec<FE> = gs.iter().map(|g| g.data[x]).collect();
+                            terms(&v)
+                        })
+                        .collect();
+                    let bad = terms_of.iter().filter(|t| t.is_none()).count();
+                    if bad > 0 {
+                        eprintln!(
+                            "S3 CHIP {height} {fam} {} ({} members{}): {bad} of {n} cells not affine",
+                            CHIP_NAMES[c],
+                            members.len(),
+                            if strict_only { ", strict" } else { "" }
+                        );
+                        continue;
+                    }
+                    found = Some((members, terms_of));
+                    break;
                 }
-                let n = rows * width;
-                let terms_of: Vec<Option<(FE, FE, FE, FE)>> = (0..n)
-                    .into_par_iter()
-                    .map(|x| {
-                        let v: Vec<FE> = gs.iter().map(|g| g.data[x]).collect();
-                        terms(&v)
-                    })
-                    .collect();
-                let bad = terms_of.iter().filter(|t| t.is_none()).count();
-                if bad > 0 {
+                let Some((members, terms_of)) = found else {
                     eprintln!(
-                        "S3 CHIP {height} {fam} {}: {bad} of {n} cells not affine -> remainder",
+                        "S3 CHIP {height} {fam} {}: rows {all_rows:?} -> remainder",
                         CHIP_NAMES[c]
                     );
                     continue;
+                };
+                let r = members.len();
+                let n = rows * width;
+                // Affinity is checked only from 5 repeats on (4 values fit any column).
+                if r < 5 {
+                    eprintln!(
+                        "S3 CHIP {height} {fam} {}: {r} repeats, affinity not tested in-block",
+                        CHIP_NAMES[c]
+                    );
+                }
+                // Cross-block: each cell's value at member 1 (frame-normalised) and its terms.
+                if fam != &'O' {
+                    let a1 = FE::from(range_a0[fi][members[1]]);
+                    let frame = FE::from(range_a0[fi][members[2]] - range_a0[fi][members[1]]);
+                    let norm: Vec<[FE; 4]> = terms_of
+                        .iter()
+                        .map(|t| {
+                            let (b0, st, f, l) = t.unwrap();
+                            let v1 = b0 + st;
+                            [if st == frame { v1 - a1 } else { v1 }, st, f, l]
+                        })
+                        .collect();
+                    cross.entry((*fam, c)).or_default().push((height, r, norm));
                 }
                 let b = rows.next_power_of_two().trailing_zeros() as usize;
                 let mut base = vec![vec![FE::zero(); 1 << b]; width];
@@ -883,6 +945,7 @@ fn tiled_p3_page_sum() {
                     fam: *fam,
                     chip: c,
                     repeats: r,
+                    members,
                     rows,
                     b,
                     width,
@@ -953,7 +1016,7 @@ fn tiled_p3_page_sum() {
                 for col in 0..f.width {
                     let mut unrolled = vec![FE::zero(); 1 << (f.b + p.k)];
                     for i in 0..(1usize << p.k) {
-                        let g = refs[fi][p.q0 + i].as_array()[c];
+                        let g = refs[fi][f.members[p.q0 + i]].as_array()[c];
                         for j in 0..g.real_rows {
                             unrolled[(i << f.b) + j] = g.data[j * f.width + col];
                         }
@@ -1014,6 +1077,48 @@ fn tiled_p3_page_sum() {
             100.0 * covered as f64 / total_cells as f64,
             fam_desc.join(" ")
         );
+        // What is not tiled, by part class.
+        let all_parts: Vec<(usize, usize)> = e.parts.iter().map(|p| (p.i0, p.i1)).collect();
+        let part_cols = range_columns(&e.program, &all_parts);
+        let mut untiled: Vec<i64> = part_cols
+            .iter()
+            .map(|g| {
+                g.as_array()
+                    .iter()
+                    .map(|c| (c.real_rows * c.width) as i64)
+                    .sum()
+            })
+            .collect();
+        for (k, f) in fcs.iter().enumerate() {
+            let (fi, _) = fc_ref[k];
+            for &m in &f.members {
+                let (i0, _) = fams[fi].1[m];
+                let part = e
+                    .parts
+                    .iter()
+                    .position(|p| p.i0 <= i0 && i0 < p.i1)
+                    .unwrap();
+                untiled[part] -= (f.rows * f.width) as i64;
+            }
+        }
+        let mut by_class: Vec<(char, i64, usize)> = Vec::new();
+        for (p, u) in e.parts.iter().zip(&untiled) {
+            match by_class.iter_mut().find(|(c, _, _)| *c == p.class) {
+                Some(x) => {
+                    x.1 += u;
+                    x.2 += 1;
+                }
+                None => by_class.push((p.class, *u, 1)),
+            }
+        }
+        eprintln!(
+            "S3 REMAINDER {height}: untiled cells by part class (class cells parts): {}",
+            by_class
+                .iter()
+                .map(|(c, u, n)| format!("{c} {:.2}M x{n}", *u as f64 / 1e6))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         // Faults: each must change some column's value (the host's value then differs from the
         // claimed one: refused).
         let refused = |vals: &[Option<Vec<FEE>>]| -> usize {
@@ -1040,6 +1145,7 @@ fn tiled_p3_page_sum() {
                     fam: f.fam,
                     chip: f.chip,
                     repeats: f.repeats,
+                    members: f.members.clone(),
                     rows: f.rows,
                     b: f.b,
                     width: f.width,
@@ -1105,6 +1211,60 @@ fn tiled_p3_page_sum() {
                 } else {
                     "ACCEPTED"
                 }
+            );
+        }
+    }
+    // Cross-block: the same terms on every block? (value at member 1, frame-normalised; stride;
+    // first; last). A base that differs with the same stride is an address the body reads
+    // outside its own frame (the front, a literal): it needs a base of its own in the schedule.
+    let mut keys: Vec<&(char, usize)> = cross.keys().collect();
+    keys.sort();
+    for key in keys {
+        let v = &cross[key];
+        let (h0, r0, n0) = &v[0];
+        for (h, r, n) in &v[1..] {
+            if n.len() != n0.len() {
+                eprintln!(
+                    "S3 CROSS {} {}: {h0} vs {h}: cells {} vs {}",
+                    key.0,
+                    CHIP_NAMES[key.1],
+                    n0.len(),
+                    n.len()
+                );
+                continue;
+            }
+            let mut diff = [0usize; 4];
+            let mut deltas: HashMap<u64, usize> = HashMap::new();
+            for (a, b) in n0.iter().zip(n) {
+                for t in 0..4 {
+                    if a[t] != b[t] {
+                        diff[t] += 1;
+                    }
+                }
+                if a[0] != b[0] && a[1] == b[1] {
+                    *deltas
+                        .entry(GoldilocksField::canonical((b[0] - a[0]).value()))
+                        .or_default() += 1;
+                }
+            }
+            let mut top: Vec<(u64, usize)> = deltas.into_iter().collect();
+            top.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let shown: Vec<String> = top
+                .iter()
+                .take(4)
+                .map(|(d, c)| format!("{d}:{c}"))
+                .collect();
+            eprintln!(
+                "S3 CROSS {} {}: {h0} (R {r0}) vs {h} (R {r}): cells {} | differ base {} stride {} first {} last {} | base deltas {} distinct, top {}",
+                key.0,
+                CHIP_NAMES[key.1],
+                n0.len(),
+                diff[0],
+                diff[1],
+                diff[2],
+                diff[3],
+                top.len(),
+                shown.join(" ")
             );
         }
     }
