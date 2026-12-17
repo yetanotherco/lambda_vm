@@ -23,16 +23,17 @@ descending are at the same point again.
 
 **How a tree descends** (`Relation`). Under `GkrLadder::Single` every tree descends one layer
 (`Gkr.lean`'s relation, degree 3, one `Halves`, the point `(c₁, ρ)`). Under `GkrLadder::Double`,
-the default (`B3_BASE_GKR_DEFAULT` in `format.rs`), a step descends two layers: the tree sends
+the default today (`B3_BASE_GKR_DEFAULT` in `format.rs`; #1096 makes it `DoubleC2`, the same
+relations), a step descends two layers: the tree sends
 the halves `h₀, h₁` of layer `ℓ + 2` at `(b₂, ρ)`, `b₂ = 0, 1`, their fractions `(N_b, D_b)` are
 layer `ℓ + 1`, and layer `ℓ` is their fold `(N₀D₁ + N₁D₀, D₀D₁)` (degree 5). The claim left is
 on layer `ℓ + 2` at `(c₁, c₂, ρ)`: the line through each half at `c₁`, then the line through the
 two at `c₂` (`plane`). A tree of odd height takes the one-layer relation in the step that reaches
 its leaves. A step may mix both (`ladder_steps` in Rust); its degree is the largest.
 
-**Where a tree leaves.** The point grows at the front (`(c₁, c₂, ρ)`), so a tree that reaches
-its leaves keeps the point the ladder is at then, and the trees that go on prepend to it: the
-leaf claim of a shorter tree is on a *suffix* of the final point (`descend` in Rust).
+**Where a tree leaves.** Each step replaces the point by `(c₁[, c₂], ρ)`, with `ρ` the step's
+new sumcheck point, so a tree that reaches its leaves keeps the point of that step, not a suffix
+of the final point (`descend` in Rust records it as the tree's input claim).
 
 * `step_sound`: if some active tree's claim is false, the step accepts and leaves only true
   claims for at most a fraction `((2A − 1) + ℓ · deg + lay) / |K|` of its challenges: the
@@ -46,7 +47,8 @@ leaf claim of a shorter tree is on a *suffix* of the final point (`descend` in R
 * `ladder_sound`, `ladder_complete`: the steps of a ladder, with the bound
   `Σ_i ((2|A_i| − 1) + ℓ_i · deg_i + lay_i) / |K|`.
 
-The model always draws `c₂`; Rust draws it only in a step with a two-layer relation. A one-layer
+The model always draws `c₂`, as `DoubleC2` does; `Double` draws it only in a step with a
+two-layer relation. A one-layer
 relation does not read it, so the bound of a step with only one-layer relations counts `c₁`
 alone.
 

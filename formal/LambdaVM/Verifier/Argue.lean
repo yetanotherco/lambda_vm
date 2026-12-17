@@ -433,7 +433,12 @@ open scoped Classical in
 witness is one of the group's with every row in its trace, every table has at most `m`
 constraints, of degree at most `d`, and interactions of degree at most `d`. Then the verifier
 accepts and either `witness.Constraints` fails or some leaf claim is false for at most a
-fraction `(m + N + ((2k+1)T − 1) + N · (d + 1)) / |K|` of the challenges `(β, ξ, λ, r)`. -/
+fraction `(m + N + ((2k+1)T − 1) + N · (d + 1)) / |K|` of the challenges `(β, ξ, λ, r)`.
+
+`hcover` asks that each table of the witness be one of the group's, whole. It does not hold for a
+block with several groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust omits
+when empty, or `BITWISE` (one Rust table of `2^20` rows, one row per entry here); covering by row
+and by component is left for the end-to-end theorem. -/
 theorem sound_witness [Fintype K] (witness : EnsembleWitness ens)
     (hlookups : ∀ component ∈ ens.tables, component.operations.lookups = [])
     (hcover : ∀ table ∈ witness.tables, ∃ t, tables t = table ∧

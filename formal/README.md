@@ -422,11 +422,13 @@ ensemble over all six chips, and `modelChannels_unique_names` is its `unique_cha
 
 ## The batched verifier
 
-`verify_block_whir` does not run one zerocheck and one GKR per table. For each
-group it draws `z, α, β`, runs the LogUp trees of each bin in lockstep, checks
-the balance across the tables, draws `ξ` and `λ`, and closes everything with
-one sumcheck (`crypto/stark/src/multilinear_table/batched.rs`). Five files
-model it: `Batch.lean` holds the counting lemma the others share, and the
+`verify_block_whir` does not run one zerocheck and one GKR per table. It
+draws `z, α, β` once per block. Each group runs the LogUp trees of each bin in
+lockstep, checks its local balance (if it has local lookups, with its own
+`z_g, α_g`), draws `ξ` and `λ`, and closes everything with one sumcheck
+(`crypto/stark/src/multilinear_table/batched.rs`). The global balance is
+checked once, after every group (`multilinear_block.rs`). Five files model
+it: `Batch.lean` holds the counting lemma the others share, and the
 other four prove soundness and completeness:
 
 - `Batch.lean`: a combination `Σᵢ λ^{e i}·vᵢ` with one `vᵢ ≠ 0` and distinct
@@ -445,14 +447,14 @@ other four prove soundness and completeness:
   survives a step with probability at most `((2A − 1) + ℓ·deg + lay)/|K|`,
   `lay` 1 or 2 the most layers a tree descends in the step (with one tree and
   one layer, `Gkr.layer_sound`'s `1 + 3ℓ + 1`), and the ladder adds the steps
-  up. A tree that reaches its leaves exits at the point the ladder is at,
-  which later steps extend at the front: its leaf claim is on a suffix of the
-  final point. The schedule (which trees are
-  active, how each descends) and how one step's claims feed the next are
-  hypotheses of `ladder_sound`, not derived from the heights.
+  up. Each step replaces the point by `(c₁[, c₂], ρ)`, `ρ` new, so a tree
+  that reaches its leaves keeps the point of that step, not a suffix of the
+  final one. The schedule (which trees are active, how each descends) and how
+  one step's claims feed the next are hypotheses of `ladder_sound`, not
+  derived from the heights.
 - `Argue.lean`: the group's sumcheck. Each table has `k` bus pairs (`k = 1`
-  the global bus; `k = 2` with local lookups, the default
-  `B3_BASE_LOCAL_DEFAULT`), and the sumcheck is
+  the global bus; `k = 2` in a group with local interactions, under the
+  default `B3_BASE_LOCAL_DEFAULT`), and the sumcheck is
   `Σ_t λ^{(2k+1)t}·[eq(ξ_{<n_t},·)·C_t + Σ_i (λ^{1+2i}·eq(ρ_{t,i},·)·N_{t,i} +
   λ^{2+2i}·eq(ρ_{t,i},·)·D_{t,i})]`: stride 3 (`[C, N, D]`) or 5
   (`[C, N, D, N^L, D^L]`). `ρ_{t,i}` is the row part (suffix) of pair `i`'s
@@ -477,14 +479,20 @@ columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
 (shifted factors and `claim_reduce`) are not modelled, since Clean's
 constraints are per row; nor are the in-guest emitter or the recursion of
 #1096. #1096 (open) changes the ladder's schedule and the transcript's labels,
-not the relations of a step; the schedule is a hypothesis of `ladder_sound`
-and the theorems count challenges without modelling the transcript, so they
-hold for both routes. The model always draws `c₂`; Rust
-draws it only in a step with a two-layer relation. A one-layer relation does
-not read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
+not the relations of a step, and makes `DoubleC2`, which draws `c₂` in every
+step, the default; the schedule is a hypothesis of `ladder_sound` and the
+theorems count challenges without modelling the transcript, so they hold for
+both routes. The model always draws `c₂`, as `DoubleC2` does; `Double` draws
+it only in a step with a two-layer relation. A one-layer relation does not
+read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
 interactions of `Witness.lean`, split into the global and local classes, and
 the step from `ladder_sound` and `Argue.sound` to the bus balance, are left
-for the end-to-end theorem.
+for the end-to-end theorem. So is a cover of the witness by the tables:
+`sound_witness` asks that each table of the Clean witness be one table of the
+group with all its rows (`hcover`), which fails for a block with several
+groups, a chip split into several tables (`LT[0]`, `LT[1]`), a table Rust
+omits when empty, and `BITWISE` (one Rust table of `2^20` rows; one row per
+entry in the model).
 
 ## What is intentionally not proven
 
