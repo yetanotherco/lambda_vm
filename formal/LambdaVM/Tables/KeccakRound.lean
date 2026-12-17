@@ -1250,9 +1250,12 @@ theorem round_lane {r : Row (F p)} (h : Honest r) (hmu : r.mu ≠ 0) :
 
 end Honest
 
-/-- **What an active row establishes.** The round index is one of the 24 -- a conclusion, not
-a premise, because the chip pulls `KECCAK_RC[round]` and that channel has rows for no other --
-and the state it sends is one Keccak-f[1600] round of the state it receives.
+/-- **What an active row establishes.** The round index is below 32 -- a conclusion, not a
+premise, because the chip pulls `KECCAK_RC[round]` and that channel has rows for no other --
+and the state it sends is one Keccak-f[1600] round of the state it receives. Rounds 24 to 31
+are `KECCAK_RC`'s padding rows, which can answer (see `Tables/KeccakRc.lean`): for them the
+round is the permutation with a zero constant, since `rcOf` is `0` there. That a 25th round
+never reaches the output is the job of whatever counts the rounds, not of this row.
 
 Nothing is assumed of the `start` bytes. They are free witness, but every one of them enters
 a `BYTE_ALU[XOR]` lookup (lanes `y = 0` and `y = 1` through the parity chain's first stage,
