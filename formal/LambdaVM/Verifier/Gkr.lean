@@ -11,8 +11,8 @@ public import LambdaVM.Verifier.Commit
 
 This file models the plain GKR of `crypto/multilinear/src/gkr.rs`: one tree, one layer at a
 time. The block verifier runs the batched form (`gkr_lockstep.rs`): the trees of a bin
-together, weighted with powers of a challenge, and two layers at a time. That form is not
-modelled here.
+together, weighted with powers of a challenge, and two layers at a time. That form is
+`GkrLockstep.lean`, which reuses this file's tree, claims and lines.
 
 `LogUp.lean` and `Witness.lean` take the leaves as given: the check there is
 `Σᵢ numᵢ / (z − compress α msgᵢ) = 0`, one fraction per interaction. The verifier does not add
@@ -51,9 +51,9 @@ end is about the leaves.
 * `check_iff_rootsCheck`: for the global trees, whose roots must add up to what the tables owe
   the COMMIT bus, `RootsCheck` is `Commit.Check` on the leaves.
 
-What is assumed: the claim on the leaves is checked (the constraint sumcheck reduces it to the
-columns' values, WHIR to the commitment), and the challenges are drawn after the prover's
-messages (Fiat-Shamir).
+What is assumed: the claim on the leaves is checked (`Argue.lean`: the group's constraint
+sumcheck reduces it to the columns' values; WHIR, assumed, to the commitment), and the
+challenges are drawn after the prover's messages (Fiat-Shamir).
 
 What is left for the end-to-end theorem: `sound` is about the roots the prover sends and
 `RootsCheck` about the true ones, and no theorem here joins them. The step is short (outside
