@@ -41,7 +41,7 @@ negative `ARE_BYTES` weight and cancel another table's `μ` bound, the forgery
 `ARE_BYTES` fires with multiplicity **1** on every row, so `μ ≤ 255` and
 `next_pc_low[1] ≤ 255` hold unconditionally. `BYTE_ALU` and the three `IS_HALF` fire with `μ`,
 so the other five columns are bounded only once `μ ≠ 0` turns the pulls into facts. That is
-deliberate (`branch.rs:238-242`) and it is what the forgery above attacks.
+deliberate (see `bus_interactions` in `branch.rs`) and it is what the forgery above attacks.
 -/
 
 namespace LambdaVM.BRANCH
@@ -86,14 +86,6 @@ same shape. -/
 theorem and254 {x : ℕ} (hx : x < 256) : x &&& 254 = x / 2 * 2 := by
   interval_cases x <;> decide
 
-/-- The three `opsel` values do not collide in the field, so a `BYTE_ALU` answer to an `AND`
-query cannot be the `OR` or `XOR` branch of the table's disjunction. The same fact
-`Bytewise.opsel_val_of_eq` rests on, in the form this chip needs. -/
-theorem opsel_collision {a b : ℕ} (ha : a < 2^40) (hb : b < 2^40) (hne : a ≠ b)
-    (h : ((a : ℕ) : F p) = ((b : ℕ) : F p)) : False :=
-  hne (by rw [← val_natCast_of_lt_two_pow_40 (n := a) ha, h,
-    val_natCast_of_lt_two_pow_40 (n := b) hb])
-
 /-- The BRANCH chip's arithmetic on naturals: the two carries of `base + offset = unmasked`
 make the repacked columns the sum modulo `2⁶⁴`, and clearing the low bit of the low byte
 clears it of the whole value. -/
@@ -113,6 +105,17 @@ theorem core
     omega
   rw [hsum]
   omega
+
+/-- The repacked target limbs read on naturals: with the byte and half columns in range,
+neither limb wraps. Holds for the virtual `next_pc_unmasked` and, with the masked byte in place
+of the unmasked one, for the target the message carries. -/
+theorem val_target {low0 low1 high0 high1 high2 : F p} (hlow0 : low0.val < 2^8)
+    (hlow1 : low1.val < 2^8) (hh0 : high0.val < 2^16) (hh1 : high1.val < 2^16)
+    (hh2 : high2.val < 2^16) :
+    (low0 + 256 * low1 + 65536 * high0).val = low0.val + 256 * low1.val + 65536 * high0.val ∧
+    (high1 + 65536 * high2).val = high1.val + 65536 * high2.val :=
+  ⟨val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega),
+    val_limb (by omega)⟩
 
 /-- `BYTE_ALU` and `IS_HALF` with pulls of multiplicity up to `muMax`. -/
 abbrev ByteAluC : RawChannel (F p) := ByteAlu.counted muMax
@@ -195,7 +198,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     circuit_proof_start [main, areBytes, isBit, addIf, isBitIf, Add.carry0, Add.carry1,
       RowSpec, Row.pcVal, Row.offsetVal, Row.registerVal, Row.nextPcVal, Row.nextPcLoVal,
       Row.nextPcHiVal, dword, Branch.channel, Branch.Guarantees, Branch.branchResult,
-      Bitwise.byteAluTable, Bitwise.isHalfTable, Bitwise.areBytesTable]
+      Bitwise.isHalfTable, Bitwise.areBytesTable]
     obtain ⟨⟨h_mu, h_low1⟩, h_jalr, h_c0pc, h_c1pc, h_c0reg, h_c1reg, h_balu, h_h0, h_h1, h_h2⟩ :=
       h_holds
     -- `JALR` is a bit by the chip's own constraint, so a puller gets it rather than owing it
@@ -206,7 +209,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     -- otherwise ARE_BYTES makes μ a count of at most 255 and the four pulls become facts
     have hcount : CountUpTo muMax input_mu :=
       countUpTo_of_ne_zero_of_val_le h0 (by simp only [muMax]; omega)
-    obtain ⟨hulb, -, hand⟩ := h_balu hcount
+    obtain ⟨hulb, -, hand⟩ := Bitwise.byteAlu_and (h_balu hcount)
     have hh0 := h_h0 hcount
     have hh1 := h_h1 hcount
     have hh2 := h_h2 hcount
@@ -214,27 +217,12 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
     -- low bit cleared. `next_pc_low[0]` has no constraint of its own; this is all it gets.
     have h254 : (254 : F p).val = 254 := val_ofNat 254 (by norm_num)
     have hlow0 : input_nextPcLow0.val = input_unmaskedLowByte.val / 2 * 2 := by
-      rcases hand with h | ⟨hc, -⟩ | ⟨hc, -⟩
-      · rw [h, h254, and254 hulb]
-      · exact (opsel_collision (by norm_num [opselAND]) (by norm_num [opselOR])
-          (by norm_num [opselAND, opselOR]) hc).elim
-      · exact (opsel_collision (by norm_num [opselAND]) (by norm_num [opselXOR])
-          (by norm_num [opselAND, opselXOR]) hc).elim
+      rw [hand, h254, and254 hulb]
     have hlow0_lt : input_nextPcLow0.val < 2^8 := by omega
-    -- the virtual `next_pc_unmasked`, read on naturals
-    have hval_uLo :
-        (input_unmaskedLowByte + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0).val
-          = input_unmaskedLowByte.val + 256 * input_nextPcLow1.val
-            + 65536 * input_nextPcHigh0.val :=
-      val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-    have hval_uHi : (input_nextPcHigh1 + 65536 * input_nextPcHigh2).val
-        = input_nextPcHigh1.val + 65536 * input_nextPcHigh2.val :=
-      val_limb (by omega)
-    -- and the repacked target, which is the same columns with the masked byte
-    have hval_nLo :
-        (input_nextPcLow0 + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0).val
-          = input_nextPcLow0.val + 256 * input_nextPcLow1.val + 65536 * input_nextPcHigh0.val :=
-      val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
+    -- the virtual `next_pc_unmasked`, read on naturals, and the repacked target, which is the
+    -- same columns with the masked byte
+    obtain ⟨hval_uLo, hval_uHi⟩ := val_target hulb h_low1 hh0 hh1 hh2
+    have hval_nLo := (val_target hlow0_lt h_low1 hh0 hh1 hh2).1
     -- One addition, whichever base `JALR` selects. The two guarded `ADD`s differ only in the
     -- base, so the argument is stated once and used on the active one.
     have key : ∀ b0 b1 : F p, b0.val < 2^32 → b1.val < 2^32 →
@@ -278,7 +266,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
         · exact mul_one_sub_eq_zero_iff.mp (by rw [hj] at h_c1reg; linear_combination h_c1reg)
     refine ⟨fun _ hp0 hp1 hoff0 hoff1 hr0 hr1 => main_eq hp0 hp1 hoff0 hoff1 hr0 hr1,
       .inr hcount, .inr hcount, .inr hcount, .inr hcount,
-      fun _ hp0 hp1 hoff0 hoff1 hr0 hr1 => ⟨hjb, ?_, ?_, ?_⟩⟩
+      fun _ => ⟨hjb, fun hp0 hp1 hoff0 hoff1 hr0 hr1 => ⟨?_, ?_, ?_⟩⟩⟩
     · rw [hval_nLo]; omega
     · rw [hval_uHi]; omega
     · rw [hval_nLo, hval_uHi]
@@ -295,49 +283,42 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       hlow0⟩ := h_assumptions
     have h254 : (254 : F p).val = 254 := val_ofNat 254 (by norm_num)
     -- the virtual `next_pc_unmasked`, read on naturals
-    have hval_uLo :
-        (input_unmaskedLowByte + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0).val
-          = input_unmaskedLowByte.val + 256 * input_nextPcLow1.val
-            + 65536 * input_nextPcHigh0.val :=
-      val_eq_of_eq_natCast (by push_cast; simp only [ZMod.natCast_zmod_val]) (by omega)
-    have hval_uHi : (input_nextPcHigh1 + 65536 * input_nextPcHigh2).val
-        = input_nextPcHigh1.val + 65536 * input_nextPcHigh2.val :=
-      val_limb (by omega)
+    obtain ⟨hval_uLo, hval_uHi⟩ := val_target hulb hlow1 hh0 hh1 hh2
+    set uLo := input_unmaskedLowByte + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0
+    set uHi := input_nextPcHigh1 + 65536 * input_nextPcHigh2
     -- the `BYTE_ALU` answer and the three `IS_HALF` answers do not depend on the selector
     have hbalu : input_nextPcLow0.val = input_unmaskedLowByte.val &&& (254 : F p).val := by
       rw [h254, and254 hulb]; exact hlow0
-    -- the selector splits the proof: each branch has one active `ADD`, and the other's
-    -- constraints hold because their guard is zero
-    rcases hjb with hj | hj
-    · -- JALR = 0: `pc` is the base
-      rw [hj, ZMod.val_zero] at hsum
-      norm_num at hsum
+    -- One guarded `ADD`, whichever base: when its guard is zero it holds trivially, otherwise
+    -- the base plus the offset is the unmasked target and the carries are the honest bits.
+    have key : ∀ cond b0 b1 : F p, b0.val < 2^32 → b1.val < 2^32 →
+        cond = 0 ∨
+          uLo.val + 2^32 * uHi.val = (dword b0 b1 + dword input_offset0 input_offset1) % 2^64 →
+        cond * ((b0 + input_offset0 - uLo) * inv32)
+          * (1 - (b0 + input_offset0 - uLo) * inv32) = 0 ∧
+        cond * ((b1 + input_offset1 + (b0 + input_offset0 - uLo) * inv32 - uHi) * inv32)
+          * (1 - (b1 + input_offset1 + (b0 + input_offset0 - uLo) * inv32 - uHi) * inv32) = 0 := by
+      intro cond b0 b1 hb0 hb1 h
+      rcases h with hc | hs
+      · simp [hc]
       obtain ⟨k0, k1, hk0, hk1, -, -, hc0k, hc1k⟩ :=
-        Add.carries_of_sum
-          (s0 := input_unmaskedLowByte + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0)
-          (s1 := input_nextPcHigh1 + 65536 * input_nextPcHigh2)
-          hp0 hp1 hoff0 hoff1 (by rw [hval_uLo]; omega) (by rw [hval_uHi]; omega)
-          (by simp only [dword] at hsum; simp only [dword, hval_uLo, hval_uHi]; omega)
-      refine ⟨⟨hmu, hlow1⟩, mul_one_sub_eq_zero_iff.mpr (Or.inl hj), ?_, ?_,
-        by rw [hj]; ring, by rw [hj]; ring,
-        fun _ => ⟨hulb, by rw [h254]; norm_num, Or.inl hbalu⟩,
-        fun _ => hh0, fun _ => hh1, fun _ => hh2⟩
-      · rw [hj, hc0k]; rcases (by omega : k0 = 0 ∨ k0 = 1) with rfl | rfl <;> simp
-      · rw [hj, hc1k]; rcases (by omega : k1 = 0 ∨ k1 = 1) with rfl | rfl <;> simp
-    · -- JALR = 1: `register` is the base
-      rw [hj, val_one_eq] at hsum
-      norm_num at hsum
-      obtain ⟨k0, k1, hk0, hk1, -, -, hc0k, hc1k⟩ :=
-        Add.carries_of_sum
-          (s0 := input_unmaskedLowByte + 256 * input_nextPcLow1 + 65536 * input_nextPcHigh0)
-          (s1 := input_nextPcHigh1 + 65536 * input_nextPcHigh2)
-          hr0 hr1 hoff0 hoff1 (by rw [hval_uLo]; omega) (by rw [hval_uHi]; omega)
-          (by simp only [dword] at hsum; simp only [dword, hval_uLo, hval_uHi]; omega)
-      refine ⟨⟨hmu, hlow1⟩, mul_one_sub_eq_zero_iff.mpr (Or.inr hj),
-        by rw [hj]; ring, by rw [hj]; ring, ?_, ?_,
-        fun _ => ⟨hulb, by rw [h254]; norm_num, Or.inl hbalu⟩,
-        fun _ => hh0, fun _ => hh1, fun _ => hh2⟩
-      · rw [hj, hc0k]; rcases (by omega : k0 = 0 ∨ k0 = 1) with rfl | rfl <;> simp
-      · rw [hj, hc1k]; rcases (by omega : k1 = 0 ∨ k1 = 1) with rfl | rfl <;> simp
+        Add.carries_of_sum (s0 := uLo) (s1 := uHi) hb0 hb1 hoff0 hoff1
+          (by rw [hval_uLo]; omega) (by rw [hval_uHi]; omega)
+          (by simp only [dword] at hs ⊢; omega)
+      refine ⟨?_, ?_⟩
+      · rw [hc0k]; rcases (by omega : k0 = 0 ∨ k0 = 1) with rfl | rfl <;> simp
+      · rw [hc1k]; rcases (by omega : k1 = 0 ∨ k1 = 1) with rfl | rfl <;> simp
+    -- the selector makes exactly one of the two `ADD`s active
+    obtain ⟨hpc0, hpc1⟩ := key (1 - input_jalr) _ _ hp0 hp1 (by
+      rcases hjb with hj | hj
+      · rw [hj, ZMod.val_zero] at hsum; norm_num at hsum; exact .inr (by omega)
+      · exact .inl (by rw [hj]; ring))
+    obtain ⟨hreg0, hreg1⟩ := key input_jalr _ _ hr0 hr1 (by
+      rcases hjb with hj | hj
+      · exact .inl hj
+      · rw [hj, val_one_eq] at hsum; norm_num at hsum; exact .inr (by omega))
+    exact ⟨⟨hmu, hlow1⟩, mul_one_sub_eq_zero_iff.mpr hjb, hpc0, hpc1, hreg0, hreg1,
+      fun _ => ⟨hulb, by rw [h254]; norm_num, Or.inl hbalu⟩,
+      fun _ => hh0, fun _ => hh1, fun _ => hh2⟩
 
 end LambdaVM.BRANCH
