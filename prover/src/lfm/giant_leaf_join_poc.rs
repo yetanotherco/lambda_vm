@@ -165,7 +165,7 @@ fn check_refusals(
         };
     let mut reordered = arenas.to_vec();
     reordered.swap(0, 1);
-    refused("wrong leaf identity", reordered)?;
+    refused("reordered leaf arenas", reordered)?;
     let layout = plan.child_layout();
     for (name, index) in [
         ("mismatched descriptor", layout.desc(0)),

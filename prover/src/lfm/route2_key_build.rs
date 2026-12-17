@@ -2013,7 +2013,7 @@ mod committed_tests {
 
         let elf = include_bytes!("testdata/basic-program.elf");
         let format = BlockFormat::DEFAULT;
-        let statement = statement_for_shape(elf, &format, [0, 0, 0, 0, 2, 1], R2Profile::Tight)?;
+        let statement = statement_for_shape(elf, &format, [1, 0, 0, 0, 1, 1], R2Profile::Tight)?;
         let mut entry = build_giant_entry(elf, &format, &statement, COMPRESSION, &[0, 1, 3], 0)?;
         let bytes = [entry.to_bytes()];
         let (audited, _) = load_entry(&bytes[0], elf, &format, COMPRESSION)?;
@@ -2025,9 +2025,8 @@ mod committed_tests {
         entry.leaf_cuts[1] = 2;
         let altered = entry.to_bytes();
         assert!(authenticate_entry(&catalog.root, &altered, &catalog.paths[0]).is_err());
-        let err = load_entry(&altered, elf, &format, COMPRESSION)
-            .err()
-            .expect("an altered cut is refused");
+        let err =
+            load_entry(&altered, elf, &format, COMPRESSION).expect_err("an altered cut is refused");
         assert!(err.contains(MISMATCH), "{err}");
         Ok(())
     }
@@ -2045,7 +2044,7 @@ mod committed_tests {
             .expect("the honest committed entry")
             .expect("a committed final");
         assert_eq!(a.program_id, honest.last_id);
-        let refused = |e: &FixedKeyEntry| keyed_last(e, COMPRESSION).err().expect("refused");
+        let refused = |e: &FixedKeyEntry| keyed_last(e, COMPRESSION).expect_err("refused");
         // A closing root changed in its last byte.
         let mut bad = honest.clone();
         let last = bad.provenance.levels[n - 1].roots[0].len() - 1;
@@ -2089,7 +2088,7 @@ mod committed_tests {
         for rounds in [Some(3), None] {
             entry.last_shape.as_mut().unwrap().rounds = rounds;
             let changed = FixedKeyEntry::from_bytes(&entry.to_bytes()).unwrap();
-            let err = keyed_last(&changed, COMPRESSION).err().expect("refused");
+            let err = keyed_last(&changed, COMPRESSION).expect_err("refused");
             assert!(err.contains("round form must match its shrink 2"), "{err}");
         }
     }

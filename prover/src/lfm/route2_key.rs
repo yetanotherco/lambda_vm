@@ -1740,7 +1740,7 @@ pub(crate) mod tests {
                 12
             }
         );
-        let next_unsupported = 19;
+        let next_unsupported = 21;
         for other in [KEY_VERSION - 1, next_unsupported] {
             let mut v = bytes.clone();
             v[4] = other;
