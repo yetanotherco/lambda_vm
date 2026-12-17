@@ -111,6 +111,9 @@ pub mod ood_window_ir_tests;
 
 #[cfg(test)]
 #[cfg(feature = "parallel")]
+pub mod blake2b_block_tests;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
 pub mod bn254_block_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
@@ -179,3 +182,5 @@ pub mod verifier_device_poison_tests;
 pub mod verifier_pin_tests;
 #[cfg(test)]
 pub mod whir_identity_tests;
+#[cfg(test)]
+pub mod zc_compiled_programs;

@@ -33,3 +33,13 @@ public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical
 public import LambdaVM.Ensembles.DvrmStaged
+public import LambdaVM.Verifier.LogUp
+public import LambdaVM.Verifier.Commit
+public import LambdaVM.Verifier.Witness
+public import LambdaVM.Verifier.CommitWitness
+public import LambdaVM.Verifier.Statement
+public import LambdaVM.Verifier.Fixed
+public import LambdaVM.Verifier.EqExample
+public import LambdaVM.Verifier.Sumcheck
+public import LambdaVM.Verifier.Zerocheck
+public import LambdaVM.Verifier.Gkr

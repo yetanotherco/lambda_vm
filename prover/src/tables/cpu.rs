@@ -460,6 +460,13 @@ impl<'a> CpuOp<'a> {
         self.ecall_of(executor::jumpdest::JUMPDEST_SYSCALL_NUMBER)
     }
 
+    /// Whether this ECALL is a BLAKE2b compression (`executor::blake2`). The
+    /// trace builder reads x10 from the register state.
+    #[inline]
+    pub fn ecall_blake2b(&self) -> bool {
+        self.ecall_of(executor::blake2::BLAKE2B_SYSCALL_NUMBER)
+    }
+
     /// Whether this ECALL is a byte swap of x10 (`BSWAP64`).
     #[inline]
     pub fn ecall_bswap64(&self) -> bool {

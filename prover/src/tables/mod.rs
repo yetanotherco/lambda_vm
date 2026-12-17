@@ -28,6 +28,12 @@ pub mod arith256;
 pub mod arith256_div;
 pub mod arith256_wide;
 pub mod bitwise;
+pub mod blake2b;
+pub mod blake2b_round;
+#[cfg(test)]
+mod blake2b_round_tests;
+#[cfg(test)]
+mod blake2b_tests;
 pub mod bn254;
 pub mod bn254_steps;
 pub mod branch;

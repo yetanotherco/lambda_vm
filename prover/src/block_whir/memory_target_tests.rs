@@ -346,3 +346,35 @@ fn the_tree_drop_knob_reads_card_then_host_and_refuses_the_rest() {
         assert!(parse_tree_drop(Some(bad)).is_err(), "{bad} must be refused");
     }
 }
+
+/// What the process holds: its resident set less the allocator's dirty pages
+/// (resident past active), the resident set whole without the allocator's
+/// statistics, and nothing where the resident set is not read.
+#[test]
+fn the_held_bytes_are_the_resident_set_less_the_allocators_dirty_pages() {
+    use super::held_from;
+    use crate::alloc_purge::AllocStats;
+    const GIB: usize = 1 << 30;
+    let stats = |active: usize, resident: usize| {
+        Some(AllocStats {
+            allocated: active,
+            active,
+            resident,
+            mapped: resident,
+            retained: 0,
+        })
+    };
+    assert_eq!(held_from(None, stats(GIB, 2 * GIB)), 0);
+    assert_eq!(held_from(Some(40 * GIB), None), 40 * GIB as u64);
+    // 60 GiB resident after a large block, 21 of them freed and reusable.
+    assert_eq!(
+        held_from(Some(60 * GIB), stats(9 * GIB, 30 * GIB)),
+        39 * GIB as u64
+    );
+    // The allocator counts a fresh extent before it is touched: never below 0.
+    assert_eq!(held_from(Some(GIB), stats(0, 5 * GIB)), 0);
+    assert_eq!(
+        held_from(Some(7 * GIB), stats(3 * GIB, 2 * GIB)),
+        7 * GIB as u64
+    );
+}

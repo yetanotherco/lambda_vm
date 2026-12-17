@@ -2,8 +2,8 @@
 //! provider (`lambda-vm-ethrex-crypto`), called through ethrex's older trait, with
 //! the byte layouts converted at this boundary. Keccak and SHA-256 are the VM's
 //! whole-message calls, ECRECOVER the ECREC call, BN254 and BLS12-381 the field
-//! calls, MODEXP and P256VERIFY the arithmetic calls; RIPEMD-160 and BLAKE2F are
-//! software (the trait's defaults), as in the ethrex guest.
+//! calls, MODEXP and P256VERIFY the arithmetic calls, BLAKE2F the BLAKE2B call;
+//! RIPEMD-160 is software (the trait's default), as in the ethrex guest.
 //!
 //! The provider rejects what the execution spec rejects (canonical field
 //! elements, on-curve points, the subgroup for the MSMs and the pairings, the
