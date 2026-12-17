@@ -547,6 +547,82 @@ impl Drop for SettingsGuard {
     }
 }
 
+/// A resident committed Pair job faults a short-lived heap beside the cached
+/// level-one programs on both hosts. On Linux, the allocator's huge-page
+/// advice can make those faults enter direct compaction. The CUDA pool is
+/// already faulted and locked when the resident endpoints accept a job.
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+struct FixedJobPages;
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+static FIXED_JOB_PAGES: Mutex<usize> = Mutex::new(0);
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+impl FixedJobPages {
+    fn enter(resident: bool, fixed: u8) -> Option<Self> {
+        if !resident || fixed != FIXED_REQUIRE_COMMITTED {
+            return None;
+        }
+        // Deferred and disabled defragmentation let the heap take a huge
+        // page when one is already available, without compacting on fault.
+        let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag");
+        if defrag.is_ok_and(|policy| {
+            policy
+                .split_whitespace()
+                .any(|mode| matches!(mode, "[defer]" | "[never]"))
+        }) {
+            return None;
+        }
+        let mut jobs = FIXED_JOB_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if *jobs == 0 {
+            // SAFETY: both operations take integer arguments only. Preserve an
+            // existing process policy, including one set by the caller.
+            unsafe {
+                match libc::prctl(libc::PR_GET_THP_DISABLE, 0usize, 0usize, 0usize, 0usize) {
+                    0 => {}
+                    -1 => {
+                        eprintln!(
+                            "CLUSTER TCP: cannot read THP policy: {}",
+                            io::Error::last_os_error()
+                        );
+                        return None;
+                    }
+                    _ => return None,
+                }
+                if libc::prctl(libc::PR_SET_THP_DISABLE, 1usize, 0usize, 0usize, 0usize) != 0 {
+                    eprintln!(
+                        "CLUSTER TCP: cannot disable heap THP for fixed job: {}",
+                        io::Error::last_os_error()
+                    );
+                    return None;
+                }
+            }
+        }
+        *jobs += 1;
+        Some(Self)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+impl Drop for FixedJobPages {
+    fn drop(&mut self) {
+        let mut jobs = FIXED_JOB_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        *jobs -= 1;
+        if *jobs == 0 {
+            // SAFETY: integer arguments only. The last fixed job restores
+            // the policy observed by the first.
+            let restored =
+                unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 0usize, 0usize, 0usize, 0usize) };
+            if restored != 0 {
+                eprintln!(
+                    "CLUSTER TCP: cannot restore THP policy: {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn with_settings<T>(
     settings: Option<Arc<[Option<String>]>>,
     run: impl FnOnce() -> T,
@@ -4273,6 +4349,8 @@ fn serve_attempt(
     .map_err(fail)
     .inspect_err(report_refusal)?;
     let window = validate_start(&start, topology, format).inspect_err(report_refusal)?;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let _pages = FixedJobPages::enter(guest.is_some(), start.fixed);
     let (elf, inputs) = receive_inputs(
         socket,
         &mut reader,
@@ -4585,6 +4663,8 @@ pub(crate) fn prove_range_levels(
     // `input-checked`, while the workers connect ([`EarlyPass`]).
     // A pair-fixed attempt's cut lies on the 12-window grid (a parameter of its placement).
     let fixed_wire = fixed_byte(fixed)?;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let _pages = FixedJobPages::enter(session.is_some(), fixed_wire);
     let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit)
         .with_grid(fixed != crate::lfm::levels::FixedRequest::Off);
     std::thread::scope(|outer| {
