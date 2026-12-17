@@ -1350,10 +1350,11 @@ fn lean_diff_keccak_rc() {
             .collect()
     };
 
-    // The Lean table holds the real rows only; the padding to `NUM_ROWS` is the prover's.
+    // The Lean table holds all `NUM_ROWS` rows, padding included: a padding row answers through
+    // the same unconstrained `MU` column as a real one, so its message is on the bus.
     assert_eq!(
         json["numRows"].as_u64().expect("numRows") as usize,
-        NUM_REAL_ROWS,
+        NUM_ROWS,
         "[KECCAK_RC] table size"
     );
 
@@ -1367,17 +1368,13 @@ fn lean_diff_keccak_rc() {
     );
     assert_eq!(
         channel["size"].as_u64().expect("size") as usize,
-        NUM_REAL_ROWS,
-        "[KECCAK_RC] one message per round"
+        NUM_ROWS,
+        "[KECCAK_RC] one message per row"
     );
 
     // Every row, not a sample.
     let messages = channel["messages"].as_array().expect("messages");
-    assert_eq!(
-        messages.len(),
-        NUM_REAL_ROWS,
-        "[KECCAK_RC] one entry per row"
-    );
+    assert_eq!(messages.len(), NUM_ROWS, "[KECCAK_RC] one entry per row");
     for (round, entry) in messages.iter().enumerate() {
         let per_row = entry.as_array().expect("per-row array");
         assert_eq!(per_row.len(), 1, "[KECCAK_RC] one message per row");
@@ -1394,34 +1391,15 @@ fn lean_diff_keccak_rc() {
         );
     }
 
-    // What the Lean table leaves out: the eight rows the prover pads with. They are *not*
-    // all zero -- `generate_row` writes the row index into ROUND and zeroes the constant --
-    // so row 24 holds the message `KECCAK_RC[24] = 0`, which the Lean table does not have:
-    // its `Guarantees` asks for `round < 24`. What makes that sound is the multiplicity.
-    // A row answers `MU` times, the padding rows carry `MU = 0`, and so they answer nothing.
-    // That invariant is what this checks, and `update_multiplicities` must not disturb it:
-    // it writes only the real rows, so the padding stays silent however many keccak ops run.
+    // The padding rows are the table's too, and they hold what `generate_row` writes for them:
+    // the row index in ROUND and a zero constant. `update_multiplicities` leaves their `MU` at
+    // zero, but that is the honest generator, not a constraint -- which is why the Lean table
+    // serves them.
     let mut trace = generate_keccak_rc_trace();
-    for (i, row) in rows_of(&trace, cols::NUM_COLUMNS)
-        .iter()
-        .enumerate()
-        .skip(NUM_REAL_ROWS)
-    {
-        assert_eq!(
-            row[cols::MU],
-            FE::zero(),
-            "[KECCAK_RC] padding row {i} answers before `update_multiplicities`"
-        );
-    }
     update_multiplicities(&mut trace, 7);
     let rows = rows_of(&trace, cols::NUM_COLUMNS);
     assert_eq!(rows.len(), NUM_ROWS, "[KECCAK_RC] trace height");
     for (i, row) in rows.iter().enumerate().skip(NUM_REAL_ROWS) {
-        assert_eq!(
-            row[cols::MU],
-            FE::zero(),
-            "[KECCAK_RC] padding row {i} answers, so it would serve a message off the table"
-        );
         assert_eq!(
             row[cols::ROUND],
             FE::from(i as u64),
@@ -1435,7 +1413,7 @@ fn lean_diff_keccak_rc() {
             );
         }
     }
-    // The real rows do answer, so the check above is not vacuous.
+    // The real rows answer as many times as there were keccak ops.
     for (round, row) in rows.iter().enumerate().take(NUM_REAL_ROWS) {
         assert_eq!(
             row[cols::MU],
@@ -1443,8 +1421,8 @@ fn lean_diff_keccak_rc() {
             "[KECCAK_RC] real row {round} carries the lookup count"
         );
     }
-    // And the real rows carry the constants, so the padding check above is not vacuous.
-    for (round, row) in rows.iter().enumerate().take(NUM_REAL_ROWS) {
+    // And every row of the trace, padding included, is the row the Lean table exports.
+    for (round, row) in rows.iter().enumerate() {
         let expected = generate_row(round);
         for (col, &value) in expected.iter().enumerate() {
             assert_eq!(

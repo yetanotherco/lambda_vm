@@ -164,16 +164,17 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   the column order of `dvrm.rs`.
 
 - `LambdaVM/Tables/KeccakRc.lean` — the KECCAK_RC table, which is a static
-  lookup channel and not a chip: the 24 Keccak-f[1600] round constants, each as
-  the round index and the eight little-endian bytes `generate_row` writes. Like
-  `ARE_BYTES` it has no constraints of its own, so there is no `RowSpec` and no
-  soundness theorem; its content is `guarantees_iff`, and `Guarantees` asks for
-  `round < 24`, which is what makes the prover's eight padding rows — they carry
-  the row index in `ROUND` and a zero constant — messages the model does not
-  serve. They stay silent because their multiplicity is zero, and
-  `lean_diff_keccak_rc` checks exactly that. It is in `modelChannels` now, with
-  KECCAK_ROUND as its puller; `MSB8` is the one static table still outside, for
-  want of one.
+  lookup channel and not a chip: all 32 rows `keccak_rc.rs` commits, each as the
+  round index and the eight little-endian bytes `generate_row` writes — the 24
+  Keccak-f[1600] round constants, then eight padding rows with a zero constant.
+  The padding is part of the table because it answers through the same
+  unconstrained `μ` column as a real row: an honest trace leaves it at zero, but
+  nothing forces that. Like `ARE_BYTES` it has no constraints of its own, so
+  there is no `RowSpec` and no soundness theorem; its content is
+  `guarantees_iff`, and `Guarantees` gives `round < 32` and the bytes of
+  `rcOf round`, which is zero past the last round. It is in `modelChannels` now,
+  with KECCAK_ROUND as its puller; `MSB8` is the one static table still outside,
+  for want of one.
 
 - `LambdaVM/Buses/Branch.lean` and `Tables/Branch.lean` — the BRANCH chip, the
   jump-target table. `BRANCH[next_pc; pc, offset, register, JALR]` is the second
@@ -451,11 +452,10 @@ enforces, on every PR:
   `lt.rs`.
 - BITWISE: same size, all 2^20 rows, 656 sampled rows and 8 channels (10 Rust
   receivers), exact match.
-- KECCAK_RC: no constraints at all, one channel, 24 messages — the whole table,
-  not a sample, since it fits. Each is checked against `generate_row`, and the
-  eight padding rows of `generate_keccak_rc_trace` are checked to carry `μ = 0`
-  both before and after `update_multiplicities`, which is what keeps them from
-  serving a round the model has no constant for.
+- KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
+  padding included, not a sample, since it fits. Each is checked against
+  `generate_row`, and every row of `generate_keccak_rc_trace` against the
+  exported one.
 - BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
   `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
   one of them crosses `MU_MAX` into two rows, which is the only way to exercise
