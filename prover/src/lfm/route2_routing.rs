@@ -270,11 +270,11 @@ impl R2Profile {
     }
 }
 
-const WALK_160_BINS: usize = 7;
+const WALK_BINS: usize = 7;
 const WALK_TREES: usize = 4;
 
-/// The routed streams' caps: global F (40 units, 7 bins of 22), W (28 units, 7 bins of 4 in the
-/// 160-bit fixed verifier and 20 units, 6 bins of 4 otherwise), P (D11) at B1's page slot list in
+/// The routed streams' caps: global F (40 units, 7 bins of 22), W (28 units, 7 bins of 4),
+/// P (D11) at B1's page slot list in
 /// one bin, and the last K at structural caps (five units, one bin). C, E and a full K have fixed
 /// routes.
 pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
@@ -290,16 +290,8 @@ pub(crate) fn route_caps(class: char) -> Option<RouteCaps> {
             stair: None,
         }),
         'W' => Some(RouteCaps {
-            units: if cfg!(feature = "route2-160") {
-                WALK_160_BINS * WALK_TREES
-            } else {
-                20
-            },
-            bins: if cfg!(feature = "route2-160") {
-                WALK_160_BINS
-            } else {
-                6
-            },
+            units: WALK_BINS * WALK_TREES,
+            bins: WALK_BINS,
             trees: WALK_TREES,
             draws: 4,
             coords: 3,
@@ -7014,7 +7006,6 @@ mod profile_tests {
         assert!(why.contains("49 units, 2 bins"), "{why}");
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_refusal_regression_seventh_walk_bin_fits() {
         // Five bins each hold one two-chunk member and two single-chunk members.

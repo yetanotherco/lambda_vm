@@ -3411,7 +3411,7 @@ pub(crate) fn emit_typed_terms(
     Ok((terms, rebuilt, count))
 }
 
-#[cfg(all(test, feature = "route2-160"))]
+#[cfg(test)]
 mod walk_cap_tests {
     use super::*;
     use crate::lfm::compiler::compile;
@@ -3420,7 +3420,7 @@ mod walk_cap_tests {
     use crate::lfm::word::base_word;
 
     #[test]
-    fn the_walk_tie_refuses_a_present_unit_past_the_w_steps() {
+    fn route2_walk_tie_refuses_a_present_unit_past_the_w_steps() {
         use crate::block_whir::slot_plan::WALK_LIST;
         use crate::lfm::route2_routing::{RoutedMember, route_caps};
 
