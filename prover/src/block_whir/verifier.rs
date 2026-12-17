@@ -947,6 +947,7 @@ pub(crate) fn verify_block_whir_traced(
         let checks: Vec<multilinear_block::BlockPreparedCheck<'_, F>> = prepared
             .iter()
             .map(|p| multilinear_block::BlockPreparedCheck {
+                joint_prefix: false,
                 group: p.group,
                 tables: p.tables.clone(),
                 roots: &p.roots,

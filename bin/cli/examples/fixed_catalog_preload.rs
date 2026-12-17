@@ -1,6 +1,6 @@
 //! Linux benchmark for a resident authenticated committed-final catalog.
 //! Build with `blake2b-320,ext4,security-160,route2-160` and set RAYON_NUM_THREADS=12.
-//! Pass ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...]
+//! Pass ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...]
 //! [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...
 //! Masked proofs use the authenticated ceiling entry at the specified catalog index.
 //! Omit proofs to measure startup and shuffled dispatch alone.
@@ -21,6 +21,7 @@ mod benchmark {
     use std::path::Path;
     use std::time::Instant;
 
+    use executor::ethrex_output::ChainConfigHash;
     use prover::lfm::levels_file::MAX_PUBLISHED_BYTES;
     use prover::lfm::route2_fixed::{FixedDispatch, LoadedFixedKey, read_fixed_key_file};
     use prover::lfm::route2_key_catalog::{authenticate_entry, read_path};
@@ -81,21 +82,22 @@ mod benchmark {
         Ok(bytes)
     }
 
+    fn memory_bytes(status: &str, field: &str) -> BenchResult<u64> {
+        let kib = status
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|line| line.split_whitespace().next())
+            .ok_or("missing Linux process memory statistic")?;
+        Ok(kib.parse::<u64>()? * 1024)
+    }
+
     fn memory(stage: &str) -> BenchResult<()> {
         let status = fs::read_to_string("/proc/self/status")?;
-        let bytes = |field: &str| -> BenchResult<u64> {
-            let kib = status
-                .lines()
-                .find_map(|line| line.strip_prefix(field))
-                .and_then(|line| line.split_whitespace().next())
-                .ok_or("missing Linux process memory statistic")?;
-            Ok(kib.parse::<u64>()? * 1024)
-        };
         let stats = prover::alloc_purge::stats().ok_or("missing jemalloc statistics")?;
         println!(
             "MEM {stage} RSS={} B HWM={} B allocated={} B active={} B resident={} B retained={} B",
-            bytes("VmRSS:")?,
-            bytes("VmHWM:")?,
+            memory_bytes(&status, "VmRSS:")?,
+            memory_bytes(&status, "VmHWM:")?,
             stats.allocated,
             stats.active,
             stats.resident,
@@ -159,8 +161,8 @@ mod benchmark {
             return Err("run a CUDA-less build with RAYON_NUM_THREADS=12".into());
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let [elf_path, root_hex, path_dir, rest @ ..] = args.as_slice() else {
-            return Err("usage: fixed_catalog_preload ELF ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...] [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...".into());
+        let [elf_path, chain_hash, root_hex, path_dir, rest @ ..] = args.as_slice() else {
+            return Err("usage: fixed_catalog_preload ELF CHAIN_CONFIG_HASH ROOT PATH_DIR [UNKNOWN=PROOF] [BLOCK[@INDEX]=PROOF=OUTPUT_HEX ...] [REFUSE=INDEX=PROOF ...] -- INDEX=ENTRY ...".into());
         };
         let separator = rest
             .iter()
@@ -172,6 +174,7 @@ mod benchmark {
             return Err("provide at least one INDEX=ENTRY".into());
         }
         let root = hex::<40>(root_hex)?;
+        let chain_hash = chain_hash.parse::<ChainConfigHash>()?;
 
         prover::alloc_purge::install(super::proof_process::allocator::HOOKS);
         for line in super::proof_process::posture_lines() {
@@ -262,15 +265,16 @@ mod benchmark {
                 let key = keys
                     .get(&route)
                     .ok_or_else(|| format!("unenrolled route {route:?}"))?;
-                let accepted = key.verify(&proof.bytes, None)?;
+                let accepted = key.verify(&proof.bytes, Some(chain_hash))?;
                 if accepted.output != proof.expected {
                     return Err(format!("block {block} returned unexpected public output").into());
                 }
                 let ms = clock.elapsed().as_secs_f64() * 1000.0;
                 first.insert(route);
                 let stage = if run == 0 { "first" } else { "warm" };
+                let rss = memory_bytes(&fs::read_to_string("/proc/self/status")?, "VmRSS:")?;
                 println!(
-                    "VERIFY {stage} block={block} draw={} run={run} {route:?} {:.3} ms chain={}",
+                    "VERIFY {stage} block={block} draw={} run={run} {route:?} {:.3} ms chain={} rss={rss} B",
                     run % draws.len(),
                     ms,
                     accepted.chain_config_hash,
@@ -284,7 +288,7 @@ mod benchmark {
                     let route = paths.get(index).ok_or("missing refusal catalog index")?;
                     let key = keys.get(route).ok_or("missing refusal dispatch")?;
                     let clock = Instant::now();
-                    let Err(error) = key.verify(proof, None) else {
+                    let Err(error) = key.verify(proof, Some(chain_hash)) else {
                         return Err(format!("refusal specimen accepted under key {index}").into());
                     };
                     let ms = clock.elapsed().as_secs_f64() * 1000.0;

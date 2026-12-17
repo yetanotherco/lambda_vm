@@ -194,9 +194,8 @@ pub enum WlfmPrep {
     /// binding is [`Self::Stacked`]'s: the roots are derived from the program,
     /// folded into the identity and held by a parent as constants.
     Closing,
-    /// [`Self::Closing`] verified by the HOST (route 2's fixed chain's last level, lane 125): the
-    /// same one closing stack, opened once on the closing fork against roots the verifier holds as
-    /// key constants, so the verifier holds no column and derives none. Host-only levers allowed.
+    /// The host terminal. Its audited prefix stack retains its native root and
+    /// shares the main stack's opening chain. Host-only levers allowed.
     ClosingHost,
 }
 
@@ -1388,9 +1387,9 @@ impl WlfmArtifacts {
 
     /// The prepared roots in absorb order.
     pub fn derived_roots(&self) -> Vec<Commitment> {
-        // The closing stack's roots are constants of the identity; the roots
-        // block absorbs none of them (its opening runs on the closing fork).
-        if self.prep.is_closing() {
+        // An inner closing level binds this root in its identity and opens on
+        // its closing fork. The host terminal also absorbs it with the main root.
+        if self.prep == WlfmPrep::Closing {
             return Vec::new();
         }
         self.stacks
@@ -4309,7 +4308,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // Lane 125: a closing level the host verifies (route 2's fixed last level) never shares an
     // identity with a closing level a parent verifies in-guest.
     if a.prep == WlfmPrep::ClosingHost {
-        h.update(b"CLOSING HOST");
+        h.update(b"CLOSING HOST JOINT OPENING V1");
     }
     crate::b2h::bind_node(h)
 }
@@ -5268,8 +5267,9 @@ fn prove_traces_under(
     let artifacts = &build.artifacts;
     // PoC (G2): a closing level's one stack is opened after the last group,
     // so the group pipeline runs as with no prepared stack at all.
-    let closing = artifacts.prep.is_closing();
-    let pipeline: &[WlfmPrepared] = if closing { &[] } else { stacks };
+    let closing = artifacts.prep == WlfmPrep::Closing;
+    let joint = artifacts.prep == WlfmPrep::ClosingHost;
+    let pipeline: &[WlfmPrepared] = if closing || joint { &[] } else { stacks };
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
     let mut parts = [0f64; 6];
@@ -5523,6 +5523,9 @@ fn prove_traces_under(
     let prep_secs =
         t_prep.elapsed().as_secs_f64() - prefix_pack - if prep_parallel { 0.0 } else { narrow.0 };
     if let Some(exchange) = split {
+        if joint {
+            return Err("a terminal joint opening runs on its local prover".into());
+        }
         let mut transcript = multilinear::whir_hash::whir_sponge();
         absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
         let mut statement: Vec<Vec<u8>> =
@@ -5644,7 +5647,36 @@ fn prove_traces_under(
         }
     };
     let mut owners = None;
-    let block = if let Some(cards) = &indexed {
+    let block = if joint {
+        let [stack] = stacks else {
+            return Err("a terminal joint opening needs a fixed stack".into());
+        };
+        let [fixed] = stack.roots.as_slice() else {
+            return Err("a terminal joint opening needs one fixed root".into());
+        };
+        if artifacts.sizes.len() != 1 {
+            return Err("a terminal joint opening needs one carried group".into());
+        }
+        let commit = || {
+            BlockCommitted::commit_joint_terminal::<WlfmTranscript>(
+                tables,
+                fixed,
+                config,
+                tree_drop,
+                commit_narrow,
+            )
+        };
+        if let Some(cards) = &indexed {
+            let card = stack
+                .card
+                .filter(|card| cards.contains(card))
+                .unwrap_or(cards[0]);
+            owners = Some(vec![card]);
+            multilinear::gpu::in_indexed_card(card, commit)
+        } else {
+            commit()
+        }
+    } else if let Some(cards) = &indexed {
         let assignment = indexed_level_assignment(artifacts, pipeline, cards)?;
         owners = Some(
             assignment
@@ -5718,20 +5750,23 @@ fn prove_traces_under(
     } else {
         block
     };
-    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = pipeline
+    let open_stacks = if joint { stacks } else { pipeline };
+    let borrowed: Vec<Vec<&multilinear::mle::Mle<F>>> = open_stacks
         .iter()
         .map(|p| multilinear::stacking::borrow(&p.columns))
         .collect();
-    let openings: Vec<BlockPrepared<'_, F>> = pipeline
+    let openings: Vec<BlockPrepared<'_, F>> = open_stacks
         .iter()
         .zip(&borrowed)
         .map(|(p, columns)| {
             let commitment = p.commitment();
+            let group = if joint { 0 } else { p.group };
             let card = owners
                 .as_ref()
-                .map_or_else(|| p.card.unwrap_or(0), |cards| cards[p.group]);
+                .map_or_else(|| p.card.unwrap_or(0), |cards| cards[group]);
             BlockPrepared {
-                group: p.group,
+                joint_prefix: joint,
+                group,
                 tables: p.tables.clone(),
                 commitment,
                 columns,
@@ -6231,11 +6266,13 @@ pub(crate) fn verify_wlfm_with(
             }
         })
         .collect();
+    let joint = artifacts.prep == WlfmPrep::ClosingHost;
     let checks_of: Vec<BlockPreparedCheck<'_, F>> = artifacts
         .stacks
         .iter()
         .map(|s| BlockPreparedCheck {
-            group: s.group,
+            joint_prefix: joint,
+            group: if joint { 0 } else { s.group },
             tables: s.tables.clone(),
             roots: &s.roots,
             layout: &s.layout,
@@ -6247,6 +6284,25 @@ pub(crate) fn verify_wlfm_with(
         // Review R-G2 L1: every closing table's prefix is its first `count` columns.
         for (t, _, count) in artifacts.digested_tables() {
             check_closing_prefix(t, &table_layouts[t], count)?;
+        }
+        if joint {
+            if !proof.prepared.is_empty() || checks_of.len() != 1 {
+                return Err("a joint terminal must open its prefix inside the main chain".into());
+            }
+            return verify_block_under(
+                artifacts,
+                proof,
+                claimed,
+                &derived,
+                &checks_of,
+                &statements,
+                &layouts,
+                &domains,
+                checks,
+                &mut |_, _| {},
+                closing_follows_here(),
+            )
+            .map(|_| ());
         }
         let checks_of: Vec<BlockPreparedCheck<'_, F>> = Vec::new();
         let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
@@ -6618,6 +6674,11 @@ fn verify_block_under(
             "a closing level reached the block check without its closing check: refused".into(),
         );
     }
+    if artifacts.prep == WlfmPrep::ClosingHost
+        && !matches!(checks_of, [prefix] if prefix.joint_prefix)
+    {
+        return Err("the terminal block check needs its fixed-prefix opening".into());
+    }
     let mut transcript = multilinear::whir_hash::whir_sponge();
     absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the
@@ -6634,7 +6695,7 @@ fn verify_block_under(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
-    let closing = artifacts.prep.is_closing();
+    let closing = artifacts.prep == WlfmPrep::Closing;
     multilinear_block::block_verify_observed::<F, E, multilinear::whir_hash::WhirSponge>(
         &proof.proof,
         &proof.commit_ood,

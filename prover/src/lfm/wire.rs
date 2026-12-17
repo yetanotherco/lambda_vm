@@ -805,10 +805,7 @@ pub(crate) struct TightShape {
     groups: Vec<Vec<(usize, usize)>>,
     argues: Vec<TightArgue>,
     config: multilinear::whir_chain::ChainConfig,
-    /// Lane 125: a host-verified closing level's ([`super::wlfm::WlfmPrep::ClosingHost`]) one
-    /// closing opening's chains, from the key's closing stack layout; empty under an evaluated
-    /// preparation (today's bytes).
-    closing: Vec<(usize, usize)>,
+    prefix: Option<multilinear::whir_chain::JointPrefix>,
 }
 
 impl TightShape {
@@ -845,24 +842,44 @@ impl TightShape {
         .map_err(|e| format!("tight stack layout: {e:?}"))?;
         // The closing stack's layout from the shape alone (a prebuild has no stack yet; the
         // depth-3 guard sizes one), and the committed stack's when there is one.
-        let closing = if closing_host {
-            let (_, layout) = super::wlfm::closing_stack_layout(
+        let prefix = if closing_host {
+            use multilinear::whir::Domain;
+            let [main] = layouts.as_slice() else {
+                return Err("joint terminal needs a single carried group".into());
+            };
+            let (_, fixed) = super::wlfm::closing_stack_layout(
                 &artifacts.counts,
                 &artifacts.table_num_vars,
                 &config,
             )?;
-            if let [stack] = artifacts.stacks.as_slice()
-                && (stack.layout.num_polys(), stack.layout.n_stack())
-                    != (layout.num_polys(), layout.n_stack())
+            if fixed.num_polys() != 1
+                || artifacts.stacks.first().is_some_and(|stack| {
+                    stack.layout.n_stack() != fixed.n_stack()
+                        || stack.layout.placements() != fixed.placements()
+                        || stack.roots.len() != 1
+                })
             {
-                return Err("the closing stack's layout is not its shape's".into());
+                return Err("joint terminal needs one native fixed polynomial".into());
             }
-            index_chains(layout.num_polys(), config.format.group)
-                .into_iter()
-                .map(|run| (layout.n_stack(), run.len()))
-                .collect()
+            let shape = multilinear::whir_chain::JointPrefix {
+                main_width: main.num_polys(),
+                fixed_vars: fixed.n_stack(),
+            };
+            let domain = |vars| {
+                Domain::<F>::new(vars + config.log_blowup)
+                    .map_err(|e| format!("joint terminal domain: {e:?}"))
+            };
+            shape
+                .lift(
+                    main.n_stack(),
+                    &domain(main.n_stack())?,
+                    &domain(fixed.n_stack())?,
+                    &config,
+                )
+                .map_err(|e| format!("joint terminal layout: {e:?}"))?;
+            Some(shape)
         } else {
-            Vec::new()
+            None
         };
         let mut roots = 0;
         let mut answers = 0;
@@ -871,12 +888,14 @@ impl TightShape {
             let polys = layout.num_polys();
             roots += round0_trees(polys, &config).len();
             answers += polys;
-            groups.push(
-                index_chains(polys, config.format.group)
-                    .into_iter()
-                    .map(|run| (layout.n_stack(), run.len()))
-                    .collect(),
-            );
+            let mut group: Vec<_> = index_chains(polys, config.format.group)
+                .into_iter()
+                .map(|run| (layout.n_stack(), run.len()))
+                .collect();
+            if prefix.is_some() {
+                group[0].1 += 1;
+            }
+            groups.push(group);
         }
         let argues = artifacts
             .groups()
@@ -949,8 +968,31 @@ impl TightShape {
             groups,
             argues,
             config,
-            closing,
+            prefix,
         })
+    }
+
+    fn rounds(&self, vars: usize, width: usize) -> Result<Vec<TightRound>, String> {
+        let mut rounds = tight_rounds(&self.config, vars, width)?;
+        if let Some(prefix) = self.prefix {
+            let first = rounds
+                .first_mut()
+                .ok_or("joint terminal needs round zero")?;
+            let depth = first.depth - (vars - prefix.fixed_vars);
+            let cap_height = (first.depth - first.siblings).min(depth);
+            let cap = if cap_height == 0 {
+                0
+            } else {
+                crypto::merkle_tree::cap::cap_len(depth, cap_height)
+                    .ok_or("the joint cap does not fit the native tree")?
+            };
+            first.prefix = Some(TightPath {
+                depth,
+                siblings: depth - cap_height,
+                cap,
+            });
+        }
+        Ok(rounds)
     }
 }
 
@@ -1101,6 +1143,38 @@ impl TightArgue {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TightPath {
+    depth: usize,
+    siblings: usize,
+    cap: usize,
+}
+
+impl TightPath {
+    fn len(self, query: usize) -> usize {
+        self.siblings + if query == 0 { self.cap } else { 0 }
+    }
+
+    fn bound(self, p: &mut TightParts, queries: usize, trees: usize) {
+        if queries == 0 {
+            return;
+        }
+        let bitmaps: usize = (0..queries).map(|i| self.len(i).div_ceil(8)).sum();
+        let slots = queries * self.siblings + self.cap;
+        let new = self.cap
+            + (0..self.siblings)
+                .map(|h| {
+                    let level = self.depth - h;
+                    queries.min(1usize.checked_shl(level as u32).unwrap_or(usize::MAX))
+                })
+                .sum::<usize>();
+        p.trees += trees;
+        p.path_bitmaps += trees * bitmaps;
+        p.merkle_slots += trees * slots;
+        p.merkle_new += trees * new.min(slots);
+    }
+}
+
 struct TightRound {
     depth: usize,
     messages: usize,
@@ -1113,6 +1187,7 @@ struct TightRound {
     folding_nonce: bool,
     ood_nonce: bool,
     query_nonce: bool,
+    prefix: Option<TightPath>,
 }
 
 fn tight_rounds(
@@ -1154,6 +1229,7 @@ fn tight_rounds(
                 folding_nonce: config.grind.folding != 0,
                 ood_nonce: successor && config.grind.ood != 0,
                 query_nonce: !tail && config.grind.query != 0,
+                prefix: None,
             })
         })
         .collect()
@@ -1227,8 +1303,16 @@ where
 }
 
 impl TightRound {
+    fn main_path(&self) -> TightPath {
+        TightPath {
+            depth: self.depth,
+            siblings: self.siblings,
+            cap: self.cap,
+        }
+    }
+
     fn path(&self, query: usize) -> usize {
-        self.siblings + if query == 0 { self.cap } else { 0 }
+        self.main_path().len(query)
     }
 
     fn put_blocks<T: math::field::traits::IsField>(
@@ -1292,6 +1376,21 @@ impl TightRound {
                 return Err("an unspent WHIR nonce is nonzero".into());
             }
         }
+        if let Some(prefix) = self.prefix {
+            let RoundOpenings::BaseGrouped(openings) = &round.openings else {
+                return Err("a joint terminal needs one opening from each root".into());
+            };
+            expect_size("joint queries", openings.current.len(), self.queries)?;
+            expect_size("successor openings", openings.next.len(), 0)?;
+            for (query, leaves) in openings.current.iter().enumerate() {
+                let [main, fixed] = leaves.as_slice() else {
+                    return Err("a joint terminal needs one opening from each root".into());
+                };
+                put_open(main, self.block * (width - 1), self.path(query), out)?;
+                put_open(fixed, self.block, prefix.len(query), out)?;
+            }
+            return Ok(());
+        }
         match (&round.openings, first, width, joint) {
             (RoundOpenings::Base(p), true, 1, _) => {
                 self.put_blocks(&p.current, 1, out)?;
@@ -1349,6 +1448,20 @@ impl TightRound {
             query: nonce(self.query_nonce)?,
         };
         let openings = match (first, width, joint) {
+            (true, _, _) if self.prefix.is_some() => {
+                let prefix = self.prefix.ok_or("missing fixed path geometry")?;
+                RoundOpenings::BaseGrouped(GroupedRoundProof {
+                    current: (0..self.queries)
+                        .map(|q| {
+                            Ok(vec![
+                                take_open(r, self.block * (width - 1), self.path(q))?,
+                                take_open(r, self.block, prefix.len(q))?,
+                            ])
+                        })
+                        .collect::<Result<_, String>>()?,
+                    next: Vec::new(),
+                })
+            }
             (true, 1, _) => RoundOpenings::Base(RoundProof {
                 current: self.take_blocks(r, 1)?,
                 next: Vec::new(),
@@ -1405,10 +1518,9 @@ pub(crate) fn encode_tight_parts(
 ) -> Result<(Vec<u8>, TightParts), String> {
     use math::field::traits::IsPrimeField;
     use multilinear::whir_chain::Round0Trees;
-    let closings = usize::from(!shape.closing.is_empty());
     if !proof.proof.tables.is_empty()
         || proof.proof.preprocessed.is_some()
-        || proof.prepared.len() != closings
+        || !proof.prepared.is_empty()
     {
         return Err("tight proof carries data outside the evaluated batched format".into());
     }
@@ -1440,7 +1552,7 @@ pub(crate) fn encode_tight_parts(
     for (stack, group) in proof.proof.columns.iter().zip(&shape.groups) {
         expect_size("WHIR chains", stack.polys.len(), group.len())?;
         for (chain, &(vars, width)) in stack.polys.iter().zip(group) {
-            let rounds = tight_rounds(&shape.config, vars, width)?;
+            let rounds = shape.rounds(vars, width)?;
             expect_size("WHIR rounds", chain.rounds.len(), rounds.len())?;
             let joint = shape.config.format.round0 == Round0Trees::One;
             for (r, (shape, round)) in rounds.iter().zip(&chain.rounds).enumerate() {
@@ -1453,21 +1565,6 @@ pub(crate) fn encode_tight_parts(
     expect_size("batched argues", proof.argues.len(), shape.argues.len())?;
     for (argue, shape) in proof.argues.iter().zip(&shape.argues) {
         shape.put(argue, &mut out)?;
-    }
-    // Lane 125: a host-verified closing level's one closing opening, its chains at the key's
-    // closing layout.
-    if let [opening] = proof.prepared.as_slice() {
-        expect_size("closing chains", opening.polys.len(), shape.closing.len())?;
-        let joint = shape.config.format.round0 == Round0Trees::One;
-        for (chain, &(vars, width)) in opening.polys.iter().zip(&shape.closing) {
-            let rounds = tight_rounds(&shape.config, vars, width)?;
-            expect_size("WHIR rounds", chain.rounds.len(), rounds.len())?;
-            for (r, (round_shape, round)) in rounds.iter().zip(&chain.rounds).enumerate() {
-                round_shape.put(round, r == 0, width, joint, &mut out)?;
-            }
-            out.acc.chains += 1;
-            part!(out, final_value, chain.final_value.put(&mut out));
-        }
     }
     part!(
         out,
@@ -1498,10 +1595,10 @@ pub(crate) fn tight_bytes_max(
         ..TightParts::default()
     };
     let joint = shape.config.format.round0 == Round0Trees::One;
-    for group in shape.groups.iter().chain(std::iter::once(&shape.closing)) {
+    for group in &shape.groups {
         for &(vars, width) in group {
             p.chains += 1;
-            for (r, round) in tight_rounds(&shape.config, vars, width)?.iter().enumerate() {
+            for (r, round) in shape.rounds(vars, width)?.iter().enumerate() {
                 p.whir_msgs += 2 * EXT_BYTES * round.messages;
                 if round.successor {
                     p.successor += NODE_BYTES + EXT_BYTES;
@@ -1526,25 +1623,9 @@ pub(crate) fn tight_bytes_max(
                 if round.final_poly != 0 {
                     p.open_values += EXT_BYTES * round.final_poly;
                 }
-                if q > 0 {
-                    let s = round.siblings;
-                    let bitmaps: usize = (0..q).map(|i| round.path(i).div_ceil(8)).sum();
-                    let slots = q * s + if s + round.cap > 0 { round.cap } else { 0 };
-                    let new = round.cap
-                        + (0..s)
-                            .map(|h| {
-                                let level = round.depth - h;
-                                if level >= usize::BITS as usize - 1 {
-                                    q
-                                } else {
-                                    q.min(1usize << level)
-                                }
-                            })
-                            .sum::<usize>();
-                    p.trees += trees;
-                    p.path_bitmaps += trees * bitmaps;
-                    p.merkle_slots += trees * slots;
-                    p.merkle_new += trees * new.min(slots);
+                round.main_path().bound(&mut p, q, trees);
+                if let Some(prefix) = round.prefix {
+                    prefix.bound(&mut p, q, 1);
                 }
             }
             p.final_value += EXT_BYTES;
@@ -1884,7 +1965,8 @@ pub(crate) fn decode_tight(
             let polys = group
                 .iter()
                 .map(|&(vars, width)| {
-                    let rounds = tight_rounds(&shape.config, vars, width)?
+                    let rounds = shape
+                        .rounds(vars, width)?
                         .iter()
                         .enumerate()
                         .map(|(at, shape)| shape.take(&mut r, at == 0, width, joint))
@@ -1903,26 +1985,6 @@ pub(crate) fn decode_tight(
         .iter()
         .map(|shape| shape.take(&mut r))
         .collect::<Result<_, _>>()?;
-    let prepared = if shape.closing.is_empty() {
-        Vec::new()
-    } else {
-        let polys = shape
-            .closing
-            .iter()
-            .map(|&(vars, width)| {
-                let rounds = tight_rounds(&shape.config, vars, width)?
-                    .iter()
-                    .enumerate()
-                    .map(|(at, shape)| shape.take(&mut r, at == 0, width, joint))
-                    .collect::<Result<_, _>>()?;
-                Ok(ChainProof {
-                    rounds,
-                    final_value: FEE::get(&mut r)?,
-                })
-            })
-            .collect::<Result<_, String>>()?;
-        vec![StackedProof { polys }]
-    };
     let commit_ood = take_exact(&mut r, shape.answers)?;
     r.finish()?;
     Ok(WlfmProof {
@@ -1933,7 +1995,7 @@ pub(crate) fn decode_tight(
             preprocessed: None,
         },
         argues,
-        prepared,
+        prepared: Vec::new(),
         commit_ood,
         public_words,
     })
@@ -2173,7 +2235,7 @@ mod state_width_tests {
             groups: Vec::new(),
             argues: Vec::new(),
             config: crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]),
-            closing: Vec::new(),
+            prefix: None,
         };
         let file = encode_tight(&proof, &shape, &derived, state.clone()).expect("encodes");
         assert_eq!(

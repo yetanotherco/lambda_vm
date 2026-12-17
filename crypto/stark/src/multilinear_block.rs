@@ -2466,6 +2466,33 @@ where
     (table.num_committed_columns() << table.num_vars()) * core::mem::size_of::<FieldElement<F>>()
 }
 
+fn joint_commit_ood_point<E, T>(
+    label: usize,
+    layout: &StackedLayout,
+    roots: &[Commitment],
+    fixed: &Commitment,
+    config: &ChainConfig,
+) -> Result<FieldElement<E>, MlError>
+where
+    E: IsField + 'static,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
+{
+    let [main] = roots else {
+        return Err(MlError::JointPrefix("expected one carried commitment"));
+    };
+    let mut transcript = T::default();
+    transcript.append_bytes(&commit_ood_prefix(label, layout, config));
+    transcript.append_bytes(b"WHIR JOINT PREFIX OOD V1");
+    transcript.append_bytes(main);
+    transcript.append_bytes(fixed);
+    let z0 = transcript.sample_field_element();
+    multilinear::whir_chain::require_out_of_domain_of_size(
+        &z0,
+        layout.n_stack() + config.log_blowup,
+    )?;
+    Ok(z0)
+}
+
 /// A group's PREPARED opening in a block: one commitment, which both sides
 /// derive from the program, over the leading preprocessed columns of the
 /// group's prepared tables, opened on the group's fork after the group's own
@@ -2484,6 +2511,8 @@ where
 {
     /// Backend holding this stack. A retired stack can be opened anywhere.
     pub card: usize,
+    /// The prefix is opened inside this group's own WHIR chain.
+    pub joint_prefix: bool,
     /// The group whose fork opens it.
     pub group: usize,
     /// The tables it settles, in stack order: each table's position in the
@@ -2546,6 +2575,7 @@ pub struct BlockPreparedCheck<'a, F>
 where
     F: IsFFTField + IsPrimeField + 'static,
 {
+    pub joint_prefix: bool,
     pub group: usize,
     /// As [`BlockPrepared::tables`]: the prefixes `check_preprocessed` skips.
     pub tables: Vec<(usize, usize)>,
@@ -3014,6 +3044,35 @@ where
         Self::commit_streamed::<T>(groups, sizes, config, drop_levels, narrow, upload_ahead)
     }
 
+    /// Commit the sole terminal group using the enrolled fixed root in the OOD seed.
+    pub fn commit_joint_terminal<T>(
+        tables: Vec<CommittedTable<'a, F, E>>,
+        fixed: &Commitment,
+        config: &ChainConfig,
+        drop_levels: multilinear::whir_commit::TreeDrop,
+        narrow: Narrowing,
+    ) -> Result<Self, MlError>
+    where
+        T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
+    {
+        Self::commit_groups_with::<T>(
+            std::iter::once((0, tables)),
+            config,
+            drop_levels,
+            narrow,
+            false,
+            None,
+            None,
+            &CsProbe::default(),
+            None,
+            None,
+            None,
+            None,
+            Some(fixed),
+        )
+        .map(|(block, _)| block)
+    }
+
     /// [`Self::commit`] over groups handed over one at a time, in group order —
     /// by a producer still preparing the later ones while the card commits
     /// the earlier. Each group's wait for its tables is stamped (`wait_a`). A
@@ -3098,6 +3157,7 @@ where
                     None,
                     None,
                     &CsProbe::default(),
+                    None,
                     None,
                     None,
                     None,
@@ -3313,6 +3373,7 @@ where
                 local.as_ref(),
                 None,
                 labels,
+                None,
             )
             .map(|(block, _)| block);
         };
@@ -3331,6 +3392,7 @@ where
                 local.as_ref(),
                 None,
                 labels,
+                None,
             );
             // Phase A's loop ended: the job under way finishes, the rest go.
             let closing = Instant::now();
@@ -3391,6 +3453,7 @@ where
         local: Option<&LocalPhaseA>,
         commit_lane: Option<(&phase_a_lanes::LaneFeed<'a, F, E>, u8)>,
         labels: Option<&GroupLabels>,
+        joint_fixed: Option<&Commitment>,
     ) -> Result<(Self, Vec<usize>), MlError>
     where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
@@ -3643,6 +3706,7 @@ where
                             resident,
                             config,
                             drop_levels,
+                            joint_fixed,
                             &signal,
                         );
                         let commit_end = Instant::now();
@@ -3791,6 +3855,7 @@ where
                     resident,
                     config,
                     drop_levels,
+                    joint_fixed,
                     &|| {},
                 );
                 if let (Ok(done), Some(local)) = (&committed, local) {
@@ -3988,6 +4053,7 @@ where
             &CsProbe::default(),
             None,
             local.as_ref(),
+            None,
             None,
             None,
         )
@@ -4397,6 +4463,7 @@ fn commit_and_retire<F, E, T, C>(
     resident: Option<(&multilinear::gpu::ResidentColumns, ColumnsAt<'_>)>,
     config: &ChainConfig,
     drop_levels: multilinear::whir_commit::TreeDrop,
+    joint_fixed: Option<&Commitment>,
     on_room: &dyn Fn(),
 ) -> Result<CommittedGroup<F, E>, MlError>
 where
@@ -4426,7 +4493,11 @@ where
     let retired = stacked.retire(drop_levels, config)?;
     let retire = t.elapsed().as_secs_f64();
     let t = Instant::now();
-    let z0 = commit_ood_point::<E, T>(group, retired.layout(), &roots, config)?;
+    let z0 = if let Some(fixed) = joint_fixed {
+        joint_commit_ood_point::<E, T>(group, retired.layout(), &roots, fixed, config)?
+    } else {
+        commit_ood_point::<E, T>(group, retired.layout(), &roots, config)?
+    };
     let (ood, ood_counts) =
         stacked_eval::ood_claims::<F, E, C>(retired.layout(), columns, resident, &z0)?;
     Ok(CommittedGroup {
@@ -5822,21 +5893,69 @@ where
     // The group's opening settles the claims of the columns its stack holds;
     // a closing level's prefix claims are the closing opening's. `argued`'s
     // own lists stay full: the observer and the closing read them.
-    let kept = group_kept_claims(group, &argued.points, &argued.values)?;
-    let (points, values) = match &kept {
-        Some((points, values)) => (points.as_slice(), values.as_slice()),
-        None => (argued.points.as_slice(), argued.values.as_slice()),
+    let opening = if let Some(prefix) = prepared
+        .iter()
+        .find(|p| p.group == argued.group && p.joint_prefix)
+    {
+        let fixed_store = match &prefix.commitment {
+            PreparedCommitment::Retired(_) => match prefix.packed {
+                Some(packed) if packed.fits(prefix.columns) => {
+                    multilinear::gpu::upload_packed_store(packed)
+                }
+                _ => multilinear::gpu::upload_store_columns_narrow(prefix.columns),
+            }
+            .map(|(store, _)| store),
+            PreparedCommitment::Held(_) => None,
+        };
+        let revived;
+        let fixed = match &prefix.commitment {
+            PreparedCommitment::Held(stack) => *stack,
+            PreparedCommitment::Retired(stack) => {
+                revived = (*stack).clone().revive(
+                    prefix.columns,
+                    fixed_store.as_ref().map(|s| (s, ColumnsAt::From(0))),
+                    config,
+                )?;
+                &revived
+            }
+        };
+        let widths: Vec<_> = group
+            .iter()
+            .map(|t| (t.num_committed_columns(), t.outside()))
+            .collect();
+        stacked_eval::prove_joint_prefix::<F, E, T, _>(
+            &stacked,
+            &columns,
+            store.map(|store| (&**store, at)),
+            fixed,
+            prefix.columns,
+            fixed_store.as_ref(),
+            stacked_eval::JointClaims {
+                widths: &widths,
+                points: &argued.points,
+                values: &argued.values,
+            },
+            argued.ood.as_ref(),
+            config,
+            &mut argued.fork,
+        )?
+    } else {
+        let kept = group_kept_claims(group, &argued.points, &argued.values)?;
+        let (points, values) = match &kept {
+            Some((points, values)) => (points.as_slice(), values.as_slice()),
+            None => (argued.points.as_slice(), argued.values.as_slice()),
+        };
+        stacked_eval::prove_mapped_ood::<F, E, T, _>(
+            &stacked,
+            &columns,
+            store.map(|store| (&**store, at)),
+            &Claimed::PerColumn(points),
+            values,
+            argued.ood.as_ref(),
+            config,
+            &mut argued.fork,
+        )?
     };
-    let opening = stacked_eval::prove_mapped_ood::<F, E, T, _>(
-        &stacked,
-        &columns,
-        store.map(|store| (&**store, at)),
-        &Claimed::PerColumn(points),
-        values,
-        argued.ood.as_ref(),
-        config,
-        &mut argued.fork,
-    )?;
     // A retired prepared stack is revived next: the group's own codewords,
     // which nothing reads after their opening, and their room go back first,
     // so the revive has the promise they held (on a level that opens beside
@@ -5901,7 +6020,10 @@ where
         .collect();
     let mut prepared_revive = 0.0;
     let mut upload = UploadOnce::default();
-    let prepared_opening = match prepared.iter().position(|p| p.group == argued.group) {
+    let prepared_opening = match prepared
+        .iter()
+        .position(|p| p.group == argued.group && !p.joint_prefix)
+    {
         Some(k) => {
             let p = &prepared[k];
             let (mut at_points, mut at_values) =
@@ -6493,10 +6615,27 @@ where
     prepared_shape(&entries, &starts, tables.len(), &|t| {
         tables[t].num_committed_columns()
     })?;
+    if prepared.iter().any(|p| p.joint_prefix) {
+        let [p] = prepared else {
+            return Err(MlError::JointPrefix("a terminal block has one fixed stack"));
+        };
+        if n != 1
+            || p.group != 0
+            || !p.tables.iter().copied().eq(tables
+                .iter()
+                .enumerate()
+                .filter_map(|(t, table)| (table.outside() > 0).then_some((t, table.outside()))))
+        {
+            return Err(MlError::JointPrefix(
+                "the fixed stack does not cover exactly the excluded columns",
+            ));
+        }
+    }
     // A table that leaves its prefix out of its group (a closing level) has
     // no group-prepared stack: its prefix is the closing stack's.
     if prepared
         .iter()
+        .filter(|p| !p.joint_prefix)
         .flat_map(|p| p.tables.iter())
         .any(|&(t, _)| tables.get(t).is_some_and(|table| table.outside() > 0))
     {
@@ -7873,6 +8012,7 @@ where
                                     }
                                 };
                                 BlockPreparedCheck {
+                                    joint_prefix: false,
                                     group: g,
                                     tables: p.tables.clone(),
                                     roots: &receipt.prepared_roots,
@@ -8455,9 +8595,10 @@ where
     // once and by its own group, each prefix within the table's preprocessed
     // columns — never more than it has, which would skip a check nothing
     // replaced — and the stack holding exactly those columns.
-    if prepared_openings.len() != prepared.len() {
+    let prepared_count = prepared.iter().filter(|p| !p.joint_prefix).count();
+    if prepared_openings.len() != prepared_count {
         return Err(MlError::QueryCountMismatch {
-            expected: prepared.len(),
+            expected: prepared_count,
             got: prepared_openings.len(),
         });
     }
@@ -8471,6 +8612,7 @@ where
         .collect();
     let entries: Vec<PreparedEntry<'_>> = prepared
         .iter()
+        .filter(|p| !p.joint_prefix)
         .map(|p| {
             (
                 p.group,
@@ -8483,12 +8625,29 @@ where
         statements[t].num_preprocessed
     })?;
     let mut settled = vec![0usize; statements.len()];
-    for p in prepared {
+    for p in prepared.iter().filter(|p| !p.joint_prefix) {
         for &(table, n) in &p.tables {
             settled[table] = n;
         }
     }
     let outside = outside_shape(outside, statements, &settled, layouts, sizes)?;
+    if prepared.iter().any(|p| p.joint_prefix) {
+        let [p] = prepared else {
+            return Err(MlError::JointPrefix("a terminal block has one fixed stack"));
+        };
+        if sizes.len() != 1
+            || p.group != 0
+            || !p.tables.iter().copied().eq(outside
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|&(_, count)| count > 0))
+        {
+            return Err(MlError::JointPrefix(
+                "the fixed stack does not cover exactly the excluded columns",
+            ));
+        }
+    }
     let derived: Vec<Commitment> = prepared
         .iter()
         .flat_map(|p| p.roots.iter().copied())
@@ -8514,7 +8673,7 @@ where
         let prepared_at = prepared
             .iter()
             .position(|p| p.group == g)
-            .filter(|_| checks.prepared_stacks);
+            .filter(|&k| prepared[k].joint_prefix || checks.prepared_stacks);
         let opened = GroupOpened {
             group: g,
             roots,
@@ -8526,7 +8685,9 @@ where
             argue: argues.get(g),
             local: local.map(|l| &l.argues[g]),
             opening,
-            prepared: prepared_at.map(|k| &prepared_openings[k]),
+            prepared: prepared_at
+                .filter(|&k| !prepared[k].joint_prefix)
+                .map(|k| &prepared_openings[k]),
             claim_points: &[],
             claim_values: &[],
         };
@@ -8778,11 +8939,44 @@ where
         }
     }
 
-    let z0 = commit_ood_point::<E, T>(label, layout, opened.roots, config)?;
+    let joint = prepared.filter(|p| p.joint_prefix);
+    let z0 = if let Some(prefix) = joint {
+        let [fixed] = prefix.roots else {
+            return Err(MlError::JointPrefix("expected one enrolled root"));
+        };
+        joint_commit_ood_point::<E, T>(label, layout, opened.roots, fixed, config)?
+    } else {
+        commit_ood_point::<E, T>(label, layout, opened.roots, config)?
+    };
     let ood = checks.commit_ood.then_some(CommitOod {
         z0: &z0,
         answers: opened.commit_ood,
     });
+    if let Some(prefix) = joint {
+        let widths: Vec<_> = group_statements
+            .iter()
+            .zip(group_outside)
+            .map(|(s, &outside)| (s.slot_of.len(), outside))
+            .collect();
+        stacked_eval::verify_joint_prefix::<F, E, T>(
+            opened.opening,
+            layout,
+            opened.roots,
+            domain,
+            prefix.layout,
+            prefix.roots,
+            prefix.domain,
+            stacked_eval::JointClaims {
+                widths: &widths,
+                points: &points,
+                values: &values,
+            },
+            ood,
+            config,
+            &mut fork,
+        )?;
+        return Ok(balance);
+    }
     // The group's opening settles the columns its stack holds: each table's
     // `outside..width`. A closing level's prefix claims (`..outside`) are its
     // closing opening's, which the caller checks; `points` / `values` stay

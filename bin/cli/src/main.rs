@@ -1447,6 +1447,13 @@ fn prove_block_to(
                 .collect();
             let total: usize = chains.iter().sum();
             eprintln!("BLOCK WHIR CHAINS: M {total} · base and levels {chains:?}");
+            if cfg!(all(feature = "security-160", feature = "route2-160"))
+                && level.requested() == ProofCompression::Five
+                && total > 0
+            {
+                let floor = 160.77 - (total as f64).log2();
+                eprintln!("BLOCK WHIR JOHNSON FLOOR: {floor:.4} bits over {total} chains");
+            }
         }
         let base = &run.base_stamps;
         eprintln!("BLOCK BASE: {:.3}s", run.times.base);
