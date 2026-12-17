@@ -724,8 +724,8 @@ mod tests {
     }
 
     /// Review feedback (one fixed-route decision): the decision before level 1 takes the fixed
-    /// route only for a governed statement with no unkeyed call kind (BLAKE2B 11, BLAKE2B_ROUND
-    /// 12), a 192-byte output and a statement within the cap (exactly the cap admitted, one byte
+    /// route only for a governed statement with no unkeyed call kind, a 192-byte output and a
+    /// statement within the cap (exactly the cap admitted, one byte
     /// more refused). Every refusal sends the whole proof to today's leaf, chain and file.
     #[test]
     fn the_fixed_route_decision_takes_only_an_eligible_statement() {
@@ -749,7 +749,12 @@ mod tests {
         let mut over = s.clone();
         over.table_num_vars.push(1);
         refused(&over, true, "statement cap");
-        for kind in [11, 12] {
+        let unkeyed_kinds = if cfg!(feature = "route2-160") {
+            &[9, 10][..]
+        } else {
+            &[9, 10, 11, 12][..]
+        };
+        for &kind in unkeyed_kinds {
             let mut unkeyed = s.clone();
             unkeyed.call_tables.push([kind, 1]);
             unkeyed

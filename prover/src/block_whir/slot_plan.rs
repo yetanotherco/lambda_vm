@@ -557,7 +557,7 @@ pub(crate) const WALK_LIST: [(&str, usize); 7] = [
     ("MEM_STORE8", 3),
     ("SHIFT", 4),
 ];
-pub(crate) const FINISH_LIST: [(&str, usize); 36 + cfg!(feature = "route2-160") as usize] = [
+pub(crate) const FINISH_LIST: [(&str, usize); 36 + 3 * cfg!(feature = "route2-160") as usize] = [
     ("ARITH256", 1),
     ("ARITH256_DIV", 1),
     #[cfg(feature = "route2-160")]
@@ -599,6 +599,10 @@ pub(crate) const FINISH_LIST: [(&str, usize); 36 + cfg!(feature = "route2-160") 
     ("SHA256_ROUND", 1),
     ("SHA256_SCHEDULE", 1),
     ("SHIFT", 4),
+    #[cfg(feature = "route2-160")]
+    ("BLAKE2B", 1),
+    #[cfg(feature = "route2-160")]
+    ("BLAKE2B_ROUND", 2),
 ];
 
 /// Each kind's marginal argue rows at its nominal height (piece 2, `R2P2 KIND`): what an absent slot of
@@ -929,7 +933,7 @@ impl SlotStream {
 // ======================= piece 7: slot records, schedule digest, checker =======================
 
 /// Every kind a slot record can name, by its record id (the index).
-pub(crate) const RECORD_KINDS: [&str; 46 + cfg!(feature = "route2-160") as usize] = [
+pub(crate) const RECORD_KINDS: [&str; 46 + 3 * cfg!(feature = "route2-160") as usize] = [
     "ARITH256",
     "ARITH256_DIV",
     "BN254",
@@ -978,6 +982,10 @@ pub(crate) const RECORD_KINDS: [&str; 46 + cfg!(feature = "route2-160") as usize
     "BSWAP64",
     #[cfg(feature = "route2-160")]
     "ARITH256_WIDE",
+    #[cfg(feature = "route2-160")]
+    "BLAKE2B",
+    #[cfg(feature = "route2-160")]
+    "BLAKE2B_ROUND",
 ];
 
 /// Bytes of one slot record: kind id, presence, log height, class, then the table's first cell in the

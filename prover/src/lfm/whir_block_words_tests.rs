@@ -3417,6 +3417,7 @@ fn the_default_blocks_level_1_program_takes_the_blake2b_tables() {
 /// tables has no class, so the statement checks refuse it with "no slot class
 /// admits it" and it takes today's leaf; the default verifier's plan still
 /// derives. Kinds outside the class lists are never governed.
+#[cfg(not(feature = "route2-160"))]
 #[test]
 fn a_blake2b_statement_is_not_governed_by_route_2() {
     use crate::call_tables::CallTable;

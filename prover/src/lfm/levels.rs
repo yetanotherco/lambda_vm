@@ -314,7 +314,9 @@ pub(crate) fn fixed_statement_decision(
         ));
     }
     for &[id, _] in statement.call_tables {
-        if FIXED_UNKEYED_CALL_KINDS.contains(&id) {
+        let has_record = crate::call_tables::CallTable::from_id(id)
+            .is_some_and(|kind| crate::block_whir::slot_plan::RECORD_KINDS.contains(&kind.name()));
+        if !has_record {
             return Err(format!("call kind {id} has no slot in the fixed key"));
         }
     }
@@ -344,13 +346,6 @@ pub(crate) fn pair_fixed_plan(
 
 /// The fixed route's output size (the ethrex guest's block output).
 pub(crate) const FIXED_OUTPUT_BYTES: usize = 192;
-
-/// The call kinds no slot class lists (BLAKE2B and BLAKE2B_ROUND): a block naming one proves on
-/// today's chain ([`super::route2_fixed::check_call_kinds_keyed`] refuses them at the verifier).
-pub(crate) const FIXED_UNKEYED_CALL_KINDS: [u64; 2] = [
-    crate::call_tables::CallTable::Blake2b.id(),
-    crate::call_tables::CallTable::Blake2bRound.id(),
-];
 
 #[cfg(test)]
 thread_local! {

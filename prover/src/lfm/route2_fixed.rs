@@ -255,7 +255,7 @@ impl FixedRouteKey<'_> {
 }
 
 /// Every call kind the statement names must have a record in the fixed key: a kind no slot class
-/// lists (BLAKE2B and BLAKE2B_ROUND today) is not fixed, by name, before the keyed frame is built.
+/// lists is refused by name before the keyed frame is built.
 /// Such a block proves on today's chain. The rule reads the key's records, so it covers any later
 /// call kind too.
 pub(crate) fn check_call_kinds_keyed(
@@ -1256,8 +1256,7 @@ mod tests {
     /// T3 (D-ROUTE2-BLAKE2B 5.1): the fixed route refuses a statement that names BLAKE2B (kind 11),
     /// with or without BLAKE2B_ROUND (kind 12), by the rule's name and before the keyed frame; the
     /// same statement without the kinds passes the rule (it is refused later, by another name, on
-    /// this fixture). Under the default format no slot class lists either kind, so a real key has
-    /// no record for them; a kind the key records passes the rule.
+    /// this fixture). A kind the entry records passes the rule.
     #[test]
     fn t3_the_fixed_route_refuses_blake2b_kinds_by_name() {
         use crate::call_tables::CallTable;
@@ -1331,11 +1330,6 @@ mod tests {
             .err()
             .expect("refused later on this fixture");
         assert!(!err.contains(RULE), "{err}");
-        // A real key's records are the default format's kinds: neither BLAKE2B kind is one.
-        let kinds = crate::lfm::route2_key_build::format_kinds(&format);
-        for kind in [CallTable::Blake2b, CallTable::Blake2bRound] {
-            assert!(!kinds.contains(&kind.name()), "{}", kind.name());
-        }
         // The rule reads the key's records: a recorded call kind passes it, an unrecorded one not.
         let mut recorded = entry.kinds.clone();
         recorded[0].kind = CallTable::Sha256.name().into();
