@@ -5961,16 +5961,50 @@ pub(crate) fn level1_share_program(plan: &WhirBlockPlan) -> Result<Level1Program
 pub(crate) fn level1_share_prebuild(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
+    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
+    cache_on: bool,
 ) -> Result<WlfmPrebuild, String> {
     let compression = ProofCompression::DEFAULT;
     let rounds = level_rounds(plan);
-    prepare_as_level_bound(
+    prepare_pair_level1(
+        plan,
         compression.stop(),
-        1,
         compression.last(),
-        level1_kind(plan),
+        cached,
+        cache_on,
         |rate, levers| prepare_level_as(program, rate, levers, rounds),
     )
+}
+
+/// Reuse the Pair program's host preparation under the usual admission and
+/// build checks. Keep the uncommitted columns and packs with the compiled program.
+fn prepare_pair_level1(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last: LastLevel,
+    cached: &mut Option<std::sync::Arc<WlfmPrebuild>>,
+    cache_on: bool,
+    prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
+) -> Result<WlfmPrebuild, String> {
+    let kind = level1_kind(plan);
+    let hit = std::cell::Cell::new(false);
+    let mut pre = prepare_as_level_bound(stop, 1, last, kind, |rate, levers| {
+        if let Some(pre) = cached.as_ref()
+            && (pre.artifacts().rate, pre.artifacts().levers()) == (rate, levers)
+        {
+            hit.set(true);
+            return Ok(pre.copy_closing_prebuild());
+        }
+        prepare(rate, levers)
+    })?;
+    if cache_on && pre.artifacts().prep == WlfmPrep::Closing {
+        eprintln!("L1 PREBUILD {}", if hit.get() { "hit" } else { "miss" });
+        if !hit.get() {
+            pre.share_retired_closing_stacks();
+            *cached = Some(std::sync::Arc::new(pre.copy_closing_prebuild()));
+        }
+    }
+    Ok(pre)
 }
 
 /// The worker's level 1 executed as its arena lands, beside its base openings: the front from
@@ -6262,6 +6296,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             program,
                             marks,
                             setup,
+                            pair_prebuild: None,
                         },
                     );
                 }
@@ -6390,19 +6425,33 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 let rounds = level_rounds(plan);
                 // The whole-pool watch's note of the prebuild kept.
                 let note = std::cell::Cell::new(None);
-                let pre =
-                    prepare_as_level_bound(stop, 1, last, level1_kind(plan), |rate, levers| {
-                        let (pre, n) = prepare_level_watching(
-                            program,
-                            rate,
-                            levers,
-                            rounds,
-                            base_returned_ref.clone(),
-                            builder_pool,
-                        )?;
-                        note.set(n);
-                        Ok(pre)
-                    })?;
+                let prepare = |rate, levers| {
+                    let (pre, n) = prepare_level_watching(
+                        program,
+                        rate,
+                        levers,
+                        rounds,
+                        base_returned_ref.clone(),
+                        builder_pool,
+                    )?;
+                    note.set(n);
+                    Ok(pre)
+                };
+                let cache = l1_cache_ref
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.as_mut().map(|(_, _, _, pre)| pre.take()));
+                let pre = if let Some(mut cached) = cache.filter(|_| pair && !cfg!(test)) {
+                    let pre = prepare_pair_level1(plan, stop, last, &mut cached, true, prepare)?;
+                    if let Ok(mut slot) = l1_cache_ref.lock()
+                        && let Some((_, _, _, saved)) = slot.as_mut()
+                    {
+                        *saved = cached;
+                    }
+                    pre
+                } else {
+                    prepare_as_level_bound(stop, 1, last, level1_kind(plan), prepare)?
+                };
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 let b_end = now();
                 eprintln!(
@@ -6553,7 +6602,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             t.elapsed().as_secs_f64()
                         );
                         if let Ok(mut c) = l1_cache_ref.lock() {
-                            *c = Some((key, cached.marks.clone(), cached.setup));
+                            *c = Some((
+                                key,
+                                cached.marks.clone(),
+                                cached.setup,
+                                cached.pair_prebuild,
+                            ));
                         }
                         return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
@@ -6561,7 +6615,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 }
                 let made = on_program_pool(pool, || level1_program(plan))?;
                 if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
-                    *c = Some((key, made.1.clone(), made.5.clone()));
+                    *c = Some((key, made.1.clone(), made.5.clone(), None));
                 }
                 Ok(made)
             };
@@ -7449,6 +7503,7 @@ type L1Cached = (
     super::program_cache::ProgramKey,
     Vec<u32>,
     Option<super::executor::PiecedSetup>,
+    Option<std::sync::Arc<WlfmPrebuild>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -7600,7 +7655,7 @@ fn prove_levels_from_level1(
         // Route 2's fixed level 1 (stage 2a): the program back into the cache, whole (nothing
         // freed).
         let taken = match l1_cached {
-            Some((key, marks, setup)) => {
+            Some((key, marks, setup, pair_prebuild)) => {
                 let id = levels[0].build.artifacts.program_id;
                 super::program_cache::record_level1_id(&key, &id);
                 let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
@@ -7616,6 +7671,7 @@ fn prove_levels_from_level1(
                         program,
                         marks,
                         setup,
+                        pair_prebuild,
                     },
                 );
                 TakenProgram {

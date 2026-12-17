@@ -2926,16 +2926,20 @@ impl Worker<'_> {
                 .r2_fixed_program_key("route2-fixed-level1-pair-worker", &[key_context.as_bytes()]);
             let cached = key.as_ref().and_then(program_cache::check_out);
             let hit = cached.is_some();
+            let mut pair_prebuild = None;
             let crate::lfm::levels::Level1Program {
                 program,
                 marks,
                 setup,
             } = match cached {
-                Some(cached) => crate::lfm::levels::Level1Program {
-                    program: cached.program,
-                    marks: cached.marks,
-                    setup: cached.setup,
-                },
+                Some(cached) => {
+                    pair_prebuild = cached.pair_prebuild;
+                    crate::lfm::levels::Level1Program {
+                        program: cached.program,
+                        marks: cached.marks,
+                        setup: cached.setup,
+                    }
+                }
                 None => crate::lfm::levels::level1_share_program(plan)?,
             };
             // The executor's setup, kept for the check-in (the execution takes a copy).
@@ -2951,7 +2955,12 @@ impl Worker<'_> {
             // The prepared build beside the execution, as the coordinator's driver makes it.
             let (pre, filled) = std::thread::scope(|scope| {
                 let pre = scope.spawn(|| {
-                    let pre = crate::lfm::levels::level1_share_prebuild(plan, &program);
+                    let pre = crate::lfm::levels::level1_share_prebuild(
+                        plan,
+                        &program,
+                        &mut pair_prebuild,
+                        key.is_some() && !cfg!(test),
+                    );
                     (pre, t.elapsed().as_secs_f64())
                 });
                 let filled = crate::lfm::levels::level1_share_fill(
@@ -2980,6 +2989,7 @@ impl Worker<'_> {
                         program,
                         marks,
                         setup: kept_setup,
+                        pair_prebuild,
                     },
                 ),
                 None => drop(program),

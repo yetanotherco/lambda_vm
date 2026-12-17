@@ -3624,15 +3624,22 @@ const NARROW_COMMIT_MARGIN_BYTES: u64 = 1 << 30;
 
 /// One group's prepared stack before its commitment: which tables, and their
 /// prefixes' columns concatenated in the group's order.
+#[derive(Clone)]
 pub(crate) struct GroupStack {
     pub(crate) group: usize,
     /// `(position in the proof's table order, AIR index, prefix length)`.
     pub(crate) tables: Vec<(usize, usize, usize)>,
-    pub(crate) columns: Vec<Mle<F>>,
+    pub(crate) columns: std::sync::Arc<Vec<Mle<F>>>,
     /// The columns packed narrow ahead of the commit (in the level's host
     /// part, beside the base's phase B), for [`Self::commit`] to send
     /// without packing them on its path; `None` packs there.
     pub(crate) packed: Option<multilinear::gpu::PackedStore>,
+    /// Optional resident cache of the prepared tree tops, which hold no card memory.
+    pub(crate) retired: Option<
+        std::sync::Arc<
+            std::sync::OnceLock<std::sync::Arc<multilinear::stacked_eval::RetiredStack<F>>>,
+        >,
+    >,
 }
 
 impl GroupStack {
@@ -3690,20 +3697,22 @@ impl<T> PreparedGroup<T> {
         self,
         columns_of: impl Fn(usize, T) -> Vec<Vec<FieldElement<F>>>,
     ) -> Result<GroupStack, Error> {
-        let mut stack = GroupStack {
-            group: self.group,
-            tables: Vec::with_capacity(self.tables.len()),
-            columns: Vec::new(),
-            packed: None,
-        };
+        let mut tables = Vec::with_capacity(self.tables.len());
+        let mut columns = Vec::new();
         for (position, air, input) in self.tables {
-            let columns = columns_of(air, input);
-            stack.tables.push((position, air, columns.len()));
-            for column in columns {
-                stack.columns.push(prepared_column(self.group, column)?);
+            let table_columns = columns_of(air, input);
+            tables.push((position, air, table_columns.len()));
+            for column in table_columns {
+                columns.push(prepared_column(self.group, column)?);
             }
         }
-        Ok(stack)
+        Ok(GroupStack {
+            group: self.group,
+            tables,
+            columns: std::sync::Arc::new(columns),
+            packed: None,
+            retired: None,
+        })
     }
 }
 
@@ -4003,7 +4012,7 @@ fn commit_group_where(
     Ok(GroupPrepared {
         group: stack.group,
         tables: stack.table_prefixes(),
-        columns: stack.columns,
+        columns: std::sync::Arc::unwrap_or_clone(stack.columns),
         roots: commitment.roots(),
         commitment,
     })
@@ -4175,11 +4184,11 @@ fn prover_prepared(
     if deviations.other_prepared
         && let Some(stack) = stacks.first_mut()
     {
+        let columns = std::sync::Arc::make_mut(&mut stack.columns);
         let mut column =
-            std::mem::replace(&mut stack.columns[0], Mle::constant(FieldElement::zero()))
-                .into_evals();
+            std::mem::replace(&mut columns[0], Mle::constant(FieldElement::zero())).into_evals();
         column[0] += FieldElement::<F>::one();
-        stack.columns[0] = prepared_column(stack.group, column)?;
+        columns[0] = prepared_column(stack.group, column)?;
         touched.push(stack.group);
     }
     for tamper in &deviations.prepared_stack {
@@ -4194,8 +4203,9 @@ fn prover_prepared(
                         "a swap within one stack, of equal blocks".into(),
                     ));
                 }
+                let columns = std::sync::Arc::make_mut(&mut stacks[ka].columns);
                 for (i, j) in ra.zip(rb) {
-                    stacks[ka].columns.swap(i, j);
+                    columns.swap(i, j);
                 }
                 touched.push(stacks[ka].group);
             }
@@ -4210,10 +4220,12 @@ fn prover_prepared(
                 if source.len() != range.len() {
                     return Err(Error::Prover("blocks of different widths".into()));
                 }
+                let group = stacks[k].group;
+                let columns = std::sync::Arc::make_mut(&mut stacks[k].columns);
                 for (i, column) in range.zip(source) {
-                    stacks[k].columns[i] = prepared_column(stacks[k].group, column.clone())?;
+                    columns[i] = prepared_column(group, column.clone())?;
                 }
-                touched.push(stacks[k].group);
+                touched.push(group);
             }
         }
     }

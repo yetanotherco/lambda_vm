@@ -2,6 +2,7 @@
 //! per-chip witness values. The preprocessed program supplies addresses, selectors and
 //! multiplicities. Check duplicate writes and early reads independently of compiler admission.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use math::field::traits::IsPrimeField;
@@ -1171,7 +1172,7 @@ pub struct ArenaPiece {
 /// for their own inputs.
 pub struct StreamedExecution<'p, 'a> {
     program: &'p LfmProgram,
-    levels: LevelSchedule,
+    levels: Arc<LevelSchedule>,
     need: Vec<u64>,
     /// Each arena's group (empty for a pieced execution).
     group_of: Vec<usize>,
@@ -1193,7 +1194,7 @@ pub struct StreamedExecution<'p, 'a> {
     /// groups they wait for ([`WaveBuckets`]): a wave walks the buckets its
     /// landing completes, not the whole program. `None`: every wave filters
     /// every instruction.
-    buckets: Option<WaveBuckets>,
+    buckets: Option<Arc<WaveBuckets>>,
 }
 
 /// Group instructions by required arena mask as positions in each level. Merge the newly ready
@@ -1350,12 +1351,13 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         let groups = group_of.iter().fold(0u64, |a, &g| a | (1u64 << g));
         Self::start(
             program,
-            need,
+            Arc::new(need),
             group_of,
             Vec::new(),
             groups,
             false,
             false,
+            None,
             None,
             false,
             false,
@@ -1513,11 +1515,19 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             }
         };
         let beside = beside.filter(|b| b.pieces == pieces && b.need.len() == program.instrs.len());
-        let (need, need_pass, prebuilt) = if let Some(b) = beside {
+        let (need, need_pass, prebuilt, in_order_buckets) = if let Some(b) = beside {
+            let schedule = b.schedule.finish_shared(program);
+            let buckets = (bucketed && in_order && setup_fast).then(|| {
+                Arc::clone(
+                    b.in_order_buckets
+                        .get_or_init(|| Arc::new(WaveBuckets::build_in_order(&b.need, true))),
+                )
+            });
             (
                 b.need,
                 b.need_pass,
-                Some((b.schedule.finish(program), b.schedule_secs)),
+                Some((schedule, b.schedule_secs)),
+                buckets,
             )
         } else if setup_fast {
             // The schedule on a thread of its own, beside the need pass: both
@@ -1526,7 +1536,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 let schedule = scope.spawn(|| {
                     let t = Instant::now();
                     let levels = exec_schedule::build_with_merge(program, 1);
-                    (levels, t.elapsed().as_secs_f64())
+                    (Arc::new(levels), t.elapsed().as_secs_f64())
                 });
                 let t = Instant::now();
                 let need = Self::need_of_pieced(program, group_at);
@@ -1534,12 +1544,12 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
                 let prebuilt = schedule
                     .join()
                     .map_err(|_| LfmExecError::Internal("the schedule's thread panicked"))?;
-                Ok::<_, LfmExecError>((need, need_pass, Some(prebuilt)))
+                Ok::<_, LfmExecError>((Arc::new(need), need_pass, Some(prebuilt), None))
             })?
         } else {
             let t = Instant::now();
             let need = Self::need_of_pieced(program, group_at);
-            (need, t.elapsed().as_secs_f64(), None)
+            (Arc::new(need), t.elapsed().as_secs_f64(), None, None)
         };
         let mut streamed = Self::start(
             program,
@@ -1550,6 +1560,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             lean_tap,
             bucketed,
             prebuilt,
+            in_order_buckets,
             setup_fast,
             in_order,
         )?;
@@ -1591,15 +1602,16 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
 
 /// A pieced execution's setup made before its program's columns are compiled, from the
 /// instructions alone ([`pieced_setup`]): each instruction's groups (the need pass) and the level
-/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`]. Cloned for route 2's level-1
-/// program cache (one setup a tuple, [`super::program_cache`]).
+/// schedule, for [`StreamedExecution::new_pieced_in_order_beside`]. The resident cache shares
+/// these immutable buffers and the in-order buckets with each proof.
 #[derive(Clone)]
 pub struct PiecedSetup {
     pieces: Vec<ArenaPiece>,
-    need: Vec<u64>,
+    need: Arc<Vec<u64>>,
     need_pass: f64,
     schedule: exec_schedule::ScheduleBeside,
     schedule_secs: f64,
+    in_order_buckets: Arc<OnceLock<Arc<WaveBuckets>>>,
 }
 
 /// [`StreamedExecution`]'s pieced setup (the schedule on a thread of its own beside the need
@@ -1644,10 +1656,11 @@ pub fn pieced_setup(instrs: &[Instr], num_addrs: u64, pieces: Vec<ArenaPiece>) -
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         PiecedSetup {
             pieces,
-            need,
+            need: Arc::new(need),
             need_pass,
             schedule,
             schedule_secs,
+            in_order_buckets: Arc::default(),
         }
     })
 }
@@ -1683,13 +1696,14 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     #[allow(clippy::too_many_arguments)]
     fn start(
         program: &'p LfmProgram,
-        need: Vec<u64>,
+        need: Arc<Vec<u64>>,
         group_of: Vec<usize>,
         pieces: Vec<ArenaPiece>,
         groups: u64,
         lean_tap: bool,
         bucketed: bool,
-        prebuilt: Option<(LevelSchedule, f64)>,
+        prebuilt: Option<(Arc<LevelSchedule>, f64)>,
+        in_order_buckets: Option<Arc<WaveBuckets>>,
         cached_buckets: bool,
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
@@ -1700,20 +1714,26 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             None => {
                 let levels = exec_schedule::build_with_merge(program, 1);
                 let secs = t.elapsed().as_secs_f64();
-                (levels, secs)
+                (Arc::new(levels), secs)
             }
         };
         let t_buckets = Instant::now();
         let buckets = bucketed.then(|| {
-            if in_order {
-                WaveBuckets::build_in_order(&need, cached_buckets)
-            } else {
-                WaveBuckets::build(&levels, &need, cached_buckets)
-            }
+            in_order_buckets.unwrap_or_else(|| {
+                Arc::new(if in_order {
+                    WaveBuckets::build_in_order(&need, cached_buckets)
+                } else {
+                    WaveBuckets::build(&levels, &need, cached_buckets)
+                })
+            })
         });
         let bucket_build = t_buckets.elapsed().as_secs_f64();
         // Bucketed, the waves read the buckets' sets, never `need` again.
-        let need = if bucketed { Vec::new() } else { need };
+        let need = if bucketed {
+            Vec::new()
+        } else {
+            Arc::unwrap_or_clone(need)
+        };
         let mut split = ExecSplit {
             depth_pass: schedule_secs,
             levels: levels.levels(),
@@ -1826,7 +1846,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
     /// Runs the instructions whose groups have all landed and had not all
     /// landed `before` (every instruction that reads no arena, at `None`).
     fn wave(&mut self, before: Option<u64>) -> Result<(), LfmExecError> {
-        if self.buckets.as_ref().is_some_and(WaveBuckets::in_order) {
+        if self.buckets.as_deref().is_some_and(WaveBuckets::in_order) {
             return self.wave_in_order(before);
         }
         if self.buckets.is_some() {
