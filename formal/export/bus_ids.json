@@ -6,5 +6,6 @@
  "HWSL": 9,
  "COMMIT": 21,
  "BYTE_ALU": 24,
+ "BRANCH": 17,
  "ARE_BYTES": 0,
  "ALU": 25}
