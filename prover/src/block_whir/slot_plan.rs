@@ -213,7 +213,7 @@ pub(crate) fn layout(tabs: &[(usize, usize)], h: Option<usize>) -> (usize, usize
     (h, (poly + 1) as usize, (poly + 1) << h)
 }
 
-fn is_page_or_fixed(kind: &str) -> bool {
+pub(crate) fn is_page_or_fixed(kind: &str) -> bool {
     PAGES.contains(&kind) || FIXED.contains(&kind)
 }
 

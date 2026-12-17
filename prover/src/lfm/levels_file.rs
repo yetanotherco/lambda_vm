@@ -266,7 +266,7 @@ impl BlockLevelsFile {
         compression: ProofCompression,
         version: u8,
     ) -> Result<Vec<u8>, String> {
-        if statement.split.is_some() != (version == super::last_level::FIXED_PAIR_FILE_VERSION) {
+        if statement.split.is_some() != super::last_level::is_fixed_pair_version(version) {
             return Err(format!(
                 "a block file of version {version:#x} with{} a pair's split record",
                 if statement.split.is_some() { "" } else { "out" }
@@ -302,11 +302,10 @@ impl BlockLevelsFile {
             &self.statement,
             &self.last_level,
             compression,
-            if self.statement.split.is_some() {
-                super::last_level::FIXED_PAIR_FILE_VERSION
-            } else {
-                super::last_level::FIXED_FILE_VERSION
-            },
+            super::last_level::fixed_outer_version(
+                self.committed_final(),
+                self.statement.split.is_some(),
+            ),
         )
     }
 
@@ -316,27 +315,37 @@ impl BlockLevelsFile {
         bytes: &[u8],
         expected: Option<ProofCompression>,
     ) -> Result<(ProofCompression, Self), String> {
-        #[cfg(test)]
-        let version = if super::last_level::test_fixed::ignores_version() {
-            bytes
-                .get(FILE_MAGIC.len())
-                .copied()
-                .unwrap_or(super::last_level::FIXED_FILE_VERSION)
-        } else {
-            super::last_level::FIXED_FILE_VERSION
+        use super::last_level::{
+            FIXED_COMMITTED_FILE_VERSION, FIXED_COMMITTED_PAIR_FILE_VERSION, FIXED_FILE_VERSION,
+            fixed_file_body, is_fixed_file_version,
         };
+        let version = bytes
+            .get(FILE_MAGIC.len())
+            .copied()
+            .unwrap_or(FIXED_FILE_VERSION);
+        #[cfg(test)]
+        let ignore_version = super::last_level::test_fixed::ignores_version();
         #[cfg(not(test))]
-        let version = super::last_level::FIXED_FILE_VERSION;
-        // A pair's fixed file names itself by its version; the reader takes either.
-        let version =
-            if bytes.get(FILE_MAGIC.len()) == Some(&super::last_level::FIXED_PAIR_FILE_VERSION) {
-                super::last_level::FIXED_PAIR_FILE_VERSION
-            } else {
-                version
-            };
+        let ignore_version = false;
+        let version = if ignore_version || is_fixed_file_version(version) {
+            version
+        } else {
+            FIXED_FILE_VERSION
+        };
         let (compression, file) = Self::read_published(bytes, expected, version)?;
-        super::last_level::fixed_file_body(&file.last_level, compression)?;
+        fixed_file_body(&file.last_level, compression)?;
+        let committed = matches!(
+            version,
+            FIXED_COMMITTED_FILE_VERSION | FIXED_COMMITTED_PAIR_FILE_VERSION
+        );
+        if !ignore_version && file.committed_final() != committed {
+            return Err("the fixed proof's inner and outer versions disagree".into());
+        }
         Ok((compression, file))
+    }
+
+    pub(crate) fn committed_final(&self) -> bool {
+        self.last_level.get(4) == Some(&super::last_level::FIXED_COMMITTED_FILE_VERSION)
     }
 
     /// Read a version-0x84 published range archive.
@@ -416,7 +425,7 @@ impl BlockLevelsFile {
             ));
         }
         let mut statement = take_statement(&mut reader)?;
-        if version == super::last_level::FIXED_PAIR_FILE_VERSION {
+        if super::last_level::is_fixed_pair_version(version) {
             statement.split = Some(take_split(&mut reader)?);
         }
         let last_level = reader.rest().to_vec();

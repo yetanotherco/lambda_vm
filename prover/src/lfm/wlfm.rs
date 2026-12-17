@@ -194,6 +194,10 @@ pub enum WlfmPrep {
     /// binding is [`Self::Stacked`]'s: the roots are derived from the program,
     /// folded into the identity and held by a parent as constants.
     Closing,
+    /// [`Self::Closing`] verified by the HOST (route 2's fixed chain's last level, lane 125): the
+    /// same one closing stack, opened once on the closing fork against roots the verifier holds as
+    /// key constants, so the verifier holds no column and derives none. Host-only levers allowed.
+    ClosingHost,
 }
 
 impl WlfmPrep {
@@ -210,6 +214,12 @@ impl WlfmPrep {
     /// ([`Self::Digested`], [`Self::EvaluatedBound`]).
     pub const fn is_bound(self) -> bool {
         matches!(self, Self::Digested | Self::EvaluatedBound)
+    }
+
+    /// Whether the prefix is on one closing stack opened once on the closing fork
+    /// ([`Self::Closing`], [`Self::ClosingHost`]).
+    pub const fn is_closing(self) -> bool {
+        matches!(self, Self::Closing | Self::ClosingHost)
     }
 }
 
@@ -752,7 +762,10 @@ pub fn wlfm_config_levers(
         grind,
         ..
     } = *levers;
-    let host_only = matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound);
+    let host_only = matches!(
+        prep,
+        WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound | WlfmPrep::ClosingHost
+    );
     if !host_only && (shrink.is_some() || rate == WlfmRate::Eight || argue_bin.is_some()) {
         return Err("an explicit shrink or blowup 8 requires a host-verified level".into());
     }
@@ -1214,7 +1227,7 @@ pub(crate) fn closing_artifacts_from_shape(
     rounds: Option<u8>,
     roots: Vec<Commitment>,
 ) -> Result<WlfmArtifacts, String> {
-    if levers.prep != WlfmPrep::Closing {
+    if !levers.prep.is_closing() {
         return Err("a stated level shape is a closing level's".into());
     }
     if !stated_heights_within_format(&lfm_chunks, &b3l) {
@@ -1377,7 +1390,7 @@ impl WlfmArtifacts {
     pub fn derived_roots(&self) -> Vec<Commitment> {
         // The closing stack's roots are constants of the identity; the roots
         // block absorbs none of them (its opening runs on the closing fork).
-        if self.prep == WlfmPrep::Closing {
+        if self.prep.is_closing() {
             return Vec::new();
         }
         self.stacks
@@ -2231,7 +2244,7 @@ pub fn check_coverage_for(
     sizes: &[usize],
     stacks: &[(usize, &[(usize, usize)])],
 ) -> Result<(), String> {
-    if prep == WlfmPrep::Closing {
+    if prep.is_closing() {
         check_closing_coverage(counts, sizes, stacks)
     } else {
         check_coverage(counts, sizes, stacks)
@@ -3474,7 +3487,7 @@ pub(crate) fn prepare_wlfm_built(
         });
     }
     let stacks_from = std::time::Instant::now();
-    let stacks = if prep == WlfmPrep::Closing {
+    let stacks = if prep.is_closing() {
         // One stack over every table, in table order, laid under the level's
         // cap; it belongs to the closing fork (index = the group count).
         let all: Vec<u32> = group_lists.concat();
@@ -4256,8 +4269,13 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ONCE": the closing stack is the prefix's only commitment, no group's
     // stack holds it ([`stacked_shapes`]), so a layout from before cannot
     // share an identity with this one even where the cut is unchanged.
-    if a.prep == WlfmPrep::Closing {
+    if a.prep.is_closing() {
         h.update(b"CLOSING PREFIX ONCE");
+    }
+    // Lane 125: a closing level the host verifies (route 2's fixed last level) never shares an
+    // identity with a closing level a parent verifies in-guest.
+    if a.prep == WlfmPrep::ClosingHost {
+        h.update(b"CLOSING HOST");
     }
     crate::b2h::bind_node(h)
 }
@@ -5216,7 +5234,7 @@ fn prove_traces_under(
     let artifacts = &build.artifacts;
     // PoC (G2): a closing level's one stack is opened after the last group,
     // so the group pipeline runs as with no prepared stack at all.
-    let closing = artifacts.prep == WlfmPrep::Closing;
+    let closing = artifacts.prep.is_closing();
     let pipeline: &[WlfmPrepared] = if closing { &[] } else { stacks };
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
@@ -6089,7 +6107,7 @@ fn verifier_frame_as(
             }
             check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
         }
-        WlfmPrep::Closing => {
+        WlfmPrep::Closing | WlfmPrep::ClosingHost => {
             if !artifacts.evaluated.is_empty() {
                 return Err("closing artifacts carry evaluated columns".into());
             }
@@ -6171,7 +6189,7 @@ pub(crate) fn verify_wlfm_with(
             WlfmPrep::Stacked => layout.statement_with_prepared_prefix(count),
             // The closing opening settles the prefix after the groups: the
             // argue fixes no column, and each table's claim is kept.
-            WlfmPrep::Closing => layout.statement(),
+            WlfmPrep::Closing | WlfmPrep::ClosingHost => layout.statement(),
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
             WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
@@ -6191,7 +6209,7 @@ pub(crate) fn verify_wlfm_with(
         })
         .collect();
     let derived = artifacts.derived_roots();
-    if artifacts.prep == WlfmPrep::Closing {
+    if artifacts.prep.is_closing() {
         // Review R-G2 L1: every closing table's prefix is its first `count` columns.
         for (t, _, count) in artifacts.digested_tables() {
             check_closing_prefix(t, &table_layouts[t], count)?;
@@ -6561,7 +6579,7 @@ fn verify_block_under(
     // Review R-G2 L2: a closing level's statements fix no prefix column (`layout.statement()`);
     // its prefix is checked only by the closing opening after this ([`verify_closing`]). A caller
     // that does not run it is refused here, by name.
-    if artifacts.prep == WlfmPrep::Closing && !closing_follows {
+    if artifacts.prep.is_closing() && !closing_follows {
         return Err(
             "a closing level reached the block check without its closing check: refused".into(),
         );
@@ -6582,7 +6600,7 @@ fn verify_block_under(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
-    let closing = artifacts.prep == WlfmPrep::Closing;
+    let closing = artifacts.prep.is_closing();
     multilinear_block::block_verify_observed::<F, E, multilinear::whir_hash::WhirSponge>(
         &proof.proof,
         &proof.commit_ood,
@@ -7312,7 +7330,7 @@ pub fn stacked_shapes(
     shapes: &[(usize, usize)],
     counts: &[usize],
 ) -> Result<Vec<(usize, usize)>, String> {
-    if prep != WlfmPrep::Closing {
+    if !prep.is_closing() {
         return Ok(shapes.to_vec());
     }
     if shapes.len() != counts.len() {
@@ -7364,7 +7382,7 @@ pub fn group_sizes(
 ) -> Result<Vec<usize>, String> {
     let stacked = stacked_shapes(prep, shapes, counts)?;
     let max = wlfm_group_polys();
-    if !(CLOSING_CUT_FULL && prep == WlfmPrep::Closing) {
+    if !(CLOSING_CUT_FULL && prep.is_closing()) {
         return multilinear_block::block_groups(&stacked, cap, max).map_err(|e| format!("{e:?}"));
     }
     let polys = |s: &[(usize, usize)]| -> Result<usize, String> {
@@ -7392,7 +7410,7 @@ pub fn group_sizes(
 /// `outside` counts): the AIRs' preprocessed counts on a closing level, none
 /// (empty) elsewhere. The complement of [`stacked_shapes`]' kept range.
 pub fn outside_counts(prep: WlfmPrep, counts: &[usize]) -> Vec<usize> {
-    if prep == WlfmPrep::Closing {
+    if prep.is_closing() {
         counts.to_vec()
     } else {
         Vec::new()

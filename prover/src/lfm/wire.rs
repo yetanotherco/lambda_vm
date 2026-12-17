@@ -805,6 +805,10 @@ pub(crate) struct TightShape {
     groups: Vec<Vec<(usize, usize)>>,
     argues: Vec<TightArgue>,
     config: multilinear::whir_chain::ChainConfig,
+    /// Lane 125: a host-verified closing level's ([`super::wlfm::WlfmPrep::ClosingHost`]) one
+    /// closing opening's chains, from the key's closing stack layout; empty under an evaluated
+    /// preparation (today's bytes).
+    closing: Vec<(usize, usize)>,
 }
 
 impl TightShape {
@@ -820,8 +824,9 @@ impl TightShape {
         else {
             return Err("tight proof encoding needs batched argues".into());
         };
-        if !artifacts.prep.is_evaluated()
-            || !artifacts.stacks.is_empty()
+        let closing_host = artifacts.prep == super::wlfm::WlfmPrep::ClosingHost;
+        if !(artifacts.prep.is_evaluated() && artifacts.stacks.is_empty()
+            || closing_host && artifacts.stacks.len() <= 1)
             || !matches!(config.format.rounds, RoundForm::Whir(_))
         {
             return Err("tight proof encoding needs the evaluated BLAKE3 round form".into());
@@ -829,12 +834,36 @@ impl TightShape {
         let airs = artifacts.airs();
         let refs = airs.air_refs();
         let shapes = artifacts.shapes(&airs);
+        // The groups' layouts over what each group stacks (the full shapes but on a closing
+        // level, whose prefix is on the closing stack only).
+        let stacked = artifacts.stacked_shapes(&airs)?;
         let layouts = stark::multilinear_table::global_layouts(
-            &shapes,
+            &stacked,
             &artifacts.sizes,
             config.format.stack,
         )
         .map_err(|e| format!("tight stack layout: {e:?}"))?;
+        // The closing stack's layout from the shape alone (a prebuild has no stack yet; the
+        // depth-3 guard sizes one), and the committed stack's when there is one.
+        let closing = if closing_host {
+            let (_, layout) = super::wlfm::closing_stack_layout(
+                &artifacts.counts,
+                &artifacts.table_num_vars,
+                &config,
+            )?;
+            if let [stack] = artifacts.stacks.as_slice()
+                && (stack.layout.num_polys(), stack.layout.n_stack())
+                    != (layout.num_polys(), layout.n_stack())
+            {
+                return Err("the closing stack's layout is not its shape's".into());
+            }
+            index_chains(layout.num_polys(), config.format.group)
+                .into_iter()
+                .map(|run| (layout.n_stack(), run.len()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut roots = 0;
         let mut answers = 0;
         let mut groups = Vec::with_capacity(layouts.len());
@@ -920,6 +949,7 @@ impl TightShape {
             groups,
             argues,
             config,
+            closing,
         })
     }
 }
@@ -1375,9 +1405,10 @@ pub(crate) fn encode_tight_parts(
 ) -> Result<(Vec<u8>, TightParts), String> {
     use math::field::traits::IsPrimeField;
     use multilinear::whir_chain::Round0Trees;
+    let closings = usize::from(!shape.closing.is_empty());
     if !proof.proof.tables.is_empty()
         || proof.proof.preprocessed.is_some()
-        || !proof.prepared.is_empty()
+        || proof.prepared.len() != closings
     {
         return Err("tight proof carries data outside the evaluated batched format".into());
     }
@@ -1423,6 +1454,21 @@ pub(crate) fn encode_tight_parts(
     for (argue, shape) in proof.argues.iter().zip(&shape.argues) {
         shape.put(argue, &mut out)?;
     }
+    // Lane 125: a host-verified closing level's one closing opening, its chains at the key's
+    // closing layout.
+    if let [opening] = proof.prepared.as_slice() {
+        expect_size("closing chains", opening.polys.len(), shape.closing.len())?;
+        let joint = shape.config.format.round0 == Round0Trees::One;
+        for (chain, &(vars, width)) in opening.polys.iter().zip(&shape.closing) {
+            let rounds = tight_rounds(&shape.config, vars, width)?;
+            expect_size("WHIR rounds", chain.rounds.len(), rounds.len())?;
+            for (r, (round_shape, round)) in rounds.iter().zip(&chain.rounds).enumerate() {
+                round_shape.put(round, r == 0, width, joint, &mut out)?;
+            }
+            out.acc.chains += 1;
+            part!(out, final_value, chain.final_value.put(&mut out));
+        }
+    }
     part!(
         out,
         answers,
@@ -1452,7 +1498,7 @@ pub(crate) fn tight_bytes_max(
         ..TightParts::default()
     };
     let joint = shape.config.format.round0 == Round0Trees::One;
-    for group in &shape.groups {
+    for group in shape.groups.iter().chain(std::iter::once(&shape.closing)) {
         for &(vars, width) in group {
             p.chains += 1;
             for (r, round) in tight_rounds(&shape.config, vars, width)?.iter().enumerate() {
@@ -1857,6 +1903,26 @@ pub(crate) fn decode_tight(
         .iter()
         .map(|shape| shape.take(&mut r))
         .collect::<Result<_, _>>()?;
+    let prepared = if shape.closing.is_empty() {
+        Vec::new()
+    } else {
+        let polys = shape
+            .closing
+            .iter()
+            .map(|&(vars, width)| {
+                let rounds = tight_rounds(&shape.config, vars, width)?
+                    .iter()
+                    .enumerate()
+                    .map(|(at, shape)| shape.take(&mut r, at == 0, width, joint))
+                    .collect::<Result<_, _>>()?;
+                Ok(ChainProof {
+                    rounds,
+                    final_value: FEE::get(&mut r)?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        vec![StackedProof { polys }]
+    };
     let commit_ood = take_exact(&mut r, shape.answers)?;
     r.finish()?;
     Ok(WlfmProof {
@@ -1867,7 +1933,7 @@ pub(crate) fn decode_tight(
             preprocessed: None,
         },
         argues,
-        prepared: Vec::new(),
+        prepared,
         commit_ood,
         public_words,
     })
@@ -2107,6 +2173,7 @@ mod state_width_tests {
             groups: Vec::new(),
             argues: Vec::new(),
             config: crate::block_whir::BlockFormat::DEFAULT.chain_config(&[]),
+            closing: Vec::new(),
         };
         let file = encode_tight(&proof, &shape, &derived, state.clone()).expect("encodes");
         assert_eq!(

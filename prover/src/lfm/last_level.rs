@@ -675,16 +675,37 @@ pub const LAST_FILE_VERSION_COMPRESSION_EARLIER: u8 = 5;
 /// today's file by version ([`fixed_file_body`], [`super::levels_file::BlockLevelsFile::from_fixed_published`]).
 pub const FIXED_FILE_VERSION: u8 = 6;
 
-/// Route 2's fixed-chain file of a two-machine pair: [`FIXED_FILE_VERSION`]'s layout, its statement
-/// followed by the pair's split record (`slot_plan::Split`, 5 bytes, never all zero). The inner last
-/// level keeps [`FIXED_FILE_VERSION`]'s header.
+/// The fixed outer envelope for a pair. The inner version remains 6.
 pub const FIXED_PAIR_FILE_VERSION: u8 = 8;
 
-/// Whether an outer file version is one of route 2's fixed-chain files ([`FIXED_FILE_VERSION`] or
-/// [`FIXED_PAIR_FILE_VERSION`]): the only outer headers that may name c5w3's code (review
-/// R-160-C5W3 F1). Ordinary and range versions are not.
+/// The separate-prefix-opening format. Version 9 was used by the earlier experiment.
+pub(crate) const FIXED_COMMITTED_FILE_VERSION: u8 = 10;
+
+/// The pair envelope for the separate-prefix-opening format. The inner version is 10.
+pub(crate) const FIXED_COMMITTED_PAIR_FILE_VERSION: u8 = 11;
+
+pub(crate) const fn fixed_outer_version(committed: bool, pair: bool) -> u8 {
+    match (committed, pair) {
+        (false, false) => FIXED_FILE_VERSION,
+        (false, true) => FIXED_PAIR_FILE_VERSION,
+        (true, false) => FIXED_COMMITTED_FILE_VERSION,
+        (true, true) => FIXED_COMMITTED_PAIR_FILE_VERSION,
+    }
+}
+
+pub(crate) const fn is_fixed_pair_version(version: u8) -> bool {
+    version == FIXED_PAIR_FILE_VERSION
+        || (cfg!(feature = "route2-160") && version == FIXED_COMMITTED_PAIR_FILE_VERSION)
+}
+
+pub(crate) const fn is_fixed_inner_version(version: u8) -> bool {
+    version == FIXED_FILE_VERSION
+        || (cfg!(feature = "route2-160") && version == FIXED_COMMITTED_FILE_VERSION)
+}
+
+/// Only fixed outer headers may name the c5w3 compression code.
 pub(crate) const fn is_fixed_file_version(version: u8) -> bool {
-    version == FIXED_FILE_VERSION || version == FIXED_PAIR_FILE_VERSION
+    is_fixed_inner_version(version) || is_fixed_pair_version(version)
 }
 
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
@@ -1030,8 +1051,17 @@ pub(crate) fn encode_wrap(
 /// ([`encode_wrap`] with no digested words): [`FIXED_FILE_VERSION`]'s header, a point-set count
 /// of zero, the body.
 pub(crate) fn fixed_file(compression: ProofCompression, body: &[u8]) -> Result<Vec<u8>, String> {
+    fixed_file_with_final(compression, body, false)
+}
+
+pub(crate) fn fixed_file_with_final(
+    compression: ProofCompression,
+    body: &[u8],
+    committed: bool,
+) -> Result<Vec<u8>, String> {
     let mut file = LAST_FILE_MAGIC.to_vec();
-    file.extend_from_slice(&[FIXED_FILE_VERSION, compression.code(), TIGHT_WIRE_CODE]);
+    let version = fixed_outer_version(committed, false);
+    file.extend_from_slice(&[version, compression.code(), TIGHT_WIRE_CODE]);
     put_group_point_sets(&mut file, &[])?;
     file.extend_from_slice(body);
     Ok(file)
@@ -1040,14 +1070,16 @@ pub(crate) fn fixed_file(compression: ProofCompression, body: &[u8]) -> Result<V
 /// Closing chain piece 4: the fixed file's tight last proof, refused unless the header is
 /// [`FIXED_FILE_VERSION`]'s at `expected` and the file carries no group-point set.
 pub(crate) fn fixed_file_body(file: &[u8], expected: ProofCompression) -> Result<&[u8], String> {
+    let version = file.get(4).copied().unwrap_or(FIXED_FILE_VERSION);
     #[cfg(test)]
-    let version = if test_fixed::ignores_version() {
-        file.get(4).copied().unwrap_or(FIXED_FILE_VERSION)
+    let accepts_version = test_fixed::ignores_version() || is_fixed_inner_version(version);
+    #[cfg(not(test))]
+    let accepts_version = is_fixed_inner_version(version);
+    let version = if accepts_version {
+        version
     } else {
         FIXED_FILE_VERSION
     };
-    #[cfg(not(test))]
-    let version = FIXED_FILE_VERSION;
     let rest = compression_file_parts(file, expected, version)?;
     let (sets, body) = take_group_point_sets(rest, 0, 0)
         .map_err(|e| format!("the fixed file carries group-point sets: {e}"))?;
@@ -1098,7 +1130,7 @@ pub(crate) fn compression_file_parts(
         ));
     }
     // The fixed chain's file (its version) may name c5w3; an ordinary or range file never does.
-    let actual = if version == FIXED_FILE_VERSION {
+    let actual = if is_fixed_inner_version(version) {
         ProofCompression::from_fixed_compression_code(header[5])?
     } else {
         ProofCompression::from_compression_code(header[5])?

@@ -195,6 +195,9 @@ fn child_frame(
                     .into(),
             );
         }
+        WlfmPrep::ClosingHost => {
+            return Err("a W-leg never verifies a host-verified closing level".into());
+        }
     }
     use super::wlfm::WlfmRate;
     if a.argue_bin.is_some() || a.shrink.is_some() || matches!(a.rate, WlfmRate::Eight) {

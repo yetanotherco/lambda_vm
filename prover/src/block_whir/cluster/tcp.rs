@@ -598,12 +598,15 @@ pub(crate) const FIXED_PREFER: u8 = 1;
 pub(crate) const FIXED_REQUIRE: u8 = 2;
 
 /// [`Start::fixed`]'s byte of a fixed request.
-pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> u8 {
+pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> Result<u8, Error> {
     use crate::lfm::levels::FixedRequest;
     match fixed {
-        FixedRequest::Off => FIXED_OFF,
-        FixedRequest::Prefer => FIXED_PREFER,
-        FixedRequest::Require => FIXED_REQUIRE,
+        FixedRequest::Off => Ok(FIXED_OFF),
+        FixedRequest::Prefer => Ok(FIXED_PREFER),
+        FixedRequest::Require => Ok(FIXED_REQUIRE),
+        FixedRequest::RequireCommitted => {
+            Err(fail("committed-final proving requires the solo route"))
+        }
     }
 }
 
@@ -4550,6 +4553,7 @@ pub(crate) fn prove_range_levels(
     // `windows auto` / `windows staged`: the count pass starts at
     // `input-checked`, while the workers connect ([`EarlyPass`]).
     // A pair-fixed attempt's cut lies on the 12-window grid (a parameter of its placement).
+    let fixed_wire = fixed_byte(fixed)?;
     let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit)
         .with_grid(fixed != crate::lfm::levels::FixedRequest::Off);
     std::thread::scope(|outer| {
@@ -4582,7 +4586,7 @@ pub(crate) fn prove_range_levels(
                 }
             },
             true,
-            fixed_byte(fixed),
+            fixed_wire,
         )?;
         let mut close = CloseOnDrop(&coordinator.peers);
         let (result, cycles) = prove_ranges_as(

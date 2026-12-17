@@ -420,7 +420,9 @@ fn derive(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     s0: &crate::block_whir::OwnedBlockStatement,
-    compression: crate::lfm::last_level::ProofCompression,
+    requested: crate::lfm::last_level::ProofCompression,
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    committed: bool,
 ) -> Result<Derived, String> {
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
@@ -451,8 +453,16 @@ fn derive(
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
     // The chain is asked for the compression the entry's final is selected from (c5w3's: 5), so
     // the c5w3 selector decides again here (the key build and `--check-key` alike).
-    let chain = crate::lfm::levels::fixed_chain(elf, format, s0.view(), compression.requested())?;
-    if chain.compression != compression {
+    let chain = crate::lfm::levels::fixed_chain_with_final(
+        elf,
+        format,
+        s0.view(),
+        requested.requested(),
+        committed,
+    )?;
+    if let Some(compression) = expected
+        && chain.compression != compression
+    {
         return Err(format!(
             "the key build: S0's fixed chain ends in compression {}, not {} (the c5w3 selector)",
             chain.compression, compression
@@ -499,6 +509,7 @@ fn derive(
 /// (ELF, S0): S0 admitted through both front ends, the fixed chain to the wrap, every record of the
 /// entry from them. The last-level section is S0's statement (the lead's ruling: the loader
 /// re-derives the chain, no column is stored). `block` and `builder` are provenance only.
+#[cfg(test)]
 pub(crate) fn build_entry(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
@@ -513,8 +524,37 @@ pub(crate) fn build_entry(
     ),
     String,
 > {
+    build_entry_for(
+        elf,
+        format,
+        s0,
+        compression,
+        Some(compression),
+        false,
+        block,
+        builder,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_entry_for(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    requested: crate::lfm::last_level::ProofCompression,
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    committed: bool,
+    block: u64,
+    builder: &[u8],
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::levels::FixedChain,
+    ),
+    String,
+> {
     use crate::lfm::route2_key::{FixedKeyEntry, LevelRecord, Provenance, format_words};
-    let d = derive(elf, format, s0, compression)?;
+    let d = derive(elf, format, s0, requested, expected, committed)?;
     let (format_tag, format_full) = format_words(format);
     let levels: Vec<LevelRecord> = d
         .chain
@@ -530,7 +570,7 @@ pub(crate) fn build_entry(
         format_full,
         options: options_text(format),
         elf_digest: d.elf_digest,
-        compression,
+        compression: d.chain.compression,
         tuple: d.tuple,
         profile: d.profile,
         frame: d.frame,
@@ -550,7 +590,7 @@ pub(crate) fn build_entry(
         last_id: d.chain.last.program_id,
         last_level: crate::lfm::levels_file::statement_bytes(s0)?,
         // Lane 125: the level below the last, so a verifier builds the last level from it alone.
-        prev_shape: if cfg!(feature = "blake2b-320") {
+        prev_shape: if cfg!(feature = "blake2b-320") && !committed {
             d.chain.prev.as_ref().map(|p| {
                 crate::lfm::route2_key::PrevShape::of(
                     p,
@@ -561,6 +601,8 @@ pub(crate) fn build_entry(
         } else {
             None
         },
+        #[cfg(feature = "blake2b-320")]
+        last_shape: committed.then(|| crate::lfm::route2_key::LastShape::of(&d.chain.last)),
         // Review F1: the writing build's chain-code stamp (160 only; not written at 128).
         chain_code: if cfg!(feature = "blake2b-320") {
             crate::lfm::route2_key::chain_code()
@@ -601,7 +643,14 @@ pub(crate) fn load_entry(
         compression,
     )?;
     let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
-    let d = derive(elf, format, &s0, compression)?;
+    let d = derive(
+        elf,
+        format,
+        &s0,
+        compression,
+        Some(compression),
+        e.committed_final(),
+    )?;
     let named =
         |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");
     if d.elf_digest != elf_digest {
@@ -639,7 +688,7 @@ pub(crate) fn load_entry(
     // Lane 125: the audit of the stated level below the last: the last level the keyed load builds
     // from it must be the re-derived one, columns included.
     // Review F4: the stated level itself, field by field, is the derivation's (not only its outcome).
-    if cfg!(feature = "blake2b-320") {
+    if cfg!(feature = "blake2b-320") && !e.committed_final() {
         let want = d.chain.prev.as_ref().map(|p| {
             crate::lfm::route2_key::PrevShape::of(
                 p,
@@ -697,9 +746,9 @@ pub(crate) fn keyed_last(
     e: &crate::lfm::route2_key::FixedKeyEntry,
     compression: crate::lfm::last_level::ProofCompression,
 ) -> Result<Option<crate::lfm::wlfm::WlfmArtifacts>, String> {
-    let Some(shape) = &e.prev_shape else {
+    if e.prev_shape.is_none() && !e.committed_final() {
         return Ok(None);
-    };
+    }
     let n = e.provenance.levels.len();
     if n < 2 || usize::from(e.level_count) != n {
         return Err("the entry records no level below its last".into());
@@ -711,6 +760,43 @@ pub(crate) fn keyed_last(
             crate::lfm::levels::MAX_LEVELS
         ));
     }
+    #[cfg(feature = "blake2b-320")]
+    if let Some(shape) = &e.last_shape {
+        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::levels::{FIXED_DEPTH3_LEVEL, FIXED_WIDE_LEVEL, LevelStop};
+        let last = &e.provenance.levels[n - 1];
+        if last.id != e.last_id {
+            return Err("the entry's last level record is not its last identity".into());
+        }
+        let a = shape.artifacts(compression, n, last.roots.clone())?;
+        e.check_last_identity(&a.program_id)?;
+        let LevelStop::Wrap { polys } = compression.stop() else {
+            return Err("a committed final requires wrap compression".into());
+        };
+        if n < FIXED_DEPTH3_LEVEL
+            || !crate::lfm::levels::fits_wrap(&a, compression.last().rate, polys)?
+            || (n == FIXED_DEPTH3_LEVEL && !crate::lfm::levels::fixed_depth3_fits(&a)?)
+        {
+            return Err("the stated committed final does not fit its fixed wrap".into());
+        }
+        let wide = crate::lfm::levels::fixed_wide_final(
+            ProofCompression::Five.stop(),
+            ProofCompression::Five.last(),
+            crate::lfm::levels::ChainKind::FixedClosingHost,
+            n,
+            &a,
+        )?;
+        if (compression == ProofCompression::FiveWide && n != FIXED_WIDE_LEVEL)
+            || (compression.requested() == ProofCompression::Five
+                && wide.unwrap_or(ProofCompression::Five) != compression)
+        {
+            return Err("the stated committed final disagrees with the c5w3 selector".into());
+        }
+        return Ok(Some(a));
+    }
+    let Some(shape) = &e.prev_shape else {
+        return Ok(None);
+    };
     let prev = &e.provenance.levels[n - 2];
     // Review R-160-C5W3 F2: the last level is built from the profile the entry's final is selected
     // from (c5w3's: 5), so the c5w3 selector decides here too; its choice must be the entry's.
@@ -761,6 +847,17 @@ fn same_last(
         &b.b3l,
     ) {
         return Err("shape");
+    }
+    if a.stacks.len() != b.stacks.len()
+        || a.stacks.iter().zip(&b.stacks).any(|(x, y)| {
+            x.group != y.group
+                || x.tables != y.tables
+                || x.roots != y.roots
+                || format!("{:?}", x.layout) != format!("{:?}", y.layout)
+                || x.domain.log_size() != y.domain.log_size()
+        })
+    {
+        return Err("closing stack");
     }
     if a.evaluated.len() != b.evaluated.len()
         || a.evaluated.iter().zip(&b.evaluated).any(|(x, y)| {
