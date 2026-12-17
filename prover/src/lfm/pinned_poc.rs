@@ -184,7 +184,13 @@ pub(crate) fn pair_fixed_file(
 ) -> Result<Vec<u8>, String> {
     let last = run.levels.last().ok_or("no last level")?;
     let compression = super::levels::chain_compression(compression, &last.build.artifacts);
-    super::levels::fixed_file_of(&run.plan, &run.base_proof, &run.levels, &run.proofs, compression)
+    super::levels::fixed_file_of(
+        &run.plan,
+        &run.base_proof,
+        &run.levels,
+        &run.proofs,
+        compression,
+    )
 }
 
 pub fn pinned_poc_report(

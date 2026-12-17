@@ -610,9 +610,9 @@ pub(crate) fn fixed_byte(fixed: crate::lfm::levels::FixedRequest) -> Result<u8, 
         FixedRequest::RequireCommitted if crate::lfm::route2_fixed::INTEGRATED_FIXED_SUITE => {
             Ok(FIXED_REQUIRE_COMMITTED)
         }
-        FixedRequest::RequireCommitted => {
-            Err(fail("the committed final requires a supported fixed-key suite"))
-        }
+        FixedRequest::RequireCommitted => Err(fail(
+            "the committed final requires a supported fixed-key suite",
+        )),
     }
 }
 
