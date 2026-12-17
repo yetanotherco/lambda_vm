@@ -1248,15 +1248,23 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
 /// caps (63 fresh blocks: rank 1 reached 7,541 and rank 0 7,186 against tight caps of 4,007-9,622).
 pub(crate) const OVF_F_FLOOR: usize = 8_192;
 
-/// The 160-bit fixed verifier and Pair use the single F cap at every position. The legacy
-/// staircase takes [`tight_f_column_cap`], with [`OVF_F_FLOOR`] for Overflow's first two positions.
+/// PairSix's carried capacities, in the order of the six F groups.
+pub(crate) const PAIR_SIX_F_CAPS: [usize; 6] = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];
+
+/// The 160-bit fixed verifier generally uses one F cap. PairSix uses [`PAIR_SIX_F_CAPS`].
+/// The legacy staircase uses [`tight_f_column_cap`], with [`OVF_F_FLOOR`] for Overflow's first two positions.
 pub(crate) fn f_column_cap(
     profile: super::route2_routing::R2Profile,
     n_f: usize,
     pos: usize,
 ) -> usize {
     use super::route2_routing::R2Profile;
-    if cfg!(feature = "route2-160") || profile == R2Profile::Pair {
+    if profile == R2Profile::PairSix
+        && let Some(&cap) = PAIR_SIX_F_CAPS.get(pos)
+    {
+        return cap;
+    }
+    if cfg!(feature = "route2-160") || profile.is_pair() {
         return column_cap('F').expect("the F cap");
     }
     let tight = tight_f_column_cap(n_f, pos);
@@ -1327,6 +1335,13 @@ pub(crate) fn carried_caps_at(
     profile: super::route2_routing::R2Profile,
 ) -> Result<Vec<Option<usize>>, String> {
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
+    if profile == super::route2_routing::R2Profile::PairSix
+        && (!stair || n_f != PAIR_SIX_F_CAPS.len())
+    {
+        return Err(
+            "route 2: the PairSix profile takes exactly six F ranks in the staircase".into(),
+        );
+    }
     let last_k = crate::block_whir::slot_plan::last_k_of(classes);
     let mut f_rank = 0usize;
     let mut out = Vec::with_capacity(classes.len());

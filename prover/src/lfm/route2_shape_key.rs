@@ -180,7 +180,7 @@ fn representative(
     groups.push(page_group);
 
     // Use one terminal F group. The remaining non-page groups belong to the prefix.
-    let split = (profile == R2Profile::Pair).then_some([0, 0, 0, 0, 1]);
+    let split = profile.is_pair().then_some([0, 0, 0, 0, 1]);
     Ok(OwnedBlockStatement {
         groups,
         table_num_vars,
@@ -203,6 +203,11 @@ pub(super) fn statement_for_shape(
 ) -> Result<OwnedBlockStatement, String> {
     if tuple[5] != 1 || tuple[4] == 0 {
         return Err("a shape key needs one P group and at least one F group".into());
+    }
+    if profile == R2Profile::PairSix
+        && usize::from(tuple[4]) != super::route2_open::PAIR_SIX_F_CAPS.len()
+    {
+        return Err("a PairSix key requires exactly six F groups".into());
     }
     if tuple.iter().map(|&n| usize::from(n)).sum::<usize>() > format.max_groups {
         return Err("shape key: too many groups".into());
@@ -229,6 +234,18 @@ pub(super) fn statement_for_shape(
         }
         Ok(statement)
     };
+    if cfg!(feature = "route2-160") && profile == R2Profile::Pair && tuple[4] == 6 {
+        // A broad Pair specimen needs a rank that exceeds the PairSix carried cap.
+        let mut extra = vec![("CPU", 17), ("ECDAS", 14), ("ECDAS", 14), ("MUL", 14)];
+        extra.extend(std::iter::repeat_n(
+            ("KECCAK_RND", 16),
+            1 + usize::from(tuple[0] > 0),
+        ));
+        if tuple[0] > 0 {
+            extra.push(("LOCAL_BYTES", 16));
+        }
+        return admit(&extra);
+    }
     if profile != R2Profile::Overflow {
         return admit(&[]);
     }

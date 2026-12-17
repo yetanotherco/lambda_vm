@@ -146,9 +146,7 @@ pub(crate) fn route_caps_pair(class: char) -> Option<RouteCaps> {
     })
 }
 
-/// Whether a statement is a pair statement (it carries a split record): the [`R2Profile::Pair`]
-/// selector, ONE function for every entry point (the levels' derivation and governance, the key
-/// build, the fixed route): the statement carries the pair's split record.
+/// Whether the statement carries a split record, as used by the Pair profile selector.
 pub(crate) fn statement_pair(statement: &crate::block_whir::BlockStatement<'_>) -> bool {
     statement.split.is_some()
 }
@@ -165,17 +163,22 @@ pub(crate) enum R2Profile {
     #[default]
     Tight,
     Overflow,
-    /// A pair statement's (route 2 pair): F at [`route_caps_pair`], the single carried F cap.
-    /// Selected exactly when the statement carries a split ([`statement_pair`]).
+    /// A pair statement with F at [`route_caps_pair`] and a single carried cap for every F.
     Pair,
+    /// The Pair routing geometry with six smaller carried F caps, in rank order.
+    PairSix,
 }
 
-/// The profiles of this suite (every valid byte): selection takes [`R2Profile::Pair`] for a pair
-/// statement, else the first of the others in this order that admits. The 128-bit suite keeps the
-/// tight entry alone (its entries and programs stay byte for byte).
+/// The profiles this suite accepts. A Pair statement selects between the Pair profiles;
+/// a solo statement takes the first of the solo profiles that admits it.
 #[cfg(feature = "blake2b-320")]
-pub(crate) const R2_PROFILES: &[R2Profile] =
-    &[R2Profile::Tight, R2Profile::Overflow, R2Profile::Pair];
+pub(crate) const R2_PROFILES: &[R2Profile] = &[
+    R2Profile::Tight,
+    R2Profile::Overflow,
+    R2Profile::Pair,
+    #[cfg(feature = "route2-160")]
+    R2Profile::PairSix,
+];
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight];
 
@@ -186,6 +189,7 @@ impl R2Profile {
             Self::Tight => 0,
             Self::Overflow => 1,
             Self::Pair => 2,
+            Self::PairSix => 3,
         }
     }
 
@@ -198,12 +202,16 @@ impl R2Profile {
             .ok_or_else(|| format!("route 2: profile byte {b} is not this suite's"))
     }
 
+    pub(crate) fn is_pair(self) -> bool {
+        matches!(self, Self::Pair | Self::PairSix)
+    }
+
     /// Rule 5's caps (the rectangle).
     pub(crate) fn rect_caps(self) -> fn(char) -> Option<RouteCaps> {
         match self {
             Self::Tight => route_caps,
             Self::Overflow => route_caps_overflow,
-            Self::Pair => route_caps_pair,
+            Self::Pair | Self::PairSix => route_caps_pair,
         }
     }
 
@@ -212,7 +220,7 @@ impl R2Profile {
         match self {
             Self::Tight => route_caps_stair,
             Self::Overflow => route_caps_overflow,
-            Self::Pair => route_caps_pair,
+            Self::Pair | Self::PairSix => route_caps_pair,
         }
     }
 
@@ -249,10 +257,9 @@ impl R2Profile {
         Ok(())
     }
 
-    /// The statement's profile: [`Self::Pair`] for a pair statement (`pair`, [`statement_pair`]);
-    /// else the first of the one-machine profiles of [`R2_PROFILES`] that [`Self::admits`] it, else
-    /// the last of them (whose rules then refuse it by name). Never refuses: selection is not
-    /// enforcement. A suite without [`Self::Pair`] selects among the others for a pair statement too.
+    /// A Pair statement takes [`Self::PairSix`] if all six carried ranks fit, or [`Self::Pair`].
+    /// Solo statements take the first admitting solo profile. The last solo profile provides the
+    /// named refusal when none admits. The caller enforces the rules on the selected profile.
     pub(crate) fn select(
         pair: bool,
         classes: &[Option<char>],
@@ -260,9 +267,15 @@ impl R2Profile {
         routes: &[StreamRoute],
     ) -> Self {
         if pair && R2_PROFILES.contains(&Self::Pair) {
+            if R2_PROFILES.contains(&Self::PairSix)
+                && super::route2_open::carried_caps_at(classes, group_cols, true, Self::PairSix)
+                    .is_ok()
+            {
+                return Self::PairSix;
+            }
             return Self::Pair;
         }
-        let one_machine = || R2_PROFILES.iter().copied().filter(|&p| p != Self::Pair);
+        let one_machine = || R2_PROFILES.iter().copied().filter(|p| !p.is_pair());
         one_machine()
             .find(|p| p.admits(classes, group_cols, routes).is_ok())
             .or_else(|| one_machine().next_back())
@@ -7151,7 +7164,7 @@ mod profile_tests {
         assert!(carried_caps_at(&classes, &wide, true, R2Profile::Overflow).is_ok());
         let last = *R2_PROFILES
             .iter()
-            .rfind(|&&p| p != R2Profile::Pair)
+            .rfind(|p| !p.is_pair())
             .expect("a one-machine profile");
         let (selected, over_cap) = if cfg!(feature = "route2-160") {
             assert!(carried_caps_at(&classes, &wide, true, R2Profile::Tight).is_ok());
@@ -7191,6 +7204,40 @@ mod profile_tests {
         }
     }
 
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn six_f_pair_requires_each_carried_rank_to_fit() {
+        use super::super::route2_open::carried_caps_at;
+
+        let classes = [Some('F'); 6];
+        let limits = [4_096, 5_120, 5_120, 4_096, 5_120, 5_120];
+        let cols: Vec<_> = limits.into_iter().map(|cap| vec![cap]).collect();
+        assert_eq!(
+            R2Profile::select(true, &classes, &cols, &[]),
+            R2Profile::PairSix
+        );
+        let caps = carried_caps_at(&classes, &cols, true, R2Profile::PairSix).unwrap();
+        assert_eq!(caps, limits.map(Some));
+        for (rank, cap) in limits.into_iter().enumerate() {
+            let mut over = cols.clone();
+            over[rank][0] += 1;
+            let (rule, why) = R2Profile::PairSix.admits(&classes, &over, &[]).unwrap_err();
+            assert_eq!(rule, 6);
+            assert!(why.contains(&format!("F position {rank} of 6")));
+            assert!(why.contains(&format!("column cap {cap}")));
+            assert_eq!(
+                R2Profile::select(true, &classes, &over, &[]),
+                R2Profile::Pair
+            );
+            R2Profile::Pair.admits(&classes, &over, &[]).unwrap();
+        }
+        assert_eq!(
+            R2Profile::select(true, &classes[..5], &cols[..5], &[]),
+            R2Profile::Pair
+        );
+        assert!(!R2Profile::select(false, &classes, &cols, &[]).is_pair());
+    }
+
     /// Selection: a pair statement takes the pair profile whatever its shape (one the pair caps
     /// refuse too: its rules then refuse it by name); a one-machine statement never takes it, even
     /// one only the pair caps would admit.
@@ -7202,7 +7249,7 @@ mod profile_tests {
         let huge = vec![vec![20_000], vec![3_000], vec![3_000], vec![1_000]];
         let one_machine_last = *R2_PROFILES
             .iter()
-            .rfind(|&&p| p != R2Profile::Pair)
+            .rfind(|p| !p.is_pair())
             .expect("a one-machine profile");
         assert_ne!(
             R2Profile::select(false, &classes, &wide, &[]),
