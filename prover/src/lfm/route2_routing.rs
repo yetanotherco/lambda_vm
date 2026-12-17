@@ -771,6 +771,96 @@ pub(crate) fn push_routed_words(
     Ok(())
 }
 
+/// Replays the native first-fit planner for one-tree local members. The authenticated unary
+/// heights give each unit's cell count, saturated at the bin capacity. A full or oversized
+/// unit consumes a new bin. Bin positions are compacted in member order for the transcript.
+pub(crate) fn emit_local_first_fit(
+    b: &mut LfmBuilder,
+    presence: &[Felt],
+    unary: &[Vec<Felt>],
+    bin_log_cells: u8,
+    caps: RouteCaps,
+) -> (Vec<(Felt, Vec<RoutedPosition>, Vec<Felt>)>, Vec<Felt>) {
+    use crate::tables::types::FE;
+    assert!(
+        bin_log_cells <= 62,
+        "local first-fit counts fit in the base field"
+    );
+    assert_eq!(presence.len(), caps.units, "one presence per local slot");
+    assert_eq!(unary.len(), caps.units, "one height per local slot");
+    assert_eq!(caps.bins, caps.units, "enough bins for all singletons");
+    assert_eq!(caps.trees, caps.units, "enough positions for one full bin");
+    assert!(caps.stair.is_none(), "rectangular local route");
+    let zero = b.felt_const(FE::zero());
+    let one = b.felt_const(FE::one());
+    let boundary = b.felt_const(FE::from(3u64 << bin_log_cells));
+    let width = 2 * caps.slots + 2;
+    let sentinel = caps.positions() * width;
+    let mut starts = vec![b.felt_const(FE::from(sentinel as u64)); caps.units];
+    let mut used = vec![zero; caps.bins];
+    let mut positions = (0..caps.bins)
+        .map(|_| {
+            (0..caps.trees)
+                .map(|_| RoutedPosition {
+                    live: zero,
+                    id: zero,
+                    unary: vec![zero; 2 * caps.slots],
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    for (unit, (&present, height)) in presence.iter().zip(unary).enumerate() {
+        assert_eq!(
+            height.len(),
+            2 * caps.slots,
+            "the local height's unary width"
+        );
+        // 2^h = 1 + sum_{i<h} 2^i. Truncating the sum at the cap saturates the count.
+        let size = height
+            .iter()
+            .take(usize::from(bin_log_cells))
+            .enumerate()
+            .fold(present, |size, (i, &live)| {
+                let weight = b.felt_const(FE::from(1u64 << i));
+                b.mul_add(live, weight, size)
+            });
+        let unit_id = b.felt_const(FE::from(unit as u64));
+        let mut pending = present;
+        for (bin, (used, row)) in used.iter_mut().zip(&mut positions).enumerate() {
+            let total = b.add(*used, size);
+            // With total in [0, 2*cap], the bit at 2*cap is set iff total <= cap.
+            let slack = b.sub(boundary, total);
+            let bit = usize::from(bin_log_cells) + 1;
+            let fits = b.bit_dec(slack, bit + 1)[bit].as_felt();
+            let place = b.mul(pending, fits);
+            pending = b.sub(pending, place);
+            *used = b.mul_add(place, size, *used);
+            // Go backwards so each slot reads the previous occupancy of its predecessor.
+            for i in (0..row.len()).rev() {
+                let before = i.checked_sub(1).map_or(one, |j| row[j].live);
+                let pos = &mut row[i];
+                let free = b.sub(before, pos.live);
+                let take = b.mul(place, free);
+                pos.live = b.add(pos.live, take);
+                pos.id = b.mul_add(take, unit_id, pos.id);
+                for (cell, &live) in pos.unary.iter_mut().zip(height) {
+                    *cell = b.mul_add(take, live, *cell);
+                }
+                let index = caps.position_index(bin, i) * width;
+                let offset = b.felt_const(-FE::from((sentinel - index) as u64));
+                starts[unit] = b.mul_add(take, offset, starts[unit]);
+            }
+        }
+        b.assert_eq(pending, zero);
+    }
+    let heads = positions
+        .into_iter()
+        .map(|bin| (bin[0].live, bin, vec![zero]))
+        .collect();
+    (heads, starts)
+}
+
 /// Route 2, B7a: a routed stream's proof wires from `arena` at `*at` ([`push_routed_words`]'
 /// order) over the descriptor's bin heads ([`emit_route_cells`]): `caps.units` outputs, then each
 /// bin's slots (bin β at `T_β` positions).
@@ -2809,6 +2899,78 @@ pub(crate) fn emit_routed_stream_entry(
         })
         .collect();
     (claims, dual.expect("a bin"))
+}
+
+#[cfg(test)]
+#[test]
+fn route2_local_first_fit_binds_the_grouped_ladder_positions() {
+    use crate::lfm::{compiler::compile, executor::execute, word::base_word};
+    use crate::tables::types::FE;
+    use multilinear::whir_chain::GkrPack;
+
+    // A later small unit goes into the first bin, past a closed bin.
+    let heights = [4, 5, 3, 4];
+    let units = heights.len();
+    let shapes = heights.map(|num_vars| ArgueShape {
+        num_vars,
+        input_vars: num_vars,
+        degree: 2,
+        shifted: false,
+        interactions: 1,
+    });
+    let bin_log_cells = 5;
+    let plan = argue_plan_packed(&shapes, bin_log_cells, GkrPack::Off);
+    assert_eq!(plan.bins, [vec![0, 2], vec![1], vec![3]]);
+    let caps = RouteCaps {
+        units,
+        bins: units,
+        trees: units,
+        draws: 1,
+        coords: 0,
+        chunks: 1,
+        slots: 3,
+        stair: None,
+    };
+    let mut b = LfmBuilder::new();
+    let arena = b.declare_arena(units as u32);
+    let one = b.felt_const(FE::one());
+    let zero = b.felt_const(FE::zero());
+    let unary = heights
+        .iter()
+        .map(|&h| {
+            (0..2 * caps.slots)
+                .map(|i| if i < h { one } else { zero })
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    let (heads, starts) = emit_local_first_fit(&mut b, &[one; 4], &unary, bin_log_cells, caps);
+    let mut expected = vec![0; units];
+    for (bin, members) in plan.bins.iter().enumerate() {
+        for (pos, &unit) in members.iter().enumerate() {
+            let id = b.felt_const(FE::from(unit as u64));
+            b.assert_eq(heads[bin].1[pos].id, id);
+            b.assert_eq(heads[bin].1[pos].live, one);
+            expected[unit] = caps.position_index(bin, pos) * (2 * caps.slots + 2);
+        }
+    }
+    for (i, start) in starts.into_iter().enumerate() {
+        let claim = b.hint_felt(arena, i as u32);
+        b.assert_eq(start, claim);
+    }
+    let program = compile(b.finish());
+    let run = |starts: &[usize]| {
+        let words = starts
+            .iter()
+            .map(|&i| base_word(FE::from(i as u64)))
+            .collect();
+        execute(&program, &[words])
+    };
+    assert!(run(&expected).is_ok());
+    expected.swap(1, 2);
+    assert!(
+        run(&expected).is_err(),
+        "the grouped bin can't borrow another bin's position"
+    );
 }
 
 #[cfg(all(test, not(feature = "blake2b-320")))]
