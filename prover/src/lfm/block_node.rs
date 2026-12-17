@@ -202,7 +202,11 @@ pub fn bind_and_publish(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLay
 }
 
 /// The fixed-leaf PoC joins verified Closing legs and republishes the full descriptor.
-#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+#[cfg(all(
+    test,
+    feature = "parallel",
+    any(not(feature = "blake2b-320"), feature = "route2-160")
+))]
 pub(crate) fn bind_fixed_leaf_join(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLayout) {
     assert!(layout.has_sum);
     assert_eq!(layout.desc_words, super::whir_block::R2_DESC_PUBLIC_WORDS);

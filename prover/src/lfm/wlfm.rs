@@ -2424,7 +2424,11 @@ pub struct WlfmPrebuild {
 impl WlfmPrebuild {
     /// A resident diagnostic keeps the immutable host preparation. Copy the
     /// columns for a fresh device commit using the current card's budget.
-    #[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+    #[cfg(all(
+        test,
+        feature = "parallel",
+        any(not(feature = "blake2b-320"), feature = "route2-160")
+    ))]
     pub(super) fn copy_closing_prebuild(&self) -> Self {
         use rayon::prelude::*;
 

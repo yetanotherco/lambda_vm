@@ -459,7 +459,7 @@ enum Commands {
         #[arg(long, value_parser = fixed_key_tuple, requires = "profile")]
         tuple: Option<[u8; 6]>,
 
-        /// Enroll the shape with a separate final prefix opening.
+        /// Enroll the shape with a joint committed final.
         #[arg(long, requires = "tuple")]
         committed_final: bool,
 
@@ -467,7 +467,7 @@ enum Commands {
         #[arg(long, requires = "tuple")]
         profile: Option<String>,
 
-        /// The proof's compression when omitted, or automatic c5/c5w3 for a shape
+        /// The proof's compression, or the suite's default fixed profile for a shape, when omitted.
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 

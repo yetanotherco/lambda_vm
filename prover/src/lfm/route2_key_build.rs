@@ -425,7 +425,7 @@ fn derive(
     derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
 ) -> Result<Derived, String> {
     if ceiling && (!super::route2_fixed::INTEGRATED_FIXED_SUITE || s0.split.is_some()) {
-        return Err("a ceiling entry requires a solo route2-160 shape".into());
+        return Err("a ceiling entry requires a solo shape in a supported fixed-key suite".into());
     }
     crate::lfm::levels_file::fixed_statement_capped(s0)?;
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
