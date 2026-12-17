@@ -54,9 +54,10 @@ What is not modelled: the schedule (which trees are active in step `i`, how each
 common point's length) is a parameter of `ladder_sound`, and so is how the claims the verifier
 holds before a step are those the previous step left (`hbad`, `hnext`). `ladder_steps` in Rust
 derives both from the trees' heights alone. Under `GkrPack::Chunks` (the default) a table is
-cut into several trees, each a tree here; `Chunks.lean` combines their leaf claims. #1096
-changes the order of the ladder's challenges in the transcript, not the relations: the theorems
-count challenges, so they hold for both. Fiat-Shamir is not modelled.
+cut into several trees, each a tree here; `Chunks.lean` combines their leaf claims. #1096 (open)
+changes the ladder's schedule and the transcript's labels, not the relations of a step: the
+schedule is a parameter here and the theorems count challenges, so they hold for both. Fiat-Shamir
+is not modelled.
 -/
 
 namespace LambdaVM.Verifier.GkrLockstep

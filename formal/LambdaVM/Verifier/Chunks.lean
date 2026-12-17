@@ -18,7 +18,10 @@ lockstep GKR (`GkrLockstep.lean`), and leaves a claim at the same point `P`. The
 
 the chunks past the last are padding, `p ≡ 0` and `q ≡ 1`, and are never built. That claim is
 the one the group's sumcheck checks (`Argue.lean`). Here the chunks that are built are any set
-`real` of the `2^ℓ` indices; in Rust they are the first `c`.
+`real` of the `2^ℓ` indices; in Rust they are the first `c`. The tree here has `ℓ + m`
+variables and `Argue`'s has `b + n`, with `b = ℓ + b'` slot variables; no theorem joins the two
+(`ℓ + (b' + n)` and `(ℓ + b') + n` are equal but not the same type), which is left for the
+end-to-end theorem.
 
 * `combine_holds` (completeness): if every chunk's claim is true, so is the combined one, at
   every `s'`; it is `Sumcheck.mle_append`.

@@ -445,9 +445,9 @@ other four prove soundness and completeness:
   survives a step with probability at most `((2A − 1) + ℓ·deg + lay)/|K|`,
   `lay` 1 or 2 the most layers a tree descends in the step (with one tree and
   one layer, `Gkr.layer_sound`'s `1 + 3ℓ + 1`), and the ladder adds the steps
-  up. A tree that reaches its leaves leaves at the
-  point the ladder is at, which later steps extend at the front: its leaf
-  claim is on a suffix of the final point. The schedule (which trees are
+  up. A tree that reaches its leaves exits at the point the ladder is at,
+  which later steps extend at the front: its leaf claim is on a suffix of the
+  final point. The schedule (which trees are
   active, how each descends) and how one step's claims feed the next are
   hypotheses of `ladder_sound`, not derived from the heights.
 - `Argue.lean`: the group's sumcheck. Each table has `k` bus pairs (`k = 1`
@@ -476,9 +476,10 @@ Hypotheses and gaps: WHIR (the column values at `r` are the committed
 columns' extensions) and Fiat-Shamir are assumed. Reads of a row's neighbour
 (shifted factors and `claim_reduce`) are not modelled, since Clean's
 constraints are per row; nor are the in-guest emitter or the recursion of
-#1096. #1096 changes the order of the ladder's challenges in the transcript,
-not the relations, and the theorems count challenges without modelling the
-transcript, so they hold for both routes. The model always draws `c₂`; Rust
+#1096. #1096 (open) changes the ladder's schedule and the transcript's labels,
+not the relations of a step; the schedule is a hypothesis of `ladder_sound`
+and the theorems count challenges without modelling the transcript, so they
+hold for both routes. The model always draws `c₂`; Rust
 draws it only in a step with a two-layer relation. A one-layer relation does
 not read it, so the bound is the same. That `N_{t,i}, D_{t,i}` are the
 interactions of `Witness.lean`, split into the global and local classes, and
