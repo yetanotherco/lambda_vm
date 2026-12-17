@@ -267,7 +267,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   multiplicities `is_pc` and `1 − is_pc` are complementary by construction.
   `padding_cancels` is what makes the padding sound: past the 34 registers the
   row pushes the very token it pulls, so it adds nothing to the `REG` balance —
-  `register.rs:177` says so in prose, and here it is the two messages proven
+  `register.rs:177` says so in prose, and here it is proven whole: `is_pc` is
+  zero there, so push and `T` pull both count once, and the two messages are
   equal. Note `NUM_REGISTER_ADDRESSES` is `34 · 2 = 68`,
   the *count* of addresses rather than their span: `x0`-`x31` take 0-63 and
   `x254`, `x255` take 508-511, with a gap between, so a reader who takes that
@@ -302,9 +303,10 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   registered in `modelChannels`, so nothing forces the question yet. Note also
   that the read's wire order is `output ++ input`, not the other way round. The
   `circuit` carries both obligations. **Soundness** turns the six equations and
-  the two `IS_HALF` pulls into `RowSpec`: at most one of the three relations is
-  selected, the token the row consumes sits strictly before the one it produces
-  and no further back than 2³², and a keep-alive produces the value it consumed.
+  the two `IS_HALF` pulls into `RowSpec`. On every row, padding included, at most
+  one of the three relations is selected and a keep-alive produces the value it
+  consumed; on an active row, the token it consumes also sits strictly before
+  the one it produces and no further back than 2³².
   **Completeness** owes the equations back from an honest row. Only `IS_HALF`
   carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
   soundness takes nothing from them. What the proofs do **not** cover is
@@ -659,7 +661,10 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `branch_canonical` check the seven chips against it. A chip that
+uses; `lt_canonical` through `branch_canonical` check the seven chips against it, and four
+more checks do the same for the `LtStaged` and `eqLookup` ensembles and the stand-alone `SIGN`
+and `NEG` templates. `DvrmStaged` needs no check of its own: its `channels` is `modelChannels`
+itself. A chip that
 moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
 not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
 spelling decided rather than defaulted.
@@ -732,11 +737,13 @@ and overflow cases the spec names. That is the shape `eq_rows_correct` has and
 `lt_rows_correct` and `mul_rows_correct` are the same conclusion,
 `component_rows_correct`, read at the other two chips, and cost nothing beyond
 their statements: the providers that answer LT's and MUL's range checks are the
-same static tables. Every `LT` row of this ensemble carries the comparison bit
-its operands determine, and every `MUL` row holds the low and high halves of the
-128-bit product of its two operands, each read as signed or unsigned by its own
-flag. **Every chip of this ensemble concludes about its rows, and no component
-assumes anything.**
+same static tables. Every active `LT` row of this ensemble whose two low words
+are range-checked carries the comparison bit its operands determine — those two
+`IS_WORD` hypotheses stay in `LT.RowSpec`, since no component discharges them —
+and every active `MUL` row holds the low and high halves of the 128-bit product
+of its two operands, each read as signed or unsigned by its own flag. **Every
+chip of this ensemble concludes about its rows, and no component assumes
+anything.**
 
 Without the consumer the three would be vacuous; with it, active rows are admissible, though
 no lemma here exhibits a witness that has one. `Balanced` is

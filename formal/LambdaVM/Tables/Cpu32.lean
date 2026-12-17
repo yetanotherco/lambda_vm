@@ -224,7 +224,7 @@ def main (prog : DECODE.Program) (r : Var Row (F p)) : Circuit (F p) Unit := do
 /-- The program the export is taken against. `DECODE`'s message does not depend on it -- the
 program only says which messages the table answers -- so any program exports the same
 circuit. -/
-def exportProgram : DECODE.Program := ⟨[], by simp⟩
+def exportProgram : DECODE.Program := ⟨[], by simp, by simp⟩
 
 /-! ## What a row means -/
 

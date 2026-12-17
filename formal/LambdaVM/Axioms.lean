@@ -102,6 +102,7 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.DECODE.table
 #print axioms LambdaVM.DECODE.unpack_of_guarantees
 #print axioms LambdaVM.DECODE.bounds_of_guarantees
+#print axioms LambdaVM.DECODE.same_pc
 #print axioms LambdaVM.DecodeCore.pack_inj
 
 -- REGISTER. `table_airs.rs` builds it with `EmptyConstraints`, so there is no `circuit`: the
