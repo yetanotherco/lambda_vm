@@ -643,6 +643,64 @@ impl<E: IsField + 'static> TiledColumn<E> {
     }
 }
 
+/// [`TiledColumn`] with every term per body row: row `j` of repeat `i` of `R`
+/// holds `body[j] + stride[j]·i + first[j]·[i = 0] + last[j]·[i = R − 1]`.
+/// A real level-1 body needs the per-row form: an operand that reads a cell of
+/// its own frame moves by the frame size each repeat, one that reads a shared
+/// cell does not move, and only the rows that read across the class's first or
+/// last frame boundary carry `first` / `last`. Its value at a table point is
+/// four body-sized evaluations at the low part of the point.
+#[cfg(feature = "tiled-p2")]
+#[derive(Clone)]
+pub struct TiledColumnRows<E: IsField> {
+    pub body: Mle<E>,
+    pub stride: Mle<E>,
+    pub first: Mle<E>,
+    pub last: Mle<E>,
+}
+
+#[cfg(feature = "tiled-p2")]
+impl<E: IsField + 'static> TiledColumnRows<E> {
+    pub fn evaluate(&self, point: &[FieldElement<E>]) -> Result<FieldElement<E>, MlError> {
+        // The MLE API folds the most significant row bit first.
+        let (hi, lo) = point.split_at(point.len() - self.body.num_vars());
+        let one = FieldElement::<E>::one();
+        let mut index = FieldElement::<E>::zero();
+        let mut bit_weight = one.clone();
+        let mut first = one.clone();
+        let mut last = one.clone();
+        for bit in hi.iter().rev() {
+            index += &bit_weight * bit;
+            bit_weight = &bit_weight + &bit_weight;
+            first *= &one - bit;
+            last *= bit;
+        }
+        Ok(self.body.evaluate_on_host(lo)?
+            + self.stride.evaluate_on_host(lo)? * index
+            + self.first.evaluate_on_host(lo)? * first
+            + self.last.evaluate_on_host(lo)? * last)
+    }
+
+    pub fn table(&self, num_vars: usize) -> Result<Mle<E>, MlError> {
+        let repeats = 1usize << (num_vars - self.body.num_vars());
+        let mut evaluations = Vec::with_capacity(1usize << num_vars);
+        for repeat in 0..repeats {
+            let index = FieldElement::<E>::from(repeat as u64);
+            for j in 0..self.body.evals().len() {
+                let mut value = &self.body.evals()[j] + &self.stride.evals()[j] * &index;
+                if repeat == 0 {
+                    value += self.first.evals()[j].clone();
+                }
+                if repeat + 1 == repeats {
+                    value += self.last.evals()[j].clone();
+                }
+                evaluations.push(value);
+            }
+        }
+        Mle::new(evaluations)
+    }
+}
+
 /// One step of the reachable constraint DAG. Operands are resolved to dense
 /// indices once, so evaluation needs scratch only for nodes the selected roots
 /// read. `Embed` aliases its operand.

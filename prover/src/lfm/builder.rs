@@ -415,6 +415,19 @@ impl LfmBuilder {
         Some(*counter)
     }
 
+    /// Tiled P3 census: take the interned-constant pool, leaving it empty, so the
+    /// next part interns its own literals (body-local literals).
+    #[cfg(test)]
+    pub(crate) fn take_const_pool(&mut self) -> HashMap<[u64; 4], Addr> {
+        core::mem::take(&mut self.const_pool)
+    }
+
+    /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
+    #[cfg(test)]
+    pub(crate) fn set_const_pool(&mut self, pool: HashMap<[u64; 4], Addr>) {
+        self.const_pool = pool;
+    }
+
     /// Every instruction emitted, sealed or not.
     pub fn emitted(&self) -> usize {
         self.sealed + self.instrs.len()

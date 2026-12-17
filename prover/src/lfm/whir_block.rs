@@ -3045,6 +3045,18 @@ impl WhirBlockPlan {
         self.commit_labels.as_ref().map_or(g, |labels| labels[g])
     }
 
+    /// Test only: each group's class of a one-leaf plan, in its emission order
+    /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
+    #[cfg(test)]
+    pub(crate) fn leaf_classes_for_test(&self) -> Vec<char> {
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        self.partition
+            .leaf(0)
+            .iter()
+            .map(|&g| classes[g].unwrap_or('?'))
+            .collect()
+    }
+
     /// Test only: the plan with each group's label replaced, for the
     /// programs of a prover that committed under other labels.
     #[cfg(all(test, feature = "test-security"))]
