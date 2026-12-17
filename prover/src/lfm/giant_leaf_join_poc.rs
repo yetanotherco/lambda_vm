@@ -2,22 +2,23 @@
 
 use std::path::Path;
 
-use crate::block_whir::{BlockFormat, OwnedBlockStatement};
+use crate::block_whir::OwnedBlockStatement;
 use crate::lfm::{
-    LfmWord,
-    block_node::bind_fixed_leaf_join,
-    last_level,
+    LfmWord, last_level,
     levels_file::BlockLevelsFile,
     route2_fixed::{LoadedFixedKey, read_fixed_key_file},
     route2_key::FixedKeyEntry,
     route2_key_build,
     route2_key_catalog::{authenticate_entry, read_path},
-    whir_block::{finish_program, fixed_leaf_partition},
-    wlfm_leg::{emit_wlfm_leg, wlfm_leg_builder},
+    whir_block::fixed_leaf_partition,
 };
 use crate::tables::types::FE;
 
+use super::super::giant_leaf::{check_children, join_program, prepare, prepare_wrap};
 use super::*;
+pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
+    super::super::giant_leaf::leaf_child(plan, build)
+}
 
 pub(super) struct Block {
     height: u64,
@@ -53,43 +54,6 @@ const REQUESTED: ProofCompression = if cfg!(feature = "route2-160") {
 const CHAIN_KIND: ChainKind = ChainKind::FixedClosingHost;
 const GIANT_C5_BLOCK: u64 = 26622548;
 
-pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
-    WlfmChild {
-        artifacts: build.artifacts.without_columns(),
-        num_public_words: plan.child_layout().total(),
-        cap_mux: plan.cap_mux(),
-    }
-}
-
-fn join_program(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<LfmProgram, String> {
-    check_children(plan, children)?;
-    let layout = plan.child_layout();
-    let mut builder = wlfm_leg_builder();
-    if let Some(cap) = plan.cap_mux() {
-        builder = builder.with_cap_mux(cap);
-    }
-    let mut legs = Vec::with_capacity(children.len());
-    for child in children {
-        let arena = builder.declare_arena(0);
-        legs.push(emit_wlfm_leg(&mut builder, child, arena)?);
-    }
-    bind_fixed_leaf_join(&mut builder, &legs, &layout);
-    finish_program(builder).map(|program| program.with_lean_tail(level_lean_tail(1)))
-}
-
-fn check_children(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> Result<(), String> {
-    if children.len() != plan.partition().num_leaves()
-        || children.len() < 2
-        || children.iter().any(|child| {
-            child.artifacts.prep != WlfmPrep::Closing
-                || child.num_public_words != plan.child_layout().total()
-        })
-    {
-        return Err("the fixed join requires every enrolled Closing leaf".into());
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub(super) struct JoinCache(Option<JoinEntry>);
 
@@ -120,86 +84,6 @@ fn join_key(plan: &WhirBlockPlan, children: &[&WlfmChild]) -> ProgramKey {
             .map(|child| child.artifacts.program_id.as_slice()),
     );
     ProgramKey::of("giant-leaf-join-1", &words)
-}
-
-fn prepare(
-    plan: &WhirBlockPlan,
-    program: &LfmProgram,
-    index: usize,
-) -> Result<WlfmPrebuild, String> {
-    prepare_as_level_bound(
-        REQUESTED.stop(),
-        index,
-        REQUESTED.last(),
-        CHAIN_KIND,
-        |rate, levers| {
-            prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
-        },
-    )
-}
-
-fn prepare_wrap(
-    plan: &WhirBlockPlan,
-    program: &LfmProgram,
-    index: usize,
-    genuine_c5: bool,
-) -> Result<WlfmPrebuild, String> {
-    if genuine_c5 && index == FIXED_WIDE_LEVEL {
-        let closing = prepare_as_level_bound(
-            LevelStop::Levels(index + 1),
-            index,
-            REQUESTED.last(),
-            CHAIN_KIND,
-            |rate, levers| {
-                prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
-            },
-        )?;
-        let a = closing.artifacts();
-        let shapes = a.shapes(&a.airs());
-        let rate = REQUESTED.last().rate;
-        let stack = wlfm::wlfm_config(rate, &shapes).format.stack;
-        let layout = global_layout(&shapes, stack).map_err(|e| format!("c5 layout: {e:?}"))?;
-        let fits = fits_wrap(a, rate, 2)?;
-        println!(
-            "GIANT C5 index={index} candidate_polys={} stack_vars={} candidate_cells={} fits={fits}",
-            layout.num_polys(),
-            layout.n_stack(),
-            shapes
-                .iter()
-                .map(|&(width, vars)| width << vars)
-                .sum::<usize>(),
-        );
-        // A non-final Closing level continues the chain with all its normal
-        // constraints. The next program must pass the regular c5 wrap guard.
-        if !fits {
-            return Ok(closing);
-        }
-    }
-    let pre = prepare(plan, program, index)?;
-    if genuine_c5 && index == FIXED_WIDE_LEVEL + 1 {
-        let a = pre.artifacts();
-        if a.prep != WlfmPrep::ClosingHost {
-            return Err(
-                "the giant's one extra level did not produce a genuine committed c5 final".into(),
-            );
-        }
-        check_wrap_shape(a, 2)?;
-    }
-    Ok(pre)
-}
-
-fn build(
-    plan: &WhirBlockPlan,
-    program: &LfmProgram,
-    index: usize,
-    on_host: bool,
-    genuine_c5: bool,
-) -> Result<WlfmBuild, String> {
-    let pre = prepare_wrap(plan, program, index, genuine_c5)?;
-    if on_host {
-        return pre.commit(StackPlace::Host);
-    }
-    commit_level_staged(pre, index, Clock::default())
 }
 
 fn check_join_budget(
@@ -234,7 +118,7 @@ fn prepare_join<'a>(
         } else {
             let program = join_program(plan, children)?;
             rows = check_join_budget(plan, &program, budget)?;
-            let prebuild = prepare(plan, &program, 1)?;
+            let prebuild = prepare(plan, &program, 1, REQUESTED)?;
             cache.0.insert(JoinEntry {
                 key,
                 program,
@@ -245,7 +129,7 @@ fn prepare_join<'a>(
     }
     let program = fresh.insert(join_program(plan, children)?);
     let rows = check_join_budget(plan, program, budget)?;
-    Ok((program, prepare(plan, program, 1)?, rows))
+    Ok((program, prepare(plan, program, 1, REQUESTED)?, rows))
 }
 
 fn execute(
@@ -361,7 +245,8 @@ pub(super) fn prove(
         let arenas = [wlfm_leg_arena(&child, &proof)?];
         drop(level);
         let _ = crate::alloc_purge::purge_now();
-        level = build(plan, &program, index, false, genuine_c5)?;
+        let pre = prepare_wrap(plan, &program, index, REQUESTED, genuine_c5)?;
+        level = commit_level_staged(pre, index, Clock::default())?;
         let last_budget = LastLevelBudget::raise(level.artifacts.prep);
         proof = execute(&program, &level, &arenas)?;
         drop(last_budget);
@@ -408,64 +293,6 @@ pub(super) fn prove(
     Err("the fixed join has no final wrap".into())
 }
 
-fn derive(
-    elf: &[u8],
-    format: &BlockFormat,
-    statement: &OwnedBlockStatement,
-    cuts: &[usize],
-    genuine_c5: bool,
-) -> Result<FixedChain, String> {
-    let options = crate::lfm::proof::block_base_options_under(&format.zf);
-    let plan = level_plan_with(
-        elf.into(),
-        &options,
-        format,
-        statement.view(),
-        PreparedRootsFrom::KeyBuild,
-        None,
-        false,
-    )?
-    .with_fixed_leaf_cuts(cuts)?;
-    let mut children = Vec::new();
-    for leaf in 0..cuts.len() - 1 {
-        let program = plan.leaf_program(leaf)?;
-        let build = build(&plan, &program, 1, true, genuine_c5)?;
-        children.push(leaf_child(&plan, &build));
-    }
-    let children: Vec<_> = children.iter().collect();
-    let program = join_program(&plan, &children)?;
-    let mut level = build(&plan, &program, 1, true, genuine_c5)?;
-    let record = |level: &WlfmBuild| {
-        (
-            level.artifacts.program_id,
-            level
-                .artifacts
-                .stacks
-                .iter()
-                .flat_map(|stack| stack.roots.iter().copied())
-                .collect(),
-        )
-    };
-    let mut levels = vec![record(&level)];
-    for index in 2..=MAX_LEVELS {
-        let child = child_of_build(&plan, &level, index - 1);
-        let (program, _) = next_program(&child, index, false)?;
-        drop(level);
-        level = build(&plan, &program, index, true, genuine_c5)?;
-        levels.push(record(&level));
-        if !level_more(REQUESTED.stop(), index, &level) {
-            return Ok(FixedChain {
-                compression: chain_compression(REQUESTED, &level.artifacts),
-                plan,
-                levels,
-                last: level.artifacts,
-                prev: Some(child.artifacts),
-            });
-        }
-    }
-    Err("the enrolled fixed join has no final wrap".into())
-}
-
 fn catalog_root() -> Result<crate::lfm::route2_key_catalog::CatalogDigest, String> {
     use crate::lfm::route2_key_catalog::DIGEST_BYTES;
 
@@ -494,14 +321,16 @@ pub(super) fn enroll(elf: &[u8], ordinary: &Path, key: &Path, block: Block) -> R
         block.genuine_c5().then_some(REQUESTED),
         true,
         false,
+        block.cuts,
         block.height,
         BUILDER,
         || {
-            derive(
+            super::super::giant_leaf::derive(
                 elf,
                 &format,
-                &file.statement,
+                file.statement.view(),
                 block.cuts,
+                REQUESTED,
                 block.genuine_c5(),
             )
         },
@@ -587,9 +416,19 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
             None,
             true,
             false,
+            &[0, 20, 34],
             26617684,
             BUILDER,
-            || derive(elf, &format, &file.statement, &[0, 20, 34], false),
+            || {
+                super::super::giant_leaf::derive(
+                    elf,
+                    &format,
+                    file.statement.view(),
+                    &[0, 20, 34],
+                    REQUESTED,
+                    false,
+                )
+            },
         )?;
         let wrong_key = LoadedFixedKey::load_test_resident_committed(other.to_bytes(), elf)?;
         let why = wrong_key
@@ -597,5 +436,98 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
             .expect_err("the proof verified under the other cut");
         println!("GIANT REFUSED alternate key: {why}");
     }
+    Ok(())
+}
+
+/// The join binds each leg through the child identity absorbed before its challenges.
+#[cfg(all(feature = "cuda", feature = "route2-160"))]
+#[test]
+#[ignore = "prove a Closing leaf on the Box D card"]
+fn route2_giant_join_refuses_same_shape_wrong_leaf_identity() -> Result<(), String> {
+    use super::super::giant_leaf::emit_join;
+    use crate::lfm::{
+        block_node::BlockLayout,
+        builder::{B3Block, B3Cv},
+        executor::{LfmExecError, execute, locate_addr},
+        whir_block::{R2_DESC_PUBLIC_WORDS, finish_program},
+        wlfm::{build_wlfm_under, verify_wlfm},
+        wlfm_leg::wlfm_leg_builder,
+    };
+
+    assert_eq!(crate::security_posture::name(), "production");
+    let _permit = crate::lfm::device_permit::serial_for_test();
+    let layout = BlockLayout::child(2, 2).with_desc(R2_DESC_PUBLIC_WORDS);
+    let build_leaf = |salt: u64| -> Result<_, String> {
+        let mut b = wlfm_leg_builder();
+        let inputs =
+            core::array::from_fn(|i| b.digest_const([FE::from(4 * i as u64 + salt); 4]).as_cell());
+        b.b3_compress(
+            B3Cv::Iv,
+            B3Block::Lanes(inputs),
+            64,
+            crypto::hash::blake3::chain::FLAGS_ONE_BLOCK as u8,
+        );
+        let zero = b.felt_const(FE::zero()).as_cell();
+        for _ in 0..layout.total() {
+            b.public(zero);
+        }
+        let program = finish_program(b)?;
+        let levers = levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false);
+        let build = build_wlfm_under(
+            &program,
+            crate::lfm::hash::HasherKind::Poseidon1W16,
+            WlfmRate::Two,
+            levers,
+            true,
+        )?;
+        Ok((program, build))
+    };
+    let (program, proved) = build_leaf(13)?;
+    let (_, wrong) = build_leaf(29)?;
+    assert_eq!(proved.artifacts.prep, WlfmPrep::Closing);
+    assert_eq!(wrong.artifacts.prep, WlfmPrep::Closing);
+    assert_eq!(proved.artifacts.lfm_chunks, wrong.artifacts.lfm_chunks);
+    assert_eq!(proved.artifacts.b3l, wrong.artifacts.b3l);
+    assert_ne!(
+        proved.artifacts.stacks[0].roots,
+        wrong.artifacts.stacks[0].roots
+    );
+    assert_ne!(proved.artifacts.program_id, wrong.artifacts.program_id);
+    let filled = wlfm::execute_and_fill(&program, &[], proved.artifacts.hasher)?;
+    let proof = wlfm::prove_wlfm_traces_as(&proved, filled, true, WlfmProving::Streamed)?;
+    verify_wlfm(&proved.artifacts, &proof, &proof.public_words)
+        .map_err(|err| format!("honest Closing proof: {err:?}"))?;
+
+    let proved = WlfmChild {
+        artifacts: proved.artifacts.without_columns(),
+        num_public_words: layout.total(),
+        cap_mux: None,
+    };
+    let mut other = proved.clone();
+    other.artifacts = wrong.artifacts.without_columns();
+    let arena = wlfm_leg_arena(&proved, &proof)?;
+    let arenas = [arena.clone(), arena];
+    let honest = emit_join(layout, None, &[&proved, &proved])?;
+    execute(&honest, &arenas).expect("the honest two-leg join executes");
+
+    let refused = |child: &WlfmChild| -> Result<(u64, String), String> {
+        let join = emit_join(layout, None, &[child, &proved])?;
+        assert_eq!(join.arena_schema.lens, honest.arena_schema.lens);
+        match execute(&join, &arenas) {
+            Err(LfmExecError::DivByZero { addr }) => Ok((addr, locate_addr(&join, addr))),
+            Err(err) => Err(format!("expected a transcript assertion, found {err:?}")),
+            Ok(_) => Err("the join accepted a proof under another leaf's identity".into()),
+        }
+    };
+    let real = refused(&other)?;
+    // Keep the honest prepared roots and change only the identity in the transcript.
+    let mut identity_only = proved.clone();
+    identity_only.artifacts.program_id = other.artifacts.program_id;
+    let control = refused(&identity_only)?;
+    assert_eq!(real.0, control.0, "{}\n{}", real.1, control.1);
+    println!(
+        "GIANT JOIN REFUSED at leg 0's fixed child identity: {}",
+        real.1
+    );
     Ok(())
 }

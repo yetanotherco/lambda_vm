@@ -436,6 +436,36 @@ pub fn build_fixed_key_entry(
     Ok(finished_key(entry, t))
 }
 
+/// Enroll the partition of a joined fixed proof using the trusted guest and its statement.
+pub fn build_fixed_giant_key_entry(
+    elf: &[u8],
+    fixed_file: &[u8],
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    leaf_cuts: &[usize],
+    block: u64,
+) -> Result<(Vec<u8>, String), String> {
+    if !INTEGRATED_FIXED_SUITE {
+        return Err("giant keys require a supported fixed-key suite".into());
+    }
+    refuse_a_fault_build()?;
+    check_key_build_environment()?;
+    let (compression, file) =
+        crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(fixed_file, expected)?;
+    if !file.committed_final() {
+        return Err("giant keys require a committed fixed proof".into());
+    }
+    let start = std::time::Instant::now();
+    let entry = super::route2_key_build::build_giant_entry(
+        elf,
+        &BlockFormat::DEFAULT,
+        &file.statement,
+        compression,
+        leaf_cuts,
+        block,
+    )?;
+    Ok(finished_key(entry, start))
+}
+
 /// The production suites that support catalogs, ceilings and joint committed finals.
 pub(crate) const INTEGRATED_FIXED_SUITE: bool = cfg!(feature = "route2-160")
     || !cfg!(any(

@@ -8177,6 +8177,9 @@ mod fixed_decision_tests {
     }
 }
 
+#[path = "giant_leaf.rs"]
+pub(super) mod giant_leaf;
+
 #[cfg(all(
     test,
     feature = "parallel",

@@ -81,14 +81,20 @@ const CEILING_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
 } else {
     17
 };
+/// A committed fixed join with the original, ordered group partition.
+const GIANT_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
+    19
+} else {
+    20
+};
 const CEILING_FLAG: u8 = 1;
 const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE: (&[u8], &str) = (&[11, 13, 14, 15], "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE: (&[u8], &str) = (&[11, 13, 14, 15, 19], "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE: (&[u8], &str) = (&[12, 16, 17, 18], "128-bit (BLAKE3, cubic)");
+const OTHER_SUITE: (&[u8], &str) = (&[12, 16, 17, 18, 20], "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version and compared during parsing.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_SUITE: &[u8] = b"lambda-vm/route2-fixed-key/suite/32-byte-nodes\0";
@@ -175,6 +181,8 @@ pub(crate) struct FixedKeyEntry {
     /// suite's entries are tight and carry no byte).
     pub profile: crate::lfm::route2_routing::R2Profile,
     /// Admit statements within this tuple using the ceiling program.
+    /// Boundaries of a fixed join's contiguous leaves, including zero and the group count.
+    pub leaf_cuts: Vec<usize>,
     pub ceiling: bool,
     pub frame: ElfFrame,
     /// Sorted by kind, unique.
@@ -695,7 +703,9 @@ impl FixedKeyEntry {
     }
 
     pub(crate) fn version(&self) -> u8 {
-        if self.ceiling {
+        if !self.leaf_cuts.is_empty() {
+            GIANT_KEY_VERSION
+        } else if self.ceiling {
             if self.committed_final() {
                 CEILING_KEY_VERSION
             } else {
@@ -766,6 +776,12 @@ impl FixedKeyEntry {
                 None => out.push(0),
             }
         }
+        if !self.leaf_cuts.is_empty() {
+            put_u32(&mut out, self.leaf_cuts.len());
+            for &cut in &self.leaf_cuts {
+                put_u32(&mut out, cut);
+            }
+        }
         out.extend_from_slice(&self.chain_code);
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
@@ -790,8 +806,9 @@ impl FixedKeyEntry {
         }
         let ceiling = super::route2_fixed::INTEGRATED_FIXED_SUITE
             && matches!(version, CEILING_KEY_VERSION | EVALUATED_CEILING_KEY_VERSION);
-        let committed_exact =
-            super::route2_fixed::INTEGRATED_FIXED_SUITE && version == COMMITTED_KEY_VERSION;
+        let giant = super::route2_fixed::INTEGRATED_FIXED_SUITE && version == GIANT_KEY_VERSION;
+        let committed_exact = super::route2_fixed::INTEGRATED_FIXED_SUITE
+            && (version == COMMITTED_KEY_VERSION || giant);
         if version != KEY_VERSION && !committed_exact && !ceiling {
             return Err(format!(
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
@@ -865,7 +882,9 @@ impl FixedKeyEntry {
         let stack_v2 = get_32(&mut r)?;
         let prepared_roots = get_roots(&mut r)?;
         let n = get_count(&mut r, MAX_GROUPS, "groups")?;
-        let carried_roots = (0..n).map(|_| get_u32(&mut r)).collect::<Result<_, _>>()?;
+        let carried_roots = (0..n)
+            .map(|_| get_u32(&mut r))
+            .collect::<Result<Vec<_>, _>>()?;
         let s0_id = get_node(&mut r)?;
         let block = u64::from_le_bytes(r.take(8)?.try_into().unwrap());
         let builder = get_text(&mut r, MAX_TEXT, "builder bytes")?;
@@ -902,6 +921,16 @@ impl FixedKeyEntry {
                 b => return Err(format!("a level-shape flag byte {b}")),
             }
         };
+        let leaf_cuts = if giant {
+            let n = get_count(&mut r, MAX_GROUPS + 1, "fixed leaf cuts")?;
+            let cuts = (0..n)
+                .map(|_| get_u32(&mut r).map(|cut| cut as usize))
+                .collect::<Result<Vec<_>, _>>()?;
+            super::whir_block::validate_fixed_leaf_cuts(&cuts, carried_roots.len())?;
+            cuts
+        } else {
+            Vec::new()
+        };
         let chain_code = get_32(&mut r)?;
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
@@ -919,6 +948,7 @@ impl FixedKeyEntry {
             tuple,
             profile,
             ceiling,
+            leaf_cuts,
             frame: ElfFrame {
                 decode_log,
                 decode_prep,
@@ -1218,6 +1248,7 @@ pub(crate) mod tests {
             tuple: [2, 1, 0, 0, 1, 1],
             profile: crate::lfm::route2_routing::R2Profile::Tight,
             ceiling: false,
+            leaf_cuts: Vec::new(),
             frame: ElfFrame {
                 decode_log: 17,
                 decode_prep: 9,

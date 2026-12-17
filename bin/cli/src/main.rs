@@ -479,6 +479,16 @@ enum Commands {
         #[arg(long)]
         ceiling: bool,
 
+        /// Comma-separated group boundaries of a joined fixed proof, including 0 and the group count
+        #[arg(
+            long,
+            value_delimiter = ',',
+            num_args = 1,
+            requires = "proof",
+            conflicts_with = "ceiling"
+        )]
+        leaf_cuts: Vec<usize>,
+
         /// Where to write the entry
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
@@ -835,16 +845,20 @@ fn main() -> ExitCode {
             compression,
             block,
             ceiling,
+            leaf_cuts,
             output,
         } => report_block_levels((|| -> Result<(), String> {
             let elf = std::fs::read(&elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
             use prover::lfm::route2_fixed::{
-                build_ceiling_key_entry, build_fixed_key_entry, build_fixed_shape_key_entry,
+                build_ceiling_key_entry, build_fixed_giant_key_entry, build_fixed_key_entry,
+                build_fixed_shape_key_entry,
             };
             let (bytes, line) = match (proof, tuple, profile) {
                 (Some(proof), None, None) => {
                     let file = read_block_proof(&proof)?;
-                    if ceiling {
+                    if !leaf_cuts.is_empty() {
+                        build_fixed_giant_key_entry(&elf, &file, compression, &leaf_cuts, block)?
+                    } else if ceiling {
                         build_ceiling_key_entry(&elf, &file, compression, block)?
                     } else {
                         build_fixed_key_entry(&elf, &file, compression, block)?

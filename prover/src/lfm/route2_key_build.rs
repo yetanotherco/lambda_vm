@@ -561,6 +561,7 @@ pub(super) fn build_entry_for(
         expected,
         committed,
         ceiling,
+        &[],
         block,
         builder,
         || {
@@ -575,6 +576,40 @@ pub(super) fn build_entry_for(
     )
 }
 
+pub(super) fn build_giant_entry(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    compression: crate::lfm::last_level::ProofCompression,
+    leaf_cuts: &[usize],
+    block: u64,
+) -> Result<crate::lfm::route2_key::FixedKeyEntry, String> {
+    use crate::lfm::{last_level::ProofCompression, levels::giant_leaf};
+    super::whir_block::validate_fixed_leaf_cuts(leaf_cuts, s0.groups.len())?;
+    let (entry, _) = build_entry_with_chain(
+        elf,
+        format,
+        s0,
+        Some(compression),
+        true,
+        false,
+        leaf_cuts,
+        block,
+        b"cli fixed-key --leaf-cuts",
+        || {
+            giant_leaf::derive(
+                elf,
+                format,
+                s0.view(),
+                leaf_cuts,
+                compression.requested(),
+                compression == ProofCompression::Five,
+            )
+        },
+    )?;
+    Ok(entry)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_entry_with_chain(
     elf: &[u8],
@@ -583,6 +618,7 @@ pub(super) fn build_entry_with_chain(
     expected: Option<crate::lfm::last_level::ProofCompression>,
     committed: bool,
     ceiling: bool,
+    leaf_cuts: &[usize],
     block: u64,
     builder: &[u8],
     derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
@@ -614,6 +650,7 @@ pub(super) fn build_entry_with_chain(
         tuple: d.tuple,
         profile: d.profile,
         ceiling,
+        leaf_cuts: leaf_cuts.to_vec(),
         frame: d.frame,
         kinds: d.kinds,
         level_count: u8::try_from(levels.len()).map_err(|_| "too many levels")?,
@@ -680,13 +717,25 @@ pub(crate) fn load_entry(
     let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
     // Request c5 when auditing c5w3 so the selector makes the same decision as enrollment.
     let d = derive(elf, format, &s0, Some(compression), e.ceiling, || {
-        crate::lfm::levels::fixed_chain_with_final(
-            elf,
-            format,
-            s0.view(),
-            compression.requested(),
-            e.committed_final(),
-        )
+        use crate::lfm::{last_level::ProofCompression, levels};
+        if e.leaf_cuts.is_empty() {
+            levels::fixed_chain_with_final(
+                elf,
+                format,
+                s0.view(),
+                compression.requested(),
+                e.committed_final(),
+            )
+        } else {
+            levels::giant_leaf::derive(
+                elf,
+                format,
+                s0.view(),
+                &e.leaf_cuts,
+                compression.requested(),
+                compression == ProofCompression::Five,
+            )
+        }
     })?;
     let named =
         |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");
@@ -1902,7 +1951,18 @@ mod keyed_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "route2-160",
+        not(any(
+            feature = "blake2b-256",
+            feature = "blake2b-320",
+            feature = "ext4",
+            feature = "security-160"
+        ))
+    )
+))]
 mod committed_tests {
     use super::*;
     use crate::lfm::last_level::ProofCompression;
@@ -1937,6 +1997,27 @@ mod committed_tests {
         e.last_shape = Some(shape);
         e.compression = COMPRESSION;
         FixedKeyEntry::from_bytes(&e.to_bytes()).expect("a joint committed key")
+    }
+
+    #[test]
+    fn route2_giant_entry_rederives_and_refuses_an_altered_cut() -> Result<(), String> {
+        use crate::block_whir::BlockFormat;
+        use crate::lfm::{route2_routing::R2Profile, route2_shape_key::statement_for_shape};
+
+        let elf = include_bytes!("testdata/basic-program.elf");
+        let format = BlockFormat::DEFAULT;
+        let statement = statement_for_shape(elf, &format, [0, 0, 0, 0, 2, 1], R2Profile::Tight)?;
+        let mut entry = build_giant_entry(elf, &format, &statement, COMPRESSION, &[0, 1, 3], 0)?;
+        let (audited, _) = load_entry(&entry.to_bytes(), elf, &format, COMPRESSION)?;
+        assert_eq!(audited.leaf_cuts, [0, 1, 3]);
+        assert_eq!(audited.last_id, entry.last_id);
+
+        entry.leaf_cuts[1] = 0;
+        let err = load_entry(&entry.to_bytes(), elf, &format, COMPRESSION)
+            .err()
+            .expect("an altered cut is refused");
+        assert!(err.contains("fixed leaf cuts"), "{err}");
+        Ok(())
     }
 
     const MISMATCH: &str = "KEY MISMATCH";
