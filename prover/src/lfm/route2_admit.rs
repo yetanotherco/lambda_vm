@@ -872,52 +872,36 @@ pub(crate) fn check_kind_heights(d: &Desc) -> Result<(), String> {
 
 #[cfg(test)]
 #[test]
-fn route2_admits_grouped_local_members() {
-    let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);
-    let tmpl = |local_m| KindTemplate {
-        width: 30,
-        local_m,
-        global_m: 2,
-        degree: 3,
-        shifted: false,
-    };
-    let desc = Desc {
-        kinds: vec![
-            "KECCAK_RND".into(),
-            "EQ".into(),
-            "LOCAL_BYTES".into(),
-            "HALT".into(),
-        ],
-        vars: vec![16, 10, 16, 4],
-        tmpls: vec![tmpl(1), tmpl(0), tmpl(1), tmpl(0)],
-        order: vec![0, 1, 2, 3],
-        sizes: vec![3, 1],
-        page_bases: Vec::new(),
-        first_page: 4,
-        local: true,
-        argue: config.format.argue,
-        stack: config.format.stack,
-        pair: false,
-    };
-    let ladders = admit(
-        &desc,
-        Enforce {
-            rule4: true,
-            rule5: false,
-        },
-        None,
-    )
-    .expect("the ordinary ladder path supports grouped local members");
-    assert_eq!(ladders.schedule.classes, "FP");
-    assert!(
-        ladders
-            .bins
-            .iter()
-            .any(|b| b.group == 0 && b.local && b.input_vars.len() == 2)
-    );
+fn route2_admits_grouped_local_members() -> Result<(), String> {
+    use crate::block_whir::BlockFormat;
+    use crate::lfm::route2_routing::R2Profile;
 
-    let local = [tmpl(1), tmpl(1)].map(|template| (16, template));
-    let (_, shapes) = class_shapes(&local, Some(true));
+    let elf = include_bytes!("testdata/basic-program.elf");
+    let format = BlockFormat::DEFAULT;
+    let statement = crate::lfm::route2_shape_key::representative(
+        elf,
+        &format,
+        [0, 0, 0, 0, 1, 1],
+        R2Profile::Tight,
+        128,
+        &[("KECCAK_RND", 2), ("LOCAL_BYTES", 16)],
+    )?;
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let frame = crate::block_whir::block_frame(statement.view(), elf, &opts, &format)
+        .map_err(|e| format!("{e:?}"))?;
+    let desc = Desc::of_frame(&frame)?;
+    let fixed = admit(&desc, Enforce::ALL, None).map_err(|(rule, why)| format!("{rule}: {why}"))?;
+    assert_eq!(fixed.schedule.classes, "FP");
+    let local: Vec<_> = fixed.bins.iter().filter(|bin| bin.local).collect();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].group, 0);
+    assert_eq!(local[0].input_vars.len(), 2);
+
+    let members: Vec<_> = desc.order[..desc.sizes[0]]
+        .iter()
+        .map(|&table| (desc.vars[table], desc.tmpls[table]))
+        .collect();
+    let (_, shapes) = class_shapes(&members, Some(true));
     let ArgueFormat::Batched {
         bin_log_cells,
         pack,
@@ -932,6 +916,7 @@ fn route2_admits_grouped_local_members() {
     let mut malformed = plan;
     malformed.bins[0][1] = 0;
     assert!(!local_plan_fits_leaf(&malformed, 2));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -121,8 +121,7 @@ pub(crate) fn route_caps_overflow(class: char) -> Option<RouteCaps> {
     })
 }
 
-/// The solo overflow geometry with one more F bin. A separate profile keeps the
-/// existing exact and ceiling keys' descriptor layouts and programs.
+/// The additional solo profile's eight-bin F descriptor and ladder arena.
 fn route_caps_overflow_eight(class: char) -> Option<RouteCaps> {
     route_caps_overflow(class).map(|caps| match class {
         'F' => RouteCaps { bins: 8, ..caps },
@@ -772,8 +771,9 @@ pub(crate) fn push_routed_words(
 }
 
 /// Replays the native first-fit planner for one-tree local members. The authenticated unary
-/// heights give each unit's cell count, saturated at the bin capacity. A full or oversized
-/// unit consumes a new bin. Bin positions are compacted in member order for the transcript.
+/// heights give each unit's cell count, saturated at the bin capacity. The descriptor
+/// enforces boolean presence and height bits. A full or oversized unit consumes a new bin.
+/// Bin positions are compacted in member order for the transcript.
 pub(crate) fn emit_local_first_fit(
     b: &mut LfmBuilder,
     presence: &[Felt],
@@ -2906,21 +2906,35 @@ pub(crate) fn emit_routed_stream_entry(
 fn route2_local_first_fit_binds_the_grouped_ladder_positions() {
     use crate::lfm::{compiler::compile, executor::execute, word::base_word};
     use crate::tables::types::FE;
-    use multilinear::whir_chain::GkrPack;
+    use multilinear::whir_chain::ArgueFormat;
 
-    // A later small unit goes into the first bin, past a closed bin.
-    let heights = [4, 5, 3, 4];
+    let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(1, 27)]);
+    let ArgueFormat::Batched {
+        bin_log_cells,
+        pack,
+        ..
+    } = config.format.argue
+    else {
+        panic!("the route uses the batched planner");
+    };
+    let cap = usize::from(bin_log_cells);
+    // Empty slots surround a full singleton. The small member must go back to the first bin.
+    let heights = [cap - 1, 0, cap, cap - 2, 0, cap + 1];
     let units = heights.len();
-    let shapes = heights.map(|num_vars| ArgueShape {
-        num_vars,
-        input_vars: num_vars,
-        degree: 2,
-        shifted: false,
-        interactions: 1,
-    });
-    let bin_log_cells = 5;
-    let plan = argue_plan_packed(&shapes, bin_log_cells, GkrPack::Off);
+    let present: Vec<_> = (0..units).filter(|&i| heights[i] != 0).collect();
+    let shapes: Vec<_> = present
+        .iter()
+        .map(|&i| ArgueShape {
+            num_vars: heights[i] - 1,
+            input_vars: heights[i],
+            degree: 2,
+            shifted: false,
+            interactions: 2,
+        })
+        .collect();
+    let plan = argue_plan_packed(&shapes, bin_log_cells, pack);
     assert_eq!(plan.bins, [vec![0, 2], vec![1], vec![3]]);
+    assert!(plan.chunks.iter().all(|c| c.count == 1));
     let caps = RouteCaps {
         units,
         bins: units,
@@ -2928,13 +2942,17 @@ fn route2_local_first_fit_binds_the_grouped_ladder_positions() {
         draws: 1,
         coords: 0,
         chunks: 1,
-        slots: 3,
+        slots: (cap + 1).div_ceil(2),
         stair: None,
     };
     let mut b = LfmBuilder::new();
     let arena = b.declare_arena(units as u32);
     let one = b.felt_const(FE::one());
     let zero = b.felt_const(FE::zero());
+    let presence: Vec<_> = heights
+        .iter()
+        .map(|&h| if h == 0 { zero } else { one })
+        .collect();
     let unary = heights
         .iter()
         .map(|&h| {
@@ -2943,14 +2961,22 @@ fn route2_local_first_fit_binds_the_grouped_ladder_positions() {
                 .collect()
         })
         .collect::<Vec<_>>();
-    let (heads, starts) = emit_local_first_fit(&mut b, &[one; 4], &unary, bin_log_cells, caps);
-    let mut expected = vec![0; units];
+    let (heads, starts) = emit_local_first_fit(&mut b, &presence, &unary, bin_log_cells, caps);
+    let width = 2 * caps.slots + 2;
+    let mut expected = vec![caps.positions() * width; units];
     for (bin, members) in plan.bins.iter().enumerate() {
-        for (pos, &unit) in members.iter().enumerate() {
+        for (pos, &member) in members.iter().enumerate() {
+            let unit = present[member];
             let id = b.felt_const(FE::from(unit as u64));
             b.assert_eq(heads[bin].1[pos].id, id);
             b.assert_eq(heads[bin].1[pos].live, one);
-            expected[unit] = caps.position_index(bin, pos) * (2 * caps.slots + 2);
+            expected[unit] = caps.position_index(bin, pos) * width;
+        }
+    }
+    for (bin, (_, row, _)) in heads.iter().enumerate() {
+        let live = plan.bins.get(bin).map_or(0, Vec::len);
+        for pos in &row[live..] {
+            b.assert_eq(pos.live, zero);
         }
     }
     for (i, start) in starts.into_iter().enumerate() {
@@ -2966,7 +2992,7 @@ fn route2_local_first_fit_binds_the_grouped_ladder_positions() {
         execute(&program, &[words])
     };
     assert!(run(&expected).is_ok());
-    expected.swap(1, 2);
+    expected.swap(2, 3);
     assert!(
         run(&expected).is_err(),
         "the grouped bin can't borrow another bin's position"

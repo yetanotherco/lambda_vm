@@ -4349,7 +4349,7 @@ pub(crate) fn emit_opening_cells(
         if class == 'F' {
             let short = h_onehot
                 .iter()
-                .take_while(|&&(height, _)| height < REGULAR_F_MIN_HEIGHT)
+                .filter(|&&(height, _)| height < REGULAR_F_MIN_HEIGHT)
                 .fold(zero, |acc, &(_, sel)| b.add(acc, sel));
             let one = b.felt_const(FE::one());
             let extra_polys = b.sub(t, one);
@@ -11211,12 +11211,21 @@ mod final_eval_tests {
     use multilinear::whir::Domain;
     use std::collections::BTreeMap;
 
-    const QMAX: usize = 46;
+    const QMAX: usize = 57;
+    const CAP_START: usize = 1 + 512 + 1 + 4;
+    const CAP_WORDS: usize = 2 * (1 << SITE_CAP) + 2;
+
+    fn final_cases() -> Vec<(usize, ChainCase)> {
+        let h = SHORT_F_MIN_HEIGHT;
+        std::iter::once((h, chain_case(&config(h), h, 1)))
+            .chain(cases())
+            .collect()
+    }
 
     /// (h, r, v, L, Q, d, D, k) of the final round at each F height.
     #[allow(clippy::type_complexity)]
     fn finals() -> Vec<(usize, usize, usize, usize, usize, usize, usize, usize)> {
-        cases()
+        final_cases()
             .into_iter()
             .map(|(h, c)| {
                 let (r, v) = c.final_at.unwrap();
@@ -11271,15 +11280,15 @@ mod final_eval_tests {
         values: Vec<Ext>,
         nonce: Felt,
         alphas: Vec<Ext>,
-        cur_cap: Vec<WrapDigest>,
-        cur_root: WrapDigest,
+        late: (Vec<WrapDigest>, WrapDigest),
+        early: (Vec<WrapDigest>, WrapDigest),
         blocks: Vec<Vec<Ext>>,
         sibs: Vec<Vec<WrapDigest>>,
         tail: Vec<Ext>,
     }
 
     fn arena_len() -> u32 {
-        (1 + 512 + 1 + 4 + 128 + 2 + 16 * QMAX + 2 * QMAX * pmax() + 2) as u32
+        (CAP_START + 2 * CAP_WORDS + 16 * QMAX + 2 * QMAX * pmax() + 2) as u32
     }
 
     fn hint(b: &mut LfmBuilder) -> Cells {
@@ -11294,8 +11303,14 @@ mod final_eval_tests {
         let values = (0..512).map(|_| w(b).as_ext()).collect();
         let nonce = Felt(w(b).0);
         let alphas = (0..4).map(|_| w(b).as_ext()).collect();
-        let cur_cap = (0..64).map(|_| WrapDigest::from_pair(w(b), w(b))).collect();
-        let cur_root = WrapDigest::from_pair(w(b), w(b));
+        let mut cap = || {
+            let leaves = (0..1 << SITE_CAP)
+                .map(|_| WrapDigest::from_pair(w(b), w(b)))
+                .collect();
+            (leaves, WrapDigest::from_pair(w(b), w(b)))
+        };
+        let late = cap();
+        let early = cap();
         let blocks = (0..QMAX)
             .map(|_| (0..16).map(|_| w(b).as_ext()).collect())
             .collect();
@@ -11312,8 +11327,8 @@ mod final_eval_tests {
             values,
             nonce,
             alphas,
-            cur_cap,
-            cur_root,
+            late,
+            early,
             blocks,
             sibs,
             tail,
@@ -11323,10 +11338,14 @@ mod final_eval_tests {
     fn bounded(mutation: FinalMutation) -> (LfmProgram, usize) {
         let mut b = builder();
         let c = hint(&mut b);
-        let lanes = RootLanes::unpack(&mut b, c.cur_root);
-        let cur = CapCells::authenticate_at(&mut b, &c.cur_cap, SITE_CAP, lanes.words());
-        let oh = emit_value_onehot(&mut b, c.h, &(21..=27).collect::<Vec<_>>());
-        let setup = emit_final_setup(&mut b, &oh, &cases(), 18);
+        let late_lanes = RootLanes::unpack(&mut b, c.late.1);
+        let late = CapCells::authenticate_at(&mut b, &c.late.0, SITE_CAP, late_lanes.words());
+        let early_lanes = RootLanes::unpack(&mut b, c.early.1);
+        let early = CapCells::authenticate_at(&mut b, &c.early.0, SITE_CAP, early_lanes.words());
+        let cases = final_cases();
+        let heights: Vec<_> = cases.iter().map(|&(h, _)| h).collect();
+        let oh = emit_value_onehot(&mut b, c.h, &heights);
+        let setup = emit_final_setup(&mut b, &oh, &cases, 18);
         let mut tr = prefix(&mut b);
         let from = b.instrs().len();
         let w = FinalWires {
@@ -11335,7 +11354,16 @@ mod final_eval_tests {
             blocks: &c.blocks,
             siblings: &c.sibs,
         };
-        let _ = emit_final_body(&mut b, &mut tr, &w, &setup, &cur, None, &c.alphas, mutation);
+        let _ = emit_final_body(
+            &mut b,
+            &mut tr,
+            &w,
+            &setup,
+            &late,
+            Some(&early),
+            &c.alphas,
+            mutation,
+        );
         let n = rows(&b, from);
         for v in &c.tail {
             tr.absorb_ext(&mut b, *v);
@@ -11351,8 +11379,9 @@ mod final_eval_tests {
         let shape = ChainShape::new(&config, h);
         let mut b = builder();
         let c = hint(&mut b);
-        let lanes = RootLanes::unpack(&mut b, c.cur_root);
-        let cur = CapCells::authenticate_at(&mut b, &c.cur_cap, SITE_CAP, lanes.words());
+        let (leaves, root) = if r == 1 { &c.early } else { &c.late };
+        let lanes = RootLanes::unpack(&mut b, *root);
+        let cur = CapCells::authenticate_at(&mut b, leaves, SITE_CAP, lanes.words());
         let mut tr = prefix(&mut b);
         let from = b.instrs().len();
         for x in &c.values[..l] {
@@ -11410,7 +11439,7 @@ mod final_eval_tests {
     /// encoding at its point sixteen times (a constant block folds to itself at any challenge);
     /// a sparse current tree at depth d; dead queries' wires zero.
     fn fixture(h: usize, seed: u64) -> Vec<LfmWord> {
-        let (_, _, _, l, q, d, dl, k) = *finals().iter().find(|f| f.0 == h).unwrap();
+        let (_, r, _, l, q, d, dl, k) = *finals().iter().find(|f| f.0 == h).unwrap();
         let pmax = pmax();
         let p = d - SITE_CAP;
         let values: Vec<FEE> = (0..512u64)
@@ -11470,15 +11499,23 @@ mod final_eval_tests {
                 .copied()
                 .unwrap_or_else(|| default(lv, x))
         };
-        let cap: Vec<Node> = (0..64).map(|i| get(p, i)).collect();
+        let cap: Vec<Node> = (0..1 << SITE_CAP).map(|i| get(p, i)).collect();
+        let decoy = vec![node(seed ^ 0xDECA_FBAD); 1 << SITE_CAP];
+        let caps = if r == 1 {
+            [&decoy, &cap]
+        } else {
+            [&cap, &decoy]
+        };
         let mut out = vec![base_word(FE::from(h as u64))];
         out.extend(values.iter().map(ext_word));
         out.push(base_word(FE::from(nonce)));
         out.extend((0..4).map(|i| ext_word(&ext(seed ^ (0xA1 + i)))));
-        for n in &cap {
-            out.extend(words(n));
+        for cap in caps {
+            for n in cap {
+                out.extend(words(n));
+            }
+            out.extend(words(&root_of(cap)));
         }
-        out.extend(words(&root_of(&cap)));
         for blk in &blocks {
             out.extend(blk.iter().map(ext_word));
         }
@@ -11501,7 +11538,7 @@ mod final_eval_tests {
     }
 
     /// ★ D-ROUTE2-OPENINGS piece 7 (final evaluation): ONE program runs the final round at a data
-    /// h (L 64..512 by v, Q 39 / 46) and equals the native final round (`emit_final_poly_phase` at
+    /// h (L 32..512 by v, Q 39 / 46 / 57) and equals the native final round (`emit_final_poly_phase` at
     /// the true h): both execute on a consistent final message and openings, and the tail's first
     /// draw agrees. A changed live block value is refused by both. Mutants: no tiling (refuses at
     /// some v < 9), a dead query's encoding check ungated (refuses at Q = 39).
@@ -11530,9 +11567,12 @@ mod final_eval_tests {
             let got = publics(&prog, &a).unwrap_or_else(|e| panic!("bounded h {h}: {e}"));
             assert_eq!(got, want, "h {h}: the tail's first draw");
             let mut bad = a.clone();
-            let at = 1 + 512 + 1 + 4 + 128 + 2 + 16 * (f.4 - 1) + 5;
+            let at = CAP_START + 2 * CAP_WORDS + 16 * (f.4 - 1) + 5;
             bad[at][0] += FE::one();
             assert!(publics(&nat, &bad).is_err() && publics(&prog, &bad).is_err());
+            bad.clone_from(&a);
+            bad[CAP_START..CAP_START + 2 * CAP_WORDS].rotate_left(CAP_WORDS);
+            assert!(publics(&prog, &bad).is_err(), "h {h}: wrong final cap");
             tile_caught |= publics(&notile, &a).is_err();
             gate_caught |= publics(&ungated, &a).is_err();
         }
@@ -11562,8 +11602,9 @@ mod final_eval_tests {
         let mut tr = prefix(&mut b);
         let (claim, f) = match native {
             None => {
-                let oh = emit_value_onehot(&mut b, h, &(21..=27).collect::<Vec<_>>());
                 let fs = finals();
+                let heights: Vec<_> = fs.iter().map(|f| f.0).collect();
+                let oh = emit_value_onehot(&mut b, h, &heights);
                 let v_onehot =
                     emit_grouped_onehot(&mut b, &oh, |h| fs.iter().find(|f| f.0 == h).map(|f| f.2));
                 let tail = emit_tail(&mut b, &mut tr, claim, &msgs, &v_onehot, mutation);
