@@ -28,6 +28,7 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.BYTEWISE.circuit
 #print axioms LambdaVM.MUL.circuit
 #print axioms LambdaVM.DVRM.circuit
+#print axioms LambdaVM.BRANCH.circuit
 
 -- One RawChannel per bus name, so a chip that moves a pull between spellings fails here
 -- rather than at the next ensemble somebody writes.
