@@ -37,6 +37,8 @@ struct Part {
     i1: usize,
     a0: u64,
     a1: u64,
+    /// Seconds the part took to emit (0 where not emitted here).
+    emit_s: f64,
 }
 
 struct Emitted {
@@ -90,6 +92,7 @@ fn emit(plan: &WhirBlockPlan, local: bool) -> Emitted {
     let mut front_pool = None;
     let mut g = 0usize;
     let t = Instant::now();
+    let mut tp = Instant::now();
     plan.emit_closed_block_parts(&mut b, |b, part| {
         let class = match part {
             ClosedPart::Front => 'f',
@@ -106,7 +109,9 @@ fn emit(plan: &WhirBlockPlan, local: bool) -> Emitted {
             i1,
             a0: a,
             a1,
+            emit_s: tp.elapsed().as_secs_f64(),
         });
+        tp = Instant::now();
         (i, a) = (i1, a1);
         if local {
             match class {
@@ -707,6 +712,7 @@ fn range_columns(
             i1,
             a0: 0,
             a1: 0,
+            emit_s: 0.0,
         })
         .collect();
     repeat_columns(program, &parts)
@@ -1265,6 +1271,172 @@ fn tiled_p3_page_sum() {
                 diff[3],
                 top.len(),
                 shown.join(" ")
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stamping (D-KEYS-ROOTCAUSE path 5): a fixed level-1 body stamped from two emitted repeats.
+// Every linear field (addresses, hint arenas and indices, public indices, cap-table tags) of
+// repeat m is repeat 1's plus (m - 1) times the repeat-2-minus-repeat-1 difference; every other
+// field must be equal.
+
+/// Every linear field of `instr`, mutably.
+fn for_each_lin(instr: &mut Instr, f: &mut impl FnMut(&mut u64)) {
+    fn via(x: &mut u32, f: &mut impl FnMut(&mut u64)) {
+        let mut v = u64::from(*x);
+        f(&mut v);
+        *x = v as u32;
+    }
+    for_each_addr(instr, &mut |a: &mut Addr| f(&mut a.0));
+    match instr {
+        Instr::Hint { arena, index, .. } => {
+            via(arena, f);
+            via(index, f);
+        }
+        Instr::Public { index, .. } => via(index, f),
+        Instr::CapTable(t) => via(&mut t.tag, f),
+        Instr::B2l(k) => {
+            if let Some(c) = &mut k.ctr {
+                f(&mut c.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct Stamp {
+    t1: Vec<Instr>,
+    start: Vec<u32>,
+    flat: Vec<u64>,
+}
+
+fn short(i: &Instr) -> String {
+    let s = format!("{i:?}");
+    s.chars().take(240).collect()
+}
+
+fn learn(t1: &[Instr], t2: &[Instr]) -> Result<Stamp, String> {
+    if t1.len() != t2.len() {
+        return Err(format!("lengths {} vs {}", t1.len(), t2.len()));
+    }
+    let mut start = vec![u32::MAX; t1.len()];
+    let mut flat = Vec::new();
+    for j in 0..t1.len() {
+        let (mut a, mut b) = (t1[j].clone(), t2[j].clone());
+        let mut fa = Vec::new();
+        for_each_lin(&mut a, &mut |v| {
+            fa.push(*v);
+            *v = 0;
+        });
+        let mut fb = Vec::new();
+        for_each_lin(&mut b, &mut |v| {
+            fb.push(*v);
+            *v = 0;
+        });
+        if fa.len() != fb.len() || a != b {
+            return Err(format!("instr {j}: {} vs {}", short(&t1[j]), short(&t2[j])));
+        }
+        if fa != fb {
+            start[j] = flat.len() as u32;
+            flat.extend(fa.iter().zip(&fb).map(|(x, y)| y.wrapping_sub(*x)));
+        }
+    }
+    Ok(Stamp {
+        t1: t1.to_vec(),
+        start,
+        flat,
+    })
+}
+
+impl Stamp {
+    /// Repeat `1 + m` (wrapping: `m = u64::MAX` is repeat 0).
+    fn stamp(&self, m: u64) -> Vec<Instr> {
+        self.t1
+            .par_iter()
+            .zip(self.start.par_iter())
+            .map(|(ins, &s)| {
+                let mut x = ins.clone();
+                if s != u32::MAX {
+                    let mut i = s as usize;
+                    for_each_lin(&mut x, &mut |v| {
+                        *v = v.wrapping_add(m.wrapping_mul(self.flat[i]));
+                        i += 1;
+                    });
+                }
+                x
+            })
+            .collect()
+    }
+}
+
+#[test]
+#[ignore = "stamping: needs TILED_P3_FIXTURES; box CPU only"]
+fn tiled_p3_stamp() {
+    for height in [25481021u64] {
+        let plan = plan_of(height);
+        let e = emit(&plan, false);
+        eprintln!(
+            "S5 EMIT {height}: emit {:.3}s compile {:.3}s instrs {} (route-2 leaf)",
+            e.emit_s,
+            e.compile_s,
+            e.program.instrs.len()
+        );
+        for class in ['K', 'C', 'F'] {
+            let reps = repeats(&e.parts, class);
+            if reps.len() < 4 {
+                continue;
+            }
+            let body = |p: &Part| &e.program.instrs[p.i0..p.i1];
+            let t = Instant::now();
+            let learned = learn(body(&reps[1]), body(&reps[2]));
+            let learn_s = t.elapsed().as_secs_f64();
+            let st = match learned {
+                Err(why) => {
+                    eprintln!("S5 STAMP {height} {class}: not stampable from repeats 1-2: {why}");
+                    continue;
+                }
+                Ok(st) => st,
+            };
+            let moving = st.start.iter().filter(|&&s| s != u32::MAX).count();
+            let t = Instant::now();
+            let stamped: Vec<Vec<Instr>> =
+                (3..reps.len()).map(|i| st.stamp((i - 1) as u64)).collect();
+            let stamp_s = t.elapsed().as_secs_f64();
+            let emitted_s: f64 = reps[3..].iter().map(|p| p.emit_s).sum();
+            let mut report = Vec::new();
+            for (k, s) in stamped.iter().enumerate() {
+                let p = &reps[3 + k];
+                let real = body(p);
+                let bad = s.iter().zip(real).filter(|(a, b)| a != b).count()
+                    + s.len().abs_diff(real.len());
+                if bad > 0 && report.len() < 3 {
+                    if let Some((a, b)) = s.iter().zip(real).find(|(a, b)| a != b) {
+                        eprintln!(
+                            "S5 MISMATCH {height} {class} repeat {}: stamped {} | emitted {}",
+                            3 + k,
+                            short(a),
+                            short(b)
+                        );
+                    }
+                }
+                report.push(bad);
+            }
+            let r0 = st.stamp(u64::MAX);
+            let r0_bad = r0
+                .iter()
+                .zip(body(&reps[0]))
+                .filter(|(a, b)| a != b)
+                .count()
+                + r0.len().abs_diff(reps[0].i1 - reps[0].i0);
+            eprintln!(
+                "S5 STAMP {height} {class}: {} repeats stamped in {:.1} ms (emitted in {:.1} ms; learn {:.1} ms); instrs with moving fields {moving} of {}; mismatched instrs per stamped repeat {report:?}; repeat 0 from the same law: {r0_bad} mismatched",
+                reps.len() - 3,
+                stamp_s * 1e3,
+                emitted_s * 1e3,
+                learn_s * 1e3,
+                st.t1.len()
             );
         }
     }
