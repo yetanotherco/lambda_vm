@@ -377,15 +377,15 @@ enum Commands {
         #[arg(long, conflicts_with = "statement")]
         time: bool,
 
-        /// Verify a route-2 fixed-chain file against this fixed-key entry. The default is the
-        /// keyed load: the last level is built from the entry's stated
-        /// level below it, and the rest of the entry is read as published, so the entry is trusted
-        /// like a verifying key (pass `--key-manifest` to check it against published digests).
-        /// The keyed load is taken only for an entry written by this build's chain code with no
-        /// chain environment word set; otherwise, and always with `--check-key`, the chain is
-        /// re-derived from the ELF and the entry's statement and every field compared. The entry
-        /// is loaded once; with `--time` its load is printed apart from the verify. Without
-        /// `--compression` the verify takes the compression profile the entry names.
+        /// Verify a route-2 fixed-chain file against this fixed-key entry. With a trusted
+        /// `--key-manifest`, the keyed load builds the last level from the entry's stated
+        /// predecessor. The 160-bit suite also supports keyed load without a manifest when
+        /// the caller already trusts the entry like a verifying key.
+        /// A full derivation checks every recorded field against the ELF and the entry's
+        /// statement. The 128-bit suite derives without a manifest. Both suites derive with
+        /// `--check-key`, a missing predecessor, a stale stamp or a chain environment setting.
+        /// With `--time` the entry load and proof verification are timed separately.
+        /// Without `--compression` the entry's profile supplies it.
         #[arg(long, value_hint = ValueHint::FilePath, conflicts_with_all = ["statement", "verifier_key"])]
         fixed_key: Option<PathBuf>,
 
@@ -407,8 +407,8 @@ enum Commands {
         /// With `--fixed-key`: a key manifest (`sha256sum` output, one line per entry,
         /// `<sha256>  <name>`; the names are advisory, `K-C-W-E-F-P.r2fk` by convention). The
         /// entry's sha256 must be one of its digests, or the verify is refused before the load.
-        /// The check runs ONLY when this flag is given: without it the entry is trusted as given.
-        /// A deployment that loads entries keyed must pass the manifest it publishes.
+        /// Required for the 128-bit keyed load. Use the trusted manifest published by the
+        /// deployment supplying the entries.
         #[arg(long, value_hint = ValueHint::FilePath, requires = "fixed_key")]
         key_manifest: Option<PathBuf>,
     },
@@ -1534,24 +1534,18 @@ fn cmd_verify_fixed(
     check_key: bool,
     key_manifest: Option<&Path>,
 ) -> Result<(), String> {
-    use prover::lfm::route2_fixed::{LoadedFixedKey, fixed_entry_compression, time_fixed_verify};
+    use prover::lfm::route2_fixed::{LoadedFixedKey, time_fixed_verify};
 
     let read = Instant::now();
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let entry = prover::lfm::route2_fixed::read_fixed_key_file(entry)?;
-    if let Some(m) = key_manifest {
-        let manifest = prover::lfm::route2_fixed::read_key_manifest_file(m)?;
-        prover::lfm::route2_fixed::check_fixed_key_manifest(&entry, &manifest)?;
-    }
+    let manifest = key_manifest
+        .map(prover::lfm::route2_fixed::read_key_manifest_file)
+        .transpose()?;
     let read = read.elapsed().as_secs_f64();
-    // The profile: `--compression`, else the entry's own; never the environment (final reviews
-    // M3 / M2, Opus L4).
-    let level = match expected {
-        Some(level) => level,
-        None => fixed_entry_compression(&entry)?,
-    };
     let load = Instant::now();
-    let key = LoadedFixedKey::load_as(&entry, &elf, level, check_key)?;
+    let key =
+        LoadedFixedKey::load_with_manifest(&entry, &elf, expected, check_key, manifest.as_deref())?;
     let load_s = load.elapsed().as_secs_f64();
     if time {
         println!(

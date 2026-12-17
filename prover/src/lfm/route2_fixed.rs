@@ -676,14 +676,10 @@ pub struct FixedAccepted {
 /// file after it costs only its own verify. Each file's public output is decoded and its chain
 /// configuration checked before the proof, file by file.
 ///
-/// The load (lane 125): a 160-bit entry that states the level below its last and carries this
-/// build's chain-code stamp is loaded KEYED (about 0.5 s): the last level is built from the stated
-/// level alone, and every other field (the frame, kinds, tuple, prepared roots, level records) is
-/// read as published. The entry is then a full verifying key, trusted like the verifier binary and
-/// the ELF: a consumer that cannot authenticate it (a signed manifest of key digests) loads it with
-/// `check` (`cli verify --fixed-key --check-key`), the derivation from the ELF and the entry's
-/// statement with every field compared (60-110 s, 30-47 GB on the named blocks). Any other entry
-/// (128-bit, no stated level, another stamp) takes the derivation.
+/// A keyed load rebuilds the evaluated last level from the stamped predecessor shape. The
+/// remaining entry fields are trusted like a verifying key. The 128-bit suite requires a
+/// trusted manifest to select this path. A requested audit, a missing predecessor, a stale
+/// stamp or a chain environment override uses the full derivation.
 pub struct LoadedFixedKey {
     verifier: FixedVerifier,
 }
@@ -707,6 +703,26 @@ impl LoadedFixedKey {
         compression: crate::lfm::last_level::ProofCompression,
         check: bool,
     ) -> Result<Self, String> {
+        Self::load_with_manifest(entry, elf, Some(compression), check, None)
+    }
+
+    /// Verify membership in a trusted manifest before loading an entry. Without a manifest,
+    /// the 128-bit suite audits the full entry. An explicit audit takes precedence.
+    pub fn load_with_manifest(
+        entry: &[u8],
+        elf: &[u8],
+        compression: Option<crate::lfm::last_level::ProofCompression>,
+        check: bool,
+        manifest: Option<&str>,
+    ) -> Result<Self, String> {
+        if let Some(manifest) = manifest {
+            check_fixed_key_manifest(entry, manifest)?;
+        }
+        let compression = match compression {
+            Some(level) => level,
+            None => fixed_entry_compression(entry)?,
+        };
+        let check = check || (!cfg!(feature = "blake2b-320") && manifest.is_none());
         Ok(Self {
             verifier: FixedVerifier::load_as(
                 entry,
