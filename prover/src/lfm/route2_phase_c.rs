@@ -39,8 +39,9 @@ use crate::tables::types::FE;
 /// and admission refuses a table whose degree differs ([`check_kind_degrees`]).
 pub(crate) fn kind_degree(kind: &str) -> Option<usize> {
     Some(match kind {
+        "ARITH256_WIDE" => 3,
         #[cfg(feature = "route2-160")]
-        "ARITH256_WIDE" | "BLAKE2B" => 3,
+        "BLAKE2B" => 3,
         #[cfg(feature = "route2-160")]
         "BLAKE2B_ROUND" => 4,
         "BITWISE" | "BYTEWISE" | "DECODE" | "HALT" | "JUMPDEST_STEP" | "KECCAK_RC"
@@ -69,9 +70,9 @@ pub(crate) fn kind_capacity(kind: &str) -> Option<usize> {
         "HALT" => 0,
         "KECCAK_RC" => 5,
         "REGISTER" | "SHA256_K" => 6,
-        "ARITH256" | "ARITH256_DIV" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
-        #[cfg(feature = "route2-160")]
-        "ARITH256_WIDE" => ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize,
+        "ARITH256" | "ARITH256_DIV" | "ARITH256_WIDE" => {
+            ARITHMETIC_ROWS_PER_TABLE.ilog2() as usize
+        }
         #[cfg(feature = "route2-160")]
         "BLAKE2B" => crate::tables::blake2b::CALL_CUT_LOG2,
         #[cfg(feature = "route2-160")]

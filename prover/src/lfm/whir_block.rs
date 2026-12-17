@@ -13449,7 +13449,6 @@ mod kind_airs_tests {
         let caps = [
             ("ARITH256", 19),
             ("ARITH256_DIV", 19),
-            #[cfg(feature = "route2-160")]
             ("ARITH256_WIDE", 19),
             ("BITWISE", 20),
             #[cfg(feature = "route2-160")]

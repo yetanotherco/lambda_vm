@@ -557,10 +557,9 @@ pub(crate) const WALK_LIST: [(&str, usize); 7] = [
     ("MEM_STORE8", 3),
     ("SHIFT", 4),
 ];
-pub(crate) const FINISH_LIST: [(&str, usize); 36 + 3 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const FINISH_LIST: [(&str, usize); 37 + 2 * cfg!(feature = "route2-160") as usize] = [
     ("ARITH256", 1),
     ("ARITH256_DIV", 1),
-    #[cfg(feature = "route2-160")]
     ("ARITH256_WIDE", 1),
     ("BN254", 1),
     ("BRANCH", 4),
@@ -933,7 +932,7 @@ impl SlotStream {
 // ======================= piece 7: slot records, schedule digest, checker =======================
 
 /// Every kind a slot record can name, by its record id (the index).
-pub(crate) const RECORD_KINDS: [&str; 46 + 3 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const RECORD_KINDS: [&str; 47 + 2 * cfg!(feature = "route2-160") as usize] = [
     "ARITH256",
     "ARITH256_DIV",
     "BN254",
@@ -980,7 +979,6 @@ pub(crate) const RECORD_KINDS: [&str; 46 + 3 * cfg!(feature = "route2-160") as u
     "KECCAK_RC",
     "SHA256_K",
     "BSWAP64",
-    #[cfg(feature = "route2-160")]
     "ARITH256_WIDE",
     #[cfg(feature = "route2-160")]
     "BLAKE2B",
@@ -7095,7 +7093,6 @@ mod tests {
         assert!(err.contains("page slot PAGE_P"), "{err}");
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_wide_arithmetic_has_one_typed_finish_slot() {
         use crate::call_tables::ARITHMETIC_ROWS_PER_TABLE;
