@@ -2,6 +2,7 @@
 //! per-chip witness values. The preprocessed program supplies addresses, selectors and
 //! multiplicities. Check duplicate writes and early reads independently of compiler admission.
 
+use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -171,21 +172,31 @@ pub struct LfmRecords {
 impl LfmRecords {
     /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
     /// that chip contributes one record.
-    fn with_capacity(groups: &LfmColumnGroups) -> Self {
+    fn with_capacity(groups: &LfmColumnGroups, pinned: bool) -> Self {
+        fn records<T>(rows: usize, pinned: bool) -> Vec<T> {
+            let bytes = rows.saturating_mul(size_of::<T>());
+            // The prelocked pool carves extents within 1 GiB pieces. Leave
+            // room for allocator rounding and use the heap for larger tables.
+            if pinned && bytes <= 512 << 20 {
+                multilinear::pinned::with_pinned_logs(bytes, || Vec::with_capacity(rows))
+            } else {
+                Vec::with_capacity(rows)
+            }
+        }
         LfmRecords {
             num_consts: 0,
-            balu: Vec::with_capacity(groups.balu.real_rows),
-            xalu: Vec::with_capacity(groups.xalu.real_rows),
-            select: Vec::with_capacity(groups.select.real_rows),
-            bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            lanes: Vec::with_capacity(groups.lanes.real_rows),
-            hint: Vec::with_capacity(groups.hint.real_rows),
-            public: Vec::with_capacity(groups.public.real_rows),
-            b3l: Vec::with_capacity(groups.b3l.real_rows),
-            mux: Vec::with_capacity(groups.mux.real_rows),
-            cap: Vec::with_capacity(groups.cap.real_rows),
-            cap_read: Vec::with_capacity(groups.cap_read.real_rows),
-            b2l: Vec::with_capacity(groups.b2l.real_rows),
+            balu: records(groups.balu.real_rows, pinned),
+            xalu: records(groups.xalu.real_rows, pinned),
+            select: records(groups.select.real_rows, pinned),
+            bitdec: records(groups.bitdec.real_rows, pinned),
+            lanes: records(groups.lanes.real_rows, pinned),
+            hint: records(groups.hint.real_rows, pinned),
+            public: records(groups.public.real_rows, pinned),
+            b3l: records(groups.b3l.real_rows, pinned),
+            mux: records(groups.mux.real_rows, pinned),
+            cap: records(groups.cap.real_rows, pinned),
+            cap_read: records(groups.cap_read.real_rows, pinned),
+            b2l: records(groups.b2l.real_rows, pinned),
         }
     }
 }
@@ -308,7 +319,7 @@ impl Sink {
 /// an error before its value is read.
 #[derive(Debug)]
 pub struct WriteOnceMemory {
-    words: Vec<LfmWord>,
+    words: Box<[MaybeUninit<LfmWord>]>,
     /// Bit `i % 64` of word `i / 64` is "address `i` has been written".
     written: Vec<u64>,
 }
@@ -316,7 +327,7 @@ pub struct WriteOnceMemory {
 impl WriteOnceMemory {
     fn new(num_addrs: usize) -> Self {
         WriteOnceMemory {
-            words: vec![[FE::zero(); 4]; num_addrs],
+            words: Box::new_uninit_slice(num_addrs),
             written: vec![0u64; num_addrs.div_ceil(64)],
         }
     }
@@ -330,16 +341,17 @@ impl WriteOnceMemory {
     #[inline]
     fn read(&self, addr: Addr) -> Result<LfmWord, LfmExecError> {
         let i = addr.0 as usize;
-        let Some(&w) = self.words.get(i) else {
-            return Err(LfmExecError::ReadBeforeWrite(addr.0));
-        };
-        // `written` is sized `words.len().div_ceil(64)`, so the index is in
-        // range here; `get` rather than `[]` keeps a would-be panic an error.
+        let word = self
+            .words
+            .get(i)
+            .ok_or(LfmExecError::ReadBeforeWrite(addr.0))?;
         let bits = self.written.get(i >> 6).copied().unwrap_or(0);
         if (bits >> (i & 63)) & 1 == 0 {
             return Err(LfmExecError::ReadBeforeWrite(addr.0));
         }
-        Ok(w)
+        // SAFETY: write initializes the slot before publishing its bit. The
+        // parallel hash workers can only read this memory through a shared borrow.
+        Ok(unsafe { *word.assume_init_ref() })
     }
 
     #[inline]
@@ -357,8 +369,8 @@ impl WriteOnceMemory {
         if *bits & mask != 0 {
             return Err(LfmExecError::DoubleWrite(addr.0));
         }
+        slot.write(w);
         *bits |= mask;
-        *slot = w;
         Ok(())
     }
 }
@@ -1070,7 +1082,7 @@ fn execute_inner(
         pieces: Vec::new(),
         caps: Vec::new(),
     };
-    let mut records = LfmRecords::with_capacity(&program.groups);
+    let mut records = LfmRecords::with_capacity(&program.groups, false);
     let mut public_words = Vec::with_capacity(program.groups.public.real_rows);
     split.setup = t.elapsed().as_secs_f64();
     split.record_bytes = LfmRecords::bytes(&program.groups);
@@ -1361,6 +1373,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             None,
             false,
             false,
+            false,
         )
     }
 
@@ -1390,7 +1403,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         lean_tap: bool,
         bucketed: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, false, false, None)
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, false, false, None, false,
+        )
     }
 
     /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
@@ -1402,7 +1417,9 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         bucketed: bool,
         setup_fast: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, bucketed, setup_fast, false, None)
+        Self::pieced_with(
+            program, pieces, lean_tap, bucketed, setup_fast, false, None, false,
+        )
     }
 
     /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
@@ -1416,7 +1433,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         in_order: bool,
     ) -> Result<Self, LfmExecError> {
         Self::pieced_with(
-            program, pieces, lean_tap, bucketed, setup_fast, in_order, None,
+            program, pieces, lean_tap, bucketed, setup_fast, in_order, None, false,
         )
     }
 
@@ -1432,9 +1449,17 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
         beside: Option<PiecedSetup>,
+        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         Self::pieced_with(
-            program, pieces, lean_tap, bucketed, setup_fast, in_order, beside,
+            program,
+            pieces,
+            lean_tap,
+            bucketed,
+            setup_fast,
+            in_order,
+            beside,
+            pinned_records,
         )
     }
 
@@ -1447,7 +1472,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         pieces: Vec<ArenaPiece>,
         lean_tap: bool,
     ) -> Result<Self, LfmExecError> {
-        Self::pieced_with(program, pieces, lean_tap, false, false, false, None)
+        Self::pieced_with(program, pieces, lean_tap, false, false, false, None, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1459,6 +1484,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         setup_fast: bool,
         in_order: bool,
         beside: Option<PiecedSetup>,
+        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let mut sorted = pieces.clone();
@@ -1563,6 +1589,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             in_order_buckets,
             setup_fast,
             in_order,
+            pinned_records,
         )?;
         streamed.split.need_pass = need_pass;
         streamed.m.pieces = by_arena
@@ -1706,6 +1733,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
         in_order_buckets: Option<Arc<WaveBuckets>>,
         cached_buckets: bool,
         in_order: bool,
+        pinned_records: bool,
     ) -> Result<Self, LfmExecError> {
         let schema = &program.arena_schema.lens;
         let t = Instant::now();
@@ -1746,7 +1774,7 @@ impl<'p, 'a> StreamedExecution<'p, 'a> {
             pieces: Vec::new(),
             caps: Vec::new(),
         };
-        let records = LfmRecords::with_capacity(&program.groups);
+        let records = LfmRecords::with_capacity(&program.groups, pinned_records);
         let public_words = Vec::with_capacity(program.groups.public.real_rows);
         split.setup = t.elapsed().as_secs_f64();
         split.record_bytes = LfmRecords::bytes(&program.groups);

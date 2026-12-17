@@ -280,6 +280,13 @@ pub fn memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
+/// Give both resident Pair endpoints room for the next job before retaining freed pages.
+pub(crate) fn room_for_pair_scratch() -> bool {
+    let host = HostReading::now();
+    let target = memory_target_bytes();
+    host.raw_charged != 0 && target != u64::MAX && host.real_bytes() < target / 2
+}
+
 /// What this process holds now that a block's base does not take back: its
 /// resident set (Linux `VmRSS`) less the allocator's freed pages still
 /// resident ([`held_from`]). 0 where the resident set is not read (off

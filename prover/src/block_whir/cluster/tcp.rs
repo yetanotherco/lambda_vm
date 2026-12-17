@@ -2908,6 +2908,7 @@ pub(in crate::block_whir) struct Worker<'a> {
     clock: Clock,
     /// Route 2 pair, piece 5: this attempt proves the fixed chain ([`Start::fixed`]).
     fixed: bool,
+    pinned_level_1_records: bool,
     /// Route 2 pair, stage 2: the coordinator's level-1 pieces and receipts as the attempt's
     /// reader hands them over ([`Kind::L1Piece`], [`Kind::L1Receipts`]).
     l1_pieces: Mutex<mpsc::Receiver<AlignedVec>>,
@@ -3077,6 +3078,7 @@ impl Worker<'_> {
                     answers,
                     words.iter(),
                     &abort,
+                    self.pinned_level_1_records,
                 );
                 let filled_at = t.elapsed().as_secs_f64();
                 if !matches!(filled, Ok(Some(_))) {
@@ -4087,9 +4089,11 @@ pub(crate) fn serve_resident(
             if result.is_err() {
                 socket.close();
             }
-            crate::alloc_purge::purge_resident_job();
+            crate::alloc_purge::purge_resident_job(
+                result.as_ref().is_ok_and(|&committed| committed),
+            );
             match result {
-                Ok(()) => current = Some(socket),
+                Ok(_) => current = Some(socket),
                 Err(error) => eprintln!("CLUSTER TCP: worker {id} closed session: {error}"),
             }
         }
@@ -4327,7 +4331,7 @@ fn serve_attempt(
     socket: &Connection,
     incoming: Incoming<'_>,
     input_dir: Option<&Path>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let mut reader = socket.reader();
     let (attempt, bytes, guest) = match incoming {
         Incoming::OneShot(deadline) => {
@@ -4496,6 +4500,7 @@ fn serve_attempt(
                 watchdog,
                 clock,
                 fixed: start.fixed != FIXED_OFF,
+                pinned_level_1_records: guest.is_some() && start.fixed == FIXED_REQUIRE_COMMITTED,
                 l1_pieces: Mutex::new(l1_pieces),
                 l1_receipts: Mutex::new(l1_receipts),
                 l1_go: Mutex::new(l1_go),
@@ -4537,7 +4542,7 @@ fn serve_attempt(
     }
     #[cfg(test)]
     if fault_is("no-finish") {
-        return Ok(());
+        return Ok(start.fixed == FIXED_REQUIRE_COMMITTED);
     }
     // Acknowledge only after the range, its scoped threads and allocations are gone.
     let limit = if guest.is_some() {
@@ -4550,7 +4555,7 @@ fn serve_attempt(
         .write_frame(deadline, Kind::Finish, attempt, &[])
         .map_err(fail)?;
     clock.mark("finish-sent");
-    Ok(())
+    Ok(start.fixed == FIXED_REQUIRE_COMMITTED)
 }
 
 /// The count pass of `windows auto` / `windows staged` started ahead of its
@@ -5391,6 +5396,7 @@ fn prove_ranges_with(
                     Some(crate::lfm::levels::Level1Split {
                         on_words: &on_words,
                         exchange: &mut exchange,
+                        resident: coordinator.resident,
                     }),
                     |hooks| {
                         prove_as(

@@ -5962,6 +5962,8 @@ pub(crate) fn prove_pair_fixed_levels(
 /// Route 2 pair, stage 2: what a pair coordinator's driver needs to prove level 1 split with its
 /// worker ([`super::wlfm::prove_wlfm_traces_split`]).
 pub(crate) struct Level1Split<'s> {
+    /// Both endpoints can reuse faulted scratch on the next resident job.
+    pub(crate) resident: bool,
     /// Each of this machine's base groups' level-1 words, as the driver makes them: the worker
     /// fills the whole level 1 from them and its own.
     pub on_words: &'s (dyn Fn(usize, &[super::word::LfmWord]) + Sync),
@@ -6059,6 +6061,7 @@ pub(crate) fn level1_share_fill(
     answers: &[crate::tables::types::FEE],
     words: impl IntoIterator<Item = Result<(usize, Vec<super::word::LfmWord>), String>>,
     abort: &dyn Fn() -> bool,
+    pinned_records: bool,
 ) -> Result<Option<(super::proof::LfmFilled, [f64; 4])>, String> {
     std::thread::scope(|scope| {
         use super::executor::StreamedExecution;
@@ -6089,6 +6092,7 @@ pub(crate) fn level1_share_fill(
             true,
             waves_in_order(),
             setup,
+            pinned_records,
         )
         .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
         hand_on_lean(&mut ex, lean_tx.as_ref());
@@ -6247,9 +6251,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
 ) -> Result<LevelsOver<T>, String> {
     // Route 2 pair, stage 2: this machine's level-1 words go to the worker as the driver makes
     // them; level 1's groups are proved split through the exchange.
-    let (on_words, split_exchange) = match split {
-        Some(Level1Split { on_words, exchange }) => (Some(on_words), Some(exchange)),
-        None => (None, None),
+    let (on_words, split_exchange, resident) = match split {
+        Some(Level1Split {
+            on_words,
+            exchange,
+            resident,
+        }) => (Some(on_words), Some(exchange), resident),
+        None => (None, None, false),
     };
     use super::executor::StreamedExecution;
     use super::word::LfmWord;
@@ -6264,6 +6272,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         fixed,
     } = steps;
     let committed_final = fixed == FixedRequest::RequireCommitted;
+    let retain_pair_scratch = resident && committed_final;
     if committed_final && !super::route2_fixed::INTEGRATED_FIXED_SUITE {
         return Err("the committed final requires a supported fixed-key suite".into());
     }
@@ -6831,6 +6840,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     true,
                     waves_in_order_on,
                     setup,
+                    retain_pair_scratch,
                 )
             })
             .map_err(|e| format!("level 1's streamed execution: {e:?}"))?;
@@ -7134,11 +7144,11 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         let at_base = resident_now();
         *stx.lock().unwrap_or_else(|e| e.into_inner()) = None;
         feed.close();
-        // The base's freed pages back to the OS, on a thread of their own
-        // beside level 1: the levels' threads would not reuse them.
+        // Reclaim the base's freed pages beside level 1 when the next
+        // resident Pair job cannot keep them for reuse.
         let purge = proved
             .is_ok()
-            .then(|| scope.spawn(crate::alloc_purge::purge_now));
+            .then(|| scope.spawn(|| crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)));
         // The card is free: level 1's stacks are committed on it now, while
         // level 1's execution finishes on the host.
         let first = match builder {
@@ -7316,6 +7326,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
             purge_at_end: !pair,
+            retain_pair_scratch,
             committed_final,
         },
         #[cfg(test)]
@@ -7535,6 +7546,7 @@ struct UpperOpts {
     /// does not wait for it: its file is not out yet, and its resident series purges after the
     /// block anyway.
     purge_at_end: bool,
+    retain_pair_scratch: bool,
     committed_final: bool,
 }
 
@@ -7578,6 +7590,7 @@ fn prove_levels_from_level1(
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
         purge_at_end,
+        retain_pair_scratch,
         committed_final,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
@@ -7738,11 +7751,11 @@ fn prove_levels_from_level1(
             }
         };
         times.release = (t_release.elapsed().as_secs_f64(), free_beside_on);
-        // What the execution and the program held, back to the OS on a
-        // thread of its own beside the prove.
+        // Reclaim the execution's freed pages beside the prove when
+        // the next resident Pair job cannot keep them for reuse.
         let purge_filled = scope.spawn(move || {
             drop(taken);
-            crate::alloc_purge::purge_now()
+            crate::alloc_purge::purge_pair_scratch(retain_pair_scratch)
         });
         if let Some(r) = resident_now() {
             times.resident.push(("level 1 filled", r));

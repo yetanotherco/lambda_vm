@@ -548,10 +548,21 @@ pub fn purge_now() -> Option<Purge> {
     purge_all_arenas()
 }
 
+/// Retain faulted scratch between phases and jobs of the committed resident Pair.
+pub(crate) fn purge_pair_scratch(retain: bool) -> Option<Purge> {
+    if retain
+        && !PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::block_whir::room_for_pair_scratch()
+    {
+        return None;
+    }
+    purge_now()
+}
+
 /// Reclaim the host allocations of a finished resident job. The pinned pool's
 /// arenas keep their pages, and purging leaves the CUDA context untouched.
-pub(crate) fn purge_resident_job() {
-    if let Some(purge) = purge_now() {
+pub(crate) fn purge_resident_job(retain: bool) {
+    if let Some(purge) = purge_pair_scratch(retain) {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
             purge.secs, purge.resident_before, purge.resident_after,
