@@ -7,7 +7,8 @@ use multilinear::whir_commit::Commitment;
 use super::*;
 use crate::lfm::{
     b3l_tables::B3lShape,
-    builder::Bit,
+    builder::{Bit, Felt, LfmBuilder},
+    per_table_aggregator::LegCells,
     route2_fixed::LoadedFixedKey,
     route2_key_build::build_entry_with_chain,
     route2_key_catalog::{FixedCatalog, authenticate_entry},
@@ -93,12 +94,7 @@ fn prepare_closing(
 /// The unused verifier has a zero-filled witness and gated proof checks.
 fn selector_program(children: &[WlfmChild; 2]) -> Result<LfmProgram, String> {
     let mut b = wlfm_leg_builder();
-    let selector = b.declare_arena(1);
-    let second = b.hint_felt(selector, 0);
-    let square = b.mul(second, second);
-    b.assert_eq(square, second);
-    let one = b.felt_const(FE::one());
-    let first = b.sub(one, second);
+    let (first, second) = selector_bit(&mut b);
     let mut legs = Vec::with_capacity(2);
     for (child, active) in children.iter().zip([first, second]) {
         if child.artifacts.prep != WlfmPrep::Closing {
@@ -109,7 +105,28 @@ fn selector_program(children: &[WlfmChild; 2]) -> Result<LfmProgram, String> {
         legs.push(emit_wlfm_leg(&mut b, child, arena)?);
         b.set_gate(None);
     }
-    if legs[0].publics.len() != legs[1].publics.len() {
+    publish_selected(&mut b, second, &legs)?;
+    finish_program(b).map(|program| program.with_lean_tail(chain_lean_tail(KIND, SELECT_LEVEL)))
+}
+
+/// The selector's hinted bit, asserted boolean: `(1 - second, second)`, the two arms' gates.
+pub(super) fn selector_bit(b: &mut LfmBuilder) -> (Felt, Felt) {
+    let selector = b.declare_arena(1);
+    let second = b.hint_felt(selector, 0);
+    let square = b.mul(second, second);
+    b.assert_eq(square, second);
+    let one = b.felt_const(FE::one());
+    let first = b.sub(one, second);
+    (first, second)
+}
+
+/// Publish the active join's words: the first join's at `second = 0`, the second's at 1.
+pub(super) fn publish_selected(
+    b: &mut LfmBuilder,
+    second: Felt,
+    legs: &[LegCells],
+) -> Result<(), String> {
+    if legs.len() != 2 || legs[0].publics.len() != legs[1].publics.len() {
         return Err("the two joins disagree about their public layout".into());
     }
     for (left, right) in legs[0].publics.iter().zip(&legs[1].publics) {
@@ -118,7 +135,7 @@ fn selector_program(children: &[WlfmChild; 2]) -> Result<LfmProgram, String> {
         let (word, _) = b.select(Bit(second.addr()), left, right);
         b.public(word);
     }
-    finish_program(b).map(|program| program.with_lean_tail(chain_lean_tail(KIND, SELECT_LEVEL)))
+    Ok(())
 }
 
 fn emit_leaf(plan: &WhirBlockPlan, id: usize) -> Result<(LfmProgram, Vec<u32>), String> {

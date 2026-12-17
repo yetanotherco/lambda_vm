@@ -461,6 +461,73 @@ mod descriptor {
         assert!(ceiling_circuit(T, &a4).is_err(), "a non-boolean presence");
     }
 
+    /// Level 1's ceiling descriptor followed by a K leaf's `publish_ceiling_run` over the
+    /// descriptor's own presence cells (the composition `emit_leaf_over` makes): the published
+    /// digest and the run word, or the execution's refusal.
+    fn ceiling_run_circuit(
+        classes: &str,
+        arena: &[u64],
+        groups: &[usize],
+    ) -> Result<(Vec<[u32; 4]>, LfmWord), String> {
+        let mut b = builder();
+        let a = b.declare_arena(arena.len() as u32);
+        let cells = crate::lfm::route2_front::emit_descriptor_v5_cells_ceiling(
+            &mut b,
+            a,
+            0,
+            classes,
+            0,
+            no_routes,
+            V5Mutation::Honest,
+            true,
+        )
+        .expect("ceiling cells");
+        for &c in cells.v4.v3.v2.digest.cells() {
+            b.public(c);
+        }
+        let presence = cells.presence.as_deref().expect("ceiling presence");
+        crate::lfm::block_node::publish_ceiling_run(&mut b, groups, 'K', presence);
+        let program = compile(b.finish());
+        let words: Vec<LfmWord> = arena.iter().map(|&w| base_word(FE::from(w))).collect();
+        let exec = execute(&program, &[words]).map_err(|e| format!("{e:?}"))?;
+        let mut words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
+        let run = words.pop().expect("the run word");
+        Ok((published_lanes(&words), run))
+    }
+
+    /// Review R-SHAPEFREE (Opus) test 4, the presence flip ported to a ceiling run: the run is
+    /// computed from the digest-bound presence cells. A cell flipped against the host's digest
+    /// moves the published digest (the verifier's comparison refuses it); a non-maskable cell
+    /// (the true-last K) set to 0, or a non-boolean cell, is refused in the leaf itself.
+    #[test]
+    fn a_ceiling_run_follows_the_digest_bound_presence() {
+        const T: &str = "KKKP";
+        let honest = [true, false, true, true];
+        let (d, a) = ceiling_v5(T, &honest, &[0, 2, 3]);
+        let k = |begin: u64, end: u64, total: u64| [u64::from(b'K'), begin, end, total].map(FE::from);
+        assert_eq!(
+            ceiling_run_circuit(T, &a, &[0, 1, 2]),
+            Ok((desc_lanes(&d).to_vec(), k(0, 2, 3))),
+            "honest"
+        );
+        let at = a.len() - crate::lfm::route2_front::FRONT_RECORD_WORDS - T.len() + 1;
+        assert_eq!((a[at], a[at + 1]), (0, 1), "groups 1 and 2's presence words");
+        // Group 1 flipped present against the digest: the run grows, and the digest moves.
+        let mut flipped = a.clone();
+        flipped[at] = 1;
+        let (digest, run) = ceiling_run_circuit(T, &flipped, &[0, 1, 2]).expect("executes");
+        assert_eq!(run, k(0, 3, 4));
+        assert_ne!(digest, desc_lanes(&d).to_vec(), "the verifier's comparison refuses it");
+        // The true-last K flipped absent: refused by its pin.
+        let mut last = a.clone();
+        last[at + 1] = 0;
+        assert!(ceiling_run_circuit(T, &last, &[0, 1, 2]).is_err(), "last K absent");
+        // A non-boolean cell: refused.
+        let mut two = a.clone();
+        two[at] = 2;
+        assert!(ceiling_run_circuit(T, &two, &[0, 1, 2]).is_err(), "presence 2");
+    }
+
     /// The fixed block's public words: `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS`, 54
     /// at 32-byte nodes and 57 under `blake2b-320`; the descriptor words sit after the output
     /// halves and the comparison reads every lane of them.
