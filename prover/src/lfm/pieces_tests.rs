@@ -496,6 +496,7 @@ fn the_folded_groups_are_consumes_on_real_blocks() {
             .into_array()
             .map(|b| b.width);
         let rows = ProgramRows {
+            row_capacity: None,
             greedy_lean_tail: false,
             lean_tail: super::levels::level_lean_tail(1),
             real: pieces.totals,
@@ -746,6 +747,7 @@ fn the_folders_matrix_checks_refuse_their_mutants() {
         rows[c] += n;
     }
     let hand_rows = ProgramRows {
+        row_capacity: None,
         greedy_lean_tail: false,
         lean_tail: None,
         real: rows,
@@ -1950,6 +1952,7 @@ impl Hand {
         let whole_row = row.map(|(p, c, r, col, v)| (c, starts[p].rows[c] + r, col, v));
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
+            row_capacity: None,
             greedy_lean_tail: false,
             lean_tail: None,
             real: totals,

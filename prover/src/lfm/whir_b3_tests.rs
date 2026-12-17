@@ -2308,6 +2308,7 @@ fn profile_layout(
         .into_array()
         .map(|g| g.width);
     let rows = super::wlfm::ProgramRows {
+        row_capacity: None,
         real: p.cap,
         width,
         greedy_lean_tail: false,

@@ -119,3 +119,7 @@ math-cuda = { path = "../crypto/math-cuda", features = ["test-faults"] }
 
 [build-dependencies]
 blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
+
+[[example]]
+name = "one_final_poc"
+required-features = ["parallel", "route2-160", "security-160", "ext4"]

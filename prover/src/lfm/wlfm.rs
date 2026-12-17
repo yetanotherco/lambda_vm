@@ -1519,7 +1519,9 @@ impl WlfmAirs {
             }
             match self.lfm_chunks.get(i) {
                 // Packed narrow by the prove, straight from the rows.
-                Some(chunks) if chunks.len() > 1 && narrow => {
+                Some(chunks)
+                    if (chunks.len() > 1 || chunks[0] != trace.main_table.height) && narrow =>
+                {
                     let trace: &'a stark::trace::TraceTable<F, E> = trace;
                     let (width, height) = (trace.main_table.width, trace.main_table.height);
                     let data = trace.main_table.row_major_data();
@@ -1531,7 +1533,7 @@ impl WlfmAirs {
                         start += rows;
                     }
                 }
-                Some(chunks) if chunks.len() > 1 => {
+                Some(chunks) if chunks.len() > 1 || chunks[0] != trace.main_table.height => {
                     // A cut chip: each chunk its own table, transposed straight
                     // out of the row-major trace into its columns (one pass:
                     // no row-major copy to transpose again).
@@ -2831,6 +2833,7 @@ pub(crate) struct ProgramRows {
     pub(crate) greedy_lean_tail: bool,
     /// The program's lean tail log ([`LfmProgram::lean_tail`]).
     pub(crate) lean_tail: Option<u32>,
+    pub(crate) row_capacity: Option<[usize; super::compiler::NUM_CHIPS]>,
 }
 
 impl ProgramRows {
@@ -2842,6 +2845,7 @@ impl ProgramRows {
             width: groups.map(|g| g.width),
             greedy_lean_tail: program.greedy_lean_tail,
             lean_tail: program.lean_tail,
+            row_capacity: program.row_capacity,
         }
     }
 
@@ -2896,6 +2900,7 @@ pub(crate) fn table_rows(
 ) -> (Vec<TableRows>, Vec<Vec<usize>>, B3lShape) {
     use super::compiler::chip;
     let padded = super::layout::padded_rows;
+    let capacity = rows.row_capacity.unwrap_or(rows.real);
     // The LFM chips' groups as `program_prep_groups` lists them: `(chip, first
     // row)` (`None` for the fixed range group), real rows, width, padded.
     type Group = (Option<(usize, usize)>, usize, usize, usize);
@@ -2929,8 +2934,8 @@ pub(crate) fn table_rows(
     for (source, real, width, padded_rows) in lfm {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(
-            real,
-            padded_rows,
+            chip.map_or(real, |c| capacity[c]),
+            chip.map_or(padded_rows, |c| padded(capacity[c])),
             chip_cut(chip, cut, cuts),
             chip_split(chip, cuts),
         );
@@ -2957,11 +2962,11 @@ pub(crate) fn table_rows(
         lfm_chunks.push(chunks);
     }
     let b3l = B3lShape::of_rows_with_tail(
-        rows.real[chip::B3L],
-        rows.real[chip::B2L],
-        rows.real[chip::MUX],
-        rows.real[chip::CAP],
-        rows.real[chip::CAP_READ],
+        capacity[chip::B3L],
+        capacity[chip::B2L],
+        capacity[chip::MUX],
+        capacity[chip::CAP],
+        capacity[chip::CAP_READ],
         rows.greedy_lean_tail,
         rows.lean_tail,
     );
@@ -3055,6 +3060,15 @@ pub(crate) fn wlfm_shape(
     rounds: Option<u8>,
     cut: u32,
 ) -> Result<WlfmShape, String> {
+    if let Some(capacity) = rows.row_capacity
+        && rows
+            .real
+            .iter()
+            .zip(capacity)
+            .any(|(&real, cap)| real > cap)
+    {
+        return Err("the program exceeds its catalog class's row capacity".into());
+    }
     let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts);
     let lfm = whir_lfm_airs(&air_options());
     let chip_count = lfm.air_refs().len();
@@ -3255,34 +3269,30 @@ pub(crate) fn prepare_wlfm_built(
     // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
-    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows_split(
-            group.real_rows,
-            group.padded_rows,
-            chip_cut(chip, cut, &cuts),
-            chip_split(chip, &cuts),
-        );
-        if chunks.len() == 1 {
+    for ((group, &(chip, first)), chunks) in chip_groups.into_iter().zip(&origins).zip(&lfm_chunks)
+    {
+        if chunks.as_slice() == [group.padded_rows] {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
             let group = std::sync::Arc::new(group);
             let mut start = 0usize;
-            for &rows in &chunks {
-                let end = (start + rows).min(group.real_rows.max(start));
-                sliced.push((chip, first, start, end - start));
+            for &rows in chunks {
+                let lo = start.min(group.real_rows);
+                let end = (start + rows).min(group.real_rows);
+                sliced.push((chip, first, start, end - lo));
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
-                        rows: start..end,
+                        rows: lo..end,
                         padded_rows: rows,
                     });
                 } else {
-                    let mut data = group.data[start * group.width..end * group.width].to_vec();
+                    let mut data = group.data[lo * group.width..end * group.width].to_vec();
                     data.resize(rows * group.width, FieldElement::zero());
                     groups.push(PrepTable::whole(Cow::Owned(ColumnGroup {
                         width: group.width,
-                        real_rows: end - start,
+                        real_rows: end - lo,
                         padded_rows: rows,
                         data,
                     })));

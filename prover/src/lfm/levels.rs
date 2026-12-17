@@ -40,6 +40,7 @@ use super::LfmWord;
 use super::compiler::LfmProgram;
 use super::last_level::{LastLevel, ProofCompression};
 use super::merkle_cap::CapMux;
+use super::route2_catalog::RowCatalog;
 use super::verifier_key::KeyMode;
 use super::verify_stamps::{self, Lap};
 use super::whir_block::{PreparedRootsFrom, WhirBlockPlan, top_claims};
@@ -47,6 +48,12 @@ use super::wlfm::{
     StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
     WlfmProving, WlfmRate, prepare_wlfm_rounds, verify_wlfm,
 };
+use super::wlfm_leg::LegCatalog;
+
+#[cfg(all(feature = "route2-160", feature = "security-160", feature = "ext4"))]
+#[doc(hidden)]
+pub mod one_final;
+
 #[cfg(test)]
 use super::wlfm_leg::levels_leg_program;
 use super::wlfm_leg::{WlfmChild, levels_leg_program_marked, wlfm_leg_arena};
@@ -2210,8 +2217,9 @@ fn prepare_next(
     index: usize,
     last: LastLevel,
     greedy_lean_tail: bool,
+    catalog: Option<&LegCatalog>,
 ) -> Result<PreparedNext, String> {
-    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
+    let (program, marks) = next_program_with_catalog(&child, index, greedy_lean_tail, catalog)?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts);
@@ -2228,7 +2236,19 @@ pub(super) fn next_program(
     index: usize,
     greedy_lean_tail: bool,
 ) -> Result<(LfmProgram, Vec<u32>), String> {
-    let (program, marks) = levels_leg_program_marked(child)?;
+    next_program_with_catalog(child, index, greedy_lean_tail, None)
+}
+
+fn next_program_with_catalog(
+    child: &WlfmChild,
+    index: usize,
+    greedy_lean_tail: bool,
+    catalog: Option<&LegCatalog>,
+) -> Result<(LfmProgram, Vec<u32>), String> {
+    let (program, marks) = match catalog {
+        Some(c) => super::wlfm_leg::wlfm_leg_program_catalog_marked(child, c)?,
+        None => levels_leg_program_marked(child)?,
+    };
     // A test's forgery of level 2, on the thread its prover's hooks were
     // carried to.
     #[cfg(test)]
@@ -2812,6 +2832,7 @@ fn take_whole_program(p: &mut LfmProgram, sizes: &mut Vec<(usize, usize)>) -> Lf
         groups: LfmColumnGroups::from_array(shell_groups),
         greedy_lean_tail: p.greedy_lean_tail,
         lean_tail: p.lean_tail,
+        row_capacity: p.row_capacity,
     };
     std::mem::replace(p, shell)
 }
@@ -3213,6 +3234,7 @@ fn stream_next_level(
     t0: std::time::Instant,
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
+    catalog_words: Option<&[LfmWord]>,
 ) -> Result<StreamedNext, String> {
     let (program, pre, marks) = prepared
         .join()
@@ -3221,11 +3243,12 @@ fn stream_next_level(
         Some(tx) => tx.send(pre).err().map(|mpsc::SendError(pre)| pre),
         None => Some(pre),
     };
-    if marks.len() > MAX_STREAM_PIECES {
+    if marks.len() + usize::from(catalog_words.is_some()) > MAX_STREAM_PIECES {
         return Ok((program, pre, None));
     }
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    let streamed = stream_level_over_pieces_parts(&program, &marks, hasher, pieces, t0, opts)?;
+    let streamed =
+        stream_level_over_pieces_parts(&program, &marks, hasher, pieces, t0, opts, catalog_words)?;
     Ok((program, pre, Some(streamed)))
 }
 
@@ -3311,7 +3334,35 @@ pub(super) fn stream_next_level_beside(
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
     greedy_lean_tail: bool,
 ) -> Result<StreamedNext, String> {
-    let (program, marks) = next_program(&child, index, greedy_lean_tail)?;
+    stream_next_level_beside_catalog(
+        child,
+        stop,
+        index,
+        last,
+        pieces,
+        t0,
+        opts,
+        early,
+        greedy_lean_tail,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_next_level_beside_catalog(
+    child: WlfmChild,
+    stop: LevelStop,
+    index: usize,
+    last: LastLevel,
+    pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
+    t0: std::time::Instant,
+    opts: StreamOpts,
+    early: Option<mpsc::SyncSender<WlfmPrebuild>>,
+    greedy_lean_tail: bool,
+    catalog: Option<(&LegCatalog, &[LfmWord])>,
+) -> Result<StreamedNext, String> {
+    let (program, marks) =
+        next_program_with_catalog(&child, index, greedy_lean_tail, catalog.map(|(leg, _)| leg))?;
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts);
@@ -3320,7 +3371,16 @@ pub(super) fn stream_next_level_beside(
             prepare_level_as(&program, rate, levers, rounds)
         })
     };
-    let (pre, streamed) = prepare_and_stream(&program, &marks, prepare, pieces, t0, opts, early)?;
+    let (pre, streamed) = prepare_and_stream_catalog(
+        &program,
+        &marks,
+        prepare,
+        pieces,
+        t0,
+        opts,
+        early,
+        catalog.map(|(_, words)| words),
+    )?;
     Ok((program, pre, streamed))
 }
 
@@ -3338,6 +3398,7 @@ type PreparedBeside = (
 /// more pieces than a streamed execution lands). A failed or panicking
 /// preparation is refused after the execution has ended; its sender is
 /// dropped as it ends, so a receiver on `early` never waits for it.
+#[cfg(test)]
 pub(super) fn prepare_and_stream(
     program: &LfmProgram,
     marks: &[u32],
@@ -3346,6 +3407,20 @@ pub(super) fn prepare_and_stream(
     t0: std::time::Instant,
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
+) -> Result<PreparedBeside, String> {
+    prepare_and_stream_catalog(program, marks, prepare, pieces, t0, opts, early, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_stream_catalog(
+    program: &LfmProgram,
+    marks: &[u32],
+    prepare: impl FnOnce() -> Result<WlfmPrebuild, String> + Send,
+    pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
+    t0: std::time::Instant,
+    opts: StreamOpts,
+    early: Option<mpsc::SyncSender<WlfmPrebuild>>,
+    catalog_words: Option<&[LfmWord]>,
 ) -> Result<PreparedBeside, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     std::thread::scope(|inner| {
@@ -3358,8 +3433,18 @@ pub(super) fn prepare_and_stream(
             };
             Ok((pre, at))
         });
-        let streamed = (marks.len() <= MAX_STREAM_PIECES)
-            .then(|| stream_level_over_pieces_parts(program, marks, hasher, pieces, t0, opts));
+        let streamed = (marks.len() + usize::from(catalog_words.is_some()) <= MAX_STREAM_PIECES)
+            .then(|| {
+                stream_level_over_pieces_parts(
+                    program,
+                    marks,
+                    hasher,
+                    pieces,
+                    t0,
+                    opts,
+                    catalog_words,
+                )
+            });
         let (pre, at) = prepare
             .join()
             .map_err(|_| "level 2's preparation panicked".to_string())??;
@@ -3380,13 +3465,23 @@ fn stream_level_over_pieces_parts(
     pieces: mpsc::Receiver<(usize, Vec<LfmWord>)>,
     t0: std::time::Instant,
     opts: StreamOpts,
+    catalog_words: Option<&[LfmWord]>,
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
-    let arena_pieces = arena_pieces_from_marks(marks)?;
+    let mut arena_pieces = arena_pieces_from_marks(marks)?;
+    if let Some(words) = catalog_words {
+        arena_pieces.push(super::executor::ArenaPiece {
+            arena: 1,
+            start: 0,
+            len: words.len() as u32,
+            group: marks.len(),
+        });
+    }
+    let catalog_piece = catalog_words.map(|words| (marks.len(), words.to_vec()));
     stream_level_over_arenas(
         program,
         arena_pieces,
         hasher,
-        pieces.into_iter().map(Ok),
+        catalog_piece.into_iter().chain(pieces).map(Ok),
         t0,
         opts,
         |_| {},
@@ -4470,6 +4565,7 @@ fn pieces_level_shape(
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {
+        row_capacity: None,
         greedy_lean_tail: false,
         lean_tail: level_lean_tail(at.1),
         real: pieces.totals,
@@ -5746,6 +5842,7 @@ pub(super) fn prove_block_levels_routed(
             last,
             stream_wrap,
             fixed,
+            catalog: None,
         },
         |sinks| one_machine_base(program, input, base_options, format, options, sinks),
     )?;
@@ -5857,6 +5954,7 @@ pub(crate) fn prove_pair_fixed_levels(
             last: compression.last(),
             stream_wrap,
             fixed: FixedRequest::Require,
+            catalog: None,
         },
         true,
         split,
@@ -6068,7 +6166,7 @@ pub(crate) fn level1_share_prove(
 /// ended) and prepares its stacks beside it (`build_beside`), the lean tail rule, the last
 /// level's format, whether the wrap streams, and the caller's fixed-route request.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LevelsSteps {
+pub(crate) struct LevelsSteps<'a> {
     pub(crate) stop: LevelStop,
     pub(crate) beside: bool,
     pub(crate) build_beside: bool,
@@ -6076,6 +6174,7 @@ pub(crate) struct LevelsSteps {
     pub(crate) last: LastLevel,
     pub(crate) stream_wrap: bool,
     pub(crate) fixed: FixedRequest,
+    pub(crate) catalog: Option<&'a RowCatalog>,
 }
 
 /// ★ The levels driver over a PLUGGABLE base. `base` proves (or assembles) the block's base on
@@ -6095,7 +6194,7 @@ pub(crate) fn prove_levels_with_base<T>(
     program: crate::block_whir::BlockProgram<'_>,
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
-    steps: LevelsSteps,
+    steps: LevelsSteps<'_>,
     base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
 ) -> Result<LevelsOver<T>, String> {
     prove_levels_with_base_pair(program, base_options, format, steps, false, None, base)
@@ -6109,7 +6208,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
     program: crate::block_whir::BlockProgram<'_>,
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
-    steps: LevelsSteps,
+    steps: LevelsSteps<'_>,
     pair: bool,
     split: Option<Level1Split<'_>>,
     base: impl FnOnce(BaseSinks<'_>) -> Result<BaseDone<T>, String>,
@@ -6131,9 +6230,13 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         last,
         stream_wrap,
         fixed,
+        catalog,
     } = steps;
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
+    if catalog.is_some() && (pair || fixed != FixedRequest::Require) {
+        return Err("a one-final catalog requires the solo fixed route".into());
+    }
     check_stop(stop)?;
     // A test's hooks, read on the caller's thread and carried by value onto
     // the driver's threads ([`test_hooks`]).
@@ -6427,14 +6530,18 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
-                let key = plan.r2_fixed_program_key(
+                let key = if catalog.is_none() {
+                    plan.r2_fixed_program_key(
                     "route2-fixed-level1",
                     &[
                         format!("{format_ref:?}").as_bytes(),
                         format!("{opts_ref:?}").as_bytes(),
                         format!("{last:?}").as_bytes(),
                     ],
-                );
+                    )
+                } else {
+                    None
+                };
                 if let Some(key) = key {
                     if let Some(cached) = super::program_cache::check_out(&key) {
                         // The executor's setup with it (fix 1 of the hit's tail): a copy for this
@@ -6456,7 +6563,14 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     }
                     eprintln!("L1CACHE miss {}: level 1's program emitted", key.short());
                 }
-                let made = on_program_pool(pool, || level1_program(plan))?;
+                let mut made = on_program_pool(pool, || level1_program(plan))?;
+                if let Some(catalog) = catalog {
+                    let rows = super::wlfm::ProgramRows::of(&made.0).real;
+                    if rows.iter().zip(catalog.capacity).any(|(&real, cap)| real > cap) {
+                        return Err("level 1 exceeds its catalog class's row capacity".into());
+                    }
+                    made.0.row_capacity = Some(catalog.capacity);
+                }
                 if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
                     *c = Some((key, made.1.clone(), made.5.clone()));
                 }
@@ -7059,6 +7173,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             next_beside: next_beside_on,
             spilled: (phase_a_spilled, base_spilled),
             purge_at_end: !pair,
+            catalog,
         },
         #[cfg(test)]
         carried,
@@ -7259,7 +7374,7 @@ pub fn fixed_file_of(
 /// How the levels above level 1 run, as the driver read its knobs on its own thread
 /// ([`prove_levels_from_level1`]).
 #[derive(Clone, Copy, Debug)]
-struct UpperOpts {
+struct UpperOpts<'a> {
     stop: LevelStop,
     last: LastLevel,
     greedy_lean_tail: bool,
@@ -7273,6 +7388,7 @@ struct UpperOpts {
     /// does not wait for it: its file is not out yet, and its resident series purges after the
     /// block anyway.
     purge_at_end: bool,
+    catalog: Option<&'a RowCatalog>,
 }
 
 /// Every level, every level's proof and the digested levels' points ([`prove_levels_from_level1`]).
@@ -7301,7 +7417,7 @@ fn prove_levels_from_level1(
     t0: std::time::Instant,
     l1_cached: Option<L1Cached>,
     mut split_exchange: Option<&mut dyn super::wlfm::GroupExchange>,
-    upper: UpperOpts,
+    upper: UpperOpts<'_>,
     #[cfg(test)] carried: test_hooks::Carried,
 ) -> Result<UpperProved, String> {
     let UpperOpts {
@@ -7314,6 +7430,7 @@ fn prove_levels_from_level1(
         next_beside: next_beside_on,
         spilled: (phase_a_spilled, base_spilled),
         purge_at_end,
+        catalog,
     } = upper;
     let now = || t0.elapsed().as_secs_f64();
     let stamp_uploads = |level, before: Vec<(&str, u64, u64)>, values| {
@@ -7353,14 +7470,24 @@ fn prove_levels_from_level1(
     let mut level1_claims: Option<Level1Claims> = None;
     let mut deeper_claims = Vec::new();
     // Read on the driver's thread (a test's override is that thread's).
+    let catalog_leg = catalog.map(RowCatalog::leg);
+    let catalog_words = catalog
+        .map(|c| c.arena(&levels[0].build.artifacts))
+        .transpose()?;
+    let catalog_words = catalog_words.as_deref();
     std::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
+            let catalog = if count == 1 {
+                catalog_leg.as_ref()
+            } else {
+                None
+            };
             let child = child_of_build(plan, build, count);
             level_more(stop, count, build).then(|| {
                 scope.spawn(move || {
                     #[cfg(test)]
                     let _hooks = carried.install();
-                    prepare_next(child, stop, count + 1, last, greedy_lean_tail)
+                    prepare_next(child, stop, count + 1, last, greedy_lean_tail, catalog)
                 })
             })
         };
@@ -7402,10 +7529,11 @@ fn prove_levels_from_level1(
             let child = child_of_build(plan, &levels[0].build, 1);
             let early_tx = early_channel();
             let rx = piece_rx.take().ok_or("level 2's pieces")?;
+            let catalog_input = catalog_leg.as_ref().zip(catalog_words);
             streamed = Some(scope.spawn(move || {
                 #[cfg(test)]
                 let _hooks = carried.install();
-                stream_next_level_beside(
+                stream_next_level_beside_catalog(
                     child,
                     stop,
                     2,
@@ -7415,6 +7543,7 @@ fn prove_levels_from_level1(
                     stream_opts,
                     early_tx,
                     greedy_lean_tail,
+                    catalog_input,
                 )
             }));
             None
@@ -7479,9 +7608,9 @@ fn prove_levels_from_level1(
                 && let Some(rx) = piece_rx.take()
             {
                 let early_tx = early_channel();
-                streamed = Some(
-                    scope.spawn(move || stream_next_level(prepared, rx, t0, stream_opts, early_tx)),
-                );
+                streamed = Some(scope.spawn(move || {
+                    stream_next_level(prepared, rx, t0, stream_opts, early_tx, catalog_words)
+                }));
             } else {
                 drop(piece_rx.take());
             }
@@ -7682,7 +7811,11 @@ fn prove_levels_from_level1(
                     let child = child_of_build(plan, &levels[k - 1].build, k);
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
                     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-                    let filled = super::wlfm::execute_and_fill(&program, &[arena], hasher)?;
+                    let mut arenas = vec![arena];
+                    if k == 1 {
+                        arenas.extend(catalog_words.map(<[LfmWord]>::to_vec));
+                    }
+                    let filled = super::wlfm::execute_and_fill(&program, &arenas, hasher)?;
                     let (_, fill) = filled.execute_and_fill_secs();
                     (filled, now() - fill, fill)
                 }

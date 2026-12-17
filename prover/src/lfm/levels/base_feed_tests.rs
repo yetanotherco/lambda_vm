@@ -55,6 +55,7 @@ fn fixed_file(elf: &[u8], input: &[u8], feeding: Feeding) -> Result<Vec<u8>, Str
         last: compression.last(),
         stream_wrap: true,
         fixed: FixedRequest::Require,
+        catalog: None,
     };
     let over = prove_levels_with_base(
         program,

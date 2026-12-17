@@ -318,7 +318,8 @@ impl LfmChipRecords {
     /// The real rows' value words.
     fn value_words(&self) -> &[u64] {
         let w = self.kind.values().words_per_row();
-        &self.values.words()[self.start * w..(self.start + self.real) * w]
+        let start = self.start.min(self.values.rows());
+        &self.values.words()[start * w..(start + self.real) * w]
     }
 
     /// Every column as the host writes it, canonical: the prefix's, then the

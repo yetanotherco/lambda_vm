@@ -213,12 +213,14 @@ impl B3lShape {
     /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
         let g = &program.groups;
+        use super::compiler::chip;
+        let rows = |chip: usize, actual| program.row_capacity.map_or(actual, |cap| cap[chip]);
         Self::of_rows_with_tail(
-            g.b3l.real_rows,
-            g.b2l.real_rows,
-            g.mux.real_rows,
-            g.cap.real_rows,
-            g.cap_read.real_rows,
+            rows(chip::B3L, g.b3l.real_rows),
+            rows(chip::B2L, g.b2l.real_rows),
+            rows(chip::MUX, g.mux.real_rows),
+            rows(chip::CAP, g.cap.real_rows),
+            rows(chip::CAP_READ, g.cap_read.real_rows),
             program.greedy_lean_tail,
             program.lean_tail,
         )
@@ -1609,7 +1611,8 @@ pub(crate) fn b2l_spread_table(
 /// Rows `[start, start + rows)` of a row-major `width`-wide matrix whose
 /// first `real` rows are `data`'s, the rest zero.
 fn chunk_of(data: &[FE], width: usize, real: usize, start: usize, rows: usize) -> ColumnGroup {
-    let end = (start + rows).min(real.max(start));
+    let start = start.min(real);
+    let end = (start + rows).min(real);
     let mut out = data[start * width..end * width].to_vec();
     out.resize(rows * width, FE::zero());
     ColumnGroup {

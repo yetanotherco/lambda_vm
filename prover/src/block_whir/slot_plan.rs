@@ -3591,6 +3591,7 @@ mod tests {
                 _ => (20.41, 20.41, 1.355, 0.049, 0.20, (22, 21, 21), 1_206_272),
             };
             let base = ProgramRows {
+                row_capacity: None,
                 real: b.totals,
                 width,
                 greedy_lean_tail: false,
@@ -3645,12 +3646,14 @@ mod tests {
                 cand_c[c] += routed_p + 5 * routed_d;
             }
             let cand_c = ProgramRows {
+                row_capacity: None,
                 real: cand_c,
                 width,
                 greedy_lean_tail: false,
                 lean_tail: crate::lfm::levels::level_lean_tail(1),
             };
             let cand = ProgramRows {
+                row_capacity: None,
                 real: cand,
                 width,
                 greedy_lean_tail: false,
@@ -5697,12 +5700,14 @@ mod tests {
                     }
                 }
                 let base = ProgramRows {
+                    row_capacity: None,
                     real: b.totals,
                     width,
                     greedy_lean_tail: false,
                     lean_tail: crate::lfm::levels::level_lean_tail(1),
                 };
                 let cand_rows = ProgramRows {
+                    row_capacity: None,
                     real: cand,
                     width,
                     greedy_lean_tail: false,
@@ -5814,6 +5819,7 @@ mod tests {
                 if let (Some(ix), "named-3+pair") = (b.totals_ix, tag) {
                     use crate::lfm::b3l_tables::ROUTE2_L1_TAIL_LOG;
                     let at = |real: [usize; NUM_CHIPS]| ProgramRows {
+                        row_capacity: None,
                         real,
                         width,
                         greedy_lean_tail: false,

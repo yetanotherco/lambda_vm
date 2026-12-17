@@ -374,7 +374,7 @@ fn emit_wlfm_leg_digesting(
                 transcript.absorb_const_bytes(call);
             }
         }
-        // The id call is the entry's id cells (one 32-byte call, as native).
+        // The id call is the entry's id cells (one full-width call, as native).
         Some(e) => {
             transcript.absorb_const_bytes(&head[0]);
             transcript.absorb_root(b, e.id);
@@ -1112,7 +1112,7 @@ pub(crate) struct LegCatalog {
     /// The level-1 class tag of the catalog's leaves.
     pub class_tag: u64,
     /// The catalog root.
-    pub r1: [u8; 32],
+    pub r1: multilinear::whir_commit::Commitment,
     /// The catalog's depth (path length).
     pub depth: usize,
 }
@@ -1145,32 +1145,29 @@ fn emit_leg_entry(
     if a.prep == WlfmPrep::Digested {
         return Err("a catalog leg takes a stacked or closing child, not a digested one".into());
     }
-    if dw != 2 {
-        return Err("a catalog leg reads two-word BLAKE3 digests".into());
+    if !matches!(dw, 2 | 3) || dw != super::edsl::NODE_WORDS {
+        return Err("a catalog leg must read the suite's full-width byte digests".into());
     }
     let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
     let arena = b.declare_arena(leg_catalog_words(a, c.depth) as u32);
     let mut at = 0u32;
-    let mut word = |b: &mut LfmBuilder| {
-        at += 1;
-        b.hint_word(arena, at - 1)
+    let read_digest = |b: &mut LfmBuilder, at: &mut u32| {
+        let digest = super::edsl::hint_digest(b, arena, *at);
+        *at += dw as u32;
+        digest
     };
-    let digest = |b: &mut LfmBuilder, word: &mut dyn FnMut(&mut LfmBuilder) -> Cell| {
-        let cells = [word(b), word(b)];
-        super::edsl::WrapDigest::from_cells(&cells)
-    };
-    let id = digest(b, &mut word);
-    let roots: Vec<super::edsl::WrapDigest> = (0..n_roots).map(|_| digest(b, &mut word)).collect();
-    let bits: Vec<super::builder::Bit> = (0..c.depth)
+    let id = read_digest(b, &mut at);
+    let roots: Vec<_> = (0..n_roots).map(|_| read_digest(b, &mut at)).collect();
+    let bits: Vec<_> = (0..c.depth)
         .map(|_| {
-            let x = super::builder::Felt(word(b).0);
-            let sq = b.mul(x, x);
-            b.assert_eq(sq, x);
+            let x = b.hint_felt(arena, at);
+            at += 1;
+            let square = b.mul(x, x);
+            b.assert_eq(square, x);
             super::builder::Bit(x.addr())
         })
         .collect();
-    let siblings: Vec<super::edsl::WrapDigest> =
-        (0..c.depth).map(|_| digest(b, &mut word)).collect();
+    let siblings: Vec<_> = (0..c.depth).map(|_| read_digest(b, &mut at)).collect();
     super::route2_catalog::emit_membership(b, c.class_tag, id, &roots, &bits, &siblings, &c.r1);
     Ok(LegEntry {
         id,
@@ -1181,7 +1178,7 @@ fn emit_leg_entry(
 /// A catalog leg's entry arena's length.
 pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
     let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
-    2 + 2 * n_roots + depth + 2 * depth
+    super::edsl::NODE_WORDS * (1 + n_roots + depth) + depth
 }
 
 /// The entry arena of a catalog leg over `a` ([`LegCatalog`]): the entry's id
@@ -1190,7 +1187,7 @@ pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
 pub(crate) fn leg_catalog_arena(
     entry: &super::route2_catalog::Entry,
     index: usize,
-    path: &[[u8; 32]],
+    path: &[multilinear::whir_commit::Commitment],
 ) -> Vec<LfmWord> {
     let wrap = wlfm_wrap_hash();
     let mut words: Vec<LfmWord> = Vec::new();
@@ -1208,10 +1205,8 @@ pub(crate) fn leg_catalog_arena(
     words
 }
 
-/// The child's catalog entry: its program id and every stack's roots in order. The catalog is
-/// BLAKE3's 32-byte prototype; it is not built under `blake2b-320`.
+/// The child's catalog entry: its program id and every stack's roots in order.
 #[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
-#[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
     super::route2_catalog::Entry {
         id: a.program_id,
@@ -1231,11 +1226,26 @@ pub(crate) fn wlfm_leg_program_catalog(
     child: &WlfmChild,
     catalog: &LegCatalog,
 ) -> Result<LfmProgram, String> {
+    wlfm_leg_program_catalog_marked(child, catalog).map(|(program, _)| program)
+}
+
+pub(crate) fn wlfm_leg_program_catalog_marked(
+    child: &WlfmChild,
+    catalog: &LegCatalog,
+) -> Result<(LfmProgram, Vec<u32>), String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
-    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None, Some(catalog))?;
+    let mut marks = Vec::new();
+    let (leg, digest) =
+        emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks), Some(catalog))?;
     publish_leg(&mut b, &leg, digest);
-    finish_program(b)
+    let program = finish_program(b)?;
+    if marks.len() != arena_parts(child)
+        || marks.last().copied() != program.arena_schema.lens.first().copied()
+    {
+        return Err("the catalog leg's arena marks do not match its child proof".into());
+    }
+    Ok((program, marks))
 }
 
 /// The arena's parts a leg over `child` lands: its front, each group, and a

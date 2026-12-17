@@ -283,6 +283,9 @@ pub struct LfmProgram {
     /// 2's level 1 ([`super::levels::level_lean_tail`]). The program's maker fixes it, on both
     /// sides; a proof never carries it.
     pub(crate) lean_tail: Option<u32>,
+    /// The instruction-row capacity of a catalog class, selected at enrollment.
+    /// The real rows remain those in the compiled program.
+    pub(crate) row_capacity: Option<[usize; NUM_CHIPS]>,
 }
 
 impl LfmProgram {
@@ -453,6 +456,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     LfmProgram {
         greedy_lean_tail: false,
         lean_tail: None,
+        row_capacity: None,
         instrs,
         num_addrs,
         arena_schema,
@@ -604,6 +608,7 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         LfmProgram {
             greedy_lean_tail: false,
             lean_tail: None,
+            row_capacity: None,
             instrs,
             num_addrs,
             arena_schema,
