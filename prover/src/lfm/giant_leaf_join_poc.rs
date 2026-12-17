@@ -24,6 +24,10 @@ pub(super) struct Block {
 }
 
 impl Block {
+    fn genuine_c5(&self) -> bool {
+        self.height == GIANT_C5_BLOCK
+    }
+
     pub fn from_env() -> Result<Self, String> {
         match std::env::var("GIANT_BLOCK").as_deref() {
             Ok("26617684") => Ok(Self {
@@ -41,6 +45,7 @@ impl Block {
 
 const VERSION: &[u8] = b"ZF-FIXED-LEAF-JOIN-1";
 const REQUESTED: ProofCompression = ProofCompression::Five;
+const GIANT_C5_BLOCK: u64 = 26622548;
 
 pub(super) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
     WlfmChild {
@@ -127,13 +132,62 @@ fn prepare(
     )
 }
 
+fn prepare_wrap(
+    plan: &WhirBlockPlan,
+    program: &LfmProgram,
+    index: usize,
+    genuine_c5: bool,
+) -> Result<WlfmPrebuild, String> {
+    if genuine_c5 && index == FIXED_WIDE_LEVEL {
+        let closing = prepare_as_level_bound(
+            LevelStop::Levels(index + 1),
+            index,
+            REQUESTED.last(),
+            ChainKind::FixedClosing,
+            |rate, levers| {
+                prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
+            },
+        )?;
+        let a = closing.artifacts();
+        let shapes = a.shapes(&a.airs());
+        let rate = REQUESTED.last().rate;
+        let stack = wlfm::wlfm_config(rate, &shapes).format.stack;
+        let layout = global_layout(&shapes, stack).map_err(|e| format!("c5 layout: {e:?}"))?;
+        let fits = fits_wrap(a, rate, 2)?;
+        println!(
+            "GIANT C5 index={index} candidate_polys={} stack_vars={} candidate_cells={} fits={fits}",
+            layout.num_polys(),
+            layout.n_stack(),
+            shapes
+                .iter()
+                .map(|&(width, vars)| width << vars)
+                .sum::<usize>(),
+        );
+        // A non-final Closing level continues the chain with all its normal
+        // constraints. The next program must pass the regular c5 wrap guard.
+        if !fits {
+            return Ok(closing);
+        }
+    }
+    let pre = prepare(plan, program, index)?;
+    if genuine_c5 && index == FIXED_WIDE_LEVEL + 1 {
+        let a = pre.artifacts();
+        if a.prep != WlfmPrep::Evaluated {
+            return Err("the giant's one extra level did not produce a genuine c5 final".into());
+        }
+        check_wrap_shape(a, 2)?;
+    }
+    Ok(pre)
+}
+
 fn build(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
     index: usize,
     on_host: bool,
+    genuine_c5: bool,
 ) -> Result<WlfmBuild, String> {
-    let pre = prepare(plan, program, index)?;
+    let pre = prepare_wrap(plan, program, index, genuine_c5)?;
     if on_host {
         return pre.commit(StackPlace::Host);
     }
@@ -247,6 +301,7 @@ pub(super) fn prove(
     base_chains: usize,
     cache: Option<&mut JoinCache>,
 ) -> Result<(), String> {
+    let genuine_c5 = Block::from_env()?.genuine_c5();
     let join_started = Instant::now();
     let before = Fallbacks::read();
     let leaf_chains: Vec<_> = leaves
@@ -294,7 +349,7 @@ pub(super) fn prove(
         let arenas = [wlfm_leg_arena(&child, &proof)?];
         drop(level);
         let _ = crate::alloc_purge::purge_now();
-        level = build(plan, &program, index, false)?;
+        level = build(plan, &program, index, false, genuine_c5)?;
         let last_budget = LastLevelBudget::raise(level.artifacts.prep);
         proof = execute(&program, &level, &arenas)?;
         drop(last_budget);
@@ -345,6 +400,7 @@ fn derive(
     format: &BlockFormat,
     statement: &OwnedBlockStatement,
     cuts: &[usize],
+    genuine_c5: bool,
 ) -> Result<FixedChain, String> {
     let options = crate::lfm::proof::block_base_options_under(&format.zf);
     let plan = level_plan_with(
@@ -360,12 +416,12 @@ fn derive(
     let mut children = Vec::new();
     for leaf in 0..cuts.len() - 1 {
         let program = plan.leaf_program(leaf)?;
-        let build = build(&plan, &program, 1, true)?;
+        let build = build(&plan, &program, 1, true, genuine_c5)?;
         children.push(leaf_child(&plan, &build));
     }
     let children: Vec<_> = children.iter().collect();
     let program = join_program(&plan, &children)?;
-    let mut level = build(&plan, &program, 1, true)?;
+    let mut level = build(&plan, &program, 1, true, genuine_c5)?;
     let record = |level: &WlfmBuild| {
         (
             level.artifacts.program_id,
@@ -382,7 +438,7 @@ fn derive(
         let child = child_of_build(&plan, &level, index - 1);
         let (program, _) = next_program(&child, index, false)?;
         drop(level);
-        level = build(&plan, &program, index, true)?;
+        level = build(&plan, &program, index, true, genuine_c5)?;
         levels.push(record(&level));
         if !level_more(REQUESTED.stop(), index, &level) {
             return Ok(FixedChain {
@@ -407,7 +463,13 @@ pub(super) fn enroll(elf: &[u8], ordinary: &Path, key: &Path, block: Block) -> R
     let (_, file) = BlockLevelsFile::from_published(&read(ordinary)?, None)?;
     let (format, _, _) = default_block_base()?;
     let started = Instant::now();
-    let chain = derive(elf, &format, &file.statement, block.cuts)?;
+    let chain = derive(
+        elf,
+        &format,
+        &file.statement,
+        block.cuts,
+        block.genuine_c5(),
+    )?;
     let (entry, _) = route2_key_build::build_entry_with_chain(
         elf,
         &format,
@@ -434,6 +496,9 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     let started = Instant::now();
     let key = read(key)?;
     let entry = FixedKeyEntry::from_bytes(&key)?;
+    if entry.provenance.block == GIANT_C5_BLOCK && entry.compression != REQUESTED {
+        return Err("block 26622548 requires an independently enrolled c5 root".into());
+    }
     let loaded = FixedVerifier::load_as(&key, elf, &format, entry.compression, false)?;
     if !loaded.keyed {
         return Err("the fixed join verifier did not load its enrolled root directly".into());
@@ -492,7 +557,7 @@ pub(super) fn verify(elf: &[u8], path: &Path, key: &Path) -> Result<(), String> 
     }
     println!("GIANT REFUSED wrong root key at keyed load");
     if std::env::var_os("GIANT_REFUSALS").is_some() && mismatched.provenance.block == 26617684 {
-        let other = derive(elf, &format, &file.statement, &[0, 20, 34])?;
+        let other = derive(elf, &format, &file.statement, &[0, 20, 34], false)?;
         let other_compression = other.compression;
         let (other, _) = route2_key_build::build_entry_with_chain(
             elf,
