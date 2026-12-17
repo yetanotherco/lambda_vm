@@ -93,11 +93,6 @@ macro "channel_ne" : tactic =>
                Bitwise.msb16Table, Bitwise.isB20Table, Bitwise.zeroTable, Bitwise.byteAluTable,
                Bitwise.hwslTable] at this))
 
-@[circuit_norm] lemma ltComponent_guarantees :
-    ltComponent.circuit.channelsWithGuarantees = [Bitwise.AreBytes.toRaw, LT.IsHalfC, LT.IsHalfC,
-      LT.Msb16C, LT.Msb16C, LT.IsHalfC, LT.IsHalfC, LT.IsHalfC, LT.IsHalfC] := rfl
-@[circuit_norm] lemma ltComponent_requirements :
-    ltComponent.circuit.channelsWithRequirements = [Alu.channelC, LT.IsHalfC, LT.Msb16C] := rfl
 /-- MUL's twenty-three pulls, in the order `MUL.main` emits them: the `ARE_BYTES` that bounds
 its two multiplicities, the eight halves of its operands, the two `MSB16` of the `SIGN`
 templates, the eight halves of its result, and the four `IS_B20` carries. -/
@@ -272,7 +267,7 @@ theorem lt_guarantees_in {earlier : List (Stage (F p))}
     ∀ c ∈ ltComponent.circuit.channelsWithGuarantees, ∀ msg : Array (F p),
       ∃ s ∈ earlier, s.channel = c ∧ s.cls msg := by
   intro c hc msg
-  simp only [ltComponent_guarantees, List.mem_cons, List.not_mem_nil, or_false] at hc
+  simp only [LtStaged.ltComponent_guarantees, List.mem_cons, List.not_mem_nil, or_false] at hc
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact ⟨_, hab, rfl, rfl⟩
   all_goals first
