@@ -294,6 +294,11 @@ enum Commands {
         #[arg(long, requires = "catalog_dir", value_parser = fixed_catalog_root)]
         catalog_root: Option<CatalogDigest>,
 
+        /// Route every block through the cheapest compatible ceiling, never an exact key
+        /// (the whole catalog is still authenticated against its root)
+        #[arg(long, requires = "catalog_dir")]
+        catalog_ceilings_only: bool,
+
         /// Host memory budget for retained level programs, in MiB
         #[arg(long, requires = "inputs", conflicts_with = "topology")]
         program_cache_mib: Option<usize>,
@@ -717,6 +722,7 @@ fn main() -> ExitCode {
             ceiling_key,
             catalog_dir,
             catalog_root,
+            catalog_ceilings_only,
             program_cache_mib,
             program_cache_dir,
             ..
@@ -729,7 +735,10 @@ fn main() -> ExitCode {
             compression,
             fixed_request(fixed.as_deref()),
             ceiling_key.as_deref(),
-            catalog_dir.as_deref().zip(catalog_root),
+            catalog_dir
+                .as_deref()
+                .zip(catalog_root)
+                .map(|(dir, root)| (dir, root, catalog_ceilings_only)),
             program_cache_mib,
             program_cache_dir.as_deref(),
         )),
@@ -1009,7 +1018,7 @@ fn cmd_prove_block_series(
     compression: Option<ProofCompression>,
     fixed: prover::lfm::levels::FixedRequest,
     ceiling_key: Option<&Path>,
-    catalog: Option<(&Path, CatalogDigest)>,
+    catalog: Option<(&Path, CatalogDigest, bool)>,
     program_cache_mib: Option<usize>,
     program_cache_dir: Option<&Path>,
 ) -> Result<(), String> {
@@ -1034,7 +1043,7 @@ fn cmd_prove_block_series(
     }
     let ceiling = load_ceiling(ceiling_key, fixed)?;
     let catalog = catalog
-        .map(|(dir, root)| {
+        .map(|(dir, root, ceilings_only)| {
             let mut entries = Vec::new();
             for item in
                 std::fs::read_dir(dir).map_err(|e| format!("catalog {}: {e}", dir.display()))?
@@ -1046,7 +1055,7 @@ fn cmd_prove_block_series(
                     entries.push(read_fixed_key_file(&path)?);
                 }
             }
-            ResidentCatalog::load(&entries, &root, &elf, level)
+            ResidentCatalog::load(&entries, &root, &elf, level, ceilings_only)
         })
         .transpose()?;
     let route = match (&catalog, &ceiling) {

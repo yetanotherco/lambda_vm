@@ -27,6 +27,7 @@ impl ResidentCatalog {
         root: &CatalogDigest,
         elf: &[u8],
         compression: ProofCompression,
+        ceilings_only: bool,
     ) -> Result<Self, String> {
         if FixedCatalog::build(entries)?.root != *root {
             return Err("the entries do not match the trusted catalog root".into());
@@ -42,7 +43,8 @@ impl ResidentCatalog {
             let matching_compression = entry.compression == compression
                 || (compression == ProofCompression::Five
                     && entry.compression == ProofCompression::FiveWide);
-            if !entry.committed_final()
+            if (ceilings_only && !entry.ceiling)
+                || !entry.committed_final()
                 || !solo
                 || !matching_compression
                 || !entry.leaf_cuts.is_empty()
