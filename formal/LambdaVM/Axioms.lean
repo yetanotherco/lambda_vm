@@ -58,3 +58,31 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Bitwise.isB20Table
 #print axioms LambdaVM.Bitwise.msb8Table
 
+-- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
+#print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
+#print axioms LambdaVM.Verifier.LogUp.passes_of_balanced
+#print axioms LambdaVM.Verifier.card_bad_challenges_le
+#print axioms LambdaVM.Verifier.passes_of_witness_balanced
+#print axioms LambdaVM.Verifier.card_bad_upTo
+#print axioms LambdaVM.Verifier.passes_upTo
+#print axioms LambdaVM.Verifier.Statement.witness_interactionsFit
+#print axioms LambdaVM.Verifier.Statement.goldilocks_fits
+#print axioms LambdaVM.Verifier.Statement.witness_fitsUpTo
+#print axioms LambdaVM.Verifier.Statement.goldilocks_fitsUpTo
+#print axioms LambdaVM.Verifier.Commit.card_bad_challenges_le
+#print axioms LambdaVM.Verifier.Commit.check_of_balanced
+#print axioms LambdaVM.Verifier.CommitWitness.check_of_balanced
+#print axioms LambdaVM.Verifier.CommitWitness.card_bad_of_not_sent
+#print axioms LambdaVM.Verifier.Fixed.fixed_columns_sound
+#print axioms LambdaVM.Verifier.eq_wrong_row_few_challenges
+#print axioms LambdaVM.Verifier.Sumcheck.sound
+#print axioms LambdaVM.Verifier.Sumcheck.complete
+#print axioms LambdaVM.Verifier.Zerocheck.sound_table
+#print axioms LambdaVM.Verifier.Zerocheck.complete_table
+#print axioms LambdaVM.Verifier.Zerocheck.sound_witness
+#print axioms LambdaVM.Verifier.Zerocheck.complete_witness
+#print axioms LambdaVM.Verifier.Gkr.sound
+#print axioms LambdaVM.Verifier.Gkr.complete
+#print axioms LambdaVM.Verifier.Gkr.root_ratio
+#print axioms LambdaVM.Verifier.Gkr.witness_passes_iff_rootsCheck
+#print axioms LambdaVM.Verifier.Gkr.check_iff_rootsCheck

@@ -54,11 +54,37 @@ const MAX_CHUNK_LEVELS: usize = 10;
 /// block takes without an attribute, with room for its static arrays.
 const SHARED_LIMIT: usize = 47 * 1024;
 const BLOCK: u32 = 256;
+/// The warp tile kernel (`coset_fold_tiles_parts_warp`): its block (warps a
+/// block), a level-2 row's stride in words, its dynamic shared memory ceiling
+/// (set as the function's attribute) and the most level-2 classes it takes.
+const WARP_BLOCK: u32 = 128;
+const WARP_ROW: usize = 33;
+/// Past 16 level-2 classes the warps' rows halve the kernel's residency and it
+/// loses to the block kernel (n 27, blowup 4, 114 queries: 0.88x; blowup 2,
+/// 229 queries, 16 classes: 1.32x).
+const WARP_MAX_LEVEL2: u32 = 16;
+/// Warps in a warp tile kernel block.
+const WARP_WARPS: usize = WARP_BLOCK as usize / 32;
+
+// The warp kernel fits the block kernel's dynamic ceiling, so it needs no
+// shared-memory opt-in. With `m` last-level classes the tree has at least
+// `m/2` at level 6 and `m/4` at level 5 (two children a class at most), so
+// `total ≥ 7m/4` and `buf_len ≥ m`; the plan's bound `12·total + 16·buf_len +
+// 64·m ≤ SHARED_LIMIT` ([`CosetPlan::tile_shared_bytes`]) then gives `101·m ≤
+// SHARED_LIMIT`. The warp kernel's worst case at that `m` and
+// [`WARP_MAX_LEVEL2`] rows a warp (47,360 bytes; its 64 static bytes keep the
+// sum under the 48 KiB every card grants without an opt-in):
+const _: () = assert!(
+    8 * (WARP_WARPS * WARP_MAX_LEVEL2 as usize * WARP_ROW + (SHARED_LIMIT / 101) * TILES_PER_BLOCK)
+        <= SHARED_LIMIT
+);
 
 struct Module {
     _module: Arc<CudaModule>,
     fold_tiles: CudaFunction,
     fold_tiles_parts: CudaFunction,
+    /// One warp a tile, for the plans [`CosetPlan::takes_warp_tiles`] names.
+    fold_tiles_parts_warp: CudaFunction,
     tile_map: CudaFunction,
     fold_rest: CudaFunction,
     mobius_level: CudaFunction,
@@ -80,6 +106,7 @@ fn module() -> Result<&'static Module> {
     let m = Module {
         fold_tiles: module.load_function("coset_fold_tiles")?,
         fold_tiles_parts: module.load_function("coset_fold_tiles_parts")?,
+        fold_tiles_parts_warp: module.load_function("coset_fold_tiles_parts_warp")?,
         tile_map: module.load_function("coset_tile_map")?,
         fold_rest: module.load_function("coset_fold_rest")?,
         mobius_level: module.load_function("coset_mobius_level")?,
@@ -143,6 +170,8 @@ pub struct CosetPlan {
     level_count: Vec<u32>,
     level_offset: Vec<u32>,
     parents: Vec<u32>,
+    /// Each class's children's indices in the next level, two a class (`u32::MAX`: none).
+    children: Vec<u32>,
     gammas: Vec<u64>,
     buf_len: usize,
     slab_of: Vec<u32>,
@@ -226,6 +255,19 @@ impl CosetPlan {
             }
             keys.push(level);
         }
+        let mut children = vec![u32::MAX; 2 * parents.len()];
+        for t in 1..tile_levels {
+            for k in 0..level_count[t] as usize {
+                let g = level_offset[t] as usize + k;
+                let parent = level_offset[t - 1] as usize + parents[g] as usize;
+                let slot = if children[2 * parent] == u32::MAX {
+                    0
+                } else {
+                    1
+                };
+                children[2 * parent + slot] = k as u32;
+            }
+        }
         let buf_len = (0..tile_levels)
             .map(|t| (level_count[t] as usize) << (tile_levels - 1 - t))
             .chain(std::iter::once(1usize << tile_levels))
@@ -262,6 +304,7 @@ impl CosetPlan {
             level_count,
             level_offset,
             parents,
+            children,
             gammas,
             buf_len,
             slab_of,
@@ -342,6 +385,30 @@ impl CosetPlan {
     fn tile_shared_bytes(&self) -> usize {
         let total = self.gammas.len();
         8 * (total + 2 * self.buf_len + self.slab_rows() * TILES_PER_BLOCK) + 4 * total
+    }
+
+    /// Whether the stack read in place folds this plan's tiles one warp a tile
+    /// (`coset_fold_tiles_parts_warp`) rather than one block a tile: 8 tile
+    /// levels and at most [`WARP_MAX_LEVEL2`] level-2 classes. A function of
+    /// the plan's shape alone (its geometry and the queried leaves' classes);
+    /// both kernels write the same words, so the choice moves no proof byte.
+    pub fn takes_warp_tiles(&self) -> bool {
+        self.warp_shared_bytes().is_some()
+    }
+
+    /// The warp tile kernel's dynamic shared memory (rows for each warp's
+    /// level-2 classes, the block's last-level values), or `None` for a plan
+    /// it does not take.
+    fn warp_shared_bytes(&self) -> Option<usize> {
+        if self.tile_levels != MAX_TILE_LEVELS || self.level_count[2] > WARP_MAX_LEVEL2 {
+            return None;
+        }
+        let bytes = 8
+            * (WARP_WARPS * self.level_count[2] as usize * WARP_ROW
+                + self.slab_rows() * TILES_PER_BLOCK);
+        // Implied by the plan's own bound (the assertion by `WARP_WARPS`).
+        debug_assert!(bytes <= SHARED_LIMIT, "warp tile shared bytes {bytes}");
+        (bytes <= SHARED_LIMIT).then_some(bytes)
     }
 
     /// Bytes the device evaluation allocates for a polynomial: the assembled
@@ -537,6 +604,7 @@ pub fn evaluate_slices(
             Tiles::InPlace {
                 data: stack.buffer.as_ref(),
                 parts,
+                check: None,
             },
             Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
         ),
@@ -561,7 +629,86 @@ enum Tiles<'a> {
     InPlace {
         data: &'a CudaSlice<u64>,
         parts: &'a StackParts,
+        /// Tests only ([`evaluate_slices_checked`]): the block kernel whatever
+        /// the plan, and the word the slab is filled with before the tiles.
+        check: Option<TileCheck>,
     },
+}
+
+/// A parity test's run of the read-in-place tile pass.
+#[derive(Clone, Copy, Debug)]
+pub struct TileCheck {
+    /// Fold with the block kernel even where the plan takes the warp kernel.
+    pub force_block: bool,
+    /// Fill the slab with this word first, so an entry the kernel does not
+    /// write shows in the cosets (`None`: as production, for timing).
+    pub poison: Option<u64>,
+    /// The warp kernel only: fill its shared memory with this word at every
+    /// pass, so a shared slot it reads or copies unwritten shows (`None`: as
+    /// production).
+    pub poison_shared: Option<u64>,
+}
+
+/// [`evaluate_slices`] with the stack read in place, for parity tests: the
+/// tile kernel forced to the block kernel or left to the plan, over a slab
+/// filled with `check.poison` first (if any), and the tile kernel the pass
+/// launched. Not a production path.
+#[doc(hidden)]
+pub fn evaluate_slices_checked(
+    stack: &StackSlices,
+    plan: &CosetPlan,
+    check: TileCheck,
+) -> Result<(CosetValues, TileKernel)> {
+    ensure!(plan.num_vars == stack.num_vars && plan.log_blowup == stack.log_blowup);
+    let be = backend()?;
+    let m = module()?;
+    let stream = be.next_stream();
+    let mut laps = Laps {
+        split: None,
+        clock: std::time::Instant::now(),
+    };
+    let parts = stack.parts_in_place().ok_or_else(crate::invalid_value)?;
+    let tiles = Tiles::InPlace {
+        data: stack.buffer.as_ref(),
+        parts: &parts,
+        check: Some(check),
+    };
+    let len = plan.classes.len() * plan.coset_len();
+    let (slab, kernel) = fold_tiles(&stream, m, tiles, plan)?;
+    let out = evaluate_slab(&stream, m, slab, plan, &mut laps, 0, len)?;
+    Ok((
+        CosetValues {
+            buffer: out,
+            stream,
+        },
+        kernel,
+    ))
+}
+
+/// The read-in-place tile pass alone, for parity tests: the slab right after
+/// the tile kernel (`slab[k·tiles + t]`: last-level class `k`'s value of tile
+/// `t`, raw), read back, and the kernel that wrote it; `check` as
+/// [`evaluate_slices_checked`]. Not a production path.
+#[doc(hidden)]
+pub fn tile_slab_checked(
+    stack: &StackSlices,
+    plan: &CosetPlan,
+    check: TileCheck,
+) -> Result<(Vec<u64>, TileKernel)> {
+    ensure!(plan.num_vars == stack.num_vars && plan.log_blowup == stack.log_blowup);
+    let be = backend()?;
+    let m = module()?;
+    let stream = be.next_stream();
+    let parts = stack.parts_in_place().ok_or_else(crate::invalid_value)?;
+    let tiles = Tiles::InPlace {
+        data: stack.buffer.as_ref(),
+        parts: &parts,
+        check: Some(check),
+    };
+    let (slab, kernel) = fold_tiles(&stream, m, tiles, plan)?;
+    let values = crate::readback::clone_dtoh(&stream, &slab)?;
+    stream.synchronize()?;
+    Ok((values, kernel))
 }
 
 /// A stack's tiles by kind ([`StackParts::tile_kinds`]).
@@ -654,14 +801,46 @@ fn evaluate_from(
     stride: u64,
     out_len: usize,
 ) -> Result<CudaSlice<u64>> {
+    let (slab, _) = fold_tiles(stream, m, tiles_from, plan)?;
+    laps.lap("tiles", stream)?;
+    evaluate_slab(stream, m, slab, plan, laps, stride, out_len)
+}
+
+/// Which tile kernel a read-in-place tile pass launched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileKernel {
+    /// One block a tile (`coset_fold_tiles` or `coset_fold_tiles_parts`).
+    Block,
+    /// One warp a tile (`coset_fold_tiles_parts_warp`).
+    Warp,
+}
+
+/// The tile pass: the slab of last-tile-level values, `slab_rows()` rows of
+/// `tiles()` entries, and the kernel that wrote it (known once its launch was
+/// queued).
+fn fold_tiles(
+    stream: &Arc<CudaStream>,
+    m: &Module,
+    tiles_from: Tiles<'_>,
+    plan: &CosetPlan,
+) -> Result<(CudaSlice<u64>, TileKernel)> {
     let tiles = plan.tiles();
     let last = plan.slab_rows();
     let count = htod_or_trim(stream, &plan.level_count)?;
     let offset = htod_or_trim(stream, &plan.level_offset)?;
     let parents = htod_or_trim(stream, &plan.parents)?;
     let gammas = htod_or_trim(stream, &plan.gammas)?;
-    // SAFETY: the tile kernel writes every (class, tile) entry.
-    let mut slab = unsafe { alloc_or_trim::<u64>(stream, last * tiles) }?;
+    let (poison, poison_shared) = match &tiles_from {
+        Tiles::InPlace {
+            check: Some(check), ..
+        } => (check.poison, check.poison_shared),
+        _ => (None, None),
+    };
+    let mut slab = match poison {
+        Some(word) => htod_or_trim(stream, &vec![word; last * tiles])?,
+        // SAFETY: the tile kernel writes every (class, tile) entry.
+        None => unsafe { alloc_or_trim::<u64>(stream, last * tiles) }?,
+    };
     let tiles_u64 = tiles as u64;
     let levels_u32 = plan.tile_levels as u32;
     let total_u32 = plan.gammas.len() as u32;
@@ -674,7 +853,7 @@ fn evaluate_from(
         block_dim: (BLOCK, 1, 1),
         shared_mem_bytes: plan.tile_shared_bytes() as u32,
     };
-    match tiles_from {
+    let kernel = match tiles_from {
         Tiles::Assembled(f) => {
             unsafe {
                 stream
@@ -693,8 +872,9 @@ fn evaluate_from(
             }
             // Spent; the free is stream-ordered.
             drop(f);
+            TileKernel::Block
         }
-        Tiles::InPlace { data, parts } => {
+        Tiles::InPlace { data, parts, check } => {
             // A stack with no part (all zeros) still uploads one word a
             // table: a zero-length upload is not an allocation.
             let upload = |v: &[u64]| {
@@ -723,29 +903,97 @@ fn evaluate_from(
                         block_dim: (BLOCK, 1, 1),
                         shared_mem_bytes: 0,
                     })?;
-                stream
-                    .launch_builder(&m.fold_tiles_parts)
-                    .arg(data)
-                    .arg(&map)
-                    .arg(&off)
-                    .arg(&len)
-                    .arg(&at)
-                    .arg(&nparts)
-                    .arg(&tiles_u64)
-                    .arg(&levels_u32)
-                    .arg(&count)
-                    .arg(&offset)
-                    .arg(&parents)
-                    .arg(&gammas)
-                    .arg(&total_u32)
-                    .arg(&buf_u32)
-                    .arg(&mut slab)
-                    .launch(tile_grid)?;
+            }
+            let force_block = check.is_some_and(|c| c.force_block);
+            let warp_bytes = plan.warp_shared_bytes().filter(|_| !force_block);
+            if math::trace::on("coset") {
+                eprintln!(
+                    "COSET TILES n={} blowup_log={} tile_levels={} classes={} level_count={:?} kernel={}",
+                    plan.num_vars,
+                    plan.log_blowup,
+                    plan.tile_levels,
+                    plan.classes.len(),
+                    plan.level_count,
+                    if warp_bytes.is_some() {
+                        "warp"
+                    } else {
+                        "block"
+                    }
+                );
+            }
+            if let Some(bytes) = warp_bytes {
+                let children = htod_or_trim(stream, &plan.children)?;
+                // Tests only: fill the kernel's shared memory with this word
+                // at every pass, so a slot it does not write shows.
+                let fill_shared = u32::from(poison_shared.is_some());
+                let shared_word = poison_shared.unwrap_or(0);
+                unsafe {
+                    stream
+                        .launch_builder(&m.fold_tiles_parts_warp)
+                        .arg(data)
+                        .arg(&map)
+                        .arg(&off)
+                        .arg(&len)
+                        .arg(&at)
+                        .arg(&nparts)
+                        .arg(&tiles_u64)
+                        .arg(&count)
+                        .arg(&offset)
+                        .arg(&parents)
+                        .arg(&children)
+                        .arg(&gammas)
+                        .arg(&mut slab)
+                        .arg(&fill_shared)
+                        .arg(&shared_word)
+                        .launch(LaunchConfig {
+                            grid_dim: (capped(tiles.div_ceil(TILES_PER_BLOCK) as u32), 1, 1),
+                            block_dim: (WARP_BLOCK, 1, 1),
+                            shared_mem_bytes: bytes as u32,
+                        })?;
+                }
+                TileKernel::Warp
+            } else {
+                unsafe {
+                    stream
+                        .launch_builder(&m.fold_tiles_parts)
+                        .arg(data)
+                        .arg(&map)
+                        .arg(&off)
+                        .arg(&len)
+                        .arg(&at)
+                        .arg(&nparts)
+                        .arg(&tiles_u64)
+                        .arg(&levels_u32)
+                        .arg(&count)
+                        .arg(&offset)
+                        .arg(&parents)
+                        .arg(&gammas)
+                        .arg(&total_u32)
+                        .arg(&buf_u32)
+                        .arg(&mut slab)
+                        .launch(tile_grid)?;
+                }
+                TileKernel::Block
             }
         }
-    }
-    laps.lap("tiles", stream)?;
+    };
+    Ok((slab, kernel))
+}
 
+/// The cosets from the tile pass's `slab` (spent): the rest fold, the Möbius
+/// transform, the twist, the NTT and the leaf order, as [`evaluate_from`].
+fn evaluate_slab(
+    stream: &Arc<CudaStream>,
+    m: &Module,
+    slab: CudaSlice<u64>,
+    plan: &CosetPlan,
+    laps: &mut Laps<'_>,
+    stride: u64,
+    out_len: usize,
+) -> Result<CudaSlice<u64>> {
+    let tiles = plan.tiles();
+    let tiles_u64 = tiles as u64;
+    let capped = crate::device::capped_grid;
     let cosets = plan.classes.len();
     let len = plan.coset_len();
     let log_len = plan.log_coset as u32;
@@ -1020,6 +1268,7 @@ pub fn coset_openings(
             Tiles::InPlace {
                 data: stack.buffer.as_ref(),
                 parts,
+                check: None,
             },
             Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
         ),
@@ -1135,6 +1384,7 @@ pub fn joint_coset_openings(
                 Tiles::InPlace {
                     data: stack.buffer.as_ref(),
                     parts,
+                    check: None,
                 },
                 Some(parts.tile_kinds(plan.num_vars, plan.tile_levels)),
             ),

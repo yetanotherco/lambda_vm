@@ -1484,6 +1484,24 @@ pub fn eq_table_ext3(
     Ok(table)
 }
 
+/// [`eq_table_ext3`] on `be`, the stream's owner (a session's), whatever the
+/// thread's role: its kernel and any allocation retry are `be`'s.
+pub fn eq_table_ext3_on(
+    be: &crate::device::Backend,
+    stream: &Arc<CudaStream>,
+    point: &[u64],
+    len: usize,
+) -> Result<CudaSlice<u64>> {
+    assert_eq!(
+        1usize << (point.len() / 3),
+        len,
+        "the point spans the table"
+    );
+    let mut table = crate::device::alloc_zeros_or_trim_on::<u64>(be, stream, len * 3)?;
+    eq_expand_into_on(be, stream, &mut table, 0, point, &[1, 0, 0])?;
+    Ok(table)
+}
+
 /// The same, scaled by `seed` and written into `dst` from `offset`.
 ///
 /// The scale rides the seed: the table is a product over the variables, so one
@@ -1500,7 +1518,39 @@ pub fn eq_expand_into(
     assert_eq!(seed.len(), 3, "an ext3 seed");
     let len = 1usize << (point.len() / 3);
     assert!(dst.len() >= (offset + len) * 3, "the range holds the table");
-    let be = backend()?;
+    expand_levels(backend()?, None, stream, dst, offset, point, seed)
+}
+
+/// [`eq_expand_into`] on `be`, the stream's owner, whatever the thread's role.
+pub fn eq_expand_into_on(
+    be: &crate::device::Backend,
+    stream: &Arc<CudaStream>,
+    dst: &mut CudaSlice<u64>,
+    offset: usize,
+    point: &[u64],
+    seed: &[u64],
+) -> Result<()> {
+    assert!(point.len().is_multiple_of(3), "three u64 per coordinate");
+    assert_eq!(seed.len(), 3, "an ext3 seed");
+    let len = 1usize << (point.len() / 3);
+    assert!(dst.len() >= (offset + len) * 3, "the range holds the table");
+    #[cfg(test)]
+    crate::device::owner_probe::note(be);
+    expand_levels(be, Some(be), stream, dst, offset, point, seed)
+}
+
+/// The expansion's levels with `be`'s kernel; an upload retry drains and
+/// trims `owner` when given, else the thread's current backend (as before).
+fn expand_levels(
+    be: &crate::device::Backend,
+    owner: Option<&crate::device::Backend>,
+    stream: &Arc<CudaStream>,
+    dst: &mut CudaSlice<u64>,
+    offset: usize,
+    point: &[u64],
+    seed: &[u64],
+) -> Result<()> {
+    let len = 1usize << (point.len() / 3);
     {
         let mut head = dst.slice_mut(offset * 3..offset * 3 + 3);
         stream.memcpy_htod(seed, &mut head)?;
@@ -1508,7 +1558,10 @@ pub fn eq_expand_into(
     // The whole point goes up once and each level reads its coordinate where
     // it lies: a stacked polynomial's weight is one of these per column, so a
     // send per level is tens of thousands of them for three u64 each.
-    let point_dev = crate::device::htod_or_trim(stream, point)?;
+    let point_dev = match owner {
+        Some(owner) => crate::device::htod_or_trim_on(owner, stream, point)?,
+        None => crate::device::htod_or_trim(stream, point)?,
+    };
     let vars = point.len() / 3;
     for level in 0..vars {
         let at = (vars - 1 - level) * 3;
