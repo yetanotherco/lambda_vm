@@ -1429,6 +1429,70 @@ pub(crate) mod tests {
         assert_eq!(FixedKeyEntry::from_bytes(&ceiling).unwrap(), e);
     }
 
+    /// ★ fk-integ refusal lane, key flags (v13). A committed ceiling entry writes version 13 and
+    /// flags `CEILING | COMMITTED`; the same body as an exact entry writes version 12 and no flags
+    /// byte. Refused at parse: the ceiling bit cleared (flags 2), no bit (0), an unknown bit, the
+    /// committed bit cleared on a committed body (1: the body no longer parses), version 13 over
+    /// an exact entry's bytes (its next byte is no flag), version 12 over a ceiling entry's bytes
+    /// (the flag is read as the frame), and a ceiling over a pair profile. The two well-formed
+    /// encodings are different entries: each is refused by a catalog holding only the other.
+    /// Mutation (scratch, reverted): a flag parse that takes any flags byte as "not committed"
+    /// accepts flags 0 and 2.
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn a_ceiling_flag_cleared_or_set_on_another_entry_is_refused() {
+        use crate::lfm::route2_key_catalog::{FixedCatalog, authenticate_entry};
+        let mut e = entry();
+        e.last_shape = Some(LastShape {
+            lfm_chunks: vec![vec![1 << 20], vec![1 << 16]],
+            b3l: Default::default(),
+            rounds: Some(3),
+        });
+        let exact = e.to_bytes();
+        e.ceiling = true;
+        let ceiling = e.to_bytes();
+        assert_eq!(exact[KEY_MAGIC.len()], COMMITTED_KEY_VERSION);
+        assert_eq!(ceiling[KEY_MAGIC.len()], CEILING_KEY_VERSION);
+        assert_eq!(ceiling.len(), exact.len() + 1);
+        let at = (KEY_MAGIC.len() + 1..exact.len())
+            .find(|&i| exact[i] != ceiling[i])
+            .unwrap();
+        assert_eq!(ceiling[at], CEILING_FLAG | COMMITTED_FLAG);
+        assert_eq!(exact[at..], ceiling[at + 1..], "one flags byte inserted");
+        assert_eq!(FixedKeyEntry::from_bytes(&ceiling).unwrap(), e);
+        assert!(!FixedKeyEntry::from_bytes(&exact).unwrap().ceiling);
+        for flags in [0u8, COMMITTED_FLAG, 4, CEILING_FLAG | 4, 0xff] {
+            let mut bad = ceiling.clone();
+            bad[at] = flags;
+            let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
+            assert!(err.contains("invalid ceiling key flags"), "{flags}: {err}");
+        }
+        let mut uncommitted = ceiling.clone();
+        uncommitted[at] = CEILING_FLAG;
+        assert!(FixedKeyEntry::from_bytes(&uncommitted).is_err());
+        let mut relabelled = exact.clone();
+        relabelled[KEY_MAGIC.len()] = CEILING_KEY_VERSION;
+        assert!(FixedKeyEntry::from_bytes(&relabelled).is_err());
+        let mut relabelled = ceiling.clone();
+        relabelled[KEY_MAGIC.len()] = COMMITTED_KEY_VERSION;
+        assert!(FixedKeyEntry::from_bytes(&relabelled).is_err());
+        let mut pair = e.clone();
+        pair.profile = crate::lfm::route2_routing::R2Profile::Pair;
+        let err = FixedKeyEntry::from_bytes(&pair.to_bytes()).unwrap_err();
+        assert!(err.contains("solo profile"), "{err}");
+        // The evaluated (v11) body under the ceiling: flags 1.
+        let mut evaluated = entry();
+        evaluated.ceiling = true;
+        let bytes = evaluated.to_bytes();
+        assert_eq!(FixedKeyEntry::from_bytes(&bytes).unwrap(), evaluated);
+        // A catalog of one form refuses the other.
+        for (enrolled, other) in [(&exact, &ceiling), (&ceiling, &exact)] {
+            let catalog = FixedCatalog::build(std::slice::from_ref(enrolled)).unwrap();
+            authenticate_entry(&catalog.root, enrolled, &catalog.paths[0]).unwrap();
+            assert!(authenticate_entry(&catalog.root, other, &catalog.paths[0]).is_err());
+        }
+    }
+
     /// c5w3: an entry of the selected compression ([`ProofCompression::FiveWide`], code 6)
     /// round-trips and loads under it; a verifier expecting compression 5 refuses it (and a c5
     /// entry under c5w3); a compression byte no profile has (7) is refused at parse. The entry's

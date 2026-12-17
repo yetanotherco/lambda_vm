@@ -192,4 +192,106 @@ mod tests {
         assert_eq!(singleton.paths[0].len(), HEADER_BYTES);
         authenticate_leaf(&singleton.root, leaves[0], &singleton.paths[0]).unwrap();
     }
+
+    /// Five entry encodings: the base, then four that each differ from it in one field (the
+    /// release stamp, the ELF, the profile, the compression).
+    #[cfg(feature = "blake2b-320")]
+    fn entries() -> Vec<Vec<u8>> {
+        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::route2_routing::R2Profile;
+        let base = crate::lfm::route2_key::tests::entry();
+        let mut release = base.clone();
+        release.chain_code = [0x5a; 32];
+        let mut elf = base.clone();
+        elf.elf_digest[0] ^= 1;
+        let mut profile = base.clone();
+        profile.profile = R2Profile::Overflow;
+        let mut compression = base.clone();
+        compression.compression = ProofCompression::Five;
+        [base, release, elf, profile, compression]
+            .iter()
+            .map(|e| e.to_bytes())
+            .collect()
+    }
+
+    /// ★ Fixed-key catalog forgeries (fk-integ refusal lane). A catalog of five real entries (one
+    /// base and one each from another release stamp, ELF, profile and compression) authenticates
+    /// every entry under its own path. Refused: a swapped entry (each other entry under each path),
+    /// an entry the catalog does not hold (the base entry with one key byte changed, and entries
+    /// from a catalog of another release), each path with one sibling, count or index byte changed,
+    /// a truncated or extended path, and every byte of the root changed. Mutation (scratch,
+    /// reverted): a leaf that hashes the bound fields without the whole entry's digest refuses to
+    /// build this catalog (the base and the other-profile entries share every bound field, so their
+    /// leaves collide): the whole-entry digest is what binds the profile and the key body.
+    #[test]
+    #[cfg(feature = "blake2b-320")]
+    fn catalog_refuses_swapped_absent_and_foreign_entries_and_altered_paths_and_roots() {
+        let entries = entries();
+        let catalog = FixedCatalog::build(&entries).unwrap();
+        for (entry, path) in entries.iter().zip(&catalog.paths) {
+            authenticate_entry(&catalog.root, entry, path).expect("an enrolled entry");
+        }
+        // A swapped entry: every other enrolled entry under each path.
+        for (i, path) in catalog.paths.iter().enumerate() {
+            for (j, entry) in entries.iter().enumerate() {
+                if i != j {
+                    assert!(
+                        authenticate_entry(&catalog.root, entry, path).is_err(),
+                        "entry {j} under path {i}"
+                    );
+                }
+            }
+        }
+        // An absent entry: the base with one byte of its key body changed (its recorded last
+        // identity), every bound field unchanged; and a catalog of another release's entries.
+        let mut body = crate::lfm::route2_key::tests::entry();
+        body.last_id[0] ^= 1;
+        let body = body.to_bytes();
+        for path in &catalog.paths {
+            assert!(authenticate_entry(&catalog.root, &body, path).is_err());
+        }
+        let foreign: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|bytes| {
+                let mut e = crate::lfm::route2_key::FixedKeyEntry::from_bytes(bytes).unwrap();
+                e.chain_code[31] ^= 0x80;
+                e.to_bytes()
+            })
+            .collect();
+        let other = FixedCatalog::build(&foreign).unwrap();
+        assert_ne!(other.root, catalog.root);
+        for (entry, path) in foreign.iter().zip(&other.paths) {
+            authenticate_entry(&other.root, entry, path).expect("its own catalog");
+            for own in &catalog.paths {
+                assert!(authenticate_entry(&catalog.root, entry, own).is_err());
+            }
+            assert!(authenticate_entry(&catalog.root, entry, path).is_err());
+        }
+        // A noncanonical encoding of an enrolled entry is refused before any hashing.
+        let mut long = entries[0].clone();
+        long.push(0);
+        assert!(authenticate_entry(&catalog.root, &long, &catalog.paths[0]).is_err());
+        // A wrong path: every byte flipped in turn, cut by one digest, extended by one.
+        for (entry, path) in entries.iter().zip(&catalog.paths) {
+            for at in 0..path.len() {
+                let mut bad = path.clone();
+                bad[at] ^= 1;
+                assert!(
+                    authenticate_entry(&catalog.root, entry, &bad).is_err(),
+                    "path byte {at}"
+                );
+            }
+            let cut = &path[..path.len() - DIGEST_BYTES];
+            assert!(authenticate_entry(&catalog.root, entry, cut).is_err());
+            let mut ext = path.clone();
+            ext.extend_from_slice(&[0; DIGEST_BYTES]);
+            assert!(authenticate_entry(&catalog.root, entry, &ext).is_err());
+        }
+        // An altered root: every byte.
+        for at in 0..catalog.root.len() {
+            let mut root = catalog.root;
+            root[at] ^= 1;
+            assert!(authenticate_entry(&root, &entries[0], &catalog.paths[0]).is_err());
+        }
+    }
 }

@@ -610,6 +610,194 @@ mod ceiling_gate {
         assert!(run(0, 6, 0, 8), "absent, any witness");
         assert!(!run(2, 5, 3, 7), "a presence of 2");
     }
+
+    /// Arena of [`kinds_program`]: `p`, a select bit, a packed lane, a cap index, a divisor, a
+    /// bounded segment's length, two cap nodes.
+    const KINDS_ARENA: u32 = 8;
+
+    /// ONE program with every gated kind but the plain division (above) under one gate: a select
+    /// on a hinted bit whose output is asserted, a hinted lane packed into a BLAKE2b block (whose
+    /// lanes must be `u32`), a cap read at a hinted index (whose node must exist), a constant
+    /// numerator over a hinted divisor (the read quotient: `3 / x`, its product with `x` asserted),
+    /// and a bounded BLAKE2b segment at a hinted length (`B2Count::Word`, the counter the gate
+    /// does not touch: its one-hot over {0, 4} asserted under the gate).
+    fn kinds_program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let ar = b.declare_arena(KINDS_ARENA);
+        let p = b.hint_felt(ar, 0);
+        let bit = b.hint_felt(ar, 1);
+        let lane = b.hint_felt(ar, 2);
+        let index = b.hint_felt(ar, 3);
+        let x = b.hint_felt(ar, 4);
+        let len = b.hint_felt(ar, 5);
+        let nodes = [b.hint_word(ar, 6), b.hint_word(ar, 7)];
+        let sq = b.mul(p, p);
+        b.assert_eq(sq, p);
+        b.set_gate(Some(p));
+        // Select: `bit = 1` swaps (10, 20), so the left output is 20.
+        let ten = b.felt_const(FE::from(10u64));
+        let twenty = b.felt_const(FE::from(20u64));
+        let (l, _) = b.select(
+            crate::lfm::builder::Bit(bit.addr()),
+            ten.as_cell(),
+            twenty.as_cell(),
+        );
+        b.assert_eq(crate::lfm::builder::Bit(l.addr()).as_felt(), twenty);
+        // Pack into a hash input.
+        let zero = b.felt_const(FE::zero());
+        let w = b.pack_word([lane, zero, zero, zero]);
+        let _ = b.b2_compress(
+            crate::lfm::edsl::B2_OUTLEN,
+            crate::lfm::builder::B2Cv::Iv,
+            [
+                crate::lfm::builder::B2Half::Lanes([w; 4]),
+                crate::lfm::builder::B2Half::Lanes([w; 4]),
+            ],
+            128,
+            true,
+            false,
+            false,
+        );
+        // Cap read at a computed index.
+        let handle = b.cap_table(&nodes);
+        let _ = b.cap_read_at(handle, index);
+        // The read quotient.
+        let three = b.felt_const(FE::from(3u64));
+        let q = b.div(three, x);
+        let back = b.mul(q, x);
+        b.assert_eq(back, three);
+        // A bounded segment of one half at a data length in {0, 4}.
+        let _ = crate::lfm::route2_b2::b2_bounded_hash(&mut b, &[lane], len, &[0, 4], false);
+        b.set_gate(None);
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("a gated program is admissible");
+        program
+    }
+
+    /// `[p, bit, lane, index, x, len]` and two cap nodes.
+    fn kinds_run(program: &crate::lfm::compiler::LfmProgram, v: [u64; 6]) -> Result<(), String> {
+        let mut arena: Vec<LfmWord> = v.iter().map(|&x| base_word(FE::from(x))).collect();
+        arena.push(base_word(FE::from(11u64)));
+        arena.push(base_word(FE::from(12u64)));
+        execute(program, &[arena])
+            .map(|_| ())
+            .map_err(|e| format!("{e:?}"))
+    }
+
+    /// ★ fk-integ refusal lane, REALMASK gating rules (select, pack, cap read, the read quotient)
+    /// and `B2Count::Word`. Present (`p = 1`): the honest witness executes and each kind's forged
+    /// value is refused (a non-boolean select bit, a lane over `u32`, a cap index with no node, a
+    /// zero divisor, a segment length outside its set). Absent (`p = 0`): the honest absent witness
+    /// (the prover's zero words) executes, and so does each forged value, one at a time.
+    /// `B2Count::Word` is the one exception: a length of `2^40` at `p = 0` is refused by the B2L
+    /// counter's own range check (the forger's witness only; the zero witness passes, and nothing
+    /// at an absent position reaches acceptance but its masked shares), so leaving it ungated
+    /// costs no completeness and opens no forgery.
+    /// Mutations (scratch, reverted): each gate removed in turn (`gated_bit`'s product, the
+    /// pack lane's product, the cap index's product, the read quotient's divisor `b·p + 1 − p`)
+    /// makes the matching absent case fail (`NonBooleanBit`, `NotU32Half`, `CapIndexOutOfRange`,
+    /// `DivByZero` on the zero witness).
+    #[test]
+    fn every_gated_kind_is_todays_check_when_present_and_vacuous_when_absent() {
+        let program = kinds_program();
+        let run = |v: [u64; 6]| kinds_run(&program, v);
+        let big = 1u64 << 40;
+        run([1, 1, 7, 1, 3, 4]).expect("present, honest");
+        for (what, v) in [
+            ("a select bit of 2", [1, 2, 7, 1, 3, 4]),
+            ("a select bit of 0", [1, 0, 7, 1, 3, 4]),
+            ("a packed lane over u32", [1, 1, big, 1, 3, 4]),
+            ("a cap index with no node", [1, 1, 7, 2, 3, 4]),
+            ("a zero divisor", [1, 1, 7, 1, 0, 4]),
+            ("a segment length outside its set", [1, 1, 7, 1, 3, 3]),
+        ] {
+            assert!(run(v).is_err(), "present: {what} executed");
+        }
+        run([0, 0, 0, 0, 0, 0]).expect("absent, the zero witness");
+        for (what, v) in [
+            ("a select bit of 5", [0, 5, 0, 0, 0, 0]),
+            ("a packed lane over u32", [0, 0, big, 0, 0, 0]),
+            ("a cap index with no node", [0, 0, 0, 9, 0, 0]),
+            ("a zero divisor", [0, 0, 0, 0, 0, 0]),
+            ("a segment length outside its set", [0, 0, 0, 0, 0, 3]),
+        ] {
+            run(v).unwrap_or_else(|e| panic!("absent: {what} refused: {e}"));
+        }
+        let e = run([0, 0, 0, 0, 0, big]).expect_err("the B2L counter's range check");
+        assert!(e.contains("B2lBadCounter"), "{e}");
+        assert!(run([2, 1, 7, 1, 3, 4]).is_err(), "a presence of 2");
+    }
+
+    /// ONE program: an ungated share `(n1, d1)` and a gated position's share `(n2, d2)` masked by
+    /// [`crate::lfm::whir_block::mask_shares`], summed as fractions (the tail's sum) and the sum
+    /// asserted equal to a hinted expectation. Arena: `p, n1, d1, n2, d2, want` (extension words).
+    fn shares_program() -> crate::lfm::compiler::LfmProgram {
+        let mut b = builder();
+        let ar = b.declare_arena(6);
+        let p = b.hint_felt(ar, 0);
+        let e = |b: &mut LfmBuilder, i| b.hint_word(ar, i).as_ext();
+        let (n1, d1, n2, d2, want) = (
+            e(&mut b, 1),
+            e(&mut b, 2),
+            e(&mut b, 3),
+            e(&mut b, 4),
+            e(&mut b, 5),
+        );
+        let sq = b.mul(p, p);
+        b.assert_eq(sq, p);
+        let masked = crate::lfm::whir_block::mask_shares(&mut b, p, vec![(n2, d2)]);
+        let (n2, d2) = masked[0];
+        let x = b.emul(n1, d2);
+        let y = b.emul(n2, d1);
+        let num = b.eadd(x, y);
+        let den = b.emul(d1, d2);
+        let one = b.ext_const(&FEE::one());
+        let inv = b.ediv(one, den);
+        let sum = b.emul(num, inv);
+        b.assert_eq_ext(sum, want);
+        let program = compile(b.finish());
+        crate::lfm::validator::validate(&program).expect("admissible");
+        program
+    }
+
+    /// ★ fk-integ refusal lane, REALMASK share mask `(p·n, p·d + 1 − p)`. Present: the tail's sum is
+    /// `n1/d1 + n2/d2`, and claiming the position's share absent from it (`want = n1/d1`) is
+    /// refused. Absent: whatever the position's witness (honest zeros, a forged nonzero numerator,
+    /// a zero or a `-1` denominator) the sum is `n1/d1`, and a forged share's contribution claimed
+    /// (`want = n1/d1 + n2/d2`) is refused. Mutations (scratch, reverted): `n` unmasked lets the
+    /// forged numerator reach the sum; `1 − p` dropped makes the honest zero denominator fail;
+    /// `d` unmasked makes the `-1` denominator fail.
+    #[test]
+    fn the_share_mask_is_the_share_when_present_and_zero_over_one_when_absent() {
+        let program = shares_program();
+        let run = |p: u64, n2: FEE, d2: FEE, want: FEE| {
+            let (n1, d1) = (ext_value(1), ext_value(2));
+            let arena: Vec<LfmWord> = [
+                base_word(FE::from(p)),
+                ext_word(&n1),
+                ext_word(&d1),
+                ext_word(&n2),
+                ext_word(&d2),
+                ext_word(&want),
+            ]
+            .to_vec();
+            execute(&program, &[arena]).is_ok()
+        };
+        let (n1, d1, n2, d2) = (ext_value(1), ext_value(2), ext_value(3), ext_value(4));
+        let alone = n1 * d1.inv().unwrap();
+        let both = alone + n2 * d2.inv().unwrap();
+        assert!(run(1, n2, d2, both), "present, the honest sum");
+        assert!(
+            !run(1, n2, d2, alone),
+            "present, the share dropped from the sum"
+        );
+        let z = FEE::zero();
+        assert!(run(0, z, z, alone), "absent, the zero witness");
+        assert!(run(0, n2, z, alone), "absent, a forged numerator over zero");
+        assert!(run(0, n2, d2, alone), "absent, a forged share");
+        assert!(run(0, n2, -FEE::one(), alone), "absent, a -1 denominator");
+        assert!(!run(0, n2, d2, both), "absent, a forged share counted");
+    }
 }
 
 // ============================ step 3: the quartic draw ============================

@@ -9275,18 +9275,28 @@ fn emit_leaf_group(
             "route 2 ceiling: gated position {g} published a word"
         ));
     }
+    Ok(mask_shares(b, p, outputs))
+}
+
+/// Lane 134: a gated position's bus shares leave as `(p·n, p·d + 1 − p)`: unchanged when present,
+/// zero over one when absent, whatever the absent witness.
+pub(crate) fn mask_shares(
+    b: &mut LfmBuilder,
+    p: super::builder::Felt,
+    outputs: Vec<(Ext, Ext)>,
+) -> Vec<(Ext, Ext)> {
     let one = b.felt_const(FE::one());
     let omp = b.sub(one, p);
     let ext_one = b.ext_const(&FEE::one());
     let eomp = b.emul_base(ext_one, omp);
-    Ok(outputs
+    outputs
         .into_iter()
         .map(|(n, d)| {
             let n = b.emul_base(n, p);
             let d = b.emul_base(d, p);
             (n, b.eadd(d, eomp))
         })
-        .collect())
+        .collect()
 }
 
 fn emit_leaf_group_inner(

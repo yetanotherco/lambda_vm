@@ -2194,3 +2194,60 @@ mod c5w3_tests {
         assert!(e.contains("c5w3"), "{e}");
     }
 }
+
+#[cfg(all(test, feature = "blake2b-320"))]
+mod resident_tests {
+    use super::*;
+
+    /// ★ fk-integ refusal lane: the resident catalog's load refuses an entry that is not a
+    /// committed entry of this release, ELF and format BEFORE the keyed load: an evaluated entry,
+    /// an entry stamped by another release, an entry of another ELF and one of other proof options
+    /// are each refused by name; the same entry with every one of those right passes them and is
+    /// refused only later, inside the keyed load (its ELF facts: the test ELF does not parse).
+    /// Mutation (scratch, reverted): the release-stamp compare removed from
+    /// `load_resident_committed` sends the other release's entry to the derived load, which
+    /// refuses it by another name.
+    #[test]
+    fn resident_load_refuses_a_foreign_entry_before_the_keyed_load() {
+        use crate::lfm::route2_key::{LastShape, chain_code, chain_env_words};
+        use crate::lfm::route2_key_build::options_text;
+        assert!(chain_env_words().is_empty(), "{:?}", chain_env_words());
+        let format = BlockFormat::DEFAULT;
+        let elf: &[u8] = b"bytes no derivation can decode";
+        let mut e = crate::lfm::route2_key::tests::entry();
+        e.options = options_text(&format);
+        e.elf_digest = crate::statement::elf_digest(elf);
+        e.chain_code = chain_code();
+        let release = "requires the current release";
+        let load = |e: &crate::lfm::route2_key::FixedKeyEntry, elf: &[u8]| {
+            LoadedFixedKey::load_resident_committed(&e.to_bytes(), elf)
+                .err()
+                .expect("refused")
+        };
+        let err = load(&e, elf);
+        assert!(err.contains(release), "an evaluated entry: {err}");
+        e.last_shape = Some(LastShape {
+            lfm_chunks: vec![vec![1 << 20], vec![1 << 16]],
+            b3l: Default::default(),
+            rounds: Some(3),
+        });
+        let mut other = e.clone();
+        other.chain_code[0] ^= 1;
+        let err = load(&other, elf);
+        assert!(err.contains(release), "another release: {err}");
+        let err = load(&e, b"another ELF");
+        assert!(
+            err.contains("the entry's ELF is not the verifier's"),
+            "{err}"
+        );
+        let mut other = e.clone();
+        other.options = b"other options".to_vec();
+        let err = load(&other, elf);
+        assert!(err.contains("proof options"), "{err}");
+        let err = load(&e, elf);
+        assert!(
+            !err.contains(release) && !err.contains("is not the verifier's"),
+            "past the cheap refusals: {err}"
+        );
+    }
+}
