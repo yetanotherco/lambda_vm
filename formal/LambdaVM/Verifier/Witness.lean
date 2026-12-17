@@ -213,7 +213,7 @@ theorem card_bad_challenges_le [Fintype K] (hbus : DistinctBusIds busId ens.chan
 
 /-! ## Counted pulls
 
-`Balance.logUpUpTo N` (the LT ensembles, with `N = 255`) checks the same field sums as
+`Balance.logUpUpTo N` (every ensemble since counted pulls, with `N = muMax = 510`) checks the same field sums as
 `Balance.logUp`; only `fits` differs (`Statement.lean`). So the results above carry over. -/
 
 /-- Balance under `logUpUpTo N` is balance under `logUp`. -/

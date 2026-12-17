@@ -43,17 +43,17 @@ def rustBusId (name : String) : F p :=
   | _ => -1
 
 /-- The channels of the EQ ensemble, with their arities. -/
-lemma eq_channels : (eqLookup Balance.logUp).ensemble.channels.map (fun c => (c.name, c.arity)) =
+lemma eq_channels : eqLookup.ensemble.channels.map (fun c => (c.name, c.arity)) =
     [("ALU", 7), ("ZERO", 2), ("IS_HALF", 1)] := by
   rfl
 
-lemma eq_distinctBusIds : DistinctBusIds rustBusId (eqLookup Balance.logUp).ensemble.channels := by
+lemma eq_distinctBusIds : DistinctBusIds rustBusId eqLookup.ensemble.channels := by
   have h := congrArg (List.map fun nc : String × ℕ => rustBusId nc.1) eq_channels
   simp only [List.map_map, Function.comp_def] at h
   rw [DistinctBusIds, h]
   decide
 
-lemma eq_arity_le : ∀ c ∈ (eqLookup Balance.logUp).ensemble.channels, c.arity + 1 ≤ 8 := by
+lemma eq_arity_le : ∀ c ∈ eqLookup.ensemble.channels, c.arity + 1 ≤ 8 := by
   intro c hc
   have h : (c.name, c.arity) ∈ [("ALU", 7), ("ZERO", 2), ("IS_HALF", 1)] :=
     eq_channels ▸ List.mem_map_of_mem hc
@@ -67,18 +67,19 @@ open scoped Classical in
 checks, and some EQ row does not compute the equality bit, the verifier's LogUp check passes
 for at most `(n · 8 + n) · |K|` of the `|K|²` challenge pairs. -/
 theorem eq_wrong_row_few_challenges
-    {B V : ℕ} (hrow : Statement.RowBound (eqLookup Balance.logUp).ensemble B V)
-    (hB : B ≤ 2 ^ 20) (hV : V ≤ 2 ^ 20) (numVars : List ℕ) (hchk : Statement.HeightChecks numVars)
-    (witness : EnsembleWitness (eqLookup Balance.logUp).ensemble)
+    {b : Component (F p) → ℕ} {V : ℕ} (hrow : Statement.TableBound eqLookup.ensemble b V)
+    (hS : (eqLookup.ensemble.tables.map b).sum ≤ 2 ^ 28) (hV : V ≤ 2 ^ 20) (numVars : List ℕ)
+    (hchk : Statement.HeightChecks numVars)
+    (witness : EnsembleWitness eqLookup.ensemble)
     (hheights : witness.heights = Statement.heightsOf numVars) (hc : witness.Constraints)
     (hwrong : ∃ table ∈ witness.tables, table.component = eqComponent ∧
       ∃ row ∈ table.table, ¬ EQ.RowSpec (valueFromOffset EQ.Row 0 (table.environment row))) :
     (univ.filter fun αz : K × K =>
         LogUp.Passes (witnessNum witness) (witnessMsg rustBusId witness) αz.1 αz.2).card ≤
       (witness.interactions.length * 8 + witness.interactions.length) * Fintype.card K := by
-  have hfit := Statement.witness_interactionsFit hchk hrow (Statement.goldilocks_fits hB hV)
-    witness hheights
-  refine card_bad_challenges_le eq_distinctBusIds 8 eq_arity_le witness fun hb => ?_
+  have hfit := Statement.witness_fitsUpTo hchk hrow (by decide)
+    (Statement.goldilocks_fitsUpTo hS hV le_rfl) witness hheights
+  refine card_bad_upTo eq_distinctBusIds 8 muMax eq_arity_le witness fun hb => ?_
   obtain ⟨table, htable, hcomp, row, hrowmem, hspec⟩ := hwrong
   exact hspec (eq_rows_correct witness hc hfit hb table htable hcomp row hrowmem)
 
