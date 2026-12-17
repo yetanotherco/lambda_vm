@@ -588,8 +588,59 @@ pub struct IrShape<F: IsField, E: IsField> {
     selector_of_root: Vec<Option<usize>>,
     /// The public factors, in factor order — what the verifier recomputes.
     public_selectors: Vec<Selector>,
+    #[cfg(feature = "tiled-p2")]
+    tiled_prefix: Vec<TiledColumn<E>>,
     degree: usize,
     num_vars: usize,
+}
+
+/// An instruction column with a power-of-two body and affine repeat address.
+#[cfg(feature = "tiled-p2")]
+#[derive(Clone)]
+pub struct TiledColumn<E: IsField> {
+    pub body: Mle<E>,
+    pub repeat_stride: FieldElement<E>,
+    pub first: FieldElement<E>,
+    pub last: FieldElement<E>,
+}
+
+#[cfg(feature = "tiled-p2")]
+impl<E: IsField + 'static> TiledColumn<E> {
+    pub fn evaluate(&self, point: &[FieldElement<E>]) -> Result<FieldElement<E>, MlError> {
+        // The MLE API folds the most significant row bit first.
+        let (hi, lo) = point.split_at(point.len() - self.body.num_vars());
+        let one = FieldElement::<E>::one();
+        let mut index = FieldElement::<E>::zero();
+        let mut bit_weight = one.clone();
+        let mut first = one.clone();
+        let mut last = one.clone();
+        for bit in hi.iter().rev() {
+            index += &bit_weight * bit;
+            bit_weight = &bit_weight + &bit_weight;
+            first *= &one - bit;
+            last *= bit;
+        }
+        Ok(self.body.evaluate_on_host(lo)?
+            + &self.repeat_stride * index
+            + &self.first * first
+            + &self.last * last)
+    }
+
+    pub fn table(&self, num_vars: usize) -> Result<Mle<E>, MlError> {
+        let repeats = 1usize << (num_vars - self.body.num_vars());
+        let mut evaluations = Vec::with_capacity(1usize << num_vars);
+        for repeat in 0..repeats {
+            let mut offset = &self.repeat_stride * FieldElement::<E>::from(repeat as u64);
+            if repeat == 0 {
+                offset += self.first.clone();
+            }
+            if repeat + 1 == repeats {
+                offset += self.last.clone();
+            }
+            evaluations.extend(self.body.evals().iter().map(|value| value + &offset));
+        }
+        Mle::new(evaluations)
+    }
 }
 
 /// One step of the reachable constraint DAG. Operands are resolved to dense
@@ -791,6 +842,8 @@ where
                 roots,
                 selector_of_root,
                 public_selectors,
+                #[cfg(feature = "tiled-p2")]
+                tiled_prefix: Vec::new(),
                 degree,
                 num_vars,
             },
@@ -809,16 +862,32 @@ where
         &self.public_selectors
     }
 
+    pub(crate) fn tiled_prefix_len(&self) -> usize {
+        #[cfg(feature = "tiled-p2")]
+        return self.tiled_prefix.len();
+        #[cfg(not(feature = "tiled-p2"))]
+        0
+    }
+
+    #[cfg(feature = "tiled-p2")]
+    pub(crate) fn set_tiled_prefix(&mut self, columns: Vec<TiledColumn<E>>) {
+        self.tiled_prefix = columns;
+    }
+
     /// The public factors' tables, in the order they appear in the kinds.
     ///
     /// Only the prover needs them: the verifier evaluates the same selectors in
     /// closed form through [`public_values`](Self::public_values), which is why
     /// building the structure does not build these.
     pub fn public_tables(&self) -> Result<Vec<Mle<E>>, MlError> {
-        self.public_selectors
+        let selectors = self.public_selectors.iter().map(|s| s.table(self.num_vars));
+        #[cfg(feature = "tiled-p2")]
+        let selectors = self
+            .tiled_prefix
             .iter()
-            .map(|s| s.table(self.num_vars))
-            .collect()
+            .map(|col| col.table(self.num_vars))
+            .chain(selectors);
+        selectors.collect()
     }
 }
 
@@ -1030,6 +1099,8 @@ where
                 roots,
                 steps,
                 public_selectors: self.public_selectors.clone(),
+                #[cfg(feature = "tiled-p2")]
+                tiled_prefix: self.tiled_prefix.clone(),
                 degree: 1,
                 num_vars: self.num_vars,
             },
@@ -1064,10 +1135,14 @@ where
         &self,
         point: &[FieldElement<E>],
     ) -> Result<Vec<FieldElement<E>>, MlError> {
-        self.public_selectors
+        let selectors = self.public_selectors.iter().map(|s| s.evaluate(point));
+        #[cfg(feature = "tiled-p2")]
+        let selectors = self
+            .tiled_prefix
             .iter()
-            .map(|s| s.evaluate(point))
-            .collect()
+            .map(|col| col.evaluate(point))
+            .chain(selectors);
+        selectors.collect()
     }
 
     /// Runs the DAG with each trace leaf taking the supplied value.
