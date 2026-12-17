@@ -1328,6 +1328,28 @@ fn prove_block_to(
     }
     let (time, series_timing) = timing;
     if time {
+        if pinned {
+            // Each opening holds one WHIR chain per polynomial or folded run.
+            let base = (&run.base_proof.proof, &run.base_proof.prepared);
+            let levels = run
+                .proofs
+                .iter()
+                .map(|level| (&level.proof, &level.prepared));
+            let chains: Vec<usize> = std::iter::once(base)
+                .chain(levels)
+                .map(|(proof, prepared)| {
+                    proof
+                        .columns
+                        .iter()
+                        .chain(prepared)
+                        .chain(proof.preprocessed.iter())
+                        .map(|opening| opening.polys.len())
+                        .sum()
+                })
+                .collect();
+            let total: usize = chains.iter().sum();
+            eprintln!("BLOCK WHIR CHAINS: M {total} · base and levels {chains:?}");
+        }
         let base = &run.base_stamps;
         eprintln!("BLOCK BASE: {:.3}s", run.times.base);
         eprintln!(
