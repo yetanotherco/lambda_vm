@@ -252,10 +252,16 @@ fn join_over(ids: &[usize], presence: &[bool]) -> Result<(), String> {
 fn shape_free_leaf_run_honest() {
     let presence = presence_of(GIANT);
     let total = GIANT.len() as u64;
-    assert!(presence[..5].iter().all(|&p| p) && presence[11], "K ranks 0-4 and the last K");
+    assert!(
+        presence[..5].iter().all(|&p| p) && presence[11],
+        "K ranks 0-4 and the last K"
+    );
     assert!(presence[5..11].iter().all(|&p| !p), "K slots 5-10 absent");
     assert_eq!(leaf_run(1, &presence), Ok(run_word('K', 0, 6, total)));
-    assert_eq!(leaf_run(10, &presence), Ok(run_word('P', total - 1, total, total)));
+    assert_eq!(
+        leaf_run(10, &presence),
+        Ok(run_word('P', total - 1, total, total))
+    );
     assert_eq!(join_over(JOIN7, &presence), Ok(()));
     let normal = presence_of(NORMAL);
     assert_eq!(join_over(JOIN5, &normal), Ok(()));
@@ -267,7 +273,10 @@ fn shape_free_leaf_run_honest() {
 fn shape_free_leaf_run_refuses_a_skipped_present_group() {
     let presence = presence_of(NORMAL);
     assert!(presence[..12].iter().all(|&p| p), "twelve K present");
-    assert!(leaf_run(0, &presence).is_ok(), "the K/12 member checks them all");
+    assert!(
+        leaf_run(0, &presence).is_ok(),
+        "the K/12 member checks them all"
+    );
     assert!(leaf_run(1, &presence).is_err(), "the K/8 member skips 7-10");
 }
 
@@ -362,9 +371,11 @@ fn selector_case(second: u64, arms: [[u64; 2]; 2]) -> Result<Vec<LfmWord>, Strin
     publish_selected(&mut b, bit, &legs)?;
     let program = compile(b.finish());
     let mut arenas = vec![vec![base_word(FE::from(second))]];
-    arenas.extend(
-        arms.map(|arm| arm.iter().map(|&w| base_word(FE::from(w))).collect::<Vec<_>>()),
-    );
+    arenas.extend(arms.map(|arm| {
+        arm.iter()
+            .map(|&w| base_word(FE::from(w)))
+            .collect::<Vec<_>>()
+    }));
     let exec = run(&program, &arenas).map_err(|err| format!("{err:?}"))?;
     Ok(exec.public_words.iter().map(|(_, w)| *w).collect())
 }
@@ -377,8 +388,14 @@ fn shape_free_selector_publishes_only_the_verified_arm() {
     // second = 1: the first arm is zero-filled and gated off; the second's words appear.
     assert_eq!(selector_case(1, [[0, 0], [5, 8]]), words(5, 8));
     // The active arm's check is live.
-    assert!(selector_case(0, [[4, 6], [5, 8]]).is_err(), "first arm unverified");
-    assert!(selector_case(1, [[5, 6], [4, 8]]).is_err(), "second arm unverified");
+    assert!(
+        selector_case(0, [[4, 6], [5, 8]]).is_err(),
+        "first arm unverified"
+    );
+    assert!(
+        selector_case(1, [[5, 6], [4, 8]]).is_err(),
+        "second arm unverified"
+    );
     // A non-boolean bit is refused.
     assert!(selector_case(2, [[5, 6], [5, 8]]).is_err(), "bit 2");
 }
@@ -426,7 +443,13 @@ fn shape_free_refuses_a_member_in_another_slot() {
     let program = compile(b.finish());
     let slot = |member: usize| leg_catalog_arena(&entries[member], member, &tree.path(member));
     assert!(run(&program, &[slot(0), slot(1)]).is_ok());
-    assert!(run(&program, &[slot(1), slot(1)]).is_err(), "member 1 in slot 0");
-    assert!(run(&program, &[slot(0), slot(0)]).is_err(), "member 0 in slot 1");
+    assert!(
+        run(&program, &[slot(1), slot(1)]).is_err(),
+        "member 1 in slot 0"
+    );
+    assert!(
+        run(&program, &[slot(0), slot(0)]).is_err(),
+        "member 0 in slot 1"
+    );
     assert!(run(&program, &[slot(1), slot(0)]).is_err(), "swapped");
 }

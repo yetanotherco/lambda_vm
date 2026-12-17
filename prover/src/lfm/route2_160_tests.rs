@@ -504,28 +504,43 @@ mod descriptor {
         const T: &str = "KKKP";
         let honest = [true, false, true, true];
         let (d, a) = ceiling_v5(T, &honest, &[0, 2, 3]);
-        let k = |begin: u64, end: u64, total: u64| [u64::from(b'K'), begin, end, total].map(FE::from);
+        let k =
+            |begin: u64, end: u64, total: u64| [u64::from(b'K'), begin, end, total].map(FE::from);
         assert_eq!(
             ceiling_run_circuit(T, &a, &[0, 1, 2]),
             Ok((desc_lanes(&d).to_vec(), k(0, 2, 3))),
             "honest"
         );
         let at = a.len() - crate::lfm::route2_front::FRONT_RECORD_WORDS - T.len() + 1;
-        assert_eq!((a[at], a[at + 1]), (0, 1), "groups 1 and 2's presence words");
+        assert_eq!(
+            (a[at], a[at + 1]),
+            (0, 1),
+            "groups 1 and 2's presence words"
+        );
         // Group 1 flipped present against the digest: the run grows, and the digest moves.
         let mut flipped = a.clone();
         flipped[at] = 1;
         let (digest, run) = ceiling_run_circuit(T, &flipped, &[0, 1, 2]).expect("executes");
         assert_eq!(run, k(0, 3, 4));
-        assert_ne!(digest, desc_lanes(&d).to_vec(), "the verifier's comparison refuses it");
+        assert_ne!(
+            digest,
+            desc_lanes(&d).to_vec(),
+            "the verifier's comparison refuses it"
+        );
         // The true-last K flipped absent: refused by its pin.
         let mut last = a.clone();
         last[at + 1] = 0;
-        assert!(ceiling_run_circuit(T, &last, &[0, 1, 2]).is_err(), "last K absent");
+        assert!(
+            ceiling_run_circuit(T, &last, &[0, 1, 2]).is_err(),
+            "last K absent"
+        );
         // A non-boolean cell: refused.
         let mut two = a.clone();
         two[at] = 2;
-        assert!(ceiling_run_circuit(T, &two, &[0, 1, 2]).is_err(), "presence 2");
+        assert!(
+            ceiling_run_circuit(T, &two, &[0, 1, 2]).is_err(),
+            "presence 2"
+        );
     }
 
     /// The fixed block's public words: `ID_WORDS + STATE_WORDS + 48 + R2_DESC_PUBLIC_WORDS`, 54
