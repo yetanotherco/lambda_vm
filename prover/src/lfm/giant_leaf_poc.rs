@@ -280,6 +280,9 @@ fn giant_leaf_poc() -> Result<(), String> {
         return prove_worker(&elf, &cuts, work.as_ref(), leaf, &mut LeafCache::default());
     }
     if let Some(socket) = std::env::var_os("GIANT_RESIDENT") {
+        if std::env::var_os("GIANT_ONE_CARD").is_some() {
+            return Err("GIANT_ONE_CARD requires a direct GIANT_JOIN run".into());
+        }
         if selection.is_some() || cuts != join::Block::from_env()?.cuts {
             return Err("the resident driver requires the enrolled leaves in order".into());
         }
@@ -460,19 +463,29 @@ fn prove_block(
 
     let plan = plan.with_fixed_leaf_cuts(cuts)?;
     if let Some(path) = join_path {
-        let work = path.with_extension("work");
-        std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         let base_chains = chains(&base.proof, &base.prepared);
         let statement = base.statement().to_owned();
-        let snapshot = (base, roots);
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| e.to_string())?;
-        write(&work.join("base"), &bytes)?;
-        drop(bytes);
-        let peer = resident.as_ref().map(|(peer, _)| *peer);
-        let leaves = prove_waves(&plan, cuts, &work, peer, |leaf| {
-            timed_leaf(&plan, &snapshot.0, cuts, leaf, 0, budget, cache)
-        })?;
-        drop(snapshot);
+        let leaves = if std::env::var_os("GIANT_ONE_CARD").is_some() {
+            let mut leaves = Vec::with_capacity(cuts.len() - 1);
+            for leaf in 0..cuts.len() - 1 {
+                leaves.push(timed_leaf(&plan, &base, cuts, leaf, 0, budget, cache)?);
+                card_settle("giant one-card leaf handoff");
+            }
+            drop(base);
+            leaves
+        } else {
+            let work = path.with_extension("work");
+            std::fs::create_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+            let snapshot = (base, roots);
+            let bytes =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map_err(|e| e.to_string())?;
+            write(&work.join("base"), &bytes)?;
+            drop(bytes);
+            let peer = resident.as_ref().map(|(peer, _)| *peer);
+            prove_waves(&plan, cuts, &work, peer, |leaf| {
+                timed_leaf(&plan, &snapshot.0, cuts, leaf, 0, budget, cache)
+            })?
+        };
         join::prove(
             &plan,
             &statement,
