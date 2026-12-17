@@ -103,12 +103,9 @@ pub(crate) fn route_caps_stair(class: char) -> Option<RouteCaps> {
     })
 }
 
-/// The overflow profile's F rectangle. A bin can hold the entire stream's tree budget in the
-/// 160-bit format because the native planner packs bins by cells.
+/// The overflow profile's F rectangle. A bin can hold the entire stream's tree budget
+/// because the native planner packs bins by cells.
 pub(crate) const OVF_F_UNITS: usize = 48;
-#[cfg(not(feature = "route2-160"))]
-pub(crate) const OVF_F_TREES: usize = 26;
-#[cfg(feature = "route2-160")]
 pub(crate) const OVF_F_TREES: usize = OVF_F_UNITS;
 
 /// [`route_caps`] with F at the overflow rectangle ([`OVF_F_UNITS`], [`OVF_F_TREES`]); every
@@ -171,13 +168,12 @@ pub(crate) enum R2Profile {
 }
 
 /// The profiles of this suite (every valid byte): selection takes [`R2Profile::Pair`] for a pair
-/// statement, else the first of the others in this order that admits. The 128-bit suite keeps the
-/// tight entry alone (its entries and programs stay byte for byte).
+/// statement if enabled, else the first one-machine profile in this order that admits.
 #[cfg(feature = "blake2b-320")]
 pub(crate) const R2_PROFILES: &[R2Profile] =
     &[R2Profile::Tight, R2Profile::Overflow, R2Profile::Pair];
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight];
+pub(crate) const R2_PROFILES: &[R2Profile] = &[R2Profile::Tight, R2Profile::Overflow];
 
 impl R2Profile {
     /// The descriptor prefix's and the key entry's profile byte (tight 0: today's prefix).
@@ -6932,19 +6928,13 @@ mod profile_tests {
         }
         assert_eq!(R2Profile::Tight.byte(), 0);
         assert!(R2Profile::from_byte(7).is_err());
-        #[cfg(not(feature = "blake2b-320"))]
-        assert!(
-            R2Profile::from_byte(1).is_err(),
-            "the 128-bit suite has no overflow"
-        );
     }
 
     /// The overflow profile changes F's rectangle for both rules. Other classes use tight caps.
     #[test]
     fn overflow_caps_move_f_only() {
         let f = route_caps_overflow('F').expect("F");
-        let trees = if cfg!(feature = "route2-160") { 48 } else { 26 };
-        assert_eq!((f.units, f.bins, f.trees, f.stair), (48, 7, trees, None));
+        assert_eq!((f.units, f.bins, f.trees, f.stair), (48, 7, 48, None));
         for c in ['W', 'P', 'K'] {
             assert_eq!(route_caps_overflow(c), route_caps(c), "{c}");
         }
@@ -6960,7 +6950,6 @@ mod profile_tests {
         );
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_overflow_finish_bin_can_hold_its_entire_tree_budget() {
         let route = StreamRoute {

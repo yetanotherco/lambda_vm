@@ -57,8 +57,9 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// level 1 absorbs every group's commit-time label from descriptor v5's LABEL record (descriptor
 /// version 7), so one program serves every two-machine split of a tuple: every level-1 program and
 /// identity moves.
+/// 12 (128-bit suite): expanded typed slots and routes, profiles and a stamped level shape.
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) const KEY_VERSION: u8 = 9;
+pub(crate) const KEY_VERSION: u8 = 12;
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_VERSION: u8 = 11;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
@@ -66,7 +67,7 @@ pub(crate) const KEY_VERSION: u8 = 11;
 #[cfg(not(feature = "blake2b-320"))]
 const OTHER_SUITE_VERSION: (u8, &str) = (11, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE_VERSION: (u8, &str) = (9, "128-bit (BLAKE3, cubic)");
+const OTHER_SUITE_VERSION: (u8, &str) = (12, "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version from version 8 on: the hash and its
 /// node width, the extension and the security target. A verifier constant, compared at parse.
 #[cfg(feature = "blake2b-320")]
@@ -569,7 +570,6 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.elf_digest);
         out.push(self.compression.code());
         out.extend_from_slice(&self.tuple);
-        #[cfg(feature = "blake2b-320")]
         out.push(self.profile.byte());
         out.push(self.frame.decode_log);
         put_u32(&mut out, self.frame.decode_prep as usize);
@@ -649,10 +649,7 @@ impl FixedKeyEntry {
         let elf_digest = get_node(&mut r)?;
         let compression = ProofCompression::from_fixed_compression_code(get_u8(&mut r)?)?;
         let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
-        #[cfg(feature = "blake2b-320")]
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
-        #[cfg(not(feature = "blake2b-320"))]
-        let profile = crate::lfm::route2_routing::R2Profile::Tight;
         let decode_log = get_u8(&mut r)?;
         let decode_prep = get_u32(&mut r)?;
         let n = get_count(&mut r, MAX_PAGES, "pages")?;
@@ -1310,11 +1307,10 @@ pub(crate) mod tests {
     /// overlong, under another version, with a kinds digest that is not its kinds', with kinds out
     /// of order and with a level count that disagrees. The mutant: a load that skips the full
     /// format accepts an entry of another ECDAS form, so the full-format compare is load-bearing.
-    /// Piece 2: the 160-bit suite's entry carries its profile in ONE byte after the tuple. An
+    /// Piece 2: the entry carries its profile in ONE byte after the tuple. An
     /// overflow entry round-trips; it differs from its tight twin in exactly that byte; a byte no
     /// profile has is refused at parse. (The load's refusal of a tight byte on an overflow tuple,
     /// a KEY MISMATCH against the re-derivation, needs a real S0: the box gate's tamper step.)
-    #[cfg(feature = "blake2b-320")]
     #[test]
     fn the_entry_profile_byte_round_trips_and_an_unknown_byte_is_refused() {
         use crate::lfm::route2_routing::R2Profile;
@@ -1340,10 +1336,13 @@ pub(crate) mod tests {
         };
         let pb = pair.to_bytes();
         assert_eq!(pb[at], 2);
+        #[cfg(feature = "blake2b-320")]
         assert_eq!(
             load(&pb, &format).expect("load the pair entry").profile,
             R2Profile::Pair
         );
+        #[cfg(not(feature = "blake2b-320"))]
+        assert!(load(&pb, &format).is_err());
         let mut bad = ob.clone();
         bad[at] = 3;
         let err = FixedKeyEntry::from_bytes(&bad).unwrap_err();
@@ -1432,7 +1431,7 @@ pub(crate) mod tests {
         // descriptor's LABEL record, so a version-7 / version-10 entry is refused the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 11 } else { 9 }
+            if cfg!(feature = "blake2b-320") { 11 } else { 12 }
         );
         for other in [KEY_VERSION - 1, KEY_VERSION + 1] {
             let mut v = bytes.clone();
