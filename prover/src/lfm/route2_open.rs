@@ -1211,13 +1211,9 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
         'F' => Some(10_240),
         'W' => Some(340),
-        // The 160-bit P slot list holds 52 eight-column ordinary pages, 26 four-column
-        // zero pages and nine eight-column private pages, plus 51 fixed-table columns.
-        'P' => Some(if cfg!(feature = "route2-160") {
-            643
-        } else {
-            595
-        }),
+        // P holds 52 ordinary pages and nine private pages at eight columns each,
+        // four columns per zero page, and 51 fixed-table columns.
+        'P' => Some(539 + 4 * crate::block_whir::slot_plan::PAGE_Z_SLOTS),
         _ => None,
     }
 }

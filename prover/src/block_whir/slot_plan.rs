@@ -99,8 +99,8 @@ pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") {
     22
 };
 
-/// The 160-bit fixed verifier reserves one private-page slot above the observed maximum of eight.
-pub(crate) const PAGE_P_SLOTS: usize = if cfg!(feature = "route2-160") { 9 } else { 5 };
+/// Reserve one private-page slot above the observed maximum of eight.
+pub(crate) const PAGE_P_SLOTS: usize = 9;
 
 /// The page-group slot list: page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
@@ -7042,7 +7042,6 @@ mod tests {
         assert!(gate, "the F certificate exceeds the note's bounds");
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_refusal_regression_nine_private_pages_fit_p() {
         use crate::lfm::route2_open::{carried_caps, opening_envelope};
@@ -7052,7 +7051,7 @@ mod tests {
         let kinds = [
             ("PAGE_W", 52, page_w::cols::NUM_COLUMNS, 15),
             // Keep the full column count while fitting the P group's single opening.
-            ("PAGE_Z", 26, page_w::zero_cols::NUM_COLUMNS, 18),
+            ("PAGE_Z", PAGE_Z_SLOTS, page_w::zero_cols::NUM_COLUMNS, 18),
             ("PAGE_P", 9, page_w::cols::NUM_COLUMNS, 19),
             ("DECODE", 1, decode::cols::NUM_COLUMNS, 21),
             ("BITWISE", 1, bitwise::cols::NUM_COLUMNS, 20),
@@ -7080,10 +7079,11 @@ mod tests {
         assert!(heights.contains(&stack.n_stack()) && polys.contains(&stack.num_polys()));
 
         let cols: Vec<_> = shapes.iter().map(|(width, _)| *width).collect();
-        assert_eq!(cols.iter().sum::<usize>(), 643);
+        let column_budget = 539 + 4 * PAGE_Z_SLOTS;
+        assert_eq!(cols.iter().sum::<usize>(), column_budget);
         assert_eq!(
             carried_caps(&[Some('P')], &[cols], true),
-            Ok(vec![Some(643)])
+            Ok(vec![Some(column_budget)])
         );
 
         let mut extra = tables.iter().find(|t| t.kind == "PAGE_P").unwrap().clone();
