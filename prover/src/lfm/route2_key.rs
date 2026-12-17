@@ -800,6 +800,7 @@ impl FixedKeyEntry {
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
         #[cfg(not(feature = "blake2b-320"))]
         let profile = crate::lfm::route2_routing::R2Profile::Tight;
+        #[cfg(feature = "blake2b-320")]
         let committed = if ceiling {
             if profile == crate::lfm::route2_routing::R2Profile::Pair {
                 return Err("a ceiling entry requires a solo profile".into());
@@ -1410,6 +1411,22 @@ pub(crate) mod tests {
             &[7; NODE_BYTES],
             ProofCompression::Four,
         )
+    }
+
+    #[cfg(feature = "route2-160")]
+    #[test]
+    fn route2_ceiling_key_mode_is_versioned() {
+        let mut e = entry();
+        e.provenance.builder = b"lane134 ceiling".to_vec();
+        let exact = e.to_bytes();
+        assert_eq!(exact[KEY_MAGIC.len()], KEY_VERSION);
+        assert!(!FixedKeyEntry::from_bytes(&exact).unwrap().ceiling);
+
+        e.ceiling = true;
+        e.provenance.builder = b"shape builder".to_vec();
+        let ceiling = e.to_bytes();
+        assert_eq!(ceiling[KEY_MAGIC.len()], CEILING_KEY_VERSION);
+        assert_eq!(FixedKeyEntry::from_bytes(&ceiling).unwrap(), e);
     }
 
     /// c5w3: an entry of the selected compression ([`ProofCompression::FiveWide`], code 6)

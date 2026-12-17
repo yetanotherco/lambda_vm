@@ -267,7 +267,8 @@ mod benchmark {
                     return Err(format!("block {block} returned unexpected public output").into());
                 }
                 let ms = clock.elapsed().as_secs_f64() * 1000.0;
-                let stage = if first.insert(route) { "first" } else { "warm" };
+                first.insert(route);
+                let stage = if run == 0 { "first" } else { "warm" };
                 println!(
                     "VERIFY {stage} block={block} draw={} run={run} {route:?} {:.3} ms chain={}",
                     run % draws.len(),

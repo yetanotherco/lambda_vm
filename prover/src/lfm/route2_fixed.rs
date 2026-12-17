@@ -884,8 +884,8 @@ impl LoadedFixedKey {
         }
     }
 
-    /// Discover the candidate from the proof statement using the shared ELF facts of this catalog.
-    /// The selected key must still verify the full proof and statement.
+    /// Discover the exact candidate from the proof statement using the catalog's shared ELF facts.
+    /// Masked proofs use a ceiling selected by the caller. The selected key verifies the full proof.
     pub fn proof_dispatch(&self, proof: &[u8]) -> Result<FixedDispatch, String> {
         guarded("the fixed dispatch", || {
             let (compression, file) =
