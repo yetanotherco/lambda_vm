@@ -10,7 +10,8 @@ public import LambdaVM.StaticLookup
 
 Preprocessed table with one row per Keccak-f[1600] round: the round index and the eight
 little-endian bytes of that round's constant, exactly as `generate_row` in
-`prover/src/tables/keccak_rc.rs`. Twenty-four rows, which the prover pads to 32.
+`prover/src/tables/keccak_rc.rs`. Twenty-four rounds, padded to 32 rows, and the padding is
+part of the table: see "The padding rows serve too" below.
 
 This is a **static lookup channel**, not a chip. Like `ARE_BYTES` or `BYTE_ALU` it has no
 constraints of its own: the table is committed as preprocessed columns, its correctness is
@@ -27,6 +28,17 @@ which is what makes the pair balance, adds `IS_BIT` on the multiplicity, and typ
 `timestamp` `Word` rather than `DWordWL`. The chip that pulls this channel has to follow the
 branch; this table does not care.
 
+## The padding rows serve too
+
+`keccak_rc.rs` commits all 32 rows as preprocessed columns. A padding row holds its own index
+in `ROUND` and a zero constant (`generate_row` reads `KECCAK_RC[round]` only for `round < 24`),
+and it answers through the same `Multiplicity::Column(cols::MU)` as a real row. Nothing
+constrains that `μ` to zero: an honest trace leaves it at zero, but `μ` is witness, so a prover
+may set it. The messages `(24, 0, …, 0)` through `(31, 0, …, 0)` are therefore on the bus, and
+the table here has all 32 rows. A puller learns `round < 32` and that the bytes are `rcOf
+round`'s, which is `0` past the last round; that some other check rejects a 25th round is not
+this table's to claim.
+
 ## The multiplicity is unbounded, and that is the prover's problem, not this table's
 
 `μ` is a `BaseField` with no range check, in both specs, and `keccak_rc.rs` sends
@@ -38,7 +50,7 @@ to whoever pulls. See README, "Counted pulls".
 
 namespace LambdaVM.KeccakRc
 
-/-- The round constants of Keccak-f[1600], `executor/src/vm/instruction/execution.rs:1297`. -/
+/-- The round constants of Keccak-f[1600], `executor/src/vm/instruction/execution.rs:1315`. -/
 def rcConst : List ℕ :=
   [ 0x0000000000000001, 0x0000000000008082, 0x800000000000808A, 0x8000000080008000
   , 0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009
@@ -47,11 +59,14 @@ def rcConst : List ℕ :=
   , 0x8000000000008002, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A
   , 0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008 ]
 
-/-- Number of real rows. `keccak_rc.rs` pads the trace to 32; padding rows are all zero and
-carry `μ = 0`, so they answer nothing and are not part of the table. -/
-def numRows : ℕ := 24
+/-- Number of Keccak-f[1600] rounds, the rows with a constant. -/
+def numRounds : ℕ := 24
 
-theorem rcConst_length : rcConst.length = numRows := by decide
+/-- Number of rows, padding included: `NUM_ROWS` in `keccak_rc.rs`. Every one of them can
+answer, because `μ` is unconstrained on all of them. -/
+def numRows : ℕ := 32
+
+theorem rcConst_length : rcConst.length = numRounds := by decide
 
 /-- The constant of a round, `0` outside the 24 rounds, as `generate_row` reads it. -/
 def rcOf (r : ℕ) : ℕ := rcConst.getD r 0
@@ -85,8 +100,9 @@ def rows : List (Msg ℕ) := (List.range numRows).map rowOf
 theorem mem_rows_iff {m : Msg ℕ} : m ∈ rows ↔ ∃ r < numRows, rowOf r = m := by
   simp [rows, List.mem_map, List.mem_range]
 
-/-- `KECCAK_RC[round] -> RC[8]` (`BusId::KeccakRc`): the round is one of the 24, and the eight
-values are its constant's bytes, little-endian. -/
+/-- `KECCAK_RC[round] -> RC[8]` (`BusId::KeccakRc`): the round is one of the 32 rows, and the
+eight values are `rcOf round`'s bytes, little-endian -- the round's constant for the 24 rounds,
+zero for the eight padding rows. -/
 def table : StaticLookupChannel (F p) Msg where
   name := "KECCAK_RC"
   table := rows.map fun m =>
