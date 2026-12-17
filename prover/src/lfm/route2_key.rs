@@ -1436,8 +1436,25 @@ pub(crate) mod tests {
         e.ceiling = true;
         e.provenance.builder = b"shape builder".to_vec();
         let ceiling = e.to_bytes();
-        assert_eq!(ceiling[KEY_MAGIC.len()], CEILING_KEY_VERSION);
+        assert_eq!(ceiling[KEY_MAGIC.len()], EVALUATED_CEILING_KEY_VERSION);
         assert_eq!(FixedKeyEntry::from_bytes(&ceiling).unwrap(), e);
+
+        e.last_shape = Some(LastShape {
+            lfm_chunks: Vec::new(),
+            b3l: Default::default(),
+            rounds: None,
+        });
+        let joint = e.to_bytes();
+        assert_eq!(joint[KEY_MAGIC.len()], CEILING_KEY_VERSION);
+        assert_eq!(FixedKeyEntry::from_bytes(&joint).unwrap(), e);
+
+        let mut old = joint;
+        old[KEY_MAGIC.len()] = EVALUATED_CEILING_KEY_VERSION;
+        assert!(
+            FixedKeyEntry::from_bytes(&old)
+                .unwrap_err()
+                .contains("flags")
+        );
     }
 
     /// c5w3: an entry of the selected compression ([`ProofCompression::FiveWide`], code 6)

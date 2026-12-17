@@ -127,6 +127,8 @@ fn joint_prefix_preserves_claims_and_authenticates_both_native_roots() {
     assert!(verify(&proof, &fixed_roots, &main_roots, &values).is_err());
     assert!(verify(&proof, &main_roots, &fixed_roots, &values[1..]).is_err());
     let mut duplicated = values.clone();
+    duplicated[1] = values[0];
+    assert!(verify(&proof, &main_roots, &fixed_roots, &duplicated).is_err());
     duplicated.insert(1, values[0]);
     assert!(verify(&proof, &main_roots, &fixed_roots, &duplicated).is_err());
 }
