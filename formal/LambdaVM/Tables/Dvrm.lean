@@ -1321,9 +1321,11 @@ theorem requirementsChannelsLawful_of_cover {F : Type} [FiniteField F]
   · exact Or.inr (h_local env hc i hi h)
 
 /-- The chip touches five raw channels and defers three of them. `pullUpTo` puts the range
-checks, the two `ZERO` checks and the three borrowed `ALU` messages on the *counted* channels
-`IsHalfC`, `ZeroC` and `AluC`, whose pull requirement is a bound on the multiplicity that only
-`ARE_BYTES` can give, and that bound is what an ensemble has to supply.
+checks, the six `ZERO` checks and the three borrowed `ALU` messages on the *counted* channels
+`IsHalfC`, `ZeroC` and `AluC`, whose pull requirement is a bound on the multiplicity, and that
+bound is what an ensemble has to supply. For most of them it comes from `ARE_BYTES`, which bounds
+the row's `mu`; the four `ZERO` pulls that `NEG` inlines are multiplied by a sign flag instead,
+and their bound comes from `MSB16` (see `isBool_signs`).
 
 The other two are met here. `ARE_BYTES` itself is pulled once with multiplicity `1`, which is
 already `mult ∈ {0, 1}`; and the three `MSB16` pulls come from the `SIGN` template, whose
