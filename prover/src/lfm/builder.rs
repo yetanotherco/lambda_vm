@@ -1182,6 +1182,7 @@ impl LfmBuilder {
         // (`pieces::PiecesFrame::lean_selects`), so a level built whole and
         // one a verifier folds from pieces agree on their `LEAN_MUX` rows.
         if self.b3_lean()
+            && !census_hook::keep_selects()
             && self
                 .instrs
                 .iter()
@@ -1213,6 +1214,15 @@ pub(crate) mod census_hook {
         pub(crate) static N: Cell<usize> = const { Cell::new(0) };
         pub(crate) static MARKS: RefCell<Vec<(usize, &'static str, bool)>> =
             const { RefCell::new(Vec::new()) };
+        /// Census run 3: `finish` keeps every select (the emitter's kind, never the readers').
+        pub(crate) static KEEP_SELECTS: Cell<bool> = const { Cell::new(false) };
+    }
+    #[inline(always)]
+    pub(crate) fn keep_selects() -> bool {
+        #[cfg(test)]
+        return KEEP_SELECTS.with(|k| k.get());
+        #[cfg(not(test))]
+        false
     }
     #[inline(always)]
     pub(crate) fn bump() {

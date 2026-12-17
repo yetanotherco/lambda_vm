@@ -151,6 +151,7 @@ fn fold(toks: &[u64]) -> (u128, u64) {
 }
 
 pub(crate) struct Census {
+    pub(crate) run3: Option<Run3>,
     pub(crate) lines: Vec<String>,
     /// Shape hash -> (instrs, label).
     pub(crate) bodies: HashMap<u128, (u64, &'static str)>,
@@ -683,7 +684,9 @@ pub(crate) fn census_of(
     let mut lines = Vec::new();
     let routine = segments(instrs.len(), marks);
     let (bodies, folded) = analyse(instrs, n_addr, mult, &routine, marks, &mut lines);
+    let run3 = Some(analyse3(instrs, n_addr, &routine, marks));
     Census {
+        run3,
         lines,
         bodies,
         folded,
@@ -743,7 +746,9 @@ pub(crate) fn emit_with_marks(
     // Run 2: the compiler's pass 1 (the builder's finish, then the multiplicity backfill exactly as
     // `compiler::compile` does it), so every instruction carries its filled multiplicity.
     let t = std::time::Instant::now();
+    hook::KEEP_SELECTS.with(|k| k.set(true));
     let source = b.finish();
+    hook::KEEP_SELECTS.with(|k| k.set(false));
     let mut instrs = source.instrs;
     let mut counts = source.read_counts;
     if counts.len() as u64 != source.num_addrs {
@@ -809,6 +814,9 @@ mod tests {
             for l in &c.lines {
                 println!("S0 BLOCK {name} {l}");
             }
+            for l in &c.run3.as_ref().unwrap().lines {
+                println!("S3 BLOCK {name} {l}");
+            }
             per.push((name.to_string(), c));
         }
         for folded in [false, true] {
@@ -838,5 +846,442 @@ mod tests {
             let rom: u64 = seen.values().map(|b| b.0).sum();
             println!("S0 UNION {tag} total bodies {} ROM {rom}", seen.len());
         }
+        for kind in ["LEAF", "LEAF_FOLDED", "COMPOSITE"] {
+            let mut seen: HashMap<u128, (u64, &'static str)> = HashMap::new();
+            for (name, c) in &per {
+                let r3 = c.run3.as_ref().unwrap();
+                let set = match kind {
+                    "LEAF" => &r3.leaf,
+                    "LEAF_FOLDED" => &r3.leaf_folded,
+                    _ => &r3.comp,
+                };
+                let mut new_by: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+                for (h, v) in set {
+                    if !seen.contains_key(h) {
+                        let e = new_by.entry(v.1).or_default();
+                        e.0 += 1;
+                        e.1 += v.0;
+                    }
+                }
+                let n_new: u64 = new_by.values().map(|x| x.0).sum();
+                let rom_new: u64 = new_by.values().map(|x| x.1).sum();
+                println!(
+                    "S3 UNION {kind} {name}: bodies {} new vs earlier {n_new} (NEW-BODY INSTRS {rom_new}); by family {:?}",
+                    set.len(),
+                    new_by
+                );
+                for (h, v) in set {
+                    seen.entry(*h).or_insert(*v);
+                }
+            }
+            let rom: u64 = seen.values().map(|b| b.0).sum();
+            println!("S3 UNION {kind} total bodies {} instrs {rom}", seen.len());
+        }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Census run 3 (D-ROUND3C section 5, experiment 1): metric changes only.
+// (i)   multiplicity is not in any hash; `finish` keeps every select (emit_with_marks sets
+//       KEEP_SELECTS), so an instruction's kind never depends on its readers;
+// (ii)  one context word per producer run: an outside read whose producer schedule entry was
+//       already read by the same body, at an offset that is the same in every instance of the
+//       body's shape in the block, costs no word;
+// (iii) hierarchical schedule: a scope instance whose (label, shape) was seen earlier in the block
+//       is ONE item (its inner entries and words are counted at its first instance only);
+// (v)   constants (and the zero block) sit at fixed addresses: a constant read is hashed by value
+//       and never costs a word (a per-block constant value splits the body instead);
+// (vi)  new-body instructions per later block (leaf bodies; composite bodies reported apart).
+
+pub(crate) struct Run3 {
+    pub(crate) lines: Vec<String>,
+    /// Leaf body shape -> (instrs, label).
+    pub(crate) leaf: HashMap<u128, (u64, &'static str)>,
+    /// Leaf bodies loop-folded (run 2's `fold`): a repeated run of instructions is one loop body.
+    pub(crate) leaf_folded: HashMap<u128, (u64, &'static str)>,
+    /// Composite (scope) body (label, shape) -> (instrs, label).
+    pub(crate) comp: HashMap<u128, (u64, &'static str)>,
+}
+
+struct Item3 {
+    shape: u128,
+    ext: Vec<u64>,
+    rows: [u64; N_CHIPS],
+    n: u64,
+    label: &'static str,
+    collapsed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_range3(
+    instrs: &[Instr],
+    lo: usize,
+    hi: usize,
+    wstart: &[u32],
+    wpos: &[u32],
+    gord: &[u32],
+    cval: &HashMap<u64, u64>,
+    mut toks: Option<&mut Vec<u64>>,
+) -> (u128, Vec<u64>, [u64; N_CHIPS], u64) {
+    let mut hs = H2::new();
+    let mut ext: Vec<u64> = Vec::new();
+    let mut ext_slot: HashMap<u64, u32> = HashMap::new();
+    let mut arena_slot: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut rows = [0u64; N_CHIPS];
+    let mut n = 0u64;
+    let base = wstart[lo];
+    let mut w = Vec::new();
+    let mut r = Vec::new();
+    for ins in &instrs[lo..hi] {
+        if matches!(ins, Instr::Const { .. }) {
+            continue;
+        }
+        n += 1;
+        chip_rows(ins, &mut rows);
+        let opk: u64 = match ins {
+            Instr::Const { .. } => 0,
+            Instr::BaseAlu { op, .. } => 100 + *op as u64,
+            Instr::ExtAlu { op, .. } => 200 + *op as u64,
+            Instr::Select { .. } => 3,
+            Instr::Mux { .. } => 4,
+            Instr::CapTable(t) => 5000 + t.nodes.len() as u64,
+            Instr::CapRead { .. } => 6,
+            Instr::BitDec { bits, halves, .. } => 7000 + 2 * bits.len() as u64 + halves.is_some() as u64,
+            Instr::Hint { .. } => 8,
+            Instr::Pack { .. } => 9,
+            Instr::Unpack { .. } => 10,
+            Instr::B3l(_) | Instr::B2l(_) => 11,
+            Instr::Public { .. } => 12,
+        };
+        hs.u(opk);
+        let mut ht = std::collections::hash_map::DefaultHasher::new();
+        opk.hash(&mut ht);
+        if matches!(ins, Instr::B3l(_) | Instr::B2l(_) | Instr::CapTable(_)) {
+            let sk = scrub(ins);
+            hs.s(&sk);
+            sk.hash(&mut ht);
+        }
+        if let Instr::Hint { arena, index, .. } = ins {
+            let k = arena_slot.len() as u32;
+            let e = arena_slot.entry(*arena).or_insert((k, *index));
+            hs.u(e.0 as u64);
+            hs.u(index.wrapping_sub(e.1) as u64);
+            (90u64, e.0).hash(&mut ht);
+        }
+        if let Instr::Public { index, .. } = ins {
+            (91u64, *index).hash(&mut ht);
+        }
+        if let Instr::Public { index, .. } = ins {
+            hs.u(*index as u64);
+        }
+        w.clear();
+        ins.writes_into(&mut w);
+        for a in &w {
+            hs.u(1);
+            hs.u((gord[a.0 as usize] - base) as u64);
+        }
+        let kloc = w.first().map(|a| gord[a.0 as usize] as u64);
+        r.clear();
+        ins.reads_into(&mut r);
+        for a in &r {
+            let a = a.0;
+            if let Some(v) = cval.get(&a) {
+                hs.u(4);
+                hs.u(*v);
+                (94u64, *v).hash(&mut ht);
+                continue;
+            }
+            let p = wpos[a as usize] as usize;
+            if p >= lo && p < hi {
+                hs.u(1);
+                hs.u((gord[a as usize] - base) as u64);
+                let d = kloc.unwrap_or(gord[a as usize] as u64).saturating_sub(gord[a as usize] as u64);
+                (92u64, if d <= 64 { d } else { 1 << 40 }).hash(&mut ht);
+            } else {
+                93u64.hash(&mut ht);
+                let k = ext_slot.len() as u32;
+                let e = *ext_slot.entry(a).or_insert_with(|| {
+                    ext.push(a);
+                    k
+                });
+                hs.u(3);
+                hs.u(e as u64);
+            }
+        }
+        if let Some(t) = toks.as_deref_mut() {
+            t.push(ht.finish());
+        }
+    }
+    (hs.fin(), ext, rows, n)
+}
+
+pub(crate) fn analyse3(
+    instrs: &[Instr],
+    n_addr: u64,
+    segs: &[Seg],
+    marks: &[(usize, &'static str, bool)],
+) -> Run3 {
+    let t0 = std::time::Instant::now();
+    let mut lines = Vec::new();
+    let na = n_addr as usize;
+    // Writers: instruction index, global write ordinal (constants excluded), leaf segment.
+    let mut wpos: Vec<u32> = vec![u32::MAX; na];
+    let mut gord: Vec<u32> = vec![0; na];
+    let mut wstart: Vec<u32> = vec![0; instrs.len() + 1];
+    let mut cval: HashMap<u64, u64> = HashMap::new();
+    let mut w = Vec::new();
+    let mut g: u32 = 0;
+    for (i, ins) in instrs.iter().enumerate() {
+        wstart[i] = g;
+        if let Instr::Const { out, value, .. } = ins {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for x in value {
+                crate::tables::types::GoldilocksField::canonical(x.value()).hash(&mut h);
+            }
+            cval.insert(out.0, h.finish());
+            continue;
+        }
+        w.clear();
+        ins.writes_into(&mut w);
+        for a in &w {
+            wpos[a.0 as usize] = i as u32;
+            gord[a.0 as usize] = g;
+            g += 1;
+        }
+    }
+    wstart[instrs.len()] = g;
+    let mut prod_seg: Vec<u32> = vec![u32::MAX; na];
+    for (si, &(lo, hi, _, _)) in segs.iter().enumerate() {
+        for ins in &instrs[lo..hi] {
+            if matches!(ins, Instr::Const { .. }) {
+                continue;
+            }
+            w.clear();
+            ins.writes_into(&mut w);
+            for a in &w {
+                prod_seg[a.0 as usize] = si as u32;
+            }
+        }
+    }
+    // Scope instances, pre-order; identical ranges keep the outermost.
+    let mut nodes: Vec<(usize, usize, &'static str)> = Vec::new();
+    {
+        let mut st: Vec<(usize, &'static str)> = Vec::new();
+        for &(pos, label, enter) in marks {
+            if enter {
+                st.push((pos, label));
+            } else if let Some((p0, l)) = st.pop() {
+                if pos > p0 {
+                    nodes.push((p0, pos, l));
+                }
+            }
+        }
+    }
+    nodes.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    nodes.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1);
+    let mut seen: HashSet<(u128, &'static str)> = HashSet::new();
+    let mut comp: HashMap<u128, (u64, &'static str)> = HashMap::new();
+    let mut collapsed: Vec<(usize, usize, Item3)> = Vec::new();
+    let mut skip_until = 0usize;
+    let mut expanded_nodes = 0u64;
+    for &(lo, hi, label) in &nodes {
+        if lo < skip_until {
+            continue;
+        }
+        let (sh, ext, rows, n) = hash_range3(instrs, lo, hi, &wstart, &wpos, &gord, &cval, None);
+        if n == 0 {
+            continue;
+        }
+        let mut hk = H2::new();
+        hk.u(sh as u64);
+        hk.u((sh >> 64) as u64);
+        hk.s(label);
+        let ck = hk.fin();
+        if seen.insert((sh, label)) {
+            expanded_nodes += 1;
+            comp.insert(ck, (n, label));
+        } else {
+            collapsed.push((
+                lo,
+                hi,
+                Item3 { shape: ck, ext, rows, n, label, collapsed: true },
+            ));
+            skip_until = hi;
+        }
+    }
+    let n_collapsed = collapsed.len();
+    // The item sequence: leaf segments, a collapsed scope instance once in place of its leaves.
+    let mut items: Vec<Item3> = Vec::new();
+    let mut item_of_seg: Vec<u32> = vec![u32::MAX; segs.len()];
+    let mut leaf: HashMap<u128, (u64, &'static str)> = HashMap::new();
+    let mut leaf_folded: HashMap<u128, (u64, &'static str)> = HashMap::new();
+    {
+        let mut ci = 0usize;
+        let mut coll_item: Vec<u32> = vec![u32::MAX; collapsed.len()];
+        let ranges: Vec<(usize, usize)> = collapsed.iter().map(|c| (c.0, c.1)).collect();
+        let mut coll: Vec<Option<Item3>> = collapsed.into_iter().map(|c| Some(c.2)).collect();
+        for (si, &(lo, hi, label, _)) in segs.iter().enumerate() {
+            while ci < ranges.len() && ranges[ci].1 <= lo {
+                ci += 1;
+            }
+            if ci < ranges.len() && ranges[ci].0 <= lo && lo < ranges[ci].1 {
+                if coll_item[ci] == u32::MAX {
+                    if let Some(it) = coll[ci].take() {
+                        coll_item[ci] = items.len() as u32;
+                        items.push(it);
+                    }
+                }
+                item_of_seg[si] = coll_item[ci];
+                continue;
+            }
+            let mut toks = Vec::new();
+            let (sh, ext, rows, n) =
+                hash_range3(instrs, lo, hi, &wstart, &wpos, &gord, &cval, Some(&mut toks));
+            if n == 0 {
+                continue;
+            }
+            leaf.entry(sh).or_insert((n, label));
+            let (fh, fnn) = fold(&toks);
+            leaf_folded.entry(fh).or_insert((fnn, label));
+            item_of_seg[si] = items.len() as u32;
+            items.push(Item3 { shape: sh, ext, rows, n, label, collapsed: false });
+        }
+    }
+    // Schedule: greedy period-1..6 runs over the item shapes.
+    let mut entries: Vec<(usize, usize, usize)> = Vec::new();
+    let mut item_entry: Vec<u32> = vec![0; items.len()];
+    {
+        let mut i = 0;
+        while i < items.len() {
+            let (mut bp, mut br) = (1usize, 1usize);
+            for p in 1..=6usize {
+                if i + p > items.len() {
+                    break;
+                }
+                let mut reps = 1;
+                while i + (reps + 1) * p <= items.len()
+                    && (0..p).all(|j| items[i + reps * p + j].shape == items[i + j].shape)
+                {
+                    reps += 1;
+                }
+                if reps >= 2 && reps * p > br * bp {
+                    bp = p;
+                    br = reps;
+                }
+            }
+            for k in i..i + bp * br {
+                item_entry[k] = entries.len() as u32;
+            }
+            entries.push((i, bp, br));
+            i += bp * br;
+        }
+    }
+    let pk = |a: u64| -> u32 {
+        let s = prod_seg[a as usize];
+        if s == u32::MAX {
+            return u32::MAX;
+        }
+        let it = item_of_seg[s as usize];
+        if it == u32::MAX { u32::MAX } else { item_entry[it as usize] }
+    };
+    // Anchors: per (shape, slot), the first slot of the same producer entry and its offset,
+    // kept only when the same in every instance of the shape in the block.
+    let mut anchor: HashMap<(u128, u32), (u32, i64, bool)> = HashMap::new();
+    for it in &items {
+        let keys: Vec<u32> = it.ext.iter().map(|&a| pk(a)).collect();
+        let mut first: HashMap<u32, u32> = HashMap::new();
+        for (u, &k) in keys.iter().enumerate() {
+            let v = *first.entry(k).or_insert(u as u32);
+            let off = it.ext[u] as i64 - it.ext[v as usize] as i64;
+            let e = anchor.entry((it.shape, u as u32)).or_insert((v, off, true));
+            if e.0 != v || e.1 != off {
+                e.2 = false;
+            }
+        }
+    }
+    let mut words_base = 0u64;
+    let mut words_nonaffine = 0u64;
+    let mut words_rel = 0u64;
+    let mut pages: [u64; N_CHIPS] = [0; N_CHIPS];
+    let mut page_terms = 0u64;
+    let mut words_by: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut entries_by: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut nonaff_by: BTreeMap<&'static str, u64> = BTreeMap::new();
+    for &(i, bp, br) in &entries {
+        let pc = (br as u64).count_ones() as u64;
+        let mut rows = [0u64; N_CHIPS];
+        for j in 0..bp {
+            let m = &items[i + j];
+            for c in 0..N_CHIPS {
+                rows[c] += m.rows[c];
+            }
+            *entries_by.entry(m.label).or_default() += 1;
+            for u in 0..m.ext.len() {
+                let st = anchor[&(m.shape, u as u32)];
+                if st.2 && st.0 != u as u32 {
+                    words_rel += 1;
+                    continue;
+                }
+                let affine = br < 2 || {
+                    let a0 = items[i + j].ext[u] as i128;
+                    let d = items[i + bp + j].ext[u] as i128 - a0;
+                    (2..br).all(|r| items[i + r * bp + j].ext[u] as i128 - a0 == d * r as i128)
+                };
+                if affine {
+                    words_base += 1;
+                    *words_by.entry(m.label).or_default() += 1;
+                } else {
+                    words_nonaffine += br as u64;
+                    *words_by.entry(m.label).or_default() += br as u64;
+                    *nonaff_by.entry(m.label).or_default() += br as u64;
+                }
+            }
+        }
+        for c in 0..N_CHIPS {
+            if rows[c] > 0 {
+                pages[c] += pc;
+                page_terms += pc * CHIP_COLS[c];
+            }
+        }
+    }
+    let n_entries = entries.len() as u64;
+    let words = words_base + words_nonaffine;
+    let tp: u64 = pages.iter().sum();
+    let total_n: u64 = items.iter().map(|x| x.n).sum();
+    lines.push(format!(
+        "S3 items {} (collapsed scope instances {n_collapsed}, expanded scope shapes {expanded_nodes}) instrs {total_n} \
+         entries {n_entries} context_words {words} (affine bases {words_base}, non-affine per-repeat {words_nonaffine}; \
+         relative reads free {words_rel}) ENTRIES+WORDS {} pages {tp} page_terms {page_terms} \
+         leaf bodies {} ROM {} composite bodies {} [{:.1}s]",
+        items.len(),
+        n_entries + words,
+        leaf.len(),
+        leaf.values().map(|b| b.0).sum::<u64>(),
+        comp.len(),
+        t0.elapsed().as_secs_f64()
+    ));
+    lines.push(format!(
+        "S3 pages_by_chip {}",
+        (0..N_CHIPS)
+            .map(|c| format!("{}={}", CHIP_NAMES[c], pages[c]))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    let mut v: Vec<_> = words_by.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, c) in v.iter().take(15) {
+        lines.push(format!(
+            "S3   words {k}: {c} (non-affine {}), entry members {}",
+            nonaff_by.get(k).copied().unwrap_or(0),
+            entries_by.get(k).copied().unwrap_or(0)
+        ));
+    }
+    let mut v: Vec<_> = entries_by.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    for (k, c) in v.iter().take(10) {
+        lines.push(format!("S3   entry members {k}: {c}"));
+    }
+    let coll_n = items.iter().filter(|x| x.collapsed).count();
+    lines.push(format!("S3 collapsed items {coll_n}"));
+    Run3 { lines, leaf, leaf_folded, comp }
 }
