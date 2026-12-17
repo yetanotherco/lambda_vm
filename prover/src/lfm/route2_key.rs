@@ -57,8 +57,10 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// level 1 absorbs every group's commit-time label from descriptor v5's LABEL record (descriptor
 /// version 7), so one program serves every two-machine split of a tuple: every level-1 program and
 /// identity moves.
+/// 12 (128-bit suite): suite tag, expanded typed slots and routes, profiles and a stamped level
+/// shape.
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) const KEY_VERSION: u8 = 9;
+pub(crate) const KEY_VERSION: u8 = 12;
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_VERSION: u8 = 11;
 /// A committed terminal shape with a joint prefix opening.
@@ -74,9 +76,10 @@ const COMMITTED_FLAG: u8 = 2;
 #[cfg(not(feature = "blake2b-320"))]
 const OTHER_SUITE_VERSION: (u8, &str) = (11, "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE_VERSION: (u8, &str) = (9, "128-bit (BLAKE3, cubic)");
-/// The suite an entry belongs to, written after the version from version 8 on: the hash and its
-/// node width, the extension and the security target. A verifier constant, compared at parse.
+const OTHER_SUITE_VERSION: (u8, &str) = (12, "128-bit (BLAKE3, cubic)");
+/// The suite an entry belongs to, written after the version and compared during parsing.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) const KEY_SUITE: &[u8] = b"lambda-vm/route2-fixed-key/suite/32-byte-nodes\0";
 #[cfg(feature = "blake2b-320")]
 pub(crate) const KEY_SUITE: &[u8] =
     b"lambda-vm/route2-fixed-key/suite/blake2b-320/ext4/security-160\0";
@@ -705,7 +708,6 @@ impl FixedKeyEntry {
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let mut out = KEY_MAGIC.to_vec();
         out.push(self.version());
-        #[cfg(feature = "blake2b-320")]
         put_text(&mut out, KEY_SUITE);
         put_text(&mut out, &self.format_tag);
         put_text(&mut out, &self.format_full);
@@ -713,7 +715,6 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.elf_digest);
         out.push(self.compression.code());
         out.extend_from_slice(&self.tuple);
-        #[cfg(feature = "blake2b-320")]
         out.push(self.profile.byte());
         if self.ceiling {
             out.push(CEILING_FLAG | (u8::from(self.committed_final()) * COMMITTED_FLAG));
@@ -749,21 +750,21 @@ impl FixedKeyEntry {
         out.extend_from_slice(&self.last_id);
         out.extend_from_slice(&(self.last_level.len() as u64).to_le_bytes());
         out.extend_from_slice(&self.last_level);
-        #[cfg(feature = "blake2b-320")]
-        {
+        if self.committed_final() {
+            #[cfg(feature = "blake2b-320")]
             if let Some(shape) = &self.last_shape {
                 shape.put(&mut out);
-            } else {
-                match &self.prev_shape {
-                    Some(shape) => {
-                        out.push(1);
-                        shape.put(&mut out);
-                    }
-                    None => out.push(0),
-                }
             }
-            out.extend_from_slice(&self.chain_code);
+        } else {
+            match &self.prev_shape {
+                Some(shape) => {
+                    out.push(1);
+                    shape.put(&mut out);
+                }
+                None => out.push(0),
+            }
         }
+        out.extend_from_slice(&self.chain_code);
         out.extend_from_slice(&kinds_digest(&self.kinds));
         out
     }
@@ -778,7 +779,7 @@ impl FixedKeyEntry {
             return Err("not a route-2 fixed-key entry (magic)".into());
         }
         let version = get_u8(&mut r)?;
-        if version == OTHER_SUITE_VERSION.0 {
+        if version != KEY_VERSION && version == OTHER_SUITE_VERSION.0 {
             return Err(format!(
                 "a {} fixed-key entry (version {version}) in this build, whose entries are \
                  version {KEY_VERSION}",
@@ -793,7 +794,6 @@ impl FixedKeyEntry {
                 "fixed-key entry version {version}, expected {KEY_VERSION}"
             ));
         }
-        #[cfg(feature = "blake2b-320")]
         if get_text(&mut r, MAX_TEXT, "suite bytes")? != KEY_SUITE {
             return Err("the entry's suite is not this build's".into());
         }
@@ -803,11 +803,7 @@ impl FixedKeyEntry {
         let elf_digest = get_node(&mut r)?;
         let compression = ProofCompression::from_fixed_compression_code(get_u8(&mut r)?)?;
         let tuple: [u8; 6] = r.take(6)?.try_into().unwrap();
-        #[cfg(feature = "blake2b-320")]
         let profile = crate::lfm::route2_routing::R2Profile::from_byte(get_u8(&mut r)?)?;
-        #[cfg(not(feature = "blake2b-320"))]
-        let profile = crate::lfm::route2_routing::R2Profile::Tight;
-        #[cfg(feature = "blake2b-320")]
         let committed = if ceiling {
             if profile == crate::lfm::route2_routing::R2Profile::Pair {
                 return Err("a ceiling entry requires a solo profile".into());
@@ -890,22 +886,21 @@ impl FixedKeyEntry {
         let len = usize::try_from(len).map_err(|_| "a last-level section past memory")?;
         let last_level = r.take(len)?.to_vec();
         #[cfg(feature = "blake2b-320")]
-        let (prev_shape, last_shape) = if committed {
-            (None, Some(LastShape::get(&mut r)?))
+        let last_shape = if committed {
+            Some(LastShape::get(&mut r)?)
         } else {
-            let prev = match get_u8(&mut r)? {
+            None
+        };
+        let prev_shape = if committed {
+            None
+        } else {
+            match get_u8(&mut r)? {
                 0 => None,
                 1 => Some(PrevShape::get(&mut r)?),
                 b => return Err(format!("a level-shape flag byte {b}")),
-            };
-            (prev, None)
+            }
         };
-        #[cfg(not(feature = "blake2b-320"))]
-        let prev_shape = None;
-        #[cfg(feature = "blake2b-320")]
         let chain_code = get_32(&mut r)?;
-        #[cfg(not(feature = "blake2b-320"))]
-        let chain_code = [0u8; 32];
         let digest = get_32(&mut r)?;
         if r.left() != 0 {
             return Err(format!("{} bytes after the entry", r.left()));
@@ -1589,11 +1584,10 @@ pub(crate) mod tests {
     /// overlong, under another version, with a kinds digest that is not its kinds', with kinds out
     /// of order and with a level count that disagrees. The mutant: a load that skips the full
     /// format accepts an entry of another ECDAS form, so the full-format compare is load-bearing.
-    /// Piece 2: the 160-bit suite's entry carries its profile in ONE byte after the tuple. An
+    /// Piece 2: the entry carries its profile in ONE byte after the tuple. An
     /// overflow entry round-trips; it differs from its tight twin in exactly that byte; a byte no
     /// profile has is refused at parse. (The load's refusal of a tight byte on an overflow tuple,
     /// a KEY MISMATCH against the re-derivation, needs a real S0: the box gate's tamper step.)
-    #[cfg(feature = "blake2b-320")]
     #[test]
     fn the_entry_profile_byte_round_trips_and_an_unknown_byte_is_refused() {
         use crate::lfm::route2_routing::R2Profile;
@@ -1711,7 +1705,11 @@ pub(crate) mod tests {
         // descriptor's LABEL record, so a version-7 / version-10 entry is refused the same way.
         assert_eq!(
             KEY_VERSION,
-            if cfg!(feature = "blake2b-320") { 11 } else { 9 }
+            if cfg!(feature = "blake2b-320") {
+                11
+            } else {
+                12
+            }
         );
         let next_unsupported = if cfg!(feature = "route2-160") {
             CEILING_KEY_VERSION + 1
@@ -1772,10 +1770,9 @@ pub(crate) mod tests {
     /// whatever follows its version byte; under the 160-bit suite, an entry whose suite word is not
     /// the build's is refused too, and the build's own entry carries the word right after its
     /// version.
-    /// Lane 125: a 160 entry's stated level below the last round-trips canonically; a bad flag
+    /// Lane 125: an entry's stated level below the last round-trips canonically; a bad flag
     /// byte, a bad cap-check byte and a truncated shape are refused.
     #[test]
-    #[cfg(feature = "blake2b-320")]
     fn lane125_the_prev_shape_round_trips_and_a_bad_one_is_refused() {
         let format = BlockFormat::DEFAULT;
         let mut e = entry();
@@ -1920,15 +1917,12 @@ pub(crate) mod tests {
         foreign.extend_from_slice(&[0u8; 64]);
         let err = FixedKeyEntry::from_bytes(&foreign).unwrap_err();
         assert!(err.contains(OTHER_SUITE_VERSION.1), "{err}");
-        #[cfg(feature = "blake2b-320")]
-        {
-            let at = 5 + 4;
-            assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
-            let mut renamed = bytes.clone();
-            renamed[at + KEY_SUITE.len() - 2] ^= 1;
-            let err = FixedKeyEntry::from_bytes(&renamed).unwrap_err();
-            assert!(err.contains("suite is not this build's"), "{err}");
-        }
+        let at = 5 + 4;
+        assert_eq!(&bytes[at..at + KEY_SUITE.len()], KEY_SUITE);
+        let mut renamed = bytes;
+        renamed[at + KEY_SUITE.len() - 2] ^= 1;
+        let err = FixedKeyEntry::from_bytes(&renamed).unwrap_err();
+        assert!(err.contains("suite is not this build's"), "{err}");
     }
 
     /// Under the 160-bit suite route 2's fixed program is not built (its sponge, descriptor and

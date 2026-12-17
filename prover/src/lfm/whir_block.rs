@@ -491,8 +491,7 @@ pub(crate) struct Route2Leaf {
     /// the last K are replaced ([`super::route2_open::replace_cap`]); a full K, C and E group keeps
     /// its native absorbs. Off = the differential (both absorbs, `γ` asserted equal, every group).
     pub(crate) replace: bool,
-    /// Under `replace`, each group's carried capacity at the entry's caps (`rect-replace`: the
-    /// single F cap; `stair-replace`: D7's tight F caps), `None` where the native absorb is kept;
+    /// Under `replace`, each group's carried capacity, or `None` where the native absorb is kept;
     /// admitted by [`super::route2_open::carried_caps`] from the frame, so prover and verifier
     /// derive one vector. Empty off `replace`.
     pub(crate) carried: Vec<Option<usize>>,
@@ -993,12 +992,7 @@ impl Route2Leaf {
         let carried = if replace {
             let classes = crate::block_whir::slot_plan::frame_classes(frame);
             let group_cols = super::route2_routing::frame_group_cols(frame);
-            super::route2_open::carried_caps_at(
-                &classes,
-                &group_cols,
-                geometry == "stair",
-                profile,
-            )?
+            super::route2_open::carried_caps(&classes, &group_cols)?
         } else {
             Vec::new()
         };
@@ -13848,7 +13842,6 @@ pub(crate) mod stage_marks {
 mod kind_airs_tests {
     use super::*;
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_record_kind_height_boundaries() {
         use crate::block_whir::slot_plan::{RECORD_KINDS, kind_of};

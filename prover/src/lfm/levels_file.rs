@@ -91,9 +91,6 @@ fn take_split(r: &mut Reader<'_>) -> Result<crate::block_whir::slot_plan::Split,
 /// D-ROUTE2-DEPTH3-GUARD: the most statement bytes route 2's fixed route admits, a rule of the
 /// fixed route (the depth guard charges the statement at this cap). A statement over it is not
 /// fixed: it proves on today's chain. Costs completeness of route 2 only, never soundness.
-#[cfg(not(feature = "route2-160"))]
-pub(crate) const FIXED_STATEMENT_CAP: usize = 1_280;
-#[cfg(feature = "route2-160")]
 pub(crate) const FIXED_STATEMENT_CAP: usize = 2_048;
 
 /// [`FIXED_STATEMENT_CAP`]'s check: ONE function for the fixed route's admission (the verifier and
@@ -758,12 +755,7 @@ mod tests {
         let mut over = s.clone();
         over.table_num_vars.push(1);
         refused(&over, true, "statement cap");
-        let unkeyed_kinds = if cfg!(feature = "route2-160") {
-            &[9, 10][..]
-        } else {
-            &[9, 10, 11, 12][..]
-        };
-        for &kind in unkeyed_kinds {
+        for kind in [9, 10] {
             let mut unkeyed = s.clone();
             unkeyed.call_tables.push([kind, 1]);
             unkeyed
@@ -779,7 +771,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_admits_a_two_kib_statement_with_the_fixed_output() {
         use super::super::levels::{FIXED_OUTPUT_BYTES, fixed_statement_decision};

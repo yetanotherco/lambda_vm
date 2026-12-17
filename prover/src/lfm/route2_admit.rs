@@ -801,7 +801,7 @@ pub(crate) fn admit_late(
                 cols
             })
             .collect();
-        crate::lfm::route2_open::carried_caps_at(&out.classes, &group_cols, true, out.profile)
+        crate::lfm::route2_open::carried_caps(&out.classes, &group_cols)
             .map_err(|e| (6usize, e))?;
     }
     let shapes: Vec<(usize, usize)> = (0..d.vars.len()).map(|a| (width(a), d.vars[a])).collect();
@@ -916,7 +916,7 @@ fn route2_refuses_grouped_local_members_before_emission() {
     );
 }
 
-#[cfg(all(test, feature = "route2-160"))]
+#[cfg(test)]
 #[test]
 fn route2_admits_production_dvrm_and_arith256_heights() {
     let config = crate::block_whir::BlockFormat::DEFAULT.group_chain_config(&[(30, 20)]);

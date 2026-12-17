@@ -90,17 +90,11 @@ pub(crate) fn page_group_order<T>(tables: &mut [T], vars: impl Fn(&T) -> usize) 
     tables.sort_by_key(|t| std::cmp::Reverse(vars(t)));
 }
 
-/// PAGE_Z's slots: the corpus maximum 22; the 160-bit suite takes 26 (D-160-R2-COVERAGE piece 2:
-/// 63 fresh blocks reached 23, and four slots cost about nothing in the fixed prove). Both profiles
-/// of the suite share it, so the ordinary path's class lists stay one list.
-pub(crate) const PAGE_Z_SLOTS: usize = if cfg!(feature = "blake2b-320") {
-    26
-} else {
-    22
-};
+/// The 26 zero-page slots leave room above the 23 seen in the fresh-block census.
+pub(crate) const PAGE_Z_SLOTS: usize = 26;
 
-/// The 160-bit fixed verifier reserves one private-page slot above the observed maximum of eight.
-pub(crate) const PAGE_P_SLOTS: usize = if cfg!(feature = "route2-160") { 9 } else { 5 };
+/// Reserve one private-page slot above the observed maximum of eight.
+pub(crate) const PAGE_P_SLOTS: usize = 9;
 
 /// The page-group slot list: page kinds hold base and size as data.
 pub(crate) const PAGE_SLOTS: [(&str, usize); 9] = [
@@ -557,10 +551,9 @@ pub(crate) const WALK_LIST: [(&str, usize); 7] = [
     ("MEM_STORE8", 3),
     ("SHIFT", 4),
 ];
-pub(crate) const FINISH_LIST: [(&str, usize); 36 + 3 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const FINISH_LIST: [(&str, usize); 39] = [
     ("ARITH256", 1),
     ("ARITH256_DIV", 1),
-    #[cfg(feature = "route2-160")]
     ("ARITH256_WIDE", 1),
     ("BN254", 1),
     ("BRANCH", 4),
@@ -599,9 +592,7 @@ pub(crate) const FINISH_LIST: [(&str, usize); 36 + 3 * cfg!(feature = "route2-16
     ("SHA256_ROUND", 1),
     ("SHA256_SCHEDULE", 1),
     ("SHIFT", 4),
-    #[cfg(feature = "route2-160")]
     ("BLAKE2B", 1),
-    #[cfg(feature = "route2-160")]
     ("BLAKE2B_ROUND", 2),
 ];
 
@@ -933,7 +924,7 @@ impl SlotStream {
 // ======================= piece 7: slot records, schedule digest, checker =======================
 
 /// Every kind a slot record can name, by its record id (the index).
-pub(crate) const RECORD_KINDS: [&str; 46 + 3 * cfg!(feature = "route2-160") as usize] = [
+pub(crate) const RECORD_KINDS: [&str; 49] = [
     "ARITH256",
     "ARITH256_DIV",
     "BN254",
@@ -980,11 +971,8 @@ pub(crate) const RECORD_KINDS: [&str; 46 + 3 * cfg!(feature = "route2-160") as u
     "KECCAK_RC",
     "SHA256_K",
     "BSWAP64",
-    #[cfg(feature = "route2-160")]
     "ARITH256_WIDE",
-    #[cfg(feature = "route2-160")]
     "BLAKE2B",
-    #[cfg(feature = "route2-160")]
     "BLAKE2B_ROUND",
 ];
 
@@ -7044,7 +7032,6 @@ mod tests {
         assert!(gate, "the F certificate exceeds the note's bounds");
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_refusal_regression_nine_private_pages_fit_p() {
         use crate::lfm::route2_open::{carried_caps, opening_envelope};
@@ -7082,10 +7069,11 @@ mod tests {
         assert!(heights.contains(&stack.n_stack()) && polys.contains(&stack.num_polys()));
 
         let cols: Vec<_> = shapes.iter().map(|(width, _)| *width).collect();
-        assert_eq!(cols.iter().sum::<usize>(), 643);
+        let column_budget = 643;
+        assert_eq!(cols.iter().sum::<usize>(), column_budget);
         assert_eq!(
-            carried_caps(&[Some('P')], &[cols], true),
-            Ok(vec![Some(643)])
+            carried_caps(&[Some('P')], &[cols]),
+            Ok(vec![Some(column_budget)])
         );
 
         let mut extra = tables.iter().find(|t| t.kind == "PAGE_P").unwrap().clone();
@@ -7095,7 +7083,6 @@ mod tests {
         assert!(err.contains("page slot PAGE_P"), "{err}");
     }
 
-    #[cfg(feature = "route2-160")]
     #[test]
     fn route2_wide_arithmetic_has_one_typed_finish_slot() {
         use crate::call_tables::ARITHMETIC_ROWS_PER_TABLE;

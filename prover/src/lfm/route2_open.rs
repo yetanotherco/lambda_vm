@@ -594,11 +594,7 @@ pub(crate) fn member_pieces(
 }
 
 /// A member contributes at most one contiguous piece to each polynomial of its group's stack.
-/// The 160-bit entry reserves a piece for each of the four polynomials.
-#[cfg(feature = "route2-160")]
 pub(crate) const MEMBER_PIECES: usize = crate::block_whir::slot_plan::MAXP;
-#[cfg(not(feature = "route2-160"))]
-pub(crate) const MEMBER_PIECES: usize = 2;
 
 /// Words a slot's member record takes: its first ordinal, then [`MEMBER_PIECES`] pieces
 /// `(poly, start, width)` (an absent slot's are zeros, as are unused pieces).
@@ -676,7 +672,7 @@ pub(crate) fn member_record_of(
     Ok(out)
 }
 
-#[cfg(all(test, feature = "route2-160"))]
+#[cfg(test)]
 #[test]
 fn route2_member_record_admits_a_piece_in_each_polynomial() {
     use crate::block_whir::slot_plan::SlotSchedule;
@@ -1211,18 +1207,20 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
         'F' => Some(10_240),
         'W' => Some(340),
-        // The 160-bit P slot list holds 52 eight-column ordinary pages, 26 four-column
-        // zero pages and nine eight-column private pages, plus 51 fixed-table columns.
-        'P' => Some(if cfg!(feature = "route2-160") {
-            643
-        } else {
-            595
-        }),
+        // P holds 52 ordinary pages and nine private pages at eight columns each,
+        // four columns per zero page, and 51 fixed-table columns.
+        'P' => Some(
+            crate::tables::page_w::cols::NUM_COLUMNS
+                * (52 + crate::block_whir::slot_plan::PAGE_P_SLOTS)
+                + crate::tables::page_w::zero_cols::NUM_COLUMNS
+                    * crate::block_whir::slot_plan::PAGE_Z_SLOTS
+                + 51,
+        ),
         _ => None,
     }
 }
 
-/// D7's "tight" F column cap, ENTRY DATA (the vector a catalog entry carries, one cap an F position:
+/// Historical D7 staircase caps for the census probes (one cap per F position:
 /// the tuple fixes the F count). DERIVED from the census on the 51 v0.3.1 statements under
 /// KEY_VERSION 4's classes (a short walk group is W, so 190 F groups;
 /// `wclass_probe::route2_wclass_probe`, which reproduces the version-3 table from the version-3
@@ -1230,6 +1228,7 @@ pub(crate) fn column_cap(class: char) -> Option<usize> {
 /// or more (3 and 4 F groups), else the position's maximum over every F count + 25 %; past the
 /// census's positions the default cap. The staircase entry's (`stair-replace`); the default entry
 /// takes [`column_cap`]'s single 10,240.
+#[cfg(test)]
 pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
     const BY_POS: [usize; 9] = [7_169, 9_622, 7_365, 5_735, 2_588, 2_588, 13, 13, 1_944];
     match (n_f, pos) {
@@ -1244,28 +1243,6 @@ pub(crate) fn tight_f_column_cap(n_f: usize, pos: usize) -> usize {
     }
 }
 
-/// D-160-R2-COVERAGE piece 2: the overflow profile's floor on the first two F positions' carried
-/// caps (63 fresh blocks: rank 1 reached 7,541 and rank 0 7,186 against tight caps of 4,007-9,622).
-pub(crate) const OVF_F_FLOOR: usize = 8_192;
-
-/// The 160-bit fixed verifier and Pair use the single F cap at every position. The legacy
-/// staircase takes [`tight_f_column_cap`], with [`OVF_F_FLOOR`] for Overflow's first two positions.
-pub(crate) fn f_column_cap(
-    profile: super::route2_routing::R2Profile,
-    n_f: usize,
-    pos: usize,
-) -> usize {
-    use super::route2_routing::R2Profile;
-    if cfg!(feature = "route2-160") || profile == R2Profile::Pair {
-        return column_cap('F').expect("the F cap");
-    }
-    let tight = tight_f_column_cap(n_f, pos);
-    match profile {
-        R2Profile::Overflow if pos <= 1 => tight.max(OVF_F_FLOOR),
-        _ => tight,
-    }
-}
-
 /// D8 (lead, 2026-12-12): in the REPLACING mode the carried absorb replaces the native one only
 /// where a group's column count or member order is data: F, W, P, and a K group short of its
 /// class's five KECCAK_RND slots (the last K). A full K, C and E group (member order = slot order,
@@ -1273,7 +1250,7 @@ pub(crate) fn f_column_cap(
 /// fixed program, and the carried one costs about 27.5 rows a capacity column against 17 native.
 /// Returns a replaced group's carried capacity `nmax`, `None` for a group that keeps the native
 /// absorb. `table_cols` are the group's tables' column counts in member order; `f_cap` the
-/// entry's cap for this F position (the default's single cap or D7's tight vector).
+/// entry's cap for this F position (the common F column cap).
 ///
 /// The last K, selected by POSITION (`last_k`: the tuple's last K group, as `routed_groups`
 /// selects its routed stream; review R-ROUTE2-LASTK M1, the lead's ruling): its count is
@@ -1303,40 +1280,20 @@ pub(crate) fn replace_cap(
 
 /// The replacing mode's admission at an entry's caps (prover and verifier derive it from the
 /// admitted frame): per group its carried capacity ([`replace_cap`]; `stair` = the staircase entry,
-/// D7's tight F caps by (F count, position)), or `None` where the native absorb is kept. A group
+/// the same F column cap in every geometry), or `None` where the native absorb is kept. A group
 /// whose columns exceed its capacity, or with a member wider than twice it (a slot read past the
 /// doubled stream), is refused by name: such a statement is not this entry's.
 pub(crate) fn carried_caps(
     classes: &[Option<char>],
     group_cols: &[Vec<usize>],
-    stair: bool,
 ) -> Result<Vec<Option<usize>>, String> {
-    carried_caps_at(
-        classes,
-        group_cols,
-        stair,
-        super::route2_routing::R2Profile::Tight,
-    )
-}
-
-/// [`carried_caps`] at the entry profile `profile` (the staircase's F caps, [`f_column_cap`]).
-pub(crate) fn carried_caps_at(
-    classes: &[Option<char>],
-    group_cols: &[Vec<usize>],
-    stair: bool,
-    profile: super::route2_routing::R2Profile,
-) -> Result<Vec<Option<usize>>, String> {
+    let f_cap = column_cap('F').expect("the F cap");
     let n_f = classes.iter().filter(|c| **c == Some('F')).count();
     let last_k = crate::block_whir::slot_plan::last_k_of(classes);
     let mut f_rank = 0usize;
     let mut out = Vec::with_capacity(classes.len());
     for (g, (class, cols)) in classes.iter().zip(group_cols).enumerate() {
         let class = class.unwrap_or('?');
-        let f_cap = if stair {
-            f_column_cap(profile, n_f, f_rank)
-        } else {
-            column_cap('F').expect("the F cap")
-        };
         let at = if class == 'F' {
             f_rank += 1;
             format!(" (F position {} of {n_f})", f_rank - 1)
@@ -12642,7 +12599,7 @@ mod carried_tests {
         for r in 1..=5usize {
             let last: Vec<usize> = std::iter::repeat_n(1_480, r).chain([7]).collect();
             let cols = vec![full_k.clone(), last, vec![42; 6], vec![10, 20], vec![6; 4]];
-            let caps = carried_caps(&classes, &cols, false).expect("admitted");
+            let caps = carried_caps(&classes, &cols).expect("admitted");
             let carried_k: Vec<usize> = (0..classes.len())
                 .filter(|&g| classes[g] == Some('K') && caps[g].is_some())
                 .collect();
@@ -12675,10 +12632,7 @@ mod carried_tests {
         );
     }
 
-    /// The staircase entry's caps (D7 tight, by F count and position) and the named refusal of a
-    /// statement that does not fit them. The synthetic 4,100-column F group exceeds the legacy
-    /// staircase's cap of 4,007 and fits the uniform 160-bit cap. A W group over 340 is refused
-    /// in either configuration.
+    /// The synthetic F group fits the common F column cap. A W group over 340 is refused by name.
     #[test]
     fn a_statement_over_an_entrys_column_caps_is_refused_by_name() {
         assert_eq!(tight_f_column_cap(4, 0), 4_007);
@@ -12705,7 +12659,7 @@ mod carried_tests {
             vec![1_000],
             vec![563],
         ];
-        let rect = carried_caps(&classes, &cols, false).expect("the default entry admits it");
+        let rect = carried_caps(&classes, &cols).expect("the default entry admits it");
         // The tuple's only K group is its LAST K (by position, R-ROUTE2-LASTK M1): carried at
         // 7,407 even with all five senders.
         assert_eq!(
@@ -12720,33 +12674,7 @@ mod carried_tests {
                 column_cap('P')
             ]
         );
-        let mut fits = cols.clone();
-        fits[2] = vec![100, 200];
-        let stair = carried_caps(&classes, &fits, true).expect("fits the staircase");
-        if cfg!(feature = "route2-160") {
-            assert_eq!(carried_caps(&classes, &cols, true), Ok(rect.clone()));
-            assert_eq!(stair, rect);
-        } else {
-            let err = carried_caps(&classes, &cols, true).expect_err("the staircase refuses it");
-            assert!(
-                err.contains("group 2 class F (F position 0 of 4) has 4100 columns")
-                    && err.contains("column cap 4007"),
-                "{err}"
-            );
-            assert_eq!(
-                stair,
-                vec![
-                    Some(7_407),
-                    None,
-                    Some(4_007),
-                    Some(7_133),
-                    Some(7_365),
-                    Some(5_735),
-                    column_cap('P')
-                ]
-            );
-        }
-        let mut wide = fits;
+        let mut wide = cols;
         wide[6] = vec![341];
         let classes_w = [
             classes[0],
@@ -12757,10 +12685,8 @@ mod carried_tests {
             classes[5],
             Some('W'),
         ];
-        for stair in [false, true] {
-            let err = carried_caps(&classes_w, &wide, stair).expect_err("a W group over 340");
-            assert!(err.contains("group 6 class W has 341 columns"), "{err}");
-        }
+        let err = carried_caps(&classes_w, &wide).expect_err("a W group over 340");
+        assert!(err.contains("group 6 class W has 341 columns"), "{err}");
     }
 
     /// Review R-ROUTE2-REPLACE M1 (8k item 1): proof-level negatives of the cap reads the

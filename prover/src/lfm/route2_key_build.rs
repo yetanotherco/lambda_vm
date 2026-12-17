@@ -631,7 +631,7 @@ pub(super) fn build_entry_with_chain(
         last_id: d.chain.last.program_id,
         last_level: crate::lfm::levels_file::statement_bytes(s0)?,
         // Lane 125: the level below the last, so a verifier builds the last level from it alone.
-        prev_shape: if cfg!(feature = "blake2b-320") && !committed {
+        prev_shape: if !committed {
             d.chain.prev.as_ref().map(|p| {
                 crate::lfm::route2_key::PrevShape::of(
                     p,
@@ -644,12 +644,7 @@ pub(super) fn build_entry_with_chain(
         },
         #[cfg(feature = "blake2b-320")]
         last_shape: committed.then(|| crate::lfm::route2_key::LastShape::of(&d.chain.last)),
-        // Review F1: the writing build's chain-code stamp (160 only; not written at 128).
-        chain_code: if cfg!(feature = "blake2b-320") {
-            crate::lfm::route2_key::chain_code()
-        } else {
-            [0; 32]
-        },
+        chain_code: crate::lfm::route2_key::chain_code(),
     };
     Ok((entry, d.chain))
 }
@@ -731,7 +726,7 @@ pub(crate) fn load_entry(
     // Lane 125: the audit of the stated level below the last: the last level the keyed load builds
     // from it must be the re-derived one, columns included.
     // Review F4: the stated level itself, field by field, is the derivation's (not only its outcome).
-    if cfg!(feature = "blake2b-320") && !e.committed_final() {
+    if !e.committed_final() {
         let want = d.chain.prev.as_ref().map(|p| {
             crate::lfm::route2_key::PrevShape::of(
                 p,
@@ -1751,7 +1746,7 @@ mod tests {
 }
 
 /// Lane 125 (review R-160-KEYLOAD F5): the keyed load on real statements (box CPU).
-#[cfg(all(test, feature = "blake2b-320"))]
+#[cfg(test)]
 mod keyed_tests {
     use super::*;
 
@@ -1765,16 +1760,16 @@ mod keyed_tests {
     #[test]
     #[ignore = "needs CENSUS_ELF and NAMED_FILES (fixed-chain files); box CPU"]
     fn lane125_the_keyed_load_is_the_derivation_and_refuses_each_stated_field() {
-        use crate::lfm::last_level::ProofCompression;
+        use crate::lfm::route2_fixed::LoadedFixedKey;
         use crate::lfm::route2_key::{FixedKeyEntry, MAX_STATED_TABLES};
+        use sha2::Digest;
         let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("elf");
         let files = std::env::var("NAMED_FILES").expect("NAMED_FILES");
         let format = crate::block_whir::BlockFormat::DEFAULT;
-        let c = ProofCompression::Five;
         for path in files.split(':') {
             let bytes = std::fs::read(path).expect("proof");
-            let (_, file) =
-                crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, Some(c))
+            let (c, file) =
+                crate::lfm::levels_file::BlockLevelsFile::from_fixed_published(&bytes, None)
                     .expect("a fixed-chain file");
             let s0 = file.statement;
             let (entry, chain) = build_entry(&elf, &format, &s0, c, 0, b"lane125").expect("build");
@@ -1784,12 +1779,23 @@ mod keyed_tests {
             let (_, keyed) = load_entry_keyed(&written, &elf, &format, c).expect("keyed load");
             let keyed_s = t.elapsed().as_secs_f64();
             same_last(&keyed, &chain.last).expect("the keyed build is the derivation's");
-            let (_, derived) = load_entry(&written, &elf, &format, c).expect("derived load");
-            assert_eq!(derived.program_id, keyed.program_id);
+            let audit = LoadedFixedKey::load_as(&written, &elf, c, cfg!(feature = "blake2b-320"))
+                .expect("the audited entry");
+            assert!(
+                !audit.keyed(),
+                "{path}: unauthenticated 128-bit entries take the audit"
+            );
+            let wrong = format!("{}  other.entry", "00".repeat(32));
+            let err =
+                LoadedFixedKey::load_with_manifest(&written, &elf, Some(c), false, Some(&wrong))
+                    .err()
+                    .expect("the manifest refuses an entry it does not list");
+            assert!(err.contains("not listed"), "{path}: {err}");
+            let manifest = format!("{:x}  fixed.entry", sha2::Sha256::digest(&written));
             let v =
-                crate::lfm::route2_fixed::FixedVerifier::load_as(&written, &elf, &format, c, false)
-                    .expect("load");
-            assert!(v.keyed, "{path}: this build's stamp loads keyed");
+                LoadedFixedKey::load_with_manifest(&written, &elf, Some(c), false, Some(&manifest))
+                    .expect("load with a trusted manifest");
+            assert!(v.keyed(), "{path}: this build's enrolled entry loads keyed");
             // F1: another stamp takes the derivation.
             let mut other = entry.clone();
             other.chain_code[0] ^= 1;
@@ -1840,11 +1846,16 @@ mod keyed_tests {
             let mut m = entry.clone();
             let x = &mut m.prev_shape.as_mut().unwrap().cap_mux;
             *x = if *x == 1 { 2 } else { 1 };
-            let (_, same) = load_entry_keyed(&m.to_bytes(), &elf, &format, c)
-                .expect("a cap check without effect builds the same last level");
-            assert_eq!(same.program_id, keyed.program_id);
-            let e = load_entry(&m.to_bytes(), &elf, &format, c).expect_err("off the derivation");
-            assert!(e.contains("stated level below the last"), "{path}: {e}");
+            if cfg!(feature = "blake2b-320") {
+                let (_, same) = load_entry_keyed(&m.to_bytes(), &elf, &format, c)
+                    .expect("a cap check without effect builds the same last level");
+                assert_eq!(same.program_id, keyed.program_id);
+                let e =
+                    load_entry(&m.to_bytes(), &elf, &format, c).expect_err("off the derivation");
+                assert!(e.contains("stated level below the last"), "{path}: {e}");
+            } else {
+                mutants.push(("cap check", m));
+            }
             let mut m = entry.clone();
             m.provenance.levels[n - 2].roots[0][0] ^= 1;
             mutants.push(("level-below root", m));
@@ -1877,7 +1888,11 @@ mod keyed_tests {
                 "R125K {path}: levels {n} | keyed load {keyed_s:.3} s | {} mutants refused",
                 mutants.len() + 1
             );
-            println!("R125K {path}: cap-check mutant: same last identity, derived load refuses");
+            if cfg!(feature = "blake2b-320") {
+                println!(
+                    "R125K {path}: cap-check mutant: same last identity, derived load refuses"
+                );
+            }
         }
     }
 }
