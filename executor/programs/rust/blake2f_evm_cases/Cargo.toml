@@ -1,0 +1,40 @@
+cargo-features = ["profile-rustflags"]
+
+[workspace]
+
+# The ethrex_gp2 guest's release profile, so the precompile runs the code shape the
+# block guest runs.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# GP2's trie crate (a dependency of its evm crate) uses `if let` guards: the block
+# guest's stanza.
+[profile.release.package.trie]
+rustflags = ["-Z", "crate-attr=feature(if_let_guard)"]
+
+[package]
+name = "blake2f_evm_cases"
+version = "0.1.0"
+edition = "2024"
+
+# BLAKE2F through GP2's own precompile entry (`gp2_evm::precompiles::run`, EIP-152's
+# byte parser) and the block guest's `Crypto` adapter (../ethrex_gp2/src/crypto.rs,
+# included by path), so a test sees the raw 213-byte input reach the BLAKE2B call
+# exactly as a block's 0x09 call does. The GP2 crates are the block guest's, at its
+# revision and with its features.
+[dependencies]
+gp2-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "crypto" }
+gp2-evm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "829fa7f048d135603328eabfb72bc1d1a2885f99", package = "evm", features = ["extern-arith", "tail-calls", "masked-bswap", "lane-sum", "zero-limb-skip", "bswap-call", "lambda-jumpdest"] }
+lambda-vm-syscalls = { path = "../../../../syscalls" }
+lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
+
+[features]
+default = ["jumpdest"]
+# The block guest's JUMPDEST hook (in the included crypto.rs), which gp2-evm's
+# `lambda-jumpdest` links against.
+jumpdest = []
+
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }

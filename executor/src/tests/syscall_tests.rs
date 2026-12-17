@@ -22,13 +22,14 @@ fn raw_round_trips_through_try_from() {
 #[test]
 fn the_a7_numbers_are_the_documented_abi() {
     use SyscallNumbers::*;
-    let abi: [(SyscallNumbers, i64); 19] = [
+    let abi: [(SyscallNumbers, i64); 20] = [
         (Print, 1),
         (Panic, 2),
         (Commit, 64),
         (Halt, 93),
         (Sha256, -1),
         (Keccak256, -5),
+        (Blake2b, -6),
         (Ecrec, -12),
         (Arith256, -13),
         (Arith256Wide, -14),
