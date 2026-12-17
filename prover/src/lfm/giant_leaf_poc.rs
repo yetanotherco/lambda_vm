@@ -23,7 +23,7 @@ mod session;
 #[path = "giant_leaf_stream.rs"]
 mod stream;
 
-const ROW_LIMIT: usize = 55_000_000;
+pub(super) const ROW_LIMIT: usize = 55_000_000;
 const TEST_NAME: &str = "lfm::levels::giant_leaf_poc::giant_leaf_poc";
 
 type BaseSnapshot = (BlockWhirProof, Vec<crate::block_whir::PreparedRoots>);
@@ -38,7 +38,7 @@ struct LeafTransfer {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Fallbacks {
+pub(super) struct Fallbacks {
     commits: u64,
     trees: u64,
     reencodes: u64,
@@ -46,7 +46,7 @@ struct Fallbacks {
 }
 
 impl Fallbacks {
-    fn read() -> Self {
+    pub(super) fn read() -> Self {
         Self {
             commits: gpu::commit_counters().2,
             trees: gpu::gkr_tree_host_builds(),
@@ -55,7 +55,7 @@ impl Fallbacks {
         }
     }
 
-    fn report(self, stage: &str) -> bool {
+    pub(super) fn report(self, stage: &str) -> bool {
         let after = Self::read();
         println!(
             "GIANT FALLBACK {stage} host_commits={} host_trees={} host_reencodes={} commit_errors={}",
@@ -102,12 +102,16 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[derive(Debug)]
-struct LeafCost {
-    rows: usize,
-    peak: u64,
+pub(super) struct LeafCost {
+    pub(super) rows: usize,
+    pub(super) peak: u64,
 }
 
-fn shape(plan: &WhirBlockPlan, program: &LfmProgram, kind: ChainKind) -> Result<WlfmShape, String> {
+pub(super) fn shape(
+    plan: &WhirBlockPlan,
+    program: &LfmProgram,
+    kind: ChainKind,
+) -> Result<WlfmShape, String> {
     wlfm::wlfm_shape(
         &ProgramRows::of(program),
         level_rate(),
@@ -133,7 +137,7 @@ fn rows_by_chip(shape: &WlfmShape) -> std::collections::BTreeMap<String, usize> 
     rows
 }
 
-fn price(shape: &WlfmShape, budget: u64) -> Result<LeafCost, String> {
+pub(super) fn price(shape: &WlfmShape, budget: u64) -> Result<LeafCost, String> {
     let (_, closing) =
         wlfm::closing_stack_layout(&shape.counts, &shape.table_num_vars, &shape.config)?;
     let prepared: u64 = shape

@@ -377,7 +377,7 @@ fn emit_wlfm_leg_digesting(
                 transcript.absorb_const_bytes(call);
             }
         }
-        // The id call is the entry's id cells (one 32-byte call, as native).
+        // The ID call uses the same full-width cells authenticated by the catalog.
         Some(e) => {
             transcript.absorb_const_bytes(&head[0]);
             transcript.absorb_root(b, e.id);
@@ -1115,7 +1115,7 @@ pub(crate) struct LegCatalog {
     /// The level-1 class tag of the catalog's leaves.
     pub class_tag: u64,
     /// The catalog root.
-    pub r1: [u8; 32],
+    pub r1: multilinear::whir_commit::Commitment,
     /// The catalog's depth (path length).
     pub depth: usize,
 }
@@ -1148,8 +1148,8 @@ fn emit_leg_entry(
     if a.prep == WlfmPrep::Digested {
         return Err("a catalog leg takes a stacked or closing child, not a digested one".into());
     }
-    if dw != 2 {
-        return Err("a catalog leg reads two-word BLAKE3 digests".into());
+    if cfg!(all(feature = "blake2b-256", not(feature = "blake2b-320"))) {
+        return Err("this hash suite has no recursive child catalog".into());
     }
     let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
     let arena = b.declare_arena(leg_catalog_words(a, c.depth) as u32);
@@ -1159,14 +1159,15 @@ fn emit_leg_entry(
         b.hint_word(arena, at - 1)
     };
     let digest = |b: &mut LfmBuilder, word: &mut dyn FnMut(&mut LfmBuilder) -> Cell| {
-        let cells = [word(b), word(b)];
+        let cells: Vec<_> = (0..dw).map(|_| word(b)).collect();
         super::edsl::WrapDigest::from_cells(&cells)
     };
     let id = digest(b, &mut word);
     let roots: Vec<super::edsl::WrapDigest> = (0..n_roots).map(|_| digest(b, &mut word)).collect();
     let bits: Vec<super::builder::Bit> = (0..c.depth)
         .map(|_| {
-            let x = super::builder::Felt(word(b).0);
+            let cell = word(b);
+            let [x, _, _, _] = b.unpack(cell);
             let sq = b.mul(x, x);
             b.assert_eq(sq, x);
             super::builder::Bit(x.addr())
@@ -1184,7 +1185,7 @@ fn emit_leg_entry(
 /// A catalog leg's entry arena's length.
 pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
     let n_roots: usize = a.stacks.iter().map(|s| s.roots.len()).sum();
-    2 + 2 * n_roots + depth + 2 * depth
+    super::edsl::NODE_WORDS * (1 + n_roots + depth) + depth
 }
 
 /// The entry arena of a catalog leg over `a` ([`LegCatalog`]): the entry's id
@@ -1193,7 +1194,7 @@ pub(crate) fn leg_catalog_words(a: &WlfmArtifacts, depth: usize) -> usize {
 pub(crate) fn leg_catalog_arena(
     entry: &super::route2_catalog::Entry,
     index: usize,
-    path: &[[u8; 32]],
+    path: &[multilinear::whir_commit::Commitment],
 ) -> Vec<LfmWord> {
     let wrap = wlfm_wrap_hash();
     let mut words: Vec<LfmWord> = Vec::new();
@@ -1211,10 +1212,8 @@ pub(crate) fn leg_catalog_arena(
     words
 }
 
-/// The child's catalog entry: its program id and every stack's roots in order. The catalog is
-/// BLAKE3's 32-byte prototype; it is not built under `blake2b-320`.
+/// The child's full-width program ID and every stack's roots, in stack order.
 #[allow(dead_code, reason = "kept for the route-2 pieces that call it next")]
-#[cfg(not(feature = "blake2b-320"))]
 pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
     super::route2_catalog::Entry {
         id: a.program_id,
@@ -1224,6 +1223,19 @@ pub(crate) fn leg_entry_of(a: &WlfmArtifacts) -> super::route2_catalog::Entry {
             .flat_map(|s| s.roots.iter().copied())
             .collect(),
     }
+}
+
+/// Emit a recursive child check using the catalog identity in both membership and WHIR.
+pub(crate) fn emit_catalog_leg(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+    catalog: &LegCatalog,
+) -> Result<LegCells, String> {
+    if child.artifacts.prep != WlfmPrep::Closing {
+        return Err("a family join requires Closing leaves".into());
+    }
+    emit_wlfm_leg_digesting(b, child, arena, None, Some(catalog)).map(|(leg, _)| leg)
 }
 
 /// The catalog leg's program over `child` ([`LegCatalog`]): [`wlfm_leg_program`]

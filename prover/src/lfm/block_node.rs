@@ -8,7 +8,7 @@
 
 use crate::tables::types::{FE, FEE};
 
-use super::builder::{Ext, LfmBuilder};
+use super::builder::{Ext, Felt, LfmBuilder};
 use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
 /// Words of the block's id in a [`BlockLayout`]: the id is one node wide
@@ -224,6 +224,75 @@ pub(crate) fn bind_fixed_leaf_join(b: &mut LfmBuilder, legs: &[LegCells], layout
         let word = b.pack_word(core::array::from_fn(|lane| lanes[lane]));
         b.public(word);
     }
+}
+
+/// A family leaf's extra public word carries (kind, begin, end, total) in native group
+/// coordinates. The leaf derives it from its checked positions and the descriptor presence bits.
+pub(crate) fn bind_family_leaf_join(
+    b: &mut LfmBuilder,
+    legs: &mut [LegCells],
+    layout: &BlockLayout,
+) -> Result<(), String> {
+    if legs.len() < 2
+        || legs
+            .iter()
+            .any(|leg| leg.publics.len() != layout.total() + 1)
+    {
+        return Err("a family join needs the run word of every child".into());
+    }
+    let mut end = b.felt_const(FE::zero());
+    let one = b.felt_const(FE::one());
+    let mut total = None;
+    for leg in legs.iter_mut() {
+        let run = leg.publics.pop().expect("checked run word");
+        let [_, begin, stop, groups] = run.lanes[..] else {
+            return Err("a family join needs a four-lane run word".into());
+        };
+        b.assert_eq(begin, end);
+        let len = b.sub(stop, begin);
+        let _ = b.div(one, len);
+        if let Some(total) = total {
+            b.assert_eq(groups, total);
+        }
+        total = Some(groups);
+        end = stop;
+    }
+    b.assert_eq(end, total.expect("at least two leaves"));
+    bind_fixed_leaf_join(b, legs, layout);
+    Ok(())
+}
+
+/// Publish the half-open native interval actually checked by one ceiling leaf. The prefix
+/// sums count present groups, so holes in the ceiling do not change native group coordinates.
+pub(crate) fn publish_ceiling_run(
+    b: &mut LfmBuilder,
+    groups: &[usize],
+    kind: char,
+    presence: &[Felt],
+) {
+    let zero = b.felt_const(FE::zero());
+    let one = b.felt_const(FE::one());
+    let prefixes: Vec<_> = std::iter::once(zero)
+        .chain(presence.iter().scan(zero, |sum, &bit| {
+            *sum = b.add(*sum, bit);
+            Some(*sum)
+        }))
+        .collect();
+    let begin = prefixes[groups[0]];
+    let mut end = begin;
+    for &g in groups {
+        // A live checked position must continue this run. An absent position contributes
+        // nothing. This also handles a true-last K placed after unused K ceiling slots.
+        let jump = b.sub(prefixes[g], end);
+        let gap = b.mul(presence[g], jump);
+        b.assert_eq(gap, zero);
+        end = b.add(end, presence[g]);
+    }
+    let len = b.sub(end, begin);
+    let _ = b.div(one, len);
+    let kind = b.felt_const(FE::from(u64::from(u32::from(kind))));
+    let run = b.pack_word([kind, begin, end, prefixes[presence.len()]]);
+    b.public(run);
 }
 
 /// [`bind_and_publish`] under a weakened binding set — a mutation, test-only.

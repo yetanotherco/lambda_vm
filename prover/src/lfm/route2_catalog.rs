@@ -6,12 +6,11 @@
 //! removes): it takes them as cells, hashes them into the entry's leaf and walks a Merkle path to
 //! R1, a constant of the level-2 program.
 //!
-//! - **Leaf.** `Blake3Std(prefix ‖ id ‖ roots)`: a 64-byte prefix (domain, version, the level-1
-//!   class tag, the number of closing roots), then the 32-byte id, then each 32-byte root. The prefix
-//!   is a program constant (its midstate is), so a leaf of another class, version or root count
-//!   is another hash.
+//! - **Leaf.** Hash the 64-byte prefix (domain, version, verifier geometry tag and root count),
+//!   followed by the program ID and closing roots at the suite’s node width. The prefix is
+//!   a program constant. The catalog uses BLAKE3 at 32 bytes and BLAKE2b-320 at 40 bytes.
 //! - **Tree.** Leaves in catalog order, padded to a power of two by repeating the last leaf;
-//!   parents `Blake3Std(left ‖ right)` (one block, the production Merkle parent: [`edsl::WrapHash`]).
+//!   parents use the configured Merkle parent ([`edsl::WrapHash`]).
 //! - **Level 2.** [`emit_membership`] hashes the cells it is handed, walks the hinted path and
 //!   asserts the root equal to R1. The caller must use the same id and root cells for the child's
 //!   statement head and closing openings (C2b), so the entry it proves membership of is the one it
@@ -19,10 +18,14 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
+use multilinear::whir_commit::Commitment;
+
+#[cfg(not(feature = "blake2b-320"))]
 use crypto::hash::blake3::blake3_chain;
 
-use super::builder::{Bit, Cell, Felt, LfmBuilder};
+use super::builder::{Bit, LfmBuilder};
 use super::edsl::{self, WrapDigest};
+#[cfg(any(test, feature = "blake2b-320"))]
 use crate::tables::types::FE;
 
 /// The domain bytes of a catalog leaf's prefix (bytes `8..32`).
@@ -47,36 +50,44 @@ pub(crate) fn leaf_prefix(class_tag: u64, roots: usize) -> [u8; 64] {
 /// One catalog entry: a level-1 program's id and its closing roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
-    pub id: [u8; 32],
-    pub roots: Vec<[u8; 32]>,
+    pub id: Commitment,
+    pub roots: Vec<Commitment>,
 }
 
 /// The host's leaf of `entry` under class `class_tag`.
-pub(crate) fn leaf_of(class_tag: u64, entry: &Entry) -> [u8; 32] {
+pub(crate) fn leaf_of(class_tag: u64, entry: &Entry) -> Commitment {
     let mut msg = leaf_prefix(class_tag, entry.roots.len()).to_vec();
     msg.extend_from_slice(&entry.id);
     for r in &entry.roots {
         msg.extend_from_slice(r);
     }
-    blake3_chain(&msg)
+    hash(&msg)
 }
 
-/// The production Merkle parent: `Blake3Std(left ‖ right)`, one 64-byte block.
-pub(crate) fn parent(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut msg = [0u8; 64];
-    msg[..32].copy_from_slice(left);
-    msg[32..].copy_from_slice(right);
-    blake3_chain(&msg)
+fn hash(bytes: &[u8]) -> Commitment {
+    #[cfg(feature = "blake2b-320")]
+    return crate::b2h::bind_digest(bytes);
+    #[cfg(not(feature = "blake2b-320"))]
+    return blake3_chain(bytes);
+}
+
+/// The configured Merkle parent, at the suite's full node width.
+pub(crate) fn parent(left: &Commitment, right: &Commitment) -> Commitment {
+    let width = multilinear::whir_hash::WHIR_DIGEST_BYTES;
+    let mut msg = [0u8; 2 * multilinear::whir_hash::WHIR_DIGEST_BYTES];
+    msg[..width].copy_from_slice(left);
+    msg[width..].copy_from_slice(right);
+    hash(&msg)
 }
 
 /// A catalog's tree: every level, leaves first, padded to a power of two by the last leaf.
 #[derive(Clone, Debug)]
 pub(crate) struct Catalog {
-    levels: Vec<Vec<[u8; 32]>>,
+    levels: Vec<Vec<Commitment>>,
 }
 
 impl Catalog {
-    pub(crate) fn build(leaves: &[[u8; 32]]) -> Self {
+    pub(crate) fn build(leaves: &[Commitment]) -> Self {
         assert!(!leaves.is_empty(), "a catalog has an entry");
         let mut level = leaves.to_vec();
         let last = *level.last().expect("nonempty");
@@ -95,7 +106,7 @@ impl Catalog {
     }
 
     /// R1.
-    pub(crate) fn root(&self) -> [u8; 32] {
+    pub(crate) fn root(&self) -> Commitment {
         self.levels.last().expect("a level")[0]
     }
 
@@ -105,7 +116,7 @@ impl Catalog {
     }
 
     /// Entry `index`'s siblings, leaf level first.
-    pub(crate) fn path(&self, index: usize) -> Vec<[u8; 32]> {
+    pub(crate) fn path(&self, index: usize) -> Vec<Commitment> {
         (0..self.depth())
             .map(|l| self.levels[l][(index >> l) ^ 1])
             .collect()
@@ -113,6 +124,7 @@ impl Catalog {
 }
 
 /// The chaining value after a leaf's prefix block (a program constant).
+#[cfg(not(feature = "blake2b-320"))]
 fn prefix_midstate(prefix: &[u8; 64]) -> [u32; 8] {
     use crypto::hash::blake3::chain::{BLOCK_LEN, block_flags};
     use crypto::hash::blake3::{BLAKE3_IV, BLAKE3_STANDARD_ROUNDS, blake3_compress_rounds};
@@ -131,7 +143,8 @@ fn prefix_midstate(prefix: &[u8; 64]) -> [u32; 8] {
     core::array::from_fn(|i| out[i])
 }
 
-/// A 32-byte value as its two words of four little-endian `u32` lanes (a digest's cells).
+/// The little-endian u32 lanes of a legacy 32-byte digest.
+#[cfg(test)]
 pub(crate) fn digest_lanes(bytes: &[u8; 32]) -> [[u32; 4]; 2] {
     core::array::from_fn(|w| {
         core::array::from_fn(|l| {
@@ -151,23 +164,31 @@ pub(crate) fn emit_membership(
     roots: &[WrapDigest],
     bits: &[Bit],
     siblings: &[WrapDigest],
-    r1: &[u8; 32],
+    r1: &Commitment,
 ) {
     let prefix = leaf_prefix(class_tag, roots.len());
-    let midstate = prefix_midstate(&prefix);
-    let mut halves: Vec<Felt> = Vec::with_capacity(8 * (1 + roots.len()));
-    for d in std::iter::once(&id).chain(roots) {
-        for &c in d.cells() {
-            halves.extend_from_slice(&b.unpack(c));
-        }
+    let len = prefix.len() + multilinear::whir_hash::WHIR_DIGEST_BYTES * (1 + roots.len());
+    let mut halves = Vec::with_capacity(len / 4);
+    #[cfg(feature = "blake2b-320")]
+    for bytes in prefix.chunks_exact(4) {
+        let half = u32::from_le_bytes(bytes.try_into().expect("four bytes"));
+        halves.push(b.felt_const(FE::from(u64::from(half))));
     }
-    let len = 64 + 32 * (1 + roots.len());
-    let leaf = edsl::blake3_256_resumed(b, &midstate, 1, &halves, len);
+    for digest in std::iter::once(&id).chain(roots) {
+        halves.extend(edsl::node_halves(b, digest.cells()));
+    }
+    #[cfg(feature = "blake2b-320")]
+    let leaf = edsl::wrap_hash_bytes_wide(b, &halves, len);
+    #[cfg(not(feature = "blake2b-320"))]
+    let leaf = {
+        let midstate = prefix_midstate(&prefix);
+        edsl::blake3_256_resumed(b, &midstate, 1, &halves, len)
+    };
     let root = edsl::wrap_merkle_walk(b, leaf, bits, siblings);
-    let want: [Cell; 2] =
-        digest_lanes(r1).map(|w| b.digest_const(w.map(|l| FE::from(u64::from(l)))).as_cell());
-    for (got, want) in root.cells().iter().zip(want) {
-        edsl::assert_word_eq(b, *got, want);
+    let words = super::proof_arena::commitment_words_for(r1, b.wrap_hash());
+    for (&got, word) in root.cells().iter().zip(words) {
+        let want = b.digest_const(word).as_cell();
+        edsl::assert_word_eq(b, got, want);
     }
 }
 
@@ -200,7 +221,9 @@ mod tests {
     }
 
     fn words(bytes: &[u8; 32]) -> [LfmWord; 2] {
-        digest_lanes(bytes).map(|w| w.map(|l| FE::from(u64::from(l))))
+        super::super::proof_arena::commitment_words_for(bytes, edsl::WrapHash::Blake3)
+            .try_into()
+            .expect("a two-word digest")
     }
 
     /// Arena: id (2 words), roots (2 each), the index bits, the siblings (2 each).

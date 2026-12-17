@@ -251,6 +251,7 @@ pub(crate) fn chip_loads_by_emission(
             false,
             LeafChecks::ALL,
             Some(&mut marks),
+            None,
         )?;
         let instrs = b.instrs();
         Ok([
@@ -2386,6 +2387,7 @@ impl WhirBlockPlan {
             true,
             LeafChecks::ALL,
             marked.then_some(&mut marks),
+            None,
         )?;
         let program = finish_leaf_program(b, clock, validate)?
             .with_greedy_lean_tail(self.greedy_lean_tail)
@@ -2845,6 +2847,7 @@ impl WhirBlockPlan {
             true,
             LeafChecks::ALL,
             Some(&mut marks),
+            None,
         )?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
@@ -2896,6 +2899,7 @@ impl WhirBlockPlan {
             closed,
             checks,
             None,
+            None,
         )?;
         finish(b)
     }
@@ -2924,6 +2928,7 @@ impl WhirBlockPlan {
             false,
             LeafChecks::ALL,
             Some(&mut marks),
+            None,
         )?;
         let program = finish(b)?;
         if marks.arena_ends.len() != k + 1
@@ -3001,6 +3006,7 @@ impl WhirBlockPlan {
             false,
             LeafChecks::ALL,
             Some(&mut marks),
+            None,
         )?;
         let program = finish_leaf_program(b, clock, validate)?
             .with_greedy_lean_tail(self.greedy_lean_tail)
@@ -3012,6 +3018,49 @@ impl WhirBlockPlan {
                 "leaf {k}: its arena's marks {:?} are not its front, its groups and its length {:?}",
                 marks.arena_ends, program.arena_schema.lens
             ));
+        }
+        Ok((program, marks.arena_ends))
+    }
+
+    /// A family leaf shares the ceiling front with all other leaves, but checks only its
+    /// family-selected slots. The page leaf is the unique COMMIT-target carrier.
+    pub(super) fn ceiling_run_program(
+        &self,
+        kind: char,
+        groups: &[usize],
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
+        let leaf = self
+            .route2_leaf
+            .as_ref()
+            .filter(|leaf| leaf.ceiling && self.r2_fixed())
+            .ok_or("a ceiling run requires a fixed ceiling plan")?;
+        if groups.is_empty()
+            || groups.windows(2).any(|pair| pair[0] >= pair[1])
+            || groups
+                .iter()
+                .any(|&g| leaf.classes.as_bytes().get(g) != Some(&(kind as u8)))
+        {
+            return Err("a ceiling run needs increasing positions of one kind".into());
+        }
+        let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
+        emit_leaf_over(
+            &mut b,
+            self,
+            groups,
+            kind == 'P',
+            false,
+            LeafChecks::ALL,
+            Some(&mut marks),
+            Some(kind),
+        )?;
+        let program = finish_leaf_program(b, Clock::default(), true)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
+        if marks.arena_ends.len() != groups.len() + 1
+            || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
+        {
+            return Err("a ceiling run's arena does not match its group marks".into());
         }
         Ok((program, marks.arena_ends))
     }
@@ -5497,6 +5546,7 @@ pub(crate) fn leaf_program_as_carrier(
         false,
         LeafChecks::ALL,
         None,
+        None,
     )?;
     Ok(finish(b)?
         .with_greedy_lean_tail(plan.greedy_lean_tail)
@@ -5516,6 +5566,7 @@ fn emit_leaf(
         k == CARRIER,
         false,
         checks,
+        None,
         None,
     )
 }
@@ -5669,6 +5720,7 @@ fn emit_leaf_over(
     closed: bool,
     checks: LeafChecks,
     mut marks: Option<&mut LeafMarks>,
+    run_kind: Option<char>,
 ) -> Result<(), String> {
     let mut at = 0u32;
     let front = emit_leaf_front(b, plan, &mut at)?;
@@ -5708,6 +5760,13 @@ fn emit_leaf_over(
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
     );
+    if let Some(kind) = run_kind {
+        let presence = front
+            .r2_presence
+            .as_deref()
+            .ok_or("a run needs ceiling presence")?;
+        super::block_node::publish_ceiling_run(b, groups, kind, presence);
+    }
     Ok(())
 }
 

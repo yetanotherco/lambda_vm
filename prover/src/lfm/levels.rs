@@ -8305,3 +8305,7 @@ pub(super) mod giant_leaf;
 ))]
 #[path = "giant_leaf_poc.rs"]
 mod giant_leaf_poc;
+
+#[cfg(all(test, feature = "parallel", feature = "route2-160"))]
+#[path = "shape_free.rs"]
+mod shape_free;
