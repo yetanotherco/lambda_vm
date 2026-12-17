@@ -1881,3 +1881,104 @@ mod keyed_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "blake2b-320"))]
+mod committed_tests {
+    use super::*;
+    use crate::lfm::last_level::ProofCompression;
+    use crate::lfm::route2_key::{FixedKeyEntry, LastShape, Node};
+
+    /// A committed entry whose stated final is a small closing level: one 2^10 chunk a chip, and
+    /// the closing roots its stack takes (found by count). Its last identity is the one
+    /// `LastShape::artifacts` derives, so the honest entry passes the identity check.
+    fn committed_entry(compression: ProofCompression) -> FixedKeyEntry {
+        let chips = crate::lfm::wlfm::whir_lfm_airs(&crate::lfm::wlfm::air_options())
+            .air_refs()
+            .len();
+        let shape = LastShape {
+            lfm_chunks: vec![vec![1 << 10]; chips],
+            b3l: Default::default(),
+            rounds: Some(3),
+        };
+        let mut e = crate::lfm::route2_key::tests::entry();
+        let n = e.provenance.levels.len();
+        let root = |i: usize| -> Node { core::array::from_fn(|b| (b as u8) ^ (0x5A + i as u8)) };
+        let (roots, a) = (1..=16)
+            .find_map(|k| {
+                let roots: Vec<Node> = (0..k).map(root).collect();
+                shape
+                    .artifacts(compression, n, roots.clone())
+                    .ok()
+                    .map(|a| (roots, a))
+            })
+            .unwrap_or_else(|| {
+                let e = shape.artifacts(compression, n, vec![root(0)]).err();
+                panic!("a closing root count the stated stack takes: {e:?}")
+            });
+        e.provenance.levels[n - 1].roots = roots;
+        e.provenance.levels[n - 1].id = a.program_id;
+        e.last_id = a.program_id;
+        e.last_shape = Some(shape);
+        e.compression = compression;
+        e
+    }
+
+    const MISMATCH: &str = "KEY MISMATCH";
+
+    /// ★ Review R-160-FKINTEG M3(c): the committed branch of `keyed_last`. The honest committed
+    /// entry loads, with its recorded identity; a closing root changed in one byte, a stated final shape
+    /// changed (one chip's chunk doubled, the round form dropped) and a closing root count off by
+    /// one are each refused before any other check reads them: the changes by the identity
+    /// compare (KEY MISMATCH), the count by the stack's root count. Mutation (scratch, reverted):
+    /// `e.check_last_identity(&a.program_id)?` removed from the committed branch lets the changed
+    /// root and the changed shapes past the identity (they reach the wrap-fit checks instead).
+    #[test]
+    fn keyed_last_refuses_a_changed_closing_root_count_or_final_shape() {
+        let compression = ProofCompression::Five;
+        let honest = committed_entry(compression);
+        assert!(honest.committed_final());
+        let n = honest.provenance.levels.len();
+        let a = keyed_last(&honest, compression)
+            .expect("the honest committed entry")
+            .expect("a committed final");
+        assert_eq!(a.program_id, honest.last_id);
+        let refused = |e: &FixedKeyEntry| keyed_last(e, compression).err().expect("refused");
+        // A closing root changed in its last byte.
+        let mut bad = honest.clone();
+        let last = bad.provenance.levels[n - 1].roots[0].len() - 1;
+        bad.provenance.levels[n - 1].roots[0][last] ^= 1;
+        let err = refused(&bad);
+        assert!(err.contains(MISMATCH), "a changed closing root: {err}");
+        // One closing root more, one fewer.
+        let mut more = honest.clone();
+        let extra = more.provenance.levels[n - 1].roots[0];
+        more.provenance.levels[n - 1].roots.push(extra);
+        let mut fewer = honest.clone();
+        fewer.provenance.levels[n - 1].roots.pop();
+        for (name, e) in [("more", more), ("fewer", fewer)] {
+            let err = refused(&e);
+            assert!(err.contains("closing roots"), "{name} closing roots: {err}");
+        }
+        // A changed final shape: one chip's chunk doubled; the round form dropped.
+        let mut taller = honest.clone();
+        taller.last_shape.as_mut().unwrap().lfm_chunks[0][0] <<= 1;
+        let mut rounds = honest.clone();
+        rounds.last_shape.as_mut().unwrap().rounds = None;
+        for (name, e) in [("a taller chunk", taller), ("no round form", rounds)] {
+            let shape = e.last_shape.as_ref().unwrap();
+            let derives = shape
+                .artifacts(compression, n, e.provenance.levels[n - 1].roots.clone())
+                .is_ok();
+            let err = refused(&e);
+            // A shape that still derives is refused by the identity; one that does not, by its
+            // derivation.
+            assert!(!derives || err.contains(MISMATCH), "{name}: {err}");
+            println!("FKT2 committed {name}: derives {derives}: {err}");
+        }
+        // The last level record disagreeing with the last identity.
+        let mut record = honest.clone();
+        record.provenance.levels[n - 1].id[0] ^= 1;
+        let err = refused(&record);
+        assert!(err.contains("not its last identity"), "{err}");
+    }
+}
