@@ -29,8 +29,8 @@ table with the prover's multiplicity for it. Its row is the vector of multiplici
 role the `μ` columns of BITWISE play.
 
 It serves `slc.toChannel.toRaw`, so it is the provider for a bus that stays on `toRaw`, such as
-`ARE_BYTES`; nothing uses it yet, since `eqLookup` serves only counted buses
-(`countedPushStatic` below). -/
+`ARE_BYTES`. `eqLookup` serves only counted buses (`countedPushStatic` below); the user is
+`DvrmStaged`, whose `ARE_BYTES` provider it is. -/
 def pushStatic {Message : TypeMap} [ProvableType Message] (slc : StaticLookupChannel (F p) Message)
     [NeZero slc.table.length] : GeneralFormalCircuit (F p) (fields slc.table.length) unit where
   name := slc.name
