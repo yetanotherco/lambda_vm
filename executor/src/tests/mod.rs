@@ -1,3 +1,4 @@
+pub mod blake2_tests;
 pub mod bn254_tests;
 pub mod commit_ecall_tests;
 pub mod dma_tests;

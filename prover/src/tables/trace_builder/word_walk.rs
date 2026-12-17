@@ -69,6 +69,9 @@ pub(crate) struct WordRows {
     /// The JUMPDEST analyses, in call order (the JUMPDEST table's calls; the
     /// finish makes their rows). Only the finish reads them.
     pub(crate) jumpdest: Vec<super::super::jumpdest::JumpdestOperation>,
+    /// The BLAKE2b compressions, in call order (the BLAKE2B table's rows; the
+    /// finish makes their rounds). Only the finish reads them.
+    pub(crate) blake2b: Vec<super::super::blake2b::Blake2bOperation>,
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -144,6 +147,7 @@ impl WordRows {
                 .map(|op| op.bytes.capacity())
                 .sum::<usize>()
             + vec_heap_bytes(&self.jumpdest)
+            + vec_heap_bytes(&self.blake2b)
     }
 
     /// `other`'s rows after this one's, family by family.
@@ -163,6 +167,7 @@ impl WordRows {
         }
         self.bn254.append(&mut other.bn254);
         self.jumpdest.append(&mut other.jumpdest);
+        self.blake2b.append(&mut other.blake2b);
     }
 
     /// `parts`' rows one after another, family by family.
@@ -195,6 +200,7 @@ impl WordRows {
             field_calls: Default::default(),
             bn254: Vec::new(),
             jumpdest: Vec::new(),
+            blake2b: Vec::new(),
         }
     }
 
@@ -319,11 +325,13 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && !op.ecall_bn254()
         && !op.ecall_jumpdest()
         && !op.ecall_bswap64()
+        && !op.ecall_blake2b()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
              keccak256, ECREC, SHA-256, arithmetic, the field calls, the bn254 \
-             multiplication, the JUMPDEST analysis and the byte swap: syscall {:#x} at timestamp {}",
+             multiplication, the JUMPDEST analysis, the byte swap and BLAKE2b: syscall {:#x} at \
+             timestamp {}",
             op.rv1, op.timestamp
         )));
     }
@@ -530,6 +538,90 @@ pub(super) fn sha256_call(
     rows.memw.extend(made);
     if rest {
         rows.sha256.push(op);
+    }
+    Ok(())
+}
+
+/// A BLAKE2b compression at `timestamp` (its block at `ptr`, from x10) under
+/// the word memory format: words 8..26 read at `T` (old = new), words 0..7
+/// replaced at `T + 1` by the compression, as MEMW_W rows, and one BLAKE2B
+/// record (`tables::blake2b`). The executor refuses a pointer that is not
+/// 8-aligned, a block across a `2^32` boundary of its low word and a flag
+/// above 1; a log that carries one anyway is refused here by name.
+pub(super) fn blake2b_call(
+    timestamp: u64,
+    ptr: u64,
+    memory_state: &mut MemoryState,
+    rows: &mut WordRows,
+    rest: bool,
+    lookups: Option<&mut Vec<BitwiseOperation>>,
+) -> Result<(), Error> {
+    use super::super::memw_w::MessageKind;
+    use executor::blake2::{BLOCK_WORDS, Block, M_WORD};
+    let refused = |why: String| Error::Prover(format!("BLAKE2B: {why}"));
+    executor::blake2::pointer_ok(ptr).map_err(|e| {
+        refused(format!(
+            "{e}: the word memory format takes the block by aligned words below one boundary \
+             (the executor refuses this call)"
+        ))
+    })?;
+    let key = |i: usize| ptr + WORD_BYTES * i as u64;
+    let mut words = [0u64; BLOCK_WORDS];
+    let mut stamps = [0u64; BLOCK_WORDS];
+    for i in 0..BLOCK_WORDS {
+        let (word, old_ts) = read_word(memory_state, key(i));
+        if old_ts == ABSENT {
+            return Ok(());
+        }
+        (words[i], stamps[i]) = (word, old_ts);
+    }
+    let block = Block::from_words(&words);
+    if block.f > 1 {
+        return Err(refused(format!(
+            "a final-block flag of {} (the executor refuses this call)",
+            block.f
+        )));
+    }
+    let mut made = Vec::with_capacity(BLOCK_WORDS);
+    for i in M_WORD..BLOCK_WORDS {
+        made.push(
+            MemwWordRow::new(
+                MessageKind::Access,
+                key(i),
+                timestamp,
+                stamps[i],
+                words[i],
+                words[i],
+            )
+            .map_err(refused)?,
+        );
+        memory_state.write_bytes(key(i), words[i], WORD_BYTES as usize, timestamp);
+    }
+    let out = block.result();
+    for (i, &new) in out.iter().enumerate() {
+        made.push(
+            MemwWordRow::new(
+                MessageKind::Access,
+                key(i),
+                timestamp + 1,
+                stamps[i],
+                words[i],
+                new,
+            )
+            .map_err(refused)?,
+        );
+        memory_state.write_bytes(key(i), new, WORD_BYTES as usize, timestamp + 1);
+    }
+    if let Some(out) = lookups {
+        out.extend(made.iter().flat_map(MemwWordRow::bitwise_ops));
+    }
+    rows.memw.extend(made);
+    if rest {
+        rows.blake2b.push(super::super::blake2b::Blake2bOperation {
+            timestamp,
+            ptr,
+            block,
+        });
     }
     Ok(())
 }

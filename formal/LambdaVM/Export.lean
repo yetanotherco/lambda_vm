@@ -5,8 +5,8 @@ public meta import Clean.Circuit.Json
 
 /-!
 Exports the operations of each modeled chip as JSON, for the differential check against the
-Rust prover (`prover/src/tests/lean_diff.rs`). Variables are numbered in `Row` field order,
-which is the Rust column order.
+Rust prover (`prover/src/tests/lean_diff.rs`), and the bus IDs of the verifier proofs. Variables
+are numbered in `Row` field order, which is the Rust column order.
 
 BITWISE has no row circuit: its export is the table size, the size of every static lookup
 channel, and a sample of the table: the precomputed columns of `Bitwise.row i` and the message
@@ -114,6 +114,14 @@ meta def exportDecode : IO Unit := do
   IO.FS.writeFile "export/decode.json" json.compress
   IO.println "wrote export/decode.json"
 
+/-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
+meta def exportBusIds : IO Unit := do
+  let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "COMMIT",
+    "BYTE_ALU", "ALU"]
+  let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
+  IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
+  IO.println "wrote export/bus_ids.json"
+
 public meta def main : IO Unit := do
   exportCircuit "lt" LT.main
   exportCircuit "eq" EQ.main
@@ -128,3 +136,4 @@ public meta def main : IO Unit := do
   exportBitwise
   exportKeccakRc
   exportDecode
+  exportBusIds

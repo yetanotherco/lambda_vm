@@ -1,0 +1,10 @@
+{"ZERO": 8,
+ "MSB8": 6,
+ "MSB16": 7,
+ "IS_HALF": 1,
+ "IS_B20": 2,
+ "HWSL": 9,
+ "COMMIT": 21,
+ "BYTE_ALU": 24,
+ "ARE_BYTES": 0,
+ "ALU": 25}

@@ -10,9 +10,9 @@ use crate::vm::fast::FastExecutor;
 use crate::vm::flat_memory::{FlatLayout, FlatMemory};
 use crate::vm::history::NO_ACCESS;
 use crate::vm::instruction::execution::{
-    BN254_SYSCALL_NUMBER, BSWAP64_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER,
-    DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, JUMPDEST_SYSCALL_NUMBER,
-    KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
+    BLAKE2B_SYSCALL_NUMBER, BN254_SYSCALL_NUMBER, BSWAP64_SYSCALL_NUMBER,
+    DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
+    JUMPDEST_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
@@ -197,7 +197,9 @@ fn reg() -> impl Strategy<Value = u32> {
 /// The ecalls a random program makes, by number: every one whose operands
 /// cannot ask the host for a buffer of an arbitrary length (print, panic and
 /// Keccak-256 can: `ecalls_run_alike` bounds their lengths).
-const RANDOM_ECALLS: [i32; 13] = [64, 93, -2, -3, -4, -11, -12, -17, -23, -24, -30, -31, -32];
+const RANDOM_ECALLS: [i32; 14] = [
+    64, 93, -2, -3, -4, -6, -11, -12, -17, -23, -24, -30, -31, -32,
+];
 
 /// Any instruction word the decoder accepts, its fields at their edges; an
 /// ecall comes with the `addi a7, x0, n` that picks it.
@@ -657,16 +659,20 @@ fn the_bn254_budget_stops_every_fast_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_bn254_caps(caps.0, caps.1);
-        let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
-            }
-            Ok(())
-        })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        // The translated engine is Linux x86-64's alone.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+            translated.set_bn254_caps(caps.0, caps.1);
+            let r = (|| {
+                while translated.pc() != 0 {
+                    translated.advance_state(1 << 10)?;
+                }
+                Ok(())
+            })();
+            let (s, v) = stop(&translated, r);
+            out.push(("translated", s, v));
+        }
         out
     };
     let five = ecsm::bn254::mul(&g, &[5, 0, 0, 0]).unwrap();
@@ -772,16 +778,20 @@ fn the_jumpdest_budget_stops_every_loop_alike() {
         })();
         let (s, v) = stop(&lean, r);
         out.push(("lean", s, v));
-        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
-        translated.set_jumpdest_cap(cap);
-        let r = (|| {
-            while translated.pc() != 0 {
-                translated.advance_state(1 << 10)?;
-            }
-            Ok(())
-        })();
-        let (s, v) = stop(&translated, r);
-        out.push(("translated", s, v));
+        // The translated engine is Linux x86-64's alone.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+            translated.set_jumpdest_cap(cap);
+            let r = (|| {
+                while translated.pc() != 0 {
+                    translated.advance_state(1 << 10)?;
+                }
+                Ok(())
+            })();
+            let (s, v) = stop(&translated, r);
+            out.push(("translated", s, v));
+        }
         out
     };
     for cap in [6, 5] {
@@ -805,6 +815,141 @@ fn the_jumpdest_budget_stops_every_loop_alike() {
                     "{name}: {why}"
                 );
                 assert_eq!(*value, 0, "{name}: the refused call wrote nothing");
+            }
+        }
+    }
+}
+
+/// Three BLAKE2b calls on three copies of EIP-152's vector 5 (12 rounds,
+/// f = 1), each block in its own place: the program and the blocks' address.
+fn three_blake2_calls() -> (Elf, [u64; 3]) {
+    let block = crate::tests::blake2_tests::vector_block(12, true);
+    let extra: Vec<u8> = (0..3)
+        .flat_map(|_| block.words())
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let prologue: Vec<u64> = (1..32).map(|r| if r == 1 { 1 } else { r }).collect();
+    let calls = 3;
+    let extra_base = DATA_BASE + 8 * (prologue.len() + 2 * calls) as u64;
+    assert!(extra_base.is_multiple_of(8));
+    let blocks = std::array::from_fn(|n| extra_base + crate::blake2::BLOCK_BYTES * n as u64);
+    let mut regs = prologue;
+    let mut body = Vec::new();
+    for (n, &at) in blocks.iter().enumerate() {
+        let k = 31 + 2 * n as u64;
+        body.push(ld_data(10, k));
+        body.push(ld_data(17, k + 1));
+        body.push(0x73);
+        regs.extend([at, BLAKE2B_SYSCALL_NUMBER]);
+    }
+    (program(0x1000, &regs, &extra, &body), blocks)
+}
+
+/// ★ BLAKE2b calls on every engine loop alike: the reference, the fast
+/// engine's plain loop, its word history and lean stream (the prover's run)
+/// and, on Linux x86-64, the translated engine's state-only run (the
+/// cluster's count pass). Three calls of 12 rounds run to the end under caps
+/// of 3 calls and 36 rounds, each block's h the vector's answer; under 35
+/// rounds or 2 calls the third is refused by name before it writes or runs,
+/// every loop at the same cycle.
+#[test]
+fn the_blake2_budget_and_calls_run_on_every_loop_alike() {
+    let (elf, blocks) = three_blake2_calls();
+    let (want, _) = crate::tests::blake2_tests::eip152_cases()[1];
+    let want = want.result();
+    let old = crate::tests::blake2_tests::vector_block(12, true).h;
+    type Stop = (Result<(), String>, u64);
+    let h =
+        |m: &dyn Fn(u64) -> u64, at: u64| -> Vec<u64> { (0..8).map(|i| m(at + 8 * i)).collect() };
+    let runs = |caps: (u64, u64)| -> Vec<(&'static str, Stop, [Vec<u64>; 3])> {
+        let fresh = || {
+            let mut f = FastExecutor::new(&elf, vec![]).expect("the fast engine");
+            f.set_blake2_caps(caps.0, caps.1);
+            f
+        };
+        let stop = |f: &FastExecutor, r: Result<(), ExecutorError>| -> (Stop, [Vec<u64>; 3]) {
+            let read = |a: u64| GuestMemory::load_doubleword(f.memory(), a).unwrap();
+            (
+                (r.map_err(|e| error(&e)), f.cycles()),
+                blocks.map(|at| h(&read, at)),
+            )
+        };
+        let mut out = Vec::new();
+        let mut reference = Executor::new(&elf, vec![]).expect("the executor");
+        reference.set_blake2_caps(caps.0, caps.1);
+        let r = (|| {
+            while reference.resume_with_limit(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let read = |a: u64| reference.memory().load_doubleword(a).unwrap();
+        let values = blocks.map(|at| h(&read, at));
+        out.push(("reference", (r.map_err(|e| error(&e)), 0), values));
+        let mut plain = fresh();
+        let r = (|| {
+            while plain.resume_with_limit(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&plain, r);
+        out.push(("plain", s, v));
+        let mut words = fresh();
+        words.enable_word_history().unwrap();
+        let r = (|| {
+            while words.resume_word_history(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&words, r);
+        out.push(("word history", s, v));
+        let mut lean = fresh();
+        lean.enable_word_history().unwrap();
+        lean.enable_lean_stream().unwrap();
+        let r = (|| {
+            while lean.resume_word_lean(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&lean, r);
+        out.push(("lean", s, v));
+        // The translated engine is Linux x86-64's alone.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+            translated.set_blake2_caps(caps.0, caps.1);
+            let r = (|| {
+                while translated.pc() != 0 {
+                    translated.advance_state(1 << 10)?;
+                }
+                Ok(())
+            })();
+            let (s, v) = stop(&translated, r);
+            out.push(("translated", s, v));
+        }
+        out
+    };
+    for caps in [(3, 36), (3, 35), (2, 100)] {
+        let runs = runs(caps);
+        let (_, first, _) = &runs[1];
+        for (name, (result, cycles), values) in &runs {
+            assert_eq!(result, &first.0, "{caps:?}: {name} against the plain loop");
+            if *name != "reference" {
+                assert_eq!(
+                    *cycles, first.1,
+                    "{caps:?}: {name} stops at the plain loop's cycle"
+                );
+            }
+            assert_eq!(values[0], want, "{caps:?}: {name}: the first call's answer");
+            assert_eq!(
+                values[1], want,
+                "{caps:?}: {name}: the second call's answer"
+            );
+            if caps == (3, 36) {
+                assert_eq!(result, &Ok(()), "{name} at the caps");
+                assert_eq!(values[2], want, "{name} at the caps");
+            } else {
+                let why = result.as_ref().expect_err("the third call is refused");
+                assert!(
+                    why.contains("OverBudget { calls: 3, rounds: 36"),
+                    "{name}: {why}"
+                );
+                assert_eq!(values[2], old, "{name}: the refused call wrote nothing");
             }
         }
     }
@@ -1765,13 +1910,15 @@ proptest! {
 /// A program making every ECALL the executor accepts once, each with
 /// operands it accepts, then a halt: (number, x10, x11, x12, x13) a call.
 fn every_ecall_program() -> Elf {
-    let calls: [(u64, [u64; 4]); 8] = [
+    let calls: [(u64, [u64; 4]); 9] = [
         (64, [1, 0x2000, 24, 0]),
         (KECCAK256_SYSCALL_NUMBER, [0x2003, 150, 0x4000, 0]),
         (DMA_MEMCPY_SYSCALL_NUMBER, [0x7005, 0x2001, 77, 0]),
         (DMA_MEMSET_SYSCALL_NUMBER, [0x7108, 0x7100, 40, 0]),
         (ECREC_SYSCALL_NUMBER, [0x9000, 0x9100, 0x9200, 1]),
         (BSWAP64_SYSCALL_NUMBER, [0x0123_4567_89ab_cdef, 0, 0, 0]),
+        // A zero block: 0 rounds, f = 0.
+        (BLAKE2B_SYSCALL_NUMBER, [0xa000, 0, 0, 0]),
         (1, [0x2000, 0, 0, 0]),
         (64, [1, 0x7005, 9, 0]),
     ];
@@ -1802,8 +1949,8 @@ fn every_accepted_ecall_replays_to_its_log() {
         let (cycles, ecalls) = same_lean(&elf, vec![], FlatLayout::GUEST, &windows, 10_000, 3)
             .unwrap_or_else(|e| panic!("windows {windows:?}: {e}"));
         // The prologue, five loads, the call and the add a call, the halt.
-        assert_eq!(ecalls, 9, "windows {windows:?}: every call and the halt");
-        assert_eq!(cycles, 31 + 8 * 7 + 2, "windows {windows:?}");
+        assert_eq!(ecalls, 10, "windows {windows:?}: every call and the halt");
+        assert_eq!(cycles, 31 + 9 * 7 + 2, "windows {windows:?}");
     }
 }
 
@@ -1863,7 +2010,7 @@ fn a_replay_refuses_records_out_of_step() {
     let windows = lean_windows(&elf, 1 << 10);
     assert_eq!(windows.len(), 1);
     let h = &windows[0];
-    assert!(h.word_accesses.len() > 10 && h.groups.len() == 9);
+    assert!(h.word_accesses.len() > 10 && h.groups.len() == 10);
     replay_window(&elf, h).expect("the honest window replays");
     let refused = |what: &str, h: &crate::vm::history::WindowHistory| {
         let got = replay_window(&elf, h);

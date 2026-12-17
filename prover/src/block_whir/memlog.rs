@@ -487,7 +487,7 @@ fn proc_minor_faults() -> Option<u64> {
 }
 
 /// This process's resident set (`VmRSS`), on Linux.
-fn proc_rss_bytes() -> Option<usize> {
+pub(crate) fn proc_rss_bytes() -> Option<usize> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let kib: usize = status
         .lines()
