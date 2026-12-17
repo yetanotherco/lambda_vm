@@ -1682,8 +1682,8 @@ mod tests {
                 exact.gkr_sparse,
                 tight.bus_sparse,
                 exact.bus_sparse,
-                frame + 1280 + tight.total(),
-                if frame + 1280 + tight.total() <= 307_200 {
+                frame + crate::lfm::levels_file::FIXED_STATEMENT_CAP + tight.total(),
+                if frame + crate::lfm::levels_file::FIXED_STATEMENT_CAP + tight.total() <= 307_200 {
                     "DEPTH3"
                 } else {
                     "DEPTH4"
@@ -1788,11 +1788,12 @@ mod tests {
                     }
                 }
             }
+            let cap = crate::lfm::levels_file::FIXED_STATEMENT_CAP;
             println!(
-                "D3G {name} BOUNDFILE frame {frame} + cap 1280 + bound {} = {} vs line 307200: {} | actual {} margin {}",
+                "D3G {name} BOUNDFILE frame {frame} + cap {cap} + bound {} = {} vs line 307200: {} | actual {} margin {}",
                 bound.total(),
-                frame + 1280 + bound.total(),
-                if frame + 1280 + bound.total() <= 307_200 {
+                frame + cap + bound.total(),
+                if frame + cap + bound.total() <= 307_200 {
                     "DEPTH3"
                 } else {
                     "DEPTH4"

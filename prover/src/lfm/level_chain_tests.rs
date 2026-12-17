@@ -1119,7 +1119,7 @@ fn the_fixed_chain_wraps_no_earlier_than_level_3_under_the_guard() {
 
 /// D-ROUTE2-DEPTH3-GUARD test (f): the line's arithmetic. A body bound that puts the file exactly
 /// at the line wraps at level 3; one byte more goes to level 4. The constants are pinned: the frame
-/// is the two headers (18 B), the statement cap is 1,280 B (2,048 B under `route2-160`),
+/// is the two headers (18 B), the statement cap is 2,048 B,
 /// and the line is 307,200 B (614,400 B under `security-160`).
 #[test]
 fn the_depth3_line_is_inclusive_and_one_byte_over_is_depth_4() {
@@ -1129,11 +1129,7 @@ fn the_depth3_line_is_inclusive_and_one_byte_over_is_depth_4() {
         (FIXED_FILE_FRAME, FIXED_STATEMENT_CAP, FIXED_FILE_LINE),
         (
             18,
-            if cfg!(feature = "route2-160") {
-                2_048
-            } else {
-                1_280
-            },
+            2_048,
             if cfg!(feature = "security-160") {
                 614_400
             } else {
