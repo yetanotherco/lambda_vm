@@ -8176,3 +8176,7 @@ mod fixed_decision_tests {
         assert!(matches!(level1_kind(&plan), ChainKind::Bound(id) if id == *plan.id()));
     }
 }
+
+#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+#[path = "giant_leaf_poc.rs"]
+mod giant_leaf_poc;

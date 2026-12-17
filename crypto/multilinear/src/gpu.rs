@@ -5855,7 +5855,7 @@ pub struct NarrowStore {
 /// ([`pack_store`]): what [`upload_packed_store`] sends. A caller that sends
 /// the same columns more than once (a retired prepared stack's commit, then
 /// its opening) keeps it and packs once.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PackedStore {
     runs: Vec<crate::narrow::NarrowColumns>,
     lens: Vec<usize>,

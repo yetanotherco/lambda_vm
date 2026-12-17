@@ -420,10 +420,9 @@ fn derive(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     s0: &crate::block_whir::OwnedBlockStatement,
-    requested: crate::lfm::last_level::ProofCompression,
     expected: Option<crate::lfm::last_level::ProofCompression>,
-    committed: bool,
     ceiling: bool,
+    derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
 ) -> Result<Derived, String> {
     if ceiling && (!cfg!(feature = "route2-160") || s0.split.is_some()) {
         return Err("a ceiling entry requires a solo route2-160 shape".into());
@@ -455,21 +454,10 @@ fn derive(
     };
     let pages = elf_frame_pages(elf)?;
     check_stack_pages_from_elf(elf, &frame_pages(&frame), stack_pages)?;
-    // The chain is asked for the compression the entry's final is selected from (c5w3's: 5), so
-    // the c5w3 selector decides again here (the key build and `--check-key` alike).
-    let chain = || {
-        crate::lfm::levels::fixed_chain_with_final(
-            elf,
-            format,
-            s0.view(),
-            requested.requested(),
-            committed,
-        )
-    };
     let chain = if ceiling {
-        crate::lfm::whir_block::with_ceiling(chain)
+        crate::lfm::whir_block::with_ceiling(derive_chain)
     } else {
-        chain()
+        derive_chain()
     }?;
     if let Some(compression) = expected
         && chain.compression != compression
@@ -566,8 +554,47 @@ pub(super) fn build_entry_for(
     ),
     String,
 > {
+    build_entry_with_chain(
+        elf,
+        format,
+        s0,
+        expected,
+        committed,
+        ceiling,
+        block,
+        builder,
+        || {
+            crate::lfm::levels::fixed_chain_with_final(
+                elf,
+                format,
+                s0.view(),
+                requested.requested(),
+                committed,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_entry_with_chain(
+    elf: &[u8],
+    format: &crate::block_whir::BlockFormat,
+    s0: &crate::block_whir::OwnedBlockStatement,
+    expected: Option<crate::lfm::last_level::ProofCompression>,
+    committed: bool,
+    ceiling: bool,
+    block: u64,
+    builder: &[u8],
+    derive_chain: impl FnOnce() -> Result<crate::lfm::levels::FixedChain, String>,
+) -> Result<
+    (
+        crate::lfm::route2_key::FixedKeyEntry,
+        crate::lfm::levels::FixedChain,
+    ),
+    String,
+> {
     use crate::lfm::route2_key::{FixedKeyEntry, LevelRecord, Provenance, format_words};
-    let d = derive(elf, format, s0, requested, expected, committed, ceiling)?;
+    let d = derive(elf, format, s0, expected, ceiling, derive_chain)?;
     let (format_tag, format_full) = format_words(format);
     let levels: Vec<LevelRecord> = d
         .chain
@@ -657,15 +684,16 @@ pub(crate) fn load_entry(
         compression,
     )?;
     let s0 = crate::lfm::levels_file::statement_from_bytes(&e.last_level)?;
-    let d = derive(
-        elf,
-        format,
-        &s0,
-        compression,
-        Some(compression),
-        e.committed_final(),
-        e.ceiling,
-    )?;
+    // Request c5 when auditing c5w3 so the selector makes the same decision as enrollment.
+    let d = derive(elf, format, &s0, Some(compression), e.ceiling, || {
+        crate::lfm::levels::fixed_chain_with_final(
+            elf,
+            format,
+            s0.view(),
+            compression.requested(),
+            e.committed_final(),
+        )
+    })?;
     let named =
         |what: &str| format!("the entry's {what} is not its re-derivation's (KEY MISMATCH)");
     if d.elf_digest != elf_digest {

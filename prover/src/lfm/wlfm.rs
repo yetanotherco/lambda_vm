@@ -2423,6 +2423,40 @@ pub struct WlfmPrebuild {
 }
 
 impl WlfmPrebuild {
+    /// A resident diagnostic keeps the immutable host preparation. Copy the
+    /// columns for a fresh device commit using the current card's budget.
+    #[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+    pub(super) fn copy_closing_prebuild(&self) -> Self {
+        use rayon::prelude::*;
+
+        assert_eq!(self.artifacts.prep, WlfmPrep::Closing);
+        Self {
+            artifacts: self.artifacts.clone(),
+            prove_layouts: self.prove_layouts.clone(),
+            stacks: self.stacks.as_ref().map(|stacks| {
+                stacks
+                    .par_iter()
+                    .map(|stack| {
+                        let (columns, packed) = rayon::join(
+                            || stack.columns.par_iter().cloned().collect(),
+                            || stack.packed.clone(),
+                        );
+                        GroupStack {
+                            group: stack.group,
+                            tables: stack.tables.clone(),
+                            columns,
+                            packed,
+                        }
+                    })
+                    .collect()
+            }),
+            secs: 0.0,
+            split: [0.0; 3],
+            chip_prefixes: self.chip_prefixes.clone(),
+            chip_prefix_secs: 0.0,
+        }
+    }
+
     /// The artifacts as prepared: every field but the prepared stacks' views
     /// and, under [`WlfmPrep::Stacked`], the identity, which the commit
     /// settles (under [`WlfmPrep::Evaluated`] it is final here).

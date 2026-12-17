@@ -201,6 +201,32 @@ pub fn bind_and_publish(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLay
     bind(b, legs, layout, top, BlockBindings::ALL);
 }
 
+/// The fixed-leaf PoC joins verified Closing legs and republishes the full descriptor.
+#[cfg(all(test, feature = "route2-160", feature = "parallel"))]
+pub(crate) fn bind_fixed_leaf_join(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLayout) {
+    assert!(layout.has_sum);
+    assert_eq!(layout.desc_words, super::whir_block::R2_DESC_PUBLIC_WORDS);
+    assert!(legs.len() >= 2);
+    assert!(legs.iter().all(|leg| leg.publics.len() == layout.total()));
+    let first = &legs[0];
+    let mut sum = hinted_ext(b, &first.publics[layout.sum()]);
+    for leg in &legs[1..] {
+        for i in 0..layout.sum() {
+            assert_words_equal(b, &first.publics[i], &leg.publics[i]);
+        }
+        let share = hinted_ext(b, &leg.publics[layout.sum()]);
+        sum = b.eadd(sum, share);
+    }
+    let zero = b.ext_const(&FEE::zero());
+    b.assert_eq_ext(sum, zero);
+    emit_block_publishes(b, first, layout, None);
+    for i in 0..layout.desc_words {
+        let lanes = &first.publics[layout.desc(i)].lanes;
+        let word = b.pack_word(core::array::from_fn(|lane| lanes[lane]));
+        b.public(word);
+    }
+}
+
 /// [`bind_and_publish`] under a weakened binding set — a mutation, test-only.
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) fn bind_and_publish_with(
