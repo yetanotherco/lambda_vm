@@ -224,6 +224,10 @@ pub struct LfmBuilder {
     /// Lane 134: under a gate, the cells known boolean whatever the witness (bit decompositions'
     /// bits): a select or cap read on them needs no gating.
     gate_bits: std::collections::HashSet<u64>,
+    /// Lane 134: under a gate, the cells known to hold `u32` lanes on an honest absent witness
+    /// (zero hints, decomposition halves, hash outputs, words packed or selected from them): a
+    /// hash input among them needs no gating.
+    gate_u32: std::collections::HashSet<u64>,
     /// Lane 134: every interned constant's address.
     const_addrs: std::collections::HashSet<u64>,
 }
@@ -619,6 +623,7 @@ impl LfmBuilder {
     pub(crate) fn set_gate(&mut self, p: Option<Felt>) {
         self.gate = None;
         self.gate_bits.clear();
+        self.gate_u32.clear();
         self.gate = p.map(|p| {
             let one = self.felt_const(FE::one());
             let omp = self.balu(BaseOp::Sub, one, p, None);
@@ -744,6 +749,16 @@ impl LfmBuilder {
     /// Conditional swap: `bit = 0 ⇒ (l, r)`; `bit = 1 ⇒ (r, l)`.
     pub fn select(&mut self, bit: Bit, l: Cell, r: Cell) -> (Cell, Cell) {
         let bit = self.gated_bit(bit);
+        let known = self.gate.is_some() && self.known_u32(l.0) && self.known_u32(r.0);
+        let (a, b) = self.select_raw(bit, l, r);
+        if known {
+            self.gate_u32.insert(a.0.0);
+            self.gate_u32.insert(b.0.0);
+        }
+        (a, b)
+    }
+
+    fn select_raw(&mut self, bit: Bit, l: Cell, r: Cell) -> (Cell, Cell) {
         self.read(bit.0);
         self.read(l.0);
         self.read(r.0);
@@ -786,7 +801,7 @@ impl LfmBuilder {
         self.read(x.0);
         let halves = [(self.alloc(), 0), (self.alloc(), 0)];
         if self.gate.is_some() {
-            self.gate_bits.extend(halves.iter().map(|(a, _)| a.0));
+            self.gate_u32.extend(halves.iter().map(|(a, _)| a.0));
         }
         self.push_instr(Instr::BitDec {
             input: x.0,
@@ -803,6 +818,9 @@ impl LfmBuilder {
     pub fn unpack(&mut self, c: Cell) -> [Felt; 4] {
         self.read(c.0);
         let outs = [self.alloc(), self.alloc(), self.alloc(), self.alloc()];
+        if self.gate.is_some() && self.known_u32(c.0) {
+            self.gate_u32.extend(outs.iter().map(|a| a.0));
+        }
         self.push_instr(Instr::Unpack {
             input: c.0,
             outs,
@@ -813,18 +831,9 @@ impl LfmBuilder {
 
     /// Assemble a word from four base cells.
     pub fn pack_word(&mut self, lanes: [Felt; 4]) -> Cell {
-        // Lane 134: under a gate a lane not known to be a `u32` (a decomposition's half, a
-        // constant) is taken as `lane · p`: unchanged at `p = 1`, zero when absent.
-        let lanes = match self.gate {
-            Some((p, _, _)) => lanes.map(|l| {
-                if self.gate_bits.contains(&l.0.0) || self.const_addrs.contains(&l.0.0) {
-                    l
-                } else {
-                    self.balu(BaseOp::Mul, l, p, None)
-                }
-            }),
-            None => lanes,
-        };
+        // Lane 134: under a gate, a word packed from known `u32` lanes is a known `u32` word
+        // (the hash inputs gate the others, `gate_word`).
+        let known = self.gate.is_some() && lanes.iter().all(|l| self.known_u32(l.0));
         for l in &lanes {
             self.read(l.0);
         }
@@ -834,7 +843,39 @@ impl LfmBuilder {
             out,
             mult: 0,
         });
+        if known {
+            self.gate_u32.insert(out.0);
+        }
         Cell(out)
+    }
+
+    /// Lane 134: whether `a` holds `u32` lanes on an honest absent witness.
+    fn known_u32(&self, a: Addr) -> bool {
+        self.gate_u32.contains(&a.0)
+            || self.gate_bits.contains(&a.0)
+            || self.const_addrs.contains(&a.0)
+    }
+
+    /// Lane 134: a hash input word under a gate: itself when known `u32`, else its lanes taken
+    /// as `lane · p` (unchanged at `p = 1`, zero when absent).
+    fn gate_word(&mut self, c: Cell) -> Cell {
+        let Some((p, _, _)) = self.gate else {
+            return c;
+        };
+        if self.known_u32(c.0) {
+            return c;
+        }
+        let lanes = self.unpack(c);
+        let lanes = lanes.map(|l| {
+            if self.known_u32(l.0) {
+                l
+            } else {
+                self.balu(BaseOp::Mul, l, p, None)
+            }
+        });
+        let w = self.pack_word(lanes);
+        self.gate_u32.insert(w.0.0);
+        w
     }
 
     /// Assemble an ext cell from its `EXT_DEGREE` coordinates: `(a0, a1, a2,
@@ -915,10 +956,10 @@ impl LfmBuilder {
         );
         let cv = match cv {
             B3Cv::Iv => super::instr::B3lCv::Iv,
-            B3Cv::Words(w) => super::instr::B3lCv::Words(w.map(|c| c.0)),
+            B3Cv::Words(w) => super::instr::B3lCv::Words(w.map(|c| self.gate_word(c).0)),
         };
         let block = match block {
-            B3Block::Lanes(w) => super::instr::B3lBlock::Lanes(w.map(|c| c.0)),
+            B3Block::Lanes(w) => super::instr::B3lBlock::Lanes(w.map(|c| self.gate_word(c).0)),
             B3Block::Felts(w) => super::instr::B3lBlock::Felts(w.map(|c| c.0)),
         };
         let mut op = super::instr::B3lOperands {
@@ -943,6 +984,10 @@ impl LfmBuilder {
         }
         let outs = op.outs.map(Cell);
         let rev = op.rev.as_ref().map(|r| r.outs.map(Cell));
+        if self.gate.is_some() {
+            self.gate_u32
+                .extend(outs.iter().chain(rev.iter().flatten()).map(|c| c.0.0));
+        }
         self.push_instr(Instr::B3l(Box::new(op)));
         (outs, rev)
     }
@@ -998,15 +1043,15 @@ impl LfmBuilder {
         );
         let cv = match cv {
             B2Cv::Iv => B2lCv::Iv,
-            B2Cv::Words(w) => B2lCv::Words(w.map(|c| c.0)),
+            B2Cv::Words(w) => B2lCv::Words(w.map(|c| self.gate_word(c).0)),
         };
         let halves = halves.map(|h| match h {
-            B2Half::Lanes(w) => B2lHalf::Lanes(w.map(|c| c.0)),
+            B2Half::Lanes(w) => B2lHalf::Lanes(w.map(|c| self.gate_word(c).0)),
             B2Half::Felts(w) => B2lHalf::Felts(w.map(|c| c.0)),
         });
         let (t, ctr) = match count {
             B2Count::Imm(t) => (t, None),
-            B2Count::Word { base, delta } => (u64::from(delta), Some(base.0)),
+            B2Count::Word { base, delta } => (u64::from(delta), Some(self.gate_word(base).0)),
         };
         let mut op = B2lOperands {
             outlen,
@@ -1039,6 +1084,16 @@ impl LfmBuilder {
             tail: op.tail.map(|(a, _)| Cell(a)),
             rev: op.rev.as_ref().map(|r| r.outs.map(Cell)),
         };
+        if self.gate.is_some() {
+            let cells: Vec<u64> = out
+                .words
+                .iter()
+                .chain(out.tail.iter())
+                .chain(out.rev.iter().flatten())
+                .map(|c| c.0.0)
+                .collect();
+            self.gate_u32.extend(cells);
+        }
         self.push_instr(Instr::B2l(Box::new(op)));
         out
     }
@@ -1062,6 +1117,10 @@ impl LfmBuilder {
     /// this sound.
     pub fn hint_word(&mut self, arena: ArenaId, index: u32) -> Cell {
         let out = self.alloc();
+        // Lane 134: an absent position's hints are zero words (honest), so `u32` lanes.
+        if self.gate.is_some() {
+            self.gate_u32.insert(out.0);
+        }
         self.push_instr(Instr::Hint {
             arena,
             index,
