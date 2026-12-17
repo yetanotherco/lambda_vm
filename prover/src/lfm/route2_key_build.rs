@@ -2008,12 +2008,14 @@ mod committed_tests {
         use crate::lfm::{
             route2_key_catalog::{FixedCatalog, authenticate_entry},
             route2_routing::R2Profile,
-            route2_shape_key::statement_for_shape,
+            route2_shape_key::representative,
         };
 
         let elf = include_bytes!("testdata/basic-program.elf");
         let format = BlockFormat::DEFAULT;
-        let statement = statement_for_shape(elf, &format, [1, 0, 0, 0, 1, 1], R2Profile::Tight)?;
+        // Eight full private-page tables put the small ELF's P opening in the envelope.
+        let statement =
+            representative(elf, &format, [1, 0, 0, 0, 1, 1], R2Profile::Tight, 128, &[])?;
         let mut entry = build_giant_entry(elf, &format, &statement, COMPRESSION, &[0, 1, 3], 0)?;
         let bytes = [entry.to_bytes()];
         let (audited, _) = load_entry(&bytes[0], elf, &format, COMPRESSION)?;

@@ -50,11 +50,12 @@ fn groups_for(tuple: [u8; 6], extra_finish: &[Table]) -> Vec<Vec<Table>> {
     groups
 }
 
-fn representative(
+pub(super) fn representative(
     elf: &[u8],
     format: &BlockFormat,
     tuple: [u8; 6],
     profile: R2Profile,
+    num_private_input_pages: usize,
     extra_finish: &[Table],
 ) -> Result<OwnedBlockStatement, String> {
     let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("shape key ELF: {e}"))?;
@@ -62,9 +63,8 @@ fn representative(
     let decoded = decode::decoded_for_verifier(elf, &parsed, &tag)
         .map_err(|e| format!("shape key decode: {e}"))?;
 
-    // Include one private page and a zero page. Prepared columns still come from the ELF.
+    // Include private input and a zero page. Prepared columns still come from the ELF.
     let genesis = Traces::page_configs_from_elf(&parsed);
-    let num_private_input_pages = 1;
     let max_pages = block_whir::max_block_pages(slot_plan::page_slots_total(), format);
     let mut runtime_page_ranges = Vec::new();
     let mut pages = Traces::page_configs_with_runtime(
@@ -209,7 +209,7 @@ pub(super) fn statement_for_shape(
     }
     let opts = super::proof::block_base_options_under(&format.zf);
     let admit = |extra_finish: &[Table]| {
-        let statement = representative(elf, format, tuple, profile, extra_finish)?;
+        let statement = representative(elf, format, tuple, profile, 1, extra_finish)?;
         super::levels_file::fixed_statement_capped(&statement)?;
         let frame = block_whir::block_frame(statement.view(), elf, &opts, format)
             .map_err(|e| format!("shape key frame: {e:?}"))?;
