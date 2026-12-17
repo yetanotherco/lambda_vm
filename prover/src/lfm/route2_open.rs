@@ -594,11 +594,7 @@ pub(crate) fn member_pieces(
 }
 
 /// A member contributes at most one contiguous piece to each polynomial of its group's stack.
-/// The 160-bit entry reserves a piece for each of the four polynomials.
-#[cfg(feature = "route2-160")]
 pub(crate) const MEMBER_PIECES: usize = crate::block_whir::slot_plan::MAXP;
-#[cfg(not(feature = "route2-160"))]
-pub(crate) const MEMBER_PIECES: usize = 2;
 
 /// Words a slot's member record takes: its first ordinal, then [`MEMBER_PIECES`] pieces
 /// `(poly, start, width)` (an absent slot's are zeros, as are unused pieces).
@@ -676,7 +672,7 @@ pub(crate) fn member_record_of(
     Ok(out)
 }
 
-#[cfg(all(test, feature = "route2-160"))]
+#[cfg(test)]
 #[test]
 fn route2_member_record_admits_a_piece_in_each_polynomial() {
     use crate::block_whir::slot_plan::SlotSchedule;

@@ -5027,7 +5027,7 @@ mod tests {
     /// statement, refuses the other's proof); a statement's arena with another same-tuple
     /// statement's opening record spliced in publishes another digest.
     /// ★ D-ROUTE2-OPENINGS piece 8b on the 51 v0.3.1 statements: every statement's member record
-    /// (each slot's ordinal and pieces from its group's layout) is within the entry's two pieces;
+    /// (each slot's ordinal and pieces from its group's layout) is within the entry's piece budget;
     /// a present slot's pieces cover exactly its kind's width and an absent slot's record is zero;
     /// ONE level-1 program a tuple publishes each statement's own descriptor v4 digest; same-tuple
     /// statements publish different digests, and one statement's arena with another's member record
@@ -5066,7 +5066,7 @@ mod tests {
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
             let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
-            let members = member_record(&frame, &schedule).expect("within two pieces");
+            let members = member_record(&frame, &schedule).expect("within the member piece budget");
             // Every present slot's pieces cover its kind's width; absent slots are zero.
             let b1 = crate::lfm::route2_descriptor::descriptor_of(&schedule).expect("b1");
             assert_eq!(
@@ -5228,7 +5228,7 @@ mod tests {
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
             let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
-            let members = member_record(&frame, &schedule).expect("within two pieces");
+            let members = member_record(&frame, &schedule).expect("within the member piece budget");
             let id = statement_identity(&[bytes.clone()]);
             let (_, digest, arena) =
                 descriptor_v4_with(&id, 0, &schedule, &routes, route_caps, &openings, &members)
@@ -5535,7 +5535,7 @@ mod tests {
             let schedule = slot_plan::slot_schedule(&frame).expect("schedule");
             let routes = stream_routes(&frame, &schedule).expect("within the caps");
             let openings = crate::lfm::route2_open::check_opening_shapes(&frame).expect("envelope");
-            let members = member_record(&frame, &schedule).expect("within two pieces");
+            let members = member_record(&frame, &schedule).expect("within the member piece budget");
             let id = statement_identity(&[bytes.clone()]);
             let (_, digest, arena) =
                 descriptor_v4_with(&id, 0, &schedule, &routes, route_caps, &openings, &members)
