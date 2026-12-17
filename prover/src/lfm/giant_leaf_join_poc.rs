@@ -26,7 +26,7 @@ pub(super) struct Block {
 
 impl Block {
     fn genuine_c5(&self) -> bool {
-        self.height == GIANT_C5_BLOCK
+        REQUESTED == ProofCompression::Five && self.height == GIANT_C5_BLOCK
     }
 
     pub fn from_env() -> Result<Self, String> {
@@ -299,6 +299,10 @@ fn check_refusals(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The test driver receives independently prepared leaves, output, timing, and cache."
+)]
 pub(super) fn prove(
     plan: &WhirBlockPlan,
     statement: &OwnedBlockStatement,
