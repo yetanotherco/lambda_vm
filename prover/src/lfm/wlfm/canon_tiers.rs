@@ -79,40 +79,54 @@ type Key = ([usize; NUM_CHIPS], bool);
 
 /// The chosen tier of every level program seen (by its rows).
 static CHOICE: Mutex<BTreeMap<Key, usize>> = Mutex::new(BTreeMap::new());
-/// The mode under trial while a level's tier is being chosen, and the rows the trial saw.
-static TRIAL: Mutex<Option<Mode>> = Mutex::new(None);
-static SEEN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
 /// One choice at a time.
 static CHOOSING: Mutex<()> = Mutex::new(());
+/// How long a format call waits for its level's tier before taking primary.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 thread_local! {
-    static IN_TRIAL: Cell<bool> = const { Cell::new(false) };
+    /// The mode under trial on this thread (a choice's shape builds), and the rows it saw.
+    static TRIAL: Cell<Option<Mode>> = const { Cell::new(None) };
+    static SEEN: std::cell::RefCell<Vec<ProgramRows>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn key(rows: &ProgramRows) -> Key {
     (rows.real, rows.lean_tail.is_some())
 }
 
-/// The mode for `rows`: its chosen tier, else the trial's (recording the rows), else primary.
+fn chosen_of(k: &Key) -> Option<usize> {
+    CHOICE.lock().expect("choice").get(k).copied()
+}
+
+/// The mode for `rows`: this thread's trial's (recording the rows), else its chosen tier. A
+/// format call ahead of its level's choice (a trace fill beside the prebuild) waits for it; past
+/// [`WAIT`], primary.
 fn mode(rows: &ProgramRows) -> Mode {
-    let k = key(rows);
-    if let Some(&i) = CHOICE.lock().expect("choice").get(&k) {
-        return Mode::Tier(i);
-    }
-    if let Some(m) = *TRIAL.lock().expect("trial") {
-        SEEN.lock().expect("seen").push(k);
+    if let Some(m) = TRIAL.with(Cell::get) {
+        SEEN.with(|s| s.borrow_mut().push(*rows));
         return m;
     }
-    Mode::Tier(0)
+    let k = key(rows);
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(i) = chosen_of(&k) {
+            return Mode::Tier(i);
+        }
+        if t0.elapsed() > WAIT {
+            eprintln!("CANON-TIERS wait timeout: primary for rows {:?}", rows.real);
+            return Mode::Tier(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Whether this thread is inside a choice (no nested choice).
 pub(crate) fn in_trial() -> bool {
-    IN_TRIAL.with(Cell::get)
+    TRIAL.with(Cell::get).is_some()
 }
 
-/// A guard over one level's choice: [`Choosing::trial`] runs a prebuild under a mode and returns
-/// the program rows it cut; [`Choosing::record`] fixes the tier for those rows.
+/// A guard over one level's choice: [`Choosing::trial`] runs a build on this thread under a mode
+/// and returns the program rows it cut; [`Choosing::record`] fixes the tier for those rows.
 pub(crate) struct Choosing {
     _g: std::sync::MutexGuard<'static, ()>,
 }
@@ -120,42 +134,29 @@ pub(crate) struct Choosing {
 impl Choosing {
     pub(crate) fn start() -> Self {
         Self {
-            _g: CHOOSING.lock().expect("choosing"),
+            _g: CHOOSING.lock().unwrap_or_else(|e| e.into_inner()),
         }
     }
 
-    pub(crate) fn trial<T>(&self, m: Mode, f: impl FnOnce() -> T) -> (T, Vec<Key>) {
-        SEEN.lock().expect("seen").clear();
-        *TRIAL.lock().expect("trial") = Some(m);
-        IN_TRIAL.with(|c| c.set(true));
+    pub(crate) fn trial<T>(&self, m: Mode, f: impl FnOnce() -> T) -> (T, Vec<ProgramRows>) {
+        SEEN.with(|s| s.borrow_mut().clear());
+        TRIAL.with(|c| c.set(Some(m)));
         let out = f();
-        IN_TRIAL.with(|c| c.set(false));
-        *TRIAL.lock().expect("trial") = None;
-        let mut seen = std::mem::take(&mut *SEEN.lock().expect("seen"));
-        seen.sort();
+        TRIAL.with(|c| c.set(None));
+        let mut seen = SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()));
         seen.dedup();
         (out, seen)
     }
 
-    /// Whether every one of `keys` already has its tier.
-    pub(crate) fn chosen(&self, keys: &[Key]) -> bool {
-        let c = CHOICE.lock().expect("choice");
-        keys.iter().all(|k| c.contains_key(k))
+    /// The tier already fixed for `rows`, if any.
+    pub(crate) fn chosen(&self, rows: &ProgramRows) -> Option<usize> {
+        chosen_of(&key(rows))
     }
 
-    pub(crate) fn record(&self, keys: &[Key], i: usize) {
-        let mut c = CHOICE.lock().expect("choice");
-        for k in keys {
-            c.insert(*k, i);
-        }
+    pub(crate) fn record(&self, rows: &ProgramRows, i: usize) {
+        CHOICE.lock().expect("choice").insert(key(rows), i);
     }
 }
-
-/// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
-pub const CANON_TIERS: bool = cfg!(feature = "canon-tiers");
-
-/// Steps of the ladder per octave (0.125 .. 8, then doubling).
-const STEPS: i32 = 8;
 
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [

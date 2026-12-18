@@ -972,12 +972,18 @@ fn canon_choose(
 ) -> Result<(), String> {
     use super::wlfm::canon_tiers::{self as ct, Mode};
     let choosing = ct::Choosing::start();
-    let (nat, keys) = choosing.trial(Mode::Natural, &prepare);
-    if keys.is_empty() || choosing.chosen(&keys) {
+    // The probe: the caller's own prebuild under the natural layout names the level's rows.
+    let (nat, seen) = choosing.trial(Mode::Natural, &prepare);
+    let Some(rows) = seen.first().copied() else {
+        return Ok(());
+    };
+    if choosing.chosen(&rows).is_some() {
         return Ok(());
     }
     let t0 = std::time::Instant::now();
-    // (groups, polys, last) of a prebuild.
+    let nat = nat?;
+    let rounds = nat.artifacts().rounds;
+    // (groups, polys, last) of a level's artifacts.
     let facts = |a: &WlfmArtifacts| -> Result<(usize, usize, bool), String> {
         let stacked = a.stacked_shapes(&a.airs())?;
         let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
@@ -991,11 +997,15 @@ fn canon_choose(
         };
         Ok((a.sizes.len(), polys, is_last))
     };
-    let (ng, np, nl) = facts(nat?.artifacts())?;
+    let (ng, np, nl) = facts(nat.artifacts())?;
+    drop(nat);
     let mut chosen = None;
     for i in 0..ct::RULE.len() {
-        let (pre, _) = choosing.trial(Mode::Tier(i), &prepare);
-        let (g, p, l) = facts(pre?.artifacts())?;
+        // Each candidate on the shape path alone (rows, no columns), on this thread.
+        let (b, _) = choosing.trial(Mode::Tier(i), || {
+            build_level_shape(&rows, rounds, (stop, index), last, kind)
+        });
+        let (g, p, l) = facts(&b?.artifacts)?;
         if g > ng || (index == 1 && p > np + 2) || (nl && !l) {
             continue;
         }
@@ -1003,7 +1013,7 @@ fn canon_choose(
         break;
     }
     let (i, forced) = chosen.map_or((ct::FORCED, true), |i| (i, false));
-    choosing.record(&keys, i);
+    choosing.record(&rows, i);
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.3}s)",
         ct::RULE[i].tag,
