@@ -127,7 +127,7 @@ enum MemoState {
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
 pub(super) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> v1 body id.
-pub(super) type DMap = Mutex<HashMap<u128, (u128, u32)>>;
+pub(super) type DMap = Mutex<IdMap<u128, (u128, u32)>>;
 
 /// Per-leaf flat output: bodies, word offsets, words.
 #[derive(Default)]
@@ -168,10 +168,31 @@ impl Fh {
     }
 }
 
+/// A hasher for keys that are already hashes (digests) or addresses: one multiply.
+#[derive(Default, Clone, Copy)]
+struct IdH(u64);
+impl std::hash::Hasher for IdH {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 = (self.0.rotate_left(8) ^ x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    fn write_u128(&mut self, v: u128) {
+        self.0 ^= v as u64 ^ (v >> 64) as u64;
+    }
+}
+type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdH>>;
+
 /// Outside run slots of one leaf, as `relocate` assigns them.
 struct Slots {
     v: Vec<(u64, u64, u64)>,
-    map: Option<HashMap<u64, (u64, u64)>>,
+    map: Option<IdMap<u64, (u64, u64)>>,
     ext: Vec<u64>,
 }
 impl Slots {
@@ -604,6 +625,88 @@ fn cut(
     Ok(out)
 }
 
+/// [`cut`] without reading the instructions: innermost scopes, and whole gaps (flagged), split at
+/// their hints by the fused pass.
+fn cut_raw(
+    n_instrs: usize,
+    marks: &[(usize, &'static str, bool)],
+) -> Result<Vec<(usize, usize, &'static str, bool)>, String> {
+    struct Node {
+        lo: usize,
+        hi: usize,
+        label: &'static str,
+        kids: Vec<usize>,
+    }
+    let mut nodes = vec![Node {
+        lo: 0,
+        hi: n_instrs,
+        label: "root",
+        kids: Vec::new(),
+    }];
+    let mut stack = vec![0usize];
+    for &(pos, label, enter) in marks {
+        if enter {
+            let id = nodes.len();
+            nodes.push(Node {
+                lo: pos,
+                hi: pos,
+                label,
+                kids: Vec::new(),
+            });
+            let parent = *stack.last().unwrap();
+            nodes[parent].kids.push(id);
+            stack.push(id);
+        } else {
+            let id = stack.pop().ok_or("unbalanced scopes")?;
+            nodes[id].hi = pos;
+        }
+    }
+    if stack.len() != 1 {
+        return Err("unclosed scopes".into());
+    }
+    let mut out = Vec::new();
+    let gap = |lo: usize,
+               hi: usize,
+               label: &'static str,
+               out: &mut Vec<(usize, usize, &'static str, bool)>| {
+        out.push((lo, hi, label, true));
+    };
+    // (node, next kid, where its own instructions resume)
+    let mut st: Vec<(usize, usize, usize)> = vec![(0, 0, 0)];
+    while let Some(top) = st.len().checked_sub(1) {
+        let (id, i, at) = st[top];
+        let n = &nodes[id];
+        if n.hi == n.lo {
+            st.pop();
+            continue;
+        }
+        if n.kids.is_empty() {
+            out.push((n.lo, n.hi, n.label, false));
+            st.pop();
+            continue;
+        }
+        if i < n.kids.len() {
+            let k = n.kids[i];
+            st[top].1 += 1;
+            let kn = &nodes[k];
+            if kn.hi == kn.lo {
+                continue;
+            }
+            if kn.lo > at {
+                gap(at, kn.lo, n.label, &mut out);
+            }
+            st[top].2 = kn.hi;
+            st.push((k, 0, kn.lo));
+        } else {
+            if n.hi > at {
+                gap(at, n.hi, n.label, &mut out);
+            }
+            st.pop();
+        }
+    }
+    Ok(out)
+}
+
 /// Shared state across blocks.
 pub(super) struct Ctx<'a> {
     pub(super) rom: &'a Rom,
@@ -637,6 +740,8 @@ pub(super) struct Stats {
     /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
     pub(super) emit_ms: f64,
     pub(super) post_ms: f64,
+    /// Post parts: selects + argument check, cut, B3L/B2L prefix, leaf bodies, recipes.
+    pub(super) post_parts: [f64; 5],
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
@@ -658,7 +763,7 @@ fn bodies_of(
     out.off.reserve(leaves.len() + 1);
     out.off.push(0);
     let mut val0s = Vec::with_capacity(leaves.len());
-    let mut local: HashMap<u128, (u128, u32)> = HashMap::new();
+    let mut local: IdMap<u128, (u128, u32)> = IdMap::default();
     for &(lo, hi, label) in leaves {
         let seg = &instrs[lo..hi];
         let b3 = b3_0 + b3_at[lo] as u64;
@@ -700,6 +805,130 @@ fn bodies_of(
         val0s.push(body.1);
     }
     Ok((out, val0s))
+}
+
+/// One fused pass over a part's leaves, each while it is in cache: the readers' one-output selects
+/// (`unread`), the gap's hints cut one a leaf, B3L / B2L row counts, the structural digest and the
+/// body (derive once per new digest). Returns the leaves flat, each body's first value word, the
+/// select outputs decided unread (relative to `first`), and the part's B3L / B2L rows.
+fn bodies_fused(
+    ctx: &Ctx<'_>,
+    instrs: &mut [Instr],
+    raw: &[(usize, usize, &'static str, bool)],
+    absolute: &[bool],
+    b3_0: u64,
+    b2_0: u64,
+    unread_of: &dyn Fn(Addr) -> bool,
+    first: u64,
+    new: &mut usize,
+) -> Result<(Flat, Vec<u32>, Vec<u64>, u64, u64), String> {
+    let mut rel = Rel::new(absolute);
+    let mut out = Flat::default();
+    out.off.push(0);
+    let mut val0s = Vec::new();
+    let mut unread = Vec::new();
+    let mut local: IdMap<u128, (u128, u32)> = IdMap::default();
+    let (mut n3, mut n2) = (0u64, 0u64);
+    let mut leaf = |lo: usize,
+                    hi: usize,
+                    label: &'static str,
+                    instrs: &[Instr],
+                    out: &mut Flat,
+                    val0s: &mut Vec<u32>,
+                    n3: &mut u64,
+                    n2: &mut u64|
+     -> Result<(), String> {
+        let seg = &instrs[lo..hi];
+        let (b3, b2) = (b3_0 + *n3, b2_0 + *n2);
+        let start = out.words.len();
+        let dg = leaf_shape(seg, &mut rel, b3, b2, &mut out.words);
+        for ins in seg {
+            match ins {
+                Instr::B3l(_) => *n3 += 1,
+                Instr::B2l(_) => *n2 += 1,
+                Instr::CapTable(_) => return Err("schedule v2: a cap table".into()),
+                _ => {}
+            }
+        }
+        let body = match local.get(&dg) {
+            Some(&b) => b,
+            None => {
+                let known = ctx.dmap.lock().unwrap().get(&dg).copied();
+                let b = match known {
+                    Some(b) => b,
+                    None => {
+                        *new += 1;
+                        let (h, dwords, body) =
+                            derive(seg, b3 as usize, b2 as usize, absolute, ctx.mask, label);
+                        if dwords[..] != out.words[start..] {
+                            return Err(format!(
+                                "{label}: the structural words differ from derive's: {:?} vs {dwords:?}",
+                                &out.words[start..]
+                            ));
+                        }
+                        let val0 = body.val0;
+                        ctx.rom
+                            .lock()
+                            .unwrap()
+                            .entry(h)
+                            .or_insert_with(|| Some(Arc::new(body)));
+                        ctx.dmap.lock().unwrap().insert(dg, (h, val0));
+                        (h, val0)
+                    }
+                };
+                local.insert(dg, b);
+                b
+            }
+        };
+        out.bodies.push(body.0);
+        out.off.push(out.words.len() as u32);
+        val0s.push(body.1);
+        Ok(())
+    };
+    for &(lo, hi, label, gap) in raw {
+        let range = &mut instrs[lo..hi];
+        for ins in range.iter() {
+            if let Instr::Select { out_l, out_r, .. } = ins {
+                for o in [out_l, out_r] {
+                    if unread_of(*o) {
+                        unread.push(o.0.wrapping_sub(first));
+                    }
+                }
+            }
+        }
+        one_output_selects(range, unread_of);
+        if !gap {
+            leaf(
+                lo, hi, label, instrs, &mut out, &mut val0s, &mut n3, &mut n2,
+            )?;
+            continue;
+        }
+        let mut i = lo;
+        while i < hi {
+            if matches!(instrs[i], Instr::Hint { .. }) {
+                leaf(
+                    i,
+                    i + 1,
+                    "hint",
+                    instrs,
+                    &mut out,
+                    &mut val0s,
+                    &mut n3,
+                    &mut n2,
+                )?;
+                i += 1;
+            } else {
+                let mut j = i + 1;
+                while j < hi && !matches!(instrs[j], Instr::Hint { .. }) {
+                    j += 1;
+                }
+                leaf(i, j, label, instrs, &mut out, &mut val0s, &mut n3, &mut n2)?;
+                i = j;
+            }
+        }
+    }
+    unread.sort_unstable();
+    Ok((out, val0s, unread, n3, n2))
 }
 
 fn b_prefix(instrs: &[Instr]) -> (Vec<u32>, Vec<u32>) {
@@ -759,37 +988,23 @@ fn record_group(
     st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
     let t_post = Instant::now();
     let mut instrs = piece.instrs;
-    if instrs.iter().any(|i| matches!(i, Instr::CapTable(_))) {
-        return Err("schedule v2: a cap table in a group".into());
-    }
     // The readers' one-output selects, from the group's own reads (no later part but the tail
-    // reads a group's cell; the tail's guard checks it).
+    // reads a group's cell; the tail's guard checks it): in the fused pass below.
     let reads = &piece.reads;
     let unread_of = |a: Addr| {
         a.0.checked_sub(first)
             .and_then(|k| reads.get(k as usize))
             .is_none_or(|&n| n == 0)
     };
-    let mut unread = Vec::new();
-    for ins in &instrs {
-        if let Instr::Select { out_l, out_r, .. } = ins {
-            for o in [out_l, out_r] {
-                if unread_of(*o) {
-                    unread.push(o.0 - first);
-                }
-            }
-        }
-    }
-    one_output_selects(&mut instrs, unread_of);
     // The declared-argument check: every read below the part is a release constant, address 0,
     // a carried root, an answer, or a front cell after the hinted ones.
-    let carried: HashMap<u64, u32> = args
+    let carried: IdMap<u64, u32> = args
         .carried
         .iter()
         .enumerate()
         .map(|(i, a)| (*a, i as u32))
         .collect();
-    let answers: HashMap<u64, u32> = args
+    let answers: IdMap<u64, u32> = args
         .answers
         .iter()
         .enumerate()
@@ -823,10 +1038,25 @@ fn record_group(
             }
         }
     }
-    let leaves = cut(&instrs, &marks)?;
-    let (p3, p2) = b_prefix(&instrs);
+    st.post_parts[0] += t_post.elapsed().as_secs_f64() * 1e3;
+    let tp = Instant::now();
+    let raw = cut_raw(instrs.len(), &marks)?;
+    st.post_parts[1] += tp.elapsed().as_secs_f64() * 1e3;
+    let tp = Instant::now();
     let mut new = 0usize;
-    let (per, val0s) = bodies_of(ctx, &instrs, &leaves, absolute, &p3, &p2, 0, 0, &mut new)?;
+    let (per, val0s, unread, n3, n2) = bodies_fused(
+        ctx,
+        &mut instrs,
+        &raw,
+        absolute,
+        0,
+        0,
+        &unread_of,
+        first,
+        &mut new,
+    )?;
+    st.post_parts[3] += tp.elapsed().as_secs_f64() * 1e3;
+    let tp = Instant::now();
     st.new_digests += new;
     st.leaves_emitted += per.len();
     st.instrs_emitted += instrs.len();
@@ -835,8 +1065,8 @@ fn record_group(
         off: Vec::with_capacity(per.len() + 1),
         recipes: Vec::new(),
         addrs: piece.end_addr - first,
-        b3: *p3.last().unwrap() as u64,
-        b2: *p2.last().unwrap() as u64,
+        b3: n3,
+        b2: n2,
         outputs: outputs
             .iter()
             .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
@@ -866,6 +1096,7 @@ fn record_group(
         }
         rec.off.push(rec.recipes.len() as u32);
     }
+    st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
     *spare = Some((instrs, piece_reads));
@@ -1121,6 +1352,9 @@ pub(super) fn schedule_of_v2(
         st.new_digests += gst.new_digests;
         st.emit_ms += gst.emit_ms;
         st.post_ms += gst.post_ms;
+        for k in 0..5 {
+            st.post_parts[k] += gst.post_parts[k];
+        }
         if st.first_diff.is_none() {
             st.first_diff = gst.first_diff.clone();
         }
@@ -1551,7 +1785,7 @@ mod tests {
         let check: bool = std::env::var("S2_CHECK").map_or(true, |v| v != "0");
         let mask = mult_mask();
         let rom: Rom = Mutex::new(HashMap::new());
-        let dmap: DMap = Mutex::new(HashMap::new());
+        let dmap: DMap = Mutex::new(IdMap::default());
         let memo: Memo = Mutex::new(HashMap::new());
         let scratch = Mutex::new(Vec::new());
         let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
@@ -1666,8 +1900,13 @@ mod tests {
                     }
                     let s = &best.1;
                     println!(
-                        "S2 SCALE {block} workers {w}: total {:.2} ms groups {:.2} | missed groups: emit sum {:.1} ms post sum {:.1} ms (instrs {})",
-                        s.total_ms, s.groups_ms, s.emit_ms, s.post_ms, s.instrs_emitted
+                        "S2 SCALE {block} workers {w}: total {:.2} ms groups {:.2} | missed groups: emit sum {:.1} ms post sum {:.1} ms (selects+args / cut / prefix / bodies / recipes {:.1?}) (instrs {})",
+                        s.total_ms,
+                        s.groups_ms,
+                        s.emit_ms,
+                        s.post_ms,
+                        s.post_parts,
+                        s.instrs_emitted
                     );
                 }
             }

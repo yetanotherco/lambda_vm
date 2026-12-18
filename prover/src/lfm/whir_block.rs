@@ -2580,7 +2580,7 @@ impl WhirBlockPlan {
         }
         for &t in tables {
             let name = refs[t].name();
-            let fam = name.split('[').next().unwrap_or(name);
+            let fam = name.split(['[', ':']).next().unwrap_or(name);
             let page = t
                 .checked_sub(first_page)
                 .filter(|_| fam.starts_with("PAGE"));

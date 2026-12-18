@@ -350,7 +350,7 @@ impl ShapeTable {
         for &t in tables {
             let air = refs[t];
             let name = air.name();
-            let kind = name.split('[').next().unwrap_or(name);
+            let kind = name.split(['[', ':']).next().unwrap_or(name);
             let (w, h) = shapes[t];
             let Some(entry) = self.shapes.get(&(kind.to_string(), w, h)) else {
                 S2_SHAPE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
