@@ -2739,6 +2739,8 @@ mod tests {
         let mut fails = Vec::new();
         for (j, (block, elf_path, proof)) in jobs.iter().enumerate() {
             let elf = std::fs::read(elf_path).expect("elf");
+            // The map holds `&'static`: `*` copies it out with its own lifetime.
+            #[allow(clippy::explicit_auto_deref)]
             let table: &'static ShapeTable = *tables.entry(elf_path.clone()).or_insert_with(|| {
                 Box::leak(Box::new(
                     ShapeTable::from_release(&elf).expect("shape table"),
@@ -3021,6 +3023,8 @@ mod tests {
             let elf = elfs
                 .entry(elf_path.clone())
                 .or_insert_with(|| std::fs::read(elf_path).expect("elf"));
+            // The map holds `&'static`: `*` copies it out with its own lifetime.
+            #[allow(clippy::explicit_auto_deref)]
             let table: &'static ShapeTable = *tables.entry(elf_path.clone()).or_insert_with(|| {
                 Box::leak(Box::new(
                     ShapeTable::from_release(elf).expect("shape table"),
