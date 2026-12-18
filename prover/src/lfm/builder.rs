@@ -762,6 +762,31 @@ impl LfmBuilder {
         (Cell(out_l), Cell(out_r))
     }
 
+    /// `bit ? r : l` alone: the first output of [`Self::select`], chosen by the emitter. In a lean
+    /// program it is the one-output select (`Instr::Mux`) whatever reads it, so an instruction's
+    /// kind never depends on its readers; elsewhere a select whose second output nothing reads.
+    /// Both output addresses are taken either way, so the program is the one `finish`'s
+    /// one-output pass made of a read `select(..).0`.
+    pub fn mux(&mut self, bit: Bit, l: Cell, r: Cell) -> Cell {
+        if !self.b3_lean {
+            return self.select(bit, l, r).0;
+        }
+        let bit = self.gated_bit(bit);
+        self.read(bit.0);
+        self.read(l.0);
+        self.read(r.0);
+        let out = self.alloc();
+        let _unused = self.alloc();
+        self.push_instr(Instr::Mux {
+            bit: bit.0,
+            out,
+            in_l: l.0,
+            in_r: r.0,
+            mult: 0,
+        });
+        Cell(out)
+    }
+
     /// Canonical 64-bit decomposition; returns the low `nbits` bits as cells
     /// (low-to-high). Only these become memory cells; all 64 bits exist as
     /// constrained witness columns either way.

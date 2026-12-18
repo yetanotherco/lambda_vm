@@ -646,8 +646,8 @@ fn emit_counted_steps(
             at += relation.halves();
             let (old_p, old_q) = running[a];
             running[a] = (
-                b.select(a_k, old_p.as_cell(), p.as_cell()).0.as_ext(),
-                b.select(a_k, old_q.as_cell(), q.as_cell()).0.as_ext(),
+                b.mux(a_k, old_p.as_cell(), p.as_cell()).as_ext(),
+                b.mux(a_k, old_q.as_cell(), q.as_cell()).as_ext(),
             );
             if live && heights[a] == step.parent + relation.layers() {
                 let reached: Vec<Ext> = match relation {
@@ -663,7 +663,7 @@ fn emit_counted_steps(
         state = mux_squeezed_state(b, a_k, &state, &fresh);
         for (x, f) in padded.iter_mut().zip(fresh_point) {
             let _s = super::builder::census_hook::Scope::new("counted_pad_sel");
-            *x = b.select(a_k, x.as_cell(), f.as_cell()).0.as_ext();
+            *x = b.mux(a_k, x.as_cell(), f.as_cell()).as_ext();
         }
     }
     *transcript = WhirTranscript::from_squeezed_state(state);
