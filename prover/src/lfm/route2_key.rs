@@ -1753,16 +1753,19 @@ pub(crate) mod tests {
         // suite's profile byte): a version-8 entry (no profile byte) the same way. Versions 9
         // (128-bit) / 11 (160-bit), route 2 pair: level 1 reads every group's label from the
         // descriptor's LABEL record, so a version-7 / version-10 entry is refused the same way.
+        // Versions 21 (128-bit) / 26 (160-bit): design B's emitters move every level program, so
+        // every earlier entry (12 / 11) is refused the same way.
         assert_eq!(
             KEY_VERSION,
             if cfg!(feature = "blake2b-320") {
-                11
+                26
             } else {
-                12
+                21
             }
         );
-        let next_unsupported = 21;
-        for other in [KEY_VERSION - 1, next_unsupported] {
+        let next_unsupported = 31;
+        let earlier = if cfg!(feature = "blake2b-320") { 11 } else { 12 };
+        for other in [KEY_VERSION - 1, earlier, next_unsupported] {
             let mut v = bytes.clone();
             v[4] = other;
             assert!(

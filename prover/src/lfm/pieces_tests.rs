@@ -33,6 +33,11 @@ use super::wlfm::{ChipCuts, ProgramRows, table_rows, wlfm_chunk_log};
 struct Parts {
     source: LfmProgramSource,
     raw: Vec<Vec<Instr>>,
+    /// Each part's end address, as the builder handed addresses out: a part
+    /// may hold addresses no instruction writes (the witness-multiplicity
+    /// sink at 0, a one-output select's unused second address), so its span
+    /// is not its write count.
+    ends: Vec<u64>,
     declared: Vec<Vec<u64>>,
     b3_lean: bool,
 }
@@ -41,10 +46,12 @@ fn parts_of(plan: &WhirBlockPlan) -> Parts {
     let mut b = plan.closed_block_builder();
     let b3_lean = b.b3_lean();
     let mut raw = Vec::new();
+    let mut ends = Vec::new();
     let mut declared = Vec::new();
     let mut at = 0usize;
     plan.emit_closed_block_parts(&mut b, |b, part| {
         raw.push(b.instrs()[at..].to_vec());
+        ends.push(b.next_addr());
         at = b.instrs().len();
         declared.push(match part {
             ClosedPart::Group { outputs, .. } => outputs
@@ -59,27 +66,22 @@ fn parts_of(plan: &WhirBlockPlan) -> Parts {
     Parts {
         source: b.finish(),
         raw,
+        ends,
         declared,
         b3_lean,
     }
 }
 
-/// Pieces of the parts' instructions: each one's addresses (dense, in
-/// order), and its reads recounted as the builder counts them, its own by
-/// address and those below it by cell.
-fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
+/// Pieces of the parts' instructions: each one's addresses (in order, up to
+/// its end as the builder handed them out), and its reads recounted as the
+/// builder counts them, its own by address and those below it by cell.
+fn split(raw: &[Vec<Instr>], ends: &[u64]) -> Vec<SealedPiece> {
+    assert_eq!(raw.len(), ends.len(), "one end address a part");
     let mut first = 0u64;
     let mut out = Vec::new();
     let mut buf = Vec::new();
-    for instrs in raw {
-        let mut writes = 0u64;
-        for i in instrs {
-            buf.clear();
-            i.writes_into(&mut buf);
-            writes += buf.len() as u64;
-        }
-        let end = first + writes;
-        let mut reads = vec![0u64; writes as usize];
+    for (instrs, &end) in raw.iter().zip(ends) {
+        let mut reads = vec![0u64; (end - first) as usize];
         let mut outside: BTreeMap<u64, u64> = BTreeMap::new();
         for i in instrs {
             buf.clear();
@@ -192,7 +194,7 @@ fn fixture_of(plan: &super::whir_block::WhirBlockPlan) -> Fixture {
         "the parts are the closed program's stream"
     );
     drop(closed);
-    let pieces = split(&parts.raw);
+    let pieces = split(&parts.raw, &parts.ends);
     // The recount is the builder's: each cell's reads, its piece's and the
     // later pieces', are the builder's count.
     let mut total = vec![0u64; program.num_addrs as usize];
@@ -1362,7 +1364,7 @@ fn sealed_pieces_are_the_unsealed_program() {
     assert_eq!(b.next_addr(), parts.source.num_addrs);
     assert_eq!(b.emitted(), parts.source.instrs.len());
     assert_eq!(b.arena_schema().lens, parts.source.arena_schema.lens);
-    let split = split(&parts.raw);
+    let split = split(&parts.raw, &parts.ends);
     assert_eq!(sealed.len(), split.len());
     for (k, (s, p)) in sealed.iter().zip(&split).enumerate() {
         assert_eq!(
@@ -2271,7 +2273,7 @@ fn check_emitter_properties(plan: &WhirBlockPlan, fixture: &str) -> bool {
         arena_schema: parts.source.arena_schema.clone(),
         public_len: parts.source.public_len,
     });
-    let pieces = split(&parts.raw);
+    let pieces = split(&parts.raw, &parts.ends);
     let starts = starts_of(&program, &parts.raw);
     let counts = plan.count_closed_block_parts(1).expect("the count pass");
     let predicted = super::pieces::plan_pieces(&counts, parts.b3_lean).expect("the plan");
