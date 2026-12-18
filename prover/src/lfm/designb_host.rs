@@ -2976,6 +2976,35 @@ mod tests {
                     private: 0,
                 });
             }
+            // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
+            // passes the stack, so its last part can hold a column that fills its whole stack.
+            const R16X8: [u64; 8] = [16; 8];
+            const R16X16: [u64; 16] = [16; 16];
+            const R16X26: [u64; 26] = [16; 26];
+            const R31X5: [u64; 5] = [31; 5];
+            const R1X26: [u64; 26] = [1; 26];
+            const R2X13: [u64; 13] = [2; 13];
+            for (runtime, private) in [
+                (&R16X8[..], 0usize),
+                (&R16X16[..], 64),
+                (&R16X26[..], 144),
+                (&R31X5[..], 31),
+                (&R1X26[..], 9),
+                (&R2X13[..], 0),
+                (&[][..], 144),
+                (&[][..], 100),
+            ] {
+                for h in [8, 16] {
+                    v.push(Spec::Slot {
+                        cpu: 13,
+                        krnd: 1,
+                        ecdas: 3,
+                        h,
+                        runtime,
+                        private,
+                    });
+                }
+            }
             // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
             // constant (absolute in the body), else a literal slot: both variants, every height.
             for cpu in [1usize, 2, 4, 8, 16, 32] {
