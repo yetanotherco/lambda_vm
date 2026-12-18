@@ -313,7 +313,17 @@ fn join_builder(
         return Err("the join's leaf word count disagrees with the child layout".into());
     }
     let digested = joins_digested_leaves(children)?;
-    let mut b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
+    let b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
+    // PoC (review B2 on two cards): the join of statement-bound leaves takes witness
+    // multiplicities as every level of today's chain does (`levels::levers_bound`), so it
+    // reserves the sink as `wlfm_leg::child_leg_builder` does. Last option: address 0.
+    let mut b = if children.iter().all(|c| c.artifacts.bound.is_some())
+        && levels::level1_witness_mult_on()
+    {
+        b.with_witness_mult()
+    } else {
+        b
+    };
     let mut legs = Vec::with_capacity(children.len());
     let mut digests = Vec::new();
     for child in children {
