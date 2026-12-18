@@ -59,42 +59,46 @@ pub(crate) const KEY_MAGIC: &[u8; 4] = b"R2FK";
 /// identity moves.
 /// 12 (128-bit suite): suite tag, expanded typed slots and routes, profiles and a stamped level
 /// shape.
+/// 21-25 (128-bit suite) / 26-30 (160-bit suite), every entry kind at once: design B's emitters
+/// (the stacked opening's weight as a prefix tree, the emitter's one-output selects) move every
+/// level program and recorded identity of every entry. The kinds' earlier versions (128: 12, 16,
+/// 17, 18, 20; 160: 11, 13, 14, 15, 19) are refused by their version.
 #[cfg(not(feature = "blake2b-320"))]
-pub(crate) const KEY_VERSION: u8 = 12;
+pub(crate) const KEY_VERSION: u8 = 21;
 #[cfg(feature = "blake2b-320")]
-pub(crate) const KEY_VERSION: u8 = 11;
+pub(crate) const KEY_VERSION: u8 = 26;
 /// A committed terminal shape with a joint prefix opening.
 const COMMITTED_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    14
+    27
 } else {
-    16
+    22
 };
 /// The evaluated ceiling entry keeps its original format.
 const EVALUATED_CEILING_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    13
+    28
 } else {
-    18
+    23
 };
 /// The ceiling entry version with joint committed finals.
 const CEILING_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    15
+    29
 } else {
-    17
+    24
 };
 /// A committed fixed join with the original, ordered group partition.
 const GIANT_KEY_VERSION: u8 = if cfg!(feature = "blake2b-320") {
-    19
+    30
 } else {
-    20
+    25
 };
 const CEILING_FLAG: u8 = 1;
 const COMMITTED_FLAG: u8 = 2;
 /// The other suite's entry version: an entry of that version is refused by the suite's name, before
 /// anything else is parsed.
 #[cfg(not(feature = "blake2b-320"))]
-const OTHER_SUITE: (&[u8], &str) = (&[11, 13, 14, 15, 19], "160-bit (BLAKE2b-320, quartic)");
+const OTHER_SUITE: (&[u8], &str) = (&[26, 27, 28, 29, 30], "160-bit (BLAKE2b-320, quartic)");
 #[cfg(feature = "blake2b-320")]
-const OTHER_SUITE: (&[u8], &str) = (&[12, 16, 17, 18, 20], "128-bit (BLAKE3, cubic)");
+const OTHER_SUITE: (&[u8], &str) = (&[21, 22, 23, 24, 25], "128-bit (BLAKE3, cubic)");
 /// The suite an entry belongs to, written after the version and compared during parsing.
 #[cfg(not(feature = "blake2b-320"))]
 pub(crate) const KEY_SUITE: &[u8] = b"lambda-vm/route2-fixed-key/suite/32-byte-nodes\0";
