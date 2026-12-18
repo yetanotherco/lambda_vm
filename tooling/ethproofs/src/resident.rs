@@ -52,6 +52,15 @@ pub struct ResidentProver {
     replacements: Vec<Instant>,
     /// The budget's alert was logged and no replacement happened since.
     budget_alerted: bool,
+    /// The current session has proved a block. Its first block pays the
+    /// process's one-time setup, so it is a warm-up block: proved, not
+    /// reported.
+    warm: bool,
+    /// Shared with the fetcher: the next block the prover takes will be a
+    /// fresh session's first, so its queued status is held back.
+    warmup_next: Arc<AtomicBool>,
+    /// Off for a single requested block, which is always reported.
+    skip_warmup: bool,
 }
 
 pub(crate) struct Proof {
@@ -91,12 +100,17 @@ impl ResidentProver {
             session: None,
             replacements: Vec::new(),
             budget_alerted: false,
+            warm: false,
+            warmup_next: Arc::new(AtomicBool::new(true)),
+            skip_warmup: true,
         };
         prover.restart()?;
         Ok(prover)
     }
 
     fn restart(&mut self) -> Result<(), String> {
+        self.warm = false;
+        self.set_warmup_next(true);
         drop(self.session.take());
         // Each session numbers its outputs from 001: an output a dead session
         // published but never reported would refuse the next session's block
@@ -109,13 +123,34 @@ impl ResidentProver {
         Ok(())
     }
 
-    pub(crate) fn prove(&mut self, input: &Path, timeout: Duration) -> Result<Proof, String> {
-        let input = std::path::absolute(input)
-            .map_err(|e| format!("cannot resolve the private input path: {e}"))?;
-        let input = input
-            .to_str()
-            .filter(|path| !path.contains(['\n', '\r']))
-            .ok_or("resident input paths must be UTF-8 without line breaks")?;
+    /// Whether the next block the prover takes will be a fresh session's
+    /// first (read by the fetcher, which holds that block's queued post).
+    pub(crate) fn warmup_next(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.warmup_next)
+    }
+
+    /// Readies a session for the next block: replaces one that lost its card
+    /// or starts one when there is none. Whether that block is the session's
+    /// first, a warm-up block that pays the process's one-time setup.
+    pub(crate) fn next_block(&mut self) -> Result<bool, String> {
+        self.ready_session()?;
+        self.set_warmup_next(false);
+        Ok(self.skip_warmup && !self.warm)
+    }
+
+    /// Reports every block, the first included (the single-block mode).
+    pub fn reporting_every_block(mut self) -> Self {
+        self.skip_warmup = false;
+        self.set_warmup_next(false);
+        self
+    }
+
+    fn set_warmup_next(&self, cold: bool) {
+        self.warmup_next
+            .store(self.skip_warmup && cold, Ordering::SeqCst);
+    }
+
+    fn ready_session(&mut self) -> Result<(), String> {
         if self.session.as_ref().is_some_and(Session::lost_card) && self.may_replace() {
             eprintln!("Resident prover lost its card after its last block: starting a fresh one");
             drop(self.session.take());
@@ -123,6 +158,30 @@ impl ResidentProver {
         if self.session.is_none() {
             self.restart()?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn prove(&mut self, input: &Path, timeout: Duration) -> Result<Proof, String> {
+        let result = self.prove_block(input, timeout);
+        if result.is_ok() {
+            self.warm = true;
+        }
+        // A failed first block leaves the session cold, and a session that
+        // lost its card is replaced before the next block: either way the
+        // next block is a warm-up block.
+        let cold = !self.warm || self.session.as_ref().is_none_or(Session::lost_card);
+        self.set_warmup_next(cold);
+        result
+    }
+
+    fn prove_block(&mut self, input: &Path, timeout: Duration) -> Result<Proof, String> {
+        let input = std::path::absolute(input)
+            .map_err(|e| format!("cannot resolve the private input path: {e}"))?;
+        let input = input
+            .to_str()
+            .filter(|path| !path.contains(['\n', '\r']))
+            .ok_or("resident input paths must be UTF-8 without line breaks")?;
+        self.ready_session()?;
         let session = self.session.as_mut().unwrap();
         match session.prove(input, timeout) {
             Ok(Ok(proof)) => Ok(proof),
