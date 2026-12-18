@@ -45,11 +45,18 @@ pub(crate) fn release_key() -> Result<Option<&'static ReleaseKey>, String> {
     static KEY: OnceLock<Result<Option<ReleaseKey>, String>> = OnceLock::new();
     KEY.get_or_init(|| match std::env::var(KEY_ENV) {
         Ok(path) => {
+            let t = std::time::Instant::now();
             let bytes = std::fs::read(&path)
                 .map_err(|e| format!("the design B release key {path}: {e}"))?;
             let rom =
                 parse_rom(&bytes).map_err(|e| format!("the design B release key {path}: {e}"))?;
             let facts = rom.par_iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+            eprintln!(
+                "DBV KEY: the release key read in {:.0} ms ({} bodies; ids, order and digest \
+                 checked; made once a process)",
+                t.elapsed().as_secs_f64() * 1e3,
+                rom.len()
+            );
             Ok(Some(ReleaseKey {
                 rom,
                 facts,
