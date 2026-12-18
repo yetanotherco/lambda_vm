@@ -1560,9 +1560,8 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
     let (elf, statement) = super::whir_block::words_tests::level_1_fixture_statement_ungoverned();
     // The digest the leg publishes, by the host's rule (`digest_of_values`: the send counts left
     // out under witness multiplicities, as the leg leaves them out).
-    let digest_words =
-        super::wlfm::digest_of_values(&w.artifacts, &w.tables, &w.points, &w.values)
-            .expect("the digest");
+    let digest_words = super::wlfm::digest_of_values(&w.artifacts, &w.tables, &w.points, &w.values)
+        .expect("the digest");
     let top = w.plan.top_layout().total();
     let mut words: Vec<(u32, super::LfmWord)> = (0..top)
         .map(|i| (i as u32, super::word::base_word(FE::zero())))
@@ -2273,7 +2272,11 @@ fn the_join_holds_the_sink_unwritten_and_unread() {
         let mut hand = Hand::new(&b);
         let l = b.hint_word(arena, 0);
         let r = b.hint_word(arena, 1);
-        assert_eq!(l.addr().0, u64::from(sink), "the first cell, past the sink if any");
+        assert_eq!(
+            l.addr().0,
+            u64::from(sink),
+            "the first cell, past the sink if any"
+        );
         b.public(l);
         if read_sink == Some(0) {
             b.public(Cell(Addr(0)));
@@ -2291,7 +2294,9 @@ fn the_join_holds_the_sink_unwritten_and_unread() {
     let mut hand = hand_of(false, None);
     hand.sink = true;
     let (whole, written) = hand.verdicts(|_, _| {}, None);
-    println!("SINK a front that writes address 0, under the rule: whole {whole:?} · pieces {written:?}");
+    println!(
+        "SINK a front that writes address 0, under the rule: whole {whole:?} · pieces {written:?}"
+    );
     assert!(
         matches!(&written, Err(Refusal::Piece(why))
             if why.contains("witness multiplicities: the front writes address 0, the sink")),
@@ -2315,7 +2320,9 @@ fn the_join_holds_the_sink_unwritten_and_unread() {
         assert!(
             matches!(
                 read,
-                Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr: 0 }))
+                Err(Refusal::Admission(LfmViolation::ReadOfUnwritten {
+                    addr: 0
+                }))
             ),
             "piece {k}: {read:?}"
         );

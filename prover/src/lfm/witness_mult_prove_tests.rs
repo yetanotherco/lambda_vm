@@ -280,13 +280,13 @@ fn the_lanes_self_cancel_is_refused_and_its_gate_is_load_bearing() {
 /// forged at once neither. Not a proof: the values are the host's own at seeded points.
 #[test]
 fn the_digest_refuses_a_forged_pinned_column_and_leaves_the_free_counts_out() {
-    use crate::multilinear_prove::layout_of;
-    use crate::tables::types::{FEE, fee3};
     use super::wlfm::{
         DigestedTable, StackPlace, check_digested, derive_digest_words, digest_of_values,
-        digest_words, digested_columns, digested_columns_digest, evaluate_columns_at,
-        prepare_wlfm, witness_mult_columns,
+        digest_words, digested_columns, digested_columns_digest, evaluate_columns_at, prepare_wlfm,
+        witness_mult_columns,
     };
+    use crate::multilinear_prove::layout_of;
+    use crate::tables::types::{FEE, fee3};
 
     let program = program();
     let levers = WlfmLevers {
@@ -382,13 +382,19 @@ fn the_digest_refuses_a_forged_pinned_column_and_leaves_the_free_counts_out() {
                 all_free[k][c] += FEE::one();
                 free_total += 1;
             } else {
-                assert!(verdict.is_err(), "table {t}: forged pinned column {c} accepted");
+                assert!(
+                    verdict.is_err(),
+                    "table {t}: forged pinned column {c} accepted"
+                );
                 pinned += 1;
             }
         }
     }
     println!("WM DIGEST {pinned} pinned columns refused, {free_total} free counts left out");
-    assert!(pinned > 0 && free_total > 0 && const_seen, "both kinds exercised");
+    assert!(
+        pinned > 0 && free_total > 0 && const_seen,
+        "both kinds exercised"
+    );
     assert_eq!(leg(&all_free), honest, "every free count forged at once");
     check_digested(a, &points, &leg(&all_free)).expect("every free count forged at once");
 }
