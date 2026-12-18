@@ -1543,3 +1543,6 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
         Instr::Public { addr, .. } => f(addr),
     }
 }
+
+#[path = "designa.rs"]
+mod designa;

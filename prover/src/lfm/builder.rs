@@ -226,6 +226,10 @@ pub struct LfmBuilder {
     gate_bits: std::collections::HashSet<u64>,
     /// Lane 134: every interned constant's address.
     const_addrs: std::collections::HashSet<u64>,
+    /// Design A: while set, every constant is a fresh `LFM_CONST` row, never
+    /// interned and never looked up ([`Self::set_fresh_consts`]): a body's rows
+    /// then do not depend on which values earlier parts interned.
+    fresh_consts: bool,
 }
 
 /// A builder's part folder ([`LfmBuilder::fold_from_here`]).
@@ -422,6 +426,11 @@ impl LfmBuilder {
         core::mem::take(&mut self.const_pool)
     }
 
+    /// Design A: every later constant a fresh row (`true`) or interned (`false`).
+    pub(crate) fn set_fresh_consts(&mut self, on: bool) {
+        self.fresh_consts = on;
+    }
+
     /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
     #[cfg(test)]
     pub(crate) fn set_const_pool(&mut self, pool: HashMap<[u64; 4], Addr>) {
@@ -539,6 +548,16 @@ impl LfmBuilder {
     // ---- constants (interned; one LFM_CONST row per distinct word) ----
 
     fn word_const(&mut self, value: LfmWord) -> Addr {
+        if self.fresh_consts {
+            let out = self.alloc();
+            self.push_instr(Instr::Const {
+                out,
+                value,
+                mult: 0,
+            });
+            self.const_addrs.insert(out.0);
+            return out;
+        }
         let key: [u64; 4] = core::array::from_fn(|i| GoldilocksField::canonical(value[i].value()));
         if let Some(&addr) = self.const_pool.get(&key) {
             return addr;
