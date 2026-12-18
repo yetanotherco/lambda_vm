@@ -726,7 +726,107 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
+/// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
+/// under the census, and the census marks of its walk (its page order is derived from them).
+fn range_leaf_program_deferred(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    clock: Clock,
+) -> Result<(LfmProgram, Vec<u32>, Vec<(usize, &'static str, bool)>), String> {
+    use super::builder::census_hook as hook;
+    use super::whir_block::{DEFER_LEAF_PAGING, LEAF_CENSUS};
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    DEFER_LEAF_PAGING.with(|d| d.set(true));
+    LEAF_CENSUS.with(|c| c.borrow_mut().take());
+    let made = range_leaf_program(plan, leaf, clock);
+    DEFER_LEAF_PAGING.with(|d| d.set(false));
+    hook::ON.with(|o| o.set(false));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let census = LEAF_CENSUS.with(|c| c.borrow_mut().take());
+    let (program, marks) = made?;
+    let census = census.ok_or("the leaf walk recorded no census")?;
+    Ok((program, marks, census))
+}
+
+/// PoC: wait for the paged program the prebuild thread derives.
+fn wait_paged(slot: &std::sync::OnceLock<Result<LfmProgram, String>>) -> Result<&LfmProgram, String> {
+    loop {
+        if let Some(made) = slot.get() {
+            return made.as_ref().map_err(|e| e.clone());
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
+/// Range leaf `leaf` prepared and filled. PoC (design B piece 5 on two cards): the leaf is
+/// compiled in emission order and executed at once; its page order and paged program are made
+/// beside the execution, on the prebuild's thread, which then prepares the paged program; the
+/// records are gathered by the order and the trace filled from the paged program.
 pub(crate) fn prepare_range_leaf(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    clock: Clock,
+    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<(LeafPrebuild, LeafArena), String> {
+    let (program, marks, census) = range_leaf_program_deferred(plan, leaf, clock)?;
+    let rounds = level_rounds(plan);
+    let format = JoinFormat::leaf();
+    let bound = range_leaf_bound(plan, leaf)?;
+    let paged: std::sync::OnceLock<Result<LfmProgram, String>> = std::sync::OnceLock::new();
+    let (pre, arena) = std::thread::scope(|scope| -> Result<(WlfmPrebuild, LeafArena), String> {
+        let program = &program;
+        let paged = &paged;
+        let census = &census;
+        let prebuild = scope.spawn(move || -> Result<WlfmPrebuild, String> {
+            let t = Instant::now();
+            let made = super::designb_host::order_fast(&program.instrs, census, program.num_addrs)
+                .map(|order| {
+                    let p = super::designb_host::paged_copy(program, &order);
+                    super::designb_host::set_paged(std::sync::Arc::new(order));
+                    p
+                })
+                .map_err(|e| format!("paged range leaf {leaf}: {e}"));
+            let secs = t.elapsed().as_secs_f64();
+            let _ = paged.set(made);
+            clock.mark("leaf-paged-done");
+            eprintln!("PAGED LEAF {leaf}: order + paged copy {secs:.3}s beside the execution");
+            let paged_program = wait_paged(paged)?;
+            let validator = levels::spawn_validation(scope, paged_program);
+            let pre = levels::prepare_level_program(
+                paged_program,
+                rounds,
+                (format.stop, 1),
+                format.last,
+                bound,
+            )
+            .and_then(|mut pre| {
+                hold_prefixes_in_prebuild(&mut pre)?;
+                Ok(pre)
+            });
+            if pre.is_ok() {
+                clock.mark("leaf-prebuild-done");
+            }
+            levels::joined_validation(validator)?;
+            clock.mark("leaf-validate-done");
+            pre
+        });
+        let witness = fill_range_leaf_deferred(program, paged, &marks, clock, pieces);
+        let pre = prebuild
+            .join()
+            .map_err(|_| "leaf prebuild panicked".to_string())??;
+        Ok((pre, witness?))
+    })?;
+    let program = paged
+        .into_inner()
+        .ok_or_else(|| "no paged leaf program".to_string())??;
+    Ok((LeafPrebuild { program, pre }, arena))
+}
+
+/// The earlier (undeferred) range leaf preparation.
+#[allow(dead_code)]
+fn prepare_range_leaf_undeferred(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
@@ -796,7 +896,11 @@ fn paged_leaf_digest(
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<Vec<super::LfmWord>, String> {
     let t = Instant::now();
-    let (program, _) = range_leaf_program_paged(plan, leaf, Clock::default(), false)?;
+    let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    let order = super::designb_host::order_fast(&program.instrs, &census, program.num_addrs)
+        .map_err(|e| format!("paged range leaf {leaf}: {e}"))?;
+    let program = super::designb_host::paged_copy(&program, &order);
+    drop(order);
     super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
     let level = levels::build_level_bound(
         program,
@@ -872,6 +976,55 @@ fn fill_range_leaf(
     }
     let (filled, times) = levels::stream_level_over_arenas(
         program,
+        levels::arena_pieces_from_marks(marks)?,
+        program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
+        &mut pieces,
+        Instant::now(),
+        levels::StreamOpts {
+            paged: true,
+            ..stream_opts()
+        },
+        |piece| clock.mark(format_args!("leaf-piece-landed-{piece}")),
+    )?;
+    clock.mark("leaf-stream-filled");
+    if let Some(extra) = pieces.next() {
+        extra?;
+        return Err("extra leaf arena piece".into());
+    }
+    clock.mark_with(
+        "leaf-stream-done",
+        format_args!(
+            " pieces={} setup={:.6} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
+            times.pieces, times.setup, times.first, times.last, times.executed, times.fill
+        ),
+    );
+    mark_filled_level(&filled, clock, "leaf");
+    Ok(LeafArena::Streamed(Box::new(filled)))
+}
+
+/// [`fill_range_leaf`] executing `program` (emission order) and filling from the paged
+/// program the prebuild thread makes ([`prepare_range_leaf`]).
+fn fill_range_leaf_deferred(
+    program: &LfmProgram,
+    paged: &std::sync::OnceLock<Result<LfmProgram, String>>,
+    marks: &[u32],
+    clock: Clock,
+    mut pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<LeafArena, String> {
+    if marks.len() > levels::MAX_STREAM_PIECES {
+        clock.mark_with(
+            "leaf-stream-fallback",
+            format_args!(" pieces={}", marks.len()),
+        );
+        let mut words = Vec::new();
+        for piece in pieces {
+            words.extend(piece?.1);
+        }
+        return Ok(LeafArena::Whole(vec![words]));
+    }
+    let (filled, times) = levels::stream_level_over_arenas_filled_by(
+        program,
+        || wait_paged(paged),
         levels::arena_pieces_from_marks(marks)?,
         program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         &mut pieces,
