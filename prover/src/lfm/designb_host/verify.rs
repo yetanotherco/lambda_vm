@@ -291,26 +291,40 @@ impl LeafSchedule {
     /// derivation of the program; a leaf whose template the key lacks is refused by name. Each
     /// run of one template is looked up once.
     pub(crate) fn totals(&self, key: &ReleaseKey) -> Result<[usize; NUM_CHIPS], String> {
+        const CHUNK: usize = 1 << 16;
+        let part = |(k, ids): (usize, &[u128])| -> Result<[usize; NUM_CHIPS], String> {
+            let mut totals = [0usize; NUM_CHIPS];
+            let mut i = 0;
+            while i < ids.len() {
+                let h = ids[i];
+                let run = ids[i..].iter().take_while(|&&x| x == h).count();
+                let body = key.rom.get(&h).ok_or_else(|| {
+                    format!(
+                        "design B verify: level 1 leaf {} has template {h:032x}, which the \
+                         release key {} does not hold: refused",
+                        k * CHUNK + i,
+                        key.path
+                    )
+                })?;
+                for (total, &rows) in totals.iter_mut().zip(&body.rows) {
+                    *total = (rows as usize)
+                        .checked_mul(run)
+                        .and_then(|r| total.checked_add(r))
+                        .ok_or("design B verify: level 1's rows overflow")?;
+                }
+                i += run;
+            }
+            Ok(totals)
+        };
+        let parts: Vec<Result<[usize; NUM_CHIPS], String>> =
+            self.ids.par_chunks(CHUNK).enumerate().map(part).collect();
         let mut totals = [0usize; NUM_CHIPS];
-        let n = self.ids.len();
-        let mut i = 0;
-        while i < n {
-            let h = self.ids[i];
-            let run = self.ids[i..].iter().take_while(|&&x| x == h).count();
-            let body = key.rom.get(&h).ok_or_else(|| {
-                format!(
-                    "design B verify: level 1 leaf {i} has template {h:032x}, which the release \
-                     key {} does not hold: refused",
-                    key.path
-                )
-            })?;
-            for (total, &rows) in totals.iter_mut().zip(&body.rows) {
-                *total = (rows as usize)
-                    .checked_mul(run)
-                    .and_then(|r| total.checked_add(r))
+        for p in parts {
+            for (total, n) in totals.iter_mut().zip(p?) {
+                *total = total
+                    .checked_add(n)
                     .ok_or("design B verify: level 1's rows overflow")?;
             }
-            i += run;
         }
         Ok(totals)
     }
