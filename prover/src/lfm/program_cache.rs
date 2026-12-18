@@ -116,14 +116,6 @@ impl Entry {
 /// 61d437237), so a resident prover keeps the few most recent tuples.
 pub(crate) const MAX_CACHED: usize = 4;
 
-/// Design A8 (PoC, `ZF_A8_MAX_CACHED`): the bound raised for a fleet A/B over many tuples.
-fn max_cached() -> usize {
-    std::env::var("ZF_A8_MAX_CACHED")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(MAX_CACHED)
-}
-
 /// The cache's use counter ([`Entry::used`]).
 fn tick() -> u64 {
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -192,7 +184,7 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
             .values()
             .filter(|e| matches!(e.slot, Slot::In(_)))
             .count()
-            > max_cached()
+            > MAX_CACHED
         {
             let Some(old) = map
                 .iter()
