@@ -57,6 +57,8 @@ struct Spec {
     fine: Vec<f64>,
     legcheck: bool,
     l2_pct: f64,
+    /// `CANON3_FILL=1`: each candidate's scales climbed while the boundary holds.
+    fill: bool,
 }
 
 /// `2^(k / steps)` for k over eight octaves around 1 (0.125 .. 8).
@@ -76,6 +78,10 @@ struct Cand {
     /// `None`: the round tables on the format's own list; `Some(q)`: full chunks and the
     /// remainder rounded up to a multiple of 2^q in binary pieces (`Some(None)`: the spec's rule).
     rounds: Option<Option<u32>>,
+    /// The least instruction / tail scale taken (`CANON3_FILL`: climbed while the boundary
+    /// holds); 0: the least that fits.
+    instr_floor: f64,
+    tail_floor: f64,
 }
 
 impl Spec {
@@ -86,6 +92,8 @@ impl Spec {
             instr: Some(self.scales.clone()),
             tail: Some(self.tail_scales.clone()),
             rounds: Some(None),
+            instr_floor: 0.0,
+            tail_floor: 0.0,
         }
     }
 
@@ -98,12 +106,16 @@ impl Spec {
             instr: Some(self.scales.clone()),
             tail: Some(self.tail_scales.clone()),
             rounds: Some(Some(q)),
+            instr_floor: 0.0,
+            tail_floor: 0.0,
         };
         let fine_r = |tag, rounds| Cand {
             tag,
             instr: fine(),
             tail: fine(),
             rounds,
+            instr_floor: 0.0,
+            tail_floor: 0.0,
         };
         vec![
             self.primary(),
@@ -118,18 +130,24 @@ impl Spec {
                 instr: fine(),
                 tail: None,
                 rounds: None,
+                instr_floor: 0.0,
+                tail_floor: 0.0,
             },
             Cand {
                 tag: "instrnat",
                 instr: None,
                 tail: fine(),
                 rounds: None,
+                instr_floor: 0.0,
+                tail_floor: 0.0,
             },
             Cand {
                 tag: "natural",
                 instr: None,
                 tail: None,
                 rounds: None,
+                instr_floor: 0.0,
+                tail_floor: 0.0,
             },
         ]
     }
@@ -164,6 +182,7 @@ fn spec() -> Spec {
                 .map_or(32, |v| v.parse().expect("steps")),
         ),
         legcheck: env_bool("CANON3_LEGCHECK", true),
+        fill: env_bool("CANON3_FILL", false),
         l2_pct: std::env::var("CANON3_L2_PCT")
             .ok()
             .map_or(5.0, |v| v.parse().expect("a percent")),
@@ -322,7 +341,7 @@ fn canon_plan(
     reference: &ProgramRows,
     spec: &Spec,
     cand: &Cand,
-) -> (CanonPlan, String) {
+) -> (CanonPlan, String, f64, f64) {
     use crate::lfm::wlfm::chip_chunk_rows_split;
     let padded = crate::lfm::layout::padded_rows;
     let cuts = level_cuts(index);
@@ -373,7 +392,7 @@ fn canon_plan(
             let (scale, lists) = ladder
                 .iter()
                 .map(|&s| (s, lists_at(s)))
-                .find(|(_, l)| fits(l))
+                .find(|(s, l)| *s >= cand.instr_floor && fits(l))
                 .expect("a tier");
             plan.lfm = lists;
             (scale, !scales.contains(&scale))
@@ -421,6 +440,7 @@ fn canon_plan(
     }
     // The lean tail (heads, muxes, caps, cap reads): one joint tier.
     let mut tail_desc = String::from("-");
+    let mut tail_scale = 0.0;
     let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ];
     if cand.tail.is_none() {
         tail_desc = String::from("natural");
@@ -493,7 +513,13 @@ fn canon_plan(
             let top = *tl.last().expect("a scale");
             tl.push(top * 2.0);
         }
-        if let Some((ts, sh)) = tl.iter().map(|&s| (s, shape_at(s))).find(|(_, sh)| fit(sh)) {
+        if let Some((ts, sh)) = tl
+            .iter()
+            .filter(|&&s| s >= cand.tail_floor)
+            .map(|&s| (s, shape_at(s)))
+            .find(|(_, sh)| fit(sh))
+        {
+            tail_scale = ts;
             tail_desc = format!(
                 "scale {ts}{} heads {:?} muxes {:?} caps {:?} cap_reads {:?}",
                 if tail_scales.contains(&ts) {
@@ -523,7 +549,7 @@ fn canon_plan(
         if beyond { " (BEYOND LADDER)" } else { "" },
         lfm_desc.join(", ")
     );
-    (plan, desc)
+    (plan, desc, scale, tail_scale)
 }
 
 /// `r`'s binary pieces, largest first.
@@ -577,6 +603,27 @@ struct Arm {
     more: BTreeMap<usize, bool>,
     /// level -> the candidate taken (canon arm).
     cands: BTreeMap<usize, &'static str>,
+}
+
+/// Whether a candidate tag is the primary tier set (filled or not).
+fn primary(tag: &str) -> bool {
+    tag.trim_start_matches("fill-") == "primary"
+}
+
+/// A candidate's tag when filled.
+fn fill_tag(tag: &'static str) -> &'static str {
+    match tag {
+        "primary" => "fill-primary",
+        "up-r16" => "fill-up-r16",
+        "up-r15" => "fill-up-r15",
+        "up-r14" => "fill-up-r14",
+        "fine" => "fill-fine",
+        "fine-r14" => "fill-fine-r14",
+        "fine-rnat" => "fill-fine-rnat",
+        "tailnat" => "fill-tailnat",
+        "instrnat" => "fill-instrnat",
+        _ => "fill-other",
+    }
 }
 
 /// Why a canonical level's shape is refused against the natural arm's level `index`, if it is.
@@ -658,11 +705,23 @@ fn chain(
                     .unwrap_or_else(|e| panic!("{tag} canon shape: {e}"))
             };
             if spec.canon3 {
-                let cands = spec.candidates();
                 let mut chosen = None;
-                for (k, cand) in cands.iter().enumerate() {
-                    let (p, desc) = canon_plan(index, &rows, &natural, &reference, spec, cand);
-                    let b = shape_of(&p);
+                // Under CANON3_FILL each candidate is tried filled first (its instruction and
+                // tail scales climbed while the boundary holds), then as it is.
+                let cands: Vec<(Cand, bool)> = spec
+                    .candidates()
+                    .into_iter()
+                    .flat_map(|c| {
+                        let fill = spec.fill && (c.instr.is_some() || c.tail.is_some());
+                        [(c.clone(), true), (c, false)]
+                            .into_iter()
+                            .filter(move |&(_, f)| !f || fill)
+                    })
+                    .collect();
+                for (k, (cand, fill)) in cands.iter().enumerate() {
+                    let (mut p, mut desc, s_i, s_t) =
+                        canon_plan(index, &rows, &natural, &reference, spec, cand);
+                    let mut b = shape_of(&p);
                     let sh = Shape::of(&b);
                     let more = level_more(stop, index, &b);
                     let last_cand = k + 1 == cands.len();
@@ -671,7 +730,49 @@ fn chain(
                         if !last_cand {
                             continue;
                         }
+                    } else if *fill {
+                        // Climb each rack's scale one ladder step at a time while it holds.
+                        let mut c = cand.clone();
+                        let next = |ladder: &Option<Vec<f64>>, s: f64| {
+                            ladder.as_ref().and_then(|l| l.iter().copied().find(|&x| x > s))
+                        };
+                        let (mut si, mut st) = (s_i, s_t);
+                        // Fill to the current polynomial count: never past the polynomials
+                        // this candidate (or the natural arm's level) already takes.
+                        let cap_polys = sh.polys().max(
+                            nat.and_then(|n| n.shapes.get(&index))
+                                .map_or(0, |n| n.polys()),
+                        );
+                        for rack in 0..2 {
+                            loop {
+                                let up = if rack == 0 {
+                                    next(&c.instr, si)
+                                } else {
+                                    next(&c.tail, st)
+                                };
+                                let Some(up) = up else { break };
+                                let mut t = c.clone();
+                                if rack == 0 {
+                                    t.instr_floor = up;
+                                } else {
+                                    t.tail_floor = up;
+                                }
+                                let (p2, d2, si2, st2) =
+                                    canon_plan(index, &rows, &natural, &reference, spec, &t);
+                                let b2 = shape_of(&p2);
+                                let m2 = level_more(stop, index, &b2);
+                                let sh2 = Shape::of(&b2);
+                                if sh2.polys() > cap_polys
+                                    || refusal(spec, index, &sh2, m2, nat).is_some()
+                                {
+                                    break;
+                                }
+                                (p, desc, b, c, si, st) = (p2, d2, b2, t, si2, st2);
+                            }
+                        }
+                        desc = format!("FILL {desc}");
                     }
+                    let more = level_more(stop, index, &b);
                     // Level 1: level 2's program within the line of the natural arm's.
                     let nat_leg = nat.and_then(|n| n.legs.get(&(index + 1)));
                     if spec.legcheck && index == 1 && more && index < max_level {
@@ -714,7 +815,7 @@ fn chain(
                         }
                     }
                     println!("CANON {tag} tier: {desc}");
-                    chosen = Some((p, desc, b, cand.tag));
+                    chosen = Some((p, desc, b, if *fill { fill_tag(cand.tag) } else { cand.tag }));
                     break;
                 }
                 let (p, desc, b, ctag) = chosen.expect("the natural candidate always ends it");
@@ -723,7 +824,7 @@ fn chain(
                 plans.push(p);
                 b
             } else {
-                let (mut p, desc) =
+                let (mut p, desc, _, _) =
                     canon_plan(index, &rows, &natural, &reference, spec, &spec.primary());
                 println!("CANON {tag} tier: {desc}");
                 out.tiers.insert(index, desc);
@@ -896,14 +997,14 @@ fn designb_canon_census() {
             cp as i64 - np as i64,
             nat.shapes.len(),
             can.shapes.len(),
-            can.cands.values().all(|&t| t == "primary")
+            can.cands.values().all(|&t| primary(t))
         );
         per.push((name.to_string(), nat, can));
     }
     let held: Vec<&(String, Arm, Arm)> = per.iter().skip(spec.train).collect();
     let covered = held
         .iter()
-        .filter(|(_, _, c)| c.cands.values().all(|&t| t == "primary"))
+        .filter(|(_, _, c)| c.cands.values().all(|&t| primary(t)))
         .count();
     // The f8 ladders under any of the up-front round forms (q = 17 .. 14).
     let upfront = held
@@ -911,7 +1012,7 @@ fn designb_canon_census() {
         .filter(|(_, _, c)| {
             c.cands
                 .values()
-                .all(|&t| t == "primary" || t.starts_with("up-"))
+                .all(|&t| primary(t) || t.trim_start_matches("fill-").starts_with("up-"))
         })
         .count();
     let mut by_cand: BTreeMap<(usize, &'static str), usize> = BTreeMap::new();
