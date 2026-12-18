@@ -624,15 +624,15 @@ struct Leg {
 }
 
 fn leg(child: &WlfmChild, index: usize) -> Leg {
-    crate::lfm::s0_census::GROUP_ORDER.with(|o| o.borrow_mut().clear());
+    crate::lfm::s0_census_canon::GROUP_ORDER.with(|o| o.borrow_mut().clear());
     let (program, marks, counted) = marked(|| next_program(child, index, false).map(|(p, _)| p));
     assert_eq!(
         counted,
         program.instrs.len(),
         "the census counted every instruction"
     );
-    let c = crate::lfm::s0_census::census_of(&program.instrs, &marks);
-    let order = crate::lfm::s0_census::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let c = crate::lfm::s0_census_canon::census_of(&program.instrs, &marks);
+    let order = crate::lfm::s0_census_canon::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
     Leg {
         instrs: program.instrs.len(),
         rows: ProgramRows::of(&program),

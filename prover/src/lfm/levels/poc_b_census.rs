@@ -260,7 +260,7 @@ fn instances(
     instrs: &[super::super::instr::Instr],
     marks: &[(usize, &'static str, bool)],
 ) -> (Shapes, Vec<String>) {
-    let c = crate::lfm::s0_census::census_of(instrs, marks);
+    let c = crate::lfm::s0_census_canon::census_of(instrs, marks);
     let with = |g: usize| {
         c.bodies[g]
             .iter()

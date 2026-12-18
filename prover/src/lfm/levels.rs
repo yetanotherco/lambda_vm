@@ -8311,3 +8311,12 @@ pub(super) mod giant_leaf;
 ))]
 #[path = "giant_leaf_poc.rs"]
 mod giant_leaf_poc;
+
+#[cfg(all(
+    test,
+    feature = "parallel",
+    feature = "tiled-p2",
+    not(feature = "blake2b-320")
+))]
+#[path = "tiled_p3.rs"]
+mod tiled_p3;

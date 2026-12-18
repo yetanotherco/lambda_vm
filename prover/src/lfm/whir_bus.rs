@@ -167,7 +167,9 @@ pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
         None => b.ext_const(constant),
         Some(acc) if *constant == FEE::zero() => acc,
         Some(acc) => {
-            let k = b.ext_const(constant);
+            // A constant term carries per-instance data (a page base, an offset): a fresh row
+            // under the uniform literal form.
+            let k = b.ext_lit(constant);
             b.eadd(acc, k)
         }
     }
