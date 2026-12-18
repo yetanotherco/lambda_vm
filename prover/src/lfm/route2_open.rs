@@ -1205,7 +1205,9 @@ pub(crate) fn stream_final_block(count: usize) -> usize {
 /// parameters). A verifier constant of the entry.
 pub(crate) fn column_cap(class: char) -> Option<usize> {
     match class {
-        'F' => Some(10_240),
+        // Design A lever (PoC): F's carried cap sized to the three named blocks' largest F group
+        // (4,414 columns) instead of 10,240.
+        'F' => Some(4_608),
         'W' => Some(340),
         // P holds 52 ordinary pages and nine private pages at eight columns each,
         // four columns per zero page, and 51 fixed-table columns.
