@@ -30,6 +30,10 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
+/// The environment variable that names the release macros of K and C groups (`DBMAC001`,
+/// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
+pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
+
 /// The release key's level-1 part: every body by its template id.
 pub(crate) struct ReleaseKey {
     pub(crate) rom: HashMap<u128, Arc<Body>>,
@@ -677,6 +681,8 @@ struct WalkState {
     mask: [Vec<bool>; NUM_CHIPS],
     scratch: std::sync::Mutex<Vec<(Vec<super::Instr>, Vec<u64>)>>,
     release: std::collections::HashSet<u128>,
+    /// The release macros ([`MACROS_ENV`]): (file, records, digest); `None` when unset.
+    macros: Option<(String, usize, [u8; 32])>,
 }
 
 /// [`level1_schedule`] by the walk: its group records resolved into entries with no leaf
@@ -692,6 +698,33 @@ fn walk_schedule(
     let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
+            // The release macros: each K or C record confirmed in the memo, structure only (the
+            // walk takes the group's literal lanes from its own stripped emission).
+            let mut memo = std::collections::HashMap::new();
+            let macros = match std::env::var(MACROS_ENV) {
+                Ok(path) => {
+                    let t = std::time::Instant::now();
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+                    let m = sched2::parse_macros(&bytes)
+                        .map_err(|e| format!("the design B release macros {path}: {e}"))?;
+                    eprintln!(
+                        "DBV MACROS: {} K / C macros read in {:.0} ms from {path} (digest {}..)",
+                        m.recs.len(),
+                        t.elapsed().as_secs_f64() * 1e3,
+                        m.digest[..8]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>()
+                    );
+                    let n = m.recs.len();
+                    for (k, r) in m.recs {
+                        memo.insert(k, sched2::MemoState::Confirmed(r));
+                    }
+                    Some((path, n, m.digest))
+                }
+                Err(_) => None,
+            };
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -700,10 +733,11 @@ fn walk_schedule(
                         .collect(),
                 ),
                 dmap: Default::default(),
-                memo: Default::default(),
+                memo: std::sync::Mutex::new(memo),
                 mask: super::mult_mask(),
                 scratch: Default::default(),
                 release: key.rom.keys().copied().collect(),
+                macros,
             })
         })
         .as_ref()
@@ -720,6 +754,7 @@ fn walk_schedule(
         learn: false,
         lean: false,
         disk: sched2::Disk::None,
+        capture: state.macros.is_some(),
     };
     let state_ms = t_state.elapsed().as_secs_f64() * 1e3;
     let mut st = sched2::Stats::default();
@@ -750,9 +785,9 @@ fn walk_schedule(
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
-         leaves, {} leaves one by one) + ids {:.0} | {} groups emitted (no memo), {} leaves, {} \
-         instrs, {} new shapes | CPU ms: emit {:.0} post {:.0} (selects {:.0} cut {:.0} prefix \
-         {:.0} bodies {:.0} recipes {:.0})",
+         leaves, {} leaves one by one) + ids {:.0} | {} groups: {} emitted, {} captured by the \
+         release macros ({} misfits), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
+         {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
         st.groups_ms,
         st.tail_ms,
@@ -762,6 +797,9 @@ fn walk_schedule(
         st.literal_leaves,
         st.flat_ms,
         st.groups,
+        st.groups - st.captured,
+        st.captured,
+        st.capture_mismatch,
         st.leaves_emitted,
         st.instrs_emitted,
         st.new_digests,

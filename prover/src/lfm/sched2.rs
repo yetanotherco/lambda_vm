@@ -1003,6 +1003,11 @@ pub(crate) struct Ctx<'a> {
     pub(crate) lean: bool,
     /// The release memo on disk: written by the sweep, read lazily by a frozen walk.
     pub(crate) disk: Disk<'a>,
+    /// Stored macros (change L): every confirmed record is a K or C group's structure alone
+    /// ([`parse_macros`]). A K or C group whose key it holds takes a stripped run of its own
+    /// emitter for its literal lanes; a group of any other class, or a capture that does not fit
+    /// the record, is emitted as without it.
+    pub(crate) capture: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -1032,6 +1037,9 @@ pub(crate) struct Stats {
     /// Instance groups replayed with captured values, and captures that did not fit the record.
     pub(crate) captured: usize,
     pub(crate) capture_mismatch: usize,
+    /// Per group, in `group_ms` order: 0 emitted, 1 replayed whole, 2 captured, 3 a capture that
+    /// did not fit (emitted).
+    pub(crate) group_how: Vec<u8>,
     /// [`schedule`]'s plan derivation, ms.
     pub(crate) plan_ms: f64,
     /// [`schedule_plan`] after the walk: the flat schedule (entries, words) and the page layout, ms.
@@ -1671,12 +1679,17 @@ fn walk_parts(
                         // structure only; the values come from a stripped run of its own emitter
                         // (literal rows captured in order, nothing stored). Any size or count
                         // mismatch records it again.
-                        let instance = key.split('|').next().unwrap_or("").split(';').any(|t| {
-                            matches!(
-                                t.split('/').next(),
-                                Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
-                            )
-                        });
+                        // Stored macros (`ctx.capture`): a K or C group takes the same stripped
+                        // run, its record giving the structure only.
+                        let macro_class =
+                            ctx.capture && matches!(classes_of.get(i).copied(), Some('K' | 'C'));
+                        let instance = macro_class
+                            || key.split('|').next().unwrap_or("").split(';').any(|t| {
+                                matches!(
+                                    t.split('/').next(),
+                                    Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
+                                )
+                            });
                         let mut confirmed = match ctx.memo.lock().unwrap().get(key) {
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
@@ -1721,6 +1734,7 @@ fn walk_parts(
                             gst.capture_mismatch += 1;
                         }
                         if !instance
+                            && !ctx.capture
                             && let Some(rec) = confirmed
                             && (!rec.label_fixed || rec.label == args.label)
                         {
@@ -1891,6 +1905,13 @@ fn walk_parts(
         }
         st.group_ms
             .push((groups[i], classes.get(i).copied().unwrap_or('?'), *ms));
+        let GroupOut::Rec(_, _, _, cap) = &results[i].0;
+        st.group_how.push(match (*hit, cap.is_some(), gst.capture_mismatch > 0) {
+            (true, true, _) => 2,
+            (true, false, _) => 1,
+            (false, _, true) => 3,
+            _ => 0,
+        });
     }
     // The tail, at its true addresses.
     let t = Instant::now();
@@ -2548,6 +2569,34 @@ pub(crate) fn schedule_entries(
             }
         );
         r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
+        // With the release macros: also against the walk with every group emitted (no macro).
+        if ctx.capture {
+            let memo: Memo = Mutex::new(HashMap::new());
+            let full = Ctx {
+                memo: &memo,
+                capture: false,
+                ..*ctx
+            };
+            let mut fst = Stats::default();
+            let fparts = walk_parts(&full, plan, of, workers, &mut fst)?;
+            let (fentries, fleaves, _) = entries_of_parts(&fparts, workers)?;
+            let r = entries_equal(&entries, &fentries).and_then(|()| {
+                (fleaves == leaves)
+                    .then_some(())
+                    .ok_or_else(|| format!("{leaves} leaves against {fleaves}"))
+            });
+            eprintln!(
+                "DBV SCHED CHECK: {} entries ({} groups captured by the release macros) against \
+                 the walk with every group emitted: {}",
+                entries.len(),
+                st.captured,
+                match &r {
+                    Ok(()) => "EQUAL".to_string(),
+                    Err(e) => format!("DIFFER ({e})"),
+                }
+            );
+            r.map_err(|e| format!("design B verify: the macros' entries differ from emission: {e}"))?;
+        }
     }
     std::thread::spawn(move || drop(parts));
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
@@ -2711,13 +2760,13 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     }
     let mut c = Cur { d, at: 0 };
     let nr = c.u64()? as usize;
-    let mut runs = Vec::with_capacity(nr);
+    let mut runs = Vec::with_capacity(nr.min(1 << 16));
     for _ in 0..nr {
         let body = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
         let count = u32::from_le_bytes(c.take(4)?.try_into().unwrap());
         let n = u32::from_le_bytes(c.take(4)?.try_into().unwrap()) as usize;
-        let mut base = Vec::with_capacity(n);
-        let mut stride = Vec::with_capacity(n);
+        let mut base = Vec::with_capacity(n.min(1 << 10));
+        let mut stride = Vec::with_capacity(n.min(1 << 10));
         for _ in 0..n {
             base.push(c.rc()?);
             stride.push(c.u64()? as i64);
@@ -2732,6 +2781,9 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     let slots = c.u64s()?;
     let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
     let flat = c.u64s()?;
+    if flat.len() % 2 != 0 {
+        return Err("a memo record's outputs are not pairs".into());
+    }
     let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
     let unread = c.u64s()?;
     let front_reads = c.rcs()?;
@@ -2763,6 +2815,8 @@ pub(crate) struct MemoStore {
     /// When set, only these keys' records are written; the others are counted
     /// ([`MemoStore::counted`]: records, bytes).
     only: Option<std::collections::HashSet<String>>,
+    /// When set, only the keys of these macro classes ([`macro_key_class`]: `K`, `C`) are written.
+    classes: Option<String>,
     counted: Mutex<(usize, u64)>,
 }
 
@@ -2775,8 +2829,14 @@ impl MemoStore {
             path: path.to_string(),
             inner: Mutex::new((std::fs::File::create(path)?, 0, Vec::new())),
             only,
+            classes: None,
             counted: Mutex::new((0, 0)),
         })
+    }
+    /// Writes only the keys of the macro classes `classes` (`K`, `C`).
+    pub(crate) fn with_classes(mut self, classes: Option<String>) -> Self {
+        self.classes = classes;
+        self
     }
     /// Every confirmed record, written or not: (records, bytes).
     pub(crate) fn counted(&self) -> (usize, u64) {
@@ -2791,6 +2851,13 @@ impl MemoStore {
             c.1 += (key.len() + b.len()) as u64;
         }
         if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
+            return Ok(());
+        }
+        if self
+            .classes
+            .as_ref()
+            .is_some_and(|c| !macro_key_class(key).is_some_and(|k| c.contains(k)))
+        {
             return Ok(());
         }
         let mut g = self.inner.lock().unwrap();
@@ -2876,6 +2943,109 @@ impl MemoIndex {
         })();
         Some(r)
     }
+}
+
+/// The class of a stored macro's key ([`WhirBlockPlan::s2_group_key`]) by its table families: `K`
+/// (KECCAK_RND and LOCAL_BYTES tables only) or `C` (CPU tables only); `None` otherwise.
+fn macro_key_class(key: &str) -> Option<char> {
+    let fams: Vec<&str> = key
+        .split('|')
+        .next()
+        .unwrap_or("")
+        .split(';')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.split('/').next().unwrap_or(""))
+        .collect();
+    if fams.is_empty() {
+        None
+    } else if fams.iter().all(|f| *f == "CPU") {
+        Some('C')
+    } else if fams.iter().all(|f| matches!(*f, "KECCAK_RND" | "LOCAL_BYTES")) {
+        Some('K')
+    } else {
+        None
+    }
+}
+
+/// The release macros of K and C groups (change L, stored macros): per structural key, a
+/// group's record without its literal lanes.
+pub(crate) struct Macros {
+    pub(crate) recs: HashMap<String, Arc<GroupRec>>,
+    /// BLAKE3 of the file after its magic and digest (as checked against its header).
+    pub(crate) digest: [u8; 32],
+}
+
+/// A macro file ([`parse_macros`]) of `recs`, in the order given.
+pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(recs.len() as u64).to_le_bytes());
+    for (k, r) in recs {
+        let b = record_bytes(r);
+        body.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        body.extend_from_slice(k.as_bytes());
+        body.extend_from_slice(&(b.len() as u64).to_le_bytes());
+        body.extend_from_slice(&b);
+    }
+    let mut v = b"DBMAC001".to_vec();
+    v.extend_from_slice(blake3::hash(&body).as_bytes());
+    v.extend_from_slice(&body);
+    v
+}
+
+/// ★ Reads a release macro file (`DBMAC001`, little endian): BLAKE3 of the rest (32 bytes), the
+/// record count, then per record its key (length, bytes) and its record ([`record_bytes`]: length,
+/// bytes). Every word of a macro is derived per block: its recipes resolve at the group's own
+/// bases and arguments, and its literal lanes come from the group's own stripped emission. So it
+/// refuses a record holding a fitted word (`Rc::Aff`, in a run or a front read) or stored literal
+/// lanes, a key that is not a K or C group's ([`macro_key_class`]), a key twice, a malformed or
+/// truncated record, bytes after the last record, and a digest that differs from its header.
+pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
+    if d.len() < 48 || &d[..8] != b"DBMAC001" {
+        return Err("not a DBMAC001 file".into());
+    }
+    let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
+    let digest = *blake3::hash(&d[40..]).as_bytes();
+    if digest != want {
+        return Err("the macro digest differs from its header".into());
+    }
+    let mut at = 40usize;
+    let mut take = |n: usize| -> Result<&[u8], String> {
+        let s = at
+            .checked_add(n)
+            .and_then(|e| d.get(at..e))
+            .ok_or_else(|| format!("truncated at byte {at}"))?;
+        at += n;
+        Ok(s)
+    };
+    let u64_ = |s: &[u8]| u64::from_le_bytes(s.try_into().expect("8 bytes"));
+    let n = u64_(take(8)?) as usize;
+    let mut recs = HashMap::with_capacity(n.min(1 << 16));
+    for i in 0..n {
+        let kl = u64_(take(8)?) as usize;
+        let key = std::str::from_utf8(take(kl)?)
+            .map_err(|_| format!("macro {i}: a key that is not UTF-8"))?
+            .to_string();
+        let rl = u64_(take(8)?) as usize;
+        let rec = record_of(take(rl)?).map_err(|e| format!("macro {i}: {e}"))?;
+        if macro_key_class(&key).is_none() {
+            return Err(format!("macro {i}: not a K or C group's key"));
+        }
+        let fitted = |r: &Rc| matches!(r, Rc::Aff(..));
+        if rec.runs.iter().any(|r| r.base.iter().any(fitted)) || rec.front_reads.iter().any(fitted)
+        {
+            return Err(format!("macro {i}: a fitted word (Aff)"));
+        }
+        if !rec.slots.is_empty() {
+            return Err(format!("macro {i}: stored literal lanes"));
+        }
+        if recs.insert(key, Arc::new(rec)).is_some() {
+            return Err(format!("macro {i}: a key twice"));
+        }
+    }
+    if at != d.len() {
+        return Err(format!("{} bytes past the last macro", d.len() - at));
+    }
+    Ok(Macros { recs, digest })
 }
 
 /// Where the memo's records live besides memory.
@@ -3121,6 +3291,89 @@ pub(crate) fn schedule_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small record for the macro file's tests.
+    fn macro_rec() -> GroupRec {
+        GroupRec {
+            runs: vec![Run {
+                body: 7,
+                count: 3,
+                base: vec![Rc::Own(4), Rc::B3(0), Rc::B2(0), Rc::Carried(1), Rc::Slot(0)],
+                stride: vec![2, 1, 0, 0, 0],
+            }],
+            slots: Vec::new(),
+            addrs: 12,
+            b3: 3,
+            b2: 0,
+            outputs: vec![(9, 10)],
+            unread: vec![11],
+            front_reads: vec![Rc::Carried(1), Rc::FrontEnd(3)],
+            label: 5,
+            label_fixed: false,
+        }
+    }
+
+    const C_KEY: &str = "CPU/(42, 21)/None;CPU/(42, 21)/None;|Lx|T1|A4";
+    const K_KEY: &str = "KECCAK_RND/(1480, 16)/None;LOCAL_BYTES/(7, 16)/None;|Ly|T1";
+
+    /// The macro file reads back what it holds, and refuses each malformed or non-derived form
+    /// (change L: every word of a macro is derived per block, nothing fitted or stored).
+    #[test]
+    fn macro_file_round_trip_and_refusals() {
+        let rec = macro_rec();
+        let good = macros_bytes(&[(C_KEY.into(), rec.clone()), (K_KEY.into(), rec.clone())]);
+        let m = parse_macros(&good).expect("a good file");
+        assert_eq!(m.recs.len(), 2);
+        assert_eq!(*m.recs[C_KEY], rec);
+        assert_eq!(*m.recs[K_KEY], rec);
+        let refused = |d: &[u8]| parse_macros(d).err().expect("refused");
+        // A fitted word in a run, then in a front read.
+        let mut aff = rec.clone();
+        aff.runs[0].base[3] = Rc::Aff(1, 2);
+        assert!(refused(&macros_bytes(&[(C_KEY.into(), aff)])).contains("fitted"));
+        let mut aff = rec.clone();
+        aff.front_reads[0] = Rc::Aff(1, 2);
+        assert!(refused(&macros_bytes(&[(C_KEY.into(), aff)])).contains("fitted"));
+        // Stored literal lanes.
+        let mut lit = rec.clone();
+        lit.slots = vec![1, 2, 3];
+        assert!(refused(&macros_bytes(&[(K_KEY.into(), lit)])).contains("literal lanes"));
+        // A key of another class (a page group, a mixed group).
+        for k in ["PAGE_W/(8, 12)/Some(3);|L", "CPU/(42, 21)/None;KECCAK_RND/(1480, 16)/None;|L", "|L"] {
+            assert!(refused(&macros_bytes(&[(k.into(), rec.clone())])).contains("K or C"));
+        }
+        // A key twice.
+        let twice = macros_bytes(&[(C_KEY.into(), rec.clone()), (C_KEY.into(), rec.clone())]);
+        assert!(refused(&twice).contains("twice"));
+        // The digest, the magic, a truncated file, bytes after the last record.
+        let mut d = good.clone();
+        d[8] ^= 1;
+        assert!(refused(&d).contains("digest"));
+        let mut d = good.clone();
+        let last = d.len() - 1;
+        d[last] ^= 1;
+        assert!(refused(&d).contains("digest"));
+        let mut d = good.clone();
+        d[0] = b'X';
+        assert!(refused(&d).contains("DBMAC001"));
+        let rehash = |body: &[u8]| {
+            let mut v = b"DBMAC001".to_vec();
+            v.extend_from_slice(blake3::hash(body).as_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let body = &good[40..];
+        assert!(refused(&rehash(&body[..body.len() - 3])).contains("truncated"));
+        let mut long = body.to_vec();
+        long.push(0);
+        assert!(refused(&rehash(&long)).contains("past the last"));
+        // A record with an unknown recipe tag (the first run's first recipe).
+        let mut bad = body.to_vec();
+        let rec_at = 8 + 8 + C_KEY.len() + 8;
+        let tag_at = rec_at + 8 + 16 + 4 + 4;
+        bad[tag_at] = 9;
+        assert!(refused(&rehash(&bad)).contains("macro 0"));
+    }
 
     /// Two different leaf structures forced to one structural digest get their own templates:
     /// the walk's cache takes a cached leaf only when its whole stream is equal, never by the
@@ -3564,6 +3817,7 @@ mod tests {
                 learn: true,
                 lean: false,
                 disk: Disk::None,
+                capture: false,
             };
             let misses0 =
                 super::super::super::whir_block::lean_plan::S2_SHAPE_MISSES.load(Ordering::Relaxed);
@@ -3797,10 +4051,24 @@ mod tests {
                 );
                 ix
             });
-        let memo: Memo = Mutex::new(HashMap::new());
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC001` file), the verifier's
+        // walk with them: frozen, K and C groups captured on a hit.
+        let macros = std::env::var("S2_MACROS").ok().map(|path| {
+            let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
+                .expect("the release macros");
+            println!("S2C MACROS {} K / C macros from {path}", m.recs.len());
+            m
+        });
+        let mut held = HashMap::new();
+        if let Some(m) = &macros {
+            for (k, r) in &m.recs {
+                held.insert(k.clone(), MemoState::Confirmed(r.clone()));
+            }
+        }
+        let memo: Memo = Mutex::new(held);
         let (learn, disk) = match &index {
             Some(ix) => (false, Disk::Read(ix)),
-            None => (!no_memo, Disk::None),
+            None => (!no_memo && macros.is_none(), Disk::None),
         };
         let scratch = Mutex::new(Vec::new());
         // `S2_KEY=1`: the prepared roots from the release key (the first job's ELF's canonical
@@ -3852,6 +4120,7 @@ mod tests {
                 learn,
                 lean: false,
                 disk,
+                capture: macros.is_some(),
             };
             let mut s = Stats::default();
             let t = Instant::now();
@@ -3919,6 +4188,66 @@ mod tests {
                 Some(Err(e)) => {
                     ent_diff += 1;
                     println!("S2C ENTRIES {block}: DIFFER {e}");
+                }
+            }
+            {
+                // Per class: groups, emitted, replayed whole, captured, capture misfits, CPU ms
+                // (emitted groups' ms apart from the others').
+                let mut by: Vec<(char, [f64; 7])> = Vec::new();
+                for (k, &(_, c, gms)) in s.group_ms.iter().enumerate() {
+                    let how = s.group_how.get(k).copied().unwrap_or(0) as usize;
+                    let e = match by.iter_mut().position(|x| x.0 == c) {
+                        Some(p) => &mut by[p].1,
+                        None => {
+                            by.push((c, [0.0; 7]));
+                            &mut by.last_mut().unwrap().1
+                        }
+                    };
+                    e[0] += 1.0;
+                    e[1 + how] += 1.0;
+                    if how == 0 || how == 3 {
+                        e[5] += gms;
+                    } else {
+                        e[6] += gms;
+                    }
+                }
+                println!(
+                    "S2C CLASSES {block}: {}",
+                    by.iter()
+                        .map(|(c, v)| format!(
+                            "{c}: {} groups, emitted {} replayed {} captured {} misfit {} | ms emitted {:.1} hit {:.1}",
+                            v[0], v[1], v[2], v[3], v[4], v[5], v[6]
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                );
+            }
+            if std::env::var("S2_KEYS").is_ok_and(|v| v == "1") {
+                // Change L, m1: per K / C group its key's segments (name prefix: hash), and the
+                // whole key's hash, for the key census.
+                let n = s.group_ms.len();
+                let keys = &s.keys[s.keys.len().saturating_sub(n)..];
+                for (k, (&(g, c, _), key)) in s.group_ms.iter().zip(keys).enumerate() {
+                    if c != 'K' && c != 'C' {
+                        continue;
+                    }
+                    let fh = |t: &str| {
+                        let mut h = Fh(0x4b, t.len() as u64);
+                        for b in t.bytes() {
+                            h.u(b as u64);
+                        }
+                        h.fin() as u64
+                    };
+                    let segs: Vec<String> = key
+                        .split('|')
+                        .map(|t| format!("{}:{:08x}", &t[..t.len().min(4)], fh(t) as u32))
+                        .collect();
+                    println!(
+                        "S2C KEY {block} {k} {g} {c} {:016x} {} | {}",
+                        fh(key),
+                        segs.join(" "),
+                        key.split('|').next().unwrap_or("")
+                    );
                 }
             }
             walk_ms.push(s.total_ms);
@@ -4020,6 +4349,71 @@ mod tests {
         );
     }
 
+    /// Change L: the release macros of K and C groups from a release memo (`S2_MEMO`, the release
+    /// sweep's confirmed records, [`sched2_memo_release`]): every record of a key of the classes
+    /// `S2_MACRO_CLASSES` (default `C`; `KC` for both), its literal lanes dropped, written to
+    /// `S2_MACRO_OUT` ([`macros_bytes`]) and read back ([`parse_macros`]). A record holding a fitted
+    /// word is left out (named). `S2_MACRO_MUTATE=1`: a mutant for the refusal runs, the first
+    /// record's first `Own` recipe moved by one.
+    #[test]
+    #[ignore = "design B release macros: needs S2_MEMO and S2_MACRO_OUT; box CPU only"]
+    fn sched2_macros_out() {
+        let path = std::env::var("S2_MEMO").expect("S2_MEMO");
+        let out = std::env::var("S2_MACRO_OUT").expect("S2_MACRO_OUT");
+        let classes = std::env::var("S2_MACRO_CLASSES").unwrap_or_else(|_| "C".into());
+        let ix = MemoIndex::open(&path).expect("the release memo");
+        let mut keys: Vec<&String> = ix.idx.keys().collect();
+        keys.sort();
+        let mut recs: Vec<(String, GroupRec)> = Vec::new();
+        for k in keys {
+            let Some(c) = macro_key_class(k) else {
+                continue;
+            };
+            if !classes.contains(c) {
+                continue;
+            }
+            let mut r = ix.read(k).expect("a held key").expect("a record");
+            let fitted = |x: &Rc| matches!(x, Rc::Aff(..));
+            if r.runs.iter().any(|run| run.base.iter().any(fitted)) || r.front_reads.iter().any(fitted)
+            {
+                println!("S2X LEFT OUT {c} (a fitted word): {}", &k[..k.len().min(120)]);
+                continue;
+            }
+            println!(
+                "S2X MACRO {c}: {} runs, {} leaves, {} literal lanes dropped, {} addrs | {}..{}",
+                r.runs.len(),
+                r.leaves(),
+                r.slots.len(),
+                r.addrs,
+                &k[..k.len().min(60)],
+                &k[k.len().saturating_sub(48)..]
+            );
+            r.slots.clear();
+            recs.push((k.clone(), r));
+        }
+        if std::env::var("S2_MACRO_MUTATE").is_ok_and(|v| v == "1") {
+            let (k, r) = recs.first_mut().expect("a record to mutate");
+            let w = r.runs[0]
+                .base
+                .iter_mut()
+                .find(|x| matches!(x, Rc::Own(_)))
+                .expect("an Own recipe");
+            if let Rc::Own(o) = w {
+                *o += 1;
+            }
+            println!("S2X MUTANT: {}'s first Own recipe + 1", &k[..k.len().min(60)]);
+        }
+        let bytes = macros_bytes(&recs);
+        std::fs::write(&out, &bytes).expect("write the macros");
+        let m = parse_macros(&bytes).expect("the macros read back");
+        assert_eq!(m.recs.len(), recs.len());
+        println!(
+            "S2X WROTE {} macros ({} bytes) to {out}",
+            recs.len(),
+            bytes.len()
+        );
+    }
+
     /// The release key's group memo: the walk over the release sweep's synthetic statements
     /// (`release_specs`: every height `DBH_HEIGHTS`, default 0..=21, the block-like specs, their
     /// two-card forms; per refused all-kinds spec each kind alone) against the release ROM
@@ -4070,6 +4464,7 @@ mod tests {
                 learn: false,
                 lean: false,
                 disk: Disk::None,
+                capture: false,
             };
             let mut keys = std::collections::HashSet::new();
             for (_, _, proof) in &jobs {
@@ -4085,7 +4480,10 @@ mod tests {
             );
             keys
         });
-        let store = MemoStore::create(&out, only).expect("the memo file");
+        // `S2_MEMO_CLASSES=KC`: write only K and C groups' records (the release macros' source).
+        let store = MemoStore::create(&out, only)
+            .expect("the memo file")
+            .with_classes(std::env::var("S2_MEMO_CLASSES").ok());
         let scratch = Mutex::new(Vec::new());
         let table: &'static ShapeTable = Box::leak(Box::new(
             ShapeTable::from_release(&elf).expect("shape table"),
@@ -4118,6 +4516,7 @@ mod tests {
                             learn: true,
                             lean: true,
                             disk: Disk::Write(&store),
+                            capture: false,
                         };
                         loop {
                             let i = next.fetch_add(1, Ordering::SeqCst);
@@ -4322,6 +4721,7 @@ mod tests {
                 learn: true,
                 lean: false,
                 disk: Disk::None,
+                capture: false,
             };
             // Roots committed (today's verifier), best of `reps`.
             let mut commit = (f64::MAX, None);
