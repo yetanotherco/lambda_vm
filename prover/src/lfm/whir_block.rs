@@ -9646,6 +9646,14 @@ fn emit_leaf_group_inner(
             let n = ceiling_fork_rank(b, presence, g, zero);
             fork.absorb_runtime_halves(&[n, zero]);
         }
+        // Design A census (tests only): the same eight bytes as one runtime cell, so the group's
+        // index is a value of the body and not a pooled constant the transcript lays out.
+        #[cfg(all(test, feature = "tiled-p2"))]
+        None if designa_runtime_index::on() => {
+            let n = b.felt_const(FE::from(g as u64));
+            let zero = b.felt_const(FE::zero());
+            fork.absorb_runtime_halves(&[n, zero]);
+        }
         None => fork.absorb_const_bytes(&(g as u64).to_le_bytes()),
     }
     // The local argue's state, before anything else on the fork: it binds
@@ -13865,6 +13873,21 @@ mod route2_cache_tests;
 
 /// Test only: where [`emit_leaf_group`]'s stages end, by instructions emitted.
 #[cfg(test)]
+/// Design A census (tests only): whether the local argue absorbs the group index as a cell.
+#[cfg(all(test, feature = "tiled-p2"))]
+pub(crate) mod designa_runtime_index {
+    use std::cell::Cell;
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(crate) fn set(on: bool) {
+        ON.with(|c| c.set(on));
+    }
+    pub(crate) fn on() -> bool {
+        ON.with(Cell::get)
+    }
+}
+
 pub(crate) mod stage_marks {
     use std::cell::RefCell;
     thread_local! {

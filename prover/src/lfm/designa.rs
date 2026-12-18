@@ -38,6 +38,11 @@ pub(super) fn emit_a(plan: &WhirBlockPlan, lits: Lits) -> Emitted {
     let mut parts = Vec::new();
     let (mut i, mut a) = (b.emitted(), b.next_addr());
     let mut g = 0usize;
+    // Site mode also takes the group index into the transcript as a cell (`DESIGNA_INDEX=const`
+    // keeps today's constant bytes).
+    super::super::super::whir_block::designa_runtime_index::set(
+        lits == Lits::Site && std::env::var("DESIGNA_INDEX").as_deref() != Ok("const"),
+    );
     let t = Instant::now();
     let mut tp = Instant::now();
     plan.emit_closed_block_parts(&mut b, |b, part| {
@@ -72,6 +77,7 @@ pub(super) fn emit_a(plan: &WhirBlockPlan, lits: Lits) -> Emitted {
         Ok(())
     })
     .unwrap();
+    super::super::super::whir_block::designa_runtime_index::set(false);
     let emit_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let program = compiler::compile(b.finish());
@@ -230,14 +236,25 @@ fn rom_cells(b: &Body) -> usize {
         .sum()
 }
 
-/// The class key of each part: the class char, `k` for the last K group.
+/// The class key of each part: the class char, `k` for the last K group; with
+/// `DESIGNA_FIRST=1` the first repeat of a class that repeats is a body of its own (a digit).
 pub(super) fn keys_of(parts: &[Part]) -> Vec<char> {
     let last_k = parts.iter().rposition(|p| p.class == 'K');
-    parts
+    let mut keys: Vec<char> = parts
         .iter()
         .enumerate()
         .map(|(i, p)| if Some(i) == last_k { 'k' } else { p.class })
-        .collect()
+        .collect();
+    if std::env::var("DESIGNA_FIRST").as_deref() == Ok("1") {
+        let firsts = ['K', 'C', 'W', 'E', 'F', 'P'];
+        for (n, c) in firsts.iter().enumerate() {
+            let at: Vec<usize> = (0..keys.len()).filter(|&i| keys[i] == *c).collect();
+            if at.len() >= 2 {
+                keys[at[0]] = char::from(b'0' + n as u8);
+            }
+        }
+    }
+    keys
 }
 
 #[test]

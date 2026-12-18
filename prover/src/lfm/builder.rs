@@ -425,24 +425,26 @@ impl LfmBuilder {
 
     /// Tiled P3 census: take the interned-constant pool, leaving it empty, so the
     /// next part interns its own literals (body-local literals).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tiled-p2"))]
     pub(crate) fn take_const_pool(&mut self) -> HashMap<[u64; 4], Addr> {
         core::mem::take(&mut self.const_pool)
     }
 
     /// Design A: from here, constants in a fresh pool keyed by call site and value (`true`; a
     /// second call starts another empty pool), or back to the program's pool (`false`).
+    #[cfg(all(test, feature = "tiled-p2"))]
     pub(crate) fn set_site_consts(&mut self, on: bool) {
         self.site_pool = on.then(HashMap::new);
     }
 
     /// Design A: every later constant a fresh row (`true`) or interned (`false`).
+    #[cfg(all(test, feature = "tiled-p2"))]
     pub(crate) fn set_fresh_consts(&mut self, on: bool) {
         self.fresh_consts = on;
     }
 
     /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "tiled-p2"))]
     pub(crate) fn set_const_pool(&mut self, pool: HashMap<[u64; 4], Addr>) {
         self.const_pool = pool;
     }
