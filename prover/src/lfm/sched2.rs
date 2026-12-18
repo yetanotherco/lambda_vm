@@ -1037,6 +1037,15 @@ pub(crate) struct Stats {
     pub(crate) layout_ms: f64,
     /// The memo keys of the groups walked (in order, every program).
     pub(crate) keys: Vec<String>,
+    /// [`schedule_entries`]: the runs resolved and merged into entries, ms; the leaves, the
+    /// entries, the leaves taken one by one (literal lanes, strided argument cells).
+    pub(crate) entries_ms: f64,
+    pub(crate) leaves: usize,
+    pub(crate) entries: usize,
+    pub(crate) literal_leaves: usize,
+    /// `S2_ENTRIES=1` in [`schedule_plan`]: the direct entries against the expanded leaves' runs
+    /// (`None`: not compared; `Some(Err)`: the first difference).
+    pub(crate) entries_cmp: Option<Result<(), String>>,
 }
 
 /// A new leaf structure's body: `derive` (which checks the body's memory premises), its words
@@ -1469,6 +1478,95 @@ pub(crate) fn schedule_of_v2_of(
     st: &mut Stats,
 ) -> Result<Vec<Flat>, String> {
     let t_all = Instant::now();
+    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let flats = expand_parts(&parts, workers, st);
+    st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+    Ok(flats)
+}
+
+/// One group of a walk at its true bases: its record, its declared arguments, its captured
+/// literal lanes (an instance group replayed), its first address and B3L / B2L rows.
+pub(crate) struct GroupPart {
+    rec: Arc<GroupRec>,
+    args: Args,
+    cap: Option<Vec<u64>>,
+    f: u64,
+    b3: u64,
+    b2: u64,
+}
+
+impl GroupPart {
+    /// The literal lanes its `Slot` words take, in expansion order.
+    fn slots(&self) -> &[u64] {
+        self.cap.as_deref().unwrap_or(&self.rec.slots)
+    }
+}
+
+/// A walk of one program before expansion: the front's and the tail's leaves, every group's
+/// record at its true bases ([`walk_parts`]).
+pub(crate) struct WalkParts {
+    front: Flat,
+    groups: Vec<GroupPart>,
+    tail: Flat,
+    front_end: u64,
+}
+
+/// Every leaf of the parts, expanded (base + offset adds), groups in parallel.
+fn expand_parts(parts: &WalkParts, workers: usize, st: &mut Stats) -> Vec<Flat> {
+    let t = Instant::now();
+    let mut flats: Vec<Flat> = Vec::with_capacity(parts.groups.len() + 2);
+    flats.push(Flat {
+        bodies: parts.front.bodies.clone(),
+        off: parts.front.off.clone(),
+        words: parts.front.words.clone(),
+    });
+    let next = AtomicUsize::new(0);
+    let gflats: Mutex<Vec<Option<Flat>>> =
+        Mutex::new((0..parts.groups.len()).map(|_| None).collect());
+    std::thread::scope(|sc| {
+        for _ in 0..workers.min(parts.groups.len()).max(1) {
+            sc.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= parts.groups.len() {
+                        break;
+                    }
+                    let g = &parts.groups[i];
+                    let mut out = Flat::default();
+                    expand(
+                        &g.rec,
+                        g.f,
+                        g.b3,
+                        g.b2,
+                        &g.args,
+                        parts.front_end,
+                        g.cap.as_deref(),
+                        &mut out,
+                    );
+                    gflats.lock().unwrap()[i] = Some(out);
+                }
+            });
+        }
+    });
+    flats.extend(gflats.into_inner().unwrap().into_iter().map(|x| x.unwrap()));
+    flats.push(Flat {
+        bodies: parts.tail.bodies.clone(),
+        off: parts.tail.off.clone(),
+        words: parts.tail.words.clone(),
+    });
+    st.expand_ms = t.elapsed().as_secs_f64() * 1e3;
+    flats
+}
+
+/// The walk ([`schedule_of_v2_of`] up to the expansion): the front, every group (a record, at
+/// its true bases), the tail.
+fn walk_parts(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<WalkParts, String> {
     use super::super::whir_block::s2::SHAPES;
     SHAPES.with(|s| s.set(Some(ctx.table)));
     // The front, census on.
@@ -1878,36 +1976,482 @@ pub(crate) fn schedule_of_v2_of(
         &mut new,
     )?;
     st.new_digests += new;
-    // Expansion: base + offset adds, groups in parallel.
-    let t = Instant::now();
-    let mut flats: Vec<Flat> = Vec::with_capacity(results.len() + 2);
-    flats.push(front_per.0);
+    let groups: Vec<GroupPart> = results
+        .into_iter()
+        .zip(bases)
+        .map(
+            |((GroupOut::Rec(rec, args, _, cap), _, _), (f, b3, b2))| GroupPart {
+                rec,
+                args,
+                cap,
+                f,
+                b3,
+                b2,
+            },
+        )
+        .collect();
+    SHAPES.with(|s| s.set(None));
+    let _ = front0;
+    Ok(WalkParts {
+        front: front_per.0,
+        groups,
+        tail: tail_per.0,
+        front_end,
+    })
+}
+
+/// Leaves of one template in program order as affine pieces: piece `p` is `count[p]` leaves,
+/// word `w` of leaf `q` = `base[w] + q·stride[w]` EXACTLY in the integers (every word of every
+/// leaf in `[0, 2^64)`, each stride an `i64`). A piece of one leaf has zero strides.
+#[derive(Default)]
+struct Pieces {
+    body: Vec<u128>,
+    count: Vec<u32>,
+    /// Piece `p`'s words are `base[off[p]..off[p + 1]]` (its strides the same range of `stride`).
+    off: Vec<u32>,
+    base: Vec<u64>,
+    stride: Vec<i64>,
+}
+
+impl Pieces {
+    fn push(&mut self, body: u128, count: u32, base: &[u64], stride: &[i64]) {
+        if self.off.is_empty() {
+            self.off.push(0);
+        }
+        self.body.push(body);
+        self.count.push(count);
+        self.base.extend_from_slice(base);
+        self.stride.extend_from_slice(stride);
+        self.off.push(self.base.len() as u32);
+    }
+
+    fn len(&self) -> usize {
+        self.body.len()
+    }
+
+    fn at(&self, p: usize) -> (u128, u32, &[u64], &[i64]) {
+        let (lo, hi) = (self.off[p] as usize, self.off[p + 1] as usize);
+        (
+            self.body[p],
+            self.count[p],
+            &self.base[lo..hi],
+            &self.stride[lo..hi],
+        )
+    }
+
+    /// Every leaf of a flat part, one piece each.
+    fn of_flat(f: &Flat) -> Self {
+        let mut p = Pieces::default();
+        let widest = (0..f.len()).map(|k| f.words_of(k).len()).max().unwrap_or(0);
+        let zeros: Vec<i64> = vec![0; widest];
+        for k in 0..f.len() {
+            let w = f.words_of(k);
+            p.push(f.bodies[k], 1, w, &zeros[..w.len()]);
+        }
+        p
+    }
+}
+
+/// Run `run`'s words resolved at the group's true bases as one affine piece (`base`, `stride`),
+/// when every recipe resolves affinely and exactly: `Own` / `B3` / `B2` / `Val` / `FrontEnd`
+/// with their strides, `Carried` / `Answer` / `Aff` with stride 0. `false` (nothing pushed)
+/// otherwise: a literal lane, a strided argument cell, or a word outside `[0, 2^64)`; the run's
+/// leaves are then taken one by one ([`leaf_words`]).
+fn resolve_run(
+    run: &Run,
+    g: &GroupPart,
+    front_end: u64,
+    base: &mut Vec<u64>,
+    stride: &mut Vec<i64>,
+) -> Result<bool, String> {
+    base.clear();
+    stride.clear();
+    let last = i128::from(run.count.max(1) - 1);
+    let arg = |v: &[u64], i: u32| -> Result<i128, String> {
+        v.get(i as usize)
+            .map(|&x| i128::from(x))
+            .ok_or_else(|| format!("a record reads argument cell {i} of {}", v.len()))
+    };
+    for (r, &d) in run.base.iter().zip(&run.stride) {
+        let d = i128::from(d);
+        let (w0, dw) = match *r {
+            Rc::Own(o) => (i128::from(g.f) + i128::from(o), d),
+            Rc::B3(o) => (i128::from(g.b3) + i128::from(o), d),
+            Rc::B2(o) => (i128::from(g.b2) + i128::from(o), d),
+            Rc::Val(v) => (i128::from(v), d),
+            Rc::FrontEnd(o) => (i128::from(front_end) - i128::from(o), -d),
+            Rc::Carried(i) if d == 0 => (arg(&g.args.carried, i)?, 0),
+            Rc::Answer(i) if d == 0 => (arg(&g.args.answers, i)?, 0),
+            Rc::Aff(b, s) if d == 0 => (
+                i128::from(canon(
+                    &(FE::from(b) + FE::from(s) * FE::from(g.args.label)),
+                )),
+                0,
+            ),
+            _ => return Ok(false),
+        };
+        let wl = w0 + dw * last;
+        let word = 0..=i128::from(u64::MAX);
+        if !word.contains(&w0) || !word.contains(&wl) || i64::try_from(dw).is_err() {
+            return Ok(false);
+        }
+        base.push(w0 as u64);
+        stride.push(dw as i64);
+    }
+    Ok(true)
+}
+
+/// Leaf `q` of `run` at the group's true bases, pushed to `out` ([`expand`]'s rule, wrapping): a
+/// `Slot` word takes the literal lane `slots[*cur]` and moves the cursor.
+fn leaf_words(
+    run: &Run,
+    q: i64,
+    g: &GroupPart,
+    front_end: u64,
+    slots: &[u64],
+    cur: &mut usize,
+    out: &mut Vec<u64>,
+) -> Result<(), String> {
+    for (r, &d) in run.base.iter().zip(&run.stride) {
+        out.push(match rc_moved(r, d.wrapping_mul(q)) {
+            Rc::Own(o) => g.f.wrapping_add(o),
+            Rc::B3(o) => g.b3.wrapping_add(o),
+            Rc::B2(o) => g.b2.wrapping_add(o),
+            Rc::Carried(i) => *g
+                .args
+                .carried
+                .get(i as usize)
+                .ok_or("a record reads a carried cell past its arguments")?,
+            Rc::Answer(i) => *g
+                .args
+                .answers
+                .get(i as usize)
+                .ok_or("a record reads an answer cell past its arguments")?,
+            Rc::FrontEnd(o) => front_end.wrapping_sub(o),
+            Rc::Val(v) => v,
+            Rc::Aff(base, slope) => canon(&(FE::from(base) + FE::from(slope) * FE::from(g.args.label))),
+            Rc::Slot(_) => {
+                let v = *slots
+                    .get(*cur)
+                    .ok_or("a record takes more literal lanes than it holds")?;
+                *cur += 1;
+                v
+            }
+        });
+    }
+    Ok(())
+}
+
+/// One group's leaves as pieces: each run resolved at the group's true bases into one piece
+/// ([`resolve_run`]), or, where it holds literal lanes or strided argument cells, leaf by leaf.
+/// Returns the leaves taken one by one.
+fn group_pieces(g: &GroupPart, front_end: u64, out: &mut Pieces) -> Result<usize, String> {
+    let slots = g.slots();
+    let mut cur = 0usize;
+    let mut literal = 0usize;
+    let (mut base, mut stride) = (Vec::new(), Vec::new());
+    let mut zeros: Vec<i64> = Vec::new();
+    for run in &g.rec.runs {
+        if resolve_run(run, g, front_end, &mut base, &mut stride)? {
+            out.push(run.body, run.count, &base, &stride);
+            continue;
+        }
+        if zeros.len() < run.base.len() {
+            zeros.resize(run.base.len(), 0);
+        }
+        for q in 0..run.count {
+            base.clear();
+            leaf_words(run, i64::from(q), g, front_end, slots, &mut cur, &mut base)?;
+            out.push(run.body, 1, &base, &zeros[..base.len()]);
+        }
+        literal += run.count as usize;
+    }
+    // The literal lanes a slot-free run skips are none: the cursor is the slot words taken.
+    let taken: usize = g
+        .rec
+        .runs
+        .iter()
+        .map(|r| r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count())
+        .sum();
+    if cur != taken || taken != slots.len() {
+        return Err(format!(
+            "a group record takes {taken} literal lanes and holds {}",
+            slots.len()
+        ));
+    }
+    Ok(literal)
+}
+
+/// The maximal affine runs of a sequence of leaves fed as pieces: EXACTLY
+/// [`super::affine_runs`]'s entries over the same leaves one by one (its greedy cut: a run's
+/// stride is its first two leaves' difference, exact in `i64`; a leaf joins while it is the
+/// run's next repeat, exact in the integers; a change of template ends a run), with no leaf
+/// materialized: a piece joins a run whole when its stride is the run's.
+#[derive(Default)]
+struct Merger {
+    out: Vec<Entry>,
+    cur: Option<Open>,
+    /// The next leaf's index in program order.
+    seg: usize,
+}
+
+struct Open {
+    body: u128,
+    first_seg: usize,
+    count: u64,
+    base: Vec<u64>,
+    /// Set once the run holds two leaves.
+    stride: Option<Vec<i64>>,
+}
+
+impl Merger {
+    fn close(&mut self) -> Result<(), String> {
+        if let Some(c) = self.cur.take() {
+            let count = u32::try_from(c.count).map_err(|_| "a run of 2^32 leaves")?;
+            let stride = match c.stride {
+                Some(s) if count > 1 => s,
+                _ => vec![0; c.base.len()],
+            };
+            self.out.push(Entry {
+                body: c.body,
+                first_seg: c.first_seg,
+                count,
+                seg_stride: 1,
+                base: c.base,
+                stride,
+            });
+        }
+        Ok(())
+    }
+
+    /// `count` leaves of `body`: leaf `j`'s word `w` = `base[w] + j·stride[w]` (an exact piece).
+    fn push(&mut self, body: u128, count: u32, base: &[u64], stride: &[i64]) -> Result<(), String> {
+        let n = base.len();
+        let count = u64::from(count);
+        let leaf = |j: u64, w: usize| -> u64 {
+            (i128::from(base[w]) + i128::from(j) * i128::from(stride[w])) as u64
+        };
+        let mut j = 0u64;
+        while j < count {
+            let Some(c) = self.cur.as_mut() else {
+                let rest = count - j - 1;
+                self.cur = Some(Open {
+                    body,
+                    first_seg: self.seg,
+                    count: 1 + rest,
+                    base: (0..n).map(|w| leaf(j, w)).collect(),
+                    stride: (rest > 0).then(|| stride.to_vec()),
+                });
+                self.seg += (1 + rest) as usize;
+                break;
+            };
+            if c.body != body {
+                self.close()?;
+                continue;
+            }
+            if c.base.len() != n {
+                return Err(format!(
+                    "template {body:032x} has leaves of {} and {n} words",
+                    c.base.len()
+                ));
+            }
+            let fits = match &c.stride {
+                None => {
+                    let mut d = Vec::with_capacity(n);
+                    for w in 0..n {
+                        match i64::try_from(i128::from(leaf(j, w)) - i128::from(c.base[w])) {
+                            Ok(x) => d.push(x),
+                            Err(_) => break,
+                        }
+                    }
+                    let ok = d.len() == n;
+                    if ok {
+                        c.stride = Some(d);
+                    }
+                    ok
+                }
+                Some(d) => {
+                    let k = i128::from(c.count);
+                    (0..n).all(|w| {
+                        i128::from(leaf(j, w)) - i128::from(c.base[w]) == i128::from(d[w]) * k
+                    })
+                }
+            };
+            if !fits {
+                self.close()?;
+                continue;
+            }
+            c.count += 1;
+            self.seg += 1;
+            j += 1;
+            if j < count {
+                if c.stride.as_deref() == Some(stride) {
+                    c.count += count - j;
+                    self.seg += (count - j) as usize;
+                    break;
+                }
+                self.close()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_all(&mut self, p: &Pieces) -> Result<(), String> {
+        for k in 0..p.len() {
+            let (body, count, base, stride) = p.at(k);
+            self.push(body, count, base, stride)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(Vec<Entry>, usize), String> {
+        self.close()?;
+        Ok((self.out, self.seg))
+    }
+}
+
+/// ★ The walk's level-1 schedule as entries, from the group records with no leaf expanded:
+/// every run resolved at its group's true bases into a piece, literal lanes and strided
+/// argument cells leaf by leaf, then one merge that gives EXACTLY [`super::affine_runs`]'s
+/// entries over the expanded leaves ([`Merger`]). Returns (entries, leaves, leaves taken one by
+/// one).
+fn entries_of_parts(
+    parts: &WalkParts,
+    workers: usize,
+) -> Result<(Vec<Entry>, usize, usize), String> {
     let next = AtomicUsize::new(0);
-    let gflats: Mutex<Vec<Option<Flat>>> = Mutex::new((0..results.len()).map(|_| None).collect());
+    let made: Mutex<Vec<Option<Result<(Pieces, usize), String>>>> =
+        Mutex::new((0..parts.groups.len()).map(|_| None).collect());
     std::thread::scope(|sc| {
-        for _ in 0..workers.min(results.len()).max(1) {
+        for _ in 0..workers.min(parts.groups.len()).max(1) {
             sc.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= results.len() {
+                    if i >= parts.groups.len() {
                         break;
                     }
-                    let (GroupOut::Rec(rec, args, _, cap), _, _) = &results[i];
-                    let (gf, g3, g2) = bases[i];
-                    let mut out = Flat::default();
-                    expand(rec, gf, g3, g2, args, front_end, cap.as_deref(), &mut out);
-                    gflats.lock().unwrap()[i] = Some(out);
+                    let mut p = Pieces::default();
+                    let r = group_pieces(&parts.groups[i], parts.front_end, &mut p).map(|n| (p, n));
+                    made.lock().unwrap()[i] = Some(r);
                 }
             });
         }
     });
-    flats.extend(gflats.into_inner().unwrap().into_iter().map(|x| x.unwrap()));
-    flats.push(tail_per.0);
-    st.expand_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut m = Merger::default();
+    m.push_all(&Pieces::of_flat(&parts.front))?;
+    let mut literal = 0usize;
+    for r in made.into_inner().unwrap() {
+        let (p, n) = r.unwrap_or_else(|| Err("a group without pieces".into()))?;
+        literal += n;
+        m.push_all(&p)?;
+    }
+    m.push_all(&Pieces::of_flat(&parts.tail))?;
+    let (entries, leaves) = m.finish()?;
+    Ok((entries, leaves, literal))
+}
+
+/// What the verifier cut before: every leaf expanded, then [`super::affine_runs`]. Returns the
+/// entries and the leaves.
+fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
+    let per: Vec<(u128, &[u64])> = flats
+        .iter()
+        .flat_map(|f| (0..f.len()).map(move |k| (f.bodies[k], f.words_of(k))))
+        .collect();
+    (super::affine_runs(&per, |p| p.0, |p| p.1), per.len())
+}
+
+/// `a` and `b` entry for entry, or the first difference.
+fn entries_equal(a: &[Entry], b: &[Entry]) -> Result<(), String> {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if (x.body, x.first_seg, x.count, x.seg_stride) != (y.body, y.first_seg, y.count, y.seg_stride)
+            || x.base != y.base
+            || x.stride != y.stride
+        {
+            return Err(format!(
+                "entry {i}: {:x} leaf {} x{} base {:?} stride {:?} | {:x} leaf {} x{} base {:?} \
+                 stride {:?}",
+                x.body,
+                x.first_seg,
+                x.count,
+                &x.base[..x.base.len().min(6)],
+                &x.stride[..x.stride.len().min(6)],
+                y.body,
+                y.first_seg,
+                y.count,
+                &y.base[..y.base.len().min(6)],
+                &y.stride[..y.stride.len().min(6)]
+            ));
+        }
+    }
+    if a.len() != b.len() {
+        return Err(format!("{} entries against {}", a.len(), b.len()));
+    }
+    Ok(())
+}
+
+/// The walk's level-1 schedule of one program as entries ([`entries_of_parts`]).
+pub(crate) struct EntryWalk {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) leaves: usize,
+    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
+    pub(crate) missing: Vec<u128>,
+}
+
+/// ★ [`schedule_plan`] for a verifier: the walk's entries with no leaf expanded. `DBV_SCHED_CHECK=1`
+/// also expands every leaf and cuts its affine runs ([`leaf_runs`]): refused unless EQUAL.
+pub(crate) fn schedule_entries(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<EntryWalk, String> {
+    let t_all = Instant::now();
+    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let t = Instant::now();
+    let (entries, leaves, literal) = entries_of_parts(&parts, workers)?;
+    st.entries_ms += t.elapsed().as_secs_f64() * 1e3;
+    st.literal_leaves += literal;
+    st.leaves += leaves;
+    st.entries += entries.len();
+    let t = Instant::now();
+    let mut distinct: IdMap<u128, ()> = IdMap::default();
+    for e in &entries {
+        distinct.insert(e.body, ());
+    }
+    let mut missing: Vec<u128> = distinct
+        .into_keys()
+        .filter(|b| !release.contains(b))
+        .collect();
+    missing.sort_unstable();
+    st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
+    if std::env::var("DBV_SCHED_CHECK").is_ok_and(|v| v == "1") {
+        let flats = expand_parts(&parts, workers, st);
+        let (want, n) = leaf_runs(&flats);
+        let r = entries_equal(&entries, &want).and_then(|()| {
+            (n == leaves)
+                .then_some(())
+                .ok_or_else(|| format!("{leaves} leaves against {n}"))
+        });
+        eprintln!(
+            "DBV SCHED CHECK: {} entries over {leaves} leaves against the expanded leaves' affine \
+             runs: {}",
+            entries.len(),
+            match &r {
+                Ok(()) => "EQUAL".to_string(),
+                Err(e) => format!("DIFFER ({e})"),
+            }
+        );
+        r.map_err(|e| format!("design B verify: the walk's entries differ from its leaves': {e}"))?;
+    }
+    std::thread::spawn(move || drop(parts));
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-    SHAPES.with(|s| s.set(None));
-    let _ = front0;
-    Ok(flats)
+    Ok(EntryWalk {
+        entries,
+        leaves,
+        missing,
+    })
 }
 
 /// Flat entries (affine runs of one body) from v2's leaves, as v1's flat schedule builds them.
@@ -2273,7 +2817,32 @@ pub(crate) fn schedule_plan(
     with_pages: bool,
     st: &mut Stats,
 ) -> Result<WalkSchedule, String> {
-    let flats = schedule_of_v2_of(ctx, plan, of, workers, st)?;
+    let t_all = Instant::now();
+    let parts = walk_parts(ctx, plan, of, workers, st)?;
+    let flats = expand_parts(&parts, workers, st);
+    st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+    // `S2_ENTRIES=1`: the verifier's direct entries ([`entries_of_parts`]) against the affine runs
+    // of the expanded leaves, entry for entry (the gate of the hierarchical schedule).
+    if with_pages && std::env::var("S2_ENTRIES").is_ok_and(|v| v == "1") {
+        let t = Instant::now();
+        let r = entries_of_parts(&parts, workers);
+        st.entries_ms += t.elapsed().as_secs_f64() * 1e3;
+        let (want, n) = leaf_runs(&flats);
+        let r = r.and_then(|(mine, leaves, literal)| {
+            st.leaves += leaves;
+            st.entries += mine.len();
+            st.literal_leaves += literal;
+            entries_equal(&mine, &want)?;
+            (leaves == n)
+                .then_some(())
+                .ok_or_else(|| format!("{leaves} leaves against {n}"))
+        });
+        // Two-card: one comparison a range leaf; the first difference is kept.
+        st.entries_cmp = Some(match st.entries_cmp.take() {
+            Some(Err(e)) => Err(e),
+            _ => r,
+        });
+    }
     let t = Instant::now();
     let n: usize = flats.iter().map(|f| f.len()).sum();
     let mut seg_body = Vec::with_capacity(n);
@@ -2504,6 +3073,99 @@ mod tests {
                 assert_eq!(d.values().next().unwrap().len(), 2, "two structures in it");
             }
         }
+    }
+
+    /// The merge of pieces gives [`super::super::affine_runs`]'s entries over the same leaves
+    /// one by one, whether the leaves come as pieces or one by one: random pieces of two
+    /// templates whose strides continue or break a run, words near 0 and 2^64, differences past
+    /// i64.
+    #[test]
+    fn merged_pieces_are_the_leaves_affine_runs() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let in_range = |v: i128| (0..=i128::from(u64::MAX)).contains(&v);
+        let (mut multi, mut entries) = (0usize, 0usize);
+        for _ in 0..20_000 {
+            let mut pieces: Vec<(u128, u32, Vec<u64>, Vec<i64>)> = Vec::new();
+            for _ in 0..1 + rnd(8) {
+                let body = 1 + u128::from(rnd(2) as u8);
+                let n = body as usize + 1;
+                let count = 1 + rnd(5) as u32;
+                let fresh: Vec<i64> = (0..n).map(|_| rnd(5) as i64 - 2).collect();
+                let cont = pieces.last().filter(|p| p.0 == body && rnd(2) == 0).map(|p| {
+                    let last: Vec<i128> = p
+                        .2
+                        .iter()
+                        .zip(&p.3)
+                        .map(|(&b, &d)| i128::from(b) + i128::from(d) * i128::from(p.1))
+                        .collect();
+                    let d = if rnd(2) == 0 { p.3.clone() } else { fresh.clone() };
+                    (last, d)
+                });
+                let (base, stride): (Vec<i128>, Vec<i64>) = match cont {
+                    Some((b, d)) if b.iter().all(|&v| in_range(v)) => (b, d),
+                    _ => (
+                        (0..n)
+                            .map(|_| match rnd(6) {
+                                0 => i128::from(u64::MAX - rnd(3)),
+                                1 => i128::from((1u64 << 63) + rnd(3)),
+                                2 => i128::from(rnd(3)),
+                                _ => i128::from(10 + rnd(4)),
+                            })
+                            .collect(),
+                        fresh,
+                    ),
+                };
+                let exact = base.iter().zip(&stride).all(|(&b, &d)| {
+                    in_range(b + i128::from(d) * i128::from(count - 1))
+                });
+                let (count, stride) = if exact {
+                    (count, stride)
+                } else {
+                    (1, vec![0; n])
+                };
+                pieces.push((body, count, base.iter().map(|&v| v as u64).collect(), stride));
+            }
+            let leaves: Vec<(u128, Vec<u64>)> = pieces
+                .iter()
+                .flat_map(|(h, c, b, d)| {
+                    (0..*c).map(move |q| {
+                        let w = b
+                            .iter()
+                            .zip(d)
+                            .map(|(&b, &d)| (i128::from(b) + i128::from(d) * i128::from(q)) as u64)
+                            .collect();
+                        (*h, w)
+                    })
+                })
+                .collect();
+            let want = super::super::affine_runs(&leaves, |p| p.0, |p| p.1.as_slice());
+            let mut m = Merger::default();
+            for (h, c, b, d) in &pieces {
+                m.push(*h, *c, b, d).expect("one word count a template");
+            }
+            let (got, n) = m.finish().expect("runs under 2^32");
+            assert_eq!(n, leaves.len());
+            if let Err(e) = entries_equal(&got, &want) {
+                panic!("pieces {pieces:?}: {e}");
+            }
+            let mut m = Merger::default();
+            for (h, w) in &leaves {
+                m.push(*h, 1, w, &vec![0; w.len()]).expect("one word count a template");
+            }
+            let (got, _) = m.finish().expect("runs under 2^32");
+            if let Err(e) = entries_equal(&got, &want) {
+                panic!("leaves {leaves:?}: {e}");
+            }
+            multi += want.iter().filter(|e| e.count > 1).count();
+            entries += want.len();
+        }
+        assert!(multi > 10_000 && entries > multi, "runs met: {multi} of {entries}");
     }
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
@@ -3037,6 +3699,8 @@ mod tests {
         let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
         let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
         let (mut closed, mut open, mut errors, mut range, mut v1_fail) = (0, 0, 0, 0, 0);
+        // `S2_ENTRIES=1`: the direct entries against the expanded leaves' runs, per statement.
+        let (mut ent_eq, mut ent_diff) = (0usize, 0usize);
         let (mut g_all, mut g_emitted) = (0usize, 0usize);
         let mut walk_ms: Vec<f64> = Vec::new();
         // Per release body, the blocks that use it (`S2_USAGE=1` prints the selective ones).
@@ -3122,6 +3786,21 @@ mod tests {
                 open += 1;
             }
             ms.push(all_ms);
+            match &s.entries_cmp {
+                None => {}
+                Some(Ok(())) => {
+                    ent_eq += 1;
+                    println!(
+                        "S2C ENTRIES {block}: EQUAL {} entries over {} leaves ({} leaves taken one \
+                         by one; resolve + merge {:.1} ms)",
+                        s.entries, s.leaves, s.literal_leaves, s.entries_ms
+                    );
+                }
+                Some(Err(e)) => {
+                    ent_diff += 1;
+                    println!("S2C ENTRIES {block}: DIFFER {e}");
+                }
+            }
             walk_ms.push(s.total_ms);
             g_all += s.groups;
             g_emitted += s.groups - s.hits;
@@ -3204,7 +3883,7 @@ mod tests {
             }
         }
         println!(
-            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | groups emitted {g_emitted} of {g_all} ({:.1} %) | plan ms p50 {:.1} p90 {:.1} max {:.1} | walk ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | plan + walk + pages ms p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
+            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | entries equal {ent_eq} differ {ent_diff} | groups emitted {g_emitted} of {g_all} ({:.1} %) | plan ms p50 {:.1} p90 {:.1} max {:.1} | walk ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | plan + walk + pages ms p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
             tests.len(),
             100.0 * g_emitted as f64 / g_all.max(1) as f64,
             pct(&mut plan_ms.clone(), 0.5),

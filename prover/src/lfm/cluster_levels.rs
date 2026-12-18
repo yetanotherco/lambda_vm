@@ -997,7 +997,7 @@ fn range_leaf_from_key(
          {sched_s:.3}s over {} leaves; runs {:.3}s (checks {:.3}s) layout {:.3}s paged tables \
          {:.3}s B3L {:.3}s fixed {:.3}s)",
         t.elapsed().as_secs_f64(),
-        sched.ids.len(),
+        sched.leaves,
         st.runs,
         st.checks,
         st.layout,
