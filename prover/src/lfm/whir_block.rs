@@ -2475,7 +2475,19 @@ impl WhirBlockPlan {
         b: &mut LfmBuilder,
         at: &mut u32,
     ) -> Result<LeafFront, String> {
-        self.parts_of(PartsOf::Closed)?;
+        self.s2_emit_front_of(PartsOf::Closed, b, at)
+    }
+
+    /// Schedule v2 (test only): [`Self::s2_emit_front`] for the program `of` names (a two-card
+    /// range leaf's front is the closed block's: [`emit_leaf_over`]).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn s2_emit_front_of(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
+        at: &mut u32,
+    ) -> Result<LeafFront, String> {
+        self.parts_of(of)?;
         emit_leaf_front(b, self, at)
     }
 
@@ -2500,7 +2512,21 @@ impl WhirBlockPlan {
         outputs: &[(Ext, Ext)],
         at: u32,
     ) -> Result<(), String> {
-        let (_, carrier, closed) = self.parts_of(PartsOf::Closed)?;
+        self.s2_emit_tail_of(PartsOf::Closed, b, front, outputs, at)
+    }
+
+    /// Schedule v2 (test only): [`Self::s2_emit_tail`] for the program `of` names (a range leaf:
+    /// its carrier flag, never closed).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn s2_emit_tail_of(
+        &self,
+        of: PartsOf,
+        b: &mut LfmBuilder,
+        front: &LeafFront,
+        outputs: &[(Ext, Ext)],
+        at: u32,
+    ) -> Result<(), String> {
+        let (_, carrier, closed) = self.parts_of(of)?;
         emit_leaf_tail(
             b,
             self,
@@ -2518,7 +2544,13 @@ impl WhirBlockPlan {
     /// Schedule v2 (test only): the closed block's groups, in emission order.
     #[cfg(all(test, feature = "parallel"))]
     pub(crate) fn s2_groups(&self) -> Result<Vec<usize>, String> {
-        Ok(self.parts_of(PartsOf::Closed)?.0.to_vec())
+        self.s2_groups_of(PartsOf::Closed)
+    }
+
+    /// Schedule v2 (test only): the groups of the program `of` names, in emission order.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn s2_groups_of(&self, of: PartsOf) -> Result<Vec<usize>, String> {
+        Ok(self.parts_of(of)?.0.to_vec())
     }
 
     /// Schedule v2 (test only): group `g`'s declared front arguments: its carried roots' cells,

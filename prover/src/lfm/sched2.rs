@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};
-use super::super::whir_block::WhirBlockPlan;
+use super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::super::whir_block::lean_plan::ShapeTable;
 use super::*;
 
@@ -57,7 +57,7 @@ enum Rc {
 }
 
 #[derive(PartialEq, Debug)]
-struct GroupRec {
+pub(crate) struct GroupRec {
     bodies: Vec<u128>,
     /// Words of leaf `i`: `recipes[off[i]..off[i + 1]]`.
     off: Vec<u32>,
@@ -125,23 +125,23 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
     })
 }
 
-enum MemoState {
+pub(crate) enum MemoState {
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
 }
 
 /// The macro memo: shape projection -> state. Persists across blocks (the release ROM's stand-in).
-pub(super) type Memo = Mutex<HashMap<String, MemoState>>;
+pub(crate) type Memo = Mutex<HashMap<String, MemoState>>;
 /// Structural leaf digest -> v1 body id.
-pub(super) type DMap = Mutex<IdMap<u128, (u128, u32)>>;
+pub(crate) type DMap = Mutex<IdMap<u128, (u128, u32)>>;
 
 /// Per-leaf flat output: bodies, word offsets, words.
 #[derive(Default)]
-pub(super) struct Flat {
-    pub(super) bodies: Vec<u128>,
-    pub(super) off: Vec<u32>,
-    pub(super) words: Vec<u64>,
+pub(crate) struct Flat {
+    pub(crate) bodies: Vec<u128>,
+    pub(crate) off: Vec<u32>,
+    pub(crate) words: Vec<u64>,
 }
 
 impl Flat {
@@ -177,7 +177,7 @@ impl Fh {
 
 /// A hasher for keys that are already hashes (digests) or addresses: one multiply.
 #[derive(Default, Clone, Copy)]
-struct IdH(u64);
+pub(crate) struct IdH(u64);
 impl std::hash::Hasher for IdH {
     fn finish(&self) -> u64 {
         self.0
@@ -194,7 +194,7 @@ impl std::hash::Hasher for IdH {
         self.0 ^= v as u64 ^ (v >> 64) as u64;
     }
 }
-type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdH>>;
+pub(crate) type IdMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<IdH>>;
 
 /// Outside run slots of one leaf, as `relocate` assigns them.
 struct Slots {
@@ -230,13 +230,19 @@ impl Slots {
             }
         }
     }
-    /// `relocate`'s outside code of `a`.
+    /// `relocate`'s outside code of `a`; `before` is the previous address of the same vector
+    /// operand (rule (a): a run joins only inside one vector operand; `u64::MAX` for a scalar).
     #[inline]
-    fn code(&mut self, a: u64) -> u64 {
+    fn code(&mut self, a: u64, before: u64) -> u64 {
         let (k, off) = match self.get(a) {
             Some(ko) => ko,
             None => {
-                let ko = match a.checked_sub(1).and_then(|p| self.get(p)) {
+                let joinable = |p: u64| merge_any() || before == p;
+                let ko = match a
+                    .checked_sub(1)
+                    .filter(|&p| joinable(p))
+                    .and_then(|p| self.get(p))
+                {
                     Some((k, o)) if o + 1 < SPAN => (k, o + 1),
                     _ => {
                         self.ext.push(a);
@@ -286,11 +292,42 @@ impl<'a> Rel<'a> {
     /// `x >= lo`), else absolute, else an outside run slot.
     #[inline(always)]
     fn r(&mut self, a: Addr) {
+        self.rb(a, u64::MAX);
+    }
+    /// A read inside a vector operand whose previous address was `before` (rule (a)).
+    #[inline(always)]
+    fn rb(&mut self, a: Addr, before: u64) {
         let x = a.0;
         let c = match self.lo {
             Some(l) if x >= l => L0 + (x - l),
             _ if self.abs(x) => x,
-            _ => self.sl.code(x),
+            _ => self.sl.code(x, before),
+        };
+        self.h.u(c);
+    }
+    /// The reads of one vector operand, in order (rule (a) joins inside it).
+    #[inline(always)]
+    fn rv(&mut self, v: &[Addr]) {
+        let mut before = u64::MAX;
+        for x in v {
+            self.rb(*x, before);
+            before = x.0;
+        }
+    }
+    /// A Pack lane (`relocate`'s lane rule): own, else a fresh word of its own (never joined,
+    /// never shared, the zero cell and release constants included).
+    #[inline(always)]
+    fn lane(&mut self, a: Addr) {
+        let x = a.0;
+        let c = match self.lo {
+            Some(l) if x >= l => L0 + (x - l),
+            _ if !lane_words() => {
+                return self.r(a);
+            }
+            _ => {
+                self.sl.ext.push(x);
+                X0 + (self.sl.ext.len() as u64 - 1) * SPAN
+            }
         };
         self.h.u(c);
     }
@@ -431,7 +468,7 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
             Instr::Pack { lanes, out: o, .. } => {
                 rel.h.u(10);
                 for x in lanes {
-                    rel.r(*x);
+                    rel.lane(*x);
                 }
                 rel.w(*o);
             }
@@ -448,24 +485,18 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
                 rel.h.u(k.flags as u64);
                 if let B3lCv::Words(w) = &k.cv {
                     rel.h.u(1);
-                    for x in w {
-                        rel.r(*x);
-                    }
+                    rel.rv(&w[..]);
                 } else {
                     rel.h.u(0);
                 }
                 match &k.block {
                     B3lBlock::Lanes(w) => {
                         rel.h.u(2);
-                        for x in w {
-                            rel.r(*x);
-                        }
+                        rel.rv(&w[..]);
                     }
                     B3lBlock::Felts(w) => {
                         rel.h.u(3);
-                        for x in w {
-                            rel.r(*x);
-                        }
+                        rel.rv(&w[..]);
                     }
                 }
                 for x in &k.outs {
@@ -483,13 +514,10 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
                 rel.h.u(k.outlen as u64);
                 rel.h.u(k.t);
                 rel.h.u(k.last as u64);
-                // `relocate` does not move the counter cell: its raw address is in the body.
-                rel.h.u(k.ctr.map_or(u64::MAX, |a| a.0));
+                rel.h.u(k.ctr.is_some() as u64);
                 if let B2lCv::Words(w) = &k.cv {
                     rel.h.u(1);
-                    for x in w {
-                        rel.r(*x);
-                    }
+                    rel.rv(&w[..]);
                 } else {
                     rel.h.u(0);
                 }
@@ -497,17 +525,17 @@ fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<
                     match half {
                         B2lHalf::Lanes(w) => {
                             rel.h.u(2);
-                            for x in w {
-                                rel.r(*x);
-                            }
+                            rel.rv(&w[..]);
                         }
                         B2lHalf::Felts(w) => {
                             rel.h.u(3);
-                            for x in w {
-                                rel.r(*x);
-                            }
+                            rel.rv(&w[..]);
                         }
                     }
+                }
+                // `relocate` visits the data-counter cell after the halves, a read like any other.
+                if let Some(c) = k.ctr {
+                    rel.r(c);
                 }
                 for x in &k.outs {
                     rel.w(*x);
@@ -715,43 +743,43 @@ fn cut_raw(
 }
 
 /// Shared state across blocks.
-pub(super) struct Ctx<'a> {
-    pub(super) rom: &'a Rom,
-    pub(super) dmap: &'a DMap,
-    pub(super) memo: &'a Memo,
-    pub(super) mask: &'a [Vec<bool>; NUM_CHIPS],
-    pub(super) table: &'static ShapeTable,
+pub(crate) struct Ctx<'a> {
+    pub(crate) rom: &'a Rom,
+    pub(crate) dmap: &'a DMap,
+    pub(crate) memo: &'a Memo,
+    pub(crate) mask: &'a [Vec<bool>; NUM_CHIPS],
+    pub(crate) table: &'static ShapeTable,
     /// Instruction and read-count buffers kept across groups and blocks (a verifier's pool).
-    pub(super) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
+    pub(crate) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
 }
 
 #[derive(Default, Debug, Clone)]
-pub(super) struct Stats {
-    pub(super) groups: usize,
-    pub(super) hits: usize,
-    pub(super) recorded: usize,
-    pub(super) confirmed_now: usize,
-    pub(super) inconsistent: usize,
-    pub(super) undeclared: usize,
-    pub(super) leaves_emitted: usize,
-    pub(super) leaves_replayed: usize,
-    pub(super) instrs_emitted: usize,
-    pub(super) new_digests: usize,
-    pub(super) group_ms: Vec<(usize, char, f64)>,
-    pub(super) front_ms: f64,
-    pub(super) groups_ms: f64,
-    pub(super) tail_ms: f64,
-    pub(super) expand_ms: f64,
-    pub(super) total_ms: f64,
-    pub(super) first_diff: Option<String>,
+pub(crate) struct Stats {
+    pub(crate) groups: usize,
+    pub(crate) hits: usize,
+    pub(crate) recorded: usize,
+    pub(crate) confirmed_now: usize,
+    pub(crate) inconsistent: usize,
+    pub(crate) undeclared: usize,
+    pub(crate) leaves_emitted: usize,
+    pub(crate) leaves_replayed: usize,
+    pub(crate) instrs_emitted: usize,
+    pub(crate) new_digests: usize,
+    pub(crate) group_ms: Vec<(usize, char, f64)>,
+    pub(crate) front_ms: f64,
+    pub(crate) groups_ms: f64,
+    pub(crate) tail_ms: f64,
+    pub(crate) expand_ms: f64,
+    pub(crate) total_ms: f64,
+    pub(crate) first_diff: Option<String>,
     /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
-    pub(super) emit_ms: f64,
-    pub(super) post_ms: f64,
+    pub(crate) emit_ms: f64,
+    pub(crate) post_ms: f64,
     /// Post parts: selects + argument check, cut, B3L/B2L prefix, leaf bodies, recipes.
-    pub(super) post_parts: [f64; 5],
+    pub(crate) post_parts: [f64; 5],
     /// Instance groups replayed with captured values, and captures that did not fit the record.
-    pub(super) captured: usize,
-    pub(super) capture_mismatch: usize,
+    pub(crate) captured: usize,
+    pub(crate) capture_mismatch: usize,
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
@@ -1100,6 +1128,9 @@ fn record_group(
                 1 => Rc::B3(x),
                 2 => Rc::B2(x),
                 _ if w >= val0 => Rc::Slot(x),
+                // The lane rule: a Pack lane reading address 0 or a release constant is a word
+                // whose value is that fixed address (the release prologue is in the memo key).
+                _ if x == 0 || absolute.get(x as usize).copied().unwrap_or(false) => Rc::Val(x),
                 _ => classify(x)?,
             };
             rec.recipes.push(r);
@@ -1163,9 +1194,21 @@ enum GroupOut {
 }
 
 /// `schedule_of_v2`: the per-leaf schedule of `plan`'s closed block, front, groups, tail.
-pub(super) fn schedule_of_v2(
+pub(crate) fn schedule_of_v2(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<Vec<Flat>, String> {
+    schedule_of_v2_of(ctx, plan, PartsOf::Closed, workers, st)
+}
+
+/// [`schedule_of_v2`] for the program `of` names: the closed block, or a two-card range leaf
+/// (its front, its groups, its tail: [`super::super::whir_block`]'s `emit_leaf_over`).
+pub(crate) fn schedule_of_v2_of(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
     workers: usize,
     st: &mut Stats,
 ) -> Result<Vec<Flat>, String> {
@@ -1179,7 +1222,7 @@ pub(super) fn schedule_of_v2(
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     let mut at0 = 0u32;
-    let r = plan.s2_emit_front(&mut b0, &mut at0);
+    let r = plan.s2_emit_front_of(of, &mut b0, &mut at0);
     hook::ON.with(|o| o.set(false));
     let front0 = r?;
     let front_marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -1202,11 +1245,25 @@ pub(super) fn schedule_of_v2(
     st.front_ms = t.elapsed().as_secs_f64() * 1e3;
     // The groups, in parallel.
     let t = Instant::now();
-    let groups = plan.s2_groups()?;
+    let groups = plan.s2_groups_of(of)?;
     st.groups = groups.len();
+    // The release prologue (its constants in address order) is part of every key: a record's
+    // reads of release constants are fixed addresses, valid only under the same prologue.
+    let rel = {
+        let mut h = Fh(0x7e1, release_pos as u64);
+        for ins in &front_piece.instrs[..release_pos] {
+            if let Instr::Const { out, value, .. } = ins {
+                h.u(out.0);
+                for v in value {
+                    h.u(canon(v));
+                }
+            }
+        }
+        h.fin()
+    };
     let keys: Vec<String> = groups
         .iter()
-        .map(|&g| plan.s2_group_key(g))
+        .map(|&g| plan.s2_group_key(g).map(|k| format!("{k}|rel{rel:x}")))
         .collect::<Result<_, _>>()?;
     let classes_of = plan.leaf_classes_for_test();
     let classes_of = &classes_of;
@@ -1220,7 +1277,7 @@ pub(super) fn schedule_of_v2(
                 SHAPES.with(|s| s.set(Some(ctx.table)));
                 let mut b = plan.closed_block_builder();
                 let mut at = 0u32;
-                let front = match plan.s2_emit_front(&mut b, &mut at) {
+                let front = match plan.s2_emit_front_of(of, &mut b, &mut at) {
                     Ok(f) => f,
                     Err(e) => {
                         results.lock().unwrap()[0] = Some(Err(e));
@@ -1419,13 +1476,13 @@ pub(super) fn schedule_of_v2(
     let t = Instant::now();
     let mut bt = plan.closed_block_builder();
     let mut at = 0u32;
-    let front_t = plan.s2_emit_front(&mut bt, &mut at)?;
+    let front_t = plan.s2_emit_front_of(of, &mut bt, &mut at)?;
     let _ = bt.seal();
     bt.resume_at(f, 0, &[])?;
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    let r = plan.s2_emit_tail(&mut bt, &front_t, &outputs, 0);
+    let r = plan.s2_emit_tail_of(of, &mut bt, &front_t, &outputs, 0);
     hook::ON.with(|o| o.set(false));
     r?;
     let tail_marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
@@ -1536,6 +1593,177 @@ pub(super) fn schedule_of_v2(
     Ok(flats)
 }
 
+/// Flat entries (affine runs of one body) from v2's leaves, as v1's flat schedule builds them.
+pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
+    let per: Vec<(u128, &[u64])> = v2
+        .iter()
+        .flat_map(|f| (0..f.len()).map(move |k| (f.bodies[k], f.words_of(k))))
+        .collect();
+    let mut out = Vec::new();
+    let mut wt = 0u64;
+    let mut i = 0usize;
+    while i < per.len() {
+        let (h, w0) = per[i];
+        let mut count = 1usize;
+        let mut stride: Vec<i64> = vec![0; w0.len()];
+        if i + 1 < per.len() && per[i + 1].0 == h {
+            let d: Vec<i64> = per[i + 1]
+                .1
+                .iter()
+                .zip(w0)
+                .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
+                .collect();
+            let fits = |q: usize, ws: &[u64]| {
+                ws.iter()
+                    .zip(w0)
+                    .zip(&d)
+                    .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
+            };
+            if fits(1, per[i + 1].1) {
+                stride = d.clone();
+                count = 2;
+                while i + count < per.len()
+                    && per[i + count].0 == h
+                    && fits(count, per[i + count].1)
+                {
+                    count += 1;
+                }
+            }
+        }
+        wt += w0.len() as u64;
+        out.push(Entry {
+            body: h,
+            first_seg: i,
+            count: count as u32,
+            seg_stride: 1,
+            base: w0.to_vec(),
+            stride,
+        });
+        i += count;
+    }
+    (out, per.iter().map(|p| p.0).collect(), wt)
+}
+
+
+/// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
+/// what a key-reading verifier evaluates, with no whole-program emission (only the front, the
+/// tail and the groups the memo does not hold are emitted, each on a builder of its own).
+pub(crate) struct WalkSchedule {
+    /// Per leaf, in program order: its template id (the release ROM's key).
+    pub(crate) seg_body: Vec<u128>,
+    /// Per leaf: its words, `words[word_off[i]..word_off[i + 1]]`: write base, B3L row base,
+    /// B2L row base, one word per outside run, then (from its body's `val0`) its literal lanes.
+    pub(crate) words: Vec<u64>,
+    pub(crate) word_off: Vec<u32>,
+    /// The leaves as entries (affine runs of one template), as the prover's paged order cuts them.
+    pub(crate) entries: Vec<Entry>,
+    /// Each chip's pages ([`layout`], B3L included; the prover keeps B3L in emission order).
+    pub(crate) pages: Vec<Vec<Page>>,
+    /// Template ids the release ROM lacks (closure misses), distinct, in id order.
+    pub(crate) missing: Vec<u128>,
+}
+
+/// [`WalkSchedule`] of program `of` of `plan`. `release`: the release ROM's ids (a miss is an id
+/// outside it); the bodies themselves are read from `ctx.rom`, where a miss's derived body is held.
+pub(crate) fn schedule_plan(
+    ctx: &Ctx<'_>,
+    plan: &WhirBlockPlan,
+    of: PartsOf,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<WalkSchedule, String> {
+    let flats = schedule_of_v2_of(ctx, plan, of, workers, st)?;
+    let (entries, seg_body, _) = entries_of(&flats);
+    let mut words = Vec::with_capacity(flats.iter().map(|f| f.words.len()).sum());
+    let mut word_off = Vec::with_capacity(seg_body.len() + 1);
+    word_off.push(0u32);
+    for f in &flats {
+        for k in 0..f.len() {
+            words.extend_from_slice(f.words_of(k));
+            word_off.push(words.len() as u32);
+        }
+    }
+    let mut missing: Vec<u128> = seg_body
+        .iter()
+        .filter(|b| !release.contains(b))
+        .copied()
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    let romv: HashMap<u128, Arc<Body>> = {
+        let r = ctx.rom.lock().unwrap();
+        let mut m = HashMap::new();
+        for e in &entries {
+            if let std::collections::hash_map::Entry::Vacant(v) = m.entry(e.body) {
+                v.insert(r[&e.body].clone().ok_or("a used body is not held")?);
+            }
+        }
+        m
+    };
+    let pages = layout(&entries, &romv);
+    Ok(WalkSchedule {
+        seg_body,
+        words,
+        word_off,
+        entries,
+        pages,
+        missing,
+    })
+}
+
+/// [`schedule_plan`] of a statement: its level-1 plan (one card), or under a two-card range
+/// file's leaf map `map` its cluster plan and one schedule per range leaf.
+pub(crate) fn schedule(
+    ctx: &Ctx<'_>,
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&super::super::cluster_levels::LeafMap>,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<Vec<WalkSchedule>, String> {
+    let format = crate::block_whir::BlockFormat::DEFAULT;
+    let (plan, n) = match map {
+        None => {
+            let presets = super::super::whir_block::verifier_presets(format);
+            let opts = presets.base_options.clone();
+            let plan = super::super::levels::level_plan_with(
+                elf.into(),
+                &opts,
+                &format,
+                statement.view(),
+                super::super::whir_block::PreparedRootsFrom::Commit,
+                None,
+                false,
+            )?;
+            (plan, 1)
+        }
+        Some(m) => {
+            let opts = super::super::proof::block_base_options_under(&format.zf);
+            let plan = super::super::cluster_levels::cluster_plan_from(
+                elf.into(),
+                &opts,
+                &format,
+                statement.view(),
+                super::super::whir_block::PreparedRootsFrom::Commit,
+                Some(m),
+            )?;
+            (plan, m.num_leaves())
+        }
+    };
+    (0..n)
+        .map(|k| {
+            let of = if map.is_none() || n == 1 {
+                PartsOf::Closed
+            } else {
+                PartsOf::Leaf(k)
+            };
+            schedule_plan(ctx, &plan, of, release, workers, st)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,57 +1826,6 @@ mod tests {
             first = Some(format!("leaf counts v2 {n2} v1 {}", v1.len()));
         }
         (eq, v1.len().max(n2), first)
-    }
-
-    /// Flat entries (affine runs of one body) from v2's leaves, as v1's flat schedule builds them.
-    fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
-        let per: Vec<(u128, &[u64])> = v2
-            .iter()
-            .flat_map(|f| (0..f.len()).map(move |k| (f.bodies[k], f.words_of(k))))
-            .collect();
-        let mut out = Vec::new();
-        let mut wt = 0u64;
-        let mut i = 0usize;
-        while i < per.len() {
-            let (h, w0) = per[i];
-            let mut count = 1usize;
-            let mut stride: Vec<i64> = vec![0; w0.len()];
-            if i + 1 < per.len() && per[i + 1].0 == h {
-                let d: Vec<i64> = per[i + 1]
-                    .1
-                    .iter()
-                    .zip(w0)
-                    .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
-                    .collect();
-                let fits = |q: usize, ws: &[u64]| {
-                    ws.iter()
-                        .zip(w0)
-                        .zip(&d)
-                        .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
-                };
-                if fits(1, per[i + 1].1) {
-                    stride = d.clone();
-                    count = 2;
-                    while i + count < per.len()
-                        && per[i + count].0 == h
-                        && fits(count, per[i + count].1)
-                    {
-                        count += 1;
-                    }
-                }
-            }
-            wt += w0.len() as u64;
-            out.push(Entry {
-                body: h,
-                first_seg: i,
-                count: count as u32,
-                seg_stride: 1,
-                base: w0.to_vec(),
-                stride,
-            });
-            i += count;
-        }
-        (out, per.iter().map(|p| p.0).collect(), wt)
     }
 
     /// Columns from v2's entries against the real program's rows placed by the same layout; the
@@ -2036,5 +2213,183 @@ mod tests {
             rom.lock().unwrap().len(),
         );
         assert!(fails.is_empty(), "blocks that differ: {fails:?}");
+    }
+
+    /// Closure mode: is every body a block's level 1 needs in the release ROM? The ROM is
+    /// `S2_ROM` (a `DBH_ROM_OUT` file); the walk ([`schedule`]) runs on `S2_WORKERS` threads
+    /// (default 12) over `S2_JOBS` in order, the group memo and digest map carried from the
+    /// earlier blocks (a verifier process). A one-card file is its closed block; a two-card range
+    /// file is its range leaves under its own leaf map. A miss is a template id outside the release
+    /// ROM, named by its routine (the scope label). `S2_V1=1`: also the slow v1 schedule of the
+    /// same programs, leaf for leaf. `S2_DROP=<label>`: drop every release body of that label
+    /// first (a negative control) and, with `S2_ROM_OUT`, write that ROM for the slow harness.
+    #[test]
+    #[ignore = "design B closure by the schedule walk: needs S2_JOBS and S2_ROM; box CPU only"]
+    fn sched2_close() {
+        let tests =
+            super::super::tests::read_jobs_from(&std::env::var("S2_JOBS").expect("S2_JOBS"));
+        let workers: usize = std::env::var("S2_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(12);
+        let with_v1 = std::env::var("S2_V1").is_ok_and(|v| v == "1");
+        let mask = mult_mask();
+        let t = Instant::now();
+        let mut loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let load_ms = t.elapsed().as_secs_f64() * 1e3;
+        if let Ok(drop) = std::env::var("S2_DROP") {
+            let before = loaded.len();
+            loaded.retain(|_, b| b.as_ref().is_none_or(|b| b.label != drop));
+            println!(
+                "S2C DROP {drop}: {} release bodies dropped",
+                before - loaded.len()
+            );
+            if let Ok(out) = std::env::var("S2_ROM_OUT") {
+                let (_, order) = super::super::tests::rom_digest(&loaded);
+                super::super::tests::save_rom(&out, &loaded, &order);
+                println!("S2C ROM written to {out}");
+            }
+        }
+        let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
+        println!(
+            "S2C ROM {} bodies loaded in {load_ms:.0} ms",
+            release.len()
+        );
+        let rom: Rom = Mutex::new(loaded);
+        let dmap: DMap = Mutex::new(IdMap::default());
+        let memo: Memo = Mutex::new(HashMap::new());
+        let scratch = Mutex::new(Vec::new());
+        let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
+        let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
+        let (mut closed, mut open, mut errors, mut range, mut v1_fail) = (0, 0, 0, 0, 0);
+        let mut ms: Vec<f64> = Vec::new();
+        for (block, elf_path, proof) in &tests {
+            let elf = elfs
+                .entry(elf_path.clone())
+                .or_insert_with(|| std::fs::read(elf_path).expect("elf"));
+            let table: &'static ShapeTable = *tables.entry(elf_path.clone()).or_insert_with(|| {
+                Box::leak(Box::new(
+                    ShapeTable::from_release(elf).expect("shape table"),
+                ))
+            });
+            let (st, map) = super::super::tests::statement_and_map(std::path::Path::new(proof));
+            if map.is_some() {
+                range += 1;
+            }
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table,
+                scratch: &scratch,
+            };
+            let mut s = Stats::default();
+            let t = Instant::now();
+            let sch = match schedule(&ctx, elf, &st, map.as_ref(), &release, workers, &mut s) {
+                Ok(v) => v,
+                Err(e) => {
+                    errors += 1;
+                    println!("S2C BLOCK {block}: ERROR {e}");
+                    continue;
+                }
+            };
+            let all_ms = t.elapsed().as_secs_f64() * 1e3;
+            let leaves: usize = sch.iter().map(|w| w.seg_body.len()).sum();
+            let mut miss: Vec<u128> = sch.iter().flat_map(|w| w.missing.iter().copied()).collect();
+            miss.sort_unstable();
+            miss.dedup();
+            let mut by: HashMap<&'static str, (usize, u64)> = HashMap::new();
+            {
+                let r = rom.lock().unwrap();
+                for b in &miss {
+                    let body = r[b].as_ref().expect("a derived body is held");
+                    let e = by.entry(body.label).or_default();
+                    e.0 += 1;
+                    e.1 += body.n_instrs as u64;
+                }
+            }
+            let mut by: Vec<(&'static str, usize, u64)> =
+                by.into_iter().map(|(l, (n, i))| (l, n, i)).collect();
+            by.sort_by_key(|x| std::cmp::Reverse(x.2));
+            let new_instrs: u64 = by.iter().map(|x| x.2).sum();
+            if miss.is_empty() {
+                closed += 1;
+            } else {
+                open += 1;
+            }
+            ms.push(all_ms);
+            println!(
+                "S2C BLOCK {block}: programs {} leaves {leaves} | missing bodies {} ({new_instrs} instrs) {} | plan + walk + pages {all_ms:.1} ms (walk {:.1}: front {:.1} groups {:.1} tail {:.1} expand {:.1}) on {workers} thr | hits {}/{} new digests {}{}",
+                sch.len(),
+                miss.len(),
+                by.iter()
+                    .map(|(l, n, i)| format!("{l}:{n}/{i}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                s.total_ms,
+                s.front_ms,
+                s.groups_ms,
+                s.tail_ms,
+                s.expand_ms,
+                s.hits,
+                s.groups,
+                s.new_digests,
+                if miss.is_empty() { " CLOSED" } else { " OPEN" }
+            );
+            if with_v1 {
+                let t = Instant::now();
+                let v1: Vec<(u128, Vec<u64>)> = match &map {
+                    None => schedule_of(elf, &st, &rom, &mask, false).expect("v1").per,
+                    Some(m) => schedule_range_leaves(elf, &st, m, &rom, &mask)
+                        .expect("v1 range leaves")
+                        .0
+                        .into_iter()
+                        .flat_map(|d| d.per)
+                        .collect(),
+                };
+                let v1_ms = t.elapsed().as_secs_f64() * 1e3;
+                let mut eq = 0usize;
+                let mut first = None;
+                let mut i = 0usize;
+                for w in &sch {
+                    for k in 0..w.seg_body.len() {
+                        let words = &w.words[w.word_off[k] as usize..w.word_off[k + 1] as usize];
+                        match v1.get(i) {
+                            Some((b, v)) if *b == w.seg_body[k] && v.as_slice() == words => eq += 1,
+                            other => {
+                                if first.is_none() {
+                                    first = Some(format!(
+                                        "leaf {i}: v1 {:x?} | walk {:x} {:?}",
+                                        other.map(|o| (o.0, &o.1[..o.1.len().min(6)])),
+                                        w.seg_body[k],
+                                        &words[..words.len().min(6)]
+                                    ));
+                                }
+                            }
+                        }
+                        i += 1;
+                    }
+                }
+                let n = v1.len().max(i);
+                if eq != n {
+                    v1_fail += 1;
+                }
+                println!(
+                    "S2C V1 {block}: leaves EQUAL {eq} / {n} {} (v1 {v1_ms:.0} ms){}",
+                    if eq == n { "PASS" } else { "FAIL" },
+                    first.map_or(String::new(), |f| format!(" first diff: {f}"))
+                );
+            }
+        }
+        println!(
+            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | plan + walk + pages ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
+            tests.len(),
+            pct(&mut ms.clone(), 0.5),
+            pct(&mut ms.clone(), 0.9),
+            pct(&mut ms, 1.0),
+            dmap.lock().unwrap().len(),
+            rom.lock().unwrap().len(),
+        );
     }
 }

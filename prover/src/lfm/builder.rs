@@ -1524,7 +1524,7 @@ pub(crate) mod census_hook {
         }
         #[cfg(test)]
         if TIMED.with(|o| o.get()) {
-            walk::scope(_label, _enter);
+            walk::scope(label, enter);
         }
     }
 

@@ -1446,7 +1446,7 @@ fn schedule_of_program_notes(
 
 /// A page of one chip: entry `e`'s piece (`d`, rows from `start`), repeats `q0..q0 + 2^k`.
 #[derive(Clone, Copy, Debug)]
-struct Page {
+pub(crate) struct Page {
     e: u32,
     d: u8,
     k: u8,
@@ -2640,9 +2640,11 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
     (lay, ev, out)
 }
 
-/// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion).
+/// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion). Test only: its
+/// emitter hooks (`WhirBlockPlan::s2_*`, the census strip / capture) are test only.
+#[cfg(test)]
 #[path = "sched2.rs"]
-mod sched2;
+pub(crate) mod sched2;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2661,7 +2663,7 @@ pub(crate) mod tests {
     }
 
     /// A job file's statement and, for a two-card range file, its leaf map.
-    fn statement_and_map(
+    pub(crate) fn statement_and_map(
         path: &std::path::Path,
     ) -> (
         crate::block_whir::OwnedBlockStatement,
@@ -3343,7 +3345,12 @@ pub(crate) mod tests {
     }
 
     fn read_jobs() -> Vec<(u64, String, String)> {
-        let jobs = std::fs::read_to_string(std::env::var("DBH_JOBS").expect("DBH_JOBS")).unwrap();
+        read_jobs_from(&std::env::var("DBH_JOBS").expect("DBH_JOBS"))
+    }
+
+    /// A jobs file's rows: block, ELF path, proof path (tab separated; `#` comments).
+    pub(crate) fn read_jobs_from(path: &str) -> Vec<(u64, String, String)> {
+        let jobs = std::fs::read_to_string(path).unwrap();
         jobs.lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(|l| {
@@ -4524,7 +4531,7 @@ pub(crate) mod tests {
 
     /// Positional ROM: bodies ordered by (label, instructions, cells, template bytes); one blake3
     /// digest over every body in that order (label, rows, widths, constant and word cells).
-    fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
+    pub(crate) fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
         let ser = |b: &Body| -> Vec<u8> {
             // No label: a template seen first under two labels keeps the first thread's
             // (a race), so the label is a diagnostic, not ROM content.
@@ -4562,7 +4569,7 @@ pub(crate) mod tests {
     /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): per body its
     /// lookup key (u128), label, instruction count, word counts, then per chip rows, width and
     /// cells (constant as a canonical u64, word as u32). Little endian.
-    fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
+    pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
         let mut v: Vec<u8> = Vec::new();
         v.extend_from_slice(b"DBROM001");
         v.extend_from_slice(&(order.len() as u64).to_le_bytes());
@@ -4588,7 +4595,7 @@ pub(crate) mod tests {
     }
 
     /// Reads a ROM [`save_rom`] wrote.
-    fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
+    pub(crate) fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
         let d = std::fs::read(path).expect("read the ROM");
         assert_eq!(&d[..8], b"DBROM001", "a ROM file");
         let mut cur = std::io::Cursor::new(&d[8..]);
