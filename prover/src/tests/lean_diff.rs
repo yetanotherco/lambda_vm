@@ -2,9 +2,9 @@
 //!
 //! `formal/export/<table>.json` holds the operations of each Lean row circuit:
 //! the constraint polynomials (`assert`) and the bus interactions (`interact`),
-//! with variables numbered in Rust column order. For each of LT, EQ, SHIFT,
-//! BYTEWISE, MUL, DVRM and BRANCH this test evaluates them on random rows next
-//! to what the verifier enforces,
+//! with variables numbered in Rust column order. For each table with such an
+//! export (the `lean_diff_*` tests below) this test evaluates them on random
+//! rows next to what the verifier enforces,
 //! the captured Rust `ConstraintSet` program and, per interaction of
 //! `bus_interactions()`, the multiplicity and LogUp fingerprint expressions of
 //! `emit_multiplicity` and `emit_fingerprint` at fixed challenges, and matches
@@ -1385,7 +1385,10 @@ fn lean_diff_decode() {
             .collect();
         assert_eq!(lean.len(), 5, "[DECODE] entry {i}: five bus elements");
 
-        // The row `generate_decode_trace` writes for this entry, answering three times.
+        // A row laid out by hand in `decode.rs`'s columns for this entry, answering three
+        // times. It is not taken from `generate_decode_trace`; `lean_diff_decode_program`
+        // reads the generator's table through the same columns, but does not compare it
+        // with these entries.
         let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
         row[cols::PC_0] = FE::from(v[0]);
         row[cols::PC_1] = FE::from(v[1]);

@@ -361,7 +361,8 @@ enforces, on every PR:
 - KECCAK_RC: no constraints at all, one channel, 32 messages — the whole table,
   padding included, not a sample, since it fits. Each is checked against
   `generate_row`, and every row of `generate_keccak_rc_trace` against the
-  exported one.
+  exported one, and each message against `bus_interactions()` evaluated on that
+  row, which pins the bus, the direction and the multiplicity.
 - BYTEWISE: 0 constraints and 10 interactions, over 26 columns, exact match.
   `lean_diff_bytewise` feeds repeated operations so the rows carry `μ > 1` and
   one of them crosses `MU_MAX` into two rows, which is the only way to exercise
@@ -411,7 +412,8 @@ enforces, on every PR:
   flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
   `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
   out of `DECODE.table` itself and checks them against `bus_interactions()`
-  evaluated on the row the generator writes, which pins the bus, the direction,
+  evaluated on a row laid out by hand in `decode.rs`'s columns, which pins the
+  bus, the direction,
   the multiplicity and the order of the five elements — the first entry's are
   pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
