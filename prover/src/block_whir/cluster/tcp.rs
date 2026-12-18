@@ -3252,10 +3252,16 @@ impl Worker<'_> {
             }
             Some(c) => (c.program, c.marks, c.setup, c.pair_prebuild),
             None => {
-                let made = twoleaf::leaf_programmed(plan, &cuts, 0)?;
+                // Design A10 (PoC, `ZF_A10_VALIDATE=beside`): the fresh program's admission check
+                // runs beside its preparation below, refused before the leaf is proved.
+                crate::lfm::xstore::set_validate_beside(crate::lfm::xstore::beside_on());
+                let made = twoleaf::leaf_programmed(plan, &cuts, 0);
+                crate::lfm::xstore::set_validate_beside(false);
+                let made = made?;
                 (made.0, made.1, made.5, None)
             }
         };
+        let validate_beside = !hit && crate::lfm::xstore::beside_on();
         let kept_setup = setup.clone();
         let programmed = t.elapsed().as_secs_f64();
         eprintln!(
@@ -3266,8 +3272,15 @@ impl Worker<'_> {
         let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
         let card = self.cards.first().copied().unwrap_or(0);
         let never = || false;
-        let (built, filled) = std::thread::scope(|scope| {
+        let (built, filled, verdict) = std::thread::scope(|scope| {
             let program = &program;
+            let verdict = validate_beside.then(|| {
+                scope.spawn(move || {
+                    let t = Instant::now();
+                    let v = crate::lfm::validator::validate_at_once(program);
+                    (v, t.elapsed().as_secs_f64())
+                })
+            });
             let pair_prebuild = &mut pair_prebuild;
             let commit = scope.spawn(move || {
                 let pre = crate::lfm::levels::level1_share_prebuild(
@@ -3301,8 +3314,16 @@ impl Worker<'_> {
                 &never,
                 self.pinned_level_1_records,
             );
-            (commit.join(), filled)
+            (commit.join(), filled, verdict.map(|h| h.join()))
         });
+        if let Some(v) = verdict {
+            let (v, secs) = v.map_err(|_| "leaf 0's admission check panicked")?;
+            v.map_err(|e| format!("leaf 0's program is not admissible: {e:?}"))?;
+            eprintln!(
+                "A10 VALIDATE leaf 0 beside its preparation in {secs:.3} s (done at {:.3})",
+                t.elapsed().as_secs_f64()
+            );
+        }
         if let Some(key) = key {
             program_cache::check_in(
                 key,

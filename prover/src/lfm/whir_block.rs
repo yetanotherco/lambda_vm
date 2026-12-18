@@ -3099,7 +3099,20 @@ impl WhirBlockPlan {
         #[cfg(feature = "parallel")]
         self.a10_after_compile(k, &groups, k == CARRIER, false, &mut program, &mut marks, t_compile)?;
         let t_validate = std::time::Instant::now();
-        super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+        // Design A10 (PoC, `ZF_A10_VALIDATE=once`): the validator's five checks at once, each on a
+        // thread of its own (the same checks, the same verdict: `validate_at_once`).
+        #[cfg(feature = "parallel")]
+        let beside = super::xstore::validate_beside();
+        #[cfg(not(feature = "parallel"))]
+        let beside = false;
+        if beside {
+            // The caller validates beside (the two-leaf worker, before it proves).
+        } else if std::env::var("ZF_A10_VALIDATE").as_deref() == Ok("once") {
+            super::validator::validate_at_once(&program)
+                .map_err(|e| format!("not admissible: {e:?}"))?;
+        } else {
+            super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+        }
         eprintln!(
             "A10 TIMES leaf {k}: walk {walk_s:.3} s compile {compile_s:.3} s validate {:.3} s | instrs {}",
             t_validate.elapsed().as_secs_f64(),

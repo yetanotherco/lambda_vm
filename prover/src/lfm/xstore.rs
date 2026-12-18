@@ -63,8 +63,25 @@ fn classes() -> &'static [char] {
 }
 
 thread_local! {
+    static VALIDATE_BESIDE: StdCell<bool> = const { StdCell::new(false) };
     static SUPPRESS: StdCell<bool> = const { StdCell::new(false) };
     static REC: RefCell<Option<Rec>> = const { RefCell::new(None) };
+}
+
+/// Design A10 (PoC, `ZF_A10_VALIDATE=beside`): while set on this thread, a cut leaf's program
+/// leaves its admission check to its caller, who runs it beside the leaf's preparation and refuses
+/// before the leaf is proved (the two-leaf worker).
+pub(crate) fn set_validate_beside(on: bool) {
+    VALIDATE_BESIDE.with(|s| s.set(on));
+}
+
+pub(crate) fn validate_beside() -> bool {
+    VALIDATE_BESIDE.with(StdCell::get)
+}
+
+/// The worker's validation word: `ZF_A10_VALIDATE=beside`.
+pub(crate) fn beside_on() -> bool {
+    std::env::var("ZF_A10_VALIDATE").as_deref() == Ok("beside")
 }
 
 /// While set, nothing is stamped on this thread (the check's whole emission).
