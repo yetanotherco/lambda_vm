@@ -40,6 +40,9 @@ use super::instr::{Addr, B2lCv, B2lHalf, B3lBlock, B3lCv, Instr};
 use crate::tables::types::{FE, FEE, GoldilocksField};
 use math::field::traits::IsPrimeField;
 
+/// The design B verifier: level 1's digested columns from the release key's ROM and a schedule.
+pub(crate) mod verify;
+
 const NONE: u32 = u32::MAX;
 thread_local! {
     /// The last emitted plan's prepared-columns line (a report).
@@ -141,6 +144,20 @@ pub(crate) struct Body {
 }
 
 impl Body {
+    /// A body known by its rows per chip only (the prover's page order reads nothing else).
+    pub(crate) fn rows_only(rows: [u32; NUM_CHIPS]) -> Self {
+        Self {
+            rows,
+            width: [0; NUM_CHIPS],
+            cst: Default::default(),
+            word: Default::default(),
+            n_words: 0,
+            val0: 0,
+            n_instrs: 0,
+            label: "",
+        }
+    }
+
     pub(crate) fn cells(&self) -> usize {
         self.cst.iter().map(|c| c.len()).sum()
     }
@@ -1841,6 +1858,69 @@ pub(crate) fn order_fast_full(
     let lap = |name: &'static str, stamps: &mut Vec<(&'static str, f64)>| {
         stamps.push((name, t0.elapsed().as_secs_f64()));
     };
+    let (leaves, absolute) = leaf_cut(instrs, marks, num_addrs)?;
+    lap("leaf cut", &mut stamps);
+    let mask = mult_mask();
+    let mut per: Vec<(u128, Vec<u64>, [u32; NUM_CHIPS])> = leaves
+        .par_iter()
+        .with_min_len(256)
+        .map(|&(lo, hi)| derive_fast(&instrs[lo..hi], 0, 0, &absolute, &mask))
+        .collect();
+    // Each leaf's B3L / B2L row bases: the rows the leaves before it hold.
+    let (mut b3, mut b2) = (0u64, 0u64);
+    for p in per.iter_mut() {
+        p.1[1] = b3;
+        p.1[2] = b2;
+        b3 += p.2[compiler::chip::B3L] as u64;
+        b2 += p.2[compiler::chip::B2L] as u64;
+    }
+    lap("leaves derived", &mut stamps);
+    let entries = affine_runs(&per, |p| p.0, |p| &p.1);
+    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
+    for e in &entries {
+        romv.entry(e.body)
+            .or_insert_with(|| Arc::new(Body::rows_only(per[e.first_seg].2)));
+    }
+    lap("rom + entries", &mut stamps);
+    let pages = layout(&entries, &romv);
+    lap("layout", &mut stamps);
+    let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
+    let mut order = page_order_rows(&entries, &pages, &seg_rows);
+    if !B3L_PAGED {
+        order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    }
+    lap("page order", &mut stamps);
+    let (n_per, n_bodies, n_entries) = (per.len(), romv.len(), entries.len());
+    // Millions of small buffers: freed off the schedule's path.
+    std::thread::spawn(move || drop((per, entries, romv, pages)));
+    eprintln!(
+        "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
+        n_per,
+        n_bodies,
+        n_entries,
+        stamps
+            .iter()
+            .map(|(n, t)| format!("{n} @{t:.3}s"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok((order, leaves, seg_rows))
+}
+
+/// Whether the paged level 1 pages the B3L chip. It does not: the prover keeps B3L in emission
+/// order (its head values come from the lean fill in emission order), so a leaf's B3L rows sit at
+/// its B3L base word, and the verifier evaluates B3L in that order ([`verify`]).
+pub(crate) const B3L_PAGED: bool = false;
+
+/// ★ Shared by the prover's page order ([`order_fast_full`]) and the verifier ([`verify`]): the
+/// program's leaves (the innermost census scopes, the gaps between them, a gap's hints one a
+/// leaf), a partition of `instrs` in order, and which addresses are release constants (the
+/// `Const` rows before the `release_end` mark), which every body holds as absolute.
+pub(crate) fn leaf_cut(
+    instrs: &[Instr],
+    marks: &[(usize, &'static str, bool)],
+    num_addrs: u64,
+) -> Result<(Vec<(usize, usize)>, Vec<bool>), String> {
     let release_pos = marks
         .iter()
         .find(|m| m.1 == "release_end")
@@ -1852,7 +1932,6 @@ pub(crate) fn order_fast_full(
             absolute[out.0 as usize] = true;
         }
     }
-    lap("prefix passes", &mut stamps);
     // The scope tree as flat arrays (no allocation a node): first child, last child, next sibling.
     const NIL: u32 = u32::MAX;
     let enters = marks.iter().filter(|m| m.2).count() + 1;
@@ -1943,7 +2022,6 @@ pub(crate) fn order_fast_full(
             gap(at, hi, out);
         }
     }
-    lap("tree", &mut stamps);
     let tree = Tree {
         lo: &lo_of,
         hi: &hi_of,
@@ -1984,22 +2062,19 @@ pub(crate) fn order_fast_full(
             gap(at, instrs.len(), &mut leaves);
         }
     }
-    lap("leaf cut", &mut stamps);
-    let mask = mult_mask();
-    let mut per: Vec<(u128, Vec<u64>, [u32; NUM_CHIPS])> = leaves
-        .par_iter()
-        .with_min_len(256)
-        .map(|&(lo, hi)| derive_fast(&instrs[lo..hi], 0, 0, &absolute, &mask))
-        .collect();
-    // Each leaf's B3L / B2L row bases: the rows the leaves before it hold.
-    let (mut b3, mut b2) = (0u64, 0u64);
-    for p in per.iter_mut() {
-        p.1[1] = b3;
-        p.1[2] = b2;
-        b3 += p.2[compiler::chip::B3L] as u64;
-        b2 += p.2[compiler::chip::B2L] as u64;
-    }
-    lap("leaves derived", &mut stamps);
+    Ok((leaves, absolute))
+}
+
+/// ★ Shared by the prover's page order and the verifier: the leaves' affine runs. A run is a
+/// maximal sequence of consecutive leaves of one class whose words are affine in the repeat index
+/// ([`aff`], exact in the integers). `class` is the prover's leaf digest ([`derive_fast`]) or the
+/// verifier's template id ([`derive`], the ROM key): both are functions of the leaf's compiled
+/// cells, and a run the two cut differently changes the layout, so the verifier refuses it.
+pub(crate) fn affine_runs<T: Sync>(
+    per: &[T],
+    class: impl Fn(&T) -> u128 + Sync,
+    words: impl Fn(&T) -> &[u64] + Sync,
+) -> Vec<Entry> {
     // Lever (c): the entries cut in parallel. Chunks start where the body changes, so no run
     // crosses a chunk edge: the same entries as one serial pass.
     let n = per.len();
@@ -2007,7 +2082,7 @@ pub(crate) fn order_fast_full(
     let parts = 128usize;
     for k in 1..parts {
         let mut c = (k * n / parts).max(*cuts.last().unwrap());
-        while c > 0 && c < n && per[c].0 == per[c - 1].0 {
+        while c > 0 && c < n && class(&per[c]) == class(&per[c - 1]) {
             c += 1;
         }
         if c < n && c > *cuts.last().unwrap() {
@@ -2015,25 +2090,18 @@ pub(crate) fn order_fast_full(
         }
     }
     cuts.push(n);
-    let chunks: Vec<(Vec<Entry>, HashMap<u128, [u32; NUM_CHIPS]>)> = cuts
+    let chunks: Vec<Vec<Entry>> = cuts
         .par_windows(2)
         .map(|w| {
             let (lo, hi) = (w[0], w[1]);
-            let mut bodies: HashMap<u128, [u32; NUM_CHIPS]> = HashMap::new();
             let mut entries = Vec::new();
             let mut i = lo;
-            let mut last_h: Option<u128> = None;
             while i < hi {
-                let (h, w0, rows) = &per[i];
-                if last_h != Some(*h) {
-                    bodies.entry(*h).or_insert(*rows);
-                    last_h = Some(*h);
-                }
+                let (h, w0) = (class(&per[i]), words(&per[i]));
                 let mut count = 1usize;
                 let mut stride: Vec<i64> = vec![0; w0.len()];
-                if i + 1 < hi && per[i + 1].0 == *h {
-                    let d: Vec<i64> = per[i + 1]
-                        .1
+                if i + 1 < hi && class(&per[i + 1]) == h {
+                    let d: Vec<i64> = words(&per[i + 1])
                         .iter()
                         .zip(w0)
                         .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
@@ -2044,71 +2112,31 @@ pub(crate) fn order_fast_full(
                             .zip(&d)
                             .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
                     };
-                    if fits(1, &per[i + 1].1) {
+                    if fits(1, words(&per[i + 1])) {
                         stride = d.clone();
                         count = 2;
                         while i + count < hi
-                            && per[i + count].0 == *h
-                            && fits(count, &per[i + count].1)
+                            && class(&per[i + count]) == h
+                            && fits(count, words(&per[i + count]))
                         {
                             count += 1;
                         }
                     }
                 }
                 entries.push(Entry {
-                    body: *h,
+                    body: h,
                     first_seg: i,
                     count: count as u32,
                     seg_stride: 1,
-                    base: w0.clone(),
+                    base: w0.to_vec(),
                     stride,
                 });
                 i += count;
             }
-            (entries, bodies)
+            entries
         })
         .collect();
-    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
-    let mut entries = Vec::with_capacity(chunks.iter().map(|c| c.0.len()).sum());
-    for (es, bodies) in chunks {
-        entries.extend(es);
-        for (h, rows) in bodies {
-            romv.entry(h).or_insert_with(|| {
-                Arc::new(Body {
-                    rows,
-                    width: [0; NUM_CHIPS],
-                    cst: Default::default(),
-                    word: Default::default(),
-                    n_words: 0,
-                    val0: 0,
-                    n_instrs: 0,
-                    label: "",
-                })
-            });
-        }
-    }
-    lap("rom + entries", &mut stamps);
-    let pages = layout(&entries, &romv);
-    lap("layout", &mut stamps);
-    let seg_rows: Vec<[u32; NUM_CHIPS]> = per.par_iter().map(|p| p.2).collect();
-    let mut order = page_order_rows(&entries, &pages, &seg_rows);
-    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
-    lap("page order", &mut stamps);
-    let (n_per, n_bodies, n_entries) = (per.len(), romv.len(), entries.len());
-    // Millions of small buffers: freed off the schedule's path.
-    std::thread::spawn(move || drop((per, entries, romv, pages)));
-    eprintln!(
-        "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
-        n_per,
-        n_bodies,
-        n_entries,
-        stamps
-            .iter()
-            .map(|(n, t)| format!("{n} @{t:.3}s"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    Ok((order, leaves, seg_rows))
+    chunks.concat()
 }
 
 /// A folded-multiply hasher for u64 keys (the schedule's address maps; SipHash was the cost).
@@ -2353,7 +2381,9 @@ pub(crate) fn inverse_checked(order: &[Vec<u32>]) -> Result<Vec<Vec<u32>>, Strin
                         .ok_or_else(|| format!("chip {c}: row {e} outside {n} rows"))?;
                     match cell.swap(i as u32, Ordering::Relaxed) {
                         u32::MAX => Ok(()),
-                        _ => Err(format!("chip {c}: row {e} placed twice (not a permutation)")),
+                        _ => Err(format!(
+                            "chip {c}: row {e} placed twice (not a permutation)"
+                        )),
                     }
                 })?;
             Ok(inv.into_iter().map(AtomicU32::into_inner).collect())

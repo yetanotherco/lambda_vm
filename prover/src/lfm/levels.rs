@@ -4430,6 +4430,7 @@ fn verify_levels_with_points(
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
     let child = child_of_build(plan, &shape.build, 1);
+    let level1_rows = shape.rows;
     let upper =
         |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if derive_beside() {
@@ -4485,15 +4486,38 @@ fn verify_levels_with_points(
         #[cfg(test)]
         LastProof::Legacy(_) => {}
         LastProof::Tight(_) => {
-            // PoC (design B piece 5): level 1's digest from the whole PAGED program; the
-            // pieces fold above still runs (its values are in emission order) and is unused.
+            // Design B: level 1's digest from the release key's bodies and the block's schedule,
+            // at the file's points, when a key is given ([`level1_from_key`]).
+            #[cfg(not(feature = "blake2b-320"))]
+            let keyed = level1_from_key(
+                plan,
+                stop,
+                last_level,
+                &level1.artifacts,
+                &level1_rows,
+                &tables,
+                &level1_points,
+            )?;
+            #[cfg(feature = "blake2b-320")]
+            let keyed: Option<Vec<super::LfmWord>> = {
+                let _ = level1_rows;
+                None
+            };
             let _ = (&tables, &values);
-            let t = std::time::Instant::now();
-            digests.extend(paged_level1_digest(plan, stop, last_level, &level1_points)?);
-            eprintln!(
-                "PAGED L1 VERIFY: whole paged level 1 derived in {:.3}s",
-                t.elapsed().as_secs_f64()
-            );
+            match keyed {
+                Some(words) => digests.extend(words),
+                None => {
+                    // PoC (design B piece 5): level 1's digest from the whole PAGED program; the
+                    // pieces fold above still runs (its values are in emission order) and is
+                    // unused.
+                    let t = std::time::Instant::now();
+                    digests.extend(paged_level1_digest(plan, stop, last_level, &level1_points)?);
+                    eprintln!(
+                        "PAGED L1 VERIFY: whole paged level 1 derived in {:.3}s",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
+            }
         }
     }
     lap.stamp("level 1 digested check");
@@ -4558,6 +4582,99 @@ fn paged_level1_digest(
         Some(*plan.id()),
     )?;
     super::wlfm::derive_digest_words(&level.build.artifacts, points)
+}
+
+/// Design B: level 1's columns digest from the release key ([`super::designb_host::verify`]):
+/// the block's schedule, the key's bodies laid out as the prover pages them, each digested
+/// table's columns at its point. `None` when no key is given (the whole paged program is then
+/// derived instead). The pieces fold still runs before it (its checks).
+#[cfg(not(feature = "blake2b-320"))]
+#[allow(clippy::too_many_arguments)]
+fn level1_from_key(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    artifacts: &super::wlfm::WlfmArtifacts,
+    rows: &super::wlfm::ProgramRows,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<crate::tables::types::FEE>],
+) -> Result<Option<Vec<super::LfmWord>>, String> {
+    use super::designb_host::verify;
+    let Some(key) = verify::release_key()? else {
+        return Ok(None);
+    };
+    let t = std::time::Instant::now();
+    let sched = verify::level1_schedule(plan, key)?;
+    let sched_s = t.elapsed().as_secs_f64();
+    let (mine, st) = verify::level1_values(
+        key,
+        &sched,
+        artifacts,
+        rows,
+        plan.closed_block_builder().b3_lean(),
+        tables,
+        points,
+    )?;
+    if std::env::var("DBV_CROSS").is_ok_and(|v| v == "1") {
+        cross_check_level1(plan, stop, last_level, tables, points, &mine)?;
+    }
+    let words = super::wlfm::digest_of_values(artifacts, tables, points, &mine)?;
+    eprintln!(
+        "DBV L1 VERIFY: level 1 from the release key in {:.3}s (schedule {sched_s:.3}s over {} \
+         leaves; runs {:.3}s layout {:.3}s paged tables {:.3}s B3L {:.3}s fixed {:.3}s)",
+        t.elapsed().as_secs_f64(),
+        sched.ids.len(),
+        st.runs,
+        st.layout,
+        st.paged,
+        st.b3l,
+        st.fixed
+    );
+    Ok(Some(words))
+}
+
+/// Diagnostic (`DBV_CROSS=1`): each digested table's values from the key against the whole
+/// paged program's, at the same points; prints the tables and columns that differ.
+#[cfg(not(feature = "blake2b-320"))]
+fn cross_check_level1(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<crate::tables::types::FEE>],
+    mine: &[Vec<crate::tables::types::FEE>],
+) -> Result<(), String> {
+    use super::builder::census_hook as hook;
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let made = plan.closed_block_program_marked_timed(true);
+    hook::ON.with(|o| o.set(false));
+    let (program, _, _) = made?;
+    let level = build_level_bound(
+        program,
+        level_rounds(plan),
+        true,
+        (stop, 1),
+        last_level,
+        Some(*plan.id()),
+    )?;
+    let a = &level.build.artifacts;
+    let mut bad = 0usize;
+    for (k, &(t, _, _)) in tables.iter().enumerate() {
+        let theirs = super::wlfm::evaluate_columns_at(&a.evaluated[t], &points[k])?;
+        let cols: Vec<usize> = (0..theirs.len())
+            .filter(|&c| mine[k].get(c) != Some(&theirs[c]))
+            .collect();
+        if !cols.is_empty() {
+            bad += 1;
+            if bad <= 12 {
+                eprintln!("DBV CROSS: table {t} columns differ: {cols:?}");
+            }
+        }
+    }
+    eprintln!("DBV CROSS: {bad} of {} tables differ", tables.len());
+    Ok(())
 }
 
 /// Levels 2 on, as the verifier derives them: the last level's build, and
@@ -4864,6 +4981,8 @@ pub(crate) struct PiecesShape<'a> {
     points: PointsForTables<'a>,
     tables: Vec<(usize, u8, usize)>,
     frame: super::pieces::LevelFrame,
+    /// The level's rows by chip and widths (the count pass's): its shape.
+    pub(crate) rows: super::wlfm::ProgramRows,
 }
 
 /// [`level_in_pieces`]'s first half: the count pass, the shape and its
@@ -4941,6 +5060,7 @@ pub(crate) fn shape_in_pieces<'a>(
         points,
         tables,
         frame,
+        rows,
     })
 }
 
@@ -4964,6 +5084,7 @@ pub(crate) fn fold_in_pieces<'a>(
         points,
         tables,
         frame,
+        rows: _,
     } = shape;
     #[cfg(test)]
     let fault = test_hooks::get().pieces;

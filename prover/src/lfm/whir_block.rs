@@ -2912,6 +2912,48 @@ impl WhirBlockPlan {
         Ok(((program, marks.arena_ends, (walk, compiled)), beside))
     }
 
+    /// Design B verifier, the schedule's stand-in ([`super::designb_host::verify`]): level 1's
+    /// instructions as the prover's paged compile receives them (the closed block's walk, census
+    /// marks on), its address count and the census marks. Not compiled: no row, no page order.
+    #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+    pub(crate) fn closed_block_source_marked(
+        &self,
+    ) -> Result<
+        (
+            Vec<super::instr::Instr>,
+            u64,
+            Vec<(usize, &'static str, bool)>,
+        ),
+        String,
+    > {
+        use super::builder::census_hook as hook;
+        if self.partition.num_leaves() != 1 {
+            return Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {} leaves",
+                self.partition.num_leaves()
+            ));
+        }
+        hook::ON.with(|o| o.set(true));
+        hook::N.with(|n| n.set(0));
+        hook::MARKS.with(|m| m.borrow_mut().clear());
+        let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
+        let made = emit_leaf_over(
+            &mut b,
+            self,
+            self.partition.leaf(0),
+            true,
+            true,
+            LeafChecks::ALL,
+            Some(&mut marks),
+        );
+        let source = made.map(|()| b.finish());
+        hook::ON.with(|o| o.set(false));
+        let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        let source = source?;
+        Ok((source.instrs, source.num_addrs, census))
+    }
+
     /// [`Self::closed_block_program`] under `checks`, with its bus assert
     /// kept or not (`closed = false` publishes the sum instead): a test's
     /// mutation, to show the assert is what refuses a block whose bus does not
