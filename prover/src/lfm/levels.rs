@@ -532,10 +532,8 @@ fn poc_plan_chain(
         let (program, _) = next_program(&child, index, greedy_lean_tail)?;
         let rounds = child.artifacts.rounds;
         let bound = ChainKind::after(&child.artifacts);
-        let bound = ChainKind::after(&child.artifacts);
         let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
-            prepare_level_as(&program, rate, levers, rounds), |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })?;
         let build = pre.commit(StackPlace::Host)?;
