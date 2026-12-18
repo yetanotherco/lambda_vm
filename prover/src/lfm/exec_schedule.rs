@@ -426,3 +426,343 @@ mod tests {
         );
     }
 }
+
+impl ChipRows {
+    /// Field by field, `self + o` (a later part's rows start where the earlier parts' end).
+    fn plus(&self, o: &ChipRows) -> ChipRows {
+        ChipRows {
+            const_: self.const_ + o.const_,
+            balu: self.balu + o.balu,
+            xalu: self.xalu + o.xalu,
+            select: self.select + o.select,
+            bitdec: self.bitdec + o.bitdec,
+            lanes: self.lanes + o.lanes,
+            hint: self.hint + o.hint,
+            public: self.public + o.public,
+            b3l: self.b3l + o.b3l,
+            mux: self.mux + o.mux,
+            cap: self.cap + o.cap,
+            cap_read: self.cap_read + o.cap_read,
+            b2l: self.b2l + o.b2l,
+        }
+    }
+}
+
+impl ScheduleBeside {
+    /// Design A: whether two schedules are the same (the census rows and the levels).
+    pub(crate) fn same_as(&self, o: &ScheduleBeside) -> bool {
+        *self.0 == *o.0
+            && [
+                self.1.const_,
+                self.1.balu,
+                self.1.xalu,
+                self.1.select,
+                self.1.bitdec,
+                self.1.lanes,
+                self.1.hint,
+                self.1.public,
+                self.1.b3l,
+                self.1.mux,
+                self.1.cap,
+                self.1.cap_read,
+                self.1.b2l,
+            ] == [
+                o.1.const_,
+                o.1.balu,
+                o.1.xalu,
+                o.1.select,
+                o.1.bitdec,
+                o.1.lanes,
+                o.1.hint,
+                o.1.public,
+                o.1.b3l,
+                o.1.mux,
+                o.1.cap,
+                o.1.cap_read,
+                o.1.b2l,
+            ]
+    }
+}
+
+/// Design A: the instruction and address ranges of a closed program's parts (front, groups,
+/// tail) from their `(instruction end, address end)`, when every group reads only the front's
+/// addresses and its own and writes only its own, the front writes only its own and the tail only
+/// its own: then the groups' dataflow passes run in parallel.
+#[allow(clippy::type_complexity)]
+pub(crate) fn independent_parts(
+    instrs: &[Instr],
+    parts: &[(usize, u64)],
+) -> Option<Vec<((usize, usize), (u64, u64))>> {
+    use rayon::prelude::*;
+    if parts.len() < 3 || parts.last()?.0 != instrs.len() {
+        return None;
+    }
+    let ranges: Vec<((usize, usize), (u64, u64))> = parts
+        .iter()
+        .enumerate()
+        .map(|(p, &(e, c))| {
+            let (s, b) = if p == 0 { (0, 0) } else { parts[p - 1] };
+            ((s, e), (b, c))
+        })
+        .collect();
+    let front_end = ranges[0].1.1;
+    let last = ranges.len() - 1;
+    let ok = ranges.par_iter().enumerate().all(|(p, &((s, e), (b, c)))| {
+        instrs[s..e].par_chunks(1 << 14).all(|chunk| {
+            let mut scratch: Vec<Addr> = Vec::with_capacity(32);
+            chunk.iter().all(|instr| {
+                scratch.clear();
+                instr.writes_into(&mut scratch);
+                if !scratch.iter().all(|w| w.0 >= b && w.0 < c) {
+                    return false;
+                }
+                if p == 0 || p == last {
+                    return true;
+                }
+                scratch.clear();
+                instr.reads_into(&mut scratch);
+                scratch
+                    .iter()
+                    .all(|r| r.0 < front_end || (r.0 >= b && r.0 < c))
+            })
+        })
+    });
+    ok.then_some(ranges)
+}
+
+/// A raw pointer the parallel scatter writes through at disjoint positions.
+#[derive(Clone, Copy)]
+struct Scatter(*mut u32);
+unsafe impl Send for Scatter {}
+unsafe impl Sync for Scatter {}
+
+/// Design A: [`build_on`] (merge 1) with the groups' depth pass and every part's scatter in
+/// parallel, over `ranges` from [`independent_parts`]: the same schedule.
+pub(crate) fn build_on_parts(
+    instrs: &[Instr],
+    num_addrs: u64,
+    ranges: &[((usize, usize), (u64, u64))],
+) -> ScheduleBeside {
+    use rayon::prelude::*;
+    let n = instrs.len();
+    assert!(
+        u32::try_from(n).is_ok(),
+        "the schedule indexes instructions in a u32"
+    );
+    let mut addr_depth = vec![0u32; num_addrs as usize];
+    let mut depth = vec![0u32; n];
+    let step = |instr: &Instr, read: &dyn Fn(u64) -> u32, scratch: &mut Vec<Addr>| -> u32 {
+        scratch.clear();
+        instr.reads_into(scratch);
+        let mut d = 0u32;
+        for r in scratch.iter() {
+            d = d.max(read(r.0));
+        }
+        if matches!(instr, Instr::B3l(_)) {
+            d += 1;
+        }
+        d
+    };
+    let serial = |range: (usize, usize), addr_depth: &mut Vec<u32>, depth: &mut [u32]| {
+        let mut scratch: Vec<Addr> = Vec::with_capacity(32);
+        for i in range.0..range.1 {
+            let instr = &instrs[i];
+            let d = {
+                let ad = &*addr_depth;
+                step(
+                    instr,
+                    &|a| ad.get(a as usize).copied().unwrap_or(0),
+                    &mut scratch,
+                )
+            };
+            scratch.clear();
+            instr.writes_into(&mut scratch);
+            for w in &scratch {
+                if let Some(slot) = addr_depth.get_mut(w.0 as usize) {
+                    *slot = d;
+                }
+            }
+            depth[i] = d;
+        }
+    };
+    let last = ranges.len() - 1;
+    serial(ranges[0].0, &mut addr_depth, &mut depth);
+    {
+        let front_end = ranges[0].1.1 as usize;
+        let (front, mut rest) = addr_depth.split_at_mut(front_end);
+        let front = &*front;
+        let (_, mut drest) = depth.split_at_mut(ranges[0].0.1);
+        let mut jobs = Vec::with_capacity(last - 1);
+        for &((s, e), (b, c)) in &ranges[1..last] {
+            let (own, r) = rest.split_at_mut((c - b) as usize);
+            rest = r;
+            let (dd, r) = drest.split_at_mut(e - s);
+            drest = r;
+            jobs.push((s, b, own, dd));
+        }
+        jobs.into_par_iter().for_each(|(s, b, own, dd)| {
+            let mut scratch: Vec<Addr> = Vec::with_capacity(32);
+            for (k, slot) in dd.iter_mut().enumerate() {
+                let instr = &instrs[s + k];
+                let d = {
+                    let own = &*own;
+                    step(
+                        instr,
+                        &|a| {
+                            if (a as usize) < front.len() {
+                                front[a as usize]
+                            } else {
+                                own[(a - b) as usize]
+                            }
+                        },
+                        &mut scratch,
+                    )
+                };
+                scratch.clear();
+                instr.writes_into(&mut scratch);
+                for w in &scratch {
+                    own[(w.0 - b) as usize] = d;
+                }
+                *slot = d;
+            }
+        });
+    }
+    serial(ranges[last].0, &mut addr_depth, &mut depth);
+    drop(addr_depth);
+
+    // Per part: level counts (hash, other), hash count and chip rows.
+    struct PartCounts {
+        hash: Vec<u32>,
+        other: Vec<u32>,
+        hashes: u32,
+        rows: ChipRows,
+    }
+    let counts: Vec<PartCounts> = ranges
+        .par_iter()
+        .map(|&((s, e), _)| {
+            let mut pc = PartCounts {
+                hash: Vec::new(),
+                other: Vec::new(),
+                hashes: 0,
+                rows: ChipRows::default(),
+            };
+            for i in s..e {
+                let level = depth[i] as usize;
+                let is_hash = matches!(instrs[i], Instr::B3l(_));
+                let v = if is_hash {
+                    pc.hashes += 1;
+                    &mut pc.hash
+                } else {
+                    &mut pc.other
+                };
+                if v.len() <= level {
+                    v.resize(level + 1, 0);
+                }
+                v[level] += 1;
+                pc.rows.take(&instrs[i]);
+            }
+            pc
+        })
+        .collect();
+    let num_levels = counts
+        .iter()
+        .map(|c| c.hash.len().max(c.other.len()))
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let total = |f: &dyn Fn(&PartCounts) -> &Vec<u32>| -> Vec<u32> {
+        let mut t = vec![0u32; num_levels];
+        for c in &counts {
+            for (l, x) in f(c).iter().enumerate() {
+                t[l] += x;
+            }
+        }
+        t
+    };
+    let starts = |counts: &[u32]| -> Vec<u32> {
+        let mut s = Vec::with_capacity(counts.len() + 1);
+        let mut acc = 0u32;
+        s.push(0);
+        for &c in counts {
+            acc += c;
+            s.push(acc);
+        }
+        s
+    };
+    let hash_starts = starts(&total(&|c| &c.hash));
+    let other_starts = starts(&total(&|c| &c.other));
+    // Each part's cursor per level, its first hash row and its first chip rows.
+    let mut cursors: Vec<(Vec<u32>, Vec<u32>, u32, ChipRows)> = Vec::with_capacity(counts.len());
+    {
+        let mut hc = hash_starts[..num_levels].to_vec();
+        let mut oc = other_starts[..num_levels].to_vec();
+        let mut row = 0u32;
+        let mut rows = ChipRows::default();
+        for c in &counts {
+            cursors.push((hc.clone(), oc.clone(), row, rows.clone()));
+            for (l, x) in c.hash.iter().enumerate() {
+                hc[l] += x;
+            }
+            for (l, x) in c.other.iter().enumerate() {
+                oc[l] += x;
+            }
+            row += c.hashes;
+            rows = rows.plus(&c.rows);
+        }
+        cursors.push((hc, oc, row, rows));
+    }
+    let hash_total = *hash_starts.last().expect("starts is never empty") as usize;
+    let other_total = *other_starts.last().expect("starts is never empty") as usize;
+    let mut hash_rows = vec![0u32; hash_total];
+    let mut hash_instr = vec![0u32; hash_total];
+    let mut other = vec![0u32; other_total];
+    let mut record_row = vec![0u32; n];
+    let (hr, hi, ot, rr) = (
+        Scatter(hash_rows.as_mut_ptr()),
+        Scatter(hash_instr.as_mut_ptr()),
+        Scatter(other.as_mut_ptr()),
+        Scatter(record_row.as_mut_ptr()),
+    );
+    ranges
+        .par_iter()
+        .zip(cursors[..ranges.len()].par_iter())
+        .for_each(|(&((s, e), _), (hc, oc, row0, rows0))| {
+            let (mut hc, mut oc, mut row, mut rows) =
+                (hc.clone(), oc.clone(), *row0, rows0.clone());
+            let (hr, hi, ot, rr) = (hr, hi, ot, rr);
+            for i in s..e {
+                let level = depth[i] as usize;
+                // SAFETY: every position written here is this part's alone: its instructions'
+                // record slots, its hash rows, and its cursors' slots within each level (the
+                // levels' slots split among the parts in program order).
+                unsafe {
+                    *rr.0.add(i) = rows.take(&instrs[i]);
+                    if matches!(instrs[i], Instr::B3l(_)) {
+                        *hi.0.add(row as usize) = i as u32;
+                        *hr.0.add(hc[level] as usize) = row;
+                        hc[level] += 1;
+                        row += 1;
+                    } else {
+                        *ot.0.add(oc[level] as usize) = i as u32;
+                        oc[level] += 1;
+                    }
+                }
+            }
+        });
+    let chip_rows = cursors
+        .last()
+        .expect("a cursor past the last part")
+        .3
+        .clone();
+    ScheduleBeside(
+        Arc::new(LevelSchedule {
+            hash_rows,
+            hash_starts,
+            hash_instr,
+            other,
+            other_starts,
+            record_row,
+        }),
+        chip_rows,
+    )
+}

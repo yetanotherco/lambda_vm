@@ -2850,9 +2850,9 @@ impl WhirBlockPlan {
         let walk = t.elapsed().as_secs_f64();
         // Design A: the parts' instruction ranges (front, each group, tail) for the stamper.
         {
-            let mut ends = vec![marks.front];
+            let mut ends = vec![(marks.front, marks.front_addr)];
             ends.extend_from_slice(&marks.part_ends);
-            ends.push(source.instrs.len());
+            ends.push((source.instrs.len(), source.num_addrs));
             LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
         }
         let t = std::time::Instant::now();
@@ -5574,8 +5574,10 @@ fn emit_leaf(
 struct LeafMarks {
     front: usize,
     shares: usize,
-    /// Design A: where each group's instructions end.
-    part_ends: Vec<usize>,
+    /// Design A: where each group's instructions and addresses end.
+    part_ends: Vec<(usize, u64)>,
+    /// Design A: where the front's addresses end.
+    front_addr: u64,
     /// The arena's position where the front ends, then where each group's
     /// words end.
     arena_ends: Vec<u32>,
@@ -5724,6 +5726,7 @@ fn emit_leaf_over(
     let front = emit_leaf_front(b, plan, &mut at)?;
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
+        m.front_addr = b.next_addr();
         m.arena_ends.push(at);
         eprintln!(
             "R2T FRONT secs={:.4} instrs={}",
@@ -5757,7 +5760,7 @@ fn emit_leaf_over(
         }
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
-            m.part_ends.push(b.instrs().len());
+            m.part_ends.push((b.instrs().len(), b.next_addr()));
         }
         super::verify_stamps::mark_part_end(b.emitted());
     }
@@ -5773,13 +5776,13 @@ fn emit_leaf_over(
 }
 
 thread_local! {
-    static LAST_PART_ENDS: std::cell::RefCell<Option<Vec<usize>>> =
+    static LAST_PART_ENDS: std::cell::RefCell<Option<Vec<(usize, u64)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Design A: the instruction ends of the last closed program's parts (front, each group, tail)
 /// made on this thread by [`WhirBlockPlan::closed_block_program_marked_beside`].
-pub(crate) fn take_part_ends() -> Option<Vec<usize>> {
+pub(crate) fn take_part_ends() -> Option<Vec<(usize, u64)>> {
     LAST_PART_ENDS.with(|c| c.borrow_mut().take())
 }
 

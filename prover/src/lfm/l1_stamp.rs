@@ -72,6 +72,8 @@ pub(crate) struct L1Bodies {
     public_len: u32,
     /// The program's arena marks (front, each group).
     pub(crate) marks: Vec<u32>,
+    /// Each part's (instruction end, address end): front, each group, tail.
+    pub(crate) part_ends: Vec<(usize, u64)>,
     total: usize,
     /// For the log: bodies, affine interiors, copied repeats, instructions in the ROM.
     pub(crate) stats: String,
@@ -294,10 +296,11 @@ fn stamp_one(body: &Body, i: usize, j: u64) -> Instr {
 /// group, tail) with body keys `keys` ([`super::whir_block::WhirBlockPlan::l1_part_keys`]).
 pub(crate) fn extract(
     program: &LfmProgram,
-    ends: &[usize],
+    part_ends: &[(usize, u64)],
     keys: &[u8],
     marks: Vec<u32>,
 ) -> Result<L1Bodies, String> {
+    let ends: Vec<usize> = part_ends.iter().map(|e| e.0).collect();
     if ends.len() != keys.len() || ends.last().copied() != Some(program.instrs.len()) {
         return Err(format!(
             "design A: {} part ends for {} keys, last {:?} of {} instructions",
@@ -369,6 +372,7 @@ pub(crate) fn extract(
         arena_schema: program.arena_schema.clone(),
         public_len: program.public_len,
         marks,
+        part_ends: part_ends.to_vec(),
         total: program.instrs.len(),
         stats,
     })

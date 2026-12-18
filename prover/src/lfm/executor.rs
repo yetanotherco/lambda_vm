@@ -1692,6 +1692,149 @@ pub fn pieced_setup(instrs: &[Instr], num_addrs: u64, pieces: Vec<ArenaPiece>) -
     })
 }
 
+/// Design A: [`pieced_setup`] with the groups' dataflow passes in parallel when the program's
+/// parts are independent ([`exec_schedule::independent_parts`]): the same setup, else `None`.
+pub fn pieced_setup_by_parts(
+    instrs: &[Instr],
+    num_addrs: u64,
+    pieces: Vec<ArenaPiece>,
+    parts: &[(usize, u64)],
+) -> Option<PiecedSetup> {
+    let ranges = exec_schedule::independent_parts(instrs, parts)?;
+    let mut sorted = pieces.clone();
+    sorted.sort_by_key(|p| (p.arena, p.start));
+    let arenas = sorted
+        .iter()
+        .map(|p| p.arena as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut by_arena: Vec<Vec<(u32, u32, usize)>> = vec![Vec::new(); arenas];
+    for p in &sorted {
+        by_arena[p.arena as usize].push((p.start, p.len, p.group));
+    }
+    let group_at = |arena: ArenaId, index: u32| -> u64 {
+        let Some(ps) = by_arena.get(arena as usize) else {
+            return 0;
+        };
+        let at = ps.partition_point(|&(start, _, _)| start <= index);
+        match at.checked_sub(1).and_then(|i| ps.get(i)) {
+            Some(&(start, len, g)) if index - start < len && g < 64 => 1u64 << g,
+            _ => 0,
+        }
+    };
+    let hint = |instr: &Instr| match instr {
+        Instr::Hint { arena, index, .. } => group_at(*arena, *index),
+        _ => 0,
+    };
+    let ((schedule, schedule_secs), (need, need_pass)) = rayon::join(
+        || {
+            let t = Instant::now();
+            let s = exec_schedule::build_on_parts(instrs, num_addrs, &ranges);
+            (s, t.elapsed().as_secs_f64())
+        },
+        || {
+            let t = Instant::now();
+            let n = forward_on_parts(instrs, num_addrs, &ranges, &hint);
+            (n, t.elapsed().as_secs_f64())
+        },
+    );
+    Some(PiecedSetup {
+        pieces,
+        need: Arc::new(need),
+        need_pass,
+        schedule,
+        schedule_secs,
+        in_order_buckets: Arc::default(),
+    })
+}
+
+impl PiecedSetup {
+    /// Design A: whether two setups are the same (need masks and schedule).
+    pub fn same_as(&self, o: &PiecedSetup) -> bool {
+        self.need == o.need && self.schedule.same_as(&o.schedule)
+    }
+
+    /// Design A: the two passes' seconds (schedule, need).
+    pub fn secs(&self) -> (f64, f64) {
+        (self.schedule_secs, self.need_pass)
+    }
+}
+
+/// [`forward_on`] with the groups in parallel over independent `ranges`.
+fn forward_on_parts(
+    instrs: &[Instr],
+    num_addrs: u64,
+    ranges: &[((usize, usize), (u64, u64))],
+    hint: &(dyn Fn(&Instr) -> u64 + Sync),
+) -> Vec<u64> {
+    use rayon::prelude::*;
+    let mut addr_need = vec![0u64; num_addrs as usize];
+    let mut need = vec![0u64; instrs.len()];
+    let serial = |range: (usize, usize), addr_need: &mut Vec<u64>, need: &mut [u64]| {
+        let mut scratch: Vec<Addr> = Vec::with_capacity(32);
+        for i in range.0..range.1 {
+            let instr = &instrs[i];
+            scratch.clear();
+            instr.reads_into(&mut scratch);
+            let n = scratch
+                .iter()
+                .map(|r| addr_need.get(r.0 as usize).copied().unwrap_or(0))
+                .fold(0u64, |a, b| a | b)
+                | hint(instr);
+            need[i] = n;
+            scratch.clear();
+            instr.writes_into(&mut scratch);
+            for w in &scratch {
+                if let Some(slot) = addr_need.get_mut(w.0 as usize) {
+                    *slot = n;
+                }
+            }
+        }
+    };
+    let last = ranges.len() - 1;
+    serial(ranges[0].0, &mut addr_need, &mut need);
+    {
+        let (front, mut rest) = addr_need.split_at_mut(ranges[0].1.1 as usize);
+        let front = &*front;
+        let (_, mut nrest) = need.split_at_mut(ranges[0].0.1);
+        let mut jobs = Vec::with_capacity(last - 1);
+        for &((s, e), (b, c)) in &ranges[1..last] {
+            let (own, r) = rest.split_at_mut((c - b) as usize);
+            rest = r;
+            let (nn, r) = nrest.split_at_mut(e - s);
+            nrest = r;
+            jobs.push((s, b, own, nn));
+        }
+        jobs.into_par_iter().for_each(|(s, b, own, nn)| {
+            let mut scratch: Vec<Addr> = Vec::with_capacity(32);
+            for (k, slot) in nn.iter_mut().enumerate() {
+                let instr = &instrs[s + k];
+                scratch.clear();
+                instr.reads_into(&mut scratch);
+                let n = scratch
+                    .iter()
+                    .map(|r| {
+                        if (r.0 as usize) < front.len() {
+                            front[r.0 as usize]
+                        } else {
+                            own[(r.0 - b) as usize]
+                        }
+                    })
+                    .fold(0u64, |a, b| a | b)
+                    | hint(instr);
+                scratch.clear();
+                instr.writes_into(&mut scratch);
+                for w in &scratch {
+                    own[(w.0 - b) as usize] = n;
+                }
+                *slot = n;
+            }
+        });
+    }
+    serial(ranges[last].0, &mut addr_need, &mut need);
+    need
+}
+
 /// [`StreamedExecution::forward`] over `instrs` and `num_addrs`.
 fn forward_on(instrs: &[Instr], num_addrs: u64, hint: impl Fn(&Instr) -> u64) -> Vec<u64> {
     {

@@ -5582,22 +5582,42 @@ pub(crate) fn level1_designa(
         let stamp_s = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
         let marks = bodies.marks.clone();
+        let parts = bodies.part_ends.clone();
         let (program, setup) = super::compiler::compile_parallel_beside(
             source,
             1 << 20,
             Some(|instrs: &[super::instr::Instr], n: u64| {
-                super::executor::pieced_setup(instrs, n, level1_arena_pieces(&marks))
+                super::executor::pieced_setup_by_parts(
+                    instrs,
+                    n,
+                    level1_arena_pieces(&marks),
+                    &parts,
+                )
+                .map(|s| (s, true))
+                .unwrap_or_else(|| {
+                    (
+                        super::executor::pieced_setup(instrs, n, level1_arena_pieces(&marks)),
+                        false,
+                    )
+                })
             }),
         );
+        let (setup, by_parts) = match setup {
+            Some((s, p)) => (Some(s), p),
+            None => (None, false),
+        };
+        let setup_secs = setup.as_ref().map(|s| s.secs()).unwrap_or_default();
         let program = program
             .with_greedy_lean_tail(plan.greedy_lean_tail)
             .with_lean_tail(level_lean_tail(1));
         let compiled = t.elapsed().as_secs_f64();
         eprintln!(
             "A2 STAMP hit {}: {} instrs stamped in {stamp_s:.3}s, compiled + setup in \
-             {compiled:.3}s | {}",
+             {compiled:.3}s (setup by parts {by_parts}: schedule {:.3}s need {:.3}s) | {}",
             key.short(),
             program.instrs.len(),
+            setup_secs.0,
+            setup_secs.1,
             bodies.stats
         );
         return Ok((
@@ -5659,6 +5679,28 @@ pub(crate) fn level1_designa(
         )
     );
     drop(again);
+    // The setup by parts against the emission's.
+    if let Some(serial) = &made.5 {
+        let t = std::time::Instant::now();
+        let parallel = super::executor::pieced_setup_by_parts(
+            &made.0.instrs,
+            made.0.num_addrs,
+            level1_arena_pieces(&made.1),
+            &ends,
+        );
+        eprintln!(
+            "A2 SETUPEQ {}: {} in {:.3}s (serial schedule {:.3}s need {:.3}s)",
+            key.short(),
+            match &parallel {
+                Some(p) if p.same_as(serial) => "EQUAL".to_string(),
+                Some(_) => "DIFFERENT".to_string(),
+                None => "parts not independent".to_string(),
+            },
+            t.elapsed().as_secs_f64(),
+            serial.secs().0,
+            serial.secs().1
+        );
+    }
     if same {
         super::l1_stamp::check_in(key, bodies);
     }
