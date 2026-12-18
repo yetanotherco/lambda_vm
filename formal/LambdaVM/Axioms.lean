@@ -202,3 +202,10 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Ensembles.RegFile.read_sees_last_write
 #print axioms LambdaVM.Ensembles.RegFile.ensemble
 #print axioms LambdaVM.Ensembles.RegFile.ensemble_onlyUsers
+#print axioms LambdaVM.CPU.reg_requirements
+#print axioms LambdaVM.CPU.flag_requirements
+#print axioms LambdaVM.CPU.branch_requirement_or_guarantee
+#print axioms LambdaVM.Ensembles.Machine.ensemble
+#print axioms LambdaVM.Ensembles.Machine.tableSoundness
+#print axioms LambdaVM.Ensembles.Machine.cpu_rows_correct
+#print axioms LambdaVM.Ensembles.Machine.read_sees_last_write

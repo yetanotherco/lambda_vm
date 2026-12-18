@@ -39,6 +39,7 @@ public import LambdaVM.Buses.Cpu32
 public import LambdaVM.Buses.MemoryOp
 public import LambdaVM.Buses.Ecall
 public import LambdaVM.Tables.Cpu
+public import LambdaVM.Tables.CpuRow
 public import LambdaVM.Tables.Halt
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
@@ -46,6 +47,7 @@ public import LambdaVM.Buses.Canonical
 public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Ensembles.RegFile
+public import LambdaVM.Ensembles.Machine
 public import LambdaVM.Verifier.LogUp
 public import LambdaVM.Verifier.Commit
 public import LambdaVM.Verifier.Witness

@@ -74,4 +74,36 @@ def channel : Channel (F p) Msg where
 a second channel under one name, which no ensemble can hold. See `Buses/Branch.lean`. -/
 abbrev channelC : RawChannel (F p) := channel.counted muMax
 
+/-! ## The timestamp of a message on the bus
+
+An ensemble finishes this bus one timestamp at a time (`Ensembles/Machine.lean`), so it has to
+read the timestamp off a message as the bus carries it. -/
+
+/-- The timestamp of a `REG` message, as a natural: its second element. -/
+def tsOf (msg : Array (F p)) : ℕ := (msg.getD 1 0).val
+
+lemma tsOf_emitted (env : Environment (F p)) (N : ℕ) (mult r t a b : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.emittedUpTo N channel mult ⟨r, t, ⟨a, b⟩⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.emittedUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_left (by omega)]
+  simp
+
+lemma tsOf_pulled (env : Environment (F p)) (N : ℕ) (mult r t a b : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.pulledUpTo N channel mult ⟨r, t, ⟨a, b⟩⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.pulledUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_left (by omega)]
+  simp
+
+/-- Subtracting a small step from a timestamp that is at least as large does not wrap. -/
+lemma val_of_step {old new : F p} {d : ℕ} (hd : (new - old).val = d) (hle : d ≤ new.val) :
+    old.val = new.val - d := by
+  have e : old = ((new.val - d : ℕ) : F p) := by
+    rw [Nat.cast_sub hle, ZMod.natCast_zmod_val, ← hd, ZMod.natCast_zmod_val]; ring
+  rw [e]
+  exact ZMod.val_natCast_of_lt (lt_of_le_of_lt (Nat.sub_le _ _) (ZMod.val_lt new))
+
 end LambdaVM.Reg

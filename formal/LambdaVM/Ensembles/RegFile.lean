@@ -1,6 +1,6 @@
 module
 
-public import LambdaVM.Tables.Cpu
+public import LambdaVM.Tables.CpuRow
 public import LambdaVM.Tables.Halt
 public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Ensembles.LtStaged
@@ -144,16 +144,25 @@ def registerComponent (finalPcTs : F p) : Component (F p) where
   Assumptions r _ := Preprocessed r
   circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h
 
+/-- CPU's timestamp is a preprocessed column, so its range is assumed, not checked. -/
 def cpuComponent (prog : DECODE.Program) (hprog : CPU.Shape prog) (tsBase : F p) :
     Component (F p) where
   circuit := CPU.circuit prog hprog tsBase
   generation := LtStaged.demandOn Reg.channel _
+  Assumptions r _ := CPU.TimestampInRange tsBase r
 
+/-- An active MEMW_R row consumes a token at an earlier timestamp than the one it produces,
+on naturals. The AIR bounds a row's step, not its timestamp: that the steps of a trace do not
+add up to the field is the verifier's bound on its rows (`MEMW_R.timestamps_do_not_wrap`). -/
+def NoWrap (r : MEMW_R.Row (F p)) : Prop :=
+  MEMW_R.mu r ≠ 0 → (MEMW_R.prevTsVal r).val < (MEMW_R.tsVal r).val
+
+/-- MEMW_R assumes what its requesters and the verifier's row bound would give it. -/
 def memwRComponent : Component (F p) where
   circuit := MEMW_R.circuit
   generation := LtStaged.demandOn Reg.channel _
-  Assumptions r _ := MEMW_R.RequestIsWords r
-  circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h
+  Assumptions r _ := MEMW_R.RequestIsWords r ∧ NoWrap r
+  circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h.1
 
 def haltComponent : Component (F p) where
   circuit := haltCircuit

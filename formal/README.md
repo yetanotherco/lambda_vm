@@ -369,8 +369,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   conditional branch writes no register and reads no `pc`. `MEMORY` grants
   that its answer is two words and nothing else, `CPU32` and `ECALL` nothing,
   until their tables are modelled, so the row says nothing of a loaded value,
-  a `*W` result or a call. The three buses and `REG` are not in
-  `modelChannels` yet.
+  a `*W` result or a call.
 - `LambdaVM/Buses/TokenChain.lean` and `Buses/RegChain.lean` — what balance on
   `REG` means. `TokenChain` is pure counting, with no circuit: if the tokens
   produced are the tokens consumed, every access stays on its register and
@@ -403,6 +402,27 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `ECALL`, which have no table yet), and REGISTER's initial tokens are one a
   register (its register column is preprocessed). `ensemble` holds the
   four tables.
+- `LambdaVM/Tables/CpuRow.lean` and `Ensembles/Machine.lean` — the machine:
+  CPU in one ensemble with the six static providers (`DECODE`'s among them),
+  LT, MUL, DVRM, REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
+  `cpu_rows_correct`: in a proof whose constraints hold and whose buses
+  balance, **every CPU row meets `CPU.RowSpec`**, with no register value
+  assumed. `REG` is finished one timestamp at a time: a row that reads a
+  register receives on `REG` and owes on it, and what it owes at a timestamp
+  follows from the guarantee of the token it consumed at an earlier one, which
+  a whole-channel order cannot say and a split into finitely many named
+  classes cannot either. `BRANCH` finishes last, since `branch_cond` is a bit
+  only once `ALU` has compared two values `REG` says are words; the stage
+  never needs that, because a pull that is not a count is granted nothing.
+  `CpuRow.lean` holds the row's requirements one at a time, each from the
+  constraints and the guarantees it needs, which is what the finishing order
+  consumes. `read_sees_last_write` is `RegFile`'s, read at this ensemble.
+  What the witness is assumed to satisfy is what the AIR does not check:
+  CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
+  the values its requesters send are words and that a row's step does not
+  wrap the field. Not in the ensemble yet: EQ, SHIFT, BYTEWISE and BRANCH, so
+  a balanced witness carries no such `ALU` or `BRANCH` message; and `MEMORY`,
+  `CPU32`, `ECALL` and `MEMW` have no table, so nothing answers on them.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.
