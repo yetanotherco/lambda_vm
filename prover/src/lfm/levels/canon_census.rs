@@ -59,6 +59,8 @@ struct Spec {
     l2_pct: f64,
     /// `CANON3_FILL=1`: each candidate's scales climbed while the boundary holds.
     fill: bool,
+    /// `CANON3_EXT=1`: the extension candidates (natural round remainder, per-family tail tiers).
+    ext: bool,
 }
 
 /// `2^(k / steps)` for k over eight octaves around 1 (0.125 .. 8).
@@ -84,6 +86,8 @@ struct Cand {
     tail_floor: f64,
     /// Each instruction chip on its own tier of the instruction ladder.
     chipwise: bool,
+    /// Each lean-tail family (heads, muxes, caps, cap reads) on its own tier of the tail ladder.
+    tail_chipwise: bool,
 }
 
 impl Spec {
@@ -97,6 +101,7 @@ impl Spec {
             instr_floor: 0.0,
             tail_floor: 0.0,
             chipwise: false,
+            tail_chipwise: false,
         }
     }
 
@@ -112,6 +117,7 @@ impl Spec {
             instr_floor: 0.0,
             tail_floor: 0.0,
             chipwise: false,
+            tail_chipwise: false,
         };
         let fine_r = |tag, rounds| Cand {
             tag,
@@ -121,12 +127,43 @@ impl Spec {
             instr_floor: 0.0,
             tail_floor: 0.0,
             chipwise: false,
+            tail_chipwise: false,
         };
         let chip = |tag, q| Cand {
             chipwise: true,
             ..up(tag, q)
         };
-        vec![
+        // `CANON3_EXT=1` (round 3d piece 6): the up-front ladders with the round remainder on
+        // the format's own split (`rnat`) and the lean-tail families each on its own tier
+        // (`tailchip`), before any finer ladder.
+        let ext: Vec<Cand> = if self.ext {
+            vec![
+                Cand {
+                    rounds: None,
+                    ..up("up-rnat", 17)
+                },
+                Cand {
+                    rounds: None,
+                    ..chip("chip-rnat", 17)
+                },
+                Cand {
+                    tail_chipwise: true,
+                    ..up("tailchip", 17)
+                },
+                Cand {
+                    tail_chipwise: true,
+                    ..up("tailchip-r15", 15)
+                },
+                Cand {
+                    tail_chipwise: true,
+                    rounds: None,
+                    ..chip("chip-tailchip-rnat", 17)
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        let mut v = vec![
             self.primary(),
             up("up-r16", 16),
             up("up-r15", 15),
@@ -136,6 +173,9 @@ impl Spec {
             chip("chip", 17),
             chip("chip-r15", 15),
             chip("chip-r12", 12),
+        ];
+        v.extend(ext);
+        v.extend([
             fine_r("fine", Some(None)),
             fine_r("fine-r14", Some(Some(14))),
             fine_r("fine-rnat", None),
@@ -147,6 +187,7 @@ impl Spec {
                 instr_floor: 0.0,
                 tail_floor: 0.0,
                 chipwise: false,
+                tail_chipwise: false,
             },
             Cand {
                 tag: "instrnat",
@@ -156,6 +197,7 @@ impl Spec {
                 instr_floor: 0.0,
                 tail_floor: 0.0,
                 chipwise: false,
+                tail_chipwise: false,
             },
             Cand {
                 tag: "natural",
@@ -165,8 +207,10 @@ impl Spec {
                 instr_floor: 0.0,
                 tail_floor: 0.0,
                 chipwise: false,
+                tail_chipwise: false,
             },
-        ]
+        ]);
+        v
     }
 }
 
@@ -200,6 +244,7 @@ fn spec() -> Spec {
         ),
         legcheck: env_bool("CANON3_LEGCHECK", true),
         fill: env_bool("CANON3_FILL", false),
+        ext: env_bool("CANON3_EXT", false),
         l2_pct: std::env::var("CANON3_L2_PCT")
             .ok()
             .map_or(5.0, |v| v.parse().expect("a percent")),
@@ -560,12 +605,43 @@ fn canon_plan(
             let top = *tl.last().expect("a scale");
             tl.push(top * 2.0);
         }
-        if let Some((ts, sh)) = tl
-            .iter()
-            .filter(|&&s| s >= cand.tail_floor)
-            .map(|&s| (s, shape_at(s)))
-            .find(|(_, sh)| fit(sh))
-        {
+        // Per-family tiers: each family's list from the least ladder scale at which it fits.
+        let per_family = cand.tail_chipwise.then(|| {
+            let mut sh = shape_at(tl[0]);
+            let pick = |f: &dyn Fn(&crate::lfm::b3l_tables::B3lShape) -> bool| {
+                tl.iter()
+                    .filter(|&&s| s >= cand.tail_floor)
+                    .map(|&s| (s, shape_at(s)))
+                    .find(|(_, sh)| f(sh))
+            };
+            let sum = |v: &[usize]| v.iter().sum::<usize>();
+            let least = [
+                pick(&|x| rows.real[chip::B3L] <= sum(&x.heads)).map(|(s, x)| {
+                    sh.heads = x.heads;
+                    s
+                }),
+                pick(&|x| rows.real[chip::MUX] <= sum(&x.muxes)).map(|(s, x)| {
+                    sh.muxes = x.muxes;
+                    s
+                }),
+                pick(&|x| rows.real[chip::CAP] <= sum(&x.caps)).map(|(s, x)| {
+                    sh.caps = x.caps;
+                    s
+                }),
+                pick(&|x| rows.real[chip::CAP_READ] <= sum(&x.cap_reads)).map(|(s, x)| {
+                    sh.cap_reads = x.cap_reads;
+                    s
+                }),
+            ];
+            let s = least.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+            (s, sh)
+        });
+        if let Some((ts, sh)) = per_family.filter(|(_, sh)| fit(sh)).or_else(|| {
+            tl.iter()
+                .filter(|&&s| s >= cand.tail_floor)
+                .map(|&s| (s, shape_at(s)))
+                .find(|(_, sh)| fit(sh))
+        }) {
             tail_scale = ts;
             tail_desc = format!(
                 "scale {ts}{} heads {:?} muxes {:?} caps {:?} cap_reads {:?}",
@@ -621,6 +697,13 @@ struct Leg {
     routine_bodies: usize,
     /// Routine-granularity bodies (innermost emitter scope): shape hash -> instructions.
     routines: HashMap<u128, u64>,
+    /// The emitted program and its census marks, when [`KEEP_LEGS`] is set.
+    prog: Option<(Vec<crate::lfm::instr::Instr>, Vec<(usize, &'static str, bool)>)>,
+}
+
+thread_local! {
+    /// Round 3d piece 6: keep each emitted leg's program and marks (the host page-sum's input).
+    static KEEP_LEGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn leg(child: &WlfmChild, index: usize) -> Leg {
@@ -633,12 +716,16 @@ fn leg(child: &WlfmChild, index: usize) -> Leg {
     );
     let c = crate::lfm::s0_census_canon::census_of(&program.instrs, &marks);
     let order = crate::lfm::s0_census_canon::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let rows = ProgramRows::of(&program);
     Leg {
         instrs: program.instrs.len(),
-        rows: ProgramRows::of(&program),
+        rows,
         order,
         routine_bodies: c.bodies[0].len(),
         routines: c.bodies[0].iter().map(|(&h, &(n, _))| (h, n)).collect(),
+        prog: KEEP_LEGS
+            .with(|k| k.get())
+            .then(|| (program.instrs, marks)),
     }
 }
 
@@ -677,6 +764,11 @@ fn fill_tag(tag: &'static str) -> &'static str {
         "chip-r12" => "fill-chip-r12",
         "tailnat" => "fill-tailnat",
         "instrnat" => "fill-instrnat",
+        "up-rnat" => "fill-up-rnat",
+        "chip-rnat" => "fill-chip-rnat",
+        "tailchip" => "fill-tailchip",
+        "tailchip-r15" => "fill-tailchip-r15",
+        "chip-tailchip-rnat" => "fill-chip-tailchip-rnat",
         _ => "fill-other",
     }
 }
@@ -1207,4 +1299,548 @@ fn designb_canon_census() {
             );
         }
     }
+}
+
+/// Round 3d piece 6: the level-1 group table lists the up-front tier set can produce, enumerated
+/// over its grid without emitting. A level-2 group body is a function of its child group's table
+/// list (0 exceptions over 84 lists on 124 blocks, zf/designB-canon3 run d4g), so the distinct
+/// lists are the level-2 rack ROM.
+///
+/// Each rack's tables come from one shape build per tier (instruction scale, tail scale, round
+/// sizes); each table's stacked shape is read from those builds (asserted context-free); the
+/// groups of a grid point are `block_groups` over the concatenated stacked shapes, as the format
+/// cuts them. `ROM_CHECK` grid points are rebuilt through `build_level_shape` and their lists
+/// compared (the synthetic cut must equal the format's).
+///
+/// Grid: instruction scale on the f8 ladder (`CANON_STEPS`, 0.125 .. 8), the full round chunks
+/// 0 ..= `ROM_NMAX`, the round remainder on each round form (q = 17, 16, 15, 14, 12, 10: the
+/// remainder rounded up to 2^q in binary pieces; `rnat`: the format's own two-piece split), the
+/// tail scale on the same ladder (joint) or per family (`ROM_TAILCHIP=1`). Lists are counted
+/// cumulatively per round form, greedy groups and groups cut at the rack kinds.
+#[test]
+#[ignore = "Design B L2 ROM enumeration: emits one real level-1 program (about a minute)"]
+fn designb_l2_rom_enum() {
+    use crate::lfm::wlfm::chip_chunk_rows_split;
+    use std::collections::HashSet;
+    let elf = std::fs::read(std::env::var("POC_B_ELF").expect("POC_B_ELF")).expect("the ELF");
+    let st = statement_of(&std::env::var("ROM_REF").expect("ROM_REF"));
+    let spec = spec();
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = crate::lfm::whir_block::verifier_presets(format);
+    let plan = level_plan_with(
+        elf.as_slice().into(),
+        &presets.base_options,
+        &format,
+        st.view(),
+        PreparedRootsFrom::Commit,
+        None,
+        false,
+    )
+    .expect("the plan");
+    let rows = ProgramRows::of(&plan.closed_block_program().expect("level 1"));
+    println!("ROM reference rows: {}", rows_line(&rows));
+    let compression = ProofCompression::Four;
+    let (stop, last) = (compression.stop(), compression.last());
+    let rounds = level_rounds(&plan);
+    let bound: ChainKind = Some(*plan.id()).into();
+    let index = 1usize;
+    let build = |p: Option<&CanonPlan>| -> Shape {
+        let _g = tf::set_canon(p.into_iter().cloned().collect());
+        Shape::of(
+            &build_level_shape(&rows, rounds, (stop, index), last, bound)
+                .unwrap_or_else(|e| panic!("shape: {e}")),
+        )
+    };
+    let natural_build = build_level_shape(&rows, rounds, (stop, index), last, bound).expect("nat");
+    let natural = Shape::of(&natural_build);
+    let cap = natural.cap;
+    // (name, nv) -> stacked shape, from every build.
+    let mut cat: HashMap<(String, u8), (usize, usize)> = HashMap::new();
+    let mut add = |sh: &Shape| {
+        for (t, (name, nv, _)) in sh.tables.iter().enumerate() {
+            let s = sh.stacked[t];
+            let prev = cat.insert((name.clone(), *nv), s);
+            assert!(
+                prev.is_none_or(|p| p == s),
+                "{name}:{nv} stacked {prev:?} vs {s:?}"
+            );
+        }
+    };
+    add(&natural);
+    let padded = crate::lfm::layout::padded_rows;
+    let cuts = level_cuts(index);
+    let cut = crate::lfm::wlfm::wlfm_chunk_log();
+    let small = |c: usize| c == chip::CONST || c == chip::PUBLIC;
+    let lists_at = |s: f64| -> Vec<Option<Vec<usize>>> {
+        LFM.iter()
+            .enumerate()
+            .map(|(k, &(_, c))| {
+                c.map(|c| {
+                    if small(c) {
+                        return natural_build.artifacts.lfm_chunks[k].clone();
+                    }
+                    let target = (rows.real[c] as f64 * s).ceil() as usize;
+                    chip_chunk_rows_split(
+                        target,
+                        padded(target),
+                        cuts.log_for(Some(c), cut),
+                        cuts.1,
+                    )
+                })
+            })
+            .collect()
+    };
+    let tail_at = |s: f64| {
+        let t = |c: usize| (rows.real[c] as f64 * s).ceil() as usize;
+        crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
+            t(chip::B3L),
+            0,
+            t(chip::MUX),
+            t(chip::CAP),
+            t(chip::CAP_READ),
+            rows.greedy_lean_tail,
+            rows.lean_tail,
+        )
+    };
+    let base = CanonPlan {
+        real: rows.real.to_vec(),
+        ..Default::default()
+    };
+    let of_kind = |sh: &Shape, k: Kind| -> Vec<(String, u8)> {
+        sh.tables
+            .iter()
+            .zip(&sh.kinds)
+            .filter(|&(_, &kk)| kk == k)
+            .map(|((n, v, _), _)| (n.clone(), *v))
+            .collect()
+    };
+    let ladder = spec.scales.clone();
+    // Instruction rack per scale.
+    let mut instr: Vec<Vec<(String, u8)>> = Vec::new();
+    for &s in &ladder {
+        let sh = build(Some(&CanonPlan {
+            lfm: lists_at(s),
+            ..base.clone()
+        }));
+        add(&sh);
+        instr.push(of_kind(&sh, Kind::Instr));
+    }
+    // Round tables of every size from 2^10 to the full chunk.
+    let full = *natural_build
+        .artifacts
+        .b3l
+        .rounds
+        .iter()
+        .max()
+        .expect("round chunks");
+    let full_log = full.trailing_zeros();
+    {
+        let sh = build(Some(&CanonPlan {
+            rounds: Some((10..=full_log).rev().map(|l| 1usize << l).collect()),
+            ..base.clone()
+        }));
+        add(&sh);
+    }
+    let round_name = natural
+        .tables
+        .iter()
+        .zip(&natural.kinds)
+        .find(|&(_, &k)| k == Kind::Round)
+        .map(|((n, _, _), _)| n.clone())
+        .expect("a round table");
+    // Lean tail per scale (joint), and per family (`ROM_TAILCHIP`).
+    let tailchip = std::env::var("ROM_TAILCHIP").is_ok_and(|v| v != "0");
+    let mut tails: Vec<Vec<(String, u8)>> = Vec::new();
+    let tail_plan = |sh: &crate::lfm::b3l_tables::B3lShape| CanonPlan {
+        heads: Some(sh.heads.clone()),
+        muxes: Some(sh.muxes.clone()),
+        caps: Some(sh.caps.clone()),
+        cap_reads: Some(sh.cap_reads.clone()),
+        ..base.clone()
+    };
+    if tailchip {
+        for &sh_s in &ladder {
+            for &sm in &ladder {
+                let mut sh = tail_at(sh_s);
+                let m = tail_at(sm);
+                sh.muxes = m.muxes;
+                sh.caps = m.caps;
+                sh.cap_reads = m.cap_reads;
+                let shp = build(Some(&tail_plan(&sh)));
+                add(&shp);
+                tails.push(of_kind(&shp, Kind::Tail));
+            }
+        }
+    } else {
+        for &s in &ladder {
+            let shp = build(Some(&tail_plan(&tail_at(s))));
+            add(&shp);
+            tails.push(of_kind(&shp, Kind::Tail));
+        }
+    }
+    tails.sort();
+    tails.dedup();
+    instr.sort();
+    instr.dedup();
+    println!(
+        "ROM racks: {} distinct instruction racks over {} scales, {} distinct tails, round chunk 2^{full_log}, {} table kinds catalogued",
+        instr.len(),
+        ladder.len(),
+        tails.len(),
+        cat.len()
+    );
+    // Round remainders per form, cumulative.
+    let nmax: usize = std::env::var("ROM_NMAX")
+        .ok()
+        .map_or(14, |v| v.parse().expect("nmax"));
+    let rem_lists = |form: &str| -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        if form == "rnat" {
+            out.push(Vec::new());
+            for a in 10..full_log {
+                out.push(vec![1 << a]);
+                for b in 10..a {
+                    out.push(vec![1 << a, 1 << b]);
+                }
+            }
+        } else {
+            let q: u32 = form.trim_start_matches('q').parse().expect("q");
+            for k in 0..(1usize << (full_log - q)) {
+                out.push(pieces(k << q));
+            }
+        }
+        out
+    };
+    let polys = crate::lfm::wlfm::WLFM_GROUP_POLYS;
+    let label = |t: &[(String, u8)]| -> String {
+        t.iter()
+            .map(|(n, v)| format!("{n}:{v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let groups_of = |seq: &[(String, u8)], cut_kinds: Option<&[Kind]>| -> Vec<String> {
+        let stacked: Vec<(usize, usize)> = seq.iter().map(|k| cat[k]).collect();
+        let sizes: Vec<usize> = match cut_kinds {
+            None => stark::multilinear_block::block_groups(&stacked, cap, polys).expect("groups"),
+            Some(kinds) => {
+                let mut out = Vec::new();
+                let mut start = 0usize;
+                while start < kinds.len() {
+                    let end = (start..kinds.len())
+                        .find(|&t| kinds[t] != kinds[start])
+                        .unwrap_or(kinds.len());
+                    out.extend(
+                        stark::multilinear_block::block_groups(&stacked[start..end], cap, polys)
+                            .expect("groups"),
+                    );
+                    start = end;
+                }
+                out
+            }
+        };
+        let mut at = 0usize;
+        sizes
+            .iter()
+            .map(|&n| {
+                let l = label(&seq[at..at + n]);
+                at += n;
+                l
+            })
+            .collect()
+    };
+    // Validation: rebuild some grid points through the format.
+    let checks: usize = std::env::var("ROM_CHECK")
+        .ok()
+        .map_or(24, |v| v.parse().expect("checks"));
+    let mut rng = 0x9e3779b97f4a7c15u64;
+    let mut next = |m: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng % m as u64) as usize
+    };
+    for _ in 0..checks {
+        let (si, n, ti) = (next(ladder.len()), next(nmax + 1), next(ladder.len()));
+        let rems = rem_lists(["q17", "q15", "q12", "q10", "rnat"][next(5)]);
+        let rem = rems[next(rems.len())].clone();
+        let mut r = vec![full; n];
+        r.extend(rem.iter().copied());
+        if r.is_empty() {
+            continue;
+        }
+        let ts = tail_at(ladder[ti]);
+        let p = CanonPlan {
+            lfm: lists_at(ladder[si]),
+            rounds: Some(r.clone()),
+            ..tail_plan(&ts)
+        };
+        let sh = build(Some(&p));
+        let mut seq = of_kind(&sh, Kind::Instr);
+        seq.extend(r.iter().map(|&x| (round_name.clone(), x.trailing_zeros() as u8)));
+        seq.extend(of_kind(&sh, Kind::Tail));
+        let synth = groups_of(&seq, None);
+        assert_eq!(
+            synth,
+            sh.labels(),
+            "synthetic groups differ from the format's at scale {} n {n} rem {rem:?} tail {}",
+            ladder[si],
+            ladder[ti]
+        );
+    }
+    println!("ROM check: {checks} grid points rebuilt through the format, groups equal");
+    // Enumerate, in parallel over (remainder, full-chunk count).
+    let forms = ["q17", "q16", "q15", "q14", "q12", "q10", "rnat"];
+    let mut jobs: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    {
+        let mut rems_done: HashSet<Vec<usize>> = HashSet::new();
+        for (f, form) in forms.iter().enumerate() {
+            for rem in rem_lists(form) {
+                if rems_done.insert(rem.clone()) {
+                    for n in 0..=nmax {
+                        jobs.push((f, rem.clone(), n));
+                    }
+                }
+            }
+        }
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(8, |n| n.get())
+        .min(std::env::var("ROM_WORKERS").ok().map_or(96, |v| v.parse().expect("workers")));
+    for cut_kinds in [false, true] {
+        let t0 = std::time::Instant::now();
+        // label -> (least form index, least full-chunk count)
+        type Seen = HashMap<String, (usize, usize)>;
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let parts: Vec<Seen> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..workers)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut seen: Seen = HashMap::new();
+                        loop {
+                            let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((f, rem, n)) = jobs.get(j) else { break };
+                            let mut rr: Vec<(String, u8)> =
+                                vec![(round_name.clone(), full_log as u8); *n];
+                            rr.extend(
+                                rem.iter()
+                                    .map(|&x| (round_name.clone(), x.trailing_zeros() as u8)),
+                            );
+                            for i in &instr {
+                                for t in &tails {
+                                    let mut seq = i.clone();
+                                    seq.extend(rr.iter().cloned());
+                                    seq.extend(t.iter().cloned());
+                                    let kinds: Vec<Kind> =
+                                        std::iter::repeat_n(Kind::Instr, i.len())
+                                            .chain(std::iter::repeat_n(Kind::Round, rr.len()))
+                                            .chain(std::iter::repeat_n(Kind::Tail, t.len()))
+                                            .collect();
+                                    for g in groups_of(&seq, cut_kinds.then_some(kinds.as_slice()))
+                                    {
+                                        let e = seen.entry(g).or_insert((*f, *n));
+                                        *e = ((*e).0.min(*f), (*e).1.min(*n));
+                                    }
+                                }
+                            }
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("worker")).collect()
+        });
+        let mut seen: Seen = HashMap::new();
+        for part in parts {
+            for (g, (f, n)) in part {
+                let e = seen.entry(g).or_insert((f, n));
+                *e = (e.0.min(f), e.1.min(n));
+            }
+        }
+        let kind_of = |g: &str| {
+            if g.contains("LFM_") {
+                "instr"
+            } else if g.contains("B3L_HEAD") || g.contains("LEAN_") || g.contains("B3L_XOR") {
+                "tail"
+            } else {
+                "round"
+            }
+        };
+        let arm = if cut_kinds { "kinds" } else { "greedy" };
+        for (f, form) in forms.iter().enumerate() {
+            let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
+            let mut by_n = vec![0usize; nmax + 1];
+            for (g, &(gf, gn)) in &seen {
+                if gf <= f {
+                    *by_kind.entry(kind_of(g)).or_default() += 1;
+                    by_n[gn] += 1;
+                }
+            }
+            println!(
+                "ROM {arm} through {form}: {} distinct group lists ({by_kind:?}); by least full-chunk count {by_n:?}",
+                by_kind.values().sum::<usize>()
+            );
+        }
+        println!(
+            "ROM {arm}: {} jobs on {workers} workers in {:.1}s",
+            jobs.len(),
+            t0.elapsed().as_secs_f64()
+        );
+        if std::env::var("ROM_DUMP").is_ok_and(|v| v != "0") {
+            let mut all: Vec<(&String, &(usize, usize))> = seen.iter().collect();
+            all.sort();
+            for (g, (f, n)) in all {
+                println!("ROM LIST {arm} {} n{n} | {g}", forms[*f]);
+            }
+        }
+    }
+}
+
+/// Round 3d piece 6: the host page-sum on the canonical chain's level-2 and level-3 programs.
+/// Per block (`CANON_FILES`, the first block is the tier reference): the canon arm's chain
+/// (`CANON3` rules, as the census), then each upper program through the design-B host evaluator
+/// ([`crate::lfm::designb_host::schedule_of_program`] at the leg's innermost scopes, the bodies
+/// learned in block order): columns equal to the program's own rows, the four faults, the time
+/// on 12 threads and on one. The program columns of a level are a function of its child's shape
+/// alone (the leg is emitted from `artifacts.without_columns()`), so no proof is needed.
+#[cfg(not(feature = "blake2b-320"))]
+#[test]
+#[ignore = "Design B L2 / L3 host: emits real level-1 programs and their legs (minutes, ~GBs)"]
+fn designb_host_l2l3() {
+    use crate::lfm::designb_host::{
+        EvalJob, Rom, eval_job, eval_jobs, mult_mask, schedule_of_program, tests::evaluate,
+    };
+    use std::sync::{Mutex, RwLock};
+    let elf = std::fs::read(std::env::var("POC_B_ELF").expect("POC_B_ELF")).expect("the ELF");
+    let files = std::env::var("CANON_FILES").expect("CANON_FILES");
+    let spec = spec();
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = crate::lfm::whir_block::verifier_presets(format);
+    let mask = mult_mask();
+    let rom: Rom = Mutex::new(HashMap::new());
+    let gate = RwLock::new(());
+    let pools = (
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(12)
+            .build()
+            .unwrap(),
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap(),
+    );
+    let mut refs: BTreeMap<usize, ProgramRows> = BTreeMap::new();
+    let mut sums: Vec<(String, f64, f64, f64, bool)> = Vec::new();
+    for (k, spec_file) in files.split(',').enumerate() {
+        let (name, path) = spec_file.split_once('=').expect("name=path");
+        let st = statement_of(path);
+        let plan = level_plan_with(
+            elf.as_slice().into(),
+            &presets.base_options,
+            &format,
+            st.view(),
+            PreparedRootsFrom::Commit,
+            None,
+            false,
+        )
+        .expect("the plan");
+        let rows1 = ProgramRows::of(&plan.closed_block_program().expect("level 1"));
+        let nat = chain(name, "natural", &plan, &rows1, None, None, 3);
+        KEEP_LEGS.with(|x| x.set(true));
+        let mut can = chain(
+            name,
+            "canon",
+            &plan,
+            &rows1,
+            Some((&spec, &mut refs)),
+            Some(&nat),
+            3,
+        );
+        KEEP_LEGS.with(|x| x.set(false));
+        println!(
+            "L2HOST {name} cands {:?} levels {} (natural {})",
+            can.cands,
+            can.shapes.len(),
+            nat.shapes.len()
+        );
+        let (mut t12, mut t1, mut lay, mut ok) = (0.0, 0.0, 0.0, true);
+        let mut jobs: Vec<EvalJob> = Vec::new();
+        for (&level, l) in can.legs.iter_mut() {
+            let (instrs, marks) = l.prog.take().expect("kept leg");
+            let n = instrs.len();
+            let before: std::collections::HashSet<u128> = rom
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, b)| b.is_some())
+                .map(|(h, _)| *h)
+                .collect();
+            let new_before = before.len();
+            let d = schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                .unwrap_or_else(|e| panic!("{name} L{level} schedule: {e}"));
+            let tag = format!("{name}-L{level}");
+            let o = evaluate(&tag, k as u64 * 1000 + level as u64, &d, &rom, &mask, &gate, &pools);
+            jobs.push(eval_job(&d, &rom, k as u64 * 1000 + level as u64));
+            let new_after = rom.lock().unwrap().values().flatten().count();
+            if k >= spec.train {
+                let r = rom.lock().unwrap();
+                let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
+                for (h, b) in r.iter() {
+                    if let (Some(b), false) = (b, before.contains(h)) {
+                        let e = by.entry(b.label).or_default();
+                        e.0 += 1;
+                        e.1 += b.n_instrs as u64;
+                    }
+                }
+                println!("L2HOST {tag}: missed by label {by:?}");
+            }
+            println!(
+                "L2HOST {tag}: program {n} instrs, schedule {:.3}s, new bodies {} ({} instrs) of {} held{}",
+                d.tpl_s,
+                d.new_bodies,
+                d.new_instrs,
+                new_after,
+                if k >= spec.train && new_after > new_before {
+                    " MISSED"
+                } else {
+                    ""
+                }
+            );
+            t12 += o.eval12_ms;
+            t1 += o.eval1_ms;
+            lay += o.lay_ms;
+            ok &= o.ok;
+        }
+        // L2 and L3 evaluated together (every chip of both levels one parallel set), best of 3.
+        let (mut jl, mut je) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let (l, e, _) = pools.0.install(|| eval_jobs(&jobs));
+            jl = jl.min(l);
+            je = je.min(e);
+        }
+        let (_, j1, _) = pools.1.install(|| eval_jobs(&jobs));
+        println!(
+            "L2HOST {name} JOINT L2+L3 12thr: layout {jl:.2} ms + eval {je:.2} ms = {:.2} ms; 1thr eval {j1:.2} ms",
+            jl + je
+        );
+        println!(
+            "L2HOST {name} TOTAL L2+L3: eval 12thr {t12:.2} ms + layout {lay:.2} ms = {:.2} ms; eval 1thr {t1:.2} ms; columns {}",
+            t12 + lay,
+            if ok { "PASS" } else { "FAIL" }
+        );
+        sums.push((name.to_string(), t12, lay, t1, ok));
+    }
+    let r = rom.lock().unwrap();
+    let held: Vec<_> = r.values().flatten().collect();
+    println!(
+        "L2HOST SUMMARY blocks {} fail {:?} | L2+L3 12thr max {:.2} ms | ROM bodies {} instrs {} cells {}",
+        sums.len(),
+        sums.iter().filter(|s| !s.4).map(|s| s.0.clone()).collect::<Vec<_>>(),
+        sums.iter().map(|s| s.1 + s.2).fold(0.0, f64::max),
+        held.len(),
+        held.iter().map(|b| b.n_instrs as u64).sum::<u64>(),
+        held.iter().map(|b| b.cells() as u64).sum::<u64>()
+    );
+    assert!(sums.iter().all(|s| s.4), "an upper program's columns differ");
 }
