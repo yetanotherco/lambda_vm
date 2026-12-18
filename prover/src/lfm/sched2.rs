@@ -2261,47 +2261,71 @@ pub(crate) struct WalkSchedule {
 
 /// [`WalkSchedule`] of program `of` of `plan`. `release`: the release ROM's ids (a miss is an id
 /// outside it); the bodies themselves are read from `ctx.rom`, where a miss's derived body is held.
+/// `with_pages`: also the entries and the page layout (a verifier lays out its own pages and asks
+/// for none; they are left empty then).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn schedule_plan(
     ctx: &Ctx<'_>,
     plan: &WhirBlockPlan,
     of: PartsOf,
     release: &std::collections::HashSet<u128>,
     workers: usize,
+    with_pages: bool,
     st: &mut Stats,
 ) -> Result<WalkSchedule, String> {
     let flats = schedule_of_v2_of(ctx, plan, of, workers, st)?;
     let t = Instant::now();
-    let (entries, seg_body, _) = entries_of(&flats);
+    let n: usize = flats.iter().map(|f| f.len()).sum();
+    let mut seg_body = Vec::with_capacity(n);
     let mut words = Vec::with_capacity(flats.iter().map(|f| f.words.len()).sum());
-    let mut word_off = Vec::with_capacity(seg_body.len() + 1);
+    let mut word_off = Vec::with_capacity(n + 1);
     word_off.push(0u32);
     for f in &flats {
-        for k in 0..f.len() {
-            words.extend_from_slice(f.words_of(k));
-            word_off.push(words.len() as u32);
+        if f.off.first().is_some_and(|&o| o != 0)
+            || f.off.last().is_some_and(|&o| o as usize != f.words.len())
+            || f.off.len().saturating_sub(1) != f.bodies.len()
+        {
+            return Err("schedule v2: a part's leaves do not cover its words".into());
+        }
+        let base = words.len() as u32;
+        seg_body.extend_from_slice(&f.bodies);
+        words.extend_from_slice(&f.words);
+        word_off.extend(f.off.iter().skip(1).map(|o| o + base));
+    }
+    // The distinct ids (a run of one template repeats its id), then those the release ROM lacks.
+    let mut distinct: IdMap<u128, ()> = IdMap::default();
+    let mut last = None;
+    for b in &seg_body {
+        if last != Some(*b) {
+            distinct.insert(*b, ());
+            last = Some(*b);
         }
     }
-    let mut missing: Vec<u128> = seg_body
-        .iter()
+    let mut missing: Vec<u128> = distinct
+        .into_keys()
         .filter(|b| !release.contains(b))
-        .copied()
         .collect();
     missing.sort_unstable();
-    missing.dedup();
-    let romv: HashMap<u128, Arc<Body>> = {
-        let r = ctx.rom.lock().unwrap();
-        let mut m = HashMap::new();
-        for e in &entries {
-            if let std::collections::hash_map::Entry::Vacant(v) = m.entry(e.body) {
-                v.insert(r[&e.body].clone().ok_or("a used body is not held")?);
-            }
-        }
-        m
-    };
     st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
-    let t = Instant::now();
-    let pages = layout(&entries, &romv);
-    st.layout_ms += t.elapsed().as_secs_f64() * 1e3;
+    let (entries, pages) = if with_pages {
+        let t = Instant::now();
+        let (entries, _, _) = entries_of(&flats);
+        let romv: HashMap<u128, Arc<Body>> = {
+            let r = ctx.rom.lock().unwrap();
+            let mut m = HashMap::new();
+            for e in &entries {
+                if let std::collections::hash_map::Entry::Vacant(v) = m.entry(e.body) {
+                    v.insert(r[&e.body].clone().ok_or("a used body is not held")?);
+                }
+            }
+            m
+        };
+        let pages = layout(&entries, &romv);
+        st.layout_ms += t.elapsed().as_secs_f64() * 1e3;
+        (entries, pages)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(WalkSchedule {
         seg_body,
         words,
@@ -2416,7 +2440,7 @@ pub(crate) fn schedule_from(
             } else {
                 PartsOf::Leaf(k)
             };
-            schedule_plan(ctx, &plan, of, release, workers, st)
+            schedule_plan(ctx, &plan, of, release, workers, true, st)
         })
         .collect()
 }

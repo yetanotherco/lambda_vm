@@ -371,7 +371,8 @@ fn walk_schedule(
     let mut st = sched2::Stats::default();
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
-    let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, &mut st)?;
+    // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
+    let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, false, &mut st)?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -407,18 +408,11 @@ fn walk_schedule(
             key.path
         ));
     }
-    let t_rest = std::time::Instant::now();
-    let sched = LeafSchedule {
+    Ok(LeafSchedule {
         ids: ws.seg_body,
         words: ws.words,
         off: ws.word_off,
-    };
-    drop((ws.entries, ws.pages));
-    eprintln!(
-        "DBV WALK REST: the walk's unused entries and pages dropped in {:.0} ms",
-        t_rest.elapsed().as_secs_f64() * 1e3
-    );
-    Ok(sched)
+    })
 }
 
 fn standin_schedule(
