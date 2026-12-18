@@ -3199,11 +3199,26 @@ impl WhirBlockPlan {
                 (k != CARRIER).then_some(&mut marks2),
             )?;
             let s2 = b2.finish();
+            // A source instruction's multiplicities are not the program's: the compile writes
+            // each from the read counts (compared below), and the store's stamped groups carry
+            // their template's compiled ones. So two instructions differing only there are equal.
+            let zeroed = |i: &super::instr::Instr| {
+                let mut i = i.clone();
+                super::compiler::backfill(&mut i, &mut |_| 0);
+                i
+            };
+            let mut mult_only = 0usize;
             let first_diff = source
                 .instrs
                 .iter()
                 .zip(&s2.instrs)
-                .position(|(x, y)| x != y);
+                .position(|(x, y)| {
+                    x != y && {
+                        let other = zeroed(x) != zeroed(y);
+                        mult_only += usize::from(!other);
+                        other
+                    }
+                });
             let equal = first_diff.is_none()
                 && source.instrs.len() == s2.instrs.len()
                 && source.num_addrs == s2.num_addrs
@@ -3214,7 +3229,7 @@ impl WhirBlockPlan {
                     || (marks.arena_ends == marks2.arena_ends
                         && marks.part_ends == marks2.part_ends));
             eprintln!(
-                "A12 PWALKEQ leaf {k}: {} | instrs {} / {} first diff {:?} | addrs {} / {} | reads {} | arena {:?} / {:?} | marks {}",
+                "A12 PWALKEQ leaf {k}: {} | instrs {} / {} (multiplicities only {mult_only}) first diff {:?} | addrs {} / {} | reads {} | arena {:?} / {:?} | marks {}",
                 if equal { "EQUAL" } else { "DIFFER" },
                 source.instrs.len(),
                 s2.instrs.len(),
