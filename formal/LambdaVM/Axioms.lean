@@ -259,3 +259,8 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Ensembles.MemFile.read_sees_last_write
 #print axioms LambdaVM.Ensembles.Machine.onlyMemUsers
 #print axioms LambdaVM.Ensembles.Machine.memory_read_sees_last_write
+-- CPU32 in the machine ensemble.
+#print axioms LambdaVM.Ensembles.Cpu32Parts.signed_isBool
+#print axioms LambdaVM.Ensembles.Cpu32Parts.requirements
+#print axioms LambdaVM.Ensembles.Machine.cpu32_staged
+#print axioms LambdaVM.Ensembles.Machine.cpu32_rows_correct

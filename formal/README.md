@@ -429,8 +429,12 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   What the witness is assumed to satisfy is what the AIR does not check:
   CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
   the values its requesters send are words and that a row's step does not
-  wrap the field. `CPU32` has no table yet, so a balanced witness has no `*W`
-  instruction, and of `ECALL` only the exit call is answered.
+  wrap the field. CPU32 is in the ensemble too (`Ensembles/Cpu32Parts.lean`),
+  so a `*W` instruction a CPU row hands over is run by a CPU32 row that meets
+  `CPU32.RowSpec` (`cpu32_rows_correct`). Its bus has no guarantee, so a row
+  owes only bit multiplicities, which its constraints give; the two source
+  signs are looked up at `signed`, a bit only once `BYTE_ALU` has answered. Of
+  `ECALL` only the exit call is answered.
 - `LambdaVM/Ensembles/MemoryParts.lean` — the memory in the machine.
   `MEM_WORD` is finished one timestamp at a time, as `REG` is, and before
   `MEMORY`: an aligned 8-byte load answers with the word of the token it
@@ -506,9 +510,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   `BYTE_ALU[AND, 32, alu_flags]` returns `32·signed`, and `signed_of_and` is
   where that is proved. And nothing is claimed about the register values read:
   `MEMW` carries no guarantee, so what ties `rv1` and `rv2` to the register file
-  is the ensemble's balance, not this row. CPU32 is **in no ensemble**: its
-  `CPU32` push is pulled by `cpu`, which is not modelled, and its `MEMW`
-  requests meet the two-shapes question above. The model follows
+  is the ensemble's balance, not this row. CPU32 is in the machine ensemble
+  (`Ensembles/Machine.lean`): CPU pulls its `CPU32` push and MEMW_R answers its
+  `MEMW` requests. The model follows
   **`cpu32.toml` in PR #1049**, which differs from `main` in exactly the places
   the prover changed — `MEMW` instead of the older register buses, the five
   `(1 − μ)·flag` padding constraints, `ARE_BYTES[x, 0]` instead of `IS_BYTE`.

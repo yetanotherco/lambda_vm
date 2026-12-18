@@ -10,8 +10,9 @@ public import Clean.Air.CountedChannel
 # CPU32 bus (`BusId::Cpu32`)
 
 `CPU32[timestamp, pc, half_instruction_length]`: CPU hands a `*W` instruction to the CPU32
-table (`prover/src/tables/cpu32.rs`), which is not modelled yet. `Guarantees` is `True` until
-it is: a CPU row that delegates learns nothing from the pull.
+table (`Tables/Cpu32.lean`), which reads the registers, computes and writes back on its own.
+`Guarantees` is `True`: a CPU row that delegates learns nothing from the pull, only that a
+CPU32 row answered it.
 -/
 
 namespace LambdaVM.Cpu32

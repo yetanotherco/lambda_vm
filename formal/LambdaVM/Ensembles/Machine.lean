@@ -4,6 +4,7 @@ public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegFile
 public import LambdaVM.Ensembles.MemoryParts
 public import LambdaVM.Ensembles.MemFile
+public import LambdaVM.Ensembles.Cpu32Parts
 
 @[expose] public section
 
@@ -13,9 +14,9 @@ public import LambdaVM.Ensembles.MemFile
 The eight providers of the static lookups of `DvrmStaged` and `DECODE`'s, with `MSB8`'s; the
 seven chips, LT, EQ, SHIFT, BYTEWISE, MUL, DVRM and BRANCH; the four tables on `REG`, which
 are REGISTER, CPU, MEMW_R and HALT; and the memory: the six load and store tables that answer
-the CPU on `MEMORY`, MEMW_W, and a list of page tables. CPU takes the place of `DvrmStaged`'s
-stand-in consumer of `ALU`, so every `ALU`, `BRANCH` and `MEMORY` answer a CPU row pulls is
-one a table pushed.
+the CPU on `MEMORY`, MEMW_W, and a list of page tables; and CPU32, which runs the `*W`
+instructions the CPU hands it. CPU takes the place of `DvrmStaged`'s stand-in consumer of
+`ALU`, so every `ALU`, `BRANCH` and `MEMORY` answer a CPU row pulls is one a table pushed.
 
 ## `REG` is finished one timestamp at a time
 
@@ -52,6 +53,7 @@ open MemoryParts (memStage memStages mem_memStages channel_of_mem_memStages stag
   rowStageGuarantee Access PageTable PagesNamed pageComponent pageComponent_name fixedNames
   load8Component store8Component loadWComponent storeWComponent load2WComponent
   store2WComponent memwWComponent)
+open Cpu32Parts (cpu32Component)
 
 variable (prog : DECODE.Program) [NeZero (DECODE.table prog).table.length]
   (hprog : CPU.Shape prog) (tsBase finalPcTs : F p)
@@ -120,7 +122,7 @@ def ensemble : Ensemble (F p) unit where
     , haltComponent
     , countedPushStaticComponent Bitwise.msb8Table
     , load8Component, store8Component, loadWComponent, storeWComponent, load2WComponent
-    , store2WComponent, memwWComponent ] ++ pages.map pageComponent
+    , store2WComponent, memwWComponent, cpu32Component prog ] ++ pages.map pageComponent
   unique_names := by
     rw [List.map_append, List.map_map]
     have e : pages.map ((fun c : Component (F p) => c.circuit.name) ∘ pageComponent)
@@ -142,7 +144,7 @@ def ensemble : Ensemble (F p) unit where
     rcases List.mem_append.mp h with h | h
     · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
       rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
       all_goals canon
     · obtain ⟨⟨k, b, ok, n⟩, -, rfl⟩ := List.mem_map.mp h
       cases k <;> canon
@@ -176,8 +178,8 @@ lemma channel_of_mem_regStages {n : ℕ} {s : Stage (F p)} (h : s ∈ regStages 
     · rfl
     · exact ih h
 
-/-- Everything but `REG` and `BRANCH`, newest first: `ALU` in its two classes, the buses with
-no table yet, `DECODE`, and the static lookups. -/
+/-- Everything but `REG` and `BRANCH`, newest first: `ALU` in its two classes, `CPU32`,
+`ECALL` and `MEMW`, which carry no guarantee, `DECODE`, and the static lookups. -/
 def base : List (Stage (F p)) :=
   [ stageDivrem
   , stageQuery
@@ -1142,6 +1144,39 @@ theorem pages_staged (pg : PageTable) :
           ⟨other (by bus_ne), staged_of_forall fun s hs _ => other (base_ne_memWord s hs)⟩) p⟩
   · exact staged_of_forall fun s _ earlier => zeroPage_any _ s earlier
 
+/-! ## CPU32 -/
+
+omit [NeZero (DECODE.table prog).table.length] in
+/-- A CPU32 row owes from its constraints, and on `MSB16` once `BYTE_ALU` is finished. -/
+theorem cpu32_stage {stage : Stage (F p)} {earlier : List (Stage (F p))}
+    (h : stage.channel = Bitwise.Msb16.counted muMax →
+      ({ channel := Bitwise.ByteAlu.counted muMax } : Stage (F p)) ∈ earlier) :
+    (cpu32Component prog : Component (F p)).RequirementsAfterOn stage earlier := by
+  apply requirementsAfterOn_of_rows
+  intro table h_comp _ constraints guarantees row hrow i hi hchan _
+  have hc := constraints row hrow
+  rw [h_comp, Component.constraintsHold_iff] at hc
+  exact Cpu32Parts.requirements hc hi fun hm =>
+    Cpu32Parts.signed_isBool hc (rowChannelGuarantees h_comp guarantees hrow (h (hchan ▸ hm)))
+
+omit [NeZero (DECODE.table prog).table.length] in
+theorem cpu32_staged :
+    (cpu32Component prog : Component (F p)).StagedRequirementsOn (finished prog) := by
+  have other : ∀ {stage : Stage (F p)} {earlier : List (Stage (F p))},
+      stage.channel ≠ Bitwise.Msb16.counted muMax →
+      (cpu32Component prog : Component (F p)).RequirementsAfterOn stage earlier :=
+    fun hne => cpu32_stage fun h => absurd h hne
+  refine ⟨other (by bus_ne), staged_regStages (fun _ => other (by bus_ne)) ?_ p⟩
+  show Component.StagedRequirementsOn _ (_ :: _ :: _ :: (memStages p ++ (_ :: base prog)))
+  refine ⟨other (by bus_ne), other (by bus_ne), other (by bus_ne),
+    staged_memStages (fun _ => other (by bus_ne))
+      (show Component.StagedRequirementsOn _ (_ :: base prog) from ⟨other (by bus_ne), ?_⟩) p⟩
+  show Component.StagedRequirementsOn _ [_, _, _, _, _, _, _, _, _, _, _, _, _, _]
+  exact ⟨other (by bus_ne), other (by bus_ne), other (by bus_ne), other (by bus_ne),
+    other (by bus_ne), other (by bus_ne), other (by bus_ne), other (by bus_ne),
+    other (by bus_ne), cpu32_stage (fun _ => by simp), other (by bus_ne), other (by bus_ne),
+    other (by bus_ne), other (by bus_ne), trivial⟩
+
 /-! ## Soundness -/
 
 variable (prog hprog tsBase finalPcTs pages hpages) in
@@ -1157,7 +1192,7 @@ theorem tableSoundness :
     exact pages_staged pg
   simp only [List.mem_cons, List.not_mem_nil, or_false] at h
   rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact stagedRequirementsOn_of_no_guarantees
       (pushStaticComponent_channelsWithGuarantees _) _
   iterate 5
@@ -1187,6 +1222,7 @@ theorem tableSoundness :
   · exact access_staged MemoryParts.load2W_access
   · exact access_staged MemoryParts.store2W_access
   · exact access_staged MemoryParts.memwW_access
+  · exact cpu32_staged
 
 variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- **Every CPU row of a proof runs its instruction.** If the constraints of every table hold,
@@ -1204,6 +1240,27 @@ theorem cpu_rows_correct (witness : EnsembleWitness (ensemble prog hprog tsBase 
     ∀ table ∈ witness.tables, table.component = cpuComponent prog hprog tsBase →
       ∀ row ∈ table.table,
         CPU.RowSpec prog tsBase (valueFromOffset CPU.Row 0 (table.environment row)) := by
+  have hspec := (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
+  intro table htable hcomp row hrow
+  have := hspec table htable row hrow
+  obtain ⟨comp, tbl, data, uw, ll, frm, dc⟩ := table
+  simp only at hcomp
+  subst hcomp
+  exact this
+
+variable (prog hprog tsBase finalPcTs pages hpages) in
+/-- **Every CPU32 row of a proof runs its `*W` instruction**: it is the program's instruction
+at its `pc`, its operands are the low words of its sources extended as the flags say, its
+result is the sum, the difference or what the chips computed, and what it writes back is the
+low word of the result, sign-extended. -/
+theorem cpu32_rows_correct
+    (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs pages hpages))
+    (ha : witness.Assumptions) (hc : witness.Constraints)
+    (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
+    (hb : witness.Balanced (Balance.logUpUpTo muMax)) :
+    ∀ table ∈ witness.tables, table.component = cpu32Component prog →
+      ∀ row ∈ table.table,
+        CPU32.RowSpec prog (valueFromOffset CPU32.Row 0 (table.environment row)) := by
   have hspec := (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
   intro table htable hcomp row hrow
   have := hspec table htable row hrow
@@ -1247,6 +1304,22 @@ lemma reg_not_mem_memChannels : Reg.channelC ∉ (memChannels : List (RawChannel
   revert this
   decide
 
+variable (prog) in
+/-- The buses CPU32 is on. -/
+def cpu32Channels : List (RawChannel (F p)) :=
+  [ Bitwise.AreBytes.toRaw, Bitwise.IsHalf.counted muMax, Bitwise.Msb16.counted muMax,
+    Bitwise.ByteAlu.counted muMax, Alu.channelC, (DECODE.channel prog).counted muMax,
+    Memw.readChannelC, Memw.writeChannelC, Cpu32.channelC ]
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma not_mem_cpu32Channels {c : RawChannel (F p)} (h : c.name = "REG" ∨ c.name = "MEM_WORD") :
+    c ∉ (cpu32Channels prog : List (RawChannel (F p))) := by
+  intro hm
+  have h' : c.name ∈ (["ARE_BYTES", "IS_HALF", "MSB16", "BYTE_ALU", "ALU", "DECODE",
+      "MEMW_READ", "MEMW", "CPU32"] : List String) :=
+    List.mem_map_of_mem (f := RawChannel.name) hm
+  rcases h with h | h <;> rw [h] at h' <;> revert h' <;> decide
+
 /-- No table of the machine but the four is on `REG`, or takes one of their names. -/
 theorem onlyUsers :
     OnlyUsers prog hprog tsBase finalPcTs (ensemble prog hprog tsBase finalPcTs pages hpages) := by
@@ -1283,7 +1356,7 @@ theorem onlyUsers :
       cases k <;> canon
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · refine static (by simp [userNames, pushStaticComponent, pushStatic, Bitwise.areBytesTable])
       (pushStaticComponent_channelsWithGuarantees _) ?_
     simp only [pushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
@@ -1342,6 +1415,10 @@ theorem onlyUsers :
   · exact mem (by simp [userNames, load2WComponent, MEM_LOAD2W.circuit]) (by canon)
   · exact mem (by simp [userNames, store2WComponent, MEM_STORE2W.circuit]) (by canon)
   · exact mem (by simp [userNames, memwWComponent, MEMW_W.circuit]) (by canon)
+  · have hsub : (cpu32Component prog : Component (F p)).circuit.channels ⊆ cpu32Channels prog := by
+      canon
+    exact .inr ⟨by simp [userNames, cpu32Component, CPU32.circuit],
+      fun h => not_mem_cpu32Channels (c := Reg.channelC) (.inl rfl) (hsub h)⟩
 
 variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- **A register read sees the last write**, in the machine: every access to a register
@@ -1415,7 +1492,7 @@ theorem onlyMemUsers :
   · exact .inl (List.mem_append_right _ hc)
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · refine static (pushStaticComponent_channelsWithGuarantees _) ?_
     simp only [pushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
     bus_ne
@@ -1440,7 +1517,10 @@ theorem onlyMemUsers :
   · refine static (countedPushStaticComponent_channelsWithGuarantees _) ?_
     simp only [countedPushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
     bus_ne
-  all_goals exact .inl (by simp [MemFile.users])
+  iterate 7 exact .inl (by simp [MemFile.users])
+  · have hsub : (cpu32Component prog : Component (F p)).circuit.channels ⊆ cpu32Channels prog := by
+      canon
+    exact .inr fun h => not_mem_cpu32Channels (c := MemWord.channelC) (.inr rfl) (hsub h)
 
 variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- **A memory read sees the last write**, in the machine: every access to a word consumes

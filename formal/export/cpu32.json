@@ -752,7 +752,7 @@
      {"value": 0, "type": "const"},
      {"value": 0, "type": "const"}],
     "direction": "pull",
-    "channel": "MEMW"}},
+    "channel": "MEMW_READ"}},
   {"interact":
    {"multiplicity": {"type": "var", "index": 13},
     "message":
@@ -791,7 +791,7 @@
      {"value": 0, "type": "const"},
      {"value": 0, "type": "const"}],
     "direction": "pull",
-    "channel": "MEMW"}},
+    "channel": "MEMW_READ"}},
   {"interact":
    {"multiplicity": {"type": "var", "index": 28},
     "message":

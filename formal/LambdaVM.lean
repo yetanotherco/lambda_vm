@@ -61,6 +61,7 @@ public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Ensembles.RegFile
 public import LambdaVM.Ensembles.MemoryParts
 public import LambdaVM.Ensembles.MemFile
+public import LambdaVM.Ensembles.Cpu32Parts
 public import LambdaVM.Ensembles.Machine
 public import LambdaVM.Verifier.LogUp
 public import LambdaVM.Verifier.Commit
