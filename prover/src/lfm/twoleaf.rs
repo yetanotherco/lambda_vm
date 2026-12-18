@@ -461,25 +461,84 @@ pub(crate) fn decode_handoff(
     aligned.extend_from_slice(bytes);
     let h: LeafHandoff =
         rkyv::from_bytes::<_, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())?;
+    let child = child_from_shape(plan, h.lfm_chunks, h.b3l, h.roots, h.program_id)?;
+    Ok((child, h.proof))
+}
+
+/// The leaf's child from its stated shape, refused unless its rebuilt identity is the one sent.
+fn child_from_shape(
+    plan: &WhirBlockPlan,
+    lfm_chunks: Vec<Vec<usize>>,
+    b3l: super::super::b3l_tables::B3lShape,
+    roots: Vec<multilinear::whir_commit::Commitment>,
+    program_id: multilinear::whir_commit::Commitment,
+) -> Result<WlfmChild, String> {
     let artifacts = super::super::wlfm::closing_artifacts_from_shape(
-        h.lfm_chunks,
-        h.b3l,
+        lfm_chunks,
+        b3l,
         level_rate(),
         levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
         level_rounds(plan),
-        h.roots,
+        roots,
     )?;
-    if artifacts.program_id != h.program_id {
+    if artifacts.program_id != program_id {
         return Err("the worker's leaf: its shape's identity is not the one it sent".into());
     }
-    Ok((
-        WlfmChild {
-            artifacts,
-            num_public_words: plan.child_layout().total(),
-            cap_mux: plan.cap_mux(),
-        },
-        h.proof,
-    ))
+    Ok(WlfmChild {
+        artifacts,
+        num_public_words: plan.child_layout().total(),
+        cap_mux: plan.cap_mux(),
+    })
+}
+
+/// Design A11 (PoC, `ZF_A11_JOINEARLY=1`): the worker's leaf shape, sent as soon as its leaf's
+/// build is committed (before its prove), so the coordinator makes the join's program and host
+/// preparation beside both leaves' proves. The leaf's hand-off later carries the same shape; the
+/// coordinator refuses a leaf whose identity is not the one announced here.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct LeafShape {
+    program_id: multilinear::whir_commit::Commitment,
+    lfm_chunks: Vec<Vec<usize>>,
+    b3l: super::super::b3l_tables::B3lShape,
+    roots: Vec<multilinear::whir_commit::Commitment>,
+}
+
+/// The PoC switch for the early join (prover only: the worker announces its leaf's shape, the
+/// coordinator builds the join from it; the proof is the same).
+pub(crate) fn join_early_on() -> bool {
+    std::env::var("ZF_A11_JOINEARLY").is_ok_and(|v| v == "1")
+}
+
+/// The worker's leaf-shape bytes (its committed build's identity and shape).
+pub(crate) fn encode_shape(build: &WlfmBuild) -> Result<Vec<u8>, String> {
+    let a = &build.artifacts;
+    let shape = LeafShape {
+        program_id: a.program_id,
+        lfm_chunks: a.lfm_chunks.clone(),
+        b3l: a.b3l.clone(),
+        roots: a.stacks.iter().flat_map(|s| s.roots.iter().copied()).collect(),
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&shape)
+        .map(|b| b.to_vec())
+        .map_err(|e| e.to_string())
+}
+
+/// The coordinator's reading of the worker's leaf shape: the leaf's child, before its proof.
+pub(crate) fn decode_shape(plan: &WhirBlockPlan, bytes: &[u8]) -> Result<WlfmChild, String> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    let s: LeafShape =
+        rkyv::from_bytes::<_, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())?;
+    child_from_shape(plan, s.lfm_chunks, s.b3l, s.roots, s.program_id)
+}
+
+/// Design A11: the join made beside both leaves (its program, host preparation, streamed
+/// execution) and when (its start, its program, its end; the levels' clock).
+struct EarlyJoin {
+    made: JoinMade,
+    pre: WlfmPrebuild,
+    streamed: Option<(super::super::proof::LfmFilled, NextStream)>,
+    at: [f64; 3],
 }
 
 /// The join kept per (this machine's leaf identity, the chain's stop and last level): the peer
@@ -549,11 +608,19 @@ pub(super) fn prove_pair_upper(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
     let streaming = predicted.is_some() && stream_wrap;
+    // Design A11 (PoC, `ZF_A11_JOINEARLY=1`): on a miss, the join is made beside both leaves'
+    // proves from the worker's announced leaf shape, and streams as the hit's does.
+    let early = predicted.is_none() && join_early_on();
+    let streams = streaming || (early && stream_wrap);
     let t = std::time::Instant::now();
     let scoped = std::thread::scope(|scope| -> Result<_, String> {
         let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
         let (tx1, rx1) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
+        let (shape_tx, shape_rx) = std::sync::mpsc::channel::<WlfmChild>();
+        let (marks_tx, marks_rx) = std::sync::mpsc::channel::<Vec<u32>>();
+        let (n0_tx, n0_rx) = std::sync::mpsc::channel::<usize>();
         let mut streamer = None;
+        let mut maker = None;
         if streaming && let Some(p) = predicted.as_ref() {
             let pieces = join_pieces(&p.made);
             let program = &p.made.program;
@@ -578,6 +645,66 @@ pub(super) fn prove_pair_upper(
                     }
                 }
             });
+        } else if early {
+            // The join's maker: the worker's announced shape, then the join's program (its leg
+            // marks handed to both legs' senders), then its host preparation beside its
+            // streamed execution.
+            let own_child = &own_child;
+            maker = Some(scope.spawn(move || -> Result<EarlyJoin, String> {
+                let shape = shape_rx
+                    .recv()
+                    .map_err(|_| "the worker's leaf shape never came".to_string())?;
+                let from = now();
+                let made = join_program_marked(plan, &[&shape, own_child])?;
+                let _ = n0_tx.send(made.marks[0].len());
+                let _ = marks_tx.send(made.marks[0].clone());
+                let programmed = now();
+                let (pre, streamed) = std::thread::scope(|inner| -> Result<_, String> {
+                    let program = &made.program;
+                    let prep = inner.spawn(move || prepare_join(plan, program, sl));
+                    let streamed = if stream_wrap {
+                        let pieces = join_pieces(&made);
+                        let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+                        Some(stream_level_over_arenas(
+                            program,
+                            pieces,
+                            hasher,
+                            rx.into_iter().map(Ok),
+                            t0,
+                            stream_opts,
+                            |_| {},
+                        )?)
+                    } else {
+                        drop(rx);
+                        None
+                    };
+                    let pre = prep
+                        .join()
+                        .map_err(|_| "the join's preparation panicked".to_string())??;
+                    Ok((pre, streamed))
+                })?;
+                Ok(EarlyJoin {
+                    made,
+                    pre,
+                    streamed,
+                    at: [from, programmed, now()],
+                })
+            }));
+            if stream_wrap {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let Ok(n0) = n0_rx.recv() else {
+                        return;
+                    };
+                    for (i, words) in rx1 {
+                        if tx.send((n0 + i, words)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            } else {
+                drop(rx1);
+            }
         } else {
             drop((rx, rx1));
         }
@@ -585,6 +712,21 @@ pub(super) fn prove_pair_upper(
         let predicted_ref = predicted.as_ref().filter(|_| streaming);
         let tx0 = tx.clone();
         let peer = scope.spawn(move || -> Result<(WlfmChild, WlfmProof, usize, f64), String> {
+            // The worker announces its leaf's shape whenever the word is on (it does not know
+            // whether this end's join is kept): read on a hit too, and only a miss makes from it.
+            let announced = if join_early_on() {
+                let bytes = exchange.peer_leaf_shape()?;
+                let shape = decode_shape(plan, &bytes)?;
+                let id = shape.artifacts.program_id;
+                eprintln!("A11 JOIN shape in at {:.3}", now());
+                if early {
+                    let _ = shape_tx.send(shape);
+                }
+                Some(id)
+            } else {
+                None
+            };
+            drop(shape_tx);
             let bytes = exchange.peer_leaf()?;
             let n = bytes.len();
             let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
@@ -604,6 +746,23 @@ pub(super) fn prove_pair_upper(
                     start = end;
                 }
             }
+            if let Some(id) = announced {
+                if id != peer_child.artifacts.program_id {
+                    return Err("the worker's leaf is not the one its shape announced".into());
+                }
+                if early && stream_wrap {
+                    let marks = marks_rx
+                        .recv()
+                        .map_err(|_| "the early join was never made".to_string())?;
+                    let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
+                    let mut start = 0usize;
+                    for (i, &end) in marks.iter().enumerate() {
+                        let end = end as usize;
+                        let _ = tx0.send((i, arena[start..end].to_vec()));
+                        start = end;
+                    }
+                }
+            }
             drop(tx0);
             Ok((peer_child, peer_proof, n, at))
         });
@@ -616,7 +775,7 @@ pub(super) fn prove_pair_upper(
             prefix_check(),
             WlfmProving::Streamed,
             &|opened| {
-                if streaming {
+                if streams {
                     pieces.send(&own_child, &public, &tx1, opened);
                 }
             },
@@ -631,9 +790,9 @@ pub(super) fn prove_pair_upper(
             .map_err(|_| "the worker's leaf reader panicked".to_string())??;
         eprintln!(
             "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({n} B) in at {peer_at:.3} (read beside leaf 1's prove){}",
-            if streaming { "; the join streams" } else { "" }
+            if streaming { "; the join streams" } else if early { "; the join is made early" } else { "" }
         );
-        let streamed = match streamer {
+        let mut streamed = match streamer {
             Some(handle) => Some(
                 handle
                     .join()
@@ -641,9 +800,26 @@ pub(super) fn prove_pair_upper(
             ),
             None => None,
         };
-        Ok((own, peer_child, peer_proof, streamed, leaf_prove, leaf_end))
+        let early_made = match maker {
+            Some(handle) => {
+                let mut e = handle
+                    .join()
+                    .map_err(|_| "the early join's maker panicked".to_string())??;
+                eprintln!(
+                    "A11 JOIN early: made {:.3}-{:.3}, prepared{} by {:.3} (leaf 1 proved {leaf_end:.3}, leaf 0 in {peer_at:.3})",
+                    e.at[0],
+                    e.at[1],
+                    if e.streamed.is_some() { " and streamed" } else { "" },
+                    e.at[2]
+                );
+                streamed = e.streamed.take();
+                Some(e)
+            }
+            None => None,
+        };
+        Ok((own, peer_child, peer_proof, streamed, leaf_prove, leaf_end, early_made))
     });
-    let (own, peer_child, peer_proof, streamed, leaf_prove, leaf_end) = scoped?;
+    let (own, peer_child, peer_proof, streamed, leaf_prove, leaf_end, early_made) = scoped?;
     times.levels.push(LevelClock {
         execute_from,
         executed,
@@ -655,15 +831,21 @@ pub(super) fn prove_pair_upper(
     // The join: the kept one, or made here (the first proof of this leaf).
     let t = std::time::Instant::now();
     let hit = predicted.is_some();
-    let (made, pre, kept) = match predicted {
-        Some(p) => {
+    let made_early = early_made.is_some();
+    let (made, pre, kept) = match (predicted, early_made) {
+        (None, Some(e)) => {
+            let kept = (e.pre.artifacts().prep == WlfmPrep::Closing)
+                .then(|| e.pre.copy_closing_prebuild());
+            (e.made, e.pre, kept)
+        }
+        (Some(p), _) => {
             if p.peer_id != peer_child.artifacts.program_id {
                 return Err("the worker's leaf is not the one the kept join was made for".into());
             }
             let pre = p.kept.copy_closing_prebuild();
             (p.made, pre, Some(p.kept))
         }
-        None => {
+        (None, None) => {
             let made = join_program_marked(plan, &[&peer_child, &own_child])?;
             let pre = prepare_join(plan, &made.program, sl)?;
             let kept = (pre.artifacts().prep == WlfmPrep::Closing)
@@ -696,7 +878,13 @@ pub(super) fn prove_pair_upper(
     let committed = t.elapsed().as_secs_f64();
     eprintln!(
         "A7 PAIR join cache {} {} setup {setup:.3} s arenas+commit {committed:.3} s",
-        if hit { "hit" } else { "miss" },
+        if hit {
+            "hit"
+        } else if made_early {
+            "miss (made early)"
+        } else {
+            "miss"
+        },
         if streamed_in.is_some() { "streamed beside leaf 1" } else { "executed after both leaves" },
     );
     let mut proofs = vec![own];

@@ -4529,6 +4529,11 @@ pub(crate) trait GroupExchange: Send {
     fn peer_leaf(&mut self) -> Result<Vec<u8>, String> {
         Err("this exchange carries no level-1 leaf".into())
     }
+    /// Design A11 (PoC): the peer's level-1 leaf shape, announced before its leaf
+    /// ([`crate::lfm::levels::twoleaf::encode_shape`]). The default carries none.
+    fn peer_leaf_shape(&mut self) -> Result<Vec<u8>, String> {
+        Err("this exchange carries no level-1 leaf shape".into())
+    }
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
     /// The worker's groups, when an end learns them from the level both

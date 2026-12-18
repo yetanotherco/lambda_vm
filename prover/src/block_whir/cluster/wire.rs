@@ -130,6 +130,8 @@ pub(super) enum Kind {
     L1Go,
     /// Design A7 (PoC): the worker's proved level-1 leaf (the two-leaf route).
     L1Leaf,
+    /// Design A11 (PoC): the worker's level-1 leaf shape, sent once its build is committed.
+    L1LeafShape,
 }
 
 impl Kind {
@@ -169,6 +171,7 @@ impl Kind {
             L1Ready,
             L1Go,
             L1Leaf,
+            L1LeafShape,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -193,6 +196,7 @@ impl Kind {
             Self::L1Parts => 128 << 20,
             Self::Leaf => 64 << 20,
             Self::L1Leaf => 256 << 20,
+            Self::L1LeafShape => 1 << 20,
             Self::CommittedAll
             | Self::OpenedAll
             | Self::Finish

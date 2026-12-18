@@ -3315,6 +3315,7 @@ impl Worker<'_> {
                 })
             });
             let pair_prebuild = &mut pair_prebuild;
+            let (socket, open, attempt) = (&self.socket, self.open, self.attempt);
             let commit = scope.spawn(move || {
                 let pre = crate::lfm::levels::level1_share_prebuild(
                     plan,
@@ -3329,6 +3330,26 @@ impl Worker<'_> {
                 let build = multilinear::gpu::on_indexed_card(card, false, || {
                     crate::lfm::levels::commit_level(pre, 1)
                 })?;
+                // Design A11 (PoC, `ZF_A11_JOINEARLY=1`): the leaf's shape at once (after this
+                // worker's OpenedAll), so the coordinator makes the join beside both proves.
+                if twoleaf::join_early_on() {
+                    let bytes = twoleaf::encode_shape(&build)?;
+                    socket
+                        .send(
+                            Instant::now() + open,
+                            attempt,
+                            Kind::L1LeafShape,
+                            &super::l1split::L1LeafMsg {
+                                plan: digest,
+                                bytes,
+                            },
+                        )
+                        .map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "A11 WORKER leaf 0 shape sent at {:.3}",
+                        t.elapsed().as_secs_f64()
+                    );
+                }
                 Ok::<_, String>((build, prepared, t.elapsed().as_secs_f64()))
             });
             // Only the groups before the cut land in leaf 0.
