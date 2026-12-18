@@ -688,7 +688,11 @@ fn refusal(
         return Some(format!("polys {} > natural {}", canon.polys(), n.polys()));
     }
     if index == 1 && canon.polys() > n.polys() + 2 {
-        return Some(format!("polys {} > natural {} + 2", canon.polys(), n.polys()));
+        return Some(format!(
+            "polys {} > natural {} + 2",
+            canon.polys(),
+            n.polys()
+        ));
     }
     if canon_more && !nat.more.get(&index).copied().unwrap_or(true) {
         return Some("goes on past the natural arm's last level (the wrap line)".into());
@@ -775,7 +779,9 @@ fn chain(
                         // Climb each rack's scale one ladder step at a time while it holds.
                         let mut c = cand.clone();
                         let next = |ladder: &Option<Vec<f64>>, s: f64| {
-                            ladder.as_ref().and_then(|l| l.iter().copied().find(|&x| x > s))
+                            ladder
+                                .as_ref()
+                                .and_then(|l| l.iter().copied().find(|&x| x > s))
                         };
                         let (mut si, mut st) = (s_i, s_t);
                         // Fill to the current polynomial count: never past the polynomials
@@ -835,7 +841,10 @@ fn chain(
                             }
                             // The wrap line seen from level 1: when the natural arm stops at
                             // level 2, level 2 on its own natural lists must stop there too.
-                            if !nat.and_then(|n| n.more.get(&(index + 1)).copied()).unwrap_or(true) {
+                            if !nat
+                                .and_then(|n| n.more.get(&(index + 1)).copied())
+                                .unwrap_or(true)
+                            {
                                 let l2 = build_level_shape(
                                     &l.rows,
                                     child.artifacts.rounds,
@@ -856,7 +865,12 @@ fn chain(
                         }
                     }
                     println!("CANON {tag} tier: {desc}");
-                    chosen = Some((p, desc, b, if *fill { fill_tag(cand.tag) } else { cand.tag }));
+                    chosen = Some((
+                        p,
+                        desc,
+                        b,
+                        if *fill { fill_tag(cand.tag) } else { cand.tag },
+                    ));
                     break;
                 }
                 let (p, desc, b, ctag) = chosen.expect("the natural candidate always ends it");
