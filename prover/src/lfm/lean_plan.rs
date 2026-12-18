@@ -137,11 +137,11 @@ pub fn profile_today(
             &opts,
         );
         gov.push(t.elapsed().as_secs_f64());
-        if let Err(e) = &g {
-            if flaps.get("gov_reason").is_none() {
-                out.push_str(&format!("governance: not governed: {e}\n"));
-                flaps.insert("gov_reason", Vec::new());
-            }
+        if let Err(e) = &g
+            && !flaps.contains_key("gov_reason")
+        {
+            out.push_str(&format!("governance: not governed: {e}\n"));
+            flaps.insert("gov_reason", Vec::new());
         }
     }
     flaps.remove("gov_reason");
@@ -470,11 +470,11 @@ fn member<'e>(
 /// the frame (names, kinds, shapes, order, group sizes, stack layouts and domains), route 2's
 /// ladder caps and commit labels, and the local digests and class split.
 pub struct LeanPlan {
-    pub frame: KeyedFrame,
+    pub(crate) frame: KeyedFrame,
     pub ladder_caps: Vec<Option<usize>>,
     pub labels: Option<Vec<usize>>,
     pub digests: Vec<stark::multilinear_block::TableDigest>,
-    pub classes: Vec<Option<std::sync::Arc<GroupClasses>>>,
+    pub(crate) classes: Vec<Option<std::sync::Arc<GroupClasses>>>,
     pub prepared: Vec<LeanPrepared>,
 }
 
@@ -915,7 +915,7 @@ pub fn compare(
                                         s.buses
                                             .iter()
                                             .flatten()
-                                            .map(|i| (i.bus_id.clone(), i.elements.len()))
+                                            .map(|i| (i.bus_id, i.elements.len()))
                                             .collect::<Vec<_>>(),
                                         format!("{:?}", s.plan),
                                     )
