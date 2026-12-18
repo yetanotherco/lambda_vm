@@ -219,7 +219,7 @@ def main (prog : DECODE.Program) (r : Var Row (F p)) : Circuit (F p) Unit := do
   -- ext: MSB16[res[1]] -> res_sign; the result is always sign-extended, so gated by μ
   Msb16.pullUpTo muMax r.mu (r.res.x1, r.resSign)
   -- logup: answer the CPU
-  Cpu32Bus.channel.emitUpTo muMax r.mu ⟨r.ts, r.pc, r.halfLen⟩
+  Cpu32.channel.emitUpTo muMax r.mu ⟨r.ts.lo, r.ts.hi, r.pc.lo, r.pc.hi, r.halfLen⟩
 
 /-- The program the export is taken against. `DECODE`'s message does not depend on it -- the
 program only says which messages the table answers -- so any program exports the same
@@ -430,13 +430,13 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
   Spec r _ _ := RowSpec prog r
   ProverAssumptions r _ _ := Honest prog r
   channelsWithRequirements := [DecodeC prog, IsHalfC, Memw.readChannelC, Memw.writeChannelC,
-    Alu.channelC, ByteAluC, Msb16C, Cpu32Bus.channelC]
+    Alu.channelC, ByteAluC, Msb16C, Cpu32.channelC]
 
   requirementsChannelsLawful input_var i₀ := by
     simp only [circuit_norm, main, isBit, addIf, isBitIf, Add.carry0, Add.carry1, sign, isByte,
       DecodeC, IsHalfC, Msb16C, ByteAluC, Memw.readChannelC, Memw.writeChannelC, Alu.channelC,
-      Cpu32Bus.channelC, DECODE.channel, Bitwise.IsHalf, Bitwise.Msb16, Bitwise.ByteAlu,
-      Bitwise.AreBytes, Memw.readChannel, Memw.writeChannel, Alu.channel, Cpu32Bus.channel,
+      Cpu32.channelC, DECODE.channel, Bitwise.IsHalf, Bitwise.Msb16, Bitwise.ByteAlu,
+      Bitwise.AreBytes, Memw.readChannel, Memw.writeChannel, Alu.channel, Cpu32.channel,
       regRead, regWrite, resWL, rv1Lo, rv2Lo, packedDecode]
     constructor
     · intro channel h; tauto
@@ -448,8 +448,8 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
   soundness := by
     circuit_proof_start [main, isBit, addIf, isBitIf, Add.carry0, Add.carry1, sign, isByte,
       RowSpec, regRead, regWrite, resWL, rv1Lo, rv2Lo, packedDecode, packedVal, aluMsg,
-      lo1, lo2, resLo, resVal, dword, DECODE.channel, Alu.channel, Cpu32Bus.channel,
-      Memw.readChannel, Memw.writeChannel, Memw.Guarantees, Cpu32Bus.Guarantees,
+      lo1, lo2, resLo, resVal, dword, DECODE.channel, Alu.channel, Cpu32.channel,
+      Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
       Bitwise.isHalfTable, Bitwise.msb16Table, Bitwise.byteAluTable, Bitwise.areBytesTable]
     obtain ⟨hr1, hr2, hwr, halu, hadd, hsub, hmu, hca0, hca1, hcs0, hcs1,
       hu10, hu11, hu1w, hu20, hu21, hu2w, he1l, he1h, he2l, he2h, hel, heh,
@@ -642,8 +642,8 @@ def circuit (prog : DECODE.Program) : GeneralFormalCircuit (F p) Row unit where
   completeness := by
     circuit_proof_start [main, isBit, addIf, isBitIf, Add.carry0, Add.carry1, sign, isByte,
       Honest, regRead, regWrite, resWL, rv1Lo, rv2Lo, packedDecode, packedVal, aluMsg,
-      lo1, lo2, resLo, resVal, dword, DECODE.channel, Alu.channel, Cpu32Bus.channel,
-      Memw.readChannel, Memw.writeChannel, Memw.Guarantees, Cpu32Bus.Guarantees,
+      lo1, lo2, resLo, resVal, dword, DECODE.channel, Alu.channel, Cpu32.channel,
+      Memw.readChannel, Memw.writeChannel, Memw.Guarantees,
       Bitwise.isHalfTable, Bitwise.msb16Table, Bitwise.byteAluTable, Bitwise.areBytesTable]
     obtain ⟨hr1b, hr2b, hwrb, halub, haddb, hsubb, hmub, hsb, hpad, hdec, bhl, bfl, brs1, brs2,
       brd, b10, b11, b20, b21, bx0, bx1, bx2, bx3, hsv, hu1, hu2, himm, hs0, hs1, hrs,
