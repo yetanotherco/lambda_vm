@@ -382,6 +382,9 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
 #[cfg(test)]
 mod format_height_tests;
 
+/// Design B PoC: the canonical tier rule (feature `canon-tiers`).
+pub(crate) mod canon_tiers;
+
 /// The padded rows of each table an LFM chip of `real_rows` rows (padded to
 /// `padded_rows` as one table) takes under a `2^chunk_log` cap: the one table
 /// as it is when it fits, else full chunks and the remainder's own power of
@@ -2980,9 +2983,9 @@ pub(crate) fn table_rows(
     lfm.push((None, range.real_rows, range.width, range.padded_rows));
     #[cfg(test)]
     let canon = test_format::canon_for(&rows.real);
+    let canon_lists = canon_tiers::lfm_lists(rows, cut, cuts);
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
-    #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
     for (_k, (source, real, width, padded_rows)) in lfm.into_iter().enumerate() {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(
@@ -2991,6 +2994,10 @@ pub(crate) fn table_rows(
             chip_cut(chip, cut, cuts),
             chip_split(chip, cuts),
         );
+        let chunks = canon_lists
+            .as_ref()
+            .and_then(|l| l[_k].clone())
+            .unwrap_or(chunks);
         #[cfg(test)]
         let chunks = canon
             .as_ref()
@@ -3018,7 +3025,7 @@ pub(crate) fn table_rows(
         }
         lfm_chunks.push(chunks);
     }
-    let b3l = B3lShape::of_rows_with_tail(
+    let mut b3l = B3lShape::of_rows_with_tail(
         rows.real[chip::B3L],
         rows.real[chip::B2L],
         rows.real[chip::MUX],
@@ -3027,6 +3034,7 @@ pub(crate) fn table_rows(
         rows.greedy_lean_tail,
         rows.lean_tail,
     );
+    canon_tiers::apply_lean(rows, &mut b3l);
     #[cfg(test)]
     let b3l = {
         let mut b3l = b3l;
@@ -3334,13 +3342,20 @@ pub(crate) fn prepare_wlfm_built(
     // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
-    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows_split(
-            group.real_rows,
-            group.padded_rows,
-            chip_cut(chip, cut, &cuts),
-            chip_split(chip, &cuts),
-        );
+    if canon_tiers::CANON_TIERS {
+        assert_eq!(chip_groups.len(), lfm_chunks.len(), "one LFM group a chunk list");
+    }
+    for (k, (group, &(chip, first))) in chip_groups.into_iter().zip(&origins).enumerate() {
+        let chunks = if canon_tiers::CANON_TIERS {
+            lfm_chunks[k].clone()
+        } else {
+            chip_chunk_rows_split(
+                group.real_rows,
+                group.padded_rows,
+                chip_cut(chip, cut, &cuts),
+                chip_split(chip, &cuts),
+            )
+        };
         if chunks.len() == 1 {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
