@@ -239,6 +239,8 @@ pub fn emit_batched_argue(
         ladder,
         cap,
     );
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "gkr".into(), b.emitted());
     let pairs: Vec<TablePairWires<'_>> = shapes
         .iter()
         .zip(&claims)
@@ -844,6 +846,8 @@ pub(crate) fn emit_argue_rest_xi(
     }
     let claimed = claimed.expect("a proof argues a table");
     let residual = emit_sumcheck_rounds(b, claimed, proof.constraint, &r);
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| format!("rounds nmax{}", plan.num_vars), b.emitted());
 
     // `Π_{j ≥ m} r_j` for each table's `m = n_T < n_max`, from the end.
     let lowest = shapes.iter().map(|s| s.num_vars).min().unwrap_or(0);
@@ -880,6 +884,8 @@ pub(crate) fn emit_argue_rest_xi(
             padding,
         );
         native_terms.push(term);
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("term t{t} nv{}", shape.num_vars), b.emitted());
         rebuilt = Some(match rebuilt {
             None => term,
             Some(acc) => b.emul_add(weights[t], term, acc),
@@ -947,6 +953,8 @@ pub(crate) fn emit_argue_rest_xi(
             _ => panic!("table {t}: a reduction is present exactly for a table with a shift"),
         }
     }
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "reduce".into(), b.emitted());
     tables
 }
 

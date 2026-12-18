@@ -303,6 +303,8 @@ fn emit_wlfm_leg_digesting(
     catalog: Option<&LegCatalog>,
 ) -> Result<(LegCells, Option<super::edsl::WrapDigest>), String> {
     let a = &child.artifacts;
+    // PoC B census (tests only): the leg's front, each group and the tail as scopes.
+    let census_front = super::builder::census_hook::Scope::new("emit_leaf_front");
     // ⛔ The in-guest walk replays the child's family's hash and no other: a
     // builder under another hash is refused, never walked under the wrong one.
     if b.wrap_hash() != wlfm_wrap_hash() {
@@ -451,6 +453,8 @@ fn emit_wlfm_leg_digesting(
     let mut digested_at = 0usize;
 
     super::verify_stamps::mark_part_end(b.emitted());
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "front".into(), b.emitted());
 
     // ---- 3. every group, on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
@@ -458,7 +462,9 @@ fn emit_wlfm_leg_digesting(
     // closing fork after the last group (`WlfmPrep::Closing`).
     let mut closing_entries: Vec<(usize, u8, Vec<Ext>, Vec<Ext>)> = Vec::new();
     let (mut root_at, mut answer_at) = (0usize, 0usize);
+    drop(census_front);
     for (g, tables) in a.groups().iter().enumerate() {
+        let _census_group = super::builder::census_hook::Scope::new("emit_leaf_group");
         let start = a.group_start(g);
         let owned = Shapes::build(&refs, &shapes, tables)?;
         let table_shapes = owned.table_shapes();
@@ -528,6 +534,8 @@ fn emit_wlfm_leg_digesting(
             None,
             None,
         );
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.argue"), b.emitted());
 
         // The group's opening, against its own root cells, its answers carried
         // at its own commit-time point — the front's cells, never a second copy.
@@ -597,6 +605,8 @@ fn emit_wlfm_leg_digesting(
                 &kept,
             )?;
         }
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.open"), b.emitted());
 
         // A digested child: each of the group's tables with instruction
         // columns into the columns digest, in table order: its index, height
@@ -604,6 +614,8 @@ fn emit_wlfm_leg_digesting(
         // it, each column read where the host's evaluated check reads it.
         if let Some(d) = digest.as_mut() {
             while digested_at < digested.len() && tables.contains(&digested[digested_at].0) {
+                // Design B census (tests only): one scope per digested table.
+                let _s = super::builder::census_hook::Scope::new("digest_table");
                 let (t, num_vars, count) = digested[digested_at];
                 let slot = t - start;
                 let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;
@@ -746,8 +758,11 @@ fn emit_wlfm_leg_digesting(
             m.push(at);
         }
         super::verify_stamps::mark_part_end(b.emitted());
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| format!("g{g}.end"), b.emitted());
     }
 
+    let _census_tail = super::builder::census_hook::Scope::new("emit_leaf_tail");
     // ---- 3b. a closing child's one prepared stack (`WlfmPrep::Closing`), on
     // the closing fork (index = the group count): every table's head, point
     // and prefix values absorbed, then one stacked opening against the
@@ -851,11 +866,15 @@ fn emit_wlfm_leg_digesting(
             m.push(at);
         }
         super::verify_stamps::mark_part_end(b.emitted());
+        #[cfg(test)]
+        super::verify_stamps::poc_mark(|| "closing".into(), b.emitted());
     }
 
     // ---- 4. the closure, against the PUBLIC balance of the hinted words.
     let mut sum = b.ext_const(&FEE::zero());
     for (p, q) in &outputs {
+        // Design B census (tests only): one scope per group's share.
+        let _s = super::builder::census_hook::Scope::new("tail_share");
         let share = emit_share(b, *p, *q);
         sum = b.eadd(sum, share);
     }
@@ -874,6 +893,8 @@ fn emit_wlfm_leg_digesting(
         ));
     }
     let digest = digest.as_mut().map(|d| d.state_digest_wide(b));
+    #[cfg(test)]
+    super::verify_stamps::poc_mark(|| "closure".into(), b.emitted());
     b.set_arena_len(arena, at);
     #[cfg(test)]
     if let Some(fresh) = fresh_arena {

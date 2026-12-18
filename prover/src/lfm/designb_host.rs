@@ -134,12 +134,12 @@ pub(crate) struct Body {
     n_words: u32,
     /// The first value-slot word (rule 1); `n_words` when the body has none.
     val0: u32,
-    n_instrs: u32,
-    label: &'static str,
+    pub(crate) n_instrs: u32,
+    pub(crate) label: &'static str,
 }
 
 impl Body {
-    fn cells(&self) -> usize {
+    pub(crate) fn cells(&self) -> usize {
         self.cst.iter().map(|c| c.len()).sum()
     }
 }
@@ -161,15 +161,15 @@ pub(crate) struct Schedule {
     /// Rows per chip (the program's).
     rows: [usize; NUM_CHIPS],
     /// Per segment: its body and its first row per chip (for the reference only).
-    seg_body: Vec<u128>,
+    pub(crate) seg_body: Vec<u128>,
 }
 
-type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
+pub(crate) type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
 /// Scopes larger than this are always cut (never one body).
 const NODE_CAP: usize = 2_000_000;
 
 /// The multiplicity columns per chip (the columns the B1 change takes out of the digest).
-fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
+pub(crate) fn mult_mask() -> [Vec<bool>; NUM_CHIPS] {
     let g = compiler::emit_rows(&[], 0, 0).take_groups();
     let arr = g.as_array();
     let mut mask: [Vec<bool>; NUM_CHIPS] = arr.map(|c| vec![false; c.width]);
@@ -484,7 +484,7 @@ fn derive(
     b2: usize,
     absolute: &[bool],
     mask: &[Vec<bool>; NUM_CHIPS],
-    label: &'static str,
+    pub(crate) label: &'static str,
 ) -> (u128, Vec<u64>, Body) {
     let mut wr: Vec<u64> = Vec::new();
     let mut tmp = Vec::new();
@@ -741,6 +741,30 @@ pub(crate) fn schedule_of(
         .find(|m| m.1 == "release_end")
         .map(|m| m.0)
         .ok_or("no release mark")?;
+    schedule_of_program(
+        instrs,
+        &marks,
+        release_pos,
+        (plan_s, emit_s),
+        rom,
+        mask,
+        hier,
+    )
+}
+
+/// The schedule of an emitted program `instrs` cut by its census `marks`: the constants written
+/// before `release_pos` are absolute (part of a body), every other outside read is a word. Level 1
+/// passes its release mark; the upper levels (L2 / L3 legs) pass 0.
+pub(crate) fn schedule_of_program(
+    instrs: Vec<Instr>,
+    marks: &[(usize, &'static str, bool)],
+    release_pos: usize,
+    (plan_s, emit_s): (f64, f64),
+    rom: &Rom,
+    mask: &[Vec<bool>; NUM_CHIPS],
+    hier: bool,
+) -> Result<Derived, String> {
+    let t = Instant::now();
     let mut n_addr = 0u64;
     let mut tmp = Vec::new();
     for ins in &instrs {
@@ -787,7 +811,7 @@ pub(crate) fn schedule_of(
         kids: Vec::new(),
     }];
     let mut stack = vec![0usize];
-    for &(pos, label, enter) in &marks {
+    for &(pos, label, enter) in marks {
         if enter {
             let id = nodes.len();
             nodes.push(Node {
@@ -1466,8 +1490,83 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[((v.len() as f64 - 1.0) * q).round() as usize]
 }
 
+/// A level's evaluation, prepared: the bodies it uses, its entries, its pages and one point per
+/// chip ([`eval_job`]); [`eval_jobs`] evaluates several levels at once on the caller's pool.
+pub(crate) struct EvalJob {
+    romv: HashMap<u128, Arc<Body>>,
+    entries: Vec<Entry>,
+    pages: Vec<Vec<Page>>,
+    points: Vec<Vec<FEE>>,
+    widths: Vec<usize>,
+}
+
+pub(crate) fn eval_job(d: &Derived, rom: &Rom, seed: u64) -> EvalJob {
+    let romg = rom.lock().unwrap();
+    let romv: HashMap<u128, Arc<Body>> = d
+        .sched
+        .entries
+        .iter()
+        .map(|e| (e.body, romg[&e.body].clone().expect("a used body is held")))
+        .collect();
+    drop(romg);
+    let entries = d.sched.entries.clone();
+    let pages = layout(&entries, &romv);
+    let real = compiler::emit_rows(&d.instrs, 0, 0).take_groups();
+    let real = real.as_array();
+    EvalJob {
+        points: (0..NUM_CHIPS)
+            .map(|c| random_point(log2_ceil(real[c].real_rows), seed ^ (c as u64 * 7919)))
+            .collect(),
+        widths: (0..NUM_CHIPS).map(|c| real[c].width).collect(),
+        romv,
+        entries,
+        pages,
+    }
+}
+
+/// Every level's layout and columns, all levels' chips as one parallel set: (layout ms, eval ms).
+pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
+    let t = Instant::now();
+    let _pages: Vec<Vec<Vec<Page>>> = jobs
+        .par_iter()
+        .map(|j| layout(&j.entries, &j.romv))
+        .collect();
+    let lay = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let tasks: Vec<(usize, usize)> = (0..jobs.len())
+        .flat_map(|j| (0..NUM_CHIPS).map(move |c| (j, c)))
+        .collect();
+    let flat: Vec<Vec<FEE>> = tasks
+        .par_iter()
+        .map(|&(j, c)| {
+            let jb = &jobs[j];
+            if jb.pages[c].is_empty() {
+                vec![FEE::zero(); jb.widths[c]]
+            } else {
+                eval_chip(
+                    c,
+                    &jb.entries,
+                    &jb.pages[c],
+                    &jb.romv,
+                    &jb.points[c],
+                    jb.widths[c],
+                )
+            }
+        })
+        .collect();
+    let ev = t.elapsed().as_secs_f64() * 1e3;
+    let mut out: Vec<Vec<Vec<FEE>>> = Vec::new();
+    for (k, v) in flat.into_iter().enumerate() {
+        if k % NUM_CHIPS == 0 {
+            out.push(Vec::new());
+        }
+        out.last_mut().unwrap().push(v);
+    }
+    (lay, ev, out)
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
@@ -1482,14 +1581,15 @@ mod tests {
         s
     }
 
-    struct Out {
-        block: u64,
-        line: String,
-        eval12_ms: f64,
-        eval1_ms: f64,
-        ew: u64,
-        pages: u64,
-        ok: bool,
+    pub(crate) struct Out {
+        pub(crate) block: u64,
+        pub(crate) line: String,
+        pub(crate) eval12_ms: f64,
+        pub(crate) eval1_ms: f64,
+        pub(crate) lay_ms: f64,
+        pub(crate) ew: u64,
+        pub(crate) pages: u64,
+        pub(crate) ok: bool,
     }
 
     /// The whole run of one block: schedule, check, faults, timing.
@@ -1506,6 +1606,23 @@ mod tests {
         let st = statement_of(path);
         let heavy = gate.read().unwrap();
         let d = schedule_of(elf, &st, rom, mask, hier).expect("schedule_of");
+        drop(heavy);
+        evaluate(&block.to_string(), block, &d, rom, mask, gate, pools)
+    }
+
+    /// Evaluates every non-multiplicity column of `d`'s program at one random point per chip from
+    /// the bodies and the schedule, against the program's own compiled rows; the four faults; the
+    /// timing (12 threads, 1 thread, layout). `tag` names the program in the printed line.
+    pub(crate) fn evaluate(
+        tag: &str,
+        block: u64,
+        d: &Derived,
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+        gate: &RwLock<()>,
+        pools: &(rayon::ThreadPool, rayon::ThreadPool),
+    ) -> Out {
+        let heavy = gate.read().unwrap();
         let romg = rom.lock().unwrap();
         let romv: HashMap<u128, Arc<Body>> = d
             .sched
@@ -1708,7 +1825,7 @@ mod tests {
         let ew = entries.len() as u64 + d.words_total;
         let ok = eq == ncols;
         let line = format!(
-            "DBH BLOCK {block}: instrs {} segs {} | entries {} words {} E+W {ew} pages {npages} | \
+            "DBH BLOCK {tag}: instrs {} segs {} | entries {} words {} E+W {ew} pages {npages} | \
              bodies used {} ({used_instrs} instrs, {used_cells} cells) new {} ({} instrs) | \
              cols equal {eq} / {ncols} {} | eval 12thr {t12:.2} ms 1thr {t1:.2} ms layout {lay_ms:.2} ms | \
              derive: plan {:.2}s emit {:.2}s tpl+sched {:.2}s | faults: body-cell {f_cell}; count {f_count}; \
@@ -1727,15 +1844,18 @@ mod tests {
             bad_chips.join(",")
         );
         println!("{line}");
-        println!(
-            "DBH PREPARED {block}: {}",
-            PREP.with(|x| x.borrow().clone())
-        );
+        if tag == block.to_string() {
+            println!(
+                "DBH PREPARED {block}: {}",
+                PREP.with(|x| x.borrow().clone())
+            );
+        }
         Out {
             block,
             line,
             eval12_ms: t12,
             eval1_ms: t1,
+            lay_ms,
             ew,
             pages: npages,
             ok,

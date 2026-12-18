@@ -382,6 +382,9 @@ pub(crate) fn stated_heights_within_format(lfm_chunks: &[Vec<usize>], b3l: &B3lS
 #[cfg(test)]
 mod format_height_tests;
 
+/// Design B PoC: the canonical tier rule (feature `canon-tiers`).
+pub(crate) mod canon_tiers;
+
 /// The padded rows of each table an LFM chip of `real_rows` rows (padded to
 /// `padded_rows` as one table) takes under a `2^chunk_log` cap: the one table
 /// as it is when it fits, else full chunks and the remainder's own power of
@@ -2978,9 +2981,12 @@ pub(crate) fn table_rows(
     }
     let range = super::trace::range_group();
     lfm.push((None, range.real_rows, range.width, range.padded_rows));
+    #[cfg(test)]
+    let canon = test_format::canon_for(&rows.real);
+    let canon_lists = canon_tiers::lfm_lists(rows, cut, cuts);
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
-    for (source, real, width, padded_rows) in lfm {
+    for (_k, (source, real, width, padded_rows)) in lfm.into_iter().enumerate() {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(
             real,
@@ -2988,6 +2994,15 @@ pub(crate) fn table_rows(
             chip_cut(chip, cut, cuts),
             chip_split(chip, cuts),
         );
+        let chunks = canon_lists
+            .as_ref()
+            .and_then(|l| l[_k].clone())
+            .unwrap_or(chunks);
+        #[cfg(test)]
+        let chunks = canon
+            .as_ref()
+            .and_then(|p| p.lfm.get(_k).cloned().flatten())
+            .unwrap_or(chunks);
         let mut start = 0usize;
         for &rows in &chunks {
             let end = (start + rows).min(real.max(start));
@@ -3010,7 +3025,7 @@ pub(crate) fn table_rows(
         }
         lfm_chunks.push(chunks);
     }
-    let b3l = B3lShape::of_rows_with_tail(
+    let mut b3l = B3lShape::of_rows_with_tail(
         rows.real[chip::B3L],
         rows.real[chip::B2L],
         rows.real[chip::MUX],
@@ -3019,6 +3034,24 @@ pub(crate) fn table_rows(
         rows.greedy_lean_tail,
         rows.lean_tail,
     );
+    canon_tiers::apply_lean(rows, &mut b3l);
+    #[cfg(test)]
+    let b3l = {
+        let mut b3l = b3l;
+        if let Some(p) = &canon {
+            let set = |field: &mut Vec<usize>, with: &Option<Vec<usize>>| {
+                if let Some(v) = with {
+                    *field = v.clone();
+                }
+            };
+            set(&mut b3l.rounds, &p.rounds);
+            set(&mut b3l.heads, &p.heads);
+            set(&mut b3l.muxes, &p.muxes);
+            set(&mut b3l.caps, &p.caps);
+            set(&mut b3l.cap_reads, &p.cap_reads);
+        }
+        b3l
+    };
     if !b3l.is_empty() {
         let compressions = rows.real[chip::B3L];
         let mut start = 0usize;
@@ -3309,14 +3342,25 @@ pub(crate) fn prepare_wlfm_built(
     // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
-    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
-        let chunks = chip_chunk_rows_split(
-            group.real_rows,
-            group.padded_rows,
-            chip_cut(chip, cut, &cuts),
-            chip_split(chip, &cuts),
+    if canon_tiers::CANON_TIERS {
+        assert_eq!(
+            chip_groups.len(),
+            lfm_chunks.len(),
+            "one LFM group a chunk list"
         );
-        if chunks.len() == 1 {
+    }
+    for (k, (group, &(chip, first))) in chip_groups.into_iter().zip(&origins).enumerate() {
+        let chunks = if canon_tiers::CANON_TIERS {
+            lfm_chunks[k].clone()
+        } else {
+            chip_chunk_rows_split(
+                group.real_rows,
+                group.padded_rows,
+                chip_cut(chip, cut, &cuts),
+                chip_split(chip, &cuts),
+            )
+        };
+        if chunks.len() == 1 && chunks[0] == group.padded_rows {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
@@ -3328,11 +3372,13 @@ pub(crate) fn prepare_wlfm_built(
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
-                        rows: start..end,
+                        rows: start.min(group.real_rows)..end.min(group.real_rows),
                         padded_rows: rows,
                     });
                 } else {
-                    let mut data = group.data[start * group.width..end * group.width].to_vec();
+                    let from = start.min(group.real_rows);
+                    let to = end.min(group.real_rows).max(from);
+                    let mut data = group.data[from * group.width..to * group.width].to_vec();
                     data.resize(rows * group.width, FieldElement::zero());
                     groups.push(PrepTable::whole(Cow::Owned(ColumnGroup {
                         width: group.width,
@@ -7521,6 +7567,10 @@ pub fn group_sizes(
 ) -> Result<Vec<usize>, String> {
     let stacked = stacked_shapes(prep, shapes, counts)?;
     let max = wlfm_group_polys();
+    #[cfg(test)]
+    if let Some(sizes) = test_format::canon_sizes(&stacked) {
+        return Ok(sizes);
+    }
     if !(CLOSING_CUT_FULL && prep.is_closing()) {
         return multilinear_block::block_groups(&stacked, cap, max).map_err(|e| format!("{e:?}"));
     }

@@ -1231,6 +1231,9 @@ impl LfmBuilder {
     /// everything hinted; never derive challenges from arenas) is what makes
     /// this sound.
     pub fn hint_word(&mut self, arena: ArenaId, index: u32) -> Cell {
+        // Design B census (tests only): one scope per hinted word, so a run of hints is a run of
+        // one body, not a body whose size is the run's length.
+        let _s = census_hook::Scope::new("hint");
         let out = self.alloc();
         self.push_instr(Instr::Hint {
             arena,
