@@ -8002,9 +8002,6 @@ fn prove_levels_from_level1(
             let worker = super::wlfm::split_worker_groups(&levels[0].build.artifacts);
             exchange.go(&worker).then_some((exchange, worker))
         });
-        // PoC (A5 lever 3): a split level's assembled-proof check, deferred by the prover,
-        // runs on level 1's claims thread below; its refusal fails the chain before output.
-        let check_split = split.is_some() && super::wlfm::a5_defer_split_check();
         let proved = match split {
             Some((exchange, worker)) => {
                 exchange.assign(&worker);
@@ -8055,19 +8052,6 @@ fn prove_levels_from_level1(
             let stacked = matches!(shape.prep, WlfmPrep::Stacked | WlfmPrep::Closing);
             scope.spawn(move || {
                 if stacked {
-                    if check_split {
-                        let from = t0.elapsed().as_secs_f64();
-                        let checked = super::wlfm::verify_wlfm(&shape, &proof, &proof.public_words)
-                            .map(|()| Vec::new())
-                            .map_err(|e| format!("the split level's assembled proof: {e}"));
-                        let to = t0.elapsed().as_secs_f64();
-                        eprintln!(
-                            "A5 DEFERRED CHECK level 1: {from:.3}-{to:.3} ({:.3} s) {}",
-                            to - from,
-                            if checked.is_ok() { "ok" } else { "refused" }
-                        );
-                        return (checked, from, to, to);
-                    }
                     // PoC pinned chain: level 1's columns are bound by its
                     // prepared stacks in level 2, no digest to replay.
                     return (Ok(Vec::new()), 0.0, 0.0, 0.0);
