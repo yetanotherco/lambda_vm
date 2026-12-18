@@ -63,10 +63,10 @@ meta def exportBitwise : IO Unit := do
   IO.FS.writeFile "export/bitwise.json" json.compress
   IO.println "wrote export/bitwise.json"
 
-/-- KECCAK_RC is small enough to export whole: 24 rows, one message each, and the message
-is exactly the nine precomputed columns. So there is no sampling here and no separate
-`rows` field -- the channel's messages *are* the table, and `lean_diff_keccak_rc` checks
-every one of them against `generate_row`. -/
+/-- KECCAK_RC is small enough to export whole: 32 rows, padding included, one message each,
+and the message is exactly the nine precomputed columns. So there is no sampling here and no
+separate `rows` field -- the channel's messages *are* the table, and `lean_diff_keccak_rc`
+checks every one of them against `generate_row` and against the Rust receiver. -/
 meta def exportKeccakRc : IO Unit := do
   let channel ← channelJson KeccakRc.table 1 (List.range KeccakRc.numRows)
   let json := Json.mkObj [("name", "keccak_rc"), ("numRows", KeccakRc.numRows),
@@ -77,7 +77,7 @@ meta def exportKeccakRc : IO Unit := do
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
-    "COMMIT", "BYTE_ALU", "ALU"]
+    "COMMIT", "KECCAK_RC", "BYTE_ALU", "ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
   IO.println "wrote export/bus_ids.json"

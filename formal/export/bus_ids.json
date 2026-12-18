@@ -1,6 +1,7 @@
 {"ZERO": 8,
  "MSB8": 6,
  "MSB16": 7,
+ "KECCAK_RC": 23,
  "IS_HALF": 1,
  "IS_B20": 2,
  "HWSL": 9,
