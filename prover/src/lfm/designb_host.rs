@@ -19,6 +19,15 @@
 //! * Check: equal to the MLE of the real program's rows placed by the same layout, at a random
 //!   point per chip; four faults refused (a body cell, a repeat count, a page base, a context word).
 
+// Test-only measurement tool: lint relaxations for its analysis code.
+#![allow(
+    dead_code,
+    clippy::needless_range_loop,
+    clippy::type_complexity,
+    clippy::too_many_arguments,
+    clippy::needless_lifetimes
+)]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
@@ -397,7 +406,8 @@ fn emit(
     // The base proof's prepared (fixed) columns: what binding their roots costs the host.
     let split = super::whir_block::take_plan_split().unwrap_or_default();
     let names = plan.table_names();
-    let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) = (0usize, 0usize, 0usize, 0u64, 0u64);
+    let (mut stacks, mut dec, mut pages, mut cells, mut dec_cells) =
+        (0usize, 0usize, 0usize, 0u64, 0u64);
     let mut heights: HashMap<(String, usize, usize), usize> = HashMap::new();
     for p in plan.prepared() {
         stacks += 1;
@@ -474,7 +484,6 @@ pub(crate) fn schedule_of(
 ) -> Result<Derived, String> {
     let (instrs, marks, plan_s, emit_s) = emit(elf, statement)?;
     let t = Instant::now();
-    let segs = super::s0_census::segments(instrs.len(), &marks);
     let release_pos = marks
         .iter()
         .find(|m| m.1 == "release_end")
@@ -604,7 +613,18 @@ pub(crate) fn schedule_of(
         let kids: Vec<Vec<(usize, u128, Vec<u64>)>> = n
             .kids
             .par_iter()
-            .map(|&k| visit(k, nodes, hier, rom, der, leaf, new, std::marker::PhantomData))
+            .map(|&k| {
+                visit(
+                    k,
+                    nodes,
+                    hier,
+                    rom,
+                    der,
+                    leaf,
+                    new,
+                    std::marker::PhantomData,
+                )
+            })
             .collect();
         let mut out = Vec::new();
         let mut at = n.lo;
@@ -626,8 +646,16 @@ pub(crate) fn schedule_of(
     }
     // Leaves: the innermost scopes and the gaps between them (no composite bodies: measured, a
     // composite body costs its cells at every point and most repeat only twice).
-    let per: Vec<(usize, u128, Vec<u64>)> =
-        visit(0, &nodes, false, rom, &der, &leaf, &new, std::marker::PhantomData);
+    let per: Vec<(usize, u128, Vec<u64>)> = visit(
+        0,
+        &nodes,
+        false,
+        rom,
+        &der,
+        &leaf,
+        &new,
+        std::marker::PhantomData,
+    );
     debug_assert!(per.windows(2).all(|w| w[0].0 < w[1].0));
     let seg_lo: Vec<usize> = per.iter().map(|p| p.0).collect();
     let per: Vec<(u128, Vec<u64>)> = per.into_iter().map(|p| (p.1, p.2)).collect();
@@ -672,9 +700,14 @@ pub(crate) fn schedule_of(
                 count = 2;
                 while i + count < idx.len()
                     && per[idx[i + count]].0 == *h
-                    && per[idx[i + count]].1.iter().zip(w0).zip(&stride).all(|((b, a), d)| {
-                        (*b as i64).wrapping_sub(*a as i64) == d.wrapping_mul(count as i64)
-                    })
+                    && per[idx[i + count]]
+                        .1
+                        .iter()
+                        .zip(w0)
+                        .zip(&stride)
+                        .all(|((b, a), d)| {
+                            (*b as i64).wrapping_sub(*a as i64) == d.wrapping_mul(count as i64)
+                        })
                 {
                     count += 1;
                 }
@@ -748,7 +781,15 @@ pub(crate) fn schedule_of(
                 i = j;
             }
         }
-        plan(0, &nodes, &keyed, &per, &affine_runs, &mut entries, &mut words_total);
+        plan(
+            0,
+            &nodes,
+            &keyed,
+            &per,
+            &affine_runs,
+            &mut entries,
+            &mut words_total,
+        );
     }
     // Every segment in exactly one entry instance.
     {
@@ -874,20 +915,6 @@ fn random_point(n: usize, seed: u64) -> Vec<FEE> {
         .collect()
 }
 
-fn eq_bits(r: &[FEE], idx: u64) -> FEE {
-    let h = r.len();
-    let one = FEE::one();
-    let mut acc = FEE::one();
-    for (t, rt) in r.iter().enumerate() {
-        if (idx >> (h - 1 - t)) & 1 == 1 {
-            acc *= rt;
-        } else {
-            acc *= &one - rt;
-        }
-    }
-    acc
-}
-
 fn fe_i64(x: i64) -> FE {
     if x >= 0 {
         FE::from(x as u64)
@@ -917,7 +944,7 @@ fn piece_sums(b: &Body, c: usize, start: usize, d: usize, eqd: &[FEE]) -> PieceS
             }
             let wd = b.word[c][i];
             if wd != NONE {
-                *pairs.entry((wd, col as u32)).or_insert_with(FEE::zero) += e.clone();
+                *pairs.entry((wd, col as u32)).or_insert_with(FEE::zero) += *e;
             }
         }
     }
@@ -970,7 +997,7 @@ fn eval_chip(
         if h == 0 {
             FEE::one()
         } else if h <= half {
-            tops[s][idx as usize].clone()
+            tops[s][idx as usize]
         } else {
             let lo_bits = h - half;
             &hi_tab[(idx >> lo_bits) as usize] * &tops[s][(idx & ((1u64 << lo_bits) - 1)) as usize]
@@ -979,7 +1006,13 @@ fn eval_chip(
     let sums: Vec<PieceSums> = keys
         .par_iter()
         .map(|((body, start, d), _)| {
-            piece_sums(&rom[body], c, *start as usize, *d as usize, &eqs[*d as usize])
+            piece_sums(
+                &rom[body],
+                c,
+                *start as usize,
+                *d as usize,
+                &eqs[*d as usize],
+            )
         })
         .collect();
     let work: Vec<(usize, &[usize])> = keys
@@ -1153,7 +1186,8 @@ mod tests {
         let real = compiler::emit_rows(&d.instrs, 0, 0).take_groups();
         let real = real.as_array();
         // Per segment, its first row per chip.
-        let mut seg_first: Vec<Vec<usize>> = vec![Vec::with_capacity(d.segs); NUM_CHIPS];
+        let mut seg_first: Vec<Vec<usize>> =
+            (0..NUM_CHIPS).map(|_| Vec::with_capacity(d.segs)).collect();
         let mut at = [0usize; NUM_CHIPS];
         for h in &d.sched.seg_body {
             let b = &romv[h];
@@ -1229,7 +1263,11 @@ mod tests {
         // Faults.
         let refused = |got: &[Vec<FEE>]| {
             let (e, n) = diff(got);
-            format!("{} cols differ -> {}", n - e, if e < n { "REFUSED" } else { "ACCEPTED" })
+            format!(
+                "{} cols differ -> {}",
+                n - e,
+                if e < n { "REFUSED" } else { "ACCEPTED" }
+            )
         };
         // (1) a body cell: the first non-mult constant cell of the largest entry's body, +1.
         let big = (0..entries.len())
@@ -1342,7 +1380,10 @@ mod tests {
             bad_chips.join(",")
         );
         println!("{line}");
-        println!("DBH PREPARED {block}: {}", PREP.with(|x| x.borrow().clone()));
+        println!(
+            "DBH PREPARED {block}: {}",
+            PREP.with(|x| x.borrow().clone())
+        );
         Out {
             block,
             line,
@@ -1384,12 +1425,21 @@ mod tests {
                 )
             })
             .collect();
-        println!("DBH COLUMNS evaluated (non-multiplicity / all): {}", evaluated.join(", "));
+        println!(
+            "DBH COLUMNS evaluated (non-multiplicity / all): {}",
+            evaluated.join(", ")
+        );
         let rom: Rom = Mutex::new(HashMap::new());
         let gate = RwLock::new(());
         let pools = (
-            rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap(),
-            rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(12)
+                .build()
+                .unwrap(),
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
         );
         let elfs: Mutex<HashMap<String, Arc<Vec<u8>>>> = Mutex::new(HashMap::new());
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1457,7 +1507,9 @@ mod tests {
             rom_cells as f64 * 12.0 / 1e6,
             vm_hwm_kb() / 1024,
         );
-        let _ = outs.iter().map(|o| &o.line).count();
-        assert!(fails.is_empty(), "blocks whose evaluation differs: {fails:?}");
+        assert!(
+            fails.is_empty(),
+            "blocks whose evaluation differs: {fails:?}"
+        );
     }
 }

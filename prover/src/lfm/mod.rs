@@ -25,10 +25,6 @@ pub mod block_node;
 #[cfg(feature = "parallel")]
 pub mod block_settings;
 pub mod builder;
-#[cfg(test)]
-mod s0_census;
-#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
-mod designb_host;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
 pub mod chips;
@@ -36,6 +32,8 @@ pub mod chips;
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
 pub mod compiler;
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+mod designb_host;
 pub mod device_permit;
 pub mod edsl;
 pub mod epoch;
@@ -100,6 +98,8 @@ pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
 mod route2_shape_key;
 pub(crate) mod route2_sponge;
+#[cfg(test)]
+mod s0_census;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 #[allow(dead_code)]
 pub(crate) mod route2_b2;
