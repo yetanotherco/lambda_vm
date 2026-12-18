@@ -607,6 +607,15 @@ fn emit_wlfm_leg_digesting(
                 let (t, num_vars, count) = digested[digested_at];
                 let slot = t - start;
                 let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;
+                // Under witness multiplicities the send counts stay out of the
+                // digest (`wlfm::digested_columns`, the host's rule too).
+                let keep = super::wlfm::digested_columns(
+                    a.witness_mult,
+                    owned.layouts[slot].interactions(),
+                    count,
+                )?;
+                let targets: Vec<usize> = keep.iter().map(|&c| targets[c]).collect();
+                let count = targets.len();
                 let column_at = walk.column_at(slot);
                 let point: Vec<Ext> = walk.points[slot].clone();
                 let values: Vec<Ext> = targets
