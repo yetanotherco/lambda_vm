@@ -285,7 +285,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
 - `LambdaVM/Buses/Reg.lean` and `Tables/Register.lean` — the REGISTER chip,
   one row a register (`x0`-`x31`, `x254` the commit index, `x255` the PC),
   padded from 34 rows to 64. Six of its seven columns are preprocessed and
-  `table_airs.rs:239` builds it with `EmptyConstraints`, so like DECODE it has
+  `create_register_air` builds it with `EmptyConstraints`, so like DECODE it has
   no `circuit`: soundness over an empty constraint set would say nothing. Its
   content is the three `REG` interactions — push `(reg, 1, init)`, pull
   `(reg, final_pc_ts, fini)` on `is_pc` and `(reg, T, fini)` on `1 − is_pc` —
@@ -294,8 +294,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   all four of its users pushing and pulling, so its `Guarantees` is `True` for
   the reason `Buses/Keccak.lean` gives. What the model proves about the table is
   that `registerOfRow` and `registerBaseAddress` are injective on its own rows —
-  two rows naming one register would let their tokens cancel — and that every
-  register word sits below 512. `traceRow` is what `generate_trace` writes, and
+  so each register has one initial and one final token in the table — and that
+  every register word sits below 512. `traceRow` is what `generate_trace` writes,
+  checked cell by cell by `lean_diff_register`, and
   it is where the four `precomputed = true` entries of `register.toml` land:
   `is_pc` being a `Bit` and `reg` a `Byte` are facts about the preprocessed
   columns and **not** about the AIR, which has no constraint at all, so the two
@@ -366,7 +367,12 @@ that they are the same polynomials and the same bus interactions is mechanical:
 For each table the test evaluates the Lean asserts and the Rust `ConstraintSet`
 on 64 random rows and matches them as multisets of functions, does the same for
 the interactions, and checks that every Lean constraint vanishes on honest
-traces from `generate_*_trace`, padding rows included. Each test asserts that
+traces from `generate_*_trace`, padding rows included, and that on each honest
+row the two sides send the same interactions. The random rows are the strong
+check: matching there is a polynomial identity, so it already holds on every
+row. What the honest rows add is that the cases a test builds by hand are
+evaluated too and a disagreement is reported at the row that shows it; they do
+not catch a mutation the random rows would miss. Each test asserts that
 all four unmatched lists are empty: no table has a Lean-only or a Rust-only
 constraint or interaction left. The Rust side of an interaction is what the
 verifier enforces: the multiplicity and the LogUp fingerprint
@@ -449,18 +455,21 @@ enforces, on every PR:
   checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
   `instructions_from_elf` on an ELF made in the test, and that a map with an
   instruction at `pc = 1` breaks them.
-- REGISTER: no constraints and no circuit either, so `lean_diff_register`
-  checks the three `REG` interactions and their multiplicities -- `1`,
-  `IS_PC`, `1 − IS_PC` -- against all 64 rows of a generated trace. The
-  register file is pseudo-random with `x0` pinned to zero, `x1` all ones, and
-  one word pair differing only in its high limb -- which a model that dropped
-  `INIT_1` would otherwise pass -- and every fifth register is left unaccessed,
-  so both branches of the `final_ts` fallback appear.
+- REGISTER: no constraints and no circuit either. `lean_diff_register` matches
+  the three `REG` interactions and their multiplicities -- `1`, `IS_PC`,
+  `1 − IS_PC` -- on the random rows, as every test does, and also on the 64 rows
+  of `generate_trace`. That trace is built from the register file and
+  `final_ts` map `export/register_trace.json` carries, and compared cell by cell
+  with `REGISTER.traceRow` on the same inputs, which is what ties
+  `padding_cancels` and the `IS_PC` lemmas to the Rust; the test also asserts
+  `IS_PC` is one on row 33 alone and every padding row is `[0,0,0,0,0,0,1]`.
+  The register file has `x0` zero, `x1` all ones, and a word pair of low limb
+  `0` and high limb `1` in both `init` and `fini`; every fifth register is left
+  unaccessed, so both branches of the `final_ts` fallback appear.
   `final_pc_ts` is a constant the AIR is built with, so it has to be fixed on
   both sides; the export is taken at `1234567`, deliberately neither `0` nor
   `1`, since `1` is the initial token's timestamp and a value shared with it
-  would hide a swap between the two pulls. The test also asserts the trace has
-  exactly one `IS_PC` row.
+  would hide a swap between the two pulls.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were

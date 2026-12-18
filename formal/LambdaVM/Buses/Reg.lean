@@ -61,10 +61,13 @@ def channel : Channel (F p) Msg where
   Guarantees m _ := Guarantees m
 
 /-- The counted spelling. Every multiplicity on this bus is `1` or a bit -- REGISTER's are
-`1`, `is_pc` and `1 − is_pc`; `cpu.rs` and `halt.rs` use `1` and a flag column -- so
-`pushIf`/`pullIf` would do. It is still spelled `counted muMax`, because
-`Buses/Canonical.lean` holds one `RawChannel` per bus name and a second spelling of a bus is
-a second channel under one name, which no ensemble can hold. See `Buses/Branch.lean`. -/
+`1`, `is_pc` and `1 − is_pc`, `halt.rs` uses `1`, and `register_residual.rs` the sum of its
+three selectors, a bit by its own constraint -- so `pushIf`/`pullIf` would do. It is still
+spelled `counted muMax`, the spelling `Buses/Canonical.lean` holds for the other chip-to-chip
+buses, because a second spelling of a bus is a second channel under one name, which no
+ensemble can hold. See `Buses/Branch.lean`. `REG` is not in `modelChannels` yet, and
+REGISTER, having no `circuit`, has no `canonical` check: that entry comes with the first
+ensemble that holds the bus. -/
 abbrev channelC : RawChannel (F p) := channel.counted muMax
 
 end LambdaVM.Reg

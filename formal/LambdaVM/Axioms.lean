@@ -108,7 +108,7 @@ soundness theorem or global row theorem.
 -- REGISTER. `table_airs.rs` builds it with `EmptyConstraints`, so there is no `circuit`: the
 -- chip's whole content is its three `REG` interactions, which `lean_diff_register` pins, and
 -- the table's shape, which these lines do. `registerOfRow_injective` is the one that matters
--- for balance -- two rows naming one register would let their tokens cancel -- and
+-- for balance -- each register has one initial and one final token in the table -- and
 -- `registerBaseAddress_injective` is its counterpart on the word addresses, where `x254` and
 -- `x255` sit apart from `x0`-`x31`.
 #print axioms LambdaVM.REGISTER.registerOfRow_injective

@@ -1,4 +1,5 @@
 {"ZERO": 8,
+ "REG": 39,
  "MSB8": 6,
  "MSB16": 7,
  "LOCAL_BYTE_ALU": 47,
