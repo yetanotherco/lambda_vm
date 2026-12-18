@@ -61,6 +61,9 @@ pub struct ResidentProver {
     warmup_next: Arc<AtomicBool>,
     /// Off for a single requested block, which is always reported.
     skip_warmup: bool,
+    /// [`Self::next_block`] chose the session for the next block: `prove`
+    /// keeps it, so the warm-up decision and the proof share one session.
+    readied: bool,
 }
 
 pub(crate) struct Proof {
@@ -103,6 +106,7 @@ impl ResidentProver {
             warm: false,
             warmup_next: Arc::new(AtomicBool::new(true)),
             skip_warmup: true,
+            readied: false,
         };
         prover.restart()?;
         Ok(prover)
@@ -125,15 +129,18 @@ impl ResidentProver {
 
     /// Whether the next block the prover takes will be a fresh session's
     /// first (read by the fetcher, which holds that block's queued post).
-    pub(crate) fn warmup_next(&self) -> Arc<AtomicBool> {
+    pub fn warmup_next(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.warmup_next)
     }
 
     /// Readies a session for the next block: replaces one that lost its card
     /// or starts one when there is none. Whether that block is the session's
     /// first, a warm-up block that pays the process's one-time setup.
+    /// The next [`Self::prove`] proves on this same session.
     pub(crate) fn next_block(&mut self) -> Result<bool, String> {
+        self.readied = false;
         self.ready_session()?;
+        self.readied = true;
         self.set_warmup_next(false);
         Ok(self.skip_warmup && !self.warm)
     }
@@ -175,14 +182,22 @@ impl ResidentProver {
     }
 
     fn prove_block(&mut self, input: &Path, timeout: Duration) -> Result<Proof, String> {
+        // Chosen once per block: a card lost after `next_block` decided
+        // whether this block is a warm-up is handled at the block after it.
+        let readied = std::mem::take(&mut self.readied);
         let input = std::path::absolute(input)
             .map_err(|e| format!("cannot resolve the private input path: {e}"))?;
         let input = input
             .to_str()
             .filter(|path| !path.contains(['\n', '\r']))
             .ok_or("resident input paths must be UTF-8 without line breaks")?;
-        self.ready_session()?;
-        let session = self.session.as_mut().unwrap();
+        if !readied {
+            self.ready_session()?;
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or("the resident prover has no session")?;
         match session.prove(input, timeout) {
             Ok(Ok(proof)) => Ok(proof),
             Ok(Err(failure)) if session.lost_card() => {
@@ -970,5 +985,30 @@ done
         let proof = prover.prove(&input, timeout).unwrap();
         assert!(proof.path.ends_with("proofs/001-input_7.bin.proof"));
         assert!(proof.path.is_file());
+    }
+
+    /// The session is chosen once per block: a card lost after `next_block`
+    /// decided this block is not a warm-up does not swap in a fresh session
+    /// (whose slow first proof would then be reported); the block after it
+    /// gets the fresh session, as its warm-up block.
+    #[test]
+    fn a_block_proves_on_the_session_next_block_chose() {
+        let work = tempfile::tempdir().unwrap();
+        let cli = device_cli(work.path());
+        let mut prover =
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 3, None).unwrap();
+        let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
+        let timeout = Duration::from_secs(5);
+        assert!(prover.next_block().unwrap());
+        prover.prove(Path::new("one"), timeout).unwrap();
+        assert!(!prover.next_block().unwrap());
+        let chosen = pid(&prover);
+        let session = prover.session.as_ref().unwrap();
+        session.device_failed.store(true, Ordering::Relaxed);
+        prover.prove(Path::new("two"), timeout).unwrap();
+        assert_eq!(pid(&prover), chosen);
+        assert!(prover.warmup_next.load(Ordering::SeqCst));
+        assert!(prover.next_block().unwrap());
+        assert_ne!(pid(&prover), chosen);
     }
 }
