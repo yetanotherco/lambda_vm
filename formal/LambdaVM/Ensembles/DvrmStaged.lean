@@ -5,6 +5,7 @@ public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Buses.Canonical
+public import LambdaVM.Tables.LocalBytes
 public import LambdaVM.Ensembles.LtStaged
 public import Clean.Air.StagedChannels
 
@@ -78,6 +79,7 @@ abbrev aluConsumer : Component (F p) := LtStaged.countedConsumerComponent Alu.ch
 @[circuit_norm] lemma areBytesTable_name : Bitwise.areBytesTable.name = "ARE_BYTES" := rfl
 @[circuit_norm] lemma byteAluTable_name : Bitwise.byteAluTable.name = "BYTE_ALU" := rfl
 @[circuit_norm] lemma hwslTable_name : Bitwise.hwslTable.name = "HWSL" := rfl
+@[circuit_norm] lemma keccakRcTable_name : KeccakRc.table.name = "KECCAK_RC" := rfl
 
 /-- Two buses are different channels when their names differ, which is the only way to tell
 `counted` apart from `counted`: the other two fields are closures into `Prop`. -/
@@ -91,7 +93,9 @@ macro "channel_ne" : tactic =>
                Bitwise.AreBytes, Bitwise.IsHalf, Bitwise.Msb16, Bitwise.IsB20, Bitwise.Zero,
                Bitwise.ByteAlu, Bitwise.Hwsl, Bitwise.areBytesTable, Bitwise.isHalfTable,
                Bitwise.msb16Table, Bitwise.isB20Table, Bitwise.zeroTable, Bitwise.byteAluTable,
-               Bitwise.hwslTable, Branch.channel] at this))
+               Bitwise.hwslTable, Branch.channel, Keccak.channel, KeccakRc.channel,
+               keccakRcTable_name, LocalBytes.LocalAreBytes, LocalBytes.LocalByteAlu,
+               LocalBytes.localAreBytesTable, LocalBytes.localByteAluTable] at this))
 
 /-- MUL's twenty-three pulls, in the order `MUL.main` emits them: the `ARE_BYTES` that bounds
 its two multiplicities, the eight halves of its operands, the two `MSB16` of the `SIGN`
@@ -193,34 +197,41 @@ def finished : List (Stage (F p)) :=
   , { channel := Bitwise.ByteAlu.counted muMax }
   , { channel := Bitwise.Hwsl.toRaw }
   , { channel := Bitwise.AreBytes.toRaw }
-  -- `BRANCH`, like `BYTE_ALU` and `HWSL`, is here only so that the covering below reads
-  -- off `modelChannels`; no component of this ensemble touches it.
-  , { channel := Branch.channelC } ]
+  -- `BRANCH`, `KECCAK`, `KECCAK_RC` and the two local byte buses, like `BYTE_ALU` and `HWSL`,
+  -- are here only so that the covering below reads off `modelChannels`; no component of this
+  -- ensemble touches them.
+  , { channel := Branch.channelC }
+  , { channel := Keccak.channelC }
+  , { channel := KeccakRc.channel.counted muMax }
+  , { channel := LocalBytes.LocalAreBytes.toRaw }
+  , { channel := LocalBytes.LocalByteAlu.counted muMax } ]
 
 theorem finished_channels : ∀ s ∈ finished, s.channel ∈ ensemble.channels := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl <;>
     simp [ensemble, Buses.modelChannels, stageDivrem, stageQuery]
 
 theorem consistent : ∀ s ∈ finished,
     s.channel.ConsistentUpTo (Balance.logUpUpTo (F := F p) muMax).pullBound := by
   intro s hs
   simp only [finished, List.mem_cons, List.not_mem_nil, or_false] at hs
-  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl <;>
     first
       | exact inferInstance
       | (show (Alu.channelC : RawChannel (F p)).ConsistentUpTo _; exact inferInstance)
 
 /-- Every bus of the model is the channel of a finished stage, and `ALU` of two whose classes
-between them hold every message. `BYTE_ALU` and `HWSL` are here only so that this reads off
-`modelChannels` rather than off a hand-written list of what each chip receives on: the guard
-already proved the chips stay inside that list, and those two are the entries no chip of this
-ensemble touches. -/
+between them hold every message. `BYTE_ALU`, `HWSL`, `BRANCH`, `KECCAK` and `KECCAK_RC` are here
+only so that this reads off `modelChannels` rather than off a hand-written list of what each
+chip receives on: the guard already proved the chips stay inside that list, and those, with
+`LOCAL_ARE_BYTES` and `LOCAL_BYTE_ALU`, are the entries no chip of this ensemble touches. -/
 theorem modelChannel_covered (c : RawChannel (F p)) (hc : c ∈ Buses.modelChannels)
     (msg : Array (F p)) : ∃ s ∈ finished, s.channel = c ∧ s.cls msg := by
   simp only [Buses.modelChannels, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · -- `ALU`: a message is `DIVREM` or it is not, and there is a stage for each
     by_cases h : IsDivrem msg
     · exact ⟨stageDivrem, by simp [finished], rfl, h⟩
@@ -232,6 +243,10 @@ theorem modelChannel_covered (c : RawChannel (F p)) (hc : c ∈ Buses.modelChann
   · exact ⟨{ channel := Bitwise.Hwsl.toRaw }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsB20.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.IsHalf.counted muMax }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := Keccak.channelC }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := KeccakRc.channel.counted muMax }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := LocalBytes.LocalAreBytes.toRaw }, by simp [finished], rfl, rfl⟩
+  · exact ⟨{ channel := LocalBytes.LocalByteAlu.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Msb16.counted muMax }, by simp [finished], rfl, rfl⟩
   · exact ⟨{ channel := Bitwise.Zero.counted muMax }, by simp [finished], rfl, rfl⟩
 
@@ -282,7 +297,8 @@ theorem lt_guarantees_in {earlier : List (Stage (F p))}
     | exact ⟨_, hih, rfl, rfl⟩
     | exact ⟨_, hms, rfl, rfl⟩
 
-/-- LT's nine obligations. Five stages are buses it does not require, so it owes nothing there.
+/-- LT's fourteen obligations, one per stage of `finished`. Ten stages are buses it does not
+require, so it owes nothing there.
 On the two `ALU` stages everything it receives is already finished. The two that carry weight are
 `IS_HALF` and `MSB16`, where the counted pull's bound comes from `ARE_BYTES`, finished first. -/
 theorem lt_staged : ltComponent.StagedRequirementsOn finished := by
@@ -306,7 +322,7 @@ theorem lt_staged : ltComponent.StagedRequirementsOn finished := by
   refine ⟨easy _ (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp),
     ?_, ?_, counted (.inr rfl) (by simp), counted (.inl rfl) (by simp),
-    ?_, ?_, ?_, ?_, trivial⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.ltComponent_requirements, Alu.channelC, LT.IsHalfC, LT.Msb16C,
@@ -375,7 +391,7 @@ theorem mul_guarantees_in {earlier : List (Stage (F p))}
     | exact ⟨_, hms, rfl, rfl⟩
     | exact ⟨_, hb2, rfl, rfl⟩
 
-/-- MUL's nine obligations. Five stages are buses it does not require -- `MSB16` among them now,
+/-- MUL's fourteen obligations. Ten stages are buses it does not require -- `MSB16` among them now,
 since its sign flags are bits by its own constraints -- so it owes nothing there. On the two
 `ALU` stages everything it receives is already finished. `IS_B20` and `IS_HALF` are the two that
 carry weight, and both get their bound from `ARE_BYTES`. -/
@@ -400,7 +416,8 @@ theorem mul_staged : mulComponent.StagedRequirementsOn finished := by
     exact ⟨_, hc' ▸ hab, rfl, fun _ => rfl⟩
   refine ⟨easy _ (by simp) (by simp) (by simp) (by simp),
     easy _ (by simp) (by simp) (by simp) (by simp),
-    ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp), ?_, ?_, ?_, ?_, trivial⟩
+    ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp),
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [mulComponent_requirements, Alu.channelC, MUL.IsHalfC, MUL.IsB20C,
@@ -777,7 +794,7 @@ theorem dvrm_stageDivrem {earlier : List (Stage (F p))}
       (ovf (mu_count_of_ne_zero hbytes.1 hbytes.2
         (by first | exact Or.inl hmult | exact Or.inr hmult))) hflags.2) _ hmem) hmult)
 
-/-- DVRM's nine obligations. Five stages are buses it does not require. `IS_HALF` and `ZERO` are
+/-- DVRM's fourteen obligations. Ten stages are buses it does not require. `IS_HALF` and `ZERO` are
 counted pulls, bounded by `ARE_BYTES` and, for the sign flags `NEG` pulls under, by `MSB16`. The
 two that carry the weight are the `ALU` stages, and they are why the bus is split: the queries
 DVRM borrows finish first, and the `DIVREM` answers it pushes finish last. -/
@@ -797,15 +814,15 @@ theorem dvrm_staged : dvrmComponent.StagedRequirementsOn finished := by
     ?_, ?_,
     counted (dvrm_requirementsAfter_isHalf
       (earlier := [Bitwise.AreBytes.toRaw]) (by simp)) (by simp),
-    ?_, ?_, ?_, ?_, trivial⟩
+    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [dvrmComponent_requirements, DVRM.AluC, DVRM.IsHalfC, DVRM.ZeroC,
       List.mem_cons, List.not_mem_nil, or_false, not_or]
     and_intros <;> channel_ne
 
-/-- The consumer's nine obligations. Its only requirement is on `ALU`, that its one pull is a
-count of one, which holds whatever is finished before; the seven other stages are buses it does
+/-- The consumer's fourteen obligations. Its only requirement is on `ALU`, that its one pull is a
+count of one, which holds whatever is finished before; the twelve other stages are buses it does
 not require. -/
 theorem consumer_staged :
     (aluConsumer : Component (F p)).StagedRequirementsOn finished := by
@@ -826,7 +843,7 @@ theorem consumer_staged :
     have := h table h_comp assumptions constraints (by simp)
     rw [Table.channelRequirements_iff_forall] at this
     exact this i h_i
-  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+  refine ⟨alu _ _, alu _ _, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
   all_goals
     refine Component.requirementsAfterOn_of_not_mem _ ?_
     simp only [LtStaged.countedConsumerComponent_requirements, List.mem_cons, List.not_mem_nil,
