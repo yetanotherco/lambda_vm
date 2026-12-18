@@ -1422,8 +1422,8 @@ impl LfmBuilder {
 /// S0 census (scratch, test builds only): a thread-local count of instructions pushed and the
 /// routine scopes entered and left at those counts. Outside `cfg(test)` every hook is an empty
 /// inline stub and [`census_hook::Scope`] a zero-sized value with no drop, so the production
-/// emitters carry nothing of it.
-#[cfg(test)]
+/// emitters carry nothing of it. Design B full: live in every build (the paged level 1 reads
+/// the census marks of the production emission).
 pub(crate) mod census_hook {
     use std::cell::{Cell, RefCell};
     thread_local! {
@@ -1449,7 +1449,6 @@ pub(crate) mod census_hook {
             NOTES.with(|m| m.borrow_mut().push((at, _f())));
         }
     }
-    #[cfg(test)]
     pub(crate) fn affine_zero(zero: bool) {
         if ON.with(|o| o.get()) {
             AFFINE_ZERO.with(|a| {
@@ -1458,7 +1457,6 @@ pub(crate) mod census_hook {
             });
         }
     }
-    #[cfg(test)]
     pub(crate) fn pool_miss(at: &'static std::panic::Location<'static>) {
         if ON.with(|o| o.get()) {
             POOL_MISSES.with(|m| {
@@ -1501,20 +1499,3 @@ pub(crate) mod census_hook {
     }
 }
 
-/// The census hooks outside tests: nothing.
-#[cfg(not(test))]
-pub(crate) mod census_hook {
-    #[inline(always)]
-    pub(crate) const fn keep_selects() -> bool {
-        false
-    }
-    #[inline(always)]
-    pub(crate) const fn bump() {}
-    pub(crate) struct Scope;
-    impl Scope {
-        #[inline(always)]
-        pub(crate) const fn new(_label: &'static str) -> Self {
-            Scope
-        }
-    }
-}

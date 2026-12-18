@@ -4291,12 +4291,17 @@ fn verify_levels_with_points(
         }
         #[cfg(test)]
         LastProof::Legacy(_) => {}
-        LastProof::Tight(_) => digests.extend(super::wlfm::digest_of_values(
-            &level1.artifacts,
-            &tables,
-            &level1_points,
-            &values,
-        )?),
+        LastProof::Tight(_) => {
+            // PoC (design B piece 5): level 1's digest from the whole PAGED program; the
+            // pieces fold above still runs (its values are in emission order) and is unused.
+            let _ = (&tables, &values);
+            let t = std::time::Instant::now();
+            digests.extend(paged_level1_digest(plan, stop, last_level, &level1_points)?);
+            eprintln!(
+                "PAGED L1 VERIFY: whole paged level 1 derived in {:.3}s",
+                t.elapsed().as_secs_f64()
+            );
+        }
     }
     lap.stamp("level 1 digested check");
     drop(level1);
@@ -4332,6 +4337,34 @@ fn verify_levels_with_points(
     drop(build);
     lap.stamp("free levels");
     Ok(())
+}
+
+/// PoC (design B piece 5): level 1's columns digest at `points` from the WHOLE program, paged as
+/// the prover pages it (the census on for its walk, so the compile joins in page order).
+fn paged_level1_digest(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    points: &[Vec<crate::tables::types::FEE>],
+) -> Result<Vec<super::LfmWord>, String> {
+    use super::builder::census_hook as hook;
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let made = plan.closed_block_program_marked_timed(true);
+    hook::ON.with(|o| o.set(false));
+    let (program, _, _) = made?;
+    super::designb_host::clear_paged();
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    let level = build_level_bound(
+        program,
+        level_rounds(plan),
+        true,
+        (stop, 1),
+        last_level,
+        Some(*plan.id()),
+    )?;
+    super::wlfm::derive_digest_words(&level.build.artifacts, points)
 }
 
 /// Levels 2 on, as the verifier derives them: the last level's build, and
@@ -5592,12 +5625,20 @@ pub(crate) fn fixed_level_plan(
 /// reads only the instructions, which the first pass leaves. The same program whichever path
 /// lands its arena.
 fn level1_program(plan: &WhirBlockPlan) -> Result<Programmed, String> {
-    let ((program, marks, (walk, compiled)), setup) = plan.closed_block_program_marked_beside(
+    use super::builder::census_hook as hook;
+    // PoC (design B piece 5): the walk records its census scopes, and the program is paged.
+    hook::ON.with(|o| o.set(true));
+    hook::N.with(|n| n.set(0));
+    hook::MARKS.with(|m| m.borrow_mut().clear());
+    let made = plan.closed_block_program_marked_beside(
         true,
         Some(|instrs: &[super::instr::Instr], n: u64, marks: &[u32]| {
             super::executor::pieced_setup(instrs, n, level1_arena_pieces(marks))
         }),
-    )?;
+    );
+    hook::ON.with(|o| o.set(false));
+    let ((program, marks, (walk, compiled)), setup) = made?;
+    eprintln!("PAGED L1: walk {walk:.3}s compile (paged join) {compiled:.3}s");
     Ok((
         program,
         marks,
@@ -6198,6 +6239,9 @@ pub(crate) fn level1_share_fill(
                 prefilled
             })
             .transpose()?;
+        let mut execution = execution;
+        let paged_s = super::designb_host::page_records(&mut execution.records);
+        eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
         let filled = super::proof::lfm_fill_executed_parts(
             program,
             execution,
@@ -7118,6 +7162,9 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     None => (None, None),
                 };
                 let t = std::time::Instant::now();
+                let mut execution = execution;
+                let paged_s = super::designb_host::page_records(&mut execution.records);
+                eprintln!("PAGED L1: records gathered in {paged_s:.3}s");
                 let filled = super::proof::lfm_fill_executed_parts(
                     program,
                     execution,

@@ -480,6 +480,7 @@ pub(crate) struct Derived {
     pub(crate) new_ids: Vec<u128>,
 }
 
+#[cfg(test)]
 /// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
 /// scopes on.
 fn emit(
@@ -589,6 +590,7 @@ fn emit(
     Ok((instrs, marks, plan_s, emit_s))
 }
 
+#[cfg(test)]
 /// `schedule_of`: the schedule (and the ROM bodies it uses, added to `rom`) of `statement`.
 pub(crate) fn schedule_of(
     elf: &[u8],
@@ -605,6 +607,35 @@ pub(crate) fn schedule_of(
         v.dedup();
         *l.borrow_mut() = v;
     });
+    schedule_from_notes(instrs, marks, plan_s, emit_s, rom, mask, hier, &notes)
+}
+
+/// [`schedule_of`] over an emitted stream and its census marks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_from(
+    instrs: Vec<Instr>,
+    marks: Vec<(usize, &'static str, bool)>,
+    plan_s: f64,
+    emit_s: f64,
+    rom: &Rom,
+    mask: &[Vec<bool>; NUM_CHIPS],
+    hier: bool,
+) -> Result<Derived, String> {
+    schedule_from_notes(instrs, marks, plan_s, emit_s, rom, mask, hier, &[])
+}
+
+/// [`schedule_from`] with the census notes of the emission (a report only).
+#[allow(clippy::too_many_arguments)]
+fn schedule_from_notes(
+    instrs: Vec<Instr>,
+    marks: Vec<(usize, &'static str, bool)>,
+    plan_s: f64,
+    emit_s: f64,
+    rom: &Rom,
+    mask: &[Vec<bool>; NUM_CHIPS],
+    hier: bool,
+    notes: &[(usize, String)],
+) -> Result<Derived, String> {
     let note_at = |lo: usize| -> String {
         let k = notes.partition_point(|n| n.0 <= lo);
         if k == 0 {
@@ -1307,6 +1338,584 @@ fn reference_chip(
         )
 }
 
+/// Piece 5 (the prover's side of the paged level 1): each chip's row order, `order[c][i]` = the
+/// emission-order row the layout places at row `i` (pages instance-major, as `reference_chip` reads
+/// them). Real rows only; padding rows stay where they are.
+pub(crate) fn page_order(
+    entries: &[Entry],
+    rom: &HashMap<u128, Arc<Body>>,
+    pages: &[Vec<Page>],
+    seg_body: &[u128],
+) -> Vec<Vec<u32>> {
+    let mut seg_first: Vec<Vec<u32>> = (0..NUM_CHIPS)
+        .map(|_| Vec::with_capacity(seg_body.len()))
+        .collect();
+    let mut at = [0u32; NUM_CHIPS];
+    let mut last: Option<(u128, &Body)> = None;
+    for h in seg_body {
+        let b = match last {
+            Some((lh, lb)) if lh == *h => lb,
+            _ => {
+                let b: &Body = &rom[h];
+                last = Some((*h, b));
+                b
+            }
+        };
+        for c in 0..NUM_CHIPS {
+            seg_first[c].push(at[c]);
+            at[c] += b.rows[c];
+        }
+    }
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut order = vec![u32::MAX; at[c] as usize];
+            // Pages are placed back to back in offset order: cut the order into one slice a page
+            // and fill the pages in parallel.
+            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
+            let mut rest: &mut [u32] = &mut order;
+            let mut next = 0u64;
+            for p in &pages[c] {
+                assert_eq!(p.offset, next, "pages back to back");
+                let len = 1usize << (p.k + p.d);
+                let (s, tail) = rest.split_at_mut(len);
+                slices.push((p, s));
+                rest = tail;
+                next += len as u64;
+            }
+            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
+                let e = &entries[p.e as usize];
+                let rows_d = 1usize << p.d;
+                for q in 0..(1usize << p.k) {
+                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
+                    let base = seg_first[c][seg] + p.start;
+                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
+                        *o = base + j as u32;
+                    }
+                }
+            });
+            order
+        })
+        .collect()
+}
+
+/// Prover's schedule (piece 5, feature 1): the leaves cut as [`schedule_from`] cuts them (the
+/// innermost census scopes, the gaps between them, a gap's hints one a leaf), each leaf relocated
+/// ONCE (copy a of [`derive`]) and compiled once into unpadded rows, its body id a digest of those
+/// rows' non-multiplicity cells and its rows per chip read off them: no second copy, no per-cell
+/// classification, no ROM lock. Then the same affine runs, layout and page order. B3L is kept in
+/// emission order (its head values come from the lean fill in emission order).
+pub(crate) fn order_fast(
+    instrs: &[Instr],
+    marks: &[(usize, &'static str, bool)],
+    num_addrs: u64,
+) -> Result<Vec<Vec<u32>>, String> {
+    let t0 = Instant::now();
+    let mut stamps: Vec<(&'static str, f64)> = Vec::new();
+    let lap = |name: &'static str, stamps: &mut Vec<(&'static str, f64)>| {
+        stamps.push((name, t0.elapsed().as_secs_f64()));
+    };
+    let release_pos = marks
+        .iter()
+        .find(|m| m.1 == "release_end")
+        .map(|m| m.0)
+        .ok_or("no release mark")?;
+    let mut absolute = vec![false; num_addrs as usize + 1];
+    for ins in &instrs[..release_pos] {
+        if let Instr::Const { out, .. } = ins {
+            absolute[out.0 as usize] = true;
+        }
+    }
+    lap("prefix passes", &mut stamps);
+    // The scope tree as flat arrays (no allocation a node): first child, last child, next sibling.
+    const NIL: u32 = u32::MAX;
+    let enters = marks.iter().filter(|m| m.2).count() + 1;
+    let mut lo_of: Vec<u32> = Vec::with_capacity(enters);
+    let mut hi_of: Vec<u32> = Vec::with_capacity(enters);
+    let mut first: Vec<u32> = Vec::with_capacity(enters);
+    let mut last: Vec<u32> = Vec::with_capacity(enters);
+    let mut next: Vec<u32> = Vec::with_capacity(enters);
+    lo_of.push(0);
+    hi_of.push(instrs.len() as u32);
+    first.push(NIL);
+    last.push(NIL);
+    next.push(NIL);
+    let mut stack: Vec<u32> = vec![0];
+    for &(pos, _, enter) in marks {
+        if enter {
+            let id = lo_of.len() as u32;
+            lo_of.push(pos as u32);
+            hi_of.push(pos as u32);
+            first.push(NIL);
+            last.push(NIL);
+            next.push(NIL);
+            let parent = *stack.last().unwrap() as usize;
+            if last[parent] == NIL {
+                first[parent] = id;
+            } else {
+                next[last[parent] as usize] = id;
+            }
+            last[parent] = id;
+            stack.push(id);
+        } else {
+            let id = stack.pop().ok_or("unbalanced scopes")?;
+            hi_of[id as usize] = pos as u32;
+        }
+    }
+    let gap = |lo: usize, hi: usize, out: &mut Vec<(usize, usize)>| {
+        let mut i = lo;
+        while i < hi {
+            if matches!(instrs[i], Instr::Hint { .. }) {
+                out.push((i, i + 1));
+                i += 1;
+            } else {
+                let mut j = i + 1;
+                while j < hi && !matches!(instrs[j], Instr::Hint { .. }) {
+                    j += 1;
+                }
+                out.push((i, j));
+                i = j;
+            }
+        }
+    };
+    struct Tree<'t> {
+        lo: &'t [u32],
+        hi: &'t [u32],
+        first: &'t [u32],
+        next: &'t [u32],
+    }
+    fn cut(
+        id: usize,
+        t: &Tree<'_>,
+        gap: &dyn Fn(usize, usize, &mut Vec<(usize, usize)>),
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        const NIL: u32 = u32::MAX;
+        let (lo, hi) = (t.lo[id] as usize, t.hi[id] as usize);
+        if hi == lo {
+            return;
+        }
+        if t.first[id] == NIL {
+            out.push((lo, hi));
+            return;
+        }
+        let mut at = lo;
+        let mut k = t.first[id];
+        while k != NIL {
+            let ku = k as usize;
+            let (klo, khi) = (t.lo[ku] as usize, t.hi[ku] as usize);
+            if khi != klo {
+                if klo > at {
+                    gap(at, klo, out);
+                }
+                cut(ku, t, gap, out);
+                at = khi;
+            }
+            k = t.next[ku];
+        }
+        if hi > at {
+            gap(at, hi, out);
+        }
+    }
+    lap("tree", &mut stamps);
+    let tree = Tree {
+        lo: &lo_of,
+        hi: &hi_of,
+        first: &first,
+        next: &next,
+    };
+    // The root's children cut in parallel, stitched in order with the root's gaps.
+    let mut kids = Vec::new();
+    let mut k = first[0];
+    while k != NIL {
+        if hi_of[k as usize] != lo_of[k as usize] {
+            kids.push(k as usize);
+        }
+        k = next[k as usize];
+    }
+    let parts: Vec<Vec<(usize, usize)>> = kids
+        .par_iter()
+        .map(|&k| {
+            let mut out = Vec::new();
+            cut(k, &tree, &gap, &mut out);
+            out
+        })
+        .collect();
+    let mut leaves = Vec::with_capacity(instrs.len() / 4);
+    if first[0] == NIL {
+        leaves.push((0, instrs.len()));
+    } else {
+        let mut at = 0usize;
+        for (&k, part) in kids.iter().zip(parts) {
+            let klo = lo_of[k] as usize;
+            if klo > at {
+                gap(at, klo, &mut leaves);
+            }
+            leaves.extend(part);
+            at = hi_of[k] as usize;
+        }
+        if instrs.len() > at {
+            gap(at, instrs.len(), &mut leaves);
+        }
+    }
+    lap("leaf cut", &mut stamps);
+    let mask = mult_mask();
+    let mut per: Vec<(u128, Vec<u64>, [u32; NUM_CHIPS])> = leaves
+        .par_iter()
+        .with_min_len(256)
+        .map(|&(lo, hi)| derive_fast(&instrs[lo..hi], 0, 0, &absolute, &mask))
+        .collect();
+    // Each leaf's B3L / B2L row bases: the rows the leaves before it hold.
+    let (mut b3, mut b2) = (0u64, 0u64);
+    for p in per.iter_mut() {
+        p.1[1] = b3;
+        p.1[2] = b2;
+        b3 += p.2[compiler::chip::B3L] as u64;
+        b2 += p.2[compiler::chip::B2L] as u64;
+    }
+    lap("leaves derived", &mut stamps);
+    let mut romv: HashMap<u128, Arc<Body>> = HashMap::new();
+    let mut last_h: Option<u128> = None;
+    for p in &per {
+        // Runs of one body are the common case: one map visit a run.
+        if last_h == Some(p.0) {
+            continue;
+        }
+        last_h = Some(p.0);
+        romv.entry(p.0).or_insert_with(|| {
+            Arc::new(Body {
+                rows: p.2,
+                width: [0; NUM_CHIPS],
+                cst: Default::default(),
+                word: Default::default(),
+                n_words: 0,
+                val0: 0,
+                n_instrs: 0,
+                label: "",
+            })
+        });
+    }
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+    while i < per.len() {
+        let (h, w0, _) = &per[i];
+        let mut count = 1usize;
+        let mut stride: Vec<i64> = vec![0; w0.len()];
+        if i + 1 < per.len() && per[i + 1].0 == *h {
+            let d: Vec<i64> = per[i + 1]
+                .1
+                .iter()
+                .zip(w0)
+                .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
+                .collect();
+            let fits = |q: usize, ws: &[u64]| {
+                ws.iter()
+                    .zip(w0)
+                    .zip(&d)
+                    .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
+            };
+            if fits(1, &per[i + 1].1) {
+                stride = d.clone();
+                count = 2;
+                while i + count < per.len()
+                    && per[i + count].0 == *h
+                    && fits(count, &per[i + count].1)
+                {
+                    count += 1;
+                }
+            }
+        }
+        entries.push(Entry {
+            body: *h,
+            first_seg: i,
+            count: count as u32,
+            seg_stride: 1,
+            base: w0.clone(),
+            stride,
+        });
+        i += count;
+    }
+    lap("rom + entries", &mut stamps);
+    let pages = layout(&entries, &romv);
+    lap("layout", &mut stamps);
+    let seg_body: Vec<u128> = per.iter().map(|p| p.0).collect();
+    let mut order = page_order(&entries, &romv, &pages, &seg_body);
+    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    lap("page order", &mut stamps);
+    eprintln!(
+        "PAGED L1 STAGES: {} leaves {} bodies {} entries | {}",
+        per.len(),
+        romv.len(),
+        entries.len(),
+        stamps
+            .iter()
+            .map(|(n, t)| format!("{n} @{t:.3}s"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(order)
+}
+
+/// [`derive`]'s copy a only: the leaf relocated once and compiled once (unpadded), digested over
+/// its non-multiplicity cells; its words and its rows per chip.
+fn derive_fast(
+    seg: &[Instr],
+    b3: usize,
+    b2: usize,
+    absolute: &[bool],
+    mask: &[Vec<bool>; NUM_CHIPS],
+) -> (u128, Vec<u64>, [u32; NUM_CHIPS]) {
+    let mut wr: Vec<u64> = Vec::new();
+    let mut tmp = Vec::new();
+    for ins in seg {
+        tmp.clear();
+        ins.writes_into(&mut tmp);
+        wr.extend(tmp.iter().map(|a| a.0));
+    }
+    wr.sort_unstable();
+    wr.dedup();
+    let a_lo = wr.first().copied().unwrap_or(0);
+    let mut ext_map = HashMap::new();
+    let mut ext = Vec::new();
+    let mut na = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 0, 0);
+    let mut vals: Vec<u64> = Vec::new();
+    let mut k = 0u64;
+    for (ins, a) in seg.iter().zip(&mut na) {
+        if let (Instr::Const { out, value, .. }, Instr::Const { value: va, .. }) = (ins, a) {
+            if out.0 == 0 || absolute.get(out.0 as usize).copied().unwrap_or(false) {
+                continue;
+            }
+            for j in 0..4 {
+                vals.push(canon(&value[j]));
+                va[j] = FE::from(VB + 4 * k + j as u64);
+            }
+            k += 1;
+        }
+    }
+    let ga = compiler::emit_rows(&na, 0, 0).into_array();
+    // Two multiply-rotate lanes (128 bits): a cache key over host-derived cells, PoC.
+    let (mut h0, mut h1) = (0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4fu64);
+    let mut mix = |v: u64| {
+        h0 = (h0 ^ v).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(31);
+        h1 = (h1 ^ v.rotate_left(23))
+            .wrapping_mul(0xc4ce_b9fe_1a85_ec53)
+            .rotate_left(27);
+    };
+    let mut rows = [0u32; NUM_CHIPS];
+    for (c, g) in ga.iter().enumerate() {
+        let (w, r) = (g.width, g.real_rows);
+        rows[c] = r as u32;
+        mix(r as u64 ^ ((c as u64) << 56));
+        for row in 0..r {
+            for col in 0..w {
+                if !mask[c][col] {
+                    mix(canon(&g.data[row * w + col]));
+                }
+            }
+        }
+    }
+    let h = ((h0 as u128) << 64) | h1 as u128;
+    let mut words = vec![a_lo, b3 as u64, b2 as u64];
+    words.extend_from_slice(&ext);
+    words.extend_from_slice(&vals);
+    (h, words, rows)
+}
+
+/// PoC (piece 5 on the card): the page order the prover applies to level 1, set by the walk's
+/// thread once the program is paged and read by the fill to gather the records the same way.
+static PAGED: Mutex<Option<Arc<Vec<Vec<u32>>>>> = Mutex::new(None);
+/// PoC A/B arm: derive the order but leave level 1 in emission order (prices the schedule alone).
+const SCHEDULE_ONLY: bool = false;
+
+/// PoC: level 1's program paged in place of its emission order, from the census marks its walk
+/// recorded: every chip's real rows placed by the host layout, except `B3L` (kept in emission
+/// order: its head values come from the lean fill in emission order). The order is kept for
+/// [`page_records`]. Returns the seconds of the schedule, layout + order, and the permute.
+pub(crate) fn page_program(
+    program: &mut compiler::LfmProgram,
+    marks: Vec<(usize, &'static str, bool)>,
+) -> Result<(f64, f64, f64), String> {
+    let t = Instant::now();
+    let rom: Rom = Mutex::new(HashMap::new());
+    let mask = mult_mask();
+    let instrs = std::mem::take(&mut program.instrs);
+    let d = schedule_from(instrs, marks, 0.0, 0.0, &rom, &mask, false);
+    let d = match d {
+        Ok(d) => d,
+        Err(e) => return Err(format!("paged level 1: {e}")),
+    };
+    let Derived { sched, instrs, .. } = d;
+    program.instrs = instrs;
+    let sched_s = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    let romv: HashMap<u128, Arc<Body>> = rom
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|b| (k, b)))
+        .collect();
+    let pages = layout(&sched.entries, &romv);
+    let mut order = page_order(&sched.entries, &romv, &pages, &sched.seg_body);
+    order[compiler::chip::B3L] = (0..order[compiler::chip::B3L].len() as u32).collect();
+    let order_s = t.elapsed().as_secs_f64();
+    if SCHEDULE_ONLY {
+        return Ok((sched_s, order_s, 0.0));
+    }
+    let t = Instant::now();
+    let groups = std::mem::replace(
+        &mut program.groups,
+        compiler::emit_rows(&[], 0, 0).take_groups(),
+    );
+    let arr = groups.into_array_owned();
+    let paged: Vec<compiler::ColumnGroup> = arr
+        .into_par_iter()
+        .enumerate()
+        .map(|(c, g)| {
+            if c == compiler::chip::B3L || g.real_rows == 0 {
+                g
+            } else {
+                permute_group(&g, &order[c])
+            }
+        })
+        .collect();
+    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
+        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
+    program.groups = compiler::LfmColumnGroups::from_array(paged);
+    *PAGED.lock().unwrap() = Some(Arc::new(order));
+    Ok((sched_s, order_s, t.elapsed().as_secs_f64()))
+}
+
+/// PoC: drop a kept order (a verifier has no records to gather).
+pub(crate) fn clear_paged() {
+    *PAGED.lock().unwrap() = None;
+}
+
+/// PoC: keep `order` for [`page_records`].
+pub(crate) fn set_paged(order: Arc<Vec<Vec<u32>>>) {
+    *PAGED.lock().unwrap() = Some(order);
+}
+
+/// PoC: level 1's records gathered by the order [`page_program`] kept (taken: once a prove).
+pub(crate) fn page_records(records: &mut super::executor::LfmRecords) -> f64 {
+    let Some(order) = PAGED.lock().unwrap().take() else {
+        return 0.0;
+    };
+    let t = Instant::now();
+    fn gather<T: Clone + Send + Sync>(v: &mut Vec<T>, o: &[u32]) {
+        if !o.is_empty() && v.len() == o.len() {
+            let g: Vec<T> = o.par_iter().map(|&i| v[i as usize].clone()).collect();
+            *v = g;
+        }
+    }
+    use compiler::chip;
+    rayon::scope(|s| {
+        s.spawn(|_| gather(&mut records.balu, &order[chip::BALU]));
+        s.spawn(|_| gather(&mut records.xalu, &order[chip::XALU]));
+        s.spawn(|_| gather(&mut records.select, &order[chip::SELECT]));
+        s.spawn(|_| gather(&mut records.lanes, &order[chip::LANES]));
+        s.spawn(|_| gather(&mut records.hint, &order[chip::HINT]));
+        s.spawn(|_| gather(&mut records.public, &order[chip::PUBLIC]));
+        s.spawn(|_| gather(&mut records.mux, &order[chip::MUX]));
+    });
+    *PAGED_BITDEC.lock().unwrap() = Some(Arc::clone(&order));
+    t.elapsed().as_secs_f64()
+}
+
+/// PoC: the order `LFM_BITDEC`'s values take once folded to one word a row (one 8-byte gather
+/// instead of a 66-cell one), taken by `chip_records::LfmChipValues::take`.
+static PAGED_BITDEC: Mutex<Option<Arc<Vec<Vec<u32>>>>> = Mutex::new(None);
+
+/// PoC: `values` (BITDEC's, one word a row) gathered by the kept order, if any.
+pub(crate) fn page_bitdec_values(values: Vec<u64>) -> Vec<u64> {
+    match PAGED_BITDEC.lock().unwrap().take() {
+        Some(order) if order[compiler::chip::BITDEC].len() == values.len() => order
+            [compiler::chip::BITDEC]
+            .par_iter()
+            .map(|&i| values[i as usize])
+            .collect(),
+        _ => values,
+    }
+}
+
+/// `group`'s real rows placed by `order` (`order[i]` = the source row of row `i`), padding rows
+/// copied as they are.
+pub(crate) fn permute_group(group: &compiler::ColumnGroup, order: &[u32]) -> compiler::ColumnGroup {
+    let w = group.width;
+    let mut data = Vec::with_capacity(group.data.len());
+    // SAFETY-free form: fill every cell (the real part by gather, the padding by copy).
+    data.resize(group.data.len(), FE::zero());
+    let real = order.len() * w;
+    data[..real]
+        .par_chunks_mut(w.max(1))
+        .zip(order.par_iter())
+        .for_each(|(out, &o)| {
+            let o = o as usize * w;
+            out.copy_from_slice(&group.data[o..o + w]);
+        });
+    data[real..].copy_from_slice(&group.data[real..]);
+    compiler::ColumnGroup {
+        width: w,
+        real_rows: group.real_rows,
+        padded_rows: group.padded_rows,
+        data,
+    }
+}
+
+/// `group`'s columns with its real rows taken through `order` (the paged form of
+/// `wlfm::group_columns_tiled_par`: tiles of rows, each tile writing its rows of every column),
+/// zero padded to `padded_rows`.
+pub(crate) fn columns_paged(group: &compiler::ColumnGroup, order: &[u32]) -> Vec<Vec<FE>> {
+    const TILE: usize = 1 << 12;
+    let (w, real, padded) = (group.width, order.len(), group.padded_rows);
+    if w == 0 {
+        return Vec::new();
+    }
+    let mut columns: Vec<Vec<FE>> = (0..w).map(|_| vec![FE::zero(); padded]).collect();
+    let mut tiles: Vec<Vec<&mut [FE]>> = (0..real.div_ceil(TILE))
+        .map(|_| Vec::with_capacity(w))
+        .collect();
+    for column in columns.iter_mut() {
+        for (t, cells) in column[..real].chunks_mut(TILE).enumerate() {
+            tiles[t].push(cells);
+        }
+    }
+    tiles.into_par_iter().enumerate().for_each(|(t, mut outs)| {
+        let rows = &order[t * TILE..((t + 1) * TILE).min(real)];
+        for (i, &r) in rows.iter().enumerate() {
+            let row = &group.data[r as usize * w..(r as usize + 1) * w];
+            for (column, out) in outs.iter_mut().enumerate() {
+                out[i] = row[column];
+            }
+        }
+    });
+    columns
+}
+
+#[cfg(test)]
+/// The level-1 program as the PROVER builds it (production emission, the parallel compile, the
+/// admission validator in emission order), with its walk and compile seconds.
+fn prover_program(
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+) -> Result<(compiler::LfmProgram, f64, f64), String> {
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = super::whir_block::verifier_presets(format);
+    let opts = presets.base_options.clone();
+    let plan = super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement.view(),
+        super::whir_block::PreparedRootsFrom::Commit,
+        None,
+        false,
+    )?;
+    let (program, _, (walk, compiled)) = plan.closed_block_program_marked_timed(true)?;
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    Ok((program, walk, compiled))
+}
+
 fn vm_hwm_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1717,6 +2326,250 @@ mod tests {
         assert!(
             fails.is_empty(),
             "blocks whose evaluation differs: {fails:?}"
+        );
+    }
+
+    /// Piece 5, the binding check on the prover's own rows. Per job: the host schedule and layout,
+    /// the PROVER's level-1 program (production walk, parallel compile, validator), its rows checked
+    /// equal to the host's emission rows, permuted by the page order, and the host evaluation
+    /// compared with the MLE of the prover's paged columns at a random point per chip (every
+    /// non-multiplicity column). Two controls: the prover's UNPAGED columns must differ from the
+    /// host's evaluation, and the admission validator is run on the paged program (B3L check 10
+    /// reads the tag as the row ordinal). Prints the prover-side costs of paging.
+    #[test]
+    #[ignore = "design B piece 5 (paged level 1): needs DBH_JOBS; box CPU only"]
+    fn designb_paged() {
+        let jobs = read_jobs();
+        let mask = mult_mask();
+        let rom: Rom = Mutex::new(HashMap::new());
+        let mut fails = Vec::new();
+        for (block, elf_path, proof) in &jobs {
+            let block = *block;
+            let elf = std::fs::read(elf_path).expect("elf");
+            let st = statement_of(std::path::Path::new(proof));
+            let d = schedule_of(&elf, &st, &rom, &mask, false).expect("schedule_of");
+            let romg = rom.lock().unwrap();
+            let romv: HashMap<u128, Arc<Body>> = d
+                .sched
+                .seg_body
+                .iter()
+                .map(|h| (*h, romg[h].clone().expect("a used body is held")))
+                .collect();
+            drop(romg);
+            let entries = &d.sched.entries;
+            let t = Instant::now();
+            let pages = layout(entries, &romv);
+            let lay_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let order = page_order(entries, &romv, &pages, &d.sched.seg_body);
+            let ord_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let (program, walk, compiled) = prover_program(&elf, &st).expect("prover program");
+            let prog_s = t.elapsed().as_secs_f64();
+            // (1) The prover's rows in emission order equal the host's emission rows.
+            let mut host_rows = compiler::emit_rows(&d.instrs, 0, 0);
+            let host_rows = host_rows.take_groups();
+            let ha = host_rows.as_array();
+            let pa = program.groups.as_array();
+            let mut same_chips = 0;
+            for c in 0..NUM_CHIPS {
+                let (h, p) = (ha[c], pa[c]);
+                let n = h.real_rows * h.width;
+                if h.real_rows == p.real_rows && h.width == p.width && h.data[..n] == p.data[..n] {
+                    same_chips += 1;
+                }
+            }
+            // Every order is a permutation of the chip's real rows.
+            for c in 0..NUM_CHIPS {
+                assert_eq!(order[c].len(), pa[c].real_rows, "{block}: chip {c} order");
+                let mut seen = vec![false; order[c].len()];
+                for &o in &order[c] {
+                    assert!(
+                        !std::mem::replace(&mut seen[o as usize], true),
+                        "{block}: chip {c} row twice"
+                    );
+                }
+            }
+            // (2) The prover's columns paged.
+            let t = Instant::now();
+            let paged: Vec<compiler::ColumnGroup> = (0..NUM_CHIPS)
+                .map(|c| permute_group(pa[c], &order[c]))
+                .collect();
+            let perm_ms = t.elapsed().as_secs_f64() * 1e3;
+            let pad_nonzero: usize = (0..NUM_CHIPS)
+                .map(|c| {
+                    let g = &paged[c];
+                    g.data[g.real_rows * g.width..]
+                        .iter()
+                        .filter(|v| **v != FE::zero())
+                        .count()
+                })
+                .sum();
+            // (3) Host evaluation against the MLE of the prover's paged (and unpaged) columns.
+            let points: Vec<Vec<FEE>> = (0..NUM_CHIPS)
+                .map(|c| random_point(log2_ceil(pa[c].real_rows), block ^ (c as u64 * 7919) ^ 0x5a))
+                .collect();
+            let mle = |g: &compiler::ColumnGroup, r: &[FEE]| -> Vec<FEE> {
+                let eq = multilinear::eq::eq_evals(r);
+                let w = g.width;
+                (0..w)
+                    .into_par_iter()
+                    .map(|col| {
+                        let mut acc = FEE::zero();
+                        for i in 0..g.real_rows {
+                            let v = &g.data[i * w + col];
+                            if *v != FE::zero() {
+                                acc += v * &eq[i];
+                            }
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let t = Instant::now();
+            let host: Vec<Vec<FEE>> = (0..NUM_CHIPS)
+                .into_par_iter()
+                .map(|c| {
+                    if pages[c].is_empty() {
+                        vec![FEE::zero(); pa[c].width]
+                    } else {
+                        eval_chip(c, entries, &pages[c], &romv, &points[c], pa[c].width)
+                    }
+                })
+                .collect();
+            let eval_ms = t.elapsed().as_secs_f64() * 1e3;
+            let (mut eq_paged, mut eq_unpaged, mut ncols) = (0usize, 0usize, 0usize);
+            let mut bad = Vec::new();
+            for c in 0..NUM_CHIPS {
+                if pa[c].real_rows == 0 {
+                    continue;
+                }
+                let got_p = mle(&paged[c], &points[c]);
+                let got_u = mle(pa[c], &points[c]);
+                let mut b = 0;
+                for col in 0..pa[c].width {
+                    if mask[c][col] {
+                        continue;
+                    }
+                    ncols += 1;
+                    if got_p[col] == host[c][col] {
+                        eq_paged += 1;
+                    } else {
+                        b += 1;
+                    }
+                    if got_u[col] == host[c][col] {
+                        eq_unpaged += 1;
+                    }
+                }
+                if b > 0 {
+                    bad.push(format!("{}:{b}", CHIP_NAMES[c]));
+                }
+            }
+            // (3b) Fused-gather costs (what a production prover adds if it gathers in passes it
+            // already makes): the build's row-major -> column transpose (`group_columns_tiled_par`,
+            // the evaluated / packed prefix) in emission order vs through the page order; and a
+            // records-sized buffer per chip (value words a row) copied in order vs gathered.
+            let timing = std::env::var("DBH_TIME").is_ok_and(|v| v == "1");
+            let mut fused = String::new();
+            if timing {
+                let vals: [usize; NUM_CHIPS] = [0, 4, 12, 17, 1, 4, 1, 1, 16, 4, 0, 0, 0];
+                let best = |f: &dyn Fn()| {
+                    let mut b = f64::MAX;
+                    for _ in 0..3 {
+                        let t = Instant::now();
+                        f();
+                        b = b.min(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    b
+                };
+                let tr_base = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let g = pa[c];
+                        std::hint::black_box(super::super::wlfm::group_columns_tiled_par(
+                            &g.data,
+                            g.width,
+                            0..g.real_rows,
+                            g.padded_rows,
+                        ));
+                    }
+                });
+                let tr_paged = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        std::hint::black_box(columns_paged(pa[c], &order[c]));
+                    }
+                });
+                let bufs: Vec<Vec<u64>> = (0..NUM_CHIPS)
+                    .map(|c| (0..(pa[c].real_rows * vals[c]) as u64).collect())
+                    .collect();
+                let rec_copy = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let n = vals[c];
+                        let mut out = vec![0u64; bufs[c].len()];
+                        if n > 0 {
+                            out.par_chunks_mut(n * 4096)
+                                .zip(bufs[c].par_chunks(n * 4096))
+                                .for_each(|(o, i)| o.copy_from_slice(i));
+                        }
+                        std::hint::black_box(out);
+                    }
+                });
+                let rec_gather = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let n = vals[c];
+                        let mut out = vec![0u64; bufs[c].len()];
+                        if n > 0 {
+                            out.par_chunks_mut(n)
+                                .zip(order[c].par_iter())
+                                .for_each(|(o, &r)| {
+                                    let r = r as usize * n;
+                                    o.copy_from_slice(&bufs[c][r..r + n]);
+                                });
+                        }
+                        std::hint::black_box(out);
+                    }
+                });
+                fused = format!(
+                    " | fused: prefix transpose {tr_base:.1} -> {tr_paged:.1} ms (+{:.1}), records copy \
+                     {rec_copy:.1} -> gather {rec_gather:.1} ms (+{:.1})",
+                    tr_paged - tr_base,
+                    rec_gather - rec_copy
+                );
+            }
+            // (4) Admission on the paged program.
+            let rows: Vec<usize> = (0..NUM_CHIPS).map(|c| pa[c].real_rows).collect();
+            let padded: Vec<usize> = (0..NUM_CHIPS).map(|c| pa[c].padded_rows).collect();
+            let mut program = program;
+            let arr: [compiler::ColumnGroup; NUM_CHIPS] =
+                paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
+            program.groups = compiler::LfmColumnGroups::from_array(arr);
+            let admitted = match super::super::validator::validate(&program) {
+                Ok(()) => "admitted".to_string(),
+                Err(e) => format!("refused {e:?}"),
+            };
+            let npages: usize = pages.iter().map(Vec::len).sum();
+            let ok = eq_paged == ncols && same_chips == NUM_CHIPS && eq_unpaged < ncols;
+            if !ok {
+                fails.push(block);
+            }
+            println!(
+                "PAGED BLOCK {block}: prover rows = host emission rows on {same_chips} / {NUM_CHIPS} chips | \
+                 host eval = prover PAGED columns {eq_paged} / {ncols} {} | control: = UNPAGED columns \
+                 {eq_unpaged} / {ncols} | bad {} | real rows {rows:?} padded {padded:?} pad nonzero cells \
+                 {pad_nonzero} | entries {} pages {npages} | paged admission: {admitted} | costs: schedule \
+                 (bridge: plan {:.3}s emit {:.3}s tpl {:.3}s) layout {lay_ms:.1} ms order {ord_ms:.1} ms \
+                 permute prefix {perm_ms:.1} ms host eval {eval_ms:.1} ms | prover program {prog_s:.3}s \
+                 (walk {walk:.3}s compile {compiled:.3}s){fused}",
+                if eq_paged == ncols { "PASS" } else { "FAIL" },
+                bad.join(","),
+                entries.len(),
+                d.plan_s,
+                d.emit_s,
+                d.tpl_s,
+            );
+        }
+        assert!(
+            fails.is_empty(),
+            "blocks that fail the paged binding: {fails:?}"
         );
     }
 

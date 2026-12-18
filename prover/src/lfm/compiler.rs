@@ -464,6 +464,58 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 /// One chip's slices joined into its group, padded: each cell copied once, in
 /// parallel, into the group's one buffer.
 #[cfg(feature = "parallel")]
+std::thread_local! {
+    /// PoC (design B piece 5): the page order the next parallel compile on this thread joins its
+    /// rows in (`order[chip][row]` = the emission row placed at `row`).
+    static PAGED_JOIN: std::cell::RefCell<Option<Vec<(usize, &'static str, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// PoC: the next [`compile_parallel_beside`] on this thread pages level 1: the page order derived
+/// from these census marks beside its row pass, and its join in that order.
+pub(crate) fn set_paged_marks(marks: Vec<(usize, &'static str, bool)>) {
+    PAGED_JOIN.with(|p| *p.borrow_mut() = Some(marks));
+}
+
+/// [`join_slices`] with the real rows placed by `order` (row `i` takes emission row `order[i]`):
+/// the same one copy of each cell, read through the order.
+fn join_slices_paged(slices: Vec<ColumnGroupBuilder>, order: &[u32]) -> ColumnGroup {
+    use rayon::prelude::*;
+    let width = slices[0].width;
+    let real_rows: usize = slices.iter().map(|b| b.real_rows).sum();
+    if width == 0 || order.len() != real_rows {
+        return join_slices(slices);
+    }
+    let padded = padded_rows(real_rows);
+    // Row ends of the slices: one lookup a row, then the row copied whole.
+    let ends: Vec<usize> = slices
+        .iter()
+        .scan(0usize, |at, b| {
+            *at += b.real_rows;
+            Some(*at)
+        })
+        .collect();
+    let mut data = vec![FE::zero(); padded * width];
+    data[..real_rows * width]
+        .par_chunks_mut(width * 256)
+        .enumerate()
+        .for_each(|(chunk, out)| {
+            for (j, row) in out.chunks_exact_mut(width).enumerate() {
+                let src = order[chunk * 256 + j] as usize;
+                let k = ends.partition_point(|&end| end <= src);
+                let b = &slices[k];
+                let local = src + b.real_rows - ends[k];
+                row.copy_from_slice(&b.data[local * width..(local + 1) * width]);
+            }
+        });
+    ColumnGroup {
+        width,
+        real_rows,
+        padded_rows: padded,
+        data,
+    }
+}
+
 fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     use rayon::prelude::*;
     let width = slices[0].width;
@@ -549,9 +601,17 @@ pub(crate) fn compile_parallel_beside<T: Send>(
     });
     drop(read_counts);
     let multiplicities = t.elapsed().as_secs_f64();
+    let paged_marks = PAGED_JOIN.with(|p| p.borrow_mut().take());
     let (groups, beside) = std::thread::scope(|scope| {
         let instrs = &instrs;
         let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
+        let order_job = paged_marks.map(|marks| {
+            scope.spawn(move || {
+                let t = std::time::Instant::now();
+                let order = super::designb_host::order_fast(instrs, &marks, num_addrs);
+                (order, t.elapsed().as_secs_f64())
+            })
+        });
         let t = std::time::Instant::now();
         // Pass 2: each slice's rows from where its ordinal-bound group starts.
         let counts: Vec<(usize, usize)> = instrs
@@ -591,7 +651,39 @@ pub(crate) fn compile_parallel_beside<T: Send>(
                 by_chip[chip].push(builder);
             }
         }
-        let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
+        let paged = order_job.and_then(|h| {
+            let t = std::time::Instant::now();
+            let (order, secs) = h
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            eprintln!(
+                "PAGED L1: schedule + order {secs:.3}s beside the row pass (waited {:.3}s)",
+                t.elapsed().as_secs_f64()
+            );
+            match order {
+                Ok(order) => Some(std::sync::Arc::new(order)),
+                Err(e) => {
+                    eprintln!("PAGED L1: no order ({e}): emission order kept");
+                    None
+                }
+            }
+        });
+        let t_join = std::time::Instant::now();
+        let joined: Vec<ColumnGroup> = by_chip
+            .into_iter()
+            .enumerate()
+            .map(|(c, slices)| match &paged {
+                Some(order) => join_slices_paged(slices, &order[c]),
+                None => join_slices(slices),
+            })
+            .collect();
+        if let Some(order) = &paged {
+            eprintln!(
+                "PAGED L1: paged join {:.3}s",
+                t_join.elapsed().as_secs_f64()
+            );
+            super::designb_host::set_paged(std::sync::Arc::clone(order));
+        }
         let groups = GroupBuilders::groups_from(joined);
         LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
         let beside = beside.map(|h| {
