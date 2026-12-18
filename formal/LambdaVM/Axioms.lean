@@ -232,3 +232,19 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Ensembles.Machine.access_staged
 #print axioms LambdaVM.Ensembles.Machine.pages_staged
 #print axioms LambdaVM.Ensembles.Machine.rows_correct
+-- A memory read sees the last write.
+#print axioms LambdaVM.MemChain.Sorted.read_sees_last_write
+#print axioms LambdaVM.MemChain.checkAccesses_lawful
+#print axioms LambdaVM.MEM_LOAD8.mem_tokens
+#print axioms LambdaVM.MEM_STORE8.mem_tokens
+#print axioms LambdaVM.MEM_LOADW.mem_tokens
+#print axioms LambdaVM.MEM_STOREW.mem_tokens
+#print axioms LambdaVM.MEM_LOAD2W.mem_tokens
+#print axioms LambdaVM.MEM_STORE2W.mem_tokens
+#print axioms LambdaVM.MEMW_W.mem_tokens
+#print axioms LambdaVM.PAGE_W.mem_tokens
+#print axioms LambdaVM.PAGE_W.private_mem_tokens
+#print axioms LambdaVM.PAGE_W.zero_mem_tokens
+#print axioms LambdaVM.Ensembles.MemFile.read_sees_last_write
+#print axioms LambdaVM.Ensembles.Machine.onlyMemUsers
+#print axioms LambdaVM.Ensembles.Machine.memory_read_sees_last_write

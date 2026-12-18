@@ -444,9 +444,18 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   an access's consumed timestamp is below the produced one on naturals
   (`NoWrap`; the AIR bounds a row's step and the verifier the rows), that
   MEMW_W's requesters send words, and the page tables' preprocessed columns.
-  The page tables are a list with names of their own (`PagesNamed`). What is
-  not here yet is the memory's analogue of `read_sees_last_write`: that the
-  token a load consumes is the last one stored at that address.
+  The page tables are a list with names of their own (`PagesNamed`).
+- `LambdaVM/Buses/MemChain.lean` and `Ensembles/MemFile.lean` — what balance on
+  `MEM_WORD` means: **a memory read sees the last write**. `MemChain` is
+  `RegChain` for word tokens: the register is the address, the clock the
+  timestamp. `MemFile` gives each table's row its tokens (a page row mints one
+  and consumes the last, an access row makes one access a `MemWord.check`, two
+  when it spans two words), shows they sort the row's interactions, and applies
+  `TokenChain.consumes_latest`. `Machine.memory_read_sees_last_write` is that
+  at the machine ensemble: no token produced at an address lies strictly
+  between the one an access consumes and the one it produces. Assumed: `NoWrap`
+  again, and one initial token an address, which is the verifier's check that
+  the page tables' offsets are distinct and the tables do not overlap.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.

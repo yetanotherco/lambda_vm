@@ -33,6 +33,7 @@ public import LambdaVM.Buses.Memw
 public import LambdaVM.Buses.Reg
 public import LambdaVM.Buses.TokenChain
 public import LambdaVM.Buses.RegChain
+public import LambdaVM.Buses.MemChain
 public import LambdaVM.Tables.MemwR
 public import LambdaVM.Tables.Register
 public import LambdaVM.Buses.Cpu32
@@ -58,6 +59,7 @@ public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Ensembles.RegFile
 public import LambdaVM.Ensembles.MemoryParts
+public import LambdaVM.Ensembles.MemFile
 public import LambdaVM.Ensembles.Machine
 public import LambdaVM.Verifier.LogUp
 public import LambdaVM.Verifier.Commit

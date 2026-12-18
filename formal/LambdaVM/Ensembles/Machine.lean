@@ -3,6 +3,7 @@ module
 public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegFile
 public import LambdaVM.Ensembles.MemoryParts
+public import LambdaVM.Ensembles.MemFile
 
 @[expose] public section
 
@@ -36,6 +37,11 @@ was vouched for. `REG` comes after `MEMORY`, since a loaded value goes to a regi
 
 `BRANCH` finishes last. A CPU row pulls it under `branch_cond`, which is a bit only once
 `ALU` has answered a comparison of two register values that `REG` says are words.
+
+## A read sees the last write
+
+On both token buses: `read_sees_last_write` for a register, `memory_read_sees_last_write` for
+a word of RAM (`Ensembles/RegFile.lean`, `Ensembles/MemFile.lean`).
 -/
 
 namespace LambdaVM.Ensembles.Machine
@@ -1362,5 +1368,103 @@ theorem read_sees_last_write (witness : EnsembleWitness (ensemble prog hprog tsB
     (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
     ((Balance.logUpUpTo muMax).balancedInteractions_of_balanced _ (hfit _ hmem) (hb _ hmem))
     hts hinit hacc ht hreg hlt
+
+lemma memWord_not_mem_modelChannels :
+    MemWord.channelC ∉ (Buses.modelChannels : List (RawChannel (F p))) := by
+  intro h
+  have := List.mem_map_of_mem (f := RawChannel.name) h
+  revert this
+  decide
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma memWord_not_mem_regChannels :
+    MemWord.channelC ∉ (RegFile.channels prog : List (RawChannel (F p))) := by
+  intro h
+  have h' : "MEM_WORD" ∈ (["DECODE", "ALU", "CPU32", "MEMORY", "BRANCH", "IS_HALF", "ECALL",
+      "REG", "ARE_BYTES", "MEMW_READ", "MEMW"] : List String) :=
+    List.mem_map_of_mem (f := RawChannel.name) h
+  revert h'
+  decide
+
+/-- No table of the machine but the memory's is on `MEM_WORD`. -/
+theorem onlyMemUsers :
+    MemFile.OnlyUsers pages (ensemble prog hprog tsBase finalPcTs pages hpages) := by
+  refine MemFile.onlyUsers_of ?_ ?_
+  · intro c hc
+    rcases List.mem_append.mp hc with hc | hc
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> simp [ensemble]
+    · exact List.mem_append_right _ hc
+  have static : ∀ {c : Component (F p)}, c.circuit.channelsWithGuarantees = [] →
+      (∀ ch ∈ c.circuit.channelsWithRequirements, ch ≠ MemWord.channelC) →
+      c ∈ MemFile.users pages ∨ MemWord.channelC ∉ c.circuit.channels := by
+    intro c hg hr
+    refine .inr fun h => ?_
+    simp only [GeneralFormalCircuit.channels, hg, List.nil_append] at h
+    exact hr _ h rfl
+  have chip : ∀ {c : Component (F p)}, c.circuit.channels ⊆ Buses.modelChannels →
+      c ∈ MemFile.users pages ∨ MemWord.channelC ∉ c.circuit.channels :=
+    fun hsub => .inr fun h => memWord_not_mem_modelChannels (hsub h)
+  have reg : ∀ {c : Component (F p)}, c ∈ users prog hprog tsBase finalPcTs →
+      c ∈ MemFile.users pages ∨ MemWord.channelC ∉ c.circuit.channels :=
+    fun hc => .inr fun h => memWord_not_mem_regChannels
+      ((RegFile.ensemble prog hprog tsBase finalPcTs).tables_channels _ hc h)
+  intro c hc
+  rcases List.mem_append.mp hc with hc | hc
+  swap
+  · exact .inl (List.mem_append_right _ hc)
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · refine static (pushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [pushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  iterate 5
+    refine static (countedPushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [countedPushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  · refine static (pushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [pushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  · refine static (countedPushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [countedPushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  · exact chip (Buses.subset_modelChannels Buses.lt_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.eq_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.shift_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.bytewise_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.mul_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.dvrm_canonical)
+  · exact chip (Buses.subset_modelChannels Buses.branch_canonical)
+  iterate 4 exact reg (by simp [users])
+  · refine static (countedPushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [countedPushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  all_goals exact .inl (by simp [MemFile.users])
+
+variable (prog hprog tsBase finalPcTs pages hpages) in
+/-- **A memory read sees the last write**, in the machine: every access to a word consumes
+the latest token produced at its address before. The hypothesis is the one
+`MemFile.read_sees_last_write` leaves: one initial token an address. -/
+theorem memory_read_sees_last_write
+    (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs pages hpages))
+    (ha : witness.Assumptions) (hc : witness.Constraints)
+    (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
+    (hb : witness.Balanced (Balance.logUpUpTo muMax))
+    (hinit : ∀ r T, (MemFile.witnessTokens (MemFile.tokens pages) witness).inits.countP
+      (TokenChain.below MemChain.addr MemChain.clock r T) ≤ 1)
+    {a : TokenChain.Access (MemWord.Msg (F p))}
+    (hacc : a ∈ (MemFile.witnessTokens (MemFile.tokens pages) witness).accs)
+    {t : MemWord.Msg (F p)}
+    (ht : t ∈ (MemFile.witnessTokens (MemFile.tokens pages) witness).produced)
+    (haddr : MemChain.addr t = MemChain.addr a.new)
+    (hlt : MemChain.clock t < MemChain.clock a.new) :
+    MemChain.clock t ≤ MemChain.clock a.old :=
+  have hmem : MemWord.channelC ∈ (ensemble prog hprog tsBase finalPcTs pages hpages).channels := by
+    simp [ensemble, channels]
+  MemFile.read_sees_last_write rfl hpages onlyMemUsers witness ha
+    (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
+    ((Balance.logUpUpTo muMax).balancedInteractions_of_balanced _ (hfit _ hmem) (hb _ hmem))
+    hinit hacc ht haddr hlt
 
 end LambdaVM.Ensembles.Machine
