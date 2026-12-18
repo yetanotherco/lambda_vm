@@ -7,6 +7,7 @@ public import LambdaVM.Tables.Bytewise
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
 public import LambdaVM.Tables.Branch
+public import LambdaVM.Tables.KeccakRound
 public import LambdaVM.Tables.KeccakRc
 public import LambdaVM.Buses.Keccak
 public import LambdaVM.Tables.LocalBytes
@@ -25,7 +26,7 @@ under one name and no ensemble can hold the chips that disagree about it.
 
 Nothing said so until somebody wrote the ensemble that crossed them. This file says it here.
 `modelChannels` is the one spelling the model agrees on for each bus; `Canonical` says a
-channel list only holds those. The seven chips are checked below, so a chip that moves a pull
+channel list only holds those. The eight chips are checked below, so a chip that moves a pull
 between `pullIf` and `pullUpTo` without the rest of the model moving with it fails `lake build`
 here, at the chip, instead of at the next ensemble somebody writes.
 
@@ -52,7 +53,7 @@ def modelChannels : List (RawChannel (F p)) :=
   , Msb16.counted muMax     -- "MSB16"
   , Zero.counted muMax ]    -- "ZERO"
 
-/-- What an ensemble over all seven chips would have to discharge as `unique_channel_names`.
+/-- What an ensemble over all eight chips would have to discharge as `unique_channel_names`.
 Decided on the names, which are strings; no channel is ever compared to another. -/
 theorem modelChannels_unique_names : (modelChannels.map (·.name)).Nodup := by
   decide
@@ -86,7 +87,7 @@ macro "canonical_channels" : tactic =>
       | done
       | fail "canonical_channels: the head of this list is not its bus's modelChannels entry"))
 
-/-! ## The seven chips -/
+/-! ## The eight chips -/
 
 theorem lt_canonical       : Canonical LT.circuit.channels       := by canonical_channels
 theorem eq_canonical       : Canonical EQ.circuit.channels       := by canonical_channels
@@ -95,6 +96,7 @@ theorem bytewise_canonical : Canonical BYTEWISE.circuit.channels := by canonical
 theorem mul_canonical      : Canonical MUL.circuit.channels      := by canonical_channels
 theorem dvrm_canonical     : Canonical DVRM.circuit.channels     := by canonical_channels
 theorem branch_canonical   : Canonical BRANCH.circuit.channels   := by canonical_channels
+theorem keccakRound_canonical : Canonical KECCAK_ROUND.circuit.channels := by canonical_channels
 
 /-! ## The ensembles and the stand-alone templates
 
@@ -108,7 +110,7 @@ theorem eqLookup_canonical : Canonical Ensembles.eqLookup.ensemble.channels := b
 theorem signCheck_canonical : Canonical SignCheck.circuit.channels := by canonical_channels
 theorem negCheck_canonical  : Canonical NegCheck.circuit.channels  := by canonical_channels
 
-/-! ## What the seven checks buy -/
+/-! ## What the checks buy -/
 
 /-- On a canonical list the name determines the channel. This is the fact every ensemble
 needs and never gets to use: `unique_channel_names` can only be met by a list that holds one
@@ -123,7 +125,7 @@ theorem subset_modelChannels {l : List (RawChannel (F p))} (h : Canonical l) :
     l ⊆ modelChannels :=
   fun c hc => List.mem_of_find?_eq_some (h c hc)
 
-/-- The headline: the seven chips agree on every bus, so an ensemble holding all seven has a
+/-- The headline: the eight chips agree on every bus, so an ensemble holding all eight has a
 channel list with unique names that covers each of them. -/
 theorem model_channels_agree :
     LT.circuit.channels       ⊆ modelChannels ∧
@@ -132,10 +134,11 @@ theorem model_channels_agree :
     BYTEWISE.circuit.channels ⊆ modelChannels ∧
     MUL.circuit.channels      ⊆ modelChannels ∧
     DVRM.circuit.channels     ⊆ modelChannels ∧
-    BRANCH.circuit.channels   ⊆ modelChannels :=
+    BRANCH.circuit.channels   ⊆ modelChannels ∧
+    KECCAK_ROUND.circuit.channels ⊆ modelChannels :=
   ⟨subset_modelChannels lt_canonical, subset_modelChannels eq_canonical,
    subset_modelChannels shift_canonical, subset_modelChannels bytewise_canonical,
    subset_modelChannels mul_canonical, subset_modelChannels dvrm_canonical,
-   subset_modelChannels branch_canonical⟩
+   subset_modelChannels branch_canonical, subset_modelChannels keccakRound_canonical⟩
 
 end LambdaVM.Buses

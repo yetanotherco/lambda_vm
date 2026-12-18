@@ -17,7 +17,7 @@ This is a **static lookup channel**, not a chip. Like `ARE_BYTES` or `BYTE_ALU` 
 constraints of its own: the table is committed as preprocessed columns, its correctness is
 `guarantees_iff`, and the only thing a prover can do with it is answer. `Tables/Bitwise.lean`
 is the pattern; the difference is that BITWISE serves seven buses from one row and this serves
-one, and that 24 rows fit in the export whole, so the differential check needs no sampling.
+one, and that 32 rows fit in the export whole, so the differential check needs no sampling.
 
 ## Which spec this is
 

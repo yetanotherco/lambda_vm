@@ -8,7 +8,7 @@ public import LambdaVM.Tables.BytewiseCore
 /-!
 # `packed_decode`, the field element DECODE serves and CPU takes apart
 
-`ShrunkDecode::pack` (`prover/src/tables/types.rs:801`) folds sixteen fields of a decoded
+`ShrunkDecode::pack` (`prover/src/tables/types.rs`) folds sixteen fields of a decoded
 instruction into one 58-bit value, and `unpack` reads them back. The DECODE table commits the
 packed form; the CPU table unpacks it with constraints. This file is the arithmetic of that
 pair, on naturals, so both ends can be proved against the same definition.
@@ -33,7 +33,7 @@ layout here follows the `.rs`, with nothing to choose between. The PR does rewri
 value is consumed;
 whoever models those chips has to read the PR's versions, not `main`'s.
 
-The bit layout is `packed_decode_shrunk` (`types.rs:708`), not the prose list in
+The bit layout is `packed_decode_shrunk` (`types.rs`), not the prose list in
 `decode.toml`, which stops at bit 57 and does not name the `alu_flags` interior.
 -/
 
