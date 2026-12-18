@@ -199,6 +199,79 @@ impl Facts {
     }
 }
 
+/// Entry `e`'s word `w` at repeat `q` (`base + q·stride`; the entry is exact, [`exact`]).
+fn word_at(e: &Entry, w: usize, q: u64) -> u64 {
+    (i128::from(e.base[w]) + i128::from(q) * i128::from(e.stride[w])) as u64
+}
+
+/// Every word of every repeat of `e` lies in `[0, 2^64)` (so `base + q·stride` is the leaf's word
+/// exactly, in the integers and in the field), its words and strides of one length.
+pub(crate) fn exact(e: &Entry) -> bool {
+    let last = i128::from(e.count.max(1) - 1);
+    let word = 0..=i128::from(u64::MAX);
+    e.count > 0
+        && e.base.len() == e.stride.len()
+        && e.base
+            .iter()
+            .zip(&e.stride)
+            .all(|(&b, &d)| word.contains(&(i128::from(b) + i128::from(d) * last)))
+}
+
+/// The written extents so far, in address order (= program order: the extents tile upwards):
+/// progressions of `count` intervals `[start + p·stride, + span)`; a contiguous one (one
+/// interval, or `stride = span`) is one interval, merged with a contiguous one it touches.
+#[derive(Default)]
+struct Written {
+    progs: Vec<(u64, u64, u64, u64)>,
+}
+
+impl Written {
+    fn push(&mut self, start: u64, stride: u64, span: u64, count: u64) {
+        let p = if count == 1 || stride == span {
+            (start, span * count, span * count, 1)
+        } else {
+            (start, stride, span, count)
+        };
+        if p.3 == 1
+            && let Some(l) = self.progs.last_mut()
+            && l.3 == 1
+            && l.0 + l.2 == p.0
+        {
+            l.2 += p.2;
+            l.1 = l.2;
+            return;
+        }
+        self.progs.push(p);
+    }
+
+    /// `[lo, hi)` lies inside the written addresses (intervals that touch are one).
+    fn covers(&self, lo: u64, hi: u64) -> bool {
+        let mut i = self.progs.partition_point(|p| p.0 <= lo);
+        if i == 0 {
+            return false;
+        }
+        let (start, stride, span, count) = self.progs[i - 1];
+        let k = ((lo - start) / stride).min(count - 1);
+        let mut end = start + k * stride + span;
+        if lo >= end {
+            return false;
+        }
+        let mut last = k == count - 1;
+        while hi > end {
+            // Past an interval: only the last of its progression can touch the next one.
+            match self.progs.get(i) {
+                Some(&(s, _, sp, c)) if last && s == end => {
+                    end = s + sp;
+                    last = c == 1;
+                    i += 1;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 /// ★ The memory argument's premises on the schedule (Fable G3, the schedule's half; the bodies'
 /// half is checked when the ROM is built): with send counts as witness at every level, a cell
 /// two rows send, or a send at the sink, lets a prover pick the value a read receives.
@@ -207,7 +280,141 @@ impl Facts {
 ///   overlap (each starts at or past the previous one's end);
 /// * reads have writers: every outside run a leaf reads lies inside the extents of the leaves
 ///   before it (so never at the sink, never past what is written, never in a gap).
-pub(crate) fn check_premises(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(), String> {
+///
+/// Per entry, the same verdict as leaf by leaf ([`check_premises_leaves`], its tests): an
+/// entry's writes are one progression (its write-base stride at least its span); a read whose
+/// repeats all lie in one written interval before the entry is one check; any other read is
+/// checked repeat by repeat against the extents before the entry and the entry's own earlier
+/// repeats. Returns the reads checked repeat by repeat.
+pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
+    use super::W_LOCAL;
+    let w0 = super::W_EXT0 as usize;
+    let wl = W_LOCAL as usize;
+    let mut written = Written::default();
+    let mut end = 0u64;
+    let mut one_by_one = 0usize;
+    // A change of template is one map lookup; the previous entry's facts are reused otherwise.
+    let mut last: Option<(u128, &Facts)> = None;
+    for e in &sched.entries {
+        let h = e.body;
+        let i = e.first_seg;
+        let f = match last {
+            Some((lh, f)) if lh == h => f,
+            _ => {
+                let f = key.facts.get(&h).ok_or_else(|| {
+                    format!("design B verify: leaf {i}'s template {h:032x} has no facts")
+                })?;
+                last = Some((h, f));
+                f
+            }
+        };
+        if !exact(e) {
+            return Err(format!("design B verify: leaf {i}'s entry is not exact"));
+        }
+        if e.base.len() < w0 + f.ext_len.len() {
+            return Err(format!("design B verify: leaf {i} has too few words"));
+        }
+        let n = u64::from(e.count);
+        // The writes: leaf q writes [b + q·s, + span).
+        let (b, s) = (e.base[wl], e.stride[wl]);
+        let mut hi = end;
+        if f.span > 0 {
+            if b == 0 {
+                return Err(format!(
+                    "design B verify: leaf {i} writes the sink (address 0): refused"
+                ));
+            }
+            if b < end {
+                return Err(format!(
+                    "design B verify: leaf {i} writes from {b}, inside the {end} addresses the \
+                     leaves before it wrote (refused: one writer an address)"
+                ));
+            }
+            if n > 1 && (s < 0 || (s as u64) < f.span) {
+                return Err(format!(
+                    "design B verify: leaf {} writes from {}, inside the {} addresses the leaves \
+                     before it wrote (refused: one writer an address)",
+                    i + 1,
+                    word_at(e, wl, 1),
+                    b + f.span
+                ));
+            }
+            hi = word_at(e, wl, n - 1)
+                .checked_add(f.span)
+                .ok_or_else(|| format!("design B verify: leaf {i}'s writes overflow"))?;
+        }
+        // Repeat q's own writes before it: `[b, b + q·span)` when contiguous, else q intervals.
+        let contiguous = n == 1 || s as u64 == f.span;
+        let own_end = |q: u64, lo: u64| -> Option<u64> {
+            if f.span == 0 || q == 0 || lo < b {
+                return None;
+            }
+            if contiguous {
+                let e = b + q * f.span;
+                return (lo < e).then_some(e);
+            }
+            let p = (lo - b) / s as u64;
+            let at = b + p * s as u64;
+            (p < q && lo < at + f.span).then_some(at + f.span)
+        };
+        let before = |q: u64, lo: u64, hi: u64| -> bool {
+            if f.span == 0 || q == 0 || hi <= b {
+                written.covers(lo, hi)
+            } else if lo >= b {
+                own_end(q, lo).is_some_and(|e| hi <= e)
+            } else {
+                // Across the entry's base: the extents before it end exactly at b (they lie
+                // below `end <= b`), and its own earlier repeats go on from b.
+                written.covers(lo, b) && own_end(q, b).is_some_and(|e| hi <= e)
+            }
+        };
+        for (k, &len) in f.ext_len.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let w = w0 + k;
+            let (a, z) = (word_at(e, w, 0), word_at(e, w, n - 1));
+            let (lo, top) = (a.min(z), a.max(z));
+            // Every repeat inside one interval written before the entry: one check.
+            if lo != 0 && top.checked_add(len).is_some_and(|t| written.covers(lo, t)) {
+                continue;
+            }
+            let refuse = |q: u64| {
+                let lo = word_at(e, w, q);
+                format!(
+                    "design B verify: leaf {} reads addresses {lo}..+{len}, which no leaf before \
+                     it writes (refused: a read needs its one writer)",
+                    i + q as usize
+                )
+            };
+            if e.stride[w] == 0 || n == 1 {
+                return Err(refuse(0));
+            }
+            one_by_one += n as usize;
+            for q in 0..n {
+                let lo = word_at(e, w, q);
+                if lo == 0 || !lo.checked_add(len).is_some_and(|t| before(q, lo, t)) {
+                    return Err(refuse(q));
+                }
+            }
+        }
+        if f.span > 0 {
+            written.push(b, s as u64, f.span, n);
+            end = hi;
+        }
+    }
+    Ok(one_by_one)
+}
+
+/// The premises leaf by leaf ([`check_premises`]'s reference, for its tests): with send counts as witness at every level, a cell
+/// two rows send, or a send at the sink, lets a prover pick the value a read receives.
+/// * the sink: no leaf writes address 0 (every writing leaf's base is at least 1);
+/// * one writer per address: the leaves' write extents, in program order, tile upwards without
+///   overlap (each starts at or past the previous one's end);
+/// * reads have writers: every outside run a leaf reads lies inside the extents of the leaves
+///   before it (so never at the sink, never past what is written, never in a gap).
+#[cfg(test)]
+pub(crate) fn check_premises_leaves(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(), String> {
     use super::W_LOCAL;
     let w0 = super::W_EXT0 as usize;
     // The written extents so far, in address order: (start, end) merged where they touch.
@@ -286,49 +493,6 @@ impl LeafSchedule {
         &self.words[self.off[i] as usize..self.off[i + 1] as usize]
     }
 
-    /// Level 1's rows by chip: every leaf's body's (the key's), summed. Design B's level-1 shape
-    /// is built from these (`levels::keyed_shape`), the schedule being the verifier's own
-    /// derivation of the program; a leaf whose template the key lacks is refused by name. Each
-    /// run of one template is looked up once.
-    pub(crate) fn totals(&self, key: &ReleaseKey) -> Result<[usize; NUM_CHIPS], String> {
-        const CHUNK: usize = 1 << 16;
-        let part = |(k, ids): (usize, &[u128])| -> Result<[usize; NUM_CHIPS], String> {
-            let mut totals = [0usize; NUM_CHIPS];
-            let mut i = 0;
-            while i < ids.len() {
-                let h = ids[i];
-                let run = ids[i..].iter().take_while(|&&x| x == h).count();
-                let body = key.rom.get(&h).ok_or_else(|| {
-                    format!(
-                        "design B verify: level 1 leaf {} has template {h:032x}, which the \
-                         release key {} does not hold: refused",
-                        k * CHUNK + i,
-                        key.path
-                    )
-                })?;
-                for (total, &rows) in totals.iter_mut().zip(&body.rows) {
-                    *total = (rows as usize)
-                        .checked_mul(run)
-                        .and_then(|r| total.checked_add(r))
-                        .ok_or("design B verify: level 1's rows overflow")?;
-                }
-                i += run;
-            }
-            Ok(totals)
-        };
-        let parts: Vec<Result<[usize; NUM_CHIPS], String>> =
-            self.ids.par_chunks(CHUNK).enumerate().map(part).collect();
-        let mut totals = [0usize; NUM_CHIPS];
-        for p in parts {
-            for (total, n) in totals.iter_mut().zip(p?) {
-                *total = total
-                    .checked_add(n)
-                    .ok_or("design B verify: level 1's rows overflow")?;
-            }
-        }
-        Ok(totals)
-    }
-
     /// One leaf a `(template id, words)`, in program order.
     pub(crate) fn of(per: Vec<(u128, Vec<u64>)>) -> Self {
         let mut s = LeafSchedule {
@@ -345,6 +509,86 @@ impl LeafSchedule {
     }
 }
 
+/// Level 1's schedule as the prover pages it: its leaves' maximal affine runs
+/// ([`super::affine_runs`]'s entries, in program order), never one word a leaf.
+pub(crate) struct EntrySchedule {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) leaves: usize,
+}
+
+impl EntrySchedule {
+    /// Level 1's rows by chip over the schedule: each entry's template's rows times its repeats
+    /// (checked arithmetic). Level 1's shape is built from these (`levels::keyed_shape`), the
+    /// schedule being the verifier's own derivation of the program; a leaf whose template the
+    /// key lacks is refused by name.
+    pub(crate) fn totals(&self, key: &ReleaseKey) -> Result<[usize; NUM_CHIPS], String> {
+        let overflow = || "design B verify: level 1's rows overflow".to_string();
+        let mut totals = [0usize; NUM_CHIPS];
+        let mut last: Option<(u128, &Body)> = None;
+        for e in &self.entries {
+            let body = match last {
+                Some((h, b)) if h == e.body => b,
+                _ => {
+                    let b: &Body = key.rom.get(&e.body).ok_or_else(|| {
+                        format!(
+                            "design B verify: level 1 leaf {} has template {:032x}, which the \
+                             release key {} does not hold: refused",
+                            e.first_seg, e.body, key.path
+                        )
+                    })?;
+                    last = Some((e.body, b));
+                    b
+                }
+            };
+            for (total, &rows) in totals.iter_mut().zip(&body.rows) {
+                *total = (rows as usize)
+                    .checked_mul(e.count as usize)
+                    .and_then(|r| total.checked_add(r))
+                    .ok_or_else(overflow)?;
+            }
+        }
+        Ok(totals)
+    }
+
+    /// A leaf-by-leaf schedule's entries: every leaf's word count against its template's, then
+    /// the affine runs.
+    #[cfg_attr(feature = "canon-tiers", allow(dead_code))]
+    pub(crate) fn of_leaves(key: &ReleaseKey, s: &LeafSchedule) -> Result<Self, String> {
+        let mut last: Option<(u128, u32)> = None;
+        for (i, h) in s.ids.iter().enumerate() {
+            let n = match last {
+                Some((lh, n)) if lh == *h => n,
+                _ => {
+                    let n = key.rom.get(h).map(|b| b.n_words).ok_or_else(|| {
+                        format!(
+                            "design B verify: level 1 leaf {i} has template {h:032x}, which the \
+                             release key {} does not hold: refused",
+                            key.path
+                        )
+                    })?;
+                    last = Some((*h, n));
+                    n
+                }
+            };
+            if s.words(i).len() != n as usize {
+                return Err(format!(
+                    "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {n}",
+                    s.words(i).len()
+                ));
+            }
+        }
+        let per: Vec<(u128, &[u64])> = (0..s.ids.len())
+            .into_par_iter()
+            .with_min_len(1 << 12)
+            .map(|i| (s.ids[i], s.words(i)))
+            .collect();
+        Ok(EntrySchedule {
+            entries: super::affine_runs(&per, |p| p.0, |p| p.1),
+            leaves: s.ids.len(),
+        })
+    }
+}
+
 /// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
 /// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
 /// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
@@ -353,7 +597,7 @@ pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
-) -> Result<LeafSchedule, String> {
+) -> Result<EntrySchedule, String> {
     #[cfg(feature = "canon-tiers")]
     {
         walk_schedule(plan, of, key)
@@ -361,14 +605,15 @@ pub(crate) fn level1_schedule(
     #[cfg(not(feature = "canon-tiers"))]
     {
         use super::super::whir_block::PartsOf;
-        match of {
-            PartsOf::Closed => standin_schedule(plan, key),
+        let leaves = match of {
+            PartsOf::Closed => standin_schedule(plan, key)?,
             PartsOf::Leaf(leaf) => {
                 let (instrs, num_addrs, marks) =
                     super::super::cluster_levels::range_leaf_source(plan, leaf)?;
-                schedule_of_instrs(instrs, num_addrs, &marks, key)
+                schedule_of_instrs(instrs, num_addrs, &marks, key)?
             }
-        }
+        };
+        EntrySchedule::of_leaves(key, &leaves)
     }
 }
 
@@ -385,13 +630,14 @@ struct WalkState {
     release: std::collections::HashSet<u128>,
 }
 
-/// [`level1_schedule`] by the walk ([`super::sched2::schedule_plan`]).
+/// [`level1_schedule`] by the walk: its group records resolved into entries with no leaf
+/// expanded ([`super::sched2::schedule_entries`]).
 #[cfg(feature = "canon-tiers")]
 fn walk_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
-) -> Result<LeafSchedule, String> {
+) -> Result<EntrySchedule, String> {
     use super::sched2;
     static STATE: OnceLock<Result<WalkState, String>> = OnceLock::new();
     let t_state = std::time::Instant::now();
@@ -431,7 +677,7 @@ fn walk_schedule(
     let workers = rayon::current_num_threads();
     let t_walk = std::time::Instant::now();
     // No page layout from the walk: the evaluation lays out its own pages (`level1_values`).
-    let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, false, &mut st)?;
+    let ws = sched2::schedule_entries(&ctx, plan, of, &state.release, workers, &mut st)?;
     let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
@@ -454,15 +700,18 @@ fn walk_schedule(
     );
     eprintln!(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
-         {:.0} + groups {:.0} + tail {:.0} + expand {:.0} + flat {:.0} + layout {:.0} | {} groups \
-         emitted (no memo), {} leaves, {} instrs, {} new shapes | CPU ms: emit {:.0} post {:.0} \
-         (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
+         {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
+         leaves, {} leaves one by one) + ids {:.0} | {} groups emitted (no memo), {} leaves, {} \
+         instrs, {} new shapes | CPU ms: emit {:.0} post {:.0} (selects {:.0} cut {:.0} prefix \
+         {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
         st.groups_ms,
         st.tail_ms,
-        st.expand_ms,
+        st.entries_ms,
+        st.entries,
+        st.leaves,
+        st.literal_leaves,
         st.flat_ms,
-        st.layout_ms,
         st.groups,
         st.leaves_emitted,
         st.instrs_emitted,
@@ -483,10 +732,9 @@ fn walk_schedule(
             key.path
         ));
     }
-    Ok(LeafSchedule {
-        ids: ws.seg_body,
-        words: ws.words,
-        off: ws.word_off,
+    Ok(EntrySchedule {
+        entries: ws.entries,
+        leaves: ws.leaves,
     })
 }
 
@@ -597,47 +845,47 @@ pub(crate) struct Stamps {
     pub(crate) fixed: f64,
 }
 
-/// [`level1_values`]'s per-leaf checks on the leaves `first..first + ids.len()`: each leaf's body
-/// (a run of one template repeats its id, so the previous leaf's body is reused then: one map
-/// lookup a change of template), its words against its template, and the chips' row totals.
-fn check_leaves<'k>(
-    key: &'k ReleaseKey,
-    sched: &LeafSchedule,
-    first: usize,
-    ids: &[u128],
-) -> Result<(Vec<&'k Body>, [usize; NUM_CHIPS]), String> {
-    let mut out: Vec<&Body> = Vec::with_capacity(ids.len());
+/// What [`check_entries`] gives a chunk: its entries' bodies, its rows per chip, its leaves.
+type EntryChecks<'k> = (Vec<&'k Body>, [usize; NUM_CHIPS], usize);
+
+/// [`level1_values`]'s per-entry checks on the entries `es`: each entry's body (a change of
+/// template is one map lookup), its words against its template (an exact entry, [`exact`]), and
+/// the chips' row totals and the leaves over its repeats.
+fn check_entries<'k>(key: &'k ReleaseKey, es: &[Entry]) -> Result<EntryChecks<'k>, String> {
+    let mut out: Vec<&Body> = Vec::with_capacity(es.len());
     let mut totals = [0usize; NUM_CHIPS];
+    let mut leaves = 0usize;
     let mut last: Option<(u128, &Body)> = None;
-    for (j, h) in ids.iter().enumerate() {
-        let i = first + j;
+    for e in es {
+        let (h, i) = (e.body, e.first_seg);
         let body = match last {
-            Some((lh, b)) if lh == *h => b,
+            Some((lh, b)) if lh == h => b,
             _ => {
-                let b: &Body = key.rom.get(h).ok_or_else(|| {
+                let b: &Body = key.rom.get(&h).ok_or_else(|| {
                     format!(
                         "design B verify: level 1 leaf {i} has template {h:032x}, which the \
                          release key {} does not hold: refused",
                         key.path
                     )
                 })?;
-                last = Some((*h, b));
+                last = Some((h, b));
                 b
             }
         };
-        if sched.words(i).len() != body.n_words as usize {
+        if e.base.len() != body.n_words as usize || !exact(e) {
             return Err(format!(
                 "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {}",
-                sched.words(i).len(),
+                e.base.len(),
                 body.n_words
             ));
         }
         for c in 0..NUM_CHIPS {
-            totals[c] += body.rows[c] as usize;
+            totals[c] += body.rows[c] as usize * e.count as usize;
         }
+        leaves += e.count as usize;
         out.push(body);
     }
-    Ok((out, totals))
+    Ok((out, totals, leaves))
 }
 
 /// ★ Level 1's digested values from the key and `sched`: for each table of `tables` (the
@@ -648,7 +896,7 @@ fn check_leaves<'k>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn level1_values(
     key: &ReleaseKey,
-    sched: &LeafSchedule,
+    sched: &EntrySchedule,
     a: &WlfmArtifacts,
     rows: &ProgramRows,
     b3_lean: bool,
@@ -658,28 +906,36 @@ pub(crate) fn level1_values(
     use compiler::chip;
     let mut stamps = Stamps::default();
     let t = std::time::Instant::now();
-    let n = sched.ids.len();
-    if sched.off.len() != n + 1 || sched.off.last().map(|&o| o as usize) != Some(sched.words.len())
-    {
-        return Err("the schedule's words are not one a leaf".into());
-    }
-    // Every leaf's body, its words against its template, and the chips' totals against the shape:
-    // in parallel chunks; a run of one template repeats its id, so the previous leaf's body is
-    // reused then (one map lookup a change of template).
-    const CHUNK: usize = 1 << 14;
-    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS])> = sched
-        .ids
+    let entries = &sched.entries;
+    // Every entry's body, its words against its template, the chips' totals against the shape,
+    // the entries one after the other over the leaves: in parallel chunks; a change of template
+    // is one map lookup.
+    const CHUNK: usize = 1 << 12;
+    let parts: Vec<(Vec<&Body>, [usize; NUM_CHIPS], usize)> = entries
         .par_chunks(CHUNK)
-        .enumerate()
-        .map(|(ci, ids)| check_leaves(key, sched, ci * CHUNK, ids))
+        .map(|es| check_entries(key, es))
         .collect::<Result<_, String>>()?;
-    let mut bodies: Vec<&Body> = Vec::with_capacity(n);
+    let mut bodies: Vec<&Body> = Vec::with_capacity(entries.len());
     let mut totals = [0usize; NUM_CHIPS];
-    for (b, t) in parts {
+    let mut leaves = 0usize;
+    for (b, t, n) in parts {
         bodies.extend(b);
         for c in 0..NUM_CHIPS {
             totals[c] += t[c];
         }
+        leaves += n;
+    }
+    if leaves != sched.leaves
+        || entries
+            .iter()
+            .scan(0usize, |at, e| {
+                let ok = e.first_seg == *at;
+                *at += e.count as usize;
+                Some(ok)
+            })
+            .any(|ok| !ok)
+    {
+        return Err("design B verify: the schedule's entries do not follow its leaves".into());
     }
     for c in 0..NUM_CHIPS {
         if totals[c] != rows.real[c] {
@@ -697,17 +953,11 @@ pub(crate) fn level1_values(
         }
     }
     stamps.checks = t.elapsed().as_secs_f64();
-    let per: Vec<(u128, &[u64])> = (0..n)
-        .into_par_iter()
-        .with_min_len(1 << 12)
-        .map(|i| (sched.ids[i], sched.words(i)))
-        .collect();
-    let entries: Vec<Entry> = super::affine_runs(&per, |p| p.0, |p| p.1);
-    stamps.runs = t.elapsed().as_secs_f64();
+    stamps.runs = stamps.checks;
     if std::env::var("DBV_TOP").is_ok_and(|v| v == "1") {
         // Diagnostic: the bodies this block uses most (the refusal runs mutate one of them).
         let mut uses: HashMap<u128, u64> = HashMap::new();
-        for e in &entries {
+        for e in entries {
             *uses.entry(e.body).or_default() += u64::from(e.count);
         }
         let mut uses: Vec<(u128, u64)> = uses.into_iter().collect();
@@ -723,7 +973,7 @@ pub(crate) fn level1_values(
         }
     }
     let t = std::time::Instant::now();
-    let pages = super::layout(&entries, &key.rom);
+    let pages = super::layout(entries, &key.rom);
     stamps.layout = t.elapsed().as_secs_f64();
 
     // The level's tables, and a point for each one with instruction columns.
@@ -789,7 +1039,7 @@ pub(crate) fn level1_values(
             let width = rows.width[*c];
             (
                 *t,
-                super::eval_chip(*c, &entries, ps, &key.rom, &points[k], width),
+                super::eval_chip(*c, entries, ps, &key.rom, &points[k], width),
             )
         })
         .collect();
@@ -806,35 +1056,48 @@ pub(crate) fn level1_values(
         let c = chip::B3L;
         let w = rows.width[c];
         let mut data = vec![FE::zero(); rows.real[c] * w];
-        // Each leaf's B3L rows at its B3L base word (the rows of the leaves before it).
-        let mut slices: Vec<(usize, &mut [FE])> = Vec::new();
+        // Each leaf's B3L rows at its B3L base word (the rows of the leaves before it): an
+        // entry's first repeat at the rows before it, its stride the rows of one repeat; filled
+        // in chunks of repeats.
+        let mut slices: Vec<(usize, u64, u64, &mut [FE])> = Vec::new();
         let mut rest: &mut [FE] = &mut data;
         let mut at = 0u64;
-        for (i, body) in bodies.iter().enumerate() {
+        for (ei, (e, body)) in entries.iter().zip(&bodies).enumerate() {
             let r = body.rows[c] as usize;
             if r == 0 {
                 continue;
             }
-            if sched.words(i)[super::W_B3 as usize] != at {
+            let (b, d) = (e.base[super::W_B3 as usize], e.stride[super::W_B3 as usize]);
+            if b != at || (e.count > 1 && d != r as i64) {
+                let i = if b != at { e.first_seg } else { e.first_seg + 1 };
                 return Err(format!(
-                    "design B verify: leaf {i}'s B3L base {} is not the {at} rows before it",
-                    sched.words(i)[super::W_B3 as usize]
+                    "design B verify: leaf {i}'s B3L base {} is not the {} rows before it",
+                    if b != at { b } else { word_at(e, super::W_B3 as usize, 1) },
+                    if b != at { at } else { at + r as u64 }
                 ));
             }
-            let (s, tail) = rest.split_at_mut(r * w);
-            slices.push((i, s));
-            rest = tail;
-            at += r as u64;
+            let n = u64::from(e.count);
+            let mut q = 0u64;
+            while q < n {
+                let q1 = (q + 1024).min(n);
+                let (s, tail) = rest.split_at_mut((q1 - q) as usize * r * w);
+                slices.push((ei, q, q1, s));
+                rest = tail;
+                q = q1;
+            }
+            at += r as u64 * n;
         }
-        slices.into_par_iter().with_min_len(64).for_each(|(i, s)| {
-            let body = bodies[i];
-            let words = sched.words(i);
-            for ((out, cst), wd) in s.iter_mut().zip(&body.cst[c]).zip(&body.word[c]) {
-                *out = if *wd == NONE {
-                    *cst
-                } else {
-                    *cst + FE::from(words[*wd as usize])
-                };
+        slices.into_par_iter().for_each(|(ei, q0, q1, s)| {
+            let (e, body) = (&entries[ei], bodies[ei]);
+            let cells = body.cst[c].len();
+            for (q, out) in (q0..q1).zip(s.chunks_exact_mut(cells)) {
+                for ((o, cst), wd) in out.iter_mut().zip(&body.cst[c]).zip(&body.word[c]) {
+                    *o = if *wd == NONE {
+                        *cst
+                    } else {
+                        *cst + FE::from(word_at(e, *wd as usize, q))
+                    };
+                }
             }
         });
         let b3l: Vec<(usize, Vec<FEE>)> = trows
@@ -936,8 +1199,88 @@ mod tests {
         }
     }
 
-    fn sched(leaves: &[(u128, &[u64])]) -> LeafSchedule {
+    fn leaf_sched(leaves: &[(u128, &[u64])]) -> LeafSchedule {
         LeafSchedule::of(leaves.iter().map(|l| (l.0, l.1.to_vec())).collect())
+    }
+
+    /// The leaves' affine runs with no template checked (what the checks then refuse).
+    fn raw(leaves: &[(u128, &[u64])]) -> EntrySchedule {
+        EntrySchedule {
+            entries: super::super::affine_runs(leaves, |p| p.0, |p| p.1),
+            leaves: leaves.len(),
+        }
+    }
+
+    /// The leaves as the verifier holds them: their affine runs.
+    fn sched(leaves: &[(u128, &[u64])]) -> EntrySchedule {
+        EntrySchedule::of_leaves(&key(), &leaf_sched(leaves)).expect("words fit their templates")
+    }
+
+    /// Per entry, the premises give leaf by leaf's verdict: random schedules of a writer, a
+    /// gapped writer, a reader of its own earlier repeats (a chain), a strided reader and a
+    /// non-writing reader, words near and off the honest ones so runs form and break.
+    #[test]
+    fn premises_per_entry_match_leaf_by_leaf() {
+        // G: writes base + 0 (span 1) and allocates 3 (its repeats leave gaps); C: reads word 3
+        // + 0..2, writes base + 0..2 (a chain reads its predecessor); N: reads word 3 + 0, no write.
+        const G: u128 = 3;
+        const C: u128 = 4;
+        const N: u128 = 5;
+        let mut k = key();
+        k.rom.insert(G, Arc::new(body(&[(0, 0), (9, NONE)], 3)));
+        k.rom.insert(C, Arc::new(body(&[(0, 3), (1, 3), (0, 0), (1, 0)], 4)));
+        k.rom.insert(N, Arc::new(body(&[(0, 3), (5, NONE)], 4)));
+        k.facts = k.rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let (mut agree, mut accepted) = (0usize, 0usize);
+        for _ in 0..20_000 {
+            let mut leaves: Vec<(u128, Vec<u64>)> = Vec::new();
+            let mut next = 1 + rnd(2);
+            let mut last_write = 0u64;
+            let n = 1 + rnd(14) as usize;
+            let mut kind = rnd(5);
+            for _ in 0..n {
+                // A run of one kind for a while, then another.
+                if rnd(4) == 0 {
+                    kind = rnd(5);
+                }
+                let jitter = |v: u64, r: u64| if r == 0 { v.saturating_sub(1) } else if r == 1 { v + 1 } else { v };
+                let (h, words) = match kind {
+                    0 => (W, vec![next, 0, 0]),
+                    1 => (G, vec![next, 0, 0]),
+                    2 => (C, vec![next, 0, 0, last_write]),
+                    3 => (R, vec![next, 0, 0, 1 + rnd(next.max(1))]),
+                    _ => (N, vec![0, 0, 0, 1 + rnd(next.max(1))]),
+                };
+                let mut words = words;
+                let r = rnd(12);
+                if r < 3 {
+                    let w = rnd(words.len() as u64) as usize;
+                    words[w] = jitter(words[w], r);
+                }
+                let span = k.facts[&h].span;
+                let alloc = if h == G { 3 } else { span };
+                if span > 0 {
+                    last_write = words[0];
+                    next = words[0] + alloc;
+                }
+                leaves.push((h, words));
+            }
+            let refs: Vec<(u128, &[u64])> = leaves.iter().map(|l| (l.0, l.1.as_slice())).collect();
+            let by_leaf = check_premises_leaves(&k, &leaf_sched(&refs)).is_ok();
+            let es = EntrySchedule::of_leaves(&k, &leaf_sched(&refs)).expect("words fit");
+            let by_entry = check_premises(&k, &es).is_ok();
+            assert_eq!(by_leaf, by_entry, "verdicts differ on {leaves:?}");
+            agree += 1;
+            accepted += usize::from(by_leaf);
+        }
+        assert!(accepted > 1_000 && agree - accepted > 1_000, "both verdicts met: {accepted} of {agree}");
     }
 
     #[test]
@@ -968,7 +1311,7 @@ mod tests {
         wide.rows[0] = 3;
         wide.rows[2] = 5;
         k.rom.insert(9, Arc::new(wide));
-        let s = sched(&[
+        let s = raw(&[
             (W, &[1, 0, 0]),
             (W, &[4, 0, 0]),
             (9, &[0]),
@@ -979,7 +1322,7 @@ mod tests {
         want[0] = 1 + 1 + 3 + 1 + 3;
         want[2] = 5 + 5;
         assert_eq!(s.totals(&k).expect("known templates"), want);
-        let e = sched(&[(W, &[1, 0, 0]), (77, &[0])])
+        let e = raw(&[(W, &[1, 0, 0]), (77, &[0])])
             .totals(&k)
             .unwrap_err();
         assert!(e.contains("does not hold"), "{e}");
