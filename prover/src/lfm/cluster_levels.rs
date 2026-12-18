@@ -809,7 +809,13 @@ pub(crate) fn prepare_range_leaf(
             let t = Instant::now();
             let made = super::designb_host::order_fast(&program.instrs, census, program.num_addrs)
                 .map(|order| super::designb_host::paged_copy(program, order))
-                .map_err(|e| format!("paged range leaf {leaf}: {e}"));
+                .map_err(|e| format!("paged range leaf {leaf}: {e}"))
+                .and_then(|p| {
+                    // The canonical tier published before the fill may read the paged
+                    // program's shape (it starts once `paged` is set).
+                    levels::publish_canon_tier(&p, rounds, (format.stop, 1), format.last, bound)?;
+                    Ok(p)
+                });
             let secs = t.elapsed().as_secs_f64();
             let _ = paged.set(made);
             clock.mark("leaf-paged-done");
