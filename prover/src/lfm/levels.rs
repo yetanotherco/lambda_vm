@@ -4430,7 +4430,10 @@ fn verify_levels_with_points(
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
     let child = child_of_build(plan, &shape.build, 1);
-    let level1_rows = shape.rows;
+    // Design B with the release key: level 1 from the key (its schedule, the memory premises on
+    // it, its digest at the file's points) in place of the pieces fold, beside levels 2 on.
+    let key = level1_key(last)?;
+    let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
     let upper =
         |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
     let (folded, upper) = if derive_beside() {
@@ -4444,7 +4447,7 @@ fn verify_levels_with_points(
                     (upper(&mut lap), Vec::new(), Vec::new())
                 }
             });
-            let folded = fold_in_pieces(plan, shape, &mut lap);
+            let folded = level1(shape, &mut lap);
             let upper = beside.join().unwrap_or_else(|panic| {
                 (
                     Err(format!(
@@ -4463,14 +4466,14 @@ fn verify_levels_with_points(
             (folded, upper)
         })
     } else {
-        let folded = fold_in_pieces(plan, shape, &mut lap);
+        let folded = level1(shape, &mut lap);
         let upper = match folded {
             Ok(_) => upper(&mut lap),
             Err(_) => Err(String::new()),
         };
         (folded, (upper, Vec::new(), Vec::new()))
     };
-    let ((level1, tables, values), level1_points) = folded?;
+    let ((level1, tables, values), level1_points, keyed) = folded?;
     let (upper, stamps, census) = upper;
     match last {
         #[cfg(test)]
@@ -4487,23 +4490,8 @@ fn verify_levels_with_points(
         LastProof::Legacy(_) => {}
         LastProof::Tight(_) => {
             // Design B: level 1's digest from the release key's bodies and the block's schedule,
-            // at the file's points, when a key is given ([`level1_from_key`]).
-            #[cfg(not(feature = "blake2b-320"))]
-            let keyed = level1_from_key(
-                plan,
-                stop,
-                last_level,
-                &level1.artifacts,
-                &level1_rows,
-                &tables,
-                &level1_points,
-                &mut lap,
-            )?;
-            #[cfg(feature = "blake2b-320")]
-            let keyed: Option<Vec<super::LfmWord>> = {
-                let _ = level1_rows;
-                None
-            };
+            // at the file's points, when a key is given ([`level1_from_key`], run in place of
+            // the pieces fold above); else from the whole paged program.
             let _ = (&tables, &values);
             match keyed {
                 Some(words) => digests.extend(words),
@@ -4593,6 +4581,7 @@ fn paged_level1_digest(
 #[allow(clippy::too_many_arguments)]
 fn level1_from_key(
     plan: &WhirBlockPlan,
+    key: &super::designb_host::verify::ReleaseKey,
     stop: LevelStop,
     last_level: LastLevel,
     artifacts: &super::wlfm::WlfmArtifacts,
@@ -4600,14 +4589,10 @@ fn level1_from_key(
     tables: &[(usize, u8, usize)],
     points: &[Vec<crate::tables::types::FEE>],
     lap: &mut Lap,
-) -> Result<Option<Vec<super::LfmWord>>, String> {
+) -> Result<Vec<super::LfmWord>, String> {
     use super::designb_host::verify;
-    let Some(key) = verify::release_key()? else {
-        return Ok(None);
-    };
-    lap.stamp("level 1 key: fold joined, key read");
     let t = std::time::Instant::now();
-    let sched = verify::level1_schedule(plan, key)?;
+    let sched = verify::level1_schedule(plan, super::whir_block::PartsOf::Closed, key)?;
     let sched_s = t.elapsed().as_secs_f64();
     lap.stamp("level 1 key: schedule (stand-in)");
     verify::check_premises(key, &sched)?;
@@ -4637,7 +4622,73 @@ fn level1_from_key(
         st.b3l,
         st.fixed
     );
-    Ok(Some(words))
+    Ok(words)
+}
+
+/// What level 1's check hands on: the pieces (its shape's build, its digested tables, the
+/// fold's values: none on the key path), its points, and its digest when the key made it.
+type Level1Checked<'a> = (
+    Level1Pieces,
+    PointsForTables<'a>,
+    Option<Vec<super::LfmWord>>,
+);
+
+/// The design B release key a Tight proof's level 1 is checked from, if one is given.
+#[cfg(not(feature = "blake2b-320"))]
+type Level1Key = Option<&'static super::designb_host::verify::ReleaseKey>;
+#[cfg(feature = "blake2b-320")]
+type Level1Key = Option<std::convert::Infallible>;
+
+#[cfg(not(feature = "blake2b-320"))]
+fn level1_key(last: LastProof<'_>) -> Result<Level1Key, String> {
+    match last {
+        LastProof::Tight(_) => super::designb_host::verify::release_key(),
+        #[cfg(test)]
+        LastProof::Legacy(_) => Ok(None),
+    }
+}
+
+#[cfg(feature = "blake2b-320")]
+fn level1_key(_: LastProof<'_>) -> Result<Level1Key, String> {
+    Ok(None)
+}
+
+/// Level 1's check: from the release key when one is given ([`level1_from_key`]: no pieces
+/// fold; the shape and points from [`shape_in_pieces`]), else the pieces fold.
+fn level1_check<'a>(
+    plan: &WhirBlockPlan,
+    key: Level1Key,
+    stop: LevelStop,
+    last_level: LastLevel,
+    shape: PiecesShape<'a>,
+    lap: &mut Lap,
+) -> Result<Level1Checked<'a>, String> {
+    #[cfg(not(feature = "blake2b-320"))]
+    if let Some(key) = key {
+        let PiecesShape {
+            build,
+            points,
+            tables,
+            rows,
+            ..
+        } = shape;
+        let words = level1_from_key(
+            plan,
+            key,
+            stop,
+            last_level,
+            &build.artifacts,
+            &rows,
+            &tables,
+            &points,
+            lap,
+        )?;
+        return Ok(((build, tables, Vec::new()), points, Some(words)));
+    }
+    #[cfg(feature = "blake2b-320")]
+    let _ = (key, stop, last_level);
+    let (pieces, points) = fold_in_pieces(plan, shape, lap)?;
+    Ok((pieces, points, None))
 }
 
 /// Diagnostic (`DBV_CROSS=1`): each digested table's values from the key against the whole
@@ -4825,7 +4876,7 @@ pub(crate) fn level1_in_pieces(
         .map(|(pieces, points)| (pieces, points.into_owned()))
 }
 
-type PointsForTables<'a> = std::borrow::Cow<'a, [Vec<crate::tables::types::FEE>]>;
+pub(crate) type PointsForTables<'a> = std::borrow::Cow<'a, [Vec<crate::tables::types::FEE>]>;
 
 fn points_for_tables<'a>(
     artifacts: &super::wlfm::WlfmArtifacts,
@@ -4985,8 +5036,8 @@ pub(crate) struct PiecesShape<'a> {
     tail_held: usize,
     count_workers: usize,
     pub(crate) build: WlfmBuild,
-    points: PointsForTables<'a>,
-    tables: Vec<(usize, u8, usize)>,
+    pub(crate) points: PointsForTables<'a>,
+    pub(crate) tables: Vec<(usize, u8, usize)>,
     frame: super::pieces::LevelFrame,
     /// The level's rows by chip and widths (the count pass's): its shape.
     pub(crate) rows: super::wlfm::ProgramRows,

@@ -189,7 +189,8 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(
     // The written extents so far, in address order: (start, end) merged where they touch.
     let mut written: Vec<(u64, u64)> = Vec::new();
     let mut end = 0u64;
-    for (i, (h, words)) in sched.ids.iter().zip(&sched.words).enumerate() {
+    for (i, h) in sched.ids.iter().enumerate() {
+        let words = sched.words(i);
         let f = key
             .facts
             .get(h)
@@ -243,17 +244,127 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &LeafSchedule) -> Result<(
 /// Level 1's schedule: per leaf, in program order, its template id (the ROM key) and its words.
 pub(crate) struct LeafSchedule {
     pub(crate) ids: Vec<u128>,
-    pub(crate) words: Vec<Vec<u64>>,
+    /// Leaf `i`'s words are `words[off[i]..off[i + 1]]`.
+    pub(crate) words: Vec<u64>,
+    pub(crate) off: Vec<u32>,
 }
 
-/// ★ THE schedule source of the verifier: the one line the walk (`sched2::schedule`) replaces.
-/// Stand-in today: the closed block's instructions emitted (not compiled) and cut by the
-/// prover's own leaf cut, each leaf's template derived ([`super::derive`]).
+impl LeafSchedule {
+    pub(crate) fn words(&self, i: usize) -> &[u64] {
+        &self.words[self.off[i] as usize..self.off[i + 1] as usize]
+    }
+
+    /// One leaf a `(template id, words)`, in program order.
+    pub(crate) fn of(per: Vec<(u128, Vec<u64>)>) -> Self {
+        let mut s = LeafSchedule {
+            ids: Vec::with_capacity(per.len()),
+            words: Vec::new(),
+            off: vec![0],
+        };
+        for (h, w) in per {
+            s.ids.push(h);
+            s.words.extend_from_slice(&w);
+            s.off.push(s.words.len() as u32);
+        }
+        s
+    }
+}
+
+/// ★ THE schedule source of the verifier: program `of` of `plan` (the closed block, or a
+/// two-card range leaf) by the walk ([`walk_schedule`]: under `canon-tiers`, where the walk is
+/// built), else by the stand-in (the program emitted and cut by the prover's own leaf cut, each
+/// leaf's template derived). A template the key lacks is refused by name either way.
 pub(crate) fn level1_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
+    of: super::super::whir_block::PartsOf,
     key: &ReleaseKey,
 ) -> Result<LeafSchedule, String> {
-    standin_schedule(plan, key)
+    #[cfg(feature = "canon-tiers")]
+    if !std::env::var("DBV_STANDIN").is_ok_and(|v| v == "1") {
+        return walk_schedule(plan, of, key);
+    }
+    use super::super::whir_block::PartsOf;
+    match of {
+        PartsOf::Closed => standin_schedule(plan, key),
+        PartsOf::Leaf(leaf) => {
+            let (instrs, num_addrs, marks) =
+                super::super::cluster_levels::range_leaf_source(plan, leaf)?;
+            schedule_of_instrs(instrs, num_addrs, &marks, key)
+        }
+    }
+}
+
+/// The walk's state in a verifier, made once a process from the key: the key's bodies as its
+/// ROM, no memo (every group is emitted on a builder of its own and cut into its leaves; nothing
+/// is learned), the release shape table of the plan's ELF.
+#[cfg(feature = "canon-tiers")]
+struct WalkState {
+    rom: super::Rom,
+    dmap: super::sched2::DMap,
+    memo: super::sched2::Memo,
+    mask: [Vec<bool>; NUM_CHIPS],
+    table: &'static super::super::whir_block::lean_plan::ShapeTable,
+    scratch: std::sync::Mutex<Vec<(Vec<super::Instr>, Vec<u64>)>>,
+    release: std::collections::HashSet<u128>,
+}
+
+/// [`level1_schedule`] by the walk ([`super::sched2::schedule_plan`]).
+#[cfg(feature = "canon-tiers")]
+fn walk_schedule(
+    plan: &super::super::whir_block::WhirBlockPlan,
+    of: super::super::whir_block::PartsOf,
+    key: &ReleaseKey,
+) -> Result<LeafSchedule, String> {
+    use super::sched2;
+    static STATE: OnceLock<Result<WalkState, String>> = OnceLock::new();
+    let state = STATE
+        .get_or_init(|| {
+            let table =
+                super::super::whir_block::lean_plan::ShapeTable::from_release(plan.elf_bytes())?;
+            Ok(WalkState {
+                rom: std::sync::Mutex::new(
+                    key.rom
+                        .iter()
+                        .map(|(h, b)| (*h, Some(Arc::clone(b))))
+                        .collect(),
+                ),
+                dmap: Default::default(),
+                memo: Default::default(),
+                mask: super::mult_mask(),
+                table: Box::leak(Box::new(table)),
+                scratch: Default::default(),
+                release: key.rom.keys().copied().collect(),
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let ctx = sched2::Ctx {
+        rom: &state.rom,
+        dmap: &state.dmap,
+        memo: &state.memo,
+        mask: &state.mask,
+        table: state.table,
+        scratch: &state.scratch,
+        learn: false,
+        lean: false,
+        disk: sched2::Disk::None,
+    };
+    let mut st = sched2::Stats::default();
+    let workers = rayon::current_num_threads();
+    let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, &mut st)?;
+    if let Some(h) = ws.missing.first() {
+        return Err(format!(
+            "design B verify: level 1 has {} templates the release key {} does not hold \
+             (first {h:032x}): refused",
+            ws.missing.len(),
+            key.path
+        ));
+    }
+    Ok(LeafSchedule {
+        ids: ws.seg_body,
+        words: ws.words,
+        off: ws.word_off,
+    })
 }
 
 fn standin_schedule(
@@ -300,8 +411,7 @@ pub(crate) fn schedule_of_instrs(
         b2 += u64::from(body.rows[compiler::chip::B2L]);
     }
     std::thread::spawn(move || drop((instrs, leaves, absolute)));
-    let (ids, words) = per.into_iter().unzip();
-    Ok(LeafSchedule { ids, words })
+    Ok(LeafSchedule::of(per))
 }
 
 /// Places `p` (chip coordinates) in the tables `tabs` (`(from, padded)` in row order), cut in
@@ -379,7 +489,8 @@ pub(crate) fn level1_values(
     let mut stamps = Stamps::default();
     let t = std::time::Instant::now();
     let n = sched.ids.len();
-    if sched.words.len() != n {
+    if sched.off.len() != n + 1 || sched.off.last().map(|&o| o as usize) != Some(sched.words.len())
+    {
         return Err("the schedule's words are not one a leaf".into());
     }
     // Every leaf's body, its words against its template, and the chips' totals against the shape.
@@ -393,10 +504,10 @@ pub(crate) fn level1_values(
                 key.path
             )
         })?;
-        if sched.words[i].len() != body.n_words as usize {
+        if sched.words(i).len() != body.n_words as usize {
             return Err(format!(
                 "design B verify: level 1 leaf {i} has {} words; its template {h:032x} has {}",
-                sched.words[i].len(),
+                sched.words(i).len(),
                 body.n_words
             ));
         }
@@ -423,8 +534,8 @@ pub(crate) fn level1_values(
     let per: Vec<(u128, &[u64])> = sched
         .ids
         .iter()
-        .zip(&sched.words)
-        .map(|(h, w)| (*h, w.as_slice()))
+        .enumerate()
+        .map(|(i, h)| (*h, sched.words(i)))
         .collect();
     let entries: Vec<Entry> = super::affine_runs(&per, |p| p.0, |p| p.1);
     stamps.runs = t.elapsed().as_secs_f64();
@@ -539,10 +650,10 @@ pub(crate) fn level1_values(
             if r == 0 {
                 continue;
             }
-            if sched.words[i][super::W_B3 as usize] != at {
+            if sched.words(i)[super::W_B3 as usize] != at {
                 return Err(format!(
                     "design B verify: leaf {i}'s B3L base {} is not the {at} rows before it",
-                    sched.words[i][super::W_B3 as usize]
+                    sched.words(i)[super::W_B3 as usize]
                 ));
             }
             let (s, tail) = rest.split_at_mut(r * w);
@@ -552,7 +663,7 @@ pub(crate) fn level1_values(
         }
         slices.into_par_iter().with_min_len(64).for_each(|(i, s)| {
             let body = bodies[i];
-            let words = &sched.words[i];
+            let words = sched.words(i);
             for ((out, cst), wd) in s.iter_mut().zip(&body.cst[c]).zip(&body.word[c]) {
                 *out = if *wd == NONE {
                     *cst
@@ -660,10 +771,7 @@ mod tests {
     }
 
     fn sched(leaves: &[(u128, &[u64])]) -> LeafSchedule {
-        LeafSchedule {
-            ids: leaves.iter().map(|l| l.0).collect(),
-            words: leaves.iter().map(|l| l.1.to_vec()).collect(),
-        }
+        LeafSchedule::of(leaves.iter().map(|l| (l.0, l.1.to_vec())).collect())
     }
 
     #[test]

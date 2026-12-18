@@ -949,22 +949,16 @@ fn paged_leaf_digest(
 #[cfg(not(feature = "blake2b-320"))]
 fn range_leaf_from_key(
     plan: &WhirBlockPlan,
+    key: &super::designb_host::verify::ReleaseKey,
     leaf: usize,
     artifacts: &super::wlfm::WlfmArtifacts,
     rows: &super::wlfm::ProgramRows,
     tables: &[(usize, u8, usize)],
     points: &[Vec<crate::tables::types::FEE>],
-) -> Result<Option<Vec<super::LfmWord>>, String> {
+) -> Result<Vec<super::LfmWord>, String> {
     use super::designb_host::verify;
-    let Some(key) = verify::release_key()? else {
-        return Ok(None);
-    };
     let t = Instant::now();
-    // Stand-in schedule: the leaf emitted as the prover pages it (the walk replaces this).
-    let (mut program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
-    let (instrs, num_addrs) = (std::mem::take(&mut program.instrs), program.num_addrs);
-    std::thread::spawn(move || drop(program));
-    let sched = verify::schedule_of_instrs(instrs, num_addrs, &census, key)?;
+    let sched = verify::level1_schedule(plan, PartsOf::Leaf(leaf), key)?;
     let sched_s = t.elapsed().as_secs_f64();
     verify::check_premises(key, &sched)?;
     let (values, st) = verify::level1_values(
@@ -989,7 +983,27 @@ fn range_leaf_from_key(
         st.b3l,
         st.fixed
     );
-    Ok(Some(words))
+    Ok(words)
+}
+
+/// Design B verifier, the stand-in schedule of range leaf `leaf`: its instructions as the
+/// two-card prover pages them, its address count and its census marks.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn range_leaf_source(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+) -> Result<
+    (
+        Vec<super::instr::Instr>,
+        u64,
+        Vec<(usize, &'static str, bool)>,
+    ),
+    String,
+> {
+    let (mut program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
+    let (instrs, num_addrs) = (std::mem::take(&mut program.instrs), program.num_addrs);
+    std::thread::spawn(move || drop(program));
+    Ok((instrs, num_addrs, census))
 }
 
 fn range_leaf_program(
@@ -1784,38 +1798,54 @@ fn check_range_compression(
                 &mut lap,
             )
             .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            let leaf_rows = shape.rows;
-            let ((build, tables, values), expanded) =
-                levels::fold_in_pieces(&plan, shape, &mut lap)
-                    .map_err(|error| format!("range leaf {leaf}: {error}"))?;
-            // Design B on two cards: the leaf's digest from the release key when one is given
-            // ([`range_leaf_from_key`]), else from the whole PAGED leaf; the pieces fold above
-            // still runs (emission order) and its values are unused.
-            let _ = (&tables, &values);
+            // Design B on two cards: with the release key the leaf's digest comes from the key
+            // ([`range_leaf_from_key`]: its schedule, the memory premises, the bodies at the
+            // file's points) and the pieces fold is not run; else the fold runs (its checks) and
+            // the digest comes from the whole PAGED leaf.
             #[cfg(not(feature = "blake2b-320"))]
-            let keyed = range_leaf_from_key(
-                &plan,
-                leaf,
-                &build.artifacts,
-                &leaf_rows,
-                &tables,
-                &expanded,
-            )
-            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+            let key = super::designb_host::verify::release_key()?;
             #[cfg(feature = "blake2b-320")]
-            let keyed: Option<Vec<super::LfmWord>> = {
-                let _ = leaf_rows;
-                None
+            let key: Option<std::convert::Infallible> = None;
+            let build = match key {
+                #[cfg(not(feature = "blake2b-320"))]
+                Some(key) => {
+                    let levels::PiecesShape {
+                        build,
+                        points: expanded,
+                        tables,
+                        rows,
+                        ..
+                    } = shape;
+                    digests.extend(
+                        range_leaf_from_key(
+                            &plan,
+                            key,
+                            leaf,
+                            &build.artifacts,
+                            &rows,
+                            &tables,
+                            &expanded,
+                        )
+                        .map_err(|error| format!("range leaf {leaf}: {error}"))?,
+                    );
+                    build
+                }
+                #[cfg(feature = "blake2b-320")]
+                Some(never) => match never {},
+                None => {
+                    let ((build, tables, values), expanded) =
+                        levels::fold_in_pieces(&plan, shape, &mut lap)
+                            .map_err(|error| format!("range leaf {leaf}: {error}"))?;
+                    let _ = (&tables, &values);
+                    digests.extend(paged_leaf_digest(
+                        &plan,
+                        leaf,
+                        bounds.leaves[leaf],
+                        &expanded,
+                    )?);
+                    build
+                }
             };
-            match keyed {
-                Some(words) => digests.extend(words),
-                None => digests.extend(paged_leaf_digest(
-                    &plan,
-                    leaf,
-                    bounds.leaves[leaf],
-                    &expanded,
-                )?),
-            }
             children.push(leaf_child(&plan, &build));
             drop(build);
             lap.stamp(&format!("range check leaf {leaf} digest"));

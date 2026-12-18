@@ -354,7 +354,7 @@ impl VerifierKey {
         range: bool,
     ) -> Result<&'a [u8], String> {
         self.check(elf)?;
-        file.verify_prepared(elf, compression, range, KeyMode::Read(self))?;
+        file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(&file.statement.public_output)
     }
 
@@ -370,8 +370,19 @@ impl VerifierKey {
         self.check(elf)?;
         let output = EthrexOutput::decode(&file.statement.public_output)?;
         output.check_chain_config(chain_config_hash)?;
-        file.verify_prepared(elf, compression, range, KeyMode::Read(self))?;
+        file.verify_prepared(elf, compression, range, self.read_mode())?;
         Ok(output)
+    }
+
+    /// How a verification reads this key: by each stack's inputs, refusing a stack the key
+    /// lacks by name, when the design B release key is given (its verifier builds no prepared
+    /// column, [`KeyMode::Strict`]); else [`KeyMode::Read`].
+    fn read_mode(&self) -> KeyMode<'_> {
+        #[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+        if matches!(super::designb_host::verify::release_key(), Ok(Some(_))) {
+            return KeyMode::Strict(self);
+        }
+        KeyMode::Read(self)
     }
 }
 

@@ -3137,6 +3137,11 @@ impl WhirBlockPlan {
         Ok(((program, marks.arena_ends, (walk, compiled)), beside))
     }
 
+    /// The guest ELF the plan was derived from (the design B walk's release shape table).
+    pub(crate) fn elf_bytes(&self) -> &[u8] {
+        self.frame.decoded.elf()
+    }
+
     /// Design B verifier, the schedule's stand-in ([`super::designb_host::verify`]): level 1's
     /// instructions as the prover's paged compile receives them (the closed block's walk, census
     /// marks on), its address count and the census marks. Not compiled: no row, no page order.
