@@ -95,7 +95,7 @@ pub(crate) struct L1Bodies {
     pub(crate) stats: String,
 }
 
-fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
+pub(crate) fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
     match instr {
         Instr::Const { out, .. } | Instr::Hint { out, .. } => f(out),
         Instr::BaseAlu { out, a, b, c, .. } | Instr::ExtAlu { out, a, b, c, .. } => {

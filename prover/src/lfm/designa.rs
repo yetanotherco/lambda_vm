@@ -2115,3 +2115,51 @@ fn designa_fleet_stampeq() {
         );
     }
 }
+
+/// Design A10 (cross-tuple store in the prover's emission, CPU check): the closed level-1 leaf of
+/// each block emitted through the stamping emission (`ZF_A10_XSTORE=1`): the first
+/// `ZF_A10_TRAIN` blocks (default 3) walk whole and train the store, the others stamp their K and
+/// C groups from it; with `ZF_A10_CHECK=1` each stamped leaf is emitted whole beside it and
+/// compared (`A10 STAMPEQ`). One line per block: walk (+ stamp) seconds, compile seconds.
+#[test]
+#[ignore = "design A10 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa10_xstore() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    assert!(super::super::super::xstore::on(), "set ZF_A10_XSTORE=1");
+    for &height in &blocks {
+        let plan = plan_of(height);
+        let t = Instant::now();
+        let (program, walk, compile_s) = plan.a10_closed_leaf().unwrap();
+        eprintln!(
+            "A10X BLOCK {height}: instrs {} | walk {walk:.3} s compile {compile_s:.3} s | total {:.3} s",
+            program.instrs.len(),
+            t.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// Design A10 (CPU timing): a first visit's leaf 0 as the worker makes it: the place rule's cuts
+/// (its count pass), then [`twoleaf::leaf_programmed`] (walk, compile, validate, setup), each
+/// timed; the first `ZF_A10_TRAIN` blocks train the store when `ZF_A10_XSTORE=1`.
+#[test]
+#[ignore = "design A10 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa10_leaf0() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    for &height in &blocks {
+        let plan = plan_of(height);
+        let t = Instant::now();
+        let cuts = super::super::twoleaf::cuts(&plan).unwrap();
+        let cuts_s = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        let made = super::super::twoleaf::leaf_programmed(&plan, &cuts, 0).unwrap();
+        let leaf_s = t.elapsed().as_secs_f64();
+        eprintln!(
+            "A10L BLOCK {height}: cuts {cuts:?} in {cuts_s:.3} s | leaf 0 {} instrs in {leaf_s:.3} s",
+            made.0.instrs.len()
+        );
+    }
+}

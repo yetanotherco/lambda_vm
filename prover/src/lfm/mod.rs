@@ -43,6 +43,9 @@ pub mod keccak_host;
 /// Design A (PoC): level 1 stamped from bodies.
 #[cfg(feature = "parallel")]
 pub mod l1_stamp;
+/// Design A10 (PoC): the cross-tuple body store (a first visit's K and C groups stamped).
+#[cfg(feature = "parallel")]
+pub(crate) mod xstore;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;

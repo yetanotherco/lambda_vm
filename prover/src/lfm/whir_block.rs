@@ -3061,6 +3061,7 @@ impl WhirBlockPlan {
             return Err(format!("no leaf {k}"));
         }
         let groups: Vec<usize> = (cuts[k]..cuts[k + 1]).collect();
+        let t_walk = std::time::Instant::now();
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
         emit_leaf_over(
@@ -3075,14 +3076,35 @@ impl WhirBlockPlan {
         // Design A8 (PoC): the leaf's part ends (front, each group, tail) for the stamper, as the
         // closed program records them.
         let source = b.finish();
+        let walk_s = t_walk.elapsed().as_secs_f64();
         {
             let mut ends = vec![(marks.front, marks.front_addr)];
             ends.extend_from_slice(&marks.part_ends);
             ends.push((source.instrs.len(), source.num_addrs));
             LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
         }
+        let t_compile = std::time::Instant::now();
+        // Design A10 (PoC, `ZF_A10_PCOMPILE=1`): the leaf compiled in parallel (the same program
+        // row for row, [`super::compiler::compile_parallel`]).
+        #[cfg(feature = "parallel")]
+        #[allow(unused_mut)]
+        let mut program = if std::env::var("ZF_A10_PCOMPILE").as_deref() == Ok("1") {
+            super::compiler::compile_parallel(source)
+        } else {
+            compile(source)
+        };
+        #[cfg(not(feature = "parallel"))]
         let program = compile(source);
+        let compile_s = t_compile.elapsed().as_secs_f64();
+        #[cfg(feature = "parallel")]
+        self.a10_after_compile(k, &groups, k == CARRIER, false, &mut program, &mut marks, t_compile)?;
+        let t_validate = std::time::Instant::now();
         super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+        eprintln!(
+            "A10 TIMES leaf {k}: walk {walk_s:.3} s compile {compile_s:.3} s validate {:.3} s | instrs {}",
+            t_validate.elapsed().as_secs_f64(),
+            program.instrs.len()
+        );
         let program = program
             .with_greedy_lean_tail(self.greedy_lean_tail)
             .with_lean_tail(super::levels::level_lean_tail(1));
@@ -3095,6 +3117,117 @@ impl WhirBlockPlan {
             ));
         }
         Ok((program, marks.arena_ends))
+    }
+
+    /// Design A10 (PoC): after a stamping emission's compile, the leaf's record (a whole emission
+    /// trains the store); with ZF_A10_CHECK=1 a stamped leaf is emitted whole beside it and
+    /// compared, the whole one kept when they differ.
+    #[cfg(feature = "parallel")]
+    #[allow(clippy::too_many_arguments)]
+    fn a10_after_compile(
+        &self,
+        k: usize,
+        groups: &[usize],
+        carrier: bool,
+        closed: bool,
+        program: &mut LfmProgram,
+        marks: &mut LeafMarks,
+        t_compile: std::time::Instant,
+    ) -> Result<(), String> {
+        // Design A10 (PoC): the leaf's record (a whole emission trains the store); with
+        // ZF_A10_CHECK=1 a stamped leaf is emitted whole beside it and compared.
+        if let Some(done) = super::xstore::finish(self, &program.instrs) {
+            let compile_s = t_compile.elapsed().as_secs_f64();
+            eprintln!(
+                "A10 LEAF {k}: stamped {} of {} groups (stamp {:.3} s) | compile {compile_s:.3} s | fallbacks {:?}",
+                done.stamped,
+                done.groups,
+                done.stamp_s,
+                done.fallbacks.iter().take(4).collect::<Vec<_>>()
+            );
+            if done.stamped > 0 && super::xstore::check() {
+                use rayon::prelude::*;
+                super::xstore::set_suppress(true);
+                let t = std::time::Instant::now();
+                let mut b2 = self.leaf_builder();
+                let mut marks2 = LeafMarks::default();
+                let r = emit_leaf_over(
+                    &mut b2,
+                    self,
+                    groups,
+                    carrier,
+                    closed,
+                    LeafChecks::ALL,
+                    Some(&mut marks2),
+                );
+                super::xstore::set_suppress(false);
+                r?;
+                let walk2 = t.elapsed().as_secs_f64();
+                let whole = compile(b2.finish());
+                let n = program.instrs.len().min(whole.instrs.len());
+                let differ = program.instrs[..n]
+                    .par_iter()
+                    .zip(whole.instrs[..n].par_iter())
+                    .filter(|(a, b)| a != b)
+                    .count()
+                    + program.instrs.len().abs_diff(whole.instrs.len());
+                let first = (0..n).find(|&i| program.instrs[i] != whole.instrs[i]);
+                let cols: usize = program
+                    .groups
+                    .as_array()
+                    .iter()
+                    .zip(whole.groups.as_array().iter())
+                    .map(|(a, b)| {
+                        if a.width != b.width || a.real_rows != b.real_rows || a.data.len() != b.data.len() {
+                            a.data.len().max(b.data.len()).max(1)
+                        } else {
+                            a.data.par_iter().zip(b.data.par_iter()).filter(|(x, y)| x != y).count()
+                        }
+                    })
+                    .sum();
+                let same = differ == 0
+                    && cols == 0
+                    && program.num_addrs == whole.num_addrs
+                    && program.arena_schema.lens == whole.arena_schema.lens
+                    && program.public_len == whole.public_len
+                    && marks.arena_ends == marks2.arena_ends;
+                eprintln!(
+                    "A10 STAMPEQ leaf {k} {}: stamped {} of {} groups | instrs {} differ {differ} first {:?} | column cells differ {cols} | num_addrs {} vs {} | arena {} marks {} | whole walk {walk2:.3} s",
+                    if same { "EQUAL" } else { "DIFFERENT" },
+                    done.stamped,
+                    done.groups,
+                    whole.instrs.len(),
+                    first.map(|i| (i, format!("{:?}", program.instrs[i]).chars().take(160).collect::<String>(), format!("{:?}", whole.instrs[i]).chars().take(160).collect::<String>())),
+                    program.num_addrs,
+                    whole.num_addrs,
+                    program.arena_schema.lens == whole.arena_schema.lens,
+                    marks.arena_ends == marks2.arena_ends
+                );
+                if !same {
+                    *program = whole;
+                    *marks = marks2;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Design A10 (test): the closed one-leaf program emitted with the store's hooks, as
+    /// [`Self::fixed_cut_leaf_marked`] makes a cut leaf: walk + stamp seconds, compile seconds.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn a10_closed_leaf(&self) -> Result<(LfmProgram, f64, f64), String> {
+        let t = std::time::Instant::now();
+        let groups: Vec<usize> = self.partition.leaf(0).to_vec();
+        let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
+        emit_leaf_over(&mut b, self, &groups, true, true, LeafChecks::ALL, Some(&mut marks))?;
+        let source = b.finish();
+        let walk = t.elapsed().as_secs_f64();
+        let t_compile = std::time::Instant::now();
+        let mut program = compile(source);
+        let compile_s = t_compile.elapsed().as_secs_f64();
+        self.a10_after_compile(0, &groups, true, true, &mut program, &mut marks, t_compile)?;
+        Ok((program, walk, compile_s))
     }
 
     /// Group `g`'s label in its commit-time transcript
@@ -5776,6 +5909,30 @@ pub(crate) struct LeafFront {
     r2_presence: Option<Vec<crate::lfm::builder::Felt>>,
 }
 
+impl LeafFront {
+    /// Design A10 (PoC): the front's computed cells by name `(name, index, address)`.
+    #[cfg(feature = "parallel")]
+    fn named_cells(&self) -> Vec<(&'static str, usize, u64)> {
+        let f = &self.front;
+        let mut v = vec![
+            ("z", 0, f.z.0.0),
+            ("alpha", 0, f.alpha.0.0),
+            ("beta", 0, f.beta.0.0),
+        ];
+        v.extend(f.state.cells().iter().enumerate().map(|(i, c)| ("state", i, c.0.0)));
+        v.extend(f.carried.iter().enumerate().map(|(i, c)| ("carried", i, c.0.0)));
+        v.extend(f.answers.iter().enumerate().map(|(i, c)| ("answers", i, c.0.0)));
+        v.extend(
+            self.r2_labels
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, c)| ("labels", i, c.0.0)),
+        );
+        v
+    }
+}
+
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
 /// [`chip_loads_by_emission`] also runs over one group or none, marking where
 /// the parts end. The front ([`emit_leaf_front`]), each group on its fork
@@ -5791,7 +5948,18 @@ fn emit_leaf_over(
 ) -> Result<(), String> {
     let mut at = 0u32;
     let t_front = std::time::Instant::now();
+    // Design A10 (PoC): the cross-tuple store stamps the stamping emission's K and C groups.
+    #[cfg(feature = "parallel")]
+    let xs = marks.is_some() && super::xstore::on();
+    #[cfg(feature = "parallel")]
+    if xs {
+        super::xstore::begin(b, crate::block_whir::slot_plan::frame_classes(&plan.frame));
+    }
     let front = emit_leaf_front(b, plan, &mut at)?;
+    #[cfg(feature = "parallel")]
+    if xs {
+        super::xstore::front_done(b, front.named_cells());
+    }
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
         m.front_addr = b.next_addr();
@@ -5809,7 +5977,24 @@ fn emit_leaf_over(
         let t_g = std::time::Instant::now();
         let p0 = r2t_probe();
         let i0 = b.instrs().len();
-        outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
+        #[cfg(feature = "parallel")]
+        if xs && let Some(outs) = super::xstore::try_stamp(b, plan, g, &mut at) {
+            outputs.extend(outs);
+            if let Some(m) = marks.as_deref_mut() {
+                m.arena_ends.push(at);
+                m.part_ends.push((b.instrs().len(), b.next_addr()));
+            }
+            super::verify_stamps::mark_part_end(b.emitted());
+            continue;
+        }
+        #[cfg(feature = "parallel")]
+        let start = (b.emitted(), b.next_addr(), at, b.cap_tables());
+        let group_out = emit_leaf_group(b, plan, &front, g, checks, &mut at)?;
+        #[cfg(feature = "parallel")]
+        if xs {
+            super::xstore::group_walked(b, g, start, at, &group_out);
+        }
+        outputs.extend(group_out);
         if stamping {
             let p1 = r2t_probe();
             eprintln!(

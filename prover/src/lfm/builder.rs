@@ -453,6 +453,48 @@ impl LfmBuilder {
         self.sealed + self.instrs.len()
     }
 
+    /// Design A10 (PoC): the next cap table's tag.
+    pub(crate) fn cap_tables(&self) -> u32 {
+        self.cap_tables
+    }
+
+    /// Design A10 (PoC): a stamped part taken as is: `instrs` write the next `own_reads.len()`
+    /// addresses and read them `own_reads[i]` times each, and read the earlier cells of `other`
+    /// that many times; `caps` cap tables. What the walk of the part would leave in the builder,
+    /// for a builder that holds every instruction (no seal, no count or fold pass).
+    pub(crate) fn inject_part(
+        &mut self,
+        instrs: Vec<Instr>,
+        own_reads: &[u64],
+        other: &[(u64, u64)],
+        caps: u32,
+    ) -> Result<(), String> {
+        if self.base != 0 || self.sealed != 0 {
+            return Err("a sealed builder".into());
+        }
+        #[cfg(feature = "parallel")]
+        if self.counting.is_some() || self.folding.is_some() {
+            return Err("a counting or folding builder".into());
+        }
+        let a0 = self.next_addr;
+        for &(addr, n) in other {
+            if addr >= a0 {
+                return Err(format!("an earlier read at {addr} past {a0}"));
+            }
+            self.read_counts[addr as usize] += n;
+        }
+        self.read_counts.extend_from_slice(own_reads);
+        self.next_addr += own_reads.len() as u64;
+        for i in &instrs {
+            if let Instr::Const { out, .. } = i {
+                self.const_addrs.insert(out.0);
+            }
+        }
+        self.cap_tables += caps;
+        self.instrs.extend(instrs);
+        Ok(())
+    }
+
     /// The next address the builder hands out: the addresses so far.
     #[cfg(feature = "parallel")]
     pub(crate) fn next_addr(&self) -> u64 {
