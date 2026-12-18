@@ -13,9 +13,9 @@
 //! checks that the Lean constraints vanish on honest Rust traces, padding rows
 //! included, and that on each honest row the two sides send the same
 //! interactions. The random rows are the strong check; the honest rows add
-//! readable diagnostics on the cases a test builds by hand. These tables read the current row only; a constraint on
-//! another row or an aux column fails in `eval_program_roots`, it is not
-//! skipped.
+//! readable diagnostics on the cases a test builds by hand. These tables read
+//! the current row only; a constraint on another row or an aux column fails in
+//! `eval_program_roots`, it is not skipped.
 //!
 //! `formal/export/bitwise.json` holds the size of the Lean BITWISE table and of
 //! each static lookup channel, and a sample of the table: the precomputed
@@ -24,6 +24,10 @@
 //! `bitwise::bus_interactions()`. Every one of the 2^20 rows is also checked
 //! against a transcription of the Lean row function, pinned to the Lean export
 //! on the sampled rows.
+//!
+//! `formal/export/local_bytes.json` is the same check for the LOCAL_BYTES table,
+//! against `local_bytes::preprocessed_columns` and the receivers of
+//! `local_bytes::bus_interactions()`.
 //!
 //! `formal/export/bus_ids.json` holds the bus ID of each channel in the Lean
 //! verifier proofs, checked against `BusId`.
@@ -1199,6 +1203,130 @@ fn lean_diff_memw_r() {
             "[MEMW_R] no {name} row in the trace"
         );
     }
+}
+
+/// LOCAL_BYTES, checked the way BITWISE is: every row of `preprocessed_columns` against a
+/// transcription of the Lean row function, the sampled rows of the export against both, and
+/// every Lean channel against the fingerprints of the Rust receivers on the same bus.
+#[test]
+fn lean_diff_local_bytes() {
+    use crate::tables::local_bytes::{
+        NUM_PRECOMPUTED_COLS, NUM_ROWS, bus_interactions, cols, preprocessed_columns,
+    };
+    let json = load_export("local_bytes");
+    let challenges = Challenges::random(&mut SplitMix64(seed_of("LOCAL_BYTES")));
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+    // `LocalBytes.row`: `x = i % 2^8`, `y = i / 2^8 % 2^8`, then `x ∧ y` and `x ⊕ y`.
+    let lean_row = |i: usize| -> [u64; NUM_PRECOMPUTED_COLS] {
+        let (x, y) = ((i % 256) as u64, (i / 256 % 256) as u64);
+        [x, y, x & y, x ^ y]
+    };
+    let indices: Vec<usize> = as_u64s(&json["indices"])
+        .into_iter()
+        .map(|i| i as usize)
+        .collect();
+    let lean_rows = json["rows"].as_array().expect("rows");
+    assert_eq!(
+        lean_rows.len(),
+        indices.len(),
+        "[LOCAL_BYTES] one row per index"
+    );
+    assert_eq!(
+        json["numRows"].as_u64().expect("numRows") as usize,
+        NUM_ROWS,
+        "[LOCAL_BYTES] table size"
+    );
+
+    // All 2^16 rows: Rust against the transcribed Lean row function.
+    let columns = preprocessed_columns();
+    let rust_row = |i: usize| -> Vec<FE> { columns.iter().map(|c| c[i]).collect() };
+    for i in 0..NUM_ROWS {
+        let lean: Vec<FE> = lean_row(i).into_iter().map(FE::from).collect();
+        assert_eq!(rust_row(i), lean, "[LOCAL_BYTES] row {i}");
+    }
+
+    // The precomputed columns of every sampled row, pinned to the export.
+    let rust_rows: Vec<Vec<FE>> = indices
+        .iter()
+        .zip(lean_rows)
+        .map(|(&i, lean)| {
+            assert_eq!(
+                as_u64s(lean),
+                lean_row(i).to_vec(),
+                "[LOCAL_BYTES] transcription of the Lean row function, row {i}"
+            );
+            let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
+            row[..NUM_PRECOMPUTED_COLS].copy_from_slice(&rust_row(i));
+            row
+        })
+        .collect();
+
+    // Every Lean channel is a bus with LOCAL_BYTES receivers serving the same messages, and
+    // every receiver belongs to a Lean channel.
+    let interactions = bus_interactions();
+    let mut receivers: HashMap<u64, Vec<&BusInteraction>> = HashMap::new();
+    for i in &interactions {
+        assert!(!i.is_sender, "[LOCAL_BYTES] only receives");
+        receivers.entry(i.bus_id).or_default().push(i);
+    }
+    let channels = json["channels"].as_array().expect("channels");
+    let mut seen: Vec<u64> = Vec::new();
+    for ch in channels {
+        let name = ch["channel"].as_str().expect("channel");
+        let bus = bus_id_of(name);
+        assert!(
+            !seen.contains(&bus),
+            "[LOCAL_BYTES] channel {name} exported twice"
+        );
+        seen.push(bus);
+        let rust = receivers
+            .get(&bus)
+            .unwrap_or_else(|| panic!("[LOCAL_BYTES] no Rust receiver for {name}"));
+        // One table entry per row and receiver: LOCAL_BYTE_ALU serves two per row.
+        assert_eq!(
+            ch["size"].as_u64().expect("size") as usize,
+            NUM_ROWS * rust.len(),
+            "[LOCAL_BYTES] size of {name}"
+        );
+        let messages = ch["messages"].as_array().expect("messages");
+        assert_eq!(
+            messages.len(),
+            indices.len(),
+            "[LOCAL_BYTES] {name}: one message list per sampled row"
+        );
+        let progs: Vec<_> = rust.iter().map(|&r| capture_interaction(r)).collect();
+        for ((&i, row), lean) in indices.iter().zip(&rust_rows).zip(messages) {
+            let mut lean: Vec<[u64; 3]> = lean
+                .as_array()
+                .expect("messages of a row")
+                .iter()
+                .map(|m| {
+                    let elements: Vec<FE> = as_u64s(m).into_iter().map(FE::from).collect();
+                    fp(&challenges.fingerprint(bus, &elements))
+                })
+                .collect();
+            let mut rust: Vec<[u64; 3]> = progs
+                .iter()
+                .map(|p| fp(&rust_interaction_at(p, row, &challenges).1))
+                .collect();
+            lean.sort_unstable();
+            rust.sort_unstable();
+            assert_eq!(lean, rust, "[LOCAL_BYTES] {name} at row {i}");
+        }
+    }
+    let mut rust_buses: Vec<u64> = receivers.keys().copied().collect();
+    rust_buses.sort_unstable();
+    seen.sort_unstable();
+    assert_eq!(
+        seen, rust_buses,
+        "[LOCAL_BYTES] Lean channels vs Rust receivers"
+    );
 }
 
 /// REGISTER has no constraints at all -- `create_register_air` in `prover/src/table_airs.rs`
