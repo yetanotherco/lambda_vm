@@ -3573,20 +3573,30 @@ mod tests {
         // The walk's stripped run of the same structure digests the same, whatever the value.
         for v in [2, 4, 1 << 40] {
             let (a, o, cap, s) = toy_part(v, true);
-            assert_eq!(s, stream, "v = {v}: the stripped run's digest is the emission's");
+            assert_eq!(
+                s, stream,
+                "v = {v}: the stripped run's digest is the emission's"
+            );
             assert_eq!(cap, vec![v, 0, 0, 0]);
             assert_eq!(capture_fits(&rec, a, &o, cap.len(), Some(&s)), Ok(()));
         }
         // The odd branch: every count the record checks is equal (the counts alone accept it) ...
         let (a, o, cap, s) = toy_part(3, true);
-        assert_eq!((a, &o, cap.len()), (rec.addrs, &rec.outputs, rec.slot_words()));
+        assert_eq!(
+            (a, &o, cap.len()),
+            (rec.addrs, &rec.outputs, rec.slot_words())
+        );
         // ... its structure is not the record's: refused, so the group is emitted.
         assert_ne!(s, stream);
         assert_eq!(
             capture_fits(&rec, a, &o, cap.len(), Some(&s)),
             Err("structure")
         );
-        assert_eq!(toy_part(3, false).3, s, "the odd branch's emission digests as its run");
+        assert_eq!(
+            toy_part(3, false).3,
+            s,
+            "the odd branch's emission digests as its run"
+        );
         // No digest from the run, or none in the record: never taken.
         assert_eq!(
             capture_fits(&rec, addrs, &outputs, 4, None),
@@ -3610,8 +3620,7 @@ mod tests {
         let first = 1000u64;
         let absolute: Arc<[bool]> = vec![true; 1].into();
         let digest = |carried: &[u64]| {
-            let mut d =
-                hook::StreamDigest::new(first, 500, 400, carried, &[], absolute.clone());
+            let mut d = hook::StreamDigest::new(first, 500, 400, carried, &[], absolute.clone());
             d.instr(&Instr::B3l(Box::new(B3lOperands {
                 cv: B3lCv::Words([Addr(carried[0]), Addr(carried[1])]),
                 block: B3lBlock::Felts([Addr(first), Addr(first + 1)]),
