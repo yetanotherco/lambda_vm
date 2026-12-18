@@ -771,6 +771,9 @@ fn walk_schedule(
         pp[3],
         pp[4]
     );
+    for line in &st.class_lines {
+        eprintln!("DBV WALK CLASSES: {line}");
+    }
     if let Some(h) = ws.missing.first() {
         return Err(format!(
             "design B verify: level 1 has {} templates the release key {} does not hold \

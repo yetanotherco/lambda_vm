@@ -1045,6 +1045,9 @@ pub(crate) struct Stats {
     pub(crate) leaves: usize,
     pub(crate) entries: usize,
     pub(crate) literal_leaves: usize,
+    /// [`schedule_entries`]: per group class (and the front, the tail) its groups, leaves, recorded
+    /// runs, entries (by their first leaf) and group thread ms, one line per program.
+    pub(crate) class_lines: Vec<String>,
     /// `S2_ENTRIES=1` in [`schedule_plan`]: the direct entries against the expanded leaves' runs
     /// (`None`: not compared; `Some(Err)`: the first difference).
     pub(crate) entries_cmp: Option<Result<(), String>>,
@@ -2388,6 +2391,62 @@ fn entries_of_parts(
     Ok((entries, leaves, literal))
 }
 
+/// A report: per group class (the plan's frame class of each group; the front and the tail apart)
+/// the groups, their leaves, their records' runs, the entries that start in them and the groups'
+/// thread ms (this program's groups: the last ones of `st.group_ms`).
+fn class_line(parts: &WalkParts, entries: &[Entry], st: &Stats) -> String {
+    let n = parts.groups.len();
+    let gm = &st.group_ms[st.group_ms.len().saturating_sub(n)..];
+    // (groups, leaves, runs, entries, ms) by class, in first-seen order.
+    let mut by: Vec<(String, [f64; 5])> = Vec::new();
+    let mut add = |k: String, v: [f64; 5]| match by.iter_mut().find(|x| x.0 == k) {
+        Some(x) => (0..5).for_each(|i| x.1[i] += v[i]),
+        None => by.push((k, v)),
+    };
+    // Leaf starts of the parts: front, each group, tail.
+    let mut starts = vec![0usize];
+    let mut at = parts.front.len();
+    let mut keys = vec!["front".to_string()];
+    add("front".into(), [0.0, at as f64, 0.0, 0.0, st.front_ms]);
+    for (i, g) in parts.groups.iter().enumerate() {
+        starts.push(at);
+        let c = gm.get(i).map_or('?', |x| x.1).to_string();
+        let ms = gm.get(i).map_or(0.0, |x| x.2);
+        let l = g.rec.leaves();
+        add(c.clone(), [1.0, l as f64, g.rec.runs.len() as f64, 0.0, ms]);
+        keys.push(c);
+        at += l;
+    }
+    starts.push(at);
+    keys.push("tail".into());
+    add("tail".into(), [0.0, parts.tail.len() as f64, 0.0, 0.0, st.tail_ms]);
+    for e in entries {
+        let p = starts.partition_point(|&s| s <= e.first_seg) - 1;
+        add(keys[p].clone(), [0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+    let tot: [f64; 5] = by.iter().fold([0.0; 5], |mut t, x| {
+        (0..5).for_each(|i| t[i] += x.1[i]);
+        t
+    });
+    let pct = |x: f64, t: f64| 100.0 * x / t.max(1.0);
+    by.iter()
+        .map(|(k, v)| {
+            format!(
+                "{k}: {} groups, leaves {} ({:.1} %), runs {}, entries {} ({:.1} %), {:.0} ms ({:.1} %)",
+                v[0],
+                v[1],
+                pct(v[1], tot[1]),
+                v[2],
+                v[3],
+                pct(v[3], tot[3]),
+                v[4],
+                pct(v[4], tot[4])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// What the verifier cut before: every leaf expanded, then [`super::affine_runs`]. Returns the
 /// entries and the leaves.
 fn leaf_runs(flats: &[Flat]) -> (Vec<Entry>, usize) {
@@ -2453,6 +2512,8 @@ pub(crate) fn schedule_entries(
     st.literal_leaves += literal;
     st.leaves += leaves;
     st.entries += entries.len();
+    let line = class_line(&parts, &entries, st);
+    st.class_lines.push(line);
     let t = Instant::now();
     let mut distinct: IdMap<u128, ()> = IdMap::default();
     for e in &entries {
