@@ -355,16 +355,19 @@ pub(crate) fn level1_schedule(
     key: &ReleaseKey,
 ) -> Result<LeafSchedule, String> {
     #[cfg(feature = "canon-tiers")]
-    if !std::env::var("DBV_STANDIN").is_ok_and(|v| v == "1") {
-        return walk_schedule(plan, of, key);
+    {
+        walk_schedule(plan, of, key)
     }
-    use super::super::whir_block::PartsOf;
-    match of {
-        PartsOf::Closed => standin_schedule(plan, key),
-        PartsOf::Leaf(leaf) => {
-            let (instrs, num_addrs, marks) =
-                super::super::cluster_levels::range_leaf_source(plan, leaf)?;
-            schedule_of_instrs(instrs, num_addrs, &marks, key)
+    #[cfg(not(feature = "canon-tiers"))]
+    {
+        use super::super::whir_block::PartsOf;
+        match of {
+            PartsOf::Closed => standin_schedule(plan, key),
+            PartsOf::Leaf(leaf) => {
+                let (instrs, num_addrs, marks) =
+                    super::super::cluster_levels::range_leaf_source(plan, leaf)?;
+                schedule_of_instrs(instrs, num_addrs, &marks, key)
+            }
         }
     }
 }
@@ -487,6 +490,7 @@ fn walk_schedule(
     })
 }
 
+#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 fn standin_schedule(
     plan: &super::super::whir_block::WhirBlockPlan,
     key: &ReleaseKey,
@@ -497,6 +501,7 @@ fn standin_schedule(
 
 /// The stand-in's second half, also a two-card range leaf's: `instrs` (with their census marks)
 /// cut by the prover's leaf cut, each leaf's template derived and looked up in the key.
+#[cfg_attr(feature = "canon-tiers", allow(dead_code))]
 pub(crate) fn schedule_of_instrs(
     instrs: Vec<super::Instr>,
     num_addrs: u64,
