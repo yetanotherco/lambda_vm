@@ -103,8 +103,8 @@ def OffsetInRange (b : Base) (offset : F p) : Prop := offset.val < b.rows
 def InitIsHalves (r : Row (F p)) : Prop :=
   r.i0.val < 2^16 ∧ r.i1.val < 2^16 ∧ r.i2.val < 2^16 ∧ r.i3.val < 2^16
 
-def circuit (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) Row unit where
-  name := "PAGE_W"
+def circuit (name : String) (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) Row unit where
+  name
   main := main b
   Assumptions r _ := OffsetInRange b r.offset ∧ InitIsHalves r
   Spec r _ _ := MemWord.KeyOk ((b.lo : F p) + 8 * r.offset) (b.hi : F p)
@@ -130,8 +130,9 @@ def circuit (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) Row unit where
     exact fun _ => ⟨key_ok hb h_assumptions.1, h_assumptions.2.2⟩
 
 /-- A private-input table: the initial halves are the prover's, checked by `IS_HALF`. -/
-def privateCircuit (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) Row unit where
-  name := "PAGE_P"
+def privateCircuit (name : String) (b : Base) (hb : b.Ok) :
+    GeneralFormalCircuit (F p) Row unit where
+  name
   main := mainPrivate b
   Assumptions r _ := OffsetInRange b r.offset
   Spec r _ _ := MemWord.KeyOk ((b.lo : F p) + 8 * r.offset) (b.hi : F p) ∧ InitIsHalves r
@@ -165,8 +166,9 @@ def privateCircuit (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) Row unit 
     exact ⟨fun _ => ⟨key_ok hb ho, hw⟩, fun _ => h0, fun _ => h1, fun _ => h2, fun _ => h3⟩
 
 /-- A zero block: every word it mints is 0. -/
-def zeroCircuit (b : Base) (hb : b.Ok) : GeneralFormalCircuit (F p) ZeroRow unit where
-  name := "PAGE_Z"
+def zeroCircuit (name : String) (b : Base) (hb : b.Ok) :
+    GeneralFormalCircuit (F p) ZeroRow unit where
+  name
   main := mainZero b
   Assumptions r _ := OffsetInRange b r.offset
   Spec r _ _ := MemWord.KeyOk ((b.lo : F p) + 8 * r.offset) (b.hi : F p)

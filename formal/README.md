@@ -410,9 +410,10 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   register (its register column is preprocessed). `ensemble` holds the
   four tables.
 - `LambdaVM/Tables/CpuRow.lean` and `Ensembles/Machine.lean` — the machine:
-  CPU in one ensemble with the eight static providers (`DECODE`'s among
+  CPU in one ensemble with the static providers (`DECODE`'s among
   them), the seven chips (LT, EQ, SHIFT, BYTEWISE, MUL, DVRM, BRANCH),
-  REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
+  REGISTER, MEMW_R, HALT, and the memory: the six load and store tables,
+  MEMW_W and a list of page tables. `tableSoundness` holds, so
   `cpu_rows_correct`: in a proof whose constraints hold and whose buses
   balance, **every CPU row meets `CPU.RowSpec`**, with no register value
   assumed. `REG` is finished one timestamp at a time: a row that reads a
@@ -428,9 +429,24 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   What the witness is assumed to satisfy is what the AIR does not check:
   CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
   the values its requesters send are words and that a row's step does not
-  wrap the field. `MEMORY`, `CPU32`, `ECALL` and `MEMW` have no table yet, so
-  in this ensemble nothing answers on them and a balanced witness has no
-  load, store, `*W` instruction or call.
+  wrap the field. `CPU32` has no table yet, so a balanced witness has no `*W`
+  instruction, and of `ECALL` only the exit call is answered.
+- `LambdaVM/Ensembles/MemoryParts.lean` — the memory in the machine.
+  `MEM_WORD` is finished one timestamp at a time, as `REG` is, and before
+  `MEMORY`: an aligned 8-byte load answers with the word of the token it
+  consumed, which is two 32-bit halves only because that token was vouched
+  for. `Access` is what the order needs of a table that consumes and produces
+  tokens, and each of the seven meets it: a pull's requirement follows from
+  the constraints alone, the token it produces is at the row's timestamp, and
+  the ones it consumes are below. `Machine.rows_correct` reads the result per
+  component, so **every load, store and page row of a proof meets its spec**,
+  and a CPU row's `MEMORY` answer is one of them. Assumed of the witness: that
+  an access's consumed timestamp is below the produced one on naturals
+  (`NoWrap`; the AIR bounds a row's step and the verifier the rows), that
+  MEMW_W's requesters send words, and the page tables' preprocessed columns.
+  The page tables are a list with names of their own (`PagesNamed`). What is
+  not here yet is the memory's analogue of `read_sees_last_write`: that the
+  token a load consumes is the last one stored at that address.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.
@@ -459,9 +475,6 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   initial halves), a private-input block (committed halves under `IS_HALF`)
   and a zero block. `key_ok` is where the aligned key comes from: the base is
   aligned to the table's span and `OFFSET` is preprocessed.
-
-  These tables are not in the machine ensemble yet, so `MEMORY` still has no
-  answerer there.
 
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 

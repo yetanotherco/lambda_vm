@@ -57,6 +57,7 @@ public import LambdaVM.Buses.Canonical
 public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegTokens
 public import LambdaVM.Ensembles.RegFile
+public import LambdaVM.Ensembles.MemoryParts
 public import LambdaVM.Ensembles.Machine
 public import LambdaVM.Verifier.LogUp
 public import LambdaVM.Verifier.Commit

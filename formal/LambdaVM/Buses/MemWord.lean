@@ -49,6 +49,27 @@ abbrev channelC : RawChannel (F p) := channel.counted muMax
 
 abbrev IsHalfC : RawChannel (F p) := IsHalf.counted muMax
 
+/-! ## The timestamp of a message on the bus -/
+
+/-- The timestamp of a `MEM_WORD` message, as a natural: its third element. -/
+def tsOf (msg : Array (F p)) : ℕ := (msg.getD 2 0).val
+
+lemma tsOf_emitted (env : Environment (F p)) (N : ℕ) (mult a b t l h : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.emittedUpTo N channel mult ⟨a, b, t, l, h⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.emittedUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_right (by omega) (by omega), Vector.getElem_append_left (by omega)]
+  simp
+
+lemma tsOf_pulled (env : Environment (F p)) (N : ℕ) (mult a b t l h : Expression (F p)) :
+    tsOf (AbstractInteraction.eval env (Channel.pulledUpTo N channel mult ⟨a, b, t, l, h⟩)).msg
+      = (Expression.eval env t).val := by
+  simp [tsOf, AbstractInteraction.eval, Channel.pulledUpTo, circuit_norm, explicit_provable_type]
+  rw [Vector.getElem_append_right (by omega) (by omega),
+    Vector.getElem_append_right (by omega) (by omega), Vector.getElem_append_left (by omega)]
+  simp
+
 /-- The timestamp of the token an access consumes: `T − 1 − step[0] − 2^16·step[1]`. -/
 def prevTs (ts d0 d1 : Expression (F p)) : Expression (F p) := ts - 1 - d0 - 65536 * d1
 

@@ -2,16 +2,19 @@ module
 
 public import LambdaVM.Ensembles.DvrmStaged
 public import LambdaVM.Ensembles.RegFile
+public import LambdaVM.Ensembles.MemoryParts
 
 @[expose] public section
 
 /-!
-# The machine: CPU with its chips and the register file
+# The machine: CPU with its chips, the register file and the memory
 
-Nineteen components: the eight providers of the static lookups, `DECODE`'s among them; the
-seven chips, LT, EQ, SHIFT, BYTEWISE, MUL, DVRM and BRANCH; and the four tables on `REG`,
-which are REGISTER, CPU, MEMW_R and HALT. CPU takes the place of `DvrmStaged`'s stand-in
-consumer of `ALU`, so every `ALU` and `BRANCH` answer a CPU row pulls is one a chip pushed.
+The eight providers of the static lookups of `DvrmStaged` and `DECODE`'s, with `MSB8`'s; the
+seven chips, LT, EQ, SHIFT, BYTEWISE, MUL, DVRM and BRANCH; the four tables on `REG`, which
+are REGISTER, CPU, MEMW_R and HALT; and the memory: the six load and store tables that answer
+the CPU on `MEMORY`, MEMW_W, and a list of page tables. CPU takes the place of `DvrmStaged`'s
+stand-in consumer of `ALU`, so every `ALU`, `BRANCH` and `MEMORY` answer a CPU row pulls is
+one a table pushed.
 
 ## `REG` is finished one timestamp at a time
 
@@ -24,6 +27,13 @@ timestamp `k`, and they finish in increasing order, so a row's obligation at `k`
 the guarantee of what it consumed below `k`. That a slot's step does not wrap the field is
 what puts the consumed token below.
 
+## `MEM_WORD` too, and before `MEMORY`
+
+A word of RAM is a token as a register is, so `MEM_WORD` is finished by timestamp the same
+way (`Ensembles/MemoryParts.lean`). It finishes under `MEMORY`: an aligned 8-byte load answers
+with the word of the token it consumed, which is two 32-bit halves only because that token
+was vouched for. `REG` comes after `MEMORY`, since a loaded value goes to a register.
+
 `BRANCH` finishes last. A CPU row pulls it under `branch_cond`, which is a bit only once
 `ALU` has answered a comparison of two register values that `REG` says are words.
 -/
@@ -32,9 +42,14 @@ namespace LambdaVM.Ensembles.Machine
 open Air.Flat RegFile
 open DvrmStaged (ltComponent mulComponent dvrmComponent stageDivrem stageQuery IsDivrem
   requirementsAfterOn_of_rows stagedRequirementsOn_of_no_guarantees)
+open MemoryParts (memStage memStages mem_memStages channel_of_mem_memStages staged_memStages
+  rowStageGuarantee Access PageTable PagesNamed pageComponent pageComponent_name fixedNames
+  load8Component store8Component loadWComponent storeWComponent load2WComponent
+  store2WComponent memwWComponent)
 
 variable (prog : DECODE.Program) [NeZero (DECODE.table prog).table.length]
   (hprog : CPU.Shape prog) (tsBase finalPcTs : F p)
+  (pages : List PageTable) (hpages : PagesNamed pages)
 
 /-- The provider of `DECODE`: the program's rows. -/
 abbrev decodeComponent : Component (F p) := countedPushStaticComponent (DECODE.table prog)
@@ -46,6 +61,9 @@ instance : NeZero Bitwise.byteAluTable.table.length := ⟨by
   exact absurd (hnil _ (Bitwise.mem_rows_iff.mpr ⟨0, by simp [Bitwise.numRows], rfl⟩)) (by simp)⟩
 instance : NeZero Bitwise.hwslTable.table.length :=
   ⟨by simp [Bitwise.hwslTable, Bitwise.rows, Bitwise.numRows]⟩
+
+instance : NeZero Bitwise.msb8Table.table.length :=
+  ⟨by simp [Bitwise.msb8Table, Bitwise.rows, Bitwise.numRows]⟩
 
 def shiftComponent : Component (F p) where
   circuit := SHIFT.circuit
@@ -74,7 +92,8 @@ def channels : List (RawChannel (F p)) :=
     Bitwise.IsB20.counted muMax, Bitwise.Zero.counted muMax, Alu.channelC,
     (DECODE.channel prog).counted muMax, Reg.channelC, Cpu32.channelC, MemoryOp.channelC,
     Ecall.channelC, Branch.channelC, Memw.readChannelC, Memw.writeChannelC,
-    Bitwise.ByteAlu.counted muMax, Bitwise.Hwsl.toRaw ]
+    Bitwise.ByteAlu.counted muMax, Bitwise.Hwsl.toRaw, MemWord.channelC,
+    MemWordMsg.writeChannelC, MemWordMsg.accessChannelC, Bitwise.Msb8.counted muMax ]
 
 local macro "canon" : tactic =>
   `(tactic| (refine canon_subset ?_; repeat (first | exact canon_nil | refine canon_cons rfl ?_)))
@@ -92,23 +111,35 @@ def ensemble : Ensemble (F p) unit where
     , ltComponent, eqComponent, shiftComponent, bytewiseComponent, mulComponent, dvrmComponent
     , branchComponent
     , registerComponent finalPcTs, cpuComponent prog hprog tsBase, memwRComponent
-    , haltComponent ]
+    , haltComponent
+    , countedPushStaticComponent Bitwise.msb8Table
+    , load8Component, store8Component, loadWComponent, storeWComponent, load2WComponent
+    , store2WComponent, memwWComponent ] ++ pages.map pageComponent
   unique_names := by
-    show (["ARE_BYTES", "IS_HALF", "MSB16", "IS_B20", "ZERO", "BYTE_ALU", "HWSL", "DECODE", "LT",
-      "EQ", "SHIFT", "BYTEWISE", "MUL", "DVRM", "BRANCH", "REGISTER", "CPU", "MEMW_R",
-      "HALT"] : List String).Nodup
-    decide
+    rw [List.map_append, List.map_map]
+    have e : pages.map ((fun c : Component (F p) => c.circuit.name) ∘ pageComponent)
+        = pages.map (·.name) := List.map_congr_left fun pg _ => pageComponent_name pg
+    rw [e]
+    show (fixedNames ++ pages.map (·.name)).Nodup
+    refine List.Nodup.append (by decide) hpages.nodup ?_
+    intro a ha hb
+    obtain ⟨pg, hpg, rfl⟩ := List.mem_map.mp hb
+    exact hpages.fresh pg hpg ha
   channels := channels prog
   unique_channel_names := by
     show (["ARE_BYTES", "IS_HALF", "MSB16", "IS_B20", "ZERO", "ALU", "DECODE", "REG", "CPU32",
-      "MEMORY", "ECALL", "BRANCH", "MEMW_READ", "MEMW", "BYTE_ALU", "HWSL"] : List String).Nodup
+      "MEMORY", "ECALL", "BRANCH", "MEMW_READ", "MEMW", "BYTE_ALU", "HWSL", "MEM_WORD",
+      "MEM_WORD_MSG", "MEM_WORD_ACCESS", "MSB8"] : List String).Nodup
     decide
   tables_channels := by
     intro table h
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at h
-    rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-      rfl | rfl | rfl | rfl | rfl | rfl
-    all_goals canon
+    rcases List.mem_append.mp h with h | h
+    · simp only [List.mem_cons, List.not_mem_nil, or_false] at h
+      rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      all_goals canon
+    · obtain ⟨⟨k, b, ok, n⟩, -, rfl⟩ := List.mem_map.mp h
+      cases k <;> canon
   verifier_channels := by simp [circuit_norm]
 
 /-! ## Stages -/
@@ -144,7 +175,6 @@ no table yet, `DECODE`, and the static lookups. -/
 def base : List (Stage (F p)) :=
   [ stageDivrem
   , stageQuery
-  , { channel := MemoryOp.channelC }
   , { channel := Cpu32.channelC }
   , { channel := Ecall.channelC }
   , { channel := Memw.readChannelC }
@@ -158,34 +188,70 @@ def base : List (Stage (F p)) :=
   , { channel := Bitwise.Hwsl.toRaw }
   , { channel := Bitwise.AreBytes.toRaw } ]
 
+/-- What the memory tables answer with, newest first: `MEMORY` to the CPU, and the two shapes
+of `MEM_WORD_MSG`. -/
+def answers : List (Stage (F p)) :=
+  [ { channel := MemoryOp.channelC }, { channel := MemWordMsg.accessChannelC }
+  , { channel := MemWordMsg.writeChannelC } ]
+
+/-- Everything under `REG`, newest first: the memory's answers, `MEM_WORD` from the last
+timestamp down, `MSB8`, and the rest. -/
+def lower : List (Stage (F p)) :=
+  answers ++ (memStages p ++ ({ channel := Bitwise.Msb8.counted muMax } :: base prog))
+
 /-- Finishing order, newest first: `BRANCH`, then `REG` from the last timestamp down, then
-the rest. -/
+the rest. A load's answer on `MEMORY` is the word of the token it consumed, so `MEM_WORD` is
+finished before `MEMORY`, one timestamp at a time as `REG` is. -/
 def finished : List (Stage (F p)) :=
-  { channel := Branch.channelC } :: (regStages p ++ base prog)
+  { channel := Branch.channelC } :: (regStages p ++ lower prog)
 
 variable {prog}
 
 omit [NeZero (DECODE.table prog).table.length] in
-lemma mem_finished_of_base {s : Stage (F p)} (h : s ∈ base prog) : s ∈ finished prog :=
+lemma mem_lower_of_base {s : Stage (F p)} (h : s ∈ base prog) : s ∈ lower prog :=
+  List.mem_append_right _ (List.mem_append_right _ (List.mem_cons_of_mem _ h))
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma memStage_mem_lower {k : ℕ} (h : k < p) : (memStage k : Stage (F p)) ∈ lower prog :=
+  List.mem_append_right _ (List.mem_append_left _ (mem_memStages h))
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma mem_finished_of_lower {s : Stage (F p)} (h : s ∈ lower prog) : s ∈ finished prog :=
   List.mem_cons_of_mem _ (List.mem_append_right _ h)
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma mem_finished_of_base {s : Stage (F p)} (h : s ∈ base prog) : s ∈ finished prog :=
+  mem_finished_of_lower (mem_lower_of_base h)
+
+omit [NeZero (DECODE.table prog).table.length] in
+/-- A stage under `REG` is a memory answer, a `MEM_WORD` timestamp, `MSB8`, or in `base`. -/
+lemma lower_cases {s : Stage (F p)} (h : s ∈ lower prog) :
+    s ∈ (answers : List (Stage (F p))) ∨ s ∈ memStages p ∨
+      s = { channel := Bitwise.Msb8.counted muMax } ∨ s ∈ base prog := by
+  simpa only [lower, List.mem_append, List.mem_cons, or_assoc] using h
 
 omit [NeZero (DECODE.table prog).table.length] in
 lemma regStage_mem_finished {k : ℕ} (h : k < p) : (regStage k : Stage (F p)) ∈ finished prog :=
   List.mem_cons_of_mem _ (List.mem_append_left _ (mem_regStages h))
 
-variable {hprog tsBase finalPcTs}
+variable {hprog tsBase finalPcTs pages hpages}
 
 theorem finished_channels :
-    ∀ s ∈ finished prog, s.channel ∈ (ensemble prog hprog tsBase finalPcTs).channels := by
+    ∀ s ∈ finished prog, s.channel ∈ (ensemble prog hprog tsBase finalPcTs pages hpages).channels := by
   intro s hs
   simp only [finished, List.mem_cons, List.mem_append] at hs
   rcases hs with rfl | hs | hs
   · simp [ensemble, channels]
   · rw [channel_of_mem_regStages hs]; simp [ensemble, channels]
-  · simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
-    rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-      rfl | rfl <;>
-      simp [ensemble, channels, stageDivrem, stageQuery]
+  · rcases lower_cases hs with hs | hs | rfl | hs
+    · simp only [answers, List.mem_cons, List.not_mem_nil, or_false] at hs
+      rcases hs with rfl | rfl | rfl <;> simp [ensemble, channels]
+    · rw [channel_of_mem_memStages hs]; simp [ensemble, channels]
+    · simp [ensemble, channels]
+    · simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
+      rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl <;>
+        simp [ensemble, channels, stageDivrem, stageQuery]
 
 omit [NeZero (DECODE.table prog).table.length] in
 theorem consistent : ∀ s ∈ finished prog,
@@ -195,52 +261,62 @@ theorem consistent : ∀ s ∈ finished prog,
   rcases hs with rfl | hs | hs
   · exact inferInstance
   · rw [channel_of_mem_regStages hs]; exact inferInstance
-  · simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
-    rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-      rfl | rfl <;>
-      first
-        | exact inferInstance
-        | (show (Alu.channelC : RawChannel (F p)).ConsistentUpTo _; exact inferInstance)
+  · rcases lower_cases hs with hs | hs | rfl | hs
+    · simp only [answers, List.mem_cons, List.not_mem_nil, or_false] at hs
+      rcases hs with rfl | rfl | rfl <;> exact inferInstance
+    · rw [channel_of_mem_memStages hs]; exact inferInstance
+    · exact inferInstance
+    · simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
+      rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+        rfl <;>
+        first
+          | exact inferInstance
+          | (show (Alu.channelC : RawChannel (F p)).ConsistentUpTo _; exact inferInstance)
 
 omit [NeZero (DECODE.table prog).table.length] in
 /-- Every message of every bus lies in a finished stage: `ALU` in one of its two classes,
 `REG` at its timestamp, the rest whole. -/
 theorem channel_covered (c : RawChannel (F p)) (hc : c ∈ channels prog) (msg : Array (F p)) :
     ∃ s ∈ finished prog, s.channel = c ∧ s.cls msg := by
-  have whole : ∀ {ch : RawChannel (F p)}, ({ channel := ch } : Stage (F p)) ∈ base prog →
+  have whole : ∀ {ch : RawChannel (F p)}, ({ channel := ch } : Stage (F p)) ∈ lower prog →
       ∃ s ∈ finished prog, s.channel = ch ∧ s.cls msg :=
-    fun h => ⟨_, mem_finished_of_base h, rfl, rfl⟩
+    fun h => ⟨_, mem_finished_of_lower h, rfl, rfl⟩
   simp only [channels, List.mem_cons, List.not_mem_nil, or_false] at hc
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
   · by_cases h : IsDivrem msg
     · exact ⟨stageDivrem, mem_finished_of_base (by simp [base]), rfl, h⟩
     · exact ⟨stageQuery, mem_finished_of_base (by simp [base]), rfl, by simp [stageQuery, h]⟩
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
   · exact ⟨regStage (Reg.tsOf msg), regStage_mem_finished (ZMod.val_lt _), rfl,
       decide_eq_true rfl⟩
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower, base])
   · exact ⟨_, List.mem_cons_self, rfl, rfl⟩
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact ⟨memStage (MemWord.tsOf msg), mem_finished_of_lower (memStage_mem_lower (ZMod.val_lt _)),
+      rfl, decide_eq_true rfl⟩
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower])
 
 theorem covered : ∀ table : Table (F p),
-    table.component ∈ (ensemble prog hprog tsBase finalPcTs).tables →
+    table.component ∈ (ensemble prog hprog tsBase finalPcTs pages hpages).tables →
     ∀ c ∈ table.component.circuit.channelsWithGuarantees,
     ∀ i ∈ table.interactionsWith c, i.direction = .pull →
       ∃ s ∈ finished prog, s.channel = c ∧ s.cls i.msg := by
   intro table h c hc i _ _
   refine channel_covered c ?_ i.msg
-  exact (ensemble prog hprog tsBase finalPcTs).tables_channels table.component h
+  exact (ensemble prog hprog tsBase finalPcTs pages hpages).tables_channels table.component h
     (List.mem_append_left _ hc)
 
 /-! ## Reading a stage at one row -/
@@ -273,26 +349,13 @@ theorem rowChannelGuarantees {c : Component (F p)} {earlier : List (Stage (F p))
   simp only [Component.channelGuarantees_iff] at h2
   exact h2
 
-/-- Any stage, read at one interaction of one row. -/
-theorem rowStageGuarantee {c : Component (F p)} {earlier : List (Stage (F p))}
-    {table : Table (F p)} (h_comp : table.component = c)
-    (guarantees : ∀ s ∈ earlier, table.GuaranteesOn s)
-    {row : Array (F p)} (hrow : row ∈ table.table) {s : Stage (F p)} (hs : s ∈ earlier)
-    {j : AbstractInteraction (F p)} (hj : j ∈ c.rowOperations.interactions)
-    (hch : j.channel = s.channel) (hcls : s.cls (j.eval (table.environment row)).msg = true) :
-    j.Guarantees (table.environment row) := by
-  have h1 := guarantees _ hs
-  rw [Table.GuaranteesOn, Table.forall_interactionsWith_iff] at h1
-  rw [← h_comp, ← Component.interactions_eq] at hj
-  exact AbstractInteraction.eval_guarantees.mp (h1 row hrow j hj hch hcls)
-
-variable (hprog tsBase finalPcTs) in
+variable (hprog tsBase finalPcTs pages hpages) in
 /-- Every guarantee of one row, once `REG` and everything under it is finished, given the
 row's guarantees on `BRANCH`. -/
 theorem fullGuarantees {c : Component (F p)}
-    (hmem : c ∈ (ensemble prog hprog tsBase finalPcTs).tables)
+    (hmem : c ∈ (ensemble prog hprog tsBase finalPcTs pages hpages).tables)
     {earlier : List (Stage (F p))} (hreg : ∀ k < p, (regStage k : Stage (F p)) ∈ earlier)
-    (hbase : ∀ s ∈ base prog, s ∈ earlier)
+    (hlower : ∀ s ∈ lower prog, s ∈ earlier)
     {table : Table (F p)} (h_comp : table.component = c)
     (guarantees : ∀ s ∈ earlier, table.GuaranteesOn s)
     {row : Array (F p)} (hrow : row ∈ table.table)
@@ -301,35 +364,43 @@ theorem fullGuarantees {c : Component (F p)}
   rw [Component.rowOperations, GeneralFormalCircuit.guarantees_iff]
   intro ch hch
   have hin : ch ∈ channels prog :=
-    (ensemble prog hprog tsBase finalPcTs).tables_channels c hmem (List.mem_append_left _ hch)
-  have whole : ∀ {ch' : RawChannel (F p)}, ({ channel := ch' } : Stage (F p)) ∈ base prog →
+    (ensemble prog hprog tsBase finalPcTs pages hpages).tables_channels c hmem
+      (List.mem_append_left _ hch)
+  have whole : ∀ {ch' : RawChannel (F p)}, ({ channel := ch' } : Stage (F p)) ∈ lower prog →
       c.rowOperations.ChannelGuarantees ch' (table.environment row) :=
-    fun h => rowChannelGuarantees h_comp guarantees hrow (hbase _ h)
+    fun h => rowChannelGuarantees h_comp guarantees hrow (hlower _ h)
+  have hbase : ∀ s ∈ base prog, s ∈ earlier := fun s hs => hlower s (mem_lower_of_base hs)
   simp only [channels, List.mem_cons, List.not_mem_nil, or_false] at hin
   rcases hin with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
   · intro j hj hc
     by_cases h : IsDivrem (j.eval (table.environment row)).msg
     · exact rowStageGuarantee h_comp guarantees hrow (hbase stageDivrem (by simp [base])) hj hc h
     · exact rowStageGuarantee h_comp guarantees hrow (hbase stageQuery (by simp [base])) hj hc
         (by simp [stageQuery, h])
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
   · intro j hj hc
     exact rowStageGuarantee h_comp guarantees hrow (hreg _ (ZMod.val_lt _)) hj hc
       (decide_eq_true rfl)
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower, base])
   · exact hbranch
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
-  · exact whole (by simp [base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · exact whole (by simp [lower, base])
+  · intro j hj hc
+    exact rowStageGuarantee h_comp guarantees hrow
+      (hlower _ (memStage_mem_lower (ZMod.val_lt _))) hj hc (decide_eq_true rfl)
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower, answers])
+  · exact whole (by simp [lower])
 
 /-! ## CPU -/
 
@@ -377,7 +448,7 @@ If it is not, the pull is granted nothing, so the row has every guarantee and so
 `branch_cond` is a bit. -/
 theorem cpu_branch (fts : F p) {earlier : List (Stage (F p))}
     (hreg : ∀ k < p, (regStage k : Stage (F p)) ∈ earlier)
-    (hbase : ∀ s ∈ base prog, s ∈ earlier) :
+    (hlower : ∀ s ∈ lower prog, s ∈ earlier) :
     (cpuComponent prog hprog tsBase).RequirementsAfterOn { channel := Branch.channelC }
       earlier := by
   apply requirementsAfterOn_of_rows
@@ -390,8 +461,8 @@ theorem cpu_branch (fts : F p) {earlier : List (Stage (F p))}
     rw [h_comp] at hc
     have hca := Table.circuitAssumptions_of_assumptions _ assumptions row hrow
     rw [h_comp] at hca
-    have full := fullGuarantees hprog tsBase fts (by simp [ensemble]) hreg hbase h_comp
-      guarantees hrow h
+    have full := fullGuarantees hprog tsBase fts [] MemoryParts.pagesNamed_nil
+      (by simp [ensemble]) hreg hlower h_comp guarantees hrow h
     exact (Component.requirements_iff _).mp
       (Component.weakSoundness hca hc ((Component.guarantees_iff _).mpr full)).2 i hi
 
@@ -552,7 +623,8 @@ local macro "bus_ne" : tactic =>
       Bitwise.IsHalf, Bitwise.Msb16, Bitwise.IsB20, Bitwise.Zero, Bitwise.ByteAlu, Bitwise.Hwsl,
       Bitwise.areBytesTable, Bitwise.isHalfTable, Bitwise.msb16Table, Bitwise.isB20Table,
       Bitwise.zeroTable, Bitwise.byteAluTable, Bitwise.hwslTable, stageDivrem, stageQuery,
-      regStage] at this))
+      regStage, memStage, MemWord.channel, MemWordMsg.writeChannel, MemWordMsg.accessChannel,
+      Bitwise.Msb8, Bitwise.msb8Table] at this))
 
 /-- A stage on a bus the component owes nothing on. -/
 local macro "not_owed" : tactic =>
@@ -572,16 +644,67 @@ lemma base_ne_reg : ∀ s ∈ base prog, s.channel ≠ Reg.channelC := by
   intro s hs
   simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
   rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl <;>
+    rfl <;>
     bus_ne
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma lower_ne_reg : ∀ s ∈ lower prog, s.channel ≠ Reg.channelC := by
+  intro s hs
+  rcases lower_cases hs with hs | hs | rfl | hs
+  · simp only [answers, List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl | rfl <;> bus_ne
+  · rw [channel_of_mem_memStages hs]; bus_ne
+  · bus_ne
+  · exact base_ne_reg s hs
 
 omit [NeZero (DECODE.table prog).table.length] in
 lemma base_ne_branch : ∀ s ∈ base prog, s.channel ≠ Branch.channelC := by
   intro s hs
   simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
   rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl <;>
+    rfl <;>
     bus_ne
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma lower_ne_branch : ∀ s ∈ lower prog, s.channel ≠ Branch.channelC := by
+  intro s hs
+  rcases lower_cases hs with hs | hs | rfl | hs
+  · simp only [answers, List.mem_cons, List.not_mem_nil, or_false] at hs
+    rcases hs with rfl | rfl | rfl <;> bus_ne
+  · rw [channel_of_mem_memStages hs]; bus_ne
+  · bus_ne
+  · exact base_ne_branch s hs
+
+/-- A component with no requirement on `MEM_WORD` owes nothing at any timestamp. -/
+theorem staged_memStages_of_not_mem {c : Component (F p)} {l : List (Stage (F p))}
+    (h : MemWord.channelC ∉ c.circuit.channelsWithRequirements) (hl : c.StagedRequirementsOn l) :
+    ∀ n, c.StagedRequirementsOn (memStages n ++ l)
+  | 0 => hl
+  | n + 1 => ⟨Component.requirementsAfterOn_of_not_mem _ h, staged_memStages_of_not_mem h hl n⟩
+
+omit [NeZero (DECODE.table prog).table.length] in
+/-- A chip on the model's canonical buses owes nothing on the memory's. -/
+theorem staged_lower {c : Component (F p)} (hc : c.circuit.channels ⊆ Buses.modelChannels)
+    (hb : c.StagedRequirementsOn (base prog)) : c.StagedRequirementsOn (lower prog) := by
+  have hn : ∀ ch : RawChannel (F p),
+      ch.name ∈ ["MEMORY", "MEM_WORD_ACCESS", "MEM_WORD_MSG", "MEM_WORD", "MSB8"] →
+      ch ∉ c.circuit.channelsWithRequirements := by
+    intro ch hname hmem
+    have := List.mem_map_of_mem (f := RawChannel.name) (hc (List.mem_append_right _ hmem))
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hname
+    rcases hname with h | h | h | h | h <;> (rw [h] at this; revert this; decide)
+  show c.StagedRequirementsOn (_ :: _ :: _ :: (memStages p ++ (_ :: base prog)))
+  exact ⟨Component.requirementsAfterOn_of_not_mem _
+      (hn _ (by simp [Channel.counted, MemoryOp.channel])),
+    Component.requirementsAfterOn_of_not_mem _
+      (hn _ (by simp [Channel.counted, MemWordMsg.accessChannel])),
+    Component.requirementsAfterOn_of_not_mem _
+      (hn _ (by simp [Channel.counted, MemWordMsg.writeChannel])),
+    staged_memStages_of_not_mem (hn _ (by simp [Channel.counted, MemWord.channel]))
+      (show c.StagedRequirementsOn (_ :: base prog) from
+        ⟨Component.requirementsAfterOn_of_not_mem _
+          (hn _ (by simp [Channel.counted, Bitwise.Msb8, Bitwise.msb8Table,
+            StaticLookupChannel.toChannel])), hb⟩) p⟩
 
 omit [NeZero (DECODE.table prog).table.length] in
 theorem lt_staged : ltComponent.StagedRequirementsOn (finished prog) := by
@@ -602,13 +725,14 @@ theorem lt_staged : ltComponent.StagedRequirementsOn (finished prog) := by
     intro c' hc'
     simp only [List.mem_singleton] at hc'
     exact ⟨_, hc' ▸ hab, rfl, fun _ => rfl⟩
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.lt_canonical) ?_) p⟩
   · not_owed
   · simp only [LtStaged.ltComponent_requirements, List.mem_cons, List.not_mem_nil, or_false,
       not_or]
     and_intros <;> bus_ne
   · refine ⟨easy _ (by simp) (by simp) (by simp), easy _ (by simp) (by simp) (by simp),
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (.inr rfl) (by simp), counted (.inl rfl) (by simp),
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (.inr rfl) (by simp), counted (.inl rfl) (by simp),
       ?_, ?_, ?_, trivial⟩
     all_goals not_owed
 
@@ -632,14 +756,15 @@ theorem mul_staged : mulComponent.StagedRequirementsOn (finished prog) := by
     intro c' hc'
     simp only [List.mem_singleton] at hc'
     exact ⟨_, hc' ▸ hab, rfl, fun _ => rfl⟩
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.mul_canonical) ?_) p⟩
   · not_owed
   · simp only [DvrmStaged.mulComponent_requirements, List.mem_cons, List.not_mem_nil, or_false,
       not_or]
     and_intros <;> bus_ne
   · refine ⟨easy _ (by simp) (by simp) (by simp) (by simp),
       easy _ (by simp) (by simp) (by simp) (by simp),
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp),
+      ?_, ?_, ?_, ?_, ?_, ?_, counted (.inr rfl) (by simp), ?_, counted (.inl rfl) (by simp),
       ?_, ?_, ?_, trivial⟩
     all_goals not_owed
 
@@ -653,14 +778,15 @@ theorem dvrm_staged : dvrmComponent.StagedRequirementsOn (finished prog) := by
     intro c ecs h earlier hmem
     exact Component.requirementsAfterOn_of_requirementsAfter h
       fun c' hc' => ⟨_, hmem c' hc', rfl, fun _ => rfl⟩
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.dvrm_canonical) ?_) p⟩
   · not_owed
   · simp only [DvrmStaged.dvrmComponent_requirements, List.mem_cons, List.not_mem_nil,
       or_false, not_or]
     and_intros <;> bus_ne
   · refine ⟨DvrmStaged.dvrm_stageDivrem (by simp) (by simp) (by simp) (by simp) (by simp),
       DvrmStaged.dvrm_stageQuery (by simp),
-      ?_, ?_, ?_, ?_, ?_, ?_,
+      ?_, ?_, ?_, ?_, ?_,
       counted (DvrmStaged.dvrm_requirementsAfter_zero
         (earlier := [Bitwise.AreBytes.toRaw, DVRM.Msb16C]) (by simp) (by simp)) (by simp),
       ?_, ?_,
@@ -722,12 +848,13 @@ theorem eq_staged : (eqComponent : Component (F p)).StagedRequirementsOn (finish
       (eqComponent : Component (F p)).RequirementsAfterOn stage earlier :=
     fun _ h => Component.requirementsAfterOn_of_guarantees_subset
       (static_guarantees_in (Buses.subset_modelChannels Buses.eq_canonical) (by decide) h)
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.eq_canonical) ?_) p⟩
   · not_owed
   · simp only [eqComponent_channelsWithRequirements, List.mem_cons, List.not_mem_nil, or_false]
     bus_ne
   · refine ⟨easy _ (by simp [staticStages]), easy _ (by simp [staticStages]),
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
     all_goals not_owed
 
 omit [NeZero (DECODE.table prog).table.length] in
@@ -738,12 +865,13 @@ theorem shift_staged :
       (shiftComponent : Component (F p)).RequirementsAfterOn stage earlier :=
     fun _ h => Component.requirementsAfterOn_of_guarantees_subset
       (static_guarantees_in (Buses.subset_modelChannels Buses.shift_canonical) (by decide) h)
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.shift_canonical) ?_) p⟩
   · not_owed
   · simp only [shiftComponent_requirements, List.mem_cons, List.not_mem_nil, or_false]
     bus_ne
   · refine ⟨easy _ (by simp [staticStages]), easy _ (by simp [staticStages]),
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, trivial⟩
     all_goals not_owed
 
 /-- Dismisses an interaction that is on another bus than the one `hch` says, by its name. -/
@@ -841,13 +969,14 @@ theorem bytewise_staged :
     apply requirementsAfterOn_of_rows
     intro table _ _ _ _ row _ i hi hchan _
     exact bytewise_areBytes_requirements i hi hchan
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.bytewise_canonical) ?_) p⟩
   · not_owed
   · simp only [bytewiseComponent_requirements, List.mem_cons, List.not_mem_nil, or_false,
       not_or]
     and_intros <;> bus_ne
   · refine ⟨easy _ (by simp [staticStages]), easy _ (by simp [staticStages]),
-      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (by simp), ?_, once, trivial⟩
+      ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (by simp), ?_, once, trivial⟩
     all_goals not_owed
 
 omit [NeZero (DECODE.table prog).table.length] in
@@ -862,13 +991,14 @@ theorem branch_staged :
     intro table h_comp _ _ guarantees row hrow i hi hchan _
     exact branch_pull_requirements (branch_mu (rowChannelGuarantees h_comp guarantees hrow hab))
       i hi (by rw [hchan]; exact hne)
-  refine ⟨?_, staged_regStages_of_not_mem ?_ ?_ p⟩
+  refine ⟨?_, staged_regStages_of_not_mem ?_
+    (staged_lower (Buses.subset_modelChannels Buses.branch_canonical) ?_) p⟩
   · exact Component.requirementsAfterOn_of_guarantees_subset
       (static_guarantees_in (Buses.subset_modelChannels Buses.branch_canonical) (by decide)
-        fun s hs => List.mem_append_right _ (static_mem_base s hs))
+        fun s hs => List.mem_append_right _ (mem_lower_of_base (static_mem_base s hs)))
   · simp only [branchComponent_requirements, List.mem_cons, List.not_mem_nil, or_false, not_or]
     and_intros <;> bus_ne
-  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (by bus_ne) (by simp),
+  · refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, counted (by bus_ne) (by simp),
       counted (by bus_ne) (by simp), ?_, ?_, trivial⟩
     all_goals not_owed
 
@@ -878,7 +1008,7 @@ theorem memwR_staged :
   ⟨memwR_other (by bus_ne),
     staged_regStages
       (fun _ => memwR_regStage fun _ hj => List.mem_append_left _ (mem_regStages hj))
-      (staged_of_forall fun s hs _ => memwR_other (base_ne_reg s hs)) p⟩
+      (staged_of_forall fun s hs _ => memwR_other (lower_ne_reg s hs)) p⟩
 
 theorem cpu_staged (fts : F p) :
     (cpuComponent prog hprog tsBase).StagedRequirementsOn (finished prog) :=
@@ -886,22 +1016,142 @@ theorem cpu_staged (fts : F p) :
       (fun _ hs => List.mem_append_right _ hs),
     staged_regStages
       (fun _ => cpu_regStage (fun _ hj => List.mem_append_left _ (mem_regStages hj))
-        (List.mem_append_right _ (by simp [base])) (List.mem_append_right _ (by simp [base]))
-        (List.mem_append_right _ (by simp [base])) (List.mem_append_right _ (by simp [base])))
-      (staged_of_forall fun s hs _ => cpu_flags (base_ne_reg s hs) (base_ne_branch s hs)) p⟩
+        (List.mem_append_right _ (by simp [lower, answers, base])) (List.mem_append_right _ (by simp [lower, answers, base]))
+        (List.mem_append_right _ (by simp [lower, answers, base])) (List.mem_append_right _ (by simp [lower, answers, base])))
+      (staged_of_forall fun s hs _ => cpu_flags (lower_ne_reg s hs) (lower_ne_branch s hs)) p⟩
+
+/-! ## The memory tables -/
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma base_names : ∀ s ∈ base prog, s.channel.name ∉ MemoryParts.answerNames := by
+  intro s hs
+  simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl <;>
+    simp [MemoryParts.answerNames, Channel.counted, Channel.toRaw, StaticLookupChannel.toChannel,
+      Alu.channel, Cpu32.channel, Ecall.channel, Memw.readChannel, Memw.writeChannel,
+      DECODE.channel, DECODE.table, Bitwise.AreBytes, Bitwise.IsHalf, Bitwise.Msb16,
+      Bitwise.IsB20, Bitwise.Zero, Bitwise.ByteAlu, Bitwise.Hwsl, Bitwise.areBytesTable,
+      Bitwise.isHalfTable, Bitwise.msb16Table, Bitwise.isB20Table, Bitwise.zeroTable,
+      Bitwise.byteAluTable, Bitwise.hwslTable, stageDivrem, stageQuery]
+
+omit [NeZero (DECODE.table prog).table.length] in
+/-- A table that consumes and produces word tokens: `MEM_WORD` at each timestamp from the ones
+below, its answers once every token is finished, and a pull anywhere else. -/
+theorem access_staged {c : Component (F p)} {T : Environment (F p) → ℕ} (h : Access c T) :
+    c.StagedRequirementsOn (finished prog) := by
+  have pulled : ∀ {stage : Stage (F p)} {earlier : List (Stage (F p))},
+      stage.channel.name ∉ MemoryParts.answerNames → c.RequirementsAfterOn stage earlier := by
+    intro stage earlier hn
+    refine h.pulled fun i hi hch => ?_
+    by_contra hd
+    have hp : i.direction = .push := by cases hdir : i.direction <;> simp_all
+    exact hn (hch ▸ h.pushes i hi hp)
+  have hst : ∀ {earlier : List (Stage (F p))},
+      (∀ s ∈ ({ channel := Bitwise.Msb8.counted muMax } :: base prog : List (Stage (F p))),
+        s ∈ earlier) → ∀ s ∈ (MemoryParts.lookups : List (Stage (F p))), s ∈ earlier := by
+    intro earlier h s hs
+    refine h s ?_
+    revert s
+    simp [MemoryParts.lookups, base]
+  refine ⟨pulled (by simp [MemoryParts.answerNames, Channel.counted, Branch.channel]),
+    staged_regStages (fun _ => pulled (by
+      simp [MemoryParts.answerNames, regStage, Channel.counted, Reg.channel])) ?_ p⟩
+  show c.StagedRequirementsOn (_ :: _ :: _ :: (memStages p ++ (_ :: base prog)))
+  refine ⟨h.whole (hst fun s hs => ?_) fun t ht => ?_, h.whole (hst fun s hs => ?_) fun t ht => ?_,
+    h.whole (hst fun s hs => ?_) fun t ht => ?_,
+    staged_memStages (fun _ => h.memStage (hst fun s hs => List.mem_append_right _ hs)
+        fun _ hj => List.mem_append_left _ (mem_memStages hj))
+      (show c.StagedRequirementsOn (_ :: base prog) from
+        ⟨pulled (by simp [MemoryParts.answerNames, Channel.counted, Bitwise.Msb8,
+          Bitwise.msb8Table, StaticLookupChannel.toChannel]),
+        staged_of_forall fun s hs _ => pulled (base_names s hs)⟩) p⟩
+  · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _ (List.mem_append_right _ hs))
+  · exact List.mem_cons_of_mem _ (List.mem_cons_of_mem _
+      (List.mem_append_left _ (mem_memStages ht)))
+  · exact List.mem_cons_of_mem _ (List.mem_append_right _ hs)
+  · exact List.mem_cons_of_mem _ (List.mem_append_left _ (mem_memStages ht))
+  · exact List.mem_append_right _ hs
+  · exact List.mem_append_left _ (mem_memStages ht)
+
+theorem programPage_any (pg : PageTable) (stage : Stage (F p)) (earlier : List (Stage (F p))) :
+    (MemoryParts.programPage pg : Component (F p)).RequirementsAfterOn stage earlier := by
+  apply requirementsAfterOn_of_rows
+  intro table h_comp assumptions _ _ row hrow i hi _ _
+  have ha := assumptions row hrow
+  rw [h_comp] at ha
+  exact MemoryParts.programPage_requirements pg (input := varFromOffset PAGE_W.Row 0)
+    (by rw [eval_varFromOffset_valueFromOffset]; exact ha) i hi
+
+theorem zeroPage_any (pg : PageTable) (stage : Stage (F p)) (earlier : List (Stage (F p))) :
+    (MemoryParts.zeroPage pg : Component (F p)).RequirementsAfterOn stage earlier := by
+  apply requirementsAfterOn_of_rows
+  intro table h_comp assumptions _ _ row hrow i hi _ _
+  have ha := assumptions row hrow
+  rw [h_comp] at ha
+  exact MemoryParts.zeroPage_requirements pg (input := varFromOffset PAGE_W.ZeroRow 0)
+    (by rw [eval_varFromOffset_valueFromOffset]; exact ha) i hi
+
+/-- A private block owes on `MEM_WORD` once `IS_HALF` is finished, and only pulls elsewhere. -/
+theorem privatePage_stage (pg : PageTable) {stage : Stage (F p)} {earlier : List (Stage (F p))}
+    (h : stage.channel = MemWord.channelC →
+      ({ channel := MemoryParts.IsHalfC } : Stage (F p)) ∈ earlier) :
+    (MemoryParts.privatePage pg : Component (F p)).RequirementsAfterOn stage earlier := by
+  apply requirementsAfterOn_of_rows
+  intro table h_comp assumptions _ guarantees row hrow i hi hchan _
+  by_cases hd : i.direction = .pull
+  · exact MemoryParts.privatePage_other pg i hi hd
+  · have hp : i.direction = .push := by cases hdir : i.direction <;> simp_all
+    have hm := MemoryParts.privatePage_push pg i hi hp
+    have ha := assumptions row hrow
+    rw [h_comp] at ha
+    exact MemoryParts.privatePage_requirements pg (input := varFromOffset PAGE_W.Row 0)
+      (by rw [eval_varFromOffset_valueFromOffset]; exact ha)
+      (rowChannelGuarantees h_comp guarantees hrow (h (hchan ▸ hm))) i hi
+
+omit [NeZero (DECODE.table prog).table.length] in
+lemma base_ne_memWord : ∀ s ∈ base prog, s.channel ≠ MemWord.channelC := by
+  intro s hs
+  simp only [base, List.mem_cons, List.not_mem_nil, or_false] at hs
+  rcases hs with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+    rfl <;>
+    bus_ne
+
+omit [NeZero (DECODE.table prog).table.length] in
+theorem pages_staged (pg : PageTable) :
+    (pageComponent pg : Component (F p)).StagedRequirementsOn (finished prog) := by
+  obtain ⟨k, b, ok, n⟩ := pg
+  cases k
+  · exact staged_of_forall fun s _ earlier => programPage_any _ s earlier
+  · have other : ∀ {stage : Stage (F p)} {earlier : List (Stage (F p))},
+        stage.channel ≠ MemWord.channelC →
+        (MemoryParts.privatePage ⟨.secret, b, ok, n⟩ : Component (F p)).RequirementsAfterOn
+          stage earlier :=
+      fun hne => privatePage_stage _ fun h => absurd h hne
+    refine ⟨other (by bus_ne), staged_regStages (fun _ => other (by bus_ne)) ?_ p⟩
+    show Component.StagedRequirementsOn _ (_ :: _ :: _ :: (memStages p ++ (_ :: base prog)))
+    exact ⟨other (by bus_ne), other (by bus_ne), other (by bus_ne),
+      staged_memStages (fun _ => privatePage_stage _ fun _ => by simp [base, MemoryParts.IsHalfC])
+        (show Component.StagedRequirementsOn _ (_ :: base prog) from
+          ⟨other (by bus_ne), staged_of_forall fun s hs _ => other (base_ne_memWord s hs)⟩) p⟩
+  · exact staged_of_forall fun s _ earlier => zeroPage_any _ s earlier
 
 /-! ## Soundness -/
 
-variable (prog hprog tsBase finalPcTs) in
+variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- Every table of the machine meets its spec. -/
 theorem tableSoundness :
-    (ensemble prog hprog tsBase finalPcTs).TableSoundness (Balance.logUpUpTo muMax) := by
+    (ensemble prog hprog tsBase finalPcTs pages hpages).TableSoundness (Balance.logUpUpTo muMax) := by
   apply Ensemble.tableSoundness_of_stagedRequirementsOn (finished prog) rfl finished_channels
     covered consistent
   intro component h
-  simp only [ensemble, List.mem_cons, List.not_mem_nil, or_false] at h
+  rcases List.mem_append.mp h with h | h
+  swap
+  · obtain ⟨pg, -, rfl⟩ := List.mem_map.mp h
+    exact pages_staged pg
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at h
   rcases h with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact stagedRequirementsOn_of_no_guarantees
       (pushStaticComponent_channelsWithGuarantees _) _
   iterate 5
@@ -922,8 +1172,17 @@ theorem tableSoundness :
   · exact cpu_staged finalPcTs
   · exact memwR_staged
   · exact staged_of_forall fun s _ earlier => halt_any s earlier
+  · exact stagedRequirementsOn_of_no_guarantees
+      (countedPushStaticComponent_channelsWithGuarantees _) _
+  · exact access_staged MemoryParts.load8_access
+  · exact access_staged MemoryParts.store8_access
+  · exact access_staged MemoryParts.loadW_access
+  · exact access_staged MemoryParts.storeW_access
+  · exact access_staged MemoryParts.load2W_access
+  · exact access_staged MemoryParts.store2W_access
+  · exact access_staged MemoryParts.memwW_access
 
-variable (prog hprog tsBase finalPcTs) in
+variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- **Every CPU row of a proof runs its instruction.** If the constraints of every table hold,
 every bus carries few enough interactions for the balance check, and every bus balances, then
 every CPU row meets `CPU.RowSpec`: it is the program's instruction at its `pc`, its register
@@ -932,20 +1191,37 @@ values are words, its `ALU` result is the one the chips computed, and `next_pc` 
 The witness's `Assumptions` are what the AIR does not check: CPU's timestamps and REGISTER's
 columns, which are preprocessed, and of MEMW_R that the values its requesters send are words
 and that its timestamps do not wrap. No register value is assumed. -/
-theorem cpu_rows_correct (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs))
+theorem cpu_rows_correct (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs pages hpages))
     (ha : witness.Assumptions) (hc : witness.Constraints)
     (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
     (hb : witness.Balanced (Balance.logUpUpTo muMax)) :
     ∀ table ∈ witness.tables, table.component = cpuComponent prog hprog tsBase →
       ∀ row ∈ table.table,
         CPU.RowSpec prog tsBase (valueFromOffset CPU.Row 0 (table.environment row)) := by
-  have hspec := (tableSoundness prog hprog tsBase finalPcTs witness ha hc hfit hb).2
+  have hspec := (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
   intro table htable hcomp row hrow
   have := hspec table htable row hrow
   obtain ⟨comp, tbl, data, uw, ll, frm, dc⟩ := table
   simp only at hcomp
   subst hcomp
   exact this
+
+variable (prog hprog tsBase finalPcTs pages hpages) in
+/-- **Every row of every table meets its spec**, stated per component: a load reads the bytes
+of the token it consumed, a store writes the old word with its bytes replaced, a page's key
+is an aligned address. The witness's `Assumptions` add, for the memory, that an access's
+timestamp does not wrap the field, that MEMW_W's requesters send words, and the page tables'
+preprocessed columns. -/
+theorem rows_correct (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs pages hpages))
+    (ha : witness.Assumptions) (hc : witness.Constraints)
+    (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
+    (hb : witness.Balanced (Balance.logUpUpTo muMax)) {c : Component (F p)} :
+    ∀ table ∈ witness.tables, table.component = c →
+      ∀ row ∈ table.table, c.Spec (table.environment row) := by
+  have hspec := (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
+  intro table htable hcomp row hrow
+  subst hcomp
+  exact hspec table htable row hrow
 
 lemma reg_not_mem_modelChannels :
     Reg.channelC ∉ (Buses.modelChannels : List (RawChannel (F p))) := by
@@ -954,9 +1230,20 @@ lemma reg_not_mem_modelChannels :
   revert this
   decide
 
+/-- The buses the memory tables are on. -/
+def memChannels : List (RawChannel (F p)) :=
+  [ Bitwise.IsHalf.counted muMax, Bitwise.AreBytes.toRaw, Bitwise.Msb8.counted muMax,
+    MemWord.channelC, MemoryOp.channelC, MemWordMsg.writeChannelC, MemWordMsg.accessChannelC ]
+
+lemma reg_not_mem_memChannels : Reg.channelC ∉ (memChannels : List (RawChannel (F p))) := by
+  intro h
+  have := List.mem_map_of_mem (f := RawChannel.name) h
+  revert this
+  decide
+
 /-- No table of the machine but the four is on `REG`, or takes one of their names. -/
 theorem onlyUsers :
-    OnlyUsers prog hprog tsBase finalPcTs (ensemble prog hprog tsBase finalPcTs) := by
+    OnlyUsers prog hprog tsBase finalPcTs (ensemble prog hprog tsBase finalPcTs pages hpages) := by
   have static : ∀ {c : Component (F p)}, c.circuit.name ∉ userNames →
       c.circuit.channelsWithGuarantees = [] →
       (∀ ch ∈ c.circuit.channelsWithRequirements, ch ≠ Reg.channelC) →
@@ -971,10 +1258,26 @@ theorem onlyUsers :
       c ∈ users prog hprog tsBase finalPcTs ∨
         (c.circuit.name ∉ userNames ∧ Reg.channelC ∉ c.circuit.channels) :=
     fun hn hsub => .inr ⟨hn, fun h => reg_not_mem_modelChannels (hsub h)⟩
+  have mem : ∀ {c : Component (F p)}, c.circuit.name ∉ userNames →
+      c.circuit.channels ⊆ memChannels →
+      c ∈ users prog hprog tsBase finalPcTs ∨
+        (c.circuit.name ∉ userNames ∧ Reg.channelC ∉ c.circuit.channels) :=
+    fun hn hsub => .inr ⟨hn, fun h => reg_not_mem_memChannels (hsub h)⟩
   intro c hc
-  simp only [ensemble, List.mem_cons, List.not_mem_nil, or_false] at hc
+  rcases List.mem_append.mp hc with hc | hc
+  swap
+  · obtain ⟨pg, hpg, rfl⟩ := List.mem_map.mp hc
+    refine mem ?_ ?_
+    · rw [pageComponent_name]
+      intro h
+      refine hpages.fresh pg hpg ?_
+      simp only [userNames, List.mem_cons, List.not_mem_nil, or_false] at h
+      rcases h with h | h | h | h <;> simp [h, fixedNames]
+    · obtain ⟨k, b, ok, n⟩ := pg
+      cases k <;> canon
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hc
   rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
-    rfl | rfl | rfl | rfl | rfl | rfl
+    rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · refine static (by simp [userNames, pushStaticComponent, pushStatic, Bitwise.areBytesTable])
       (pushStaticComponent_channelsWithGuarantees _) ?_
     simp only [pushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
@@ -1021,14 +1324,25 @@ theorem onlyUsers :
       (Buses.subset_modelChannels Buses.dvrm_canonical)
   · exact chip (by simp [userNames, branchComponent, BRANCH.circuit])
       (Buses.subset_modelChannels Buses.branch_canonical)
-  all_goals exact .inl (by simp [users])
+  iterate 4 exact .inl (by simp [users])
+  · refine static (by simp [userNames, countedPushStaticComponent, countedPushStatic,
+      Bitwise.msb8Table]) (countedPushStaticComponent_channelsWithGuarantees _) ?_
+    simp only [countedPushStaticComponent_channelsWithRequirements, List.mem_singleton, forall_eq]
+    bus_ne
+  · exact mem (by simp [userNames, load8Component, MEM_LOAD8.circuit]) (by canon)
+  · exact mem (by simp [userNames, store8Component, MEM_STORE8.circuit]) (by canon)
+  · exact mem (by simp [userNames, loadWComponent, MEM_LOADW.circuit]) (by canon)
+  · exact mem (by simp [userNames, storeWComponent, MEM_STOREW.circuit]) (by canon)
+  · exact mem (by simp [userNames, load2WComponent, MEM_LOAD2W.circuit]) (by canon)
+  · exact mem (by simp [userNames, store2WComponent, MEM_STORE2W.circuit]) (by canon)
+  · exact mem (by simp [userNames, memwWComponent, MEMW_W.circuit]) (by canon)
 
-variable (prog hprog tsBase finalPcTs) in
+variable (prog hprog tsBase finalPcTs pages hpages) in
 /-- **A register read sees the last write**, in the machine: every access to a register
 consumes the latest token produced on it before. The two hypotheses are the ones
 `RegFile.read_sees_last_write` leaves: produced timestamps away from the field's size, and one
 initial token a register. -/
-theorem read_sees_last_write (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs))
+theorem read_sees_last_write (witness : EnsembleWitness (ensemble prog hprog tsBase finalPcTs pages hpages))
     (ha : witness.Assumptions) (hc : witness.Constraints)
     (hfit : witness.InteractionsFit (Balance.logUpUpTo muMax))
     (hb : witness.Balanced (Balance.logUpUpTo muMax))
@@ -1042,10 +1356,10 @@ theorem read_sees_last_write (witness : EnsembleWitness (ensemble prog hprog tsB
     (hreg : RegChain.reg t = RegChain.reg a.new)
     (hlt : RegChain.clock t < RegChain.clock a.new) :
     RegChain.clock t ≤ RegChain.clock a.old :=
-  have hmem : Reg.channelC ∈ (ensemble prog hprog tsBase finalPcTs).channels := by
+  have hmem : Reg.channelC ∈ (ensemble prog hprog tsBase finalPcTs pages hpages).channels := by
     simp [ensemble, channels]
   RegFile.read_sees_last_write rfl onlyUsers witness
-    (tableSoundness prog hprog tsBase finalPcTs witness ha hc hfit hb).2
+    (tableSoundness prog hprog tsBase finalPcTs pages hpages witness ha hc hfit hb).2
     ((Balance.logUpUpTo muMax).balancedInteractions_of_balanced _ (hfit _ hmem) (hb _ hmem))
     hts hinit hacc ht hreg hlt
 

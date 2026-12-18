@@ -53,7 +53,7 @@ structure Row (F : Type) where
   mu : F
 deriving ProvableStruct
 
-abbrev AreBytesC : RawChannel (F p) := AreBytes.counted muMax
+abbrev AreBytesC : RawChannel (F p) := AreBytes.toRaw
 abbrev Msb8C : RawChannel (F p) := Msb8.counted muMax
 
 section
@@ -112,10 +112,10 @@ def main : Circuit (F p) Unit := do
   isBit r.mu
   MemWord.check r.mu (keyLo r) r.addrHi r.ts (wordLo r) (wordHi r) (wordLo r) (wordHi r)
     r.d0 r.d1
-  AreBytes.pullUpTo muMax r.mu (r.b0, r.b1)
-  AreBytes.pullUpTo muMax r.mu (r.b2, r.b3)
-  AreBytes.pullUpTo muMax r.mu (r.b4, r.b5)
-  AreBytes.pullUpTo muMax r.mu (r.b6, r.b7)
+  AreBytes.pullIf r.mu (r.b0, r.b1)
+  AreBytes.pullIf r.mu (r.b2, r.b3)
+  AreBytes.pullIf r.mu (r.b4, r.b5)
+  AreBytes.pullIf r.mu (r.b6, r.b7)
   -- the sign bit of the highest byte read
   Msb8.pullUpTo muMax (r.mu - r.read2 - r.read4) (r.res0, r.signBit)
   Msb8.pullUpTo muMax r.read2 (r.res1, r.signBit)
@@ -246,10 +246,10 @@ theorem soundness :
   have hd0 := g_d0 hc1
   have hd1 := g_d1 hc1
   obtain ⟨hkey, hword⟩ := g_tok hc1
-  obtain ⟨hb0, hb1⟩ := g_b01 hc1
-  obtain ⟨hb2, hb3⟩ := g_b23 hc1
-  obtain ⟨hb4, hb5⟩ := g_b45 hc1
-  obtain ⟨hb6, hb7⟩ := g_b67 hc1
+  obtain ⟨hb0, hb1⟩ := g_b01 rfl
+  obtain ⟨hb2, hb3⟩ := g_b23 rfl
+  obtain ⟨hb4, hb5⟩ := g_b45 rfl
+  obtain ⟨hb6, hb7⟩ := g_b67 rfl
   clear g_d0 g_d1 g_tok g_b01 g_b23 g_b45 g_b67
   have hbytes : ∀ b ∈ [input_b0, input_b1, input_b2, input_b3, input_b4, input_b5, input_b6,
       input_b7], b.val < 2^8 := by
@@ -318,7 +318,7 @@ theorem soundness :
       input_res1.val < 2^8 ∧ input_res2.val < 2^8 ∧ input_res3.val < 2^8 ∧ IsBool input_ext by
     obtain ⟨hL, m0, m1, m3, q1, q2, q3, he⟩ := h
     exact ⟨⟨Or.inr rfl, fun _ => hL⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      fun _ => ⟨hkey, hword⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, m0, m1, m3,
+      fun _ => ⟨hkey, hword⟩, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, m0, m1, m3,
       fun _ => ⟨MemWord.half_of_bytes q0 q1 q2 q3, MemWord.fillHalf_lt he⟩⟩
   rcases MemWord.not_both hr2 hr4 hw with h | h | h <;> obtain ⟨rfl, rfl⟩ := h
   -- one byte

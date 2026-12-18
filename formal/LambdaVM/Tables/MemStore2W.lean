@@ -85,7 +85,7 @@ structure Row (F : Type) where
   x : Written F
 deriving ProvableStruct
 
-abbrev AreBytesC : RawChannel (F p) := AreBytes.counted muMax
+abbrev AreBytesC : RawChannel (F p) := AreBytes.toRaw
 
 section
 variable (r : Var Row (F p))
@@ -170,18 +170,18 @@ def main : Circuit (F p) Unit := do
     r.x.d0 r.x.d1
   MemWord.check r.x.mu (keyLo2 r) (r.a.addrHi + r.x.carry) r.a.ts (old1Lo r) (old1Hi r)
     r.x.new2Lo r.x.new2Hi r.x.e0 r.x.e1
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o0, r.w.o1)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o2, r.w.o3)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o4, r.w.o5)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o6, r.w.o7)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o8, r.w.o9)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o10, r.w.o11)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o12, r.w.o13)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.o14, r.w.o15)
-  AreBytes.pullUpTo muMax r.x.mu (r.x.v0, r.x.v1)
-  AreBytes.pullUpTo muMax r.x.mu (r.x.v2, r.x.v3)
-  AreBytes.pullUpTo muMax r.x.mu (r.x.v4, r.x.v5)
-  AreBytes.pullUpTo muMax r.x.mu (r.x.v6, r.x.v7)
+  AreBytes.pullIf r.x.mu (r.w.o0, r.w.o1)
+  AreBytes.pullIf r.x.mu (r.w.o2, r.w.o3)
+  AreBytes.pullIf r.x.mu (r.w.o4, r.w.o5)
+  AreBytes.pullIf r.x.mu (r.w.o6, r.w.o7)
+  AreBytes.pullIf r.x.mu (r.w.o8, r.w.o9)
+  AreBytes.pullIf r.x.mu (r.w.o10, r.w.o11)
+  AreBytes.pullIf r.x.mu (r.w.o12, r.w.o13)
+  AreBytes.pullIf r.x.mu (r.w.o14, r.w.o15)
+  AreBytes.pullIf r.x.mu (r.x.v0, r.x.v1)
+  AreBytes.pullIf r.x.mu (r.x.v2, r.x.v3)
+  AreBytes.pullIf r.x.mu (r.x.v4, r.x.v5)
+  AreBytes.pullIf r.x.mu (r.x.v6, r.x.v7)
   MemoryOp.channel.emitUpTo muMax r.x.mu
     ⟨r.a.ts, 0, r.a.addrLo, r.a.addrHi, valueLo r, valueHi r,
       1 + 4 * r.a.write2 + 8 * r.a.write4 + 16 * r.a.write8, 0, 0⟩
@@ -319,18 +319,18 @@ theorem soundness :
   have hs2 := MemWord.stepsForward (ts := input_a_ts) (g_e0 hc1) (g_e1 hc1)
   obtain ⟨hkey1, -⟩ := g_tok1 hc1
   obtain ⟨hkey2, -⟩ := g_tok2 hc1
-  obtain ⟨ho0, ho1⟩ := g_o0 hc1
-  obtain ⟨ho2, ho3⟩ := g_o2 hc1
-  obtain ⟨ho4, ho5⟩ := g_o4 hc1
-  obtain ⟨ho6, ho7⟩ := g_o6 hc1
-  obtain ⟨ho8, ho9⟩ := g_o8 hc1
-  obtain ⟨ho10, ho11⟩ := g_o10 hc1
-  obtain ⟨ho12, ho13⟩ := g_o12 hc1
-  obtain ⟨ho14, ho15⟩ := g_o14 hc1
-  obtain ⟨hv0, hv1⟩ := g_v0 hc1
-  obtain ⟨hv2, hv3⟩ := g_v2 hc1
-  obtain ⟨hv4, hv5⟩ := g_v4 hc1
-  obtain ⟨hv6, hv7⟩ := g_v6 hc1
+  obtain ⟨ho0, ho1⟩ := g_o0 rfl
+  obtain ⟨ho2, ho3⟩ := g_o2 rfl
+  obtain ⟨ho4, ho5⟩ := g_o4 rfl
+  obtain ⟨ho6, ho7⟩ := g_o6 rfl
+  obtain ⟨ho8, ho9⟩ := g_o8 rfl
+  obtain ⟨ho10, ho11⟩ := g_o10 rfl
+  obtain ⟨ho12, ho13⟩ := g_o12 rfl
+  obtain ⟨ho14, ho15⟩ := g_o14 rfl
+  obtain ⟨hv0, hv1⟩ := g_v0 rfl
+  obtain ⟨hv2, hv3⟩ := g_v2 rfl
+  obtain ⟨hv4, hv5⟩ := g_v4 rfl
+  obtain ⟨hv6, hv7⟩ := g_v6 rfl
   clear g_d0 g_d1 g_e0 g_e1 g_tok1 g_tok2 g_o0 g_o2 g_o4 g_o6 g_o8 g_o10 g_o12 g_o14 g_v0 g_v2
     g_v4 g_v6
   have hold : ∀ b ∈ [input_w_o0, input_w_o1, input_w_o2, input_w_o3, input_w_o4, input_w_o5, input_w_o6,
@@ -440,8 +440,8 @@ theorem soundness :
       exact hS
     exact ⟨⟨Or.inr rfl, fun _ => hS'⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1,
       fun _ => ⟨hkey1, hS.isWord.1⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      fun _ => ⟨hkey2, hS.isWord.2⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1,
+      fun _ => ⟨hkey2, hS.isWord.2⟩, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl,
+      Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl,
       by simp⟩
   obtain ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩ := eoff
   rcases MemWord.onehot3 hw2 hw4 hw8 hone with h | h | h <;> obtain ⟨rfl, rfl, rfl⟩ := h

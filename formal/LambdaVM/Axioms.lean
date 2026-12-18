@@ -226,3 +226,9 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.PAGE_W.privateCircuit
 #print axioms LambdaVM.PAGE_W.zeroCircuit
 #print axioms LambdaVM.PAGE_W.key_ok
+-- The memory in the machine ensemble.
+#print axioms LambdaVM.Ensembles.MemoryParts.Access.memStage
+#print axioms LambdaVM.Ensembles.MemoryParts.store2W_access
+#print axioms LambdaVM.Ensembles.Machine.access_staged
+#print axioms LambdaVM.Ensembles.Machine.pages_staged
+#print axioms LambdaVM.Ensembles.Machine.rows_correct

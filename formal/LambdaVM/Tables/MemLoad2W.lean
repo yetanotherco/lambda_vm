@@ -85,7 +85,7 @@ structure Row (F : Type) where
   x : Result F
 deriving ProvableStruct
 
-abbrev AreBytesC : RawChannel (F p) := AreBytes.counted muMax
+abbrev AreBytesC : RawChannel (F p) := AreBytes.toRaw
 abbrev Msb8C : RawChannel (F p) := Msb8.counted muMax
 
 section
@@ -173,14 +173,14 @@ def main : Circuit (F p) Unit := do
     r.x.d0 r.x.d1
   MemWord.check r.x.mu (keyLo2 r) (r.a.addrHi + r.x.carry) r.a.ts (word1Lo r) (word1Hi r) (word1Lo r)
     (word1Hi r) r.x.e0 r.x.e1
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b0, r.w.b1)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b2, r.w.b3)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b4, r.w.b5)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b6, r.w.b7)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b8, r.w.b9)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b10, r.w.b11)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b12, r.w.b13)
-  AreBytes.pullUpTo muMax r.x.mu (r.w.b14, r.w.b15)
+  AreBytes.pullIf r.x.mu (r.w.b0, r.w.b1)
+  AreBytes.pullIf r.x.mu (r.w.b2, r.w.b3)
+  AreBytes.pullIf r.x.mu (r.w.b4, r.w.b5)
+  AreBytes.pullIf r.x.mu (r.w.b6, r.w.b7)
+  AreBytes.pullIf r.x.mu (r.w.b8, r.w.b9)
+  AreBytes.pullIf r.x.mu (r.w.b10, r.w.b11)
+  AreBytes.pullIf r.x.mu (r.w.b12, r.w.b13)
+  AreBytes.pullIf r.x.mu (r.w.b14, r.w.b15)
   Msb8.pullUpTo muMax r.a.read2 (r.x.res1, r.x.signBit)
   Msb8.pullUpTo muMax r.a.read4 (r.x.res3, r.x.signBit)
   MemoryOp.channel.emitUpTo muMax r.x.mu
@@ -305,14 +305,14 @@ theorem soundness :
   have hs2 := MemWord.stepsForward (ts := input_a_ts) (g_e0 hc1) (g_e1 hc1)
   obtain ⟨hkey1, hword1⟩ := g_tok1 hc1
   obtain ⟨hkey2, hword2⟩ := g_tok2 hc1
-  obtain ⟨hb0, hb1⟩ := g_b0 hc1
-  obtain ⟨hb2, hb3⟩ := g_b2 hc1
-  obtain ⟨hb4, hb5⟩ := g_b4 hc1
-  obtain ⟨hb6, hb7⟩ := g_b6 hc1
-  obtain ⟨hb8, hb9⟩ := g_b8 hc1
-  obtain ⟨hb10, hb11⟩ := g_b10 hc1
-  obtain ⟨hb12, hb13⟩ := g_b12 hc1
-  obtain ⟨hb14, hb15⟩ := g_b14 hc1
+  obtain ⟨hb0, hb1⟩ := g_b0 rfl
+  obtain ⟨hb2, hb3⟩ := g_b2 rfl
+  obtain ⟨hb4, hb5⟩ := g_b4 rfl
+  obtain ⟨hb6, hb7⟩ := g_b6 rfl
+  obtain ⟨hb8, hb9⟩ := g_b8 rfl
+  obtain ⟨hb10, hb11⟩ := g_b10 rfl
+  obtain ⟨hb12, hb13⟩ := g_b12 rfl
+  obtain ⟨hb14, hb15⟩ := g_b14 rfl
   clear g_d0 g_d1 g_e0 g_e1 g_tok1 g_tok2 g_b0 g_b2 g_b4 g_b6 g_b8 g_b10 g_b12 g_b14
   set bs := [input_w_b0, input_w_b1, input_w_b2, input_w_b3, input_w_b4, input_w_b5, input_w_b6,
         input_w_b7, input_w_b8, input_w_b9, input_w_b10, input_w_b11, input_w_b12, input_w_b13,
@@ -456,8 +456,8 @@ theorem soundness :
       exact hS
     exact ⟨⟨Or.inr rfl, fun _ => hS'⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1,
       fun _ => ⟨hkey1, hword1⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1, fun _ => ⟨hkey2, hword2⟩,
-      Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      Or.inr hc1, m2, m4,
+      Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl,
+      Or.inr rfl, m2, m4,
       fun _ => ⟨MemWord.half_of_bytes (hq _ (by simp)) (hq _ (by simp)) (hq _ (by simp))
         (hq _ (by simp)), MemWord.half_of_bytes (hq _ (by simp)) (hq _ (by simp))
         (hq _ (by simp)) (hq _ (by simp))⟩⟩

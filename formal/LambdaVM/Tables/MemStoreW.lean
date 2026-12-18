@@ -53,7 +53,7 @@ structure Row (F : Type) where
   mu : F
 deriving ProvableStruct
 
-abbrev AreBytesC : RawChannel (F p) := AreBytes.counted muMax
+abbrev AreBytesC : RawChannel (F p) := AreBytes.toRaw
 
 section
 variable (r : Var Row (F p))
@@ -95,12 +95,12 @@ def main : Circuit (F p) Unit := do
       + r.write4 * (r.off1 * (r.v3 - r.o4) + 256 * r.off2 * (r.v3 - r.o5) + 65536 * r.off3 * (r.v3 - r.o6) + 16777216 * r.off4 * (r.v3 - r.o7))))
   isBit r.mu
   MemWord.check r.mu (keyLo r) r.addrHi r.ts (oldLo r) (oldHi r) r.newLo r.newHi r.d0 r.d1
-  AreBytes.pullUpTo muMax r.mu (r.o0, r.o1)
-  AreBytes.pullUpTo muMax r.mu (r.o2, r.o3)
-  AreBytes.pullUpTo muMax r.mu (r.o4, r.o5)
-  AreBytes.pullUpTo muMax r.mu (r.o6, r.o7)
-  AreBytes.pullUpTo muMax r.mu (r.v0, r.v1)
-  AreBytes.pullUpTo muMax r.mu (r.v2, r.v3)
+  AreBytes.pullIf r.mu (r.o0, r.o1)
+  AreBytes.pullIf r.mu (r.o2, r.o3)
+  AreBytes.pullIf r.mu (r.o4, r.o5)
+  AreBytes.pullIf r.mu (r.o6, r.o7)
+  AreBytes.pullIf r.mu (r.v0, r.v1)
+  AreBytes.pullIf r.mu (r.v2, r.v3)
   MemoryOp.channel.emitUpTo muMax r.mu
     ⟨r.ts, 0, r.addrLo, r.addrHi, valueLo r, r.valueHi, 1 + 4 * r.write2 + 8 * r.write4, 0, 0⟩
 
@@ -214,12 +214,12 @@ theorem soundness :
   have hd0 := g_d0 hc1
   have hd1 := g_d1 hc1
   obtain ⟨hkey, -⟩ := g_tok hc1
-  obtain ⟨ho0, ho1⟩ := g_o01 hc1
-  obtain ⟨ho2, ho3⟩ := g_o23 hc1
-  obtain ⟨ho4, ho5⟩ := g_o45 hc1
-  obtain ⟨ho6, ho7⟩ := g_o67 hc1
-  obtain ⟨hv0, hv1⟩ := g_v01 hc1
-  obtain ⟨hv2, hv3⟩ := g_v23 hc1
+  obtain ⟨ho0, ho1⟩ := g_o01 rfl
+  obtain ⟨ho2, ho3⟩ := g_o23 rfl
+  obtain ⟨ho4, ho5⟩ := g_o45 rfl
+  obtain ⟨ho6, ho7⟩ := g_o67 rfl
+  obtain ⟨hv0, hv1⟩ := g_v01 rfl
+  obtain ⟨hv2, hv3⟩ := g_v23 rfl
   clear g_d0 g_d1 g_tok g_o01 g_o23 g_o45 g_o67 g_v01 g_v23
   have hold : ∀ b ∈ [input_o0, input_o1, input_o2, input_o3, input_o4, input_o5, input_o6,
       input_o7], b.val < 2^8 := by
@@ -286,8 +286,8 @@ theorem soundness :
       Row (F p)) = w from hwd]
       exact hS
     exact ⟨⟨Or.inr rfl, fun _ => hS'⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      fun _ => ⟨hkey, hS.isWord⟩, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1, Or.inr hc1,
-      Or.inr hc1, by simp⟩
+      fun _ => ⟨hkey, hS.isWord⟩, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl, Or.inr rfl,
+      Or.inr rfl, by simp⟩
   obtain ⟨e0, e1, e2, e3, e4, e5, e6, e7⟩ := eoff
   rcases MemWord.not_both hw2 hw4 hw with h | h | h <;> obtain ⟨rfl, rfl⟩ := h
   · refine ⟨1, by simp, ?_⟩
