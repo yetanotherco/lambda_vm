@@ -373,6 +373,7 @@ pub(super) fn prove_pair_upper(
     l1_cached: Option<L1Cached>,
     exchange: &mut dyn super::super::wlfm::GroupExchange,
     (stop, last): (LevelStop, LastLevel),
+    (stream_opts, stream_wrap): (StreamOpts, bool),
 ) -> Result<(Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>), String> {
     let now = || t0.elapsed().as_secs_f64();
     // The leaf's program back into the cache, whole.
@@ -443,7 +444,7 @@ pub(super) fn prove_pair_upper(
     let mut check_in = keep.map(|kept| (key, kept));
     let setup = t.elapsed().as_secs_f64();
     let t = std::time::Instant::now();
-    let mut arenas = vec![
+    let mut arenas: Vec<Vec<LfmWord>> = vec![
         wlfm_leg_arena(&peer_child, &peer_proof)?,
         wlfm_leg_arena(&own_child, &own)?,
     ];
@@ -457,25 +458,29 @@ pub(super) fn prove_pair_upper(
     let mut proofs = vec![own];
     let mut current = Level { program, build };
     let mut index = JOIN_LEVEL;
+    // The level's execution when it streamed beside the prove of the level below.
+    let mut streamed_in: Option<super::super::proof::LfmFilled> = None;
     loop {
         let level_from = now();
-        // The next level's program and preparation beside this level's execution and prove.
         let goes_on = more(stop, index, &current.build);
+        // As today's chain: the level above streams beside this prove (its execution lands piece by
+        // piece as this level opens its groups) under the wrap-stream setting; else it is only
+        // prepared beside, and executed after.
+        let stream = goes_on && stream_wrap;
         let sizes = &mut times.sizes;
         let check_in = &mut check_in;
+        let streamed_now = streamed_in.take();
+        let was_streamed = streamed_now.is_some();
         let (proof, next, fill_secs, prove_secs) = std::thread::scope(|scope| {
-            let next = goes_on.then(|| {
-                let child = child_of_build(plan, &current.build, index);
-                scope.spawn(move || {
-                    prepare_upper(&child, index + 1, sl).map(|(program, pre)| (child, program, pre))
-                })
-            });
             let t = std::time::Instant::now();
-            let filled = super::super::wlfm::execute_and_fill(
-                &current.program,
-                &arenas,
-                current.build.artifacts.hasher,
-            )?;
+            let filled = match streamed_now {
+                Some(filled) => filled,
+                None => super::super::wlfm::execute_and_fill(
+                    &current.program,
+                    &arenas,
+                    current.build.artifacts.hasher,
+                )?,
+            };
             let fill_secs = t.elapsed().as_secs_f64();
             if index == JOIN_LEVEL
                 && let Some((key, kept)) = check_in.take()
@@ -486,18 +491,54 @@ pub(super) fn prove_pair_upper(
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key, (whole, kept));
             }
+            let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<LfmWord>)>();
+            let next = goes_on.then(|| {
+                let child = child_of_build(plan, &current.build, index);
+                if stream {
+                    scope.spawn(move || {
+                        stream_next_level_beside(
+                            child,
+                            stop,
+                            index + 1,
+                            last,
+                            rx,
+                            t0,
+                            stream_opts,
+                            None,
+                            false,
+                            false,
+                        )
+                    })
+                } else {
+                    drop(rx);
+                    scope.spawn(move || {
+                        prepare_upper(&child, index + 1, sl)
+                            .map(|(program, pre)| (program, Some(pre), None))
+                    })
+                }
+            });
+            let child = child_of_build(plan, &current.build, index);
+            let public = filled.public_words().to_vec();
+            let pieces = LevelPieces::default();
             let t = std::time::Instant::now();
             let budget = LastLevelBudget::raise(current.build.artifacts.prep);
-            let proof = super::super::wlfm::prove_wlfm_traces_as(
+            let proof = super::super::wlfm::prove_wlfm_traces_observed(
                 &current.build,
                 filled,
                 prefix_check(),
                 WlfmProving::Streamed,
-            )
-            .map_err(|e| format!("level {index}: {e}"))?;
+                &|opened| {
+                    if stream {
+                        pieces.send(&child, &public, &tx, opened);
+                    }
+                },
+            );
             drop(budget);
+            drop(tx);
             let prove_secs = t.elapsed().as_secs_f64();
-            let next = match next {
+            let proof = proof.map_err(|e| format!("level {index}: {e}"))?;
+            pieces.finish(index)?;
+            let next: Option<StreamedNext> = match next {
                 Some(handle) => Some(
                     handle
                         .join()
@@ -516,15 +557,26 @@ pub(super) fn prove_pair_upper(
             end,
         });
         eprintln!(
-            "A7 PAIR level {index} prep {:?} fill {fill_secs:.3} prove {prove_secs:.3} end {end:.3}",
-            current.build.artifacts.prep
+            "A7 PAIR level {index} prep {:?} {} {fill_secs:.3} prove {prove_secs:.3} end {end:.3}",
+            current.build.artifacts.prep,
+            if was_streamed { "streamed, fill" } else { "execute+fill" }
         );
-        let Some((child, program, pre)) = next else {
+        let Some((program, pre, streamed)) = next else {
             proofs.push(proof);
             levels.push(current);
             break;
         };
-        arenas = vec![wlfm_leg_arena(&child, &proof)?];
+        let pre = pre.ok_or("the next level's prebuild was handed on")?;
+        match streamed {
+            Some((filled, _)) => {
+                streamed_in = Some(filled);
+                arenas = Vec::new();
+            }
+            None => {
+                let child = child_of_build(plan, &current.build, index);
+                arenas = vec![wlfm_leg_arena(&child, &proof)?];
+            }
+        }
         proofs.push(proof);
         current.build.release_prover_half();
         levels.push(current);

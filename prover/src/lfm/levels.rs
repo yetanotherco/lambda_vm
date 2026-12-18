@@ -7968,6 +7968,7 @@ fn prove_levels_from_level1(
             l1_cached,
             exchange,
             (stop, last),
+            (stream_opts, stream_wrap),
         );
     }
     if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
