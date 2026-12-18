@@ -2,9 +2,11 @@
 //!
 //! Usage:
 //! - `lean_plan profile <elf> <iters> <proof>...`
-//! - `lean_plan lean <iters> <train> <jobs.tsv>`: jobs lines `block<TAB>elf<TAB>proof`; the shape
-//!   table of each ELF is filled from its first `train` statements; every statement and its
-//!   faults are planned both ways and compared; the lean plan timed on each statement.
+//! - `lean_plan lean <iters> <jobs.tsv>`: jobs lines `block<TAB>elf<TAB>proof`; the shape table
+//!   of each ELF is built from the release (every kind x height, no statement); every statement
+//!   and its faults are planned both ways and compared; the lean plan timed on each statement.
+//!   `LP_FAULTS=0` skips the faults; `LP_CANONICAL=1` is the mutation run (instance tables read
+//!   their canonical bus and digest: the comparison must report the difference).
 
 use std::collections::HashMap;
 
@@ -27,8 +29,11 @@ fn main() {
         }
         Some("lean") => {
             let iters: usize = args[2].parse().expect("iters");
-            let train: usize = args[3].parse().expect("train");
-            let jobs = std::fs::read_to_string(&args[4]).expect("jobs");
+            let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
+            if std::env::var("LP_CANONICAL").is_ok_and(|v| v == "1") {
+                lean_plan::CANONICAL_INSTANCES.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!("MUTATION: instance tables read their canonical bus and digest");
+            }
             let faults_on = std::env::var("LP_FAULTS").map_or(true, |v| v != "0");
             let mut by_elf: Vec<(String, Vec<(String, String)>)> = Vec::new();
             for line in jobs.lines().filter(|l| !l.trim().is_empty()) {
@@ -44,7 +49,6 @@ fn main() {
             let mut times = Vec::new();
             for (elf_path, blocks) in &by_elf {
                 let elf = std::fs::read(elf_path).expect("the ELF reads");
-                let mut table = lean_plan::ShapeTable::default();
                 let statements: Vec<_> = blocks
                     .iter()
                     .map(|(b, p)| {
@@ -55,18 +59,11 @@ fn main() {
                         )
                     })
                     .collect();
-                let t = std::time::Instant::now();
-                for (b, st) in statements.iter().take(train) {
-                    if let Err(e) = table.absorb(&elf, st) {
-                        println!("TRAIN {b} ERROR {e}");
-                    }
-                }
+                let table = lean_plan::ShapeTable::from_release(&elf).expect("the release table");
                 let (entries, kinds) = table.size();
                 println!(
-                    "TABLE {elf_path}: {entries} (kind, width, height) entries, {kinds} kinds, filled from {} statements in {:.2}s; instance conflicts {:?}",
-                    train.min(statements.len()),
-                    t.elapsed().as_secs_f64(),
-                    table.instance_conflicts
+                    "TABLE {elf_path}: {entries} (kind, width, height) entries, {kinds} kinds, built from the release in {:.3}s",
+                    table.build_s
                 );
                 let mut roots_cache: HashMap<String, Vec<_>> = HashMap::new();
                 for (b, st) in &statements {
