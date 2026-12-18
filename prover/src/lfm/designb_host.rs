@@ -2640,9 +2640,10 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
     (lay, ev, out)
 }
 
-/// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion). Test only: its
-/// emitter hooks (`WhirBlockPlan::s2_*`, the census strip / capture) are test only.
-#[cfg(test)]
+/// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion), the design B walk a
+/// key-reading verifier schedules level 1 with: in tests and under `canon-tiers` (its emitter
+/// hooks, `WhirBlockPlan::s2_*` and the census strip / capture, are built there).
+#[cfg(any(test, feature = "canon-tiers"))]
 #[path = "sched2.rs"]
 pub(crate) mod sched2;
 
@@ -2652,6 +2653,16 @@ pub(crate) mod tests {
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");
+        // A shape-only statement (the all-blocks producer's `.stm`): the statement's rkyv bytes.
+        if path.extension().is_some_and(|e| e == "stm") {
+            let mut s = rkyv::from_bytes::<
+                crate::block_whir::OwnedBlockStatement,
+                rkyv::rancor::Error,
+            >(&bytes)
+            .expect("a shape-only statement");
+            s.split = None;
+            return s;
+        }
         use crate::lfm::levels_file::BlockLevelsFile as F;
         let (_, f) = F::from_fixed_published(&bytes, None)
             .or_else(|_| F::from_published(&bytes, None))
@@ -3667,7 +3678,9 @@ pub(crate) mod tests {
 
     /// The default two-card leaf map of `groups` groups: the first half of the groups to leaf 0,
     /// the rest (the page group last) to leaf 1.
-    fn two_card_map(groups: usize) -> Result<super::super::cluster_levels::LeafMap, String> {
+    pub(crate) fn two_card_map(
+        groups: usize,
+    ) -> Result<super::super::cluster_levels::LeafMap, String> {
         let bytes: Vec<u8> = (0..groups).map(|g| u8::from(g >= groups / 2)).collect();
         super::super::cluster_levels::LeafMap::decode(&bytes, groups)
     }
@@ -4119,7 +4132,7 @@ pub(crate) mod tests {
 
     /// The families a synthetic statement states (the frame lays out the rest: fixed, page and
     /// register tables, LOCAL_BYTES): the format's kinds less those.
-    fn mix_kinds() -> Vec<&'static str> {
+    pub(crate) fn mix_kinds() -> Vec<&'static str> {
         let format = crate::block_whir::BlockFormat::DEFAULT;
         super::super::route2_key_build::format_kinds(&format)
             .into_iter()
@@ -4135,7 +4148,7 @@ pub(crate) mod tests {
 
     /// A kind's height at target `h` in a block-like statement: a call kind within its cap, CPU
     /// within the block's, the rest at `h`.
-    fn kind_height(kind: &str, h: usize) -> usize {
+    pub(crate) fn kind_height(kind: &str, h: usize) -> usize {
         use crate::block_whir::{
             BLOCK_COPY_MAX_VARS, BLOCK_CPU_MAX_VARS, BLOCK_ECDAS_MAX_VARS, BLOCK_KECCAK_MAX_VARS,
             BLOCK_KECCAK_RND_MAX_VARS, BLOCK_MAX_TABLE_VARS,
@@ -4155,7 +4168,7 @@ pub(crate) mod tests {
 
     /// One synthetic statement of the release sweep.
     #[derive(Clone, Debug)]
-    enum Spec {
+    pub(crate) enum Spec {
         /// The two-card form of a spec: its page group as the terminal range states it, the
         /// default two-card leaf map, both range leaves emitted.
         Two(Box<Spec>),
@@ -4209,7 +4222,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn spec_statement(
+    pub(crate) fn spec_statement(
         elf: &[u8],
         spec: &Spec,
     ) -> Result<crate::block_whir::OwnedBlockStatement, String> {
@@ -4335,19 +4348,104 @@ pub(crate) mod tests {
     /// every format kind at every height 0..=26, alone and packed; block-like statements over
     /// the rigid groups' counts), into `rom`. No block statement is read. Prints per-spec
     /// refusals; returns (ok, refused) and the prepared roots seen.
-    fn build_release_rom(
-        elf: &[u8],
-        rom: &Rom,
-        mask: &[Vec<bool>; NUM_CHIPS],
-        workers: usize,
-        heights: &[usize],
-        blocks: &[Spec],
-    ) -> (
-        usize,
-        usize,
-        Vec<Vec<u8>>,
-        std::collections::BTreeMap<[u64; 4], String>,
-    ) {
+    /// The release sweep's block-like specs (beside the per-height ones [`release_specs`] adds).
+    pub(crate) fn release_blocks() -> Vec<Spec> {
+        let mut v = Vec::new();
+        for (runtime, private) in [
+            (&[][..], 1usize),
+            (&[][..], 31),
+            (&[][..], 48),
+            (&[31u64][..], 0),
+            (&[16, 3][..], 0),
+            (&[1, 2, 4, 8][..], 21),
+            (&[64][..], 64),
+        ] {
+            v.push(Spec::Pages { runtime, private });
+        }
+        for h in (2..=21).filter(|h| h % 4 != 0) {
+            v.push(Spec::Slot {
+                cpu: 13,
+                krnd: 1,
+                ecdas: 3,
+                h,
+                runtime: &[],
+                private: 0,
+            });
+        }
+        // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
+        // passes the stack, so its last part can hold a column that fills its whole stack.
+        const R16X8: [u64; 8] = [16; 8];
+        const R16X16: [u64; 16] = [16; 16];
+        const R16X26: [u64; 26] = [16; 26];
+        const R31X5: [u64; 5] = [31; 5];
+        const R1X26: [u64; 26] = [1; 26];
+        const R2X13: [u64; 13] = [2; 13];
+        for (runtime, private) in [
+            (&R16X8[..], 0usize),
+            (&R16X16[..], 64),
+            (&R16X26[..], 144),
+            (&R31X5[..], 31),
+            (&R1X26[..], 9),
+            (&R2X13[..], 0),
+            (&[][..], 144),
+            (&[][..], 100),
+        ] {
+            for h in [8, 16] {
+                v.push(Spec::Slot {
+                    cpu: 13,
+                    krnd: 1,
+                    ecdas: 3,
+                    h,
+                    runtime,
+                    private,
+                });
+            }
+        }
+        // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
+        // constant (absolute in the body), else a literal slot: both variants, every height.
+        for cpu in [1usize, 2, 4, 8, 16, 32] {
+            for h in 2..=20 {
+                v.push(Spec::Slot {
+                    cpu,
+                    krnd: 1,
+                    ecdas: 0,
+                    h,
+                    runtime: &[],
+                    private: 0,
+                });
+            }
+        }
+        for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
+            for h in [4, 8, 12, 16, 20] {
+                for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                    v.push(Spec::Slot {
+                        cpu,
+                        krnd,
+                        ecdas,
+                        h,
+                        runtime,
+                        private,
+                    });
+                }
+            }
+        }
+        for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
+            for h in [6, 12, 18] {
+                v.push(Spec::Block {
+                    cpu,
+                    krnd,
+                    ecdas,
+                    h,
+                });
+            }
+        }
+        v
+    }
+
+    /// The release sweep's specs: per distinct height every mixable kind (grouped two ways and as
+    /// the governance groups them), then `blocks`, then (`DBH_TWO`, default on) each one's
+    /// two-card form.
+    pub(crate) fn release_specs(heights: &[usize], blocks: &[Spec]) -> Vec<Spec> {
         let mut specs: Vec<Spec> = Vec::new();
         let mut seen_h = std::collections::BTreeSet::new();
         for &h in heights {
@@ -4365,6 +4463,23 @@ pub(crate) mod tests {
             let one: Vec<Spec> = specs.clone();
             specs.extend(one.into_iter().map(|s| Spec::Two(Box::new(s))));
         }
+        specs
+    }
+
+    fn build_release_rom(
+        elf: &[u8],
+        rom: &Rom,
+        mask: &[Vec<bool>; NUM_CHIPS],
+        workers: usize,
+        heights: &[usize],
+        blocks: &[Spec],
+    ) -> (
+        usize,
+        usize,
+        Vec<Vec<u8>>,
+        std::collections::BTreeMap<[u64; 4], String>,
+    ) {
+        let specs = release_specs(heights, blocks);
         let (a, b, c, d, refused) = run_specs(elf, &specs, rom, mask, workers);
         // A refused all-kinds statement: each kind alone beside the base mix at that height.
         let mut again: Vec<Spec> = Vec::new();
@@ -4673,96 +4788,7 @@ pub(crate) mod tests {
         let blocks: Vec<Spec> = if std::env::var("DBH_BLOCKS").is_ok_and(|v| v == "0") {
             Vec::new()
         } else {
-            let mut v = Vec::new();
-            for (runtime, private) in [
-                (&[][..], 1usize),
-                (&[][..], 31),
-                (&[][..], 48),
-                (&[31u64][..], 0),
-                (&[16, 3][..], 0),
-                (&[1, 2, 4, 8][..], 21),
-                (&[64][..], 64),
-            ] {
-                v.push(Spec::Pages { runtime, private });
-            }
-            for h in (2..=21).filter(|h| h % 4 != 0) {
-                v.push(Spec::Slot {
-                    cpu: 13,
-                    krnd: 1,
-                    ecdas: 3,
-                    h,
-                    runtime: &[],
-                    private: 0,
-                });
-            }
-            // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
-            // passes the stack, so its last part can hold a column that fills its whole stack.
-            const R16X8: [u64; 8] = [16; 8];
-            const R16X16: [u64; 16] = [16; 16];
-            const R16X26: [u64; 26] = [16; 26];
-            const R31X5: [u64; 5] = [31; 5];
-            const R1X26: [u64; 26] = [1; 26];
-            const R2X13: [u64; 13] = [2; 13];
-            for (runtime, private) in [
-                (&R16X8[..], 0usize),
-                (&R16X16[..], 64),
-                (&R16X26[..], 144),
-                (&R31X5[..], 31),
-                (&R1X26[..], 9),
-                (&R2X13[..], 0),
-                (&[][..], 144),
-                (&[][..], 100),
-            ] {
-                for h in [8, 16] {
-                    v.push(Spec::Slot {
-                        cpu: 13,
-                        krnd: 1,
-                        ecdas: 3,
-                        h,
-                        runtime,
-                        private,
-                    });
-                }
-            }
-            // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
-            // constant (absolute in the body), else a literal slot: both variants, every height.
-            for cpu in [1usize, 2, 4, 8, 16, 32] {
-                for h in 2..=20 {
-                    v.push(Spec::Slot {
-                        cpu,
-                        krnd: 1,
-                        ecdas: 0,
-                        h,
-                        runtime: &[],
-                        private: 0,
-                    });
-                }
-            }
-            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
-                for h in [4, 8, 12, 16, 20] {
-                    for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
-                        v.push(Spec::Slot {
-                            cpu,
-                            krnd,
-                            ecdas,
-                            h,
-                            runtime,
-                            private,
-                        });
-                    }
-                }
-            }
-            for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
-                for h in [6, 12, 18] {
-                    v.push(Spec::Block {
-                        cpu,
-                        krnd,
-                        ecdas,
-                        h,
-                    });
-                }
-            }
-            v
+            release_blocks()
         };
         let mask = mult_mask();
         let elf = std::fs::read(&jobs[0].1).expect("elf");

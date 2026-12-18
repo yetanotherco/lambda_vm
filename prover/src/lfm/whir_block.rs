@@ -2469,7 +2469,7 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the leaf's front on `b` (release constants, then the front).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_front(
         &self,
         b: &mut LfmBuilder,
@@ -2480,7 +2480,7 @@ impl WhirBlockPlan {
 
     /// Schedule v2 (test only): [`Self::s2_emit_front`] for the program `of` names (a two-card
     /// range leaf's front is the closed block's: [`emit_leaf_over`]).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_front_of(
         &self,
         of: PartsOf,
@@ -2492,7 +2492,7 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): group `g` on `b`, after the front `front`.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_group(
         &self,
         b: &mut LfmBuilder,
@@ -2504,7 +2504,7 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the closed block's tail over the groups' fractions.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_tail(
         &self,
         b: &mut LfmBuilder,
@@ -2517,7 +2517,7 @@ impl WhirBlockPlan {
 
     /// Schedule v2 (test only): [`Self::s2_emit_tail`] for the program `of` names (a range leaf:
     /// its carrier flag, never closed).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_emit_tail_of(
         &self,
         of: PartsOf,
@@ -2542,13 +2542,13 @@ impl WhirBlockPlan {
     }
 
     /// Schedule v2 (test only): the closed block's groups, in emission order.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_groups(&self) -> Result<Vec<usize>, String> {
         self.s2_groups_of(PartsOf::Closed)
     }
 
     /// Schedule v2 (test only): the groups of the program `of` names, in emission order.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_groups_of(&self, of: PartsOf) -> Result<Vec<usize>, String> {
         Ok(self.parts_of(of)?.0.to_vec())
     }
@@ -2557,7 +2557,7 @@ impl WhirBlockPlan {
     /// its commit-time answers' cells, and where the front's hinted cells end (the cells after are
     /// the front's transcript: `z`, `alpha`, `beta` and the fork's state, read relative to the
     /// front's end). Only today's leaf (no route-2 cell).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_group_args(
         &self,
         front: &LeafFront,
@@ -2600,7 +2600,7 @@ impl WhirBlockPlan {
     /// kinds and shapes and page positions, its stack layout, trees, answers, ladder cap, commit
     /// label, local classes, prepared stacks, route-2 routing; whether its first CPU table's
     /// timestamp base is zero).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_group_key(&self, g: usize) -> Result<String, String> {
         use std::fmt::Write as _;
         let refs = self.frame.airs.air_refs();
@@ -3288,7 +3288,7 @@ impl WhirBlockPlan {
 
     /// Test only: each group's class of a one-leaf plan, in its emission order
     /// ([`Self::emit_closed_block_parts`]), `'?'` for an unclassed group.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "canon-tiers"))]
     pub(crate) fn leaf_classes_for_test(&self) -> Vec<char> {
         let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
         self.partition
@@ -4313,7 +4313,7 @@ impl<'a> Shapes<'a> {
     }
 
     /// Schedule v2 (test only): shapes assembled from a release table's layouts and buses.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn from_parts(
         layouts: Vec<TableLayout<'a, GoldilocksField, GoldilocksExtension>>,
         buses: Vec<Vec<InteractionShape<GoldilocksExtension>>>,
@@ -8316,7 +8316,7 @@ impl KindAirs {
 /// (`final_pc_ts` in its bus constants) and the page tables (base and size in the AIR's
 /// constants): D10 for these is piece B (8t). Named so a fixed program refuses them by name.
 /// Schedule v2 (test only): the release shape table the group emitter takes its shapes from.
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub(crate) mod s2 {
     thread_local! {
         pub(crate) static SHAPES: std::cell::Cell<Option<&'static super::lean_plan::ShapeTable>> =
@@ -9739,10 +9739,10 @@ fn emit_leaf_group_inner(
     } = &front.front;
     let (z, alpha, beta) = (*z, *alpha, *beta);
     let tables = &plan.groups[g];
-    #[cfg(not(all(test, feature = "parallel")))]
+    #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
     let owned = Shapes::build(&refs, &frame.shapes, tables)?;
     // Schedule v2 (test only): the shapes from the release shape table when one is set.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     let owned = match s2::SHAPES.with(|s| s.get()) {
         Some(table) => table.shapes_for(&refs, &frame.shapes, tables)?,
         None => Shapes::build(&refs, &frame.shapes, tables)?,

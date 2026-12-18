@@ -202,7 +202,7 @@ struct ShapeEntry {
 /// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
 /// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
 /// Schedule v2 (test only): shapes the release table lacked ([`ShapeTable::shapes_for`]).
-#[cfg(all(test, feature = "parallel"))]
+#[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
 pub static S2_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub static CANONICAL_INSTANCES: std::sync::atomic::AtomicBool =
@@ -356,7 +356,7 @@ impl ShapeTable {
     /// each table's layout and buses from its (kind, width, height) entry; an instance kind's buses
     /// from the table's own interactions laid out on the entry's slots (as [`member`] does). A
     /// shape the table lacks falls back to [`Shapes::build`] and is counted ([`S2_SHAPE_MISSES`]).
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn shapes_for<'a>(
         &'static self,
         refs: &[&'a DynAir<'a>],

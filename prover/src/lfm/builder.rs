@@ -381,7 +381,7 @@ impl LfmBuilder {
     /// seals and counts what it holds whenever it holds a chunk's worth.
     fn push_instr(&mut self, instr: Instr) {
         // Walk census (r3d): a stripped builder only counts what it is asked to push.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
             // Schedule v2's value capture: a stripped part's literal rows, in order.
             if let Instr::Const { value, .. } = &instr {
@@ -558,7 +558,7 @@ impl LfmBuilder {
 
     /// Schedule v2 (test only): hand the builder emptied buffers to fill again (their capacity
     /// kept), so a worker's parts reuse memory instead of growing fresh vectors.
-    #[cfg(all(test, feature = "parallel"))]
+    #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
     pub(crate) fn s2_recycle(&mut self, mut instrs: Vec<Instr>, mut reads: Vec<u64>) {
         if self.instrs.is_empty() && self.instrs.capacity() < instrs.capacity() {
             instrs.clear();
@@ -624,7 +624,7 @@ impl LfmBuilder {
     fn alloc(&mut self) -> Addr {
         let addr = Addr(self.next_addr);
         self.next_addr += 1;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
             return addr;
         }
@@ -635,7 +635,7 @@ impl LfmBuilder {
     }
 
     fn read(&mut self, addr: Addr) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "canon-tiers"))]
         if census_hook::strip() {
             return;
         }
@@ -1543,7 +1543,8 @@ pub(crate) mod census_hook {
         }
     }
 
-    #[cfg(test)]
+    // Schedule v2 (the design B walk): also under `canon-tiers`, where a verifier walks.
+    #[cfg(any(test, feature = "canon-tiers"))]
     thread_local! {
         /// Walk census (r3d): `push_instr`, `alloc`'s read-count slot and `read` do nothing but
         /// count; the emitter's own walk and host work run as before.
@@ -1551,18 +1552,21 @@ pub(crate) mod census_hook {
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
         /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+    }
+    #[cfg(test)]
+    thread_local! {
         /// Walk census: time every scope (innermost time, exclusive time per label).
         pub(crate) static TIMED: Cell<bool> = const { Cell::new(false) };
         /// Walk census: nanoseconds inside `Shapes::build` while set.
         pub(crate) static SHAPES_NS: Cell<u64> = const { Cell::new(0) };
         pub(crate) static SHAPES_N: Cell<u64> = const { Cell::new(0) };
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "canon-tiers"))]
     #[inline(always)]
     pub(crate) fn strip() -> bool {
         STRIP.with(|s| s.get())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "canon-tiers"))]
     #[inline(always)]
     pub(crate) fn bump_stripped() {
         STRIPPED.with(|n| n.set(n.get() + 1));
@@ -1660,4 +1664,3 @@ pub(crate) mod census_hook {
         }
     }
 }
-

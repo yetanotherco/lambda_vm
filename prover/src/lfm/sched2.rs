@@ -27,8 +27,8 @@ use std::time::Instant;
 
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};
-use super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::super::whir_block::lean_plan::ShapeTable;
+use super::super::whir_block::{PartsOf, WhirBlockPlan};
 use super::*;
 
 /// One word's recipe in a group record.
@@ -75,6 +75,30 @@ pub(crate) struct GroupRec {
     label: u64,
     /// No second recording with another label: a hit needs this label.
     label_fixed: bool,
+}
+
+impl GroupRec {
+    /// The record's heap bytes (its vectors' lengths).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bodies.len() * 16
+            + self.off.len() * 4
+            + (self.recipes.len() + self.front_reads.len()) * std::mem::size_of::<Rc>()
+            + (self.outputs.len() * 2 + self.unread.len()) * 8
+    }
+}
+
+/// The memo's heap bytes: (records, their bytes); a record held in two states counts once each.
+pub(crate) fn memo_bytes(memo: &HashMap<String, MemoState>) -> (usize, usize) {
+    let mut n = 0usize;
+    let mut b = 0usize;
+    for (k, v) in memo {
+        b += k.len();
+        if let MemoState::One(r) | MemoState::Confirmed(r) = v {
+            n += 1;
+            b += r.heap_bytes();
+        }
+    }
+    (n, b)
 }
 
 /// The confirmed record of `a` and `b` (one key, two recordings): equal structure; words equal, or
@@ -751,6 +775,9 @@ pub(crate) struct Ctx<'a> {
     pub(crate) table: &'static ShapeTable,
     /// Instruction and read-count buffers kept across groups and blocks (a verifier's pool).
     pub(crate) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
+    /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's,
+    /// [`load_memo`]); a group it does not hold is emitted and nothing is learned.
+    pub(crate) learn: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -780,6 +807,8 @@ pub(crate) struct Stats {
     /// Instance groups replayed with captured values, and captures that did not fit the record.
     pub(crate) captured: usize,
     pub(crate) capture_mismatch: usize,
+    /// [`schedule`]'s plan derivation, ms.
+    pub(crate) plan_ms: f64,
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
@@ -1371,6 +1400,9 @@ pub(crate) fn schedule_of_v2_of(
                             &mut gst,
                             &mut spare,
                         )?);
+                        if !ctx.learn {
+                            return Ok(GroupOut::Rec(rec, args, false, None));
+                        }
                         let mut m = ctx.memo.lock().unwrap();
                         match m.remove(key) {
                             None => {
@@ -1644,6 +1676,164 @@ pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
     (out, per.iter().map(|p| p.0).collect(), wt)
 }
 
+/// Writes the memo's confirmed records to `path` (the release key's group macros): per record
+/// its key, then its fields. Little endian. Records that are not confirmed are left out.
+pub(crate) fn save_memo(path: &str, memo: &HashMap<String, MemoState>) -> std::io::Result<usize> {
+    fn rc(v: &mut Vec<u8>, r: &Rc) {
+        let (t, a, b) = match *r {
+            Rc::Own(x) => (0u8, x, 0),
+            Rc::B3(x) => (1, x, 0),
+            Rc::B2(x) => (2, x, 0),
+            Rc::Carried(x) => (3, x as u64, 0),
+            Rc::Answer(x) => (4, x as u64, 0),
+            Rc::FrontEnd(x) => (5, x, 0),
+            Rc::Val(x) => (6, x, 0),
+            Rc::Aff(x, y) => (7, x, y),
+            Rc::Slot(x) => (8, x, 0),
+        };
+        v.push(t);
+        v.extend_from_slice(&a.to_le_bytes());
+        v.extend_from_slice(&b.to_le_bytes());
+    }
+    fn u64s(v: &mut Vec<u8>, xs: impl ExactSizeIterator<Item = u64>) {
+        v.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+        for x in xs {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    let mut keys: Vec<(&String, &Arc<GroupRec>)> = memo
+        .iter()
+        .filter_map(|(k, s)| match s {
+            MemoState::Confirmed(r) => Some((k, r)),
+            _ => None,
+        })
+        .collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    let mut v: Vec<u8> = b"S2MEMO01".to_vec();
+    v.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+    for (k, r) in &keys {
+        v.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        v.extend_from_slice(k.as_bytes());
+        v.extend_from_slice(&(r.bodies.len() as u64).to_le_bytes());
+        for b in &r.bodies {
+            v.extend_from_slice(&b.to_le_bytes());
+        }
+        u64s(&mut v, r.off.iter().map(|&x| x as u64));
+        v.extend_from_slice(&(r.recipes.len() as u64).to_le_bytes());
+        for x in &r.recipes {
+            rc(&mut v, x);
+        }
+        for x in [r.addrs, r.b3, r.b2] {
+            v.extend_from_slice(&x.to_le_bytes());
+        }
+        u64s(
+            &mut v,
+            r.outputs
+                .iter()
+                .flat_map(|&(a, b)| [a, b])
+                .collect::<Vec<_>>()
+                .into_iter(),
+        );
+        u64s(&mut v, r.unread.iter().copied());
+        v.extend_from_slice(&(r.front_reads.len() as u64).to_le_bytes());
+        for x in &r.front_reads {
+            rc(&mut v, x);
+        }
+        v.extend_from_slice(&r.label.to_le_bytes());
+        v.push(r.label_fixed as u8);
+    }
+    std::fs::write(path, &v)?;
+    Ok(keys.len())
+}
+
+/// Reads a memo [`save_memo`] wrote: every record confirmed.
+pub(crate) fn load_memo(path: &str) -> Result<HashMap<String, MemoState>, String> {
+    struct Cur<'d> {
+        d: &'d [u8],
+        at: usize,
+    }
+    impl Cur<'_> {
+        fn take(&mut self, n: usize) -> Result<&[u8], String> {
+            let s = self
+                .d
+                .get(self.at..self.at + n)
+                .ok_or("a truncated memo file")?;
+            self.at += n;
+            Ok(s)
+        }
+        fn u64(&mut self) -> Result<u64, String> {
+            Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        }
+        fn rc(&mut self) -> Result<Rc, String> {
+            let t = self.take(1)?[0];
+            let (a, b) = (self.u64()?, self.u64()?);
+            Ok(match t {
+                0 => Rc::Own(a),
+                1 => Rc::B3(a),
+                2 => Rc::B2(a),
+                3 => Rc::Carried(a as u32),
+                4 => Rc::Answer(a as u32),
+                5 => Rc::FrontEnd(a),
+                6 => Rc::Val(a),
+                7 => Rc::Aff(a, b),
+                8 => Rc::Slot(a),
+                _ => return Err("a memo recipe tag".into()),
+            })
+        }
+        fn u64s(&mut self) -> Result<Vec<u64>, String> {
+            let n = self.u64()? as usize;
+            (0..n).map(|_| self.u64()).collect()
+        }
+        fn rcs(&mut self) -> Result<Vec<Rc>, String> {
+            let n = self.u64()? as usize;
+            (0..n).map(|_| self.rc()).collect()
+        }
+    }
+    let d = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if d.len() < 16 || &d[..8] != b"S2MEMO01" {
+        return Err(format!("{path}: not a memo file"));
+    }
+    let mut c = Cur { d: &d, at: 8 };
+    let n = c.u64()? as usize;
+    let mut out = HashMap::with_capacity(n);
+    for _ in 0..n {
+        let kl = c.u64()? as usize;
+        let key = String::from_utf8(c.take(kl)?.to_vec()).map_err(|_| "a memo key")?;
+        let nb = c.u64()? as usize;
+        let bodies: Vec<u128> = (0..nb)
+            .map(|_| Ok(u128::from_le_bytes(c.take(16)?.try_into().unwrap())))
+            .collect::<Result<_, String>>()?;
+        let off: Vec<u32> = c.u64s()?.into_iter().map(|x| x as u32).collect();
+        let recipes = c.rcs()?;
+        let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
+        let flat = c.u64s()?;
+        let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
+        let unread = c.u64s()?;
+        let front_reads = c.rcs()?;
+        let label = c.u64()?;
+        let label_fixed = c.take(1)?[0] != 0;
+        out.insert(
+            key,
+            MemoState::Confirmed(Arc::new(GroupRec {
+                bodies,
+                off,
+                recipes,
+                addrs,
+                b3,
+                b2,
+                outputs,
+                unread,
+                front_reads,
+                label,
+                label_fixed,
+            })),
+        );
+    }
+    if c.at != d.len() {
+        return Err(format!("{path}: bytes after the last record"));
+    }
+    Ok(out)
+}
 
 /// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
 /// what a key-reading verifier evaluates, with no whole-program emission (only the front, the
@@ -1723,17 +1913,36 @@ pub(crate) fn schedule(
     workers: usize,
     st: &mut Stats,
 ) -> Result<Vec<WalkSchedule>, String> {
+    schedule_with_roots(ctx, elf, statement, map, None, release, workers, st)
+}
+
+/// [`schedule`] with the plan's prepared roots given (`roots`: per prepared stack its group and
+/// roots, as the release key holds them) instead of committed: the plan commits nothing.
+pub(crate) fn schedule_with_roots(
+    ctx: &Ctx<'_>,
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&super::super::cluster_levels::LeafMap>,
+    roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<Vec<WalkSchedule>, String> {
+    let from = match roots {
+        Some(r) => super::super::whir_block::PreparedRootsFrom::Given(r),
+        None => super::super::whir_block::PreparedRootsFrom::Commit,
+    };
+    let t_plan = Instant::now();
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let (plan, n) = match map {
         None => {
-            let presets = super::super::whir_block::verifier_presets(format);
-            let opts = presets.base_options.clone();
+            let opts = super::super::proof::block_base_options_under(&format.zf);
             let plan = super::super::levels::level_plan_with(
                 elf.into(),
                 &opts,
                 &format,
                 statement.view(),
-                super::super::whir_block::PreparedRootsFrom::Commit,
+                from,
                 None,
                 false,
             )?;
@@ -1746,12 +1955,13 @@ pub(crate) fn schedule(
                 &opts,
                 &format,
                 statement.view(),
-                super::super::whir_block::PreparedRootsFrom::Commit,
+                from,
                 Some(m),
             )?;
             (plan, m.num_leaves())
         }
     };
+    st.plan_ms += t_plan.elapsed().as_secs_f64() * 1e3;
     (0..n)
         .map(|k| {
             let of = if map.is_none() || n == 1 {
@@ -2039,6 +2249,7 @@ mod tests {
                 mask: &mask,
                 table,
                 scratch: &scratch,
+                learn: true,
             };
             let misses0 =
                 super::super::super::whir_block::lean_plan::S2_SHAPE_MISSES.load(Ordering::Relaxed);
@@ -2251,17 +2462,24 @@ mod tests {
             }
         }
         let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
-        println!(
-            "S2C ROM {} bodies loaded in {load_ms:.0} ms",
-            release.len()
-        );
+        println!("S2C ROM {} bodies loaded in {load_ms:.0} ms", release.len());
         let rom: Rom = Mutex::new(loaded);
         let dmap: DMap = Mutex::new(IdMap::default());
-        let memo: Memo = Mutex::new(HashMap::new());
+        // `S2_MEMO`: the release key's group records, frozen (nothing learned from the blocks).
+        let (memo, learn): (Memo, bool) = match std::env::var("S2_MEMO") {
+            Ok(path) => {
+                let m = load_memo(&path).expect("the release memo");
+                println!("S2C MEMO {} records from {path} (frozen)", m.len());
+                (Mutex::new(m), false)
+            }
+            Err(_) => (Mutex::new(HashMap::new()), true),
+        };
         let scratch = Mutex::new(Vec::new());
         let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
         let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
         let (mut closed, mut open, mut errors, mut range, mut v1_fail) = (0, 0, 0, 0, 0);
+        let (mut g_all, mut g_emitted) = (0usize, 0usize);
+        let mut walk_ms: Vec<f64> = Vec::new();
         let mut ms: Vec<f64> = Vec::new();
         for (block, elf_path, proof) in &tests {
             let elf = elfs
@@ -2283,6 +2501,7 @@ mod tests {
                 mask: &mask,
                 table,
                 scratch: &scratch,
+                learn,
             };
             let mut s = Stats::default();
             let t = Instant::now();
@@ -2319,8 +2538,11 @@ mod tests {
                 open += 1;
             }
             ms.push(all_ms);
+            walk_ms.push(s.total_ms);
+            g_all += s.groups;
+            g_emitted += s.groups - s.hits;
             println!(
-                "S2C BLOCK {block}: programs {} leaves {leaves} | missing bodies {} ({new_instrs} instrs) {} | plan + walk + pages {all_ms:.1} ms (walk {:.1}: front {:.1} groups {:.1} tail {:.1} expand {:.1}) on {workers} thr | hits {}/{} new digests {}{}",
+                "S2C BLOCK {block}: programs {} leaves {leaves} | missing bodies {} ({new_instrs} instrs) {} | plan + walk + pages {all_ms:.1} ms (walk {:.1}: front {:.1} groups {:.1} tail {:.1} expand {:.1}) on {workers} thr | groups emitted {} of {} (captured {}) new digests {}{}",
                 sch.len(),
                 miss.len(),
                 by.iter()
@@ -2332,8 +2554,9 @@ mod tests {
                 s.groups_ms,
                 s.tail_ms,
                 s.expand_ms,
-                s.hits,
+                s.groups - s.hits,
                 s.groups,
+                s.captured,
                 s.new_digests,
                 if miss.is_empty() { " CLOSED" } else { " OPEN" }
             );
@@ -2383,13 +2606,289 @@ mod tests {
             }
         }
         println!(
-            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | plan + walk + pages ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
+            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | groups emitted {g_emitted} of {g_all} ({:.1} %) | walk ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | plan + walk + pages ms p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
             tests.len(),
+            100.0 * g_emitted as f64 / g_all.max(1) as f64,
+            pct(&mut walk_ms.clone(), 0.5),
+            pct(&mut walk_ms.clone(), 0.9),
+            pct(&mut walk_ms, 1.0),
             pct(&mut ms.clone(), 0.5),
             pct(&mut ms.clone(), 0.9),
             pct(&mut ms, 1.0),
             dmap.lock().unwrap().len(),
             rom.lock().unwrap().len(),
         );
+    }
+
+    /// The release key's group memo: the walk over the release sweep's synthetic statements
+    /// (`release_specs`: every height `DBH_HEIGHTS`, default 0..=21, the block-like specs, their
+    /// two-card forms; per refused all-kinds spec each kind alone) against the release ROM
+    /// `S2_ROM`, with the ELF `S2_ELF`; `S2_SPEC_WORKERS` statements at once (default 8), each
+    /// walked on `S2_WORKERS` threads (default 2). The confirmed records are written to
+    /// `S2_MEMO_OUT` and read back (equal record for record).
+    #[test]
+    #[ignore = "design B release memo: needs S2_ROM, S2_ELF, S2_MEMO_OUT; box CPU only"]
+    fn sched2_memo_release() {
+        use super::super::tests::{Spec, mix_kinds, release_blocks, release_specs, spec_statement};
+        let elf = std::fs::read(std::env::var("S2_ELF").expect("S2_ELF")).expect("elf");
+        let out = std::env::var("S2_MEMO_OUT").expect("S2_MEMO_OUT");
+        let env_n = |k: &str, d: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (spec_workers, walk_workers) = (env_n("S2_SPEC_WORKERS", 8), env_n("S2_WORKERS", 2));
+        let heights: Vec<usize> = std::env::var("DBH_HEIGHTS")
+            .ok()
+            .map(|v| v.split(',').map(|x| x.trim().parse().unwrap()).collect())
+            .unwrap_or_else(|| (0..=21).collect());
+        let mask = mult_mask();
+        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
+        let rom: Rom = Mutex::new(loaded);
+        let dmap: DMap = Mutex::new(IdMap::default());
+        let memo: Memo = Mutex::new(HashMap::new());
+        let scratch = Mutex::new(Vec::new());
+        let table: &'static ShapeTable = Box::leak(Box::new(
+            ShapeTable::from_release(&elf).expect("shape table"),
+        ));
+        let t0 = Instant::now();
+        let run = |specs: &[Spec]| -> (usize, Vec<Spec>, usize, usize, Vec<u128>) {
+            let next = AtomicUsize::new(0);
+            let acc = Mutex::new((
+                0usize,
+                Vec::<Spec>::new(),
+                0usize,
+                0usize,
+                Vec::<u128>::new(),
+            ));
+            std::thread::scope(|sc| {
+                for _ in 0..spec_workers {
+                    sc.spawn(|| {
+                        let ctx = Ctx {
+                            rom: &rom,
+                            dmap: &dmap,
+                            memo: &memo,
+                            mask: &mask,
+                            table,
+                            scratch: &scratch,
+                            learn: true,
+                        };
+                        loop {
+                            let i = next.fetch_add(1, Ordering::SeqCst);
+                            if i >= specs.len() {
+                                break;
+                            }
+                            let spec = &specs[i];
+                            let mut s = Stats::default();
+                            let r = spec_statement(&elf, spec).and_then(|st| {
+                                let map = match spec {
+                                    Spec::Two(_) => {
+                                        Some(super::super::tests::two_card_map(st.groups.len())?)
+                                    }
+                                    _ => None,
+                                };
+                                schedule(
+                                    &ctx,
+                                    &elf,
+                                    &st,
+                                    map.as_ref(),
+                                    &release,
+                                    walk_workers,
+                                    &mut s,
+                                )
+                            });
+                            let mut a = acc.lock().unwrap();
+                            match r {
+                                Ok(ws) => {
+                                    a.0 += 1;
+                                    a.2 += s.groups;
+                                    a.3 += s.hits;
+                                    for w in ws {
+                                        a.4.extend(w.missing);
+                                    }
+                                }
+                                Err(e) => {
+                                    println!(
+                                        "S2M REFUSED {spec:?}: {}",
+                                        e.chars().take(200).collect::<String>()
+                                    );
+                                    a.1.push(spec.clone());
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            acc.into_inner().unwrap()
+        };
+        let specs = release_specs(&heights, &release_blocks());
+        let (ok, refused, groups, hits, mut missing) = run(&specs);
+        let mut again: Vec<Spec> = Vec::new();
+        for r in &refused {
+            if let Spec::All { h, alone } = *r {
+                for k in mix_kinds() {
+                    again.push(Spec::Kind { kind: k, h, alone });
+                }
+            }
+        }
+        let (ok2, refused2, groups2, hits2, missing2) = run(&again);
+        missing.extend(missing2);
+        missing.sort_unstable();
+        missing.dedup();
+        let m = memo.lock().unwrap();
+        let (mut one, mut conf, mut inc) = (0, 0, 0);
+        for v in m.values() {
+            match v {
+                MemoState::One(_) => one += 1,
+                MemoState::Confirmed(_) => conf += 1,
+                MemoState::Inconsistent => inc += 1,
+            }
+        }
+        let saved = save_memo(&out, &m).expect("write the memo");
+        let back = load_memo(&out).expect("read the memo back");
+        let same = back.len() == saved
+            && back.iter().all(|(k, v)| match (v, m.get(k)) {
+                (MemoState::Confirmed(a), Some(MemoState::Confirmed(b))) => a == b,
+                _ => false,
+            });
+        let bytes = std::fs::metadata(&out).map_or(0, |x| x.len());
+        println!(
+            "S2M SUMMARY specs {} ok {ok} refused {} | phase 2 {} ok {ok2} refused {} | groups {} hits {} | ROM misses {} | memo keys: one {one} confirmed {conf} inconsistent {inc} | written {saved} records {:.1} MB, read back {} | {:.0} s on {spec_workers} x {walk_workers}",
+            specs.len(),
+            refused.len(),
+            again.len(),
+            refused2.len(),
+            groups + groups2,
+            hits + hits2,
+            missing.len(),
+            bytes as f64 / 1e6,
+            if same { "EQUAL" } else { "DIFFERS" },
+            t0.elapsed().as_secs_f64(),
+        );
+        assert!(same, "the memo file does not read back");
+    }
+
+    /// The plan's parts (`take_plan_split`: frame, local lookups, prepared stacks, group costs,
+    /// local receivers, probes) with the prepared roots committed, then given (as a key holds
+    /// them), and the walk; the RSS split (`VmRSS` after the ROM, after each block; the memo's
+    /// and the digest map's heap bytes). `S2_JOBS`, `S2_ROM`, `S2_WORKERS` (12), `S2_REPS` (3).
+    #[test]
+    #[ignore = "design B plan parts: needs S2_JOBS and S2_ROM; box CPU only"]
+    fn sched2_plan_parts() {
+        fn rss_mb() -> f64 {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))
+                        .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
+                })
+                .unwrap_or(0.0)
+                / 1024.0
+        }
+        let tests =
+            super::super::tests::read_jobs_from(&std::env::var("S2_JOBS").expect("S2_JOBS"));
+        let env_n = |k: &str, d: usize| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let (workers, reps) = (env_n("S2_WORKERS", 12), env_n("S2_REPS", 3));
+        let mask = mult_mask();
+        let r0 = rss_mb();
+        let loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
+        let release: std::collections::HashSet<u128> = loaded.keys().copied().collect();
+        let rom: Rom = Mutex::new(loaded);
+        println!("S2P RSS start {r0:.0} MB, after the ROM {:.0} MB", rss_mb());
+        let dmap: DMap = Mutex::new(IdMap::default());
+        let memo: Memo = Mutex::new(HashMap::new());
+        let scratch = Mutex::new(Vec::new());
+        let split_line = |sp: Option<[f64; 6]>| {
+            sp.map_or("-".to_string(), |v| {
+                format!(
+                    "frame {:.0} local {:.0} prepared {:.0} costs {:.0} receivers {:.0} probes {:.0}",
+                    v[0] * 1e3,
+                    v[1] * 1e3,
+                    v[2] * 1e3,
+                    v[3] * 1e3,
+                    v[4] * 1e3,
+                    v[5] * 1e3
+                )
+            })
+        };
+        for (block, elf_path, proof) in &tests {
+            let elf = std::fs::read(elf_path).expect("elf");
+            let table: &'static ShapeTable = Box::leak(Box::new(
+                ShapeTable::from_release(&elf).expect("shape table"),
+            ));
+            let (st, map) = super::super::tests::statement_and_map(std::path::Path::new(proof));
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &dmap,
+                memo: &memo,
+                mask: &mask,
+                table,
+                scratch: &scratch,
+                learn: true,
+            };
+            // Roots committed (today's verifier), best of `reps`.
+            let mut commit = (f64::MAX, None);
+            let mut roots: Vec<(usize, Vec<multilinear::whir_commit::Commitment>)> = Vec::new();
+            for _ in 0..reps {
+                let t = Instant::now();
+                let plan = plan_of(&elf, &st).expect("plan");
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                let sp = super::super::super::whir_block::take_plan_split();
+                if ms < commit.0 {
+                    commit = (ms, sp);
+                }
+                roots = plan
+                    .prepared()
+                    .iter()
+                    .map(|p| (p.group, p.roots.clone()))
+                    .collect();
+            }
+            // Roots given (a key lookup), best of `reps`; then the walk on that plan.
+            let mut given = (f64::MAX, None);
+            let mut walk = f64::MAX;
+            for _ in 0..reps {
+                let mut s = Stats::default();
+                let t = Instant::now();
+                let r = schedule_with_roots(
+                    &ctx,
+                    &elf,
+                    &st,
+                    map.as_ref(),
+                    Some(&roots),
+                    &release,
+                    workers,
+                    &mut s,
+                );
+                let all = t.elapsed().as_secs_f64() * 1e3;
+                let sp = super::super::super::whir_block::take_plan_split();
+                let n = r.map(|w| w.len()).unwrap_or(0);
+                if s.plan_ms < given.0 {
+                    given = (s.plan_ms, sp);
+                }
+                walk = walk.min(all - s.plan_ms);
+                let _ = n;
+            }
+            let (mn, mb) = memo_bytes(&memo.lock().unwrap());
+            let dn = dmap.lock().unwrap().len();
+            println!(
+                "S2P BLOCK {block}: plan COMMIT {:.1} ms ({}) | plan GIVEN {:.1} ms ({}) | walk + pages {walk:.1} ms on {workers} thr | prepared stacks {} | RSS {:.0} MB: memo {mn} records {:.0} MB, digest map {dn} ({:.1} MB)",
+                commit.0,
+                split_line(commit.1),
+                given.0,
+                split_line(given.1),
+                roots.len(),
+                rss_mb(),
+                mb as f64 / 1e6,
+                dn as f64 * 48.0 / 1e6,
+            );
+        }
     }
 }
