@@ -46,11 +46,18 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
         .map(|g| g.rows.iter().map(|&r| r as u64).sum())
         .collect();
     let total: u64 = rows.iter().sum();
+    // PoC (`ZF_A7_LEFT_PCT`, default 50): leaf 0's (the worker's) target share of the rows, so its
+    // leaf can land before leaf 1's prove ends. Read by the prover and the key's derivation alike.
+    let pct: u64 = std::env::var("ZF_A7_LEFT_PCT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|p| (1..100).contains(p))
+        .unwrap_or(50);
     let mut best = (u64::MAX, 1);
     let mut prefix = 0u64;
     for k in 1..n {
         prefix += rows[k - 1];
-        let worst = prefix.max(total - prefix);
+        let worst = (prefix * 100 / pct).max((total - prefix) * 100 / (100 - pct));
         if worst < best.0 {
             best = (worst, k);
         }
