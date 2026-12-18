@@ -482,6 +482,11 @@ pub(super) fn prove_pair_upper(
     // leaf lands.
     let mut key = own_child.artifacts.program_id.to_vec();
     key.extend_from_slice(format!("{stop:?}{last:?}").as_bytes());
+    // Design A8: and the tuple (leaf 0's identity is a function of it, not of leaf 1's: two
+    // tuples can share leaf 1 and differ in leaf 0, block 26653161 of the fleet).
+    if let Some(tuple) = plan.r2_fixed_program_key("a7-twoleaf-cuts-1", &[]) {
+        key.extend_from_slice(&tuple.bytes());
+    }
     let predicted = join_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
