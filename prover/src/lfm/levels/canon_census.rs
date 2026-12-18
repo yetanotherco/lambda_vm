@@ -2235,8 +2235,15 @@ fn designb_l2_leaf_rom() {
                 for (&level, l) in arm.legs.iter_mut() {
                     let (instrs, marks) = l.prog.take().expect("kept leg");
                     let n_instrs = instrs.len();
-                    schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom_b, &mask, true)
-                        .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
+                    let d =
+                        schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom_b, &mask, true)
+                            .unwrap_or_else(|e| panic!("{name} L{level}: {e}"));
+                    if !d.new_detail.is_empty() {
+                        println!(
+                            "LEAFROM NEW {name} L{level}: {}",
+                            d.new_detail.join(" | ")
+                        );
+                    }
                     let r = rom_b.lock().unwrap();
                     let mut by: BTreeMap<&'static str, (usize, u64)> = BTreeMap::new();
                     let mut new = 0usize;

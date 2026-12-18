@@ -417,6 +417,9 @@ fn emit_wlfm_leg_digesting(
     let late = false;
     if !late {
         for answer in &answers {
+            // Design B census (tests only): one scope per absorbed answer (their count is the
+            // child's polynomial count).
+            let _s = super::builder::census_hook::Scope::new("absorb_answer");
             transcript.absorb_ext(b, *answer);
         }
     }
@@ -878,7 +881,11 @@ fn emit_wlfm_leg_digesting(
         let share = emit_share(b, *p, *q);
         sum = b.eadd(sum, share);
     }
-    let target = emit_public_balance(b, &publics, z, alpha);
+    let target = {
+        // Design B census (tests only): the balance of the hinted words, a body of its own.
+        let _s = super::builder::census_hook::Scope::new("public_balance");
+        emit_public_balance(b, &publics, z, alpha)
+    };
     #[cfg(test)]
     let closed = faults::get() != faults::Fault::SkipClosure;
     #[cfg(not(test))]
@@ -892,7 +899,11 @@ fn emit_wlfm_leg_digesting(
             digested.len()
         ));
     }
-    let digest = digest.as_mut().map(|d| d.state_digest_wide(b));
+    let digest = digest.as_mut().map(|d| {
+        // Design B census (tests only): the columns digest's squeeze, a body of its own.
+        let _s = super::builder::census_hook::Scope::new("digest_final");
+        d.state_digest_wide(b)
+    });
     #[cfg(test)]
     super::verify_stamps::poc_mark(|| "closure".into(), b.emitted());
     b.set_arena_len(arena, at);
