@@ -407,6 +407,181 @@ fn designa_rom_census() {
     );
 }
 
+/// Design A3, one ROM across tuples (feature 3): one repeat's cells with every FRONT read (an
+/// address in the front's range, any stride) replaced by its IMPORT ordinal, the order in which the
+/// body first reads that front cell (row-major, chip by chip). If the same class's body is then equal
+/// across tuples, the cross-tuple stamp is the body plus a per-group import table (what the
+/// symbolic front-cell map must produce from the new tuple's front). Returns per chip the normalised
+/// cells and the import list (front offsets).
+fn body_imports(
+    program: &LfmProgram,
+    parts: &[Part],
+    rep: &Part,
+) -> (Vec<Option<(usize, usize, Vec<Cell>)>>, Vec<u64>) {
+    let (b3, b2) = program.instrs[..rep.i0].iter().fold((0usize, 0usize), |(x, y), i| match i {
+        Instr::B3l(_) => (x + 1, y),
+        Instr::B2l(_) => (x, y + 1),
+        _ => (x, y),
+    });
+    let cols = compiler::emit_rows(&program.instrs[rep.i0..rep.i1], b3, b2).take_groups();
+    let front = parts.iter().find(|p| p.class == 'f').unwrap();
+    let earlier: Vec<&Part> = parts
+        .iter()
+        .filter(|p| p.class != 'f' && p.class != 't' && p.i1 <= rep.i0)
+        .collect();
+    let mut imports: Vec<u64> = Vec::new();
+    let mut seen: HashMap<u64, u64> = HashMap::new();
+    let mut chips = Vec::new();
+    for c in 0..NUM_CHIPS {
+        let g = cols.as_array()[c];
+        let n = g.real_rows * g.width;
+        let mut out = Vec::with_capacity(n);
+        for x in 0..n {
+            let v0 = canon(g.data[x]);
+            let cell = if v0 >= rep.a0 && v0 < rep.a1 {
+                (1u8, v0 - rep.a0, 0)
+            } else if v0 >= front.a0 && v0 < front.a1 && v0 >= 1 << 10 {
+                let k = *seen.entry(v0).or_insert_with(|| {
+                    imports.push(v0 - front.a0);
+                    imports.len() as u64 - 1
+                });
+                (2u8, k, 0)
+            } else if let Some(p) = (v0 >= 1 << 10)
+                .then(|| earlier.iter().find(|p| v0 >= p.a0 && v0 < p.a1))
+                .flatten()
+            {
+                (3u8, ((p.class as u64) << 56) | (v0 - p.a0), 0)
+            } else {
+                (0u8, v0, 0)
+            };
+            out.push(cell);
+        }
+        chips.push(Some((g.real_rows, g.width, out)));
+    }
+    (chips, imports)
+}
+
+#[test]
+#[ignore = "design A3 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_imports() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    // Per block: per class key, the LAST repeat (an interior one where the class repeats) as
+    // (instrs, frame, cells, imports).
+    type One = (usize, u64, Vec<Option<(usize, usize, Vec<Cell>)>>, Vec<u64>);
+    let mut all: Vec<(u64, Vec<(char, One)>)> = Vec::new();
+    for &height in &blocks {
+        let plan = plan_of(height);
+        let e = emit_a(&plan, Lits::Site);
+        let keys = keys_of(&e.parts);
+        let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        eprintln!(
+            "A3 TUPLE {height}: {} | front instrs {} addrs {}",
+            keys.iter().collect::<String>(),
+            front.i1 - front.i0,
+            front.a1 - front.a0
+        );
+        let mut order: Vec<char> = Vec::new();
+        for &k in &keys {
+            if k != 'f' && k != 't' && !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        let mut per = Vec::new();
+        for key in order {
+            let reps: Vec<&Part> = e
+                .parts
+                .iter()
+                .zip(&keys)
+                .filter(|(_, k)| **k == key)
+                .map(|(p, _)| p)
+                .collect();
+            // Every repeat's import list, to see how they move within the tuple.
+            let mut lists = Vec::new();
+            for p in &reps {
+                let (_, imp) = body_imports(&e.program, &e.parts, p);
+                lists.push(imp);
+            }
+            let p = *reps.last().unwrap();
+            let (cells, imports) = body_imports(&e.program, &e.parts, p);
+            eprintln!(
+                "A3 IMPORTS {height} {key}: repeats {} | imports per repeat {:?} | last repeat's first 12 front offsets {:?}",
+                reps.len(),
+                lists.iter().map(|l| l.len()).collect::<Vec<_>>(),
+                imports.iter().take(12).collect::<Vec<_>>()
+            );
+            if reps.len() >= 2 {
+                let (a, b) = (&lists[0], &lists[1]);
+                let d: Vec<i64> = a.iter().zip(b).map(|(x, y)| *y as i64 - *x as i64).collect();
+                let mut h: HashMap<i64, usize> = HashMap::new();
+                for x in &d {
+                    *h.entry(*x).or_default() += 1;
+                }
+                let mut top: Vec<_> = h.into_iter().collect();
+                top.sort_by_key(|x| std::cmp::Reverse(x.1));
+                eprintln!(
+                    "A3 IMPORTSTEP {height} {key}: repeat 1 - repeat 0 per import: {} distinct, top {:?}",
+                    top.len(),
+                    top.iter().take(6).collect::<Vec<_>>()
+                );
+            }
+            per.push((key, (p.i1 - p.i0, p.a1 - p.a0, cells, imports)));
+        }
+        all.push((height, per));
+    }
+    let (h0, b0) = &all[0];
+    for (key, (n0, f0, c0, i0)) in b0 {
+        for (h, bs) in &all[1..] {
+            let Some((_, (n1, f1, c1, i1))) = bs.iter().find(|(k, _)| k == key) else {
+                eprintln!("A3 CROSS {key}: {h0} vs {h}: absent");
+                continue;
+            };
+            let mut diff = [0usize; 4];
+            let mut tagdiff = 0usize;
+            let mut rows = Vec::new();
+            for c in 0..NUM_CHIPS {
+                match (&c0[c], &c1[c]) {
+                    (Some((r0, w0, x0)), Some((r1, w1, x1))) if r0 == r1 && w0 == w1 => {
+                        for (x, y) in x0.iter().zip(x1) {
+                            if x == y {
+                                continue;
+                            }
+                            if x.0 != y.0 {
+                                tagdiff += 1;
+                            } else {
+                                diff[x.0 as usize] += 1;
+                            }
+                        }
+                    }
+                    (Some((r0, _, _)), Some((r1, _, _))) => {
+                        rows.push(format!("{} {r0}/{r1}", CHIP_NAMES[c]))
+                    }
+                    _ => {}
+                }
+            }
+            let same_imports = i0.len() == i1.len();
+            let d: Vec<i64> = i0.iter().zip(i1).map(|(x, y)| *y as i64 - *x as i64).collect();
+            let mut h2: HashMap<i64, usize> = HashMap::new();
+            for x in &d {
+                *h2.entry(*x).or_default() += 1;
+            }
+            eprintln!(
+                "A3 CROSS {key}: {h0} vs {h}: instrs {n0}/{n1} frame {f0}/{f1} | rows differ {:?} | cells differing after import ordinals: tag {tagdiff} raw {} own {} front {} earlier {} | imports {}/{} ({}) distinct import shifts {}",
+                rows,
+                diff[0],
+                diff[1],
+                diff[2],
+                diff[3],
+                i0.len(),
+                i1.len(),
+                if same_imports { "same count" } else { "COUNT DIFFERS" },
+                h2.len()
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Design A host check: every instruction column of the route-2 leaf (fresh constants) from the
 // bodies (base + stride per cell) and the schedule (repeat counts), laid out in pages with NO
