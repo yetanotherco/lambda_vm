@@ -403,8 +403,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   register (its register column is preprocessed). `ensemble` holds the
   four tables.
 - `LambdaVM/Tables/CpuRow.lean` and `Ensembles/Machine.lean` — the machine:
-  CPU in one ensemble with the six static providers (`DECODE`'s among them),
-  LT, MUL, DVRM, REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
+  CPU in one ensemble with the eight static providers (`DECODE`'s among
+  them), the seven chips (LT, EQ, SHIFT, BYTEWISE, MUL, DVRM, BRANCH),
+  REGISTER, MEMW_R and HALT. `tableSoundness` holds, so
   `cpu_rows_correct`: in a proof whose constraints hold and whose buses
   balance, **every CPU row meets `CPU.RowSpec`**, with no register value
   assumed. `REG` is finished one timestamp at a time: a row that reads a
@@ -420,9 +421,9 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   What the witness is assumed to satisfy is what the AIR does not check:
   CPU's timestamps and REGISTER's columns are preprocessed, and of MEMW_R that
   the values its requesters send are words and that a row's step does not
-  wrap the field. Not in the ensemble yet: EQ, SHIFT, BYTEWISE and BRANCH, so
-  a balanced witness carries no such `ALU` or `BRANCH` message; and `MEMORY`,
-  `CPU32`, `ECALL` and `MEMW` have no table, so nothing answers on them.
+  wrap the field. `MEMORY`, `CPU32`, `ECALL` and `MEMW` have no table yet, so
+  in this ensemble nothing answers on them and a balanced witness has no
+  load, store, `*W` instruction or call.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.
