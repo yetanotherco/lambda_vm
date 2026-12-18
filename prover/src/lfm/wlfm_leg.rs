@@ -873,6 +873,8 @@ fn emit_wlfm_leg_digesting(
     // ---- 4. the closure, against the PUBLIC balance of the hinted words.
     let mut sum = b.ext_const(&FEE::zero());
     for (p, q) in &outputs {
+        // Design B census (tests only): one scope per group's share.
+        let _s = super::builder::census_hook::Scope::new("tail_share");
         let share = emit_share(b, *p, *q);
         sum = b.eadd(sum, share);
     }

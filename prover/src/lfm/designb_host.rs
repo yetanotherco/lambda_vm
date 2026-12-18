@@ -1209,7 +1209,14 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
             if jb.pages[c].is_empty() {
                 vec![FEE::zero(); jb.widths[c]]
             } else {
-                eval_chip(c, &jb.entries, &jb.pages[c], &jb.romv, &jb.points[c], jb.widths[c])
+                eval_chip(
+                    c,
+                    &jb.entries,
+                    &jb.pages[c],
+                    &jb.romv,
+                    &jb.points[c],
+                    jb.widths[c],
+                )
             }
         })
         .collect();

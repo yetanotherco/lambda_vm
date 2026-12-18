@@ -633,7 +633,11 @@ fn canon_plan(
                     s
                 }),
             ];
-            let s = least.iter().flatten().copied().fold(f64::INFINITY, f64::min);
+            let s = least
+                .iter()
+                .flatten()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
             (s, sh)
         });
         if let Some((ts, sh)) = per_family.filter(|(_, sh)| fit(sh)).or_else(|| {
@@ -698,8 +702,14 @@ struct Leg {
     /// Routine-granularity bodies (innermost emitter scope): shape hash -> instructions.
     routines: HashMap<u128, u64>,
     /// The emitted program and its census marks, when [`KEEP_LEGS`] is set.
-    prog: Option<(Vec<crate::lfm::instr::Instr>, Vec<(usize, &'static str, bool)>)>,
+    prog: Option<KeptProgram>,
 }
+
+/// An emitted leg's program and its census marks.
+type KeptProgram = (
+    Vec<crate::lfm::instr::Instr>,
+    Vec<(usize, &'static str, bool)>,
+);
 
 thread_local! {
     /// Round 3d piece 6: keep each emitted leg's program and marks (the host page-sum's input).
@@ -715,7 +725,8 @@ fn leg(child: &WlfmChild, index: usize) -> Leg {
         "the census counted every instruction"
     );
     let c = crate::lfm::s0_census_canon::census_of(&program.instrs, &marks);
-    let order = crate::lfm::s0_census_canon::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    let order =
+        crate::lfm::s0_census_canon::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
     let rows = ProgramRows::of(&program);
     Leg {
         instrs: program.instrs.len(),
@@ -725,7 +736,7 @@ fn leg(child: &WlfmChild, index: usize) -> Leg {
         routines: c.bodies[0].iter().map(|(&h, &(n, _))| (h, n)).collect(),
         prog: KEEP_LEGS
             .with(|k| k.get())
-            .then(|| (program.instrs, marks)),
+            .then_some((program.instrs, marks)),
     }
 }
 
@@ -1577,7 +1588,10 @@ fn designb_l2_rom_enum() {
         };
         let sh = build(Some(&p));
         let mut seq = of_kind(&sh, Kind::Instr);
-        seq.extend(r.iter().map(|&x| (round_name.clone(), x.trailing_zeros() as u8)));
+        seq.extend(
+            r.iter()
+                .map(|&x| (round_name.clone(), x.trailing_zeros() as u8)),
+        );
         seq.extend(of_kind(&sh, Kind::Tail));
         let synth = groups_of(&seq, None);
         assert_eq!(
@@ -1606,7 +1620,11 @@ fn designb_l2_rom_enum() {
     }
     let workers = std::thread::available_parallelism()
         .map_or(8, |n| n.get())
-        .min(std::env::var("ROM_WORKERS").ok().map_or(96, |v| v.parse().expect("workers")));
+        .min(
+            std::env::var("ROM_WORKERS")
+                .ok()
+                .map_or(96, |v| v.parse().expect("workers")),
+        );
     for cut_kinds in [false, true] {
         let t0 = std::time::Instant::now();
         // label -> (least form index, least full-chunk count)
@@ -1619,7 +1637,9 @@ fn designb_l2_rom_enum() {
                         let mut seen: Seen = HashMap::new();
                         loop {
                             let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some((f, rem, n)) = jobs.get(j) else { break };
+                            let Some((f, rem, n)) = jobs.get(j) else {
+                                break;
+                            };
                             let mut rr: Vec<(String, u8)> =
                                 vec![(round_name.clone(), full_log as u8); *n];
                             rr.extend(
@@ -1639,7 +1659,7 @@ fn designb_l2_rom_enum() {
                                     for g in groups_of(&seq, cut_kinds.then_some(kinds.as_slice()))
                                     {
                                         let e = seen.entry(g).or_insert((*f, *n));
-                                        *e = ((*e).0.min(*f), (*e).1.min(*n));
+                                        *e = (e.0.min(*f), e.1.min(*n));
                                     }
                                 }
                             }
@@ -1780,7 +1800,15 @@ fn designb_host_l2l3() {
             let d = schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
                 .unwrap_or_else(|e| panic!("{name} L{level} schedule: {e}"));
             let tag = format!("{name}-L{level}");
-            let o = evaluate(&tag, k as u64 * 1000 + level as u64, &d, &rom, &mask, &gate, &pools);
+            let o = evaluate(
+                &tag,
+                k as u64 * 1000 + level as u64,
+                &d,
+                &rom,
+                &mask,
+                &gate,
+                &pools,
+            );
             jobs.push(eval_job(&d, &rom, k as u64 * 1000 + level as u64));
             let new_after = rom.lock().unwrap().values().flatten().count();
             if k >= spec.train {
@@ -1836,13 +1864,19 @@ fn designb_host_l2l3() {
     println!(
         "L2HOST SUMMARY blocks {} fail {:?} | L2+L3 12thr max {:.2} ms | ROM bodies {} instrs {} cells {}",
         sums.len(),
-        sums.iter().filter(|s| !s.4).map(|s| s.0.clone()).collect::<Vec<_>>(),
+        sums.iter()
+            .filter(|s| !s.4)
+            .map(|s| s.0.clone())
+            .collect::<Vec<_>>(),
         sums.iter().map(|s| s.1 + s.2).fold(0.0, f64::max),
         held.len(),
         held.iter().map(|b| b.n_instrs as u64).sum::<u64>(),
         held.iter().map(|b| b.cells() as u64).sum::<u64>()
     );
-    assert!(sums.iter().all(|s| s.4), "an upper program's columns differ");
+    assert!(
+        sums.iter().all(|s| s.4),
+        "an upper program's columns differ"
+    );
 }
 
 /// Round 3d piece 6: the L2 / L3 leaf ROM built from the tier grid alone, then checked on blocks.
@@ -1892,7 +1926,15 @@ fn designb_l2_leaf_rom() {
     let mut refs: BTreeMap<usize, ProgramRows> = BTreeMap::new();
     {
         let nat = chain("ref", "natural", &plan, &rows, None, None, 3);
-        let _ = chain("ref", "canon", &plan, &rows, Some((&spec, &mut refs)), Some(&nat), 3);
+        let _ = chain(
+            "ref",
+            "canon",
+            &plan,
+            &rows,
+            Some((&spec, &mut refs)),
+            Some(&nat),
+            3,
+        );
     }
     let rounds = level_rounds(&plan);
     let bound: ChainKind = Some(*plan.id()).into();
@@ -1995,7 +2037,9 @@ fn designb_l2_leaf_rom() {
                 KEEP_LEGS.with(|x| x.set(true));
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((si, r, ti)) = points.get(i) else { break };
+                    let Some((si, r, ti)) = points.get(i) else {
+                        break;
+                    };
                     let ts = tail_at(*ti);
                     let p1 = CanonPlan {
                         real: rows.real.to_vec(),
@@ -2153,11 +2197,7 @@ fn designb_l2_leaf_rom() {
         }
         total += 1;
         clean += usize::from(block_missed == 0);
-        println!(
-            "LEAFROM {name} cands {:?}: {}",
-            can.cands,
-            line.join(" | ")
-        );
+        println!("LEAFROM {name} cands {:?}: {}", can.cands, line.join(" | "));
     }
     println!(
         "LEAFROM SUMMARY blocks {total}, with no missed leaf body {clean}; missed by label over all {by_all:?}"
