@@ -12,20 +12,150 @@
 //! nearer of levels 2 and 3 by XALU rows). Off: every function returns `None` and today's
 //! layout is untouched.
 //!
-//! PoC only: no fallback candidates (the census' boundary checks are not applied), so a block
-//! whose canonical layout crosses a group or the wrap line just proves under it.
+//! The covering rule (tier-gap lane): each level takes the first tier of [`RULE`] whose shape keeps
+//! the level's natural group count, at level 1 at most two polynomials more, and does not go on
+//! past a level the natural layout ends at (the wrap line); when every tier is refused, the forced
+//! last resort [`FORCED`]. The choice is a deterministic function of the level's own prebuild
+//! (made in [`crate::lfm::levels::prepare_as_level_bound`], which every prover and verifier
+//! path goes through), so both sides reach it from the same program rows; no proof byte names it.
+//! Census rule A's level-2 +5 % leg check is not applied (it needs the next level's program).
 
 use super::{ChipCuts, ProgramRows, chip_chunk_rows_split, chip_cut, chip_split};
 use crate::lfm::b3l_tables::B3lShape;
 use crate::lfm::compiler::{NUM_CHIPS, chip};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// One tier of the covering rule: the instruction chips on one joint tier or each on its own,
+/// the round remainder in 2^q pieces (`None`: the format's own round list), the lean tail on one
+/// joint tier or each family on its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tier {
+    pub(crate) tag: &'static str,
+    chipwise: bool,
+    rounds: Option<u32>,
+    tail_chipwise: bool,
+}
+
+const fn tier(tag: &'static str, chipwise: bool, rounds: Option<u32>, tail_chipwise: bool) -> Tier {
+    Tier {
+        tag,
+        chipwise,
+        rounds,
+        tail_chipwise,
+    }
+}
+
+/// The covering rule's candidates in preference order (census rule A + the EXT candidates).
+pub(crate) const RULE: [Tier; 14] = [
+    tier("primary", false, Some(17), false),
+    tier("up-r16", false, Some(16), false),
+    tier("up-r15", false, Some(15), false),
+    tier("up-r14", false, Some(14), false),
+    tier("up-r12", false, Some(12), false),
+    tier("up-r10", false, Some(10), false),
+    tier("chip", true, Some(17), false),
+    tier("chip-r15", true, Some(15), false),
+    tier("chip-r12", true, Some(12), false),
+    tier("up-rnat", false, None, false),
+    tier("chip-rnat", true, None, false),
+    tier("tailchip", false, Some(17), true),
+    tier("tailchip-r15", false, Some(15), true),
+    tier("chip-tailchip-rnat", true, None, true),
+];
+
+/// The forced last resort: `up-r12` (keeps a small block's level count where q17 rounds do not).
+pub(crate) const FORCED: usize = 4;
+
+/// What the format functions cut a level's tables to.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mode {
+    Natural,
+    Tier(usize),
+}
+
+type Key = ([usize; NUM_CHIPS], bool);
+
+/// The chosen tier of every level program seen (by its rows).
+static CHOICE: Mutex<BTreeMap<Key, usize>> = Mutex::new(BTreeMap::new());
+/// The mode under trial while a level's tier is being chosen, and the rows the trial saw.
+static TRIAL: Mutex<Option<Mode>> = Mutex::new(None);
+static SEEN: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+/// One choice at a time.
+static CHOOSING: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static IN_TRIAL: Cell<bool> = const { Cell::new(false) };
+}
+
+fn key(rows: &ProgramRows) -> Key {
+    (rows.real, rows.lean_tail.is_some())
+}
+
+/// The mode for `rows`: its chosen tier, else the trial's (recording the rows), else primary.
+fn mode(rows: &ProgramRows) -> Mode {
+    let k = key(rows);
+    if let Some(&i) = CHOICE.lock().expect("choice").get(&k) {
+        return Mode::Tier(i);
+    }
+    if let Some(m) = *TRIAL.lock().expect("trial") {
+        SEEN.lock().expect("seen").push(k);
+        return m;
+    }
+    Mode::Tier(0)
+}
+
+/// Whether this thread is inside a choice (no nested choice).
+pub(crate) fn in_trial() -> bool {
+    IN_TRIAL.with(Cell::get)
+}
+
+/// A guard over one level's choice: [`Choosing::trial`] runs a prebuild under a mode and returns
+/// the program rows it cut; [`Choosing::record`] fixes the tier for those rows.
+pub(crate) struct Choosing {
+    _g: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Choosing {
+    pub(crate) fn start() -> Self {
+        Self {
+            _g: CHOOSING.lock().expect("choosing"),
+        }
+    }
+
+    pub(crate) fn trial<T>(&self, m: Mode, f: impl FnOnce() -> T) -> (T, Vec<Key>) {
+        SEEN.lock().expect("seen").clear();
+        *TRIAL.lock().expect("trial") = Some(m);
+        IN_TRIAL.with(|c| c.set(true));
+        let out = f();
+        IN_TRIAL.with(|c| c.set(false));
+        *TRIAL.lock().expect("trial") = None;
+        let mut seen = std::mem::take(&mut *SEEN.lock().expect("seen"));
+        seen.sort();
+        seen.dedup();
+        (out, seen)
+    }
+
+    /// Whether every one of `keys` already has its tier.
+    pub(crate) fn chosen(&self, keys: &[Key]) -> bool {
+        let c = CHOICE.lock().expect("choice");
+        keys.iter().all(|k| c.contains_key(k))
+    }
+
+    pub(crate) fn record(&self, keys: &[Key], i: usize) {
+        let mut c = CHOICE.lock().expect("choice");
+        for k in keys {
+            c.insert(*k, i);
+        }
+    }
+}
 
 /// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
 pub const CANON_TIERS: bool = cfg!(feature = "canon-tiers");
 
 /// Steps of the ladder per octave (0.125 .. 8, then doubling).
 const STEPS: i32 = 8;
-/// The round remainder's granularity.
-const ROUND_Q: u32 = 17;
 
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
@@ -87,6 +217,10 @@ pub(super) fn lfm_lists(
     if !CANON_TIERS {
         return None;
     }
+    let t = match mode(rows) {
+        Mode::Natural => return None,
+        Mode::Tier(i) => RULE[i],
+    };
     let padded = crate::lfm::layout::padded_rows;
     let r = reference(rows);
     // Chips scaled: every instruction chip but the constant-sized ones, with reference rows.
@@ -111,6 +245,24 @@ pub(super) fn lfm_lists(
             _ => true,
         })
     };
+    if t.chipwise {
+        // Each scaled chip on the least tier at which it fits on its own.
+        let lad = ladder();
+        return Some(
+            (0..LFM.len())
+                .map(|k| {
+                    let c = LFM[k].filter(|&c| scaled(c))?;
+                    lad.iter()
+                        .map(|&s| lists_at(s)[k].clone())
+                        .find(|l| {
+                            l.as_ref()
+                                .is_some_and(|l| rows.real[c] <= l.iter().sum::<usize>())
+                        })
+                        .flatten()
+                })
+                .collect(),
+        );
+    }
     ladder().into_iter().map(lists_at).find(|l| fits(l))
 }
 
@@ -129,13 +281,17 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     if !CANON_TIERS || shape.heads.is_empty() {
         return;
     }
+    let t = match mode(rows) {
+        Mode::Natural => return,
+        Mode::Tier(i) => RULE[i],
+    };
     let r = reference(rows);
-    // Round tables: the full chunks, the remainder rounded up to 2^ROUND_Q pieces.
-    if let Some(&full) = shape.rounds.iter().max() {
+    // Round tables: the full chunks, the remainder rounded up to 2^q pieces (`None`: as they are).
+    if let (Some(&full), Some(round_q)) = (shape.rounds.iter().max(), t.rounds) {
         let mut rounds: Vec<usize> = shape.rounds.iter().copied().filter(|&x| x == full).collect();
         let rem: usize = shape.rounds.iter().filter(|&&x| x != full).sum();
         if rem > 0 {
-            let q = rem.div_ceil(1 << ROUND_Q) << ROUND_Q;
+            let q = rem.div_ceil(1 << round_q) << round_q;
             if q >= full {
                 rounds.push(full);
             } else {
@@ -168,6 +324,31 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
             && rows.real[chip::CAP] <= sum(&sh.caps)
             && rows.real[chip::CAP_READ] <= sum(&sh.cap_reads)
     };
+    if t.tail_chipwise {
+        // Each family on the least tier at which it fits on its own (kept when the whole fits).
+        let lad = ladder();
+        let pick = |f: &dyn Fn(&B3lShape) -> bool| lad.iter().map(|&s| shape_at(s)).find(|x| f(x));
+        let mut sh = shape_at(lad[0]);
+        if let Some(x) = pick(&|x| rows.real[chip::B3L] <= sum(&x.heads)) {
+            sh.heads = x.heads;
+        }
+        if let Some(x) = pick(&|x| rows.real[chip::MUX] <= sum(&x.muxes)) {
+            sh.muxes = x.muxes;
+        }
+        if let Some(x) = pick(&|x| rows.real[chip::CAP] <= sum(&x.caps)) {
+            sh.caps = x.caps;
+        }
+        if let Some(x) = pick(&|x| rows.real[chip::CAP_READ] <= sum(&x.cap_reads)) {
+            sh.cap_reads = x.cap_reads;
+        }
+        if fit(&sh) {
+            shape.heads = sh.heads;
+            shape.muxes = sh.muxes;
+            shape.caps = sh.caps;
+            shape.cap_reads = sh.cap_reads;
+            return;
+        }
+    }
     if let Some(sh) = ladder().into_iter().map(shape_at).find(fit) {
         shape.heads = sh.heads;
         shape.muxes = sh.muxes;

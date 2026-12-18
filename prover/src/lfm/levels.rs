@@ -959,6 +959,60 @@ pub(crate) fn prepare_as_level(
     prepare_as_level_bound(stop, index, last, None, |_, levers| prepare(levers))
 }
 
+/// The covering rule ([`super::wlfm::canon_tiers`]): level `index`'s tier, chosen from its own
+/// prebuilds under each candidate and fixed for its program rows. A tier passes when it keeps the
+/// natural layout's group count, at level 1 at most two polynomials more, and does not go on
+/// past a level the natural layout ends at; none passing, the forced last resort.
+fn canon_choose(
+    stop: LevelStop,
+    index: usize,
+    last: LastLevel,
+    kind: ChainKind,
+    prepare: impl Fn() -> Result<WlfmPrebuild, String>,
+) -> Result<(), String> {
+    use super::wlfm::canon_tiers::{self as ct, Mode};
+    let choosing = ct::Choosing::start();
+    let (nat, keys) = choosing.trial(Mode::Natural, &prepare);
+    if keys.is_empty() || choosing.chosen(&keys) {
+        return Ok(());
+    }
+    let t0 = std::time::Instant::now();
+    // (groups, polys, last) of a prebuild.
+    let facts = |a: &WlfmArtifacts| -> Result<(usize, usize, bool), String> {
+        let stacked = a.stacked_shapes(&a.airs())?;
+        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
+            .map_err(|e| format!("canon stacks: {e:?}"))?;
+        let polys = layouts.iter().map(|l| l.num_polys()).sum();
+        let is_last = match stop {
+            LevelStop::Wrap { polys } => {
+                index >= wrap_min_level(kind) && fits_wrap(a, last.rate, polys)?
+            }
+            _ => is_last_level(stop, index, a.sizes.len()),
+        };
+        Ok((a.sizes.len(), polys, is_last))
+    };
+    let (ng, np, nl) = facts(nat?.artifacts())?;
+    let mut chosen = None;
+    for i in 0..ct::RULE.len() {
+        let (pre, _) = choosing.trial(Mode::Tier(i), &prepare);
+        let (g, p, l) = facts(pre?.artifacts())?;
+        if g > ng || (index == 1 && p > np + 2) || (nl && !l) {
+            continue;
+        }
+        chosen = Some(i);
+        break;
+    }
+    let (i, forced) = chosen.map_or((ct::FORCED, true), |i| (i, false));
+    choosing.record(&keys, i);
+    eprintln!(
+        "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.3}s)",
+        ct::RULE[i].tag,
+        if forced { " FORCED" } else { "" },
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
 /// the last level when it is known to be ([`known_last`]), else every
 /// level's, prepared again under the last level's when its group count makes
@@ -996,6 +1050,9 @@ pub(crate) fn prepare_as_level_bound(
         (rate, levers)
     };
     let (rate, levers) = format_at(last, known_last(stop, index));
+    if super::wlfm::canon_tiers::CANON_TIERS && !super::wlfm::canon_tiers::in_trial() {
+        canon_choose(stop, index, last, kind, || prepare(rate, levers))?;
+    }
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
     // The polynomial bound a wrap was taken under (the stop's).
