@@ -29,7 +29,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -320,7 +320,7 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
 /// each vector operand (a lane list, an output list, a bit list) one group.
 fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) {
     let mut g = 0u32;
-    let mut one = |x: &mut Addr, f: &mut dyn FnMut(&mut Addr, u32), g: &mut u32| {
+    let one = |x: &mut Addr, f: &mut dyn FnMut(&mut Addr, u32), g: &mut u32| {
         f(x, *g);
         *g += 1;
     };

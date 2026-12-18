@@ -28,7 +28,7 @@ use super::{
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
         StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        compress_group_points, derive_digest_words, digest_of_values, expand_group_points,
+        compress_group_points, derive_digest_words, expand_group_points,
         verify_wlfm,
     },
     wlfm_leg::{
@@ -726,13 +726,16 @@ fn prepare_admitted<T, B: Send>(
     })
 }
 
+/// A walk's census marks: (instruction position, scope label, entering).
+pub(crate) type CensusMarks = Vec<(usize, &'static str, bool)>;
+
 /// PoC (design B piece 5 on two cards, deferred): range leaf `leaf` compiled in emission order
 /// under the census, and the census marks of its walk (its page order is derived from them).
 fn range_leaf_program_deferred(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-) -> Result<(LfmProgram, Vec<u32>, Vec<(usize, &'static str, bool)>), String> {
+) -> Result<(LfmProgram, Vec<u32>, CensusMarks), String> {
     use super::builder::census_hook as hook;
     use super::whir_block::{DEFER_LEAF_PAGING, LEAF_CENSUS};
     hook::ON.with(|o| o.set(true));
@@ -740,7 +743,7 @@ fn range_leaf_program_deferred(
     hook::MARKS.with(|m| m.borrow_mut().clear());
     DEFER_LEAF_PAGING.with(|d| d.set(true));
     LEAF_CENSUS.with(|c| c.borrow_mut().take());
-    let mut made = range_leaf_program(plan, leaf, clock);
+    let made = range_leaf_program(plan, leaf, clock);
     DEFER_LEAF_PAGING.with(|d| d.set(false));
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
@@ -899,10 +902,8 @@ pub(crate) fn range_leaf_program_paged(
     let mut made = range_leaf_program(plan, leaf, clock);
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    if !keep {
-        if let Ok((program, _)) = &mut made {
-            program.page = None;
-        }
+    if !keep && let Ok((program, _)) = &mut made {
+        program.page = None;
     }
     eprintln!(
         "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
@@ -992,14 +993,7 @@ fn range_leaf_from_key(
 pub(crate) fn range_leaf_source(
     plan: &WhirBlockPlan,
     leaf: usize,
-) -> Result<
-    (
-        Vec<super::instr::Instr>,
-        u64,
-        Vec<(usize, &'static str, bool)>,
-    ),
-    String,
-> {
+) -> Result<(Vec<super::instr::Instr>, u64, CensusMarks), String> {
     let (mut program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     let (instrs, num_addrs) = (std::mem::take(&mut program.instrs), program.num_addrs);
     std::thread::spawn(move || drop(program));

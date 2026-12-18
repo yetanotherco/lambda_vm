@@ -5012,7 +5012,9 @@ pub(super) fn level1_piece_point_heights(plan: &WhirBlockPlan) -> Result<Vec<u8>
 
 /// [`level1_in_pieces`]'s derivation for the program `level` names: level
 /// 1's closed block program, or a range leaf's (shaped and bound as
-/// [`super::cluster_levels`] builds it whole).
+/// [`super::cluster_levels`] builds it whole). Tests: the verifiers call
+/// [`shape_in_pieces`] and [`fold_in_pieces`] apart.
+#[cfg(test)]
 pub(crate) fn level_in_pieces<'a>(
     plan: &WhirBlockPlan,
     level: PiecesLevel<'_>,

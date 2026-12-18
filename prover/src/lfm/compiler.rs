@@ -495,13 +495,17 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     }
 }
 
-/// One chip's slices joined into its group, padded: each cell copied once, in
-/// parallel, into the group's one buffer.
+/// The census marks a paged compile joins its rows by: (instruction position, scope, entering).
+#[cfg(feature = "parallel")]
+type PagedMarks = Vec<(usize, &'static str, bool)>;
+
+// One chip's slices joined into its group, padded: each cell copied once, in
+// parallel, into the group's one buffer.
 #[cfg(feature = "parallel")]
 std::thread_local! {
     /// PoC (design B piece 5): the page order the next parallel compile on this thread joins its
     /// rows in (`order[chip][row]` = the emission row placed at `row`).
-    static PAGED_JOIN: std::cell::RefCell<Option<Vec<(usize, &'static str, bool)>>> =
+    static PAGED_JOIN: std::cell::RefCell<Option<PagedMarks>> =
         const { std::cell::RefCell::new(None) };
 }
 

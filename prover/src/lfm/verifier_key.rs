@@ -37,6 +37,7 @@ pub(crate) enum KeyMode<'a> {
     /// Design B's release key build: a stack the key lacks is committed on the host and
     /// recorded in the key by its inputs and its column digest (the release sweep's statements,
     /// whatever their page-group order).
+    #[cfg_attr(not(any(test, feature = "canon-tiers")), allow(dead_code))]
     CaptureInputs(&'a std::sync::Mutex<VerifierKey>),
 }
 
