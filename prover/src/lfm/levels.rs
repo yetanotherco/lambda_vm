@@ -994,24 +994,50 @@ fn canon_choose(
         return Ok(());
     }
     let t0 = std::time::Instant::now();
-    let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    // (groups, polys, last) of the level's shape under `m`.
+    // (groups, polys, last) of the level's shape under `m`: arithmetic on the rows and each
+    // AIR kind's width ([`super::wlfm::wlfm_shape_facts`]), no table's AIR built.
     let facts = |m: Mode| -> Result<(usize, usize, bool), String> {
-        let pre = ct::trial(m, || {
-            super::wlfm::prepare_wlfm_shape(&rows, hasher, rate, levers, rounds)
+        let f = ct::trial(m, || {
+            super::wlfm::wlfm_shape_facts(&rows, rate, &levers, rounds)
         })?;
-        let a = pre.artifacts();
-        let stacked = a.stacked_shapes(&a.airs())?;
-        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
+        let stacked = super::wlfm::stacked_shapes(levers.prep, &f.shapes, &f.counts)?;
+        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &f.sizes, &f.config)
             .map_err(|e| format!("canon stacks: {e:?}"))?;
         let polys = layouts.iter().map(|l| l.num_polys()).sum();
         let is_last = match stop {
             LevelStop::Wrap { polys } => {
-                index >= wrap_min_level(kind) && fits_wrap(a, last.rate, polys)?
+                index >= wrap_min_level(kind) && fits_wrap_shapes(&f.shapes, last.rate, polys)?
             }
-            _ => is_last_level(stop, index, a.sizes.len()),
+            _ => is_last_level(stop, index, f.sizes.len()),
         };
-        Ok((a.sizes.len(), polys, is_last))
+        // `CANON_TIERS_CHECK=1` (PoC check): the same facts through the AIR-building prebuild.
+        if std::env::var("CANON_TIERS_CHECK").is_ok_and(|v| v == "1") {
+            let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+            let pre = ct::trial(m, || {
+                super::wlfm::prepare_wlfm_shape(&rows, hasher, rate, levers, rounds)
+            })?;
+            let a = pre.artifacts();
+            let stacked = a.stacked_shapes(&a.airs())?;
+            let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
+                .map_err(|e| format!("canon stacks: {e:?}"))?;
+            let slow_polys: usize = layouts.iter().map(|l| l.num_polys()).sum();
+            let slow_last = match stop {
+                LevelStop::Wrap { polys } => {
+                    index >= wrap_min_level(kind) && fits_wrap(a, last.rate, polys)?
+                }
+                _ => is_last_level(stop, index, a.sizes.len()),
+            };
+            let (fast, slow) = (
+                (f.sizes.clone(), polys, is_last),
+                (a.sizes.clone(), slow_polys, slow_last),
+            );
+            if fast != slow {
+                return Err(format!(
+                    "CANON-TIERS CHECK level {index} {m:?}: fast {fast:?} != slow {slow:?}"
+                ));
+            }
+        }
+        Ok((f.sizes.len(), polys, is_last))
     };
     let (ng, np, nl) = facts(Mode::Natural)?;
     let mut chosen = None;
@@ -1175,12 +1201,21 @@ pub(crate) fn fits_wrap(
     rate: WlfmRate,
     max_polys: usize,
 ) -> Result<bool, String> {
-    use stark::multilinear_table::global_layout;
     // The FULL shapes, on purpose: the level this decides about is the last one, evaluated,
     // and an evaluated level stacks every column. `a` may be the closing prebuild, whose groups
     // leave the instruction prefix out (`stacked_shapes`); deciding on those would let a last
     // level wider than the wrap through ([`check_wrap_shape`] refuses that by name).
-    let shapes = a.shapes(&a.airs());
+    fits_wrap_shapes(&a.shapes(&a.airs()), rate, max_polys)
+}
+
+/// [`fits_wrap`] over a level's full table shapes.
+pub(crate) fn fits_wrap_shapes(
+    shapes: &[(usize, usize)],
+    rate: WlfmRate,
+    max_polys: usize,
+) -> Result<bool, String> {
+    use stark::multilinear_table::global_layout;
+    let shapes = shapes.to_vec();
     let stack = super::wlfm::wlfm_config(rate, &shapes).format.stack;
     let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
     let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
