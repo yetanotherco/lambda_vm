@@ -725,8 +725,8 @@ fn blake3_chain_from(
     let mut cv = start;
 
     for block in first..blocks {
-        // Design B census (tests only): one scope per compressed block.
-        let _s = super::builder::census_hook::Scope::new("b3_block");
+        // Design B: one compression is one body, whatever the message length.
+        let _s = super::builder::census_hook::Scope::new("wrap_block");
         // Half `h` of this block is half `(block − first) * 16 + h` of the
         // stream; both a block (64 bytes) and a half (4 bytes) divide evenly, so
         // the two indexings line up with no straddling. Halves past the message

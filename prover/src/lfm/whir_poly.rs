@@ -508,9 +508,7 @@ pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Ve
     let mut acc = b.ext_const(&FEE::one());
     for i in 0..count {
         if i > 0 {
-            // Design B census (tests only): one scope per power, so the routine's leaves do not
-            // carry its count.
-            let _s = super::builder::census_hook::Scope::new("challenge_power");
+            let _s = super::builder::census_hook::Scope::new("power_step");
             acc = b.emul(acc, gamma);
         }
         powers.push(acc);

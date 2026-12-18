@@ -1,0 +1,1160 @@
+//! Round 3d piece 4: the lean plan for the design-B host verifier, and the profile of today's
+//! plan it replaces. A child of `whir_block` (it reads the plan's private fields to compare).
+//!
+//! Measurement entry points only for now (`examples/lean_plan.rs`): nothing on a verifier path
+//! calls this module.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use super::*;
+use crate::block_whir::OwnedBlockStatement;
+
+/// The statement a published block proof file states (ordinary, fixed or range form), its pair
+/// split dropped (the design-B host lane's reading).
+pub fn statement_of_published(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
+    use crate::lfm::levels_file::BlockLevelsFile as F;
+    let (_, f) = F::from_fixed_published(bytes, None)
+        .or_else(|_| F::from_published(bytes, None))
+        .or_else(|_| F::from_range_published(bytes, None))
+        .map_err(|e| format!("not a block file: {e}"))?;
+    let mut s = f.statement;
+    s.split = None;
+    Ok(s)
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+/// Today's plan (`level_plan_with`, the design-B host's derivation) on `statement`, `iters`
+/// times in this process with the prepared roots given (as from a key), split by its laps; the
+/// frame's own laps and route-2 admission and governance timed on their own.
+pub fn profile_today(
+    elf: &[u8],
+    statement: &OwnedBlockStatement,
+    iters: usize,
+) -> Result<String, String> {
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let st = statement.view();
+    let t = Instant::now();
+    let first = super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        st,
+        PreparedRootsFrom::Commit,
+        None,
+        false,
+    )?;
+    let commit_s = t.elapsed().as_secs_f64();
+    let _ = take_plan_split();
+    let roots: Vec<(usize, Vec<Commitment>)> = first
+        .prepared()
+        .iter()
+        .map(|p| (p.group, p.roots.clone()))
+        .collect();
+    let mut out = String::new();
+    let local_groups = first
+        .local
+        .as_ref()
+        .map_or(0, |l| l.classes.iter().filter(|c| c.is_some()).count());
+    out.push_str(&format!(
+        "first plan (roots committed) {commit_s:.3}s | groups {} tables {} local groups {} ladder_caps {:?} route2_labels {} route2_leaf {}\n",
+        first.groups.len(),
+        first.frame.order.len(),
+        local_groups,
+        first.ladder_caps,
+        first.commit_labels.is_some(),
+        first.route2_leaf.is_some(),
+    ));
+    let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("{e}"))?;
+    let mut parts: [Vec<f64>; 6] = Default::default();
+    let mut walls = Vec::new();
+    let mut walls_kept = Vec::new();
+    let mut flaps: std::collections::BTreeMap<&'static str, Vec<f64>> = Default::default();
+    let mut admit = Vec::new();
+    let mut gov = Vec::new();
+    for _ in 0..iters {
+        let t = Instant::now();
+        let plan = super::super::levels::level_plan_with(
+            elf.into(),
+            &opts,
+            &format,
+            st,
+            PreparedRootsFrom::Given(&roots),
+            None,
+            false,
+        )?;
+        walls.push(t.elapsed().as_secs_f64());
+        let split = take_plan_split().ok_or("no split")?;
+        for (k, s) in split.iter().enumerate() {
+            parts[k].push(*s);
+        }
+        drop(plan);
+        // The ELF image kept by the process.
+        let t = Instant::now();
+        let plan = super::super::levels::level_plan_with(
+            crate::block_whir::BlockProgram::loaded(elf, &parsed),
+            &opts,
+            &format,
+            st,
+            PreparedRootsFrom::Given(&roots),
+            None,
+            false,
+        )?;
+        walls_kept.push(t.elapsed().as_secs_f64());
+        let _ = take_plan_split();
+        drop(plan);
+        // The frame's own laps.
+        let mut laps = Vec::new();
+        let frame = crate::block_whir::block_frame_laps(
+            st,
+            crate::block_whir::BlockProgram::loaded(elf, &parsed),
+            &opts,
+            &format,
+            Some(&mut laps),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        for (n, s) in laps {
+            flaps.entry(n).or_default().push(s);
+        }
+        let t = Instant::now();
+        if crate::block_whir::ROUTE2_SLOT_GROUPS {
+            let _ = crate::block_whir::slot_plan::route2_admit(&frame, &format)?;
+        }
+        admit.push(t.elapsed().as_secs_f64());
+        let t = Instant::now();
+        let g = r2_governs_in(
+            R2GovMode::Ladders,
+            crate::block_whir::BlockProgram::loaded(elf, &parsed),
+            &frame,
+            &st,
+            &format,
+            &opts,
+        );
+        gov.push(t.elapsed().as_secs_f64());
+        if let Err(e) = &g
+            && !flaps.contains_key("gov_reason")
+        {
+            out.push_str(&format!("governance: not governed: {e}\n"));
+            flaps.insert("gov_reason", Vec::new());
+        }
+    }
+    flaps.remove("gov_reason");
+    let names = [
+        "frame(+admit+gov)",
+        "local lookups",
+        "prepared (roots given)",
+        "group costs",
+        "receiver check",
+        "measure",
+    ];
+    out.push_str(&format!(
+        "plan wall median {:.1} ms (ELF kept by the process: {:.1} ms) over {iters}\n",
+        median(&mut walls) * 1e3,
+        median(&mut walls_kept) * 1e3
+    ));
+    for (k, n) in names.iter().enumerate() {
+        out.push_str(&format!("  {n}: {:.1} ms\n", median(&mut parts[k]) * 1e3));
+    }
+    for (n, mut v) in flaps {
+        out.push_str(&format!(
+            "  frame lap {n}: {:.1} ms\n",
+            median(&mut v) * 1e3
+        ));
+    }
+    out.push_str(&format!(
+        "  route2_admit {:.1} ms, governance {:.1} ms\n",
+        median(&mut admit) * 1e3,
+        median(&mut gov) * 1e3
+    ));
+    Ok(out)
+}
+
+// ============================ the lean plan ============================
+
+use crate::block_whir::{KeyedFrame, KindFacts};
+use crate::lfm::route2_key::KindRecord;
+use stark::lookup::BusInteraction;
+
+/// The largest table height (in variables) the table enumerates.
+const MAX_ENUM_VARS: usize = 26;
+
+/// One table shape of the shape table: a kind at a width and a height.
+type ShapeKey = (String, usize, usize);
+
+/// What the lean plan reads of one (kind, width, height): the table's layout, its bus shapes (for
+/// the class split), its preprocessed count and its local digest. For an instance kind
+/// ([`R2_INSTANCE_KINDS`]) the bus shapes and the digest are the canonical body's (every instance
+/// value 0): the lean plan replaces both by the table's own, from the statement.
+struct ShapeEntry {
+    layout: TableLayout<'static, GoldilocksField, GoldilocksExtension>,
+    buses: Vec<InteractionShape<GoldilocksExtension>>,
+    digest: stark::multilinear_block::TableDigest,
+    preprocessed: usize,
+    family: String,
+}
+
+/// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
+/// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
+pub static CANONICAL_INSTANCES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The per-kind x per-height shape table, per release and ELF: every kind the format can produce
+/// (route 2's `format_kinds`), each kind's record (`canonical_kind_records`: the fixed key's K
+/// facts), the ELF's pages by kind, and every (kind, width, height 0..=26)'s layout, bus shapes and
+/// digest from the release's canonical AIR of the kind (`canonical_kind_airs`, the catalog block;
+/// the instance kinds from `d10_bodies`). Built from the release and the ELF alone: no statement.
+#[derive(Default)]
+pub struct ShapeTable {
+    kinds: std::collections::BTreeMap<String, KindRecord>,
+    facts: HashMap<String, KindFacts>,
+    genesis: Vec<crate::tables::page::PageConfig>,
+    shapes: HashMap<ShapeKey, ShapeEntry>,
+    /// The ELF's pages as the genesis routing reads them (base, private, nonzero bytes), by base.
+    elf_pages: Vec<crate::genesis::GenesisPage>,
+    /// DECODE's prepared columns and height (the ELF's).
+    decode: (usize, usize),
+    /// The table's build time, seconds.
+    pub build_s: f64,
+}
+
+/// The canonical AIR a shape-table kind is enumerated from.
+fn release_air(
+    kind: &str,
+    catalog: &'static KindAirs,
+    d10: &'static D10Bodies,
+) -> Result<&'static DynAir<'static>, String> {
+    match d10.record_air(kind) {
+        Some(air) => Ok(air),
+        None => catalog.get(kind),
+    }
+}
+
+impl ShapeTable {
+    /// One digest over the release table (a verifier key's shape-table field): every entry in
+    /// (kind, width, height) order, its table digest, preprocessed count and family, then every
+    /// kind record. Host data only.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"lean-plan shape table v1");
+        let mut keys: Vec<&ShapeKey> = self.shapes.keys().collect();
+        keys.sort();
+        for k in keys {
+            let e = &self.shapes[k];
+            h.update(format!("{k:?}|{:?}|{}|{}\n", e.digest, e.preprocessed, e.family).as_bytes());
+        }
+        for (k, r) in &self.kinds {
+            h.update(format!("{k}|{r:?}\n").as_bytes());
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// The release table of `elf` under the default format.
+    pub fn from_release(elf: &[u8]) -> Result<Self, String> {
+        let t = Instant::now();
+        let format = BlockFormat::DEFAULT;
+        let opts = super::super::proof::block_base_options_under(&format.zf);
+        let parsed = executor::elf::Elf::load(elf).map_err(|e| format!("{e}"))?;
+        let genesis =
+            crate::block_whir::light_page_configs(&crate::Traces::page_configs_from_elf(&parsed));
+        let decoded = crate::tables::decode::decoded_for_verifier(
+            elf,
+            &parsed,
+            &crate::block_whir::block_format_tag(&format),
+        )
+        .map_err(|e| format!("the ELF does not decode: {e:?}"))?;
+        let records =
+            super::super::route2_key_build::canonical_kind_records(elf, &decoded, &format)?;
+        let facts = super::super::route2_admit::kind_facts(&records);
+        // The AIRs are kept for the process: the layouts borrow them.
+        let catalog: &'static KindAirs = Box::leak(Box::new(canonical_kind_airs(
+            elf.into(),
+            &decoded,
+            &opts,
+            &format,
+        )?));
+        let d10: &'static D10Bodies = Box::leak(Box::new(d10_bodies(&opts)?));
+        let kinds: Vec<&'static str> = super::super::route2_key_build::format_kinds(&format);
+        // Each kind's heights on its own thread: one (kind, height) layout is independent of
+        // every other.
+        let per_kind: Vec<Vec<(ShapeKey, ShapeEntry)>> =
+            on_plan_threads(kinds.len(), |k| -> Result<_, String> {
+                let kind = kinds[k];
+                let air = release_air(kind, catalog, d10)?;
+                let w = stark::traits::AIR::trace_layout(air).0;
+                let preprocessed = if air.is_preprocessed() {
+                    air.num_precomputed_columns()
+                } else {
+                    0
+                };
+                let name = air.name();
+                let family = name.split('[').next().unwrap_or(name).to_string();
+                let mut out = Vec::new();
+                for h in 0..=MAX_ENUM_VARS {
+                    // A height the AIR refuses to lay out is left out: today's plan refuses
+                    // it at `Shapes::build`.
+                    let Ok(one) = Shapes::build(&[air], &[(w, h)], &[0]) else {
+                        continue;
+                    };
+                    let digest = stark::multilinear_block::table_digest::<
+                        GoldilocksExtension,
+                        multilinear::whir_hash::WhirSponge,
+                    >(h, w, preprocessed, air.bus_interactions());
+                    out.push((
+                        (kind.to_string(), w, h),
+                        ShapeEntry {
+                            layout: one.layouts.into_iter().next().ok_or("a layout")?,
+                            buses: one.buses.into_iter().next().ok_or("a bus")?,
+                            digest,
+                            preprocessed,
+                            family: family.clone(),
+                        },
+                    ));
+                }
+                Ok(out)
+            })?;
+        let shapes: HashMap<ShapeKey, ShapeEntry> = per_kind.into_iter().flatten().collect();
+        let mut elf_pages: Vec<crate::genesis::GenesisPage> =
+            crate::Traces::page_configs_from_elf(&parsed)
+                .iter()
+                .map(|c| crate::genesis::GenesisPage {
+                    page_base: c.page_base,
+                    is_private_input: c.is_private_input,
+                    nonzero: if c.is_private_input {
+                        0
+                    } else {
+                        crate::genesis::nonzero_entries(c)
+                    },
+                })
+                .collect();
+        elf_pages.sort_by_key(|p| p.page_base);
+        let decode = (
+            catalog.get("DECODE")?.num_precomputed_columns(),
+            decoded.num_vars(),
+        );
+        Ok(Self {
+            kinds: records.into_iter().map(|r| (r.kind.clone(), r)).collect(),
+            facts,
+            genesis,
+            shapes,
+            elf_pages,
+            decode,
+            build_s: t.elapsed().as_secs_f64(),
+        })
+    }
+
+    /// Entries, kinds.
+    pub fn size(&self) -> (usize, usize) {
+        (self.shapes.len(), self.kinds.len())
+    }
+}
+
+/// Each instance table's value (D10) from the statement's frame: a CPU table's `ts_base` (4 x the
+/// rows of the CPU tables before it, `cpu::timestamp_bases`), REGISTER's `final_pc_ts` (4 x every
+/// CPU row + 1, `cpu::final_pc_timestamp`), a page table's [`crate::tables::page_w::PageTable`].
+struct Instances<'f> {
+    frame: &'f KeyedFrame,
+    cpu_ts: Vec<Option<u64>>,
+    final_pc_ts: u64,
+    first_page: usize,
+}
+
+impl<'f> Instances<'f> {
+    fn of(frame: &'f KeyedFrame, statement: &BlockStatement<'_>) -> Result<Self, String> {
+        let mut rows = 0u64;
+        let mut cpu_ts = vec![None; frame.kinds.len()];
+        for (t, kind) in frame.kinds.iter().enumerate() {
+            if kind == "CPU" {
+                cpu_ts[t] = Some(crate::tables::cpu::TIMESTAMP_STRIDE * rows);
+                rows += 1u64 << frame.shapes[t].1;
+            }
+        }
+        let first_page = if frame.counts.page_tables.is_empty() {
+            frame.kinds.len()
+        } else {
+            let families = frame.counts.families(statement.table_counts);
+            crate::family_start(crate::AirFamily::Page, |f| families.count(f))
+        };
+        Ok(Self {
+            frame,
+            cpu_ts,
+            final_pc_ts: crate::tables::cpu::final_pc_timestamp(rows),
+            first_page,
+        })
+    }
+
+    /// Table `t`'s own interactions when its kind is an instance kind: the generators its AIR is
+    /// built from (`table_airs::create_cpu_air`, `create_register_air`, `create_page_table_air`).
+    fn interactions(&self, t: usize) -> Result<Option<Vec<BusInteraction>>, String> {
+        let kind = self.frame.kinds[t].as_str();
+        Ok(match kind {
+            "CPU" => Some(crate::tables::cpu::bus_interactions(
+                self.cpu_ts[t].ok_or("a CPU table's ts_base")?,
+            )),
+            "REGISTER" => Some(crate::tables::register::inrow::bus_interactions(
+                self.final_pc_ts,
+            )),
+            "PAGE_W" | "PAGE_Z" | "PAGE_P" => {
+                let table = t
+                    .checked_sub(self.first_page)
+                    .and_then(|k| self.frame.counts.page_tables.get(k))
+                    .ok_or_else(|| format!("{kind} table {t} is not a page table"))?;
+                Some(crate::tables::page_w::page_table_interactions(
+                    table,
+                    &self.frame.counts.page_configs,
+                )?)
+            }
+            _ => None,
+        })
+    }
+}
+
+/// One member of a local group: its entry and, for an instance kind, its own bus shapes and
+/// digest.
+struct Member<'e> {
+    entry: &'e ShapeEntry,
+    buses: std::borrow::Cow<'e, [InteractionShape<GoldilocksExtension>]>,
+    digest: stark::multilinear_block::TableDigest,
+}
+
+/// Table `t`'s member: the entry at its (kind, width, height), and for an instance kind the
+/// table's own interactions laid out on the entry's slots (`interaction_shapes`, as
+/// [`Shapes::build`] does) and hashed at its height ([`stark::multilinear_block::table_digest`]).
+fn member<'e>(
+    table: &'e ShapeTable,
+    frame: &KeyedFrame,
+    inst: &Instances<'_>,
+    t: usize,
+) -> Result<Member<'e>, String> {
+    let key = (frame.kinds[t].clone(), frame.shapes[t].0, frame.shapes[t].1);
+    let entry = table
+        .shapes
+        .get(&key)
+        .ok_or_else(|| format!("shape {key:?} is not in the shape table"))?;
+    let own = if CANONICAL_INSTANCES.load(std::sync::atomic::Ordering::Relaxed) {
+        None
+    } else {
+        inst.interactions(t)?
+    };
+    let Some(own) = own else {
+        return Ok(Member {
+            entry,
+            buses: std::borrow::Cow::Borrowed(&entry.buses),
+            digest: entry.digest,
+        });
+    };
+    // The instance must be the canonical body's bus up to its constants.
+    let canon = entry.layout.statement().interactions;
+    if own.len() != canon.len()
+        || own
+            .iter()
+            .zip(canon)
+            .any(|(a, b)| a.bus_id != b.bus_id || a.is_sender != b.is_sender)
+    {
+        return Err(format!(
+            "{} (table {t}): its interactions are not its kind's",
+            frame.names[t]
+        ));
+    }
+    let slots = entry.layout.slot_of();
+    let buses = stark::multilinear_logup::interaction_shapes(&own, slots.len(), |column| {
+        slots
+            .get(column)
+            .copied()
+            .ok_or(multilinear::Error::UnknownPolynomial {
+                index: column,
+                len: slots.len(),
+            })
+    })
+    .map_err(|e| format!("{} (table {t}): bus: {e:?}", frame.names[t]))?;
+    let (w, v) = frame.shapes[t];
+    let digest = stark::multilinear_block::table_digest::<
+        GoldilocksExtension,
+        multilinear::whir_hash::WhirSponge,
+    >(v, w, entry.preprocessed, &own);
+    Ok(Member {
+        entry,
+        buses: std::borrow::Cow::Owned(buses),
+        digest,
+    })
+}
+
+/// What the design-B host verifier reads of a statement's plan: the statement's checks passed,
+/// the frame (names, kinds, shapes, order, group sizes, stack layouts and domains), route 2's
+/// ladder caps and commit labels, and the local digests and class split.
+pub struct LeanPlan {
+    pub(crate) frame: KeyedFrame,
+    pub ladder_caps: Vec<Option<usize>>,
+    pub labels: Option<Vec<usize>>,
+    pub digests: Vec<stark::multilinear_block::TableDigest>,
+    pub(crate) classes: Vec<Option<std::sync::Arc<GroupClasses>>>,
+    pub prepared: Vec<LeanPrepared>,
+}
+
+/// A prepared stack's layout (today's [`PlannedPrepared`] without its roots, which the key holds).
+pub struct LeanPrepared {
+    pub group: usize,
+    /// `(slot in the group's table order, table index, prefix length)`, in stack order.
+    pub tables: Vec<(usize, usize, usize)>,
+    pub vars: Vec<usize>,
+    pub layout: StackedLayout,
+    pub domain: Domain<GoldilocksField>,
+}
+
+/// The prepared stacks of `statement` (DECODE and the dense genesis pages, as
+/// `block_whir::prepared_table_list` and `group_prepared` find them), from the keyed frame and the
+/// table's ELF facts: the routing reads each page's nonzero count from the ELF's pages by base
+/// (route 2's `route2_fixed` reading), never a page's bytes per statement.
+fn lean_prepared(
+    table: &ShapeTable,
+    frame: &KeyedFrame,
+    statement: &BlockStatement<'_>,
+    format: &BlockFormat,
+) -> Result<Vec<LeanPrepared>, String> {
+    if !format.prepared {
+        return Ok(Vec::new());
+    }
+    let configs = &frame.counts.page_configs;
+    let families = frame.counts.families(statement.table_counts);
+    let first_page = crate::family_start(crate::AirFamily::Page, |f| families.count(f));
+    let decode = crate::family_start(crate::AirFamily::Decode, |f| families.count(f));
+    if frame.names.get(decode).map(String::as_str) != Some("DECODE") {
+        return Err("prepared tables: DECODE is not at its family's place".into());
+    }
+    let pages: Vec<crate::genesis::GenesisPage> = configs
+        .iter()
+        .map(|c| crate::genesis::GenesisPage {
+            page_base: c.page_base,
+            is_private_input: c.is_private_input,
+            nonzero: if c.is_private_input {
+                0
+            } else {
+                table
+                    .elf_pages
+                    .binary_search_by_key(&c.page_base, |p| p.page_base)
+                    .map_or(0, |i| table.elf_pages[i].nonzero)
+            },
+        })
+        .collect();
+    let genesis_pages = pages.iter().filter(|p| !p.is_private_input).count();
+    let num_vars = crate::tables::page_w::NUM_VARS;
+    let plan = crate::genesis::genesis_stack_plan_of_pages(&pages, num_vars, genesis_pages);
+    let mut tables: Vec<(usize, (usize, usize))> = vec![(decode, table.decode)];
+    for route in plan.routes.iter().filter(|route| route.dense) {
+        let page = route.table;
+        let at = frame
+            .counts
+            .page_tables
+            .iter()
+            .position(|t| t.first == page && t.kind == crate::tables::page_w::PageTableKind::Page)
+            .ok_or_else(|| {
+                format!(
+                    "prepared tables: the dense page {:#x} is not a page table of its own",
+                    route.page_base
+                )
+            })?;
+        tables.push((
+            first_page + at,
+            (crate::tables::page_w::NUM_PREPROCESSED_COLS, num_vars),
+        ));
+    }
+    tables.sort_by_key(|&(t, _)| t);
+    let stacks = crate::block_whir::group_prepared(tables, statement.groups)
+        .map_err(|e| format!("prepared stacks: {e:?}"))?;
+    let config = &frame.stacks.config;
+    let round_form = matches!(
+        config.format.rounds,
+        multilinear::whir_chain::RoundForm::Whir(_)
+    );
+    stacks
+        .into_iter()
+        .map(|stack| {
+            let group = stack.group;
+            let start = statement.groups[..group]
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>();
+            let shapes: Vec<(usize, usize)> = stack.tables.iter().map(|&(_, _, s)| s).collect();
+            let layout = stark::multilinear_table::global_layout(&shapes, config.format.stack)
+                .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+            if round_form {
+                check_round_form_height(
+                    format_args!("prepared group {group}'s stack"),
+                    layout.n_stack(),
+                )?;
+            }
+            let domain = Domain::<GoldilocksField>::new(layout.n_stack() + config.log_blowup)
+                .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+            Ok(LeanPrepared {
+                group,
+                tables: stack
+                    .tables
+                    .iter()
+                    .map(|&(position, t, (n, _))| (position - start, t, n))
+                    .collect(),
+                vars: shapes.iter().map(|&(_, v)| v).collect(),
+                layout,
+                domain,
+            })
+        })
+        .collect()
+}
+
+thread_local! {
+    static LEAN_LAPS: std::cell::RefCell<Vec<[f64; 5]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lean plan of `statement` over `table`.
+pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<LeanPlan, String> {
+    let mut laps = [0.0f64; 5];
+    let mut at = Instant::now();
+    let mut lap = |k: usize| {
+        laps[k] = at.elapsed().as_secs_f64();
+        at = Instant::now();
+    };
+    let format = BlockFormat::DEFAULT;
+    for (t, &num_vars) in statement.table_num_vars.iter().enumerate() {
+        check_round_form_height(format_args!("table {t}"), usize::from(num_vars))?;
+    }
+    let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
+    let (frame, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+        statement,
+        &table.genesis,
+        &format,
+        &kinds,
+        &table.facts,
+    )?;
+    lap(0);
+    // Route-2 admission's labels: each group's class from its (kind, height) list.
+    let labels = if crate::block_whir::ROUTE2_SLOT_GROUPS {
+        if statement.split.is_some() && !crate::block_whir::slot_plan::route2_governs(&format) {
+            return Err("a pair's split record under a format route 2 does not govern".into());
+        }
+        let mut at = 0usize;
+        let classes: Vec<Option<char>> = frame
+            .stacks
+            .sizes
+            .iter()
+            .zip(&frame.stacks.stack_layouts)
+            .map(|(&size, layout)| {
+                let members: Vec<(String, usize)> = frame.stacks.order[at..at + size]
+                    .iter()
+                    .map(|&t| (frame.kinds[t].clone(), frame.shapes[t].1))
+                    .collect();
+                at += size;
+                crate::block_whir::slot_plan::class_of(&members, layout.num_polys())
+            })
+            .collect();
+        Some(crate::block_whir::slot_plan::split_labels(
+            &classes,
+            statement.split.as_ref(),
+        )?)
+    } else {
+        None
+    };
+    lap(1);
+    // Governance in the ladders mode: rules 0-2, then the admission core's caps; a statement it
+    // does not govern takes straight ladders.
+    let desc = desc.with_pair(super::super::route2_routing::statement_pair(&statement));
+    let ladder_caps = r2_rules_0_to_2(&format, statement.public_output, true, true)
+        .ok()
+        .and_then(|()| {
+            super::super::route2_admit::admit(
+                &desc,
+                super::super::route2_admit::Enforce {
+                    rule4: true,
+                    rule5: false,
+                },
+                None,
+            )
+            .ok()
+        })
+        .map_or_else(Vec::new, |a| a.caps);
+    let prepared = lean_prepared(table, &frame, &statement, &format)?;
+    lap(2);
+    let planning = batched_cap(&frame.stacks.config)?;
+    if matches!(
+        frame.stacks.config.format.rounds,
+        multilinear::whir_chain::RoundForm::Whir(_)
+    ) {
+        for (group, layout) in frame.stacks.stack_layouts.iter().enumerate() {
+            check_round_form_height(format_args!("group {group}'s stack"), layout.n_stack())?;
+        }
+    }
+    let mut digests = Vec::new();
+    let mut classes = Vec::new();
+    if format.local_lookups() {
+        let buses = crate::tables::local_bytes::LOCAL_BUSES;
+        let mut at = 0usize;
+        let mut seen: Vec<(ClassKey, std::sync::Arc<GroupClasses>)> = Vec::new();
+        let inst = Instances::of(&frame, &statement)?;
+        for &size in &frame.stacks.sizes {
+            let list = &frame.stacks.order[at..at + size];
+            at += size;
+            let entries: Vec<&ShapeEntry> = list
+                .iter()
+                .map(|&t| {
+                    let key = (frame.kinds[t].clone(), frame.shapes[t].0, frame.shapes[t].1);
+                    table
+                        .shapes
+                        .get(&key)
+                        .ok_or_else(|| format!("shape {key:?} is not in the shape table"))
+                })
+                .collect::<Result<_, _>>()?;
+            let sends = list.iter().any(|&t| {
+                table
+                    .facts
+                    .get(&frame.kinds[t])
+                    .is_some_and(|f| f.sends_local)
+            });
+            let local = entries.iter().any(|e| {
+                e.layout
+                    .statement()
+                    .interactions
+                    .iter()
+                    .any(|i| buses.contains(&i.bus_id))
+            });
+            if !sends && !local {
+                digests.extend(
+                    list.iter()
+                        .map(|_| [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]),
+                );
+                classes.push(None);
+                continue;
+            }
+            // A group that reads digests or splits classes: each member's own bus and digest
+            // (an instance kind's from the statement).
+            let members: Vec<Member<'_>> = list
+                .iter()
+                .map(|&t| member(table, &frame, &inst, t))
+                .collect::<Result<_, _>>()?;
+            for m in &members {
+                digests.push(if sends {
+                    m.digest
+                } else {
+                    [0u8; multilinear::whir_hash::WHIR_DIGEST_BYTES]
+                });
+            }
+            if !local {
+                classes.push(None);
+                continue;
+            }
+            let key: ClassKey = members
+                .iter()
+                .map(|m| {
+                    (
+                        m.digest,
+                        m.entry.family.clone(),
+                        m.entry.layout.shape().degree(),
+                        m.entry.layout.kinds().len(),
+                    )
+                })
+                .collect();
+            if let Some((_, c)) = seen.iter().find(|(k, _)| *k == key) {
+                classes.push(Some(c.clone()));
+                continue;
+            }
+            let c = std::sync::Arc::new(lean_classes(&members, &buses, planning)?);
+            seen.push((key, c.clone()));
+            classes.push(Some(c));
+        }
+    }
+    lap(3);
+    LEAN_LAPS.with(|l| l.borrow_mut().push(laps));
+    Ok(LeanPlan {
+        frame,
+        ladder_caps,
+        labels,
+        digests,
+        classes,
+        prepared,
+    })
+}
+
+/// The lean plan against today's (`level_plan_with`, roots given): `Ok(differences)`.
+pub fn compare(
+    table: &ShapeTable,
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    roots: Option<&[(usize, Vec<Commitment>)]>,
+) -> (Result<(), String>, Result<(), String>, Vec<String>) {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let lean = lean_plan(table, statement);
+    // The corpus has one prepared stack per ELF (DECODE and the ELF's PAGE_W tables): the same
+    // roots, in the group that holds DECODE.
+    let moved: Option<Vec<(usize, Vec<Commitment>)>> = match (roots, &lean) {
+        (Some([(_, r)]), Ok(l)) => {
+            let mut at = 0usize;
+            l.frame
+                .stacks
+                .sizes
+                .iter()
+                .enumerate()
+                .find_map(|(g, &size)| {
+                    let hit = l.frame.stacks.order[at..at + size]
+                        .iter()
+                        .any(|&t| l.frame.names[t].starts_with("DECODE"));
+                    at += size;
+                    hit.then(|| vec![(g, r.clone())])
+                })
+        }
+        _ => None,
+    };
+    let roots = moved.as_deref().or(roots);
+    let today = super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        roots.map_or(PreparedRootsFrom::Commit, PreparedRootsFrom::Given),
+        None,
+        false,
+    );
+    let today = match today {
+        Err(e) if e.contains("supplied prepared roots are for other groups") => {
+            super::super::levels::level_plan_with(
+                elf.into(),
+                &opts,
+                &format,
+                statement,
+                PreparedRootsFrom::Commit,
+                None,
+                false,
+            )
+        }
+        other => other,
+    };
+    let _ = take_plan_split();
+    let mut diffs = Vec::new();
+    if let (Ok(p), Ok(l)) = (&today, &lean) {
+        let f = &p.frame;
+        if f.order != l.frame.stacks.order {
+            diffs.push("order".into());
+        }
+        if f.sizes != l.frame.stacks.sizes {
+            diffs.push("sizes".into());
+        }
+        if f.shapes != l.frame.shapes {
+            diffs.push("shapes".into());
+        }
+        if format!("{:?}", f.stack_layouts) != format!("{:?}", l.frame.stacks.stack_layouts) {
+            diffs.push("stack layouts".into());
+        }
+        if format!("{:?}", f.domains) != format!("{:?}", l.frame.stacks.domains) {
+            diffs.push("domains".into());
+        }
+        if f.local_base != l.frame.local_base {
+            diffs.push("local base".into());
+        }
+        if p.ladder_caps != l.ladder_caps {
+            diffs.push(format!(
+                "ladder caps {:?} vs {:?}",
+                p.ladder_caps, l.ladder_caps
+            ));
+        }
+        if p.commit_labels != l.labels {
+            diffs.push("labels".into());
+        }
+        let today_prepared: Vec<_> = p
+            .prepared()
+            .iter()
+            .map(|x| {
+                (
+                    x.group,
+                    x.tables.clone(),
+                    x.vars.clone(),
+                    format!("{:?}", x.layout),
+                    format!("{:?}", x.domain),
+                )
+            })
+            .collect();
+        let lean_prepared: Vec<_> = l
+            .prepared
+            .iter()
+            .map(|x| {
+                (
+                    x.group,
+                    x.tables.clone(),
+                    x.vars.clone(),
+                    format!("{:?}", x.layout),
+                    format!("{:?}", x.domain),
+                )
+            })
+            .collect();
+        if today_prepared != lean_prepared {
+            diffs.push(format!(
+                "prepared stacks {:?} vs {:?}",
+                today_prepared
+                    .iter()
+                    .map(|x| (x.0, x.1.clone()))
+                    .collect::<Vec<_>>(),
+                lean_prepared
+                    .iter()
+                    .map(|x| (x.0, x.1.clone()))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        match &p.local {
+            None => {
+                if !l.classes.is_empty() {
+                    diffs.push("local on one side".into());
+                }
+            }
+            Some(local) => {
+                if local.digests != l.digests {
+                    let which: Vec<String> = local
+                        .digests
+                        .iter()
+                        .zip(&l.digests)
+                        .enumerate()
+                        .filter(|(_, (a, b))| a != b)
+                        .map(|(k, _)| l.frame.names[l.frame.stacks.order[k]].clone())
+                        .collect();
+                    diffs.push(format!("digests differ: {which:?}"));
+                }
+                if local.classes.len() != l.classes.len() {
+                    diffs.push("class count".into());
+                }
+                for (g, (a, b)) in local.classes.iter().zip(&l.classes).enumerate() {
+                    match (a, b) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) => {
+                            let sig = |c: &GroupClasses| {
+                                let side = |s: &super::super::whir_batch::ClassShapes| {
+                                    (
+                                        s.members.clone(),
+                                        s.buses.iter().map(Vec::len).collect::<Vec<_>>(),
+                                        s.buses
+                                            .iter()
+                                            .flatten()
+                                            .map(|i| (i.bus_id, i.elements.len()))
+                                            .collect::<Vec<_>>(),
+                                        format!("{:?}", s.plan),
+                                    )
+                                };
+                                (c.tables, side(&c.global), side(&c.local))
+                            };
+                            if sig(a) != sig(b) {
+                                diffs.push(format!("group {g} class split"));
+                            } else if !same_buses(&a.global.buses, &b.global.buses)
+                                || !same_buses(&a.local.buses, &b.local.buses)
+                            {
+                                diffs.push(format!("group {g} class split constants"));
+                            }
+                        }
+                        _ => diffs.push(format!("group {g} local on one side")),
+                    }
+                }
+            }
+        }
+    }
+    (today.map(|_| ()), lean.map(|_| ()), diffs)
+}
+
+/// The lean plan's laps since the last take (keyed frame + description, labels, governance,
+/// local digests + class split): medians in ms.
+pub fn take_lean_laps() -> String {
+    let v = LEAN_LAPS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if v.is_empty() {
+        return String::new();
+    }
+    let names = [
+        "frame+desc",
+        "labels",
+        "governance+prepared",
+        "local+classes",
+    ];
+    names
+        .iter()
+        .enumerate()
+        .map(|(k, n)| {
+            let mut x: Vec<f64> = v.iter().map(|l| l[k]).collect();
+            format!("{n} {:.2}", median(&mut x) * 1e3)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The lean plan's time on `statement`, `iters` times: median seconds.
+pub fn time_lean(
+    table: &ShapeTable,
+    statement: BlockStatement<'_>,
+    iters: usize,
+) -> Result<f64, String> {
+    let _ = take_lean_laps();
+    let mut v = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let t = Instant::now();
+        let p = lean_plan(table, statement)?;
+        v.push(t.elapsed().as_secs_f64());
+        drop(p);
+    }
+    Ok(median(&mut v))
+}
+
+/// The prepared roots today's plan commits for `statement` (one per ELF on the corpus).
+pub fn roots_of(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+) -> Result<Vec<(usize, Vec<Commitment>)>, String> {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let p = super::super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement,
+        PreparedRootsFrom::Commit,
+        None,
+        false,
+    )?;
+    let _ = take_plan_split();
+    Ok(p.prepared()
+        .iter()
+        .map(|p| (p.group, p.roots.clone()))
+        .collect())
+}
+
+/// The statement faults: each a mutant of `s` and its name.
+pub fn faults(s: &OwnedBlockStatement) -> Vec<(&'static str, OwnedBlockStatement)> {
+    let mut out = Vec::new();
+    let n = s.table_num_vars.len();
+    let mut m = s.clone();
+    m.table_num_vars[n - 1] = m.table_num_vars[n - 1].wrapping_add(1);
+    out.push(("last table height +1", m));
+    let mut m = s.clone();
+    m.table_num_vars[0] = m.table_num_vars[0].wrapping_add(1);
+    out.push(("first table height +1", m));
+    let mut m = s.clone();
+    m.table_num_vars[n / 2] = m.table_num_vars[n / 2].saturating_sub(1);
+    out.push(("middle table height -1", m));
+    let mut m = s.clone();
+    m.table_num_vars[n / 3] = 30;
+    out.push(("a table at 2^30", m));
+    if s.groups.len() > 1 {
+        let mut m = s.clone();
+        let t = m.groups[0].pop().unwrap();
+        m.groups[1].push(t);
+        out.push(("a table moved to the next group", m));
+        let mut m = s.clone();
+        let a = m.groups[0][0];
+        let last = m.groups.len() - 1;
+        m.groups[0][0] = m.groups[last][0];
+        m.groups[last][0] = a;
+        out.push(("first tables of first and last group swapped", m));
+        let mut m = s.clone();
+        let g = m.groups.remove(0);
+        m.groups.push(g);
+        out.push(("first group moved last", m));
+        let mut m = s.clone();
+        let g = m.groups.pop().unwrap();
+        m.groups[0].extend(g);
+        out.push(("last group merged into the first", m));
+    }
+    let mut m = s.clone();
+    m.groups[0].push(0);
+    out.push(("a table stated twice", m));
+    let mut m = s.clone();
+    m.table_num_vars.push(16);
+    out.push(("one height too many", m));
+    let mut m = s.clone();
+    m.public_output.push(0);
+    out.push(("public output one byte longer", m));
+    let mut m = s.clone();
+    m.num_private_input_pages += 1;
+    out.push(("one more private input page", m));
+    if !s.runtime_page_ranges.is_empty() {
+        let mut m = s.clone();
+        m.runtime_page_ranges.pop();
+        out.push(("one runtime page range fewer", m));
+    }
+    let mut m = s.clone();
+    m.word_memory[0] += 1;
+    out.push(("word memory count +1", m));
+    let mut m = s.clone();
+    m.split = Some([1, 0, 0, 0, 0]);
+    out.push(("a split record", m));
+    out
+}
+
+/// [`Shapes::classes`] over the group's members: the same split and plans; each member's class
+/// buses are its own interaction shapes (an instance kind's from the statement) filtered to the
+/// class (`interaction_shapes` maps interaction by interaction, and `split_by_class` keeps their
+/// order), so no interaction is probed again.
+fn lean_classes(
+    members: &[Member<'_>],
+    buses: &[u64],
+    planning: BatchedPlanning,
+) -> Result<GroupClasses, String> {
+    let statements: Vec<_> = members.iter().map(|m| m.entry.layout.statement()).collect();
+    let class = |local: bool| -> Result<super::super::whir_batch::ClassShapes, String> {
+        let split =
+            stark::multilinear_table::batched::ClassTables::split(&statements, buses, local);
+        let class_statements = split
+            .statements(&statements)
+            .map_err(|e| format!("a class's statements: {e:?}"))?;
+        let shapes: Vec<stark::multilinear_table::ArgueShape> = class_statements
+            .iter()
+            .map(stark::multilinear_table::ArgueShape::of)
+            .collect();
+        let plan = stark::multilinear_table::argue_plan_packed(
+            &shapes,
+            planning.bin_log_cells,
+            planning.pack,
+        );
+        let class_buses = split
+            .members
+            .iter()
+            .map(|&t| {
+                members[t]
+                    .buses
+                    .iter()
+                    .zip(statements[t].interactions)
+                    .filter(|(_, i)| buses.contains(&i.bus_id) == local)
+                    .map(|(shape, _)| shape.clone())
+                    .collect()
+            })
+            .collect();
+        Ok(super::super::whir_batch::ClassShapes {
+            members: split.members,
+            buses: class_buses,
+            plan,
+        })
+    };
+    Ok(GroupClasses {
+        tables: members.len(),
+        global: class(false)?,
+        local: class(true)?,
+    })
+}
+
+/// Two classes' bus shapes equal in every field: bus ids, numerators and elements, terms AND
+/// constants (an instance table's constants are per block).
+fn same_buses(
+    a: &[Vec<InteractionShape<GoldilocksExtension>>],
+    b: &[Vec<InteractionShape<GoldilocksExtension>>],
+) -> bool {
+    let affine = |x: &multilinear::logup::Affine<GoldilocksExtension>,
+                  y: &multilinear::logup::Affine<GoldilocksExtension>| {
+        x.terms() == y.terms() && x.constant_term() == y.constant_term()
+    };
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(p, q)| {
+                    p.bus_id == q.bus_id
+                        && affine(&p.numerator, &q.numerator)
+                        && p.elements.len() == q.elements.len()
+                        && p.elements
+                            .iter()
+                            .zip(&q.elements)
+                            .all(|(e, f)| affine(e, f))
+                })
+        })
+}
