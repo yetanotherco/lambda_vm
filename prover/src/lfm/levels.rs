@@ -6882,6 +6882,40 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 })
             };
             let program_step = |plan: &WhirBlockPlan| -> Result<Programmed, String> {
+                // Design A7 (PoC): the Pair's level 1 is this coordinator's leaf (leaf 1) of the
+                // place cuts, kept per tuple as the exact key keeps level 1.
+                if pair && super::twoleaf::on() {
+                    let cuts = super::twoleaf::cuts_cached(plan)?;
+                    let key = plan.r2_fixed_program_key(
+                        "route2-fixed-a7-leaf1",
+                        &[
+                            format!("{format_ref:?}").as_bytes(),
+                            format!("{opts_ref:?}").as_bytes(),
+                            format!("{cuts:?}").as_bytes(),
+                        ],
+                    );
+                    if let Some(key) = key
+                        && let Some(cached) = super::program_cache::check_out(&key)
+                    {
+                        let setup = cached.setup.clone();
+                        eprintln!("A7 L1CACHE hit {} (leaf 1, cuts {cuts:?})", key.short());
+                        if let Ok(mut c) = l1_cache_ref.lock() {
+                            *c = Some((
+                                key,
+                                cached.marks.clone(),
+                                cached.setup,
+                                cached.pair_prebuild,
+                            ));
+                        }
+                        return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
+                    }
+                    let made =
+                        on_program_pool(pool, || super::twoleaf::leaf_programmed(plan, &cuts, 1))?;
+                    if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
+                        *c = Some((key, made.1.clone(), made.5.clone(), None));
+                    }
+                    return Ok(made);
+                }
                 // Lane 134: under a ceiling target, level 1 is the ceiling's program, emitted from
                 // the ceiling plan and cached under its key like any fixed level 1.
                 let ceiling_target = super::route2_ceiling::target();
@@ -7070,6 +7104,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
             let emit_split = (walk, compiled, t.elapsed().as_secs_f64());
             let emitted = now();
             let plan = plan_ref.get().ok_or("the plan is set")?;
+            // Design A7 (PoC): this coordinator's leaf holds the groups from the cut on.
+            let a7_k = if pair && super::twoleaf::on() {
+                Some(super::twoleaf::cuts_cached(plan)?[1])
+            } else {
+                None
+            };
             let _ = program_ref.set(program);
             let program = program_ref.get().ok_or("the program is set")?;
             let _ = btx.send(());
@@ -7183,6 +7223,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             .get(g)
                             .ok_or("route 2 ceiling: a group past the placement")?,
                     ),
+                    (_, g) => g,
+                };
+                // Design A7: a group of the other leaf lands nowhere here (its front still does).
+                let group = match (a7_k, group) {
+                    (Some(k), Some(g)) if g < k => None,
+                    (Some(k), Some(g)) => Some(g - k),
                     (_, g) => g,
                 };
                 if let Some(g) = group {
@@ -7906,6 +7952,24 @@ fn prove_levels_from_level1(
              spilled bytes at base phase A {phase_a} · base end {base_spilled} · now {now}"
         );
     };
+    // Design A7 (PoC): the Pair's two leaves, the join and the chain above it.
+    if twoleaf::on()
+        && let Some(exchange) = split_exchange.take()
+    {
+        let Level1Ready::Filled(filled, fill) = execution;
+        return twoleaf::prove_pair_upper(
+            plan,
+            levels,
+            filled,
+            fill,
+            (execute_from, executed),
+            times,
+            t0,
+            l1_cached,
+            exchange,
+            (stop, last),
+        );
+    }
     if std::env::var("ZF_POC_PLAN").is_ok_and(|v| v == "1") {
         poc_plan_chain(plan, &levels[0].build, stop, last, greedy_lean_tail)?;
         return Err("ZF_POC_PLAN: plan only, nothing proved".into());

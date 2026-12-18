@@ -4524,6 +4524,11 @@ pub(crate) fn prove_wlfm_traces_split(
 /// returns, each group once, and checks its own groups' receipts in the
 /// front.
 pub(crate) trait GroupExchange: Send {
+    /// Design A7 (PoC): the peer's level-1 leaf hand-off bytes (the two-leaf route,
+    /// [`crate::lfm::levels::twoleaf`]). The default carries none.
+    fn peer_leaf(&mut self) -> Result<Vec<u8>, String> {
+        Err("this exchange carries no level-1 leaf".into())
+    }
     /// This process's groups of the level's `groups`, ascending, each once.
     fn own(&self, groups: usize) -> Vec<usize>;
     /// The worker's groups, when an end learns them from the level both

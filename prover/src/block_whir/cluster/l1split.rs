@@ -103,6 +103,14 @@ pub(super) struct L1ClaimsMsg {
     pub claims: Vec<WireClaims>,
 }
 
+/// Design A7 (PoC): the worker's proved level-1 leaf ([`Kind::L1Leaf`]), its hand-off bytes
+/// ([`crate::lfm::levels::twoleaf::encode_handoff`]) under Bind's digest.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub(super) struct L1LeafMsg {
+    pub plan: Digest32,
+    pub bytes: Vec<u8>,
+}
+
 /// The worker's readiness ([`Kind::L1Ready`]) and the coordinator's decision
 /// ([`Kind::L1Go`]), each sent once an attempt.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -331,6 +339,16 @@ impl<'a> CoordinatorL1Split<'a> {
 }
 
 impl GroupExchange for CoordinatorL1Split<'_> {
+    fn peer_leaf(&mut self) -> Result<Vec<u8>, String> {
+        let plan = self.plan()?;
+        let (_, bytes) = self.read(&[Kind::L1Leaf])?;
+        let msg: L1LeafMsg = wire::decode(&bytes).map_err(|e| e.to_string())?;
+        if msg.plan != plan {
+            return Err("the worker's level-1 leaf names another plan".into());
+        }
+        Ok(msg.bytes)
+    }
+
     fn own(&self, groups: usize) -> Vec<usize> {
         (0..groups).filter(|g| !self.worker.contains(g)).collect()
     }

@@ -6,7 +6,7 @@
 //! evaluated final). The cut `k` is a function of the tuple's program (the place rule,
 //! [`cuts`]), so the key count stays one per tuple class.
 
-use super::giant_leaf::{check_children, leaf_child};
+use super::giant_leaf::leaf_child;
 use super::*;
 use crate::lfm::{
     block_node::bind_fixed_leaf_join,
@@ -69,7 +69,14 @@ pub(crate) fn join_program(
     plan: &WhirBlockPlan,
     children: &[&WlfmChild],
 ) -> Result<LfmProgram, String> {
-    check_children(plan, children)?;
+    if children.len() != 2
+        || children.iter().any(|child| {
+            child.artifacts.prep != WlfmPrep::Closing
+                || child.num_public_words != plan.child_layout().total()
+        })
+    {
+        return Err("the two-leaf join requires two Closing leaves".into());
+    }
     let mut builder = wlfm_leg_builder();
     if let Some(cap) = plan.cap_mux() {
         builder = builder.with_cap_mux(cap);
@@ -89,12 +96,12 @@ pub(crate) fn join_program(
 pub(crate) fn prepare_leaf(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
-    requested: ProofCompression,
+    (stop, last): (LevelStop, LastLevel),
 ) -> Result<WlfmPrebuild, String> {
     prepare_as_level_bound(
-        requested.stop(),
+        stop,
         1,
-        requested.last(),
+        last,
         ChainKind::FixedClosing,
         |rate, levers| {
             prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
@@ -106,12 +113,12 @@ pub(crate) fn prepare_leaf(
 pub(crate) fn prepare_join(
     plan: &WhirBlockPlan,
     program: &LfmProgram,
-    requested: ProofCompression,
+    (stop, last): (LevelStop, LastLevel),
 ) -> Result<WlfmPrebuild, String> {
     prepare_as_level_bound(
-        requested.stop(),
+        stop,
         JOIN_LEVEL,
-        requested.last(),
+        last,
         ChainKind::FixedClosing,
         |rate, levers| {
             prepare_level_packs_as(program, rate, levers, level_rounds(plan), false, false)
@@ -124,9 +131,8 @@ pub(crate) fn prepare_join(
 pub(crate) fn prepare_upper(
     child: &WlfmChild,
     index: usize,
-    requested: ProofCompression,
+    (stop, last): (LevelStop, LastLevel),
 ) -> Result<(LfmProgram, WlfmPrebuild), String> {
-    let (stop, last) = (requested.stop(), requested.last());
     let (program, _) = next_program_at(child, index, false, stop, last)?;
     let rounds = child.artifacts.rounds;
     let kind = ChainKind::after(&child.artifacts);
@@ -143,8 +149,8 @@ pub(crate) fn prepare_upper(
 }
 
 /// Whether a chain whose `index`-th level built `build` goes on.
-pub(crate) fn more(requested: ProofCompression, index: usize, build: &WlfmBuild) -> bool {
-    level_more(requested.stop(), index, build)
+pub(crate) fn more(stop: LevelStop, index: usize, build: &WlfmBuild) -> bool {
+    level_more(stop, index, build)
 }
 
 /// ★ The two-leaf chain's derivation (the key build and the loader): the plan, the place cuts,
@@ -172,6 +178,7 @@ pub(crate) fn derive(
     if !plan.has_route2_leaf() {
         return Err("two leaves: route 2 does not govern this statement".into());
     }
+    let sl = (requested.stop(), requested.last());
     let cuts = cuts(&plan)?;
     let plan = plan.with_fixed_leaf_cuts(&cuts)?;
     let record = |b: &WlfmBuild| {
@@ -189,7 +196,7 @@ pub(crate) fn derive(
     for leaf in 0..2 {
         let program = plan.leaf_program(leaf)?;
         fixed_level1_admitted(&program)?;
-        let build = prepare_leaf(&plan, &program, requested)?.commit(StackPlace::Host)?;
+        let build = prepare_leaf(&plan, &program, sl)?.commit(StackPlace::Host)?;
         if leaf == 0 {
             levels.push(record(&build));
         }
@@ -197,14 +204,14 @@ pub(crate) fn derive(
     }
     let children: Vec<_> = children.iter().collect();
     let program = join_program(&plan, &children)?;
-    let mut build = prepare_join(&plan, &program, requested)?.commit(StackPlace::Host)?;
+    let mut build = prepare_join(&plan, &program, sl)?.commit(StackPlace::Host)?;
     levels.push(record(&build));
     for index in JOIN_LEVEL + 1..=MAX_LEVELS {
         let child = child_of_build(&plan, &build, index - 1);
-        let (_, pre) = prepare_upper(&child, index, requested)?;
+        let (_, pre) = prepare_upper(&child, index, sl)?;
         build = pre.commit(StackPlace::Host)?;
         levels.push(record(&build));
-        if !more(requested, index, &build) {
+        if !more(sl.0, index, &build) {
             return Ok((
                 FixedChain {
                     compression: chain_compression(requested, &build.artifacts),
@@ -218,4 +225,310 @@ pub(crate) fn derive(
         }
     }
     Err(format!("two leaves: no last level in {MAX_LEVELS}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Pair's prover side (PoC): the cuts and leaf programs per tuple, the worker's leaf hand-off,
+// and the coordinator's join and chain above it.
+// ---------------------------------------------------------------------------------------------
+
+fn cuts_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<super::program_cache::ProgramKey, Vec<usize>>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<super::program_cache::ProgramKey, Vec<usize>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// [`cuts`] kept per tuple (the plan's fixed program key): the count pass runs once a tuple.
+pub(crate) fn cuts_cached(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
+    let key = plan.r2_fixed_program_key("a7-twoleaf-cuts-1", &[]);
+    if let Some(key) = key
+        && let Some(cuts) = cuts_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    {
+        return Ok(cuts);
+    }
+    let t = std::time::Instant::now();
+    let made = cuts(plan)?;
+    eprintln!("A7 CUTS counted in {:.3} s", t.elapsed().as_secs_f64());
+    if let Some(key) = key {
+        cuts_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, made.clone());
+    }
+    Ok(made)
+}
+
+/// Leaf `k`'s program with its marks and the executor's setup for its pieces (a [`Programmed`]).
+pub(crate) fn leaf_programmed(
+    plan: &WhirBlockPlan,
+    cuts: &[usize],
+    k: usize,
+) -> Result<Programmed, String> {
+    let t = std::time::Instant::now();
+    let (program, marks) = plan.fixed_cut_leaf_marked(cuts, k)?;
+    let emitted = t.elapsed().as_secs_f64();
+    let setup = super::super::executor::pieced_setup(
+        &program.instrs,
+        program.num_addrs,
+        level1_arena_pieces(&marks),
+    );
+    eprintln!(
+        "A7 LEAF {k} emitted {} instrs in {emitted:.3} s (setup {:.3} s)",
+        program.instrs.len(),
+        t.elapsed().as_secs_f64() - emitted
+    );
+    Ok((program, marks, emitted, 0.0, None, Some(setup)))
+}
+
+/// What the worker hands the coordinator: its leaf's proof and the shape its identity is
+/// rebuilt from (the coordinator checks the rebuilt identity against the one sent).
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct LeafHandoff {
+    proof: WlfmProof,
+    program_id: multilinear::whir_commit::Commitment,
+    lfm_chunks: Vec<Vec<usize>>,
+    b3l: super::super::b3l_tables::B3lShape,
+    roots: Vec<multilinear::whir_commit::Commitment>,
+}
+
+/// The worker's leaf hand-off bytes.
+pub(crate) fn encode_handoff(build: &WlfmBuild, proof: WlfmProof) -> Result<Vec<u8>, String> {
+    let a = &build.artifacts;
+    let handoff = LeafHandoff {
+        proof,
+        program_id: a.program_id,
+        lfm_chunks: a.lfm_chunks.clone(),
+        b3l: a.b3l.clone(),
+        roots: a.stacks.iter().flat_map(|s| s.roots.iter().copied()).collect(),
+    };
+    rkyv::to_bytes::<rkyv::rancor::Error>(&handoff)
+        .map(|b| b.to_vec())
+        .map_err(|e| e.to_string())
+}
+
+/// The coordinator's reading of the worker's hand-off: the leaf's child (its identity rebuilt
+/// from its shape under level 1's levers) and its proof.
+pub(crate) fn decode_handoff(
+    plan: &WhirBlockPlan,
+    bytes: &[u8],
+) -> Result<(WlfmChild, WlfmProof), String> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    let h: LeafHandoff =
+        rkyv::from_bytes::<_, rkyv::rancor::Error>(&aligned).map_err(|e| e.to_string())?;
+    let artifacts = super::super::wlfm::closing_artifacts_from_shape(
+        h.lfm_chunks,
+        h.b3l,
+        level_rate(),
+        levers_bound(DEFAULT_BLOCK_LAST, ChainKind::FixedClosing, 1, false),
+        level_rounds(plan),
+        h.roots,
+    )?;
+    if artifacts.program_id != h.program_id {
+        return Err("the worker's leaf: its shape's identity is not the one it sent".into());
+    }
+    Ok((
+        WlfmChild {
+            artifacts,
+            num_public_words: plan.child_layout().total(),
+            cap_mux: plan.cap_mux(),
+        },
+        h.proof,
+    ))
+}
+
+type JoinEntry = (LfmProgram, WlfmPrebuild);
+
+fn join_cache() -> &'static std::sync::Mutex<std::collections::HashMap<Vec<u8>, JoinEntry>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<Vec<u8>, JoinEntry>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// ★ The coordinator's two-leaf levels after its leaf is executed and filled (the Pair, under
+/// `ZF_A7_TWOLEAF=1`): its leaf (leaf 1) proved whole on this card, the worker's leaf 0 taken
+/// from the exchange, the join at level 2 (its program and host preparation kept per pair of leaf
+/// identities, the warm key's analogue), then each level above it to the final, the next level's
+/// program prepared beside the current one's execution and prove. Returns every level this
+/// machine built (its leaf, the join, the levels above) and their proofs.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_pair_upper(
+    plan: &WhirBlockPlan,
+    mut levels: Vec<Level>,
+    filled: super::super::proof::LfmFilled,
+    fill: f64,
+    (execute_from, executed): (f64, f64),
+    times: &mut LevelsTimes,
+    t0: std::time::Instant,
+    l1_cached: Option<L1Cached>,
+    exchange: &mut dyn super::super::wlfm::GroupExchange,
+    (stop, last): (LevelStop, LastLevel),
+) -> Result<(Vec<Level>, Vec<WlfmProof>, Vec<TablePoints>), String> {
+    let now = || t0.elapsed().as_secs_f64();
+    // The leaf's program back into the cache, whole.
+    if let Some((key, marks, setup, pair_prebuild)) = l1_cached {
+        let program = take_whole_program(&mut levels[0].program, &mut times.sizes);
+        super::super::program_cache::check_in(
+            key,
+            super::super::program_cache::CachedProgram {
+                program,
+                marks,
+                setup,
+                pair_prebuild,
+            },
+        );
+    }
+    let t = std::time::Instant::now();
+    let own = super::super::wlfm::prove_wlfm_traces_as(
+        &levels[0].build,
+        filled,
+        prefix_check(),
+        WlfmProving::Streamed,
+    )
+    .map_err(|e| format!("level 1 (leaf 1): {e}"))?;
+    let leaf_end = now();
+    times.levels.push(LevelClock {
+        execute_from,
+        executed,
+        fill,
+        prove: t.elapsed().as_secs_f64(),
+        end: leaf_end,
+    });
+    let own_child = leaf_child(plan, &levels[0].build);
+    levels[0].build.release_prover_half();
+    let t = std::time::Instant::now();
+    let bytes = exchange.peer_leaf()?;
+    let waited = t.elapsed().as_secs_f64();
+    let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
+    let peer_at = now();
+    eprintln!(
+        "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({} B) in at {peer_at:.3} (waited {waited:.3} s)",
+        bytes.len()
+    );
+    drop(bytes);
+    let sl = (stop, last);
+    // The join: its program and host preparation per pair of leaf identities, taken out of the
+    // cache for this proof and checked in again after its execution.
+    let t = std::time::Instant::now();
+    let mut key = peer_child.artifacts.program_id.to_vec();
+    key.extend_from_slice(&own_child.artifacts.program_id);
+    key.extend_from_slice(format!("{stop:?}{last:?}").as_bytes());
+    let cached = join_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+    let hit = cached.is_some();
+    let (program, pre, keep) = match cached {
+        Some((program, kept)) => {
+            let pre = kept.copy_closing_prebuild();
+            (program, pre, Some(kept))
+        }
+        None => {
+            let program = join_program(plan, &[&peer_child, &own_child])?;
+            let pre = prepare_join(plan, &program, sl)?;
+            let keep = (pre.artifacts().prep == WlfmPrep::Closing).then(|| pre.copy_closing_prebuild());
+            (program, pre, keep)
+        }
+    };
+    let mut check_in = keep.map(|kept| (key, kept));
+    let setup = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let mut arenas = vec![
+        wlfm_leg_arena(&peer_child, &peer_proof)?,
+        wlfm_leg_arena(&own_child, &own)?,
+    ];
+    drop(peer_proof);
+    let build = commit_level(pre, JOIN_LEVEL)?;
+    let committed = t.elapsed().as_secs_f64();
+    eprintln!(
+        "A7 PAIR join cache {} setup {setup:.3} s arenas+commit {committed:.3} s",
+        if hit { "hit" } else { "miss" }
+    );
+    let mut proofs = vec![own];
+    let mut current = Level { program, build };
+    let mut index = JOIN_LEVEL;
+    loop {
+        let level_from = now();
+        // The next level's program and preparation beside this level's execution and prove.
+        let goes_on = more(stop, index, &current.build);
+        let sizes = &mut times.sizes;
+        let check_in = &mut check_in;
+        let (proof, next, fill_secs, prove_secs) = std::thread::scope(|scope| {
+            let next = goes_on.then(|| {
+                let child = child_of_build(plan, &current.build, index);
+                scope.spawn(move || {
+                    prepare_upper(&child, index + 1, sl).map(|(program, pre)| (child, program, pre))
+                })
+            });
+            let t = std::time::Instant::now();
+            let filled = super::super::wlfm::execute_and_fill(
+                &current.program,
+                &arenas,
+                current.build.artifacts.hasher,
+            )?;
+            let fill_secs = t.elapsed().as_secs_f64();
+            if index == JOIN_LEVEL
+                && let Some((key, kept)) = check_in.take()
+            {
+                let whole = take_whole_program(&mut current.program, sizes);
+                join_cache()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, (whole, kept));
+            }
+            let t = std::time::Instant::now();
+            let budget = LastLevelBudget::raise(current.build.artifacts.prep);
+            let proof = super::super::wlfm::prove_wlfm_traces_as(
+                &current.build,
+                filled,
+                prefix_check(),
+                WlfmProving::Streamed,
+            )
+            .map_err(|e| format!("level {index}: {e}"))?;
+            drop(budget);
+            let prove_secs = t.elapsed().as_secs_f64();
+            let next = match next {
+                Some(handle) => Some(
+                    handle
+                        .join()
+                        .map_err(|_| "the next level's preparation panicked".to_string())??,
+                ),
+                None => None,
+            };
+            Ok::<_, String>((proof, next, fill_secs, prove_secs))
+        })?;
+        let end = now();
+        times.levels.push(LevelClock {
+            execute_from: level_from,
+            executed: level_from + fill_secs,
+            fill: fill_secs,
+            prove: prove_secs,
+            end,
+        });
+        eprintln!(
+            "A7 PAIR level {index} prep {:?} fill {fill_secs:.3} prove {prove_secs:.3} end {end:.3}",
+            current.build.artifacts.prep
+        );
+        let Some((child, program, pre)) = next else {
+            proofs.push(proof);
+            levels.push(current);
+            break;
+        };
+        arenas = vec![wlfm_leg_arena(&child, &proof)?];
+        proofs.push(proof);
+        current.build.release_prover_half();
+        levels.push(current);
+        let build = commit_level(pre, index + 1)?;
+        current = Level { program, build };
+        index += 1;
+    }
+    Ok((levels, proofs, Vec::new()))
 }

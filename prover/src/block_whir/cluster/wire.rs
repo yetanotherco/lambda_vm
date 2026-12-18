@@ -128,6 +128,8 @@ pub(super) enum Kind {
     /// Route 2 pair stage 2: the coordinator's decision to split level 1 or
     /// not: sent once an attempt.
     L1Go,
+    /// Design A7 (PoC): the worker's proved level-1 leaf (the two-leaf route).
+    L1Leaf,
 }
 
 impl Kind {
@@ -166,6 +168,7 @@ impl Kind {
             L1Claims,
             L1Ready,
             L1Go,
+            L1Leaf,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -189,6 +192,7 @@ impl Kind {
             Self::L1Ready | Self::L1Go => 64,
             Self::L1Parts => 128 << 20,
             Self::Leaf => 64 << 20,
+            Self::L1Leaf => 256 << 20,
             Self::CommittedAll
             | Self::OpenedAll
             | Self::Finish

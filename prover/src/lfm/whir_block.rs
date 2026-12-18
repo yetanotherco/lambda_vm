@@ -3044,6 +3044,48 @@ impl WhirBlockPlan {
         Ok(self)
     }
 
+    /// Design A7 (PoC): leaf `k` of the fixed place cuts `cuts` over this one-leaf fixed plan,
+    /// emitted and validated, with its arena's marks: the program
+    /// `with_fixed_leaf_cuts(cuts)` then [`Self::leaf_program_marked`]`(k)` makes, without
+    /// repartitioning this plan (its words and closed programs stay as they are).
+    pub(crate) fn fixed_cut_leaf_marked(
+        &self,
+        cuts: &[usize],
+        k: usize,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
+        if !self.r2_fixed() {
+            return Err("a fixed leaf partition needs a fixed plan".into());
+        }
+        validate_fixed_leaf_cuts(cuts, self.groups.len())?;
+        if k + 1 >= cuts.len() {
+            return Err(format!("no leaf {k}"));
+        }
+        let groups: Vec<usize> = (cuts[k]..cuts[k + 1]).collect();
+        let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
+        emit_leaf_over(
+            &mut b,
+            self,
+            &groups,
+            k == CARRIER,
+            false,
+            LeafChecks::ALL,
+            Some(&mut marks),
+        )?;
+        let program = finish_leaf_program(b, Clock::default(), true)?
+            .with_greedy_lean_tail(self.greedy_lean_tail)
+            .with_lean_tail(super::levels::level_lean_tail(1));
+        if marks.arena_ends.len() != groups.len() + 1
+            || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
+        {
+            return Err(format!(
+                "leaf {k}: its arena's marks {:?} are not its front, its groups and its length {:?}",
+                marks.arena_ends, program.arena_schema.lens
+            ));
+        }
+        Ok((program, marks.arena_ends))
+    }
+
     /// Group `g`'s label in its commit-time transcript
     /// (`multilinear_block::group_label`): under a range map its leaf and its
     /// index among that leaf's groups, otherwise its index. The leaves absorb

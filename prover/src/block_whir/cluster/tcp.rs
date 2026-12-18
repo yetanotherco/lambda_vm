@@ -3201,6 +3201,137 @@ impl Worker<'_> {
         outcome
     }
 
+    /// Design A7 (PoC, `ZF_A7_TWOLEAF=1`): this worker's leaf 0 of the place cuts, proved whole on
+    /// its card and handed to the coordinator ([`Kind::L1Leaf`]). Its program is kept per tuple
+    /// (as the exact key keeps level 1); its words are its own groups' and the coordinator's
+    /// L1Pieces, of the groups before the cut only. No L1Ready: the coordinator reads the leaf.
+    #[allow(clippy::too_many_arguments)]
+    fn level1_leaf_a7(
+        &self,
+        plan: &OnceLock<crate::lfm::whir_block::WhirBlockPlan>,
+        plan_ready: mpsc::Receiver<()>,
+        words: mpsc::Receiver<Result<(usize, Vec<crate::lfm::LfmWord>), String>>,
+        openings_done: mpsc::Receiver<()>,
+        roots: &[multilinear::whir_commit::Commitment],
+        answers: &[crate::tables::types::FEE],
+        digest: multilinear::whir_commit::Commitment,
+        key_context: &str,
+    ) -> Result<bool, String> {
+        use crate::lfm::levels::twoleaf;
+        use crate::lfm::program_cache;
+        plan_ready
+            .recv()
+            .map_err(|_| "the fixed plan was never derived")?;
+        let plan = plan.get().ok_or("the fixed plan")?;
+        let t = Instant::now();
+        let cuts = twoleaf::cuts_cached(plan)?;
+        let k = cuts[1];
+        let key = plan.r2_fixed_program_key(
+            "route2-fixed-a7-leaf0-worker",
+            &[key_context.as_bytes(), format!("{cuts:?}").as_bytes()],
+        );
+        let cached = key.as_ref().and_then(program_cache::check_out);
+        let hit = cached.is_some();
+        let (program, marks, setup, mut pair_prebuild) = match cached {
+            Some(c) => (c.program, c.marks, c.setup, c.pair_prebuild),
+            None => {
+                let made = twoleaf::leaf_programmed(plan, &cuts, 0)?;
+                (made.0, made.1, made.5, None)
+            }
+        };
+        let kept_setup = setup.clone();
+        let programmed = t.elapsed().as_secs_f64();
+        eprintln!(
+            "A7 WORKER leaf 0 (groups 0..{k} of {}) program {} in {programmed:.3} s",
+            cuts[2],
+            if hit { "hit" } else { "miss" }
+        );
+        let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+        let card = self.cards.first().copied().unwrap_or(0);
+        let never = || false;
+        let (built, filled) = std::thread::scope(|scope| {
+            let program = &program;
+            let pair_prebuild = &mut pair_prebuild;
+            let commit = scope.spawn(move || {
+                let pre = crate::lfm::levels::level1_share_prebuild(
+                    plan,
+                    program,
+                    pair_prebuild,
+                    key.is_some() && !cfg!(test),
+                )?;
+                let prepared = t.elapsed().as_secs_f64();
+                openings_done
+                    .recv()
+                    .map_err(|_| "this worker's openings did not end")?;
+                let build = multilinear::gpu::on_indexed_card(card, false, || {
+                    crate::lfm::levels::commit_level(pre, 1)
+                })?;
+                Ok::<_, String>((build, prepared, t.elapsed().as_secs_f64()))
+            });
+            // Only the groups before the cut land in leaf 0.
+            let mine = words
+                .iter()
+                .filter(|item| !matches!(item, Ok((g, _)) if *g >= k));
+            let filled = crate::lfm::levels::level1_share_fill(
+                plan,
+                program,
+                &marks,
+                setup,
+                hasher,
+                roots,
+                answers,
+                mine,
+                &never,
+                self.pinned_level_1_records,
+            );
+            (commit.join(), filled)
+        });
+        if let Some(key) = key {
+            program_cache::check_in(
+                key,
+                program_cache::CachedProgram {
+                    program,
+                    marks,
+                    setup: kept_setup,
+                    pair_prebuild,
+                },
+            );
+        }
+        let (filled, at) = filled?.ok_or("leaf 0's fill was aborted")?;
+        let (build, prepared, committed) = built.map_err(|_| "leaf 0's build panicked")??;
+        let proved = multilinear::gpu::on_indexed_card(card, false, || {
+            crate::lfm::wlfm::prove_wlfm_traces_as(
+                &build,
+                filled,
+                crate::lfm::levels::prefix_check(),
+                crate::lfm::wlfm::WlfmProving::Streamed,
+            )
+        })?;
+        let proved_at = t.elapsed().as_secs_f64();
+        let bytes = twoleaf::encode_handoff(&build, proved)?;
+        let n = bytes.len();
+        self.socket
+            .send(
+                Instant::now() + self.open,
+                self.attempt,
+                Kind::L1Leaf,
+                &super::l1split::L1LeafMsg {
+                    plan: digest,
+                    bytes,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "A7 WORKER leaf 0: program {programmed:.3} prepared {prepared:.3} | first words {:.3} landed {:.3} executed {:.3} filled {:.3} | committed {committed:.3} proved {proved_at:.3} sent {:.3} ({n} B)",
+            programmed + at[0],
+            programmed + at[1],
+            programmed + at[2],
+            programmed + at[3],
+            t.elapsed().as_secs_f64()
+        );
+        Ok(true)
+    }
+
     /// Sends this range's counts (`when` names the point, for the log).
     pub(super) fn send_counts(&self, counts: &range::Counts, when: &str) -> Result<(), Error> {
         let (kind, bytes) = counts_frame(counts)?;
@@ -3597,6 +3728,18 @@ impl Worker<'_> {
                 let share = scope.spawn(move || {
                     let t = Instant::now();
                     let shared = with_settings(share_settings, || {
+                        if crate::lfm::levels::twoleaf::on() {
+                            return self.level1_leaf_a7(
+                                plan_ref,
+                                ready_rx,
+                                words_rx,
+                                done_rx,
+                                &front_roots,
+                                &front_answers,
+                                plan_digest,
+                                &key_context,
+                            );
+                        }
                         self.level1_share(
                             plan_ref,
                             ready_rx,
