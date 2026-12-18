@@ -3588,6 +3588,31 @@ pub(super) fn stream_level_over_arenas(
     pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
     t0: std::time::Instant,
     opts: StreamOpts,
+    landed_piece: impl FnMut(usize),
+) -> Result<(super::proof::LfmFilled, NextStream), String> {
+    stream_level_over_arenas_filled_by(
+        program,
+        || Ok(program),
+        arena_pieces,
+        hasher,
+        pieces,
+        t0,
+        opts,
+        landed_piece,
+    )
+}
+
+/// [`stream_level_over_arenas`] with the trace filled from `fill_program()` (taken once the
+/// execution ends): PoC (two cards), a leaf executed in emission order and filled paged.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stream_level_over_arenas_filled_by<'p>(
+    program: &'p LfmProgram,
+    fill_program: impl FnOnce() -> Result<&'p LfmProgram, String>,
+    arena_pieces: Vec<super::executor::ArenaPiece>,
+    hasher: super::HasherKind,
+    pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
+    t0: std::time::Instant,
+    opts: StreamOpts,
     mut landed_piece: impl FnMut(usize),
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
     use super::executor::StreamedExecution;
@@ -3649,6 +3674,14 @@ pub(super) fn stream_level_over_arenas(
         }
         ex.finish().map_err(|e| format!("the execution: {e:?}"))?
     };
+    let t_wait = std::time::Instant::now();
+    let fill_program = fill_program()?;
+    if opts.paged {
+        eprintln!(
+            "PAGED LEAF: waited {:.3}s for the paged program after the execution",
+            t_wait.elapsed().as_secs_f64()
+        );
+    }
     // PoC (design B piece 5 on two cards): a paged range leaf's records gathered by its order.
     #[cfg(feature = "parallel")]
     let execution = {
@@ -3666,7 +3699,7 @@ pub(super) fn stream_level_over_arenas(
     times.executed = now();
     let t = std::time::Instant::now();
     let filled = super::proof::lfm_fill_executed_parts(
-        program,
+        fill_program,
         execution,
         hasher,
         times.executed - from,

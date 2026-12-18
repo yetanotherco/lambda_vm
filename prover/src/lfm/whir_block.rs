@@ -3364,6 +3364,15 @@ fn finish_leaf(b: LfmBuilder, clock: Clock) -> Result<LfmProgram, String> {
     finish_leaf_program(b, clock, true)
 }
 
+#[cfg(all(feature = "parallel", not(feature = "blake2b-320")))]
+std::thread_local! {
+    /// PoC (two cards): a leaf compiled under the census keeps emission order and hands its
+    /// census marks to [`LEAF_CENSUS`] (the caller pages it beside the execution).
+    pub(crate) static DEFER_LEAF_PAGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static LEAF_CENSUS: std::cell::RefCell<Option<Vec<(usize, &'static str, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<LfmProgram, String> {
     let source = b.finish();
     clock.mark("leaf-emit-done");
@@ -3377,8 +3386,16 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
         if hook::ON.with(|o| o.get()) {
             hook::ON.with(|o| o.set(false));
             let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
-            super::compiler::set_paged_marks(census);
-            super::compiler::compile_parallel(source)
+            if DEFER_LEAF_PAGING.with(|d| d.get()) {
+                // Deferred: the rows in emission order now, by today's serial compile (the
+                // parallel one queues behind the base's openings on the shared pool), paged by
+                // the caller beside the execution (`cluster_levels::prepare_range_leaf`).
+                LEAF_CENSUS.with(|c| *c.borrow_mut() = Some(census));
+                compile(source)
+            } else {
+                super::compiler::set_paged_marks(census);
+                super::compiler::compile_parallel(source)
+            }
         } else {
             compile(source)
         }

@@ -2129,6 +2129,35 @@ pub(crate) fn page_compiled(
     Ok(t.elapsed().as_secs_f64())
 }
 
+/// PoC (two cards, deferred paging): `program` paged by `order` into a new program: its
+/// instructions copied, every chip's real rows taken through the order by
+/// `compiler::join_slices_paged`'s rule (a chip the order does not cover, or of no width, kept).
+pub(crate) fn paged_copy(program: &compiler::LfmProgram, order: &[Vec<u32>]) -> compiler::LfmProgram {
+    let arr = program.groups.as_array();
+    let paged: Vec<compiler::ColumnGroup> = arr
+        .into_par_iter()
+        .enumerate()
+        .map(|(c, g)| {
+            if g.width == 0 || order[c].len() != g.real_rows {
+                g.clone()
+            } else {
+                permute_group(g, &order[c])
+            }
+        })
+        .collect();
+    let paged: [compiler::ColumnGroup; NUM_CHIPS] =
+        paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
+    compiler::LfmProgram {
+        instrs: program.instrs.clone(),
+        num_addrs: program.num_addrs,
+        arena_schema: program.arena_schema.clone(),
+        public_len: program.public_len,
+        groups: compiler::LfmColumnGroups::from_array(paged),
+        greedy_lean_tail: program.greedy_lean_tail,
+        lean_tail: program.lean_tail,
+    }
+}
+
 /// PoC: drop a kept order (a verifier has no records to gather).
 pub(crate) fn clear_paged() {
     *PAGED.lock().unwrap() = None;
