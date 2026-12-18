@@ -2055,18 +2055,32 @@ fn designb_l2_leaf_rom() {
     let q: u32 = std::env::var("ROM_Q")
         .ok()
         .map_or(15, |v| v.parse().expect("q"));
-    // Grid points: (instruction scale, rounds, tail scale).
-    let mut points: Vec<(f64, Vec<usize>, f64)> = Vec::new();
+    // Grid points: (instruction scale, rounds, tail scale, one chip's table override).
+    type Point = (f64, Vec<usize>, f64, Option<(usize, u32, bool)>);
+    let mut points: Vec<Point> = Vec::new();
     for &s in &ladder {
-        points.push((s, ref_rounds.clone(), 1.0));
-        points.push((1.0, ref_rounds.clone(), s));
+        points.push((s, ref_rounds.clone(), 1.0, None));
+        points.push((1.0, ref_rounds.clone(), s, None));
+    }
+    // `ROM_KIND_SWEEP=1` (default on): every instruction chip alone as one table of 2^h rows, full
+    // and one row short, at every height to its cut: each table kind's term at every height,
+    // padded or not, whatever the block.
+    if std::env::var("ROM_KIND_SWEEP").map_or(true, |v| v != "0") {
+        for (k, &(_, c)) in LFM.iter().enumerate() {
+            let Some(c) = c else { continue };
+            for h in 1..=cuts.log_for(Some(c), cut) {
+                for full in [true, false] {
+                    points.push((1.0, ref_rounds.clone(), 1.0, Some((k, h, full))));
+                }
+            }
+        }
     }
     for n in 0..=3usize {
         for k in 0..(1usize << (full_log - q)) {
             let mut r = vec![full; n];
             r.extend(pieces(k << q));
             if !r.is_empty() {
-                points.push((1.0, r, 1.0));
+                points.push((1.0, r, 1.0, None));
             }
         }
     }
@@ -2079,7 +2093,7 @@ fn designb_l2_leaf_rom() {
             for n in [n0.saturating_sub(1), n0, n0 + 1] {
                 let mut r = vec![full; n];
                 r.push(full >> 1);
-                points.push((a, r, b));
+                points.push((a, r, b, None));
             }
         }
     }
@@ -2104,13 +2118,20 @@ fn designb_l2_leaf_rom() {
                 KEEP_LEGS.with(|x| x.set(true));
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((si, r, ti)) = points.get(i) else {
+                    let Some((si, r, ti, ov)) = points.get(i) else {
                         break;
                     };
                     let ts = tail_at(*ti);
+                    let mut rows = rows;
+                    let mut lfm = lists_at(*si);
+                    if let Some((k, h, full)) = *ov {
+                        let c = LFM[k].1.expect("a chip");
+                        rows.real[c] = if full { 1usize << h } else { (1usize << h) - 1 }.max(1);
+                        lfm[k] = Some(vec![1usize << h]);
+                    }
                     let p1 = CanonPlan {
                         real: rows.real.to_vec(),
-                        lfm: lists_at(*si),
+                        lfm,
                         rounds: Some(r.clone()),
                         heads: Some(ts.heads.clone()),
                         muxes: Some(ts.muxes.clone()),
@@ -2144,6 +2165,17 @@ fn designb_l2_leaf_rom() {
                         build_level_shape(&rows2, rounds2, (stop, 2), last, bound2)
                             .unwrap_or_else(|e| panic!("point {i} L2 shape: {e}"))
                     };
+                    // The L2 natural layout's L3 leg too (the natural arm's upper chain).
+                    if level_more(stop, 2, &nat2) {
+                        let l3 = {
+                            let _g = tf::set_canon(vec![p1.clone()]);
+                            leg(&child_of_build(&plan, &nat2, 2), 3)
+                        };
+                        legs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let (instrs, marks) = l3.prog.expect("kept");
+                        schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                            .unwrap_or_else(|e| panic!("point {i} L3 natural: {e}"));
+                    }
                     for c in &l2cands {
                         let (p2, _, _, _) = canon_plan(2, &rows2, &nat2, &refs[&2], &spec, c);
                         let _g = tf::set_canon(vec![p1.clone(), p2]);
@@ -2163,6 +2195,28 @@ fn designb_l2_leaf_rom() {
             });
         }
     });
+    // Every BLAKE3 block a leg compresses (its length and flags are the row's immediates): chains
+    // of every length to three blocks, with and without the reversed digest, under the leg builder.
+    if std::env::var("ROM_B3").map_or(true, |v| v != "0") {
+        for len in 1..=192usize {
+            for rev in [false, true] {
+                let (instrs, marks, _) = marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
+                    let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
+                    let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
+                    let arena = b.declare_arena(n);
+                    let stream: Vec<_> = (0..n).map(|i| b.hint_felt(arena, i)).collect();
+                    if rev {
+                        let _ = crate::lfm::edsl::blake3_256_with_rev(&mut b, &stream, len);
+                    } else {
+                        let _ = crate::lfm::edsl::blake3_256(&mut b, &stream, len);
+                    }
+                    Ok(b.finish().instrs)
+                });
+                schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                    .unwrap_or_else(|e| panic!("BLAKE3 len {len}: {e}"));
+            }
+        }
+    }
     let held: std::collections::HashSet<u128> = rom
         .lock()
         .unwrap()
