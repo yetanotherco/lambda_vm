@@ -22,44 +22,17 @@ pub(crate) fn on() -> bool {
     std::env::var("ZF_A7_TWOLEAF").is_ok_and(|v| v == "1")
 }
 
-/// ★ The place rule: `[0, k, n]` with `k` the cut that best balances the two leaves' counted rows
-/// (each group's rows by the count pass, summed over chips; ties to the smaller `k`). A function
-/// of the plan's program (its tuple), never of the proof.
+/// ★ The place rule: `[0, k, n]` with `k` the cut that best balances the two leaves' estimated
+/// costs (the plan's per-group costs, [`WhirBlockPlan::costs`]; ties to the smaller `k`). A
+/// function of the plan's program (its tuple), never of the proof. Design A11: the plan's costs,
+/// not a count pass over every group's rows, so the coordinator's leaf 1 is walked at once.
 pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
     let n = plan.num_groups();
     if n < 2 {
         return Err("two leaves need at least two groups".into());
     }
-    // Design A11 (PoC, `ZF_A11_CUTEST=1`): the place rule over the plan's estimated group costs
-    // (no count pass; a function of the tuple all the same). Read by the prover and the key's
-    // derivation alike.
-    let estimated = balanced_cut(plan.costs().iter().map(|&c| c as u64).collect());
-    if std::env::var("ZF_A11_CUTEST").as_deref() == Ok("1") {
-        eprintln!("A11 CUTEST groups={n} k={} (estimated costs)", estimated);
-        return Ok(vec![0, estimated, n]);
-    }
-    let workers = std::thread::available_parallelism().map_or(1, |p| p.get().min(16));
-    // Each part held whole (the counts are the chunked pass's, `count_parts_chunked`); the
-    // chunked pass trips the test build's per-section price.
-    let counts = plan.count_parts_chunked(PartsOf::Closed, workers, None)?;
-    if counts.groups.len() != n {
-        return Err(format!(
-            "the count pass has {} groups, the plan {n}",
-            counts.groups.len()
-        ));
-    }
-    let rows: Vec<u64> = counts
-        .groups
-        .iter()
-        .map(|g| g.rows.iter().map(|&r| r as u64).sum())
-        .collect();
-    let total: u64 = rows.iter().sum();
-    let k = balanced_cut(rows.clone());
-    let left: u64 = rows[..k].iter().sum();
-    eprintln!(
-        "A7 CUTS groups={n} k={k} rows left={left} right={} total={total} (A11 estimated k={estimated})",
-        total - left
-    );
+    let k = balanced_cut(plan.costs().iter().map(|&c| c as u64).collect());
+    eprintln!("A7 CUTS groups={n} k={k} (estimated costs)");
     Ok(vec![0, k, n])
 }
 
@@ -68,8 +41,9 @@ pub(crate) fn cuts(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
 fn balanced_cut(weights: Vec<u64>) -> usize {
     let n = weights.len();
     let total: u64 = weights.iter().sum();
-    // PoC (`ZF_A7_LEFT_PCT`, default 50): leaf 0's (the worker's) target share of the rows, so its
-    // leaf can land before leaf 1's prove ends. Read by the prover and the key's derivation alike.
+    // PoC (`ZF_A7_LEFT_PCT`, default 50): leaf 0's (the worker's) target share of the weights, so
+    // its leaf can land before leaf 1's prove ends. Read by the prover and the key's derivation
+    // alike.
     let pct: u64 = std::env::var("ZF_A7_LEFT_PCT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -507,7 +481,7 @@ fn child_from_shape(
     })
 }
 
-/// Design A11 (PoC, `ZF_A11_JOINEARLY=1`): the worker's leaf shape, sent as soon as its leaf's
+/// Design A11: the worker's leaf shape, sent as soon as its leaf's
 /// build is committed (before its prove), so the coordinator makes the join's program and host
 /// preparation beside both leaves' proves. The leaf's hand-off later carries the same shape; the
 /// coordinator refuses a leaf whose identity is not the one announced here.
@@ -517,12 +491,6 @@ struct LeafShape {
     lfm_chunks: Vec<Vec<usize>>,
     b3l: super::super::b3l_tables::B3lShape,
     roots: Vec<multilinear::whir_commit::Commitment>,
-}
-
-/// The PoC switch for the early join (prover only: the worker announces its leaf's shape, the
-/// coordinator builds the join from it; the proof is the same).
-pub(crate) fn join_early_on() -> bool {
-    std::env::var("ZF_A11_JOINEARLY").is_ok_and(|v| v == "1")
 }
 
 /// The worker's leaf-shape bytes (its committed build's identity and shape).
@@ -624,9 +592,9 @@ pub(super) fn prove_pair_upper(
         .unwrap_or_else(|e| e.into_inner())
         .remove(&key);
     let streaming = predicted.is_some() && stream_wrap;
-    // Design A11 (PoC, `ZF_A11_JOINEARLY=1`): on a miss, the join is made beside both leaves'
-    // proves from the worker's announced leaf shape, and streams as the hit's does.
-    let early = predicted.is_none() && join_early_on();
+    // Design A11: on a miss, the join is made beside both leaves' proves from the worker's
+    // announced leaf shape, and streams as the hit's does.
+    let early = predicted.is_none();
     let streams = streaming || (early && stream_wrap);
     let t = std::time::Instant::now();
     let scoped = std::thread::scope(|scope| -> Result<_, String> {
@@ -728,9 +696,9 @@ pub(super) fn prove_pair_upper(
         let predicted_ref = predicted.as_ref().filter(|_| streaming);
         let tx0 = tx.clone();
         let peer = scope.spawn(move || -> Result<(WlfmChild, WlfmProof, usize, f64), String> {
-            // The worker announces its leaf's shape whenever the word is on (it does not know
-            // whether this end's join is kept): read on a hit too, and only a miss makes from it.
-            let announced = if join_early_on() {
+            // The worker announces its leaf's shape on every proof (it does not know whether
+            // this end's join is kept): read on a hit too, and only a miss makes from it.
+            let announced = {
                 let bytes = exchange.peer_leaf_shape()?;
                 let shape = decode_shape(plan, &bytes)?;
                 let id = shape.artifacts.program_id;
@@ -738,9 +706,7 @@ pub(super) fn prove_pair_upper(
                 if early {
                     let _ = shape_tx.send(shape);
                 }
-                Some(id)
-            } else {
-                None
+                id
             };
             drop(shape_tx);
             let bytes = exchange.peer_leaf()?;
@@ -762,21 +728,19 @@ pub(super) fn prove_pair_upper(
                     start = end;
                 }
             }
-            if let Some(id) = announced {
-                if id != peer_child.artifacts.program_id {
-                    return Err("the worker's leaf is not the one its shape announced".into());
-                }
-                if early && stream_wrap {
-                    let marks = marks_rx
-                        .recv()
-                        .map_err(|_| "the early join was never made".to_string())?;
-                    let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
-                    let mut start = 0usize;
-                    for (i, &end) in marks.iter().enumerate() {
-                        let end = end as usize;
-                        let _ = tx0.send((i, arena[start..end].to_vec()));
-                        start = end;
-                    }
+            if announced != peer_child.artifacts.program_id {
+                return Err("the worker's leaf is not the one its shape announced".into());
+            }
+            if early && stream_wrap {
+                let marks = marks_rx
+                    .recv()
+                    .map_err(|_| "the early join was never made".to_string())?;
+                let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
+                let mut start = 0usize;
+                for (i, &end) in marks.iter().enumerate() {
+                    let end = end as usize;
+                    let _ = tx0.send((i, arena[start..end].to_vec()));
+                    start = end;
                 }
             }
             drop(tx0);

@@ -3330,9 +3330,9 @@ impl Worker<'_> {
                 let build = multilinear::gpu::on_indexed_card(card, false, || {
                     crate::lfm::levels::commit_level(pre, 1)
                 })?;
-                // Design A11 (PoC, `ZF_A11_JOINEARLY=1`): the leaf's shape at once (after this
-                // worker's OpenedAll), so the coordinator makes the join beside both proves.
-                if twoleaf::join_early_on() {
+                // Design A11: the leaf's shape at once (after this worker's OpenedAll), so the
+                // coordinator makes the join beside both proves.
+                {
                     let bytes = twoleaf::encode_shape(&build)?;
                     socket
                         .send(

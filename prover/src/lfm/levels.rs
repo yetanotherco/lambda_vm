@@ -6947,15 +6947,12 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         }
                         return Ok((cached.program, cached.marks, 0.0, 0.0, None, setup));
                     }
-                    // Design A11 (PoC, `ZF_A11_V1BESIDE=1`): leaf 1's admission check is left to
-                    // the validator this level runs beside its execution (joined before level 1
-                    // is handed on), not run once more in the emission.
-                    let beside = std::env::var("ZF_A11_V1BESIDE").as_deref() == Ok("1");
+                    // Design A11: leaf 1's admission check is left to the validator this level
+                    // runs beside its execution (joined before level 1 is handed on), not run once
+                    // more in the emission.
                     let made = on_program_pool(pool, || {
                         #[cfg(feature = "parallel")]
-                        super::xstore::set_validate_beside(beside);
-                        #[cfg(not(feature = "parallel"))]
-                        let _ = beside;
+                        super::xstore::set_validate_beside(true);
                         let made = twoleaf::leaf_programmed(plan, &cuts, 1);
                         #[cfg(feature = "parallel")]
                         super::xstore::set_validate_beside(false);
