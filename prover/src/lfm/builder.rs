@@ -364,6 +364,13 @@ impl LfmBuilder {
     /// Pushes one instruction; a counting builder ([`Self::count_from_here`])
     /// seals and counts what it holds whenever it holds a chunk's worth.
     fn push_instr(&mut self, instr: Instr) {
+        // Walk census (r3d): a stripped builder only counts what it is asked to push.
+        #[cfg(test)]
+        if census_hook::strip() {
+            drop(instr);
+            census_hook::bump_stripped();
+            return;
+        }
         self.instrs.push(instr);
         census_hook::bump();
         #[cfg(feature = "parallel")]
@@ -579,6 +586,10 @@ impl LfmBuilder {
     fn alloc(&mut self) -> Addr {
         let addr = Addr(self.next_addr);
         self.next_addr += 1;
+        #[cfg(test)]
+        if census_hook::strip() {
+            return addr;
+        }
         // Keeps `read_counts` exactly as long as the address space, which is
         // what lets `read` index instead of hash.
         self.read_counts.push(0);
@@ -586,6 +597,10 @@ impl LfmBuilder {
     }
 
     fn read(&mut self, addr: Addr) {
+        #[cfg(test)]
+        if census_hook::strip() {
+            return;
+        }
         match addr.0.checked_sub(self.base) {
             Some(k) => self.read_counts[k as usize] += 1,
             None => *self.outside.entry(addr.0).or_insert(0) += 1,
@@ -1431,7 +1446,12 @@ pub(crate) mod census_hook {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, _label, _enter)));
         }
+        #[cfg(test)]
+        if TIMED.with(|o| o.get()) {
+            walk::scope(_label, _enter);
+        }
     }
+
     pub(crate) struct Scope(&'static str);
     impl Scope {
         #[inline(always)]
@@ -1444,6 +1464,121 @@ pub(crate) mod census_hook {
         #[inline(always)]
         fn drop(&mut self) {
             mark(self.0, false);
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Walk census (r3d): `push_instr`, `alloc`'s read-count slot and `read` do nothing but
+        /// count; the emitter's own walk and host work run as before.
+        pub(crate) static STRIP: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
+        /// Walk census: time every scope (innermost time, exclusive time per label).
+        pub(crate) static TIMED: Cell<bool> = const { Cell::new(false) };
+        /// Walk census: nanoseconds inside `Shapes::build` while set.
+        pub(crate) static SHAPES_NS: Cell<u64> = const { Cell::new(0) };
+        pub(crate) static SHAPES_N: Cell<u64> = const { Cell::new(0) };
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn strip() -> bool {
+        STRIP.with(|s| s.get())
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(crate) fn bump_stripped() {
+        STRIPPED.with(|n| n.set(n.get() + 1));
+        bump();
+    }
+
+    /// Walk census: `Shapes::build`'s time, summed while the timer lives.
+    #[cfg(test)]
+    pub(crate) struct ShapesTimer(std::time::Instant);
+    #[cfg(test)]
+    impl ShapesTimer {
+        pub(crate) fn new() -> Self {
+            ShapesTimer(std::time::Instant::now())
+        }
+    }
+    #[cfg(test)]
+    impl Drop for ShapesTimer {
+        fn drop(&mut self) {
+            let ns = self.0.elapsed().as_nanos() as u64;
+            SHAPES_NS.with(|t| t.set(t.get() + ns));
+            SHAPES_N.with(|t| t.set(t.get() + 1));
+        }
+    }
+
+    /// Walk census: per-scope timing. An innermost scope (no scope entered inside it) adds its
+    /// time to `INNER`; every scope adds its exclusive time (its own minus its children's) to its
+    /// label.
+    #[cfg(test)]
+    pub(crate) mod walk {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::time::Instant;
+        pub(crate) struct Frame {
+            label: &'static str,
+            t0: Instant,
+            kids_ns: u64,
+            has_kid: bool,
+        }
+        #[derive(Default, Clone, Copy, Debug)]
+        pub(crate) struct LabelTime {
+            /// Times entered.
+            pub(crate) n: u64,
+            /// Exclusive nanoseconds.
+            pub(crate) excl_ns: u64,
+            /// Entries that were innermost, and their time.
+            pub(crate) inner_n: u64,
+            pub(crate) inner_ns: u64,
+        }
+        #[derive(Default)]
+        pub(crate) struct State {
+            pub(crate) stack: Vec<Frame>,
+            pub(crate) labels: HashMap<&'static str, LabelTime>,
+            pub(crate) inner_ns: u64,
+            pub(crate) inner_n: u64,
+        }
+        thread_local! {
+            pub(crate) static STATE: RefCell<State> = RefCell::new(State::default());
+        }
+        pub(crate) fn scope(label: &'static str, enter: bool) {
+            STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                if enter {
+                    if let Some(p) = s.stack.last_mut() {
+                        p.has_kid = true;
+                    }
+                    s.stack.push(Frame {
+                        label,
+                        t0: Instant::now(),
+                        kids_ns: 0,
+                        has_kid: false,
+                    });
+                } else {
+                    let f = s.stack.pop().expect("balanced scopes");
+                    let ns = f.t0.elapsed().as_nanos() as u64;
+                    debug_assert_eq!(f.label, label);
+                    if let Some(p) = s.stack.last_mut() {
+                        p.kids_ns += ns;
+                    }
+                    if !f.has_kid {
+                        s.inner_ns += ns;
+                        s.inner_n += 1;
+                    }
+                    let e = s.labels.entry(f.label).or_default();
+                    e.n += 1;
+                    e.excl_ns += ns.saturating_sub(f.kids_ns);
+                    if !f.has_kid {
+                        e.inner_n += 1;
+                        e.inner_ns += ns;
+                    }
+                }
+            });
+        }
+        pub(crate) fn take() -> State {
+            STATE.with(|s| std::mem::take(&mut *s.borrow_mut()))
         }
     }
 }
