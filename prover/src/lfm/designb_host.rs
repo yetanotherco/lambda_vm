@@ -52,10 +52,63 @@ const W_EXT0: u32 = 3;
 const L0: u64 = 1 << 40;
 const X0: u64 = 1 << 42;
 const SPAN: u64 = 1 << 24;
+/// Rule 1 (value slots): a `Const` row that is not a release constant carries its four value lanes
+/// as words. In the relocated copies its lane `j` of slot `k` holds `VB + 4k + j` (copy a) and
+/// `VB + 4k + j + VMOVE` (copy b), so its cells move by `VMOVE`.
+const VB: u64 = 1 << 50;
+const VMOVE: u64 = 16;
+/// Rule 1 on (the default); the census turns it off to compare.
+static VALUE_SLOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn value_slots() -> bool {
+    VALUE_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// `b` is repeat `q` of an affine word from `a` by `d`, in the integers and in the field.
+fn aff(a: u64, b: u64, d: i64, q: i64) -> bool {
+    (b as i64).wrapping_sub(a as i64) == d.wrapping_mul(q)
+        && ((a < 1 << 62 && b < 1 << 62) || FE::from(b) == FE::from(a) + fe_i64(d) * fe_i64(q))
+}
 const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP",
     "CAP_READ", "B2L",
 ];
+
+/// A gap's label: its scope's, then the sibling scope it follows (`^` at the start).
+fn gap_label(parent: &'static str, prev: &'static str) -> &'static str {
+    static NAMES: Mutex<Option<HashMap<(&'static str, &'static str), &'static str>>> =
+        Mutex::new(None);
+    let mut g = NAMES.lock().unwrap();
+    *g.get_or_insert_with(HashMap::new)
+        .entry((parent, prev))
+        .or_insert_with(|| Box::leak(format!("{parent}>{prev}").into_boxed_str()))
+}
+
+/// An instruction kind histogram of `seg` (a diagnostic of new bodies).
+fn kinds(seg: &[Instr]) -> String {
+    let mut h: std::collections::BTreeMap<&'static str, usize> = Default::default();
+    for i in seg {
+        let k = match i {
+            Instr::Const { .. } => "const",
+            Instr::BaseAlu { .. } => "balu",
+            Instr::ExtAlu { .. } => "xalu",
+            Instr::Select { .. } => "sel",
+            Instr::Mux { .. } => "mux",
+            Instr::CapTable(_) => "cap",
+            Instr::CapRead { .. } => "capr",
+            Instr::BitDec { .. } => "bitdec",
+            Instr::Hint { .. } => "hint",
+            Instr::Pack { .. } => "pack",
+            Instr::Unpack { .. } => "unpack",
+            Instr::B3l(_) => "b3l",
+            Instr::B2l(_) => "b2l",
+            Instr::Public { .. } => "pub",
+        };
+        *h.entry(k).or_default() += 1;
+    }
+    h.iter()
+        .map(|(k, n)| format!("{k}{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 fn canon(x: &FE) -> u64 {
     GoldilocksField::canonical(x.value())
@@ -311,8 +364,32 @@ fn derive(
     let a_lo = wr.first().copied().unwrap_or(0);
     let mut ext_map = HashMap::new();
     let mut ext = Vec::new();
-    let na = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 0, 0);
-    let nb = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 1, 2);
+    let mut na = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 0, 0);
+    let mut nb = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 1, 2);
+    // Rule 1: the value lanes of a constant row that is not a release constant are words.
+    let mut vals: Vec<u64> = Vec::new();
+    if value_slots() {
+        let mut k = 0u64;
+        for ((ins, a), b) in seg.iter().zip(&mut na).zip(&mut nb) {
+            if let (
+                Instr::Const { out, value, .. },
+                Instr::Const { value: va, .. },
+                Instr::Const { value: vb, .. },
+            ) = (ins, a, b)
+            {
+                if out.0 == 0 || absolute.get(out.0 as usize).copied().unwrap_or(false) {
+                    continue;
+                }
+                for j in 0..4 {
+                    vals.push(canon(&value[j]));
+                    va[j] = FE::from(VB + 4 * k + j as u64);
+                    vb[j] = FE::from(VB + 4 * k + j as u64 + VMOVE);
+                }
+                k += 1;
+            }
+        }
+    }
+    let w_val0 = W_EXT0 + ext.len() as u32;
     let ga = compiler::emit_rows(&na, 0, 0).take_groups();
     let gb = compiler::emit_rows(&nb, 4, 8).take_groups();
     let (aa, ab) = (ga.as_array(), gb.as_array());
@@ -346,6 +423,7 @@ fn derive(
                 2 => ((va - X0) % SPAN, W_EXT0 + ((va - X0) / SPAN) as u32),
                 4 => (va, W_B3),
                 8 => (va, W_B2),
+                VMOVE => (0, w_val0 + (va - VB) as u32),
                 d => panic!("{label}: chip {c} col {col}: a cell moved by {d}, not a word"),
             };
             h.u(v);
@@ -358,6 +436,7 @@ fn derive(
     }
     let mut words = vec![a_lo, b3 as u64, b2 as u64];
     words.extend_from_slice(&ext);
+    words.extend_from_slice(&vals);
     let body = Body {
         rows,
         width,
@@ -380,6 +459,10 @@ pub(crate) struct Derived {
     pub(crate) words_total: u64,
     pub(crate) new_bodies: usize,
     pub(crate) new_instrs: u64,
+    /// New bodies per scope label: (label, bodies, instructions), largest first.
+    pub(crate) new_by: Vec<(&'static str, usize, u64)>,
+    /// The largest new bodies: label, instructions, kinds.
+    pub(crate) new_detail: Vec<String>,
 }
 
 /// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
@@ -553,6 +636,8 @@ pub(crate) fn schedule_of(
         }
     }
     let new = Mutex::new((0usize, 0u64));
+    let new_by = Mutex::new(HashMap::<&'static str, (usize, u64)>::new());
+    let new_detail = Mutex::new(Vec::<(u32, String)>::new());
     let der = |lo: usize, hi: usize, label: &'static str| {
         derive(
             &instrs[lo..hi],
@@ -563,6 +648,26 @@ pub(crate) fn schedule_of(
             label,
         )
     };
+    // A gap's runs of hints are cut one hint a leaf (a hint is a call: it advances the address
+    // and the arena cursor by one); the rest of the gap stays one leaf per run.
+    let gap = |lo: usize, hi: usize| -> Vec<(usize, usize, bool)> {
+        let mut v = Vec::new();
+        let mut i = lo;
+        while i < hi {
+            if matches!(instrs[i], Instr::Hint { .. }) {
+                v.push((i, i + 1, true));
+                i += 1;
+            } else {
+                let mut j = i + 1;
+                while j < hi && !matches!(instrs[j], Instr::Hint { .. }) {
+                    j += 1;
+                }
+                v.push((i, j, false));
+                i = j;
+            }
+        }
+        v
+    };
     let leaf = |lo: usize, hi: usize, label: &'static str| -> (usize, u128, Vec<u64>) {
         let (h, words, body) = der(lo, hi, label);
         let mut r = rom.lock().unwrap();
@@ -570,6 +675,14 @@ pub(crate) fn schedule_of(
             let mut n = new.lock().unwrap();
             n.0 += 1;
             n.1 += body.n_instrs as u64;
+            let mut nb = new_by.lock().unwrap();
+            let e = nb.entry(label).or_default();
+            e.0 += 1;
+            e.1 += body.n_instrs as u64;
+            new_detail
+                .lock()
+                .unwrap()
+                .push((body.n_instrs, format!("{label}#{} [{}]", body.n_instrs, kinds(&instrs[lo..hi]))));
             r.insert(h, Some(Arc::new(body)));
         }
         (lo, h, words)
@@ -583,9 +696,16 @@ pub(crate) fn schedule_of(
         rom: &Rom,
         der: &(dyn Fn(usize, usize, &'static str) -> (u128, Vec<u64>, Body) + Sync),
         leaf: &(dyn Fn(usize, usize, &'static str) -> (usize, u128, Vec<u64>) + Sync),
+        gap: &(dyn Fn(usize, usize) -> Vec<(usize, usize, bool)> + Sync),
         new: &Mutex<(usize, u64)>,
         _p: std::marker::PhantomData<&'a ()>,
     ) -> Vec<(usize, u128, Vec<u64>)> {
+        let gap_leaves = |lo: usize, hi: usize, label: &'static str| {
+            gap(lo, hi)
+                .into_iter()
+                .map(|(a, z, h)| leaf(a, z, if h { "hint" } else { label }))
+                .collect::<Vec<_>>()
+        };
         let n = &nodes[id];
         if n.hi == n.lo {
             return Vec::new();
@@ -621,6 +741,7 @@ pub(crate) fn schedule_of(
                     rom,
                     der,
                     leaf,
+                    gap,
                     new,
                     std::marker::PhantomData,
                 )
@@ -628,19 +749,21 @@ pub(crate) fn schedule_of(
             .collect();
         let mut out = Vec::new();
         let mut at = n.lo;
+        let mut prev: &'static str = "^";
         for (&k, ko) in n.kids.iter().zip(kids) {
             let kn = &nodes[k];
             if kn.hi == kn.lo {
                 continue;
             }
             if kn.lo > at {
-                out.push(leaf(at, kn.lo, n.label));
+                out.extend(gap_leaves(at, kn.lo, gap_label(n.label, prev)));
             }
             out.extend(ko);
             at = kn.hi;
+            prev = kn.label;
         }
         if n.hi > at {
-            out.push(leaf(at, n.hi, n.label));
+            out.extend(gap_leaves(at, n.hi, gap_label(n.label, prev)));
         }
         out
     }
@@ -653,6 +776,7 @@ pub(crate) fn schedule_of(
         rom,
         &der,
         &leaf,
+        &gap,
         &new,
         std::marker::PhantomData,
     );
@@ -691,25 +815,27 @@ pub(crate) fn schedule_of(
             let mut count = 1usize;
             let mut stride: Vec<i64> = vec![0; w0.len()];
             if i + 1 < idx.len() && per[idx[i + 1]].0 == *h {
-                stride = per[idx[i + 1]]
+                let d: Vec<i64> = per[idx[i + 1]]
                     .1
                     .iter()
                     .zip(w0)
                     .map(|(b, a)| (*b as i64).wrapping_sub(*a as i64))
                     .collect();
-                count = 2;
-                while i + count < idx.len()
-                    && per[idx[i + count]].0 == *h
-                    && per[idx[i + count]]
-                        .1
-                        .iter()
+                let fits = |q: usize, ws: &[u64]| {
+                    ws.iter()
                         .zip(w0)
-                        .zip(&stride)
-                        .all(|((b, a), d)| {
-                            (*b as i64).wrapping_sub(*a as i64) == d.wrapping_mul(count as i64)
-                        })
-                {
-                    count += 1;
+                        .zip(&d)
+                        .all(|((b, a), d)| aff(*a, *b, *d, q as i64))
+                };
+                if fits(1, &per[idx[i + 1]].1) {
+                    stride = d.clone();
+                    count = 2;
+                    while i + count < idx.len()
+                        && per[idx[i + count]].0 == *h
+                        && fits(count, &per[idx[i + count]].1)
+                    {
+                        count += 1;
+                    }
                 }
             }
             *wt += w0.len() as u64;
@@ -817,6 +943,16 @@ pub(crate) fn schedule_of(
     }
     drop(r);
     let (new_bodies, new_instrs) = *new.lock().unwrap();
+    let mut new_by: Vec<(&'static str, usize, u64)> = new_by
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|(l, (n, i))| (l, n, i))
+        .collect();
+    new_by.sort_by_key(|x| std::cmp::Reverse(x.2));
+    let mut new_detail = new_detail.into_inner().unwrap();
+    new_detail.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let new_detail: Vec<String> = new_detail.into_iter().take(8).map(|x| x.1).collect();
     Ok(Derived {
         sched: Schedule {
             entries,
@@ -831,6 +967,8 @@ pub(crate) fn schedule_of(
         words_total,
         new_bodies,
         new_instrs,
+        new_by,
+        new_detail,
     })
 }
 
@@ -1510,6 +1648,170 @@ mod tests {
         assert!(
             fails.is_empty(),
             "blocks whose evaluation differs: {fails:?}"
+        );
+    }
+
+    fn read_jobs() -> Vec<(u64, String, String)> {
+        let jobs = std::fs::read_to_string(std::env::var("DBH_JOBS").expect("DBH_JOBS")).unwrap();
+        jobs.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (f[0].parse().unwrap(), f[1].to_string(), f[2].to_string())
+            })
+            .collect()
+    }
+
+    /// Runs `f` on every job, `workers` at a time; results in job order.
+    fn run_jobs<T: Send>(
+        jobs: &[(u64, String, String)],
+        workers: usize,
+        f: &(dyn Fn(u64, &[u8], &std::path::Path) -> T + Sync),
+    ) -> Vec<T> {
+        let elfs: Mutex<HashMap<String, Arc<Vec<u8>>>> = Mutex::new(HashMap::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let outs: Mutex<Vec<(usize, T)>> = Mutex::new(Vec::new());
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if i >= jobs.len() {
+                            break;
+                        }
+                        let (block, elf, proof) = &jobs[i];
+                        let elf = {
+                            let mut m = elfs.lock().unwrap();
+                            m.entry(elf.clone())
+                                .or_insert_with(|| Arc::new(std::fs::read(elf).expect("elf")))
+                                .clone()
+                        };
+                        let o = f(*block, &elf, std::path::Path::new(proof));
+                        outs.lock().unwrap().push((i, o));
+                    }
+                });
+            }
+        });
+        let mut v = outs.into_inner().unwrap();
+        v.sort_by_key(|x| x.0);
+        v.into_iter().map(|x| x.1).collect()
+    }
+
+    fn by_label(v: &[(&'static str, usize, u64)], top: usize) -> String {
+        v.iter()
+            .take(top)
+            .map(|(l, n, i)| format!("{l}:{n}/{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Held-out closure of the ROM: learn on the first `DBH_LEARN` jobs (default 60), then count
+    /// per held-out job the bodies the frozen ROM lacks and their instructions (each new body once
+    /// a block). `DBH_VALSLOTS=0` turns rule 1 (value slots) off. `DBH_WORKERS` (default 8).
+    #[test]
+    #[ignore = "design B ROM closure census: needs DBH_JOBS; box CPU only"]
+    fn designb_host_close() {
+        let jobs = read_jobs();
+        let learn: usize = std::env::var("DBH_LEARN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60)
+            .min(jobs.len());
+        let workers: usize = std::env::var("DBH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let slots = std::env::var("DBH_VALSLOTS").map_or(true, |v| v != "0");
+        VALUE_SLOTS.store(slots, std::sync::atomic::Ordering::Relaxed);
+        let mask = mult_mask();
+        let rom: Rom = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        println!("DBH CLOSE value slots {slots}, learn {learn} of {} jobs", jobs.len());
+        run_jobs(&jobs[..learn], workers, &|block, elf, path| {
+            let st = statement_of(path);
+            let d = schedule_of(elf, &st, &rom, &mask, true).expect("schedule_of");
+            println!(
+                "DBH LEARN {block}: instrs {} segs {} entries {} words {} new {} ({} instrs) | {}",
+                d.instrs.len(),
+                d.segs,
+                d.sched.entries.len(),
+                d.words_total,
+                d.new_bodies,
+                d.new_instrs,
+                by_label(&d.new_by, 6)
+            );
+        });
+        let frozen: HashMap<u128, Option<Arc<Body>>> = rom.lock().unwrap().clone();
+        let held: Vec<&Arc<Body>> = frozen.values().flatten().collect();
+        let mut fam: HashMap<&'static str, (usize, u64)> = HashMap::new();
+        for b in &held {
+            let e = fam.entry(b.label).or_default();
+            e.0 += 1;
+            e.1 += b.n_instrs as u64;
+        }
+        let mut fam: Vec<(&'static str, usize, u64)> =
+            fam.into_iter().map(|(l, (n, i))| (l, n, i)).collect();
+        fam.sort_by_key(|x| std::cmp::Reverse(x.2));
+        let rom_instrs: u64 = held.iter().map(|b| b.n_instrs as u64).sum();
+        let rom_cells: u64 = held.iter().map(|b| b.cells() as u64).sum();
+        println!(
+            "DBH ROM after learning: bodies {} instrs {rom_instrs} cells {rom_cells} ({:.1} MB at 12 B) | \
+             learn {:.0}s | families {}",
+            held.len(),
+            rom_cells as f64 * 12.0 / 1e6,
+            t0.elapsed().as_secs_f64(),
+            by_label(&fam, 20)
+        );
+        let tested = run_jobs(&jobs[learn..], workers, &|block, elf, path| {
+            let st = statement_of(path);
+            let local: Rom = Mutex::new(frozen.clone());
+            hook::POOL_MISSES.with(|m| m.borrow_mut().clear());
+            let d = schedule_of(elf, &st, &local, &mask, true).expect("schedule_of");
+            let misses = hook::POOL_MISSES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            let mut mv: Vec<(String, u64)> = misses.into_iter().collect();
+            mv.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let total: u64 = mv.iter().map(|x| x.1).sum();
+            println!(
+                "DBH MISSES {block}: {total} | {}",
+                mv.iter()
+                    .take(8)
+                    .map(|(k, n)| format!("{k}={n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            if !d.new_detail.is_empty() {
+                println!("DBH NEWBODIES {block}: {}", d.new_detail.join(" | "));
+            }
+            println!(
+                "DBH TEST {block}: instrs {} entries {} words {} E+W {} new {} ({} instrs) | {}{}",
+                d.instrs.len(),
+                d.sched.entries.len(),
+                d.words_total,
+                d.sched.entries.len() as u64 + d.words_total,
+                d.new_bodies,
+                d.new_instrs,
+                by_label(&d.new_by, 8),
+                if d.new_instrs == 0 { " CLOSED" } else { "" }
+            );
+            (block, d.new_instrs, d.sched.entries.len() as u64 + d.words_total)
+        });
+        let n = tested.len();
+        let zero = tested.iter().filter(|t| t.1 == 0).count();
+        let mut ni: Vec<f64> = tested.iter().map(|t| t.1 as f64).collect();
+        let mut ew: Vec<f64> = tested.iter().map(|t| t.2 as f64).collect();
+        let maxb = tested.iter().max_by_key(|t| t.1).map(|t| t.0).unwrap_or(0);
+        let pass = n > 0 && zero * 100 >= 95 * n && pct(&mut ni.clone(), 1.0) <= 3000.0;
+        println!(
+            "DBH CLOSE SUMMARY value slots {slots}: tested {n}, closed (0 new) {zero} ({:.1} %) | new instrs p50 \
+             {:.0} p90 {:.0} max {:.0} (block {maxb}) | E+W p50 {:.0} max {:.0} | {} | {:.0}s",
+            100.0 * zero as f64 / n.max(1) as f64,
+            pct(&mut ni, 0.5),
+            pct(&mut ni, 0.9),
+            pct(&mut ni, 1.0),
+            pct(&mut ew, 0.5),
+            pct(&mut ew, 1.0),
+            if pass { "PASS" } else { "FAIL" },
+            t0.elapsed().as_secs_f64()
         );
     }
 }
