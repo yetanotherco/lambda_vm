@@ -77,7 +77,7 @@ meta def exportKeccakRc : IO Unit := do
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
-    "COMMIT", "KECCAK_RC", "BYTE_ALU", "ALU"]
+    "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES", "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
   IO.println "wrote export/bus_ids.json"

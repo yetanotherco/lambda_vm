@@ -1076,8 +1076,8 @@ fn lean_diff_keccak_round() {
     };
     // The model is `LeanLocal`, the form `block_whir::format::B3_BASE_KECCAK_RND` pins on the
     // BLAKE3 base: the lean list with each `AreBytes` send on `LocalAreBytes` and each
-    // `ByteAlu` send on `LocalByteAlu`. `bus_interactions()` is `Full`, which the prover uses
-    // only when a caller names it, so comparing against that would check the wrong list.
+    // `ByteAlu` send on `LocalByteAlu`, which `BlockFormat::DEFAULT` runs. `bus_interactions()`
+    // is `Full`, the whole-run builder's form, so comparing against it would check another list.
     let bus_interactions = || bus_interactions_for(KeccakRndForm::LeanLocal);
     use executor::vm::instruction::execution::keccak_f1600;
 
@@ -1127,7 +1127,7 @@ fn lean_diff_keccak_round() {
         cols::NUM_COLUMNS,
         &honest,
     );
-    // The Lean model is the `LeanLocal` form, the one the block presets pin, so both sides
+    // The Lean model is the `LeanLocal` form, the one `BlockFormat::DEFAULT` runs, so both sides
     // carry the same 1,011 interactions and agree exactly. Comparing it against `Full`'s
     // 1,031 would leave twenty Rust-only interactions here, not Lean-only ones.
     assert!(

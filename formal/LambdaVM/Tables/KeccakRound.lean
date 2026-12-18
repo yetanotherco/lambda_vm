@@ -5,7 +5,6 @@ public import LambdaVM.Buses.Keccak
 public import LambdaVM.Tables.Bitwise
 public import LambdaVM.Tables.LocalBytes
 public import LambdaVM.Templates.IsBit
-public import LambdaVM.Templates.IsByte
 public import Clean.Air.CountedChannel
 public import Clean.Circuit.Loops
 
@@ -22,14 +21,15 @@ an order of magnitude past every other chip of this model. The arithmetic is in
 
 `keccak_rnd.rs` builds its interaction list under a `KeccakRndForm`, and the three forms
 differ in **that list only**: `KeccakRndConstraints::eval` does not take the form, the column
-layout does not move, and neither does trace generation. This file is `Full`, the type's
-`Default` and the form of every build outside the block format, for one reason: its receivers
-are `ARE_BYTES` and `BYTE_ALU`, which the model already carries. `Lean` drops the twenty
-`ARE_BYTES` checks on `Cxz_left` (1,011 interactions), and `KeccakRoundCore.cxzLeft_byte_of_theta`
-is the proof that they are implied, so moving to it costs no soundness. `LeanLocal` sends the
-same lookups to `LOCAL_ARE_BYTES` and `LOCAL_BYTE_ALU`, received by `LOCAL_BYTES`
-(`prover/src/tables/local_bytes.rs`, 549 lines), which is not modelled -- under it the chip
-would push messages nothing pulls, the vacuity `Ensembles/DvrmStaged.lean` exists to avoid.
+layout does not move, and neither does trace generation. This file is `LeanLocal`. `Lean`
+drops the twenty `ARE_BYTES` checks on `Cxz_left` that `Full` sends, leaving 1,011
+interactions, and `KeccakRoundCore.cxzLeft_byte_of_theta` is the proof that they are implied;
+`LeanLocal` is that list with every `ARE_BYTES` lookup sent to `LOCAL_ARE_BYTES` and every
+`BYTE_ALU` lookup to `LOCAL_BYTE_ALU`, both received by `LOCAL_BYTES` (`Tables/LocalBytes.lean`).
+It is the form the block format runs by default -- `BlockFormat::DEFAULT`, what `cli prove`
+proves, through `block_whir::format::B3_BASE_KECCAK_RND`. `Full` is the type's `#[default]`
+and still what the whole-run builder uses; it differs from this file only in which channels
+the lookups name and in the twenty extra checks.
 
 ## Which spec
 
@@ -58,13 +58,12 @@ constraints instead, so what the two proofs share is that structure and not the 
 The chip is in **no ensemble**, and that is deliberate rather than pending. Its `KECCAK` push
 is answered by `keccak_w.rs`, the sponge, which is not modelled; putting this chip in an
 ensemble on its own would push messages nothing pulls, and a balanced witness would then force
-`μ = 0` on every row and make all three row theorems vacuous. That is the defect
+`μ = 0` on every row and make the row theorem vacuous. That is the defect
 `Ensembles/DvrmStaged.lean` records having had. An ensemble is worth building once the sponge
 has a model to pull against.
 -/
 
 namespace LambdaVM.KECCAK_ROUND
-open Bitwise (ByteAlu AreBytes)
 open KeccakRoundCore (rho rnc rbc)
 
 /-! ## Columns
@@ -96,7 +95,7 @@ deriving ProvableStruct
 
 /-! ## The `cols::` index helpers
 
-Four of the eleven vectors -- `theta`, `rot_left`, `rot_right`, `chi_ands` and `chi` -- share
+Five of the row's vectors -- `theta`, `rot_left`, `rot_right`, `chi_ands` and `chi` -- share
 `cols::theta`'s shape, so `laneIdx` serves them all. -/
 
 /-- `cols::start(x, y, b) - cols::START`, and the same offset for `theta`, `rot_left`,
@@ -178,7 +177,7 @@ functions, so the order within a group is free; what is not free is the set, and
 `(x, y, b)` decoding of each index below is what fixes it.
 -/
 
-/-- The 160 `BYTE_ALU[XOR]` of the parity chain: stage `0` folds `start[x][0]` with
+/-- The 160 `LOCAL_BYTE_ALU[XOR]` of the parity chain: stage `0` folds `start[x][0]` with
 `start[x][1]`, each later stage folds in one more lane (`keccak_rnd.rs:758`). -/
 def cxzChain : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 160 :=
   Vector.ofFn fun i : Fin 160 =>
@@ -193,7 +192,7 @@ def cxzChain : Vector (Expression (F p) × Expression (F p) × Expression (F p))
 -- soundness proof derives the same bound from the `D` operands and the θ identity, which is
 -- what `keccak_rnd.rs:819` claims when it drops them.
 
-/-- The 40 `BYTE_ALU[XOR]` of `D[x] = C[(x-1) % 5] ⊕ rotated_C[(x+1) % 5]`. The second
+/-- The 40 `LOCAL_BYTE_ALU[XOR]` of `D[x] = C[(x-1) % 5] ⊕ rotated_C[(x+1) % 5]`. The second
 operand is virtual: `rotatedCAt` recombines it from `Cxz_left` and a carry bit. -/
 def dxzOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 40 :=
   Vector.ofFn fun i : Fin 40 =>
@@ -201,7 +200,7 @@ def dxzOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 4
     let b := i.val % 8
     (cxzAt r ((x + 4) % 5) 3 b, rotatedCAt r ((x + 1) % 5) b, dxzAt r x b)
 
-/-- The 200 `BYTE_ALU[XOR]` of `theta[x][y] = start[x][y] ⊕ D[x]`. -/
+/-- The 200 `LOCAL_BYTE_ALU[XOR]` of `theta[x][y] = start[x][y] ⊕ D[x]`. -/
 def thetaOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 200 :=
   Vector.ofFn fun i : Fin 200 =>
     let x := i.val / 40
@@ -209,12 +208,12 @@ def thetaOps : Vector (Expression (F p) × Expression (F p) × Expression (F p))
     let b := i.val % 8
     (startAt r x y b, dxzAt r x b, thetaAt r x y b)
 
-/-- The 200 `ARE_BYTES` pairs of ρ, one per `(rot_left, rot_right)` byte. `laneIdx` is a
+/-- The 200 `LOCAL_ARE_BYTES` pairs of ρ, one per `(rot_left, rot_right)` byte. `laneIdx` is a
 bijection onto `[0, 200)`, so walking the raw index covers every lane and byte once. -/
 def rotPairs : Vector (Expression (F p) × Expression (F p)) 200 :=
   Vector.ofFn fun i : Fin 200 => (vget r.rotLeft i.val, vget r.rotRight i.val)
 
-/-- The 200 `BYTE_ALU[AND]` of χ:
+/-- The 200 `LOCAL_BYTE_ALU[AND]` of χ:
 `chi_ands[x][y] = (255 - pi[(x+1) % 5][y]) ∧ pi[(x+2) % 5][y]`. -/
 def chiAndOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 200 :=
   Vector.ofFn fun i : Fin 200 =>
@@ -223,7 +222,7 @@ def chiAndOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)
     let b := i.val % 8
     (255 - piAt r ((x + 1) % 5) y b, piAt r ((x + 2) % 5) y b, chiAndsAt r x y b)
 
-/-- The 200 `BYTE_ALU[XOR]` of `chi[x][y] = pi[x][y] ⊕ chi_ands[x][y]`. -/
+/-- The 200 `LOCAL_BYTE_ALU[XOR]` of `chi[x][y] = pi[x][y] ⊕ chi_ands[x][y]`. -/
 def chiXorOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 200 :=
   Vector.ofFn fun i : Fin 200 =>
     let x := i.val / 40
@@ -231,7 +230,7 @@ def chiXorOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)
     let b := i.val % 8
     (piAt r x y b, chiAndsAt r x y b, chiAt r x y b)
 
-/-- The 8 `BYTE_ALU[XOR]` of ι: `iota = chi[0][0] ⊕ rc`, the only lane the round constant
+/-- The 8 `LOCAL_BYTE_ALU[XOR]` of ι: `iota = chi[0][0] ⊕ rc`, the only lane the round constant
 touches. -/
 def iotaOps : Vector (Expression (F p) × Expression (F p) × Expression (F p)) 8 :=
   Vector.ofFn fun i : Fin 8 => (chiAt r 0 0 i.val, vget r.rc i.val, vget r.iota i.val)
@@ -282,7 +281,7 @@ def rhoShifts : Vector (Expression (F p)) 100 :=
 
 /-! ## The circuit -/
 
-/-- `BYTE_ALU`, `ARE_BYTES` and the two chip buses, with pulls of multiplicity up to `muMax`.
+/-- `LOCAL_BYTE_ALU`, `LOCAL_ARE_BYTES` and the two chip buses, with pulls of multiplicity up to `muMax`.
 `μ` is a bit here, so `pullIf` would do; `Buses/Canonical.lean` is why it is not used. -/
 abbrev ByteAluC : RawChannel (F p) := LocalBytes.LocalByteAlu.counted muMax
 abbrev KeccakRcC : RawChannel (F p) := KeccakRc.channel.counted muMax
@@ -483,7 +482,7 @@ theorem byteRowIdx_lt {x b : ℕ} (hx : x < 5) (hb : b < 8) : byteRowIdx x b < 4
 theorem cxzRightIdx_lt {x hw : ℕ} (hx : x < 5) (hhw : hw < 4) : cxzRightIdx x hw < 20 := by
   simp only [cxzRightIdx]; omega
 
-/-- Eight byte XORs are one lane XOR. Seven of the nine `BYTE_ALU` groups end here. The
+/-- Eight byte XORs are one lane XOR. Seven of the nine `LOCAL_BYTE_ALU` groups end here. The
 byte functions are instantiated before `laneOf` is unfolded: going the other way leaves
 `(fun b => _) 0` redexes that `rw` spends its whole heartbeat budget on. -/
 theorem laneOf_xor {m n k : ℕ} {u : Vector (F p) m} {v : Vector (F p) n} {w : Vector (F p) k}
@@ -603,11 +602,11 @@ theorem dec100 {x y hw : ℕ} (_hx : x < 5) (hy : y < 5) (hhw : hw < 4) :
 
 /-! ### Reading one lookup answer
 
-`BYTE_ALU`'s guarantee is a three-way disjunction over the operation selector. Every pull this
+`LOCAL_BYTE_ALU`'s guarantee is a three-way disjunction over the operation selector. Every pull this
 chip makes names a literal selector, so two of the three branches are refuted once here rather
 than at each of the 808 sites. -/
 
-/-- A `BYTE_ALU[XOR]` answer: both operands are bytes, and the result is their XOR. -/
+/-- A `LOCAL_BYTE_ALU[XOR]` answer: both operands are bytes, and the result is their XOR. -/
 theorem byteAlu_xor {a b out : F p}
     (h : LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselXOR : ℕ) : F p), x := a, y := b, out := out }) :
@@ -619,7 +618,7 @@ theorem byteAlu_xor {a b out : F p}
       (by norm_num [opselXOR, opselAND])
   · exact hr
 
-/-- A `BYTE_ALU[AND]` answer, which is χ's. -/
+/-- A `LOCAL_BYTE_ALU[AND]` answer, which is χ's. -/
 theorem byteAlu_and {a b out : F p}
     (h : LocalBytes.localByteAluTable.Guarantees
       { opsel := ((opselAND : ℕ) : F p), x := a, y := b, out := out }) :
@@ -919,7 +918,7 @@ theorem chiAndsBytes {r : Row (F p)} (h : Honest r) {x y : ℕ} (hx : x < 5) (hy
   rw [← laneIdx_add]; exact h.chiAndsByte _ (laneIdx_lt hx hy hb)
 
 /-- **θ's parity chain.** Stage by stage, the committed lane is the `Core`'s fold. The chip
-needs the four intermediate values because every XOR is a `BYTE_ALU` lookup; the reference
+needs the four intermediate values because every XOR is a `LOCAL_BYTE_ALU` lookup; the reference
 takes the five-way XOR in one go. -/
 theorem cxz_lane {r : Row (F p)} (h : Honest r) {x : ℕ} (hx : x < 5) : ∀ stage, stage < 4 →
     laneOf r.cxz (cxzIdx x stage 0) = KeccakRoundCore.cxz r.inState x stage := by
@@ -1109,7 +1108,7 @@ theorem rot_bytes {r : Row (F p)} (h : Honest r) {x y hw : ℕ} (hx : x < 5) (hy
 
 /-- **A π byte is a byte.** Its two sources are one halfword apart, so they are the two
 halves `hwsl_bytes_lt` keeps disjoint. Without this the χ lookups would have operands the
-`BYTE_ALU` table cannot answer for, and the chip would be wrong rather than merely unproven. -/
+`LOCAL_BYTE_ALU` table cannot answer for, and the chip would be wrong rather than merely unproven. -/
 theorem rotPair_lt {r : Row (F p)} (h : Honest r) {x y j : ℕ} (hx : x < 5) (hy : y < 5)
     (hj : j < 8) :
     vval r.rotLeft (laneIdx x y j) + vval r.rotRight (laneIdx x y ((j + 6) % 8)) < 2 ^ 8 := by
@@ -1258,20 +1257,26 @@ round is the permutation with a zero constant, since `rcOf` is `0` there. That a
 never reaches the output is the job of whatever counts the rounds, not of this row.
 
 Nothing is assumed of the `start` bytes. They are free witness, but every one of them enters
-a `BYTE_ALU[XOR]` lookup (lanes `y = 0` and `y = 1` through the parity chain's first stage,
-the rest through θ's final XOR), and `BYTE_ALU`'s operands are bytes, so their range is a
-conclusion too. That is what makes `Buses/Keccak.lean`'s `Guarantees = True` harmless: the
-chip owes nothing to its puller and takes nothing from it. -/
+a `LOCAL_BYTE_ALU[XOR]` lookup (lanes `y = 0` and `y = 1` through the parity chain's first stage,
+the rest through θ's final XOR), and `LOCAL_BYTE_ALU`'s operands are bytes, so their range is a
+conclusion too, and so is that of the `chi` and `iota` bytes the chip pushes. They are stated:
+`inState` and `outState` are lanes read from those bytes, so without the ranges the lane
+equation would not pin the 200 bytes on the `KECCAK` wire. That is what makes
+`Buses/Keccak.lean`'s `Guarantees = True` harmless: the chip owes nothing to its puller and
+takes nothing from it. -/
 def RowSpec (r : Row (F p)) : Prop :=
   r.mu ≠ 0 →
     r.round.val < KeccakRc.numRows ∧
+    (∀ i < 200, vval r.start i < 2 ^ 8) ∧
+    (∀ i < 200, vval r.chi i < 2 ^ 8) ∧
+    (∀ i < 8, vval r.iota i < 2 ^ 8) ∧
     ∀ x < 5, ∀ y < 5, r.outState x y = KeccakRoundCore.round r.inState r.round.val x y
 
 /-- **What an honest active row establishes.** The shared half of both proofs: soundness
 derives `Honest` from the lookups and the constraints and then runs this; completeness
 assumes `Honest` and owes the constraints instead. -/
 theorem rowSpec_of_honest {r : Row (F p)} (h : Honest r) : RowSpec r := fun hmu =>
-  ⟨h.roundLt hmu, h.round_lane hmu⟩
+  ⟨h.roundLt hmu, h.startByte, h.chiByte, h.iotaByte, h.round_lane hmu⟩
 
 /-! ## The circuit
 
@@ -1502,7 +1507,7 @@ def circuit : GeneralFormalCircuit (F p) Row unit where
       rw [Erl] at hl; rw [Err] at hrr
       simp only [piAt, piVal, circuit_norm]
       rw [val_add_small (by omega), ← Erl, ← Err]
-    -- D[x], θ, χ and ι, each one `BYTE_ALU` group
+    -- D[x], θ, χ and ι, each one `LOCAL_BYTE_ALU` group
     have Hdxz : ∀ x < 5, ∀ b < 8, vval r.dxz (byteRowIdx x b) < 2 ^ 8
         ∧ vval r.dxz (byteRowIdx x b)
           = vval r.cxz (cxzIdx ((x + 4) % 5) 3 b) ^^^ rotatedCVal r ((x + 1) % 5) b := by
