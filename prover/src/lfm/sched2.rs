@@ -223,86 +223,116 @@ impl Slots {
     }
 }
 
-/// A leaf's structural digest and its words, exactly as `derive` relocates it (own writes, then
-/// address 0 and release constants absolute, then outside runs by first appearance; a constant row
-/// that is not a release constant is a value slot), without compiling: the digest covers every
-/// field of the relocated instructions but the multiplicities, so one digest is one template.
-fn leaf_shape(
-    seg: &[Instr],
-    absolute: &[bool],
-    b3: u64,
-    b2: u64,
-    tmp: &mut Vec<Addr>,
-) -> (u128, Vec<u64>) {
-    tmp.clear();
-    for ins in seg {
-        ins.writes_into(tmp);
+/// One leaf's relocation state, reused across leaves.
+struct Rel<'a> {
+    lo: Option<u64>,
+    absolute: &'a [bool],
+    sl: Slots,
+    h: Fh,
+    vals: Vec<u64>,
+}
+
+impl<'a> Rel<'a> {
+    fn new(absolute: &'a [bool]) -> Self {
+        Rel {
+            lo: None,
+            absolute,
+            sl: Slots::new(),
+            h: Fh(0, 0),
+            vals: Vec::new(),
+        }
     }
-    let (lo, hi) = match (tmp.first(), tmp.last()) {
-        (Some(a), Some(b)) => (a.0, b.0),
-        _ => (1, 0),
-    };
-    let contiguous = tmp.len() as u64 == hi.wrapping_sub(lo).wrapping_add(1)
-        && tmp.windows(2).all(|w| w[0].0 < w[1].0);
-    let own = |a: u64| -> bool {
-        a >= lo && a <= hi && (contiguous || tmp.binary_search(&Addr(a)).is_ok())
-    };
-    let abs = |a: u64| a == 0 || absolute.get(a as usize).copied().unwrap_or(false);
-    let mut sl = Slots::new();
-    let mut h = Fh(0x5eed, 0xf00d);
-    let mut vals: Vec<u64> = Vec::new();
-    let mut nval = 0u64;
-    let mut m = |a: Addr, h: &mut Fh, sl: &mut Slots| {
+    fn reset(&mut self) {
+        self.lo = None;
+        self.sl.v.clear();
+        self.sl.map = None;
+        self.sl.ext.clear();
+        self.h = Fh(0x5eed, 0xf00d);
+        self.vals.clear();
+    }
+    #[inline(always)]
+    fn abs(&self, x: u64) -> bool {
+        x == 0 || self.absolute.get(x as usize).copied().unwrap_or(false)
+    }
+    /// A read: own (written earlier in this leaf: SSA and contiguous allocation make that
+    /// `x >= lo`), else absolute, else an outside run slot.
+    #[inline(always)]
+    fn r(&mut self, a: Addr) {
         let x = a.0;
-        let c = if own(x) {
-            L0 + (x - lo)
-        } else if abs(x) {
-            x
-        } else {
-            sl.code(x)
+        let c = match self.lo {
+            Some(l) if x >= l => L0 + (x - l),
+            _ if self.abs(x) => x,
+            _ => self.sl.code(x),
         };
-        h.u(c);
-    };
+        self.h.u(c);
+    }
+    /// A write: the leaf's first write sets its write base.
+    #[inline(always)]
+    fn w(&mut self, a: Addr) {
+        let l = *self.lo.get_or_insert(a.0);
+        self.h.u(L0 + (a.0 - l));
+    }
+}
+
+/// A leaf's structural digest, its words appended to `out` (`derive`'s words: write base, B3L
+/// base, B2L base, one per outside run, four per value slot), exactly as `derive` relocates it,
+/// in one pass and without compiling: the digest covers every field of the relocated
+/// instructions but the multiplicities, so one digest is one template.
+fn leaf_shape(seg: &[Instr], rel: &mut Rel<'_>, b3: u64, b2: u64, out: &mut Vec<u64>) -> u128 {
     use super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
+    rel.reset();
+    let mut nval = 0u64;
     for ins in seg {
         match ins {
-            Instr::Const { out, value, .. } => {
-                h.u(1);
-                m(*out, &mut h, &mut sl);
-                if abs(out.0) {
+            Instr::Const { out: o, value, .. } => {
+                rel.h.u(1);
+                rel.w(*o);
+                if rel.abs(o.0) {
                     for v in value {
-                        h.u(canon(v));
+                        rel.h.u(canon(v));
                     }
                 } else {
                     for v in value {
-                        vals.push(canon(v));
+                        rel.vals.push(canon(v));
                     }
-                    h.u(VB + nval);
+                    rel.h.u(VB + nval);
                     nval += 1;
                 }
             }
-            Instr::Hint { arena, out, .. } => {
-                h.u(2);
-                h.u(*arena as u64);
-                m(*out, &mut h, &mut sl);
+            Instr::Hint { arena, out: o, .. } => {
+                rel.h.u(2);
+                rel.h.u(*arena as u64);
+                rel.w(*o);
             }
             Instr::BaseAlu {
-                op, out, a, b, c, ..
+                op,
+                out: o,
+                a,
+                b,
+                c,
+                ..
             } => {
-                h.u(3);
-                h.u(*op as u64);
-                for x in [out, a, b, c] {
-                    m(*x, &mut h, &mut sl);
-                }
+                rel.h.u(3);
+                rel.h.u(*op as u64);
+                rel.w(*o);
+                rel.r(*a);
+                rel.r(*b);
+                rel.r(*c);
             }
             Instr::ExtAlu {
-                op, out, a, b, c, ..
+                op,
+                out: o,
+                a,
+                b,
+                c,
+                ..
             } => {
-                h.u(4);
-                h.u(*op as u64);
-                for x in [out, a, b, c] {
-                    m(*x, &mut h, &mut sl);
-                }
+                rel.h.u(4);
+                rel.h.u(*op as u64);
+                rel.w(*o);
+                rel.r(*a);
+                rel.r(*b);
+                rel.r(*c);
             }
             Instr::Select {
                 bit,
@@ -312,168 +342,172 @@ fn leaf_shape(
                 in_r,
                 ..
             } => {
-                h.u(5);
-                for x in [bit, out_l, out_r, in_l, in_r] {
-                    m(*x, &mut h, &mut sl);
-                }
+                rel.h.u(5);
+                rel.r(*bit);
+                rel.w(*out_l);
+                rel.w(*out_r);
+                rel.r(*in_l);
+                rel.r(*in_r);
             }
             Instr::Mux {
                 bit,
-                out,
+                out: o,
                 in_l,
                 in_r,
                 ..
             } => {
-                h.u(6);
-                for x in [bit, out, in_l, in_r] {
-                    m(*x, &mut h, &mut sl);
-                }
+                rel.h.u(6);
+                rel.r(*bit);
+                rel.w(*o);
+                rel.r(*in_l);
+                rel.r(*in_r);
             }
             Instr::CapTable(t) => {
-                h.u(7);
-                h.u(t.tag as u64);
-                h.u(t.nodes.len() as u64);
+                rel.h.u(7);
+                rel.h.u(t.tag as u64);
+                rel.h.u(t.nodes.len() as u64);
                 for x in &t.nodes {
-                    m(*x, &mut h, &mut sl);
+                    rel.r(*x);
                 }
-                m(t.handle, &mut h, &mut sl);
+                rel.w(t.handle);
             }
             Instr::CapRead {
-                handle, index, out, ..
+                handle,
+                index,
+                out: o,
+                ..
             } => {
-                h.u(8);
-                for x in [handle, index, out] {
-                    m(*x, &mut h, &mut sl);
-                }
+                rel.h.u(8);
+                rel.r(*handle);
+                rel.r(*index);
+                rel.w(*o);
             }
             Instr::BitDec {
                 input,
                 bits,
                 halves,
             } => {
-                h.u(9);
-                h.u(bits.len() as u64);
-                h.u(halves.is_some() as u64);
-                m(*input, &mut h, &mut sl);
+                rel.h.u(9);
+                rel.h.u(bits.len() as u64);
+                rel.h.u(halves.is_some() as u64);
+                rel.r(*input);
                 for (a, _) in bits {
-                    m(*a, &mut h, &mut sl);
+                    rel.w(*a);
                 }
                 if let Some(hv) = halves {
                     for (a, _) in hv {
-                        m(*a, &mut h, &mut sl);
+                        rel.w(*a);
                     }
                 }
             }
-            Instr::Pack { lanes, out, .. } => {
-                h.u(10);
+            Instr::Pack { lanes, out: o, .. } => {
+                rel.h.u(10);
                 for x in lanes {
-                    m(*x, &mut h, &mut sl);
+                    rel.r(*x);
                 }
-                m(*out, &mut h, &mut sl);
+                rel.w(*o);
             }
             Instr::Unpack { input, outs, .. } => {
-                h.u(11);
-                m(*input, &mut h, &mut sl);
+                rel.h.u(11);
+                rel.r(*input);
                 for x in outs {
-                    m(*x, &mut h, &mut sl);
+                    rel.w(*x);
                 }
             }
             Instr::B3l(k) => {
-                h.u(12);
-                h.u(k.block_len as u64);
-                h.u(k.flags as u64);
+                rel.h.u(12);
+                rel.h.u(k.block_len as u64);
+                rel.h.u(k.flags as u64);
                 if let B3lCv::Words(w) = &k.cv {
-                    h.u(1);
+                    rel.h.u(1);
                     for x in w {
-                        m(*x, &mut h, &mut sl);
+                        rel.r(*x);
                     }
                 } else {
-                    h.u(0);
+                    rel.h.u(0);
                 }
                 match &k.block {
                     B3lBlock::Lanes(w) => {
-                        h.u(2);
+                        rel.h.u(2);
                         for x in w {
-                            m(*x, &mut h, &mut sl);
+                            rel.r(*x);
                         }
                     }
                     B3lBlock::Felts(w) => {
-                        h.u(3);
+                        rel.h.u(3);
                         for x in w {
-                            m(*x, &mut h, &mut sl);
+                            rel.r(*x);
                         }
                     }
                 }
                 for x in &k.outs {
-                    m(*x, &mut h, &mut sl);
+                    rel.w(*x);
                 }
-                h.u(k.rev.is_some() as u64);
+                rel.h.u(k.rev.is_some() as u64);
                 if let Some(rev) = &k.rev {
                     for x in &rev.outs {
-                        m(*x, &mut h, &mut sl);
+                        rel.w(*x);
                     }
                 }
             }
             Instr::B2l(k) => {
-                h.u(13);
-                h.u(k.outlen as u64);
-                h.u(k.t);
-                h.u(k.last as u64);
+                rel.h.u(13);
+                rel.h.u(k.outlen as u64);
+                rel.h.u(k.t);
+                rel.h.u(k.last as u64);
                 // `relocate` does not move the counter cell: its raw address is in the body.
-                h.u(k.ctr.map_or(u64::MAX, |a| a.0));
+                rel.h.u(k.ctr.map_or(u64::MAX, |a| a.0));
                 if let B2lCv::Words(w) = &k.cv {
-                    h.u(1);
+                    rel.h.u(1);
                     for x in w {
-                        m(*x, &mut h, &mut sl);
+                        rel.r(*x);
                     }
                 } else {
-                    h.u(0);
+                    rel.h.u(0);
                 }
                 for half in &k.halves {
                     match half {
                         B2lHalf::Lanes(w) => {
-                            h.u(2);
+                            rel.h.u(2);
                             for x in w {
-                                m(*x, &mut h, &mut sl);
+                                rel.r(*x);
                             }
                         }
                         B2lHalf::Felts(w) => {
-                            h.u(3);
+                            rel.h.u(3);
                             for x in w {
-                                m(*x, &mut h, &mut sl);
+                                rel.r(*x);
                             }
                         }
                     }
                 }
                 for x in &k.outs {
-                    m(*x, &mut h, &mut sl);
+                    rel.w(*x);
                 }
-                h.u(k.tail.is_some() as u64);
+                rel.h.u(k.tail.is_some() as u64);
                 if let Some((a, _)) = &k.tail {
-                    m(*a, &mut h, &mut sl);
+                    rel.w(*a);
                 }
-                h.u(k.rev.is_some() as u64);
+                rel.h.u(k.rev.is_some() as u64);
                 if let Some(rev) = &k.rev {
                     for x in &rev.outs {
-                        m(*x, &mut h, &mut sl);
+                        rel.w(*x);
                     }
                 }
             }
             Instr::Public { addr, index } => {
-                h.u(14);
-                h.u(*index as u64);
-                m(*addr, &mut h, &mut sl);
+                rel.h.u(14);
+                rel.h.u(*index as u64);
+                rel.r(*addr);
             }
         }
     }
-    let a_lo = if tmp.is_empty() { 0 } else { lo };
-    let mut words = Vec::with_capacity(3 + sl.ext.len() + vals.len());
-    words.push(a_lo);
-    words.push(b3);
-    words.push(b2);
-    words.extend_from_slice(&sl.ext);
-    words.extend_from_slice(&vals);
-    (h.fin(), words)
+    out.push(rel.lo.unwrap_or(0));
+    out.push(b3);
+    out.push(b2);
+    out.extend_from_slice(&rel.sl.ext);
+    out.extend_from_slice(&rel.vals);
+    rel.h.fin()
 }
 
 /// The leaves of a part, as v1 cuts the whole program: innermost scopes, and the gaps between
@@ -577,6 +611,8 @@ pub(super) struct Ctx<'a> {
     pub(super) memo: &'a Memo,
     pub(super) mask: &'a [Vec<bool>; NUM_CHIPS],
     pub(super) table: &'static ShapeTable,
+    /// Instruction and read-count buffers kept across groups and blocks (a verifier's pool).
+    pub(super) scratch: &'a Mutex<Vec<(Vec<Instr>, Vec<u64>)>>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -598,9 +634,13 @@ pub(super) struct Stats {
     pub(super) expand_ms: f64,
     pub(super) total_ms: f64,
     pub(super) first_diff: Option<String>,
+    /// Missed groups: emission ms and post-processing (selects, cut, digests) ms, summed.
+    pub(super) emit_ms: f64,
+    pub(super) post_ms: f64,
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
+/// Returns the leaves flat (bodies, word offsets, words) and each body's first value word.
 fn bodies_of(
     ctx: &Ctx<'_>,
     instrs: &[Instr],
@@ -611,15 +651,20 @@ fn bodies_of(
     b3_0: u64,
     b2_0: u64,
     new: &mut usize,
-) -> Result<Vec<(u128, Vec<u64>, u32)>, String> {
-    let mut tmp = Vec::new();
-    let mut out = Vec::with_capacity(leaves.len());
+) -> Result<(Flat, Vec<u32>), String> {
+    let mut rel = Rel::new(absolute);
+    let mut out = Flat::default();
+    out.bodies.reserve(leaves.len());
+    out.off.reserve(leaves.len() + 1);
+    out.off.push(0);
+    let mut val0s = Vec::with_capacity(leaves.len());
     let mut local: HashMap<u128, (u128, u32)> = HashMap::new();
     for &(lo, hi, label) in leaves {
         let seg = &instrs[lo..hi];
         let b3 = b3_0 + b3_at[lo] as u64;
         let b2 = b2_0 + b2_at[lo] as u64;
-        let (dg, words) = leaf_shape(seg, absolute, b3, b2, &mut tmp);
+        let start = out.words.len();
+        let dg = leaf_shape(seg, &mut rel, b3, b2, &mut out.words);
         let body = match local.get(&dg) {
             Some(&b) => b,
             None => {
@@ -630,9 +675,10 @@ fn bodies_of(
                         *new += 1;
                         let (h, dwords, body) =
                             derive(seg, b3 as usize, b2 as usize, absolute, ctx.mask, label);
-                        if dwords != words {
+                        if dwords[..] != out.words[start..] {
                             return Err(format!(
-                                "{label}: the structural words differ from derive's: {words:?} vs {dwords:?}"
+                                "{label}: the structural words differ from derive's: {:?} vs {dwords:?}",
+                                &out.words[start..]
                             ));
                         }
                         let val0 = body.val0;
@@ -649,9 +695,11 @@ fn bodies_of(
                 b
             }
         };
-        out.push((body.0, words, body.1));
+        out.bodies.push(body.0);
+        out.off.push(out.words.len() as u32);
+        val0s.push(body.1);
     }
-    Ok(out)
+    Ok((out, val0s))
 }
 
 fn b_prefix(instrs: &[Instr]) -> (Vec<u32>, Vec<u32>) {
@@ -691,8 +739,13 @@ fn record_group(
     front_end: u64,
     absolute: &[bool],
     st: &mut Stats,
+    spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
 ) -> Result<GroupRec, String> {
+    let t_emit = Instant::now();
     let first = b.next_addr();
+    if let Some((i, r)) = spare.take() {
+        b.s2_recycle(i, r);
+    }
     b.resume_at(first, 0, &[])?;
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
@@ -703,6 +756,8 @@ fn record_group(
     let outputs = r?;
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
     let piece = b.seal();
+    st.emit_ms += t_emit.elapsed().as_secs_f64() * 1e3;
+    let t_post = Instant::now();
     let mut instrs = piece.instrs;
     if instrs.iter().any(|i| matches!(i, Instr::CapTable(_))) {
         return Err("schedule v2: a cap table in a group".into());
@@ -771,7 +826,7 @@ fn record_group(
     let leaves = cut(&instrs, &marks)?;
     let (p3, p2) = b_prefix(&instrs);
     let mut new = 0usize;
-    let per = bodies_of(ctx, &instrs, &leaves, absolute, &p3, &p2, 0, 0, &mut new)?;
+    let (per, val0s) = bodies_of(ctx, &instrs, &leaves, absolute, &p3, &p2, 0, 0, &mut new)?;
     st.new_digests += new;
     st.leaves_emitted += per.len();
     st.instrs_emitted += instrs.len();
@@ -792,10 +847,12 @@ fn record_group(
         label_fixed: true,
     };
     rec.off.push(0);
-    for (body, words, val0) in per {
+    for k in 0..per.len() {
+        let body = per.bodies[k];
+        let words = per.words_of(k);
         rec.bodies.push(body);
         // [a_lo, b3, b2, ext.., vals..]: the body's value words start at its val0.
-        let val0 = val0 as usize;
+        let val0 = val0s[k] as usize;
         for (w, &x) in words.iter().enumerate() {
             let r = match w {
                 0 if x == 0 => Rc::Val(0),
@@ -809,6 +866,9 @@ fn record_group(
         }
         rec.off.push(rec.recipes.len() as u32);
     }
+    st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
+    let piece_reads = piece.reads;
+    *spare = Some((instrs, piece_reads));
     Ok(rec)
 }
 
@@ -909,9 +969,13 @@ pub(super) fn schedule_of_v2(
                     }
                 };
                 let _ = b.seal();
+                let mut spare = ctx.scratch.lock().unwrap().pop();
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= groups.len() {
+                        if let Some(sp) = spare.take() {
+                            ctx.scratch.lock().unwrap().push(sp);
+                        }
                         break;
                     }
                     let g = groups[i];
@@ -946,6 +1010,7 @@ pub(super) fn schedule_of_v2(
                                 front_end,
                                 absolute_ref,
                                 &mut gst,
+                                &mut spare,
                             )?);
                             return Ok(GroupOut::Rec(rec, args, false));
                         }
@@ -964,6 +1029,7 @@ pub(super) fn schedule_of_v2(
                             front_end,
                             absolute_ref,
                             &mut gst,
+                            &mut spare,
                         )?);
                         let mut m = ctx.memo.lock().unwrap();
                         match m.remove(key) {
@@ -1053,6 +1119,8 @@ pub(super) fn schedule_of_v2(
         st.leaves_emitted += gst.leaves_emitted;
         st.instrs_emitted += gst.instrs_emitted;
         st.new_digests += gst.new_digests;
+        st.emit_ms += gst.emit_ms;
+        st.post_ms += gst.post_ms;
         if st.first_diff.is_none() {
             st.first_diff = gst.first_diff.clone();
         }
@@ -1151,11 +1219,7 @@ pub(super) fn schedule_of_v2(
     // Expansion: base + offset adds, groups in parallel.
     let t = Instant::now();
     let mut flats: Vec<Flat> = Vec::with_capacity(results.len() + 2);
-    let mut ff = Flat::default();
-    for (b, w, _) in &front_per {
-        ff.push(*b, w);
-    }
-    flats.push(ff);
+    flats.push(front_per.0);
     let next = AtomicUsize::new(0);
     let gflats: Mutex<Vec<Option<Flat>>> = Mutex::new((0..results.len()).map(|_| None).collect());
     std::thread::scope(|sc| {
@@ -1176,11 +1240,7 @@ pub(super) fn schedule_of_v2(
         }
     });
     flats.extend(gflats.into_inner().unwrap().into_iter().map(|x| x.unwrap()));
-    let mut tf = Flat::default();
-    for (b, w, _) in &tail_per {
-        tf.push(*b, w);
-    }
-    flats.push(tf);
+    flats.push(tail_per.0);
     st.expand_ms = t.elapsed().as_secs_f64() * 1e3;
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     SHAPES.with(|s| s.set(None));
@@ -1493,6 +1553,7 @@ mod tests {
         let rom: Rom = Mutex::new(HashMap::new());
         let dmap: DMap = Mutex::new(HashMap::new());
         let memo: Memo = Mutex::new(HashMap::new());
+        let scratch = Mutex::new(Vec::new());
         let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
         let mut t12s = Vec::new();
         let mut t1s = Vec::new();
@@ -1512,6 +1573,7 @@ mod tests {
                 memo: &memo,
                 mask: &mask,
                 table,
+                scratch: &scratch,
             };
             let misses0 =
                 super::super::super::whir_block::lean_plan::S2_SHAPE_MISSES.load(Ordering::Relaxed);
@@ -1590,6 +1652,24 @@ mod tests {
             println!("{line}");
             if j < train {
                 continue;
+            }
+            // Scaling: the warm run at several worker counts (missed groups' emission and post ms summed).
+            if let Ok(ws) = std::env::var("S2_W") {
+                for w in ws.split(',').filter_map(|x| x.parse::<usize>().ok()) {
+                    let mut best = (f64::MAX, Stats::default());
+                    for _ in 0..reps {
+                        let mut s = Stats::default();
+                        schedule_of_v2(&ctx, &plan, w, &mut s).expect("v2");
+                        if s.total_ms < best.0 {
+                            best = (s.total_ms, s);
+                        }
+                    }
+                    let s = &best.1;
+                    println!(
+                        "S2 SCALE {block} workers {w}: total {:.2} ms groups {:.2} | missed groups: emit sum {:.1} ms post sum {:.1} ms (instrs {})",
+                        s.total_ms, s.groups_ms, s.emit_ms, s.post_ms, s.instrs_emitted
+                    );
+                }
             }
             // Timed: 12 workers, then 1.
             let mut best12 = (f64::MAX, Stats::default());

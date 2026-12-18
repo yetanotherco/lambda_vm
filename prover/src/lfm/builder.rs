@@ -532,6 +532,20 @@ impl LfmBuilder {
         }
     }
 
+    /// Schedule v2 (test only): hand the builder emptied buffers to fill again (their capacity
+    /// kept), so a worker's parts reuse memory instead of growing fresh vectors.
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn s2_recycle(&mut self, mut instrs: Vec<Instr>, mut reads: Vec<u64>) {
+        if self.instrs.is_empty() && self.instrs.capacity() < instrs.capacity() {
+            instrs.clear();
+            self.instrs = instrs;
+        }
+        if self.read_counts.is_empty() && self.read_counts.capacity() < reads.capacity() {
+            reads.clear();
+            self.read_counts = reads;
+        }
+    }
+
     /// Moves a builder that just sealed (it holds no instruction) to where a
     /// later part of the program starts, for that part to be emitted on it
     /// alone: its first address `first` (at or past where the builder
