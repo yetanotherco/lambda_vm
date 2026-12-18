@@ -70,10 +70,10 @@ static VALUE_SLOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 fn value_slots() -> bool {
     VALUE_SLOTS.load(std::sync::atomic::Ordering::Relaxed)
 }
-/// `b` is repeat `q` of an affine word from `a` by `d`, in the integers and in the field.
+/// `b` is repeat `q` of an affine word from `a` by `d`: exactly, in the integers (no 64-bit wrap,
+/// `i128`), so the field equation the evaluator extends a run with (`base + stride·q`) holds too.
 fn aff(a: u64, b: u64, d: i64, q: i64) -> bool {
-    (b as i64).wrapping_sub(a as i64) == d.wrapping_mul(q)
-        && ((a < 1 << 62 && b < 1 << 62) || FE::from(b) == FE::from(a) + fe_i64(d) * fe_i64(q))
+    b as i128 - a as i128 == d as i128 * q as i128
 }
 const CHIP_NAMES: [&str; NUM_CHIPS] = [
     "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX", "CAP",
@@ -4993,5 +4993,41 @@ mod release_rule_tests {
         ];
         assert_eq!(out, want);
         assert_eq!(ext, vec![100, 100, 0, 101, 100, 101, 102]);
+    }
+
+    /// How many leading words of `ws` the entry builders take as one affine run (their protocol:
+    /// the stride is the first difference, then repeat `q` must fit), checking that every accepted
+    /// repeat also holds in the field, where the evaluator extends the run.
+    fn run_len(ws: &[u64]) -> usize {
+        if ws.len() < 2 {
+            return ws.len();
+        }
+        let d = (ws[1] as i64).wrapping_sub(ws[0] as i64);
+        let mut n = 1;
+        while n < ws.len() && aff(ws[0], ws[n], d, n as i64) {
+            assert_eq!(
+                FE::from(ws[n]),
+                FE::from(ws[0]) + fe_i64(d) * fe_i64(n as i64),
+                "an accepted repeat must hold in the field"
+            );
+            n += 1;
+        }
+        n
+    }
+
+    /// A run never wraps 2^64: 5, 5 + 2^62, 5 + 2^63, 5 + 3·2^62, 5 passed the old rule (the
+    /// fourth repeat's 4·2^62 wrapped to 0 and the field test was skipped below 2^62), and the
+    /// evaluator would have computed 5 + 2^64 = 5 + 2^32 − 1 in the field.
+    #[test]
+    fn affine_runs_never_wrap() {
+        let t = 1u64 << 62;
+        assert_eq!(run_len(&[5, 5 + t, 5 + 2 * t, 5 + 3 * t, 5]), 4);
+        assert_eq!(run_len(&[4, (1 << 63) + 3, 2]), 2);
+        // Honest runs are kept: addresses, a negative stride, value words near the modulus.
+        assert_eq!(run_len(&[1 << 40, (1 << 40) + 7, (1 << 40) + 14]), 3);
+        assert_eq!(run_len(&[900, 600, 300, 0]), 4);
+        let p = 0xffff_ffff_0000_0001u64;
+        assert_eq!(run_len(&[p - 3, p - 2, p - 1]), 3);
+        assert!(!aff(5, 5, 1 << 62, 4));
     }
 }
