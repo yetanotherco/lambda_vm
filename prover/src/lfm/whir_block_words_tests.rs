@@ -2367,7 +2367,7 @@ fn kept_prepared_roots_miss_on_each_changed_input() {
         elf: elf.clone(),
         bytes: exact.bytes(&elf),
         inputs: exact.into_owned(),
-        roots: vec![[7; 32]],
+        roots: vec![core::array::from_fn(|_| 7)],
     });
     assert_eq!(entry.bytes, elf.len() + 5, "the ELF and both pages' bytes");
     cache.keep(&entry);
@@ -2469,7 +2469,7 @@ fn kept_entry(value: u8, len: usize) -> std::sync::Arc<super::KeptRoots> {
         bytes: inputs.bytes(&elf),
         inputs,
         elf,
-        roots: vec![[value; 32]],
+        roots: vec![core::array::from_fn(|_| value)],
     })
 }
 
