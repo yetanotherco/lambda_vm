@@ -472,6 +472,8 @@ pub(crate) struct Derived {
     pub(crate) new_by: Vec<(&'static str, usize, u64)>,
     /// The largest new bodies: label, instructions, kinds.
     pub(crate) new_detail: Vec<String>,
+    /// Per leaf, in program order: its body and its words (schedule v2 compares against it).
+    pub(crate) per: Vec<(u128, Vec<u64>)>,
 }
 
 /// Emits today's leaf of `statement` (production finish, multiplicities filled) with the census
@@ -977,6 +979,7 @@ pub(crate) fn schedule_of(
             rows,
             seg_body: per.iter().map(|p| p.0).collect(),
         },
+        per,
         instrs,
         plan_s,
         emit_s,
@@ -1288,6 +1291,10 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     }
     v[((v.len() as f64 - 1.0) * q).round() as usize]
 }
+
+/// Round 3d piece 3: schedule v2 (summary calls, group macros, expansion).
+#[path = "sched2.rs"]
+mod sched2;
 
 #[cfg(test)]
 mod tests {

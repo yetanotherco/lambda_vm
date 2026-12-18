@@ -201,6 +201,10 @@ struct ShapeEntry {
 
 /// Test switch (the example's mutation run): when set, the lean plan reads an instance table's
 /// canonical bus and digest (the part-1 prototype's behaviour) instead of the table's own.
+/// Schedule v2 (test only): shapes the release table lacked ([`ShapeTable::shapes_for`]).
+#[cfg(all(test, feature = "parallel"))]
+pub static S2_SHAPE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub static CANONICAL_INSTANCES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -328,6 +332,56 @@ impl ShapeTable {
             decode,
             build_s: t.elapsed().as_secs_f64(),
         })
+    }
+
+    /// Schedule v2 (test only): `tables`' shapes from this table, as [`Shapes::build`] gives them:
+    /// each table's layout and buses from its (kind, width, height) entry; an instance kind's buses
+    /// from the table's own interactions laid out on the entry's slots (as [`member`] does). A
+    /// shape the table lacks falls back to [`Shapes::build`] and is counted ([`S2_SHAPE_MISSES`]).
+    #[cfg(all(test, feature = "parallel"))]
+    pub(crate) fn shapes_for<'a>(
+        &'static self,
+        refs: &[&'a DynAir<'a>],
+        shapes: &[(usize, usize)],
+        tables: &[usize],
+    ) -> Result<Shapes<'a>, String> {
+        let mut layouts = Vec::with_capacity(tables.len());
+        let mut buses = Vec::with_capacity(tables.len());
+        for &t in tables {
+            let air = refs[t];
+            let name = air.name();
+            let kind = name.split('[').next().unwrap_or(name);
+            let (w, h) = shapes[t];
+            let Some(entry) = self.shapes.get(&(kind.to_string(), w, h)) else {
+                S2_SHAPE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let one = Shapes::build(refs, shapes, &[t])?;
+                layouts.extend(one.layouts);
+                buses.extend(one.buses);
+                continue;
+            };
+            layouts.push(entry.layout.clone());
+            if R2_INSTANCE_KINDS.contains(&kind) {
+                let slots = entry.layout.slot_of();
+                let bus = stark::multilinear_logup::interaction_shapes(
+                    air.bus_interactions(),
+                    slots.len(),
+                    |column| {
+                        slots
+                            .get(column)
+                            .copied()
+                            .ok_or(multilinear::Error::UnknownPolynomial {
+                                index: column,
+                                len: slots.len(),
+                            })
+                    },
+                )
+                .map_err(|e| format!("{name}: bus: {e:?}"))?;
+                buses.push(bus);
+            } else {
+                buses.push(entry.buses.clone());
+            }
+        }
+        Ok(Shapes::from_parts(layouts, buses))
     }
 
     /// Entries, kinds.
