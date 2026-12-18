@@ -562,6 +562,10 @@ pub(crate) fn purge_pair_scratch(retain: bool) -> Option<Purge> {
 /// Reclaim the host allocations of a finished resident job. The pinned pool's
 /// arenas keep their pages, and purging leaves the CUDA context untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
+    // Design A9 (PoC): a stamped prover (`--fixed=stamp`, `worker --stamp`) keeps its freed pages
+    // as a committed Pair does, so a tuple whose kept program was evicted stamps, prebuilds and
+    // executes into faulted pages, not fresh ones (the fleet's miss path).
+    let retain = retain || crate::lfm::l1_stamp::on();
     if let Some(purge) = purge_pair_scratch(retain) {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
