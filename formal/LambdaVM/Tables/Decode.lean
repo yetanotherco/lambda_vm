@@ -11,7 +11,7 @@ public import LambdaVM.Tables.DecodeCore
 
 `prover/src/tables/decode.rs`. Six columns -- `pc` as `DWordWL` (2), `packed_decode` (1),
 `imm` as `DWordWL` (2) and the multiplicity -- and **no constraints at all**. Its one bus
-interaction receives `DECODE[pc, imm, packed_decode]` from the CPU table.
+interaction receives `DECODE[pc, imm, packed_decode]` from the CPU and CPU32 tables.
 
 ## What binds this table, and where
 
@@ -20,8 +20,9 @@ openings against its own copy, built from the ELF by `instructions_from_elf`: in
 words, "this is what binds a proof to the program it claims to run". That check is **outside
 the AIR**, so no constraint of this chip asserts it and no theorem here can.
 
-The table is also **not fixed**: it is the program's instructions, one row a `pc`. So unlike
-`KeccakRc`, whose 24 rows are a constant, this channel is taken against a program, and the
+The table is also **not fixed**: it is the program's instructions, at most one entry a `pc`
+-- a trap word, or a `pc` outside every executable segment, has none. So unlike `KeccakRc`,
+whose 32 rows are a constant, this channel is taken against a program, and the
 model carries that program as a parameter.
 
 What the model therefore says is exactly what the AIR gives: a message on this bus is a row
@@ -87,11 +88,17 @@ end Entry
 parameter because the table is the program, not a constant.
 
 `pcFunctional` is what "one entry a `pc`" means, and what lets a pull pin an instruction: two
-entries at the same `pc` are the same entry. `generate_decode_trace` meets it by construction.
-Its instructions come out of a map keyed by `pc` (`rows_of`, `decode.rs:97`), and the rows
-past them -- the CPU padding entry and the power-of-two padding -- all hold `pc = 1`, every
-flag zero and `imm = 0`, so they are one entry repeated. No real instruction sits at `pc = 1`,
-which is odd. -/
+entries at the same `pc` are the same entry. These are hypotheses, and what meets them is not
+`generate_decode_trace` alone. Its instructions come out of a map keyed by `pc` (`rows_of`),
+and the rows past them -- the CPU padding entry and the power-of-two padding -- all hold
+`pc = 1`, every flag zero and `imm = 0`, so they are one entry repeated. That is functional
+only if no instruction sits at `pc = 1`, and `generate_decode_trace` does not check it: given a
+map with a key `1`, it overwrites `pc_to_row` and the table holds two different rows at that
+`pc`. What keeps the key out is the map's source: `instructions_from_elf` puts an instruction
+at `base_addr + 4i`, and `Elf::load` rejects a segment whose `p_vaddr` is not word aligned
+(`executor/src/elf.rs`, `ElfError::UnalignedVAddr`), so every key is a multiple of 4.
+`lean_diff_decode_program` checks both properties on the trace `generate_decode_trace` builds
+from `instructions_from_elf`, and that a map with an instruction at `pc = 1` fails them. -/
 structure Program where
   entries : List Entry
   wellFormed : ∀ e ∈ entries, e.WellFormed
@@ -99,6 +106,20 @@ structure Program where
     e₁.pcLo = e₂.pcLo → e₁.pcHi = e₂.pcHi → e₁ = e₂
 
 namespace Program
+
+/-- A program of one entry, for which `pcFunctional` holds trivially. The export uses it to
+take messages out of `table` itself rather than rebuilding them. -/
+def single (e : Entry) (h : e.WellFormed) : Program where
+  entries := [e]
+  wellFormed := by
+    intro e' he'
+    simp only [List.mem_singleton] at he'
+    subst he'
+    exact h
+  pcFunctional := by
+    intro e₁ h₁ e₂ h₂ _ _
+    simp only [List.mem_singleton] at h₁ h₂
+    rw [h₁, h₂]
 
 /-- The rows the channel is taken against. -/
 def rows (prog : Program) : List (Msg ℕ) := prog.entries.map Entry.toMsg
@@ -158,8 +179,8 @@ one instruction and no other. And with `Program.pcFunctional`, the `pc` alone pi
 `same_pc` says two pulls at one `pc` carry the same immediate and the same packed fields.
 These are the interface CPU and CPU32 use. -/
 
-/-- A pulled message is the entry at its `pc`: its limbs are the entry's, and its packed value
-unpacks to the entry's fields. -/
+/-- A pulled message is an entry of the program: its limbs are the entry's, and its packed
+value unpacks to the entry's fields. That the entry is the only one at its `pc` is `same_pc`. -/
 theorem unpack_of_guarantees {prog : Program} {m : Msg (F p)}
     (h : (table prog).Guarantees m) :
     ∃ e ∈ prog.entries,

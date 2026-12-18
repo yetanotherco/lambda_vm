@@ -270,10 +270,14 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   bits — not assumed, but what `unpackFlag_pack` and `unpackByte_pack` say.
   `pack_inj` proves that packing is unambiguous, which is what lets CPU and
   CPU32 unpack it with constraints and pin an instruction;
-  `unpack_of_guarantees` and `bounds_of_guarantees` are the interface they take.
-  The table is a `Program` parameter, not a constant, since it *is* the program;
-  binding it to an ELF is the verifier's job, outside the AIR, and the file says
-  so. `packed` is the one value in the whole model that passes `2^40`: it packs
+  `unpack_of_guarantees`, `bounds_of_guarantees` and `same_pc` are the interface
+  they take. The table is a `Program` parameter, not a constant, since it *is*
+  the program; binding it to an ELF is the verifier's job, outside the AIR, and
+  the file says so. `Program`'s two hypotheses, `wellFormed` and `pcFunctional`,
+  are checked on the prover's table by `lean_diff_decode_program`, and
+  `pcFunctional` holds only because no instruction sits at the padding's
+  `pc = 1`: `generate_decode_trace` does not check that, and the ELF's word
+  alignment is what keeps it true. `packed` is the one value in the whole model that passes `2^40`: it packs
   58 bits, so it needs the bound against `p` itself rather than the `2^40` helper
   every other limb uses. `decode.toml` is identical in all three spec revisions;
   PR #1049 rewrites `cpu.toml` and `cpu32.toml`, the consumers, instead.
@@ -401,13 +405,17 @@ enforces, on every PR:
   include the all-ones and all-zeros states, which the parity chain, the
   rotation carries and χ's complement each need and a random state reaches on
   no byte.
-- DECODE: no constraints and no circuit, so `lean_diff_decode` checks the one
-  thing the model asserts about shape — that `DecodeCore.pack` and
-  `ShrunkDecode::pack` agree — on 106 exported samples: all flags off, all on,
-  each flag alone, each byte field at `1`, `0x1F`, `0x7F`, `0x80` and `0xFF`,
-  and 64 pseudo-random fillings. There are no fixed rows to compare, since the
-  table is the program. The test range-checks each field itself, so a field out
-  of range is reported as an export bug and not as a packing disagreement.
+- DECODE: no constraints and no circuit. `lean_diff_decode` checks that
+  `DecodeCore.pack` and `ShrunkDecode::pack` agree on 106 exported samples: all
+  flags off, all on, each flag alone, each byte field at `1`, `0x1F`, `0x7F`,
+  `0x80` and `0xFF`, and 64 pseudo-random fillings. It also takes three messages
+  out of `DECODE.table` itself and checks them against `bus_interactions()`
+  evaluated on the row the generator writes, which pins the bus, the direction,
+  the multiplicity and the order of the five elements — the first entry's are
+  pairwise distinct, so a permuted `Msg` would show. `lean_diff_decode_program`
+  checks `Program`'s hypotheses on `generate_decode_trace`'s table, built from
+  `instructions_from_elf` on an ELF made in the test, and that a map with an
+  instruction at `pc = 1` breaks them.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -686,7 +694,7 @@ Scope limits, not bugs. Each is also noted where it applies.
   entries, with its sixteen fields and their bounds. That the program is the
   committed ELF is not stated here, because `decode.rs` does not state it
   either — the verifier binds the preprocessed columns, outside the AIR. And
-  until CPU32 pulls the channel, nothing in the model exercises it.
+  until CPU or CPU32 pulls the channel, nothing in the model exercises it.
 - **KECCAK_ROUND is in no ensemble.** The chip itself is proven: `circuit`
   carries soundness and completeness over 1,480 columns, 141 constraints and
   1,011 interactions. What it has no counterpart for is its `KECCAK` push, which

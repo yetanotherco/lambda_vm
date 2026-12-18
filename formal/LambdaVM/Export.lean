@@ -101,23 +101,56 @@ meta def decodeSamples : List DecodeCore.Fields :=
             ((List.range 6).map fun j => h (j + 20) % 256)
   [zero, full] ++ singles ++ bytes ++ random
 
+/-- An entry with the one-entry `Program` that holds it. -/
+meta def decodeProgram (e : DECODE.Entry) (h : e.WellFormed) : DECODE.Entry × DECODE.Program :=
+  (e, DECODE.Program.single e h)
+
+/-- Entries whose `DECODE` message is taken out of `DECODE.table` itself, through a
+one-entry `Program`, so the differential pins the order the chip's bus interaction sends.
+The first has five pairwise distinct elements, nonzero high limbs among them, so any
+permutation of `Msg` shows; the second is the padding entry at `pc = 1`; the third mixes
+flags and bytes. -/
+meta def decodePrograms : List (DECODE.Entry × DECODE.Program) :=
+  [ decodeProgram
+      ⟨0x80001234, 7, 0xFFFFFFFF, 5,
+       ⟨1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩
+  , decodeProgram
+      ⟨1, 0, 0, 0, ⟨0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩
+  , decodeProgram
+      ⟨0x1000, 0xFFFFFFFF, 0x12345678, 0xFFFFFFFF,
+       ⟨1, 0, 1, 0, 1, 0, 0, 1, 0, 0, 3, 0x1F, 7, 2, 0x21, 0x80⟩⟩
+      ⟨by decide, by decide, by decide, by decide, ⟨by decide, by decide⟩⟩ ]
+
 /-- DECODE exports the sixteen fields of each sample and the element they pack into, so
-`lean_diff_decode` can check `DecodeCore.pack` against `ShrunkDecode::pack`. The chip's five
-value columns are preprocessed from the program and its one bus interaction carries them
-unchanged, so there is nothing else of the chip for a differential to hold. -/
+`lean_diff_decode` can check `DecodeCore.pack` against `ShrunkDecode::pack`, and, for the
+entries of `decodePrograms`, the message `DECODE.table` serves, so it can check the element
+order against the chip's bus interaction. The chip's five value columns are preprocessed
+from the program and its one interaction carries them unchanged. -/
 meta def exportDecode : IO Unit := do
   let samples := decodeSamples.map fun f =>
     toJson [f.flag 0, f.flag 1, f.flag 2, f.flag 3, f.flag 4, f.flag 5, f.flag 6, f.flag 7,
             f.flag 8, f.flag 9, f.byte 0, f.byte 1, f.byte 2, f.byte 3, f.byte 4, f.byte 5,
             DecodeCore.pack f]
-  let json := Json.mkObj [("name", "decode"), ("samples", Json.arr samples.toArray)]
+  let entries ← decodePrograms.mapM fun (e, prog) => do
+    let channel ← channelJson (DECODE.table prog) 1 [0]
+    let f := e.fields
+    pure <| Json.mkObj [
+      ("entry", toJson [e.pcLo, e.pcHi, e.immLo, e.immHi,
+        f.flag 0, f.flag 1, f.flag 2, f.flag 3, f.flag 4, f.flag 5, f.flag 6, f.flag 7,
+        f.flag 8, f.flag 9, f.byte 0, f.byte 1, f.byte 2, f.byte 3, f.byte 4, f.byte 5]),
+      ("channel", channel)]
+  let json := Json.mkObj [("name", "decode"), ("samples", Json.arr samples.toArray),
+    ("entries", Json.arr entries.toArray)]
   IO.FS.writeFile "export/decode.json" json.compress
   IO.println "wrote export/decode.json"
 
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "BRANCH",
-    "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES", "LOCAL_BYTE_ALU"]
+    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "LOCAL_ARE_BYTES",
+    "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
   IO.println "wrote export/bus_ids.json"
