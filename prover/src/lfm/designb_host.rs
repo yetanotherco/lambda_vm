@@ -3662,7 +3662,8 @@ pub(crate) mod tests {
                         _ => r(28) as usize,
                     };
                     // The word families are refused past 2^21 (a statement rule).
-                    let h = if crate::tables::word_cpu::WORD_TABLES.contains(&k) {
+                    // So is MEMW_R past 2^28 rows in all: at most 2^21 a table here.
+                    let h = if k == "MEMW_R" || crate::tables::word_cpu::WORD_TABLES.contains(&k) {
                         h.min(crate::block_whir::BLOCK_WORD_MAX_VARS)
                     } else {
                         h
@@ -3928,7 +3929,9 @@ pub(crate) mod tests {
                         super::super::whir_block::GOV_SEEN_FOR_TEST.with(|g| g.borrow_mut().take());
                         // Statements of many tables emit tens of millions of instructions: one at a
                         // time (RSS).
-                        let tables: usize = f.rows.iter().map(|x| x.2).sum();
+                        let tables: usize = f.rows.iter().map(|x| x.2).sum::<usize>()
+                            + f.runtime.iter().sum::<u64>() as usize / 2
+                            + f.private / 2;
                         let _heavy = (tables > heavy_at).then(|| heavy.lock().unwrap());
                         let local: Rom = Mutex::new(frozen.clone());
                         let (r, misses) = with_const_log(|| {
