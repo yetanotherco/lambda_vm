@@ -3060,19 +3060,90 @@ impl WhirBlockPlan {
         if k + 1 >= cuts.len() {
             return Err(format!("no leaf {k}"));
         }
-        let groups: Vec<usize> = (cuts[k]..cuts[k + 1]).collect();
+        self.fixed_cut_leaf_marked_lazy(k, cuts[k], &mut || Ok(cuts.to_vec()), &mut || {
+            Some(cuts.to_vec())
+        })
+        .map(|(p, m, _)| (p, m))
+    }
+
+    /// Design A10 (PoC): [`Self::fixed_cut_leaf_marked`] of leaf `k` (first group `first`) whose
+    /// cuts may still be counting: `peek` gives them once known, `wait` blocks for them. The walk
+    /// runs from `first` meanwhile and stops at the leaf's end once the cuts are in; a walk past
+    /// the end (the cuts came too late) is refused (the caller emits again on the cuts).
+    pub(crate) fn fixed_cut_leaf_marked_lazy(
+        &self,
+        k: usize,
+        first: usize,
+        wait: &mut dyn FnMut() -> Result<Vec<usize>, String>,
+        peek: &mut dyn FnMut() -> Option<Vec<usize>>,
+    ) -> Result<(LfmProgram, Vec<u32>, Vec<usize>), String> {
+        if !self.r2_fixed() {
+            return Err("a fixed leaf partition needs a fixed plan".into());
+        }
+        let all: Vec<usize> = (first..self.groups.len()).collect();
         let t_walk = std::time::Instant::now();
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
-        emit_leaf_over(
+        let mut known: Option<Vec<usize>> = None;
+        let mut walked_past = false;
+        let mut failed: Option<String> = None;
+        // The walk runs ahead of the cuts over the K and C groups only (a leaf of the place rule
+        // holds them all but on the smallest tuples); before any other group it waits for them.
+        let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
+        let bound = (first..self.groups.len())
+            .find(|&g| !matches!(classes.get(g).copied().flatten(), Some('K' | 'C')))
+            .unwrap_or(self.groups.len());
+        emit_leaf_over_until(
             &mut b,
             self,
-            &groups,
+            &all,
             k == CARRIER,
             false,
             LeafChecks::ALL,
             Some(&mut marks),
+            &mut |g| {
+                if known.is_none() {
+                    known = peek();
+                }
+                if known.is_none() && g >= bound {
+                    match wait() {
+                        Ok(c) => known = Some(c),
+                        Err(e) => {
+                            failed = Some(e);
+                            return true;
+                        }
+                    }
+                }
+                match &known {
+                    Some(c) => {
+                        if g > c[k + 1] {
+                            walked_past = true;
+                        }
+                        g >= c[k + 1]
+                    }
+                    None => false,
+                }
+            },
         )?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let cuts = match known {
+            Some(c) => c,
+            None => wait()?,
+        };
+        validate_fixed_leaf_cuts(&cuts, self.groups.len())?;
+        if k + 1 >= cuts.len() || cuts[k] != first {
+            return Err(format!("no leaf {k} from group {first} in {cuts:?}"));
+        }
+        let groups: Vec<usize> = (cuts[k]..cuts[k + 1]).collect();
+        if walked_past || marks.part_ends.len() != groups.len() {
+            return Err(format!(
+                "design A10: leaf {k} walked {} groups, its cut has {} (the cuts came late)",
+                marks.part_ends.len(),
+                groups.len()
+            ));
+        }
         // Design A8 (PoC): the leaf's part ends (front, each group, tail) for the stamper, as the
         // closed program records them.
         let source = b.finish();
@@ -3129,7 +3200,7 @@ impl WhirBlockPlan {
                 marks.arena_ends, program.arena_schema.lens
             ));
         }
-        Ok((program, marks.arena_ends))
+        Ok((program, marks.arena_ends, cuts))
     }
 
     /// Design A10 (PoC): after a stamping emission's compile, the leaf's record (a whole emission
@@ -5957,7 +6028,23 @@ fn emit_leaf_over(
     carrier: bool,
     closed: bool,
     checks: LeafChecks,
+    marks: Option<&mut LeafMarks>,
+) -> Result<(), String> {
+    emit_leaf_over_until(b, plan, groups, carrier, closed, checks, marks, &mut |_| false)
+}
+
+/// [`emit_leaf_over`] that stops before the first group `g` of `groups` with `stop(g)` (design
+/// A10: leaf 0 walked while its cut is still being counted).
+#[allow(clippy::too_many_arguments)]
+fn emit_leaf_over_until(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    groups: &[usize],
+    carrier: bool,
+    closed: bool,
+    checks: LeafChecks,
     mut marks: Option<&mut LeafMarks>,
+    stop: &mut dyn FnMut(usize) -> bool,
 ) -> Result<(), String> {
     let mut at = 0u32;
     let t_front = std::time::Instant::now();
@@ -5987,6 +6074,9 @@ fn emit_leaf_over(
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     let stamping = marks.is_some();
     for &g in groups {
+        if stop(g) {
+            break;
+        }
         let t_g = std::time::Instant::now();
         let p0 = r2t_probe();
         let i0 = b.instrs().len();

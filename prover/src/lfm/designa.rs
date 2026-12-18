@@ -2151,6 +2151,21 @@ fn designa10_leaf0() {
         .unwrap_or_else(|_| BLOCKS.to_vec());
     for &height in &blocks {
         let plan = plan_of(height);
+        if std::env::var("ZF_A10_LAZYCUT").as_deref() == Ok("1") {
+            // The lazy-cut leaf 0 against the leaf emitted on its counted cuts.
+            let t = Instant::now();
+            let (lazy, cuts) = super::super::twoleaf::leaf0_programmed_lazy(&plan).unwrap();
+            let lazy_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let made = super::super::twoleaf::leaf_programmed(&plan, &cuts, 0).unwrap();
+            let plain_s = t.elapsed().as_secs_f64();
+            eprintln!(
+                "A10LZ BLOCK {height}: cuts {cuts:?} | lazy leaf 0 in {lazy_s:.3} s (cuts inside) vs on known cuts {plain_s:.3} s | program {} marks {}",
+                if lazy.0.instrs == made.0.instrs && lazy.0.num_addrs == made.0.num_addrs { "EQUAL" } else { "DIFFERENT" },
+                lazy.1 == made.1
+            );
+            continue;
+        }
         let t = Instant::now();
         let cuts = super::super::twoleaf::cuts(&plan).unwrap();
         let cuts_s = t.elapsed().as_secs_f64();

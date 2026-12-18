@@ -3224,15 +3224,44 @@ impl Worker<'_> {
             .map_err(|_| "the fixed plan was never derived")?;
         let plan = plan.get().ok_or("the fixed plan")?;
         let t = Instant::now();
-        let cuts = twoleaf::cuts_cached(plan)?;
+        // Design A10 (PoC, `ZF_A10_LAZYCUT=1`): a tuple's first visit walks leaf 0 while its cuts
+        // are counted (the program cache misses on a first visit: its key holds the cuts).
+        let mut lazy = None;
+        let cuts = match twoleaf::cuts_known(plan) {
+            Some(c) => c,
+            None if std::env::var("ZF_A10_LAZYCUT").as_deref() == Ok("1") => {
+                crate::lfm::xstore::set_validate_beside(crate::lfm::xstore::beside_on());
+                let made = twoleaf::leaf0_programmed_lazy(plan);
+                crate::lfm::xstore::set_validate_beside(false);
+                match made {
+                    Ok((made, cuts)) => {
+                        lazy = Some(made);
+                        cuts
+                    }
+                    Err(e) => {
+                        eprintln!("A10 LAZYCUT refused ({e}): leaf 0 emitted on its cuts");
+                        twoleaf::cuts_cached(plan)?
+                    }
+                }
+            }
+            None => twoleaf::cuts_cached(plan)?,
+        };
         let k = cuts[1];
         let key = plan.r2_fixed_program_key(
             "route2-fixed-a7-leaf0-worker",
             &[key_context.as_bytes(), format!("{cuts:?}").as_bytes()],
         );
-        let cached = key.as_ref().and_then(program_cache::check_out);
+        let cached = if lazy.is_some() {
+            None
+        } else {
+            key.as_ref().and_then(program_cache::check_out)
+        };
         let hit = cached.is_some();
         let (program, marks, setup, mut pair_prebuild) = match cached {
+            _ if lazy.is_some() => {
+                let made = lazy.take().ok_or("design A10: the lazy leaf")?;
+                (made.0, made.1, made.5, None)
+            }
             // Design A8 (PoC, `worker --stamp`): leaf 0 stamped from its bodies; the entry's
             // setup and prebuild kept, its old program's buffers overwritten by the stamp.
             Some(c) if crate::lfm::l1_stamp::on() => {

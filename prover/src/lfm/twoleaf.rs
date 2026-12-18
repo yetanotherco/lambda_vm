@@ -320,6 +320,63 @@ pub(crate) fn cuts_cached(plan: &WhirBlockPlan) -> Result<Vec<usize>, String> {
     Ok(made)
 }
 
+/// [`cuts_cached`]'s entry for the plan's tuple, if counted.
+pub(crate) fn cuts_known(plan: &WhirBlockPlan) -> Option<Vec<usize>> {
+    let key = plan.r2_fixed_program_key("a7-twoleaf-cuts-1", &[])?;
+    cuts_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+/// Design A10 (PoC, `ZF_A10_LAZYCUT=1`): a first visit's leaf 0 walked while its cuts are counted
+/// on another thread ([`cuts_cached`]): the walk stops at the cut once it is known. Refused (the
+/// caller emits again on the cuts) when the walk passed the cut first.
+pub(crate) fn leaf0_programmed_lazy(plan: &WhirBlockPlan) -> Result<(Programmed, Vec<usize>), String> {
+    let t = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<usize>, String>>();
+    let made = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ = tx.send(cuts_cached(plan));
+        });
+        let got: std::cell::RefCell<Option<Result<Vec<usize>, String>>> = Default::default();
+        let made = plan.fixed_cut_leaf_marked_lazy(
+            0,
+            0,
+            &mut || match got.borrow_mut().take() {
+                Some(r) => r,
+                None => rx.recv().map_err(|_| "the cuts' thread ended".to_string())?,
+            },
+            &mut || {
+                if got.borrow().is_none()
+                    && let Ok(r) = rx.try_recv()
+                {
+                    *got.borrow_mut() = Some(r);
+                }
+                match &*got.borrow() {
+                    Some(Ok(c)) => Some(c.clone()),
+                    _ => None,
+                }
+            },
+        );
+        made
+    });
+    let (program, marks, cuts) = made?;
+    let emitted = t.elapsed().as_secs_f64();
+    let setup = super::super::executor::pieced_setup(
+        &program.instrs,
+        program.num_addrs,
+        level1_arena_pieces(&marks),
+    );
+    eprintln!(
+        "A10 LAZYCUT leaf 0 emitted {} instrs in {emitted:.3} s beside its cuts {cuts:?} (setup {:.3} s)",
+        program.instrs.len(),
+        t.elapsed().as_secs_f64() - emitted
+    );
+    Ok(((program, marks, emitted, 0.0, None, Some(setup)), cuts))
+}
+
 /// Leaf `k`'s program with its marks and the executor's setup for its pieces (a [`Programmed`]).
 pub(crate) fn leaf_programmed(
     plan: &WhirBlockPlan,
