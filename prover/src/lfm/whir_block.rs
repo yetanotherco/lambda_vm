@@ -3387,13 +3387,15 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
             hook::ON.with(|o| o.set(false));
             let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
             if DEFER_LEAF_PAGING.with(|d| d.get()) {
-                // Deferred: the rows in emission order now, paged by the caller beside the
-                // execution (`cluster_levels::prepare_range_leaf`).
+                // Deferred: the rows in emission order now, by today's serial compile (the
+                // parallel one queues behind the base's openings on the shared pool), paged by
+                // the caller beside the execution (`cluster_levels::prepare_range_leaf`).
                 LEAF_CENSUS.with(|c| *c.borrow_mut() = Some(census));
+                compile(source)
             } else {
                 super::compiler::set_paged_marks(census);
+                super::compiler::compile_parallel(source)
             }
-            super::compiler::compile_parallel(source)
         } else {
             compile(source)
         }
