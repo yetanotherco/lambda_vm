@@ -32,4 +32,9 @@ dlmalloc-alloc = ["dep:dlmalloc", "dep:critical-section"]
 # and `memset` are compiler_builtins'. See `src/entrypoint.rs` for what it does, the C
 # contract it keeps, and the tests that sweep it. No guest in this tree turns it on.
 fast-memcpy = []
+# For a guest whose runtime is not this crate's (the C++ guest, which links the
+# crypto provider as a static library): no `_start`, no `memcpy`/`memmove`/`memset`/
+# `memcmp`, no `#[global_allocator]` and no exported `read_input`/`write_output`.
+# The guest supplies them. Every other guest leaves it off.
+external-runtime = []
 

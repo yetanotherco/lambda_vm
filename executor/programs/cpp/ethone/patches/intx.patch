@@ -1,0 +1,29 @@
+diff --git a/include/intx/intx.hpp b/include/intx/intx.hpp
+index 2096746..2181077 100644
+--- a/include/intx/intx.hpp
++++ b/include/intx/intx.hpp
+@@ -537,6 +537,24 @@ constexpr uint32_t bswap(uint32_t x) noexcept
+ 
+ constexpr uint64_t bswap(uint64_t x) noexcept
+ {
++#if defined(ZEG_LAMBDA)
++    // LambdaVM (RV64IM, no rev8): the builtin expands to about 25 instructions;
++    // three mask-and-shift steps take 13 once the two masks are in registers (the
++    // empty asm keeps each mask one constant the compiler hoists and shares), and
++    // a zero word (most limbs of most EVM values) returns at once.
++    if (!std::is_constant_evaluated())
++    {
++        if (x == 0)
++            return 0;
++        uint64_t m1 = 0x00FF00FF00FF00FF;
++        uint64_t m2 = 0x0000FFFF0000FFFF;
++        asm("" : "+r"(m1));
++        asm("" : "+r"(m2));
++        x = ((x & m1) << 8) | ((x >> 8) & m1);
++        x = ((x & m2) << 16) | ((x >> 16) & m2);
++        return (x << 32) | (x >> 32);
++    }
++#endif
+ #if __has_builtin(__builtin_bswap64)
+     return __builtin_bswap64(x);
+ #else
