@@ -582,7 +582,11 @@ pub(crate) fn stamp_columns_in(
 ) -> super::compiler::LfmColumnGroups {
     use super::compiler::{ColumnGroup, LfmColumnGroups, NUM_CHIPS};
     let olds: Vec<Option<Vec<FE>>> = match old {
-        Some(g) => g.into_array_owned().into_iter().map(|g| Some(g.data)).collect(),
+        Some(g) => g
+            .into_array_owned()
+            .into_iter()
+            .map(|g| Some(g.data))
+            .collect(),
         None => (0..NUM_CHIPS).map(|_| None).collect(),
     };
     {
