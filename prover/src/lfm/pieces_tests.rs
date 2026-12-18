@@ -1060,6 +1060,15 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
         moved_to < b1_out,
         "the moved read stays below its instruction"
     );
+    // The front's first written cell: address 0 without the sink, the next one under witness
+    // multiplicities (the sink at 0 is written by no instruction).
+    let front_cell = {
+        let mut writes = Vec::new();
+        for i in &pieces[0].instrs {
+            i.writes_into(&mut writes);
+        }
+        writes.iter().map(|a| a.0).min().expect("the front writes")
+    };
     let num_addrs = f.program.num_addrs;
     let ok = offset(k);
     let mut mutants: Vec<Mutant> = vec![
@@ -1071,8 +1080,8 @@ fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
         },
         Mutant {
             name: "a write of a front cell from a group",
-            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], 0)),
-            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], 0)),
+            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], front_cell)),
+            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], front_cell)),
             row: None,
         },
         Mutant {
@@ -1618,7 +1627,13 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         (PiecesFault::OutsideReadDropped, "reads recounted and"),
         (
             PiecesFault::CountMoved,
-            "the published columns digest differs from the host's",
+            // Under witness multiplicities (`SOUNDNESS.md` section 8) a send count is a free witness
+            // column, out of the digest: the moved count is inert at level 1.
+            if w.artifacts.witness_mult {
+                LAST_PROOF
+            } else {
+                "the published columns digest differs from the host's"
+            },
         ),
         (
             PiecesFault::PanicInPiece,
@@ -1766,6 +1781,9 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
         ("tiled_p3.rs", "emit", ".emitted()", 2),
         ("tiled_p3.rs", "emit", ".next_addr()", 2),
+        // The S0 census (a `#[cfg(test)]` module): the level-1 program emitted with its marks.
+        ("s0_census.rs", "emit_with_marks", ".emitted()", 4),
+        ("s0_census.rs", "emit_with_marks", ".instrs()", 3),
         (
             "mask.rs",
             "the_constant_forms_emit_what_the_unmasked_code_emits",
