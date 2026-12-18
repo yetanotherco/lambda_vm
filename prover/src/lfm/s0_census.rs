@@ -89,6 +89,13 @@ impl H2 {
     }
 }
 
+thread_local! {
+    /// Design B canon census: the group-granularity segments in program order, as (label, shape
+    /// hash, instructions), appended by each census on this thread.
+    pub(crate) static GROUP_ORDER: std::cell::RefCell<Vec<(&'static str, u128, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) struct Census {
     pub(crate) lines: Vec<String>,
     /// Per granularity: shape hash -> (instrs, label).
@@ -276,6 +283,9 @@ fn analyse(
             }
         }
         so.full = hf.fin();
+        if gran == "group" {
+            GROUP_ORDER.with(|o| o.borrow_mut().push((so.label, so.shape, so.n)));
+        }
         outs.push(so);
     }
     // Bodies (ROM) at shape granularity, literal values as slots; and with literal values.

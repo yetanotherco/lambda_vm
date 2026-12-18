@@ -229,7 +229,7 @@ fn poc_b_level2_census() {
 // S0 census (`lfm::s0_census`, routine scopes in the emitters), for two blocks.
 
 /// The block statement of a published 128 file (fixed or ordinary), split cleared.
-fn statement_of(path: &str) -> crate::block_whir::OwnedBlockStatement {
+pub(super) fn statement_of(path: &str) -> crate::block_whir::OwnedBlockStatement {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
     use crate::lfm::levels_file::BlockLevelsFile as F;
     let (_, f) = F::from_fixed_published(&bytes, None)
@@ -243,7 +243,7 @@ fn statement_of(path: &str) -> crate::block_whir::OwnedBlockStatement {
 
 /// The program `emit` builds on this thread, with the census hook armed: its instructions and
 /// the routine marks.
-fn marked<T>(emit: impl FnOnce() -> Result<T, String>) -> (T, Vec<(usize, &'static str, bool)>, usize) {
+pub(super) fn marked<T>(emit: impl FnOnce() -> Result<T, String>) -> (T, Vec<(usize, &'static str, bool)>, usize) {
     use crate::lfm::builder::census_hook as hook;
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));

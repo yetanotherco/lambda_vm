@@ -1,0 +1,607 @@
+//! Design B canon census (tests only, ignored): the canonical (tiered) level-proof layout.
+//!
+//! Plan only. For each named block: level 1's program rows (emitted from the block statement),
+//! then each level's shape from rows alone ([`build_level_shape`]) under two arms:
+//! - natural: today's format functions (chip cut, table list, greedy groups);
+//! - canon: a test-only override ([`test_format::CanonPlan`]) that rounds each rack kind's
+//!   tables up to a tier: the instruction chips to one joint tier of a scale ladder over the
+//!   first block's rows, the round tables to full chunks plus one remainder form, the lean tail to
+//!   a joint tier of its own ladder; groups greedy over the canonical tables or cut at the rack
+//!   kinds (`CANON_GROUPS=kinds`).
+//!
+//! Each parent (level 2, level 3) is emitted from the child's shape and segmented with the S0
+//! census; one group body per child group. Prints `CANON` lines; asserts only that every step runs.
+
+use super::poc_b_census::{marked, statement_of};
+use super::*;
+use crate::lfm::compiler::chip;
+use crate::lfm::wlfm::ProgramRows;
+use crate::lfm::wlfm::test_format::{self as tf, CanonPlan};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// The LFM groups in [`crate::lfm::wlfm::table_rows`]' order (`None`: the fixed range group).
+const LFM: [(&str, Option<usize>); 9] = [
+    ("CONST", Some(chip::CONST)),
+    ("BALU", Some(chip::BALU)),
+    ("XALU", Some(chip::XALU)),
+    ("SELECT", Some(chip::SELECT)),
+    ("BITDEC", Some(chip::BITDEC)),
+    ("LANES", Some(chip::LANES)),
+    ("HINT", Some(chip::HINT)),
+    ("PUBLIC", Some(chip::PUBLIC)),
+    ("RANGE", None),
+];
+
+struct Spec {
+    scales: Vec<f64>,
+    tail_scales: Vec<f64>,
+    round_rem_log: u32,
+    kinds: bool,
+}
+
+fn spec() -> Spec {
+    let list = |k: &str, d: &str| -> Vec<f64> {
+        std::env::var(k)
+            .unwrap_or_else(|_| d.into())
+            .split(',')
+            .map(|x| x.trim().parse().expect("a scale"))
+            .collect()
+    };
+    let ladder = "1,1.25,1.5,1.75,2,2.5,3,3.5,4,5,6,8";
+    Spec {
+        scales: list("CANON_SCALES", ladder),
+        tail_scales: list("CANON_TAIL_SCALES", ladder),
+        round_rem_log: std::env::var("CANON_ROUND_REM")
+            .ok()
+            .map_or(18, |v| v.parse().expect("a log")),
+        kinds: std::env::var("CANON_GROUPS").is_ok_and(|v| v == "kinds"),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Instr,
+    Round,
+    Tail,
+}
+
+/// A level proof's shape as the parent reads it.
+struct Shape {
+    /// (AIR name, num_vars, stacked columns) per table.
+    tables: Vec<(String, u8, usize)>,
+    kinds: Vec<Kind>,
+    stacked: Vec<(usize, usize)>,
+    sizes: Vec<usize>,
+    polys: Vec<usize>,
+    cap: multilinear::whir_chain::StackVars,
+}
+
+impl Shape {
+    fn of(b: &WlfmBuild) -> Self {
+        let a = &b.artifacts;
+        let airs = a.airs();
+        let refs = airs.air_refs();
+        let stacked = a.stacked_shapes(&airs).expect("stacked shapes");
+        let tables: Vec<(String, u8, usize)> = (0..refs.len())
+            .map(|t| {
+                (
+                    refs[t].name().to_string(),
+                    a.table_num_vars[t],
+                    stacked[t].0,
+                )
+            })
+            .collect();
+        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
+            .expect("the stacks");
+        let n_lfm: usize = a.lfm_chunks.iter().map(Vec::len).sum();
+        let n_round = a.b3l.rounds.len();
+        let kinds = (0..tables.len())
+            .map(|t| {
+                if t < n_lfm {
+                    Kind::Instr
+                } else if t < n_lfm + n_round {
+                    Kind::Round
+                } else {
+                    Kind::Tail
+                }
+            })
+            .collect();
+        Self {
+            tables,
+            kinds,
+            stacked,
+            sizes: a.sizes.clone(),
+            polys: layouts.iter().map(|l| l.num_polys()).collect(),
+            cap: a.config.format.stack,
+        }
+    }
+
+    fn polys(&self) -> usize {
+        self.polys.iter().sum()
+    }
+
+    fn cells(&self) -> usize {
+        self.stacked.iter().map(|&(w, v)| w << v).sum()
+    }
+
+    /// Each group's table list, `NAME:nv` joined.
+    fn labels(&self) -> Vec<String> {
+        let mut at = 0usize;
+        self.sizes
+            .iter()
+            .map(|&n| {
+                let l: Vec<String> = self.tables[at..at + n]
+                    .iter()
+                    .map(|(name, v, _)| format!("{name}:{v}"))
+                    .collect();
+                at += n;
+                l.join(" ")
+            })
+            .collect()
+    }
+
+    fn print(&self, tag: &str) {
+        println!(
+            "CANON {tag} shape: groups {} tables {} polys {} (per group {:?}) cells {:.3} G",
+            self.sizes.len(),
+            self.tables.len(),
+            self.polys(),
+            self.polys,
+            self.cells() as f64 / 1e9
+        );
+        for (g, l) in self.labels().iter().enumerate() {
+            println!("CANON {tag}   g{g} [{} polys]: {l}", self.polys[g]);
+        }
+    }
+
+    /// Group sizes cut at the rack kinds: greedy within each kind.
+    fn kind_sizes(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start < self.kinds.len() {
+            let k = self.kinds[start];
+            let end = (start..self.kinds.len())
+                .find(|&t| self.kinds[t] != k)
+                .unwrap_or(self.kinds.len());
+            out.extend(
+                stark::multilinear_block::block_groups(
+                    &self.stacked[start..end],
+                    self.cap,
+                    crate::lfm::wlfm::WLFM_GROUP_POLYS,
+                )
+                .expect("the kind's groups"),
+            );
+            start = end;
+        }
+        out
+    }
+}
+
+fn rows_line(rows: &ProgramRows) -> String {
+    let names = [
+        "CONST", "BALU", "XALU", "SELECT", "BITDEC", "LANES", "HINT", "PUBLIC", "B3L", "MUX",
+        "CAP", "CAP_READ", "B2L",
+    ];
+    names
+        .iter()
+        .zip(rows.real.iter().zip(&rows.width))
+        .map(|(n, (r, w))| format!("{n} {r}x{w}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The canonical plan of level `index`'s rows `rows` against the reference rows `reference`
+/// (the first block's at this level), and a description of the tiers it took.
+fn canon_plan(
+    index: usize,
+    rows: &ProgramRows,
+    natural: &WlfmBuild,
+    reference: &ProgramRows,
+    spec: &Spec,
+) -> (CanonPlan, String) {
+    use crate::lfm::wlfm::chip_chunk_rows_split;
+    let padded = crate::lfm::layout::padded_rows;
+    let cuts = level_cuts(index);
+    let cut = crate::lfm::wlfm::wlfm_chunk_log();
+    let mut plan = CanonPlan {
+        real: rows.real.to_vec(),
+        ..Default::default()
+    };
+    // Instruction chips: the least scale of the ladder at which every chip fits.
+    let lists_at = |s: f64| -> Vec<Option<Vec<usize>>> {
+        LFM.iter()
+            .map(|&(_, c)| {
+                c.map(|c| {
+                    let target = (reference.real[c] as f64 * s).ceil() as usize;
+                    chip_chunk_rows_split(
+                        target,
+                        padded(target),
+                        cuts.log_for(Some(c), cut),
+                        cuts.1,
+                    )
+                })
+            })
+            .collect()
+    };
+    let fits = |lists: &[Option<Vec<usize>>]| {
+        LFM.iter().zip(lists).all(|(&(_, c), l)| match (c, l) {
+            (Some(c), Some(l)) => rows.real[c] <= l.iter().sum::<usize>(),
+            _ => true,
+        })
+    };
+    let mut ladder = spec.scales.clone();
+    while ladder.len() < 64 {
+        let top = *ladder.last().expect("a scale");
+        ladder.push(top * 2.0);
+    }
+    let (scale, lists) = ladder
+        .iter()
+        .map(|&s| (s, lists_at(s)))
+        .find(|(_, l)| fits(l))
+        .expect("a tier");
+    plan.lfm = lists;
+    let beyond = !spec.scales.contains(&scale);
+    // Round tables: full chunks, the remainder one table of at least 2^round_rem_log.
+    let b3l = &natural.artifacts.b3l;
+    let mut rounds_desc = String::from("-");
+    if !b3l.rounds.is_empty() {
+        let full = *b3l.rounds.iter().max().expect("a round chunk");
+        let mut rounds: Vec<usize> = b3l.rounds.iter().copied().filter(|&r| r == full).collect();
+        let rem: usize = b3l.rounds.iter().filter(|&&r| r != full).sum();
+        if rem > 0 {
+            rounds.push(
+                rem.next_power_of_two()
+                    .max(1 << spec.round_rem_log)
+                    .min(full),
+            );
+        }
+        rounds_desc = format!(
+            "{} x 2^{} + {:?}",
+            rounds.iter().filter(|&&r| r == full).count(),
+            full.trailing_zeros(),
+            rounds
+                .iter()
+                .filter(|&&r| r != full)
+                .map(|r| r.trailing_zeros())
+                .collect::<Vec<_>>()
+        );
+        plan.rounds = Some(rounds);
+    }
+    // The lean tail (heads, muxes, caps, cap reads): one joint tier.
+    let mut tail_desc = String::from("-");
+    let fams = [chip::B3L, chip::MUX, chip::CAP, chip::CAP_READ];
+    if !b3l.heads.is_empty() && fams.iter().all(|&c| rows.real[c] == 0 || reference.real[c] > 0) {
+        let shape_at = |s: f64| {
+            let t = |c: usize| (reference.real[c] as f64 * s).ceil() as usize;
+            crate::lfm::b3l_tables::B3lShape::of_rows_with_tail(
+                t(chip::B3L),
+                0,
+                t(chip::MUX),
+                t(chip::CAP),
+                t(chip::CAP_READ),
+                rows.greedy_lean_tail,
+                rows.lean_tail,
+            )
+        };
+        let fit = |sh: &crate::lfm::b3l_tables::B3lShape| {
+            let sum = |v: &[usize]| v.iter().sum::<usize>();
+            rows.real[chip::B3L] <= sum(&sh.heads)
+                && rows.real[chip::MUX] <= sum(&sh.muxes)
+                && rows.real[chip::CAP] <= sum(&sh.caps)
+                && rows.real[chip::CAP_READ] <= sum(&sh.cap_reads)
+        };
+        let mut tl = spec.tail_scales.clone();
+        while tl.len() < 64 {
+            let top = *tl.last().expect("a scale");
+            tl.push(top * 2.0);
+        }
+        if let Some((ts, sh)) = tl.iter().map(|&s| (s, shape_at(s))).find(|(_, sh)| fit(sh)) {
+            tail_desc = format!(
+                "scale {ts}{} heads {:?} muxes {:?} caps {:?} cap_reads {:?}",
+                if spec.tail_scales.contains(&ts) { "" } else { " (BEYOND LADDER)" },
+                logs(&sh.heads),
+                logs(&sh.muxes),
+                logs(&sh.caps),
+                logs(&sh.cap_reads)
+            );
+            plan.heads = Some(sh.heads.clone());
+            plan.muxes = Some(sh.muxes.clone());
+            plan.caps = Some(sh.caps.clone());
+            plan.cap_reads = Some(sh.cap_reads.clone());
+        }
+    }
+    let lfm_desc: Vec<String> = LFM
+        .iter()
+        .zip(&plan.lfm)
+        .filter_map(|(&(n, _), l)| l.as_ref().map(|l| format!("{n} {:?}", logs(l))))
+        .collect();
+    let desc = format!(
+        "instr scale {scale}{} [{}] | rounds {rounds_desc} | tail {tail_desc}",
+        if beyond { " (BEYOND LADDER)" } else { "" },
+        lfm_desc.join(", ")
+    );
+    (plan, desc)
+}
+
+fn logs(v: &[usize]) -> Vec<u32> {
+    v.iter().map(|r| r.trailing_zeros()).collect()
+}
+
+/// One emitted parent: instructions and its group-granularity segments in order.
+struct Leg {
+    instrs: usize,
+    rows: ProgramRows,
+    /// (label, shape hash, instructions) per group-granularity segment, in order.
+    order: Vec<(&'static str, u128, u64)>,
+    routine_bodies: usize,
+}
+
+fn leg(child: &WlfmChild, index: usize) -> Leg {
+    crate::lfm::s0_census::GROUP_ORDER.with(|o| o.borrow_mut().clear());
+    let (program, marks, counted) = marked(|| next_program(child, index, false).map(|(p, _)| p));
+    assert_eq!(counted, program.instrs.len(), "the census counted every instruction");
+    let c = crate::lfm::s0_census::census_of(&program.instrs, &marks);
+    let order = crate::lfm::s0_census::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
+    Leg {
+        instrs: program.instrs.len(),
+        rows: ProgramRows::of(&program),
+        order,
+        routine_bodies: c.bodies[0].len(),
+    }
+}
+
+/// Per level: (child shape labels per group, the parent's group bodies in order).
+struct Arm {
+    /// level -> child shape.
+    shapes: BTreeMap<usize, Shape>,
+    /// level -> the leg emitted over level-1's child (level 2 over level 1, ...).
+    legs: BTreeMap<usize, Leg>,
+    tiers: BTreeMap<usize, String>,
+}
+
+/// One block's chain under one arm, from level 1's rows. `refs` holds the first block's rows per
+/// level (filled by the first block's canon arm).
+fn chain(
+    name: &str,
+    arm: &str,
+    plan: &WhirBlockPlan,
+    rows1: &ProgramRows,
+    canon: Option<(&Spec, &mut BTreeMap<usize, ProgramRows>)>,
+    max_level: usize,
+) -> Arm {
+    let compression = ProofCompression::Four;
+    let (stop, last) = (compression.stop(), compression.last());
+    let mut out = Arm {
+        shapes: BTreeMap::new(),
+        legs: BTreeMap::new(),
+        tiers: BTreeMap::new(),
+    };
+    let mut plans: Vec<CanonPlan> = Vec::new();
+    let (spec, refs) = match canon {
+        Some((s, r)) => (Some(s), Some(r)),
+        None => (None, None),
+    };
+    let mut refs = refs;
+    let mut rows = *rows1;
+    let mut rounds = level_rounds(plan);
+    let mut bound: ChainKind = Some(*plan.id()).into();
+    let mut index = 1usize;
+    loop {
+        let tag = format!("{name} {arm} L{index}");
+        println!("CANON {tag} rows: {}", rows_line(&rows));
+        let natural = build_level_shape(&rows, rounds, (stop, index), last, bound)
+            .unwrap_or_else(|e| panic!("{tag} natural shape: {e}"));
+        let build = if let Some(spec) = spec {
+            let refs = refs.as_mut().expect("refs");
+            let reference = *refs.entry(index).or_insert(rows);
+            let (mut p, desc) = canon_plan(index, &rows, &natural, &reference, spec);
+            println!("CANON {tag} tier: {desc}");
+            out.tiers.insert(index, desc);
+            let mut with = plans.clone();
+            with.push(p.clone());
+            let b = {
+                let _g = tf::set_canon(with.clone());
+                build_level_shape(&rows, rounds, (stop, index), last, bound)
+                    .unwrap_or_else(|e| panic!("{tag} canon shape: {e}"))
+            };
+            let b = if spec.kinds {
+                let sh = Shape::of(&b);
+                p.sizes = Some((sh.stacked.clone(), sh.kind_sizes()));
+                let mut with = plans.clone();
+                with.push(p.clone());
+                let _g = tf::set_canon(with);
+                build_level_shape(&rows, rounds, (stop, index), last, bound)
+                    .unwrap_or_else(|e| panic!("{tag} canon kinds shape: {e}"))
+            } else {
+                b
+            };
+            plans.push(p);
+            b
+        } else {
+            natural
+        };
+        let shape = Shape::of(&build);
+        shape.print(&tag);
+        out.shapes.insert(index, shape);
+        if index >= max_level || !level_more(stop, index, &build) {
+            println!(
+                "CANON {tag} last emitted level (level_more {})",
+                level_more(stop, index, &build)
+            );
+            break;
+        }
+        let child = child_of_build(plan, &build, index);
+        index += 1;
+        let l = {
+            let _g = tf::set_canon(plans.clone());
+            leg(&child, index)
+        };
+        println!(
+            "CANON {name} {arm} L{index} program: {} instructions, routine bodies {}, group segments {}",
+            l.instrs,
+            l.routine_bodies,
+            l.order.len()
+        );
+        rows = l.rows;
+        rounds = child.artifacts.rounds;
+        bound = ChainKind::after(&child.artifacts);
+        out.legs.insert(index, l);
+    }
+    out
+}
+
+/// Design B, B4 step 1: the canonical-shape census for L2 / L3 on the named blocks.
+/// `CANON_FILES` = `name=path,...` (published 128 files, the first block is the reference),
+/// `POC_B_ELF` the guest.
+#[test]
+#[ignore = "Design B canon census: emits real level-1 programs (minutes, ~GBs)"]
+fn designb_canon_census() {
+    let elf_path = std::env::var("POC_B_ELF").expect("POC_B_ELF");
+    let elf = std::fs::read(&elf_path).expect("the ELF");
+    let files = std::env::var("CANON_FILES").expect("CANON_FILES");
+    let spec = spec();
+    println!(
+        "CANON spec: scales {:?} tail {:?} round_rem_log {} groups {}",
+        spec.scales,
+        spec.tail_scales,
+        spec.round_rem_log,
+        if spec.kinds { "kinds" } else { "greedy" }
+    );
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = crate::lfm::whir_block::verifier_presets(format);
+    let opts = presets.base_options.clone();
+    let mut refs: BTreeMap<usize, ProgramRows> = BTreeMap::new();
+    let mut per: Vec<(String, Arm, Arm)> = Vec::new();
+    for spec_file in files.split(',') {
+        let (name, path) = spec_file.split_once('=').expect("name=path");
+        let st = statement_of(path);
+        let t = std::time::Instant::now();
+        let plan = level_plan_with(
+            elf.as_slice().into(),
+            &opts,
+            &format,
+            st.view(),
+            PreparedRootsFrom::Commit,
+            None,
+            false,
+        )
+        .expect("the plan");
+        let program = plan.closed_block_program().expect("level 1");
+        let rows1 = ProgramRows::of(&program);
+        println!(
+            "CANON {name} L1 program: {} instructions, {} base groups, emitted in {:.1}s",
+            program.instrs.len(),
+            plan.num_groups(),
+            t.elapsed().as_secs_f64()
+        );
+        drop(program);
+        // CANON_NATURAL_LEGS=0: the natural arm's level-1 shape only (the held-out run).
+        let natural_legs = std::env::var("CANON_NATURAL_LEGS").map_or(true, |v| v != "0");
+        let nat = chain(
+            name,
+            "natural",
+            &plan,
+            &rows1,
+            None,
+            if natural_legs { 3 } else { 1 },
+        );
+        let can = chain(name, "canon", &plan, &rows1, Some((&spec, &mut refs)), 3);
+        for (level, s) in &can.shapes {
+            let Some(n) = nat.shapes.get(level) else {
+                println!(
+                    "CANON {name} SUMMARY L{level} shape: canon polys {}, groups {}",
+                    s.polys(),
+                    s.sizes.len()
+                );
+                continue;
+            };
+            println!(
+                "CANON {name} SUMMARY L{level} shape: polys {} -> {} ({:+}), groups {} -> {}, cells {:.3} -> {:.3} G",
+                n.polys(),
+                s.polys(),
+                s.polys() as i64 - n.polys() as i64,
+                n.sizes.len(),
+                s.sizes.len(),
+                n.cells() as f64 / 1e9,
+                s.cells() as f64 / 1e9
+            );
+        }
+        for (level, l) in &can.legs {
+            let Some(n) = nat.legs.get(level) else {
+                println!(
+                    "CANON {name} SUMMARY L{level} program: canon {} instructions",
+                    l.instrs
+                );
+                continue;
+            };
+            println!(
+                "CANON {name} SUMMARY L{level} program: instructions {} -> {} ({:+.2} %)",
+                n.instrs,
+                l.instrs,
+                100.0 * (l.instrs as f64 / n.instrs as f64 - 1.0)
+            );
+        }
+        per.push((name.to_string(), nat, can));
+    }
+    // Group bodies: per level, per arm, each block's group-glue bodies against the first block's.
+    for arm in ["natural", "canon"] {
+        let levels: BTreeSet<usize> = per
+            .iter()
+            .flat_map(|(_, n, c)| (if arm == "natural" { n } else { c }).legs.keys().copied())
+            .collect();
+        for level in levels {
+            // label (child group's table list) -> hashes seen
+            let mut by_label: HashMap<String, BTreeSet<u128>> = HashMap::new();
+            let mut first: BTreeSet<u128> = BTreeSet::new();
+            let mut all: BTreeSet<u128> = BTreeSet::new();
+            for (b, (name, nat, can)) in per.iter().enumerate() {
+                let a = if arm == "natural" { nat } else { can };
+                let Some(l) = a.legs.get(&level) else { continue };
+                let child = &a.shapes[&(level - 1)];
+                let labels = child.labels();
+                let groups: Vec<&(&'static str, u128, u64)> = l
+                    .order
+                    .iter()
+                    .filter(|(lab, _, _)| *lab == "emit_leaf_group")
+                    .collect();
+                let mut missing = 0usize;
+                let mut missing_instrs = 0u64;
+                let mut lines = Vec::new();
+                for (g, (_, h, n)) in groups.iter().enumerate() {
+                    let label = labels.get(g).cloned().unwrap_or_else(|| "?".into());
+                    by_label.entry(label.clone()).or_default().insert(*h);
+                    all.insert(*h);
+                    let known = first.contains(h);
+                    if b > 0 && !known {
+                        missing += 1;
+                        missing_instrs += n;
+                    }
+                    lines.push(format!(
+                        "CANON BODIES {arm} L{level} {name} g{g}: {:032x} {n} instrs{} | {label}",
+                        h,
+                        if b > 0 && !known { " NEW" } else { "" }
+                    ));
+                }
+                for line in lines {
+                    println!("{line}");
+                }
+                println!(
+                    "CANON BODIES {arm} L{level} {name}: group segments {} (child groups {}), not in block 1's set {missing} ({missing_instrs} instrs)",
+                    groups.len(),
+                    labels.len()
+                );
+                if b == 0 {
+                    first.extend(groups.iter().map(|(_, h, _)| *h));
+                }
+            }
+            let inconsistent = by_label.values().filter(|s| s.len() > 1).count();
+            println!(
+                "CANON BODIES {arm} L{level} union: {} distinct group bodies, {} distinct child-group table lists, {} lists with more than one body",
+                all.len(),
+                by_label.len(),
+                inconsistent
+            );
+        }
+    }
+}

@@ -2978,9 +2978,11 @@ pub(crate) fn table_rows(
     }
     let range = super::trace::range_group();
     lfm.push((None, range.real_rows, range.width, range.padded_rows));
+    #[cfg(test)]
+    let canon = test_format::canon_for(&rows.real);
     let mut tables = Vec::new();
     let mut lfm_chunks = Vec::with_capacity(lfm.len());
-    for (source, real, width, padded_rows) in lfm {
+    for (_k, (source, real, width, padded_rows)) in lfm.into_iter().enumerate() {
         let chip = source.map(|(chip, _)| chip);
         let chunks = chip_chunk_rows_split(
             real,
@@ -2988,6 +2990,11 @@ pub(crate) fn table_rows(
             chip_cut(chip, cut, cuts),
             chip_split(chip, cuts),
         );
+        #[cfg(test)]
+        let chunks = canon
+            .as_ref()
+            .and_then(|p| p.lfm.get(_k).cloned().flatten())
+            .unwrap_or(chunks);
         let mut start = 0usize;
         for &rows in &chunks {
             let end = (start + rows).min(real.max(start));
@@ -3019,6 +3026,23 @@ pub(crate) fn table_rows(
         rows.greedy_lean_tail,
         rows.lean_tail,
     );
+    #[cfg(test)]
+    let b3l = {
+        let mut b3l = b3l;
+        if let Some(p) = &canon {
+            let set = |field: &mut Vec<usize>, with: &Option<Vec<usize>>| {
+                if let Some(v) = with {
+                    *field = v.clone();
+                }
+            };
+            set(&mut b3l.rounds, &p.rounds);
+            set(&mut b3l.heads, &p.heads);
+            set(&mut b3l.muxes, &p.muxes);
+            set(&mut b3l.caps, &p.caps);
+            set(&mut b3l.cap_reads, &p.cap_reads);
+        }
+        b3l
+    };
     if !b3l.is_empty() {
         let compressions = rows.real[chip::B3L];
         let mut start = 0usize;
@@ -7521,6 +7545,10 @@ pub fn group_sizes(
 ) -> Result<Vec<usize>, String> {
     let stacked = stacked_shapes(prep, shapes, counts)?;
     let max = wlfm_group_polys();
+    #[cfg(test)]
+    if let Some(sizes) = test_format::canon_sizes(&stacked) {
+        return Ok(sizes);
+    }
     if !(CLOSING_CUT_FULL && prep.is_closing()) {
         return multilinear_block::block_groups(&stacked, cap, max).map_err(|e| format!("{e:?}"));
     }
