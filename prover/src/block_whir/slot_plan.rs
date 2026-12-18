@@ -637,6 +637,33 @@ pub(crate) const SLOT_MARGINAL_ROWS: [(&str, usize); 36] = [
     ("SHIFT", 2651),
 ];
 
+/// A floor on the slot plan's finish (F) groups from the tables' kinds alone: the most
+/// `ceil(n / c)` over the kinds only the finish class takes (`n` tables, `c` slots a group in
+/// [`FINISH_LIST`]), and that kind. A kind the walk, a full group or the page group can take is left
+/// out, so the floor never passes the plan's own count.
+pub(crate) fn finish_groups_floor(counts: &BTreeMap<String, usize>) -> (usize, String) {
+    let mut best = (0usize, String::new());
+    for (kind, &n) in counts {
+        let k = kind.as_str();
+        if WALK_KINDS.contains(&k)
+            || FULL.iter().any(|f| f.0 == k)
+            || k == "ECDAS"
+            || k == "LOCAL_BYTES"
+            || is_page_or_fixed(k)
+        {
+            continue;
+        }
+        let Some(&(_, c)) = FINISH_LIST.iter().find(|l| l.0 == k) else {
+            continue;
+        };
+        let groups = n.div_ceil(c);
+        if groups > best.0 {
+            best = (groups, kind.clone());
+        }
+    }
+    best
+}
+
 /// Route 2, piece 4e: the slot packing streamed by class (rule R2 of D-ROUTE2-TAIL-fable). Tables arrive
 /// one by one (`id` is the caller's handle, `streamed` whether the walk streamed it); each decision returns
 /// the groups that close now, each in canonical order (height descending, arrival among equals).

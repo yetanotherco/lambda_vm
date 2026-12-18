@@ -6183,6 +6183,11 @@ struct SlotBuf<'a> {
     classes: String,
     /// Slot groups sent so far (the machine's `closed` index of the next).
     sent: usize,
+    /// The group-cap choice ([`Packer::slot_past_cap`]) was made (once the run's AIRs are set).
+    decided: bool,
+    /// The prepared run the slot packing did not reserve, for the ordinary packing if the
+    /// choice leaves the slot plan.
+    prepared: Option<PreparedRun>,
 }
 
 struct SlotItem<'a> {
@@ -6409,8 +6414,9 @@ struct OwnGroups<'a, 'p> {
 
 impl<'a> Packer<'a, '_> {
     fn reserve_prepared(&mut self, prepared: PreparedRun) -> Result<(), Error> {
-        if self.slot.is_some() {
+        if let Some(slot) = self.slot.as_mut() {
             // The page group holds every prepared table.
+            slot.prepared = Some(prepared);
             return Ok(());
         }
         if let Some(range) = &mut self.range {
@@ -6529,6 +6535,21 @@ impl<'a> Packer<'a, '_> {
             self.drain_slots(false)?;
             return Ok(());
         }
+        self.place_main(key, shape, table, counts, place, None)
+    }
+
+    /// The ordinary packing's placement: the main open group, closed when `shape` would take it
+    /// past its budget. `held`: the table's bytes, already in the ledger (a slot item the
+    /// group-cap choice hands back, [`Self::leave_slots`]).
+    fn place_main(
+        &mut self,
+        key: Key,
+        shape: (usize, usize),
+        table: HandoutTable<'a>,
+        counts: Option<LocalCounts>,
+        place: Option<usize>,
+        held: Option<usize>,
+    ) -> Result<(), Error> {
         self.open_shapes.push(shape);
         let polys = stark::multilinear_table::global_layout(&self.open_shapes, self.cap)
             .map_err(|e| Error::Prover(format!("{e:?}")))?
@@ -6538,7 +6559,9 @@ impl<'a> Packer<'a, '_> {
             self.open_shapes.push(shape);
             self.close()?;
         }
-        if let Some(ledger) = self.ledger {
+        if let Some(bytes) = held {
+            self.open_bytes += bytes;
+        } else if let Some(ledger) = self.ledger {
             let bytes = table.bytes();
             // A table of the run's AIR order comes from the rest's layout.
             if let Key::Air(_) = key {
@@ -6917,6 +6940,9 @@ impl<'a> Packer<'a, '_> {
     /// order, once each one's kind is known (a rest table's needs the run's
     /// AIRs); the groups that close are sent. `finish`: every kind must be known.
     fn drain_slots(&mut self, finish: bool) -> Result<(), Error> {
+        if self.slot_past_cap() {
+            return self.leave_slots();
+        }
         loop {
             let slot = self.slot.as_mut().expect("slot packing");
             let Some(&id) = slot.pending.first() else {
@@ -6949,6 +6975,67 @@ impl<'a> Packer<'a, '_> {
                 self.slot.as_mut().expect("slot packing").last_close = at;
             }
         }
+    }
+
+    /// Route 2's group-cap choice, made once, when the run's AIRs (one per table) are set: whether
+    /// the slot plan must pass [`BLOCK_MAX_GROUPS`]. A lower bound on its finish groups: a finish
+    /// kind with `c` slots a group needs `ceil(n / c)` groups for its `n` tables. The groups sent
+    /// so far, that bound and the page group past the cap: the rest leaves the slot plan.
+    fn slot_past_cap(&mut self) -> bool {
+        let sent = self.group_keys.len();
+        let max = self.max_groups;
+        let Some(slot) = self.slot.as_mut() else {
+            return false;
+        };
+        if slot.decided {
+            return false;
+        }
+        let run_airs = slot.run_airs;
+        let Some(airs) = run_airs.get() else {
+            return false;
+        };
+        slot.decided = true;
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for air in airs.air_refs() {
+            *counts.entry(slot_plan::kind_of(air.name())).or_default() += 1;
+        }
+        let (bound, kind) = slot_plan::finish_groups_floor(&counts);
+        let past = sent + bound + 1 > max;
+        if past {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: up front · {sent} groups sent, {kind} alone needs {bound} \
+                 finish groups, past the cap of {max} · the rest packed the ordinary way"
+            );
+        }
+        past
+    }
+
+    /// The rest leaves the slot plan ([`Self::slot_past_cap`]): every held table, in arrival
+    /// order, goes to the ordinary packing; the prepared run is reserved where it begins.
+    fn leave_slots(&mut self) -> Result<(), Error> {
+        let Some(mut slot) = self.slot.take() else {
+            return Ok(());
+        };
+        let mut prepared = slot.prepared.take();
+        for item in slot.items.into_iter().flatten() {
+            if let (Key::Air(i), Some(run)) = (item.key, prepared.as_ref())
+                && i == run.first
+            {
+                self.reserve_prepared(prepared.take().expect("the prepared run"))?;
+            }
+            self.place_main(
+                item.key,
+                item.shape,
+                item.table,
+                item.counts,
+                item.place,
+                Some(item.bytes),
+            )?;
+        }
+        if let Some(run) = prepared {
+            self.reserve_prepared(run)?;
+        }
+        Ok(())
     }
 
     /// Route 2: the slot groups of `ids` (the slot machine's handles), taken
@@ -10918,6 +11005,8 @@ fn prove_streamed_on_host<'a>(
                                 last_close: 0.0,
                                 classes: String::new(),
                                 sent: 0,
+                                decided: false,
+                                prepared: None,
                             }),
                     };
                 // Off the inline path, the prepared columns wait until the
