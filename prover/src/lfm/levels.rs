@@ -5601,7 +5601,9 @@ pub(crate) fn level1_designa(
                 });
                 (instrs, setup, stamp_s)
             },
-            || super::l1_stamp::stamp_columns(&bodies),
+            // The columns wait for the builder only (its prepare has slack before the base
+            // ends): a small pool of their own, off the base's cores.
+            || column_pool().install(|| super::l1_stamp::stamp_columns(&bodies)),
         );
         let program = super::l1_stamp::assemble(&bodies, instrs, groups);
         let built = t.elapsed().as_secs_f64();
@@ -5711,6 +5713,18 @@ pub(crate) fn level1_designa(
         super::l1_stamp::check_in(key, bodies);
     }
     Ok(made)
+}
+
+/// Design A (PoC): the pool a stamped level 1's columns are written on.
+fn column_pool() -> &'static rayon::ThreadPool {
+    static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .thread_name(|i| format!("a2-columns-{i}"))
+            .build()
+            .expect("the columns' pool")
+    })
 }
 
 fn bodies_num_addrs(b: &super::l1_stamp::L1Bodies) -> u64 {
