@@ -512,7 +512,11 @@ fn rows_paged(
         }
     }
     for c in 0..NUM_CHIPS {
-        assert_eq!(at[c] as usize, order[c].len(), "leaf rows of chip {c} vs the order");
+        assert_eq!(
+            at[c] as usize,
+            order[c].len(),
+            "leaf rows of chip {c} vs the order"
+        );
     }
     let widths: Vec<usize> = emit_rows(&[], 0, 0)
         .into_array()
@@ -525,8 +529,12 @@ fn rows_paged(
     let ptrs: Vec<usize> = outs.iter_mut().map(|o| o.as_mut_ptr() as usize).collect();
     cuts.par_iter().for_each(|&(l0, l1, st)| {
         let (i0, i1) = (leaves[l0].0, leaves[l1 - 1].1);
-        let g = emit_rows(&instrs[i0..i1], st[chip::B3L] as usize, st[chip::B2L] as usize)
-            .into_array();
+        let g = emit_rows(
+            &instrs[i0..i1],
+            st[chip::B3L] as usize,
+            st[chip::B2L] as usize,
+        )
+        .into_array();
         for c in 0..NUM_CHIPS {
             let (w, r) = (widths[c], g[c].real_rows);
             let want: u32 = seg_rows[l0..l1].iter().map(|x| x[c]).sum();

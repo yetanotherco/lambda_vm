@@ -116,7 +116,6 @@ fn skip_group_cap_choice(_deviations: &Deviations) -> bool {
 /// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
 const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
 
-
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BlockOptions {

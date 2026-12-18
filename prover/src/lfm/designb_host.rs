@@ -4002,7 +4002,9 @@ pub(crate) mod tests {
                         if gov == 4 {
                             // Shape fuzzer: production's streaming packer (`SlotStream`), tables in AIR
                             // order, CPU and the walk kinds streamed.
-                            use crate::block_whir::slot_plan::{CAP, MAXP, SlotStream, WALK_KINDS, kind_of};
+                            use crate::block_whir::slot_plan::{
+                                CAP, MAXP, SlotStream, WALK_KINDS, kind_of,
+                            };
                             let mut st = SlotStream::new(CAP, MAXP);
                             let mut gs: Vec<Vec<u32>> = Vec::new();
                             for (i, air) in refs.iter().enumerate() {
@@ -5142,10 +5144,7 @@ pub(crate) mod tests {
                 let d = d.expect("schedule_of");
                 let r = PREP_ROOTS.with(|r| r.borrow().clone());
                 let roots_in = r.iter().all(|x| roots.contains(x));
-                let outside = misses
-                    .iter()
-                    .filter(|m| !enumerated.contains(&m.0))
-                    .count();
+                let outside = misses.iter().filter(|m| !enumerated.contains(&m.0)).count();
                 let closed = ok && d.new_instrs == 0 && roots_in && outside == 0;
                 println!(
                     "DBG {name} {arm}: groups {} | prove {prove_s:.1}s | verify {ok} ({verify_s:.1}s) | L1 instrs {} new {} \
@@ -5174,96 +5173,96 @@ pub(crate) mod tests {
 
     /// The release sweep's block-like and page statements (r14's list).
     fn release_blocks() -> Vec<Spec> {
-    let mut v = Vec::new();
-    for (runtime, private) in [
-        (&[][..], 1usize),
-        (&[][..], 31),
-        (&[][..], 48),
-        (&[31u64][..], 0),
-        (&[16, 3][..], 0),
-        (&[1, 2, 4, 8][..], 21),
-        (&[64][..], 64),
-    ] {
-        v.push(Spec::Pages { runtime, private });
-    }
-    for h in (2..=21).filter(|h| h % 4 != 0) {
-        v.push(Spec::Slot {
-            cpu: 13,
-            krnd: 1,
-            ecdas: 3,
-            h,
-            runtime: &[],
-            private: 0,
-        });
-    }
-    // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
-    // passes the stack, so its last part can hold a column that fills its whole stack.
-    const R16X8: [u64; 8] = [16; 8];
-    const R16X16: [u64; 16] = [16; 16];
-    const R16X26: [u64; 26] = [16; 26];
-    const R31X5: [u64; 5] = [31; 5];
-    const R1X26: [u64; 26] = [1; 26];
-    const R2X13: [u64; 13] = [2; 13];
-    for (runtime, private) in [
-        (&R16X8[..], 0usize),
-        (&R16X16[..], 64),
-        (&R16X26[..], 144),
-        (&R31X5[..], 31),
-        (&R1X26[..], 9),
-        (&R2X13[..], 0),
-        (&[][..], 144),
-        (&[][..], 100),
-    ] {
-        for h in [8, 16] {
+        let mut v = Vec::new();
+        for (runtime, private) in [
+            (&[][..], 1usize),
+            (&[][..], 31),
+            (&[][..], 48),
+            (&[31u64][..], 0),
+            (&[16, 3][..], 0),
+            (&[1, 2, 4, 8][..], 21),
+            (&[64][..], 64),
+        ] {
+            v.push(Spec::Pages { runtime, private });
+        }
+        for h in (2..=21).filter(|h| h % 4 != 0) {
             v.push(Spec::Slot {
                 cpu: 13,
                 krnd: 1,
                 ecdas: 3,
                 h,
-                runtime,
-                private,
-            });
-        }
-    }
-    // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
-    // constant (absolute in the body), else a literal slot: both variants, every height.
-    for cpu in [1usize, 2, 4, 8, 16, 32] {
-        for h in 2..=20 {
-            v.push(Spec::Slot {
-                cpu,
-                krnd: 1,
-                ecdas: 0,
-                h,
                 runtime: &[],
                 private: 0,
             });
         }
-    }
-    for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
-        for h in [4, 8, 12, 16, 20] {
-            for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+        // Page-heavy statements: the page group (pages and once-a-block tables) is cut where it
+        // passes the stack, so its last part can hold a column that fills its whole stack.
+        const R16X8: [u64; 8] = [16; 8];
+        const R16X16: [u64; 16] = [16; 16];
+        const R16X26: [u64; 26] = [16; 26];
+        const R31X5: [u64; 5] = [31; 5];
+        const R1X26: [u64; 26] = [1; 26];
+        const R2X13: [u64; 13] = [2; 13];
+        for (runtime, private) in [
+            (&R16X8[..], 0usize),
+            (&R16X16[..], 64),
+            (&R16X26[..], 144),
+            (&R31X5[..], 31),
+            (&R1X26[..], 9),
+            (&R2X13[..], 0),
+            (&[][..], 144),
+            (&[][..], 100),
+        ] {
+            for h in [8, 16] {
                 v.push(Spec::Slot {
-                    cpu,
-                    krnd,
-                    ecdas,
+                    cpu: 13,
+                    krnd: 1,
+                    ecdas: 3,
                     h,
                     runtime,
                     private,
                 });
             }
         }
-    }
-    for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
-        for h in [6, 12, 18] {
-            v.push(Spec::Block {
-                cpu,
-                krnd,
-                ecdas,
-                h,
-            });
+        // The last CPU table's ts_base is 4·2^21·k; for k a power of two it is a release
+        // constant (absolute in the body), else a literal slot: both variants, every height.
+        for cpu in [1usize, 2, 4, 8, 16, 32] {
+            for h in 2..=20 {
+                v.push(Spec::Slot {
+                    cpu,
+                    krnd: 1,
+                    ecdas: 0,
+                    h,
+                    runtime: &[],
+                    private: 0,
+                });
+            }
         }
-    }
-    v
+        for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14), (24, 5, 0)] {
+            for h in [4, 8, 12, 16, 20] {
+                for (runtime, private) in [(&[][..], 0usize), (&[16u64, 3][..], 21)] {
+                    v.push(Spec::Slot {
+                        cpu,
+                        krnd,
+                        ecdas,
+                        h,
+                        runtime,
+                        private,
+                    });
+                }
+            }
+        }
+        for (cpu, krnd, ecdas) in [(1, 0, 0), (6, 2, 7), (13, 1, 3), (50, 3, 14)] {
+            for h in [6, 12, 18] {
+                v.push(Spec::Block {
+                    cpu,
+                    krnd,
+                    ecdas,
+                    h,
+                });
+            }
+        }
+        v
     }
 
     /// Piece 7: the release ROM from synthetic statements only (`build_release_rom`), its key
@@ -5713,7 +5712,10 @@ pub(crate) mod tests {
         };
         let jd = count(&rows, "JUMPDEST");
         while jd > 0 && count(&rows, "JUMPDEST_STEP") > jd {
-            let i = rows.iter().rposition(|x| x.0 == "JUMPDEST_STEP").expect("a step table");
+            let i = rows
+                .iter()
+                .rposition(|x| x.0 == "JUMPDEST_STEP")
+                .expect("a step table");
             if rows[i].2 > 1 {
                 rows[i].2 -= 1;
             } else {
@@ -5945,8 +5947,14 @@ pub(crate) mod tests {
         if let Ok(ids) = std::env::var("DBF_EVAL_IDS") {
             let gate = RwLock::new(());
             let pools = (
-                rayon::ThreadPoolBuilder::new().num_threads(12).build().unwrap(),
-                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(12)
+                    .build()
+                    .unwrap(),
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
             );
             for i in ids.split(',').map(|x| x.trim().parse::<u64>().unwrap()) {
                 let f = fuzz_recipe(seed.wrapping_mul(0x0100_0000_01b3) ^ (i + 1));

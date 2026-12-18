@@ -1132,7 +1132,12 @@ pub(crate) fn fuzz_tier_chain(
         let tag = ct::chosen(&rows)
             .and_then(|i| ct::RULE.get(i))
             .map_or("none", |t| t.tag);
-        out.push((index, tag, ct::was_forced(&rows), build.artifacts.sizes.len()));
+        out.push((
+            index,
+            tag,
+            ct::was_forced(&rows),
+            build.artifacts.sizes.len(),
+        ));
         if !level_more(stop, index, &build) {
             return Ok(out);
         }

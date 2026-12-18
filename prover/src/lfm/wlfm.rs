@@ -3211,7 +3211,10 @@ pub(crate) fn wlfm_shape_facts(
             .get(&table_kind(t))
             .ok_or_else(|| format!("no AIR kind {:?} learned", table_kind(t)))?;
         if !t.padded.is_power_of_two() {
-            return Err(format!("{} rows, which the hypercube cannot hold", t.padded));
+            return Err(format!(
+                "{} rows, which the hypercube cannot hold",
+                t.padded
+            ));
         }
         shapes.push((width, t.padded.trailing_zeros() as usize));
         counts.push(t.width);

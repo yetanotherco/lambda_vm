@@ -1708,7 +1708,9 @@ impl WhirBlockPlan {
                 GOV_SEEN_FOR_TEST.with(|g| {
                     *g.borrow_mut() = Some(match &gov {
                         Ok(_) => "governed".to_string(),
-                        Err(r) => format!("NOT governed: {}", r.chars().take(100).collect::<String>()),
+                        Err(r) => {
+                            format!("NOT governed: {}", r.chars().take(100).collect::<String>())
+                        }
                     })
                 });
                 match gov {
