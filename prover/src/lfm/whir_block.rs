@@ -1474,6 +1474,16 @@ std::thread_local! {
     /// The last plan derivation's split on this thread ([`take_plan_split`]).
     static LAST_PLAN_SPLIT: std::cell::Cell<Option<[f64; 6]>> =
         const { std::cell::Cell::new(None) };
+    /// The group-costs part of the last split, finer ([`take_costs_split`]).
+    static LAST_COSTS_SPLIT: std::cell::Cell<Option<[f64; 3]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The last plan derivation's group-costs part on this thread, in seconds: each group's shapes
+/// and local class key, the distinct keys' class splits, and the costs themselves (whose order
+/// is the closed block's group order: [`partition_groups`]). A report.
+pub fn take_costs_split() -> Option<[f64; 3]> {
+    LAST_COSTS_SPLIT.with(std::cell::Cell::take)
 }
 
 /// Take the most recent plan derivation's split ON THIS THREAD, clearing it:
@@ -1898,8 +1908,18 @@ impl WhirBlockPlan {
                 Some(start)
             })
             .collect();
+        // Schedule v2 (the design B walk): the shapes from the release shape table when one is
+        // set on the deriving thread (the walk's own source), else built.
+        #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+        let s2_table = s2::SHAPES.with(|s| s.get());
         let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
             let list = &groups[g];
+            #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
+            let owned = match s2_table {
+                Some(table) => table.shapes_for(&refs, &frame.shapes, list)?,
+                None => Shapes::build(&refs, &frame.shapes, list)?,
+            };
+            #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
             let key = match &local {
                 Some(local)
@@ -1921,8 +1941,10 @@ impl WhirBlockPlan {
             };
             Ok((owned, key))
         };
+        let t_costs = std::time::Instant::now();
         let built: Vec<(Shapes<'_>, Option<ClassKey>)> =
             on_plan_threads(groups.len(), build_group)?;
+        let built_s = t_costs.elapsed().as_secs_f64();
         // Each distinct key, at the first group that has it.
         let mut firsts: Vec<usize> = Vec::new();
         let first_of: Vec<Option<usize>> = built
@@ -1952,6 +1974,7 @@ impl WhirBlockPlan {
             })?,
             None => Vec::new(),
         };
+        let splits_s = t_costs.elapsed().as_secs_f64() - built_s;
         let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
             Vec::with_capacity(groups.len());
         for (g, list) in groups.iter().enumerate() {
@@ -2036,6 +2059,8 @@ impl WhirBlockPlan {
             cost_parts.push([tables, opening, prepared_perms]);
         }
         drop(refs);
+        let total_s = t_costs.elapsed().as_secs_f64();
+        LAST_COSTS_SPLIT.with(|c| c.set(Some([built_s, splits_s, total_s - built_s - splits_s])));
         lap(3);
         if let Some(local) = &mut local {
             local.classes = group_classes;
@@ -2653,6 +2678,17 @@ impl WhirBlockPlan {
         for p in self.prepared.iter().filter(|p| p.group == g) {
             let slots: Vec<(usize, usize)> = p.tables.iter().map(|x| (x.0, x.2)).collect();
             let _ = write!(k, "|prep{slots:?}/{:?}", p.vars);
+        }
+        // Each table's bus emission branches that follow its values (a unit coefficient, a zero
+        // constant, the interned bus id: `whir_bus::affine_branch_key`), from the shapes the
+        // group is emitted with.
+        let owned = match s2::SHAPES.with(|s| s.get()) {
+            Some(table) => table.shapes_for(&refs, &self.frame.shapes, tables)?,
+            None => Shapes::build(&refs, &self.frame.shapes, tables)?,
+        };
+        k.push_str("|aff");
+        for bus in &owned.buses {
+            let _ = write!(k, "{:x},", super::whir_bus::affine_branch_key(bus));
         }
         Ok(k)
     }
@@ -12218,23 +12254,55 @@ fn commit_prepared(
     // A trusted key's entry found by the stack's inputs: its columns are
     // never built ([`stack_inputs_digest`]). A miss takes the column digest.
     // A key with no index (version 1, or a capture) skips the hash.
-    if let KeyMode::Read(key) = &*key
-        && key.has_inputs()
-    {
+    let inputs_digest = || {
         let pages = inputs.tables.iter().map(|table| match table {
             TableInput::Decode { .. } => None,
             TableInput::Page { config, .. } => Some(config.as_ref()),
         });
-        let digest = stack_inputs_digest(
+        stack_inputs_digest(
             frame.decoded.elf_digest(),
             &inputs.tag,
             &inputs.config,
             shapes,
             pages,
-        );
+        )
+    };
+    let indexed = match &*key {
+        KeyMode::Read(key) | KeyMode::Strict(key) => Some(*key),
+        _ => None,
+    };
+    if let Some(key) = indexed
+        && key.has_inputs()
+    {
+        let digest = inputs_digest();
         if let Some(roots) = key.roots_by_inputs(&digest) {
             return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
         }
+    }
+    // The release key build: a stack the key already holds by its inputs is taken from it.
+    let capture_inputs = match &*key {
+        KeyMode::CaptureInputs(k) => {
+            let d = inputs_digest();
+            if let Some(roots) = k.lock().unwrap().roots_by_inputs(&d) {
+                return Ok((roots.to_vec(), Some(PendingRoot::KeyInputs)));
+            }
+            Some(d)
+        }
+        _ => None,
+    };
+    if matches!(key, KeyMode::Strict(_)) {
+        let names: Vec<String> = inputs
+            .tables
+            .iter()
+            .map(|table| match table {
+                TableInput::Decode { .. } => "DECODE".to_string(),
+                TableInput::Page { config, .. } => format!("PAGE@{:#x}", config.page_base),
+            })
+            .collect();
+        return Err(crate::Error::Prover(format!(
+            "the prepared stack [{}] (shapes {shapes:?}) is not in the release key: refused",
+            names.join(" ")
+        )));
     }
 
     let airs = frame.airs.air_refs();
@@ -12266,8 +12334,17 @@ fn commit_prepared(
             bytes,
         }))
     });
-    if let (KeyMode::Capture(entries), Some(digest)) = (key, digest) {
-        entries.insert(*digest.as_bytes(), roots.clone());
+    match (key, digest, capture_inputs) {
+        (KeyMode::Capture(entries), Some(digest), _) => {
+            entries.insert(*digest.as_bytes(), roots.clone());
+        }
+        (KeyMode::CaptureInputs(k), Some(digest), Some(by)) => {
+            k.lock()
+                .unwrap()
+                .insert_by_inputs(&by, &digest, roots.clone())
+                .map_err(crate::Error::Prover)?;
+        }
+        _ => {}
     }
     Ok((roots, pending))
 }

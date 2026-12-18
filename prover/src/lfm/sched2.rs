@@ -56,12 +56,13 @@ enum Rc {
     Slot(u64),
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(PartialEq, Debug, Clone)]
 pub(crate) struct GroupRec {
-    bodies: Vec<u128>,
-    /// Words of leaf `i`: `recipes[off[i]..off[i + 1]]`.
-    off: Vec<u32>,
-    recipes: Vec<Rc>,
+    /// The leaves as affine runs ([`Run`]), in order.
+    runs: Vec<Run>,
+    /// The literal lanes (the `Rc::Slot` words), in expansion order; empty when they come from
+    /// the instance's own run (a value capture).
+    slots: Vec<u64>,
     addrs: u64,
     b3: u64,
     b2: u64,
@@ -77,12 +78,186 @@ pub(crate) struct GroupRec {
     label_fixed: bool,
 }
 
+/// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
+/// `base[w]` with its offset or value moved by `q·stride[w]` (an `Rc::Slot` word takes the
+/// record's next literal lane instead).
+#[derive(PartialEq, Eq, Debug, Clone)]
+pub(crate) struct Run {
+    body: u128,
+    count: u32,
+    base: Vec<Rc>,
+    stride: Vec<i64>,
+}
+
+/// A recipe's payload as one number (its kind aside), for the runs' strides.
+fn rc_payload(r: &Rc) -> (u8, u64) {
+    match *r {
+        Rc::Own(x) => (0, x),
+        Rc::B3(x) => (1, x),
+        Rc::B2(x) => (2, x),
+        Rc::Carried(x) => (3, x as u64),
+        Rc::Answer(x) => (4, x as u64),
+        Rc::FrontEnd(x) => (5, x),
+        Rc::Val(x) => (6, x),
+        Rc::Aff(..) => (7, 0),
+        Rc::Slot(_) => (8, 0),
+    }
+}
+
+/// `r` with its payload moved by `d` (an `Aff` or a `Slot` is never moved).
+fn rc_moved(r: &Rc, d: i64) -> Rc {
+    let m = |x: u64| x.wrapping_add(d as u64);
+    match *r {
+        Rc::Own(x) => Rc::Own(m(x)),
+        Rc::B3(x) => Rc::B3(m(x)),
+        Rc::B2(x) => Rc::B2(m(x)),
+        Rc::Carried(x) => Rc::Carried(m(x as u64) as u32),
+        Rc::Answer(x) => Rc::Answer(m(x as u64) as u32),
+        Rc::FrontEnd(x) => Rc::FrontEnd(m(x)),
+        Rc::Val(x) => Rc::Val(m(x)),
+        other => other,
+    }
+}
+
+/// The leaves (body, recipes) as runs, and the literal lanes in order.
+fn runs_of(leaves: &[(u128, Vec<Rc>)]) -> (Vec<Run>, Vec<u64>) {
+    let mut runs: Vec<Run> = Vec::new();
+    let mut slots = Vec::new();
+    // Each recipe with its slot placeholder: a `Slot`'s value goes to `slots`.
+    let shape = |w: &[Rc]| -> Vec<Rc> {
+        w.iter()
+            .map(|r| match r {
+                Rc::Slot(_) => Rc::Slot(0),
+                other => *other,
+            })
+            .collect()
+    };
+    for (body, w) in leaves {
+        for r in w {
+            if let Rc::Slot(v) = r {
+                slots.push(*v);
+            }
+        }
+        let w = shape(w);
+        if let Some(last) = runs.last_mut()
+            && last.body == *body
+            && last.base.len() == w.len()
+        {
+            let q = last.count as i64;
+            let fits = if last.count == 1 {
+                // The second leaf fixes the strides.
+                let mut stride = Vec::with_capacity(w.len());
+                let mut ok = true;
+                for (a, b) in last.base.iter().zip(&w) {
+                    let ((ka, pa), (kb, pb)) = (rc_payload(a), rc_payload(b));
+                    if ka != kb || (matches!(a, Rc::Aff(..)) && a != b) {
+                        ok = false;
+                        break;
+                    }
+                    stride.push(pb.wrapping_sub(pa) as i64);
+                }
+                if ok {
+                    last.stride = stride;
+                }
+                ok
+            } else {
+                last.base
+                    .iter()
+                    .zip(&last.stride)
+                    .zip(&w)
+                    .all(|((a, &d), b)| rc_moved(a, d.wrapping_mul(q)) == *b)
+            };
+            if fits {
+                last.count += 1;
+                continue;
+            }
+        }
+        runs.push(Run {
+            body: *body,
+            count: 1,
+            stride: vec![0; w.len()],
+            base: w,
+        });
+    }
+    (runs, slots)
+}
+
 impl GroupRec {
+    /// The leaves the record replays.
+    fn leaves(&self) -> usize {
+        self.runs.iter().map(|r| r.count as usize).sum()
+    }
+
+    /// The literal lanes a replay takes (`Rc::Slot` words), whether stored or captured.
+    fn slot_words(&self) -> usize {
+        self.runs
+            .iter()
+            .map(|r| {
+                r.count as usize * r.base.iter().filter(|x| matches!(x, Rc::Slot(_))).count()
+            })
+            .sum()
+    }
+
+    /// The record's digest, its label aside (the lean memo's first recording).
+    fn digest_wo_label(&self) -> u128 {
+        let mut h = Fh(0x5ec0, self.runs.len() as u64);
+        let rc = |h: &mut Fh, r: &Rc| {
+            let (t, a, b) = match *r {
+                Rc::Own(x) => (0u64, x, 0),
+                Rc::B3(x) => (1, x, 0),
+                Rc::B2(x) => (2, x, 0),
+                Rc::Carried(x) => (3, x as u64, 0),
+                Rc::Answer(x) => (4, x as u64, 0),
+                Rc::FrontEnd(x) => (5, x, 0),
+                Rc::Val(x) => (6, x, 0),
+                Rc::Aff(x, y) => (7, x, y),
+                Rc::Slot(x) => (8, x, 0),
+            };
+            h.u(t);
+            h.u(a);
+            h.u(b);
+        };
+        for r in &self.runs {
+            h.u(r.body as u64);
+            h.u((r.body >> 64) as u64);
+            h.u(r.count as u64);
+            h.u(r.base.len() as u64);
+            for (x, d) in r.base.iter().zip(&r.stride) {
+                rc(&mut h, x);
+                h.u(*d as u64);
+            }
+        }
+        h.u(self.slots.len() as u64);
+        for x in &self.slots {
+            h.u(*x);
+        }
+        for x in [self.addrs, self.b3, self.b2] {
+            h.u(x);
+        }
+        h.u(self.outputs.len() as u64);
+        for (a, b) in &self.outputs {
+            h.u(*a);
+            h.u(*b);
+        }
+        h.u(self.unread.len() as u64);
+        for x in &self.unread {
+            h.u(*x);
+        }
+        h.u(self.front_reads.len() as u64);
+        for r in &self.front_reads {
+            rc(&mut h, r);
+        }
+        h.fin()
+    }
+
     /// The record's heap bytes (its vectors' lengths).
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.bodies.len() * 16
-            + self.off.len() * 4
-            + (self.recipes.len() + self.front_reads.len()) * std::mem::size_of::<Rc>()
+        self.runs
+            .iter()
+            .map(|r| 24 + r.base.len() * (std::mem::size_of::<Rc>() + 8))
+            .sum::<usize>()
+            + self.slots.len() * 8
+            + self.front_reads.len() * std::mem::size_of::<Rc>()
             + (self.outputs.len() * 2 + self.unread.len()) * 8
     }
 }
@@ -101,11 +276,13 @@ pub(crate) fn memo_bytes(memo: &HashMap<String, MemoState>) -> (usize, usize) {
     (n, b)
 }
 
-/// The confirmed record of `a` and `b` (one key, two recordings): equal structure; words equal, or
-/// values that differ affinely in the label (a TODO guard: a third recording would check the fit).
+/// The confirmed record of `a` and `b` (one key, two recordings): equal structure and words;
+/// for a value-captured group (`slots_free`) the literal lanes may differ and are dropped (the
+/// instance's own run gives them). Literal lanes that differ otherwise do not confirm (the label
+/// fit of the per-leaf form is gone: a group whose literals follow its label stays unconfirmed).
 fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'static str> {
-    if a.bodies != b.bodies || a.off != b.off {
-        return Err("bodies");
+    if a.runs != b.runs {
+        return Err("runs");
     }
     if (a.addrs, a.b3, a.b2) != (b.addrs, b.b3, b.b2) || a.outputs != b.outputs {
         return Err("sizes");
@@ -113,43 +290,23 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
     if a.front_reads != b.front_reads {
         return Err("front reads");
     }
-    let mut recipes = a.recipes.clone();
-    let mut differ = false;
-    for (i, (x, y)) in a.recipes.iter().zip(&b.recipes).enumerate() {
-        if x == y {
-            continue;
-        }
-        differ = true;
-        match (x, y) {
-            // A value-captured group: its literal lanes come from the instance's own run.
-            (Rc::Slot(_), Rc::Slot(_)) if slots_free => {
-                recipes[i] = Rc::Slot(0);
-            }
-            (Rc::Slot(v1), Rc::Slot(v2)) if a.label != b.label => {
-                let dl = FE::from(b.label) - FE::from(a.label);
-                let slope = (FE::from(*v2) - FE::from(*v1)) * dl.inv().map_err(|_| "label")?;
-                let base = FE::from(*v1) - slope * FE::from(a.label);
-                recipes[i] = Rc::Aff(canon(&base), canon(&slope));
-            }
-            _ => return Err("words"),
-        }
+    let differ = a.slots != b.slots;
+    if differ && !slots_free {
+        return Err("words");
     }
-    Ok(GroupRec {
-        bodies: a.bodies.clone(),
-        off: a.off.clone(),
-        recipes,
-        addrs: a.addrs,
-        b3: a.b3,
-        b2: a.b2,
-        outputs: a.outputs.clone(),
-        unread: a.unread.clone(),
-        front_reads: a.front_reads.clone(),
-        label: a.label,
-        label_fixed: !slots_free && !differ && a.label == b.label,
-    })
+    let mut c = a.clone();
+    if slots_free {
+        c.slots.clear();
+    }
+    c.label_fixed = !slots_free && a.label == b.label;
+    Ok(c)
 }
 
 pub(crate) enum MemoState {
+    /// A lean memo's first recording: its digest (label aside) and label, nothing held.
+    Seen(u128, u64),
+    /// A confirmed record written to the release memo file ([`Disk::Write`]), nothing held.
+    Stored,
     One(Arc<GroupRec>),
     Confirmed(Arc<GroupRec>),
     Inconsistent,
@@ -778,6 +935,12 @@ pub(crate) struct Ctx<'a> {
     /// Whether a recorded group enters the memo. Off: the memo is frozen (the release key's,
     /// [`load_memo`]); a group it does not hold is emitted and nothing is learned.
     pub(crate) learn: bool,
+    /// A lean memo (the release sweep's): a first recording keeps its digest only, a second
+    /// equal one (an instance group's literal lanes aside) is confirmed and kept, so only
+    /// confirmed records are held.
+    pub(crate) lean: bool,
+    /// The release memo on disk: written by the sweep, read lazily by a frozen walk.
+    pub(crate) disk: Disk<'a>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -809,6 +972,8 @@ pub(crate) struct Stats {
     pub(crate) capture_mismatch: usize,
     /// [`schedule`]'s plan derivation, ms.
     pub(crate) plan_ms: f64,
+    /// The memo keys of the groups walked (in order, every program).
+    pub(crate) keys: Vec<String>,
 }
 
 /// Bodies of `leaves` of `instrs` (true or part-relative addresses): digest, else derive once.
@@ -1128,9 +1293,8 @@ fn record_group(
     st.leaves_emitted += per.len();
     st.instrs_emitted += instrs.len();
     let mut rec = GroupRec {
-        bodies: Vec::with_capacity(per.len()),
-        off: Vec::with_capacity(per.len() + 1),
-        recipes: Vec::new(),
+        runs: Vec::new(),
+        slots: Vec::new(),
         addrs: piece.end_addr - first,
         b3: n3,
         b2: n2,
@@ -1143,11 +1307,11 @@ fn record_group(
         label: args.label,
         label_fixed: true,
     };
-    rec.off.push(0);
+    let mut leaves: Vec<(u128, Vec<Rc>)> = Vec::with_capacity(per.len());
     for k in 0..per.len() {
         let body = per.bodies[k];
         let words = per.words_of(k);
-        rec.bodies.push(body);
+        let mut recipes = Vec::with_capacity(words.len());
         // [a_lo, b3, b2, ext.., vals..]: the body's value words start at its val0.
         let val0 = val0s[k] as usize;
         for (w, &x) in words.iter().enumerate() {
@@ -1162,10 +1326,12 @@ fn record_group(
                 _ if x == 0 || absolute.get(x as usize).copied().unwrap_or(false) => Rc::Val(x),
                 _ => classify(x)?,
             };
-            rec.recipes.push(r);
+            recipes.push(r);
         }
-        rec.off.push(rec.recipes.len() as u32);
+        leaves.push((body, recipes));
     }
+    (rec.runs, rec.slots) = runs_of(&leaves);
+    drop(leaves);
     st.post_parts[4] += tp.elapsed().as_secs_f64() * 1e3;
     st.post_ms += t_post.elapsed().as_secs_f64() * 1e3;
     let piece_reads = piece.reads;
@@ -1185,35 +1351,40 @@ fn expand(
     out: &mut Flat,
 ) {
     let mut cur = 0usize;
-    out.bodies.reserve(rec.bodies.len());
-    out.words.reserve(rec.recipes.len());
+    let mut slot = 0usize;
+    out.bodies.reserve(rec.leaves());
     if out.off.is_empty() {
         out.off.push(0);
     }
-    for (i, &body) in rec.bodies.iter().enumerate() {
-        for r in &rec.recipes[rec.off[i] as usize..rec.off[i + 1] as usize] {
-            out.words.push(match *r {
-                Rc::Own(o) => f + o,
-                Rc::B3(o) => b3 + o,
-                Rc::B2(o) => b2 + o,
-                Rc::Carried(i) => args.carried[i as usize],
-                Rc::Answer(i) => args.answers[i as usize],
-                Rc::FrontEnd(o) => front_end - o,
-                Rc::Val(v) => v,
-                Rc::Aff(base, slope) => {
-                    canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
-                }
-                Rc::Slot(v) => match captured {
-                    Some(c) => {
-                        cur += 1;
-                        c[cur - 1]
+    for run in &rec.runs {
+        for q in 0..run.count as i64 {
+            for (r, &d) in run.base.iter().zip(&run.stride) {
+                out.words.push(match rc_moved(r, d.wrapping_mul(q)) {
+                    Rc::Own(o) => f + o,
+                    Rc::B3(o) => b3 + o,
+                    Rc::B2(o) => b2 + o,
+                    Rc::Carried(i) => args.carried[i as usize],
+                    Rc::Answer(i) => args.answers[i as usize],
+                    Rc::FrontEnd(o) => front_end - o,
+                    Rc::Val(v) => v,
+                    Rc::Aff(base, slope) => {
+                        canon(&(FE::from(base) + FE::from(slope) * FE::from(args.label)))
                     }
-                    None => v,
-                },
-            });
+                    Rc::Slot(_) => match captured {
+                        Some(c) => {
+                            cur += 1;
+                            c[cur - 1]
+                        }
+                        None => {
+                            slot += 1;
+                            rec.slots[slot - 1]
+                        }
+                    },
+                });
+            }
+            out.bodies.push(run.body);
+            out.off.push(out.words.len() as u32);
         }
-        out.bodies.push(body);
-        out.off.push(out.words.len() as u32);
     }
 }
 
@@ -1294,6 +1465,7 @@ pub(crate) fn schedule_of_v2_of(
         .iter()
         .map(|&g| plan.s2_group_key(g).map(|k| format!("{k}|rel{rel:x}")))
         .collect::<Result<_, _>>()?;
+    st.keys.extend(keys.iter().cloned());
     let classes_of = plan.leaf_classes_for_test();
     let classes_of = &classes_of;
     let next = AtomicUsize::new(0);
@@ -1346,10 +1518,21 @@ pub(crate) fn schedule_of_v2_of(
                                 Some("CPU" | "REGISTER" | "PAGE_W" | "PAGE_Z" | "PAGE_P")
                             )
                         });
-                        let confirmed = match ctx.memo.lock().unwrap().get(key) {
+                        let mut confirmed = match ctx.memo.lock().unwrap().get(key) {
                             Some(MemoState::Confirmed(rec)) => Some(rec.clone()),
                             _ => None,
                         };
+                        if confirmed.is_none()
+                            && let Disk::Read(ix) = ctx.disk
+                            && let Some(r) = ix.read(key)
+                        {
+                            let rec = Arc::new(r?);
+                            ctx.memo
+                                .lock()
+                                .unwrap()
+                                .insert(key.clone(), MemoState::Confirmed(rec.clone()));
+                            confirmed = Some(rec);
+                        }
                         if instance && let Some(rec) = confirmed.clone() {
                             let first = b.next_addr();
                             if let Some((i, r)) = spare.take() {
@@ -1367,11 +1550,7 @@ pub(crate) fn schedule_of_v2_of(
                             let outputs = r?;
                             let addrs = b.next_addr() - first;
                             let _ = b.seal();
-                            let slots = rec
-                                .recipes
-                                .iter()
-                                .filter(|r| matches!(r, Rc::Slot(_)))
-                                .count();
+                            let slots = rec.slot_words();
                             let outs: Vec<(u64, u64)> = outputs
                                 .iter()
                                 .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
@@ -1403,6 +1582,57 @@ pub(crate) fn schedule_of_v2_of(
                         if !ctx.learn {
                             return Ok(GroupOut::Rec(rec, args, false, None));
                         }
+                        if ctx.lean {
+                            let mut norm = (*rec).clone();
+                            if instance {
+                                norm.slots.clear();
+                            }
+                            let d = norm.digest_wo_label();
+                            let mut m = ctx.memo.lock().unwrap();
+                            match m.remove(key) {
+                                None => {
+                                    m.insert(key.clone(), MemoState::Seen(d, rec.label));
+                                    gst.recorded += 1;
+                                }
+                                Some(MemoState::Seen(d0, l0)) if d0 == d => {
+                                    norm.label_fixed = !instance && l0 == rec.label;
+                                    match ctx.disk {
+                                        Disk::Write(store) => {
+                                            store.append(key, &norm).map_err(|e| e.to_string())?;
+                                            m.insert(key.clone(), MemoState::Stored);
+                                        }
+                                        _ => {
+                                            m.insert(
+                                                key.clone(),
+                                                MemoState::Confirmed(Arc::new(norm)),
+                                            );
+                                        }
+                                    }
+                                    gst.confirmed_now += 1;
+                                }
+                                Some(MemoState::Stored) => {
+                                    m.insert(key.clone(), MemoState::Stored);
+                                }
+                                Some(MemoState::Confirmed(c)) => {
+                                    let c = if c.label_fixed
+                                        && c.label != rec.label
+                                        && c.digest_wo_label() == d
+                                    {
+                                        let mut n = (*c).clone();
+                                        n.label_fixed = false;
+                                        Arc::new(n)
+                                    } else {
+                                        c
+                                    };
+                                    m.insert(key.clone(), MemoState::Confirmed(c));
+                                }
+                                Some(_) => {
+                                    m.insert(key.clone(), MemoState::Inconsistent);
+                                    gst.inconsistent += 1;
+                                }
+                            }
+                            return Ok(GroupOut::Rec(rec, args, false, None));
+                        }
                         let mut m = ctx.memo.lock().unwrap();
                         match m.remove(key) {
                             None => {
@@ -1416,28 +1646,27 @@ pub(crate) fn schedule_of_v2_of(
                                 }
                                 Err(d) => {
                                     let pos = first
-                                        .recipes
+                                        .runs
                                         .iter()
-                                        .zip(&rec.recipes)
+                                        .zip(&rec.runs)
                                         .position(|(x, y)| x != y);
                                     gst.first_diff = Some(format!(
-                                        "group {g} ({}): two recordings differ in {d}{}",
+                                        "group {g} ({}): two recordings differ in {d}{} (labels {} {})",
                                         classes_of.get(i).copied().unwrap_or('?'),
-                                        pos.map_or(String::new(), |p| format!(
-                                            " at word {p}: {:?} vs {:?} (labels {} {})",
-                                            first.recipes[p],
-                                            rec.recipes[p],
-                                            first.label,
-                                            rec.label
-                                        ))
+                                        pos.map_or(String::new(), |p| format!(" at run {p}")),
+                                        first.label,
+                                        rec.label
                                     ));
                                     m.insert(key.clone(), MemoState::Inconsistent);
                                     gst.inconsistent += 1;
                                 }
                             },
-                            Some(MemoState::Inconsistent) => {
+                            Some(MemoState::Inconsistent) | Some(MemoState::Seen(..)) => {
                                 m.insert(key.clone(), MemoState::Inconsistent);
                                 gst.inconsistent += 1;
+                            }
+                            Some(MemoState::Stored) => {
+                                m.insert(key.clone(), MemoState::Stored);
                             }
                             Some(MemoState::Confirmed(c)) => {
                                 // A label-fixed record met another label: fit from the two.
@@ -1482,7 +1711,7 @@ pub(crate) fn schedule_of_v2_of(
         b2 += rec.b2;
         if *hit {
             st.hits += 1;
-            st.leaves_replayed += rec.bodies.len();
+            st.leaves_replayed += rec.leaves();
         }
         st.recorded += gst.recorded;
         st.confirmed_now += gst.confirmed_now;
@@ -1676,78 +1905,62 @@ pub(crate) fn entries_of(v2: &[Flat]) -> (Vec<Entry>, Vec<u128>, u64) {
     (out, per.iter().map(|p| p.0).collect(), wt)
 }
 
-/// Writes the memo's confirmed records to `path` (the release key's group macros): per record
-/// its key, then its fields. Little endian. Records that are not confirmed are left out.
-pub(crate) fn save_memo(path: &str, memo: &HashMap<String, MemoState>) -> std::io::Result<usize> {
-    fn rc(v: &mut Vec<u8>, r: &Rc) {
-        let (t, a, b) = match *r {
-            Rc::Own(x) => (0u8, x, 0),
-            Rc::B3(x) => (1, x, 0),
-            Rc::B2(x) => (2, x, 0),
-            Rc::Carried(x) => (3, x as u64, 0),
-            Rc::Answer(x) => (4, x as u64, 0),
-            Rc::FrontEnd(x) => (5, x, 0),
-            Rc::Val(x) => (6, x, 0),
-            Rc::Aff(x, y) => (7, x, y),
-            Rc::Slot(x) => (8, x, 0),
-        };
-        v.push(t);
-        v.extend_from_slice(&a.to_le_bytes());
-        v.extend_from_slice(&b.to_le_bytes());
-    }
-    fn u64s(v: &mut Vec<u8>, xs: impl ExactSizeIterator<Item = u64>) {
+fn rc_bytes(v: &mut Vec<u8>, r: &Rc) {
+    let (t, a, b) = match *r {
+        Rc::Own(x) => (0u8, x, 0),
+        Rc::B3(x) => (1, x, 0),
+        Rc::B2(x) => (2, x, 0),
+        Rc::Carried(x) => (3, x as u64, 0),
+        Rc::Answer(x) => (4, x as u64, 0),
+        Rc::FrontEnd(x) => (5, x, 0),
+        Rc::Val(x) => (6, x, 0),
+        Rc::Aff(x, y) => (7, x, y),
+        Rc::Slot(x) => (8, x, 0),
+    };
+    v.push(t);
+    v.extend_from_slice(&a.to_le_bytes());
+    v.extend_from_slice(&b.to_le_bytes());
+}
+
+/// One record's bytes (little endian): its fields in order.
+fn record_bytes(r: &GroupRec) -> Vec<u8> {
+    let mut v = Vec::new();
+    let u64s = |v: &mut Vec<u8>, xs: &[u64]| {
         v.extend_from_slice(&(xs.len() as u64).to_le_bytes());
         for x in xs {
             v.extend_from_slice(&x.to_le_bytes());
         }
+    };
+    v.extend_from_slice(&(r.runs.len() as u64).to_le_bytes());
+    for run in &r.runs {
+        v.extend_from_slice(&run.body.to_le_bytes());
+        v.extend_from_slice(&run.count.to_le_bytes());
+        v.extend_from_slice(&(run.base.len() as u32).to_le_bytes());
+        for (x, d) in run.base.iter().zip(&run.stride) {
+            rc_bytes(&mut v, x);
+            v.extend_from_slice(&d.to_le_bytes());
+        }
     }
-    let mut keys: Vec<(&String, &Arc<GroupRec>)> = memo
-        .iter()
-        .filter_map(|(k, s)| match s {
-            MemoState::Confirmed(r) => Some((k, r)),
-            _ => None,
-        })
-        .collect();
-    keys.sort_by(|a, b| a.0.cmp(b.0));
-    let mut v: Vec<u8> = b"S2MEMO01".to_vec();
-    v.extend_from_slice(&(keys.len() as u64).to_le_bytes());
-    for (k, r) in &keys {
-        v.extend_from_slice(&(k.len() as u64).to_le_bytes());
-        v.extend_from_slice(k.as_bytes());
-        v.extend_from_slice(&(r.bodies.len() as u64).to_le_bytes());
-        for b in &r.bodies {
-            v.extend_from_slice(&b.to_le_bytes());
-        }
-        u64s(&mut v, r.off.iter().map(|&x| x as u64));
-        v.extend_from_slice(&(r.recipes.len() as u64).to_le_bytes());
-        for x in &r.recipes {
-            rc(&mut v, x);
-        }
-        for x in [r.addrs, r.b3, r.b2] {
-            v.extend_from_slice(&x.to_le_bytes());
-        }
-        u64s(
-            &mut v,
-            r.outputs
-                .iter()
-                .flat_map(|&(a, b)| [a, b])
-                .collect::<Vec<_>>()
-                .into_iter(),
-        );
-        u64s(&mut v, r.unread.iter().copied());
-        v.extend_from_slice(&(r.front_reads.len() as u64).to_le_bytes());
-        for x in &r.front_reads {
-            rc(&mut v, x);
-        }
-        v.extend_from_slice(&r.label.to_le_bytes());
-        v.push(r.label_fixed as u8);
+    u64s(&mut v, &r.slots);
+    for x in [r.addrs, r.b3, r.b2] {
+        v.extend_from_slice(&x.to_le_bytes());
     }
-    std::fs::write(path, &v)?;
-    Ok(keys.len())
+    u64s(
+        &mut v,
+        &r.outputs.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>(),
+    );
+    u64s(&mut v, &r.unread);
+    v.extend_from_slice(&(r.front_reads.len() as u64).to_le_bytes());
+    for x in &r.front_reads {
+        rc_bytes(&mut v, x);
+    }
+    v.extend_from_slice(&r.label.to_le_bytes());
+    v.push(r.label_fixed as u8);
+    v
 }
 
-/// Reads a memo [`save_memo`] wrote: every record confirmed.
-pub(crate) fn load_memo(path: &str) -> Result<HashMap<String, MemoState>, String> {
+/// Reads one record [`record_bytes`] wrote.
+fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     struct Cur<'d> {
         d: &'d [u8],
         at: usize,
@@ -1757,7 +1970,7 @@ pub(crate) fn load_memo(path: &str) -> Result<HashMap<String, MemoState>, String
             let s = self
                 .d
                 .get(self.at..self.at + n)
-                .ok_or("a truncated memo file")?;
+                .ok_or("a truncated memo record")?;
             self.at += n;
             Ok(s)
         }
@@ -1789,50 +2002,184 @@ pub(crate) fn load_memo(path: &str) -> Result<HashMap<String, MemoState>, String
             (0..n).map(|_| self.rc()).collect()
         }
     }
-    let d = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if d.len() < 16 || &d[..8] != b"S2MEMO01" {
-        return Err(format!("{path}: not a memo file"));
+    let mut c = Cur { d, at: 0 };
+    let nr = c.u64()? as usize;
+    let mut runs = Vec::with_capacity(nr);
+    for _ in 0..nr {
+        let body = u128::from_le_bytes(c.take(16)?.try_into().unwrap());
+        let count = u32::from_le_bytes(c.take(4)?.try_into().unwrap());
+        let n = u32::from_le_bytes(c.take(4)?.try_into().unwrap()) as usize;
+        let mut base = Vec::with_capacity(n);
+        let mut stride = Vec::with_capacity(n);
+        for _ in 0..n {
+            base.push(c.rc()?);
+            stride.push(c.u64()? as i64);
+        }
+        runs.push(Run {
+            body,
+            count,
+            base,
+            stride,
+        });
     }
-    let mut c = Cur { d: &d, at: 8 };
-    let n = c.u64()? as usize;
-    let mut out = HashMap::with_capacity(n);
-    for _ in 0..n {
-        let kl = c.u64()? as usize;
-        let key = String::from_utf8(c.take(kl)?.to_vec()).map_err(|_| "a memo key")?;
-        let nb = c.u64()? as usize;
-        let bodies: Vec<u128> = (0..nb)
-            .map(|_| Ok(u128::from_le_bytes(c.take(16)?.try_into().unwrap())))
-            .collect::<Result<_, String>>()?;
-        let off: Vec<u32> = c.u64s()?.into_iter().map(|x| x as u32).collect();
-        let recipes = c.rcs()?;
-        let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
-        let flat = c.u64s()?;
-        let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
-        let unread = c.u64s()?;
-        let front_reads = c.rcs()?;
-        let label = c.u64()?;
-        let label_fixed = c.take(1)?[0] != 0;
-        out.insert(
-            key,
-            MemoState::Confirmed(Arc::new(GroupRec {
-                bodies,
-                off,
-                recipes,
-                addrs,
-                b3,
-                b2,
-                outputs,
-                unread,
-                front_reads,
-                label,
-                label_fixed,
-            })),
-        );
-    }
+    let slots = c.u64s()?;
+    let (addrs, b3, b2) = (c.u64()?, c.u64()?, c.u64()?);
+    let flat = c.u64s()?;
+    let outputs: Vec<(u64, u64)> = flat.chunks(2).map(|p| (p[0], p[1])).collect();
+    let unread = c.u64s()?;
+    let front_reads = c.rcs()?;
+    let label = c.u64()?;
+    let label_fixed = c.take(1)?[0] != 0;
     if c.at != d.len() {
-        return Err(format!("{path}: bytes after the last record"));
+        return Err("bytes after a memo record".into());
     }
-    Ok(out)
+    Ok(GroupRec {
+        runs,
+        slots,
+        addrs,
+        b3,
+        b2,
+        outputs,
+        unread,
+        front_reads,
+        label,
+        label_fixed,
+    })
+}
+
+/// The release memo being written: confirmed records appended to `path` as they are confirmed
+/// (nothing held), the index (key, offset, length) written beside it at `path.idx` by
+/// [`MemoStore::finish`].
+pub(crate) struct MemoStore {
+    path: String,
+    inner: Mutex<(std::fs::File, u64, Vec<(String, u64, u64)>)>,
+    /// When set, only these keys' records are written; the others are counted
+    /// ([`MemoStore::counted`]: records, bytes).
+    only: Option<std::collections::HashSet<String>>,
+    counted: Mutex<(usize, u64)>,
+}
+
+impl MemoStore {
+    pub(crate) fn create(
+        path: &str,
+        only: Option<std::collections::HashSet<String>>,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            path: path.to_string(),
+            inner: Mutex::new((std::fs::File::create(path)?, 0, Vec::new())),
+            only,
+            counted: Mutex::new((0, 0)),
+        })
+    }
+    /// Every confirmed record, written or not: (records, bytes).
+    pub(crate) fn counted(&self) -> (usize, u64) {
+        *self.counted.lock().unwrap()
+    }
+    fn append(&self, key: &str, rec: &GroupRec) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let b = record_bytes(rec);
+        {
+            let mut c = self.counted.lock().unwrap();
+            c.0 += 1;
+            c.1 += (key.len() + b.len()) as u64;
+        }
+        if self.only.as_ref().is_some_and(|o| !o.contains(key)) {
+            return Ok(());
+        }
+        let mut g = self.inner.lock().unwrap();
+        let at = g.1;
+        g.0.write_all(&b)?;
+        g.1 += b.len() as u64;
+        g.2.push((key.to_string(), at, b.len() as u64));
+        Ok(())
+    }
+    /// Writes the index; returns (records, bytes).
+    pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
+        let g = self.inner.lock().unwrap();
+        let mut v: Vec<u8> = b"S2MIDX02".to_vec();
+        v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
+        for (k, at, len) in &g.2 {
+            v.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            v.extend_from_slice(k.as_bytes());
+            v.extend_from_slice(&at.to_le_bytes());
+            v.extend_from_slice(&len.to_le_bytes());
+        }
+        std::fs::write(format!("{}.idx", self.path), &v)?;
+        Ok((g.2.len(), g.1))
+    }
+}
+
+/// A release memo read lazily: its index in memory, a record read from the file the first
+/// time its key is asked for.
+pub(crate) struct MemoIndex {
+    file: Mutex<std::fs::File>,
+    idx: HashMap<String, (u64, u64)>,
+}
+
+impl MemoIndex {
+    pub(crate) fn open(path: &str) -> Result<Self, String> {
+        let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
+        if d.len() < 16 || &d[..8] != b"S2MIDX02" {
+            return Err(format!("{path}.idx: not a memo index"));
+        }
+        let u = |d: &[u8], at: usize| -> Result<u64, String> {
+            Ok(u64::from_le_bytes(
+                d.get(at..at + 8)
+                    .ok_or("a truncated memo index")?
+                    .try_into()
+                    .unwrap(),
+            ))
+        };
+        let n = u(&d, 8)? as usize;
+        let mut at = 16usize;
+        let mut idx = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let kl = u(&d, at)? as usize;
+            at += 8;
+            let key = String::from_utf8(d.get(at..at + kl).ok_or("a memo key")?.to_vec())
+                .map_err(|_| "a memo key")?;
+            at += kl;
+            let (o, l) = (u(&d, at)?, u(&d, at + 8)?);
+            at += 16;
+            idx.insert(key, (o, l));
+        }
+        Ok(Self {
+            file: Mutex::new(std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?),
+            idx,
+        })
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.idx.len()
+    }
+    pub(crate) fn has(&self, key: &str) -> bool {
+        self.idx.contains_key(key)
+    }
+    /// The record of `key`, read from the file; `None` when the memo has no such key.
+    fn read(&self, key: &str) -> Option<Result<GroupRec, String>> {
+        use std::io::{Read as _, Seek as _};
+        let &(at, len) = self.idx.get(key)?;
+        let mut b = vec![0u8; len as usize];
+        let r = (|| {
+            let mut f = self.file.lock().unwrap();
+            f.seek(std::io::SeekFrom::Start(at))
+                .map_err(|e| e.to_string())?;
+            f.read_exact(&mut b).map_err(|e| e.to_string())?;
+            drop(f);
+            record_of(&b)
+        })();
+        Some(r)
+    }
+}
+
+/// Where the memo's records live besides memory.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Disk<'a> {
+    #[default]
+    None,
+    /// The release sweep: confirmed records are appended here, only a marker kept.
+    Write(&'a MemoStore),
+    /// The release memo, frozen: a key it holds is read on first use.
+    Read(&'a MemoIndex),
 }
 
 /// The walk's level-1 schedule of one program (the closed block, or one two-card range leaf):
@@ -1917,7 +2264,7 @@ pub(crate) fn schedule(
 }
 
 /// [`schedule`] with the plan's prepared roots given (`roots`: per prepared stack its group and
-/// roots, as the release key holds them) instead of committed: the plan commits nothing.
+/// roots) instead of committed: the plan commits nothing (a measurement of a perfect lookup).
 pub(crate) fn schedule_with_roots(
     ctx: &Ctx<'_>,
     elf: &[u8],
@@ -1932,9 +2279,44 @@ pub(crate) fn schedule_with_roots(
         Some(r) => super::super::whir_block::PreparedRootsFrom::Given(r),
         None => super::super::whir_block::PreparedRootsFrom::Commit,
     };
+    schedule_from(ctx, elf, statement, map, from, release, workers, st)
+}
+
+/// [`schedule`] with the prepared roots read from the release key by each stack's inputs (no
+/// column built, nothing committed); a stack the key lacks is refused by name.
+pub(crate) fn schedule_keyed(
+    ctx: &Ctx<'_>,
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&super::super::cluster_levels::LeafMap>,
+    key: &super::super::verifier_key::VerifierKey,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<Vec<WalkSchedule>, String> {
+    let from = super::super::whir_block::PreparedRootsFrom::Verifier(
+        super::super::verifier_key::KeyMode::Strict(key),
+    );
+    schedule_from(ctx, elf, statement, map, from, release, workers, st)
+}
+
+/// [`schedule`] with the plan's prepared roots from `from`.
+pub(crate) fn schedule_from(
+    ctx: &Ctx<'_>,
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+    map: Option<&super::super::cluster_levels::LeafMap>,
+    from: super::super::whir_block::PreparedRootsFrom<'_>,
+    release: &std::collections::HashSet<u128>,
+    workers: usize,
+    st: &mut Stats,
+) -> Result<Vec<WalkSchedule>, String> {
     let t_plan = Instant::now();
+    // The plan's group shapes from the release shape table, as the walk takes them.
+    use super::super::whir_block::s2::SHAPES;
+    SHAPES.with(|s| s.set(Some(ctx.table)));
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let (plan, n) = match map {
+    let made: Result<(WhirBlockPlan, usize), String> = match map {
         None => {
             let opts = super::super::proof::block_base_options_under(&format.zf);
             let plan = super::super::levels::level_plan_with(
@@ -1945,8 +2327,8 @@ pub(crate) fn schedule_with_roots(
                 from,
                 None,
                 false,
-            )?;
-            (plan, 1)
+            );
+            plan.map(|p| (p, 1))
         }
         Some(m) => {
             let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -1957,10 +2339,12 @@ pub(crate) fn schedule_with_roots(
                 statement.view(),
                 from,
                 Some(m),
-            )?;
-            (plan, m.num_leaves())
+            );
+            plan.map(|p| (p, m.num_leaves()))
         }
     };
+    SHAPES.with(|s| s.set(None));
+    let (plan, n) = made?;
     st.plan_ms += t_plan.elapsed().as_secs_f64() * 1e3;
     (0..n)
         .map(|k| {
@@ -2250,6 +2634,8 @@ mod tests {
                 table,
                 scratch: &scratch,
                 learn: true,
+                lean: false,
+                disk: Disk::None,
             };
             let misses0 =
                 super::super::super::whir_block::lean_plan::S2_SHAPE_MISSES.load(Ordering::Relaxed);
@@ -2406,8 +2792,8 @@ mod tests {
         let (mut one, mut conf, mut inc) = (0, 0, 0);
         for v in m.values() {
             match v {
-                MemoState::One(_) => one += 1,
-                MemoState::Confirmed(_) => conf += 1,
+                MemoState::One(_) | MemoState::Seen(..) => one += 1,
+                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
@@ -2449,8 +2835,11 @@ mod tests {
         let mut loaded = super::super::tests::load_rom(&std::env::var("S2_ROM").expect("S2_ROM"));
         let load_ms = t.elapsed().as_secs_f64() * 1e3;
         if let Ok(drop) = std::env::var("S2_DROP") {
+            // A label, or one body's id in hex (32 digits).
             let before = loaded.len();
-            loaded.retain(|_, b| b.as_ref().is_none_or(|b| b.label != drop));
+            loaded.retain(|h, b| {
+                format!("{h:032x}") != drop && b.as_ref().is_none_or(|b| b.label != drop)
+            });
             println!(
                 "S2C DROP {drop}: {} release bodies dropped",
                 before - loaded.len()
@@ -2466,20 +2855,38 @@ mod tests {
         let rom: Rom = Mutex::new(loaded);
         let dmap: DMap = Mutex::new(IdMap::default());
         // `S2_MEMO`: the release key's group records, frozen (nothing learned from the blocks).
-        let (memo, learn): (Memo, bool) = match std::env::var("S2_MEMO") {
-            Ok(path) => {
-                let m = load_memo(&path).expect("the release memo");
-                println!("S2C MEMO {} records from {path} (frozen)", m.len());
-                (Mutex::new(m), false)
-            }
-            Err(_) => (Mutex::new(HashMap::new()), true),
+        let index = std::env::var("S2_MEMO").ok().map(|path| {
+            let ix = MemoIndex::open(&path).expect("the release memo");
+            println!("S2C MEMO {} records in {path} (frozen, read on use)", ix.len());
+            ix
+        });
+        let memo: Memo = Mutex::new(HashMap::new());
+        let (learn, disk) = match &index {
+            Some(ix) => (false, Disk::Read(ix)),
+            None => (true, Disk::None),
         };
         let scratch = Mutex::new(Vec::new());
+        // `S2_KEY=1`: the prepared roots from the release key (the first job's ELF's canonical
+        // stacks, by their inputs; a stack it lacks is refused), not committed.
+        let key = std::env::var("S2_KEY").ok().map(|v| {
+            use super::super::super::verifier_key::VerifierKey;
+            let k = if v == "1" {
+                VerifierKey::from_elf(&std::fs::read(&tests[0].1).expect("elf"))
+            } else {
+                VerifierKey::from_bytes(&std::fs::read(&v).expect("the key file"))
+            }
+            .expect("the release key");
+            println!("S2C KEY {} prepared stacks ({v})", k.stack_count());
+            k
+        });
         let mut tables: HashMap<String, &'static ShapeTable> = HashMap::new();
         let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
         let (mut closed, mut open, mut errors, mut range, mut v1_fail) = (0, 0, 0, 0, 0);
         let (mut g_all, mut g_emitted) = (0usize, 0usize);
         let mut walk_ms: Vec<f64> = Vec::new();
+        // Per release body, the blocks that use it (`S2_USAGE=1` prints the selective ones).
+        let mut usage: HashMap<u128, usize> = HashMap::new();
+        let mut plan_ms: Vec<f64> = Vec::new();
         let mut ms: Vec<f64> = Vec::new();
         for (block, elf_path, proof) in &tests {
             let elf = elfs
@@ -2502,10 +2909,16 @@ mod tests {
                 table,
                 scratch: &scratch,
                 learn,
+                lean: false,
+                disk,
             };
             let mut s = Stats::default();
             let t = Instant::now();
-            let sch = match schedule(&ctx, elf, &st, map.as_ref(), &release, workers, &mut s) {
+            let made = match &key {
+                Some(k) => schedule_keyed(&ctx, elf, &st, map.as_ref(), k, &release, workers, &mut s),
+                None => schedule(&ctx, elf, &st, map.as_ref(), &release, workers, &mut s),
+            };
+            let sch = match made {
                 Ok(v) => v,
                 Err(e) => {
                     errors += 1;
@@ -2514,7 +2927,17 @@ mod tests {
                 }
             };
             let all_ms = t.elapsed().as_secs_f64() * 1e3;
+            plan_ms.push(s.plan_ms);
             let leaves: usize = sch.iter().map(|w| w.seg_body.len()).sum();
+            {
+                let mut used: Vec<u128> =
+                    sch.iter().flat_map(|w| w.seg_body.iter().copied()).collect();
+                used.sort_unstable();
+                used.dedup();
+                for b in used {
+                    *usage.entry(b).or_default() += 1;
+                }
+            }
             let mut miss: Vec<u128> = sch.iter().flat_map(|w| w.missing.iter().copied()).collect();
             miss.sort_unstable();
             miss.dedup();
@@ -2605,10 +3028,27 @@ mod tests {
                 );
             }
         }
+        if std::env::var("S2_USAGE").is_ok_and(|v| v == "1") {
+            let n = closed + open;
+            let r = rom.lock().unwrap();
+            let mut sel: Vec<(u128, usize)> = usage
+                .iter()
+                .filter(|(_, &k)| k * 20 >= n && k * 2 <= n)
+                .map(|(&b, &k)| (b, k))
+                .collect();
+            sel.sort_by_key(|x| (x.1, x.0));
+            for (b, k) in sel.iter().take(40) {
+                let l = r.get(b).and_then(|x| x.as_ref()).map_or("?", |x| x.label);
+                println!("S2C USAGE {b:032x} {l} used by {k} of {n} blocks");
+            }
+        }
         println!(
-            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | groups emitted {g_emitted} of {g_all} ({:.1} %) | walk ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | plan + walk + pages ms p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
+            "S2C SUMMARY jobs {} | closed {closed} open {open} errors {errors} range {range} v1 fails {v1_fail} | groups emitted {g_emitted} of {g_all} ({:.1} %) | plan ms p50 {:.1} p90 {:.1} max {:.1} | walk ms on {workers} thr p50 {:.1} p90 {:.1} max {:.1} | plan + walk + pages ms p50 {:.1} p90 {:.1} max {:.1} | digests {} ROM held {}",
             tests.len(),
             100.0 * g_emitted as f64 / g_all.max(1) as f64,
+            pct(&mut plan_ms.clone(), 0.5),
+            pct(&mut plan_ms.clone(), 0.9),
+            pct(&mut plan_ms, 1.0),
             pct(&mut walk_ms.clone(), 0.5),
             pct(&mut walk_ms.clone(), 0.9),
             pct(&mut walk_ms, 1.0),
@@ -2649,10 +3089,48 @@ mod tests {
         let rom: Rom = Mutex::new(loaded);
         let dmap: DMap = Mutex::new(IdMap::default());
         let memo: Memo = Mutex::new(HashMap::new());
+        // `S2_FILTER_JOBS`: write only the records these jobs' groups would use (their keys
+        // from a walk of each); every confirmed record is still counted.
+        let only = std::env::var("S2_FILTER_JOBS").ok().map(|f| {
+            let jobs = super::super::tests::read_jobs_from(&f);
+            let fm: Memo = Mutex::new(HashMap::new());
+            let fd: DMap = Mutex::new(IdMap::default());
+            let fs = Mutex::new(Vec::new());
+            let ft: &'static ShapeTable = Box::leak(Box::new(
+                ShapeTable::from_release(&elf).expect("shape table"),
+            ));
+            let ctx = Ctx {
+                rom: &rom,
+                dmap: &fd,
+                memo: &fm,
+                mask: &mask,
+                table: ft,
+                scratch: &fs,
+                learn: false,
+                lean: false,
+                disk: Disk::None,
+            };
+            let mut keys = std::collections::HashSet::new();
+            for (_, _, proof) in &jobs {
+                let (st, map) =
+                    super::super::tests::statement_and_map(std::path::Path::new(proof));
+                let mut s = Stats::default();
+                let _ = schedule(&ctx, &elf, &st, map.as_ref(), &release, 12, &mut s);
+                keys.extend(s.keys);
+            }
+            println!("S2M FILTER {} jobs: {} distinct group keys", jobs.len(), keys.len());
+            keys
+        });
+        let store = MemoStore::create(&out, only).expect("the memo file");
         let scratch = Mutex::new(Vec::new());
         let table: &'static ShapeTable = Box::leak(Box::new(
             ShapeTable::from_release(&elf).expect("shape table"),
         ));
+        // The release key's prepared roots: the ELF's canonical stacks, then every stack the
+        // sweep's statements state (the two-card page-group orders), by their inputs.
+        let key = Mutex::new(
+            super::super::super::verifier_key::VerifierKey::from_elf(&elf).expect("the key"),
+        );
         let t0 = Instant::now();
         let run = |specs: &[Spec]| -> (usize, Vec<Spec>, usize, usize, Vec<u128>) {
             let next = AtomicUsize::new(0);
@@ -2674,6 +3152,8 @@ mod tests {
                             table,
                             scratch: &scratch,
                             learn: true,
+                            lean: true,
+                            disk: Disk::Write(&store),
                         };
                         loop {
                             let i = next.fetch_add(1, Ordering::SeqCst);
@@ -2689,11 +3169,16 @@ mod tests {
                                     }
                                     _ => None,
                                 };
-                                schedule(
+                                schedule_from(
                                     &ctx,
                                     &elf,
                                     &st,
                                     map.as_ref(),
+                                    super::super::super::whir_block::PreparedRootsFrom::Verifier(
+                                        super::super::super::verifier_key::KeyMode::CaptureInputs(
+                                            &key,
+                                        ),
+                                    ),
                                     &release,
                                     walk_workers,
                                     &mut s,
@@ -2741,19 +3226,45 @@ mod tests {
         let (mut one, mut conf, mut inc) = (0, 0, 0);
         for v in m.values() {
             match v {
-                MemoState::One(_) => one += 1,
-                MemoState::Confirmed(_) => conf += 1,
+                MemoState::One(_) | MemoState::Seen(..) => one += 1,
+                MemoState::Confirmed(_) | MemoState::Stored => conf += 1,
                 MemoState::Inconsistent => inc += 1,
             }
         }
-        let saved = save_memo(&out, &m).expect("write the memo");
-        let back = load_memo(&out).expect("read the memo back");
+        let key = key.into_inner().unwrap();
+        let key_out = format!("{out}.key");
+        std::fs::write(&key_out, key.to_bytes()).expect("write the key");
+        println!(
+            "S2M KEY {} prepared stacks written to {key_out}",
+            key.stack_count()
+        );
+        let (saved, bytes) = store.finish().expect("write the memo index");
+        let (all_records, all_bytes) = store.counted();
+        println!(
+            "S2M MEMO every confirmed record: {all_records}, {:.1} MB (written {saved}, {:.1} MB)",
+            all_bytes as f64 / 1e6,
+            bytes as f64 / 1e6
+        );
+        // Read back: every stored key is in the index, and its first record parses.
+        let back = MemoIndex::open(&out).expect("read the memo index back");
+        let stored = m
+            .iter()
+            .filter(|(_, v)| matches!(v, MemoState::Stored))
+            .count();
+        let first = m
+            .iter()
+            .find(|(_, v)| matches!(v, MemoState::Stored))
+            .map(|(k, _)| k.clone());
         let same = back.len() == saved
-            && back.iter().all(|(k, v)| match (v, m.get(k)) {
-                (MemoState::Confirmed(a), Some(MemoState::Confirmed(b))) => a == b,
-                _ => false,
-            });
-        let bytes = std::fs::metadata(&out).map_or(0, |x| x.len());
+            && stored == all_records
+            && m
+                .iter()
+                .filter(|(_, v)| matches!(v, MemoState::Stored))
+                .filter(|(k, _)| store.only.as_ref().is_none_or(|o| o.contains(*k)))
+                .all(|(k, _)| back.has(k))
+            && first
+                .filter(|k| back.has(k))
+                .is_none_or(|k| back.read(&k).is_some_and(|r| r.is_ok()));
         println!(
             "S2M SUMMARY specs {} ok {ok} refused {} | phase 2 {} ok {ok2} refused {} | groups {} hits {} | ROM misses {} | memo keys: one {one} confirmed {conf} inconsistent {inc} | written {saved} records {:.1} MB, read back {} | {:.0} s on {spec_workers} x {walk_workers}",
             specs.len(),
@@ -2806,6 +3317,18 @@ mod tests {
         let dmap: DMap = Mutex::new(IdMap::default());
         let memo: Memo = Mutex::new(HashMap::new());
         let scratch = Mutex::new(Vec::new());
+        // The release key's prepared roots (the ELF's canonical stacks, by their inputs).
+        let t = Instant::now();
+        let key = super::super::super::verifier_key::VerifierKey::from_elf(
+            &std::fs::read(&tests[0].1).expect("elf"),
+        )
+        .expect("the release key");
+        println!(
+            "S2P KEY {} prepared stacks committed from the ELF in {:.0} ms ({} bytes)",
+            key.stack_count(),
+            t.elapsed().as_secs_f64() * 1e3,
+            key.to_bytes().len()
+        );
         let split_line = |sp: Option<[f64; 6]>| {
             sp.map_or("-".to_string(), |v| {
                 format!(
@@ -2833,10 +3356,13 @@ mod tests {
                 table,
                 scratch: &scratch,
                 learn: true,
+                lean: false,
+                disk: Disk::None,
             };
             // Roots committed (today's verifier), best of `reps`.
             let mut commit = (f64::MAX, None);
             let mut roots: Vec<(usize, Vec<multilinear::whir_commit::Commitment>)> = Vec::new();
+            let mut costs: Vec<usize> = Vec::new();
             for _ in 0..reps {
                 let t = Instant::now();
                 let plan = plan_of(&elf, &st).expect("plan");
@@ -2850,6 +3376,7 @@ mod tests {
                     .iter()
                     .map(|p| (p.group, p.roots.clone()))
                     .collect();
+                costs = plan.costs().to_vec();
             }
             // Roots given (a key lookup), best of `reps`; then the walk on that plan.
             let mut given = (f64::MAX, None);
@@ -2876,14 +3403,82 @@ mod tests {
                 walk = walk.min(all - s.plan_ms);
                 let _ = n;
             }
+            // Roots read from the key by inputs (strict: a miss is refused), best of `reps`.
+            let mut keyed = (f64::MAX, None);
+            let mut costs_split = None;
+            let mut key_line = String::new();
+            for _ in 0..reps {
+                let mut s = Stats::default();
+                let r = schedule_keyed(
+                    &ctx,
+                    &elf,
+                    &st,
+                    map.as_ref(),
+                    &key,
+                    &release,
+                    workers,
+                    &mut s,
+                );
+                let sp = super::super::super::whir_block::take_plan_split();
+                let cs = super::super::super::whir_block::take_costs_split();
+                match r {
+                    Ok(_) => {
+                        if s.plan_ms < keyed.0 {
+                            keyed = (s.plan_ms, sp);
+                            costs_split = cs;
+                        }
+                    }
+                    Err(e) => {
+                        key_line = format!(" | KEY REFUSED: {}", e.chars().take(300).collect::<String>());
+                        break;
+                    }
+                }
+            }
+            // The key's roots against the committed ones.
+            let key_roots = if key_line.is_empty() {
+                let from = super::super::super::whir_block::PreparedRootsFrom::Verifier(
+                    super::super::super::verifier_key::KeyMode::Strict(&key),
+                );
+                let format = crate::block_whir::BlockFormat::DEFAULT;
+                let opts = super::super::super::proof::block_base_options_under(&format.zf);
+                super::super::super::whir_block::s2::SHAPES.with(|s| s.set(Some(table)));
+                let plan = super::super::super::levels::level_plan_with(
+                    elf.as_slice().into(),
+                    &opts,
+                    &format,
+                    st.view(),
+                    from,
+                    None,
+                    false,
+                )
+                .expect("the keyed plan");
+                super::super::super::whir_block::s2::SHAPES.with(|s| s.set(None));
+                let kr: Vec<(usize, Vec<multilinear::whir_commit::Commitment>)> = plan
+                    .prepared()
+                    .iter()
+                    .map(|p| (p.group, p.roots.clone()))
+                    .collect();
+                match (kr == roots, plan.costs() == costs.as_slice()) {
+                    (true, true) => "EQUAL, group costs (order) EQUAL",
+                    (true, false) => "EQUAL, group costs DIFFER",
+                    (false, _) => "DIFFER",
+                }
+            } else {
+                "-"
+            };
             let (mn, mb) = memo_bytes(&memo.lock().unwrap());
             let dn = dmap.lock().unwrap().len();
             println!(
-                "S2P BLOCK {block}: plan COMMIT {:.1} ms ({}) | plan GIVEN {:.1} ms ({}) | walk + pages {walk:.1} ms on {workers} thr | prepared stacks {} | RSS {:.0} MB: memo {mn} records {:.0} MB, digest map {dn} ({:.1} MB)",
+                "S2P BLOCK {block}: plan COMMIT {:.1} ms ({}) | plan GIVEN {:.1} ms ({}) | plan KEY {:.1} ms ({}; costs = shapes + class keys {:.0}, class splits {:.0}, cost sums {:.0}) roots vs committed {key_roots}{key_line} | walk + pages {walk:.1} ms on {workers} thr | prepared stacks {} | RSS {:.0} MB: memo {mn} records {:.0} MB, digest map {dn} ({:.1} MB)",
                 commit.0,
                 split_line(commit.1),
                 given.0,
                 split_line(given.1),
+                keyed.0,
+                split_line(keyed.1),
+                costs_split.map_or(0.0, |c| c[0] * 1e3),
+                costs_split.map_or(0.0, |c| c[1] * 1e3),
+                costs_split.map_or(0.0, |c| c[2] * 1e3),
                 roots.len(),
                 rss_mb(),
                 mb as f64 / 1e6,
