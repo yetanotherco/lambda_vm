@@ -3010,12 +3010,22 @@ impl Worker<'_> {
             use crate::lfm::program_cache;
             let key = plan
                 .r2_fixed_program_key("route2-fixed-level1-pair-worker", &[key_context.as_bytes()]);
+            let stamp_on = crate::lfm::l1_stamp::on();
             let cached = key
                 .as_ref()
-                .filter(|_| !crate::lfm::l1_stamp::on())
+                .filter(|_| !stamp_on)
                 .and_then(program_cache::check_out);
             let hit = cached.is_some();
             let mut pair_prebuild = None;
+            // Design A (PoC): the stamped program is never taken from the cache, but the worker's
+            // level-1 prebuild (the host preparation of that same program) is kept per stamped
+            // program: the entry this worker checked in after its last proof of the tuple.
+            if stamp_on {
+                pair_prebuild = key
+                    .as_ref()
+                    .and_then(program_cache::check_out)
+                    .and_then(|c| c.pair_prebuild);
+            }
             let crate::lfm::levels::Level1Program {
                 program,
                 marks,
@@ -3030,7 +3040,7 @@ impl Worker<'_> {
                     }
                 }
                 // Design A (PoC): the worker's level 1 stamped from its cached bodies too.
-                None if crate::lfm::l1_stamp::on() => {
+                None if stamp_on => {
                     let made = crate::lfm::levels::level1_designa(plan, key)?;
                     crate::lfm::levels::Level1Program {
                         program: made.0,
