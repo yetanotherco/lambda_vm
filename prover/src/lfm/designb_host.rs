@@ -3942,6 +3942,20 @@ pub(crate) mod tests {
                             .with(|g| g.borrow_mut().take())
                             .unwrap_or_else(|| "?".into());
                         let shape = fz_shape(&f);
+                        // Process peak RSS (GB) since the last reset (one worker: this statement's).
+                        let hwm = std::fs::read_to_string("/proc/self/status")
+                            .ok()
+                            .and_then(|t| {
+                                t.lines()
+                                    .find(|l| l.starts_with("VmHWM"))
+                                    .and_then(|l| l.split_whitespace().nth(1))
+                                    .and_then(|v| v.parse::<f64>().ok())
+                            })
+                            .map_or(0.0, |kb| kb / 1048576.0);
+                        if workers == 1 {
+                            let _ = std::fs::write("/proc/self/clear_refs", "5");
+                        }
+                        let shape = format!("hwm {hwm:.1}G | {shape}");
                         let d = match r {
                             Err(e) => {
                                 drop(plan);
