@@ -5,7 +5,7 @@
 //! counted) while the default verifiers run:
 //!
 //! - the levels file `cli verify` reads (the shipped test-security fixture),
-//! - the 0x84 range file (its shipped fixture),
+//! - the 0x85 range file (its shipped fixture),
 //! - the default base, proved on the card first and then verified as
 //!   `cli prove-base`'s host verify does, in the same process.
 //!
@@ -65,17 +65,17 @@ fn every_default_verifier_runs_with_the_device_poisoned() {
         "this test needs a card: the prover below must run on it"
     );
 
-    // The levels file `cli verify` reads, and the 0x84 range file.
+    // The levels file `cli verify` reads, and the 0x85 range file.
     let elf = include_bytes!("../lfm/testdata/basic-program.elf");
-    let bytes = include_bytes!("../lfm/testdata/basic-program-levels-v7.wproof");
+    let bytes = include_bytes!("../lfm/testdata/basic-program-levels-v9.wproof");
     let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
         .expect("the levels fixture reads");
     poisoned("the levels verifier", || {
         file.verify_compression(elf, level)
     })
     .expect("the levels fixture verifies on the host");
-    let range_elf = include_bytes!("../lfm/testdata/range-levels-v84.elf");
-    let range_bytes = include_bytes!("../lfm/testdata/range-levels-v84.wproof");
+    let range_elf = include_bytes!("../lfm/testdata/range-levels-v85.elf");
+    let range_bytes = include_bytes!("../lfm/testdata/range-levels-v85.wproof");
     let (range_level, range) =
         BlockLevelsFile::from_range_published(range_bytes, Some(ProofCompression::Three))
             .expect("the range fixture reads");

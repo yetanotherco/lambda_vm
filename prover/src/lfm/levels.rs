@@ -3780,7 +3780,7 @@ pub(crate) fn prove_levels(
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
-/// Verify a version-7 file under the profile named by its header.
+/// Verify a version-9 file under the profile named by its header.
 ///
 /// Proof only: no chain configuration policy is applied. For the ethrex
 /// guest, [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`]
@@ -8308,7 +8308,7 @@ mod fixed_decision_tests {
     fn a_statement_route_2_does_not_govern_takes_todays_leaf_and_chain() {
         use super::super::levels_file::BlockLevelsFile;
         let elf = include_bytes!("testdata/basic-program.elf");
-        let bytes = include_bytes!("testdata/basic-program-levels-v7.wproof");
+        let bytes = include_bytes!("testdata/basic-program-levels-v9.wproof");
         let (_, file) = BlockLevelsFile::from_published(bytes, None).expect("the fixture");
         let format = crate::block_whir::BlockFormat::DEFAULT;
         let options = super::super::proof::block_base_options_under(&format.zf);
