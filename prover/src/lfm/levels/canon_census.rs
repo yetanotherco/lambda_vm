@@ -106,8 +106,8 @@ impl Shape {
                 )
             })
             .collect();
-        let (layouts, _) = crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config)
-            .expect("the stacks");
+        let (layouts, _) =
+            crate::multilinear_prove::stacks(&stacked, &a.sizes, &a.config).expect("the stacks");
         let n_lfm: usize = a.lfm_chunks.iter().map(Vec::len).sum();
         let n_round = a.b3l.rounds.len();
         let kinds = (0..tables.len())
@@ -233,10 +233,8 @@ fn canon_plan(
             .map(|&(_, c)| {
                 c.map(|c| {
                     if small(c) {
-                        return natural.artifacts.lfm_chunks[LFM
-                            .iter()
-                            .position(|&(_, d)| d == Some(c))
-                            .expect("a chip")]
+                        return natural.artifacts.lfm_chunks
+                            [LFM.iter().position(|&(_, d)| d == Some(c)).expect("a chip")]
                         .clone();
                     }
                     let target = (reference.real[c] as f64 * s).ceil() as usize;
@@ -347,7 +345,9 @@ fn canon_plan(
         plan.caps = (rows.real[chip::CAP] > 0).then_some(c);
         plan.cap_reads = (rows.real[chip::CAP_READ] > 0).then_some(r);
     } else if !b3l.heads.is_empty()
-        && fams.iter().all(|&c| rows.real[c] == 0 || reference.real[c] > 0)
+        && fams
+            .iter()
+            .all(|&c| rows.real[c] == 0 || reference.real[c] > 0)
     {
         let shape_at = |s: f64| {
             let t = |c: usize| (reference.real[c] as f64 * s).ceil() as usize;
@@ -376,7 +376,11 @@ fn canon_plan(
         if let Some((ts, sh)) = tl.iter().map(|&s| (s, shape_at(s))).find(|(_, sh)| fit(sh)) {
             tail_desc = format!(
                 "scale {ts}{} heads {:?} muxes {:?} caps {:?} cap_reads {:?}",
-                if spec.tail_scales.contains(&ts) { "" } else { " (BEYOND LADDER)" },
+                if spec.tail_scales.contains(&ts) {
+                    ""
+                } else {
+                    " (BEYOND LADDER)"
+                },
                 logs(&sh.heads),
                 logs(&sh.muxes),
                 logs(&sh.caps),
@@ -426,7 +430,11 @@ struct Leg {
 fn leg(child: &WlfmChild, index: usize) -> Leg {
     crate::lfm::s0_census::GROUP_ORDER.with(|o| o.borrow_mut().clear());
     let (program, marks, counted) = marked(|| next_program(child, index, false).map(|(p, _)| p));
-    assert_eq!(counted, program.instrs.len(), "the census counted every instruction");
+    assert_eq!(
+        counted,
+        program.instrs.len(),
+        "the census counted every instruction"
+    );
     let c = crate::lfm::s0_census::census_of(&program.instrs, &marks);
     let order = crate::lfm::s0_census::GROUP_ORDER.with(|o| std::mem::take(&mut *o.borrow_mut()));
     Leg {
@@ -649,7 +657,9 @@ fn designb_canon_census() {
             let (mut held, mut held_ok) = (0usize, 0usize);
             for (b, (name, nat, can)) in per.iter().enumerate() {
                 let a = if arm == "natural" { nat } else { can };
-                let Some(l) = a.legs.get(&level) else { continue };
+                let Some(l) = a.legs.get(&level) else {
+                    continue;
+                };
                 let child = &a.shapes[&(level - 1)];
                 let labels = child.labels();
                 let groups: Vec<&(&'static str, u128, u64)> = l
@@ -673,7 +683,11 @@ fn designb_canon_census() {
                     lines.push(format!(
                         "CANON BODIES {arm} L{level} {name} g{g}: {:032x} {n} instrs{} | {label}",
                         h,
-                        if b >= spec.train && !known { " NEW" } else { "" }
+                        if b >= spec.train && !known {
+                            " NEW"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 for line in lines {
