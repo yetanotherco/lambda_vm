@@ -1764,7 +1764,11 @@ pub(crate) mod tests {
             }
         );
         let next_unsupported = 31;
-        let earlier = if cfg!(feature = "blake2b-320") { 11 } else { 12 };
+        let earlier = if cfg!(feature = "blake2b-320") {
+            11
+        } else {
+            12
+        };
         for other in [KEY_VERSION - 1, earlier, next_unsupported] {
             let mut v = bytes.clone();
             v[4] = other;
