@@ -705,6 +705,9 @@ pub(crate) struct Joiner {
     reads_total: u64,
     mults_total: u64,
     rows: [usize; NUM_CHIPS],
+    /// Design B1 (witness multiplicities): the front must leave address 0, the sink, unwritten
+    /// ([`Self::require_sink`]).
+    sink: bool,
 }
 
 impl Joiner {
@@ -718,7 +721,17 @@ impl Joiner {
             reads_total: 0,
             mults_total: 0,
             rows: [0; NUM_CHIPS],
+            sink: false,
         }
+    }
+
+    /// ★ Design B1, premise (Z) (`SOUNDNESS.md` section 8): a level whose send counts are witness
+    /// columns reserves address 0 as the sink, which no instruction writes, so a count padding
+    /// rows put there meets no read. [`Self::finish`] then refuses a front that writes it. The
+    /// builder already never hands address 0 out and a read of it is refused as a read of an
+    /// unwritten cell; this states the premise where the verifier joins the program.
+    pub(crate) fn require_sink(&mut self) {
+        self.sink = true;
     }
 
     /// Adds one piece's output, the piece checked from `start`.
@@ -809,6 +822,12 @@ impl Joiner {
         let front_out = consume(front, front_start, frame, &[], &front_later)?;
         if !front_out.outside.is_empty() {
             return piece_err("the front reads below address 0");
+        }
+        // `unwritten` is ascending: address 0 is unwritten when it is the list's first.
+        if self.sink && front_out.unwritten.first() != Some(&0) {
+            return piece_err(
+                "witness multiplicities: the front writes address 0, the sink (premise Z)",
+            );
         }
         self.add(front_out, front_start)?;
         // The pieces tile the address space, and each piece's rows start

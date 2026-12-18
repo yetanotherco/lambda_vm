@@ -407,9 +407,11 @@ pub(crate) fn levers_bound(
 /// ★ Design B1: today's chain's level 1 takes every `LfmMem` send count as the prover's
 /// committed column ([`super::wlfm::WlfmLevers::witness_mult`]). A verifier constant of the
 /// format; `false` is today's format, byte for byte. The leaf builder reserves the sink under the
-/// same rule ([`super::whir_block::WhirBlockPlan`]'s leaf builder). Not under `blake2b-320`: the
-/// 160 suite's `B2L_HEAD` is not covered (`validator::check_witness_mult`).
-pub(crate) const LEVEL1_WITNESS_MULT: bool = !cfg!(feature = "blake2b-320");
+/// same rule ([`super::whir_block::WhirBlockPlan`]'s leaf builder). Not under either BLAKE2b
+/// feature (`blake2b-256`, `blake2b-320`): their `B2L_HEAD` rows are not covered
+/// (`validator::check_witness_mult`), so the lever is reviewed for the BLAKE3 suite only.
+pub(crate) const LEVEL1_WITNESS_MULT: bool =
+    !cfg!(any(feature = "blake2b-256", feature = "blake2b-320"));
 
 /// Whether today's chain's level 1 is under witness multiplicities ([`LEVEL1_WITNESS_MULT`]).
 pub(crate) const fn level1_witness_mult_on() -> bool {
@@ -5084,6 +5086,19 @@ pub(crate) fn fold_in_pieces<'a>(
             stats.iter().map(|s| s.addrs).max().unwrap_or(0)
         )
     });
+    // Design B1 (`SOUNDNESS.md` section 8): under witness multiplicities the front must leave the
+    // sink, address 0, unwritten, and the lever never meets a fixed-chain plan (whose leaf
+    // reserves no sink).
+    if build.artifacts.witness_mult {
+        if plan.r2_fixed() {
+            return Err(
+                "not admissible (level 1 in pieces): witness multiplicities on a fixed-chain \
+                 plan"
+                    .into(),
+            );
+        }
+        join.require_sink();
+    }
     let sums = join
         .finish(front, &pieces.starts[0], &frame, num_addrs, &arena_lens)
         .map_err(|r| r.text())?;
