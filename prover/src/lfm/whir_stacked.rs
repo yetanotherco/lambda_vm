@@ -77,15 +77,12 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
         return 1;
     }
 
-    let mut reads_a_zero = vec![false; layout.n_stack()];
-    for &column in &columns {
-        for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
-            if !bit {
-                reads_a_zero[position] = true;
-            }
-        }
-    }
-    let shared_subs = reads_a_zero.iter().filter(|seen| **seen).count();
+    // The prefix tree: per depth one `1 − at_j`, per formed parent two rows.
+    let tree_rows: usize = weight_tree_parents(layout, &columns)
+        .iter()
+        .skip(1)
+        .map(|parents| 1 + 2 * parents.len())
+        .sum();
 
     let mut seen_groups: Vec<usize> = Vec::new();
     let mut group_rows = 0;
@@ -96,12 +93,39 @@ pub fn weight_at_rows(layout: &StackedLayout, poly: usize, group_of: &[usize]) -
         }
     }
 
-    let column_rows: usize = columns
-        .iter()
-        .map(|&column| prefix_len(layout, column).max(1))
-        .sum();
+    // One fold per column: its indicator is a tree node (or the interned `1`).
+    tree_rows + group_rows + columns.len()
+}
 
-    shared_subs + group_rows + column_rows
+/// The prefix tree of a polynomial's corner indicators: entry `k` (for `k >= 1`) lists, in
+/// increasing order, the depth-`k − 1` nodes whose two depth-`k` children are formed. A node at
+/// depth `k` is the integer of a column's first `k` prefix bits (most significant first); its value
+/// is the product of `at_j` or `1 − at_j` over those bits, so a column's corner indicator is the
+/// node of its whole prefix. Entry 0 is empty (the root is the interned `1`).
+fn weight_tree_parents(layout: &StackedLayout, columns: &[usize]) -> Vec<Vec<usize>> {
+    let placements = layout.placements();
+    let depth = columns
+        .iter()
+        .map(|&column| prefix_len(layout, column))
+        .max()
+        .unwrap_or(0);
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); depth + 1];
+    for &column in columns {
+        let prefix = prefix_len(layout, column);
+        let index = placements[column].offset >> placements[column].num_vars;
+        for (k, level) in parents.iter_mut().enumerate().take(prefix + 1).skip(1) {
+            let parent = index >> (prefix - k + 1);
+            // Columns placed side by side repeat their parents back to back.
+            if level.last() != Some(&parent) {
+                level.push(parent);
+            }
+        }
+    }
+    for level in &mut parents {
+        level.sort_unstable();
+        level.dedup();
+    }
+    parents
 }
 
 /// `LFM_CONST` rows the leg interns, once per program: the `1`, which both
@@ -150,8 +174,40 @@ pub fn emit_weight_at(
         }
     }
 
-    let mut not_at: Vec<Option<Ext>> = vec![None; at.len()];
-    let mut one: Option<Ext> = None;
+    // Corner indicators as a prefix tree: depth by depth, each formed parent `v` gives its children
+    // `v · (1 − at_k)` and `v − v · (1 − at_k) = v · at_k`. Columns side by side share all but
+    // their last bits, so the tree pays about two rows per column instead of one per prefix bit,
+    // and every read is at a position-fixed address (no per-bit choice of operand).
+    let one = b.ext_const(&FEE::one());
+    let parents = weight_tree_parents(layout, &columns);
+    // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
+    let mut nodes: Vec<Vec<(usize, Ext)>> = Vec::with_capacity(parents.len());
+    nodes.push(vec![(0, one)]);
+    for k in 1..parents.len() {
+        let not_at = { b.esub(one, at[k - 1]) };
+        let above = &nodes[k - 1];
+        let mut level = Vec::with_capacity(2 * parents[k].len());
+        let mut at_above = 0usize;
+        for &parent in &parents[k] {
+            while above[at_above].0 != parent {
+                at_above += 1;
+            }
+            let value = above[at_above].1;
+            let low = b.emul(value, not_at);
+            let high = b.esub(value, low);
+            level.push((2 * parent, low));
+            level.push((2 * parent + 1, high));
+        }
+        nodes.push(level);
+    }
+    let node = |depth: usize, index: usize| -> Ext {
+        let level = &nodes[depth];
+        let at = level
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .expect("every column's prefix is a formed node");
+        level[at].1
+    };
+
     let mut total: Option<Ext> = None;
 
     for (_, members) in &groups {
@@ -166,30 +222,12 @@ pub fn emit_weight_at(
 
         let mut inner: Option<Ext> = None;
         for &column in members {
-            let mut indicator: Option<Ext> = None;
-            for (position, bit) in placements[column].prefix_bits().iter().enumerate() {
-                let factor = if *bit {
-                    at[position]
-                } else {
-                    match not_at[position] {
-                        Some(cached) => cached,
-                        None => {
-                            let unit = *one.get_or_insert_with(|| b.ext_const(&FEE::one()));
-                            let complement = b.esub(unit, at[position]);
-                            not_at[position] = Some(complement);
-                            complement
-                        }
-                    }
-                };
-                indicator = Some(match indicator {
-                    None => factor,
-                    Some(acc) => b.emul(acc, factor),
-                });
-            }
-            // A column filling the whole stack has an empty indicator, which is
-            // the interned `1` — so the fold below is one row either way.
-            let indicator =
-                indicator.unwrap_or_else(|| *one.get_or_insert_with(|| b.ext_const(&FEE::one())));
+            let depth = prefix_len(layout, column);
+            // A column filling the whole stack has an empty indicator: the root, the interned `1`.
+            let indicator = node(
+                depth,
+                placements[column].offset >> placements[column].num_vars,
+            );
             let weight = claims[column].weight;
             inner = Some(match inner {
                 None => b.emul(indicator, weight),
