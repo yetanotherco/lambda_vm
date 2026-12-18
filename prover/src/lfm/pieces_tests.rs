@@ -3112,6 +3112,305 @@ fn key_of(value: &super::LfmWord) -> [u64; 4] {
     })
 }
 
+/// The production (uniform literal) form's level 1, each part emitted alone as the fold pass
+/// emits it ([`super::levels`]' `fold_group` and tail): the front alone, every group alone from
+/// its honest seeds, the tail alone over the groups' bus fractions. Each sealed part carries its
+/// own fresh list, as the fold pass's parts do (the [`split`] recount's pieces carry none).
+struct UniformAlone {
+    plan: WhirBlockPlan,
+    f: Fixture,
+    seats: Vec<Seeds>,
+    /// Every part's seats in order; part `k` takes `taken[..ends[k]]`.
+    taken: Seeds,
+    ends: Vec<usize>,
+    predicted: super::pieces::PiecesPlan,
+    /// The groups' bus fractions, each group emitted alone: what the tail reads.
+    outputs: Vec<(super::builder::Ext, super::builder::Ext)>,
+    /// The tail's first arena word.
+    tail_at: u32,
+    /// The front alone, then each later part alone from its honest seeds.
+    alone: Vec<SealedPiece>,
+}
+
+impl UniformAlone {
+    fn tail(&self) -> usize {
+        self.alone.len() - 1
+    }
+
+    /// The tail emitted alone from `seeds`, through the fold pass's steps: `resume_at` (inside
+    /// the emission), `check_seats`, then (with `seed_check`) `MadeConsts::check_seeds` of each
+    /// earlier part's slice against what the earlier parts made, then the pieces' checks and the
+    /// join with the other honest parts.
+    fn tail_from(
+        &self,
+        seeds: &[([u64; 4], u64)],
+        made: &super::pieces::MadeConsts,
+        seed_check: bool,
+        frame: &LevelFrame,
+    ) -> Result<Vec<Vec<FEE>>, String> {
+        use super::whir_block::{PartAlone, PartsOf};
+        let k = self.tail();
+        let alone = self
+            .plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                PartAlone::Tail(&self.outputs),
+                &self.alone[0],
+                self.predicted.first_addrs[k],
+                self.predicted.starts[k].cap_tables,
+                seeds,
+                self.tail_at,
+                None,
+            )
+            .map_err(|e| format!("resume_at or the emission: {e}"))?;
+        super::pieces::check_seats(&alone.piece, &self.seats[k])
+            .map_err(|r| format!("check_seats: {}", r.text()))?;
+        if seed_check {
+            if seeds.len() != self.ends[k] {
+                return Err(format!(
+                    "check_seeds: {} seeds for {} seats",
+                    seeds.len(),
+                    self.ends[k]
+                ));
+            }
+            for (owner, range) in self.ends[..=k].windows(2).enumerate() {
+                made.check_seeds(owner, &seeds[range[0]..range[1]])
+                    .map_err(|r| format!("check_seeds: {}", r.text()))?;
+            }
+        }
+        let mut mutated = self.alone.clone();
+        mutated[k] = alone.piece;
+        self.f
+            .run(&mutated, &self.f.starts, &self.f.parts.declared, frame)
+            .map_err(|r| format!("the pieces' checks or the join: {}", r.text()))
+    }
+}
+
+/// The ungoverned fixture plan on the production form, its parts emitted alone.
+fn uniform_alone_parts() -> UniformAlone {
+    use super::whir_block::{PartAlone, PartsOf};
+    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
+    assert!(
+        !plan.interned_literals_for_test && plan.closed_block_builder().uniform_literals(),
+        "the fixture plan takes the uniform literal form"
+    );
+    let f = fixture_of(&plan);
+    let counts = plan.count_closed_block_parts(1).expect("the count pass");
+    let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
+    let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");
+    let taken: Seeds = seats.iter().flatten().copied().collect();
+    let mut ends = vec![0usize];
+    for s in &seats {
+        ends.push(ends.last().copied().unwrap_or(0) + s.len());
+    }
+    let groups = plan.partition().leaf(0).to_vec();
+    let (front, front_at) = plan
+        .emit_front_alone(PartsOf::Closed)
+        .expect("the front alone");
+    let mut alone = vec![front.clone()];
+    let mut outputs = Vec::new();
+    let mut at = front_at;
+    for (i, &g) in groups.iter().enumerate() {
+        let out = plan
+            .emit_part_alone(
+                PartsOf::Closed,
+                PartAlone::Group(g),
+                &front,
+                predicted.first_addrs[i + 1],
+                predicted.starts[i + 1].cap_tables,
+                &taken[..ends[i + 1]],
+                at,
+                None,
+            )
+            .expect("a group alone");
+        at += counts.groups[i].arena_words;
+        outputs.extend(out.outputs);
+        alone.push(out.piece);
+    }
+    let k = groups.len() + 1;
+    let tail = plan
+        .emit_part_alone(
+            PartsOf::Closed,
+            PartAlone::Tail(&outputs),
+            &front,
+            predicted.first_addrs[k],
+            predicted.starts[k].cap_tables,
+            &taken[..ends[k]],
+            at,
+            None,
+        )
+        .expect("the tail alone");
+    alone.push(tail.piece);
+    assert_eq!(alone.len(), f.pieces.len(), "a piece a part");
+    UniformAlone {
+        plan,
+        f,
+        seats,
+        taken,
+        ends,
+        predicted,
+        outputs,
+        tail_at: at,
+        alone,
+    }
+}
+
+/// A sealed part's fresh rows: `(address, value)`, as its pool keys values.
+fn fresh_rows(piece: &SealedPiece) -> Vec<(u64, [u64; 4])> {
+    piece
+        .instrs
+        .iter()
+        .filter_map(|i| match i {
+            Instr::Const { out, value, .. } if piece.fresh.binary_search(&out.0).is_ok() => {
+                Some((out.0, key_of(value)))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// ★ U3 (1), on the production form: a seed that points at a FRESH row (a per-instance value the
+/// builder made outside its pool) is refused by `MadeConsts::check_seeds`, which holds only the
+/// interned constants the parts made. Directly: a seed at a fresh row's address with that row's
+/// own value, owned by the part that made the row. Through the fold pass's steps on the tail
+/// emitted alone: an honest seed moved to a fresh row's address (its value kept) passes
+/// `resume_at` and `check_seats` and is refused by `check_seeds`; without that check it is not
+/// admitted with the honest columns.
+#[test]
+fn a_seed_at_a_fresh_rows_address_is_refused_on_the_uniform_form() {
+    let u = uniform_alone_parts();
+    let k = u.tail();
+    let mut made = super::pieces::MadeConsts::default();
+    for (p, piece) in u.alone.iter().enumerate().take(k) {
+        made.add(p, &super::pieces::made_of(piece))
+            .expect("the honest parts make each constant once");
+    }
+    let seeds = u.taken[..u.ends[k]].to_vec();
+    assert!(
+        !seeds.is_empty(),
+        "the uniform form still seeds the tail (values outside the release list)"
+    );
+    for (owner, range) in u.ends[..=k].windows(2).enumerate() {
+        made.check_seeds(owner, &seeds[range[0]..range[1]])
+            .unwrap_or_else(|r| panic!("part {owner}'s honest seeds: {}", r.text()));
+    }
+    // A fresh row of a part before the tail.
+    let (fresh_part, fresh_addr, fresh_value) = u.alone[..k]
+        .iter()
+        .enumerate()
+        .find_map(|(p, piece)| fresh_rows(piece).first().map(|&(a, v)| (p, a, v)))
+        .expect("a fresh row before the tail (the uniform form)");
+    println!(
+        "U3 SEED fresh row at {fresh_addr} (part {fresh_part} of {}), {} seeds",
+        u.alone.len(),
+        seeds.len()
+    );
+    // Directly: the row's own address and value, as if the row were a seed.
+    let why = made
+        .check_seeds(fresh_part, &[(fresh_value, fresh_addr)])
+        .expect_err("a seed at a fresh row's address")
+        .text();
+    assert!(
+        why.contains("did not match the constant made there by part")
+            && why.contains("made there: None"),
+        "{why}"
+    );
+    // Through the fold pass's steps: an honest seed the tail reads (else the first) moved to the
+    // fresh row's address.
+    let points = points_for(&u.f.num_vars, &u.f.counts, 19);
+    let frame = u.f.frame(&points);
+    let honest = u
+        .tail_from(&seeds, &made, true, &frame)
+        .expect("the honest seeds are admitted");
+    assert_eq!(honest, u.f.whole(&points), "the honest seeds' columns");
+    let read_by_tail = |a: u64| u.alone[k].outside.iter().any(|&(r, _)| r == a);
+    let j = seeds
+        .iter()
+        .position(|&(_, a)| read_by_tail(a))
+        .unwrap_or(0);
+    let mut moved = seeds.clone();
+    moved[j].1 = fresh_addr;
+    match u.tail_from(&moved, &made, true, &frame) {
+        Ok(_) => panic!("a seed moved to a fresh row's address: ACCEPTED"),
+        Err(why) => {
+            println!("U3 SEED a seed moved to a fresh row's address: refused by {why}");
+            assert!(
+                why.starts_with("check_seeds: ")
+                    && why.contains("did not match the constant made there by part")
+                    && why.contains("made there: None"),
+                "refused by check_seeds: {why}"
+            );
+        }
+    }
+    let unchecked = u.tail_from(&moved, &made, false, &frame);
+    println!(
+        "U3 SEED without check_seeds (seed {j} read by the tail: {}): {}",
+        read_by_tail(seeds[j].1),
+        match &unchecked {
+            Ok(sums) if *sums == honest => "admitted with the honest columns".to_string(),
+            Ok(_) => "admitted with other columns".to_string(),
+            Err(why) => format!("refused by {why}"),
+        }
+    );
+    if read_by_tail(seeds[j].1) {
+        assert_ne!(
+            unchecked.ok(),
+            Some(honest),
+            "a seed the tail reads, moved: not the honest program"
+        );
+    }
+}
+
+/// ★ U3 (2), on the production form: a fresh row may hold the value of an interned constant (two
+/// rows, one value; the pool never hands the fresh one out). The fixture has such rows; every part
+/// emitted alone still holds exactly its seats (`check_seats`), its instructions, reads and
+/// addresses are the whole program's part, and the pieces joined give the whole program's columns.
+#[test]
+fn a_fresh_row_with_an_interned_value_keeps_the_pieces_the_whole_program() {
+    let u = uniform_alone_parts();
+    let f = &u.f;
+    let interned: std::collections::HashMap<[u64; 4], u64> =
+        u.alone.iter().flat_map(super::pieces::made_of).collect();
+    let mut fresh = 0usize;
+    let mut equal = 0usize;
+    for (k, piece) in u.alone.iter().enumerate() {
+        let whole = &f.pieces[k];
+        assert_eq!(
+            (piece.first_addr, piece.end_addr),
+            (whole.first_addr, whole.end_addr),
+            "part {k}'s addresses"
+        );
+        assert!(piece.instrs == whole.instrs, "part {k}'s instructions");
+        assert_eq!(piece.reads, whole.reads, "part {k}'s reads");
+        assert_eq!(piece.outside, whole.outside, "part {k}'s reads below it");
+        if k > 0 {
+            super::pieces::check_seats(piece, &u.seats[k])
+                .unwrap_or_else(|r| panic!("part {k}: {}", r.text()));
+        }
+        for (addr, value) in fresh_rows(piece) {
+            fresh += 1;
+            if let Some(&at) = interned.get(&value) {
+                assert_ne!(at, addr, "a fresh row is never the pool's row");
+                equal += 1;
+            }
+        }
+    }
+    println!(
+        "U3 SEATS {fresh} fresh rows, {equal} with an interned constant's value, {} parts",
+        u.alone.len()
+    );
+    assert!(
+        equal > 0,
+        "the fixture has a fresh row with an interned value"
+    );
+    let points = points_for(&f.num_vars, &f.counts, 23);
+    let frame = f.frame(&points);
+    let sums = f
+        .run(&u.alone, &f.starts, &f.parts.declared, &frame)
+        .unwrap_or_else(|r| panic!("the parts alone are refused: {}", r.text()));
+    assert_eq!(sums, f.whole(&points), "the whole program's columns");
+}
+
 /// One lean BLAKE2b compression at the build's digest length: a lean
 /// compression of the other family, which makes the select pass and the cap
 /// tables apply as a BLAKE3 one does.

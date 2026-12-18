@@ -536,3 +536,91 @@ fn machine_data_after_a_misaligned_constant_is_rejected() {
     let z = b.felt_const(FE::from(0u64));
     t.append_halves(&[z]);
 }
+
+/// ★ The emitter's one-output select is the program `finish`'s one-output pass makes of a read
+/// `select(..).0`, in a lean program with a lean compression (so the pass runs): the same
+/// instructions, addresses and read counts. And the same under a gate, where a bit not known
+/// boolean (a bit decomposition's, made before the gate) is taken as `bit · p` in both.
+#[test]
+fn the_emitters_mux_is_finishs_rewrite_of_a_read_select() {
+    use super::builder::{B3Block, B3Cv, Cell};
+    // The source, the bit's address and the gate's presence cell's.
+    let build = |mux: bool, gated: bool| -> (LfmProgramSource, Addr, Option<Addr>) {
+        let mut b = LfmBuilder::new().with_b3_lean(true);
+        let arena = b.declare_arena(2);
+        let x = b.hint_felt(arena, 0);
+        let bit = b.bit_dec(x, 1)[0];
+        let w: Vec<Cell> = (0..4u64)
+            .map(|k| b.digest_const([fe(k + 1); 4]).as_cell())
+            .collect();
+        let d = b.b3_compress(B3Cv::Iv, B3Block::Lanes([w[0], w[1], w[2], w[3]]), 64, 11);
+        let p = gated.then(|| b.hint_felt(arena, 1));
+        if p.is_some() {
+            b.set_gate(p);
+        }
+        let out = if mux {
+            b.mux(bit, d[0], d[1])
+        } else {
+            b.select(bit, d[0], d[1]).0
+        };
+        b.set_gate(None);
+        b.public(out);
+        (b.finish(), bit.0, p.map(|p| p.0))
+    };
+    for gated in [false, true] {
+        let (select, bit, p) = build(false, gated);
+        let (mux, _, _) = build(true, gated);
+        assert!(
+            select.instrs.iter().any(|i| matches!(i, Instr::B3l(_))),
+            "a lean compression: finish's pass runs"
+        );
+        assert!(
+            select.instrs == mux.instrs,
+            "gated {gated}: the instructions differ"
+        );
+        assert_eq!(select.num_addrs, mux.num_addrs, "gated {gated}: addresses");
+        assert_eq!(select.read_counts, mux.read_counts, "gated {gated}: reads");
+        assert!(
+            !mux.instrs.iter().any(|i| matches!(i, Instr::Select { .. })),
+            "gated {gated}: no two-output select left"
+        );
+        let muxes: Vec<Addr> = mux
+            .instrs
+            .iter()
+            .filter_map(|i| match i {
+                Instr::Mux { bit, .. } => Some(*bit),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(muxes.len(), 1, "gated {gated}: one mux");
+        match p {
+            None => assert_eq!(muxes[0], bit, "ungated: the bit itself"),
+            Some(p) => {
+                assert_ne!(muxes[0], bit, "gated: not the bit itself");
+                let gating = mux
+                    .instrs
+                    .iter()
+                    .find(|i| matches!(i, Instr::BaseAlu { out, .. } if *out == muxes[0]));
+                assert!(
+                    matches!(
+                        gating,
+                        Some(Instr::BaseAlu { op: super::instr::BaseOp::Mul, a, b, .. })
+                            if *a == bit && *b == p
+                    ),
+                    "gated: the mux's bit is bit · p: {gating:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A gate on a uniform-literal builder is refused: under a gate, divisions and selects decide by
+/// the constant pool, which holds none of the builder's fresh rows.
+#[test]
+#[should_panic(expected = "a gate on a uniform-literal builder")]
+fn a_gate_on_a_uniform_literal_builder_is_refused() {
+    let mut b = LfmBuilder::new().with_uniform_literals(true);
+    let arena = b.declare_arena(1);
+    let p = b.hint_felt(arena, 0);
+    b.set_gate(Some(p));
+}
