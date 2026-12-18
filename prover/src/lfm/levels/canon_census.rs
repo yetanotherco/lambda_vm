@@ -61,11 +61,19 @@ struct Spec {
     fill: bool,
     /// `CANON3_EXT=1`: the extension candidates (natural round remainder, per-family tail tiers).
     ext: bool,
+    /// `CANON3_TOTAL=1`: the total rule. Every ladder runs at its own density from 2^-3 up to
+    /// 2^[`TOTAL_TOP_OCTAVE`] (no doubling past 8x), and when every candidate is refused the
+    /// level takes the least of them by (goes on past the natural arm's last level, groups,
+    /// polynomials, order), in place of the last candidate.
+    total: bool,
 }
 
-/// `2^(k / steps)` for k over eight octaves around 1 (0.125 .. 8).
-fn geometric(steps: i32) -> Vec<f64> {
-    (-3 * steps..=3 * steps)
+/// The total rule's ladder top: 2^24 times the reference's rows.
+const TOTAL_TOP_OCTAVE: i32 = 24;
+
+/// `2^(k / steps)` from 0.125 up to 2^`top` (`top` 3: eight octaves around 1, 0.125 .. 8).
+fn geometric_to(steps: i32, top: i32) -> Vec<f64> {
+    (-3 * steps..=top * steps)
         .map(|k| 2f64.powf(k as f64 / steps as f64))
         .collect()
 }
@@ -241,21 +249,25 @@ fn spec() -> Spec {
     let steps: Option<i32> = std::env::var("CANON_STEPS")
         .ok()
         .map(|v| v.parse().expect("steps"));
+    let env_bool = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
+    let total = env_bool("CANON3_TOTAL", false);
+    let top = if total { TOTAL_TOP_OCTAVE } else { 3 };
     let ladder_of = |k: &str| match steps {
-        Some(n) => geometric(n),
+        Some(n) => geometric_to(n, top),
         None => list(k, ladder),
     };
-    let env_bool = |k: &str, d: bool| std::env::var(k).map_or(d, |v| v != "0");
     Spec {
         scales: ladder_of("CANON_SCALES"),
         tail_scales: ladder_of("CANON_TAIL_SCALES"),
         canon3: env_bool("CANON3", false),
         strict_polys: std::env::var("CANON3_RULE").is_ok_and(|v| v == "polys"),
-        fine: geometric(
+        fine: geometric_to(
             std::env::var("CANON3_FINE_STEPS")
                 .ok()
                 .map_or(32, |v| v.parse().expect("steps")),
+            top,
         ),
+        total,
         legcheck: env_bool("CANON3_LEGCHECK", true),
         fill: env_bool("CANON3_FILL", false),
         ext: env_bool("CANON3_EXT", false),
@@ -882,6 +894,11 @@ fn chain(
             };
             if spec.canon3 {
                 let mut chosen = None;
+                // CANON3_TOTAL: the refused candidates, keyed (goes on past the natural arm's
+                // last level, groups, polynomials, order), for the total fallback.
+                type Refused = ((bool, usize, usize, usize), CanonPlan, String, WlfmBuild, &'static str);
+                let mut refused: Vec<Refused> = Vec::new();
+                let nat_more = nat.and_then(|n| n.more.get(&index).copied()).unwrap_or(true);
                 // Under CANON3_FILL each candidate is tried filled first (its instruction and
                 // tail scales climbed while the boundary holds), then as it is.
                 let cands: Vec<(Cand, bool)> = spec
@@ -900,9 +917,14 @@ fn chain(
                     let mut b = shape_of(&p);
                     let sh = Shape::of(&b);
                     let more = level_more(stop, index, &b);
-                    let last_cand = k + 1 == cands.len();
+                    let last_cand = !spec.total && k + 1 == cands.len();
                     if let Some(why) = refusal(spec, index, &sh, more, nat) {
                         println!("CANON3 {tag} refuse {}: {why}", cand.tag);
+                        if spec.total {
+                            let key = (more && !nat_more, sh.sizes.len(), sh.polys(), k);
+                            refused.push((key, p, desc, b, cand.tag));
+                            continue;
+                        }
                         if !last_cand {
                             continue;
                         }
@@ -1005,6 +1027,16 @@ fn chain(
                     ));
                     break;
                 }
+                if chosen.is_none() && spec.total {
+                    // The total fallback: the least refused candidate.
+                    refused.sort_by_key(|r| r.0);
+                    let (key, p, desc, b, ctag) = refused.swap_remove(0);
+                    println!(
+                        "CANON {tag} tier: TOTAL {desc} (past the natural last level {}, groups {}, polys {})",
+                        key.0, key.1, key.2
+                    );
+                    chosen = Some((p, format!("TOTAL {desc}"), b, ctag));
+                }
                 let (p, desc, b, ctag) = chosen.expect("the natural candidate always ends it");
                 out.tiers.insert(index, desc);
                 out.cands.insert(index, ctag);
@@ -1106,7 +1138,21 @@ fn designb_canon_census() {
         )
         .expect("the plan");
         let program = plan.closed_block_program().expect("level 1");
-        let rows1 = ProgramRows::of(&program);
+        let mut rows1 = ProgramRows::of(&program);
+        // `CANON_ROWS_SCALE=f` (synthetic extremes): every held-out block's level-1 rows times f
+        // (all chips but the constant-sized CONST and PUBLIC); the training blocks as they are.
+        if let Some(f) = std::env::var("CANON_ROWS_SCALE")
+            .ok()
+            .map(|v| v.parse::<f64>().expect("a scale"))
+            .filter(|_| per.len() >= spec.train)
+        {
+            for c in 0..rows1.real.len() {
+                if c != chip::CONST && c != chip::PUBLIC && rows1.real[c] > 0 {
+                    rows1.real[c] = ((rows1.real[c] as f64 * f).ceil() as usize).max(1);
+                }
+            }
+            println!("CANON {name} L1 rows scaled by {f}");
+        }
         println!(
             "CANON {name} L1 program: {} instructions, {} base groups, emitted in {:.1}s",
             program.instrs.len(),

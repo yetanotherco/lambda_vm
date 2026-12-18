@@ -975,7 +975,8 @@ pub(crate) fn prepare_as_level(
 /// ([`super::wlfm::prepare_wlfm_shape`]: the table list and its groups, no column, no commit), on
 /// this thread; the first that keeps the natural layout's group count, at level 1 at most two
 /// polynomials more, and does not go on past a level the natural layout ends at, is fixed for
-/// those rows; none passing, the forced last resort. The prover and the verifier run the same
+/// those rows; none passing, the total fallback: the least tier by (goes on past the natural
+/// layout's last level, groups, polynomials, order). The prover and the verifier run the same
 /// arithmetic on the same rows.
 fn canon_choose(
     stop: LevelStop,
@@ -1014,20 +1015,34 @@ fn canon_choose(
     };
     let (ng, np, nl) = facts(Mode::Natural)?;
     let mut chosen = None;
+    // The least refused tier, keyed (goes on past the natural last level, groups, polys, order).
+    let mut least: Option<(bool, usize, usize, usize)> = None;
     for i in 0..ct::RULE.len() {
         let (g, p, l) = facts(Mode::Tier(i))?;
         if g > ng || (index == 1 && p > np + 2) || (nl && !l) {
+            let key = (nl && !l, g, p, i);
+            if least.is_none_or(|k| key < k) {
+                least = Some(key);
+            }
             continue;
         }
         chosen = Some(i);
         break;
     }
-    let (i, forced) = chosen.map_or((ct::FORCED, true), |i| (i, false));
+    let (i, fallback) = match chosen {
+        Some(i) => (i, None),
+        None => {
+            let k = least.expect("the rule has tiers");
+            (k.3, Some(k))
+        }
+    };
     ct::record(&rows, i);
     eprintln!(
         "CANON-TIERS level {index}: {}{} (natural groups {ng} polys {np} last {nl}; chosen in {:.1} ms)",
         ct::RULE[i].tag,
-        if forced { " FORCED" } else { "" },
+        fallback.map_or(String::new(), |(past, g, p, _)| format!(
+            " FALLBACK groups {g} polys {p} past-last {past}"
+        )),
         t0.elapsed().as_secs_f64() * 1e3
     );
     Ok(())

@@ -14,8 +14,11 @@
 //!
 //! The covering rule (tier-gap lane): each level takes the first tier of [`RULE`] whose shape keeps
 //! the level's natural group count, at level 1 at most two polynomials more, and does not go on
-//! past a level the natural layout ends at (the wrap line); when every tier is refused, the forced
-//! last resort [`FORCED`]. The choice is a pure function of the level's program rows and round
+//! past a level the natural layout ends at (the wrap line); when every tier is refused, the total
+//! fallback: the least tier by (goes on past the natural layout's last level, groups, polynomials,
+//! order), so every program has a tier. The ladders run at one density from 0.125 to 2^24 times
+//! the reference (no doubling past 8x), so every chip fits a rung. The choice is a pure function
+//! of the level's program rows and round
 //! form: each candidate's table list and groups derived from the rows alone, on the choosing
 //! thread, in [`crate::lfm::levels::prepare_as_level_bound`], which every prover and verifier path
 //! goes through (its call site names the rows, [`level_rows`]). Fixed per rows; no proof byte
@@ -66,9 +69,6 @@ pub(crate) const RULE: [Tier; 14] = [
     tier("tailchip-r15", false, Some(15), true),
     tier("chip-tailchip-rnat", true, None, true),
 ];
-
-/// The forced last resort: `up-r12` (keeps a small block's level count where q17 rounds do not).
-pub(crate) const FORCED: usize = 4;
 
 /// What the format functions cut a level's tables to.
 #[derive(Clone, Copy, Debug)]
@@ -148,8 +148,12 @@ pub(crate) fn record(rows: &ProgramRows, i: usize) {
 /// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
 pub const CANON_TIERS: bool = cfg!(feature = "canon-tiers");
 
-/// Steps of the ladder per octave (0.125 .. 8, then doubling).
+/// Steps of the ladder per octave, from 0.125 to 2^[`TOP_OCTAVE`].
 const STEPS: i32 = 8;
+
+/// The ladder's top: 2^24 times the reference's rows, at the same density as below 8x (the
+/// total rule: a chip far past the reference pads at most one step, never to the next octave).
+const TOP_OCTAVE: i32 = 24;
 
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
@@ -178,14 +182,9 @@ const LFM: [Option<usize>; 9] = [
 ];
 
 fn ladder() -> Vec<f64> {
-    let mut l: Vec<f64> = (-3 * STEPS..=3 * STEPS)
+    (-3 * STEPS..=TOP_OCTAVE * STEPS)
         .map(|k| 2f64.powf(k as f64 / STEPS as f64))
-        .collect();
-    while l.len() < 64 {
-        let top = *l.last().expect("a scale");
-        l.push(top * 2.0);
-    }
-    l
+        .collect()
 }
 
 fn reference(rows: &ProgramRows) -> &'static [usize; NUM_CHIPS] {
