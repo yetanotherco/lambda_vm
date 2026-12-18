@@ -5574,6 +5574,7 @@ pub(crate) fn level1_designa(
     plan: &WhirBlockPlan,
     key: Option<super::program_cache::ProgramKey>,
     kept_setup: Option<(Vec<u32>, super::executor::PiecedSetup)>,
+    recycled: Option<LfmProgram>,
 ) -> Result<Programmed, String> {
     use rayon::prelude::*;
     let key = key.ok_or("design A: the plan has no fixed level-1 key")?;
@@ -5585,10 +5586,15 @@ pub(crate) fn level1_designa(
         let marks = bodies.marks.clone();
         let kept = kept_setup.and_then(|(m, s)| (m == marks).then_some(s));
         let kept_hit = kept.is_some();
+        // Design A4: the last stamped program's buffers of the tuple, overwritten in place.
+        let (old_instrs, old_groups) = match recycled {
+            Some(p) => (p.instrs, Some(p.groups)),
+            None => (Vec::new(), None),
+        };
         let ((instrs, setup, stamp_s), groups) = rayon::join(
             || {
                 let t = std::time::Instant::now();
-                let instrs = super::l1_stamp::stamp_instrs(&bodies);
+                let instrs = super::l1_stamp::stamp_instrs_in(&bodies, old_instrs);
                 let stamp_s = t.elapsed().as_secs_f64();
                 if let Some(setup) = kept {
                     return (instrs, setup, stamp_s);
@@ -5608,7 +5614,7 @@ pub(crate) fn level1_designa(
                 });
                 (instrs, setup, stamp_s)
             },
-            || super::l1_stamp::stamp_columns(&bodies),
+            || super::l1_stamp::stamp_columns_in(&bodies, old_groups),
         );
         let program = super::l1_stamp::assemble(&bodies, instrs, groups);
         let built = t.elapsed().as_secs_f64();
@@ -6819,10 +6825,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                 // the tuple's last proof, checked in again at the end of this one.
                 if super::l1_stamp::on() {
                     // Design A4: on the Pair the entry is checked out before the stamp, its old
-                    // program dropped first (the stamp reuses its pages), its setup and prebuild
-                    // kept for this proof.
+                    // program's buffers overwritten by the stamp, its setup and prebuild kept for
+                    // this proof.
                     let t = std::time::Instant::now();
-                    let (kept_setup, pre) = match key
+                    let (kept_setup, pre, recycled) = match key
                         .filter(|_| pair)
                         .and_then(|k| super::program_cache::check_out(&k))
                     {
@@ -6833,10 +6839,9 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                                 setup,
                                 pair_prebuild,
                             } = c;
-                            drop(old);
-                            (setup.map(|s| (marks, s)), pair_prebuild)
+                            (setup.map(|s| (marks, s)), pair_prebuild, Some(old))
                         }
-                        None => (None, None),
+                        None => (None, None, None),
                     };
                     eprintln!(
                         "A4 KEPT setup {} prebuild {} (checked out in {:.3}s)",
@@ -6844,7 +6849,7 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                         pre.is_some(),
                         t.elapsed().as_secs_f64()
                     );
-                    let made = on_program_pool(pool, || level1_designa(plan, key, kept_setup))?;
+                    let made = on_program_pool(pool, || level1_designa(plan, key, kept_setup, recycled))?;
                     if let Some(key) = key.filter(|_| pair) {
                         if let Ok(mut c) = l1_cache_ref.lock() {
                             *c = Some((key, made.1.clone(), made.5.clone(), pre));

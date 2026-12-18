@@ -541,14 +541,56 @@ pub(crate) fn stamp_instrs(bodies: &L1Bodies) -> Vec<Instr> {
     }
 }
 
+/// Design A4 (PoC): level 1's instructions stamped over `old`, the buffer of the last stamped
+/// program of the tuple (same length): every slot overwritten (the old one dropped as it goes), no
+/// allocation. Another length: a fresh stamp.
+pub(crate) fn stamp_instrs_in(bodies: &L1Bodies, mut old: Vec<Instr>) -> Vec<Instr> {
+    if old.len() != bodies.total {
+        return stamp_instrs(bodies);
+    }
+    {
+        let mut slots: Vec<&mut [Instr]> = Vec::with_capacity(bodies.parts.len());
+        let mut rest = &mut old[..];
+        for &(_, _, len) in &bodies.parts {
+            let (head, tail) = rest.split_at_mut(len);
+            slots.push(head);
+            rest = tail;
+        }
+        slots
+            .into_par_iter()
+            .zip(bodies.parts.par_iter())
+            .for_each(|(slot, &(b, j, _))| {
+                let body = &bodies.bodies[b];
+                slot.par_iter_mut().enumerate().for_each(|(i, s)| {
+                    *s = stamp_one(body, i, j);
+                });
+            });
+    }
+    old
+}
+
 /// Level 1's columns stamped from `bodies`, chip by chip, written in place.
 pub(crate) fn stamp_columns(bodies: &L1Bodies) -> super::compiler::LfmColumnGroups {
+    stamp_columns_in(bodies, None)
+}
+
+/// Level 1's columns stamped from `bodies`, each chip into `old`'s buffer of that chip when given
+/// (Design A4: the last stamped program of the tuple; its cells are all overwritten).
+pub(crate) fn stamp_columns_in(
+    bodies: &L1Bodies,
+    old: Option<super::compiler::LfmColumnGroups>,
+) -> super::compiler::LfmColumnGroups {
     use super::compiler::{ColumnGroup, LfmColumnGroups, NUM_CHIPS};
+    let olds: Vec<Option<Vec<FE>>> = match old {
+        Some(g) => g.into_array_owned().into_iter().map(|g| Some(g.data)).collect(),
+        None => (0..NUM_CHIPS).map(|_| None).collect(),
+    };
     {
         {
             let chips: Vec<ColumnGroup> = (0..NUM_CHIPS)
                 .into_par_iter()
-                .map(|c| {
+                .zip(olds)
+                .map(|(c, old)| {
                     // Each part's rows of chip `c`: (body cols, repeat).
                     let of = |b: usize, j: u64| -> (usize, usize) {
                         match &bodies.cols[b] {
@@ -560,7 +602,14 @@ pub(crate) fn stamp_columns(bodies: &L1Bodies) -> super::compiler::LfmColumnGrou
                     let real_rows: usize = bodies.parts.iter().map(|&(b, j, _)| of(b, j).0).sum();
                     let padded = super::layout::padded_rows(real_rows);
                     let total = padded * width;
-                    let mut data: Vec<FE> = Vec::with_capacity(total);
+                    let mut data: Vec<FE> = match old {
+                        Some(mut v) => {
+                            v.clear();
+                            v.reserve(total);
+                            v
+                        }
+                        None => Vec::with_capacity(total),
+                    };
                     {
                         let mut rest = &mut data.spare_capacity_mut()[..total];
                         type Job<'a> = (&'a mut [MaybeUninit<FE>], Option<(usize, u64)>);
