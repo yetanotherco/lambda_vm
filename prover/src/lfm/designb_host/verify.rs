@@ -735,6 +735,13 @@ mod tests {
         v
     }
 
+    fn refused(d: &[u8]) -> String {
+        match parse_rom(d) {
+            Ok(_) => panic!("a malformed key read"),
+            Err(e) => e,
+        }
+    }
+
     /// The key reader takes a well-formed file and refuses each malformed one.
     #[test]
     fn rom_reader_refuses_malformed_keys() {
@@ -743,28 +750,16 @@ mod tests {
         let rom = parse_rom(&good).expect("a well-formed key");
         assert_eq!(rom.len(), 2);
         assert_eq!(Facts::of(&rom[&R]), Facts::of(&b));
-        assert!(
-            parse_rom(&good[..good.len() - 1])
-                .unwrap_err()
-                .contains("truncated")
-        );
+        assert!(refused(&good[..good.len() - 1]).contains("truncated"));
         let mut long = good.clone();
         long.push(0);
-        assert!(parse_rom(&long).unwrap_err().contains("past the last body"));
-        assert!(
-            parse_rom(&rom_bytes(&[(W, &a), (W, &b)]))
-                .unwrap_err()
-                .contains("twice")
-        );
+        assert!(refused(&long).contains("past the last body"));
+        assert!(refused(&rom_bytes(&[(W, &a), (W, &b)])).contains("twice"));
         let wide = body(&[(0, 9)], 3);
-        assert!(
-            parse_rom(&rom_bytes(&[(W, &wide)]))
-                .unwrap_err()
-                .contains("word 9")
-        );
+        assert!(refused(&rom_bytes(&[(W, &wide)])).contains("word 9"));
         let mut magic = good.clone();
         magic[7] = b'2';
-        assert!(parse_rom(&magic).unwrap_err().contains("DBROM001"));
+        assert!(refused(&magic).contains("DBROM001"));
     }
 
     /// A page that straddles two tables is cut into parts that each sit inside one table at an
