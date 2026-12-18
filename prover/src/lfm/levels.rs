@@ -5471,6 +5471,37 @@ pub(crate) fn designb_tier_entry(
     tier_chain(plan, child_of_build(plan, &build, 1), stop, last)
 }
 
+/// Design B change U, the chain recount: a level's WHIR opening chains as its verifier cuts them
+/// ([`multilinear::stacked_eval::index_chains`]): each group's stack, then each prepared or
+/// closing stack (a host-verified closing stack, [`WlfmPrep::ClosingHost`], shares the main
+/// stack's chain: listed, not counted).
+pub(crate) fn chain_census(a: &WlfmArtifacts) -> Result<String, String> {
+    let group = a.config.format.group;
+    let shapes = a.stacked_shapes(&a.airs())?;
+    let (layouts, _) = crate::multilinear_prove::stacks(&shapes, &a.sizes, &a.config)
+        .map_err(|e| format!("{e:?}"))?;
+    let groups: Vec<usize> = layouts
+        .iter()
+        .map(|l| multilinear::stacked_eval::index_chains(l.num_polys(), group).len())
+        .collect();
+    let stacks: Vec<usize> = a
+        .stacks
+        .iter()
+        .map(|s| multilinear::stacked_eval::index_chains(s.layout.num_polys(), group).len())
+        .collect();
+    let counted = groups.iter().sum::<usize>()
+        + if a.prep == WlfmPrep::ClosingHost {
+            0
+        } else {
+            stacks.iter().sum::<usize>()
+        };
+    Ok(format!(
+        "prep {:?} chains {counted} (groups {groups:?}, stacks {stacks:?}, polys {:?})",
+        a.prep,
+        layouts.iter().map(|l| l.num_polys()).collect::<Vec<_>>()
+    ))
+}
+
 /// ★ Design B change U: the tier chain above level 1's shape-only `child`, each level emitted as
 /// the prover emits it ([`next_program`]), admitted and built on the host as the verifier built
 /// it ([`build_level_admitting`]), to the last (host-verified, [`WlfmPrep::ClosingHost`]).
@@ -5484,6 +5515,7 @@ pub(crate) fn tier_chain(
         return Err("a tier chain stands on a digested level 1 under change U".into());
     }
     let l1 = super::designb_tier::level1_tier(&child.artifacts);
+    eprintln!("TIER CHAINS level 1: {}", chain_census(&child.artifacts)?);
     let mut upper_ids = Vec::new();
     for index in 2..=MAX_LEVELS {
         let (program, _) = next_program(&child, index, plan.greedy_lean_tail)?;
@@ -5497,6 +5529,10 @@ pub(crate) fn tier_chain(
         let Level { program, build } = level;
         drop(program);
         upper_ids.push(build.artifacts.program_id);
+        eprintln!(
+            "TIER CHAINS level {index}: {}",
+            chain_census(&build.artifacts)?
+        );
         if !level_more(stop, index, &build) {
             if build.artifacts.prep != WlfmPrep::ClosingHost {
                 return Err(format!(
