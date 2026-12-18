@@ -23,7 +23,9 @@ proof. What binds a proof to them (`wlfm.rs` module doc):
   digested and bound bindings it names a statement and a shape, not a program:
   there the host's evaluation of its own columns is the pin.
 
-The **main** (witness) columns carry values only.
+The **main** (witness) columns carry values only. One exception: at a
+witness-count level (§8) the `LfmMem` send counts, though committed with the
+prefix, are the prover's and no longer pinned.
 
 Memory is not a table. A cell is a word `(v0..v3)` at an address `a`; the
 producing instruction's chip **sends** the token `(a, v0, v1, v2, v3)` on the
@@ -50,10 +52,13 @@ could pick each table's codeword after seeing the challenges.
 | token balance (B) | LogUp, in the proof |
 | **(U) uniqueness**: no address written twice | admission validator (`validator.rs`) |
 | **(A) acyclicity**: operand address < destination address | admission validator |
-| **(M) mult-equality**: `mult(a)` = number of emitted reads of `a` | admission validator |
-| **bounded multiplicities**: every committed multiplicity in range | admission validator (check 9, `MultOutOfRange`) |
+| **(M) mult-equality**: `mult(a)` = number of emitted reads of `a` | admission validator; not at a witness-count level (§8), where balance forces the count |
+| **bounded multiplicities**: every committed multiplicity in range | admission validator (check 9, `MultOutOfRange`); not for the send counts of a witness-count level (§8) |
 | **(S) selector one-hot-ness** | admission validator |
-| **(P) padding rows all-zero** (mult = 0, is_real = 0) | admission validator |
+| **(P) padding rows all-zero** (mult = 0, is_real = 0) | admission validator; at a witness-count level padding counts are free and (Z) makes them harmless (§8) |
+| **(Z) the sink** (witness-count levels only): no instruction writes address 0 | leaf builder; the verifier's join (`pieces::Joiner::require_sink`) |
+| **(U′) one send slot an address** (witness-count levels only) | compiler row layout (§8); prover-side `validator::check_witness_mult` |
+| `LFM_LANES` mode gates (witness-count levels only) | AIR constraints (`chips::lanes::LanesConstraints`) |
 | arena discipline (§5) | emitter review |
 
 Bounded multiplicities are load-bearing: balance is a field identity, so a send
@@ -62,6 +67,9 @@ own `compile`, (M) implies the bound; the validator checks it on the committed
 columns directly. `validator.rs`'s header names the premises it leans on most:
 uniqueness, acyclicity and bounded multiplicities.
 
+At a witness-count level (§8) the send counts are the prover's: (M) and
+check 9 do not apply to them, and §8's premises (Z) and (U′) take their place.
+
 The validator runs in release builds on every program a prover proves and every
 program a verifier derives (`compile` itself does not validate). It is complete
 for what the builder and compiler produce, not for an arbitrary hand-built
@@ -69,13 +77,18 @@ for what the builder and compiler produce, not for an arbitrary hand-built
 
 ## 3. The claim
 
+This section covers a level whose send counts are program text. At a
+witness-count level `mult(a)` is a committed witness value and §8 gives the
+argument.
+
 > **Theorem.** Assume (U), (A), (M), (S), (P) hold for the program and (B)
 > holds for the proof. Then in any accepted execution, every read of address
 > `a` observes the unique value written at `a`.
 
 **Argument.** By (U) each address has at most one producing instruction, so
 "the write at `a`" is well-defined; let `W(a) = (a, w0..w3)` be its token, sent
-with multiplicity `mult(a)` (preprocessed: the prover cannot vary it). By (M),
+with multiplicity `mult(a)` (preprocessed: the prover cannot vary it; at a
+witness-count level it can, §8). By (M),
 `mult(a)` equals the number of program reads of `a`. By (P), padding rows
 contribute no tokens.
 
@@ -149,6 +162,15 @@ one-candidate union bound: a loose upper bound for this schedule.
    challenge (§5)?
 6. Is every group's main trace bound before `(z, α)`: its roots, then its
    commit-time point and answers absorbed first (§1)?
+7. At a witness-count level (§8): does (Z) hold, i.e. does no instruction
+   write address 0, and does the verifier's join refuse a front that writes
+   it (`Joiner::require_sink`)?
+8. At a witness-count level (§8): does (U′) hold, i.e. does every nonzero
+   address sit in at most one send slot that can carry a count, padding rows
+   and absent slots included, with `LFM_LANES`' slots gated to their mode's
+   rows? Does every new chip or instruction keep its send address columns
+   apart from its receive address columns, or gate them as the lanes chip
+   does (`witness_mult_tests`)?
 
 ## 7. Production WHIR security
 
@@ -159,3 +181,102 @@ in [DKT26 Theorem 5.12](https://eprint.iacr.org/2026/2056) and machine-checked
 in [ArkLib](https://github.com/Verified-zkEVM/ArkLib). Summing all errors in
 the default published block proof gives about 123 bits. BLAKE3's 256-bit output
 caps the claim at 128 bits.
+
+## 8. Witness multiplicities
+
+**The lever.** `WlfmLevers::witness_mult` (`wlfm.rs`) makes every `LfmMem`
+send count of a level's program a committed witness value instead of program
+text. Under the digested binding the prefix columns are already committed with
+the main trace before `(z, α)`; the lever leaves the send counts out of the
+columns digest (`wlfm::digested_columns`, one rule for the host's
+`digest_of_values` and the parent's in-guest absorb in `wlfm_leg.rs`), so the
+host's evaluation no longer pins them. Addresses, selectors, modes and
+`is_real` stay pinned.
+
+Where it is on (`levels::level1_witness_mult`): level 1 of the ordinary
+(statement-bound) chain, when level 1 is not the chain's last level, under
+`WlfmPrep::Digested`, and only for the BLAKE3 suite (`LEVEL1_WITNESS_MULT` is
+false under `blake2b-256` and `blake2b-320`). Off on the fixed chain (its leaf
+reserves no sink; `fold_in_pieces` refuses the lever with a fixed-chain plan),
+the giant leaf (`FixedClosingHost`), every upper level and the unbound chain.
+The lever is a verifier constant; no proof field feeds it.
+
+**The free-column mask.** The verifier takes the free columns from its own
+AIR, never from the proof: `wlfm::witness_mult_columns(interactions, count)` is
+every prefix column that is the whole multiplicity (`Multiplicity::Column`) of
+an `LfmMem` send, refused if any other interaction reads it.
+`TableStatement::free` / `check_preprocessed` (stark) refuse a list that is not
+ascending or lies outside the prefix. So no address, gate or value column can
+be freed.
+
+**Premises.** (U), (A), (S) as in §2, and:
+
+- **(Z) the sink.** No instruction writes address 0. The leaf builder reserves
+  it (`LfmBuilder::with_witness_mult`, taken by `whir_block`'s leaf builder
+  for every leaf off the fixed chain while `level1_witness_mult_on()`, a
+  superset of where the lever is on); the verifier's join refuses a front that
+  writes it (`pieces::Joiner::require_sink`, checked in `Joiner::finish`). The
+  lever and the sink are decided by separate conditions: a level-1 program
+  built without the sink (a hand-built test program, say) fails closed, refused
+  at prepare time (`check_witness_mult`, `SinkWritten`) and by the join.
+  Check 2 (every read has a writer) and the pieces fold's refusal of a read of
+  an unwritten cell then leave no receive at 0.
+- **(U′) one send slot an address.** Over every row of every group, padding
+  included, each nonzero address sits in at most one send slot that can carry
+  a count. It follows from (U) and the compiler's row layout
+  (`compiler::emit_rows_into`): each write lands in one send address column of
+  one row; absent slots (no reversed digest, a decomposition with no halves, a
+  cap table's rows after its first) and padding rows hold 0. The prover checks
+  it at prepare time (`validator::check_witness_mult`). The verifier relies on
+  the layout of the program it derives; `witness_mult_tests` guards that layout
+  for every `Instr` variant, reading the send and receive address columns from
+  the AIR, and checks the validator's slot list against the AIR.
+- **The lanes gates.** `LFM_LANES` is the one chip whose address column is a
+  send on some rows and a receive on others: `WORD_ADDR` is a Pack row's write
+  and an Unpack row's read, `LANE_ADDR_i` the reverse. Under the lever it takes
+  `WORD_MULT·(1 − MODE_PACK) = 0` and `LANE_MULT_i·(1 − MODE_UNPACK) = 0`
+  (`chips::lanes::LanesConstraints`, degree 2), so its slots carry a count only
+  on their mode's rows and none on padding. Without them an Unpack row that
+  also sent `(WORD_ADDR, V)` once would cancel its own read for any `V`
+  (`witness_mult_prove_tests`: refused with the gates, accepted with them
+  dropped). Every other chip keeps separate send and receive address columns;
+  two columns of one row holding one address would be a read at or above the
+  row's own write, which (A) refuses.
+
+**Claim.** Assume (U), (A), (S), (Z), (U′), the lanes gates and (B). Then every
+read of `a` observes `W(a)`, and the send count at each nonzero address equals
+its number of reads mod `p`.
+
+**Argument.** LogUp (Haböck 2022, ePrint 2022/1530, the multiplicity form)
+gives, except with its error over `(z, α)`, for every distinct token `t`:
+`Σ (counts of the slots sending t) − #(receives of t) = 0` in `F_p`. Tokens
+carry the address. Fix a read address `a ≠ 0`. By (U′) exactly one slot can
+send at `a`, its writer's, and that row's token value is forced by its chip's
+AIR from its inputs: constants are preprocessed; ALU, select, mux,
+decomposition and lanes rows by their constraints; a cap read through
+`CapLookup`; a compression through its round and XOR tables; a hint is free by
+design (§5) and every reader sees the one hinted word. So the only token sent
+at `a` is `W(a)`. A receive `(a, v)` with `v ≠ W(a)` has net coefficient
+`−k_v`, where `k_v` is the number of reads of `a` that see `v`; no send carries
+`(a, v)`, so `k_v ≡ 0 mod p`. Receives are program rows, so `k_v` is at most
+the program's receive count, below `2^40` and far below `p ≈ 2^64`: `k_v = 0`,
+and every read sees `W(a)`. Then the count at `a` is `#reads(a) mod p`: forced,
+with no range check. An unread nonzero address has no receives, so its count is
+0. At address 0, (Z) and check 2 leave no receive (padding receive gates are
+pinned to 0), so whatever padding rows and absent slots send at 0 cancels among
+itself and touches no other address.
+
+Why §2's bounded-multiplicity rule is not needed for these sends: it stops a
+send of count `p − 1` from subtracting a token that a second sender re-adds.
+Here no second slot at `a` exists, so a negative count on `W(a)` cannot be
+offset. That is why (U′) must cover padding rows and absent slots, which were
+harmless before only because their counts were pinned to 0.
+
+**Error terms.** The counts are base-field columns bound before `(z, α)` (§1).
+The LogUp term is of the same order as without the lever, and the lanes gates
+add five degree-2 zerocheck terms; both are over the cubic extension and
+negligible. §7's total is unchanged.
+
+**Not covered.** `B2L_HEAD` (the BLAKE2b suites' compression): its rows are
+refused by `check_witness_mult`, and the lever is off under both BLAKE2b
+features.
