@@ -391,6 +391,12 @@ impl LfmBuilder {
                     }
                 });
             }
+            // Change L: the stripped part's structural stream, digested as it is emitted.
+            census_hook::STREAM.with(|s| {
+                if let Some(d) = s.borrow_mut().as_mut() {
+                    d.instr(&instr);
+                }
+            });
             drop(instr);
             census_hook::bump_stripped();
             return;
@@ -1531,6 +1537,13 @@ pub(crate) mod census_hook {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, label, enter)));
         }
+        // Change L: a stripped part's scope marks cut it into leaves, so they are structure.
+        #[cfg(any(test, feature = "canon-tiers"))]
+        STREAM.with(|s| {
+            if let Some(d) = s.borrow_mut().as_mut() {
+                d.mark(label, enter);
+            }
+        });
         #[cfg(test)]
         if TIMED.with(|o| o.get()) {
             walk::scope(label, enter);
@@ -1561,6 +1574,374 @@ pub(crate) mod census_hook {
         pub(crate) static STRIPPED: Cell<usize> = const { Cell::new(0) };
         /// Schedule v2: while set, a stripped builder appends each literal row's four lanes.
         pub(crate) static CAPTURE: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
+        /// Change L: while set, a stripped builder digests every instruction and scope mark it
+        /// is asked for ([`StreamDigest`]).
+        pub(crate) static STREAM: RefCell<Option<Box<StreamDigest>>> = const { RefCell::new(None) };
+    }
+
+    /// ★ Change L: a group part's structural stream digest (BLAKE3). It covers, in emission
+    /// order, every instruction's kind and every field the record is derived from (operation,
+    /// arena, hint index, tags, lengths, flags, B3L / B2L immediates), each operand by what the
+    /// record names it (an own offset, a release constant or the zero cell by address, a carried
+    /// root, an answer or a front cell by index), a vector operand's adjacent reads (the outside
+    /// runs join them), every scope mark (label, enter or leave: the leaf cut), and at the end the
+    /// part's address count and bus outputs. It leaves out the literal rows' values (the group's
+    /// literal lanes) and the multiplicities. So two parts with one digest have one record but
+    /// for their literal lanes: a macro taken by a block's stripped run is the block's structure,
+    /// whatever its values did to the emitter's branches or to the constant pool.
+    #[cfg(any(test, feature = "canon-tiers"))]
+    pub(crate) struct StreamDigest {
+        first: u64,
+        front_end: u64,
+        hinted_end: u64,
+        carried: std::collections::HashMap<u64, u32>,
+        answers: std::collections::HashMap<u64, u32>,
+        absolute: std::sync::Arc<[bool]>,
+        buf: Vec<u8>,
+        h: blake3::Hasher,
+        n: u64,
+        undeclared: u64,
+    }
+
+    #[cfg(any(test, feature = "canon-tiers"))]
+    impl StreamDigest {
+        const OWN: u64 = 1 << 60;
+        const ABS: u64 = 2 << 60;
+        const CARRIED: u64 = 3 << 60;
+        const ANSWER: u64 = 4 << 60;
+        const FRONT_END: u64 = 5 << 60;
+        const UNDECLARED: u64 = 6 << 60;
+        /// A vector operand's read at the address after its previous one.
+        const ADJ: u64 = 1 << 59;
+
+        /// A part from address `first` on, after a front ending at `front_end` whose cells from
+        /// `hinted_end` on are transcript cells, with the declared `carried` roots and `answers`
+        /// (cells; a cell named twice takes its last index, as the record names it) and the
+        /// release constants `absolute` (by address).
+        pub(crate) fn new(
+            first: u64,
+            front_end: u64,
+            hinted_end: u64,
+            carried: &[u64],
+            answers: &[u64],
+            absolute: std::sync::Arc<[bool]>,
+        ) -> Self {
+            let mut h = blake3::Hasher::new();
+            h.update(b"DBSTREAM01");
+            StreamDigest {
+                first,
+                front_end,
+                hinted_end,
+                carried: carried
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (*a, i as u32))
+                    .collect(),
+                answers: answers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (*a, i as u32))
+                    .collect(),
+                absolute,
+                buf: Vec::with_capacity(1 << 16),
+                h,
+                n: 0,
+                undeclared: 0,
+            }
+        }
+
+        #[inline(always)]
+        fn put(&mut self, v: u64) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+            if self.buf.len() >= 1 << 16 {
+                self.h.update(&self.buf);
+                self.buf.clear();
+            }
+        }
+
+        /// An address as the record names it, in the record's order of rules: own, then the
+        /// zero cell or a release constant, then a carried root, an answer, a front cell.
+        #[inline(always)]
+        fn code(&mut self, a: super::Addr) -> u64 {
+            let a = a.0;
+            if a >= self.first {
+                Self::OWN | (a - self.first)
+            } else if a == 0 || self.absolute.get(a as usize).copied().unwrap_or(false) {
+                Self::ABS | a
+            } else if let Some(&i) = self.carried.get(&a) {
+                Self::CARRIED | i as u64
+            } else if let Some(&i) = self.answers.get(&a) {
+                Self::ANSWER | i as u64
+            } else if a >= self.hinted_end && a < self.front_end {
+                Self::FRONT_END | (self.front_end - a)
+            } else {
+                self.undeclared += 1;
+                Self::UNDECLARED | a
+            }
+        }
+
+        #[inline(always)]
+        fn r(&mut self, a: super::Addr) {
+            let c = self.code(a);
+            self.put(c);
+        }
+
+        /// The reads of one vector operand, each with whether it follows its previous one.
+        #[inline(always)]
+        fn rv(&mut self, v: &[super::Addr]) {
+            let mut before = u64::MAX;
+            for x in v {
+                let mut c = self.code(*x);
+                if before != u64::MAX && x.0 == before + 1 {
+                    c |= Self::ADJ;
+                }
+                self.put(c);
+                before = x.0;
+            }
+        }
+
+        /// One instruction (emission order).
+        pub(crate) fn instr(&mut self, ins: &super::Instr) {
+            use super::super::instr::{B2lCv, B2lHalf, B3lBlock, B3lCv};
+            use super::Instr;
+            self.n += 1;
+            match ins {
+                Instr::Const { out, .. } => {
+                    self.put(1);
+                    self.r(*out);
+                }
+                Instr::Hint {
+                    arena, index, out, ..
+                } => {
+                    self.put(2);
+                    self.put(*arena as u64);
+                    self.put(*index as u64);
+                    self.r(*out);
+                }
+                Instr::BaseAlu {
+                    op, out, a, b, c, ..
+                } => {
+                    self.put(3);
+                    self.put(*op as u64);
+                    for x in [out, a, b, c] {
+                        self.r(*x);
+                    }
+                }
+                Instr::ExtAlu {
+                    op, out, a, b, c, ..
+                } => {
+                    self.put(4);
+                    self.put(*op as u64);
+                    for x in [out, a, b, c] {
+                        self.r(*x);
+                    }
+                }
+                Instr::Select {
+                    bit,
+                    out_l,
+                    out_r,
+                    in_l,
+                    in_r,
+                    ..
+                } => {
+                    self.put(5);
+                    for x in [bit, out_l, out_r, in_l, in_r] {
+                        self.r(*x);
+                    }
+                }
+                Instr::Mux {
+                    bit,
+                    out,
+                    in_l,
+                    in_r,
+                    ..
+                } => {
+                    self.put(6);
+                    for x in [bit, out, in_l, in_r] {
+                        self.r(*x);
+                    }
+                }
+                Instr::CapTable(t) => {
+                    self.put(7);
+                    self.put(t.tag as u64);
+                    self.put(t.nodes.len() as u64);
+                    for x in &t.nodes {
+                        self.r(*x);
+                    }
+                    self.r(t.handle);
+                }
+                Instr::CapRead {
+                    handle, index, out, ..
+                } => {
+                    self.put(8);
+                    for x in [handle, index, out] {
+                        self.r(*x);
+                    }
+                }
+                Instr::BitDec {
+                    input,
+                    bits,
+                    halves,
+                } => {
+                    self.put(9);
+                    self.put(bits.len() as u64);
+                    self.put(halves.is_some() as u64);
+                    self.r(*input);
+                    for (a, _) in bits {
+                        self.r(*a);
+                    }
+                    if let Some(hv) = halves {
+                        for (a, _) in hv {
+                            self.r(*a);
+                        }
+                    }
+                }
+                Instr::Pack { lanes, out, .. } => {
+                    self.put(10);
+                    for x in lanes {
+                        self.r(*x);
+                    }
+                    self.r(*out);
+                }
+                Instr::Unpack { input, outs, .. } => {
+                    self.put(11);
+                    self.r(*input);
+                    for x in outs {
+                        self.r(*x);
+                    }
+                }
+                Instr::B3l(k) => {
+                    self.put(12);
+                    self.put(k.block_len as u64);
+                    self.put(k.flags as u64);
+                    match &k.cv {
+                        B3lCv::Words(w) => {
+                            self.put(1);
+                            self.rv(&w[..]);
+                        }
+                        B3lCv::Iv => self.put(0),
+                    }
+                    match &k.block {
+                        B3lBlock::Lanes(w) => {
+                            self.put(2);
+                            self.rv(&w[..]);
+                        }
+                        B3lBlock::Felts(w) => {
+                            self.put(3);
+                            self.rv(&w[..]);
+                        }
+                    }
+                    for x in &k.outs {
+                        self.r(*x);
+                    }
+                    self.put(k.rev.is_some() as u64);
+                    if let Some(rev) = &k.rev {
+                        for x in &rev.outs {
+                            self.r(*x);
+                        }
+                    }
+                }
+                Instr::B2l(k) => {
+                    self.put(13);
+                    self.put(k.outlen as u64);
+                    self.put(k.t);
+                    self.put(k.last as u64);
+                    self.put(k.ctr.is_some() as u64);
+                    match &k.cv {
+                        B2lCv::Words(w) => {
+                            self.put(1);
+                            self.rv(&w[..]);
+                        }
+                        B2lCv::Iv => self.put(0),
+                    }
+                    for half in &k.halves {
+                        match half {
+                            B2lHalf::Lanes(w) => {
+                                self.put(2);
+                                self.rv(&w[..]);
+                            }
+                            B2lHalf::Felts(w) => {
+                                self.put(3);
+                                self.rv(&w[..]);
+                            }
+                        }
+                    }
+                    if let Some(c) = k.ctr {
+                        self.r(c);
+                    }
+                    for x in &k.outs {
+                        self.r(*x);
+                    }
+                    self.put(k.tail.is_some() as u64);
+                    if let Some((a, _)) = &k.tail {
+                        self.r(*a);
+                    }
+                    self.put(k.rev.is_some() as u64);
+                    if let Some(rev) = &k.rev {
+                        for x in &rev.outs {
+                            self.r(*x);
+                        }
+                    }
+                }
+                Instr::Public { addr, index } => {
+                    self.put(14);
+                    self.put(*index as u64);
+                    self.r(*addr);
+                }
+            }
+        }
+
+        /// One scope mark, at the instructions digested so far.
+        pub(crate) fn mark(&mut self, label: &str, enter: bool) {
+            self.put(15);
+            self.put(self.n);
+            self.put(enter as u64);
+            self.put(label.len() as u64);
+            for c in label.as_bytes().chunks(8) {
+                let mut w = [0u8; 8];
+                w[..c.len()].copy_from_slice(c);
+                self.put(u64::from_le_bytes(w));
+            }
+        }
+
+        /// The digest, with the part's address count and bus outputs (own offsets, in order).
+        pub(crate) fn finish(mut self, addrs: u64, outputs: &[(u64, u64)]) -> [u8; 32] {
+            self.put(16);
+            self.put(self.n);
+            self.put(addrs);
+            self.put(outputs.len() as u64);
+            for &(a, b) in outputs {
+                self.put(a);
+                self.put(b);
+            }
+            self.put(self.undeclared);
+            self.h.update(&self.buf);
+            *self.h.finalize().as_bytes()
+        }
+
+        /// The same digest of a whole emission: its instructions with its scope marks at their
+        /// positions (each mark before the instruction at its position, as a stripped run meets
+        /// them), then [`Self::finish`].
+        pub(crate) fn of_emission(
+            mut self,
+            instrs: &[super::Instr],
+            marks: &[(usize, &'static str, bool)],
+            addrs: u64,
+            outputs: &[(u64, u64)],
+        ) -> [u8; 32] {
+            let mut m = 0;
+            for (i, ins) in instrs.iter().enumerate() {
+                while m < marks.len() && marks[m].0 <= i {
+                    self.mark(marks[m].1, marks[m].2);
+                    m += 1;
+                }
+                self.instr(ins);
+            }
+            for &(_, label, enter) in &marks[m..] {
+                self.mark(label, enter);
+            }
+            self.finish(addrs, outputs)
+        }
     }
     #[cfg(test)]
     thread_local! {

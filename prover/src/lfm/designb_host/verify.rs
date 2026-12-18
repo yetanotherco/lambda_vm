@@ -30,7 +30,7 @@ use crate::tables::types::{FE, FEE};
 /// The environment variable that names the release key's level-1 ROM file (`DBROM002`).
 pub(crate) const KEY_ENV: &str = "LAMBDA_DESIGNB_KEY";
 
-/// The environment variable that names the release macros of K and C groups (`DBMAC001`,
+/// The environment variable that names the release macros of K and C groups (`DBMAC002`,
 /// [`super::sched2::parse_macros`]). Unset: every group is emitted (the walk as before).
 pub(crate) const MACROS_ENV: &str = "LAMBDA_DESIGNB_MACROS";
 
@@ -854,7 +854,7 @@ fn walk_schedule(
         "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
          {:.0} + groups {:.0} + tail {:.0} + entries {:.0} (no leaf expanded: {} entries over {} \
          leaves, {} leaves one by one) + ids {:.0} | {} groups: {} emitted, {} captured by the \
-         release macros ({} misfits), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
+         release macros ({} misfits, {} by structure), {} leaves emitted, {} instrs, {} new shapes | CPU ms: emit \
          {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
         st.groups_ms,
@@ -868,6 +868,7 @@ fn walk_schedule(
         st.groups - st.captured,
         st.captured,
         st.capture_mismatch,
+        st.stream_mismatch,
         st.leaves_emitted,
         st.instrs_emitted,
         st.new_digests,

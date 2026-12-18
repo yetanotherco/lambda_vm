@@ -78,6 +78,9 @@ pub(crate) struct GroupRec {
     label: u64,
     /// No second recording with another label: a hit needs this label.
     label_fixed: bool,
+    /// Change L: the recording's structural stream digest ([`hook::StreamDigest`]; zeros: none,
+    /// never captured). A stripped run takes the record only when its own stream has this digest.
+    stream: [u8; 32],
 }
 
 /// A run of leaves of one body whose words are affine in the repeat: leaf `q`'s word `w` is
@@ -247,6 +250,9 @@ impl GroupRec {
         for r in &self.front_reads {
             rc(&mut h, r);
         }
+        for w in self.stream.chunks(8) {
+            h.u(u64::from_le_bytes(w.try_into().unwrap()));
+        }
         h.fin()
     }
 
@@ -289,6 +295,9 @@ fn confirm(a: &GroupRec, b: &GroupRec, slots_free: bool) -> Result<GroupRec, &'s
     }
     if a.front_reads != b.front_reads {
         return Err("front reads");
+    }
+    if a.stream != b.stream {
+        return Err("stream");
     }
     let differ = a.slots != b.slots;
     if differ && !slots_free {
@@ -1037,6 +1046,8 @@ pub(crate) struct Stats {
     /// Instance groups replayed with captured values, and captures that did not fit the record.
     pub(crate) captured: usize,
     pub(crate) capture_mismatch: usize,
+    /// Change L: captures that fit the record's counts but not its structural stream digest.
+    pub(crate) stream_mismatch: usize,
     /// Per group, in `group_ms` order: 0 emitted, 1 replayed whole, 2 captured, 3 a capture that
     /// did not fit (emitted).
     pub(crate) group_how: Vec<u8>,
@@ -1276,7 +1287,7 @@ fn record_group(
     g: usize,
     args: &Args,
     front_end: u64,
-    absolute: &[bool],
+    absolute: &Arc<[bool]>,
     st: &mut Stats,
     spare: &mut Option<(Vec<Instr>, Vec<u64>)>,
 ) -> Result<GroupRec, String> {
@@ -1348,6 +1359,25 @@ fn record_group(
             }
         }
     }
+    let outputs: Vec<(u64, u64)> = outputs
+        .iter()
+        .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
+        .collect();
+    // Change L: a learning walk (the release sweep) digests the structural stream as emitted (the
+    // selects not yet decided), as a block's stripped run meets it.
+    let stream = if ctx.learn {
+        hook::StreamDigest::new(
+            first,
+            front_end,
+            args.hinted_end,
+            &args.carried,
+            &args.answers,
+            absolute.clone(),
+        )
+        .of_emission(&instrs, &marks, piece.end_addr - first, &outputs)
+    } else {
+        [0; 32]
+    };
     st.post_parts[0] += t_post.elapsed().as_secs_f64() * 1e3;
     let tp = Instant::now();
     let raw = cut_raw(instrs.len(), &marks)?;
@@ -1376,14 +1406,12 @@ fn record_group(
         addrs: piece.end_addr - first,
         b3: n3,
         b2: n2,
-        outputs: outputs
-            .iter()
-            .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
-            .collect(),
+        outputs,
         unread,
         front_reads,
         label: args.label,
         label_fixed: true,
+        stream,
     };
     let mut leaves: Vec<(u128, Vec<Rc>)> = Vec::with_capacity(per.len());
     for k in 0..per.len() {
@@ -1464,6 +1492,37 @@ fn expand(
             out.off.push(out.words.len() as u32);
         }
     }
+}
+
+/// ★ Change L: whether a stripped run of a group fits the record it would take: the record has a
+/// structural stream digest, and the run's address count, bus outputs (own offsets), literal lane
+/// count and structural stream digest ([`hook::StreamDigest`]) are the record's. The counts alone
+/// do not exclude an emitter branch on a literal value (or a literal the constant pool interns)
+/// that keeps them: the stream digest does, so the record is the run's own up to its literal
+/// lanes. Returns which part differs.
+fn capture_fits(
+    rec: &GroupRec,
+    addrs: u64,
+    outputs: &[(u64, u64)],
+    lanes: usize,
+    stream: Option<&[u8; 32]>,
+) -> Result<(), &'static str> {
+    if rec.stream == [0; 32] {
+        return Err("no stream digest");
+    }
+    if addrs != rec.addrs {
+        return Err("addresses");
+    }
+    if outputs != &rec.outputs[..] {
+        return Err("bus outputs");
+    }
+    if lanes != rec.slot_words() {
+        return Err("literal lanes");
+    }
+    if stream != Some(&rec.stream) {
+        return Err("structure");
+    }
+    Ok(())
 }
 
 enum GroupOut {
@@ -1606,6 +1665,7 @@ fn walk_parts(
             absolute[out.0 as usize] = true;
         }
     }
+    let absolute: Arc<[bool]> = absolute.into();
     let (fp3, fp2) = b_prefix(&front_piece.instrs);
     let front_b3 = *fp3.last().unwrap() as u64;
     let front_b2 = *fp2.last().unwrap() as u64;
@@ -1713,23 +1773,42 @@ fn walk_parts(
                             b.resume_at(first, 0, &[])?;
                             hook::STRIP.with(|x| x.set(true));
                             hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+                            // Change L: the run's structural stream, digested as it is emitted.
+                            hook::STREAM.with(|s| {
+                                *s.borrow_mut() = Some(Box::new(hook::StreamDigest::new(
+                                    first,
+                                    front_end,
+                                    args.hinted_end,
+                                    &args.carried,
+                                    &args.answers,
+                                    absolute_ref.clone(),
+                                )))
+                            });
                             let mut at = 0u32;
                             let r = plan.s2_emit_group(&mut b, &front, g, &mut at);
                             hook::STRIP.with(|x| x.set(false));
                             let cap = hook::CAPTURE
                                 .with(|c| c.borrow_mut().take())
                                 .unwrap_or_default();
+                            let stream = hook::STREAM.with(|s| s.borrow_mut().take());
                             let outputs = r?;
                             let addrs = b.next_addr() - first;
                             let _ = b.seal();
-                            let slots = rec.slot_words();
                             let outs: Vec<(u64, u64)> = outputs
                                 .iter()
                                 .map(|(n, d)| (n.addr().0 - first, d.addr().0 - first))
                                 .collect();
-                            if addrs == rec.addrs && outs == rec.outputs && cap.len() == slots {
-                                gst.captured += 1;
-                                return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
+                            let stream = stream.map(|d| d.finish(addrs, &outs));
+                            match capture_fits(&rec, addrs, &outs, cap.len(), stream.as_ref()) {
+                                Ok(()) => {
+                                    gst.captured += 1;
+                                    return Ok(GroupOut::Rec(rec, args, true, Some(cap)));
+                                }
+                                Err(why) => {
+                                    if why == "structure" {
+                                        gst.stream_mismatch += 1;
+                                    }
+                                }
                             }
                             gst.capture_mismatch += 1;
                         }
@@ -1897,6 +1976,7 @@ fn walk_parts(
         st.post_ms += gst.post_ms;
         st.captured += gst.captured;
         st.capture_mismatch += gst.capture_mismatch;
+        st.stream_mismatch += gst.stream_mismatch;
         for k in 0..5 {
             st.post_parts[k] += gst.post_parts[k];
         }
@@ -2715,6 +2795,7 @@ fn record_bytes(r: &GroupRec) -> Vec<u8> {
     }
     v.extend_from_slice(&r.label.to_le_bytes());
     v.push(r.label_fixed as u8);
+    v.extend_from_slice(&r.stream);
     v
 }
 
@@ -2792,6 +2873,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
     let front_reads = c.rcs()?;
     let label = c.u64()?;
     let label_fixed = c.take(1)?[0] != 0;
+    let stream: [u8; 32] = c.take(32)?.try_into().unwrap();
     if c.at != d.len() {
         return Err("bytes after a memo record".into());
     }
@@ -2806,6 +2888,7 @@ fn record_of(d: &[u8]) -> Result<GroupRec, String> {
         front_reads,
         label,
         label_fixed,
+        stream,
     })
 }
 
@@ -2873,7 +2956,7 @@ impl MemoStore {
     /// Writes the index; returns (records, bytes).
     pub(crate) fn finish(&self) -> std::io::Result<(usize, u64)> {
         let g = self.inner.lock().unwrap();
-        let mut v: Vec<u8> = b"S2MIDX02".to_vec();
+        let mut v: Vec<u8> = b"S2MIDX03".to_vec();
         v.extend_from_slice(&(g.2.len() as u64).to_le_bytes());
         for (k, at, len) in &g.2 {
             v.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -2896,7 +2979,7 @@ pub(crate) struct MemoIndex {
 impl MemoIndex {
     pub(crate) fn open(path: &str) -> Result<Self, String> {
         let d = std::fs::read(format!("{path}.idx")).map_err(|e| format!("{path}.idx: {e}"))?;
-        if d.len() < 16 || &d[..8] != b"S2MIDX02" {
+        if d.len() < 16 || &d[..8] != b"S2MIDX03" {
             return Err(format!("{path}.idx: not a memo index"));
         }
         let u = |d: &[u8], at: usize| -> Result<u64, String> {
@@ -2992,22 +3075,24 @@ pub(crate) fn macros_bytes(recs: &[(String, GroupRec)]) -> Vec<u8> {
         body.extend_from_slice(&(b.len() as u64).to_le_bytes());
         body.extend_from_slice(&b);
     }
-    let mut v = b"DBMAC001".to_vec();
+    let mut v = b"DBMAC002".to_vec();
     v.extend_from_slice(blake3::hash(&body).as_bytes());
     v.extend_from_slice(&body);
     v
 }
 
-/// ★ Reads a release macro file (`DBMAC001`, little endian): BLAKE3 of the rest (32 bytes), the
+/// ★ Reads a release macro file (`DBMAC002`, little endian): BLAKE3 of the rest (32 bytes), the
 /// record count, then per record its key (length, bytes) and its record ([`record_bytes`]: length,
 /// bytes). Every word of a macro is derived per block: its recipes resolve at the group's own
 /// bases and arguments, and its literal lanes come from the group's own stripped emission. So it
 /// refuses a record holding a fitted word (`Rc::Aff`, in a run or a front read) or stored literal
-/// lanes, a key that is not a K or C group's ([`macro_key_class`]), a key twice, a malformed or
-/// truncated record, bytes after the last record, and a digest that differs from its header.
+/// lanes, a record without its structural stream digest (a block's stripped run takes a macro
+/// only when its own stream has that digest: [`capture_fits`]), a key that is not a K or C
+/// group's ([`macro_key_class`]), a key twice, a malformed or truncated record, bytes after the
+/// last record, and a digest that differs from its header.
 pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
-    if d.len() < 48 || &d[..8] != b"DBMAC001" {
-        return Err("not a DBMAC001 file".into());
+    if d.len() < 48 || &d[..8] != b"DBMAC002" {
+        return Err("not a DBMAC002 file".into());
     }
     let want: [u8; 32] = d[8..40].try_into().expect("32 bytes");
     let digest = *blake3::hash(&d[40..]).as_bytes();
@@ -3043,6 +3128,9 @@ pub(crate) fn parse_macros(d: &[u8]) -> Result<Macros, String> {
         }
         if !rec.slots.is_empty() {
             return Err(format!("macro {i}: stored literal lanes"));
+        }
+        if rec.stream == [0; 32] {
+            return Err(format!("macro {i}: no structural stream digest"));
         }
         if recs.insert(key, Arc::new(rec)).is_some() {
             return Err(format!("macro {i}: a key twice"));
@@ -3322,6 +3410,7 @@ mod tests {
             front_reads: vec![Rc::Carried(1), Rc::FrontEnd(3)],
             label: 5,
             label_fixed: false,
+            stream: [7; 32],
         }
     }
 
@@ -3350,6 +3439,10 @@ mod tests {
         let mut lit = rec.clone();
         lit.slots = vec![1, 2, 3];
         assert!(refused(&macros_bytes(&[(K_KEY.into(), lit)])).contains("literal lanes"));
+        // No structural stream digest.
+        let mut nos = rec.clone();
+        nos.stream = [0; 32];
+        assert!(refused(&macros_bytes(&[(K_KEY.into(), nos)])).contains("stream digest"));
         // A key of another class (a page group, a mixed group).
         for k in [
             "PAGE_W/(8, 12)/Some(3);|L",
@@ -3371,9 +3464,9 @@ mod tests {
         assert!(refused(&d).contains("digest"));
         let mut d = good.clone();
         d[0] = b'X';
-        assert!(refused(&d).contains("DBMAC001"));
+        assert!(refused(&d).contains("DBMAC002"));
         let rehash = |body: &[u8]| {
-            let mut v = b"DBMAC001".to_vec();
+            let mut v = b"DBMAC002".to_vec();
             v.extend_from_slice(blake3::hash(body).as_bytes());
             v.extend_from_slice(body);
             v
@@ -3389,6 +3482,149 @@ mod tests {
         let tag_at = rec_at + 8 + 16 + 4 + 4;
         bad[tag_at] = 9;
         assert!(refused(&rehash(&bad)).contains("macro 0"));
+    }
+
+    /// A toy group part on a uniform-literal builder after a one-constant release prologue (the
+    /// constant at address 0): a literal row of `v`, then `x + x` when `v` is even and `x · x`
+    /// when odd (a branch on the value that keeps the address count, the bus output and the
+    /// literal lane count), in one scope. `strip`: a stripped run with its literal lanes captured
+    /// and its stream digested as it is emitted (the walk's capture); else the full emission and
+    /// [`hook::StreamDigest::of_emission`] of it (the release sweep's recording). Returns the
+    /// address count, the bus output (own offsets), the literal lanes and the stream digest.
+    fn toy_part(v: u64, strip: bool) -> (u64, Vec<(u64, u64)>, Vec<u64>, [u8; 32]) {
+        use super::super::super::word::base_word;
+        let mut b = LfmBuilder::new().with_uniform_literals(true);
+        b.intern_release(&[base_word(FE::from(7u64))]);
+        b.close_pool();
+        let _ = b.seal();
+        let first = b.next_addr();
+        b.resume_at(first, 0, &[]).unwrap();
+        let absolute: Arc<[bool]> = (0..=first).map(|a| a == 0).collect::<Vec<_>>().into();
+        let digest = || hook::StreamDigest::new(first, first, first, &[], &[], absolute.clone());
+        let emit = |b: &mut LfmBuilder| {
+            let _s = hook::Scope::new("toy");
+            let x = b.felt_lit(FE::from(v));
+            if v % 2 == 0 { b.add(x, x) } else { b.mul(x, x) }
+        };
+        if strip {
+            hook::STRIP.with(|x| x.set(true));
+            hook::CAPTURE.with(|c| *c.borrow_mut() = Some(Vec::new()));
+            hook::STREAM.with(|s| *s.borrow_mut() = Some(Box::new(digest())));
+            let y = emit(&mut b);
+            hook::STRIP.with(|x| x.set(false));
+            let cap = hook::CAPTURE.with(|c| c.borrow_mut().take()).unwrap();
+            let d = hook::STREAM.with(|s| s.borrow_mut().take()).unwrap();
+            let addrs = b.next_addr() - first;
+            let outs = vec![(y.0.0 - first, y.0.0 - first)];
+            let stream = d.finish(addrs, &outs);
+            (addrs, outs, cap, stream)
+        } else {
+            hook::ON.with(|o| o.set(true));
+            hook::N.with(|n| n.set(0));
+            hook::MARKS.with(|m| m.borrow_mut().clear());
+            let y = emit(&mut b);
+            hook::ON.with(|o| o.set(false));
+            let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+            let piece = b.seal();
+            let addrs = piece.end_addr - first;
+            let outs = vec![(y.0.0 - first, y.0.0 - first)];
+            let lanes: Vec<u64> = piece
+                .instrs
+                .iter()
+                .filter_map(|i| match i {
+                    Instr::Const { value, .. } => Some(value.iter().map(canon).collect::<Vec<_>>()),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            let stream = digest().of_emission(&piece.instrs, &marks, addrs, &outs);
+            (addrs, outs, lanes, stream)
+        }
+    }
+
+    /// Change L, the soundness gap the counts leave: a group whose emitter branches on a literal
+    /// value while keeping the address count, the bus outputs and the literal lane count fits a
+    /// macro by those counts alone, but not by its structural stream digest, so the walk emits
+    /// it. The release side's digest (of the full emission) and the walk's (of the stripped run)
+    /// agree on one structure, whatever its values; a record without a digest is never taken.
+    #[test]
+    fn a_value_dependent_branch_is_refused_by_the_stream_digest() {
+        // The release recording: the even branch.
+        let (addrs, outputs, lanes, stream) = toy_part(2, false);
+        assert_eq!(lanes.len(), 4);
+        let rec = GroupRec {
+            runs: vec![Run {
+                body: 1,
+                count: 1,
+                base: vec![Rc::Slot(0); 4],
+                stride: vec![0; 4],
+            }],
+            slots: Vec::new(),
+            addrs,
+            b3: 0,
+            b2: 0,
+            outputs: outputs.clone(),
+            unread: Vec::new(),
+            front_reads: Vec::new(),
+            label: 0,
+            label_fixed: false,
+            stream,
+        };
+        // The walk's stripped run of the same structure digests the same, whatever the value.
+        for v in [2, 4, 1 << 40] {
+            let (a, o, cap, s) = toy_part(v, true);
+            assert_eq!(s, stream, "v = {v}: the stripped run's digest is the emission's");
+            assert_eq!(cap, vec![v, 0, 0, 0]);
+            assert_eq!(capture_fits(&rec, a, &o, cap.len(), Some(&s)), Ok(()));
+        }
+        // The odd branch: every count the record checks is equal (the counts alone accept it) ...
+        let (a, o, cap, s) = toy_part(3, true);
+        assert_eq!((a, &o, cap.len()), (rec.addrs, &rec.outputs, rec.slot_words()));
+        // ... its structure is not the record's: refused, so the group is emitted.
+        assert_ne!(s, stream);
+        assert_eq!(
+            capture_fits(&rec, a, &o, cap.len(), Some(&s)),
+            Err("structure")
+        );
+        assert_eq!(toy_part(3, false).3, s, "the odd branch's emission digests as its run");
+        // No digest from the run, or none in the record: never taken.
+        assert_eq!(
+            capture_fits(&rec, addrs, &outputs, 4, None),
+            Err("structure")
+        );
+        let mut nos = rec.clone();
+        nos.stream = [0; 32];
+        assert_eq!(
+            capture_fits(&nos, addrs, &outputs, 4, Some(&[0; 32])),
+            Err("no stream digest")
+        );
+    }
+
+    /// Change L: the stream digest names an outside read by its argument index and also records
+    /// whether a vector operand's read follows the previous one (the leaf's outside runs join
+    /// adjacent cells): two blocks whose carried roots are the same indices but laid out
+    /// adjacent in one and apart in the other differ.
+    #[test]
+    fn the_stream_digest_sees_adjacent_outside_reads() {
+        use super::super::super::instr::{B3lBlock, B3lCv, B3lOperands};
+        let first = 1000u64;
+        let absolute: Arc<[bool]> = vec![true; 1].into();
+        let digest = |carried: &[u64]| {
+            let mut d =
+                hook::StreamDigest::new(first, 500, 400, carried, &[], absolute.clone());
+            d.instr(&Instr::B3l(Box::new(B3lOperands {
+                cv: B3lCv::Words([Addr(carried[0]), Addr(carried[1])]),
+                block: B3lBlock::Felts([Addr(first), Addr(first + 1)]),
+                block_len: 64,
+                flags: 0,
+                outs: [Addr(first + 2), Addr(first + 3)],
+                mults: [0; 2],
+                rev: None,
+            })));
+            d.finish(4, &[])
+        };
+        assert_eq!(digest(&[100, 101]), digest(&[300, 301]));
+        assert_ne!(digest(&[100, 101]), digest(&[100, 205]));
     }
 
     /// Two different leaf structures forced to one structural digest get their own templates:
@@ -4067,7 +4303,7 @@ mod tests {
                 );
                 ix
             });
-        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC001` file), the verifier's
+        // `S2_MACROS`: the release macros of K and C groups (a `DBMAC002` file), the verifier's
         // walk with them: frozen, K and C groups captured on a hit.
         let macros = std::env::var("S2_MACROS").ok().map(|path| {
             let m = parse_macros(&std::fs::read(&path).expect("the macro file"))
