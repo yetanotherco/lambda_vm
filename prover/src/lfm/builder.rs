@@ -705,6 +705,13 @@ impl LfmBuilder {
         }
     }
 
+    /// A base value as a fresh constant row whatever the literal form (never interned): a value
+    /// a body reads as its own word, so the body does not follow the value.
+    #[track_caller]
+    pub fn felt_fresh(&mut self, v: FE) -> Felt {
+        Felt(self.word_fresh(base_word(v)))
+    }
+
     /// [`Self::felt_lit`] for an extension value.
     #[track_caller]
     pub fn ext_lit(&mut self, v: &FEE) -> Ext {

@@ -889,10 +889,10 @@ pub fn blake2b_bytes(
     }
     let blocks = len_bytes.div_ceil(super::blake2b_lean::BLOCK_BYTES).max(1);
     // Design B (160 ROM): block by block, each block's eight packs then its compression under one
-    // census scope, so a long absorb is a run of one body. Under the uniform literals the byte
-    // count is a fresh literal read in the data-counter mode (a value slot, not an immediate that
-    // differs per position), so that body does not depend on the block's position.
-    let lit = b.uniform_literals();
+    // census scope, so a long absorb is a run of one body. The byte count is a fresh constant row
+    // read in the data-counter mode (a value slot, not an immediate that differs per position and
+    // per length), in every program: the level-1 (uniform literals) and the legs alike, so that
+    // body depends neither on the block's position nor on the absorb's length.
     let mut cv = super::builder::B2Cv::Iv;
     let mut out = None;
     for block in 0..blocks {
@@ -911,13 +911,9 @@ pub fn blake2b_bytes(
         ];
         let last = block + 1 == blocks;
         let t = len_bytes.min(super::blake2b_lean::BLOCK_BYTES * (block + 1)) as u64;
-        let count = if lit {
-            super::builder::B2Count::Word {
-                base: b.felt_lit(FE::from(t)).as_cell(),
-                delta: 0,
-            }
-        } else {
-            super::builder::B2Count::Imm(t)
+        let count = super::builder::B2Count::Word {
+            base: b.felt_fresh(FE::from(t)).as_cell(),
+            delta: 0,
         };
         let o = b.b2_compress_at(
             outlen,
