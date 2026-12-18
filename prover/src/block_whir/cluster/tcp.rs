@@ -3233,6 +3233,23 @@ impl Worker<'_> {
         let cached = key.as_ref().and_then(program_cache::check_out);
         let hit = cached.is_some();
         let (program, marks, setup, mut pair_prebuild) = match cached {
+            // Design A8 (PoC, `worker --stamp`): leaf 0 stamped from its bodies; the entry's
+            // setup and prebuild kept, its old program's buffers overwritten by the stamp.
+            Some(c) if crate::lfm::l1_stamp::on() => {
+                let made = twoleaf::leaf_designa(
+                    plan,
+                    &cuts,
+                    0,
+                    key,
+                    c.setup.map(|s| (c.marks, s)),
+                    Some(c.program),
+                )?;
+                (made.0, made.1, made.5, c.pair_prebuild)
+            }
+            None if crate::lfm::l1_stamp::on() => {
+                let made = twoleaf::leaf_designa(plan, &cuts, 0, key, None, None)?;
+                (made.0, made.1, made.5, None)
+            }
             Some(c) => (c.program, c.marks, c.setup, c.pair_prebuild),
             None => {
                 let made = twoleaf::leaf_programmed(plan, &cuts, 0)?;

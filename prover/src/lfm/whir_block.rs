@@ -3072,7 +3072,18 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             Some(&mut marks),
         )?;
-        let program = finish_leaf_program(b, Clock::default(), true)?
+        // Design A8 (PoC): the leaf's part ends (front, each group, tail) for the stamper, as the
+        // closed program records them.
+        let source = b.finish();
+        {
+            let mut ends = vec![(marks.front, marks.front_addr)];
+            ends.extend_from_slice(&marks.part_ends);
+            ends.push((source.instrs.len(), source.num_addrs));
+            LAST_PART_ENDS.with(|c| *c.borrow_mut() = Some(ends));
+        }
+        let program = compile(source);
+        super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+        let program = program
             .with_greedy_lean_tail(self.greedy_lean_tail)
             .with_lean_tail(super::levels::level_lean_tail(1));
         if marks.arena_ends.len() != groups.len() + 1
@@ -3147,9 +3158,13 @@ impl WhirBlockPlan {
     /// front, `t` the tail, a group its class (`k` the last K), the FIRST repeat of a class that
     /// repeats its class with the high bit set (a body of its own).
     pub(crate) fn l1_part_keys(&self) -> Vec<u8> {
+        self.l1_part_keys_over(self.partition.leaf(0))
+    }
+
+    /// [`Self::l1_part_keys`] of a leaf over `groups` (design A8: a two-leaf place leaf).
+    pub(crate) fn l1_part_keys_over(&self, groups: &[usize]) -> Vec<u8> {
         let classes = crate::block_whir::slot_plan::frame_classes(&self.frame);
         let last_k = crate::block_whir::slot_plan::last_k_of(&classes);
-        let groups = self.partition.leaf(0);
         let mut keys = vec![b'f'];
         for &g in groups {
             let c = classes.get(g).copied().flatten().unwrap_or('?');

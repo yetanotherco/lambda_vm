@@ -342,6 +342,32 @@ pub(crate) fn leaf_programmed(
     Ok((program, marks, emitted, 0.0, None, Some(setup)))
 }
 
+/// Design A8 (PoC, `--fixed=stamp`): leaf `k` stamped from its bodies cached under `key` (design
+/// A's level 1, [`level1_designa_over`]); on a miss emitted, its bodies cut, compared with a stamp
+/// (`A2 STAMPEQ`) and checked in when equal.
+pub(crate) fn leaf_designa(
+    plan: &WhirBlockPlan,
+    cuts: &[usize],
+    k: usize,
+    key: Option<crate::lfm::program_cache::ProgramKey>,
+    kept_setup: Option<(Vec<u32>, crate::lfm::executor::PiecedSetup)>,
+    recycled: Option<LfmProgram>,
+) -> Result<Programmed, String> {
+    let t = std::time::Instant::now();
+    let made = level1_designa_over(key, kept_setup, recycled, || {
+        let made = leaf_programmed(plan, cuts, k)?;
+        let ends = crate::lfm::whir_block::take_part_ends().ok_or("design A8: no part ends")?;
+        let groups: Vec<usize> = (cuts[k]..cuts[k + 1]).collect();
+        Ok((made, ends, plan.l1_part_keys_over(&groups)))
+    })?;
+    eprintln!(
+        "A8 LEAF {k} stamped/emitted {} instrs in {:.3} s",
+        made.0.instrs.len(),
+        t.elapsed().as_secs_f64()
+    );
+    Ok(made)
+}
+
 /// What the worker hands the coordinator: its leaf's proof and the shape its identity is
 /// rebuilt from (the coordinator checks the rebuilt identity against the one sent).
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]

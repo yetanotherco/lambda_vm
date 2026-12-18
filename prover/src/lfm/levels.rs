@@ -5662,6 +5662,21 @@ pub(crate) fn level1_designa(
     kept_setup: Option<(Vec<u32>, super::executor::PiecedSetup)>,
     recycled: Option<LfmProgram>,
 ) -> Result<Programmed, String> {
+    level1_designa_over(key, kept_setup, recycled, || {
+        let made = level1_program(plan)?;
+        let ends = super::whir_block::take_part_ends().ok_or("design A: no part ends")?;
+        Ok((made, ends, plan.l1_part_keys()))
+    })
+}
+
+/// [`level1_designa`] over any level-1 leaf: `emit` makes the program (on this thread), its part
+/// ends and its parts' body keys when the bodies are not cached (design A8: a two-leaf leaf).
+pub(crate) fn level1_designa_over(
+    key: Option<super::program_cache::ProgramKey>,
+    kept_setup: Option<(Vec<u32>, super::executor::PiecedSetup)>,
+    recycled: Option<LfmProgram>,
+    emit: impl FnOnce() -> Result<(Programmed, Vec<(usize, u64)>, Vec<u8>), String>,
+) -> Result<Programmed, String> {
     use rayon::prelude::*;
     let key = key.ok_or("design A: the plan has no fixed level-1 key")?;
     if let Some(bodies) = super::l1_stamp::check_out(&key) {
@@ -5717,9 +5732,7 @@ pub(crate) fn level1_designa(
         );
         return Ok((program, marks, stamp_s, built, None, Some(setup)));
     }
-    let made = level1_program(plan)?;
-    let ends = super::whir_block::take_part_ends().ok_or("design A: no part ends")?;
-    let keys = plan.l1_part_keys();
+    let (made, ends, keys) = emit()?;
     let t = std::time::Instant::now();
     let bodies = super::l1_stamp::extract(&made.0, &ends, &keys, made.1.clone())?;
     let extract_s = t.elapsed().as_secs_f64();
@@ -6894,6 +6907,31 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                             format!("{cuts:?}").as_bytes(),
                         ],
                     );
+                    // Design A8 (PoC): the leaf stamped from its bodies (`--fixed=stamp`), its
+                    // setup and prebuild kept per stamped program as design A keeps them.
+                    if super::l1_stamp::on() {
+                        let (kept_setup, pre, recycled) =
+                            match key.and_then(|k| super::program_cache::check_out(&k)) {
+                                Some(c) => (
+                                    c.setup.map(|s| (c.marks, s)),
+                                    c.pair_prebuild,
+                                    Some(c.program),
+                                ),
+                                None => (None, None, None),
+                            };
+                        eprintln!(
+                            "A8 STAMP leaf 1 kept setup {} prebuild {}",
+                            kept_setup.is_some(),
+                            pre.is_some()
+                        );
+                        let made = on_program_pool(pool, || {
+                            twoleaf::leaf_designa(plan, &cuts, 1, key, kept_setup, recycled)
+                        })?;
+                        if let (Some(key), Ok(mut c)) = (key, l1_cache_ref.lock()) {
+                            *c = Some((key, made.1.clone(), made.5.clone(), pre));
+                        }
+                        return Ok(made);
+                    }
                     if let Some(key) = key
                         && let Some(cached) = super::program_cache::check_out(&key)
                     {
