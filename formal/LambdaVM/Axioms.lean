@@ -105,6 +105,26 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.DECODE.same_pc
 #print axioms LambdaVM.DecodeCore.pack_inj
 
+-- REGISTER. `table_airs.rs` builds it with `EmptyConstraints`, so there is no `circuit`: the
+-- chip's whole content is its three `REG` interactions, which `lean_diff_register` pins, and
+-- the table's shape, which these lines do. `registerOfRow_injective` is the one that matters
+-- for balance -- each register has one initial and one final token in the table -- and
+-- `registerBaseAddress_injective` is its counterpart on the word addresses, where `x254` and
+-- `x255` sit apart from `x0`-`x31`.
+#print axioms LambdaVM.REGISTER.registerOfRow_injective
+#print axioms LambdaVM.REGISTER.registerOfRow_lt
+#print axioms LambdaVM.REGISTER.registerBaseAddress_injective
+#print axioms LambdaVM.REGISTER.registerBaseAddress_lt
+-- And what `generate_trace` writes, which is where the four `precomputed = true` entries of
+-- `register.toml` live. `is_pc` being a `Bit` and `reg` a `Byte` are claims about the
+-- preprocessed columns and **not** about the AIR, which has no constraint at all; the two
+-- multiplicities are complementary for that reason. `padding_cancels` is the one that makes
+-- the padding sound: past the 34 registers the row pushes the very token it pulls.
+#print axioms LambdaVM.REGISTER.traceRow_isPc_isBool
+#print axioms LambdaVM.REGISTER.traceRow_isPc_eq_one_iff
+#print axioms LambdaVM.REGISTER.traceRow_offset_lt
+#print axioms LambdaVM.REGISTER.padding_cancels
+
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
 #print axioms LambdaVM.Verifier.LogUp.passes_of_balanced

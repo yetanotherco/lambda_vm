@@ -1,0 +1,36 @@
+{"operations":
+ [{"interact":
+   {"multiplicity": {"value": 1, "type": "const"},
+    "message":
+    [{"type": "var", "index": 0},
+     {"value": 1, "type": "const"},
+     {"type": "var", "index": 1},
+     {"type": "var", "index": 2}],
+    "direction": "push",
+    "channel": "REG"}},
+  {"interact":
+   {"multiplicity": {"type": "var", "index": 5},
+    "message":
+    [{"type": "var", "index": 0},
+     {"value": 1234567, "type": "const"},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 4}],
+    "direction": "pull",
+    "channel": "REG"}},
+  {"interact":
+   {"multiplicity":
+    {"type": "add",
+     "rhs":
+     {"type": "mul",
+      "rhs": {"type": "var", "index": 5},
+      "lhs": {"value": 18446744069414584320, "type": "const"}},
+     "lhs": {"value": 1, "type": "const"}},
+    "message":
+    [{"type": "var", "index": 0},
+     {"type": "var", "index": 6},
+     {"type": "var", "index": 3},
+     {"type": "var", "index": 4}],
+    "direction": "pull",
+    "channel": "REG"}}],
+ "name": "register",
+ "columns": 7}
