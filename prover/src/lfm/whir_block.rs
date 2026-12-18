@@ -3293,6 +3293,15 @@ fn emit_out_halves(
         .collect()
 }
 
+/// The public output's bytes as literal slots ([`super::builder::LfmBuilder::felt_lit`]), one a byte.
+fn out_byte_lits(b: &mut LfmBuilder, bytes: &[u8]) -> Vec<super::builder::Felt> {
+    let _cs = super::builder::census_hook::Scope::new("out_byte_lits");
+    bytes
+        .iter()
+        .map(|v| b.felt_lit(FE::from(u64::from(*v))))
+        .collect()
+}
+
 /// D13 piece 5: the COMMIT-bus target ([`super::whir_epoch::emit_expected`]) over the output's byte
 /// cells instead of constant bytes: the same fingerprint `Σ 1 / (z − Commit − (start + i)·α −
 /// byte_i·α²)`, each byte a cell.
@@ -4715,6 +4724,7 @@ fn hint_front(
     // under BLAKE3.
     let carried: Vec<Cell> = (0..num_roots * plan.digest_words())
         .map(|_| {
+            let _s = super::builder::census_hook::Scope::new("front_hint");
             let cell = b.hint_word(arena, *at);
             *at += 1;
             cell
@@ -4722,6 +4732,7 @@ fn hint_front(
         .collect();
     let answers: Vec<Ext> = (0..num_answers)
         .map(|_| {
+            let _s = super::builder::census_hook::Scope::new("front_hint");
             let cell = b.hint_word(arena, *at);
             *at += 1;
             cell.as_ext()
@@ -4843,6 +4854,7 @@ fn front_transcript(
         Some(live) => emit_front_answer_tail(b, &mut transcript, &answers, live),
         None if !late => {
             for answer in &answers[skipped..] {
+                let _s = super::builder::census_hook::Scope::new("front_answer");
                 transcript.absorb_ext(b, *answer);
             }
         }
@@ -5938,6 +5950,22 @@ fn emit_leaf_front(
     let _cs = super::builder::census_hook::Scope::new("emit_leaf_front");
     if b.uniform_literals() {
         b.intern_release(&super::l1_release::release_words());
+        // The prepared roots are the guest ELF's (one per release): release constants too.
+        let prepared: Vec<LfmWord> = plan
+            .prepared
+            .iter()
+            .flat_map(|p| {
+                p.roots.iter().flat_map(|root| {
+                    super::proof_arena::commitment_words_for(&root[..], plan.wrap_hash())
+                })
+            })
+            .collect();
+        b.intern_release(&prepared);
+        // Design B host (test only): where the release constants end, as a zero-length scope.
+        super::builder::census_hook::mark("release_end", true);
+        super::builder::census_hook::mark("release_end", false);
+        // Rule 2: past here every constant is a release constant or a literal slot.
+        b.close_pool();
     }
     let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
     let arena = b.declare_arena(0);
@@ -11071,6 +11099,7 @@ fn emit_leaf_tail(
     // the carrier (commits are indexed from 0 in a block).
     let mut sum: Option<Ext> = None;
     for (p, q) in outputs {
+        let _s = super::builder::census_hook::Scope::new("tail_share");
         let share = emit_share(b, *p, *q);
         sum = Some(match sum {
             None => share,
@@ -11105,6 +11134,11 @@ fn emit_leaf_tail(
                 } else {
                     emit_expected_cells(b, out, 0, z, alpha)
                 }
+            }
+            None if b.uniform_literals() => {
+                // The output's bytes are literal slots; the fingerprint reads them as cells.
+                let out = out_byte_lits(b, &plan.public_output);
+                emit_expected_cells(b, &out, 0, z, alpha)
             }
             None => emit_expected(b, &plan.public_output, 0, z, alpha),
         };
@@ -11159,6 +11193,25 @@ fn emit_leaf_tail(
                 for cell in digest.iter() {
                     b.public(*cell);
                 }
+            }
+        }
+        None if b.uniform_literals() => {
+            // The id words and the output are the statement's: literal slots, the output's
+            // halves recomposed from its byte slots (a short last half padded with the zero
+            // release constant).
+            for word in id_words(&plan.id) {
+                let cell = b.digest_lit(word).as_cell();
+                b.public(cell);
+            }
+            for cell in state.iter() {
+                b.public(*cell);
+            }
+            let mut out = out_byte_lits(b, &plan.public_output);
+            while !out.len().is_multiple_of(4) {
+                out.push(b.felt_const(FE::zero()));
+            }
+            for half in emit_out_halves(b, &out) {
+                b.public(half.as_cell());
             }
         }
         None => {
@@ -12246,6 +12299,11 @@ pub(crate) fn kept_roots_for_test() -> usize {
 
 #[cfg(test)]
 pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
+
+/// Round 3d piece 4: the design-B host verifier's lean plan (a child, to compare against this
+/// plan's fields).
+#[path = "lean_plan.rs"]
+pub mod lean_plan;
 
 #[cfg(test)]
 #[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test

@@ -230,6 +230,9 @@ pub struct LfmBuilder {
     uniform: bool,
     /// The fresh constants' addresses since the last seal, ascending.
     fresh: Vec<u64>,
+    /// Rule 2 of the closed level 1 ([`Self::close_pool`]): past the release constants, a
+    /// constant the pool lacks is a fresh row (a literal slot), never interned.
+    pool_closed: bool,
 }
 
 /// Census: one constant request, its caller, its canonical word and whether it made a row.
@@ -617,6 +620,13 @@ impl LfmBuilder {
         }
         #[cfg(test)]
         const_log(key, true);
+        if self.pool_closed {
+            // Rule 2: the pool is the release constants; any other value is a literal slot, so
+            // which part asks for a value first never moves a row.
+            #[cfg(test)]
+            census_hook::pool_miss(std::panic::Location::caller());
+            return self.word_fresh(value);
+        }
         let out = self.alloc();
         self.push_instr(Instr::Const {
             out,
@@ -711,6 +721,25 @@ impl LfmBuilder {
     pub(crate) fn intern_release(&mut self, values: &[LfmWord]) {
         for v in values {
             self.word_const(*v);
+        }
+    }
+
+    /// Close the constant pool after the release constants (rule 2 of the closed level 1): from
+    /// here on a value the pool lacks is a fresh row ([`Self::word_fresh`]), never interned. Only
+    /// under [`Self::with_uniform_literals`].
+    pub(crate) fn close_pool(&mut self) {
+        assert!(self.uniform, "a closed pool is the uniform literal form's");
+        self.pool_closed = true;
+    }
+
+    /// A per-instance digest word (a statement id word): a fresh row under
+    /// [`Self::with_uniform_literals`], else interned as [`Self::digest_const`].
+    #[track_caller]
+    pub fn digest_lit(&mut self, v: LfmWord) -> DigestVal {
+        if self.uniform {
+            DigestVal(self.word_fresh(v))
+        } else {
+            self.digest_const(v)
         }
     }
 
@@ -1404,6 +1433,40 @@ pub(crate) mod census_hook {
             const { RefCell::new(Vec::new()) };
         /// Census run 3: `finish` keeps every select (the emitter's kind, never the readers').
         pub(crate) static KEEP_SELECTS: Cell<bool> = const { Cell::new(false) };
+        /// Census: `emit_affine` calls with terms whose constant is zero (skipped) and nonzero.
+        pub(crate) static AFFINE_ZERO: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        /// Rule-2 census: per caller, the constants the closed pool lacked (fresh rows).
+        pub(crate) static POOL_MISSES: RefCell<std::collections::HashMap<String, u64>> =
+            RefCell::new(std::collections::HashMap::new());
+        /// Census notes: (instruction position, text), e.g. a table term's shape.
+        pub(crate) static NOTES: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+    }
+    #[inline(always)]
+    pub(crate) fn note(_f: impl FnOnce() -> String) {
+        #[cfg(test)]
+        if ON.with(|o| o.get()) {
+            let at = N.with(|n| n.get());
+            NOTES.with(|m| m.borrow_mut().push((at, _f())));
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn affine_zero(zero: bool) {
+        if ON.with(|o| o.get()) {
+            AFFINE_ZERO.with(|a| {
+                let (z, n) = a.get();
+                a.set(if zero { (z + 1, n) } else { (z, n + 1) })
+            });
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pool_miss(at: &'static std::panic::Location<'static>) {
+        if ON.with(|o| o.get()) {
+            POOL_MISSES.with(|m| {
+                *m.borrow_mut()
+                    .entry(format!("{}:{}", at.file(), at.line()))
+                    .or_default() += 1
+            });
+        }
     }
     #[inline(always)]
     pub(crate) fn keep_selects() -> bool {

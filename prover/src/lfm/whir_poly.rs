@@ -508,6 +508,7 @@ pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Ve
     let mut acc = b.ext_const(&FEE::one());
     for i in 0..count {
         if i > 0 {
+            let _s = super::builder::census_hook::Scope::new("power_step");
             acc = b.emul(acc, gamma);
         }
         powers.push(acc);

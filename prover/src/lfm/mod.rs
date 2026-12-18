@@ -32,6 +32,8 @@ pub mod chips;
 #[cfg(feature = "parallel")]
 pub mod cluster_levels;
 pub mod compiler;
+#[cfg(all(test, feature = "parallel", not(feature = "blake2b-320")))]
+mod designb_host;
 pub mod device_permit;
 pub mod edsl;
 pub mod epoch;

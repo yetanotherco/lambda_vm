@@ -1031,6 +1031,8 @@ impl Packer {
 
     fn push_const(&mut self, b: &mut LfmBuilder, bytes: &[u8]) {
         for &byte in bytes {
+            // Census (test-only mark): a byte's rows are one body, whatever the run's length.
+            let _s = super::builder::census_hook::Scope::new("pack_byte");
             match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
                 Partial::Const(mut v) => {
                     v.push(byte);
@@ -1046,7 +1048,8 @@ impl Packer {
                 Partial::Mixed(m, filled) => {
                     // The byte lands above what is already there, and the high
                     // bytes are zero, so `add` is exactly an or.
-                    let w = b.felt_const(FE::from(u64::from(byte) << (8 * filled)));
+                    // A statement byte: a literal slot under the uniform literal form.
+                    let w = b.felt_lit(FE::from(u64::from(byte) << (8 * filled)));
                     let m = b.add(m, w);
                     if filled + 1 == BYTES_PER_HALF {
                         self.out.push(m);
@@ -1065,7 +1068,7 @@ impl Packer {
         let shift = b.felt_const(FE::from(1u64 << (8 * filled)));
         match core::mem::replace(&mut self.partial, Partial::Const(Vec::new())) {
             Partial::Const(c) => {
-                let base = b.felt_const(FE::from(le_value(&c)));
+                let base = b.felt_lit(FE::from(le_value(&c)));
                 b.mul_add(v, shift, base)
             }
             Partial::Mixed(m, _) => b.mul_add(v, shift, m),
@@ -1118,7 +1121,7 @@ impl Packer {
             // A trailing partial half's unused high bytes are zero either way.
             Partial::Const(v) if v.is_empty() => {}
             Partial::Const(v) => {
-                let c = b.felt_const(FE::from(le_value(&v)));
+                let c = b.felt_lit(FE::from(le_value(&v)));
                 self.out.push(c);
             }
             Partial::Mixed(m, _) => self.out.push(m),
@@ -1171,6 +1174,7 @@ fn pack_pieces(pieces: &[SegPiece], b: &mut LfmBuilder) -> Vec<Felt> {
         partial: Partial::Const(Vec::new()),
     };
     for piece in pieces {
+        let _s = super::builder::census_hook::Scope::new("pack_piece");
         match piece {
             SegPiece::Const(bytes) => p.push_const(b, bytes),
             SegPiece::Halves(halves) => {
