@@ -158,6 +158,12 @@ impl Choosing {
     }
 }
 
+/// Whether the canonical tiers are on (the `canon-tiers` feature): a verifier constant.
+pub const CANON_TIERS: bool = cfg!(feature = "canon-tiers");
+
+/// Steps of the ladder per octave (0.125 .. 8, then doubling).
+const STEPS: i32 = 8;
+
 /// Block 25475471's program rows (canon arm, r3d-l2host h3), levels 1, 2, 3.
 const REFERENCE: [[usize; NUM_CHIPS]; 3] = [
     [
