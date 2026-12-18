@@ -307,10 +307,6 @@ impl ChipCuts {
                 cuts[chip::BALU] = Some(20);
                 cuts[chip::XALU] = Some(20);
                 cuts[chip::LANES] = Some(20);
-                // Design A5 (lever 2): the bit decomposition chip too. Its 134 instruction columns
-                // are the closing stack's largest share; one table padded to 2^21 put the Pair's
-                // 25481021 closing at 5 polynomials (two chains) where one card's has 4.
-                cuts[chip::BITDEC] = Some(20);
                 split = true;
             }
             2 => cuts[chip::XALU] = Some(19),
