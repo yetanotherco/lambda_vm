@@ -14,8 +14,9 @@ use base64::Engine;
 use ethproofs_client::client::{DryRun, Http, PostOutcome, Sink, url_may_carry_key};
 use ethproofs_client::payload::{BlockRef, CreateCluster, DeploymentType, Proved, verifier_id};
 use ethproofs_client::pipeline::{
-    BlockJob, Timeline, Tools, Verifier, Witness, run_block, start_follower,
+    BlockJob, Follower, Timeline, Tools, Verifier, Witness, run_block, start_follower,
 };
+use ethproofs_client::resident::ResidentProver;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
@@ -1491,4 +1492,170 @@ fn the_dry_run_pipeline_prints_three_stages() {
     );
     let text = String::from_utf8(out).unwrap();
     assert_eq!(text.lines().count(), 3, "{text}");
+}
+
+/// A resident `cli` for [`follower_tools`]: one process proves every input it
+/// reads (a proof of the hash byte the input names). `fail-next` or
+/// `devfail-next` in `dir` fails the next block, the second on the card.
+/// Every start of the process adds a line to `starts`.
+fn resident(dir: &Path) -> ResidentProver {
+    let cli = script(
+        dir,
+        "resident-cli",
+        &format!(
+            r#"echo start >> '{dir}/starts'
+i=0
+while IFS= read -r input; do
+    i=$((i + 1))
+    if [ -e '{dir}/fail-next' ]; then
+        rm '{dir}/fail-next'
+        printf 'BLOCK SERIES %s/?: %s · FAILED after 0.1s: guest panicked\n' "$i" "$input"
+        continue
+    fi
+    if [ -e '{dir}/devfail-next' ]; then
+        rm '{dir}/devfail-next'
+        printf 'BLOCK SERIES %s/?: %s · FAILED after 0.1s: proving error: DeviceFailed {{ stage: "fused round" }}\n' "$i" "$input"
+        continue
+    fi
+    cp "{dir}/proof-$(cat "$input").bin" "$6/$i.proof"
+    printf 'BLOCK SERIES %s/?: %s · levels 1.000s · cycles 1 · proof %s/%s.proof\n' "$i" "$input" "$6" "$i"
+done"#,
+            dir = dir.display()
+        ),
+    );
+    ResidentProver::start(&cli, &dir.join("ethrex.elf"), dir, 2, None).unwrap()
+}
+
+/// A follower on `prover` whose posts all succeed at once.
+fn start_resident(dir: &Path, prover: ResidentProver, posts: &Posts) -> Follower {
+    let (tools, release) = follower_tools(dir);
+    std::fs::write(release, "").unwrap();
+    let open = Arc::new(AtomicBool::new(true));
+    let sink = || Box::new(gated(posts, &open, PostOutcome::DryRun));
+    let verifier = Verifier::build(&tools, &dir.join("ethrex.elf"), dir, 2).unwrap();
+    start_follower(tools, Some(prover), verifier, sink(), sink(), sink())
+}
+
+fn enqueue(follower: &Follower, dir: &Path, block: u64) {
+    let job = follower_job(dir, block, false);
+    assert!(follower.enqueue(job, Timeline::new(block, None, SystemTime::now())));
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_published(posts: &Posts, block: u64) {
+    wait_until(&format!("block {block} published"), || {
+        posts.of("/proofs/proved").contains(&block)
+    });
+}
+
+fn starts(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("starts")).map_or(0, |s| s.lines().count())
+}
+
+/// A freshly started prover's first block pays its one-time setup: it is
+/// proved, but no status at all goes out for it (not even queued).
+#[test]
+fn a_new_session_first_block_is_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let follower = start_resident(dir.path(), resident(dir.path()), &posts);
+    enqueue(&follower, dir.path(), BLOCK);
+    wait_for(&proof_of(dir.path(), BLOCK));
+    follower.shutdown().unwrap();
+    assert!(posts.0.lock().unwrap().is_empty(), "{:?}", posts.0);
+}
+
+/// Every block after the warm-up block is reported as before.
+#[test]
+fn the_second_block_of_a_session_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let follower = start_resident(dir.path(), resident(dir.path()), &posts);
+    enqueue(&follower, dir.path(), BLOCK);
+    wait_for(&proof_of(dir.path(), BLOCK));
+    enqueue(&follower, dir.path(), BLOCK + 1);
+    wait_published(&posts, BLOCK + 1);
+    follower.shutdown().unwrap();
+    for stage in ["/proofs/queued", "/proofs/proving", "/proofs/proved"] {
+        assert_eq!(posts.of(stage), [BLOCK + 1], "{stage}");
+    }
+    assert_eq!(starts(dir.path()), 1);
+}
+
+/// A replacement prover (after a device failure) is fresh too: its first
+/// block is not reported, the one after it is.
+#[test]
+fn a_replacement_session_skips_its_first_block_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let follower = start_resident(dir.path(), resident(dir.path()), &posts);
+    enqueue(&follower, dir.path(), BLOCK);
+    wait_for(&proof_of(dir.path(), BLOCK));
+    enqueue(&follower, dir.path(), BLOCK + 1);
+    wait_published(&posts, BLOCK + 1);
+    std::fs::write(dir.path().join("devfail-next"), "").unwrap();
+    enqueue(&follower, dir.path(), BLOCK + 2);
+    wait_until("the replacement prover", || starts(dir.path()) == 2);
+    enqueue(&follower, dir.path(), BLOCK + 3);
+    wait_for(&proof_of(dir.path(), BLOCK + 3));
+    enqueue(&follower, dir.path(), BLOCK + 4);
+    wait_published(&posts, BLOCK + 4);
+    follower.shutdown().unwrap();
+    // The failed block was announced by the warm session that failed it.
+    for stage in ["/proofs/queued", "/proofs/proving"] {
+        assert_eq!(
+            posts.of(stage),
+            [BLOCK + 1, BLOCK + 2, BLOCK + 4],
+            "{stage}"
+        );
+    }
+    assert_eq!(posts.of("/proofs/proved"), [BLOCK + 1, BLOCK + 4]);
+    assert_eq!(starts(dir.path()), 2);
+}
+
+/// A failed first block does not use up the skip: the next block is the
+/// warm-up block, and the one after it is reported.
+#[test]
+fn a_failed_first_block_keeps_the_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let follower = start_resident(dir.path(), resident(dir.path()), &posts);
+    std::fs::write(dir.path().join("fail-next"), "").unwrap();
+    enqueue(&follower, dir.path(), BLOCK);
+    wait_until("the failed block", || {
+        !dir.path().join("fail-next").exists()
+    });
+    // The reply is read and the failure counted within microseconds.
+    std::thread::sleep(Duration::from_millis(300));
+    enqueue(&follower, dir.path(), BLOCK + 1);
+    wait_for(&proof_of(dir.path(), BLOCK + 1));
+    enqueue(&follower, dir.path(), BLOCK + 2);
+    wait_published(&posts, BLOCK + 2);
+    follower.shutdown().unwrap();
+    for stage in ["/proofs/queued", "/proofs/proving", "/proofs/proved"] {
+        assert_eq!(posts.of(stage), [BLOCK + 2], "{stage}");
+    }
+    assert!(!proof_of(dir.path(), BLOCK).exists());
+    assert_eq!(starts(dir.path()), 1);
+}
+
+/// The single-block mode (`--block N`) reports its one block.
+#[test]
+fn a_single_requested_block_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let prover = resident(dir.path()).reporting_every_block();
+    let follower = start_resident(dir.path(), prover, &posts);
+    enqueue(&follower, dir.path(), BLOCK);
+    follower.shutdown().unwrap();
+    for stage in ["/proofs/queued", "/proofs/proving", "/proofs/proved"] {
+        assert_eq!(posts.of(stage), [BLOCK], "{stage}");
+    }
 }
