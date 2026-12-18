@@ -1144,9 +1144,6 @@ impl B2CursorSponge {
             .expect("a cursor");
         let mut cv_after: Vec<[Cell; 4]> = vec![self.cv];
         for q in 0..n_max {
-            // PoC (design B ROM at 160): one census body per compression, so a long absorb is a
-            // run of one fixed body and not one body per length.
-            let _s = super::builder::census_hook::Scope::new("b2_block");
             let halves = Self::block_halves(b, &merged[q * hpb..(q + 1) * hpb]);
             let count = self.count(b, crypto::hash::blake2b::B2_BLOCK * (q + 1));
             let out = b.b2_compress_at(
