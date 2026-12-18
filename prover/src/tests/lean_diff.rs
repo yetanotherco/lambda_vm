@@ -176,7 +176,6 @@ fn bus_id_of(channel: &str) -> u64 {
         // The main CPU's hand-off of a `*W` instruction. See `formal/LambdaVM/Buses/Cpu32.lean`.
         "CPU32" => BusId::Cpu32,
         "COMMIT" => BusId::Commit,
-        "DECODE" => BusId::Decode,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
