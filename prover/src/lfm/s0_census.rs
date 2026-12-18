@@ -7,15 +7,26 @@
 //! literals at two granularities: routine (innermost scope) and group (front / group / tail).
 
 use super::builder::census_hook as hook;
-use math::field::traits::IsPrimeField;
 use super::instr::Instr;
+use math::field::traits::IsPrimeField;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 const N_CHIPS: usize = 13;
 const CHIP_NAMES: [&str; N_CHIPS] = [
-    "const", "balu", "xalu", "select", "mux", "cap", "cap_read", "bitdec", "b3l", "b3l_round",
-    "lanes", "hint", "public",
+    "const",
+    "balu",
+    "xalu",
+    "select",
+    "mux",
+    "cap",
+    "cap_read",
+    "bitdec",
+    "b3l",
+    "b3l_round",
+    "lanes",
+    "hint",
+    "public",
 ];
 const CHIP_COLS: [u64; N_CHIPS] = [6, 10, 11, 8, 6, 6, 5, 134, 21, 3, 12, 2, 3];
 
@@ -69,7 +80,10 @@ struct SegOut {
     top: usize,
 }
 
-struct H2(std::collections::hash_map::DefaultHasher, std::collections::hash_map::DefaultHasher);
+struct H2(
+    std::collections::hash_map::DefaultHasher,
+    std::collections::hash_map::DefaultHasher,
+);
 impl H2 {
     fn new() -> Self {
         let mut b = std::collections::hash_map::DefaultHasher::new();
@@ -131,7 +145,10 @@ fn segments(
         push(&mut segs, at, pos, cur.1, top);
         at = pos;
         if enter {
-            if matches!(label, "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail") {
+            if matches!(
+                label,
+                "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail"
+            ) {
                 tops += 1;
                 top = tops;
             }
@@ -139,7 +156,10 @@ fn segments(
             inst += 1;
             cur = (inst, label);
         } else {
-            if matches!(label, "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail") {
+            if matches!(
+                label,
+                "emit_leaf_front" | "emit_leaf_group" | "emit_leaf_tail"
+            ) {
                 top = 0;
             }
             cur = stack.pop().unwrap_or((0, "root"));
@@ -264,8 +284,11 @@ fn analyse(
                     let e = *ext_slot.entry(a).or_insert_with(|| {
                         so.ext.push(a);
                         let p = prod[a as usize];
-                        so.ext_prod_label
-                            .push(if p == u32::MAX { "none" } else { segs[p as usize].2 });
+                        so.ext_prod_label.push(if p == u32::MAX {
+                            "none"
+                        } else {
+                            segs[p as usize].2
+                        });
                         n
                     });
                     hs.u(3);
@@ -315,7 +338,10 @@ fn analyse(
             .sum()
     };
     let total: u64 = outs.iter().map(|s| s.n).sum();
-    let consts_n = instrs.iter().filter(|i| matches!(i, Instr::Const { .. })).count();
+    let consts_n = instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::Const { .. }))
+        .count();
     lines.push(format!(
         "S0 {gran} instrs {} (non-const {total}, const {consts_n}) segments {} bodies(shape) {} \
          ROM(shape) {rom} bodies(+literals) {} ROM(+literals) {rom_full} fanout_cells {fan_cells}",
@@ -352,7 +378,9 @@ fn analyse(
     let mut v: Vec<_> = per_inst_by_label.into_iter().collect();
     v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
     for (l, (c, i)) in v.iter().take(12) {
-        lines.push(format!("S0 {gran}   per_inst_lits {l}: cells {c} over {i} instances"));
+        lines.push(format!(
+            "S0 {gran}   per_inst_lits {l}: cells {c} over {i} instances"
+        ));
     }
     // Schedule: greedy period-1..6 run detection over the segment shape sequence.
     let seq: Vec<u128> = outs.iter().filter(|s| s.n > 0).map(|s| s.shape).collect();
@@ -595,10 +623,7 @@ mod tests {
         }
         for (g, gran) in ["routine", "group"].iter().enumerate() {
             let rom: u64 = union[g].values().map(|b| b.0).sum();
-            println!(
-                "S0 UNION {gran} bodies {} ROM {rom} instrs",
-                union[g].len()
-            );
+            println!("S0 UNION {gran} bodies {} ROM {rom} instrs", union[g].len());
             for (name, sets) in &per_block {
                 let others: HashSet<u128> = per_block
                     .iter()

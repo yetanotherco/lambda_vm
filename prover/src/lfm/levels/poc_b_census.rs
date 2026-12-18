@@ -32,12 +32,8 @@ pub(super) struct Census {
 /// derives it, and its level-2 program, marked.
 pub(super) fn census(elf: &[u8], tuple: [u8; 6]) -> Result<Census, String> {
     let format = crate::block_whir::BlockFormat::DEFAULT;
-    let statement = crate::lfm::route2_shape_key::statement_for_shape(
-        elf,
-        &format,
-        tuple,
-        R2Profile::Tight,
-    )?;
+    let statement =
+        crate::lfm::route2_shape_key::statement_for_shape(elf, &format, tuple, R2Profile::Tight)?;
     let compression = ProofCompression::Four;
     let options = crate::lfm::proof::block_base_options_under(&format.zf);
     let t = std::time::Instant::now();
@@ -243,7 +239,9 @@ pub(super) fn statement_of(path: &str) -> crate::block_whir::OwnedBlockStatement
 
 /// The program `emit` builds on this thread, with the census hook armed: its instructions and
 /// the routine marks.
-pub(super) fn marked<T>(emit: impl FnOnce() -> Result<T, String>) -> (T, Vec<(usize, &'static str, bool)>, usize) {
+pub(super) fn marked<T>(
+    emit: impl FnOnce() -> Result<T, String>,
+) -> (T, Vec<(usize, &'static str, bool)>, usize) {
     use crate::lfm::builder::census_hook as hook;
     hook::ON.with(|o| o.set(true));
     hook::N.with(|n| n.set(0));
@@ -340,7 +338,11 @@ fn ordinary_legs(elf: &[u8], name: &str, path: &str) -> Vec<(usize, usize, Shape
         let rounds = child.artifacts.rounds;
         let kind = ChainKind::after(&child.artifacts);
         let (program, marks, counted) = marked(|| levels_leg_program(&child));
-        assert_eq!(counted, program.instrs.len(), "the census counted every instruction");
+        assert_eq!(
+            counted,
+            program.instrs.len(),
+            "the census counted every instruction"
+        );
         let (bodies, lines) = instances(&program.instrs, &marks);
         println!(
             "POCB4 {name} level {index} program: {} instructions, {} marks",

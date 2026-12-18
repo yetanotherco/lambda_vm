@@ -99,7 +99,9 @@ pub(crate) fn poc_marks_arm() {
 /// PoC B census (tests only): the labelled marks since [`poc_marks_arm`], disarmed.
 #[cfg(test)]
 pub(crate) fn poc_marks_take() -> Vec<(String, usize)> {
-    POC_MARKS.with(|m| m.borrow_mut().take()).unwrap_or_default()
+    POC_MARKS
+        .with(|m| m.borrow_mut().take())
+        .unwrap_or_default()
 }
 
 /// PoC B census (tests only): marks that the region `label` ends after `at` instructions.
