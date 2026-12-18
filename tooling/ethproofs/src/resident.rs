@@ -10,18 +10,29 @@ use std::time::{Duration, Instant};
 use crate::affinity;
 use crate::pipeline::{CappedLog, LOG_CAP, without_secrets};
 
-/// A block reply naming one of these failed on the card.
-const REPLY_DEVICE_FAILURE: [&str; 3] = ["DeviceFailed", "marked failed", "CUDA_ERROR"];
-/// Stderr lines that mean the process's CUDA context is lost for good: the
-/// prover marked a card failed, or the driver reported a sticky error. Every
-/// later block of that process would fall back to the host (12-18: 160-226 s
-/// a block, every one failed); a fresh process gets a fresh context.
-const STDERR_DEVICE_FAILURE: [&[u8]; 4] = [
-    b"marked failed",
-    b"CUDA_ERROR_LAUNCH_TIMEOUT",
-    b"CUDA_ERROR_ILLEGAL_ADDRESS",
-    b"CUDA_ERROR_LAUNCH_FAILED",
+/// Driver errors after which a process's CUDA context is lost for good: the
+/// device is usable again only from a new process. After one, every later
+/// block of that process falls back to the host (12-18: 160-226 s a block,
+/// every one failed); a fresh process gets a fresh context.
+const STICKY_CUDA_ERRORS: [&str; 6] = [
+    "CUDA_ERROR_LAUNCH_TIMEOUT",
+    "CUDA_ERROR_ILLEGAL_ADDRESS",
+    "CUDA_ERROR_LAUNCH_FAILED",
+    "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+    "CUDA_ERROR_MISALIGNED_ADDRESS",
+    "CUDA_ERROR_HARDWARE_STACK_ERROR",
 ];
+/// Device-failure replacements allowed per window. Past them the prover is
+/// kept, one alert line is logged, and the box watchdog is the backstop.
+const REPLACEMENTS: usize = 3;
+const REPLACEMENT_WINDOW: Duration = Duration::from_secs(600);
+/// Teardown bounds: TERM to the prover's process group, KILL after the
+/// first, and after the second the client stops waiting for it.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+const KILL_GRACE: Duration = Duration::from_secs(5);
+const IO_JOIN_GRACE: Duration = Duration::from_secs(2);
+/// Stderr is checked line by line; a longer line is checked in parts.
+const LINE_CAP: usize = 4096;
 
 pub struct ResidentProver {
     cli: PathBuf,
@@ -36,6 +47,11 @@ pub struct ResidentProver {
     log: Arc<Mutex<CappedLog>>,
     log_path: PathBuf,
     session: Option<Session>,
+    /// When the last device-failure replacements happened (at most
+    /// [`REPLACEMENTS`], all within [`REPLACEMENT_WINDOW`]).
+    replacements: Vec<Instant>,
+    /// The budget's alert was logged and no replacement happened since.
+    budget_alerted: bool,
 }
 
 pub(crate) struct Proof {
@@ -73,6 +89,8 @@ impl ResidentProver {
             log: Arc::new(Mutex::new(log)),
             log_path,
             session: None,
+            replacements: Vec::new(),
+            budget_alerted: false,
         };
         prover.restart()?;
         Ok(prover)
@@ -98,11 +116,7 @@ impl ResidentProver {
             .to_str()
             .filter(|path| !path.contains(['\n', '\r']))
             .ok_or("resident input paths must be UTF-8 without line breaks")?;
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|session| session.device_failed.load(Ordering::Relaxed))
-        {
+        if self.session.as_ref().is_some_and(Session::lost_card) && self.may_replace() {
             eprintln!("Resident prover lost its card after its last block: starting a fresh one");
             drop(self.session.take());
         }
@@ -112,9 +126,16 @@ impl ResidentProver {
         let session = self.session.as_mut().unwrap();
         match session.prove(input, timeout) {
             Ok(Ok(proof)) => Ok(proof),
-            Ok(Err(failure)) if is_device_failure(&failure) => {
+            Ok(Err(failure)) if session.lost_card() => {
                 // The card failed: this process's CUDA context is lost, so
                 // replace the process now, before the next block arrives.
+                if !self.may_replace() {
+                    return Err(format!(
+                        "{failure}; the resident prover was NOT restarted: {REPLACEMENTS} \
+                         replacements in the last {} s",
+                        REPLACEMENT_WINDOW.as_secs()
+                    ));
+                }
                 eprintln!("Resident prover reported a device failure: starting a fresh one");
                 match self.restart() {
                     Ok(()) => Err(format!("{failure}; the resident prover was restarted")),
@@ -133,36 +154,127 @@ impl ResidentProver {
             }
         }
     }
+
+    /// Takes one device-failure replacement from the budget, or logs (once)
+    /// that it is spent.
+    fn may_replace(&mut self) -> bool {
+        let now = Instant::now();
+        self.replacements
+            .retain(|at| now.duration_since(*at) < REPLACEMENT_WINDOW);
+        if self.replacements.len() < REPLACEMENTS {
+            self.replacements.push(now);
+            self.budget_alerted = false;
+            return true;
+        }
+        if !self.budget_alerted {
+            eprintln!(
+                "ETHPROOFS ALERT resident prover: {REPLACEMENTS} device-failure replacements in \
+                 the last {} s; keeping the current prover (the box watchdog restarts the client)",
+                REPLACEMENT_WINDOW.as_secs()
+            );
+            self.budget_alerted = true;
+        }
+        false
+    }
 }
 
-fn is_device_failure(reply: &str) -> bool {
-    REPLY_DEVICE_FAILURE
-        .iter()
-        .any(|marker| reply.contains(marker))
+/// Whether `text` names a sticky driver error (the whole code, not a prefix
+/// of a longer one).
+fn has_sticky_error(text: &str) -> bool {
+    STICKY_CUDA_ERRORS.iter().any(|code| {
+        text.match_indices(code).any(|(at, _)| {
+            !text[at + code.len()..].starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        })
+    })
 }
 
-/// Whether `bytes`, read after `carry` (the end of the previous read), hold a
-/// device-failure marker; keeps the end of `bytes` in `carry` so a marker
-/// split across two reads is found.
-fn stderr_device_failure(carry: &mut Vec<u8>, bytes: &[u8]) -> bool {
-    carry.extend_from_slice(bytes);
-    let found = STDERR_DEVICE_FAILURE
-        .iter()
-        .any(|marker| carry.windows(marker.len()).any(|window| window == *marker));
-    let keep = STDERR_DEVICE_FAILURE
-        .iter()
-        .map(|m| m.len())
-        .max()
-        .unwrap_or(1)
-        - 1;
-    let cut = carry.len().saturating_sub(keep);
-    carry.drain(..cut);
-    found
+/// A raw block reply (as the cli wrote it, before the client adds a log
+/// path) that failed on the card: the prover's `DeviceFailed` error or a
+/// sticky driver error.
+fn reply_lost_card(reply: &str) -> bool {
+    reply.starts_with("FAILED ") && (reply.contains("DeviceFailed {") || has_sticky_error(reply))
+}
+
+/// One whole stderr line that means the card is lost: the prover's own
+/// verdict (`[gpu] card N: marked failed`, `[gpu] two-card: the second card
+/// is marked failed`) or a sticky driver error.
+fn stderr_line_lost_card(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix("[gpu] card ") {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && rest[digits..].starts_with(": marked failed") {
+            return true;
+        }
+    }
+    line.starts_with("[gpu] two-card: the second card is marked failed") || has_sticky_error(line)
+}
+
+/// Cuts the prover's stderr into lines for [`stderr_line_lost_card`]. A line
+/// longer than [`LINE_CAP`] is checked in overlapping parts, only for sticky
+/// errors past its first part, so the buffer stays bounded.
+#[derive(Default)]
+struct StderrLines {
+    line: Vec<u8>,
+    continued: bool,
+}
+
+impl StderrLines {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut lost = false;
+        for &byte in bytes {
+            if byte == b'\n' {
+                lost |= self.check();
+                self.line.clear();
+                self.continued = false;
+                continue;
+            }
+            self.line.push(byte);
+            if self.line.len() >= LINE_CAP {
+                lost |= self.check();
+                self.line = self.line.split_off(LINE_CAP - 64);
+                self.continued = true;
+            }
+        }
+        lost
+    }
+
+    fn check(&self) -> bool {
+        let text = String::from_utf8_lossy(&self.line);
+        if self.continued {
+            has_sticky_error(&text)
+        } else {
+            stderr_line_lost_card(&text)
+        }
+    }
+}
+
+/// Sends `signal` to the process group `leader` leads.
+#[cfg(unix)]
+fn signal_group(leader: u32, signal: libc::c_int) {
+    if let Ok(leader) = libc::pid_t::try_from(leader)
+        && leader > 1
+    {
+        // SAFETY: kill(2) takes plain integers; a negative pid names the
+        // process group the prover leads (it is spawned with its own).
+        unsafe { libc::kill(-leader, signal) };
+    }
+}
+
+/// Waits for `child` up to `bound`; whether it was reaped.
+fn wait_bounded(child: &mut Child, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return true,
+            Ok(None) if Instant::now() >= deadline => return false,
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 struct Session {
     child: Child,
-    /// Set by the stderr reader when the prover reports a lost card.
+    /// Set when the prover reports a lost card: by the stderr reader, or by
+    /// a failed block's reply.
     device_failed: Arc<AtomicBool>,
     requests: Option<Sender<String>>,
     replies: Receiver<Result<String, String>>,
@@ -172,6 +284,10 @@ struct Session {
 }
 
 impl Session {
+    fn lost_card(&self) -> bool {
+        self.device_failed.load(Ordering::Relaxed)
+    }
+
     fn start(prover: &ResidentProver) -> Result<Self, String> {
         let log = Arc::clone(&prover.log);
         let log_path = prover.log_path.clone();
@@ -190,6 +306,25 @@ impl Session {
                 .arg(topology),
             None => command.args(["--time", "--compression", &prover.compression.to_string()]),
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Its own process group, so a teardown reaches anything it starts.
+            command.process_group(0);
+            // Out of the client's group, it must still die with the client:
+            // the stop scripts kill the client's process group.
+            #[cfg(target_os = "linux")]
+            // SAFETY: prctl(2) is async-signal-safe and only sets this
+            // child's parent-death signal.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -208,9 +343,9 @@ impl Session {
             .name("resident-prover-stderr".into())
             .spawn(move || {
                 let mut buffer = [0; 8192];
-                let mut carry = Vec::new();
+                let mut lines = StderrLines::default();
                 while let Ok(read @ 1..) = stderr.read(&mut buffer) {
-                    if stderr_device_failure(&mut carry, &buffer[..read]) {
+                    if lines.feed(&buffer[..read]) {
                         pump_failed.store(true, Ordering::Relaxed);
                     }
                     let mut log = pump_log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,6 +410,9 @@ impl Session {
         })??;
         self.position += 1;
         if line.starts_with("FAILED ") {
+            if reply_lost_card(&line) {
+                self.device_failed.store(true, Ordering::Relaxed);
+            }
             return Ok(Err(format!(
                 "resident prover block {} {line}; see {}",
                 self.position,
@@ -314,12 +452,37 @@ impl Session {
 }
 
 impl Drop for Session {
+    /// Bounded: TERM to the prover's group, KILL after [`TERM_GRACE`], and
+    /// past [`KILL_GRACE`] (a process stuck in the driver) the client goes on
+    /// without it. Never panics.
     fn drop(&mut self) {
         drop(self.requests.take());
+        let leader = self.child.id();
+        #[cfg(unix)]
+        signal_group(leader, libc::SIGTERM);
+        #[cfg(not(unix))]
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut reaped = wait_bounded(&mut self.child, TERM_GRACE);
+        // Anything the prover started that outlived it or ignored TERM.
+        #[cfg(unix)]
+        signal_group(leader, libc::SIGKILL);
+        if !reaped {
+            let _ = self.child.kill();
+            reaped = wait_bounded(&mut self.child, KILL_GRACE);
+        }
+        if !reaped {
+            eprintln!(
+                "Resident prover {leader} did not exit {KILL_GRACE:?} after KILL; going on without it"
+            );
+        }
         if let Some(io) = self.io.take() {
-            let _ = io.join();
+            let deadline = Instant::now() + IO_JOIN_GRACE;
+            while !io.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if io.is_finished() {
+                let _ = io.join();
+            }
         }
     }
 }
@@ -433,10 +596,15 @@ i=0
 while IFS= read -r input; do
     i=$((i + 1))
     case "$input" in
-        */devfail|*/hang)
+        */devfail|*/hang|*/spawn)
+            case "$input" in */spawn) ( trap '' TERM; while :; do sleep 0.2; done ) & echo $! > "$6/../desc.pid";; esac
             printf 'BLOCK SERIES %s/?: %s · FAILED after 4.073s: Block proof failed: proving error: DeviceFailed { stage: "fused round" }\n' "$i" "$input"
             case "$input" in */hang) trap '' TERM HUP; while :; do sleep 0.2; done;; esac
             continue;;
+        */fail) printf 'BLOCK SERIES %s/?: %s · FAILED after 0.1s: guest panicked\n' "$i" "$input"; continue;;
+        */noise)
+            echo "note: card not marked failed" >&2
+            echo '[whir] device commit (parts) failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, "out of memory"); encoding on the host' >&2;;
         */marked) echo "[gpu] card 0: marked failed (its phase-B work failed)" >&2;;
     esac
     : > "$6/$i.proof"
@@ -449,7 +617,14 @@ done
         cli
     }
 
+    /// Running (a zombie waiting for its reaper is not).
     fn alive(pid: u32) -> bool {
+        if Path::new("/proc/self/stat").exists() {
+            return std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+            });
+        }
         Command::new("kill")
             .args(["-0", &pid.to_string()])
             .stderr(Stdio::null())
@@ -540,7 +715,7 @@ done
             "{error}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(3),
+            start.elapsed() < Duration::from_secs(10),
             "{:?}",
             start.elapsed()
         );
@@ -549,41 +724,153 @@ done
             .unwrap();
     }
 
-    /// A failure that is not the card's keeps the prover; only a device
-    /// marker in the reply counts.
+    /// Teardown reaches what the prover started (its own process group),
+    /// even a descendant that ignores TERM, within a bound.
     #[test]
-    fn only_device_markers_count() {
-        assert!(is_device_failure(
-            "FAILED after 4.073s: proving error: DeviceFailed { stage: \"fused round\" }"
-        ));
-        assert!(is_device_failure(
-            "FAILED: DriverError(CUDA_ERROR_LAUNCH_TIMEOUT)"
-        ));
-        assert!(!is_device_failure("FAILED after 0.1s: guest panicked"));
+    fn teardown_reaches_what_the_prover_started() {
+        let work = tempfile::tempdir().unwrap();
+        let cli = device_cli(work.path());
+        let mut prover =
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 3, None).unwrap();
+        let start = Instant::now();
+        let error = prover
+            .prove(Path::new("spawn"), Duration::from_secs(5))
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("the resident prover was restarted"),
+            "{error}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        let descendant: u32 = std::fs::read_to_string(work.path().join("desc.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(descendant) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !alive(descendant),
+            "descendant {descendant} survived the teardown"
+        );
+        prover
+            .prove(Path::new("after"), Duration::from_secs(5))
+            .unwrap();
     }
 
-    /// The stderr marker is found when a read splits it, and the carried
-    /// bytes stay bounded (invariant 5).
+    /// At most REPLACEMENTS device-failure replacements per window; then the
+    /// prover is kept and still used.
     #[test]
-    fn stderr_markers_split_across_reads_are_found() {
-        let mut carry = Vec::new();
-        assert!(!stderr_device_failure(
-            &mut carry,
-            b"[gpu] card 0: marked fa"
-        ));
-        assert!(stderr_device_failure(
-            &mut carry,
-            b"iled (its phase-B work failed)\n"
-        ));
-        let mut carry = Vec::new();
-        for _ in 0..1000 {
-            assert!(!stderr_device_failure(&mut carry, &[b'x'; 8192]));
+    fn replacements_stop_at_the_budget() {
+        let work = tempfile::tempdir().unwrap();
+        let cli = device_cli(work.path());
+        let mut prover =
+            ResidentProver::start(&cli, Path::new("guest"), work.path(), 3, None).unwrap();
+        let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
+        let timeout = Duration::from_secs(5);
+        for _ in 0..REPLACEMENTS {
+            let before = pid(&prover);
+            let error = prover.prove(Path::new("devfail"), timeout).err().unwrap();
+            assert!(
+                error.contains("the resident prover was restarted"),
+                "{error}"
+            );
+            assert_ne!(pid(&prover), before);
         }
-        assert!(carry.len() < 64, "{}", carry.len());
-        assert!(stderr_device_failure(
-            &mut carry,
-            b"DriverError(CUDA_ERROR_ILLEGAL_ADDRESS)"
+        let kept = pid(&prover);
+        let error = prover.prove(Path::new("devfail"), timeout).err().unwrap();
+        assert!(error.contains("was NOT restarted"), "{error}");
+        assert_eq!(pid(&prover), kept);
+        prover.prove(Path::new("next"), timeout).unwrap();
+        assert_eq!(pid(&prover), kept);
+    }
+
+    /// Ordinary failures, ordinary stderr and a log path full of markers
+    /// keep the prover: only the cli's raw reply and the card's own words
+    /// count.
+    #[test]
+    fn only_the_cards_own_words_replace_the_prover() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = work
+            .path()
+            .join("DeviceFailed { CUDA_ERROR_LAUNCH_TIMEOUT } marked failed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = device_cli(&dir);
+        let mut prover = ResidentProver::start(&cli, Path::new("guest"), &dir, 3, None).unwrap();
+        let pid = |prover: &ResidentProver| prover.session.as_ref().unwrap().child.id();
+        let first = pid(&prover);
+        let timeout = Duration::from_secs(5);
+        let error = prover.prove(Path::new("fail"), timeout).err().unwrap();
+        assert!(
+            error.contains("DeviceFailed {"),
+            "the log path is in it: {error}"
+        );
+        assert!(!error.contains("restarted"), "{error}");
+        prover.prove(Path::new("noise"), timeout).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert!(!prover.session.as_ref().unwrap().lost_card());
+        prover.prove(Path::new("next"), timeout).unwrap();
+        assert_eq!(pid(&prover), first);
+    }
+
+    #[test]
+    fn device_markers_are_the_cards_own_words() {
+        assert!(reply_lost_card(
+            "FAILED after 4.073s · rss 54.91 GiB: Block proof failed: the block proves: \
+             proving error: DeviceFailed { stage: \"fused round\" }"
         ));
+        assert!(reply_lost_card(
+            "FAILED after 9s: DriverError(CUDA_ERROR_LAUNCH_TIMEOUT, \"the launch timed out\")"
+        ));
+        assert!(!reply_lost_card("FAILED after 0.1s: guest panicked"));
+        assert!(!reply_lost_card(
+            "FAILED after 1s: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")"
+        ));
+        assert!(!reply_lost_card(
+            "levels 1.0s · cycles 1 · proof /DeviceFailed {/1.proof"
+        ));
+        assert!(stderr_line_lost_card(
+            "[gpu] card 0: marked failed (its phase-B work failed)"
+        ));
+        assert!(stderr_line_lost_card(
+            "[gpu] two-card: the second card is marked failed (x); every later prove uses card 0"
+        ));
+        assert!(stderr_line_lost_card(
+            "[whir] device commit (parts) of 2^25 evaluations at blowup 2^1 failed: \
+             DriverError(CUDA_ERROR_LAUNCH_TIMEOUT, \"the launch timed out\")"
+        ));
+        assert!(!stderr_line_lost_card("note: card not marked failed"));
+        assert!(!stderr_line_lost_card("[gpu] card 0 was not marked failed"));
+        assert!(!stderr_line_lost_card(
+            "[whir] device commit failed: DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"x\"); \
+             encoding on the host"
+        ));
+        assert!(!stderr_line_lost_card(
+            "CUDA_ERROR_LAUNCH_FAILED_SOMETHING_ELSE"
+        ));
+    }
+
+    /// A marker split across reads is found; a marker not at a line's start
+    /// is not; a line without end keeps the buffer bounded and is still
+    /// checked for sticky errors (invariant 5).
+    #[test]
+    fn stderr_lines_split_across_reads_and_bounded() {
+        let mut lines = StderrLines::default();
+        assert!(!lines.feed(b"[gpu] card 1: marked fa"));
+        assert!(lines.feed(b"iled (x)\n"));
+        let mut lines = StderrLines::default();
+        assert!(!lines.feed(b"note: [gpu] card 0: marked failed\n"));
+        for _ in 0..1000 {
+            assert!(!lines.feed(&[b'x'; 8192]));
+        }
+        assert!(lines.line.len() <= LINE_CAP, "{}", lines.line.len());
+        assert!(lines.feed(b"DriverError(CUDA_ERROR_ILLEGAL_ADDRESS)\n"));
     }
 
     /// neon final review 2: a session that published its first proof and
