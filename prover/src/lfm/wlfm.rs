@@ -3356,7 +3356,7 @@ pub(crate) fn prepare_wlfm_built(
                 chip_split(chip, &cuts),
             )
         };
-        if chunks.len() == 1 {
+        if chunks.len() == 1 && chunks[0] == group.padded_rows {
             sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
