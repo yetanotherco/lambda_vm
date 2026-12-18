@@ -233,7 +233,9 @@ impl ResidentCoordinator {
         if result.is_err() {
             self.session.close_peers();
         }
-        crate::alloc_purge::purge_resident_job(true);
+        // A failed job keeps nothing: its cycles were reset when the levels
+        // ended, so the keep rule would not see a large job.
+        crate::alloc_purge::purge_resident_job(result.is_ok());
         result
     }
 
@@ -268,6 +270,9 @@ impl ResidentCoordinator {
         })();
         if result.is_err() {
             self.session.close_peers();
+            // A failed job keeps nothing (the caller's purge then finds
+            // nothing to return).
+            crate::alloc_purge::purge_resident_job(false);
         }
         result
     }

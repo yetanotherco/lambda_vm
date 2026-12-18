@@ -1435,7 +1435,7 @@ impl<'a> FinishPlan<'a> {
         let rounds = blake2b::round_count(&word_rows.blake2b);
         if rounds > 0 {
             // The admission weighs what the process holds: no kept pages.
-            if rounds >= blake2b::KEPT_PAGES_ROUNDS {
+            if blake2b::purges_kept_pages(rounds) {
                 crate::alloc_purge::purge_kept_before_admission();
             }
             let kept = blake2b::Kept {

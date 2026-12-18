@@ -727,24 +727,54 @@ impl Drop for JobEnd<'_> {
 /// gate and on this thread; else it waits until the crossing's purge is done.
 pub(crate) fn purge_kept_before_admission() {
     let crossed = first_crossing(&JOB_CYCLES, KEEP_CYCLES_MAX);
-    // Nothing kept to speak of: no purge, no wait.
-    if stats().is_none_or(|s| purgeable(&s) < KEPT_NOTHING) {
-        return;
-    }
-    if crossed {
-        if let Some(purge) = gated_purge() {
-            eprintln!(
-                "ALLOC PURGE: kept pages returned before an admission in {:.3}s · jemalloc \
-                 resident {} to {} bytes",
-                purge.secs, purge.resident_before, purge.resident_after,
-            );
+    match admission_step(crossed, stats().map(|s| purgeable(&s))) {
+        AdmissionStep::Go => {}
+        AdmissionStep::Purge => {
+            if let Some(purge) = gated_purge() {
+                eprintln!(
+                    "ALLOC PURGE: kept pages returned before an admission in {:.3}s · \
+                     jemalloc resident {} to {} bytes",
+                    purge.secs, purge.resident_before, purge.resident_after,
+                );
+            }
         }
-    } else if !wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT) {
-        // The crossing's thread may not hold the gate yet: it had its time.
-        eprintln!(
-            "ALLOC PURGE: an admission went ahead after {}s without the crossing's purge",
-            CROSSING_WAIT.as_secs()
-        );
+        AdmissionStep::Wait => {
+            if !wait_for_crossing(&CROSSING_PURGE, &KEPT_GATE, CROSSING_WAIT) {
+                // The crossing's thread may not hold the gate yet: it had its
+                // time.
+                eprintln!(
+                    "ALLOC PURGE: an admission went ahead after {}s without the crossing's \
+                     purge",
+                    CROSSING_WAIT.as_secs()
+                );
+            }
+        }
+    }
+}
+
+/// What an admission does about kept pages ([`purge_kept_before_admission`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionStep {
+    /// Nothing kept to speak of (or no allocator reading): no purge, no wait.
+    Go,
+    /// This call made the job large: it purges, on its own thread.
+    Purge,
+    /// A cycle crossing made the job large first: wait for its purge.
+    Wait,
+}
+
+/// The admission's step: `crossed` when this call made the job large,
+/// `purgeable` the allocator's freed pages now.
+fn admission_step(crossed: bool, purgeable: Option<u64>) -> AdmissionStep {
+    match purgeable {
+        Some(bytes) if bytes >= KEPT_NOTHING => {
+            if crossed {
+                AdmissionStep::Purge
+            } else {
+                AdmissionStep::Wait
+            }
+        }
+        _ => AdmissionStep::Go,
     }
 }
 
@@ -756,13 +786,24 @@ const KEPT_NOTHING: u64 = 1 << 30;
 /// memory pressure or [`keep_pages`] keeps them
 /// ([`crate::block_whir::retain_room`]).
 pub(crate) fn purge_unless_retained() -> Option<Purge> {
-    let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
-    if !PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
-        && crate::block_whir::retain_room(cycles)
-    {
+    if retained() {
         return None;
     }
     gated_purge()
+}
+
+/// Whether this boundary keeps its freed pages: no memory pressure noted and
+/// [`keep_pages`] keeps them.
+fn retained() -> bool {
+    let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
+    !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room(cycles)
+}
+
+/// Whether a resident job's end keeps its freed pages: only a job asked to
+/// (`retain`: the coordinator's proved job) and only when `room` says so. A
+/// pair's worker and a failed job always purge.
+fn job_end_keeps(retain: bool, room: impl FnOnce() -> bool) -> bool {
+    retain && room()
 }
 
 /// Reclaim the host allocations of a finished resident job, unless the
@@ -772,8 +813,8 @@ pub(crate) fn purge_unless_retained() -> Option<Purge> {
 /// pinned pool's arenas keep their pages, and purging leaves the CUDA context
 /// untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
-    let purge = if retain {
-        purge_unless_retained()
+    let purge = if job_end_keeps(retain, retained) {
+        None
     } else {
         gated_purge()
     };
@@ -883,6 +924,43 @@ mod tests {
         assert_eq!(kept_cap(110 * G), 8 * G);
         assert!(keep_pages(0, Some(24 * G), 4 * G, 48 * G));
         assert!(!keep_pages(0, Some(24 * G), 4 * G + 1, 48 * G));
+    }
+
+    /// An admission purges only when freed pages are there to return: the
+    /// call that made the job large purges, a later one waits for the
+    /// crossing's purge, and under 1 GiB it goes on at once. A block's
+    /// BLAKE2B rounds from 2^20 ask.
+    #[test]
+    fn an_admission_purges_kept_pages_only_when_there_are_some() {
+        const G: u64 = 1 << 30;
+        assert_eq!(admission_step(true, Some(4 * G)), AdmissionStep::Purge);
+        assert_eq!(admission_step(false, Some(4 * G)), AdmissionStep::Wait);
+        assert_eq!(
+            admission_step(true, Some(KEPT_NOTHING)),
+            AdmissionStep::Purge
+        );
+        assert_eq!(
+            admission_step(true, Some(KEPT_NOTHING - 1)),
+            AdmissionStep::Go
+        );
+        assert_eq!(admission_step(false, Some(0)), AdmissionStep::Go);
+        assert_eq!(admission_step(true, None), AdmissionStep::Go);
+        use crate::tables::blake2b::{KEPT_PAGES_ROUNDS, purges_kept_pages};
+        assert!(!purges_kept_pages(KEPT_PAGES_ROUNDS - 1));
+        assert!(purges_kept_pages(KEPT_PAGES_ROUNDS));
+        assert!(purges_kept_pages(60_000_000), "the 88 GiB block");
+    }
+
+    /// A job's end keeps pages only on the coordinator's proved job with room:
+    /// the worker (`retain` false) and a failed job purge whatever the room.
+    #[test]
+    fn only_a_proved_coordinator_job_keeps_pages_at_its_end() {
+        assert!(job_end_keeps(true, || true));
+        assert!(!job_end_keeps(true, || false));
+        assert!(!job_end_keeps(false, || true));
+        assert!(!job_end_keeps(false, || panic!(
+            "the worker never reads the room"
+        )));
     }
 
     /// A crossing's purge that panics still clears its flag, and an admission

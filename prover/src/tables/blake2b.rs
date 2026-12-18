@@ -165,6 +165,12 @@ pub const BASE_BYTES: u64 = 32 << 30;
 /// ([`crate::alloc_purge::purge_kept_before_admission`]): 2^20.
 pub const KEPT_PAGES_ROUNDS: u64 = 1 << 20;
 
+/// Whether a block of `rounds` BLAKE2B rounds returns kept pages before its
+/// admission ([`KEPT_PAGES_ROUNDS`]).
+pub fn purges_kept_pages(rounds: u64) -> bool {
+    rounds >= KEPT_PAGES_ROUNDS
+}
+
 /// The round tables as the builder keeps them until their groups open, and
 /// what the process holds when it asks: what [`admit`] charges.
 #[derive(Clone, Copy, Debug)]
