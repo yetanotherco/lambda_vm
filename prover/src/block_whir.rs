@@ -87,6 +87,22 @@ pub use verifier::*;
 pub(crate) const ROUTE2_SLOT_GROUPS: bool =
     !cfg!(feature = "blake2b-320") || cfg!(feature = "route2-160");
 
+/// Route 2's slot packing turned off for one prove ([`prove_block_whir_body`]'s group-cap fallback):
+/// a block whose slot plan passes [`BLOCK_MAX_GROUPS`] (SHA-256-heavy blocks: one SHA256 table a
+/// finish group) is proved again with the ordinary cell packing. The groups keep their route-2
+/// labels and canonical order (the verifier derives both from the statement); such a statement is
+/// not route 2's (governance) and takes today's leaf. The prover's choice only: no proof byte of a
+/// block that fits the slot plan moves.
+static SLOT_PACKING_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The packer's group-cap refusal, as its message words it ([`Packer::send`], `PackPlan::closed`).
+const GROUP_CAP_REFUSAL: &str = "groups; this one reached";
+
+/// Whether this prove packs by the slot plan ([`ROUTE2_SLOT_GROUPS`], unless the fallback is on).
+fn slot_packing_on() -> bool {
+    ROUTE2_SLOT_GROUPS && !SLOT_PACKING_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The prover's own choices: none of them is in the proof.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BlockOptions {
@@ -5048,21 +5064,39 @@ fn prove_block_whir_body(
             "the block prover needs the windowed build (`window_log2`)".into(),
         ));
     };
-    let proof = prove_streamed(
-        parsed.as_ref(),
-        program.elf,
-        private_inputs,
-        1usize << window_log2,
-        proof_options,
-        format,
-        options,
-        deviations,
-        inproc,
-        on_statement,
-        early,
-        on_group,
-        &mut stamps,
-    )?;
+    let prove = |stamps: &mut BlockStamps| {
+        prove_streamed(
+            parsed.as_ref(),
+            program.elf,
+            private_inputs,
+            1usize << window_log2,
+            proof_options,
+            format,
+            options,
+            deviations,
+            inproc,
+            on_statement,
+            early,
+            on_group,
+            stamps,
+        )
+    };
+    let proof = match prove(&mut stamps) {
+        // The group-cap fallback ([`SLOT_PACKING_OFF`]): the slot plan passed the cap, the
+        // ordinary packing may not. A slow path for rare blocks; a block that fits is untouched.
+        Err(e) if slot_packing_on() && e.to_string().contains(GROUP_CAP_REFUSAL) => {
+            eprintln!(
+                "ROUTE2 SLOT FALLBACK: the slot plan passed the group cap ({e}); proving again \
+                 with the ordinary packing"
+            );
+            stamps = BlockStamps::default();
+            SLOT_PACKING_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+            let again = prove(&mut stamps);
+            SLOT_PACKING_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+            again?
+        }
+        other => other?,
+    };
     Ok((proof, stamps))
 }
 
@@ -9868,7 +9902,7 @@ fn prove_streamed_on_host<'a>(
                 format.local_lookups(),
                 own_groups,
             );
-            if ROUTE2_SLOT_GROUPS {
+            if slot_packing_on() {
                 plan.with_slot()
             } else {
                 plan
@@ -10865,7 +10899,7 @@ fn prove_streamed_on_host<'a>(
                                 held: Vec::new(),
                                 item_class: None,
                             }),
-                        slot: (ROUTE2_SLOT_GROUPS && (range.is_none() || pair_owner.is_some()))
+                        slot: (slot_packing_on() && (range.is_none() || pair_owner.is_some()))
                             .then(|| SlotBuf {
                                 run_airs,
                                 stream: {
