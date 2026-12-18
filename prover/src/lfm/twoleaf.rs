@@ -493,6 +493,33 @@ pub(super) fn prove_pair_upper(
         } else {
             drop((rx, rx1));
         }
+        // The worker's leaf, read beside this leaf's prove: leg 0 lands as soon as it is in.
+        let predicted_ref = predicted.as_ref().filter(|_| streaming);
+        let tx0 = tx.clone();
+        let peer = scope.spawn(move || -> Result<(WlfmChild, WlfmProof, usize, f64), String> {
+            let bytes = exchange.peer_leaf()?;
+            let n = bytes.len();
+            let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
+            drop(bytes);
+            let at = now();
+            if let Some(p) = predicted_ref {
+                if p.peer_id != peer_child.artifacts.program_id {
+                    return Err(
+                        "the worker's leaf is not the one the kept join was made for".into(),
+                    );
+                }
+                let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
+                let mut start = 0usize;
+                for (i, &end) in p.made.marks[0].iter().enumerate() {
+                    let end = end as usize;
+                    let _ = tx0.send((i, arena[start..end].to_vec()));
+                    start = end;
+                }
+            }
+            drop(tx0);
+            Ok((peer_child, peer_proof, n, at))
+        });
+        drop(tx);
         let public = filled.public_words().to_vec();
         let pieces = LevelPieces::default();
         let own = super::super::wlfm::prove_wlfm_traces_observed(
@@ -511,30 +538,13 @@ pub(super) fn prove_pair_upper(
         pieces.finish(1)?;
         let leaf_prove = t.elapsed().as_secs_f64();
         let leaf_end = now();
-        let tw = std::time::Instant::now();
-        let bytes = exchange.peer_leaf()?;
-        let waited = tw.elapsed().as_secs_f64();
-        let (peer_child, peer_proof) = decode_handoff(plan, &bytes)?;
+        let (peer_child, peer_proof, n, peer_at) = peer
+            .join()
+            .map_err(|_| "the worker's leaf reader panicked".to_string())??;
         eprintln!(
-            "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({} B) in at {:.3} (waited {waited:.3} s){}",
-            bytes.len(),
-            now(),
+            "A7 PAIR leaf 1 proved at {leaf_end:.3}; leaf 0 ({n} B) in at {peer_at:.3} (read beside leaf 1's prove){}",
             if streaming { "; the join streams" } else { "" }
         );
-        drop(bytes);
-        if let Some(p) = predicted.as_ref().filter(|_| streaming) {
-            if p.peer_id != peer_child.artifacts.program_id {
-                return Err("the worker's leaf is not the one the kept join was made for".into());
-            }
-            let arena = wlfm_leg_arena(&peer_child, &peer_proof)?;
-            let mut start = 0usize;
-            for (i, &end) in p.made.marks[0].iter().enumerate() {
-                let end = end as usize;
-                let _ = tx.send((i, arena[start..end].to_vec()));
-                start = end;
-            }
-        }
-        drop(tx);
         let streamed = match streamer {
             Some(handle) => Some(
                 handle
