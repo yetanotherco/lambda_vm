@@ -273,6 +273,10 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
                     B2lHalf::Felts(w) => w.iter_mut().for_each(&mut *f),
                 }
             }
+            // The data-counter mode's counter word is a read like any other.
+            if let Some(c) = &mut k.ctr {
+                f(c);
+            }
             k.outs.iter_mut().for_each(&mut *f);
             if let Some((a, _)) = &mut k.tail {
                 f(a);
@@ -376,6 +380,9 @@ fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) 
                     B2lHalf::Lanes(w) => w.iter_mut().for_each(|x| f(x, gi)),
                     B2lHalf::Felts(w) => w.iter_mut().for_each(|x| f(x, gi)),
                 }
+            }
+            if let Some(c) = &mut k.ctr {
+                f(c, 13);
             }
             k.outs.iter_mut().for_each(|x| f(x, 10));
             if let Some((a, _)) = &mut k.tail {
