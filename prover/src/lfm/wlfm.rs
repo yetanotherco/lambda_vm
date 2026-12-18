@@ -1095,7 +1095,10 @@ impl LeafArtifacts {
                 self.hash_chunks
             ));
         }
-        let lfm = whir_lfm_airs(&air_options());
+        // A leaf bound by evaluation is a statement-bound chain's digested level 1, never its
+        // last: under witness multiplicities as the worker built it (`levels::levers_bound`).
+        let witness_mult = bound.is_some() && super::levels::level1_witness_mult_on();
+        let lfm = whir_lfm_airs_with(&air_options(), witness_mult);
         let lean_rows = self
             .b3l
             .rounds
@@ -1147,6 +1150,7 @@ impl LeafArtifacts {
             // no prepared stack ([`super::levels::levers_bound`]'s level 1).
             levers.prep = WlfmPrep::Digested;
             levers.cuts = super::levels::level_cuts(1);
+            levers.witness_mult = witness_mult;
         }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
         let sizes = group_sizes(levers.prep, &shapes, &counts, config.format.stack)
