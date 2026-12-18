@@ -1032,6 +1032,9 @@ pub(crate) struct Stats {
     pub(crate) capture_mismatch: usize,
     /// [`schedule`]'s plan derivation, ms.
     pub(crate) plan_ms: f64,
+    /// [`schedule_plan`] after the walk: the flat schedule (entries, words) and the page layout, ms.
+    pub(crate) flat_ms: f64,
+    pub(crate) layout_ms: f64,
     /// The memo keys of the groups walked (in order, every program).
     pub(crate) keys: Vec<String>,
 }
@@ -2267,6 +2270,7 @@ pub(crate) fn schedule_plan(
     st: &mut Stats,
 ) -> Result<WalkSchedule, String> {
     let flats = schedule_of_v2_of(ctx, plan, of, workers, st)?;
+    let t = Instant::now();
     let (entries, seg_body, _) = entries_of(&flats);
     let mut words = Vec::with_capacity(flats.iter().map(|f| f.words.len()).sum());
     let mut word_off = Vec::with_capacity(seg_body.len() + 1);
@@ -2294,7 +2298,10 @@ pub(crate) fn schedule_plan(
         }
         m
     };
+    st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
     let pages = layout(&entries, &romv);
+    st.layout_ms += t.elapsed().as_secs_f64() * 1e3;
     Ok(WalkSchedule {
         seg_body,
         words,

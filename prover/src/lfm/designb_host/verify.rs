@@ -369,6 +369,33 @@ fn walk_schedule(
     let mut st = sched2::Stats::default();
     let workers = rayon::current_num_threads();
     let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, &mut st)?;
+    // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
+    // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
+    let pp = st.post_parts;
+    eprintln!(
+        "DBV WALK: wall {:.0} ms = front {:.0} + groups {:.0} + tail {:.0} + expand {:.0} + flat \
+         {:.0} + layout {:.0} | {} groups emitted (no memo), {} leaves, {} instrs, {} new shapes \
+         | CPU ms: emit {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} \
+         recipes {:.0})",
+        st.total_ms + st.flat_ms + st.layout_ms,
+        st.front_ms,
+        st.groups_ms,
+        st.tail_ms,
+        st.expand_ms,
+        st.flat_ms,
+        st.layout_ms,
+        st.groups,
+        st.leaves_emitted,
+        st.instrs_emitted,
+        st.new_digests,
+        st.emit_ms,
+        st.post_ms,
+        pp[0],
+        pp[1],
+        pp[2],
+        pp[3],
+        pp[4]
+    );
     if let Some(h) = ws.missing.first() {
         return Err(format!(
             "design B verify: level 1 has {} templates the release key {} does not hold \
