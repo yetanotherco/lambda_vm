@@ -232,10 +232,14 @@ pub struct LfmBuilder {
     fresh: Vec<u64>,
 }
 
+/// Census: one constant request, its caller, its canonical word and whether it made a row.
+#[cfg(test)]
+pub(crate) type ConstLogEntry = (&'static std::panic::Location<'static>, [u64; 4], bool);
+
 #[cfg(test)]
 thread_local! {
-    /// Census: every constant asked for, with its caller and whether it made a row.
-    pub(crate) static CONST_LOG: std::cell::RefCell<Option<Vec<(&'static std::panic::Location<'static>, [u64; 4], bool)>>> =
+    /// Census: every constant asked for while set ([`ConstLogEntry`]).
+    pub(crate) static CONST_LOG: std::cell::RefCell<Option<Vec<ConstLogEntry>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -443,13 +447,23 @@ impl LfmBuilder {
 
     /// Tiled P3 census: take the interned-constant pool, leaving it empty, so the
     /// next part interns its own literals (body-local literals).
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "parallel",
+        feature = "tiled-p2",
+        not(feature = "blake2b-320")
+    ))]
     pub(crate) fn take_const_pool(&mut self) -> HashMap<[u64; 4], Addr> {
         core::mem::take(&mut self.const_pool)
     }
 
     /// Tiled P3 census: put a pool taken by [`Self::take_const_pool`] back.
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        feature = "parallel",
+        feature = "tiled-p2",
+        not(feature = "blake2b-320")
+    ))]
     pub(crate) fn set_const_pool(&mut self, pool: HashMap<[u64; 4], Addr>) {
         self.const_pool = pool;
     }
@@ -470,6 +484,13 @@ impl LfmBuilder {
     #[cfg(feature = "parallel")]
     pub(crate) fn read_counts(&self) -> &[u64] {
         &self.read_counts
+    }
+
+    /// The fresh constants' addresses since the last seal, ascending
+    /// ([`Self::felt_lit`]).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn fresh_addrs(&self) -> &[u64] {
+        &self.fresh
     }
 
     /// The arenas declared so far, with their lengths.

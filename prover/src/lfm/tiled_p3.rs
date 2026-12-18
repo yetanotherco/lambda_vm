@@ -1560,7 +1560,7 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
 // L1 uniform (round 3, step 5 prep): today's leaf (Ladders) census of the constant call sites and
 // of affinity per class (K, C, W, F, P), on the program as the builder emits it now.
 
-type LogEntry = (&'static std::panic::Location<'static>, [u64; 4], bool);
+use super::super::builder::ConstLogEntry as LogEntry;
 
 fn site(l: &std::panic::Location<'_>) -> String {
     format!("{}:{}", l.file().rsplit('/').next().unwrap_or(""), l.line())
@@ -1665,6 +1665,29 @@ fn l1u_census() {
                         "L1U SITE {height} {class} STRUCT-MISS {name}: calls {calls:?} misses {misses:?}"
                     );
                 }
+            }
+        }
+        // The data-shaped groups' tables: a kind is a (kind, log height) list.
+        let tables = plan.leaf_group_tables_for_test();
+        let groups: Vec<&Part> = e
+            .parts
+            .iter()
+            .filter(|p| p.class != 'f' && p.class != 't')
+            .collect();
+        for (g, p) in groups.iter().enumerate() {
+            if matches!(p.class, 'F' | 'W' | 'P' | 'E') {
+                let rows = compiler::emit_rows(&e.program.instrs[p.i0..p.i1], 0, 0)
+                    .take_groups()
+                    .as_array()
+                    .iter()
+                    .map(|c| c.real_rows)
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "L1U KIND {height} {} instrs {} tables {:?} chip rows {rows:?}",
+                    p.class,
+                    p.i1 - p.i0,
+                    tables[g]
+                );
             }
         }
         for class in ['K', 'C', 'W', 'F', 'P'] {

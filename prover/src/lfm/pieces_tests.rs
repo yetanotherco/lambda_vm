@@ -158,8 +158,19 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
-    let parts = parts_of(&plan);
+    fixture_of(&super::whir_block::words_tests::level_1_fixture_plan_ungoverned())
+}
+
+/// The fixture's plan with today's interned literals: its groups intern constants a later part
+/// reads (a seed), which the uniform literal form's release list leaves to the front.
+fn interned_fixture_plan() -> super::whir_block::WhirBlockPlan {
+    let mut plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
+    plan.interned_literals_for_test = true;
+    plan
+}
+
+fn fixture_of(plan: &super::whir_block::WhirBlockPlan) -> Fixture {
+    let parts = parts_of(plan);
     let source = LfmProgramSource {
         instrs: parts.source.instrs.clone(),
         num_addrs: parts.source.num_addrs,
@@ -209,7 +220,7 @@ fn fixture() -> Fixture {
     .with_lean_tail(super::levels::level_lean_tail(1));
     let level = build_level_bound(
         copy,
-        level_rounds(&plan),
+        level_rounds(plan),
         true,
         (LevelStop::DEFAULT, 1),
         DEFAULT_BLOCK_LAST,
@@ -950,7 +961,7 @@ fn is_balu(i: &Instr) -> bool {
 /// alone (its sums are not the whole program's).
 #[test]
 fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
-    let f = fixture();
+    let f = fixture_of(&interned_fixture_plan());
     let points = points_for(&f.num_vars, &f.counts, 11);
     let frame = f.frame(&points);
     let pieces = &f.pieces;
@@ -1759,9 +1770,12 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         // Route 2, marks only (part ends, stage marks, a fault probe's address range): no emission reads them.
         ("route2_bin.rs", "emit_tuple_bin_gated", ".instrs()", 1),
         ("route2_phase_c.rs", "emit_rank_binding", ".next_addr()", 2),
-        ("whir_block.rs", "emit_leaf_group", ".emitted()", 9),
+        ("whir_block.rs", "emit_leaf_group_inner", ".emitted()", 9),
         ("whir_stacked.rs", "emit_bounded_run", ".emitted()", 4),
         // Route 2, tests and their row counters only (inline test modules and #[cfg(test)] helpers).
+        // The tiled P3 / level-1 census (a test-only module): its parts' instruction and address ranges.
+        ("tiled_p3.rs", "emit", ".emitted()", 2),
+        ("tiled_p3.rs", "emit", ".next_addr()", 2),
         (
             "mask.rs",
             "the_constant_forms_emit_what_the_unmasked_code_emits",
@@ -2455,8 +2469,14 @@ fn the_emitters_count_alone_and_read_only_what_they_declare() {
     );
     let several = super::whir_block::words_tests::several_groups_default_plan();
     assert!(several.num_groups() >= 3, "{} groups", several.num_groups());
+    check_emitter_properties(&several, "a block of several groups");
+    // The parts-alone mutant needs a later group that reads an earlier group's constant: under
+    // today's leaf's uniform literal form the release list puts those in the front, so the
+    // mutant runs on the same block with today's interned literals.
+    let mut interned = super::whir_block::words_tests::several_groups_default_plan();
+    interned.interned_literals_for_test = true;
     assert!(
-        check_emitter_properties(&several, "a block of several groups"),
+        check_emitter_properties(&interned, "a block of several groups, interned literals"),
         "a later group reads an earlier group's constant: the parts-alone mutant runs"
     );
 }
@@ -2887,10 +2907,10 @@ fn a_counting_builder_is_not_finished() {
 #[test]
 fn a_part_emitted_alone_from_a_wrong_seed_is_refused() {
     use super::whir_block::{PartAlone, PartsOf};
-    let f = fixture();
-    // The fixture's own plan (ungoverned, as `fixture` derives it): its whole columns are the
-    // reference the honest seeds are held to.
-    let plan = super::whir_block::words_tests::level_1_fixture_plan_ungoverned();
+    let plan = interned_fixture_plan();
+    let f = fixture_of(&plan);
+    // The fixture's own plan (ungoverned, as `fixture` derives it, with today's interned
+    // literals): its whole columns are the reference the honest seeds are held to.
     let counts = plan.count_closed_block_parts(1).expect("the count pass");
     let predicted = super::pieces::plan_pieces(&counts, f.parts.b3_lean).expect("the plan");
     let seats = super::pieces::const_seats(&counts, &predicted).expect("the seats");
