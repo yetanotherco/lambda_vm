@@ -2865,6 +2865,16 @@ impl WhirBlockPlan {
         )?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
+        // PoC (design B piece 5): a caller that turned the census on gets level 1 paged: the order
+        // from this walk's scopes, the compile's join in that order.
+        {
+            use super::builder::census_hook as hook;
+            if hook::ON.with(|o| o.get()) {
+                hook::ON.with(|o| o.set(false));
+                let census = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+                super::compiler::set_paged_marks(census);
+            }
+        }
         let t = std::time::Instant::now();
         let ends = &marks.arena_ends;
         let (program, beside) = if parallel {

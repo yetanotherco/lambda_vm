@@ -1375,9 +1375,7 @@ impl LfmBuilder {
 /// S0 census (scratch): a thread-local count of instructions pushed and the routine scopes
 /// entered and left at those counts. No-ops outside tests.
 pub(crate) mod census_hook {
-    #[cfg(test)]
     use std::cell::{Cell, RefCell};
-    #[cfg(test)]
     thread_local! {
         pub(crate) static ON: Cell<bool> = const { Cell::new(false) };
         pub(crate) static N: Cell<usize> = const { Cell::new(0) };
@@ -1391,7 +1389,6 @@ pub(crate) mod census_hook {
         pub(crate) static POOL_MISSES: RefCell<std::collections::HashMap<String, u64>> =
             RefCell::new(std::collections::HashMap::new());
     }
-    #[cfg(test)]
     pub(crate) fn affine_zero(zero: bool) {
         if ON.with(|o| o.get()) {
             AFFINE_ZERO.with(|a| {
@@ -1400,7 +1397,6 @@ pub(crate) mod census_hook {
             });
         }
     }
-    #[cfg(test)]
     pub(crate) fn pool_miss(at: &'static std::panic::Location<'static>) {
         if ON.with(|o| o.get()) {
             POOL_MISSES.with(|m| {
@@ -1412,21 +1408,16 @@ pub(crate) mod census_hook {
     }
     #[inline(always)]
     pub(crate) fn keep_selects() -> bool {
-        #[cfg(test)]
         return KEEP_SELECTS.with(|k| k.get());
-        #[cfg(not(test))]
-        false
     }
     #[inline(always)]
     pub(crate) fn bump() {
-        #[cfg(test)]
         if ON.with(|o| o.get()) {
             N.with(|n| n.set(n.get() + 1));
         }
     }
     #[inline(always)]
     pub(crate) fn mark(_label: &'static str, _enter: bool) {
-        #[cfg(test)]
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
             MARKS.with(|m| m.borrow_mut().push((at, _label, _enter)));
