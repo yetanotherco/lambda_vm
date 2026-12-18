@@ -1399,6 +1399,21 @@ pub(crate) mod census_hook {
         }
     }
 
+    pub(crate) struct Scope(&'static str);
+    impl Scope {
+        #[inline(always)]
+        pub(crate) fn new(label: &'static str) -> Self {
+            mark(label, true);
+            Scope(label)
+        }
+    }
+    impl Drop for Scope {
+        #[inline(always)]
+        fn drop(&mut self) {
+            mark(self.0, false);
+        }
+    }
+
     #[cfg(test)]
     thread_local! {
         /// Walk census (r3d): `push_instr`, `alloc`'s read-count slot and `read` do nothing but
@@ -1511,20 +1526,6 @@ pub(crate) mod census_hook {
         }
         pub(crate) fn take() -> State {
             STATE.with(|s| std::mem::take(&mut *s.borrow_mut()))
-        }
-    }
-    pub(crate) struct Scope(&'static str);
-    impl Scope {
-        #[inline(always)]
-        pub(crate) fn new(label: &'static str) -> Self {
-            mark(label, true);
-            Scope(label)
-        }
-    }
-    impl Drop for Scope {
-        #[inline(always)]
-        fn drop(&mut self) {
-            mark(self.0, false);
         }
     }
 }
