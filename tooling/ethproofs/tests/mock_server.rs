@@ -1555,6 +1555,15 @@ fn wait_published(posts: &Posts, block: u64) {
     });
 }
 
+/// Waits until the prover read the block that `marker` fails (the prover
+/// clears the flag before it sends a block) and then flagged the next block
+/// as a warm-up candidate again: the failure's effect on the fetcher.
+fn failed_and_cold(dir: &Path, marker: &str, warmup_next: &AtomicBool) {
+    wait_until("the failed block", || {
+        !dir.join(marker).exists() && warmup_next.load(Ordering::SeqCst)
+    });
+}
+
 fn starts(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("starts")).map_or(0, |s| s.lines().count())
 }
@@ -1626,14 +1635,12 @@ fn a_replacement_session_skips_its_first_block_again() {
 fn a_failed_first_block_keeps_the_skip() {
     let dir = tempfile::tempdir().unwrap();
     let posts = Posts::default();
-    let follower = start_resident(dir.path(), resident(dir.path()), &posts);
+    let prover = resident(dir.path());
+    let warmup_next = prover.warmup_next();
+    let follower = start_resident(dir.path(), prover, &posts);
     std::fs::write(dir.path().join("fail-next"), "").unwrap();
     enqueue(&follower, dir.path(), BLOCK);
-    wait_until("the failed block", || {
-        !dir.path().join("fail-next").exists()
-    });
-    // The reply is read and the failure counted within microseconds.
-    std::thread::sleep(Duration::from_millis(300));
+    failed_and_cold(dir.path(), "fail-next", &warmup_next);
     enqueue(&follower, dir.path(), BLOCK + 1);
     wait_for(&proof_of(dir.path(), BLOCK + 1));
     enqueue(&follower, dir.path(), BLOCK + 2);
@@ -1658,4 +1665,60 @@ fn a_single_requested_block_is_reported() {
     for stage in ["/proofs/queued", "/proofs/proving", "/proofs/proved"] {
         assert_eq!(posts.of(stage), [BLOCK], "{stage}");
     }
+}
+
+/// A queued post held back for an expected warm-up block that turns out to
+/// be a normal one goes out once, before proving, on the same announcer.
+/// Reached when the replacement budget is spent: the session that lost its
+/// card is kept (warm), but the fetcher saw the next block as a warm-up
+/// candidate.
+#[test]
+fn a_held_queued_post_goes_out_once_before_proving() {
+    let dir = tempfile::tempdir().unwrap();
+    let posts = Posts::default();
+    let prover = resident(dir.path());
+    let warmup_next = prover.warmup_next();
+    let follower = start_resident(dir.path(), prover, &posts);
+    let mut block = BLOCK;
+    // Three replacements spend the budget: warm-up, then a device failure.
+    for replacements in 1..=3 {
+        enqueue(&follower, dir.path(), block);
+        wait_for(&proof_of(dir.path(), block));
+        std::fs::write(dir.path().join("devfail-next"), "").unwrap();
+        enqueue(&follower, dir.path(), block + 1);
+        wait_until("the replacement prover", || {
+            starts(dir.path()) == replacements + 1
+        });
+        block += 2;
+    }
+    // The last replacement's warm-up, then a device failure it may not
+    // replace: the warm session is kept, and the next block looks cold.
+    enqueue(&follower, dir.path(), block);
+    wait_for(&proof_of(dir.path(), block));
+    std::fs::write(dir.path().join("devfail-next"), "").unwrap();
+    enqueue(&follower, dir.path(), block + 1);
+    failed_and_cold(dir.path(), "devfail-next", &warmup_next);
+    let held = block + 2;
+    enqueue(&follower, dir.path(), held);
+    wait_published(&posts, held);
+    follower.shutdown().unwrap();
+    assert_eq!(starts(dir.path()), 4);
+    let of_held: Vec<String> = posts
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, b)| *b == held)
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(
+        of_held,
+        ["/proofs/queued", "/proofs/proving", "/proofs/proved"]
+    );
+    // Only the failed blocks and the held one were announced.
+    let failed = [BLOCK + 1, BLOCK + 3, BLOCK + 5, BLOCK + 7];
+    let announced: Vec<u64> = failed.iter().copied().chain([held]).collect();
+    assert_eq!(posts.of("/proofs/queued"), announced);
+    assert_eq!(posts.of("/proofs/proving"), announced);
+    assert_eq!(posts.of("/proofs/proved"), [held]);
 }
