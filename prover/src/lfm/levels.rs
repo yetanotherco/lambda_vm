@@ -2323,9 +2323,8 @@ pub(super) fn next_program_at(
         }
         return Ok((program, marks));
     }
-    let lean = program
-        .clone()
-        .with_lean_tail(Some(super::b3l_tables::TAIL_LOG));
+    let tail16 = program.lean_tail;
+    let lean = program.with_lean_tail(Some(super::b3l_tables::TAIL_LOG));
     let fits12 = fits(&lean)?;
     if print {
         eprintln!(
@@ -2334,7 +2333,14 @@ pub(super) fn next_program_at(
             if fits12 { "fits: taken" } else { "misses too: 2^16 kept" }
         );
     }
-    Ok((if fits12 { lean } else { program }, marks))
+    Ok((
+        if fits12 {
+            lean
+        } else {
+            lean.with_lean_tail(tail16)
+        },
+        marks,
+    ))
 }
 
 /// The level after `child`'s, level `index`: its program and where its arena's pieces end. Its
