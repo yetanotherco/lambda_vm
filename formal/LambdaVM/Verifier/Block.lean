@@ -139,6 +139,38 @@ lemma card_coord_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
   rw [hcard, Fintype.card_congr e, Fintype.card_prod]
   simpa using h
 
+open scoped Classical in
+/-- The same with a coordinate that may depend on the others: if, whatever the other coordinates,
+the bad values of coordinate `t₀` are a fraction `a / q`, so are the bad points. -/
+lemma card_slice_le {T : Type} [Fintype T] [DecidableEq T] {X : T → Type}
+    [∀ t, Fintype (X t)] (q a : ℕ) (t₀ : T) (B : ((t : T) → X t) → Prop)
+    (hB : ∀ f, (univ.filter fun x : X t₀ => B (Function.update f t₀ x)).card * q ≤
+      a * Fintype.card (X t₀)) :
+    (univ.filter B).card * q ≤ a * Fintype.card ((t : T) → X t) := by
+  let e := (Equiv.piSplitAt t₀ X).trans (Equiv.prodComm _ _)
+  have hcard : (univ.filter B).card =
+      (univ.filter fun p : ((j : { j // j ≠ t₀ }) → X j) × X t₀ => B (e.symm p)).card := by
+    rw [card_filter, card_filter]
+    exact Fintype.sum_equiv e _ _ fun f => by simp
+  have h := card_prod_mul_le q 0 a
+    (fun p : ((j : { j // j ≠ t₀ }) → X j) × X t₀ => B (e.symm p)) (fun _ => False) (by simp)
+    fun r _ => by
+      by_cases hx : Nonempty (X t₀)
+      · obtain ⟨x₀⟩ := hx
+        refine le_of_eq_of_le ?_ (hB (e.symm (r, x₀)))
+        congr 2
+        ext x
+        simp only [mem_filter, mem_univ, true_and]
+        refine iff_of_eq (congrArg B ?_)
+        funext j
+        by_cases hj : j = t₀
+        · subst hj; simp [e, Equiv.piSplitAt]
+        · simp [e, Equiv.piSplitAt, hj]
+      · have : IsEmpty (X t₀) := not_nonempty_iff.1 hx
+        simp
+  rw [hcard, Fintype.card_congr e, Fintype.card_prod]
+  simpa using h
+
 /-! ## The chunks of a group -/
 
 section Chunks
@@ -273,28 +305,31 @@ section Block
 variable {G : Type} [Fintype G] [DecidableEq G] {Ω : G → Type} [∀ g, Fintype (Ω g)]
 
 open scoped Classical in
-/-- If each group's bad challenges are a fraction `ε g / q` of its own, the challenges where
-some group's are bad are at most a fraction `Σ_g ε g / q`. -/
-lemma card_exists_le (q : ℕ) (P : (g : G) → Ω g → Prop) (ε : G → ℕ)
-    (h : ∀ g, (univ.filter (P g)).card * q ≤ ε g * Fintype.card (Ω g)) :
-    (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g (ω g)).card * q ≤
+/-- If, whatever the other groups' challenges, each group's bad challenges are a fraction
+`ε g / q` of its own, the challenges where some group's are bad are at most a fraction
+`Σ_g ε g / q`. -/
+lemma card_exists_le (q : ℕ) (P : (g : G) → ((g : G) → Ω g) → Prop) (ε : G → ℕ)
+    (h : ∀ g ω, (univ.filter fun x => P g (Function.update ω g x)).card * q ≤
+      ε g * Fintype.card (Ω g)) :
+    (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g ω).card * q ≤
       (∑ g, ε g) * Fintype.card ((g : G) → Ω g) := by
-  have hsub : (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g (ω g)) ⊆
-      univ.biUnion fun g => univ.filter fun ω : (g : G) → Ω g => P g (ω g) := by
+  have hsub : (univ.filter fun ω : (g : G) → Ω g => ∃ g, P g ω) ⊆
+      univ.biUnion fun g => univ.filter fun ω : (g : G) → Ω g => P g ω := by
     intro ω hω
     obtain ⟨g, hg⟩ := (mem_filter.1 hω).2
     exact mem_biUnion.2 ⟨g, mem_univ _, mem_filter.2 ⟨mem_univ _, hg⟩⟩
   refine le_trans (Nat.mul_le_mul_right _ ((card_le_card hsub).trans card_biUnion_le)) ?_
   rw [sum_mul, sum_mul]
-  exact sum_le_sum fun g _ => card_coord_le (X := Ω) q (ε g) g (P g) (h g)
+  exact sum_le_sum fun g _ => card_slice_le (X := Ω) q (ε g) g (P g) (h g)
 
 open LogUp
 
 open scoped Classical in
 /-- **Soundness of the block verifier.** The global leaves are the fractions
 `num i / (z − compress α (msg i))`. The verifier draws `(α, z)` and `β` once, then each group
-`g` its own challenges `Ω g` on its own fork, with a prover that sees `(α, z, β)` and the
-group's challenges before each message:
+`g` its own challenges `Ω g` on its own fork. Group `g`'s prover sees `(α, z, β)`, the group's
+challenges before each message and all the other groups' challenges: the forks depend only on
+`(α, z, β)` and the group's index, so a prover can compute every other fork first.
 
 * `Rows g β`: group `g`'s constraints, combined with `β`, vanish on every row of its tables; if
   some table's constraints fail on a row (`¬ RowsOK`), there is a group where few `β` hide it,
@@ -303,11 +338,11 @@ group's challenges before each message:
   true roots;
 * `LocalOK g`: group `g`'s local class balances (true for a group without one);
 * `Acc g αz β ω`: group `g` accepts. It accepts with false roots, a failing row or an
-  unbalanced local class for at most a fraction `ε g / |K|` of `Ω g` (`hgroup`:
-  `Group.group_sound`);
+  unbalanced local class for at most a fraction `ε g / |K|` of `Ω g`, whatever the other
+  groups' challenges (`hgroup`: `Group.group_sound`);
 * `Global αz β ω`: the global balance on all the groups' claimed outputs, which on the true
   roots is the LogUp check on the leaves (`hglobal`, `Gkr.passes_iff_rootsCheck` or, with
-  COMMIT, `Gkr.check_iff_rootsCheck`).
+  COMMIT, `EndToEnd.global_passes`).
 
 If the leaves do not balance, some row fails or some local class does not balance, the block is
 accepted for at most a fraction `((n · L + n) + m + Σ_g ε g) / |K|` of all the challenges. -/
@@ -316,16 +351,16 @@ theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
     (hpoly : ∀ i j, msg i ≠ msg j → msgPoly (msg i) ≠ msgPoly (msg j))
     (RowsOK : Prop) (Rows : G → K → Prop) (m : ℕ)
     (hrows : ¬ RowsOK → ∃ g, (univ.filter (Rows g)).card ≤ m)
-    (LocalOK : G → Prop) (RootsTrue Acc : (g : G) → K × K → K → Ω g → Prop) (ε : G → ℕ)
-    (hgroup : ∀ g αz β, (univ.filter fun ω =>
-        Acc g αz β ω ∧ ¬ (RootsTrue g αz β ω ∧ Rows g β ∧ LocalOK g)).card * Fintype.card K ≤
-      ε g * Fintype.card (Ω g))
+    (LocalOK : G → Prop) (RootsTrue Acc : G → K × K → K → ((g : G) → Ω g) → Prop) (ε : G → ℕ)
+    (hgroup : ∀ g αz β ω, (univ.filter fun x => Acc g αz β (Function.update ω g x) ∧
+        ¬ (RootsTrue g αz β (Function.update ω g x) ∧ Rows g β ∧ LocalOK g)).card *
+          Fintype.card K ≤ ε g * Fintype.card (Ω g))
     (Global : K × K → K → ((g : G) → Ω g) → Prop)
-    (hglobal : ∀ αz β ω, Global αz β ω → (∀ g, RootsTrue g αz β (ω g)) →
+    (hglobal : ∀ αz β ω, Global αz β ω → (∀ g, RootsTrue g αz β ω) →
       Passes num msg αz.1 αz.2)
     (hbad : ¬ (Balanced num msg ∧ RowsOK ∧ ∀ g, LocalOK g)) :
     (univ.filter fun c : (K × K) × K × ((g : G) → Ω g) =>
-        Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g)).card * Fintype.card K ≤
+        Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 c.2.2).card * Fintype.card K ≤
       ((Fintype.card ι * L + Fintype.card ι) + (m + ∑ g, ε g)) *
         (Fintype.card (K × K) * (Fintype.card K * Fintype.card ((g : G) → Ω g))) := by
   -- the `β` that hide a failing row
@@ -339,7 +374,7 @@ theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
   refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun c hc => hc))
     (card_prod_mul_le (Fintype.card K) _ (m + ∑ g, ε g)
     (fun c : (K × K) × (K × ((g : G) → Ω g)) =>
-      Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g))
+      Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 c.2.2)
     (fun αz : K × K => ¬ Balanced num msg ∧ Passes num msg αz.1 αz.2) ?_ fun αz hαz => ?_)
   · -- few `(α, z)` let unbalanced leaves pass
     rw [Fintype.card_prod, ← mul_assoc]
@@ -349,13 +384,13 @@ theorem block_sound [Fintype K] [DecidableEq K] {ι : Type} [Fintype ι] (num : 
     · exact Nat.mul_le_mul_right _ (le_trans (card_filter_mono' fun αz h => h.2)
         (LogUp.card_bad_challenges_le num msg L hlen hpoly hb))
   · refine le_trans (card_prod_mul_le (Fintype.card K) m (∑ g, ε g)
-      (fun x : K × ((g : G) → Ω g) => Global αz x.1 x.2 ∧ ∀ g, Acc g αz x.1 (x.2 g)) B
+      (fun x : K × ((g : G) → Ω g) => Global αz x.1 x.2 ∧ ∀ g, Acc g αz x.1 x.2) B
       (Nat.mul_le_mul_right _ hB) fun β hβ => ?_) (le_of_eq (by rw [Fintype.card_prod]))
     -- some group accepts with a false claim
     refine le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω hω => ?_))
       (card_exists_le (Fintype.card K) (fun g ω => Acc g αz β ω ∧
-        ¬ (RootsTrue g αz β ω ∧ Rows g β ∧ LocalOK g)) ε fun g =>
-          le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun ω h => h)) (hgroup g αz β))
+        ¬ (RootsTrue g αz β ω ∧ Rows g β ∧ LocalOK g)) ε fun g ω =>
+          le_trans (Nat.mul_le_mul_right _ (card_filter_mono' fun x h => h)) (hgroup g αz β ω))
     obtain ⟨hgl, hacc⟩ := hω
     by_contra hall
     push Not at hall

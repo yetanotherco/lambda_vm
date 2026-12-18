@@ -22,7 +22,8 @@ enumeration `e` of the rows (`hown`). Then:
 * `leafSum_eq_of_eq`: with the verifier's columns, the committed table's leaves add up, message
   by message, to those of `countedPushStatic` with multiplicities `m ∘ e`;
 * `static_sound`: so if some message's sum differs from the static provider's, the fixed-column
-  check passes for at most a fraction `n / |K|` of the points `r` (`Fixed.fixed_columns_sound`).
+  check passes for at most a fraction `n / |K|` of the points `r` (`Fixed.fixed_columns_sound`,
+  which `EndToEnd.card_fixed_le` counts in the block's bound).
 
 The sums message by message are all LogUp sees of a provider (`LogUp.Balanced`). So up to
 `n / |K|`, and given WHIR (the values at `r` are the committed extensions), the committed table

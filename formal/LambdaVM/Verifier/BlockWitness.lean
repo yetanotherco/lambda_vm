@@ -34,8 +34,8 @@ those of a Clean witness (`Witness.lean`), the way the block verifier splits the
 one more than the largest arity, `ε_g` each group's bound.
 
 The signs are Rust's (`Witness.lean`), and balance does not depend on them. With COMMIT, the
-verifier's pushes are global leaves too, and `CommitWitness.check_iff_passes` turns the Rust
-check against `owed` into the LogUp check on them.
+verifier's pushes are global leaves too, and `EndToEnd.global_passes` turns the Rust check
+against `owed` into the LogUp check on the global class.
 -/
 
 namespace LambdaVM.Verifier.BlockWitness
@@ -217,12 +217,12 @@ split into the global class and the groups' local classes (`cls`), every channel
 ID and arity below `L`, no component uses Clean's lookups, and the groups' Rust tables cover the
 witness by row and by component with at most `m` constraints each. Each group `g` accepts with
 false global outputs, a failing row or an unbalanced local class for at most a fraction
-`ε g / |K|` of its challenges (`hgroup`, `Group.group_sound`), and on the true roots the global
-check on the claimed outputs is the LogUp check on the global leaves (`hglobal`).
-`EndToEnd.block_e2e` discharges both for the group verifier of `Group.lean`. Then if the
-witness does not satisfy `witness.Constraints` and `witness.Balanced Balance.logUp`, the block
-verifier accepts for at most a fraction `((n · L + n) + m + Σ_g ε g) / |K|` of the challenges,
-`n` the number of global leaves. -/
+`ε g / |K|` of its challenges, whatever the other groups' (`hgroup`, `Group.group_sound`), and
+on the true roots the global check on the claimed outputs is the LogUp check on the global
+leaves (`hglobal`). `EndToEnd.block_e2e` discharges both for the group verifier of
+`Group.lean`. Then if the witness does not satisfy `witness.Constraints` and
+`witness.Balanced Balance.logUp`, the block verifier accepts for at most a fraction
+`((n · L + n) + m + Σ_g ε g) / |K|` of the challenges, `n` the number of global leaves. -/
 theorem witness_block_sound [Fintype K] [DecidableEq K] (busId : String → F)
     (hbus : DistinctBusIds busId ens.channels) (L : ℕ) (hL : ∀ c ∈ ens.channels, c.arity + 1 ≤ L)
     (witness : EnsembleWitness ens) (cls : Fin witness.interactions.length → Option G)
@@ -231,17 +231,18 @@ theorem witness_block_sound [Fintype K] [DecidableEq K] (busId : String → F)
     (rows : (g : G) → (t : Fin (T g)) → (Fin (n g t) → Bool) → Array F)
     (hcover : Covers comp rows witness) (m : ℕ)
     (hm : ∀ g t, (comp g t).operations.constraints.length ≤ m)
-    (RootsTrue Acc : (g : G) → K × K → K → Ω g → Prop) (ε : G → ℕ)
-    (hgroup : ∀ g αz β, (univ.filter fun ω => Acc g αz β ω ∧ ¬ (RootsTrue g αz β ω ∧
-        Rows comp rows g β ∧ Balanced (classNum (K := K) witness cls (some g))
-          (classMsg busId witness cls (some g)))).card * Fintype.card K ≤
+    (RootsTrue Acc : G → K × K → K → ((g : G) → Ω g) → Prop) (ε : G → ℕ)
+    (hgroup : ∀ g αz β ω, (univ.filter fun x => Acc g αz β (Function.update ω g x) ∧
+        ¬ (RootsTrue g αz β (Function.update ω g x) ∧ Rows comp rows g β ∧
+          Balanced (classNum (K := K) witness cls (some g))
+            (classMsg busId witness cls (some g)))).card * Fintype.card K ≤
       ε g * Fintype.card (Ω g))
     (Global : K × K → K → ((g : G) → Ω g) → Prop)
-    (hglobal : ∀ αz β ω, Global αz β ω → (∀ g, RootsTrue g αz β (ω g)) →
+    (hglobal : ∀ αz β ω, Global αz β ω → (∀ g, RootsTrue g αz β ω) →
       Passes (classNum witness cls none) (classMsg busId witness cls none) αz.1 αz.2)
     (hbad : ¬ (witness.Constraints ∧ witness.Balanced Balance.logUp)) :
     (univ.filter fun c : (K × K) × K × ((g : G) → Ω g) =>
-        Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 (c.2.2 g)).card * Fintype.card K ≤
+        Global c.1 c.2.1 c.2.2 ∧ ∀ g, Acc g c.1 c.2.1 c.2.2).card * Fintype.card K ≤
       ((Fintype.card { k // cls k = none } * L + Fintype.card { k // cls k = none }) +
           (m + ∑ g, ε g)) *
         (Fintype.card (K × K) * (Fintype.card K * Fintype.card ((g : G) → Ω g))) := by

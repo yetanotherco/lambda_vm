@@ -524,17 +524,22 @@ Seven more files put the pieces together:
   `((n·L + n) + m + Σ_g ε_g)/|K|`.
 - `EndToEnd.lean`: `witness_block_sound` with every group running
   `Group.lean`'s verifier, so `hgroup` and `hglobal` are theorems
-  (`block_e2e`). The global check is Rust's, against what the tables owe
-  COMMIT for the published bytes (`OutputCheck`, zero with no output); on
-  the true roots it is LogUp on the global class, the verifier's pushes
-  included (`global_passes`). What is left as hypotheses is what the data
-  are: the sides on the cube are the witness's interactions at their slots
-  with `0/1` padding (`Gkr.Placed`, `Chunks.Padded`), the tables' degree,
-  every tree fits in its bin's steps, the verifier publishes `out`
-  (`Publishes`); and WHIR and Fiat-Shamir. `spec_e2e` ends at Clean: for
-  an ensemble sound for `logUpUpTo N` whose heights pass the statement's
-  checks, a public input that fails the ensemble's `Spec` is accepted with
-  at most the same probability (`not_valid_of_not_spec`).
+  (`block_e2e`). Each group's prover also sees the other groups'
+  challenges, since Rust's forks depend only on `(α, z, β)` and the group.
+  The global check is Rust's, against what the tables owe COMMIT for the
+  published bytes (`OutputCheck`, zero with no output); on the true roots
+  it is LogUp on the global class, the verifier's pushes included
+  (`global_passes`). `spec_e2e` ends at Clean: for an ensemble sound for
+  `logUpUpTo N` whose trees have fewer than `p/N` leaves (`leafCount`, which
+  bounds the interactions), a public input that fails the ensemble's `Spec`
+  is accepted with at most the same probability plus `Σ_g rounds_g/|K|`,
+  the fixed-column check (`FixedCheck`, `card_fixed_le`). What is left as
+  hypotheses, when the fixed columns are the verifier's, is what the data
+  are: the prover's data are a Clean witness, its interactions at their
+  slots with `0/1` padding (`Gkr.Placed`, `Chunks.Padded`) and its rows
+  covered by Rust's (`Covers`); the tables' degree; every tree fits in its
+  bin's steps; the verifier publishes `out` (`Publishes`); and WHIR and
+  Fiat-Shamir.
 - `Static.lean`: `Fixed` and `StaticLookupChannel`. Rust commits BITWISE as
   `2^n` rows of fixed columns and a multiplicity column; the model has one
   row of multiplicities (`countedPushStatic`). If the verifier's own columns

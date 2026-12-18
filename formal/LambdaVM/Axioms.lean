@@ -118,12 +118,17 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.Verifier.Ladder.next_of_good
 #print axioms LambdaVM.Verifier.Ladder.ofLeaves_root
 #print axioms LambdaVM.Verifier.Ladder.ladder_steps_sound
+#print axioms LambdaVM.Verifier.Block.card_slice_le
 #print axioms LambdaVM.Verifier.Block.card_exists_le
 #print axioms LambdaVM.Verifier.Group.bin_sound
 #print axioms LambdaVM.Verifier.Group.rest_sound
 #print axioms LambdaVM.Verifier.Group.outs_true
 #print axioms LambdaVM.Verifier.Group.group_sound
 #print axioms LambdaVM.Verifier.EndToEnd.global_passes
+#print axioms LambdaVM.Verifier.EndToEnd.card_fixed_le
+#print axioms LambdaVM.Verifier.EndToEnd.length_le_leafCount
 #print axioms LambdaVM.Verifier.EndToEnd.block_e2e
+#print axioms LambdaVM.Verifier.EndToEnd.interactionsFit_of_length
+#print axioms LambdaVM.Verifier.EndToEnd.goldilocks_leafCount
 #print axioms LambdaVM.Verifier.EndToEnd.not_valid_of_not_spec
 #print axioms LambdaVM.Verifier.EndToEnd.spec_e2e
