@@ -4523,7 +4523,7 @@ pub(crate) mod tests {
 
     /// Positional ROM: bodies ordered by (label, instructions, cells, template bytes); one blake3
     /// digest over every body in that order (label, rows, widths, constant and word cells).
-    fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
+    pub(crate) fn rom_digest(rom: &HashMap<u128, Option<Arc<Body>>>) -> ([u8; 32], Vec<u128>) {
         let ser = |b: &Body| -> Vec<u8> {
             // No label: a template seen first under two labels keeps the first thread's
             // (a race), so the label is a diagnostic, not ROM content.
@@ -4561,7 +4561,7 @@ pub(crate) mod tests {
     /// Writes `rom` to `path` in positional order (`order`, from [`rom_digest`]): per body its
     /// lookup key (u128), label, instruction count, word counts, then per chip rows, width and
     /// cells (constant as a canonical u64, word as u32). Little endian.
-    fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
+    pub(crate) fn save_rom(path: &str, rom: &HashMap<u128, Option<Arc<Body>>>, order: &[u128]) {
         let mut v: Vec<u8> = Vec::new();
         v.extend_from_slice(b"DBROM001");
         v.extend_from_slice(&(order.len() as u64).to_le_bytes());
@@ -4587,7 +4587,7 @@ pub(crate) mod tests {
     }
 
     /// Reads a ROM [`save_rom`] wrote.
-    fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
+    pub(crate) fn load_rom(path: &str) -> HashMap<u128, Option<Arc<Body>>> {
         let d = std::fs::read(path).expect("read the ROM");
         assert_eq!(&d[..8], b"DBROM001", "a ROM file");
         let mut cur = std::io::Cursor::new(&d[8..]);

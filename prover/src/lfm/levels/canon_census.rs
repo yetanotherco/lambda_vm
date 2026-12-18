@@ -2144,6 +2144,14 @@ fn designb_l2_leaf_rom() {
     // The chain and table-term shapes the grid emits (census notes), to name what a block's missed
     // body needs.
     let grid_notes: Mutex<std::collections::BTreeSet<String>> = Mutex::new(Default::default());
+    // `LEAFROM_ROM_IN=<file>`: the grid's ROM from an earlier run's `LEAFROM_ROM_OUT` (the grid is
+    // skipped; the hash sweeps below still run on top of it).
+    let rom_in = std::env::var("LEAFROM_ROM_IN").ok();
+    if let Some(path) = &rom_in {
+        *rom.lock().unwrap() = crate::lfm::designb_host::tests::load_rom(path);
+        println!("LEAFROM grid ROM read from {path}: {} bodies", rom.lock().unwrap().len());
+    }
+    let points: Vec<Point> = if rom_in.is_some() { Vec::new() } else { points };
     let keep_notes = || {
         let n = crate::lfm::designb_host::last_notes();
         grid_notes.lock().unwrap().extend(
@@ -2249,32 +2257,55 @@ fn designb_l2_leaf_rom() {
             });
         }
     });
+    if let (Ok(path), None) = (std::env::var("LEAFROM_ROM_OUT"), &rom_in) {
+        let r = rom.lock().unwrap();
+        let (_, order) = crate::lfm::designb_host::tests::rom_digest(&r);
+        crate::lfm::designb_host::tests::save_rom(&path, &r, &order);
+        println!("LEAFROM grid ROM written to {path}: {} bodies", order.len());
+    }
     // Every BLAKE3 block a leg compresses (its length and flags are the row's immediates): chains
     // of every length to three blocks, with and without the reversed digest, under the leg builder.
     // Under a BLAKE2b hash the same for its transcript squeeze (`blake2b_bytes`, the node-width
     // output, 128-byte blocks: lengths to three blocks).
     if b2 && std::env::var("ROM_B3").map_or(true, |v| v != "0") {
-        for len in 1..=384usize {
-            for rev in [false, true] {
-                let (instrs, marks, _) =
-                    marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
-                        let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
-                        let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
-                        let arena = b.declare_arena(n);
-                        let stream: Vec<_> = (0..n).map(|i| b.hint_felt(arena, i)).collect();
-                        let _ = crate::lfm::edsl::blake2b_bytes(
-                            &mut b,
-                            crate::lfm::edsl::B2_OUTLEN,
-                            &stream,
-                            len,
-                            rev,
-                        );
-                        Ok(b.finish().instrs)
-                    });
-                schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
-                    .unwrap_or_else(|e| panic!("BLAKE2b len {len}: {e}"));
+        // `ROM_B2_MAX` / `ROM_B2_STEP`: the lengths swept (default every length to three blocks).
+        let max: usize = std::env::var("ROM_B2_MAX").map_or(384, |v| v.parse().expect("max"));
+        let step: usize = std::env::var("ROM_B2_STEP").map_or(1, |v| v.parse().expect("step"));
+        let t_b2 = std::time::Instant::now();
+        let lens: Vec<usize> = (1..=max).filter(|l| *l <= 384 || l % step == 0).collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&len) = lens.get(i / 2) else {
+                        break;
+                    };
+                    let rev = i % 2 == 1;
+                    let (instrs, marks, _) =
+                        marked(|| -> Result<Vec<crate::lfm::instr::Instr>, String> {
+                            let mut b = crate::lfm::wlfm_leg::wlfm_leg_builder();
+                            let n = crate::lfm::keccak_host::num_stream_halves(len) as u32;
+                            let arena = b.declare_arena(n);
+                            let stream: Vec<_> = (0..n).map(|i| b.hint_felt(arena, i)).collect();
+                            let _ = crate::lfm::edsl::blake2b_bytes(
+                                &mut b,
+                                crate::lfm::edsl::B2_OUTLEN,
+                                &stream,
+                                len,
+                                rev,
+                            );
+                            Ok(b.finish().instrs)
+                        });
+                    schedule_of_program(instrs, &marks, 0, (0.0, 0.0), &rom, &mask, true)
+                        .unwrap_or_else(|e| panic!("BLAKE2b len {len}: {e}"));
+                });
             }
-        }
+        });
+        println!(
+            "LEAFROM BLAKE2b sweep: lengths to {max} (step {step} past 384) in {:.1}s",
+            t_b2.elapsed().as_secs_f64()
+        );
     }
     if !b2 && std::env::var("ROM_B3").map_or(true, |v| v != "0") {
         for len in 1..=192usize {
