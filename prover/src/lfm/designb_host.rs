@@ -144,6 +144,14 @@ impl Body {
     pub(crate) fn cells(&self) -> usize {
         self.cst.iter().map(|c| c.len()).sum()
     }
+
+    /// A body's size line (a census report): instructions, words, value slots, rows per chip.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "#{} words {} (values from {}) rows {:?}",
+            self.n_instrs, self.n_words, self.val0, self.rows
+        )
+    }
 }
 
 /// One schedule entry: `count` repeats of `body`, word `w` of repeat `q` = `base[w] + q·stride[w]`.
@@ -434,6 +442,17 @@ impl H2 {
 /// any other opens a slot whose word is the address. Slots by first appearance, recorded in `ext`
 /// on the first call; the offsets are part of the body.
 #[allow(clippy::too_many_arguments)]
+/// Keys of the Pack lanes' outside reads in [`relocate`]'s slots (above every address).
+const LANE_KEYS: u64 = u64::MAX;
+
+/// Every Pack lane its own word at every read ([`relocate`]); `DBH_LANE_SHARED=1` keeps
+/// today's rule (a lane shares the word of a cell read before it; the zero cell and release
+/// constants absolute), the A/B arm.
+fn lane_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("DBH_LANE_SHARED").is_ok_and(|v| v == "1"))
+}
+
 fn relocate(
     seg: &[Instr],
     wr: &[u64],
@@ -446,6 +465,12 @@ fn relocate(
 ) -> Vec<Instr> {
     let mut out = seg.to_vec();
     let any = merge_any();
+    // A Pack lane read from outside the body is a word at every read: one word a lane, never
+    // joined into a run and never shared with another lane that reads the same cell (the zero
+    // cell or a release constant included), so a body is the same whichever of its lanes happen
+    // to read one cell (a BLAKE3 block's absorbed lanes depend on the data). Each lane's key in
+    // `slots` is its ordinal below `LANE_KEYS`, so both passes of [`derive`] give it the same word.
+    let mut lanes = 0u64;
     for ins in &mut out {
         // A pack's lanes never join a run: each lane is a word of its own, so a body does not
         // follow where its producers happened to allocate (the BLAKE2b blocks' stream lanes).
@@ -458,6 +483,15 @@ fn relocate(
             let before = std::mem::replace(&mut prev[gi], a);
             x.0 = if wr.binary_search(&a).is_ok() {
                 L0 + dl + (a - a_lo)
+            } else if lone && lane_words() {
+                let key = LANE_KEYS - lanes;
+                lanes += 1;
+                let (k, off) = *slots.entry(key).or_insert_with(|| {
+                    ext.push(a);
+                    ((ext.len() - 1) as u64, 0)
+                });
+                assert!(k < (1 << 18), "outside slots");
+                X0 + dx + k * SPAN + off
             } else if a == 0 || absolute.get(a as usize).copied().unwrap_or(false) {
                 a
             } else {
@@ -879,6 +913,13 @@ pub(crate) fn prep_dump(
     )
 }
 
+#[cfg(test)]
+/// The last schedule's census notes (distinct texts), for a census that collects the shapes a
+/// release grid emits.
+pub(crate) fn last_notes() -> Vec<String> {
+    LAST_NOTES.with(|l| l.borrow().clone())
+}
+
 fn release_mark(marks: &[(usize, &'static str, bool)]) -> Result<usize, String> {
     Ok(marks
         .iter()
@@ -1096,7 +1137,11 @@ fn schedule_of_program_notes(
                         v[0]
                     },
                     note_at(lo)
-                ),
+                ) + &if body.n_instrs <= 6 {
+                    format!(" INSTRS {:?}", &instrs[lo..hi])
+                } else {
+                    String::new()
+                },
             ));
             new_ids.lock().unwrap().push(h);
             r.insert(h, Some(Arc::new(body)));
