@@ -178,10 +178,7 @@ pub(crate) fn check_out(key: &ProgramKey) -> Option<CachedProgram> {
     // program now (freed beside), not at this proof's check-in: the old leaf program no longer
     // sits beside the new one while the new one is emitted, set up and executed (the coordinator's
     // transient peak).
-    if max_cached() == 1
-        && !evict_old()
-        && !map.get(key).is_some_and(|e| matches!(e.slot, Slot::In(_)))
-    {
+    if max_cached() == 1 && !map.get(key).is_some_and(|e| matches!(e.slot, Slot::In(_))) {
         let others: Vec<ProgramKey> = map
             .iter()
             .filter(|(k, e)| *k != key && matches!(e.slot, Slot::In(_)))
@@ -206,10 +203,6 @@ pub(crate) fn check_out(key: &ProgramKey) -> Option<CachedProgram> {
 /// `program` (compiled for `key`) put in the cache, replacing what it held.
 pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     if !on() {
-        return;
-    }
-    if max_cached() == 1 && keep_none() {
-        drop_beside(vec![cached]);
         return;
     }
     let mut evicted = Vec::new();
@@ -239,25 +232,11 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     drop_beside(evicted);
 }
 
-/// Design A12 (A/B word, dies after its A/B): `ZF_A12_KEEP=0` keeps no leaf program and no join
-/// on the two-leaf route (a first visit never hits them; the coordinator's peak).
-pub(crate) fn keep_none() -> bool {
-    static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *NONE.get_or_init(|| std::env::var("ZF_A12_KEEP").is_ok_and(|v| v == "0"))
-}
-
-/// Design A12 (A/B word, dies after its A/B): `ZF_A12_EVICT_OLD=1` keeps A11's eviction (in
-/// line, at check-in; the join's at its check-in).
-pub(crate) fn evict_old() -> bool {
-    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OLD.get_or_init(|| std::env::var("ZF_A12_EVICT_OLD").is_ok_and(|v| v == "1"))
-}
-
 /// Design A12: what a cache evicts is freed on a thread of its own, not on the proof's line (a
 /// leaf program with its setup and prebuild is about 5.7 GiB; the cap of one cost about 0.2 s a
 /// block on Box B when freed in line, just before the leaf's prove).
 pub(crate) fn drop_beside<T: Send + 'static>(evicted: Vec<T>) {
-    if evicted.is_empty() || evict_old() {
+    if evicted.is_empty() {
         return;
     }
     let spawned = std::thread::Builder::new()

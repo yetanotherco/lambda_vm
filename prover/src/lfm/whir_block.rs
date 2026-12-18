@@ -3097,16 +3097,13 @@ impl WhirBlockPlan {
             .find(|&g| !matches!(classes.get(g).copied().flatten(), Some('K' | 'C')))
             .unwrap_or(self.groups.len());
         // Design A12: a leaf whose cuts are known walks its groups at once (the carrier waits for
-        // its cuts: estimated from the plan's costs, they come at once).
+        // its cuts: estimated from the plan's costs, they come at once). Box B, 13 first-visit
+        // blocks against A11's serial walk: 1.29x -> 1.18-1.21x ordinary (out-designA12.md).
         #[cfg(feature = "parallel")]
-        let pwalk = match a12_pwalk() {
-            "0" => None,
-            "leaf1" if k == CARRIER => None,
-            _ => match peek() {
-                Some(c) => Some(c),
-                None if k == CARRIER => Some(wait()?),
-                None => None,
-            },
+        let pwalk = match peek() {
+            Some(c) => Some(c),
+            None if k == CARRIER => Some(wait()?),
+            None => None,
         }
         .filter(|c| k + 1 < c.len() && c[k] == first);
         #[cfg(not(feature = "parallel"))]
@@ -3125,38 +3122,38 @@ impl WhirBlockPlan {
             )?;
             known = Some(c);
         } else {
-        emit_leaf_over_until(
-            &mut b,
-            self,
-            &all,
-            k == CARRIER,
-            false,
-            LeafChecks::ALL,
-            Some(&mut marks),
-            &mut |g| {
-                if known.is_none() {
-                    known = peek();
-                }
-                if known.is_none() && g >= bound {
-                    match wait() {
-                        Ok(c) => known = Some(c),
-                        Err(e) => {
-                            failed = Some(e);
-                            return true;
+            emit_leaf_over_until(
+                &mut b,
+                self,
+                &all,
+                k == CARRIER,
+                false,
+                LeafChecks::ALL,
+                Some(&mut marks),
+                &mut |g| {
+                    if known.is_none() {
+                        known = peek();
+                    }
+                    if known.is_none() && g >= bound {
+                        match wait() {
+                            Ok(c) => known = Some(c),
+                            Err(e) => {
+                                failed = Some(e);
+                                return true;
+                            }
                         }
                     }
-                }
-                match &known {
-                    Some(c) => {
-                        if g > c[k + 1] {
-                            walked_past = true;
+                    match &known {
+                        Some(c) => {
+                            if g > c[k + 1] {
+                                walked_past = true;
+                            }
+                            g >= c[k + 1]
                         }
-                        g >= c[k + 1]
+                        None => false,
                     }
-                    None => false,
-                }
-            },
-        )?;
+                },
+            )?;
         }
         if let Some(e) = failed {
             return Err(e);
@@ -3182,11 +3179,11 @@ impl WhirBlockPlan {
         #[allow(unused_mut)]
         let mut source = b.finish();
         let walk_s = t_walk.elapsed().as_secs_f64();
-        // Design A12 (`ZF_A12_PWALK=check`): the serial walk beside, compared; the serial one
-        // kept when they differ. The carrier's is a whole walk (no marks: the store is not
+        // Design A12 (`ZF_A12_CHECK=1`): the serial walk beside, compared; the serial one kept
+        // when they differ. The carrier's is a whole walk (no marks: the store is not
         // entered twice), so it checks the stamped groups too.
         #[cfg(feature = "parallel")]
-        if pwalked && a12_pwalk() == "check" {
+        if pwalked && a12_check() {
             let mut b2 = self.leaf_builder();
             let mut marks2 = LeafMarks::default();
             emit_leaf_over(
@@ -3208,17 +3205,13 @@ impl WhirBlockPlan {
                 i
             };
             let mut mult_only = 0usize;
-            let first_diff = source
-                .instrs
-                .iter()
-                .zip(&s2.instrs)
-                .position(|(x, y)| {
-                    x != y && {
-                        let other = zeroed(x) != zeroed(y);
-                        mult_only += usize::from(!other);
-                        other
-                    }
-                });
+            let first_diff = source.instrs.iter().zip(&s2.instrs).position(|(x, y)| {
+                x != y && {
+                    let other = zeroed(x) != zeroed(y);
+                    mult_only += usize::from(!other);
+                    other
+                }
+            });
             let equal = first_diff.is_none()
                 && source.instrs.len() == s2.instrs.len()
                 && source.num_addrs == s2.num_addrs
@@ -3233,7 +3226,11 @@ impl WhirBlockPlan {
                 if equal { "EQUAL" } else { "DIFFER" },
                 source.instrs.len(),
                 s2.instrs.len(),
-                first_diff.map(|i| (i, format!("{:?}", source.instrs[i]), format!("{:?}", s2.instrs[i]))),
+                first_diff.map(|i| (
+                    i,
+                    format!("{:?}", source.instrs[i]),
+                    format!("{:?}", s2.instrs[i])
+                )),
                 source.num_addrs,
                 s2.num_addrs,
                 source.read_counts == s2.read_counts,
@@ -3268,7 +3265,7 @@ impl WhirBlockPlan {
         // ([`take_a12_setup`]).
         #[cfg(feature = "parallel")]
         #[allow(unused_mut)]
-        let mut program = if pwalked && a12_setup_beside() && !super::xstore::check() {
+        let mut program = if pwalked && !super::xstore::check() {
             let pieces = super::levels::level1_arena_pieces(&marks.arena_ends);
             let (program, setup) = super::compiler::compile_parallel_beside(
                 source,
@@ -6355,12 +6352,12 @@ fn a12_relocate(instr: &mut super::instr::Instr, front_end: u64, delta: u64, at0
     }
 }
 
-/// Design A12 (PoC, `ZF_A12_PWALK`, default on; `0` = the serial walk, `check` = both, compared):
-/// whether a non-carrier leaf's groups are walked in parallel.
+/// Design A12 (`ZF_A12_CHECK=1`): a leaf walked at once is also walked serially and compared
+/// (and its setup made beside the compile against the one made after it).
 #[cfg(feature = "parallel")]
-pub(crate) fn a12_pwalk() -> &'static str {
-    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    MODE.get_or_init(|| std::env::var("ZF_A12_PWALK").unwrap_or_else(|_| "1".into()))
+pub(crate) fn a12_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_A12_CHECK").is_ok_and(|v| v == "1"))
 }
 
 /// ★ Design A12: [`emit_leaf_over`] with its groups walked at once, each on a builder of its own:
@@ -6372,7 +6369,7 @@ pub(crate) fn a12_pwalk() -> &'static str {
 /// (stamped, or walked there, while the other groups walk), and the rest are moved in between.
 /// Sound to do because a route-2 group reads only the front's cells and its own (its constants
 /// live in a pool of its own, [`LfmBuilder::set_site_consts`]); the program is the serial walk's
-/// instruction for instruction, which `ZF_A12_PWALK=check` compares. Refused when a group
+/// instruction for instruction, which `ZF_A12_CHECK=1` compares. Refused when a group
 /// publishes, declares an arena or the front differs on a group's builder.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
@@ -6496,7 +6493,10 @@ fn emit_leaf_over_parallel(
                 let delta = a0 - front_end;
                 moves.push((delta, at, tag0));
                 outputs.extend(w.outputs.iter().map(|&(x, y)| {
-                    (a12_shift(x, front_end, delta), a12_shift(y, front_end, delta))
+                    (
+                        a12_shift(x, front_end, delta),
+                        a12_shift(y, front_end, delta),
+                    )
                 }));
                 a0 += w.reads.len() as u64;
                 i0 += w.instrs.len();
@@ -6539,7 +6539,10 @@ fn emit_leaf_over_parallel(
                     .outputs
                     .iter()
                     .map(|&(x, y)| {
-                        (a12_shift(x, front_end, delta), a12_shift(y, front_end, delta))
+                        (
+                            a12_shift(x, front_end, delta),
+                            a12_shift(y, front_end, delta),
+                        )
                     })
                     .collect();
                 super::xstore::group_walked(b, g, start, at, &outs);
@@ -6609,13 +6612,6 @@ thread_local! {
 #[cfg(feature = "parallel")]
 pub(crate) fn take_a12_setup() -> Option<super::executor::PiecedSetup> {
     A12_SETUP.with(|c| c.borrow_mut().take())
-}
-
-/// Design A12 (A/B word, dies after its A/B): `ZF_A12_SETUP=0` makes the setup after the compile.
-#[cfg(feature = "parallel")]
-fn a12_setup_beside() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ZF_A12_SETUP").map_or(true, |v| v != "0"))
 }
 
 /// Design A: the instruction ends of the last closed program's parts (front, each group, tail)
