@@ -175,6 +175,175 @@ pub(crate) struct Schedule {
 }
 
 pub(crate) type Rom = Mutex<HashMap<u128, Option<Arc<Body>>>>;
+
+/// Key-completeness audit (test builds, `DBH_KEY_AUDIT=1`): for every scope that states a census
+/// note (a table term's shape, a shift claim's, a weight column's fill), the scope's composite key
+/// (its leaves' bodies in order), aggregated per (label, note) over every statement scheduled in
+/// the process. A (label, note) with one composite key everywhere is a scope whose bodies the
+/// note alone determines; several mean the note lacks a field.
+#[cfg(test)]
+pub(crate) mod key_audit {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    thread_local! {
+        /// The last emission's notes by scope node (node 0 = the root, then one node per enter
+        /// mark in order), taken by the next [`record`].
+        static NODE_NOTES: std::cell::RefCell<Option<Vec<Option<String>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DBH_KEY_AUDIT").is_ok_and(|v| v == "1"))
+    }
+
+    /// Per composite key: (instances, the first instance's leaves as (label, body)).
+    type Variants = HashMap<u128, (u64, Vec<(&'static str, u128)>)>;
+    #[allow(clippy::type_complexity)]
+    static AUDIT: Mutex<Option<HashMap<(&'static str, String), Variants>>> = Mutex::new(None);
+
+    /// Ties each census note of the last emission to the innermost scope open when it was stated.
+    pub(crate) fn set_node_notes(marks: &[(usize, &'static str, bool)]) {
+        let notes = super::hook::NOTE_SCOPES.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        if !on() {
+            return;
+        }
+        let enters = marks.iter().filter(|m| m.2).count();
+        let mut by_node: Vec<Option<String>> = vec![None; enters + 1];
+        let mut put = |node: usize, text: &str| {
+            let slot = &mut by_node[node];
+            *slot = Some(match slot.take() {
+                Some(t) => format!("{t} ; {text}"),
+                None => text.to_string(),
+            });
+        };
+        let mut stack = vec![0usize];
+        let mut next_id = 1usize;
+        let mut k = 0usize;
+        for (i, &(_, _, enter)) in marks.iter().enumerate() {
+            while k < notes.len() && notes[k].0 == i {
+                put(*stack.last().unwrap(), &notes[k].1);
+                k += 1;
+            }
+            if enter {
+                stack.push(next_id);
+                next_id += 1;
+            } else if stack.len() > 1 {
+                stack.pop();
+            }
+        }
+        while k < notes.len() {
+            put(*stack.last().unwrap(), &notes[k].1);
+            k += 1;
+        }
+        NODE_NOTES.with(|n| *n.borrow_mut() = Some(by_node));
+    }
+
+    /// Records the noted scopes of one scheduled program (`labels` and `keyed` per node, `per`
+    /// the leaves' bodies).
+    pub(crate) fn record(
+        labels: &[&'static str],
+        keyed: &[(usize, usize, u128)],
+        per: &[(u128, Vec<u64>)],
+        rom: &super::Rom,
+    ) {
+        let Some(notes) = NODE_NOTES.with(|n| n.borrow_mut().take()) else {
+            return;
+        };
+        if notes.len() != labels.len() || notes.len() != keyed.len() {
+            return;
+        }
+        let mut local: HashMap<(&'static str, String), HashMap<u128, (u64, usize, usize)>> =
+            HashMap::new();
+        for (id, note) in notes.iter().enumerate().skip(1) {
+            let Some(note) = note else { continue };
+            let (a, b, h) = keyed[id];
+            local
+                .entry((labels[id], note.clone()))
+                .or_default()
+                .entry(h)
+                .or_insert((0, a, b))
+                .0 += 1;
+        }
+        let r = rom.lock().unwrap();
+        let mut g = AUDIT.lock().unwrap();
+        let g = g.get_or_insert_with(HashMap::new);
+        for (k, vs) in local {
+            let gv = g.entry(k).or_default();
+            for (h, (n, a, b)) in vs {
+                gv.entry(h)
+                    .or_insert_with(|| {
+                        (
+                            0,
+                            per[a..b]
+                                .iter()
+                                .map(|p| {
+                                    (
+                                        r.get(&p.0)
+                                            .and_then(|x| x.as_ref())
+                                            .map_or("?", |x| x.label),
+                                        p.0,
+                                    )
+                                })
+                                .collect(),
+                        )
+                    })
+                    .0 += n;
+            }
+        }
+    }
+
+    /// Prints the audit: per label, the (label, note) keys with one composite key and with several;
+    /// then each key with several, its variants and where the first two first differ.
+    pub(crate) fn report() {
+        let g = AUDIT.lock().unwrap();
+        let Some(g) = g.as_ref() else {
+            println!("DBH KEY AUDIT: nothing recorded (DBH_KEY_AUDIT=1 not set?)");
+            return;
+        };
+        let mut per_label: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+        for ((l, _), v) in g {
+            let e = per_label.entry(l).or_default();
+            if v.len() == 1 {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+        let bad: usize = per_label.values().map(|x| x.1).sum();
+        println!(
+            "DBH KEY AUDIT: {} (label, note) keys, {} with one body, {bad} with several | per label (one, several): {:?}",
+            g.len(),
+            g.len() - bad,
+            per_label
+        );
+        let mut keys: Vec<_> = g.iter().filter(|(_, v)| v.len() > 1).collect();
+        keys.sort_by(|a, b| (a.0.0, &a.0.1).cmp(&(b.0.0, &b.0.1)));
+        for ((label, note), vs) in keys {
+            let mut vv: Vec<_> = vs.values().collect();
+            vv.sort_by_key(|v| std::cmp::Reverse(v.0));
+            let (a, b) = (&vv[0].1, &vv[1].1);
+            let first_diff = a
+                .iter()
+                .zip(b.iter())
+                .position(|(x, y)| x.1 != y.1)
+                .unwrap_or(a.len().min(b.len()));
+            let at = |v: &Vec<(&'static str, u128)>| -> &'static str {
+                v.get(first_diff).map_or("(end)", |x| x.0)
+            };
+            println!(
+                "DBH KEY SEVERAL {label} <{note}>: {} variants, instances {:?} | leaves {:?} | first difference at leaf {first_diff}: {} vs {}",
+                vv.len(),
+                vv.iter().map(|v| v.0).take(8).collect::<Vec<_>>(),
+                vv.iter().map(|v| v.1.len()).take(8).collect::<Vec<_>>(),
+                at(a),
+                at(b)
+            );
+        }
+    }
+}
+
 /// Scopes larger than this are always cut (never one body).
 const NODE_CAP: usize = 2_000_000;
 
@@ -730,11 +899,13 @@ fn emit(
     hook::N.with(|n| n.set(0));
     hook::MARKS.with(|m| m.borrow_mut().clear());
     hook::NOTES.with(|m| m.borrow_mut().clear());
+    hook::NOTE_SCOPES.with(|m| m.borrow_mut().clear());
     let r = plan.emit_closed_block_parts(&mut b, |_, _| Ok(()));
     hook::ON.with(|o| o.set(false));
     r?;
     let counted = hook::N.with(|n| n.get());
     let marks = hook::MARKS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    key_audit::set_node_notes(&marks);
     if counted != b.emitted() || b.instrs().len() != b.emitted() {
         return Err("census count differs from the emitted program".into());
     }
@@ -824,6 +995,7 @@ pub(crate) fn schedule_range_leaves(
         let (program, census) = super::cluster_levels::range_leaf_census(&plan, leaf)?;
         let release_pos = release_mark(&census)?;
         hook::NOTES.with(|m| m.borrow_mut().clear());
+        hook::NOTE_SCOPES.with(|m| m.borrow_mut().clear());
         out.push(schedule_of_program_notes(
             program.instrs,
             &census,
@@ -1271,6 +1443,13 @@ fn schedule_of_program_notes(
             (a, b, h.fin())
         })
         .collect();
+    #[cfg(test)]
+    key_audit::record(
+        &nodes.iter().map(|n| n.label).collect::<Vec<_>>(),
+        &keyed,
+        &per,
+        rom,
+    );
     // Entries. Hierarchical (transposed): a run of sibling scopes with one key is laid out position
     // by position, one entry per position over the run (count = run length, segment stride = the
     // scope's leaves); everything else is cut into runs of one body with affine words.
@@ -2672,6 +2851,32 @@ pub(crate) mod tests {
             return (f.statement, Some(map));
         }
         (statement_of(path), None)
+    }
+
+    /// A job's statement in two-card form: a range file's own statement, or a one-card file's
+    /// statement with its DECODE group in the order the two-card files state their terminal
+    /// range's page group ([`two_card_groups`]; the table names from the statement's counts, as
+    /// the verifier derives them).
+    fn two_card_statement(
+        elf: &[u8],
+        path: &std::path::Path,
+    ) -> crate::block_whir::OwnedBlockStatement {
+        let (mut st, map) = statement_and_map(path);
+        if map.is_some() {
+            return st;
+        }
+        let format = crate::block_whir::BlockFormat::DEFAULT;
+        let parsed = executor::elf::Elf::load(elf).expect("elf");
+        let counts = crate::block_whir::frame_counts(
+            st.view(),
+            &mut || crate::tables::trace_builder::Traces::page_configs_from_elf(&parsed),
+            &format,
+            &mut |_| {},
+        )
+        .expect("frame counts");
+        let names = crate::table_names(&counts.families(&st.table_counts));
+        st.groups = two_card_groups(std::mem::take(&mut st.groups), &names);
+        st
     }
 
     /// A job's level-1 programs scheduled against `rom`: a one-card file's closed level 1, or a
@@ -4488,6 +4693,159 @@ pub(crate) mod tests {
         )
     }
 
+    /// The sweep's prepared roots (`R <hex>`) and closed-pool constants (`C <4 words> <site>`),
+    /// one a line, so a closure run can load them beside `DBH_ROM_IN`.
+    fn save_key(
+        path: &str,
+        roots: &[Vec<u8>],
+        consts: &std::collections::BTreeMap<[u64; 4], String>,
+    ) {
+        let mut s = String::new();
+        for r in roots {
+            s.push_str(&format!("R {}\n", hex(r)));
+        }
+        for (k, at) in consts {
+            s.push_str(&format!("C {} {} {} {} {at}\n", k[0], k[1], k[2], k[3]));
+        }
+        std::fs::write(path, s).expect("write the key");
+    }
+
+    fn load_key(path: &str) -> (Vec<Vec<u8>>, std::collections::BTreeMap<[u64; 4], String>) {
+        let text = std::fs::read_to_string(path).expect("the key file");
+        let (mut roots, mut consts) = (Vec::new(), std::collections::BTreeMap::new());
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            match f[0] {
+                "R" => roots.push(
+                    (0..f[1].len() / 2)
+                        .map(|i| u8::from_str_radix(&f[1][2 * i..2 * i + 2], 16).unwrap())
+                        .collect(),
+                ),
+                "C" => {
+                    let k: [u64; 4] = core::array::from_fn(|i| f[1 + i].parse().unwrap());
+                    consts.insert(k, f.get(5).unwrap_or(&"").to_string());
+                }
+                _ => {}
+            }
+        }
+        (roots, consts)
+    }
+
+    /// Pool-read audit (`DBH_POOL_AUDIT=1`): per constant call site, over every statement the
+    /// process emits (the sweep and the closure), the pool values it hit (an absolute read in its
+    /// body), the values the closed pool lacked (fresh rows), and how many distinct per-statement
+    /// value sets it saw. A site whose set varies between statements and that hits the pool reads
+    /// a per-statement value through the pool: its body follows the value.
+    fn pool_audit_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("DBH_POOL_AUDIT").is_ok_and(|v| v == "1"))
+    }
+
+    #[derive(Default)]
+    struct SiteAgg {
+        hits: std::collections::BTreeSet<[u64; 4]>,
+        misses: std::collections::BTreeSet<[u64; 4]>,
+        stmts: u64,
+        /// Statements where the site both hit and missed.
+        mixed: u64,
+        /// Distinct per-statement (value, missed) sets, by fingerprint.
+        sets: std::collections::HashSet<u64>,
+        /// Distinct per-statement hit sets, by fingerprint.
+        hit_sets: std::collections::HashSet<u64>,
+    }
+
+    type Site = (&'static str, u32, u32);
+    static POOL_AUDIT: Mutex<Option<HashMap<Site, SiteAgg>>> = Mutex::new(None);
+
+    fn pool_audit_add(log: &[super::super::builder::ConstLogEntry]) {
+        use std::hash::{Hash, Hasher};
+        let mut per: HashMap<Site, std::collections::BTreeSet<([u64; 4], bool)>> = HashMap::new();
+        for (at, key, miss) in log {
+            per.entry((at.file(), at.line(), at.column()))
+                .or_default()
+                .insert((*key, *miss));
+        }
+        let mut g = POOL_AUDIT.lock().unwrap();
+        let g = g.get_or_insert_with(HashMap::new);
+        for (site, set) in per {
+            let a = g.entry(site).or_default();
+            a.stmts += 1;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            set.hash(&mut h);
+            a.sets.insert(h.finish());
+            let mut hh = std::collections::hash_map::DefaultHasher::new();
+            let mut any_hit = false;
+            let mut any_miss = false;
+            for (k, miss) in &set {
+                if *miss {
+                    any_miss = true;
+                    if a.misses.len() < 4096 {
+                        a.misses.insert(*k);
+                    }
+                } else {
+                    any_hit = true;
+                    k.hash(&mut hh);
+                    if a.hits.len() < 4096 {
+                        a.hits.insert(*k);
+                    }
+                }
+            }
+            a.hit_sets.insert(hh.finish());
+            if any_hit && any_miss {
+                a.mixed += 1;
+            }
+        }
+    }
+
+    fn pool_word(k: &[u64; 4]) -> String {
+        if k[1..] == [0, 0, 0] {
+            format!("{}", k[0])
+        } else {
+            format!("[{:#x},{:#x},{:#x},{:#x}]", k[0], k[1], k[2], k[3])
+        }
+    }
+
+    /// Prints the pool-read audit: every site that saw more than one value, the sites whose
+    /// per-statement hit set varies first.
+    fn pool_audit_report() {
+        let g = POOL_AUDIT.lock().unwrap();
+        let Some(g) = g.as_ref() else {
+            println!("DBH POOL AUDIT: nothing recorded (DBH_POOL_AUDIT=1 not set?)");
+            return;
+        };
+        let mut sites: Vec<(&Site, &SiteAgg)> = g
+            .iter()
+            .filter(|(_, a)| a.hits.len() + a.misses.len() > 1)
+            .collect();
+        sites.sort_by_key(|(s, a)| (std::cmp::Reverse(a.hit_sets.len()), s.0, s.1, s.2));
+        let varying = sites.iter().filter(|(_, a)| a.hit_sets.len() > 1).count();
+        let mixed = sites.iter().filter(|(_, a)| a.mixed > 0).count();
+        println!(
+            "DBH POOL AUDIT: {} call sites, {} saw more than one value, {varying} with a per-statement hit set that varies, \
+             {mixed} that both hit and missed in one statement",
+            g.len(),
+            sites.len()
+        );
+        for (s, a) in sites {
+            let hits: Vec<String> = a.hits.iter().take(24).map(pool_word).collect();
+            let misses: Vec<String> = a.misses.iter().take(6).map(pool_word).collect();
+            println!(
+                "DBH POOL SITE {}:{}:{} stmts {} sets {} hit-sets {} mixed {} | hits {} {:?} | misses {} {:?}",
+                s.0.rsplit('/').next().unwrap_or(""),
+                s.1,
+                s.2,
+                a.stmts,
+                a.sets.len(),
+                a.hit_sets.len(),
+                a.mixed,
+                a.hits.len(),
+                hits,
+                a.misses.len(),
+                misses
+            );
+        }
+    }
+
     /// Runs `f` with the builder's constant log on; returns its result and every constant the
     /// pool lacked (value, call site).
     fn with_const_log<T>(f: impl FnOnce() -> T) -> (T, Vec<([u64; 4], String)>) {
@@ -4497,6 +4855,9 @@ pub(crate) mod tests {
         let log = CONST_LOG
             .with(|l| l.borrow_mut().take())
             .unwrap_or_default();
+        if pool_audit_on() {
+            pool_audit_add(&log);
+        }
         let mut seen = std::collections::HashSet::new();
         let misses = log
             .into_iter()
@@ -4763,10 +5124,20 @@ pub(crate) mod tests {
         let (ok, refused, roots, consts) = match std::env::var("DBH_ROM_IN") {
             Ok(path) => {
                 *rom.lock().unwrap() = load_rom(&path);
-                (0, 0, Vec::new(), Default::default())
+                // `DBH_KEY_IN`: the sweep's prepared roots and constants `DBH_KEY_OUT` wrote.
+                match std::env::var("DBH_KEY_IN") {
+                    Ok(k) => {
+                        let (r, c) = load_key(&k);
+                        (0, 0, r, c)
+                    }
+                    Err(_) => (0, 0, Vec::new(), Default::default()),
+                }
             }
             Err(_) => build_release_rom(&elf, &rom, &mask, workers, &heights, &blocks),
         };
+        if let Ok(path) = std::env::var("DBH_KEY_OUT") {
+            save_key(&path, &roots, &consts);
+        }
         // The enumerated release constant list: today's list and every constant the sweep's
         // emissions asked for that the pool lacked (the closed pool's fresh rows).
         let today: std::collections::BTreeSet<[u64; 4]> = super::super::l1_release::release_words()
@@ -4891,6 +5262,16 @@ pub(crate) mod tests {
         }
         // Closure on every job.
         let dump = std::env::var("DBH_DUMP").is_ok_and(|v| v == "1");
+        let cuts: Vec<String> = std::env::var("DBH_CUTS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cut_out: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
         let tested = run_jobs(&jobs, workers, &|block, elf, path| {
             let local: Rom = Mutex::new(frozen.clone());
             let ((ds, prep), misses) = with_const_log(|| close_job(elf, path, &local, &mask));
@@ -4926,8 +5307,71 @@ pub(crate) mod tests {
             if !d.new_detail.is_empty() {
                 println!("DBH RELNEW {block}: {}", d.new_detail.join(" | "));
             }
+            // `DBH_CUTS`: the job's two-card form under each named cut, every range leaf closed
+            // against the frozen ROM (a fresh copy per cut).
+            for cut in &cuts {
+                let st2 = two_card_statement(elf, path);
+                let n = st2.groups.len();
+                if n < 2 {
+                    println!("DBH CUT {block} {cut}: one group, no two-card form");
+                    continue;
+                }
+                let c = match cut.as_str() {
+                    "half" => n / 2,
+                    "last" => n - 1,
+                    x => x.parse::<usize>().expect("a cut").clamp(1, n - 1),
+                };
+                let bytes: Vec<u8> = (0..n).map(|g| u8::from(g >= c)).collect();
+                let map = super::super::cluster_levels::LeafMap::decode(&bytes, n).expect("map");
+                let local2: Rom = Mutex::new(frozen.clone());
+                let (r, misses2) =
+                    with_const_log(|| schedule_range_leaves(elf, &st2, &map, &local2, &mask));
+                match r.and_then(|(ds, _)| merge_derived(ds)) {
+                    Ok(d2) => {
+                        let r2 = PREP_ROOTS.with(|r| r.borrow().clone());
+                        let roots_in2 = r2.iter().all(|x| roots.contains(x));
+                        let out2 = misses2
+                            .iter()
+                            .filter(|m| !enumerated.contains(&m.0))
+                            .count();
+                        let ok = d2.new_instrs == 0 && roots_in2 && out2 == 0;
+                        println!(
+                            "DBH CUT {block} {cut}@{c}/{n}: new {} ({} instrs) | roots in key {roots_in2} | constants outside {out2} | {}{}",
+                            d2.new_bodies,
+                            d2.new_instrs,
+                            by_label(&d2.new_by, 8),
+                            if ok { " CLOSED" } else { " MISS" }
+                        );
+                        if !d2.new_detail.is_empty() {
+                            println!("DBH CUTNEW {block} {cut}: {}", d2.new_detail.join(" | "));
+                        }
+                        cut_out.lock().unwrap().push((cut.clone(), ok));
+                    }
+                    Err(e) => {
+                        let line: String =
+                            e.lines().next().unwrap_or("").chars().take(200).collect();
+                        println!("DBH CUT {block} {cut}@{c}/{n}: refused: {line}");
+                        cut_out.lock().unwrap().push((cut.clone(), false));
+                    }
+                }
+            }
             (block, d.new_instrs, roots_in, outside.len())
         });
+        for cut in &cuts {
+            let v = cut_out.lock().unwrap();
+            let all = v.iter().filter(|x| &x.0 == cut).count();
+            let ok = v.iter().filter(|x| &x.0 == cut && x.1).count();
+            println!(
+                "DBH CUT SUMMARY {cut}: {ok} / {all} close (bodies, roots and constants){}",
+                if ok == all { " PASS" } else { " FAIL" }
+            );
+        }
+        if pool_audit_on() {
+            pool_audit_report();
+        }
+        if key_audit::on() {
+            key_audit::report();
+        }
         let n = tested.len();
         let zero = tested.iter().filter(|t| t.1 == 0).count();
         let mut ni: Vec<f64> = tested.iter().map(|t| t.1 as f64).collect();

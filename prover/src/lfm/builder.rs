@@ -1443,13 +1443,21 @@ pub(crate) mod census_hook {
             RefCell::new(std::collections::HashMap::new());
         /// Census notes: (instruction position, text), e.g. a table term's shape.
         pub(crate) static NOTES: RefCell<Vec<(usize, String)>> = const { RefCell::new(Vec::new()) };
+        /// Census notes by owner: (scope marks recorded so far, text). The owner of a note is the
+        /// innermost scope open after that many marks (key-completeness audit).
+        #[cfg(test)]
+        pub(crate) static NOTE_SCOPES: RefCell<Vec<(usize, String)>> =
+            const { RefCell::new(Vec::new()) };
     }
     #[inline(always)]
     pub(crate) fn note(_f: impl FnOnce() -> String) {
         #[cfg(test)]
         if ON.with(|o| o.get()) {
             let at = N.with(|n| n.get());
-            NOTES.with(|m| m.borrow_mut().push((at, _f())));
+            let text = _f();
+            let marks = MARKS.with(|m| m.borrow().len());
+            NOTE_SCOPES.with(|m| m.borrow_mut().push((marks, text.clone())));
+            NOTES.with(|m| m.borrow_mut().push((at, text)));
         }
     }
     pub(crate) fn affine_zero(zero: bool) {
