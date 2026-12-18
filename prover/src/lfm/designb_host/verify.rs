@@ -359,7 +359,7 @@ pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<
     use super::W_LOCAL;
     let w0 = super::W_EXT0 as usize;
     let wl = W_LOCAL as usize;
-    let entries = &sched.entries;
+    let entries = sched.entries()?;
     // Each entry's facts (a change of template is one map lookup), its exactness and words.
     const CHUNK: usize = 1 << 12;
     let facts: Vec<&Facts> = entries
@@ -647,19 +647,41 @@ impl LeafSchedule {
 /// plan, leaf ranges); and under the walk its units as records at their interfaces (the
 /// evaluation then takes each record's inner sums once, [`super::sched2::units`]).
 pub(crate) struct EntrySchedule {
+    /// Empty under the walk's units: made on first use ([`Self::entries`]), off the shape's path.
     pub(crate) entries: Vec<Entry>,
     pub(crate) leaves: usize,
     pub(crate) units: Vec<(usize, usize)>,
     #[cfg(feature = "canon-tiers")]
     pub(crate) v2: Option<super::sched2::units::V2>,
+    #[cfg(feature = "canon-tiers")]
+    pub(crate) lazy: OnceLock<Result<Vec<Entry>, String>>,
 }
 
 impl EntrySchedule {
+    /// The schedule's entries: as made, or under the walk's units made from the walk once.
+    pub(crate) fn entries(&self) -> Result<&[Entry], String> {
+        #[cfg(feature = "canon-tiers")]
+        if self.entries.is_empty()
+            && let Some(v) = &self.v2
+        {
+            return self
+                .lazy
+                .get_or_init(|| v.walk_entries(rayon::current_num_threads()))
+                .as_deref()
+                .map_err(Clone::clone);
+        }
+        Ok(&self.entries)
+    }
+
     /// Level 1's rows by chip over the schedule: each entry's template's rows times its repeats
     /// (checked arithmetic). Level 1's shape is built from these (`levels::keyed_shape`), the
     /// schedule being the verifier's own derivation of the program; a leaf whose template the
     /// key lacks is refused by name.
     pub(crate) fn totals(&self, key: &ReleaseKey) -> Result<[usize; NUM_CHIPS], String> {
+        #[cfg(feature = "canon-tiers")]
+        if let Some(v) = &self.v2 {
+            return v.totals();
+        }
         let overflow = || "design B verify: level 1's rows overflow".to_string();
         let mut totals = [0usize; NUM_CHIPS];
         let mut last: Option<(u128, &Body)> = None;
@@ -730,6 +752,8 @@ impl EntrySchedule {
             units,
             #[cfg(feature = "canon-tiers")]
             v2: None,
+            #[cfg(feature = "canon-tiers")]
+            lazy: OnceLock::new(),
         })
     }
 }
@@ -931,6 +955,7 @@ fn walk_schedule(
         leaves: ws.leaves,
         units: ws.units,
         v2: ws.v2,
+        lazy: OnceLock::new(),
     })
 }
 
@@ -1104,7 +1129,7 @@ pub(crate) fn level1_values(
     use compiler::chip;
     let mut stamps = Stamps::default();
     let t = std::time::Instant::now();
-    let entries = &sched.entries;
+    let entries = sched.entries()?;
     // Every entry's body, its words against its template, the chips' totals against the shape,
     // the entries one after the other over the leaves: in parallel chunks; a change of template
     // is one map lookup.
@@ -1495,6 +1520,8 @@ mod tests {
             units: Vec::new(),
             #[cfg(feature = "canon-tiers")]
             v2: None,
+            #[cfg(feature = "canon-tiers")]
+            lazy: OnceLock::new(),
         }
     }
 

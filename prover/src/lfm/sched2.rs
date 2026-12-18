@@ -2573,8 +2573,16 @@ pub(crate) fn schedule_entries(
 ) -> Result<EntryWalk, String> {
     let t_all = Instant::now();
     let parts = walk_parts(ctx, plan, of, workers, st)?;
+    // Under the units (page order v2 evaluated from the records) the entries are not on the
+    // schedule's path: the shape takes its rows from the units, the premises make the entries
+    // beside the upper levels ([`units::V2::walk_entries`]).
+    let sched_check = std::env::var("DBV_SCHED_CHECK").is_ok_and(|v| v == "1");
     let t = Instant::now();
-    let (entries, leaves, literal) = entries_of_parts(&parts, workers)?;
+    let (entries, leaves, literal) = if units_with.is_none() || sched_check {
+        entries_of_parts(&parts, workers)?
+    } else {
+        (Vec::new(), units::leaves_of(&parts), 0)
+    };
     st.entries_ms += t.elapsed().as_secs_f64() * 1e3;
     st.literal_leaves += literal;
     st.leaves += leaves;
@@ -2583,6 +2591,11 @@ pub(crate) fn schedule_entries(
     st.class_lines.push(line);
     let t = Instant::now();
     let mut distinct: IdMap<u128, ()> = IdMap::default();
+    if entries.is_empty() {
+        units::bodies_of(&parts, |h| {
+            distinct.insert(h, ());
+        });
+    }
     for e in &entries {
         distinct.insert(e.body, ());
     }
@@ -2592,7 +2605,7 @@ pub(crate) fn schedule_entries(
         .collect();
     missing.sort_unstable();
     st.flat_ms += t.elapsed().as_secs_f64() * 1e3;
-    if std::env::var("DBV_SCHED_CHECK").is_ok_and(|v| v == "1") {
+    if sched_check {
         let flats = expand_parts(&parts, workers, st);
         let (want, n) = leaf_runs(&flats);
         let r = entries_equal(&entries, &want).and_then(|()| {
@@ -2644,11 +2657,17 @@ pub(crate) fn schedule_entries(
     let units = units_of_parts(&parts);
     let t = Instant::now();
     let v2 = match units_with {
-        Some((rom, cache)) if missing.is_empty() => Some(units::v2_of(&parts, rom, cache)?),
-        _ => None,
+        Some((rom, cache)) if missing.is_empty() => {
+            let mut v = units::v2_of(&parts, rom, cache)?;
+            v.parts = Some(parts);
+            Some(v)
+        }
+        _ => {
+            std::thread::spawn(move || drop(parts));
+            None
+        }
     };
     st.units_ms += t.elapsed().as_secs_f64() * 1e3;
-    std::thread::spawn(move || drop(parts));
     st.total_ms = t_all.elapsed().as_secs_f64() * 1e3;
     Ok(EntryWalk {
         entries,
