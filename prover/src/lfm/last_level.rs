@@ -657,24 +657,32 @@ pub const LAST_FILE_VERSION: u8 = 1;
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
-/// digested level, followed by a deduplicated final proof. Version 10 since
-/// design B's Pack-lane relocation rule changed level 1's committed (paged)
-/// layout (the format cutover from [`LAST_FILE_VERSION_COMPRESSION_PACK_SHARED`]);
-/// 11 in a build with the canonical tier rule (`canon-tiers`): the tier rule
+/// digested level, followed by a deduplicated final proof. Version 14 since
+/// level 1's page order version 2 (change L3: every group of the plan one
+/// unit, [`super::designb_host::L1_ORDER_VERSION`]) changed level 1's committed
+/// (paged) layout (the format cutover from [`LAST_FILE_VERSION_COMPRESSION_ORDER_V1`]);
+/// 15 in a build with the canonical tier rule (`canon-tiers`): the tier rule
 /// is a rule of the version, so each build refuses the other's file by name
 /// ([`earlier_format_refusal`]).
 pub const LAST_FILE_VERSION_COMPRESSION: u8 = if super::wlfm::canon_tiers::CANON_TIERS {
-    11
+    15
 } else {
-    10
+    14
 };
 
 /// [`LAST_FILE_VERSION_COMPRESSION`] of the build with the other tier rule.
 const LAST_FILE_VERSION_COMPRESSION_OTHER_TIERS: u8 = if super::wlfm::canon_tiers::CANON_TIERS {
-    10
+    14
 } else {
-    11
+    15
 };
+
+/// The retired versions of [`LAST_FILE_VERSION_COMPRESSION`] (10 without the
+/// canonical tier rule, 11 with it): the same layout, level 1 paged in page
+/// order version 1 (one layout over every leaf's affine runs). No reader
+/// reads them; they are refused at the header by name
+/// ([`earlier_format_refusal`]) and named so no new file takes their numbers.
+pub const LAST_FILE_VERSION_COMPRESSION_ORDER_V1: [u8; 2] = [10, 11];
 
 /// The retired version of [`LAST_FILE_VERSION_COMPRESSION`]: the same layout,
 /// level 1 paged before the Pack-lane relocation rule (design B's level-1
@@ -790,23 +798,30 @@ pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 /// proof. Each base group's commit-time point is drawn under its label by
 /// owner (`multilinear_block::group_label`: its leaf in the map and its index
 /// among that leaf's groups), which every leaf derives from the map.
-/// 0x86 since design B's Pack-lane relocation rule changed level 1's committed
-/// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED`]);
-/// 0x87 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
+/// 0x88 since level 1's page order version 2 changed level 1's committed
+/// layout (the format cutover from [`CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1`]);
+/// 0x89 in a build with the canonical tier rule, as [`LAST_FILE_VERSION_COMPRESSION`].
 pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS
     | if super::wlfm::canon_tiers::CANON_TIERS {
-        7
+        9
     } else {
-        6
+        8
     };
 
 /// [`CLUSTER_COMPRESSION_FILE_VERSION`] of the build with the other tier rule.
 const CLUSTER_COMPRESSION_FILE_VERSION_OTHER_TIERS: u8 = CLUSTER_FILE_VERSIONS
     | if super::wlfm::canon_tiers::CANON_TIERS {
-        6
+        8
     } else {
-        7
+        9
     };
+
+/// The retired versions of [`CLUSTER_COMPRESSION_FILE_VERSION`] (0x86, 0x87):
+/// the same layout, level 1 paged in page order version 1. No reader reads
+/// them; they are refused at the header by name ([`earlier_format_refusal`])
+/// and named so no new file takes their numbers.
+pub const CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1: [u8; 2] =
+    [CLUSTER_FILE_VERSIONS | 6, CLUSTER_FILE_VERSIONS | 7];
 
 /// The retired version of [`CLUSTER_COMPRESSION_FILE_VERSION`] (0x85): the
 /// same layout, level 1 paged before the Pack-lane relocation rule. No reader
@@ -858,13 +873,29 @@ pub(crate) fn earlier_read_ok(found: u8, expected: u8) -> bool {
                 == (
                     CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED,
                     CLUSTER_COMPRESSION_FILE_VERSION,
-                );
+                )
+            // A statement read from a file of page order version 1: the statement's bytes did
+            // not change.
+            || (LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&found)
+                && expected == LAST_FILE_VERSION_COMPRESSION)
+            || (CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&found)
+                && expected == CLUSTER_COMPRESSION_FILE_VERSION);
     }
     let _ = (found, expected);
     false
 }
 
 pub(crate) fn earlier_format_refusal(version: u8) -> Option<String> {
+    if LAST_FILE_VERSION_COMPRESSION_ORDER_V1.contains(&version)
+        || CLUSTER_COMPRESSION_FILE_VERSION_ORDER_V1.contains(&version)
+    {
+        return Some(format!(
+            "block proof version {version:#x}: level 1 paged in page order version 1 (before \
+             every group was one unit, an earlier design B format); this verifier reads level 1 \
+             in page order version {}; verify it with the release that made it",
+            super::designb_host::L1_ORDER_VERSION
+        ));
+    }
     if matches!(
         version,
         LAST_FILE_VERSION_COMPRESSION_PACK_SHARED | CLUSTER_COMPRESSION_FILE_VERSION_PACK_SHARED

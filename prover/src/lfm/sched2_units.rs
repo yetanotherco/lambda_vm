@@ -14,7 +14,7 @@
 //! per instance), so the field value of each word is the integer one, as the flat evaluator's.
 
 use super::super::{
-    Item, NONE, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
+    Item, Page, PieceSums, UNIT_BIT, body_runs, fe_i64, layout_items_chip, piece_sums,
 };
 use super::*;
 
@@ -576,19 +576,27 @@ fn flat_entries(f: &Flat, first: usize) -> Vec<Entry> {
     es
 }
 
-/// [`V2`] of a walk: no group's leaves expanded. `cache` holds each record's structure across
-/// blocks (by the record's address: a release macro's record is shared).
+/// Each release macro's structure across blocks, by its record's address, the record held
+/// beside it (so the address is never another record's while the entry lives).
+pub(crate) type PrepCache = Mutex<HashMap<usize, (Arc<GroupRec>, Arc<Prep>)>>;
+
+/// [`V2`] of a walk: no group's leaves expanded. `cache` holds the structure of each record a
+/// group took from the release macros (a captured group: its record is the memo's, shared by
+/// every instance); an emitted group's record is its own and is not cached.
 pub(crate) fn v2_of(
     parts: &WalkParts,
     rom: &HashMap<u128, Arc<Body>>,
-    cache: &Mutex<HashMap<usize, Arc<Prep>>>,
+    cache: &PrepCache,
 ) -> Result<V2, String> {
     let preps: Vec<Arc<Prep>> = parts
         .groups
         .par_iter()
         .map(|g| {
             let id = Arc::as_ptr(&g.rec) as usize;
-            if let Some(p) = cache.lock().unwrap().get(&id) {
+            if g.cap.is_some()
+                && let Some((rec, p)) = cache.lock().unwrap().get(&id)
+                && Arc::ptr_eq(rec, &g.rec)
+            {
                 return Ok(Arc::clone(p));
             }
             let p = Arc::new(Prep::of(&g.rec, rom)?);
@@ -648,8 +656,10 @@ pub(crate) fn v2_of(
     {
         let mut c = cache.lock().unwrap();
         for (g, p) in parts.groups.iter().zip(&preps) {
-            c.entry(Arc::as_ptr(&g.rec) as usize)
-                .or_insert_with(|| Arc::clone(p));
+            if g.cap.is_some() {
+                c.entry(Arc::as_ptr(&g.rec) as usize)
+                    .or_insert_with(|| (Arc::clone(&g.rec), Arc::clone(p)));
+            }
         }
     }
     Ok(V2 {
@@ -858,7 +868,8 @@ mod tests {
     fn l3_eval() {
         use super::super::super::tests::{load_rom, read_jobs_from, statement_and_map};
         use super::super::super::{
-            compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point, unit_ranges,
+            NONE, compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point,
+            unit_ranges,
         };
         let jobs = read_jobs_from(&std::env::var("L3_JOBS").expect("L3_JOBS"));
         let workers: usize = std::env::var("L3_WORKERS")
@@ -887,7 +898,7 @@ mod tests {
         }
         let memo: Memo = Mutex::new(held);
         let scratch = Mutex::new(Vec::new());
-        let cache: Mutex<HashMap<usize, Arc<Prep>>> = Mutex::new(HashMap::new());
+        let cache: PrepCache = Mutex::new(HashMap::new());
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
