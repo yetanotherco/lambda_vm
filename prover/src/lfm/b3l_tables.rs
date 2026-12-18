@@ -1617,7 +1617,8 @@ pub(crate) fn b2l_spread_table(
 /// first `real` rows are `data`'s, the rest zero.
 fn chunk_of(data: &[FE], width: usize, real: usize, start: usize, rows: usize) -> ColumnGroup {
     let end = (start + rows).min(real.max(start));
-    let mut out = data[start * width..end * width].to_vec();
+    let from = start.min(real);
+    let mut out = data[from * width..end.min(real).max(from) * width].to_vec();
     out.resize(rows * width, FE::zero());
     ColumnGroup {
         width,

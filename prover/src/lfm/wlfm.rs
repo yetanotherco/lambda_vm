@@ -3368,11 +3368,13 @@ pub(crate) fn prepare_wlfm_built(
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
-                        rows: start..end,
+                        rows: start.min(group.real_rows)..end.min(group.real_rows),
                         padded_rows: rows,
                     });
                 } else {
-                    let mut data = group.data[start * group.width..end * group.width].to_vec();
+                    let from = start.min(group.real_rows);
+                    let to = end.min(group.real_rows).max(from);
+                    let mut data = group.data[from * group.width..to * group.width].to_vec();
                     data.resize(rows * group.width, FieldElement::zero());
                     groups.push(PrepTable::whole(Cow::Owned(ColumnGroup {
                         width: group.width,
