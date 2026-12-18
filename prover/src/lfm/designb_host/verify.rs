@@ -334,6 +334,7 @@ fn walk_schedule(
 ) -> Result<LeafSchedule, String> {
     use super::sched2;
     static STATE: OnceLock<Result<WalkState, String>> = OnceLock::new();
+    let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
             let table =
@@ -366,18 +367,20 @@ fn walk_schedule(
         lean: false,
         disk: sched2::Disk::None,
     };
+    let state_ms = t_state.elapsed().as_secs_f64() * 1e3;
     let mut st = sched2::Stats::default();
     let workers = rayon::current_num_threads();
+    let t_walk = std::time::Instant::now();
     let ws = sched2::schedule_plan(&ctx, plan, of, &state.release, workers, &mut st)?;
+    let walk_ms = t_walk.elapsed().as_secs_f64() * 1e3;
     // The walk's split (wall ms: front, groups, tail, expand, then the flat schedule and the page
     // layout; CPU ms summed over the group threads: emission of the groups, their post-processing).
     let pp = st.post_parts;
     eprintln!(
-        "DBV WALK: wall {:.0} ms = front {:.0} + groups {:.0} + tail {:.0} + expand {:.0} + flat \
-         {:.0} + layout {:.0} | {} groups emitted (no memo), {} leaves, {} instrs, {} new shapes \
-         | CPU ms: emit {:.0} post {:.0} (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} \
-         recipes {:.0})",
-        st.total_ms + st.flat_ms + st.layout_ms,
+        "DBV WALK: state {state_ms:.0} ms (made once a process) | walk {walk_ms:.0} ms = front \
+         {:.0} + groups {:.0} + tail {:.0} + expand {:.0} + flat {:.0} + layout {:.0} | {} groups \
+         emitted (no memo), {} leaves, {} instrs, {} new shapes | CPU ms: emit {:.0} post {:.0} \
+         (selects {:.0} cut {:.0} prefix {:.0} bodies {:.0} recipes {:.0})",
         st.front_ms,
         st.groups_ms,
         st.tail_ms,
@@ -404,11 +407,18 @@ fn walk_schedule(
             key.path
         ));
     }
-    Ok(LeafSchedule {
+    let t_rest = std::time::Instant::now();
+    let sched = LeafSchedule {
         ids: ws.seg_body,
         words: ws.words,
         off: ws.word_off,
-    })
+    };
+    drop((ws.entries, ws.pages));
+    eprintln!(
+        "DBV WALK REST: the walk's unused entries and pages dropped in {:.0} ms",
+        t_rest.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(sched)
 }
 
 fn standin_schedule(
