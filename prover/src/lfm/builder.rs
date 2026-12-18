@@ -278,6 +278,11 @@ pub(crate) fn one_output_selects(instrs: &mut [Instr], unread: impl Fn(Addr) -> 
     }
 }
 
+/// Design A12: a group walked alone, as [`LfmBuilder::inject_parts`] takes it: its instructions,
+/// its own cells' read counts, its reads of cells outside it, and its cap tables.
+#[cfg(feature = "parallel")]
+pub(crate) type InjectPart = (Vec<Instr>, Vec<u64>, Vec<(u64, u64)>, u32);
+
 impl LfmBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -496,13 +501,13 @@ impl LfmBuilder {
     }
 
     /// Design A12: [`Self::inject_part`] for parts walked alone, all at once and in order: part `p`
-    /// is `(instrs, own_reads, other, caps)`, its instructions moved here by `relocate(p, instr)`
-    /// on the way in, in parallel, into one reservation (no regrowth, no second pass). The same
-    /// builder state as injecting the relocated parts one by one.
+    /// is an [`InjectPart`] `(instrs, own_reads, other, caps)`, its instructions moved here by
+    /// `relocate(p, instr)` on the way in, in parallel, into one reservation (no regrowth, no
+    /// second pass). The same builder state as injecting the relocated parts one by one.
     #[cfg(feature = "parallel")]
     pub(crate) fn inject_parts(
         &mut self,
-        parts: Vec<(Vec<Instr>, Vec<u64>, Vec<(u64, u64)>, u32)>,
+        parts: Vec<InjectPart>,
         relocate: impl Fn(usize, &mut Instr) + Sync,
     ) -> Result<(), String> {
         use rayon::prelude::*;
