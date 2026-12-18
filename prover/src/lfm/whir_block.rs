@@ -820,7 +820,7 @@ impl R2GovMode {
     /// production build; a test build's box tests may name one ([`Route2Leaf::test_mode`]).
     pub(crate) fn of_deriver(prepared_roots: &PreparedRootsFrom<'_>) -> Self {
         match prepared_roots {
-            PreparedRootsFrom::Verifier(_) => Self::Ladders,
+            PreparedRootsFrom::Verifier(_) | PreparedRootsFrom::VerifierLean(..) => Self::Ladders,
             PreparedRootsFrom::KeyBuild | PreparedRootsFrom::GivenFixed(_) => Self::Route2Leaf,
             PreparedRootsFrom::Commit | PreparedRootsFrom::Given(_) if Route2Leaf::selected() => {
                 Self::Route2Leaf
@@ -1677,6 +1677,16 @@ impl WhirBlockPlan {
         for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
             check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
         }
+        // Design B's key path: the release shape table the lean parts read (one leaf, the block's
+        // labels); every other deriver derives every part.
+        let lean = match &prepared_roots {
+            PreparedRootsFrom::VerifierLean(_, table)
+                if num_leaves == 1 && matches!(regime, LabelRegime::Block) =>
+            {
+                Some(*table)
+            }
+            _ => None,
+        };
         let frame = block_frame_laps(statement, program, proof_options, format, None)
             .map_err(|e| format!("statement: {e:?}"))?;
         // Route 2: the host verifier's admission, the same fallible operation, before anything is
@@ -1705,7 +1715,14 @@ impl WhirBlockPlan {
         let gov_mode = R2GovMode::of_deriver(&prepared_roots);
         let governed = match regime {
             LabelRegime::Block => {
-                match r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options) {
+                let verdict = match lean {
+                    // Ladders mode (a verifier's): rules 0-4 over the statement's keyed descriptor.
+                    Some(table) => lean_plan::lean_governs(table, &statement, format),
+                    None => {
+                        r2_governs_in(gov_mode, program, &frame, &statement, format, proof_options)
+                    }
+                };
+                match verdict {
                     Ok(g) => Some(g),
                     Err(reason) => {
                         if crate::block_whir::slot_plan::route2_governs(format) {
@@ -1791,7 +1808,9 @@ impl WhirBlockPlan {
         };
         let (given, mut key) = match prepared_roots {
             PreparedRootsFrom::Commit | PreparedRootsFrom::KeyBuild => (None, KeyMode::Host),
-            PreparedRootsFrom::Verifier(key) => (None, key),
+            PreparedRootsFrom::Verifier(key) | PreparedRootsFrom::VerifierLean(key, _) => {
+                (None, key)
+            }
             PreparedRootsFrom::Given(roots) | PreparedRootsFrom::GivenFixed(roots) => {
                 (Some(roots), KeyMode::Host)
             }
@@ -1910,10 +1929,30 @@ impl WhirBlockPlan {
             .collect();
         // Schedule v2 (the design B walk): the shapes from the release shape table when one is
         // set on the deriving thread (the walk's own source), else built.
+        // Design B's key path: the release table's shapes (the lean parts' table).
         #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
-        let s2_table = s2::SHAPES.with(|s| s.get());
+        let s2_table = lean.or_else(|| s2::SHAPES.with(|s| s.get()));
         let build_group = |g: usize| -> Result<(Shapes<'_>, Option<ClassKey>), String> {
             let list = &groups[g];
+            let local_group = local.as_ref().is_some_and(|local| {
+                list.iter().any(|&t| {
+                    refs[t]
+                        .bus_interactions()
+                        .iter()
+                        .any(|i| local.buses.contains(&i.bus_id))
+                })
+            });
+            // Design B's key path: a group's shapes feed its cost and its class split alone; with
+            // no cost derived, only a local group's are needed.
+            if lean.is_some() && !local_group {
+                return Ok((
+                    Shapes {
+                        layouts: Vec::new(),
+                        buses: Vec::new(),
+                    },
+                    None,
+                ));
+            }
             #[cfg(all(feature = "parallel", any(test, feature = "canon-tiers")))]
             let owned = match s2_table {
                 Some(table) => table.shapes_for(&refs, &frame.shapes, list)?,
@@ -1922,14 +1961,7 @@ impl WhirBlockPlan {
             #[cfg(not(all(feature = "parallel", any(test, feature = "canon-tiers"))))]
             let owned = Shapes::build(&refs, &frame.shapes, list)?;
             let key = match &local {
-                Some(local)
-                    if list.iter().any(|&t| {
-                        refs[t]
-                            .bus_interactions()
-                            .iter()
-                            .any(|i| local.buses.contains(&i.bus_id))
-                    }) =>
-                {
+                Some(local) if local_group => {
                     Some(class_key(
                         list,
                         &refs,
@@ -1978,6 +2010,14 @@ impl WhirBlockPlan {
         let mut group_classes: Vec<Option<std::sync::Arc<GroupClasses>>> =
             Vec::with_capacity(groups.len());
         for (g, list) in groups.iter().enumerate() {
+            // Design B's key path: one leaf, whose partition reads no cost (every group, in
+            // order): the costs are not derived (zero).
+            if lean.is_some() {
+                group_classes.push(first_of[g].map(|k| splits[k].clone()));
+                costs.push(0);
+                cost_parts.push([0; 3]);
+                continue;
+            }
             let owned = &built[g].0;
             let shapes = owned.table_shapes();
             let entry = SpongeEntry::fresh_for(wrap_hash);
@@ -4505,27 +4545,35 @@ impl<'a> Shapes<'a> {
                 planning.bin_log_cells,
                 planning.pack,
             );
+            // Each member's class interactions are its own laid out (`self.buses`, one shape an
+            // interaction in its AIR's order: `interaction_shapes`) kept by the split's rule (a
+            // local bus or not, order kept: `split_by_class`); never laid out again.
             let buses = split
                 .members
                 .iter()
-                .zip(&split.buses)
-                .map(|(&t, interactions)| {
-                    let slots = self.layouts[t].slot_of();
-                    stark::multilinear_logup::interaction_shapes(
-                        interactions,
-                        slots.len(),
-                        |column| {
-                            slots.get(column).copied().ok_or(
-                                multilinear::Error::UnknownPolynomial {
-                                    index: column,
-                                    len: slots.len(),
-                                },
-                            )
-                        },
-                    )
-                    .map_err(|e| format!("a class's bus: {e:?}"))
+                .map(|&t| {
+                    let all = statements[t].interactions;
+                    let laid = &self.buses[t];
+                    if laid.len() != all.len()
+                        || laid.iter().zip(all).any(|(shape, i)| {
+                            shape.bus_id
+                                != math::field::element::FieldElement::<GoldilocksExtension>::from(i.bus_id)
+                        })
+                    {
+                        return Err(format!(
+                            "a class's bus: table {t}'s {} laid interactions are not its {}",
+                            laid.len(),
+                            all.len()
+                        ));
+                    }
+                    Ok(laid
+                        .iter()
+                        .zip(all)
+                        .filter(|(_, i)| buses.contains(&i.bus_id) == local)
+                        .map(|(shape, _)| shape.clone())
+                        .collect())
                 })
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, String>>()?;
             Ok(super::whir_batch::ClassShapes {
                 members: split.members,
                 buses,
@@ -12213,6 +12261,12 @@ pub(crate) enum PreparedRootsFrom<'a> {
     Commit,
     /// Use or capture roots through the verifier's key path.
     Verifier(KeyMode<'a>),
+    /// Design B's key-path verifier ([`Self::Verifier`]'s roots), its plan's lean parts read off
+    /// the release shape table ([`lean_plan::ShapeTable`], the walk's own): governance from the
+    /// statement's keyed descriptor, each LOCAL group's shapes and class split (no other group's),
+    /// and no group cost (its one leaf's partition reads none). The same plan
+    /// (`lean_plan::compare_verifier_plans`).
+    VerifierLean(KeyMode<'a>, &'static lean_plan::ShapeTable),
     /// The prover's own.
     Given(&'a [(usize, Vec<Commitment>)]),
     /// The prover's own, its level 1 asked for route 2's fixed leaf ([`R2_FIXED_LEAF_MODE`], in

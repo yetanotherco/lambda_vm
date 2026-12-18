@@ -133,8 +133,105 @@ fn main() {
                 times.len()
             );
         }
+        Some("keyplan") => {
+            // `lean_plan keyplan <verifier key> <jobs.tsv>`: design B's key-path plan (the lean
+            // parts) against the full verifier plan, both under the strict release key, on every
+            // statement and (LP_FAULTS != 0) its faults; with LAMBDA_DESIGNB_KEY set and
+            // LP_ROWS=1, level 1's rows by chip by the count pass and by the walk.
+            let vk_bytes = std::fs::read(&args[2]).expect("the verifier key reads");
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(&vk_bytes)
+                .expect("a verifier key");
+            let jobs = std::fs::read_to_string(&args[3]).expect("jobs");
+            let faults_on = std::env::var("LP_FAULTS").map_or(true, |v| v != "0");
+            let rows_on = std::env::var("LP_ROWS").is_ok_and(|v| v == "1");
+            let (mut agree, mut disagree, mut fault_agree, mut fault_disagree) = (0, 0, 0, 0);
+            let (mut rows_equal, mut rows_differ) = (0, 0);
+            let (mut today_ms, mut lean_ms) = (Vec::new(), Vec::new());
+            let mut elfs: HashMap<String, Vec<u8>> = HashMap::new();
+            for line in jobs.lines().filter(|l| !l.trim().is_empty()) {
+                let f: Vec<&str> = line.split('\t').collect();
+                let (b, elf_path, proof) = (f[0], f[1], f[2]);
+                let elf = elfs
+                    .entry(elf_path.to_string())
+                    .or_insert_with(|| std::fs::read(elf_path).expect("the ELF reads"))
+                    .clone();
+                let bytes = std::fs::read(proof).expect("the proof reads");
+                let st = lean_plan::statement_of_published(&bytes).expect("a statement");
+                let (today, lean, diffs, ts, ls) = lean_plan::compare_key_plans(&elf, st.view(), &vk);
+                let ok = today.is_ok() == lean.is_ok() && diffs.is_empty();
+                if ok {
+                    agree += 1;
+                } else {
+                    disagree += 1;
+                }
+                if today.is_ok() {
+                    today_ms.push(ts * 1e3);
+                    lean_ms.push(ls * 1e3);
+                }
+                println!(
+                    "KEYPLAN {b} {} today {} lean {} diffs {:?} today_ms {:.1} lean_ms {:.1}",
+                    if ok { "AGREE" } else { "DISAGREE" },
+                    today.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                    lean.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                    diffs,
+                    ts * 1e3,
+                    ls * 1e3
+                );
+                if rows_on {
+                    match lean_plan::compare_key_rows(&elf, st.view(), &vk) {
+                        Ok((count, walk, cs, ws)) => {
+                            if count == walk {
+                                rows_equal += 1;
+                            } else {
+                                rows_differ += 1;
+                            }
+                            println!(
+                                "  ROWS {b} {} count {count:?} walk {walk:?} count_ms {:.1} walk_ms {:.1}",
+                                if count == walk { "EQUAL" } else { "DIFFER" },
+                                cs * 1e3,
+                                ws * 1e3
+                            );
+                        }
+                        Err(e) => println!("  ROWS {b} ERROR {e}"),
+                    }
+                }
+                if faults_on {
+                    for (name, m) in lean_plan::faults(&st) {
+                        let (today, lean, diffs, _, _) =
+                            lean_plan::compare_key_plans(&elf, m.view(), &vk);
+                        let ok = today.is_ok() == lean.is_ok() && diffs.is_empty();
+                        if ok {
+                            fault_agree += 1;
+                        } else {
+                            fault_disagree += 1;
+                        }
+                        println!(
+                            "  FAULT {b} [{name}] {} today {} lean {} diffs {:?}",
+                            if ok { "AGREE" } else { "DISAGREE" },
+                            today.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                            lean.as_ref().map_or_else(|e| format!("REFUSE({e})"), |_| "ok".into()),
+                            diffs
+                        );
+                    }
+                }
+            }
+            let q = |v: &mut Vec<f64>, p: f64| {
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v.get(((v.len() as f64 - 1.0) * p).round() as usize)
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            };
+            println!(
+                "SUMMARY keyplan statements agree {agree} disagree {disagree} | faults agree {fault_agree} disagree {fault_disagree} | rows equal {rows_equal} differ {rows_differ} | today ms p50 {:.1} max {:.1} | lean ms p50 {:.1} max {:.1} over {}",
+                q(&mut today_ms, 0.5),
+                q(&mut today_ms, 1.0),
+                q(&mut lean_ms, 0.5),
+                q(&mut lean_ms, 1.0),
+                lean_ms.len()
+            );
+        }
         _ => {
-            eprintln!("usage: lean_plan profile|lean ...");
+            eprintln!("usage: lean_plan profile|lean|keyplan ...");
             std::process::exit(2);
         }
     }

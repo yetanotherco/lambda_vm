@@ -286,6 +286,35 @@ impl LeafSchedule {
         &self.words[self.off[i] as usize..self.off[i + 1] as usize]
     }
 
+    /// Level 1's rows by chip: every leaf's body's (the key's), summed. Design B's level-1 shape
+    /// is built from these (`levels::keyed_shape`), the schedule being the verifier's own
+    /// derivation of the program; a leaf whose template the key lacks is refused by name. Each
+    /// run of one template is looked up once.
+    pub(crate) fn totals(&self, key: &ReleaseKey) -> Result<[usize; NUM_CHIPS], String> {
+        let mut totals = [0usize; NUM_CHIPS];
+        let n = self.ids.len();
+        let mut i = 0;
+        while i < n {
+            let h = self.ids[i];
+            let run = self.ids[i..].iter().take_while(|&&x| x == h).count();
+            let body = key.rom.get(&h).ok_or_else(|| {
+                format!(
+                    "design B verify: level 1 leaf {i} has template {h:032x}, which the release \
+                     key {} does not hold: refused",
+                    key.path
+                )
+            })?;
+            for (total, &rows) in totals.iter_mut().zip(&body.rows) {
+                *total = (rows as usize)
+                    .checked_mul(run)
+                    .and_then(|r| total.checked_add(r))
+                    .ok_or("design B verify: level 1's rows overflow")?;
+            }
+            i += run;
+        }
+        Ok(totals)
+    }
+
     /// One leaf a `(template id, words)`, in program order.
     pub(crate) fn of(per: Vec<(u128, Vec<u64>)>) -> Self {
         let mut s = LeafSchedule {
@@ -335,7 +364,6 @@ struct WalkState {
     dmap: super::sched2::DMap,
     memo: super::sched2::Memo,
     mask: [Vec<bool>; NUM_CHIPS],
-    table: &'static super::super::whir_block::lean_plan::ShapeTable,
     scratch: std::sync::Mutex<Vec<(Vec<super::Instr>, Vec<u64>)>>,
     release: std::collections::HashSet<u128>,
 }
@@ -352,8 +380,6 @@ fn walk_schedule(
     let t_state = std::time::Instant::now();
     let state = STATE
         .get_or_init(|| {
-            let table =
-                super::super::whir_block::lean_plan::ShapeTable::from_release(plan.elf_bytes())?;
             Ok(WalkState {
                 rom: std::sync::Mutex::new(
                     key.rom
@@ -364,19 +390,20 @@ fn walk_schedule(
                 dmap: Default::default(),
                 memo: Default::default(),
                 mask: super::mult_mask(),
-                table: Box::leak(Box::new(table)),
                 scratch: Default::default(),
                 release: key.rom.keys().copied().collect(),
             })
         })
         .as_ref()
         .map_err(Clone::clone)?;
+    // The release shape table of the plan's ELF, the plan's own (kept a process, by ELF).
+    let table = super::super::whir_block::lean_plan::release_table(plan.elf_bytes())?;
     let ctx = sched2::Ctx {
         rom: &state.rom,
         dmap: &state.dmap,
         memo: &state.memo,
         mask: &state.mask,
-        table: state.table,
+        table,
         scratch: &state.scratch,
         learn: false,
         lean: false,

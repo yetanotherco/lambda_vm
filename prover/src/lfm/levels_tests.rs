@@ -4493,7 +4493,7 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ),
         (
             "verify_blake3_block_compression_using",
-            "verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?",
+            "verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key, release)?",
         ),
         (
             "verify_blake3_block_compression_using",
@@ -4505,8 +4505,9 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         // lean-plan knob says: nothing on its path reads them.
         (
             "verifier_level_plan_with",
-            "PreparedRootsFrom::Verifier(key), Some(cap_mux), false, )",
+            "roots, Some(cap_mux), false, )",
         ),
+        ("verifier_level_plan_with", "PreparedRootsFrom::Verifier(key)"),
         ("level_plan_with", "derive_blake3_with_share_from("),
         ("level_plan_with", "measure, cap_mux, )"),
         ("child_of_build", "cap_mux: plan.cap_mux()"),

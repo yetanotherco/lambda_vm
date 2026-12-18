@@ -663,6 +663,73 @@ thread_local! {
     static LEAN_LAPS: std::cell::RefCell<Vec<[f64; 5]>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The release shape table of `elf` ([`ShapeTable::from_release`]), built once a process for
+/// each ELF (by its BLAKE3 digest) and kept: design B's key-path verifier reads it in its plan
+/// ([`PreparedRootsFrom::VerifierLean`]) and its walk.
+pub(crate) fn release_table(elf: &[u8]) -> Result<&'static ShapeTable, String> {
+    type Held = Vec<([u8; 32], &'static ShapeTable)>;
+    static TABLES: std::sync::Mutex<Held> = std::sync::Mutex::new(Vec::new());
+    let id = *blake3::hash(elf).as_bytes();
+    let mut held = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, table)) = held.iter().find(|(d, _)| *d == id) {
+        return Ok(table);
+    }
+    let table: &'static ShapeTable = Box::leak(Box::new(ShapeTable::from_release(elf)?));
+    held.push((id, table));
+    Ok(table)
+}
+
+/// Governance in the verifier's mode ([`R2GovMode::Ladders`]: rules 0-4) over the statement's
+/// keyed descriptor (`route2_admit::Desc::of_statement_keyed`, each kind's facts and record from
+/// the release table) in place of the AIR frame's (`Desc::of_frame`): the same rules in the same
+/// order, the same verdict (route 2's design N3: the keyed frame is the AIR frame's; compared by
+/// [`compare_verifier_plans`]). As [`r2_governs_in`], a rule that panics makes the statement not
+/// governed.
+pub(crate) fn lean_governs(
+    table: &ShapeTable,
+    statement: &BlockStatement<'_>,
+    format: &BlockFormat,
+) -> Result<R2Governed, String> {
+    let rules = || -> Result<R2Governed, String> {
+        let named = |rule: usize| move |e: String| format!("{}: {e}", R2_GOV_RULES[rule]);
+        r2_rules_0_to_2(format, statement.public_output, true, true)?;
+        let kinds: Vec<KindRecord> = table.kinds.values().cloned().collect();
+        let (_, desc) = super::super::route2_admit::Desc::of_statement_keyed(
+            *statement,
+            &table.genesis,
+            format,
+            &kinds,
+            &table.facts,
+        )
+        .map_err(named(3))?;
+        let desc = desc.with_pair(super::super::route2_routing::statement_pair(statement));
+        let admitted = super::super::route2_admit::admit(
+            &desc,
+            super::super::route2_admit::Enforce {
+                rule4: true,
+                rule5: false,
+            },
+            None,
+        )
+        .map_err(|(rule, e)| named(rule)(e))?;
+        Ok(R2Governed {
+            ladder_caps: admitted.caps,
+            kinds: None,
+        })
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rules)) {
+        Ok(verdict) => verdict,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            Err(format!("governance: a rule panicked ({why})"))
+        }
+    }
+}
+
 /// The lean plan of `statement` over `table`.
 pub fn lean_plan(table: &ShapeTable, statement: BlockStatement<'_>) -> Result<LeanPlan, String> {
     let mut laps = [0.0f64; 5];
@@ -1211,4 +1278,231 @@ fn same_buses(
                             .all(|(e, f)| affine(e, f))
                 })
         })
+}
+
+// ====================== design B's key-path plan, compared ======================
+
+/// Two groups' class splits: their signature (members, bus ids, element counts, plans), then every
+/// bus field, constants included ([`same_buses`]).
+fn classes_diff(
+    a: &[Option<std::sync::Arc<GroupClasses>>],
+    b: &[Option<std::sync::Arc<GroupClasses>>],
+) -> Vec<String> {
+    let mut diffs = Vec::new();
+    if a.len() != b.len() {
+        diffs.push(format!("class count {} vs {}", a.len(), b.len()));
+    }
+    let sig = |c: &GroupClasses| {
+        let side = |s: &super::super::whir_batch::ClassShapes| {
+            (
+                s.members.clone(),
+                s.buses.iter().map(Vec::len).collect::<Vec<_>>(),
+                s.buses
+                    .iter()
+                    .flatten()
+                    .map(|i| (i.bus_id, i.elements.len()))
+                    .collect::<Vec<_>>(),
+                format!("{:?}", s.plan),
+            )
+        };
+        (c.tables, side(&c.global), side(&c.local))
+    };
+    for (g, (a, b)) in a.iter().zip(b).enumerate() {
+        match (a, b) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                if sig(a) != sig(b) {
+                    diffs.push(format!("group {g} class split"));
+                } else if !same_buses(&a.global.buses, &b.global.buses)
+                    || !same_buses(&a.local.buses, &b.local.buses)
+                {
+                    diffs.push(format!("group {g} class split constants"));
+                }
+            }
+            _ => diffs.push(format!("group {g} local on one side")),
+        }
+    }
+    diffs
+}
+
+/// Every field of two verifier plans that the design-B key path reads, compared (`today`: the
+/// full derivation, [`PreparedRootsFrom::Verifier`]; `lean`: [`PreparedRootsFrom::VerifierLean`]):
+/// the frame's order, sizes, shapes, stack layouts and domains, the statement's calls and output,
+/// the groups, the prepared stacks (roots included), the partition, the labels, the ladder caps,
+/// the route-2 leaf (none), the statement's identity and the local lookups (buses, digests, class
+/// splits with their constants). Not the group costs: the lean plan derives none.
+pub(crate) fn compare_verifier_plans(today: &WhirBlockPlan, lean: &WhirBlockPlan) -> Vec<String> {
+    let mut diffs = Vec::new();
+    let mut check = |name: &str, same: bool| {
+        if !same {
+            diffs.push(name.to_string());
+        }
+    };
+    let (f, l) = (&today.frame, &lean.frame);
+    check("order", f.order == l.order);
+    check("sizes", f.sizes == l.sizes);
+    check("shapes", f.shapes == l.shapes);
+    check(
+        "stack layouts",
+        format!("{:?}", f.stack_layouts) == format!("{:?}", l.stack_layouts),
+    );
+    check(
+        "domains",
+        format!("{:?}", f.domains) == format!("{:?}", l.domains),
+    );
+    check("local base", f.local_base == l.local_base);
+    check(
+        "statement calls",
+        today.statement_calls == lean.statement_calls,
+    );
+    check("public output", today.public_output == lean.public_output);
+    check("groups", today.groups == lean.groups);
+    check(
+        "cap mux",
+        format!("{:?}", today.cap_mux) == format!("{:?}", lean.cap_mux),
+    );
+    check(
+        "greedy lean tail",
+        today.greedy_lean_tail == lean.greedy_lean_tail,
+    );
+    check(
+        "leaf query",
+        format!("{:?}", today.leaf_query) == format!("{:?}", lean.leaf_query),
+    );
+    check("id", today.id == lean.id);
+    let prepared = |p: &WhirBlockPlan| -> Vec<String> {
+        p.prepared
+            .iter()
+            .map(|x| {
+                format!(
+                    "{} {:?} {:?} {:?} {:?} {:?}",
+                    x.group, x.tables, x.vars, x.roots, x.layout, x.domain
+                )
+            })
+            .collect()
+    };
+    check("prepared stacks", prepared(today) == prepared(lean));
+    check("stack v2", today.stack_v2 == lean.stack_v2);
+    check("partition", today.partition == lean.partition);
+    check("labels", today.commit_labels == lean.commit_labels);
+    if today.ladder_caps != lean.ladder_caps {
+        diffs.push(format!(
+            "ladder caps {:?} vs {:?}",
+            today.ladder_caps, lean.ladder_caps
+        ));
+    }
+    if today.route2_leaf.is_some() || lean.route2_leaf.is_some() {
+        diffs.push("a route-2 leaf".into());
+    }
+    match (&today.local, &lean.local) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            if a.buses != b.buses {
+                diffs.push("local buses".into());
+            }
+            if a.digests != b.digests {
+                diffs.push("local digests".into());
+            }
+            diffs.extend(classes_diff(&a.classes, &b.classes));
+        }
+        _ => diffs.push("local lookups on one side".into()),
+    }
+    diffs
+}
+
+/// Design B's key-path plan against the full verifier plan on `statement`, both under the
+/// release verifier key `key` (strict roots): `(today, lean, differences, today's seconds, the
+/// lean plan's seconds)`; the lean plan reads [`release_table`].
+pub fn compare_key_plans(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> (Result<(), String>, Result<(), String>, Vec<String>, f64, f64) {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let derive = |roots: PreparedRootsFrom<'_>| {
+        let t = Instant::now();
+        let plan = super::super::levels::level_plan_with(
+            elf.into(),
+            &opts,
+            &format,
+            statement,
+            roots,
+            Some(super::super::merkle_cap::CapMux::Packed),
+            false,
+        );
+        let _ = take_plan_split();
+        (plan, t.elapsed().as_secs_f64())
+    };
+    let table = match release_table(elf) {
+        Ok(t) => t,
+        Err(e) => return (Err(e.clone()), Err(e), Vec::new(), 0.0, 0.0),
+    };
+    let (today, today_s) = derive(PreparedRootsFrom::Verifier(KeyMode::Strict(key)));
+    let (lean, lean_s) = derive(PreparedRootsFrom::VerifierLean(KeyMode::Strict(key), table));
+    let diffs = match (&today, &lean) {
+        (Ok(a), Ok(b)) => compare_verifier_plans(a, b),
+        _ => Vec::new(),
+    };
+    (
+        today.map(|_| ()),
+        lean.map(|_| ()),
+        diffs,
+        today_s,
+        lean_s,
+    )
+}
+
+/// Level 1's rows by chip both ways on `statement` under the release verifier key `key` and the
+/// design B ROM `LAMBDA_DESIGNB_KEY` names: the count pass's over the full plan
+/// ([`WhirBlockPlan::count_parts`], `pieces::plan_pieces`) and the walk's schedule's over the lean
+/// plan (`LeafSchedule::totals`, the key path's): `(count, walk, count seconds, walk seconds)`.
+#[cfg(not(feature = "blake2b-320"))]
+pub fn compare_key_rows(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    key: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(Vec<usize>, Vec<usize>, f64, f64), String> {
+    let format = BlockFormat::DEFAULT;
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let rom = super::super::designb_host::verify::release_key()?
+        .ok_or("no design B ROM (LAMBDA_DESIGNB_KEY)")?;
+    let table = release_table(elf)?;
+    let derive = |roots: PreparedRootsFrom<'_>| {
+        let plan = super::super::levels::level_plan_with(
+            elf.into(),
+            &opts,
+            &format,
+            statement,
+            roots,
+            Some(super::super::merkle_cap::CapMux::Packed),
+            false,
+        );
+        let _ = take_plan_split();
+        plan
+    };
+    let today = derive(PreparedRootsFrom::Verifier(KeyMode::Strict(key)))?;
+    let t = Instant::now();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let counts = today.count_parts(PartsOf::Closed, workers)?;
+    let pieces =
+        super::super::pieces::plan_pieces(&counts, today.closed_block_builder().b3_lean())?;
+    let count_s = t.elapsed().as_secs_f64();
+    drop(today);
+    let lean = derive(PreparedRootsFrom::VerifierLean(KeyMode::Strict(key), table))?;
+    let t = Instant::now();
+    let sched = super::super::designb_host::verify::level1_schedule(&lean, PartsOf::Closed, rom)?;
+    let walk = sched.totals(rom)?;
+    let walk_s = t.elapsed().as_secs_f64();
+    Ok((pieces.totals.to_vec(), walk.to_vec(), count_s, walk_s))
+}
+
+/// [`compare_key_rows`] under `blake2b-320`: design B's key path is the BLAKE3 build's.
+#[cfg(feature = "blake2b-320")]
+pub fn compare_key_rows(
+    _: &[u8],
+    _: BlockStatement<'_>,
+    _: &crate::lfm::verifier_key::VerifierKey,
+) -> Result<(Vec<usize>, Vec<usize>, f64, f64), String> {
+    Err("design B's key path is the BLAKE3 build's".into())
 }

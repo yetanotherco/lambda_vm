@@ -4095,7 +4095,16 @@ pub(super) fn verify_blake3_block_compression_using(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let mut plan = verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key)?;
+        // Design B with the release key: the plan's lean parts and the walk read the release
+        // shape table of the ELF (built once a process).
+        let release = match level1_key(LastProof::Tight(body))? {
+            #[cfg(not(feature = "blake2b-320"))]
+            Some(_) => Some(super::whir_block::lean_plan::release_table(elf)?),
+            _ => None,
+        };
+        lap.stamp("release shape table");
+        let mut plan =
+            verifier_level_plan_using(elf, &format, statement, CapMux::Packed, key, release)?;
         stamp_plan(lap.take());
         // The process never returns freed pages on its own (the prover's
         // allocator posture). Hand back what the plan freed before level 1's
@@ -4162,22 +4171,25 @@ pub(crate) fn verifier_level_plan(
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
-    verifier_level_plan_using(elf, format, statement, cap_mux, KeyMode::Host)
+    verifier_level_plan_using(elf, format, statement, cap_mux, KeyMode::Host, None)
 }
 
+/// The verifier's plan; under design B's release key (`release`: the ELF's release shape
+/// table) with the plan's lean parts ([`PreparedRootsFrom::VerifierLean`]).
 fn verifier_level_plan_using(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
     key: KeyMode<'_>,
+    release: Option<&'static super::whir_block::lean_plan::ShapeTable>,
 ) -> Result<WhirBlockPlan, String> {
     #[cfg(test)]
     if DERIVATION_PANICS_FOR_TEST.with(std::cell::Cell::get) {
         panic!("a test's derivation panic");
     }
     let options = super::proof::block_base_options_under(&format.zf);
-    verifier_level_plan_with(elf, &options, format, statement, cap_mux, key)
+    verifier_level_plan_with(elf, &options, format, statement, cap_mux, key, release)
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
@@ -4196,6 +4208,7 @@ pub(crate) fn verifier_level_plan_for_test(
         statement,
         CapMux::Packed,
         KeyMode::Host,
+        None,
     )
 }
 
@@ -4211,13 +4224,18 @@ fn verifier_level_plan_with(
     statement: crate::block_whir::BlockStatement<'_>,
     cap_mux: CapMux,
     key: KeyMode<'_>,
+    release: Option<&'static super::whir_block::lean_plan::ShapeTable>,
 ) -> Result<WhirBlockPlan, String> {
+    let roots = match release {
+        Some(table) => PreparedRootsFrom::VerifierLean(key, table),
+        None => PreparedRootsFrom::Verifier(key),
+    };
     level_plan_with(
         elf.into(),
         proof_options,
         format,
         statement,
-        PreparedRootsFrom::Verifier(key),
+        roots,
         Some(cap_mux),
         false,
     )
@@ -4344,6 +4362,7 @@ pub(crate) fn verify_block_levels_under(
         statement,
         CapMux::Packed,
         KeyMode::Host,
+        None,
     )?;
     let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
     verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)?;
@@ -4501,26 +4520,23 @@ fn verify_levels_with_points(
     };
     let mut digests = Vec::with_capacity(points.len() * digest_words);
     let mut lap = Lap::start();
-    let shape = shape_in_pieces(
-        plan,
-        PiecesLevel {
-            of: super::whir_block::PartsOf::Closed,
-            name: "level 1",
-            at: (stop, 1),
-            last: last_level,
-            bound: *plan.id(),
-        },
-        points[0],
-        grouped,
-        &mut lap,
-    )?;
+    let level = PiecesLevel {
+        of: super::whir_block::PartsOf::Closed,
+        name: "level 1",
+        at: (stop, 1),
+        last: last_level,
+        bound: *plan.id(),
+    };
+    // Design B with the release key: level 1's schedule first (the walk), its shape from the
+    // schedule's rows by chip ([`keyed_shape`]); else from the count pass ([`shape_in_pieces`]).
+    let key = level1_key(last)?;
+    let shape = level1_shape(plan, key, level, points[0], grouped, &mut lap)?;
     // Levels 2 on read level 1's shape and identity alone, never its
     // columns: they are derived beside level 1's fold pass (tests: after
     // it, on this thread, which holds a test's faults).
-    let child = child_of_build(plan, &shape.build, 1);
-    // Design B with the release key: level 1 from the key (its schedule, the memory premises on
-    // it, its digest at the file's points) in place of the pieces fold, beside levels 2 on.
-    let key = level1_key(last)?;
+    let child = child_of_build(plan, shape.build(), 1);
+    // Design B with the release key: level 1 from the key (the memory premises on its schedule,
+    // its digest at the file's points) in place of the pieces fold, beside levels 2 on.
     let level1 = |shape, lap: &mut Lap| level1_check(plan, key, stop, last_level, shape, lap);
     let upper =
         |lap: &mut Lap| upper_levels(plan, stop, last_level, last, points, grouped, child, lap);
@@ -4662,32 +4678,33 @@ fn paged_level1_digest(
 }
 
 /// Design B: level 1's columns digest from the release key ([`super::designb_host::verify`]):
-/// the block's schedule, the key's bodies laid out as the prover pages them, each digested
-/// table's columns at its point. `None` when no key is given (the whole paged program is then
-/// derived instead). The pieces fold still runs before it (its checks).
+/// the memory premises on the block's schedule (walked before the shape: [`keyed_shape`]), the
+/// key's bodies laid out as the prover pages them, each digested table's columns at its point.
 #[cfg(not(feature = "blake2b-320"))]
-#[allow(clippy::too_many_arguments)]
 fn level1_from_key(
     plan: &WhirBlockPlan,
     key: &super::designb_host::verify::ReleaseKey,
     stop: LevelStop,
     last_level: LastLevel,
-    artifacts: &super::wlfm::WlfmArtifacts,
-    rows: &super::wlfm::ProgramRows,
-    tables: &[(usize, u8, usize)],
-    points: &[Vec<crate::tables::types::FEE>],
+    keyed: &KeyedShape<'_>,
     lap: &mut Lap,
 ) -> Result<Vec<super::LfmWord>, String> {
     use super::designb_host::verify;
+    let KeyedShape {
+        build,
+        points,
+        tables,
+        rows,
+        sched,
+        sched_s,
+    } = keyed;
+    let (artifacts, sched_s) = (&build.artifacts, *sched_s);
     let t = std::time::Instant::now();
-    let sched = verify::level1_schedule(plan, super::whir_block::PartsOf::Closed, key)?;
-    let sched_s = t.elapsed().as_secs_f64();
-    lap.stamp("level 1 key: schedule");
-    verify::check_premises(key, &sched)?;
+    verify::check_premises(key, sched)?;
     lap.stamp("level 1 key: memory premises");
     let (mine, st) = verify::level1_values(
         key,
-        &sched,
+        sched,
         artifacts,
         rows,
         plan.closed_block_builder().b3_lean(),
@@ -4703,7 +4720,7 @@ fn level1_from_key(
         "DBV L1 VERIFY: level 1 from the release key in {:.3}s (schedule {sched_s:.3}s over {} \
          leaves; runs {:.3}s (checks {:.3}s) layout {:.3}s paged tables {:.3}s B3L {:.3}s fixed \
          {:.3}s)",
-        t.elapsed().as_secs_f64(),
+        sched_s + t.elapsed().as_secs_f64(),
         sched.ids.len(),
         st.runs,
         st.checks,
@@ -4744,41 +4761,123 @@ fn level1_key(_: LastProof<'_>) -> Result<Level1Key, String> {
 }
 
 /// Level 1's check: from the release key when one is given ([`level1_from_key`]: no pieces
-/// fold; the shape and points from [`shape_in_pieces`]), else the pieces fold.
+/// fold; the schedule, shape and points from [`keyed_shape`]), else the pieces fold.
 fn level1_check<'a>(
     plan: &WhirBlockPlan,
     key: Level1Key,
     stop: LevelStop,
     last_level: LastLevel,
-    shape: PiecesShape<'a>,
+    shape: Level1Shape<'a>,
     lap: &mut Lap,
 ) -> Result<Level1Checked<'a>, String> {
-    #[cfg(not(feature = "blake2b-320"))]
-    if let Some(key) = key {
-        let PiecesShape {
-            build,
-            points,
-            tables,
-            rows,
-            ..
-        } = shape;
-        let words = level1_from_key(
-            plan,
-            key,
-            stop,
-            last_level,
-            &build.artifacts,
-            &rows,
-            &tables,
-            &points,
-            lap,
-        )?;
-        return Ok(((build, tables, Vec::new()), points, Some(words)));
+    match (key, shape) {
+        #[cfg(not(feature = "blake2b-320"))]
+        (Some(key), Level1Shape::Keyed(keyed)) => {
+            let words = level1_from_key(plan, key, stop, last_level, &keyed, lap)?;
+            let KeyedShape {
+                build,
+                points,
+                tables,
+                ..
+            } = keyed;
+            Ok(((build, tables, Vec::new()), points, Some(words)))
+        }
+        (None, Level1Shape::Pieces(shape)) => {
+            #[cfg(feature = "blake2b-320")]
+            let _ = (stop, last_level);
+            let (pieces, points) = fold_in_pieces(plan, shape, lap)?;
+            Ok((pieces, points, None))
+        }
+        _ => Err("level 1's shape is not its check's (the release key's or the pieces')".into()),
     }
-    #[cfg(feature = "blake2b-320")]
-    let _ = (key, stop, last_level);
-    let (pieces, points) = fold_in_pieces(plan, shape, lap)?;
-    Ok((pieces, points, None))
+}
+
+/// Level 1's shape as its check derives it: under the release key from the walk's schedule
+/// ([`keyed_shape`]), else from the count pass ([`shape_in_pieces`]).
+enum Level1Shape<'a> {
+    Pieces(PiecesShape<'a>),
+    #[cfg(not(feature = "blake2b-320"))]
+    Keyed(KeyedShape<'a>),
+}
+
+impl Level1Shape<'_> {
+    fn build(&self) -> &WlfmBuild {
+        match self {
+            Self::Pieces(shape) => &shape.build,
+            #[cfg(not(feature = "blake2b-320"))]
+            Self::Keyed(shape) => &shape.build,
+        }
+    }
+}
+
+/// Design B: level 1's schedule (the walk, [`super::designb_host::verify::level1_schedule`]),
+/// its shape from the schedule's rows by chip (each leaf's body's rows, the key's) and the file's
+/// points checked against it. The schedule is the verifier's derivation of level 1's program, so
+/// its rows are the program's: no count pass emits the program a second time.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) struct KeyedShape<'a> {
+    pub(crate) build: WlfmBuild,
+    pub(crate) points: PointsForTables<'a>,
+    pub(crate) tables: Vec<(usize, u8, usize)>,
+    pub(crate) rows: super::wlfm::ProgramRows,
+    pub(crate) sched: super::designb_host::verify::LeafSchedule,
+    /// The walk's seconds (a report).
+    pub(crate) sched_s: f64,
+}
+
+/// [`Level1Shape`] of `level` under `key`.
+fn level1_shape<'a>(
+    plan: &WhirBlockPlan,
+    key: Level1Key,
+    level: PiecesLevel<'_>,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<Level1Shape<'a>, String> {
+    match key {
+        #[cfg(not(feature = "blake2b-320"))]
+        Some(key) => keyed_shape(plan, key, level, points, grouped, lap).map(Level1Shape::Keyed),
+        #[cfg(feature = "blake2b-320")]
+        Some(never) => match never {},
+        None => shape_in_pieces(plan, level, points, grouped, lap).map(Level1Shape::Pieces),
+    }
+}
+
+/// [`KeyedShape`]: the walk, the shape of its rows by chip, the points checked.
+#[cfg(not(feature = "blake2b-320"))]
+pub(crate) fn keyed_shape<'a>(
+    plan: &WhirBlockPlan,
+    key: &super::designb_host::verify::ReleaseKey,
+    level: PiecesLevel<'_>,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<KeyedShape<'a>, String> {
+    let PiecesLevel {
+        of,
+        name,
+        at,
+        last,
+        bound,
+    } = level;
+    let t = std::time::Instant::now();
+    let sched = super::designb_host::verify::level1_schedule(plan, of, key)?;
+    let sched_s = t.elapsed().as_secs_f64();
+    lap.stamp(&format!("{name} key: schedule"));
+    let totals = sched.totals(key)?;
+    let (rows, build) = level_shape_of_totals(plan, totals, at, last, bound)?;
+    let points = points_for_tables(&build.artifacts, points, grouped)?;
+    let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
+    verify_stamps::census(|| format!("{name} rows by chip (the schedule's): {totals:?}"));
+    lap.stamp(&format!("{name} shape"));
+    Ok(KeyedShape {
+        build,
+        points,
+        tables,
+        rows,
+        sched,
+        sched_s,
+    })
 }
 
 /// Diagnostic (`DBV_CROSS=1`): each digested table's values from the key against the whole
@@ -5025,13 +5124,25 @@ fn pieces_level_shape(
     last: LastLevel,
     bound: multilinear::whir_commit::Commitment,
 ) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
+    level_shape_of_totals(plan, pieces.totals, at, last, bound)
+}
+
+/// A level's shape-only build from its program's rows by chip (`totals`): the count pass's
+/// ([`pieces_level_shape`]) or design B's schedule's ([`keyed_shape`]).
+fn level_shape_of_totals(
+    plan: &WhirBlockPlan,
+    totals: [usize; super::compiler::NUM_CHIPS],
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: multilinear::whir_commit::Commitment,
+) -> Result<(super::wlfm::ProgramRows, WlfmBuild), String> {
     let width = super::compiler::emit_rows(&[], 0, 0)
         .into_array()
         .map(|b| b.width);
     let rows = super::wlfm::ProgramRows {
         greedy_lean_tail: false,
         lean_tail: level_lean_tail(at.1),
-        real: pieces.totals,
+        real: totals,
         width,
     };
     let build = build_level_shape(&rows, level_rounds(plan), at, last, Some(bound))?;
