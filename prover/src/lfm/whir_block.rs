@@ -12333,7 +12333,9 @@ pub(crate) const KEPT_STACKS_FOR_TEST: usize = KEPT_STACKS;
 pub mod lean_plan;
 
 #[cfg(test)]
-#[cfg(not(feature = "blake2b-320"))] // PoC: 32-byte-node test
+// PoC: built under blake2b-320 too, for the release ROM's synthetic statements (its 32-byte-node
+// tests are not run at 160).
+#[cfg_attr(feature = "blake2b-320", allow(dead_code, unused_imports))]
 #[path = "whir_block_words_tests.rs"]
 pub(crate) mod words_tests;
 
