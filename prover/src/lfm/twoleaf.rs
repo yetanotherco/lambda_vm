@@ -897,10 +897,11 @@ pub(super) fn prove_pair_upper(
                 && let Some((key, peer_id, marks, arenas, kept)) = check_in.take()
             {
                 let whole = take_whole_program(&mut current.program, sizes);
-                join_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
+                let mut joins = join_cache().lock().unwrap_or_else(|e| e.into_inner());
+                // Design A11: one kept join a process (the newest tuple's), as the program cache
+                // holds one leaf program on this route.
+                joins.clear();
+                joins.insert(
                         key,
                         JoinEntry {
                             peer_id,

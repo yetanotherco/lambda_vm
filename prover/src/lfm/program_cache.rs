@@ -116,6 +116,21 @@ impl Entry {
 /// 61d437237), so a resident prover keeps the few most recent tuples.
 pub(crate) const MAX_CACHED: usize = 4;
 
+/// Design A11: the two-leaf route holds ONE program a process (its newest tuple's). A resident pair
+/// with [`MAX_CACHED`] leaf programs grew to about 60 GiB a process and was killed on a 120 GiB
+/// live-class host (Bulgaria, 12-18); first visits never hit the cache, second visits of the
+/// newest tuple still do.
+pub(crate) const MAX_CACHED_TWOLEAF: usize = 1;
+
+/// The bound in force: [`MAX_CACHED_TWOLEAF`] on the two-leaf route, else [`MAX_CACHED`].
+fn max_cached() -> usize {
+    if crate::lfm::levels::twoleaf::on() {
+        MAX_CACHED_TWOLEAF
+    } else {
+        MAX_CACHED
+    }
+}
+
 /// The cache's use counter ([`Entry::used`]).
 fn tick() -> u64 {
     static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -180,11 +195,12 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
         entry.slot = Slot::In(Box::new(cached));
         entry.used = tick();
         // Past the bound, the least recently used cached program goes (never the one just in).
+        let bound = max_cached();
         while map
             .values()
             .filter(|e| matches!(e.slot, Slot::In(_)))
             .count()
-            > MAX_CACHED
+            > bound
         {
             let Some(old) = map
                 .iter()
