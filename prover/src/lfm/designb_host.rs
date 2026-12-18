@@ -1270,6 +1270,137 @@ fn reference_chip(
         )
 }
 
+/// Piece 5 (the prover's side of the paged level 1): each chip's row order, `order[c][i]` = the
+/// emission-order row the layout places at row `i` (pages instance-major, as `reference_chip` reads
+/// them). Real rows only; padding rows stay where they are.
+pub(crate) fn page_order(
+    entries: &[Entry],
+    rom: &HashMap<u128, Arc<Body>>,
+    pages: &[Vec<Page>],
+    seg_body: &[u128],
+) -> Vec<Vec<u32>> {
+    let mut seg_first: Vec<Vec<u32>> = (0..NUM_CHIPS)
+        .map(|_| Vec::with_capacity(seg_body.len()))
+        .collect();
+    let mut at = [0u32; NUM_CHIPS];
+    for h in seg_body {
+        let b = &rom[h];
+        for c in 0..NUM_CHIPS {
+            seg_first[c].push(at[c]);
+            at[c] += b.rows[c];
+        }
+    }
+    (0..NUM_CHIPS)
+        .into_par_iter()
+        .map(|c| {
+            let mut order = vec![u32::MAX; at[c] as usize];
+            // Pages are placed back to back in offset order: cut the order into one slice a page
+            // and fill the pages in parallel.
+            let mut slices: Vec<(&Page, &mut [u32])> = Vec::with_capacity(pages[c].len());
+            let mut rest: &mut [u32] = &mut order;
+            let mut next = 0u64;
+            for p in &pages[c] {
+                assert_eq!(p.offset, next, "pages back to back");
+                let len = 1usize << (p.k + p.d);
+                let (s, tail) = rest.split_at_mut(len);
+                slices.push((p, s));
+                rest = tail;
+                next += len as u64;
+            }
+            slices.into_par_iter().with_min_len(64).for_each(|(p, s)| {
+                let e = &entries[p.e as usize];
+                let rows_d = 1usize << p.d;
+                for q in 0..(1usize << p.k) {
+                    let seg = e.first_seg + (p.q0 as usize + q) * e.seg_stride as usize;
+                    let base = seg_first[c][seg] + p.start;
+                    for (j, o) in s[q * rows_d..(q + 1) * rows_d].iter_mut().enumerate() {
+                        *o = base + j as u32;
+                    }
+                }
+            });
+            order
+        })
+        .collect()
+}
+
+/// `group`'s real rows placed by `order` (`order[i]` = the source row of row `i`), padding rows
+/// copied as they are.
+pub(crate) fn permute_group(group: &compiler::ColumnGroup, order: &[u32]) -> compiler::ColumnGroup {
+    let w = group.width;
+    let mut data = Vec::with_capacity(group.data.len());
+    // SAFETY-free form: fill every cell (the real part by gather, the padding by copy).
+    data.resize(group.data.len(), FE::zero());
+    let real = order.len() * w;
+    data[..real]
+        .par_chunks_mut(w.max(1))
+        .zip(order.par_iter())
+        .for_each(|(out, &o)| {
+            let o = o as usize * w;
+            out.copy_from_slice(&group.data[o..o + w]);
+        });
+    data[real..].copy_from_slice(&group.data[real..]);
+    compiler::ColumnGroup {
+        width: w,
+        real_rows: group.real_rows,
+        padded_rows: group.padded_rows,
+        data,
+    }
+}
+
+/// `group`'s columns with its real rows taken through `order` (the paged form of
+/// `wlfm::group_columns_tiled_par`: tiles of rows, each tile writing its rows of every column),
+/// zero padded to `padded_rows`.
+pub(crate) fn columns_paged(group: &compiler::ColumnGroup, order: &[u32]) -> Vec<Vec<FE>> {
+    const TILE: usize = 1 << 12;
+    let (w, real, padded) = (group.width, order.len(), group.padded_rows);
+    if w == 0 {
+        return Vec::new();
+    }
+    let mut columns: Vec<Vec<FE>> = (0..w).map(|_| vec![FE::zero(); padded]).collect();
+    let mut tiles: Vec<Vec<&mut [FE]>> = (0..real.div_ceil(TILE))
+        .map(|_| Vec::with_capacity(w))
+        .collect();
+    for column in columns.iter_mut() {
+        for (t, cells) in column[..real].chunks_mut(TILE).enumerate() {
+            tiles[t].push(cells);
+        }
+    }
+    tiles.into_par_iter().enumerate().for_each(|(t, mut outs)| {
+        let rows = &order[t * TILE..((t + 1) * TILE).min(real)];
+        for (i, &r) in rows.iter().enumerate() {
+            let row = &group.data[r as usize * w..(r as usize + 1) * w];
+            for (column, out) in outs.iter_mut().enumerate() {
+                out[i] = row[column];
+            }
+        }
+    });
+    columns
+}
+
+/// The level-1 program as the PROVER builds it (production emission, the parallel compile, the
+/// admission validator in emission order), with its walk and compile seconds.
+fn prover_program(
+    elf: &[u8],
+    statement: &crate::block_whir::OwnedBlockStatement,
+) -> Result<(compiler::LfmProgram, f64, f64), String> {
+    use crate::block_whir::BlockFormat;
+    let format = BlockFormat::DEFAULT;
+    let presets = super::whir_block::verifier_presets(format);
+    let opts = presets.base_options.clone();
+    let plan = super::levels::level_plan_with(
+        elf.into(),
+        &opts,
+        &format,
+        statement.view(),
+        super::whir_block::PreparedRootsFrom::Commit,
+        None,
+        false,
+    )?;
+    let (program, _, (walk, compiled)) = plan.closed_block_program_marked_timed(true)?;
+    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    Ok((program, walk, compiled))
+}
+
 fn vm_hwm_kb() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1680,6 +1811,250 @@ mod tests {
         assert!(
             fails.is_empty(),
             "blocks whose evaluation differs: {fails:?}"
+        );
+    }
+
+    /// Piece 5, the binding check on the prover's own rows. Per job: the host schedule and layout,
+    /// the PROVER's level-1 program (production walk, parallel compile, validator), its rows checked
+    /// equal to the host's emission rows, permuted by the page order, and the host evaluation
+    /// compared with the MLE of the prover's paged columns at a random point per chip (every
+    /// non-multiplicity column). Two controls: the prover's UNPAGED columns must differ from the
+    /// host's evaluation, and the admission validator is run on the paged program (B3L check 10
+    /// reads the tag as the row ordinal). Prints the prover-side costs of paging.
+    #[test]
+    #[ignore = "design B piece 5 (paged level 1): needs DBH_JOBS; box CPU only"]
+    fn designb_paged() {
+        let jobs = read_jobs();
+        let mask = mult_mask();
+        let rom: Rom = Mutex::new(HashMap::new());
+        let mut fails = Vec::new();
+        for (block, elf_path, proof) in &jobs {
+            let block = *block;
+            let elf = std::fs::read(elf_path).expect("elf");
+            let st = statement_of(std::path::Path::new(proof));
+            let d = schedule_of(&elf, &st, &rom, &mask, false).expect("schedule_of");
+            let romg = rom.lock().unwrap();
+            let romv: HashMap<u128, Arc<Body>> = d
+                .sched
+                .seg_body
+                .iter()
+                .map(|h| (*h, romg[h].clone().expect("a used body is held")))
+                .collect();
+            drop(romg);
+            let entries = &d.sched.entries;
+            let t = Instant::now();
+            let pages = layout(entries, &romv);
+            let lay_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let order = page_order(entries, &romv, &pages, &d.sched.seg_body);
+            let ord_ms = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let (program, walk, compiled) = prover_program(&elf, &st).expect("prover program");
+            let prog_s = t.elapsed().as_secs_f64();
+            // (1) The prover's rows in emission order equal the host's emission rows.
+            let mut host_rows = compiler::emit_rows(&d.instrs, 0, 0);
+            let host_rows = host_rows.take_groups();
+            let ha = host_rows.as_array();
+            let pa = program.groups.as_array();
+            let mut same_chips = 0;
+            for c in 0..NUM_CHIPS {
+                let (h, p) = (ha[c], pa[c]);
+                let n = h.real_rows * h.width;
+                if h.real_rows == p.real_rows && h.width == p.width && h.data[..n] == p.data[..n] {
+                    same_chips += 1;
+                }
+            }
+            // Every order is a permutation of the chip's real rows.
+            for c in 0..NUM_CHIPS {
+                assert_eq!(order[c].len(), pa[c].real_rows, "{block}: chip {c} order");
+                let mut seen = vec![false; order[c].len()];
+                for &o in &order[c] {
+                    assert!(
+                        !std::mem::replace(&mut seen[o as usize], true),
+                        "{block}: chip {c} row twice"
+                    );
+                }
+            }
+            // (2) The prover's columns paged.
+            let t = Instant::now();
+            let paged: Vec<compiler::ColumnGroup> = (0..NUM_CHIPS)
+                .map(|c| permute_group(pa[c], &order[c]))
+                .collect();
+            let perm_ms = t.elapsed().as_secs_f64() * 1e3;
+            let pad_nonzero: usize = (0..NUM_CHIPS)
+                .map(|c| {
+                    let g = &paged[c];
+                    g.data[g.real_rows * g.width..]
+                        .iter()
+                        .filter(|v| **v != FE::zero())
+                        .count()
+                })
+                .sum();
+            // (3) Host evaluation against the MLE of the prover's paged (and unpaged) columns.
+            let points: Vec<Vec<FEE>> = (0..NUM_CHIPS)
+                .map(|c| random_point(log2_ceil(pa[c].real_rows), block ^ (c as u64 * 7919) ^ 0x5a))
+                .collect();
+            let mle = |g: &compiler::ColumnGroup, r: &[FEE]| -> Vec<FEE> {
+                let eq = multilinear::eq::eq_evals(r);
+                let w = g.width;
+                (0..w)
+                    .into_par_iter()
+                    .map(|col| {
+                        let mut acc = FEE::zero();
+                        for i in 0..g.real_rows {
+                            let v = &g.data[i * w + col];
+                            if *v != FE::zero() {
+                                acc += v * &eq[i];
+                            }
+                        }
+                        acc
+                    })
+                    .collect()
+            };
+            let t = Instant::now();
+            let host: Vec<Vec<FEE>> = (0..NUM_CHIPS)
+                .into_par_iter()
+                .map(|c| {
+                    if pages[c].is_empty() {
+                        vec![FEE::zero(); pa[c].width]
+                    } else {
+                        eval_chip(c, entries, &pages[c], &romv, &points[c], pa[c].width)
+                    }
+                })
+                .collect();
+            let eval_ms = t.elapsed().as_secs_f64() * 1e3;
+            let (mut eq_paged, mut eq_unpaged, mut ncols) = (0usize, 0usize, 0usize);
+            let mut bad = Vec::new();
+            for c in 0..NUM_CHIPS {
+                if pa[c].real_rows == 0 {
+                    continue;
+                }
+                let got_p = mle(&paged[c], &points[c]);
+                let got_u = mle(pa[c], &points[c]);
+                let mut b = 0;
+                for col in 0..pa[c].width {
+                    if mask[c][col] {
+                        continue;
+                    }
+                    ncols += 1;
+                    if got_p[col] == host[c][col] {
+                        eq_paged += 1;
+                    } else {
+                        b += 1;
+                    }
+                    if got_u[col] == host[c][col] {
+                        eq_unpaged += 1;
+                    }
+                }
+                if b > 0 {
+                    bad.push(format!("{}:{b}", CHIP_NAMES[c]));
+                }
+            }
+            // (3b) Fused-gather costs (what a production prover adds if it gathers in passes it
+            // already makes): the build's row-major -> column transpose (`group_columns_tiled_par`,
+            // the evaluated / packed prefix) in emission order vs through the page order; and a
+            // records-sized buffer per chip (value words a row) copied in order vs gathered.
+            let timing = std::env::var("DBH_TIME").is_ok_and(|v| v == "1");
+            let mut fused = String::new();
+            if timing {
+                let vals: [usize; NUM_CHIPS] = [0, 4, 12, 17, 1, 4, 1, 1, 16, 4, 0, 0, 0];
+                let best = |f: &dyn Fn()| {
+                    let mut b = f64::MAX;
+                    for _ in 0..3 {
+                        let t = Instant::now();
+                        f();
+                        b = b.min(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                    b
+                };
+                let tr_base = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let g = pa[c];
+                        std::hint::black_box(super::super::wlfm::group_columns_tiled_par(
+                            &g.data,
+                            g.width,
+                            0..g.real_rows,
+                            g.padded_rows,
+                        ));
+                    }
+                });
+                let tr_paged = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        std::hint::black_box(columns_paged(pa[c], &order[c]));
+                    }
+                });
+                let bufs: Vec<Vec<u64>> = (0..NUM_CHIPS)
+                    .map(|c| (0..(pa[c].real_rows * vals[c]) as u64).collect())
+                    .collect();
+                let rec_copy = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let n = vals[c];
+                        let mut out = vec![0u64; bufs[c].len()];
+                        if n > 0 {
+                            out.par_chunks_mut(n * 4096)
+                                .zip(bufs[c].par_chunks(n * 4096))
+                                .for_each(|(o, i)| o.copy_from_slice(i));
+                        }
+                        std::hint::black_box(out);
+                    }
+                });
+                let rec_gather = best(&|| {
+                    for c in 0..NUM_CHIPS {
+                        let n = vals[c];
+                        let mut out = vec![0u64; bufs[c].len()];
+                        if n > 0 {
+                            out.par_chunks_mut(n)
+                                .zip(order[c].par_iter())
+                                .for_each(|(o, &r)| {
+                                    let r = r as usize * n;
+                                    o.copy_from_slice(&bufs[c][r..r + n]);
+                                });
+                        }
+                        std::hint::black_box(out);
+                    }
+                });
+                fused = format!(
+                    " | fused: prefix transpose {tr_base:.1} -> {tr_paged:.1} ms (+{:.1}), records copy \
+                     {rec_copy:.1} -> gather {rec_gather:.1} ms (+{:.1})",
+                    tr_paged - tr_base,
+                    rec_gather - rec_copy
+                );
+            }
+            // (4) Admission on the paged program.
+            let rows: Vec<usize> = (0..NUM_CHIPS).map(|c| pa[c].real_rows).collect();
+            let padded: Vec<usize> = (0..NUM_CHIPS).map(|c| pa[c].padded_rows).collect();
+            let mut program = program;
+            let arr: [compiler::ColumnGroup; NUM_CHIPS] =
+                paged.try_into().unwrap_or_else(|_| panic!("13 groups"));
+            program.groups = compiler::LfmColumnGroups::from_array(arr);
+            let admitted = match super::super::validator::validate(&program) {
+                Ok(()) => "admitted".to_string(),
+                Err(e) => format!("refused {e:?}"),
+            };
+            let npages: usize = pages.iter().map(Vec::len).sum();
+            let ok = eq_paged == ncols && same_chips == NUM_CHIPS && eq_unpaged < ncols;
+            if !ok {
+                fails.push(block);
+            }
+            println!(
+                "PAGED BLOCK {block}: prover rows = host emission rows on {same_chips} / {NUM_CHIPS} chips | \
+                 host eval = prover PAGED columns {eq_paged} / {ncols} {} | control: = UNPAGED columns \
+                 {eq_unpaged} / {ncols} | bad {} | real rows {rows:?} padded {padded:?} pad nonzero cells \
+                 {pad_nonzero} | entries {} pages {npages} | paged admission: {admitted} | costs: schedule \
+                 (bridge: plan {:.3}s emit {:.3}s tpl {:.3}s) layout {lay_ms:.1} ms order {ord_ms:.1} ms \
+                 permute prefix {perm_ms:.1} ms host eval {eval_ms:.1} ms | prover program {prog_s:.3}s \
+                 (walk {walk:.3}s compile {compiled:.3}s){fused}",
+                if eq_paged == ncols { "PASS" } else { "FAIL" },
+                bad.join(","),
+                entries.len(),
+                d.plan_s,
+                d.emit_s,
+                d.tpl_s,
+            );
+        }
+        assert!(
+            fails.is_empty(),
+            "blocks that fail the paged binding: {fails:?}"
         );
     }
 
