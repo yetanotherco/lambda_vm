@@ -6048,9 +6048,12 @@ fn emit_leaf_over_until(
 ) -> Result<(), String> {
     let mut at = 0u32;
     let t_front = std::time::Instant::now();
-    // Design A10 (PoC): the cross-tuple store stamps the stamping emission's K and C groups.
+    // Design A10 (PoC): the cross-tuple store stamps the stamping emission's K and C groups, in
+    // the carrier leaf only (leaf 0 or the closed leaf, where its stamps were checked equal).
+    // Design A11: a non-carrier leaf (the two-leaf coordinator's leaf 1 under a small cut) stamped
+    // programs the executor refused (DivByZero on 3 of 13 fresh blocks), so it always walks.
     #[cfg(feature = "parallel")]
-    let xs = marks.is_some() && super::xstore::on();
+    let xs = marks.is_some() && super::xstore::on() && carrier;
     #[cfg(feature = "parallel")]
     if xs {
         super::xstore::begin(b, crate::block_whir::slot_plan::frame_classes(&plan.frame));
