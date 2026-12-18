@@ -210,6 +210,20 @@ impl Spec {
                 tail_chipwise: false,
             },
         ]);
+        // `CANON3_ONLY=t1,t2,..`: only these candidates, in this order (a tag may repeat). The
+        // last one is taken even when refused: `...,primary` forces the up-front tier set and
+        // the prover pays whatever groups or level-2 growth it costs.
+        if let Ok(only) = std::env::var("CANON3_ONLY") {
+            return only
+                .split(',')
+                .map(|t| {
+                    v.iter()
+                        .find(|c| c.tag == t.trim())
+                        .unwrap_or_else(|| panic!("CANON3_ONLY: no candidate {t}"))
+                        .clone()
+                })
+                .collect();
+        }
         v
     }
 }
