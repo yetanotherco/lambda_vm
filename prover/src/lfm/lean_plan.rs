@@ -14,6 +14,13 @@ use crate::block_whir::OwnedBlockStatement;
 /// split dropped (the design-B host lane's reading).
 pub fn statement_of_published(bytes: &[u8]) -> Result<OwnedBlockStatement, String> {
     use crate::lfm::levels_file::BlockLevelsFile as F;
+    // A shape-only statement (the all-blocks producer's `.stm`): the statement's rkyv bytes.
+    let mut aligned = rkyv::util::AlignedVec::<16>::new();
+    aligned.extend_from_slice(bytes);
+    if let Ok(mut s) = rkyv::from_bytes::<OwnedBlockStatement, rkyv::rancor::Error>(&aligned) {
+        s.split = None;
+        return Ok(s);
+    }
     let (_, f) = F::from_fixed_published(bytes, None)
         .or_else(|_| F::from_published(bytes, None))
         .or_else(|_| F::from_range_published(bytes, None))
