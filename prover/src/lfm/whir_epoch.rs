@@ -53,9 +53,11 @@ pub fn emit_absorb_roots(
     // `u32` lanes under BLAKE3.
     let dw = super::edsl::digest_words(b) as usize;
     for root in carried.chunks(dw) {
+        let _s = super::builder::census_hook::Scope::new("absorb_root_step");
         transcript.absorb_root(b, super::edsl::WrapDigest::from_cells(root));
     }
     for words in derived.chunks(dw) {
+        let _s = super::builder::census_hook::Scope::new("absorb_root_step");
         let cells: Vec<Cell> = words.iter().map(|w| b.digest_const(*w).as_cell()).collect();
         transcript.absorb_root(b, super::edsl::WrapDigest::from_cells(&cells));
     }
