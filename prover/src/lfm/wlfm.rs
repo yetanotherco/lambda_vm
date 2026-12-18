@@ -5149,15 +5149,22 @@ fn prove_split<'a>(
                 let assembled = (proof, claims, ranges);
                 let t = std::time::Instant::now();
                 let mut emitted = false;
+                let deferred = a5_defer_split_check();
                 let checked = closed.and_then(|()| {
                     emitted = true;
                     emit(&assembled)?;
+                    if deferred {
+                        // PoC (A5 lever 3): the caller checks the proof beside level 2 and
+                        // fails the chain before any output on a refusal.
+                        return Ok(());
+                    }
                     check(&assembled.0)
                 });
                 eprintln!(
-                    "LEVEL SPLIT: the assembled proof (closing {closing}) closed in {close_secs:.6} s, emitted and checked in {:.6} s: {}",
+                    "LEVEL SPLIT: the assembled proof (closing {closing}) closed in {close_secs:.6} s, emitted and checked in {:.6} s: {}{}",
                     t.elapsed().as_secs_f64(),
-                    if checked.is_ok() { "ok" } else { "refused" }
+                    if checked.is_ok() { "ok" } else { "refused" },
+                    if deferred { " (check deferred)" } else { "" }
                 );
                 match checked {
                     Ok(()) => {
@@ -6082,6 +6089,14 @@ fn prove_closing_stack(
         a5_print_shapes(artifacts, shapes);
     }
     Ok(proof)
+}
+
+/// PoC (design A5, lever 3): `ZF_A5_DEFER_CHECK=1` leaves the split level's assembled-proof
+/// check to the level driver, which runs it beside level 2 and fails the chain on a refusal
+/// before anything is written or returned ([`super::levels`]).
+pub(crate) fn a5_defer_split_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZF_A5_DEFER_CHECK").as_deref() == Ok("1"))
 }
 
 /// PoC (design A5): every table's chip, width, instruction prefix and height, with the
