@@ -1845,6 +1845,11 @@ pub fn tier_tamper(
                 );
                 let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
                 let s = &e.last;
+                // The BLAKE2b suites' shape has two more fields (empty here).
+                #[cfg_attr(
+                    not(any(feature = "blake2b-256", feature = "blake2b-320")),
+                    allow(clippy::needless_update)
+                )]
                 let b3l = crate::lfm::b3l_tables::B3lShape {
                     rounds: u(&s.b3l[0]),
                     heads: u(&s.b3l[1]),

@@ -184,6 +184,7 @@ pub(crate) fn in_trial() -> bool {
 }
 
 /// The tier already fixed for `rows` under the level configuration `config`, if any.
+#[cfg(test)]
 pub(crate) fn chosen(rows: &ProgramRows, config: &str) -> Option<usize> {
     match CHOICE.lock().expect("choice").get(&key(rows)) {
         Some((c, Mode::Tier(i))) if c == config => Some(*i),
@@ -208,6 +209,7 @@ pub(crate) fn trial<T>(m: Mode, f: impl FnOnce() -> T) -> T {
 }
 
 /// Publishes tier `i` for `rows` under `config` (replacing a choice made under another).
+#[cfg(test)]
 pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
     record_mode(rows, config, Mode::Tier(i));
 }

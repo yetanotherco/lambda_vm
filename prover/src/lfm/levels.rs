@@ -1234,6 +1234,11 @@ fn tier_cover(
         )
     })?;
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
     let stated = ct::Stated {
         lfm: entry.l1.lfm_chunks.iter().map(|c| u(c)).collect(),
         b3l: super::b3l_tables::B3lShape {
@@ -4929,6 +4934,11 @@ fn tier_evaluated_last(
     if !s.b3l[5].is_empty() || !s.b3l[6].is_empty() {
         return Err("a tier entry states BLAKE2b tables: refused".into());
     }
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
     let b3l = super::b3l_tables::B3lShape {
         rounds: u(&s.b3l[0]),
         heads: u(&s.b3l[1]),
@@ -4979,6 +4989,11 @@ pub(crate) fn tier_last_artifacts(
         ));
     }
     let u = |l: &[u32]| l.iter().map(|&n| n as usize).collect::<Vec<usize>>();
+    // The BLAKE2b suites' shape has two more fields (empty here).
+    #[cfg_attr(
+        not(any(feature = "blake2b-256", feature = "blake2b-320")),
+        allow(clippy::needless_update)
+    )]
     let b3l = super::b3l_tables::B3lShape {
         rounds: u(&s.b3l[0]),
         heads: u(&s.b3l[1]),
