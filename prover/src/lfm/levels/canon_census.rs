@@ -605,6 +605,8 @@ struct Leg {
     /// (label, shape hash, instructions) per group-granularity segment, in order.
     order: Vec<(&'static str, u128, u64)>,
     routine_bodies: usize,
+    /// Routine-granularity bodies (innermost emitter scope): shape hash -> instructions.
+    routines: HashMap<u128, u64>,
 }
 
 fn leg(child: &WlfmChild, index: usize) -> Leg {
@@ -622,6 +624,7 @@ fn leg(child: &WlfmChild, index: usize) -> Leg {
         rows: ProgramRows::of(&program),
         order,
         routine_bodies: c.bodies[0].len(),
+        routines: c.bodies[0].iter().map(|(&h, &(n, _))| (h, n)).collect(),
     }
 }
 
@@ -1134,6 +1137,34 @@ fn designb_canon_census() {
                 } else {
                     held += 1;
                     held_ok += usize::from(missing == 0);
+                }
+            }
+            // (c) Finer bodies: the leg's routine-granularity bodies, the set a group body is
+            // assembled from.
+            {
+                let (mut all_r, mut train_r) = (HashMap::new(), BTreeSet::new());
+                let (mut held_r, mut held_r_ok) = (0usize, 0usize);
+                for (b, (_, nat, can)) in per.iter().enumerate() {
+                    let a = if arm == "natural" { nat } else { can };
+                    let Some(l) = a.legs.get(&level) else {
+                        continue;
+                    };
+                    all_r.extend(l.routines.iter().map(|(&h, &n)| (h, n)));
+                    if b < spec.train {
+                        train_r.extend(l.routines.keys().copied());
+                    } else {
+                        held_r += 1;
+                        held_r_ok += usize::from(l.routines.keys().all(|h| train_r.contains(h)));
+                    }
+                }
+                println!(
+                    "CANON ROUTINES {arm} L{level} union: {} distinct routine bodies ({} instrs), training {}; held-out blocks {held_r}, all routine bodies known {held_r_ok}",
+                    all_r.len(),
+                    all_r.values().sum::<u64>(),
+                    train_r.len()
+                );
+                for (h, n) in &all_r {
+                    println!("CANON ROUTINE {arm} L{level} {h:032x} {n}");
                 }
             }
             let inconsistent = by_label.values().filter(|s| s.len() > 1).count();
