@@ -217,59 +217,44 @@ pub(crate) fn exact(e: &Entry) -> bool {
             .all(|(&b, &d)| word.contains(&(i128::from(b) + i128::from(d) * last)))
 }
 
-/// The written extents so far, in address order (= program order: the extents tile upwards):
-/// progressions of `count` intervals `[start + p·stride, + span)`; a contiguous one (one
-/// interval, or `stride = span`) is one interval, merged with a contiguous one it touches.
-#[derive(Default)]
-struct Written {
-    progs: Vec<(u64, u64, u64, u64)>,
+/// One entry's writes: `count` intervals `[start + p·stride, + span)`; a contiguous one (one
+/// interval, or `stride = span`) is kept as one interval of `span·count`. In program order they
+/// tile upwards, so a list of them is in address order.
+type Prog = (u64, u64, u64, u64);
+
+fn prog(start: u64, stride: u64, span: u64, count: u64) -> Prog {
+    if count == 1 || stride == span {
+        (start, span * count, span * count, 1)
+    } else {
+        (start, stride, span, count)
+    }
 }
 
-impl Written {
-    fn push(&mut self, start: u64, stride: u64, span: u64, count: u64) {
-        let p = if count == 1 || stride == span {
-            (start, span * count, span * count, 1)
-        } else {
-            (start, stride, span, count)
-        };
-        if p.3 == 1
-            && let Some(l) = self.progs.last_mut()
-            && l.3 == 1
-            && l.0 + l.2 == p.0
-        {
-            l.2 += p.2;
-            l.1 = l.2;
-            return;
-        }
-        self.progs.push(p);
+/// `[lo, hi)` lies inside the addresses `progs` write (intervals that touch are one).
+fn covers(progs: &[Prog], lo: u64, hi: u64) -> bool {
+    let mut i = progs.partition_point(|p| p.0 <= lo);
+    if i == 0 {
+        return false;
     }
-
-    /// `[lo, hi)` lies inside the written addresses (intervals that touch are one).
-    fn covers(&self, lo: u64, hi: u64) -> bool {
-        let mut i = self.progs.partition_point(|p| p.0 <= lo);
-        if i == 0 {
-            return false;
-        }
-        let (start, stride, span, count) = self.progs[i - 1];
-        let k = ((lo - start) / stride).min(count - 1);
-        let mut end = start + k * stride + span;
-        if lo >= end {
-            return false;
-        }
-        let mut last = k == count - 1;
-        while hi > end {
-            // Past an interval: only the last of its progression can touch the next one.
-            match self.progs.get(i) {
-                Some(&(s, _, sp, c)) if last && s == end => {
-                    end = s + sp;
-                    last = c == 1;
-                    i += 1;
-                }
-                _ => return false,
+    let (start, stride, span, count) = progs[i - 1];
+    let k = ((lo - start) / stride).min(count - 1);
+    let mut end = start + k * stride + span;
+    if lo >= end {
+        return false;
+    }
+    let mut last = k == count - 1;
+    while hi > end {
+        // Past an interval: only the last of its progression can touch the next one.
+        match progs.get(i) {
+            Some(&(s, _, sp, c)) if last && s == end => {
+                end = s + sp;
+                last = c == 1;
+                i += 1;
             }
+            _ => return false,
         }
-        true
     }
+    true
 }
 
 /// ★ The memory argument's premises on the schedule (Fable G3, the schedule's half; the bodies'
@@ -281,128 +266,190 @@ impl Written {
 /// * reads have writers: every outside run a leaf reads lies inside the extents of the leaves
 ///   before it (so never at the sink, never past what is written, never in a gap).
 ///
-/// Per entry, the same verdict as leaf by leaf ([`check_premises_leaves`], its tests): an
-/// entry's writes are one progression (its write-base stride at least its span); a read whose
-/// repeats all lie in one written interval before the entry is one check; any other read is
-/// checked repeat by repeat against the extents before the entry and the entry's own earlier
-/// repeats. Returns the reads checked repeat by repeat.
+/// Per entry, the same verdict as leaf by leaf ([`check_premises_leaves`], its tests). First, in
+/// program order, the writes: an entry's are one progression (its write-base stride at least
+/// its span), each entry's progressions before it counted. Then every entry's reads, in
+/// parallel, against the progressions before it and its own earlier repeats: a read whose
+/// repeats all lie in one written interval before the entry is one check, any other is checked
+/// repeat by repeat. Returns the reads checked repeat by repeat.
 pub(crate) fn check_premises(key: &ReleaseKey, sched: &EntrySchedule) -> Result<usize, String> {
     use super::W_LOCAL;
     let w0 = super::W_EXT0 as usize;
     let wl = W_LOCAL as usize;
-    let mut written = Written::default();
+    let entries = &sched.entries;
+    // Each entry's facts (a change of template is one map lookup), its exactness and words.
+    const CHUNK: usize = 1 << 12;
+    let facts: Vec<&Facts> = entries
+        .par_chunks(CHUNK)
+        .map(|es| -> Result<Vec<&Facts>, String> {
+            let mut last: Option<(u128, &Facts)> = None;
+            es.iter()
+                .map(|e| {
+                    let (h, i) = (e.body, e.first_seg);
+                    let f = match last {
+                        Some((lh, f)) if lh == h => f,
+                        _ => {
+                            let f = key.facts.get(&h).ok_or_else(|| {
+                                format!("design B verify: leaf {i}'s template {h:032x} has no facts")
+                            })?;
+                            last = Some((h, f));
+                            f
+                        }
+                    };
+                    if !exact(e) {
+                        return Err(format!("design B verify: leaf {i}'s entry is not exact"));
+                    }
+                    if e.base.len() < w0 + f.ext_len.len() {
+                        return Err(format!("design B verify: leaf {i} has too few words"));
+                    }
+                    Ok(f)
+                })
+                .collect()
+        })
+        .collect::<Result<Vec<_>, String>>()?
+        .concat();
+    // The writes, in program order: leaf q of an entry writes [b + q·s, + span).
+    let mut progs: Vec<Prog> = Vec::new();
+    let mut before: Vec<u32> = Vec::with_capacity(entries.len());
     let mut end = 0u64;
-    let mut one_by_one = 0usize;
-    // A change of template is one map lookup; the previous entry's facts are reused otherwise.
-    let mut last: Option<(u128, &Facts)> = None;
-    for e in &sched.entries {
-        let h = e.body;
+    for (e, f) in entries.iter().zip(&facts) {
+        before.push(progs.len() as u32);
+        if f.span == 0 {
+            continue;
+        }
         let i = e.first_seg;
-        let f = match last {
-            Some((lh, f)) if lh == h => f,
-            _ => {
-                let f = key.facts.get(&h).ok_or_else(|| {
-                    format!("design B verify: leaf {i}'s template {h:032x} has no facts")
-                })?;
-                last = Some((h, f));
-                f
-            }
-        };
-        if !exact(e) {
-            return Err(format!("design B verify: leaf {i}'s entry is not exact"));
-        }
-        if e.base.len() < w0 + f.ext_len.len() {
-            return Err(format!("design B verify: leaf {i} has too few words"));
-        }
         let n = u64::from(e.count);
-        // The writes: leaf q writes [b + q·s, + span).
         let (b, s) = (e.base[wl], e.stride[wl]);
-        let mut hi = end;
-        if f.span > 0 {
-            if b == 0 {
-                return Err(format!(
-                    "design B verify: leaf {i} writes the sink (address 0): refused"
-                ));
-            }
-            if b < end {
-                return Err(format!(
-                    "design B verify: leaf {i} writes from {b}, inside the {end} addresses the \
-                     leaves before it wrote (refused: one writer an address)"
-                ));
-            }
-            if n > 1 && (s < 0 || (s as u64) < f.span) {
-                return Err(format!(
-                    "design B verify: leaf {} writes from {}, inside the {} addresses the leaves \
-                     before it wrote (refused: one writer an address)",
-                    i + 1,
-                    word_at(e, wl, 1),
-                    b + f.span
-                ));
-            }
-            hi = word_at(e, wl, n - 1)
-                .checked_add(f.span)
-                .ok_or_else(|| format!("design B verify: leaf {i}'s writes overflow"))?;
+        if b == 0 {
+            return Err(format!(
+                "design B verify: leaf {i} writes the sink (address 0): refused"
+            ));
         }
-        // Repeat q's own writes before it: `[b, b + q·span)` when contiguous, else q intervals.
-        let contiguous = n == 1 || s as u64 == f.span;
-        let own_end = |q: u64, lo: u64| -> Option<u64> {
-            if f.span == 0 || q == 0 || lo < b {
-                return None;
-            }
-            if contiguous {
-                let e = b + q * f.span;
-                return (lo < e).then_some(e);
-            }
-            let p = (lo - b) / s as u64;
-            let at = b + p * s as u64;
-            (p < q && lo < at + f.span).then_some(at + f.span)
-        };
-        let before = |q: u64, lo: u64, hi: u64| -> bool {
-            if f.span == 0 || q == 0 || hi <= b {
-                written.covers(lo, hi)
-            } else if lo >= b {
-                own_end(q, lo).is_some_and(|e| hi <= e)
-            } else {
-                // Across the entry's base: the extents before it end exactly at b (they lie
-                // below `end <= b`), and its own earlier repeats go on from b.
-                written.covers(lo, b) && own_end(q, b).is_some_and(|e| hi <= e)
-            }
-        };
-        for (k, &len) in f.ext_len.iter().enumerate() {
-            if len == 0 {
-                continue;
-            }
-            let w = w0 + k;
-            let (a, z) = (word_at(e, w, 0), word_at(e, w, n - 1));
-            let (lo, top) = (a.min(z), a.max(z));
-            // Every repeat inside one interval written before the entry: one check.
-            if lo != 0 && top.checked_add(len).is_some_and(|t| written.covers(lo, t)) {
-                continue;
-            }
-            let refuse = |q: u64| {
-                let lo = word_at(e, w, q);
-                format!(
-                    "design B verify: leaf {} reads addresses {lo}..+{len}, which no leaf before \
-                     it writes (refused: a read needs its one writer)",
-                    i + q as usize
-                )
+        if b < end {
+            return Err(format!(
+                "design B verify: leaf {i} writes from {b}, inside the {end} addresses the \
+                 leaves before it wrote (refused: one writer an address)"
+            ));
+        }
+        if n > 1 && (s < 0 || (s as u64) < f.span) {
+            return Err(format!(
+                "design B verify: leaf {} writes from {}, inside the {} addresses the leaves \
+                 before it wrote (refused: one writer an address)",
+                i + 1,
+                word_at(e, wl, 1),
+                b + f.span
+            ));
+        }
+        end = word_at(e, wl, n - 1)
+            .checked_add(f.span)
+            .ok_or_else(|| format!("design B verify: leaf {i}'s writes overflow"))?;
+        progs.push(prog(b, s as u64, f.span, n));
+    }
+    // The reads, every entry in parallel.
+    let one_by_one = entries
+        .par_iter()
+        .zip(&facts)
+        .zip(&before)
+        .with_min_len(256)
+        .map(|((e, f), &k)| -> Result<usize, String> {
+            let pre = &progs[..k as usize];
+            let i = e.first_seg;
+            let n = u64::from(e.count);
+            let (b, s) = (e.base[wl], e.stride[wl]);
+            // Repeat q's own writes before it: `[b, b + q·span)` when contiguous, else q
+            // intervals.
+            let contiguous = n == 1 || s as u64 == f.span;
+            let own_end = |q: u64, lo: u64| -> Option<u64> {
+                if f.span == 0 || q == 0 || lo < b {
+                    return None;
+                }
+                if contiguous {
+                    let e = b + q * f.span;
+                    return (lo < e).then_some(e);
+                }
+                let p = (lo - b) / s as u64;
+                let at = b + p * s as u64;
+                (p < q && lo < at + f.span).then_some(at + f.span)
             };
-            if e.stride[w] == 0 || n == 1 {
-                return Err(refuse(0));
-            }
-            one_by_one += n as usize;
-            for q in 0..n {
-                let lo = word_at(e, w, q);
-                if lo == 0 || !lo.checked_add(len).is_some_and(|t| before(q, lo, t)) {
-                    return Err(refuse(q));
+            let covered = |q: u64, lo: u64, hi: u64| -> bool {
+                if f.span == 0 || q == 0 || hi <= b {
+                    covers(pre, lo, hi)
+                } else if lo >= b {
+                    own_end(q, lo).is_some_and(|e| hi <= e)
+                } else {
+                    // Across the entry's base: the extents before it end exactly at b (they lie
+                    // below the frontier, at most b), and its own earlier repeats go on from b.
+                    covers(pre, lo, b) && own_end(q, b).is_some_and(|e| hi <= e)
+                }
+            };
+            let mut one = 0usize;
+            for (k, &len) in f.ext_len.iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let w = w0 + k;
+                let (a, z) = (word_at(e, w, 0), word_at(e, w, n - 1));
+                let (lo, top) = (a.min(z), a.max(z));
+                // Every repeat inside one interval written before the entry: one check.
+                if lo != 0 && top.checked_add(len).is_some_and(|t| covers(pre, lo, t)) {
+                    continue;
+                }
+                let r = e.stride[w].unsigned_abs();
+                // The repeats, from the lowest, one a step of a gapped progression written
+                // before the entry (its stride the read's), each inside its own interval.
+                if lo != 0 && n > 1 {
+                    let j = pre.partition_point(|p| p.0 <= lo);
+                    if let Some(&(st, sd, sp, c)) = j.checked_sub(1).and_then(|j| pre.get(j))
+                        && c > 1
+                        && sd == r
+                    {
+                        let k0 = (lo - st) / sd;
+                        let o = lo - st - k0 * sd;
+                        if o.checked_add(len).is_some_and(|x| x <= sp) && k0 + n <= c {
+                            continue;
+                        }
+                    }
+                }
+                // A chain: the read moves with the entry's writes (`stride = s`) and starts
+                // `d` below its base. Repeat q reads inside its own earlier repeats from
+                // q* = ceil(d / s) on, all alike (contiguous: the read ends at or below the
+                // repeat's base; gapped: it lies in one earlier interval); the repeats before q*
+                // are checked one by one.
+                let mut n_check = n;
+                if f.span > 0 && n > 1 && e.stride[w] == s && s > 0 && a < b {
+                    let (d, su) = (b - a, s as u64);
+                    let qs = d.div_ceil(su);
+                    let alike = if contiguous {
+                        len <= d
+                    } else {
+                        (qs * su - d).checked_add(len).is_some_and(|x| x <= f.span)
+                    };
+                    if alike {
+                        n_check = qs.min(n);
+                    }
+                }
+                let refuse = |q: u64| {
+                    format!(
+                        "design B verify: leaf {} reads addresses {}..+{len}, which no leaf \
+                         before it writes (refused: a read needs its one writer)",
+                        i + q as usize,
+                        word_at(e, w, q)
+                    )
+                };
+                if e.stride[w] == 0 || n == 1 {
+                    return Err(refuse(0));
+                }
+                one += n_check as usize;
+                for q in 0..n_check {
+                    let lo = word_at(e, w, q);
+                    if lo == 0 || !lo.checked_add(len).is_some_and(|t| covered(q, lo, t)) {
+                        return Err(refuse(q));
+                    }
                 }
             }
-        }
-        if f.span > 0 {
-            written.push(b, s as u64, f.span, n);
-            end = hi;
-        }
-    }
+            Ok(one)
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
     Ok(one_by_one)
 }
 
@@ -1222,14 +1269,18 @@ mod tests {
     #[test]
     fn premises_per_entry_match_leaf_by_leaf() {
         // G: writes base + 0 (span 1) and allocates 3 (its repeats leave gaps); C: reads word 3
-        // + 0..2, writes base + 0..2 (a chain reads its predecessor); N: reads word 3 + 0, no write.
+        // + 0..2, writes base + 0..2 (a chain reads its predecessor); N: reads word 3 + 0, no
+        // write (kind 5 walks the G bases in order: a read stepping through a gapped writer);
+        // H: G's gaps and a chain (reads word 3 + 0, writes base + 0, allocates 3).
         const G: u128 = 3;
         const C: u128 = 4;
         const N: u128 = 5;
+        const H: u128 = 6;
         let mut k = key();
         k.rom.insert(G, Arc::new(body(&[(0, 0), (9, NONE)], 3)));
         k.rom.insert(C, Arc::new(body(&[(0, 3), (1, 3), (0, 0), (1, 0)], 4)));
         k.rom.insert(N, Arc::new(body(&[(0, 3), (5, NONE)], 4)));
+        k.rom.insert(H, Arc::new(body(&[(0, 3), (0, 0)], 4)));
         k.facts = k.rom.iter().map(|(h, b)| (*h, Facts::of(b))).collect();
         let mut x = 0x2545_f491_4f6c_dd1du64;
         let mut rnd = move |n: u64| {
@@ -1243,12 +1294,15 @@ mod tests {
             let mut leaves: Vec<(u128, Vec<u64>)> = Vec::new();
             let mut next = 1 + rnd(2);
             let mut last_write = 0u64;
+            let mut g_bases: Vec<u64> = Vec::new();
+            let mut g_at = 0usize;
             let n = 1 + rnd(14) as usize;
-            let mut kind = rnd(5);
+            let mut kind = rnd(7);
             for _ in 0..n {
                 // A run of one kind for a while, then another.
                 if rnd(4) == 0 {
-                    kind = rnd(5);
+                    kind = rnd(7);
+                    g_at = rnd(g_bases.len() as u64 + 1) as usize;
                 }
                 let jitter = |v: u64, r: u64| if r == 0 { v.saturating_sub(1) } else if r == 1 { v + 1 } else { v };
                 let (h, words) = match kind {
@@ -1256,7 +1310,13 @@ mod tests {
                     1 => (G, vec![next, 0, 0]),
                     2 => (C, vec![next, 0, 0, last_write]),
                     3 => (R, vec![next, 0, 0, 1 + rnd(next.max(1))]),
-                    _ => (N, vec![0, 0, 0, 1 + rnd(next.max(1))]),
+                    4 => (N, vec![0, 0, 0, 1 + rnd(next.max(1))]),
+                    5 => {
+                        let a = g_bases.get(g_at).copied().unwrap_or(1 + rnd(next.max(1)));
+                        g_at += 1;
+                        (N, vec![0, 0, 0, a])
+                    }
+                    _ => (H, vec![next, 0, 0, last_write]),
                 };
                 let mut words = words;
                 let r = rnd(12);
@@ -1265,10 +1325,13 @@ mod tests {
                     words[w] = jitter(words[w], r);
                 }
                 let span = k.facts[&h].span;
-                let alloc = if h == G { 3 } else { span };
+                let alloc = if h == G || h == H { 3 } else { span };
                 if span > 0 {
                     last_write = words[0];
                     next = words[0] + alloc;
+                }
+                if h == G || h == H {
+                    g_bases.push(words[0]);
                 }
                 leaves.push((h, words));
             }

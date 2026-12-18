@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use super::super::builder::{Ext, LfmBuilder, census_hook as hook, one_output_selects};
 use super::super::instr::{Addr, Instr};
 use super::super::whir_block::lean_plan::ShapeTable;
@@ -2296,14 +2298,6 @@ impl Merger {
         Ok(())
     }
 
-    fn push_all(&mut self, p: &Pieces) -> Result<(), String> {
-        for k in 0..p.len() {
-            let (body, count, base, stride) = p.at(k);
-            self.push(body, count, base, stride)?;
-        }
-        Ok(())
-    }
-
     fn finish(mut self) -> Result<(Vec<Entry>, usize), String> {
         self.close()?;
         Ok((self.out, self.seg))
@@ -2337,16 +2331,60 @@ fn entries_of_parts(
             });
         }
     });
-    let mut m = Merger::default();
-    m.push_all(&Pieces::of_flat(&parts.front))?;
+    let mut all: Vec<Pieces> = Vec::with_capacity(parts.groups.len() + 2);
+    all.push(Pieces::of_flat(&parts.front));
     let mut literal = 0usize;
     for r in made.into_inner().unwrap() {
         let (p, n) = r.unwrap_or_else(|| Err("a group without pieces".into()))?;
         literal += n;
-        m.push_all(&p)?;
+        all.push(p);
     }
-    m.push_all(&Pieces::of_flat(&parts.tail))?;
-    let (entries, leaves) = m.finish()?;
+    all.push(Pieces::of_flat(&parts.tail));
+    // Every piece in program order, and the leaves before it.
+    let n: usize = all.iter().map(Pieces::len).sum();
+    let mut at: Vec<(u32, u32)> = Vec::with_capacity(n);
+    let mut leaf_before: Vec<usize> = Vec::with_capacity(n);
+    let mut leaves = 0usize;
+    for (pi, p) in all.iter().enumerate() {
+        for k in 0..p.len() {
+            at.push((pi as u32, k as u32));
+            leaf_before.push(leaves);
+            leaves += p.count[k] as usize;
+        }
+    }
+    let body = |x: usize| all[at[x].0 as usize].body[at[x].1 as usize];
+    // Merged in parallel chunks cut where the template changes: a run never crosses a change of
+    // template, so the chunks give the entries of one pass ([`super::affine_runs`]'s cut).
+    let chunks = 4 * workers.max(1);
+    let mut cuts: Vec<usize> = vec![0];
+    for c in 1..chunks {
+        let mut c = (c * n / chunks).max(*cuts.last().unwrap());
+        while c > 0 && c < n && body(c) == body(c - 1) {
+            c += 1;
+        }
+        if c < n && c > *cuts.last().unwrap() {
+            cuts.push(c);
+        }
+    }
+    cuts.push(n);
+    let merged: Vec<Result<Vec<Entry>, String>> = cuts
+        .par_windows(2)
+        .map(|w| {
+            let mut m = Merger {
+                seg: leaf_before.get(w[0]).copied().unwrap_or(leaves),
+                ..Default::default()
+            };
+            for &(pi, k) in &at[w[0]..w[1]] {
+                let (b, c, base, stride) = all[pi as usize].at(k as usize);
+                m.push(b, c, base, stride)?;
+            }
+            m.finish().map(|(e, _)| e)
+        })
+        .collect();
+    let mut entries = Vec::with_capacity(merged.iter().map(|m| m.as_ref().map_or(0, Vec::len)).sum());
+    for m in merged {
+        entries.extend(m?);
+    }
     Ok((entries, leaves, literal))
 }
 
