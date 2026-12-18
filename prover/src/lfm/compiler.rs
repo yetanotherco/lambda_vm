@@ -687,9 +687,8 @@ pub(crate) fn compile_parallel_beside<T: Send>(
         let instrs = &instrs;
         let beside = beside.map(|f| scope.spawn(move || f(instrs, num_addrs)));
         // Lever (a): the schedule first, then the rows written straight to their page positions.
-        let lever_a = std::env::var("ZF_PAGED_A").map_or(true, |v| v != "0");
         let (paged_marks, pre) = match paged_marks {
-            Some(marks) if lever_a => {
+            Some(marks) => {
                 let t = std::time::Instant::now();
                 match super::designb_host::order_fast_full(instrs, &marks, num_addrs) {
                     Ok(made) => {

@@ -318,7 +318,7 @@ fn relocate(
     wr: &[u64],
     a_lo: u64,
     absolute: &[bool],
-    slots: &mut HashMap<u64, (u64, u64)>,
+    slots: &mut HashMap<u64, (u64, u64), impl std::hash::BuildHasher>,
     ext: &mut Vec<u64>,
     dl: u64,
     dx: u64,
@@ -1788,6 +1788,24 @@ pub(crate) fn order_fast_full(
     Ok((order, leaves, seg_rows))
 }
 
+/// A folded-multiply hasher for u64 keys (the schedule's address maps; SipHash was the cost).
+#[derive(Default)]
+pub(crate) struct FoldHash(u64);
+impl std::hash::Hasher for FoldHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        let x = ((v ^ self.0) as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835);
+        self.0 = (x >> 64) as u64 ^ x as u64;
+    }
+}
+
 /// [`derive`]'s copy a only: the leaf relocated once and compiled once (unpadded), digested over
 /// its non-multiplicity cells; its words and its rows per chip.
 fn derive_fast(
@@ -1807,7 +1825,8 @@ fn derive_fast(
     wr.sort_unstable();
     wr.dedup();
     let a_lo = wr.first().copied().unwrap_or(0);
-    let mut ext_map = HashMap::new();
+    let mut ext_map: HashMap<u64, (u64, u64), std::hash::BuildHasherDefault<FoldHash>> =
+        HashMap::default();
     let mut ext = Vec::new();
     let mut na = relocate(seg, &wr, a_lo, absolute, &mut ext_map, &mut ext, 0, 0);
     let mut vals: Vec<u64> = Vec::new();
