@@ -3343,7 +3343,11 @@ pub(crate) fn prepare_wlfm_built(
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
     if canon_tiers::CANON_TIERS {
-        assert_eq!(chip_groups.len(), lfm_chunks.len(), "one LFM group a chunk list");
+        assert_eq!(
+            chip_groups.len(),
+            lfm_chunks.len(),
+            "one LFM group a chunk list"
+        );
     }
     for (k, (group, &(chip, first))) in chip_groups.into_iter().zip(&origins).enumerate() {
         let chunks = if canon_tiers::CANON_TIERS {

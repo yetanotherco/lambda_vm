@@ -282,7 +282,12 @@ pub(crate) fn apply_lean(rows: &ProgramRows, shape: &mut B3lShape) {
     let r = reference(rows);
     // Round tables: the full chunks, the remainder rounded up to 2^q pieces (`None`: as they are).
     if let (Some(&full), Some(round_q)) = (shape.rounds.iter().max(), t.rounds) {
-        let mut rounds: Vec<usize> = shape.rounds.iter().copied().filter(|&x| x == full).collect();
+        let mut rounds: Vec<usize> = shape
+            .rounds
+            .iter()
+            .copied()
+            .filter(|&x| x == full)
+            .collect();
         let rem: usize = shape.rounds.iter().filter(|&&x| x != full).sum();
         if rem > 0 {
             let q = rem.div_ceil(1 << round_q) << round_q;

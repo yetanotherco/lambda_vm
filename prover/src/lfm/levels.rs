@@ -532,7 +532,8 @@ fn poc_plan_chain(
         let (program, _) = next_program(&child, index, greedy_lean_tail)?;
         let rounds = child.artifacts.rounds;
         let bound = ChainKind::after(&child.artifacts);
-        let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })?;
@@ -592,7 +593,8 @@ pub(crate) fn fixed_last_from_prev(
         cap_mux,
     };
     let (program, _) = next_program(&child, index, false)?;
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(
         stop,
         index,
@@ -658,7 +660,8 @@ pub(crate) fn fixed_chain_with_final(
         )
     };
     let rounds = level_rounds(&plan);
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
         prepare_level_packs_as(&program, rate, levers, rounds, false, false)
     })?;
@@ -676,7 +679,8 @@ pub(crate) fn fixed_chain_with_final(
             ));
         }
         let kind = kind.with_committed_final(committed);
-        let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         let pre = prepare_as_level_bound(stop, index, last, kind, |rate, levers| {
             prepare_level_packs_as(&program, rate, levers, rounds, false, false)
         })?;
@@ -719,7 +723,8 @@ pub(crate) fn fixed_level1_artifacts(
     let (program, _, _) = plan.closed_block_program_marked_timed(true)?;
     let (stop, last) = (compression.stop(), compression.last());
     let rounds = level_rounds(&plan);
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, 1, last, ChainKind::FixedClosing, |rate, levers| {
         prepare_level_packs_as(&program, rate, levers, rounds, false, false)
     })?;
@@ -2329,7 +2334,8 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
     let pre = prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
         prepare_level_as(&program, rate, levers, rounds)
     })?;
@@ -3239,7 +3245,8 @@ fn build_of_program(
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         super::wlfm::prepare_wlfm_built(program, hasher, rate, levers, rounds, columns)
     })?
@@ -3306,7 +3313,8 @@ pub(super) fn prepare_level_program(
     bound: impl Into<ChainKind>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
-    let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
+    let _canon =
+        super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
     prepare_as_level_bound(at.0, at.1, last, bound, |rate, levers| {
         prepare_wlfm_rounds(program, hasher, rate, levers, rounds)
     })
@@ -3437,7 +3445,8 @@ pub(super) fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = ChainKind::after(&child.artifacts).with_committed_final(committed);
     let prepare = || {
-        let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+        let _canon =
+            super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
         prepare_as_level_bound(stop, index, last, bound, |rate, levers| {
             prepare_level_as(&program, rate, levers, rounds)
         })
@@ -6587,7 +6596,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
                     note.set(n);
                     Ok(pre)
                 };
-                let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(program), rounds);
+                let _canon = super::wlfm::canon_tiers::level_rows(
+                    super::wlfm::ProgramRows::of(program),
+                    rounds,
+                );
                 let cache = l1_cache_ref
                     .lock()
                     .ok()
@@ -7347,7 +7359,10 @@ pub(crate) fn prove_levels_with_base_pair<T>(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
-            let _canon = super::wlfm::canon_tiers::level_rows(super::wlfm::ProgramRows::of(&program), rounds);
+            let _canon = super::wlfm::canon_tiers::level_rows(
+                super::wlfm::ProgramRows::of(&program),
+                rounds,
+            );
             let pre = prepare_as_level_bound(stop, 1, last, level1_kind(&plan), |rate, levers| {
                 prepare_level_as(&program, rate, levers, rounds)
             })?;
