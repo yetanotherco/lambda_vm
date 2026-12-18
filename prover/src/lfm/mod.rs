@@ -183,6 +183,8 @@ mod last_level_tests;
 mod lean_beside_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod lean_cap_tests;
+#[cfg(test)]
+mod witness_mult_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod level_chain_tests;
 #[cfg(all(test, feature = "parallel"))]

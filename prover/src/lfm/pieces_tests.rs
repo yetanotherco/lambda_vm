@@ -846,7 +846,7 @@ enum Kind {
 fn kind_of_violation(v: &LfmViolation) -> Kind {
     use LfmViolation as V;
     match v {
-        V::DoubleWrite { .. } => Kind::Write,
+        V::DoubleWrite { .. } | V::SinkWritten | V::DoubleSendSlot { .. } => Kind::Write,
         V::ReadOfUnwritten { .. } | V::AddressOutOfRange { .. } | V::CyclicRead { .. } => {
             Kind::Read
         }

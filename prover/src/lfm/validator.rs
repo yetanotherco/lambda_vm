@@ -95,6 +95,16 @@ pub enum LfmViolation {
     /// (`whir_block::emit_share`), where `b = 0` has no assignment, and an
     /// assertion (`assert_eq_ext`) never reads its quotient.
     FreeQuotientRead { instr: usize },
+    /// Witness multiplicities (`check_witness_mult`): an instruction writes
+    /// the sink, address 0.
+    SinkWritten,
+    /// Witness multiplicities (`check_witness_mult`): a nonzero address in two
+    /// send slots that can carry a count.
+    DoubleSendSlot {
+        chip: &'static str,
+        row: usize,
+        addr: u64,
+    },
 }
 
 pub fn validate(program: &LfmProgram) -> Result<(), LfmViolation> {
@@ -872,4 +882,108 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
         }
     }
     c
+}
+
+/// ★ The premises witness multiplicities add ([`super::wlfm::WlfmLevers::witness_mult`],
+/// `SOUNDNESS.md` §8). With the send counts the prover's, a send SLOT (a row's
+/// send address column, the address preprocessed) can carry any count, so:
+///
+/// - **(Z) the sink**: no instruction writes address 0 (the builder reserves it,
+///   [`super::builder::LfmBuilder::with_witness_mult`]); check 2 then refuses
+///   every read of it. Padding rows and absent slots (a compression with no
+///   reversed digest, a decomposition with no halves, a cap table's rows after
+///   its first) all carry address 0, so whatever they send lands where no one
+///   reads.
+/// - **(U′) one send slot an address**: over EVERY row of every group, padding
+///   included, each nonzero address sits in at most one send slot that can
+///   carry a count. `LFM_LANES`' word slot counts on Pack rows only and its lane
+///   slots on Unpack rows only: its gates ([`super::chips::lanes::LanesConstraints`])
+///   zero the counts elsewhere, where the same columns are receive addresses.
+///
+/// Then a forged read of `a` (value `v ≠ W(a)`) is a receive token
+/// `(a, v)` that no send can match: the one slot at `a` sends `W(a)`. Refuses
+/// a program with `B2L_HEAD` rows (the 160 suite's: not under this lever).
+pub fn check_witness_mult(program: &LfmProgram) -> Result<(), LfmViolation> {
+    let mut writes = Vec::new();
+    for instr in &program.instrs {
+        writes.clear();
+        instr.writes_into(&mut writes);
+        if writes.contains(&Addr(0)) {
+            return Err(LfmViolation::SinkWritten);
+        }
+    }
+    let g = &program.groups;
+    if g.b2l.real_rows > 0 {
+        return Err(LfmViolation::GroupShapeMismatch { chip: "B2L_HEAD" });
+    }
+    let n = program.num_addrs as usize;
+    let mut seen = vec![false; n];
+    for (chip, group, slots) in send_slots(g) {
+        for row in 0..group.padded_rows {
+            for &(addr_col, gate_col) in &slots {
+                if let Some(gate) = gate_col
+                    && *group.at(row, gate) != FE::one()
+                {
+                    continue;
+                }
+                let a = GoldilocksField::canonical(group.at(row, addr_col).value());
+                if a == 0 {
+                    continue;
+                }
+                let slot = seen
+                    .get_mut(a as usize)
+                    .ok_or(LfmViolation::AddressOutOfRange { addr: a })?;
+                if *slot {
+                    return Err(LfmViolation::DoubleSendSlot { chip, row, addr: a });
+                }
+                *slot = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every chip's send-address columns, each with the column that must be 1 on a
+/// row for the slot to carry a count there (`None`: every row), mirroring
+/// `chips::*::bus_interactions` (the address columns of [`mult_columns`]).
+fn send_slots(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<(usize, Option<usize>)>)> {
+    use layout::{balu, bitdec, cap, cap_read, const_, hint, lanes, mux, select, xalu};
+    let all = |cols: &[usize]| cols.iter().map(|&c| (c, None)).collect::<Vec<_>>();
+    vec![
+        ("LFM_CONST", &g.const_, all(&[const_::ADDR])),
+        ("LFM_BALU", &g.balu, all(&[balu::OUT_ADDR])),
+        ("LFM_XALU", &g.xalu, all(&[xalu::OUT_ADDR])),
+        (
+            "LFM_SELECT",
+            &g.select,
+            all(&[select::OUTL_ADDR, select::OUTR_ADDR]),
+        ),
+        ("LEAN_MUX", &g.mux, all(&[mux::OUT_ADDR])),
+        ("LEAN_CAP", &g.cap, all(&[cap::H_ADDR])),
+        ("LEAN_CAP_READ", &g.cap_read, all(&[cap_read::OUT_ADDR])),
+        (
+            "LFM_BITDEC",
+            &g.bitdec,
+            all(&(0..bitdec::NUM_BITS)
+                .map(bitdec::bit_addr)
+                .chain([bitdec::HALF0_ADDR, bitdec::HALF1_ADDR])
+                .collect::<Vec<_>>()),
+        ),
+        (
+            "LFM_LANES",
+            &g.lanes,
+            std::iter::once((lanes::WORD_ADDR, Some(lanes::MODE_PACK)))
+                .chain((0..4).map(|i| (lanes::LANE_ADDR0 + i, Some(lanes::MODE_UNPACK))))
+                .collect(),
+        ),
+        ("LFM_HINT", &g.hint, all(&[hint::OUT_ADDR])),
+        (
+            "B3L_HEAD",
+            &g.b3l,
+            all(&(0..layout::b3l::DIGEST_WORDS)
+                .map(layout::b3l::oaddr)
+                .chain((0..layout::b3l::DIGEST_WORDS).map(layout::b3l::raddr))
+                .collect::<Vec<_>>()),
+        ),
+    ]
 }

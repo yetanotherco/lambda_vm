@@ -62,6 +62,7 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{ArgueFormat, ChainConfig, FinalPoly};
 use multilinear::whir_commit::Commitment;
+use stark::lookup::{BusInteraction, Multiplicity};
 use stark::multilinear_block::{
     self, BlockCommitted, BlockPrepared, BlockPreparedCheck, Narrowing, PreparedCommitment,
 };
@@ -252,6 +253,16 @@ pub struct WlfmLevers {
     /// Each LFM chip's table cut when not the format's ([`ChipCuts`]): route 2's
     /// keyed per-family cuts, level by level ([`super::levels::levers_bound`]).
     pub cuts: ChipCuts,
+    /// ★ Witness multiplicities (design B, off in today's format): every
+    /// `LfmMem` send count is the prover's committed column, settled by the
+    /// bus balance alone and never checked against the program
+    /// ([`witness_mult_columns`]). Only under [`WlfmPrep::Digested`], whose
+    /// prefix is committed with the main trace: the parent's columns digest
+    /// and the host's leave the send counts out. ⛔ Sound only with the
+    /// program's sink (address 0 never written, so never read:
+    /// `validator::check_witness_mult`) and `LFM_LANES`' gates
+    /// ([`super::chips::lanes::LanesConstraints`]); `SOUNDNESS.md` §8.
+    pub witness_mult: bool,
 }
 
 /// ★ Each LFM chip's own table cut: chip `c`'s tables at most `2^cuts[c]` rows
@@ -334,6 +345,7 @@ impl WlfmLevers {
         argue_bin: None,
         grind: None,
         cuts: ChipCuts::NONE,
+        witness_mult: false,
     };
 
     /// Today's format with the instruction columns bound per `prep`.
@@ -347,6 +359,7 @@ impl WlfmLevers {
             argue_bin: None,
             grind: None,
             cuts: ChipCuts::NONE,
+            witness_mult: false,
         }
     }
 }
@@ -920,6 +933,9 @@ pub struct WlfmArtifacts {
     /// Each LFM chip's table cut when not the build's ([`WlfmLevers::cuts`]; the
     /// identity folds the shape it gives, `lfm_chunks`).
     pub cuts: ChipCuts,
+    /// Witness multiplicities ([`WlfmLevers::witness_mult`]; the identity
+    /// folds it when on).
+    pub witness_mult: bool,
 
     /// The chains' round form: `Some(shrink)` under the WHIR round form
     /// ([`wlfm_config_rounds`], folded into `config`), `None` today's. Held
@@ -1179,6 +1195,7 @@ impl LeafArtifacts {
             argue_bin: levers.argue_bin,
             grind: levers.grind,
             cuts: levers.cuts,
+            witness_mult: levers.witness_mult,
 
             rounds,
             lfm_chunks: self.lfm_chunks,
@@ -1307,6 +1324,7 @@ pub(crate) fn closing_artifacts_from_shape(
         argue_bin: levers.argue_bin,
         grind: levers.grind,
         cuts: levers.cuts,
+        witness_mult: levers.witness_mult,
         rounds,
         lfm_chunks,
         b3l,
@@ -1338,6 +1356,7 @@ impl WlfmArtifacts {
             argue_bin: self.argue_bin,
             grind: self.grind,
             cuts: self.cuts,
+            witness_mult: self.witness_mult,
         }
     }
 
@@ -1345,7 +1364,7 @@ impl WlfmArtifacts {
     /// its lean BLAKE3 tables after them.
     pub fn airs(&self) -> WlfmAirs {
         WlfmAirs {
-            lfm: whir_lfm_airs(&air_options()),
+            lfm: whir_lfm_airs_with(&air_options(), self.witness_mult),
             lfm_chunks: self.lfm_chunks.clone(),
             b3l: B3lAirs::new(&self.b3l, &air_options()),
         }
@@ -1416,6 +1435,7 @@ impl WlfmArtifacts {
             argue_bin,
             grind,
             cuts,
+            witness_mult,
 
             rounds,
             lfm_chunks,
@@ -1440,6 +1460,7 @@ impl WlfmArtifacts {
             argue_bin: *argue_bin,
             grind: *grind,
             cuts: *cuts,
+            witness_mult: *witness_mult,
 
             rounds: *rounds,
             lfm_chunks: lfm_chunks.clone(),
@@ -3110,7 +3131,7 @@ pub(crate) fn wlfm_shape(
     cut: u32,
 ) -> Result<WlfmShape, String> {
     let (tables, lfm_chunks, b3l) = table_rows(rows, cut, &levers.cuts);
-    let lfm = whir_lfm_airs(&air_options());
+    let lfm = whir_lfm_airs_with(&air_options(), levers.witness_mult);
     let chip_count = lfm.air_refs().len();
     if chip_count != lfm_chunks.len() {
         return Err(format!(
@@ -3202,6 +3223,7 @@ pub(crate) fn prepare_wlfm_shape(
         argue_bin,
         grind,
         cuts,
+        witness_mult,
     } = levers;
     if !prep.is_bound() {
         return Err(format!(
@@ -3233,6 +3255,7 @@ pub(crate) fn prepare_wlfm_shape(
         argue_bin,
         grind,
         cuts,
+        witness_mult,
 
         rounds,
         lfm_chunks,
@@ -3286,7 +3309,21 @@ pub(crate) fn prepare_wlfm_built(
         argue_bin,
         grind,
         cuts,
+        witness_mult,
     } = levers;
+    // Witness multiplicities ride an evaluated binding's prefix, which the
+    // prover commits with its main trace; a stack would settle them.
+    if witness_mult && !prep.is_evaluated() {
+        return Err(format!(
+            "witness multiplicities need an evaluated binding, not {prep:?}"
+        ));
+    }
+    // ⛔ The sink and one send slot an address (`SOUNDNESS.md` §8), on the
+    // program both sides derive: without them a free count forges a read.
+    if witness_mult {
+        super::validator::check_witness_mult(program)
+            .map_err(|e| format!("not admissible under witness multiplicities: {e:?}"))?;
+    }
     // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
     // their heights and counts, the config and the groups.
     let cut = chunk_log();
@@ -3393,7 +3430,7 @@ pub(crate) fn prepare_wlfm_built(
     }
     let groups_secs = t.elapsed().as_secs_f64();
     let airs = WlfmAirs {
-        lfm: whir_lfm_airs(&air_options()),
+        lfm: whir_lfm_airs_with(&air_options(), witness_mult),
         lfm_chunks: lfm_chunks.clone(),
         b3l: B3lAirs::new(&b3l, &air_options()),
     };
@@ -3496,6 +3533,7 @@ pub(crate) fn prepare_wlfm_built(
             argue_bin,
             grind,
             cuts,
+            witness_mult,
 
             rounds,
             lfm_chunks,
@@ -3560,6 +3598,7 @@ pub(crate) fn prepare_wlfm_built(
         argue_bin,
         grind,
         cuts,
+        witness_mult,
 
         rounds,
         lfm_chunks,
@@ -3932,15 +3971,35 @@ pub(crate) fn digest_of_values(
             tables.len()
         ));
     }
+    // Under witness multiplicities each table's send counts leave the digest
+    // (the parent's leg leaves them out by the same rule, `digested_columns`).
+    let kept: Vec<Vec<FieldElement<E>>> = if a.witness_mult {
+        let airs = a.airs();
+        let refs = airs.air_refs();
+        tables
+            .iter()
+            .zip(values)
+            .map(|(&(table, _, count), values)| {
+                let air = refs
+                    .get(table)
+                    .ok_or_else(|| format!("digested table {table} has no AIR"))?;
+                let keep = digested_columns(true, air.bus_interactions(), count)?;
+                Ok(keep.iter().map(|&c| values[c]).collect())
+            })
+            .collect::<Result<_, String>>()?
+    } else {
+        Vec::new()
+    };
     let entries: Vec<DigestedTable<'_>> = tables
         .iter()
         .zip(points)
         .zip(values)
-        .map(|((&(table, num_vars, _), point), values)| DigestedTable {
+        .enumerate()
+        .map(|(k, ((&(table, num_vars, _), point), values))| DigestedTable {
             table,
             num_vars,
             point,
-            values,
+            values: if a.witness_mult { &kept[k] } else { values },
         })
         .collect();
     let digest = digested_columns_digest(&a.program_id, &entries)?;
@@ -3995,6 +4054,7 @@ mod program_id_width_tests {
             bound: Some(bound),
             program_id: [0u8; WHIR_DIGEST_BYTES],
             cuts: ChipCuts::NONE,
+            witness_mult: false,
         }
     }
 
@@ -4272,6 +4332,11 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
             h.update((a.b3l.caps.len() as u64).to_le_bytes());
             h.update((a.b3l.cap_reads.len() as u64).to_le_bytes());
         }
+    }
+    // Witness multiplicities: the send counts are the prover's and LFM_LANES
+    // takes its gates. Off folds nothing, so today's identities are unchanged.
+    if a.witness_mult {
+        h.update(b"WITNESS MULT");
     }
     // Under the evaluated binding there are no roots to fold: the columns
     // themselves, every value, one digest a column. (The stacked binding's
@@ -6674,6 +6739,67 @@ pub fn prefix_targets(layout: &TableLayout<'_, F, E>, count: usize) -> Result<Ve
         .collect()
 }
 
+/// ★ The prefix columns of a table that are WITNESS send counts under
+/// [`WlfmLevers::witness_mult`]: each prefix column (`< count`) that is the
+/// whole multiplicity of an `LfmMem` send (`Multiplicity::Column`), in column
+/// order. ⛔ A column that any other interaction reads (a receive's gate, a
+/// token's value, another bus) is refused: freeing it would free more than a
+/// send count.
+pub fn witness_mult_columns(
+    interactions: &[BusInteraction],
+    count: usize,
+) -> Result<Vec<usize>, String> {
+    let mem = u64::from(crate::tables::types::BusId::LfmMem);
+    let is_count = |i: &BusInteraction| {
+        i.bus_id == mem && i.is_sender && matches!(i.multiplicity, Multiplicity::Column(c) if c < count)
+    };
+    let mut free: Vec<usize> = interactions
+        .iter()
+        .filter(|i| is_count(i))
+        .filter_map(|i| match i.multiplicity {
+            Multiplicity::Column(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    free.sort_unstable();
+    free.dedup();
+    for i in interactions {
+        // A count's own send reads its count as its multiplicity alone.
+        let reads: Vec<usize> = if is_count(i) {
+            BusInteraction {
+                multiplicity: Multiplicity::One,
+                ..i.clone()
+            }
+            .columns_read()
+        } else {
+            i.columns_read()
+        };
+        if let Some(c) = reads.iter().find(|c| free.contains(c)) {
+            return Err(format!(
+                "prefix column {c} is a send count and is read elsewhere on the bus"
+            ));
+        }
+    }
+    Ok(free)
+}
+
+/// The prefix columns a digested table's columns digest takes, in column
+/// order: all `count` of them, or under [`WlfmLevers::witness_mult`] all but
+/// its send counts ([`witness_mult_columns`]). One rule for the host's
+/// digest ([`digest_of_values`]) and the parent's in-guest absorb
+/// (`wlfm_leg`).
+pub fn digested_columns(
+    witness_mult: bool,
+    interactions: &[BusInteraction],
+    count: usize,
+) -> Result<Vec<usize>, String> {
+    if !witness_mult {
+        return Ok((0..count).collect());
+    }
+    let free = witness_mult_columns(interactions, count)?;
+    Ok((0..count).filter(|c| !free.contains(c)).collect())
+}
+
 /// Review R-G2 L1: a closing table's claim takes its first `count` committed columns as its
 /// prefix ([`closing_claims`], the leg's closing entries), which is right only when each
 /// preprocessed column `c` is read at column `c` ([`prefix_targets`] = `0..count`); refused by
@@ -6781,6 +6907,12 @@ fn verify_block_under(
 /// on this path (it only reaches the STARK context of each AIR).
 pub fn whir_lfm_airs(options: &ProofOptions) -> LfmAirs {
     LfmAirs::new(&[[0u8; 32]; NUM_LFM_CHIPS], options)
+}
+
+/// [`whir_lfm_airs`] with `LFM_LANES`' witness-multiplicity gates on when
+/// `witness_mult` ([`WlfmLevers::witness_mult`]).
+pub fn whir_lfm_airs_with(options: &ProofOptions, witness_mult: bool) -> LfmAirs {
+    LfmAirs::new_with(&[[0u8; 32]; NUM_LFM_CHIPS], options, witness_mult)
 }
 
 /// Each table's preprocessed prefix as the program commits it, in

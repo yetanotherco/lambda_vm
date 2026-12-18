@@ -286,6 +286,22 @@ impl LfmBuilder {
         self
     }
 
+    /// ★ A program for a level under witness multiplicities
+    /// ([`super::wlfm::WlfmLevers::witness_mult`]): address 0 is reserved as the
+    /// SINK, written by no instruction and so read by none
+    /// (`validator::check_witness_mult`). Padding rows and absent send slots
+    /// carry address 0, so a count the prover puts there lands where no read
+    /// can take it. Program shape, so chosen before emission.
+    pub fn with_witness_mult(mut self) -> Self {
+        assert!(
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
+            "the sink is program shape and must be reserved before emission"
+        );
+        let sink = self.alloc();
+        debug_assert_eq!(sink.0, 0);
+        self
+    }
+
     /// Take the lean tables' one-output selects and indexed cap reads.
     pub fn with_b3_lean(mut self, lean: bool) -> Self {
         assert!(
