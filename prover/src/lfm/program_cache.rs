@@ -208,6 +208,10 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
     if !on() {
         return;
     }
+    if max_cached() == 1 && keep_none() {
+        drop_beside(vec![cached]);
+        return;
+    }
     let mut evicted = Vec::new();
     if let Ok(mut map) = cache().lock() {
         let entry = map.entry(key).or_insert_with(Entry::empty);
@@ -233,6 +237,13 @@ pub(crate) fn check_in(key: ProgramKey, cached: CachedProgram) {
         }
     }
     drop_beside(evicted);
+}
+
+/// Design A12 (A/B word, dies after its A/B): `ZF_A12_KEEP=0` keeps no leaf program and no join
+/// on the two-leaf route (a first visit never hits them; the coordinator's peak).
+pub(crate) fn keep_none() -> bool {
+    static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NONE.get_or_init(|| std::env::var("ZF_A12_KEEP").is_ok_and(|v| v == "0"))
 }
 
 /// Design A12 (A/B word, dies after its A/B): `ZF_A12_EVICT_OLD=1` keeps A11's eviction (in

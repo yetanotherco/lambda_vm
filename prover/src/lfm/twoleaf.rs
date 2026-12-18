@@ -947,6 +947,9 @@ pub(super) fn prove_pair_upper(
                 )?,
             };
             let fill_secs = t.elapsed().as_secs_f64();
+            if index == JOIN_LEVEL && super::super::program_cache::keep_none() {
+                super::super::program_cache::drop_beside(check_in.take().into_iter().collect());
+            }
             if index == JOIN_LEVEL
                 && let Some((key, peer_id, marks, arenas, kept)) = check_in.take()
             {
