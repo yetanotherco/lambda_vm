@@ -612,6 +612,131 @@ fn designa_imports() {
     }
 }
 
+/// Design A3 probe, instruction level: a part's instructions with every ADDRESS field normalised
+/// (own: offset in the part; front: import ordinal, the order the part first touches that front
+/// address; an earlier group: its class and offset; else raw). Non-address fields stay raw.
+fn norm_part(program: &LfmProgram, parts: &[Part], rep: &Part) -> (Vec<Instr>, Vec<u64>) {
+    let front = parts.iter().find(|p| p.class == 'f').unwrap();
+    let earlier: Vec<&Part> = parts
+        .iter()
+        .filter(|p| p.class != 'f' && p.class != 't' && p.i1 <= rep.i0)
+        .collect();
+    let mut imports: Vec<u64> = Vec::new();
+    let mut seen: HashMap<u64, u64> = HashMap::new();
+    let mut out = Vec::with_capacity(rep.i1 - rep.i0);
+    for i in &program.instrs[rep.i0..rep.i1] {
+        let mut x = i.clone();
+        for_each_addr(&mut x, &mut |a: &mut Addr| {
+            let v = a.0;
+            a.0 = if v >= rep.a0 && v < rep.a1 {
+                (1 << 62) | (v - rep.a0)
+            } else if v >= front.a0 && v < front.a1 {
+                let k = *seen.entry(v).or_insert_with(|| {
+                    imports.push(v - front.a0);
+                    imports.len() as u64 - 1
+                });
+                (2 << 62) | k
+            } else if let Some(p) = earlier.iter().find(|p| v >= p.a0 && v < p.a1) {
+                (3 << 62) | ((p.class as u64) << 40) | (v - p.a0)
+            } else {
+                v
+            };
+        });
+        out.push(x);
+    }
+    (out, imports)
+}
+
+#[test]
+#[ignore = "design A3 probe: needs TILED_P3_FIXTURES; box CPU only"]
+fn designa_imports2() {
+    let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
+        .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|_| BLOCKS.to_vec());
+    // Per block, per class key: (first repeat, last repeat) normalised, with their imports.
+    type Norm = (Vec<Instr>, Vec<u64>);
+    let mut all: Vec<(u64, Vec<(char, Norm, Norm)>)> = Vec::new();
+    for &height in &blocks {
+        let plan = plan_of(height);
+        let e = emit_a(&plan, Lits::Site);
+        let keys = keys_of(&e.parts);
+        let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
+        eprintln!(
+            "A3N TUPLE {height}: {} | front instrs {} addrs {} (a0 {})",
+            keys.iter().collect::<String>(),
+            front.i1 - front.i0,
+            front.a1 - front.a0,
+            front.a0
+        );
+        let mut order: Vec<char> = Vec::new();
+        for &k in &keys {
+            if k != 'f' && k != 't' && !order.contains(&k) {
+                order.push(k);
+            }
+        }
+        let mut per = Vec::new();
+        for key in order {
+            let reps: Vec<&Part> = e
+                .parts
+                .iter()
+                .zip(&keys)
+                .filter(|(_, k)| **k == key)
+                .map(|(p, _)| p)
+                .collect();
+            let first = norm_part(&e.program, &e.parts, reps[0]);
+            let last = norm_part(&e.program, &e.parts, reps[reps.len() - 1]);
+            eprintln!(
+                "A3N IMPORTS {height} {key}: repeats {} | front addresses read: first repeat {}, last {} | last's first 10 offsets {:?}",
+                reps.len(),
+                first.1.len(),
+                last.1.len(),
+                last.1.iter().take(10).collect::<Vec<_>>()
+            );
+            per.push((key, first, last));
+        }
+        all.push((height, per));
+    }
+    let cmp = |a: &Norm, b: &Norm| -> String {
+        if a.0.len() != b.0.len() {
+            return format!("LENGTH {} vs {}", a.0.len(), b.0.len());
+        }
+        let diff: Vec<usize> = (0..a.0.len()).filter(|&j| a.0[j] != b.0[j]).collect();
+        let shown: Vec<String> = diff
+            .iter()
+            .take(3)
+            .map(|&j| format!("@{j}: {} | {}", short(&a.0[j]), short(&b.0[j])))
+            .collect();
+        let mut h: HashMap<i64, usize> = HashMap::new();
+        if a.1.len() == b.1.len() {
+            for (x, y) in a.1.iter().zip(&b.1) {
+                *h.entry(*y as i64 - *x as i64).or_default() += 1;
+            }
+        }
+        let mut top: Vec<_> = h.into_iter().collect();
+        top.sort_by_key(|x| std::cmp::Reverse(x.1));
+        format!(
+            "instrs {} differ {} | imports {}/{} | import shifts {} distinct, top {:?} | {}",
+            a.0.len(),
+            diff.len(),
+            a.1.len(),
+            b.1.len(),
+            top.len(),
+            top.iter().take(8).collect::<Vec<_>>(),
+            shown.join(" ;; ")
+        )
+    };
+    let (h0, b0) = &all[0];
+    for (key, f0, l0) in b0 {
+        for (h, bs) in &all[1..] {
+            let Some((_, f1, l1)) = bs.iter().find(|(k, _, _)| k == key) else {
+                continue;
+            };
+            eprintln!("A3N CROSS first {key}: {h0} vs {h}: {}", cmp(f0, f1));
+            eprintln!("A3N CROSS last {key}: {h0} vs {h}: {}", cmp(l0, l1));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Design A host check: every instruction column of the route-2 leaf (fresh constants) from the
 // bodies (base + stride per cell) and the schedule (repeat counts), laid out in pages with NO
