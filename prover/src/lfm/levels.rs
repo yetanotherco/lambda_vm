@@ -8247,19 +8247,10 @@ fn level1_points_checked(
             tables.len()
         ));
     }
-    let entries: Vec<super::wlfm::DigestedTable<'_>> = tables
-        .iter()
-        .zip(&claims)
-        .map(
-            |(&(table, num_vars, _), (point, values))| super::wlfm::DigestedTable {
-                table,
-                num_vars,
-                point,
-                values,
-            },
-        )
-        .collect();
-    let digest = super::wlfm::digested_columns_digest(&level1.program_id, &entries)?;
+    // The host's digest rule (`digest_of_values`: under witness multiplicities the send counts
+    // left out, as the parent's leg leaves them out).
+    let (points, values): (Vec<_>, Vec<_>) = claims.iter().cloned().unzip();
+    let derived = super::wlfm::digest_of_values(level1, &tables, &points, &values)?;
     let published: Vec<LfmWord> = last
         .public_words
         .get(top..top + super::wlfm_leg::DIGEST_PUBLIC_WORDS)
@@ -8267,7 +8258,7 @@ fn level1_points_checked(
         .iter()
         .map(|(_, w)| *w)
         .collect();
-    if super::wlfm::digest_words(&digest) != published {
+    if derived != published {
         return Err(
             "the last level's columns digest is not the one level 1's proof gives: the file \
              would be refused"

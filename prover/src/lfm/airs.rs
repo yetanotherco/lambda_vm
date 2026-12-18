@@ -411,7 +411,7 @@ impl LfmAirs {
                 lanes::cols::NUM_COLUMNS,
                 lanes::bus_interactions(),
                 options,
-                lanes::LanesConstraints { gate: witness_mult },
+                lanes::constraints(witness_mult),
                 LFM_CHIP_NAMES[5],
                 roots[5],
                 layout::lanes::PREP_WIDTH,

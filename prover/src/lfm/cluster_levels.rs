@@ -1834,25 +1834,16 @@ fn leaf_points(
                     tables.len()
                 ));
             }
-            let entries: Vec<super::wlfm::DigestedTable<'_>> = tables
-                .iter()
-                .zip(&claims)
-                .map(
-                    |(&(table, num_vars, _), (point, values))| super::wlfm::DigestedTable {
-                        table,
-                        num_vars,
-                        point,
-                        values,
-                    },
-                )
-                .collect();
-            let digest = super::wlfm::digested_columns_digest(&a.program_id, &entries)?;
+            // The host's digest rule (`digest_of_values`: the send counts left out under
+            // witness multiplicities).
+            let (points, values): (Vec<_>, Vec<_>) = claims.iter().cloned().unzip();
+            let derived = super::wlfm::digest_of_values(a, &tables, &points, &values)?;
             let at = top + DIGEST_PUBLIC_WORDS * k;
             let published: Vec<super::LfmWord> = words[at..at + DIGEST_PUBLIC_WORDS]
                 .iter()
                 .map(|(_, w)| *w)
                 .collect();
-            if super::wlfm::digest_words(&digest) != published {
+            if derived != published {
                 return Err(format!(
                     "the join's columns digest for leaf {k} is not the one its proof gives: the \
                      file would be refused"

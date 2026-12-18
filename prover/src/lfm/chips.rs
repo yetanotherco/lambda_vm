@@ -824,6 +824,43 @@ pub mod lanes {
         pub gate: bool,
     }
 
+    /// Test mutant: on this thread, the lanes gates are left out of a chip set built under
+    /// witness multiplicities (`witness_mult_prove_tests`: the gates are load-bearing).
+    #[cfg(test)]
+    pub(crate) mod test_gate {
+        use std::cell::Cell;
+
+        thread_local! {
+            static DROP: Cell<bool> = const { Cell::new(false) };
+        }
+
+        pub(crate) struct Override(bool);
+
+        impl Drop for Override {
+            fn drop(&mut self) {
+                DROP.with(|c| c.set(self.0));
+            }
+        }
+
+        pub(crate) fn drop_gate() -> Override {
+            Override(DROP.with(|c| c.replace(true)))
+        }
+
+        pub(crate) fn dropped() -> bool {
+            DROP.with(Cell::get)
+        }
+    }
+
+    /// The lanes constraints a chip set under witness multiplicities `witness_mult` takes (a
+    /// test's mutant drops the gates).
+    pub fn constraints(witness_mult: bool) -> LanesConstraints {
+        #[cfg(test)]
+        if test_gate::dropped() {
+            return LanesConstraints { gate: false };
+        }
+        LanesConstraints { gate: witness_mult }
+    }
+
     impl ConstraintSet<F, E> for LanesConstraints {
         fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B) {
             if !self.gate {

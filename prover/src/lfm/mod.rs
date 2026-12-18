@@ -189,6 +189,8 @@ mod level_chain_tests;
 mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod witness_mult_prove_tests;
 #[cfg(test)]
 mod witness_mult_tests;
 
