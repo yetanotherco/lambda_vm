@@ -377,6 +377,25 @@ fn main() {
             std::fs::write(&args[7], &out).expect("writes");
             println!("TIERTAMPER {} -> {} bytes", args[6], out.len());
         }
+        Some("keypin") => {
+            // `lean_plan keypin <key in> <tier file> <key out>`: the verifier key pinning the tier
+            // file (design B change U, a version-4 key; a macro pin is kept).
+            let vk = lambda_vm_prover::lfm::verifier_key::VerifierKey::from_bytes(
+                &std::fs::read(&args[2]).expect("the key reads"),
+            )
+            .expect("a verifier key");
+            let tiers = std::fs::read(&args[3]).expect("the tier file reads");
+            let out = vk
+                .with_designb_tiers(*blake3::hash(&tiers).as_bytes())
+                .to_bytes();
+            std::fs::write(&args[4], &out).expect("the key writes");
+            println!(
+                "KEYPIN tiers {} -> key {} bytes, blake3 {}",
+                blake3::hash(&tiers).to_hex(),
+                out.len(),
+                blake3::hash(&out).to_hex()
+            );
+        }
         Some("tiermerge") => {
             // `lean_plan tiermerge <out> <in>...`: one tier file of shards' files.
             let files: Vec<Vec<u8>> = args[3..]

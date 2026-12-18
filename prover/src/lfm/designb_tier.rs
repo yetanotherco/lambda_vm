@@ -342,6 +342,43 @@ pub(crate) fn release_tiers() -> Result<Option<&'static TierFile>, String> {
     .map_err(Clone::clone)
 }
 
+/// ★ Under U, the tier file is trusted only as the verifier key pins it (the release's digest,
+/// as the macros are pinned): a verifier with no key, a key that pins no tier file or a key that
+/// pins another file is refused by name. Outside U, nothing.
+pub(crate) fn check_tiers_pin(
+    key: Option<&super::verifier_key::VerifierKey>,
+) -> Result<(), String> {
+    if !TIER_KEY {
+        return Ok(());
+    }
+    let path = std::env::var_os("LAMBDA_DESIGNB_TIERS")
+        .ok_or("design B change U reads the release's tier file: set LAMBDA_DESIGNB_TIERS")?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("the tier file {}: {e}", path.to_string_lossy()))?;
+    let digest = TierFile::digest(&bytes);
+    let hex = |d: &[u8; 32]| {
+        d.iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    match key.and_then(|k| k.designb_tiers()) {
+        Some(pin) if pin == digest => Ok(()),
+        Some(pin) => Err(format!(
+            "the tier file {} (digest {}..) is not the one the verifier key pins ({}..): refused",
+            path.to_string_lossy(),
+            hex(&digest),
+            hex(&pin)
+        )),
+        None => Err(format!(
+            "the tier file {} (digest {}..): the verifier key pins no tier file (design B change U \
+             needs a version-4 key): refused",
+            path.to_string_lossy(),
+            hex(&digest)
+        )),
+    }
+}
+
 /// The tier file the verifier and the prover read under U: refused by name when unset.
 pub(crate) fn required_tiers() -> Result<&'static TierFile, String> {
     release_tiers()?.ok_or_else(|| {

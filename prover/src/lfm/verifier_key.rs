@@ -25,6 +25,10 @@ use crate::tables::{decode, page::PageConfig, page_w, trace_builder::Traces};
 const MAGIC_V1: &[u8; 8] = b"LVKEY\0\0\x01";
 const MAGIC: &[u8; 8] = b"LVKEY\0\0\x02";
 const MAGIC_V3: &[u8; 8] = b"LVKEY\0\0\x03";
+/// Version 4 (design B change U, [`super::designb_tier`]): after the ELF digest a flags byte (bit 0:
+/// a macro pin, bit 1: a tier-file pin), then the macros' digest and the tier file's digest, each
+/// when flagged; the rest as version 2. Written only for a key that pins a tier file.
+const MAGIC_V4: &[u8; 8] = b"LVKEY\0\0\x04";
 
 pub(crate) type KeyEntries = BTreeMap<[u8; 32], Vec<Commitment>>;
 
@@ -77,6 +81,9 @@ pub struct VerifierKey {
     /// The digest of the design B release macros this key pins (a `DBMAC001` file's,
     /// `designb_host::sched2::parse_macros`); `None`: no macro file is accepted with it.
     designb_macros: Option<[u8; 32]>,
+    /// The digest of the design B change-U tier file this key pins (a `DBTIER01` file's,
+    /// [`super::designb_tier::TierFile::digest`]); `None`: no tier file is accepted with it.
+    designb_tiers: Option<[u8; 32]>,
 }
 
 /// Both published envelopes and compression profiles use the same base
@@ -185,7 +192,19 @@ impl VerifierKey {
             entries: BTreeMap::new(),
             inputs: BTreeMap::new(),
             designb_macros: None,
+            designb_tiers: None,
         }
+    }
+
+    /// The digest of the design B change-U tier file this key pins, if any.
+    pub fn designb_tiers(&self) -> Option<[u8; 32]> {
+        self.designb_tiers
+    }
+
+    /// This key pinning the design B tier file of digest `digest` (a version-4 key).
+    pub fn with_designb_tiers(mut self, digest: [u8; 32]) -> Self {
+        self.designb_tiers = Some(digest);
+        self
     }
 
     /// The digest of the design B release macros this key pins, if any.
@@ -234,12 +253,14 @@ impl VerifierKey {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(bytes);
         let magic = reader.take(MAGIC.len())?;
-        let (indexed, pinned) = if magic == MAGIC {
-            (true, false)
+        let (indexed, pinned, flagged) = if magic == MAGIC {
+            (true, false, false)
         } else if magic == MAGIC_V3 {
-            (true, true)
+            (true, true, false)
+        } else if magic == MAGIC_V4 {
+            (true, false, true)
         } else if magic == MAGIC_V1 {
-            (false, false)
+            (false, false, false)
         } else {
             return Err("unknown verifier key magic or version".into());
         };
@@ -250,7 +271,21 @@ impl VerifierKey {
         };
         let format = digest(&mut reader)?;
         let elf = digest(&mut reader)?;
-        let designb_macros = if pinned {
+        let flags = if flagged {
+            let f = reader.take(1)?[0];
+            if f & !3 != 0 || f & 2 == 0 {
+                return Err(format!("a version-4 verifier key's flags byte {f:#x}"));
+            }
+            f
+        } else {
+            u8::from(pinned)
+        };
+        let designb_macros = if flags & 1 != 0 {
+            Some(*digest(&mut reader)?.as_bytes())
+        } else {
+            None
+        };
+        let designb_tiers = if flags & 2 != 0 {
             Some(*digest(&mut reader)?.as_bytes())
         } else {
             None
@@ -297,19 +332,27 @@ impl VerifierKey {
             entries,
             inputs,
             designb_macros,
+            designb_tiers,
         })
     }
 
     /// Encode the key, ordering the unique entries by stack digest.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = match self.designb_macros {
-            Some(_) => MAGIC_V3.to_vec(),
-            None => MAGIC.to_vec(),
+        let mut bytes = match (self.designb_macros, self.designb_tiers) {
+            (_, Some(_)) => MAGIC_V4.to_vec(),
+            (Some(_), None) => MAGIC_V3.to_vec(),
+            (None, None) => MAGIC.to_vec(),
         };
         bytes.extend_from_slice(self.format.as_bytes());
         bytes.extend_from_slice(self.elf.as_bytes());
+        if self.designb_tiers.is_some() {
+            bytes.push(u8::from(self.designb_macros.is_some()) | 2);
+        }
         if let Some(m) = &self.designb_macros {
             bytes.extend_from_slice(m);
+        }
+        if let Some(t) = &self.designb_tiers {
+            bytes.extend_from_slice(t);
         }
         let count = u32::try_from(self.inputs.len()).expect("a key's inputs count fits");
         bytes.extend_from_slice(&count.to_le_bytes());
@@ -566,6 +609,7 @@ mod tests {
             entries,
             inputs: BTreeMap::from([([9u8; 32], [2u8; 32])]),
             designb_macros: None,
+            designb_tiers: None,
         };
         let bytes = key.to_bytes();
         assert_eq!(
@@ -591,6 +635,37 @@ mod tests {
         assert_eq!(back.designb_macros(), Some([7u8; 32]));
         assert_eq!((back.entries, back.inputs), (key.entries, key.inputs));
         assert!(VerifierKey::from_bytes(&v3[..8 + 80]).is_err());
+        // A version-4 key: the flags byte, the macro pin, the tier pin, the rest as version 2;
+        // with no macro pin, the tier pin alone.
+        let v4 = VerifierKey::from_bytes(&v3)
+            .expect("the key")
+            .with_designb_tiers([9u8; 32])
+            .to_bytes();
+        assert_eq!(&v4[..8], MAGIC_V4);
+        assert_eq!(v4[8 + 64], 3);
+        assert_eq!(&v4[8 + 65..8 + 97], &[7u8; 32]);
+        assert_eq!(&v4[8 + 97..8 + 129], &[9u8; 32]);
+        assert_eq!(&v4[8 + 129..], &bytes[8 + 64..]);
+        let back = VerifierKey::from_bytes(&v4).expect("a version-4 key reads back");
+        assert_eq!(back.designb_macros(), Some([7u8; 32]));
+        assert_eq!(back.designb_tiers(), Some([9u8; 32]));
+        assert_eq!(back.to_bytes(), v4);
+        let tiers_only = VerifierKey::from_bytes(&bytes)
+            .expect("the key")
+            .with_designb_tiers([9u8; 32])
+            .to_bytes();
+        assert_eq!(tiers_only[8 + 64], 2);
+        let back = VerifierKey::from_bytes(&tiers_only).expect("reads back");
+        assert_eq!(
+            (back.designb_macros(), back.designb_tiers()),
+            (None, Some([9u8; 32]))
+        );
+        // A flags byte with no tier pin, or an unknown bit, is refused.
+        for f in [0u8, 1, 4, 6] {
+            let mut bad = tiers_only.clone();
+            bad[8 + 64] = f;
+            assert!(VerifierKey::from_bytes(&bad).is_err(), "flags {f}");
+        }
     }
 
     /// Every input of a prepared stack's columns moves its inputs digest:
