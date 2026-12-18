@@ -149,7 +149,7 @@ meta def exportDecode : IO Unit := do
 /-- The bus IDs the verifier proofs use (`Verifier.rustBusId`), for the check against `BusId`. -/
 meta def exportBusIds : IO Unit := do
   let names := ["ARE_BYTES", "IS_HALF", "IS_B20", "MSB8", "MSB16", "ZERO", "HWSL", "MEMW", "BRANCH",
-    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "REG", "LOCAL_ARE_BYTES",
+    "DECODE", "COMMIT", "KECCAK", "KECCAK_RC", "BYTE_ALU", "ALU", "CPU32", "REG", "LOCAL_ARE_BYTES",
     "LOCAL_BYTE_ALU"]
   let json := Json.mkObj (names.map fun n => (n, toJson (Verifier.rustBusId n).val))
   IO.FS.writeFile "export/bus_ids.json" (json.pretty 100)
@@ -216,6 +216,7 @@ public meta def main : IO Unit := do
   exportCircuit "page_p" (PAGE_W.mainPrivate PAGE_W.exportBlock)
   exportCircuit "page_z" (PAGE_W.mainZero PAGE_W.exportBlock)
   exportCircuit "cpu" (CPU.main CPU.exportProgram (CPU.exportTsBase : F p))
+  exportCircuit "cpu32" (CPU32.main CPU32.exportProgram)
   exportRegisterTrace
   exportBitwise
   exportKeccakRc

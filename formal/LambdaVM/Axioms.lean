@@ -138,6 +138,17 @@ soundness theorem or global row theorem.
 #print axioms LambdaVM.MEMW_R.equations_independent_of_reg
 #print axioms LambdaVM.MEMW_R.padding_is_inert
 #print axioms LambdaVM.MEMW_R.padding_equations
+-- CPU32, the `*W` instruction chip (`Cpu32Constraints` in `table_airs.rs`). The circuit
+-- carries both obligations over any committed program: soundness turns the 33 equations and
+-- the pulls into `RowSpec` -- the row is the program's instruction at `pc`, `signed` is bit 5
+-- of `alu_flags`, the operands and the written value are the right extensions, and the result
+-- is the sum, the difference or the ALU's answer -- and completeness owes them back.
+-- `signed_of_and` is where `signed` gets to be a bit: no `IS_BIT` on the chip says so.
+#print axioms LambdaVM.CPU32.circuit
+#print axioms LambdaVM.CPU32.signed_of_and
+#print axioms LambdaVM.CPU32.ext_of_sign
+#print axioms LambdaVM.CPU32.addIf_complete
+#print axioms LambdaVM.CPU32.and32
 
 -- The verifier's checks (`Verifier/`). Each line covers the lemmas below it in its file.
 #print axioms LambdaVM.Verifier.LogUp.card_bad_challenges_le
