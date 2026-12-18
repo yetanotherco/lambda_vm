@@ -418,8 +418,14 @@ pub fn build_fixed_key_entry(
     let format = BlockFormat::DEFAULT;
     check_key_build_environment()?;
     let t = std::time::Instant::now();
-    // Design A7 (PoC): the two-leaf entry under its word (an evaluated file only).
-    if crate::lfm::levels::twoleaf::on() && !file.committed_final() {
+    // Design A7 (PoC): the two-leaf entry under its word (an evaluated file only), for a Pair
+    // statement only: the prover splits level 1 in two leaves on the Pair route alone (a block
+    // proved on one machine keeps one leaf), and a statement is a Pair statement by its own split
+    // (`statement_pair`, the rule that already selects the Pair profile), never by the proof.
+    if crate::lfm::levels::twoleaf::on()
+        && !file.committed_final()
+        && crate::lfm::route2_routing::statement_pair(&file.statement.view())
+    {
         let entry = crate::lfm::route2_key_build::build_twoleaf_entry(
             elf,
             &format,
