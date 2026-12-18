@@ -5909,6 +5909,7 @@ pub(super) fn prove_block_levels_program(
     // What the levels freed, back to the OS before the next block's base,
     // unless the process keeps it for that block (under the retention bound).
     times.purges[1] = crate::alloc_purge::purge_unless_retained();
+    crate::alloc_purge::job_done();
     Ok(LevelsRun {
         base_proof,
         base_stamps,

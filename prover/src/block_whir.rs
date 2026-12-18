@@ -268,30 +268,32 @@ pub fn memory_target_bytes() -> u64 {
     memory_target_from(limit, mem_total)
 }
 
-/// Whether this resident prover may keep its allocator's freed pages between
-/// jobs ([`crate::alloc_purge::purge_unless_retained`]): its resident set
-/// (`VmRSS`, the kept pages included) is under half the host's memory target
-/// ([`memory_target_bytes`]), and the host's working set (the cgroup's charge
-/// less its inactive file pages: every process in it, a one-host pair's other
-/// one included) under three quarters. A giant block's high-water (110-170
-/// GiB) is over the first and goes back to the OS at the job's end; the second
-/// leaves the next job a quarter of the target, plus its 10 GiB margin, to grow
-/// in. Kept pages go back before any memory-constrained decision and once a
-/// large block's workload is known ([`crate::alloc_purge::release_kept`]).
-/// Off Linux, without a cgroup reading, or with no target, never.
-pub(crate) fn retain_room() -> bool {
+/// Whether this resident prover keeps its freed pages at a job boundary
+/// ([`crate::alloc_purge::keep_pages`]), for a job that has seen `cycles`: the
+/// headroom is the memory target less the host's working set (the cgroup's
+/// charge less its inactive file pages: every process in it, a one-host pair's
+/// other one included), or `MemAvailable` without a cgroup reading; the kept
+/// pages are the allocator's resident bytes past its active ones.
+pub(crate) fn retain_room(cycles: u64) -> bool {
+    let target = memory_target_bytes();
     let host = HostReading::now();
-    let working =
-        (host.raw_charged != 0).then(|| host.raw_charged.saturating_sub(host.inactive_file));
-    retain_under(memlog::proc_rss_bytes(), working, memory_target_bytes())
+    let headroom = if host.raw_charged != 0 {
+        Some(target.saturating_sub(host.raw_charged.saturating_sub(host.inactive_file)))
+    } else {
+        mem_available()
+    };
+    let kept = crate::alloc_purge::stats().map_or(u64::MAX, |s| crate::alloc_purge::purgeable(&s));
+    crate::alloc_purge::keep_pages(cycles, headroom, kept, target)
 }
 
-/// [`retain_room`]'s rule: a resident set and a working set read, a target
-/// known, the first under half of it and the second under three quarters.
-fn retain_under(rss: Option<usize>, working: Option<u64>, target: u64) -> bool {
-    target != u64::MAX
-        && rss.is_some_and(|rss| (rss as u64) < target / 2)
-        && working.is_some_and(|working| working < target / 4 * 3)
+/// `MemAvailable` in `/proc/meminfo`, on Linux.
+fn mem_available() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        m.lines()
+            .find_map(|l| l.strip_prefix("MemAvailable:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map(|kib| kib << 10)
+    })
 }
 
 /// What this process holds now that a block's base does not take back: its
@@ -718,37 +720,11 @@ const PRESSURE_SHARE: (u64, u64) = (17, 20);
 /// under the share (the median: at most 86.6 GiB against 94.1 on BIG) never
 /// purges.
 fn note_pressure_past(host: u64, target: u64) -> bool {
-    // Pages a boundary kept count in the reading: hand them back and read
-    // again before calling the block short.
-    let mut short = memory_short(host, target);
-    if short && crate::alloc_purge::release_kept() {
-        short = memory_short(HostReading::now().real_bytes(), target);
-    }
+    let short = memory_short(host, target);
     if short {
         crate::alloc_purge::note_memory_pressure();
     }
     short
-}
-
-/// Reads (`read`) and decides (`decide`); when the verdict is constrained and
-/// `release` hands back pages a boundary kept
-/// ([`crate::alloc_purge::release_kept`]), reads and decides again, so no
-/// memory decision is taken on kept pages. Returns the final reading and
-/// verdict.
-fn decide_without_kept<R, V>(
-    read: impl Fn() -> R,
-    decide: impl Fn(&R) -> V,
-    constrained: impl Fn(&V) -> bool,
-    release: impl FnOnce() -> bool,
-) -> (R, V) {
-    let reading = read();
-    let verdict = decide(&reading);
-    if constrained(&verdict) && release() {
-        let reading = read();
-        let verdict = decide(&reading);
-        return (reading, verdict);
-    }
-    (reading, verdict)
 }
 
 /// The line past which the block's memory is short: [`PRESSURE_SHARE`] of
@@ -9000,31 +8976,23 @@ fn prove_streamed_on_host<'a>(
             if planned_auto {
                 return false;
             }
-            // A drop decided on pages a boundary kept is decided again
-            // without them; the pressure is noted on the final reading.
-            let (reading, (rule, guard)) = decide_without_kept(
-                HostReading::now,
-                |reading| {
-                    let is_armed = armed.as_ref().is_some_and(|r| r.is_armed());
-                    let extra = if is_armed { reserve } else { 0 };
-                    let now = purges.is_some() && is_armed;
-                    let allocator = now
-                        .then(crate::alloc_purge::stats)
-                        .flatten()
-                        .map(|s| s.resident as u64);
-                    let host = decision_bytes(reading, allocator, now);
-                    auto_wants(reading, host, now, extra, target, per_g, cells, bytes)
-                },
-                |(rule, guard)| *rule || *guard,
-                crate::alloc_purge::release_kept,
-            );
-            note_pressure_past(reading.real_bytes(), target);
+            let reading = HostReading::now();
             {
                 let mut most = host_most.lock().unwrap_or_else(|e| e.into_inner());
                 if most.is_none_or(|m| reading.bytes() > m.bytes()) {
                     *most = Some(reading);
                 }
             }
+            note_pressure_past(reading.real_bytes(), target);
+            let is_armed = armed.as_ref().is_some_and(|r| r.is_armed());
+            let extra = if is_armed { reserve } else { 0 };
+            let now = purges.is_some() && is_armed;
+            let allocator = now
+                .then(crate::alloc_purge::stats)
+                .flatten()
+                .map(|s| s.resident as u64);
+            let host = decision_bytes(&reading, allocator, now);
+            let (rule, guard) = auto_wants(&reading, host, now, extra, target, per_g, cells, bytes);
             real_guard.note(reading.real_bytes(), guard && !rule);
             let out = rule || guard;
             if out && let Some(purges) = &purges {
@@ -9182,17 +9150,12 @@ fn prove_streamed_on_host<'a>(
                 };
                 let armed = live_regen.clone();
                 std::sync::Arc::new(move |bytes: usize| {
-                    let room = || {
-                        crate::alloc_purge::has_room(
+                    !armed.as_ref().is_some_and(|regen| regen.is_armed())
+                        && crate::alloc_purge::has_room(
                             line,
                             crate::lfm::program_budget::resident_bytes()
                                 .map(|resident| resident.saturating_add(bytes as u64)),
                         )
-                    };
-                    // A chunk refused on pages a boundary kept is weighed
-                    // again without them.
-                    !armed.as_ref().is_some_and(|regen| regen.is_armed())
-                        && (room() || (crate::alloc_purge::release_kept() && room()))
                 }) as crate::tables::trace_builder::RecordsRoom
             }
         });
@@ -9513,26 +9476,16 @@ fn prove_streamed_on_host<'a>(
                     }
                     let first_cycle = cycles;
                     cycles += window_cycles as u64;
+                    crate::alloc_purge::note_job_cycles(cycles);
                     // Both modeled paths grow with the workload. If the
                     // prefix already exceeds the budget, stop before the
                     // rest of the walk can materialize its traces.
                     if planned_auto && own.windows.is_multiple_of(16) {
-                        let plan = || {
-                            let rss = crate::lfm::program_budget::resident_bytes().unwrap_or(0);
-                            let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
-                            let memory = regen::MemoryPlan::new(
-                                cycles, mapped_pool, locked_pool, rss, workspace, target,
-                            );
-                            (rss, memory)
-                        };
-                        // A walk over its plan on pages a boundary kept is
-                        // planned again without them.
-                        let (mut rss, mut memory) = plan();
-                        if memory.check_target(target).is_err()
-                            && crate::alloc_purge::release_kept()
-                        {
-                            (rss, memory) = plan();
-                        }
+                        let rss = crate::lfm::program_budget::resident_bytes().unwrap_or(0);
+                        let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                        let memory = regen::MemoryPlan::new(
+                            cycles, mapped_pool, locked_pool, rss, workspace, target,
+                        );
                         if let Err(error) = memory.check_target(target) {
                             walk_refused.store(true, std::sync::atomic::Ordering::Release);
                             let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
@@ -9954,42 +9907,14 @@ fn prove_streamed_on_host<'a>(
                 // The input's workload becomes known from the initial walk.
                 // Decide before laying out the finish or starting a replay.
                 let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
-                // A large block plans without the pages a boundary kept.
-                if cycles >= crate::alloc_purge::KEPT_CYCLES_MAX {
-                    let walked = HostReading::now().raw_hwm;
-                    if crate::alloc_purge::release_kept() {
-                        eprintln!(
-                            "BLOCK MEMORY PLAN: {cycles} cycles, kept pages released · walked peak \
-                             {:.2} GiB with them, {:.2} GiB after",
-                            walked as f64 / (1u64 << 30) as f64,
-                            HostReading::now().raw_hwm as f64 / (1u64 << 30) as f64,
-                        );
-                    }
-                }
                 if calibrated {
                     // The finish still owns the last window, whose allocation
                     // needs room even when its trace is shorter than a window.
                     let cycles = cycles.saturating_add(window as u64);
+                    let reading = HostReading::now();
                     let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
-                    // A plan that drops or refuses on pages a boundary kept
-                    // is made again without them.
-                    let (reading, memory) = decide_without_kept(
-                        HostReading::now,
-                        |reading| {
-                            regen::MemoryPlan::new(
-                                cycles,
-                                mapped_pool,
-                                locked_pool,
-                                reading.raw_hwm,
-                                workspace,
-                                target,
-                            )
-                        },
-                        |memory| {
-                            memory.check_target(target).is_err()
-                                || (planned_auto && memory.drop_bytes > 0)
-                        },
-                        crate::alloc_purge::release_kept,
+                    let memory = regen::MemoryPlan::new(
+                        cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
                     );
                     let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
                     let floor = memory.floor();
@@ -10015,20 +9940,10 @@ fn prove_streamed_on_host<'a>(
                     }
                 }
                 if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto) {
-                    // A hand-off wanted on pages a boundary kept is weighed
-                    // again without them.
-                    let (reading, (forecast, real)) = decide_without_kept(
-                        HostReading::now,
-                        |reading| {
-                            (
-                                hand_off_need(reading.hwm, cycles, target),
-                                real_hand_off_need(reading.raw_hwm, target),
-                            )
-                        },
-                        |(forecast, real)| *forecast > 0 || *real > 0,
-                        crate::alloc_purge::release_kept,
-                    );
+                    let reading = HostReading::now();
                     let hwm = reading.hwm;
+                    let forecast = hand_off_need(hwm, cycles, target);
+                    let real = real_hand_off_need(reading.raw_hwm, target);
                     hand_off_guard.note(reading.real_bytes(), real > 0 && forecast == 0);
                     let need = if deviations.hand_off_all {
                         u64::MAX

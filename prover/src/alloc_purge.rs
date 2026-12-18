@@ -548,77 +548,104 @@ pub fn purge_now() -> Option<Purge> {
     purge_all_arenas()
 }
 
-/// Purge at a boundary of a resident prover's jobs, unless the process may keep
-/// its freed pages for what comes next: no memory pressure in the block and its
-/// resident set, those pages included, under the retention bound
-/// ([`crate::block_whir::retain_room`]). The next job reuses the kept pages
-/// instead of faulting fresh ones (0.17 s a block on one card, 0.9 s on a
-/// two-socket pair, in the A/B); a job that grew past the bound (a giant block)
-/// gives them back here.
-pub(crate) fn purge_unless_retained() -> Option<Purge> {
-    if !PRESSURE.load(std::sync::atomic::Ordering::Relaxed) && crate::block_whir::retain_room() {
-        KEPT.store(true, std::sync::atomic::Ordering::Release);
-        return None;
-    }
+/// A job of this many guest cycles or more keeps no freed pages: 2^27. The
+/// first progress reading past it purges once ([`note_job_cycles`]), and the
+/// job's boundaries purge as before.
+pub(crate) const KEEP_CYCLES_MAX: u64 = 1 << 27;
+
+/// Whether a resident prover keeps its freed pages at a boundary of its jobs
+/// instead of purging them: the job is under [`KEEP_CYCLES_MAX`] cycles
+/// (`cycles`, the most it has seen so far; 0 before a job's first reading), the
+/// host's headroom is at least a quarter of the memory target, and the pages
+/// it keeps (`kept`: freed but resident) are at most a third of it. Kept pages
+/// spare the next job its page faults (0.17 s a block on one card, 0.36 s on a
+/// one-host pair). No target, or no headroom reading: purge.
+pub(crate) fn keep_pages(cycles: u64, headroom: Option<u64>, kept: u64, target: u64) -> bool {
+    target != u64::MAX
+        && cycles < KEEP_CYCLES_MAX
+        && headroom.is_some_and(|headroom| headroom >= target / 4)
+        && kept <= target / 3
+}
+
+/// The most guest cycles the job in progress has seen (its count pass, its
+/// walk); 0 once a job is done ([`job_done`]).
+static JOB_CYCLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The one gate of the purges that return kept pages: a boundary's and a
+/// crossing's never run at once.
+static KEPT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn gated_purge() -> Option<Purge> {
+    let _gate = KEPT_GATE.lock().unwrap_or_else(|e| e.into_inner());
     purge_now()
 }
 
-/// A boundary kept freed pages ([`purge_unless_retained`]) and no purge has
-/// returned them since.
-static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// A block of at least this many cycles hands the kept pages back once its
-/// workload is known ([`release_kept`]): 2^28, above every ordinary block
-/// (30-200 M) and well under the 2^30-cycle blocks whose peaks reach
-/// 110-170 GiB.
-pub(crate) const KEPT_CYCLES_MAX: u64 = 1 << 28;
-
-/// Before a memory-constrained decision (memory pressure, a table drop, a
-/// streamed chunk refused, a walk over its plan) or once a large block's
-/// workload is known: hand back the pages a boundary kept, if any, and start
-/// the peak resident set again from what is live, so the decision is taken
-/// again on what the block itself holds. Returns whether it purged: the
-/// caller then reads the host again.
-pub(crate) fn release_kept() -> bool {
-    let Some(purge) = release_marked(&KEPT, purge_now) else {
-        return false;
-    };
-    let reset = crate::lfm::levels::reset_peak_rss();
-    if let Some(p) = &purge {
-        eprintln!(
-            "ALLOC KEPT PAGES released {:.3}s · jemalloc resident {:.2} to {:.2} GiB · \
-             peak reset {reset}",
-            p.secs,
-            p.resident_before as f64 / (1u64 << 30) as f64,
-            p.resident_after as f64 / (1u64 << 30) as f64,
-        );
-    }
-    purge.is_some()
+/// Whether a progress reading moved the job from under [`KEEP_CYCLES_MAX`]
+/// (`before`, the most seen until then) to at or past it (`now`): true once
+/// per job, whatever the order of the readings.
+fn crosses(before: u64, now: u64) -> bool {
+    before < KEEP_CYCLES_MAX && now >= KEEP_CYCLES_MAX
 }
 
-/// Clears `mark` and, when it was set, purges (`purge`): `None` when nothing
-/// was marked, else what the purge returned.
-fn release_marked(
-    mark: &std::sync::atomic::AtomicBool,
-    purge: impl FnOnce() -> Option<Purge>,
-) -> Option<Option<Purge>> {
-    mark.swap(false, std::sync::atomic::Ordering::AcqRel)
-        .then(purge)
+/// Records a progress reading in `seen` (the most so far) and says whether it
+/// is the job's first past [`KEEP_CYCLES_MAX`].
+fn first_crossing(seen: &std::sync::atomic::AtomicU64, cycles: u64) -> bool {
+    crosses(
+        seen.fetch_max(cycles, std::sync::atomic::Ordering::AcqRel),
+        cycles,
+    )
+}
+
+/// A progress reading of the job in progress: the guest cycles its count pass
+/// or its walk has seen. The first past [`KEEP_CYCLES_MAX`] returns the pages
+/// the last boundary kept, on a thread of its own beside the job. Decisions
+/// taken before that purge ends read the kept pages too (a few GiB, on a
+/// block this large); that costs a rare block time, never a proof.
+pub(crate) fn note_job_cycles(cycles: u64) {
+    if first_crossing(&JOB_CYCLES, cycles) {
+        std::thread::spawn(move || {
+            if let Some(purge) = gated_purge() {
+                eprintln!(
+                    "ALLOC PURGE: job past {cycles} cycles, kept pages returned in {:.3}s · \
+                     jemalloc resident {} to {} bytes",
+                    purge.secs, purge.resident_before, purge.resident_after,
+                );
+            }
+        });
+    }
+}
+
+/// The job is done: the next starts with no cycles seen.
+pub(crate) fn job_done() {
+    JOB_CYCLES.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Purge at a boundary of a resident prover's jobs unless the block noted
+/// memory pressure or [`keep_pages`] keeps them
+/// ([`crate::block_whir::retain_room`]).
+pub(crate) fn purge_unless_retained() -> Option<Purge> {
+    let cycles = JOB_CYCLES.load(std::sync::atomic::Ordering::Acquire);
+    if !PRESSURE.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::block_whir::retain_room(cycles)
+    {
+        return None;
+    }
+    gated_purge()
 }
 
 /// Reclaim the host allocations of a finished resident job, unless the
 /// coordinator (`retain`) keeps them for the next one
 /// ([`purge_unless_retained`]). A pair's worker always purges: it idles
-/// between its jobs and would hold its pages through a large block of the
-/// coordinator's, which only the coordinator's own decisions see. The pinned
-/// pool's arenas keep their pages, and purging leaves the CUDA context
+/// between its jobs, and only the coordinator sees the next block's size. The
+/// pinned pool's arenas keep their pages, and purging leaves the CUDA context
 /// untouched.
 pub(crate) fn purge_resident_job(retain: bool) {
     let purge = if retain {
         purge_unless_retained()
     } else {
-        purge_now()
+        gated_purge()
     };
+    job_done();
     if let Some(purge) = purge {
         eprintln!(
             "CLUSTER TCP: idle allocator purge {:.3}s · jemalloc resident {} to {} bytes",
@@ -634,8 +661,6 @@ fn purge_all_arenas() -> Option<Purge> {
 }
 
 fn purge_with(hooks: AllocatorHooks) -> Option<Purge> {
-    // Whatever a boundary kept goes back with this purge.
-    KEPT.store(false, std::sync::atomic::Ordering::Release);
     let resident = || (hooks.stats)().map(|s| s.resident);
     let resident_before = resident()?;
     let t = std::time::Instant::now();
@@ -691,29 +716,61 @@ fn jemalloc_purge_all() -> bool {
 mod tests {
     use super::*;
 
-    /// A marked release purges once; an unmarked one does not purge. On a
-    /// local mark: the process-wide one is shared with the levels' tests.
+    /// The boundary's rule: a small job on a host with room keeps; a large
+    /// job, a host short of headroom (or unread), too many kept pages, or no
+    /// target purges.
     #[test]
-    fn a_marked_release_purges_once() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let mark = AtomicBool::new(true);
-        let calls = AtomicUsize::new(0);
-        let purge = || {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Some(Purge {
-                secs: 0.0,
-                resident_before: 2,
-                resident_after: 1,
-            })
-        };
-        assert!(matches!(release_marked(&mark, purge), Some(Some(_))));
-        assert!(!mark.load(Ordering::Acquire), "the release clears the mark");
-        assert!(release_marked(&mark, purge).is_none(), "nothing marked");
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "one purge");
-        // A build that cannot purge still clears the mark.
-        mark.store(true, Ordering::Release);
-        assert!(matches!(release_marked(&mark, || None), Some(None)));
-        assert!(!mark.load(Ordering::Acquire));
+    fn keep_pages_keeps_only_small_jobs_with_room() {
+        const G: u64 = 1 << 30;
+        let target = 110 * G;
+        let m = |cycles: u64| cycles * 1_000_000;
+        let cases = [
+            // cycles, headroom, kept, keeps
+            (m(80), Some(40 * G), 6 * G, true),
+            (0, Some(40 * G), 6 * G, true),
+            (KEEP_CYCLES_MAX - 1, Some(40 * G), 6 * G, true),
+            (KEEP_CYCLES_MAX, Some(40 * G), 6 * G, false),
+            (m(1_000), Some(40 * G), 6 * G, false),
+            (m(80), Some(target / 4), 6 * G, true),
+            (m(80), Some(target / 4 - 1), 6 * G, false),
+            (m(80), None, 6 * G, false),
+            (m(80), Some(40 * G), target / 3, true),
+            (m(80), Some(40 * G), target / 3 + 1, false),
+            (m(80), Some(40 * G), 100 * G, false),
+        ];
+        for (cycles, headroom, kept, keeps) in cases {
+            assert_eq!(
+                keep_pages(cycles, headroom, kept, target),
+                keeps,
+                "{cycles} cycles, headroom {headroom:?}, kept {kept}"
+            );
+        }
+        assert!(!keep_pages(0, Some(u64::MAX), 0, u64::MAX), "no target");
+    }
+
+    /// A job's first reading at or past the line purges once, whatever the
+    /// order of its readings (the count pass and the walk race); the next job
+    /// starts again.
+    #[test]
+    fn the_first_crossing_of_a_job_purges_once() {
+        use std::sync::atomic::AtomicU64;
+        let seen = AtomicU64::new(0);
+        let line = KEEP_CYCLES_MAX;
+        let fired: Vec<bool> = [line / 2, line - 1, line + 5, line, 2 * line, line / 3]
+            .into_iter()
+            .map(|c| first_crossing(&seen, c))
+            .collect();
+        assert_eq!(fired, [false, false, true, false, false, false]);
+        // A job that never reaches the line never fires.
+        let small = AtomicU64::new(0);
+        assert!(
+            ![1, line - 1, 7]
+                .into_iter()
+                .any(|c| first_crossing(&small, c))
+        );
+        // job_done's reset: the next large job fires again.
+        seen.store(0, std::sync::atomic::Ordering::Release);
+        assert!(first_crossing(&seen, line));
     }
 
     /// ★ The lib's test harness runs the CLI's compiled allocator options
