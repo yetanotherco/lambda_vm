@@ -1795,7 +1795,7 @@ pub(crate) fn page_order_v2<T: Sync>(
         }
         r
     };
-    let mut push_stretch = |lo: usize, hi: usize, entries: &mut Vec<Entry>, items: &mut Vec<Item>| {
+    let push_stretch = |lo: usize, hi: usize, entries: &mut Vec<Entry>, items: &mut Vec<Item>| {
         if hi <= lo {
             return;
         }
@@ -1816,7 +1816,9 @@ pub(crate) fn page_order_v2<T: Sync>(
     let mut at = 0usize;
     for (u, &(lo, hi)) in units.iter().enumerate() {
         if lo < at || hi < lo || hi > per.len() {
-            return Err(format!("unit {u} ({lo}..{hi}) is not after the leaves before it"));
+            return Err(format!(
+                "unit {u} ({lo}..{hi}) is not after the leaves before it"
+            ));
         }
         push_stretch(at, lo, &mut entries, &mut items);
         items.push(Item {

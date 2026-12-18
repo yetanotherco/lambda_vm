@@ -213,12 +213,20 @@ impl Iface {
     }
 }
 
-/// A unit piece's columns at a point, linear in the interface: `s0[col]` plus, per nonzero
-/// (interface word, column), a coefficient; literal lanes apart.
+/// A unit piece's columns at a point, linear in the interface: `s0[col]`, the base words'
+/// coefficients per (word, column), and groups: one word's per-leaf terms (argument cells,
+/// literal lanes) summed once per instance and spread to the word's columns.
 pub(crate) struct InnerSums {
     s0: Vec<FEE>,
     fixed: Vec<(u32, u32, FEE)>,
-    slots: Vec<(u32, u32, FEE)>,
+    groups: Vec<Group>,
+}
+
+/// One word of one body piece: `Σ iface·k` over its terms, times `s` into each column.
+struct Group {
+    args: Vec<(u32, FEE)>,
+    lanes: Vec<(u32, FEE)>,
+    cols: Vec<(u32, FEE)>,
 }
 
 impl InnerSums {
@@ -228,8 +236,17 @@ impl InnerSums {
         for &(w, col, ref k) in &self.fixed {
             v[col as usize] += &iface.fixed[w as usize] * k;
         }
-        for &(s, col, ref k) in &self.slots {
-            v[col as usize] += &iface.slots[s as usize] * k;
+        for g in &self.groups {
+            let mut x = FEE::zero();
+            for &(a, ref k) in &g.args {
+                x += &iface.fixed[a as usize] * k;
+            }
+            for &(l, ref k) in &g.lanes {
+                x += &iface.slots[l as usize] * k;
+            }
+            for &(col, ref s) in &g.cols {
+                v[col as usize] += s * &x;
+            }
         }
         for (o, x) in out.iter_mut().zip(v) {
             *o += top * &x;
@@ -258,7 +275,12 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
     let (mut e0, mut e1) = (FEE::zero(), FEE::zero());
     let mut x = a;
     while x < b {
-        let mut s = if x == 0 { k } else { x.trailing_zeros() as usize }.min(k);
+        let mut s = if x == 0 {
+            k
+        } else {
+            x.trailing_zeros() as usize
+        }
+        .min(k);
         while s > 0 && x + (1u64 << s) > b {
             s -= 1;
         }
@@ -273,51 +295,6 @@ fn range_sums(mid: &[FEE], a: u64, b: u64) -> (FEE, FEE) {
         x += 1u64 << s;
     }
     (e0, e1)
-}
-
-/// One chunk's share of an [`InnerSums`]: the constant, the five base words' coefficients
-/// (dense), the argument cells' (by `var << 32 | col`), the literal lanes'.
-struct Acc {
-    s0: Vec<FEE>,
-    base: Vec<FEE>,
-    args: HashMap<u64, FEE, std::hash::BuildHasherDefault<super::super::FoldHash>>,
-    slots: Vec<(u32, u32, FEE)>,
-}
-
-impl Acc {
-    fn new(width: usize) -> Self {
-        Acc {
-            s0: vec![FEE::zero(); width],
-            base: vec![FEE::zero(); V0 * width],
-            args: HashMap::default(),
-            slots: Vec::new(),
-        }
-    }
-
-    fn var(&mut self, v: usize, col: usize, width: usize, k: FEE) {
-        if v < V0 {
-            self.base[v * width + col] += k;
-        } else {
-            *self
-                .args
-                .entry(((v as u64) << 32) | col as u64)
-                .or_insert_with(FEE::zero) += k;
-        }
-    }
-
-    fn merge(mut self, o: Acc) -> Acc {
-        for (a, b) in self.s0.iter_mut().zip(o.s0) {
-            *a += b;
-        }
-        for (a, b) in self.base.iter_mut().zip(o.base) {
-            *a += b;
-        }
-        for (k, v) in o.args {
-            *self.args.entry(k).or_insert_with(FEE::zero) += v;
-        }
-        self.slots.extend(o.slots);
-        self
-    }
 }
 
 /// The inner pages of `p`'s piece `(start, d)` of chip `c`, each with its place in the piece (a
@@ -364,20 +341,65 @@ fn subs_of(p: &Prep, c: usize, start: u64, d: usize) -> Result<Vec<(Page, u64)>,
     Ok(subs)
 }
 
+/// One word's sum over a chunk's leaves, before the piece's `s`: a constant, the base words'
+/// coefficients, the argument cells' and literal lanes' terms.
+struct Lin {
+    c0: FEE,
+    base: [FEE; V0],
+    args: Vec<(u32, FEE)>,
+    lanes: Vec<(u32, FEE)>,
+}
+
+/// One chunk's share of a key's [`InnerSums`]: the constant, the base words' coefficients
+/// (dense, `var·width + col`), the groups.
+struct Part {
+    s0: Vec<FEE>,
+    base: Vec<FEE>,
+    groups: Vec<Group>,
+}
+
+/// `eq(mid, x)·scale` for every `x` (`eq_evals`' order).
+fn eq_table(mid: &[FEE], scale: &FEE) -> Vec<FEE> {
+    let mut t = vec![scale.clone()];
+    for m in mid {
+        let one_m = &FEE::one() - m;
+        t = t.iter().flat_map(|e| [e * &one_m, e * m]).collect();
+    }
+    t
+}
+
 /// The share of the inner sum of a unit piece of size `2^d` that the inner pages `subs` hold,
-/// at the table point `r` (the piece's low coordinates are `r`'s last `d`; every body piece's
-/// sums `ps` are at `r`'s last coordinates, so one map serves every unit piece of the point).
+/// every one of them of the body piece `ps` (its sums at `r`'s last coordinates), at the table
+/// point `r` (the piece's low coordinates are `r`'s last `d`). Every leaf's word is summed per
+/// WORD with base-field weights; the piece's `s` multiplies once per (word, column) at the end.
 fn accumulate(
     rec: &GroupRec,
     p: &Prep,
     subs: &[(Page, u64)],
-    ps: &HashMap<(u128, u32, u8), PieceSums>,
+    ps: &PieceSums,
     r: &[FEE],
     d: usize,
     width: usize,
-) -> Acc {
+) -> Part {
     let rl = &r[r.len() - d..];
-    let mut acc = Acc::new(width);
+    // The piece's words, each with its columns' range in `ps.pairs` (sorted by word).
+    let mut words: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, &(w, _, _)) in ps.pairs.iter().enumerate() {
+        match words.last_mut() {
+            Some(x) if x.0 == w as usize => x.2 = i + 1,
+            _ => words.push((w as usize, i, i + 1)),
+        }
+    }
+    let mut lins: Vec<Lin> = words
+        .iter()
+        .map(|_| Lin {
+            c0: FEE::zero(),
+            base: core::array::from_fn(|_| FEE::zero()),
+            args: Vec::new(),
+            lanes: Vec::new(),
+        })
+        .collect();
+    let mut a_top = FEE::zero();
     for &(q, pos) in subs {
         let (dd, kk) = (q.d as usize, q.k as usize);
         let s_ = dd + kk;
@@ -386,11 +408,8 @@ fn accumulate(
         } else {
             eq_at(&rl[..d - s_], pos)
         };
-        let (body, _, r0, r1) = p.bruns[q.e as usize];
-        let ps = &ps[&(body, q.start, q.d)];
-        for (o, s) in acc.s0.iter_mut().zip(&ps.s0) {
-            *o += &topf * s;
-        }
+        a_top += topf.clone();
+        let (_, _, r0, r1) = p.bruns[q.e as usize];
         let mid = &rl[d - dd - kk..d - dd];
         // Σ x·eq(mid, x) over the whole block.
         let full1 = {
@@ -400,6 +419,7 @@ fn accumulate(
             }
             low
         };
+        let mut eqt: Option<Vec<FEE>> = None;
         let (b0, b1) = (q.q0, q.q0 + (1u32 << kk));
         let rs = &rec.runs[r0 as usize..r1 as usize];
         let ri = &p.rinfo[r0 as usize..r1 as usize];
@@ -421,43 +441,45 @@ fn accumulate(
             let t1 = &e1 + &(&fe_i64(i64::from(b0) - i64::from(at)) * &e0);
             let e0 = &topf * &e0;
             let t1 = &topf * &t1;
-            let mut rank = 0u32;
-            let ranks: Vec<u32> = run
-                .base
-                .iter()
-                .map(|x| {
-                    let r = rank;
-                    if matches!(x, Rc::Slot(_)) {
-                        rank += 1;
-                    }
-                    r
-                })
-                .collect();
-            for &(w, col, ref s) in &ps.pairs {
-                let (w, col) = (w as usize, col as usize);
+            let ranks: Vec<u32> = if spl > 0 {
+                let mut rank = 0u32;
+                run.base
+                    .iter()
+                    .map(|x| {
+                        let r = rank;
+                        if matches!(x, Rc::Slot(_)) {
+                            rank += 1;
+                        }
+                        r
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for (&(w, _, _), l) in words.iter().zip(lins.iter_mut()) {
                 let (x, dw) = (run.base[w], run.stride[w]);
                 let lin = |p: u64| &(&FE::from(p) * &e0) + &(&fe_i64(dw) * &t1);
                 match x {
                     Rc::Own(o) => {
-                        acc.var(V_F, col, width, s * &e0);
-                        acc.s0[col] += s * &lin(o);
+                        l.base[V_F] += e0.clone();
+                        l.c0 += lin(o);
                     }
                     Rc::B3(o) => {
-                        acc.var(V_B3, col, width, s * &e0);
-                        acc.s0[col] += s * &lin(o);
+                        l.base[V_B3] += e0.clone();
+                        l.c0 += lin(o);
                     }
                     Rc::B2(o) => {
-                        acc.var(V_B2, col, width, s * &e0);
-                        acc.s0[col] += s * &lin(o);
+                        l.base[V_B2] += e0.clone();
+                        l.c0 += lin(o);
                     }
-                    Rc::Val(v) => acc.s0[col] += s * &lin(v),
+                    Rc::Val(v) => l.c0 += lin(v),
                     Rc::FrontEnd(o) => {
-                        acc.var(V_FRONT, col, width, s * &e0);
-                        acc.s0[col] = &acc.s0[col] - &(s * &lin(o));
+                        l.base[V_FRONT] += e0.clone();
+                        l.c0 = &l.c0 - &lin(o);
                     }
                     Rc::Aff(base, slope) => {
-                        acc.s0[col] += s * &(&FE::from(base) * &e0);
-                        acc.var(V_LABEL, col, width, s * &(&FE::from(slope) * &e0));
+                        l.c0 += &FE::from(base) * &e0;
+                        l.base[V_LABEL] += &FE::from(slope) * &e0;
                     }
                     Rc::Carried(ix) | Rc::Answer(ix) => {
                         let off = if matches!(x, Rc::Carried(_)) {
@@ -466,29 +488,69 @@ fn accumulate(
                             V0 + p.n_carried
                         };
                         if dw == 0 {
-                            acc.var(off + ix as usize, col, width, s * &e0);
+                            l.args.push(((off + ix as usize) as u32, e0.clone()));
                         } else {
+                            let t = eqt.get_or_insert_with(|| eq_table(mid, &topf));
                             for qq in a..b {
-                                let t = i128::from(qq - at);
-                                let idx = (i128::from(ix) + i128::from(dw) * t) as usize;
-                                let k = &topf * &eq_at(mid, u64::from(qq - b0));
-                                acc.var(off + idx, col, width, s * &k);
+                                let tq = i128::from(qq - at);
+                                let idx = (i128::from(ix) + i128::from(dw) * tq) as usize;
+                                l.args
+                                    .push(((off + idx) as u32, t[(qq - b0) as usize].clone()));
                             }
                         }
                     }
                     Rc::Slot(_) => {
+                        let t = eqt.get_or_insert_with(|| eq_table(mid, &topf));
                         for qq in a..b {
-                            let t = (qq - at) as usize;
-                            let lane = slot0 + t * spl as usize + ranks[w] as usize;
-                            let k = &topf * &eq_at(mid, u64::from(qq - b0));
-                            acc.slots.push((lane as u32, col as u32, s * &k));
+                            let lane =
+                                slot0 + (qq - at) as usize * spl as usize + ranks[w] as usize;
+                            l.lanes.push((lane as u32, t[(qq - b0) as usize].clone()));
                         }
                     }
                 }
             }
         }
     }
-    acc
+    // Times the piece's `s`, once per (word, column).
+    let zero = FEE::zero();
+    let mut part = Part {
+        s0: ps.s0.iter().map(|s| s * &a_top).collect(),
+        base: vec![FEE::zero(); V0 * width],
+        groups: Vec::new(),
+    };
+    for (&(_, lo, hi), mut l) in words.iter().zip(lins) {
+        let pairs = &ps.pairs[lo..hi];
+        for &(_, col, ref s) in pairs {
+            let col = col as usize;
+            if l.c0 != zero {
+                part.s0[col] += s * &l.c0;
+            }
+            for (v, k) in l.base.iter().enumerate() {
+                if *k != zero {
+                    part.base[v * width + col] += s * k;
+                }
+            }
+        }
+        if !l.args.is_empty() || !l.lanes.is_empty() {
+            l.args.sort_unstable_by_key(|x| x.0);
+            let mut args: Vec<(u32, FEE)> = Vec::with_capacity(l.args.len());
+            for (v, k) in l.args {
+                match args.last_mut() {
+                    Some(x) if x.0 == v => x.1 += k,
+                    _ => args.push((v, k)),
+                }
+            }
+            part.groups.push(Group {
+                args,
+                lanes: l.lanes,
+                cols: pairs
+                    .iter()
+                    .map(|&(_, col, ref s)| (col, s.clone()))
+                    .collect(),
+            });
+        }
+    }
+    part
 }
 
 /// Level 1's schedule in version 2: the front's and the tail's entries (affine runs, leaf
@@ -555,7 +617,10 @@ pub(crate) fn v2_of(
     };
     for (i, e) in entries.iter().enumerate() {
         if !rom.contains_key(&e.body) {
-            return Err(format!("the front's template {:032x} is not in the ROM", e.body));
+            return Err(format!(
+                "the front's template {:032x} is not in the ROM",
+                e.body
+            ));
         }
         items.push(item_of(e, i));
     }
@@ -571,7 +636,10 @@ pub(crate) fn v2_of(
     let tail = flat_entries(&parts.tail, leaves);
     for e in tail {
         if !rom.contains_key(&e.body) {
-            return Err(format!("the tail's template {:032x} is not in the ROM", e.body));
+            return Err(format!(
+                "the tail's template {:032x} is not in the ROM",
+                e.body
+            ));
         }
         items.push(item_of(&e, entries.len()));
         entries.push(e);
@@ -594,6 +662,18 @@ pub(crate) fn v2_of(
     })
 }
 
+/// The harness's phase clocks of [`eval_v2`] (ns, summed over chips): the flat entries, the
+/// keys and body pieces, the inner sums, the instances.
+pub(crate) static PHASE_NS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn phase(i: usize, t0: Instant) {
+    PHASE_NS[i].fetch_add(
+        t0.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
 /// Chip `c`'s columns at `r` over `pages` (placed in one table of `2^r.len()` rows): the
 /// entries' pages by the flat evaluator, the units' by their inner sums (each computed once per
 /// record and piece, at this point).
@@ -608,7 +688,10 @@ pub(crate) fn eval_v2(
     let n = r.len();
     let (unit_pages, entry_pages): (Vec<Page>, Vec<Page>) =
         pages.iter().partition(|p| p.e & UNIT_BIT != 0);
+    let t0 = Instant::now();
     let mut out = super::super::eval_chip(c, &v.entries, &entry_pages, rom, r, width);
+    phase(0, t0);
+    let t0 = Instant::now();
     // The distinct (record, piece) keys and each one's inner pages.
     let mut keys: HashMap<(usize, u32, u8), usize> = HashMap::new();
     let mut key_list: Vec<(usize, u32, u8, usize)> = Vec::new();
@@ -623,9 +706,15 @@ pub(crate) fn eval_v2(
         });
         of_page.push(i);
     }
+    // Each key's inner pages, grouped by body piece.
     let subs: Vec<Vec<(Page, u64)>> = key_list
         .par_iter()
-        .map(|&(_, start, d, u)| subs_of(&v.preps[u], c, u64::from(start), d as usize))
+        .map(|&(_, start, d, u)| {
+            let mut ss = subs_of(&v.preps[u], c, u64::from(start), d as usize)?;
+            let br = &v.preps[u].bruns;
+            ss.sort_by_key(|(q, _)| (br[q.e as usize].0, q.start, q.d));
+            Ok(ss)
+        })
         .collect::<Result<_, String>>()?;
     // Every body piece's sums at this point, each distinct piece once.
     let mut pk: Vec<(u128, u32, u8)> = key_list
@@ -650,56 +739,80 @@ pub(crate) fn eval_v2(
         .map(|&(body, st, dd)| {
             (
                 (body, st, dd),
-                piece_sums(&rom[&body], c, st as usize, dd as usize, &eqd[&(dd as usize)]),
+                piece_sums(
+                    &rom[&body],
+                    c,
+                    st as usize,
+                    dd as usize,
+                    &eqd[&(dd as usize)],
+                ),
             )
         })
         .collect();
-    // The keys' inner sums: every (key, chunk of its inner pages) in parallel, then per key.
-    let work: Vec<(usize, &[(Page, u64)])> = subs
-        .iter()
-        .enumerate()
-        .flat_map(|(i, ss)| ss.chunks(16).map(move |ch| (i, ch)))
-        .collect();
-    let accs: Vec<(usize, Acc)> = work
+    phase(1, t0);
+    let t0 = Instant::now();
+    // The keys' inner sums: every (key, body piece, chunk of its inner pages) in parallel,
+    // then per key.
+    let mut work: Vec<(usize, (u128, u32, u8), &[(Page, u64)])> = Vec::new();
+    for (i, ss) in subs.iter().enumerate() {
+        let br = &v.preps[key_list[i].3].bruns;
+        let key_of = |q: &Page| (br[q.e as usize].0, q.start, q.d);
+        let mut lo = 0;
+        while lo < ss.len() {
+            let k = key_of(&ss[lo].0);
+            let mut hi = lo + 1;
+            while hi < ss.len() && key_of(&ss[hi].0) == k {
+                hi += 1;
+            }
+            for ch in ss[lo..hi].chunks(64) {
+                work.push((i, k, ch));
+            }
+            lo = hi;
+        }
+    }
+    let parts: Vec<(usize, Part)> = work
         .par_iter()
-        .map(|&(i, ch)| {
+        .map(|&(i, k, ch)| {
             let (_, _, d, u) = key_list[i];
             (
                 i,
-                accumulate(&v.recs[u], &v.preps[u], ch, &ps, r, d as usize, width),
+                accumulate(&v.recs[u], &v.preps[u], ch, &ps[&k], r, d as usize, width),
             )
         })
         .collect();
-    let mut per_key: Vec<Option<Acc>> = (0..key_list.len()).map(|_| None).collect();
-    for (i, a) in accs {
-        per_key[i] = Some(match per_key[i].take() {
-            Some(x) => x.merge(a),
-            None => a,
-        });
+    let mut per_key: Vec<Part> = (0..key_list.len())
+        .map(|_| Part {
+            s0: vec![FEE::zero(); width],
+            base: vec![FEE::zero(); V0 * width],
+            groups: Vec::new(),
+        })
+        .collect();
+    for (i, a) in parts {
+        let x = &mut per_key[i];
+        for (o, y) in x.s0.iter_mut().zip(a.s0) {
+            *o += y;
+        }
+        for (o, y) in x.base.iter_mut().zip(a.base) {
+            *o += y;
+        }
+        x.groups.extend(a.groups);
     }
     let sums: Vec<InnerSums> = per_key
         .into_iter()
-        .map(|a| {
-            let acc = a.unwrap_or_else(|| Acc::new(width));
-            let mut fixed: Vec<(u32, u32, FEE)> = acc
+        .map(|a| InnerSums {
+            s0: a.s0,
+            fixed: a
                 .base
                 .into_iter()
                 .enumerate()
                 .filter(|(_, k)| *k != FEE::zero())
                 .map(|(i, k)| ((i / width) as u32, (i % width) as u32, k))
-                .collect();
-            fixed.extend(
-                acc.args
-                    .into_iter()
-                    .map(|(key, k)| ((key >> 32) as u32, key as u32, k)),
-            );
-            InnerSums {
-                s0: acc.s0,
-                fixed,
-                slots: acc.slots,
-            }
+                .collect(),
+            groups: a.groups,
         })
         .collect();
+    phase(2, t0);
+    let t0 = Instant::now();
     let part = unit_pages
         .par_iter()
         .zip(&of_page)
@@ -725,6 +838,7 @@ pub(crate) fn eval_v2(
     for (o, x) in out.iter_mut().zip(part) {
         *o += x;
     }
+    phase(3, t0);
     Ok(out)
 }
 
@@ -744,8 +858,7 @@ mod tests {
     fn l3_eval() {
         use super::super::super::tests::{load_rom, read_jobs_from, statement_and_map};
         use super::super::super::{
-            compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point,
-            unit_ranges,
+            compiler::chip, layout, leaf_cut, log2_ceil, page_order_v2, random_point, unit_ranges,
         };
         let jobs = read_jobs_from(&std::env::var("L3_JOBS").expect("L3_JOBS"));
         let workers: usize = std::env::var("L3_WORKERS")
@@ -782,8 +895,9 @@ mod tests {
         let (mut eq_n, mut diff_n, mut unit_bad) = (0usize, 0usize, 0usize);
         for (block, elf_path, proof) in &jobs {
             let elf = std::fs::read(elf_path).expect("elf");
-            let table: &'static ShapeTable =
-                Box::leak(Box::new(ShapeTable::from_release(&elf).expect("shape table")));
+            let table: &'static ShapeTable = Box::leak(Box::new(
+                ShapeTable::from_release(&elf).expect("shape table"),
+            ));
             let (stm, map) = statement_and_map(std::path::Path::new(proof));
             if map.is_some() {
                 println!("L3 {block}: a range file, skipped");
@@ -849,7 +963,9 @@ mod tests {
                         .map(|c| v.items.iter().map(|i| i.rows[c] * u64::from(i.count)).sum())
                         .collect();
                     let points: Vec<Vec<FEE>> = (0..NUM_CHIPS)
-                        .map(|c| random_point(log2_ceil(rows[c] as usize), *block ^ (c as u64) << 40))
+                        .map(|c| {
+                            random_point(log2_ceil(rows[c] as usize), *block ^ (c as u64) << 40)
+                        })
                         .collect();
                     let t = Instant::now();
                     let e1: Vec<Vec<FEE>> = chips
@@ -873,6 +989,15 @@ mod tests {
                         .collect::<Result<_, String>>()
                         .expect("eval v2");
                     let ev2_ms = t.elapsed().as_secs_f64() * 1e3;
+                    let ph: Vec<f64> = PHASE_NS
+                        .iter()
+                        .map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6)
+                        .collect();
+                    println!(
+                        "L3 {block} pass {pass}: eval v2 phases (ms summed over chips): flat {:.1} \
+                         pieces {:.1} inner {:.1} instances {:.1}",
+                        ph[0], ph[1], ph[2], ph[3]
+                    );
                     let n_unit_pages: usize = chips
                         .iter()
                         .map(|&c| pages2[c].iter().filter(|p| p.e & UNIT_BIT != 0).count())
@@ -918,8 +1043,7 @@ mod tests {
                         per.push((f.bodies[k], f.words_of(k)));
                     }
                 }
-                let seg_rows: Vec<[u32; NUM_CHIPS]> =
-                    per.iter().map(|p| romv[&p.0].rows).collect();
+                let seg_rows: Vec<[u32; NUM_CHIPS]> = per.iter().map(|p| romv[&p.0].rows).collect();
                 // The units from the full program's census marks (the prover's rule).
                 let (instrs, num_addrs, marks) =
                     plan.closed_block_source_marked().expect("the program");
