@@ -109,19 +109,23 @@ fn weight_tree_parents(layout: &StackedLayout, columns: &[usize]) -> Vec<Vec<usi
         .map(|&column| prefix_len(layout, column))
         .max()
         .unwrap_or(0);
-    let mut parents: Vec<std::collections::BTreeSet<usize>> =
-        vec![std::collections::BTreeSet::new(); depth + 1];
+    let mut parents: Vec<Vec<usize>> = vec![Vec::new(); depth + 1];
     for &column in columns {
         let prefix = prefix_len(layout, column);
         let index = placements[column].offset >> placements[column].num_vars;
         for (k, level) in parents.iter_mut().enumerate().take(prefix + 1).skip(1) {
-            level.insert(index >> (prefix - k + 1));
+            let parent = index >> (prefix - k + 1);
+            // Columns placed side by side repeat their parents back to back.
+            if level.last() != Some(&parent) {
+                level.push(parent);
+            }
         }
     }
+    for level in &mut parents {
+        level.sort_unstable();
+        level.dedup();
+    }
     parents
-        .into_iter()
-        .map(|level| level.into_iter().collect())
-        .collect()
 }
 
 /// `LFM_CONST` rows the leg interns, once per program: the `1`, which both
@@ -177,23 +181,37 @@ pub fn emit_weight_at(
     // and every read is at a position-fixed address (no per-bit choice of operand).
     let one = b.ext_const(&FEE::one());
     let parents = weight_tree_parents(layout, &columns);
-    let mut nodes: Vec<std::collections::HashMap<usize, Ext>> =
-        vec![std::collections::HashMap::new(); parents.len()];
-    nodes[0].insert(0, one);
+    // `nodes[k]`: the formed depth-`k` nodes as (index, value), in increasing index order.
+    let mut nodes: Vec<Vec<(usize, Ext)>> = Vec::with_capacity(parents.len());
+    nodes.push(vec![(0, one)]);
     for k in 1..parents.len() {
         let not_at = {
             let _s = super::builder::census_hook::Scope::new("weight_not_at");
             b.esub(one, at[k - 1])
         };
+        let above = &nodes[k - 1];
+        let mut level = Vec::with_capacity(2 * parents[k].len());
+        let mut at_above = 0usize;
         for &parent in &parents[k] {
             let _s = super::builder::census_hook::Scope::new("weight_pair");
-            let value = nodes[k - 1][&parent];
+            while above[at_above].0 != parent {
+                at_above += 1;
+            }
+            let value = above[at_above].1;
             let low = b.emul(value, not_at);
             let high = b.esub(value, low);
-            nodes[k].insert(2 * parent, low);
-            nodes[k].insert(2 * parent + 1, high);
+            level.push((2 * parent, low));
+            level.push((2 * parent + 1, high));
         }
+        nodes.push(level);
     }
+    let node = |depth: usize, index: usize| -> Ext {
+        let level = &nodes[depth];
+        let at = level
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .expect("every column's prefix is a formed node");
+        level[at].1
+    };
 
     let mut total: Option<Ext> = None;
 
@@ -213,8 +231,10 @@ pub fn emit_weight_at(
             let _s = super::builder::census_hook::Scope::new("weight_column");
             let depth = prefix_len(layout, column);
             // A column filling the whole stack has an empty indicator: the root, the interned `1`.
-            let indicator =
-                nodes[depth][&(placements[column].offset >> placements[column].num_vars)];
+            let indicator = node(
+                depth,
+                placements[column].offset >> placements[column].num_vars,
+            );
             let weight = claims[column].weight;
             inner = Some(match inner {
                 None => b.emul(indicator, weight),
