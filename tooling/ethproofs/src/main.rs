@@ -269,13 +269,20 @@ fn run(args: Cli) -> Result<(), String> {
     let resident = if args.one_shot {
         None
     } else {
-        Some(ResidentProver::start(
+        let prover = ResidentProver::start(
             &tools.cli,
             &elf,
             &run_dir,
             args.compression,
             args.topology.as_deref(),
-        )?)
+        )?;
+        // A freshly started prover's first block pays its one-time setup:
+        // following the chain, that block is proved but not reported. A
+        // single requested block is always reported.
+        Some(match args.block {
+            Some(_) => prover.reporting_every_block(),
+            None => prover,
+        })
     };
     let job = |block, head_hash| BlockJob {
         head_hash,

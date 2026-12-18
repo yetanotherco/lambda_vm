@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -1303,6 +1304,8 @@ struct Ready {
     prepared: Prepared,
     statuses: Statuses,
     timeline: Timeline,
+    /// The queued post went out (it is held for a likely warm-up block).
+    queued_sent: bool,
 }
 
 struct Published {
@@ -1469,6 +1472,10 @@ pub fn start_follower(
     let (queued, queued_announcer) = start_announcer(Stage::Queued, queued_sink, std::io::stderr());
     let (proving, proving_announcer) =
         start_announcer(Stage::Proving, proving_sink, std::io::stderr());
+    // Set while the prover's next block will be a fresh session's first: a
+    // warm-up block, never reported, so its queued post is held back.
+    let warmup_next = prover.as_ref().map(ResidentProver::warmup_next);
+    let late_queued = Arc::clone(&queued);
     let fetcher = {
         let (jobs, inputs, health) = (Arc::clone(&heads), Arc::clone(&ready), Arc::clone(&health));
         thread::spawn(move || {
@@ -1481,8 +1488,17 @@ pub fn start_follower(
             let mut sequence = 0;
             while let Some((mut job, mut timeline)) = jobs.take() {
                 // Preparation overlaps the queued post.
-                let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref()) else {
-                    break;
+                let receipt = if warmup_next
+                    .as_ref()
+                    .is_some_and(|next| next.load(Ordering::SeqCst))
+                {
+                    None
+                } else {
+                    let Some(receipt) = announce_later(&queued, Stage::Queued, job.block_ref())
+                    else {
+                        break;
+                    };
+                    Some(receipt)
                 };
                 sequence += 1;
                 timeline.artifacts = Some(BlockArtifacts {
@@ -1510,9 +1526,13 @@ pub fn start_follower(
                     Ok(prepared) => match inputs.put(Ready {
                         job,
                         prepared,
+                        queued_sent: receipt.is_some(),
                         statuses: Statuses {
                             outcomes: Vec::new(),
-                            pending: vec![(Stage::Queued, receipt)],
+                            pending: receipt
+                                .map(|receipt| (Stage::Queued, receipt))
+                                .into_iter()
+                                .collect(),
                         },
                         timeline,
                     }) {
@@ -1545,6 +1565,7 @@ pub fn start_follower(
                 prepared,
                 mut statuses,
                 mut timeline,
+                queued_sent,
             }) = inputs.take()
             {
                 let n = job.block_number;
@@ -1555,6 +1576,40 @@ pub fn start_follower(
                 if statuses.already_proved() {
                     eprintln!("Block {n} skipped: already proved");
                     continue;
+                }
+                let warmup = match prover.as_mut().map(ResidentProver::next_block) {
+                    Some(Ok(warmup)) => warmup,
+                    Some(Err(error)) => {
+                        failed(&health, n, &error);
+                        continue;
+                    }
+                    None => false,
+                };
+                if warmup {
+                    // A fresh prover's first block pays its one-time setup:
+                    // proved, kept on disk, never reported. A failed one
+                    // leaves the next block as the warm-up block.
+                    match prove_input(
+                        &job,
+                        &prove_tools,
+                        &prepared.input,
+                        prover.as_mut(),
+                        &mut timeline,
+                    ) {
+                        Ok(_) if queued_sent => eprintln!(
+                            "warm-up block {n} not reported (its queued post had already gone out)"
+                        ),
+                        Ok(_) => eprintln!("warm-up block {n} not reported"),
+                        Err(error) => failed(&health, n, &format!("warm-up block: {error}")),
+                    }
+                    continue;
+                }
+                if !queued_sent
+                    && let Some(receipt) =
+                        announce_later(&late_queued, Stage::Queued, job.block_ref())
+                {
+                    // Held back while a warm-up block was expected.
+                    statuses.pending.push((Stage::Queued, receipt));
                 }
                 let Some(announced) = announce_later(&proving, Stage::Proving, job.block_ref())
                 else {
