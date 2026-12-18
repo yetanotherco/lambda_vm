@@ -445,6 +445,9 @@ fn relocate(
     let mut out = seg.to_vec();
     let any = merge_any();
     for ins in &mut out {
+        // A pack's lanes never join a run: each lane is a word of its own, so a body does not
+        // follow where its producers happened to allocate (the BLAKE2b blocks' stream lanes).
+        let lone = matches!(*ins, Instr::Pack { .. });
         // Per operand group of this instruction: the previous address it held.
         let mut prev: [u64; 16] = [u64::MAX; 16];
         for_each_addr_grouped(ins, &mut |x: &mut Addr, g: u32| {
@@ -459,7 +462,7 @@ fn relocate(
                 let (k, off) = match slots.get(&a) {
                     Some(&ko) => ko,
                     None => {
-                        let joinable = |p: u64| any || before == p;
+                        let joinable = |p: u64| !lone && (any || before == p);
                         let ko = match a
                             .checked_sub(1)
                             .filter(|&p| joinable(p))
