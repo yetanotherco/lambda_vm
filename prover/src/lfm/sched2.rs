@@ -4720,7 +4720,11 @@ mod tests {
         // address). `stream` / `stream-all`: the first record's (every record's) structural stream
         // digest, one bit flipped (no block's run fits it: every group of its key is emitted).
         let mutate = std::env::var("S2_MACRO_MUTATE").unwrap_or_default();
-        let n_mut = if mutate.ends_with("-all") { recs.len() } else { 1 };
+        let n_mut = if mutate.ends_with("-all") {
+            recs.len()
+        } else {
+            1
+        };
         for (k, r) in recs.iter_mut().take(n_mut) {
             match mutate.trim_end_matches("-all") {
                 "1" => {
@@ -4732,11 +4736,17 @@ mod tests {
                     if let Rc::Own(o) = w {
                         *o += 1;
                     }
-                    println!("S2X MUTANT: {}'s first Own recipe + 1", &k[..k.len().min(60)]);
+                    println!(
+                        "S2X MUTANT: {}'s first Own recipe + 1",
+                        &k[..k.len().min(60)]
+                    );
                 }
                 "stream" => {
                     r.stream[0] ^= 1;
-                    println!("S2X MUTANT: {}'s stream digest, one bit", &k[..k.len().min(60)]);
+                    println!(
+                        "S2X MUTANT: {}'s stream digest, one bit",
+                        &k[..k.len().min(60)]
+                    );
                 }
                 _ => {}
             }
