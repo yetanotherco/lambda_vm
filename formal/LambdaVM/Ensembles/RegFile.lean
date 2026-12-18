@@ -98,21 +98,30 @@ end Generic
 
 /-! ## The four tables -/
 
-/-- REGISTER's row. `is_pc` is preprocessed, so that it is a bit is assumed, not checked. -/
+/-- REGISTER's preprocessed columns, which the AIR does not check: `is_pc` is a bit and the
+initial value is two words. -/
+def Preprocessed (r : REGISTER.Row (F p)) : Prop :=
+  IsBool r.isPc ∧ (r.offset ≠ Reg.pcReg → r.init0.val < 2^32 ∧ r.init1.val < 2^32)
+
+/-- REGISTER's row. -/
 def registerCircuit (finalPcTs : F p) : GeneralFormalCircuit (F p) REGISTER.Row unit where
   name := "REGISTER"
   main := REGISTER.main finalPcTs
-  Assumptions r _ := IsBool r.isPc
+  Assumptions r _ := Preprocessed r
   Spec r _ _ := IsBool r.isPc
+  ProverAssumptions r _ _ :=
+    r.offset ≠ Reg.pcReg → r.fini0.val < 2^32 ∧ r.fini1.val < 2^32
   channelsWithRequirements := [Reg.channelC]
   soundness := by
     circuit_proof_start [REGISTER.main, REGISTER.initMsg, REGISTER.finalMsg,
-      REGISTER.finalPcMsg, Reg.channel, Reg.Guarantees]
-    refine ⟨h_assumptions, ?_⟩
-    rcases h_assumptions with e | e <;> simp [e, countUpTo_one]
+      REGISTER.finalPcMsg, Reg.channel, Reg.Guarantees, Preprocessed]
+    obtain ⟨hpc, hinit⟩ := h_assumptions
+    refine ⟨hpc, fun _ => hinit, ?_⟩
+    rcases hpc with e | e <;> simp [e, countUpTo_one]
   completeness := by
     circuit_proof_start [REGISTER.main, REGISTER.initMsg, REGISTER.finalMsg,
       REGISTER.finalPcMsg, Reg.channel, Reg.Guarantees]
+    exact ⟨fun _ => h_assumptions, fun _ => h_assumptions⟩
 
 /-- HALT's row: no constraints, every interaction once. -/
 def haltCircuit : GeneralFormalCircuit (F p) HALT.Row unit where
@@ -122,29 +131,29 @@ def haltCircuit : GeneralFormalCircuit (F p) HALT.Row unit where
   channelsWithRequirements :=
     [Ecall.channelC, Memw.writeChannelC, Memw.readChannelC, Reg.channelC]
   soundness := by
-    circuit_proof_start [HALT.main, Reg.channel, Reg.Guarantees, Memw.readChannel,
+    circuit_proof_start [HALT.main, Reg.channel, Reg.Guarantees, Reg.pcReg, Memw.readChannel,
       Memw.writeChannel, Memw.Guarantees, Ecall.channel]
     exact countUpTo_one
   completeness := by
-    circuit_proof_start [HALT.main, Reg.channel, Reg.Guarantees, Memw.readChannel,
+    circuit_proof_start [HALT.main, Reg.channel, Reg.Guarantees, Reg.pcReg, Memw.readChannel,
       Memw.writeChannel, Memw.Guarantees, Ecall.channel]
 
 def registerComponent (finalPcTs : F p) : Component (F p) where
   circuit := registerCircuit finalPcTs
   generation := LtStaged.demandOn Reg.channel _
-  Assumptions r _ := IsBool r.isPc
+  Assumptions r _ := Preprocessed r
   circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h
 
-def cpuComponent (prog : DECODE.Program) (hprog : CPU.BranchShape prog) (tsBase : F p) :
+def cpuComponent (prog : DECODE.Program) (hprog : CPU.Shape prog) (tsBase : F p) :
     Component (F p) where
   circuit := CPU.circuit prog hprog tsBase
   generation := LtStaged.demandOn Reg.channel _
-  Assumptions r _ := CPU.RegistersAreWords r
-  circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h
 
 def memwRComponent : Component (F p) where
   circuit := MEMW_R.circuit
   generation := LtStaged.demandOn Reg.channel _
+  Assumptions r _ := MEMW_R.RequestIsWords r
+  circuit_assumptions_of_assumptions := by intro _ _ _ _ _ h; exact h
 
 def haltComponent : Component (F p) where
   circuit := haltCircuit
@@ -179,7 +188,7 @@ lemma interactionValuesWith_operations (c : Component (F p)) (ch : RawChannel (F
     c.operations.interactionValuesWith ch env = c.rowOperations.interactionValuesWith ch env := by
   simp only [Operations.interactionValuesWith, Component.interactionsWith_eq]
 
-variable {prog : DECODE.Program} {hprog : CPU.BranchShape prog} {tsBase finalPcTs : F p}
+variable {prog : DECODE.Program} {hprog : CPU.Shape prog} {tsBase finalPcTs : F p}
   {env : Environment (F p)}
 
 lemma tokens_register : tokens tsBase finalPcTs (registerComponent finalPcTs) env
@@ -308,14 +317,14 @@ theorem halt_lawful :
 /-! ### The ensemble -/
 
 /-- The four tables on `REG`. -/
-def users (prog : DECODE.Program) (hprog : CPU.BranchShape prog) (tsBase finalPcTs : F p) :
+def users (prog : DECODE.Program) (hprog : CPU.Shape prog) (tsBase finalPcTs : F p) :
     List (Component (F p)) :=
   [registerComponent finalPcTs, cpuComponent prog hprog tsBase, memwRComponent, haltComponent]
 
 def userNames : List String := ["REGISTER", "CPU", "MEMW_R", "HALT"]
 
 /-- Every table is one of the four, or is not on `REG` and does not take one of their names. -/
-def OnlyUsers (prog : DECODE.Program) (hprog : CPU.BranchShape prog) (tsBase finalPcTs : F p)
+def OnlyUsers (prog : DECODE.Program) (hprog : CPU.Shape prog) (tsBase finalPcTs : F p)
     (ens : Ensemble (F p) PublicIO) : Prop :=
   ∀ c ∈ ens.tables, c ∈ users prog hprog tsBase finalPcTs ∨
     (c.circuit.name ∉ userNames ∧ Reg.channelC ∉ c.circuit.channels)
@@ -395,7 +404,7 @@ theorem canon_subset {L l : List (RawChannel (F p))} (h : Canon L l) : l ⊆ L :
 local macro "canon" : tactic =>
   `(tactic| (refine canon_subset ?_; repeat (first | exact canon_nil | refine canon_cons rfl ?_)))
 
-def ensemble (prog : DECODE.Program) (hprog : CPU.BranchShape prog) (tsBase finalPcTs : F p) :
+def ensemble (prog : DECODE.Program) (hprog : CPU.Shape prog) (tsBase finalPcTs : F p) :
     Ensemble (F p) unit where
   tables := [registerComponent finalPcTs, cpuComponent prog hprog tsBase, memwRComponent,
     haltComponent]

@@ -336,9 +336,11 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   one of the three relations is selected and a keep-alive produces the value it
   consumed; on an active row, the token it consumes also sits strictly before
   the one it produces and no further back than 2³².
-  **Completeness** owes the equations back from an honest row. Only `IS_HALF`
-  carries a guarantee here — `REG` and `MEMW` are balance-only buses, so
-  soundness takes nothing from them. What the proofs do **not** cover is
+  **Completeness** owes the equations back from an honest row. `IS_HALF`
+  bounds the step, and `REG` says the token consumed holds two words, which a
+  keep-alive hands on; off a keep-alive the value is the requester's, and that
+  it is two words is assumed of the row (`RequestIsWords`), the requesters not
+  being modelled. `MEMW` is a balance-only bus. What the proofs do **not** cover is
   `MAX_ROWS_TOTAL`, **a verifier constant rather than a constraint**:
   `timestamps_do_not_wrap` states it as an implication so a reader sees exactly
   what has to hold outside the circuit — the AIR has no column counting rows.
@@ -355,15 +357,20 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   (`fetched`, from `DECODE` and `DecodeCore.pack_inj`), what `arg2` is, that
   `ADD`/`SUB` are the sum and difference modulo `2^64`, that an `ALU` row
   carries `Alu.Guarantees`, that a jump's link is `pc + length`, that
-  `branch_cond` is a bit, and what `next_pc` is on both sides of it. It
-  leans on two hypotheses the row cannot discharge. `RegistersAreWords`: the
-  values read are words, which is a fact about the `REG` token chain and not
-  about a row. `BranchShape`: a branch entry is a jump or compares through
-  `EQ`/`LT`, which is the decoder's doing; without it `branch_cond` is only a
-  halfword. `MEMORY`, `CPU32` and `ECALL` carry `Guarantees := True` until
-  their tables are modelled, so the row says nothing of a loaded value, a
-  `*W` result or a call. The three buses and `REG` are not in `modelChannels`
-  yet, and CPU is in no ensemble.
+  `branch_cond` is a bit, and what `next_pc` is on both sides of it. The row
+  assumes nothing. That the values it reads are words comes from `REG`, whose
+  guarantee is that a token's value is two words on every register but the
+  `pc`'s; the row owes the same of what it writes, which is checked halves or
+  `MEMORY`'s answer. Slot 1 reads the `pc` on `AUIPC` and `JAL`, and there the
+  range of `rv1` is a fact about the chain, so `ADD`/`SUB` take it as a
+  premise. Two hypotheses on the program stand in for the decoder, which is
+  not modelled (`Shape`): a branch entry is a jump or compares through
+  `EQ`/`LT`, without which `branch_cond` is only a halfword, and a
+  conditional branch writes no register and reads no `pc`. `MEMORY` grants
+  that its answer is two words and nothing else, `CPU32` and `ECALL` nothing,
+  until their tables are modelled, so the row says nothing of a loaded value,
+  a `*W` result or a call. The three buses and `REG` are not in
+  `modelChannels` yet.
 - `LambdaVM/Buses/TokenChain.lean` and `Buses/RegChain.lean` — what balance on
   `REG` means. `TokenChain` is pure counting, with no circuit: if the tokens
   produced are the tokens consumed, every access stays on its register and
@@ -395,8 +402,7 @@ verifier runs, WHIR, Fiat-Shamir, the executor, GPU code.
   are a preprocessed column; MEMW_R's and HALT's are tied to it by `MEMW` and
   `ECALL`, which have no table yet), and REGISTER's initial tokens are one a
   register (its register column is preprocessed). `ensemble` holds the
-  four tables. Not
-  done: `RegistersAreWords`, which needs the values on the chain to be words.
+  four tables.
 - `LambdaVM/Tables/Halt.lean` — HALT's one row: 4 columns, no constraints, 34
   interactions, so there is nothing to prove of a row. It is here for the
   differential check and for the `pc` bridge the chain needs.

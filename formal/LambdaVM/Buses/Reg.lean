@@ -21,9 +21,12 @@ file is threaded through the proof as a chain of timestamped tokens rather than 
 anywhere. REGISTER opens the chain and closes it; `cpu.rs`, `halt.rs` and
 `register_residual.rs` are the links.
 
-So `Guarantees` is `True`, deliberately, for the reason `Buses/Keccak.lean` gives at length:
-a puller learns nothing because the pushers prove nothing. What is true of a register's
-history is a fact about the ensemble's balance, not about one message.
+`Guarantees` says one thing a pusher can vouch for by itself: the value is two words, on
+every register but the `pc`'s (`x255`). REGISTER's initial values are preprocessed, a CPU row
+writes range-checked halves or hands on what it read, and MEMW_R hands on what its requester
+sent. The `pc` is left out because a fall-through `next_pc` is held by a carry pair alone; its
+range comes from `DECODE` when the next row fetches at it. What a register's history is stays
+a fact about the ensemble's balance (`Buses/RegChain.lean`), not about one message.
 
 ## Direction, and the Rust names for it
 
@@ -53,8 +56,12 @@ structure Msg (F : Type) where
   value : DWordWL F
 deriving ProvableStruct
 
-/-- Nothing. A pull is matched by a push that proves nothing, so it grants nothing. -/
-def Guarantees (_m : Msg (F p)) : Prop := True
+/-- The register number of the `pc` token. -/
+def pcReg : F p := 255
+
+/-- Off the `pc`, the value is two words. -/
+def Guarantees (m : Msg (F p)) : Prop :=
+  m.reg ≠ pcReg → m.value.lo.val < 2^32 ∧ m.value.hi.val < 2^32
 
 def channel : Channel (F p) Msg where
   name := "REG"

@@ -10,8 +10,8 @@ public import Clean.Air.CountedChannel
 # MEMORY bus (`BusId::MemoryOp`)
 
 `MEMORY[timestamp, address, value, mem_flags] -> rvd`: CPU's LOAD/STORE dispatch. The
-receivers (`prover/src/tables/word_cpu.rs`) are not modelled yet, so `Guarantees` is `True`:
-a CPU row learns nothing about the loaded value from the pull.
+receivers (`prover/src/tables/word_cpu.rs`) are not modelled yet. `Guarantees` asks of them
+only that the output is two words, which is what lets a CPU row put a loaded value on `REG`.
 -/
 
 namespace LambdaVM.MemoryOp
@@ -29,9 +29,12 @@ structure Msg (F : Type) where
   outHi : F
 deriving ProvableStruct
 
+/-- The output is two words. Nothing yet about which. -/
+def Guarantees (m : Msg (F p)) : Prop := m.outLo.val < 2^32 ∧ m.outHi.val < 2^32
+
 def channel : Channel (F p) Msg where
   name := "MEMORY"
-  Guarantees _ _ := True
+  Guarantees m _ := Guarantees m
 
 abbrev channelC : RawChannel (F p) := channel.counted muMax
 

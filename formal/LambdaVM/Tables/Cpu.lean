@@ -359,14 +359,26 @@ def BranchShape (prog : DECODE.Program) : Prop :=
       ((∃ i < 2, e.fields.aluFlags = opselEQ + 64 * i) ∨
        (∃ s < 2, ∃ i < 2, e.fields.aluFlags = opselLT + 32 * s + 64 * i)))
 
-/-- The register values a row reads are words. No constraint of the row says so: they arrive
-on `REG` tokens, and a token's value was range-checked by whoever produced it. Until the token
-chain is modelled this is an assumption of the row. -/
-def RegistersAreWords (r : Row (F p)) : Prop :=
-  r.x.rv1_0.val < 2^32 ∧ r.x.rv1_1.val < 2^32 ∧ r.x.rv2_0.val < 2^32 ∧ r.x.rv2_1.val < 2^32
+/-- What the decoder guarantees of the registers an entry names. Slot 2 never reads the
+`pc`'s register; slot 1 does on `AUIPC` and `JAL` only, so not on a conditional branch, which
+also writes no register. A hypothesis on the program, like `BranchShape`. -/
+def RegisterShape (prog : DECODE.Program) : Prop :=
+  ∀ e ∈ prog.entries,
+    (e.fields.readRegister2 = 1 → e.fields.rs2 ≠ 255) ∧
+    (e.fields.branch = 1 → e.fields.memFlags = 0 →
+      e.fields.writeRegister = 0 ∧ (e.fields.readRegister1 = 1 → e.fields.rs1 ≠ 255))
 
-/-- What a CPU row establishes. `MEMORY`, `CPU32` and `ECALL` grant nothing yet, so the row
-says nothing about a loaded value, a `*W` result or a call. -/
+/-- The two hypotheses on the program. -/
+structure Shape (prog : DECODE.Program) : Prop where
+  branch : BranchShape prog
+  regs : RegisterShape prog
+
+lemma val_255 : (255 : F p).val = 255 := by
+  rw [show (255 : F p) = ((255 : ℕ) : F p) by norm_num]
+  exact val_natCast_of_lt_two_pow_40 (by norm_num)
+
+/-- What a CPU row establishes. `MEMORY` grants a word and nothing else, `CPU32` and `ECALL`
+nothing yet, so the row says nothing about a loaded value, a `*W` result or a call. -/
 structure RowSpec (prog : DECODE.Program) (tsBase : F p) (r : Row (F p)) : Prop where
   readRegister1 : IsBool r.f.readRegister1
   readRegister2 : IsBool r.f.readRegister2
@@ -393,14 +405,23 @@ structure RowSpec (prog : DECODE.Program) (tsBase : F p) (r : Row (F p)) : Prop 
     r.f.imm1.val = e.immHi ∧ r.fields = e.fields
   unread1 : r.f.readRegister1 = 0 → r.x.rv1_0 = 0 ∧ r.x.rv1_1 = 0
   unread2 : r.f.readRegister2 = 0 → r.x.rv2_0 = 0 ∧ r.x.rv2_1 = 0
+  /-- What a slot reads is two words: `REG` says so of every token but the `pc`'s. Slot 1
+  reads the `pc` on `AUIPC` and `JAL`; that it then holds the row's `pc` is a fact about the
+  chain, not about the row. -/
+  rv1Words : (r.f.readRegister1 = 1 → r.f.rs1 ≠ 255) →
+    r.x.rv1_0.val < 2^32 ∧ r.x.rv1_1.val < 2^32
+  rv2Words : r.x.rv2_0.val < 2^32 ∧ r.x.rv2_1.val < 2^32
+  rvdWords : r.f.writeRegister = 1 → r.x.rvd0.val < 2^32 ∧ r.x.rvd1.val < 2^32
   arg2Memory : r.f.memory = 1 → r.x.arg2_0 = r.f.imm0 ∧ r.x.arg2_1 = r.f.imm1
   arg2Branch : r.f.branch = 1 → r.x.arg2_0 = r.x.rv2_0 ∧ r.x.arg2_1 = r.x.rv2_1
   arg2Register : r.f.memory = 0 → r.f.readRegister2 = 1 →
     r.x.arg2_0 = r.x.rv2_0 ∧ r.x.arg2_1 = r.x.rv2_1
   arg2Immediate : r.f.memory = 0 → r.f.branch = 0 → r.f.readRegister2 = 0 →
     r.x.arg2_0 = r.f.imm0 ∧ r.x.arg2_1 = r.f.imm1
-  addResult : r.f.add = 1 → r.f.wordInstr = 0 → r.resVal = (r.rv1Val + r.arg2Val) % 2^64
-  subResult : r.f.sub = 1 → r.f.wordInstr = 0 → (r.arg2Val + r.resVal) % 2^64 = r.rv1Val
+  addResult : r.f.add = 1 → r.f.wordInstr = 0 → r.x.rv1_0.val < 2^32 → r.x.rv1_1.val < 2^32 →
+    r.resVal = (r.rv1Val + r.arg2Val) % 2^64
+  subResult : r.f.sub = 1 → r.f.wordInstr = 0 → r.x.rv1_0.val < 2^32 → r.x.rv1_1.val < 2^32 →
+    (r.arg2Val + r.resVal) % 2^64 = r.rv1Val
   aluResult : r.f.alu = 1 → Alu.Guarantees
     ⟨r.x.rv1_0, r.x.rv1_1, r.x.arg2_0, r.x.arg2_1, r.f.aluFlags, r.resLo, r.resHi⟩
   rvd : r.f.memory = 0 → r.f.branch = 0 → r.x.rvd0 = r.resLo ∧ r.x.rvd1 = r.resHi
@@ -462,20 +483,20 @@ theorem requirementsChannelsLawful (prog : DECODE.Program) (tsBase : F p) :
       DECODE.channel, Bitwise.IsHalf, StaticLookupChannel.toChannel])
 
 set_option maxHeartbeats 1000000 in
-theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F p) :
+theorem soundness (prog : DECODE.Program) (hprog : Shape prog) (tsBase : F p) :
     GeneralFormalCircuit.Soundness (F p) (Input := Row) (Output := unit) (main prog tsBase)
-      (fun r _ => RegistersAreWords r) (fun r _ _ => RowSpec prog tsBase r) := by
+      (fun _ _ => True) (fun r _ _ => RowSpec prog tsBase r) := by
   circuit_proof_start [main, areBytes, isBit, addIf, isBitIf, Add.carry0, Add.carry1,
-    resLo, resHi, packed, slot, RegistersAreWords, Alu.channel, Branch.channel, Reg.channel,
-    Reg.Guarantees, Cpu32.channel, MemoryOp.channel, Ecall.channel, DECODE.channel,
-    DECODE.table, Bitwise.isHalfTable, Bitwise.areBytesTable]
+    resLo, resHi, packed, slot, Alu.channel, Branch.channel, Reg.channel,
+    Reg.Guarantees, Reg.pcReg, Cpu32.channel, MemoryOp.channel, MemoryOp.Guarantees,
+    Ecall.channel, DECODE.channel, DECODE.table, Bitwise.isHalfTable, Bitwise.areBytesTable]
   clear h_input
-  obtain ⟨a10, a11, a20, a21⟩ := h_assumptions
   obtain ⟨c_rr1, c_rr2, c_wr, c_w, c_alu, c_add, c_sub, c_mem, c_br, c_ec, c_pdr,
     c_add0, c_add1, c_sub0, c_sub1, c_wm, c_wb, c_we, c_ww, c_wr1, c_wr2, c_arg0, c_arg1,
     c_u10, c_u11, c_u20, c_u21, c_rvd0, c_rvd1, c_lk0, c_lk1, c_bc, c_np0, c_np1, c_mb,
-    c_ex0, c_ex1, c_mf, c_l0, c_l1, c_wa, g_dec, g_alu, g_br, ⟨b_rs1, b_rs2⟩, ⟨b_rd, b_hl⟩,
-    ⟨b_af, b_mf⟩, g_r0, g_r1, g_r2, g_r3, g_s1, g_s2, g_sd⟩ := h_holds
+    c_ex0, c_ex1, c_mf, c_l0, c_l1, c_wa, g_dec, g_alu, g_mem, g_br, ⟨b_rs1, b_rs2⟩,
+    ⟨b_rd, b_hl⟩, ⟨b_af, b_mf⟩, g_r0, g_r1, g_r2, g_r3, g_p1, g_s1, g_p2, g_s2, g_pD, g_sd⟩ :=
+    h_holds
   -- the eleven flags
   have hrr1 := mul_one_sub_eq_zero_iff.mp c_rr1
   have hrr2 := mul_one_sub_eq_zero_iff.mp c_rr2
@@ -536,6 +557,26 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     intro h; rw [h, sub_zero, one_mul] at c_u10 c_u11; exact ⟨c_u10, c_u11⟩
   have hu2 : input_f_readRegister2 = 0 → input_x_rv2_0 = 0 ∧ input_x_rv2_1 = 0 := by
     intro h; rw [h, sub_zero, one_mul] at c_u20 c_u21; exact ⟨c_u20, c_u21⟩
+  -- what a slot reads is two words: `REG` says so of every token but the `pc`'s
+  have hw_of : ∀ {x : F p}, x = 1 → (input_f_wordInstr = 1 → x = 0) → input_f_wordInstr = 0 := by
+    intro x hx h
+    rcases hw with h0 | h1
+    · exact h0
+    · rw [h h1] at hx; exact absurd hx zero_ne_one
+  have a2 : input_x_rv2_0.val < 2^32 ∧ input_x_rv2_1.val < 2^32 := by
+    rcases hrr2 with h | h
+    · obtain ⟨z0, z1⟩ := hu2 h; rw [z0, z1]; simp
+    · obtain ⟨e, he, -, -, -, -, ef⟩ := hfetch (hw_of h fun h1 => (hword h1).2.2.2.2.2.1)
+      refine g_p2 (countUpTo_of_eq_one h) fun h255 => ?_
+      refine (hprog.regs e he).1 (by rw [← ef]; simp [h, val_one_eq]) ?_
+      rw [← ef]; simp only [h255, val_255]
+  obtain ⟨a20, a21⟩ := a2
+  have a1 : (input_f_readRegister1 = 1 → input_f_rs1 ≠ 255) →
+      input_x_rv1_0.val < 2^32 ∧ input_x_rv1_1.val < 2^32 := by
+    intro hne
+    rcases hrr1 with h | h
+    · obtain ⟨z0, z1⟩ := hu1 h; rw [z0, z1]; simp
+    · exact g_p1 (countUpTo_of_eq_one h) (hne h)
   -- `arg2`, case by case
   have e_arg0 := sub_eq_zero.mp c_arg0
   have e_arg1 := sub_eq_zero.mp c_arg1
@@ -591,8 +632,11 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     have fmf : e.fields.memFlags = input_f_memFlags.val := by rw [← ef]
     have fal : e.fields.alu = input_f_alu.val := by rw [← ef]
     have faf : e.fields.aluFlags = input_f_aluFlags.val := by rw [← ef]
-    rcases hprog e he fb with hj | ⟨hj, ha, hop⟩
+    rcases hprog.branch e he fb with hj | ⟨hj, ha, hop⟩
     · exact .inr (hjump hb (by rw [fmf] at hj; exact (eq_natCast_of_val hj).trans (by simp)))
+    obtain ⟨a10, a11⟩ := a1 fun h1 h255 =>
+      ((hprog.regs e he).2 fb hj).2 (by rw [← ef]; simp [h1, val_one_eq])
+        (by rw [← ef]; simp only [h255, val_255])
     have hmf0 : input_f_memFlags = 0 := by
       rw [fmf] at hj; exact (eq_natCast_of_val hj).trans (by simp)
     have ha1 : input_f_alu = 1 := by
@@ -607,9 +651,10 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
       exact half_pair_bit r0 r1 (by unfold Alu.ltBit; split_ifs <;> omega) hout
   -- ADD: rv1 + arg2 = cast(res); SUB: arg2 + cast(res) = rv1
   have haddR : input_f_add = 1 → input_f_wordInstr = 0 →
+      input_x_rv1_0.val < 2^32 → input_x_rv1_1.val < 2^32 →
       dword (input_x_res0 + 65536 * input_x_res1) (input_x_res2 + 65536 * input_x_res3)
         = (dword input_x_rv1_0 input_x_rv1_1 + dword input_x_arg2_0 input_x_arg2_1) % 2^64 := by
-    intro h hw0
+    intro h hw0 a10 a11
     obtain ⟨q0, q1⟩ := harg hw0
     rw [h, one_mul] at c_add0 c_add1
     obtain ⟨e0, e1⟩ := Add.carries_lift a10 a11 q0 q1 (by rw [vlo]; omega) (by rw [vhi]; omega)
@@ -618,10 +663,11 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     simp only [dword]
     omega
   have hsubR : input_f_sub = 1 → input_f_wordInstr = 0 →
+      input_x_rv1_0.val < 2^32 → input_x_rv1_1.val < 2^32 →
       (dword input_x_arg2_0 input_x_arg2_1
           + dword (input_x_res0 + 65536 * input_x_res1) (input_x_res2 + 65536 * input_x_res3))
         % 2^64 = dword input_x_rv1_0 input_x_rv1_1 := by
-    intro h hw0
+    intro h hw0 a10 a11
     obtain ⟨q0, q1⟩ := harg hw0
     rw [h, one_mul] at c_sub0 c_sub1
     obtain ⟨e0, e1⟩ := Add.carries_lift q0 q1 (by rw [vlo]; omega) (by rw [vhi]; omega) a10 a11
@@ -652,6 +698,24 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     rw [hb, one_mul] at c_lk0 c_lk1
     exact ⟨l0, l1, pc_len p0 p1 b_hl (by rw [l0, vlo]; omega) (by rw [l1, vhi]; omega)
       (mul_one_sub_eq_zero_iff.mp c_lk0) (mul_one_sub_eq_zero_iff.mp c_lk1)⟩
+  -- what the row writes is two words: checked halves, or `MEMORY`'s answer
+  have hrvdW : input_f_writeRegister = 1 →
+      input_x_rvd0.val < 2^32 ∧ input_x_rvd1.val < 2^32 := by
+    intro hwr1
+    have hres : ∀ {x y : F p}, x = input_x_res0 + 65536 * input_x_res1 →
+        y = input_x_res2 + 65536 * input_x_res3 → x.val < 2^32 ∧ y.val < 2^32 := by
+      intro x y hx hy; rw [hx, hy, vlo, vhi]; omega
+    rcases hmem with hm | hm
+    · rcases hbr with hb | hb
+      · exact hres (hrvd hm hb).1 (hrvd hm hb).2
+      · rcases hjalr hm with hj | hj
+        · obtain ⟨e, he, -, -, -, -, ef⟩ := hfetch (hw_of_branch hb)
+          have h0 := ((hprog.regs e he).2 (by rw [← ef]; simp [hb, val_one_eq])
+            (by rw [← ef]; simp [hj])).1
+          rw [← ef] at h0
+          simp [hwr1, val_one_eq] at h0
+        · exact hres (hlink hb hj).1 (hlink hb hj).2.1
+    · exact g_mem (countUpTo_of_eq_one hm)
   have hfall : input_x_branchCond = 0 → input_f_pc0.val < 2^32 → input_f_pc1.val < 2^32 →
       input_x_nextPc0.val < 2^32 → input_x_nextPc1.val < 2^32 →
       dword input_x_nextPc0 input_x_nextPc1
@@ -672,6 +736,7 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     bytes := ⟨b_rs1, b_rs2, b_rd, b_hl, b_af, b_mf⟩,
     halves := ⟨r0, r1, r2, r3⟩,
     wordRow := hword, memoryBranch := hmb, fetched := hfetch, unread1 := hu1, unread2 := hu2,
+    rv1Words := a1, rv2Words := ⟨a20, a21⟩, rvdWords := hrvdW,
     arg2Memory := hargM, arg2Branch := hargB, arg2Register := hargR, arg2Immediate := hargI,
     addResult := haddR, subResult := hsubR,
     aluResult := fun h => g_alu (countUpTo_of_eq_one h),
@@ -684,8 +749,12 @@ theorem soundness (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F
     stepD := fun h => g_sd (countUpTo_of_eq_one h) },
     hnw, eq_zero_or_countUpTo halu, eq_zero_or_countUpTo hw, eq_zero_or_countUpTo hmem,
     eq_zero_or_countUpTo hbc, countUpTo_one, countUpTo_one, countUpTo_one, countUpTo_one,
-    eq_zero_or_countUpTo hec, eq_zero_or_countUpTo hrr1, eq_zero_or_countUpTo hrr1,
-    eq_zero_or_countUpTo hrr2, eq_zero_or_countUpTo hrr2, eq_zero_or_countUpTo hwr,
+    eq_zero_or_countUpTo hec, eq_zero_or_countUpTo hrr1,
+    fun h0 => g_p1 (countUpTo_of_eq_one (hrr1.resolve_left h0)),
+    eq_zero_or_countUpTo hrr1, eq_zero_or_countUpTo hrr2,
+    fun _ _ => ⟨a20, a21⟩,
+    eq_zero_or_countUpTo hrr2, eq_zero_or_countUpTo hwr,
+    fun h0 _ => hrvdW (hwr.resolve_left h0),
     eq_zero_or_countUpTo hwr, countUpTo_one⟩
 
 /-- The honest prover's row, as `fill_cpu_rows` writes it for a program entry at `pc`, with
@@ -711,6 +780,9 @@ structure Honest (prog : DECODE.Program) (tsBase : F p) (r : Row (F p)) : Prop w
     r.x.rv1_1.val < 2^32 ∧ r.x.arg2_0.val < 2^32 ∧ r.x.arg2_1.val < 2^32 ∧
     r.x.rvd0.val < 2^32 ∧ r.x.rvd1.val < 2^32 ∧ r.x.nextPc0.val < 2^32 ∧
     r.x.nextPc1.val < 2^32
+  /-- The other two values the row takes off `REG`. -/
+  regs : r.x.rv2_0.val < 2^32 ∧ r.x.rv2_1.val < 2^32 ∧ r.t.oldRd0.val < 2^32 ∧
+    r.t.oldRd1.val < 2^32
   wordRow : r.f.wordInstr = 1 → r.f.memory = 0 ∧ r.f.branch = 0 ∧ r.f.ecall = 0 ∧
     r.f.writeRegister = 0 ∧ r.f.readRegister1 = 0 ∧ r.f.readRegister2 = 0 ∧ r.f.alu = 0
   memoryBranch : r.f.memory = 0 ∨ r.f.branch = 0
@@ -752,8 +824,8 @@ theorem completeness (prog : DECODE.Program) (tsBase : F p) :
       (fun r _ _ => Honest prog tsBase r) (fun _ _ _ => True) := by
   circuit_proof_start [main, areBytes, isBit, addIf, isBitIf, Add.carry0, Add.carry1,
     resLo, resHi, packed, slot, Alu.channel, Branch.channel, Reg.channel,
-    Reg.Guarantees, Cpu32.channel, MemoryOp.channel, Ecall.channel, DECODE.channel,
-    DECODE.table, Bitwise.isHalfTable, Bitwise.areBytesTable]
+    Reg.Guarantees, Reg.pcReg, Cpu32.channel, MemoryOp.channel, MemoryOp.Guarantees,
+    Ecall.channel, DECODE.channel, DECODE.table, Bitwise.isHalfTable, Bitwise.areBytesTable]
   clear h_input
   have H := h_assumptions
   have hrr1 : IsBool input_f_readRegister1 := H.readRegister1
@@ -853,11 +925,12 @@ theorem completeness (prog : DECODE.Program) (tsBase : F p) :
     mul_one_sub_eq_zero_iff.mpr hbr, mul_one_sub_eq_zero_iff.mpr hec,
     mul_one_sub_eq_zero_iff.mpr hpdr, k_add0, k_add1, k_sub0, k_sub1,
     ?k_wm, ?k_wb, ?k_we, ?k_ww, ?k_wr1, ?k_wr2, ?k_arg0, ?k_arg1, ?k_u10, ?k_u11, ?k_u20, ?k_u21, ?k_rvd0, ?k_rvd1,
-    k_lk0, k_lk1, ?k_bc, k_np0, k_np1, ?k_mb, ?k_ex0, ?k_ex1, ?k_mf, ?k_l0, ?k_l1, ?k_wa, ?k_dec, ?k_alu, ?k_br,
+    k_lk0, k_lk1, ?k_bc, k_np0, k_np1, ?k_mb, ?k_ex0, ?k_ex1, ?k_mf, ?k_l0, ?k_l1, ?k_wa, ?k_dec, ?k_alu,
+    fun _ => ⟨d0, d1⟩, ?k_br,
     ⟨b_rs1, b_rs2⟩, ⟨b_rd, b_hl⟩, ⟨b_af, b_mf⟩, fun _ => r0, fun _ => r1, fun _ => r2,
-    fun _ => r3, fun h => H.step1 (eq_one_of_countUpTo hrr1 h),
-    fun h => H.step2 (eq_one_of_countUpTo hrr2 h),
-    fun h => H.stepD (eq_one_of_countUpTo hwr h)⟩
+    fun _ => r3, fun _ _ => ⟨a10, a11⟩, fun h => H.step1 (eq_one_of_countUpTo hrr1 h),
+    fun _ _ => ⟨H.regs.1, H.regs.2.1⟩, fun h => H.step2 (eq_one_of_countUpTo hrr2 h),
+    fun _ _ => ⟨H.regs.2.2.1, H.regs.2.2.2⟩, fun h => H.stepD (eq_one_of_countUpTo hwr h)⟩
   -- a word row is a pure delegate
   case k_wm =>
     rcases hw with h | h
@@ -1001,14 +1074,13 @@ theorem completeness (prog : DECODE.Program) (tsBase : F p) :
   case k_alu => exact fun hc => H.aluAnswer (eq_one_of_countUpTo halu hc)
   case k_br => exact fun hc => H.branchAnswer (eq_one_of_countUpTo hbc hc)
 
-/-- The CPU row of the table whose timestamps start at `tsBase`, for a program whose branch
-entries have the decoder's shape. -/
-def circuit (prog : DECODE.Program) (hprog : BranchShape prog) (tsBase : F p) :
+/-- The CPU row of the table whose timestamps start at `tsBase`, for a program whose entries
+have the decoder's shape. -/
+def circuit (prog : DECODE.Program) (hprog : Shape prog) (tsBase : F p) :
     GeneralFormalCircuit (F p) Row unit where
   name := "CPU"
   main := main prog tsBase
   elaborated := elaborated prog tsBase
-  Assumptions r _ := RegistersAreWords r
   Spec r _ _ := RowSpec prog tsBase r
   channelsWithRequirements := requirements prog
   requirementsChannelsLawful := requirementsChannelsLawful prog tsBase
