@@ -1459,6 +1459,7 @@ pub(crate) mod census_hook {
             NOTES.with(|m| m.borrow_mut().push((at, _f())));
         }
     }
+    #[cfg(test)]
     pub(crate) fn affine_zero(zero: bool) {
         if ON.with(|o| o.get()) {
             AFFINE_ZERO.with(|a| {
@@ -1467,6 +1468,7 @@ pub(crate) mod census_hook {
             });
         }
     }
+    #[cfg(test)]
     pub(crate) fn pool_miss(at: &'static std::panic::Location<'static>) {
         if ON.with(|o| o.get()) {
             POOL_MISSES.with(|m| {

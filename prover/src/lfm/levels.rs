@@ -1163,7 +1163,7 @@ pub(crate) fn publish_canon_tier(
 
 /// Tests only: the canonical tier [`prepare_as_level_bound`] takes for a level of `rows` (the
 /// process's cache as it stands).
-#[cfg(test)]
+#[cfg(all(test, feature = "canon-tiers"))]
 pub(crate) fn canon_tier_for_test(
     rows: super::wlfm::ProgramRows,
     rounds: Option<u8>,

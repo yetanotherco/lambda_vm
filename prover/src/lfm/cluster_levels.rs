@@ -28,8 +28,7 @@ use super::{
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
         StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        compress_group_points, derive_digest_words, digest_of_values, expand_group_points,
-        verify_wlfm,
+        compress_group_points, derive_digest_words, expand_group_points, verify_wlfm,
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
@@ -733,7 +732,7 @@ fn range_leaf_program_deferred(
     plan: &WhirBlockPlan,
     leaf: usize,
     clock: Clock,
-) -> Result<(LfmProgram, Vec<u32>, Vec<(usize, &'static str, bool)>), String> {
+) -> Result<(LfmProgram, Vec<u32>, super::compiler::CensusMarks), String> {
     use super::builder::census_hook as hook;
     use super::whir_block::{DEFER_LEAF_PAGING, LEAF_CENSUS};
     hook::ON.with(|o| o.set(true));
@@ -741,7 +740,7 @@ fn range_leaf_program_deferred(
     hook::MARKS.with(|m| m.borrow_mut().clear());
     DEFER_LEAF_PAGING.with(|d| d.set(true));
     LEAF_CENSUS.with(|c| c.borrow_mut().take());
-    let mut made = range_leaf_program(plan, leaf, clock);
+    let made = range_leaf_program(plan, leaf, clock);
     DEFER_LEAF_PAGING.with(|d| d.set(false));
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
@@ -757,7 +756,7 @@ fn range_leaf_program_deferred(
 pub(crate) fn range_leaf_census(
     plan: &WhirBlockPlan,
     leaf: usize,
-) -> Result<(LfmProgram, Vec<(usize, &'static str, bool)>), String> {
+) -> Result<(LfmProgram, super::compiler::CensusMarks), String> {
     let (program, _, census) = range_leaf_program_deferred(plan, leaf, Clock::default())?;
     Ok((program, census))
 }
@@ -922,10 +921,8 @@ pub(crate) fn range_leaf_program_paged(
     let mut made = range_leaf_program(plan, leaf, clock);
     hook::ON.with(|o| o.set(false));
     hook::MARKS.with(|m| m.borrow_mut().clear());
-    if !keep {
-        if let Ok((program, _)) = &mut made {
-            program.page = None;
-        }
+    if !keep && let Ok((program, _)) = &mut made {
+        program.page = None;
     }
     eprintln!(
         "PAGED LEAF {leaf}: program (walk + paged compile) {:.3}s (keep {keep})",
@@ -1773,7 +1770,7 @@ fn check_range_compression(
             }
             // A BLAKE2b-320 build pages no leaf: the pieces fold's values are the digest's.
             #[cfg(feature = "blake2b-320")]
-            digests.extend(digest_of_values(
+            digests.extend(super::wlfm::digest_of_values(
                 &build.artifacts,
                 &tables,
                 &expanded,

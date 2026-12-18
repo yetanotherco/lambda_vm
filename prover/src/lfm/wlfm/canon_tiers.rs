@@ -177,7 +177,7 @@ pub(crate) fn record(rows: &ProgramRows, config: String, i: usize) {
 }
 
 /// Tests only: forget the choice for `rows` (as a fresh process has none).
-#[cfg(test)]
+#[cfg(all(test, feature = "canon-tiers"))]
 pub(crate) fn forget(rows: &ProgramRows) {
     CHOICE.lock().expect("choice").remove(&key(rows));
 }
@@ -417,6 +417,7 @@ const LADDER: [u64; ((TOP_OCTAVE + 3) * STEPS + 1) as usize] = [
 
 /// The tier rule's constants as one digest (its candidates, the reference rows, the ladder):
 /// what a release key carries so a key names the rule its tiers follow.
+#[cfg(test)]
 pub(crate) fn rule_digest() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(b"design-b canonical tier rule v1");

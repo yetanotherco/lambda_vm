@@ -29,7 +29,7 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -303,7 +303,7 @@ fn for_each_addr(instr: &mut Instr, f: &mut impl FnMut(&mut Addr)) {
 /// each vector operand (a lane list, an output list, a bit list) one group.
 fn for_each_addr_grouped(instr: &mut Instr, f: &mut impl FnMut(&mut Addr, u32)) {
     let mut g = 0u32;
-    let mut one = |x: &mut Addr, f: &mut dyn FnMut(&mut Addr, u32), g: &mut u32| {
+    let one = |x: &mut Addr, f: &mut dyn FnMut(&mut Addr, u32), g: &mut u32| {
         f(x, *g);
         *g += 1;
     };
@@ -544,13 +544,13 @@ pub(crate) fn check_body_premises(seg: &[Instr]) -> Result<(), String> {
         tmp.clear();
         ins.reads_into(&mut tmp);
         for a in &tmp {
-            if let Some(&j) = writer.get(&a.0) {
-                if j >= i {
-                    return Err(format!(
-                        "instruction {i} reads address {} before its writer (instruction {j})",
-                        a.0
-                    ));
-                }
+            if let Some(&j) = writer.get(&a.0)
+                && j >= i
+            {
+                return Err(format!(
+                    "instruction {i} reads address {} before its writer (instruction {j})",
+                    a.0
+                ));
             }
         }
     }
@@ -1526,7 +1526,7 @@ fn schedule_of_program_notes(
 
 /// A page of one chip: entry `e`'s piece (`d`, rows from `start`), repeats `q0..q0 + 2^k`.
 #[derive(Clone, Copy, Debug)]
-struct Page {
+pub(crate) struct Page {
     e: u32,
     d: u8,
     k: u8,
@@ -2720,6 +2720,7 @@ pub(crate) fn eval_jobs(jobs: &[EvalJob]) -> (f64, f64, Vec<Vec<Vec<FEE>>>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::RwLock;
 
     fn statement_of(path: &std::path::Path) -> crate::block_whir::OwnedBlockStatement {
         let bytes = std::fs::read(path).expect("proof file");

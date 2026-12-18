@@ -495,13 +495,14 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     }
 }
 
-/// One chip's slices joined into its group, padded: each cell copied once, in
-/// parallel, into the group's one buffer.
+/// A level-1 walk's census marks: (instruction position, scope label, enter).
+pub(crate) type CensusMarks = Vec<(usize, &'static str, bool)>;
+
 #[cfg(feature = "parallel")]
 std::thread_local! {
-    /// PoC (design B piece 5): the page order the next parallel compile on this thread joins its
-    /// rows in (`order[chip][row]` = the emission row placed at `row`).
-    static PAGED_JOIN: std::cell::RefCell<Option<Vec<(usize, &'static str, bool)>>> =
+    /// PoC (design B piece 5): the census marks the next parallel compile on this thread pages
+    /// its rows by (the page order derived from them).
+    static PAGED_JOIN: std::cell::RefCell<Option<CensusMarks>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -665,6 +666,8 @@ fn join_slices_paged(slices: Vec<ColumnGroupBuilder>, order: &[u32]) -> ColumnGr
     }
 }
 
+/// One chip's slices joined into its group, padded: each cell copied once, in
+/// parallel, into the group's one buffer.
 #[cfg(feature = "parallel")]
 fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     use rayon::prelude::*;
