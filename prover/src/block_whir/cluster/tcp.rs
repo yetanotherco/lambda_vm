@@ -6136,7 +6136,9 @@ fn serve_assigned(
                 let r = a10_prewarm(&path, program, opts, format, settings);
                 clock.mark("a10-prewarm-done");
                 match r {
-                    Ok(secs) => eprintln!("A10 EARLY block {n}: leaf 0 made beside the wait in {secs:.3} s"),
+                    Ok(secs) => {
+                        eprintln!("A10 EARLY block {n}: leaf 0 made beside the wait in {secs:.3} s")
+                    }
                     Err(e) => eprintln!("A10 EARLY block {n}: refused: {e}"),
                 }
                 *A10_PREWARM.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -6157,7 +6159,8 @@ fn serve_assigned(
 }
 
 static A10_BLOCK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-static A10_PREWARM: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+static A10_PREWARM: (Mutex<bool>, std::sync::Condvar) =
+    (Mutex::new(false), std::sync::Condvar::new());
 
 /// Design A10 (oracle): blocks until no early leaf 0 is being made.
 fn a10_wait_prewarm() -> f64 {

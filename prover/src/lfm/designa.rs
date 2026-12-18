@@ -1613,7 +1613,11 @@ fn designa_fleet_imports() {
                         let k: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
                         *kinds.entry(k).or_default() += 1;
                         if first.len() < 2 {
-                            first.push(format!("@{j}: {} | ref {}", short(&norm[j]), short(&r_norm[j])));
+                            first.push(format!(
+                                "@{j}: {} | ref {}",
+                                short(&norm[j]),
+                                short(&r_norm[j])
+                            ));
                         }
                     }
                 }
@@ -1669,16 +1673,36 @@ fn designa_fleet_imports() {
 fn designa_fleet_stampeq() {
     #[derive(Clone, Debug, PartialEq)]
     enum Sym {
-        Ix { kind: String, idx: i64 },
-        Head { i: usize, slot: usize },
-        Tail { d: usize, slot: usize },
+        Ix {
+            kind: String,
+            idx: i64,
+        },
+        Head {
+            i: usize,
+            slot: usize,
+        },
+        Tail {
+            d: usize,
+            slot: usize,
+        },
         /// A computed cell `d` instructions after the writer of a named cell (operand `slot`).
-        Anch { anchor: (&'static str, usize), d: usize, slot: usize },
+        Anch {
+            anchor: (&'static str, usize),
+            d: usize,
+            slot: usize,
+        },
         Absent,
     }
     #[derive(Clone, Debug)]
     enum Model {
-        Ix { kind: String, x: u8, a: i64, t: u8, b: i64, c: i64 },
+        Ix {
+            kind: String,
+            x: u8,
+            a: i64,
+            t: u8,
+            b: i64,
+            c: i64,
+        },
         Fixed(Sym),
         Unfit(String),
     }
@@ -1688,7 +1712,10 @@ fn designa_fleet_stampeq() {
     let blocks: Vec<u64> = std::env::var("DESIGNA_BLOCKS")
         .map(|s| s.split(',').map(|x| x.trim().parse().unwrap()).collect())
         .unwrap_or_else(|_| BLOCKS.to_vec());
-    let train: usize = std::env::var("DESIGNA_TRAIN").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let train: usize = std::env::var("DESIGNA_TRAIN")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
     let classes: Vec<char> = std::env::var("DESIGNA_CLASSES")
         .unwrap_or_else(|_| "KC".into())
         .chars()
@@ -1705,7 +1732,10 @@ fn designa_fleet_stampeq() {
             return if pts.iter().all(|p| &p.0 == s0) {
                 Model::Fixed(s0.clone())
             } else {
-                Model::Unfit(format!("names differ {:?}", pts.iter().map(|p| &p.0).take(3).collect::<Vec<_>>()))
+                Model::Unfit(format!(
+                    "names differ {:?}",
+                    pts.iter().map(|p| &p.0).take(3).collect::<Vec<_>>()
+                ))
             };
         };
         let mut idx = Vec::new();
@@ -1765,7 +1795,14 @@ fn designa_fleet_stampeq() {
                 }
                 let c = r[0] - b * tv(&pts[0]);
                 if (0..pts.len()).all(|j| r[j] == c + b * tv(&pts[j])) {
-                    return Model::Ix { kind: kind.clone(), x, a, t, b, c };
+                    return Model::Ix {
+                        kind: kind.clone(),
+                        x,
+                        a,
+                        t,
+                        b,
+                        c,
+                    };
                 }
             }
         }
@@ -1776,7 +1813,8 @@ fn designa_fleet_stampeq() {
             pts.iter().map(|p| p.2).take(6).collect::<Vec<_>>()
         ))
     };
-    let mut refs: HashMap<String, (u64, usize, Vec<Instr>, u64, Vec<(u32, u32)>, u32)> = HashMap::new();
+    let mut refs: HashMap<String, (u64, usize, Vec<Instr>, u64, Vec<(u32, u32)>, u32)> =
+        HashMap::new();
     let mut points: HashMap<String, Vec<Vec<Pt>>> = HashMap::new();
     let mut models: HashMap<String, Vec<Model>> = HashMap::new();
     let mut tally: HashMap<String, [usize; 6]> = HashMap::new();
@@ -1794,28 +1832,41 @@ fn designa_fleet_stampeq() {
             for var in vars {
                 let ms: Vec<Model> = points[var].iter().map(|pts| fit(pts)).collect();
                 let unfit = ms.iter().filter(|m| matches!(m, Model::Unfit(_))).count();
-                eprintln!("A9S MODEL {var}: imports {} unfit {unfit} | {:?}", ms.len(), ms);
+                eprintln!(
+                    "A9S MODEL {var}: imports {} unfit {unfit} | {:?}",
+                    ms.len(),
+                    ms
+                );
                 models.insert(var.clone(), ms);
             }
         }
         let plan = plan_of(height);
         let _ = super::super::super::whir_block::front_symbols::take();
         let e = emit_a(&plan, Lits::Site);
-        let named: HashMap<u64, (&'static str, usize)> = super::super::super::whir_block::front_symbols::take()
-            .into_iter()
-            .map(|(n, i, a)| (a, (n, i)))
-            .collect();
-        let by_name: HashMap<(&'static str, usize), u64> = named.iter().map(|(a, k)| (*k, *a)).collect();
+        let named: HashMap<u64, (&'static str, usize)> =
+            super::super::super::whir_block::front_symbols::take()
+                .into_iter()
+                .map(|(n, i, a)| (a, (n, i)))
+                .collect();
+        let by_name: HashMap<(&'static str, usize), u64> =
+            named.iter().map(|(a, k)| (*k, *a)).collect();
         let keys = keys_of(&e.parts);
         let front = e.parts.iter().find(|p| p.class == 'f').unwrap();
         let n = plan.num_groups();
-        let tv = [n as i64, plan.root_start(n) as i64, plan.answer_start(n) as i64];
+        let tv = [
+            n as i64,
+            plan.root_start(n) as i64,
+            plan.answer_start(n) as i64,
+        ];
         // The front's writers: address -> (instr index, slot) at its first appearance; hints by (arena, index).
         let mut writer: HashMap<u64, (usize, usize)> = HashMap::new();
         let mut hints: HashMap<(u32, u32), u64> = HashMap::new();
         for i in front.i0..front.i1 {
             let ins = &e.program.instrs[i];
-            if let Instr::Hint { arena, index, out, .. } = ins {
+            if let Instr::Hint {
+                arena, index, out, ..
+            } = ins
+            {
                 hints.insert((*arena, *index), out.0);
             }
             for (s, v) in slots(ins).into_iter().enumerate() {
@@ -1829,7 +1880,8 @@ fn designa_fleet_stampeq() {
             .filter_map(|(a, k)| writer.get(a).map(|&(i, _)| (i, *k)))
             .collect();
         anchors.sort();
-        let anchor_at: HashMap<(&'static str, usize), usize> = anchors.iter().map(|&(i, k)| (k, i)).collect();
+        let anchor_at: HashMap<(&'static str, usize), usize> =
+            anchors.iter().map(|&(i, k)| (k, i)).collect();
         // The front's Unpack of each cell (its first).
         let mut unpack_of: HashMap<u64, usize> = HashMap::new();
         for i in front.i0..front.i1 {
@@ -1839,32 +1891,60 @@ fn designa_fleet_stampeq() {
         }
         let name = |v: u64| -> Sym {
             if let Some(&(n, i)) = named.get(&v) {
-                return Sym::Ix { kind: n.to_string(), idx: i as i64 };
+                return Sym::Ix {
+                    kind: n.to_string(),
+                    idx: i as i64,
+                };
             }
-            let Some(&(i, slot)) = writer.get(&v) else { return Sym::Absent };
+            let Some(&(i, slot)) = writer.get(&v) else {
+                return Sym::Absent;
+            };
             if let Instr::Hint { arena, index, .. } = &e.program.instrs[i] {
-                return Sym::Ix { kind: format!("hint{arena}"), idx: *index as i64 };
+                return Sym::Ix {
+                    kind: format!("hint{arena}"),
+                    idx: *index as i64,
+                };
             }
             if let Instr::Unpack { input, .. } = &e.program.instrs[i]
                 && let Some(&(n, k)) = named.get(&input.0)
             {
-                return Sym::Ix { kind: format!("unpack.{n}.{slot}"), idx: k as i64 };
+                return Sym::Ix {
+                    kind: format!("unpack.{n}.{slot}"),
+                    idx: k as i64,
+                };
             }
             // The latest named cell written at or before `i`.
             let k = anchors.partition_point(|&(w, _)| w <= i);
             if k > 0 {
                 let (w, a) = anchors[k - 1];
-                return Sym::Anch { anchor: a, d: i - w, slot };
+                return Sym::Anch {
+                    anchor: a,
+                    d: i - w,
+                    slot,
+                };
             }
             if i - front.i0 < (front.i1 - front.i0) / 2 {
-                Sym::Head { i: i - front.i0, slot }
+                Sym::Head {
+                    i: i - front.i0,
+                    slot,
+                }
             } else {
-                Sym::Tail { d: front.i1 - i, slot }
+                Sym::Tail {
+                    d: front.i1 - i,
+                    slot,
+                }
             }
         };
         let resolve = |m: &Model, xs: [i64; 3]| -> Option<u64> {
             match m {
-                Model::Ix { kind, x, a, t, b, c } => {
+                Model::Ix {
+                    kind,
+                    x,
+                    a,
+                    t,
+                    b,
+                    c,
+                } => {
                     let xv = if *x == 0 { 0 } else { xs[*x as usize - 1] };
                     let t_ = if *t == 0 { 0 } else { tv[*t as usize - 1] };
                     let ix = c + a * xv + b * t_;
@@ -1873,10 +1953,21 @@ fn designa_fleet_stampeq() {
                     } else if let Some(rest) = kind.strip_prefix("unpack.") {
                         // The Unpack of the named cell: its operand slot `slot`.
                         let (n, slot) = rest.rsplit_once('.')?;
-                        let k: &'static str = match n { "state" => "state", "z" => "z", "alpha" => "alpha", "beta" => "beta", "carried" => "carried", "answers" => "answers", "labels" => "labels", _ => return None };
+                        let k: &'static str = match n {
+                            "state" => "state",
+                            "z" => "z",
+                            "alpha" => "alpha",
+                            "beta" => "beta",
+                            "carried" => "carried",
+                            "answers" => "answers",
+                            "labels" => "labels",
+                            _ => return None,
+                        };
                         let cell = *by_name.get(&(k, ix as usize))?;
                         let slot: usize = slot.parse().ok()?;
-                        unpack_of.get(&cell).and_then(|&i| slots(&e.program.instrs[i]).get(slot).copied())
+                        unpack_of
+                            .get(&cell)
+                            .and_then(|&i| slots(&e.program.instrs[i]).get(slot).copied())
                     } else {
                         let k: &'static str = match kind.as_str() {
                             "z" => "z",
@@ -1891,8 +1982,12 @@ fn designa_fleet_stampeq() {
                         by_name.get(&(k, ix as usize)).copied()
                     }
                 }
-                Model::Fixed(Sym::Head { i, slot }) => slots(&e.program.instrs[front.i0 + i]).get(*slot).copied(),
-                Model::Fixed(Sym::Tail { d, slot }) => slots(&e.program.instrs[front.i1 - d]).get(*slot).copied(),
+                Model::Fixed(Sym::Head { i, slot }) => {
+                    slots(&e.program.instrs[front.i0 + i]).get(*slot).copied()
+                }
+                Model::Fixed(Sym::Tail { d, slot }) => {
+                    slots(&e.program.instrs[front.i1 - d]).get(*slot).copied()
+                }
                 Model::Fixed(Sym::Anch { anchor, d, slot }) => {
                     let w = *anchor_at.get(anchor)?;
                     slots(&e.program.instrs[w + d]).get(*slot).copied()
@@ -1900,14 +1995,26 @@ fn designa_fleet_stampeq() {
                 _ => None,
             }
         };
-        let first_of: HashMap<char, usize> = keys.iter().enumerate().rev().map(|(i, &k)| (k, i)).collect();
+        let first_of: HashMap<char, usize> = keys
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, &k)| (k, i))
+            .collect();
         let mut line_vars: Vec<String> = Vec::new();
         for (pi, (part, &key)) in e.parts.iter().zip(&keys).enumerate() {
             if !classes.contains(&key) {
                 continue;
             }
             let g = pi - 1;
-            let var = format!("{key}{}", if first_of.get(&key) == Some(&pi) { 0 } else { 1 });
+            let var = format!(
+                "{key}{}",
+                if first_of.get(&key) == Some(&pi) {
+                    0
+                } else {
+                    1
+                }
+            );
             let (norm, imports) = norm_part(&e.program, &e.parts, part);
             let mut hc: HashMap<u32, u32> = HashMap::new();
             let mut tags = 0u32;
@@ -1921,9 +2028,15 @@ fn designa_fleet_stampeq() {
             let mut hcv: Vec<(u32, u32)> = hc.into_iter().collect();
             hcv.sort();
             let span = part.a1 - part.a0;
-            let xs = [g as i64, plan.root_start(g) as i64, plan.answer_start(g) as i64];
+            let xs = [
+                g as i64,
+                plan.root_start(g) as i64,
+                plan.answer_start(g) as i64,
+            ];
             let syms: Vec<Sym> = imports.iter().map(|&o| name(front.a0 + o)).collect();
-            let r = refs.entry(var.clone()).or_insert_with(|| (height, g, norm.clone(), span, hcv.clone(), tags));
+            let r = refs
+                .entry(var.clone())
+                .or_insert_with(|| (height, g, norm.clone(), span, hcv.clone(), tags));
             // The body against the reference, the group-index constant patched (a Const whose
             // first lane is the reference's g and the part's g, the other lanes equal).
             // The part's ordinal within its class (0 the class's first part), the reference's.
@@ -1940,7 +2053,19 @@ fn designa_fleet_stampeq() {
                         if norm[j] == r.2[j] {
                             return false;
                         }
-                        if let (Instr::Const { out: o1, value: v1, mult: m1 }, Instr::Const { out: o2, value: v2, mult: m2 }) = (&norm[j], &r.2[j]) {
+                        if let (
+                            Instr::Const {
+                                out: o1,
+                                value: v1,
+                                mult: m1,
+                            },
+                            Instr::Const {
+                                out: o2,
+                                value: v2,
+                                mult: m2,
+                            },
+                        ) = (&norm[j], &r.2[j])
+                        {
                             if o1 == o2 && m1 == m2 && v1[1..] == v2[1..] {
                                 if v1[0] == FE::from(g as u64) && v2[0] == FE::from(r.1 as u64) {
                                     let gp = gpos.entry(var.clone()).or_default();
@@ -1976,8 +2101,19 @@ fn designa_fleet_stampeq() {
                         true
                     })
                     .collect();
-                let shown: Vec<String> = d.iter().take(2).map(|&j| format!("@{j} {} | ref {}", short(&norm[j]), short(&r.2[j]))).collect();
-                (format!("differ {} after {patched} g patches, {stepped} ordinal steps {}", d.len(), shown.join(" ;; ")), d.is_empty())
+                let shown: Vec<String> = d
+                    .iter()
+                    .take(2)
+                    .map(|&j| format!("@{j} {} | ref {}", short(&norm[j]), short(&r.2[j])))
+                    .collect();
+                (
+                    format!(
+                        "differ {} after {patched} g patches, {stepped} ordinal steps {}",
+                        d.len(),
+                        shown.join(" ;; ")
+                    ),
+                    d.is_empty(),
+                )
             };
             let same_shape = span == r.3 && hcv == r.4 && tags == r.5;
             // RAW STAMPEQ (testing): the reference body denormalised for this part from its
@@ -1985,7 +2121,10 @@ fn designa_fleet_stampeq() {
             // index per arena and its first cap tag, compared instruction by instruction with
             // the emission.
             if testing && let Some(ms) = models.get(&var) {
-                let pred: Vec<u64> = ms.iter().map(|m| resolve(m, xs).unwrap_or(u64::MAX)).collect();
+                let pred: Vec<u64> = ms
+                    .iter()
+                    .map(|m| resolve(m, xs).unwrap_or(u64::MAX))
+                    .collect();
                 let mut hb: HashMap<u32, u32> = HashMap::new();
                 let mut tb: Option<u32> = None;
                 for ins in &e.program.instrs[part.i0..part.i1] {
@@ -1999,7 +2138,10 @@ fn designa_fleet_stampeq() {
                         _ => {}
                     }
                 }
-                let earlier: Vec<&Part> = e.parts[..pi].iter().filter(|p| p.class != 'f' && p.class != 't').collect();
+                let earlier: Vec<&Part> = e.parts[..pi]
+                    .iter()
+                    .filter(|p| p.class != 'f' && p.class != 't')
+                    .collect();
                 let gp = gpos.get(&var).cloned().unwrap_or_default();
                 let st = steps.get(&var).cloned().unwrap_or_default();
                 let mut bad = 0usize;
@@ -2007,13 +2149,16 @@ fn designa_fleet_stampeq() {
                 for (j, ins) in r.2.iter().enumerate() {
                     let mut x = ins.clone();
                     match &mut x {
-                        Instr::Hint { arena, index, .. } => *index = index.wrapping_add(*hb.get(arena).unwrap_or(&0)),
+                        Instr::Hint { arena, index, .. } => {
+                            *index = index.wrapping_add(*hb.get(arena).unwrap_or(&0))
+                        }
                         Instr::CapTable(t) => t.tag = t.tag.wrapping_add(tb.unwrap_or(0)),
                         Instr::Const { value, .. } => {
                             if gp.contains(&j) {
                                 value[0] = FE::from(g as u64);
                             } else if let Some(s) = st.get(&j) {
-                                value[0] = FE::from((canon(value[0]) as i128 + (ord - r_ord) * s) as u64);
+                                value[0] =
+                                    FE::from((canon(value[0]) as i128 + (ord - r_ord) * s) as u64);
                             }
                         }
                         _ => {}
@@ -2022,11 +2167,18 @@ fn designa_fleet_stampeq() {
                         let v = a.0;
                         a.0 = match v >> 62 {
                             1 => part.a0 + (v & ((1 << 62) - 1)),
-                            2 => pred.get((v & ((1 << 62) - 1)) as usize).copied().unwrap_or(u64::MAX),
+                            2 => pred
+                                .get((v & ((1 << 62) - 1)) as usize)
+                                .copied()
+                                .unwrap_or(u64::MAX),
                             3 => {
                                 let class = ((v >> 40) & 0xff) as u8 as char;
                                 let off = v & ((1 << 40) - 1);
-                                earlier.iter().rev().find(|p| p.class == class).map_or(u64::MAX, |p| p.a0 + off)
+                                earlier
+                                    .iter()
+                                    .rev()
+                                    .find(|p| p.class == class)
+                                    .map_or(u64::MAX, |p| p.a0 + off)
                             }
                             _ => v,
                         };
@@ -2034,7 +2186,11 @@ fn designa_fleet_stampeq() {
                     if x != e.program.instrs[part.i0 + j] {
                         bad += 1;
                         if first.is_empty() {
-                            first = format!("@{j} stamped {} | emitted {}", short(&x), short(&e.program.instrs[part.i0 + j]));
+                            first = format!(
+                                "@{j} stamped {} | emitted {}",
+                                short(&x),
+                                short(&e.program.instrs[part.i0 + j])
+                            );
                         }
                     }
                 }
@@ -2072,7 +2228,13 @@ fn designa_fleet_stampeq() {
                 for (k, (m, &o)) in ms.iter().zip(&imports).enumerate() {
                     let p = resolve(m, xs);
                     if p != Some(front.a0 + o) {
-                        bad.push(format!("#{k} {:?} predicted {:?} read {} ({:?})", m, p.map(|v| v as i64 - front.a0 as i64), o, syms[k]));
+                        bad.push(format!(
+                            "#{k} {:?} predicted {:?} read {} ({:?})",
+                            m,
+                            p.map(|v| v as i64 - front.a0 as i64),
+                            o,
+                            syms[k]
+                        ));
                     }
                 }
             }
@@ -2091,14 +2253,24 @@ fn designa_fleet_stampeq() {
             eprintln!(
                 "A9S PART {height} g {g} {var} | imports {} predicted {} | body vs {} g {}: {body} | span {span} hints {hcv:?} tags {tags} same-shape {same_shape} | {}",
                 imports.len(),
-                if bad.is_empty() { "ALL".to_string() } else { format!("{} BAD", bad.len()) },
+                if bad.is_empty() {
+                    "ALL".to_string()
+                } else {
+                    format!("{} BAD", bad.len())
+                },
                 r.0,
                 r.1,
                 bad.iter().take(3).cloned().collect::<Vec<_>>().join(" ;; ")
             );
         }
         if !testing {
-            eprintln!("A9S TRAIN {height}: n {} R {} A {} | {}", tv[0], tv[1], tv[2], line_vars.join(" "));
+            eprintln!(
+                "A9S TRAIN {height}: n {} R {} A {} | {}",
+                tv[0],
+                tv[1],
+                tv[2],
+                line_vars.join(" ")
+            );
         }
     }
     let mut rv: Vec<_> = raw_eq.iter().collect();
@@ -2161,7 +2333,11 @@ fn designa10_leaf0() {
             let plain_s = t.elapsed().as_secs_f64();
             eprintln!(
                 "A10LZ BLOCK {height}: cuts {cuts:?} | lazy leaf 0 in {lazy_s:.3} s (cuts inside) vs on known cuts {plain_s:.3} s | program {} marks {}",
-                if lazy.0.instrs == made.0.instrs && lazy.0.num_addrs == made.0.num_addrs { "EQUAL" } else { "DIFFERENT" },
+                if lazy.0.instrs == made.0.instrs && lazy.0.num_addrs == made.0.num_addrs {
+                    "EQUAL"
+                } else {
+                    "DIFFERENT"
+                },
                 lazy.1 == made.1
             );
             continue;

@@ -3166,7 +3166,15 @@ impl WhirBlockPlan {
         let program = compile(source);
         let compile_s = t_compile.elapsed().as_secs_f64();
         #[cfg(feature = "parallel")]
-        self.a10_after_compile(k, &groups, k == CARRIER, false, &mut program, &mut marks, t_compile)?;
+        self.a10_after_compile(
+            k,
+            &groups,
+            k == CARRIER,
+            false,
+            &mut program,
+            &mut marks,
+            t_compile,
+        )?;
         let t_validate = std::time::Instant::now();
         // Design A10 (PoC, `ZF_A10_VALIDATE=once`): the validator's five checks at once, each on a
         // thread of its own (the same checks, the same verdict: `validate_at_once`).
@@ -3260,10 +3268,17 @@ impl WhirBlockPlan {
                     .iter()
                     .zip(whole.groups.as_array().iter())
                     .map(|(a, b)| {
-                        if a.width != b.width || a.real_rows != b.real_rows || a.data.len() != b.data.len() {
+                        if a.width != b.width
+                            || a.real_rows != b.real_rows
+                            || a.data.len() != b.data.len()
+                        {
                             a.data.len().max(b.data.len()).max(1)
                         } else {
-                            a.data.par_iter().zip(b.data.par_iter()).filter(|(x, y)| x != y).count()
+                            a.data
+                                .par_iter()
+                                .zip(b.data.par_iter())
+                                .filter(|(x, y)| x != y)
+                                .count()
                         }
                     })
                     .sum();
@@ -3279,7 +3294,17 @@ impl WhirBlockPlan {
                     done.stamped,
                     done.groups,
                     whole.instrs.len(),
-                    first.map(|i| (i, format!("{:?}", program.instrs[i]).chars().take(160).collect::<String>(), format!("{:?}", whole.instrs[i]).chars().take(160).collect::<String>())),
+                    first.map(|i| (
+                        i,
+                        format!("{:?}", program.instrs[i])
+                            .chars()
+                            .take(160)
+                            .collect::<String>(),
+                        format!("{:?}", whole.instrs[i])
+                            .chars()
+                            .take(160)
+                            .collect::<String>()
+                    )),
                     program.num_addrs,
                     whole.num_addrs,
                     program.arena_schema.lens == whole.arena_schema.lens,
@@ -3302,7 +3327,15 @@ impl WhirBlockPlan {
         let groups: Vec<usize> = self.partition.leaf(0).to_vec();
         let mut b = self.leaf_builder();
         let mut marks = LeafMarks::default();
-        emit_leaf_over(&mut b, self, &groups, true, true, LeafChecks::ALL, Some(&mut marks))?;
+        emit_leaf_over(
+            &mut b,
+            self,
+            &groups,
+            true,
+            true,
+            LeafChecks::ALL,
+            Some(&mut marks),
+        )?;
         let source = b.finish();
         let walk = t.elapsed().as_secs_f64();
         let t_compile = std::time::Instant::now();
@@ -6001,9 +6034,25 @@ impl LeafFront {
             ("alpha", 0, f.alpha.0.0),
             ("beta", 0, f.beta.0.0),
         ];
-        v.extend(f.state.cells().iter().enumerate().map(|(i, c)| ("state", i, c.0.0)));
-        v.extend(f.carried.iter().enumerate().map(|(i, c)| ("carried", i, c.0.0)));
-        v.extend(f.answers.iter().enumerate().map(|(i, c)| ("answers", i, c.0.0)));
+        v.extend(
+            f.state
+                .cells()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ("state", i, c.0.0)),
+        );
+        v.extend(
+            f.carried
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ("carried", i, c.0.0)),
+        );
+        v.extend(
+            f.answers
+                .iter()
+                .enumerate()
+                .map(|(i, c)| ("answers", i, c.0.0)),
+        );
         v.extend(
             self.r2_labels
                 .iter()
@@ -6028,7 +6077,9 @@ fn emit_leaf_over(
     checks: LeafChecks,
     marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
-    emit_leaf_over_until(b, plan, groups, carrier, closed, checks, marks, &mut |_| false)
+    emit_leaf_over_until(b, plan, groups, carrier, closed, checks, marks, &mut |_| {
+        false
+    })
 }
 
 /// [`emit_leaf_over`] that stops before the first group `g` of `groups` with `stop(g)` (design

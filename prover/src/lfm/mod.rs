@@ -43,9 +43,6 @@ pub mod keccak_host;
 /// Design A (PoC): level 1 stamped from bodies.
 #[cfg(feature = "parallel")]
 pub mod l1_stamp;
-/// Design A10 (PoC): the cross-tuple body store (a first visit's K and C groups stamped).
-#[cfg(feature = "parallel")]
-pub(crate) mod xstore;
 /// The last level's own format (the proof the host verifies).
 #[cfg(feature = "parallel")]
 pub mod last_level;
@@ -100,6 +97,9 @@ pub(crate) mod route2_phase_c;
 pub(crate) mod route2_routing;
 mod route2_shape_key;
 pub(crate) mod route2_sponge;
+/// Design A10 (PoC): the cross-tuple body store (a first visit's K and C groups stamped).
+#[cfg(feature = "parallel")]
+pub(crate) mod xstore;
 // Route 2's variable-length tails under BLAKE2b, on the data-counter head.
 #[allow(dead_code)]
 pub(crate) mod route2_b2;

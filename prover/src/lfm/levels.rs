@@ -2330,7 +2330,11 @@ pub(super) fn next_program_at(
         eprintln!(
             "A6 L3TAIL level {index}: the 2^16 tail misses the wrap ({polys} polys); the 2^{} tail {}",
             super::b3l_tables::TAIL_LOG,
-            if fits12 { "fits: taken" } else { "misses too: 2^16 kept" }
+            if fits12 {
+                "fits: taken"
+            } else {
+                "misses too: 2^16 kept"
+            }
         );
     }
     Ok((

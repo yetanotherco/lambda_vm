@@ -537,7 +537,10 @@ fn value_of(m: &Model, xs: [i64; 4], tv: [i64; 3]) -> Option<u64> {
         Model::Ix { x, a, t, b, c, .. } => {
             let xv = if *x == 0 { 0 } else { xs[*x as usize - 1] };
             let t_ = if *t == 0 { 0 } else { tv[*t as usize - 1] };
-            Some(c.wrapping_add(a.wrapping_mul(xv)).wrapping_add(b.wrapping_mul(t_)) as u64)
+            Some(
+                c.wrapping_add(a.wrapping_mul(xv))
+                    .wrapping_add(b.wrapping_mul(t_)) as u64,
+            )
         }
         _ => None,
     }
@@ -706,12 +709,7 @@ pub(crate) fn try_stamp(
         let t = std::time::Instant::now();
         let instrs_all = b.instrs();
         if rec.view.is_none() {
-            rec.view = Some(FrontView::build(
-                instrs_all,
-                rec.front_i,
-                &rec.named,
-                false,
-            ));
+            rec.view = Some(FrontView::build(instrs_all, rec.front_i, &rec.named, false));
         }
         let view = rec.view.as_ref()?;
         let n = plan.num_groups();
@@ -733,7 +731,8 @@ pub(crate) fn try_stamp(
                     cvals.insert(j, x);
                 }
                 None => {
-                    rec.fallbacks.push(format!("g{g} {var}: constant @{j} unfit"));
+                    rec.fallbacks
+                        .push(format!("g{g} {var}: constant @{j} unfit"));
                     return None;
                 }
             }
@@ -884,7 +883,14 @@ fn norm_part(
     rec: &Rec,
     p: &GroupRec,
     earlier: &[GroupRec],
-) -> (Vec<Instr>, Vec<u64>, Vec<(u32, u32)>, Option<u32>, Vec<(u32, u32)>, u32) {
+) -> (
+    Vec<Instr>,
+    Vec<u64>,
+    Vec<(u32, u32)>,
+    Option<u32>,
+    Vec<(u32, u32)>,
+    u32,
+) {
     let (fa0, fa1) = rec.front_a;
     let mut imports: Vec<u64> = Vec::new();
     let mut seen: HashMap<u64, u64> = HashMap::new();
@@ -989,11 +995,8 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
                         1 => own_reads[(x & LOW) as usize] += 1,
                         2 => imp_reads[(x & LOW) as usize] += 1,
                         3 => {
-                            *er.entry((
-                                ((x >> 40) & 0xff) as u8 as char,
-                                x & ((1 << 40) - 1),
-                            ))
-                            .or_default() += 1
+                            *er.entry((((x >> 40) & 0xff) as u8 as char, x & ((1 << 40) - 1)))
+                                .or_default() += 1
                         }
                         _ => *raw.entry(x).or_default() += 1,
                     }
@@ -1026,7 +1029,9 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
                 earlier_reads: er.into_iter().collect(),
                 raw_reads: raw.into_iter().collect(),
                 seen: 0,
-                bad: outputs.is_none().then(|| "bus fractions outside the part".to_string()),
+                bad: outputs
+                    .is_none()
+                    .then(|| "bus fractions outside the part".to_string()),
             }
         });
         v.seen += 1;
@@ -1090,7 +1095,11 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
             other += 1;
             if shown.len() < 3 {
                 let short = |i: &Instr| format!("{i:?}").chars().take(220).collect::<String>();
-                shown.push(format!("@{j} {} | ref {}", short(&norm[j]), short(&v.norm[j])));
+                shown.push(format!(
+                    "@{j} {} | ref {}",
+                    short(&norm[j]),
+                    short(&v.norm[j])
+                ));
             }
         }
         if other != 0 {
@@ -1119,11 +1128,7 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
         v.cvals.push((lanes, xs, tv, tuple));
     }
     st.tuples += 1;
-    eprintln!(
-        "A10 TRAIN tuple {tuple}: groups {} | {}",
-        n,
-        line.join(" ")
-    );
+    eprintln!("A10 TRAIN tuple {tuple}: groups {} | {}", n, line.join(" "));
     if st.tuples >= train_target() {
         let mut names: Vec<String> = st.vars.keys().cloned().collect();
         names.sort();
@@ -1166,7 +1171,11 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
                     if cunfit.len() < 3 {
                         cunfit.push(format!(
                             "@{j}: {:?}",
-                            v.cvals.iter().map(|p| (p.0[c], p.1)).take(8).collect::<Vec<_>>()
+                            v.cvals
+                                .iter()
+                                .map(|p| (p.0[c], p.1))
+                                .take(8)
+                                .collect::<Vec<_>>()
                         ));
                     }
                 } else {
@@ -1179,7 +1188,11 @@ fn train(plan: &WhirBlockPlan, instrs: &[Instr], rec: &Rec) {
             v.cvals.clear();
             let b = v.norm.len() * std::mem::size_of::<Instr>()
                 + v.own_reads.len() * 8
-                + v.norm.iter().filter(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_) | Instr::CapTable(_))).count() * 256;
+                + v.norm
+                    .iter()
+                    .filter(|i| matches!(i, Instr::B3l(_) | Instr::B2l(_) | Instr::CapTable(_)))
+                    .count()
+                    * 256;
             bytes += b;
             eprintln!(
                 "A10 STORE {name}: ref g{} | instrs {} span {} imports {} | moving constants {} {:?} | seen {} | ~{:.1} MiB | {} | models {:?}",
